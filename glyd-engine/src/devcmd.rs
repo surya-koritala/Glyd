@@ -120,6 +120,17 @@ use glyd_gpu::json::{self, Value};
 use std::path::Path;
 use std::time::Instant;
 
+/// A tool's out-of-memory in words: the tool, the model it was loading with its weights' size as stored, what the driver said (the bytes asked and the
+/// GPU's free memory with it: `device::alloc_words`), and what the tool puts on the GPU. Another error as it is.
+fn memory_words(e: Error, tool: &str, dir: &str, what: &str) -> Error {
+    if !e.out_of_memory() {
+        return e;
+    }
+    let stored = glyd_engine::sizes::Table::from_dir(Path::new(dir))
+        .map_or(String::new(), |t| format!(" ({:.1} GiB of weights as stored)", t.total_bytes() as f64 / (1u64 << 30) as f64));
+    Error::of(e.kind, format!("{tool}: the GPU ran out of memory loading {dir}{stored}: {}. {what}", e.msg))
+}
+
 /// The command a development build runs by name (`run`, `serve`, `doctor`, `login`, `supports`, `fetch` and `prepare` are main.rs's).
 pub fn run(cmd: &str, a: &Args) -> Result<()> {
     match cmd {
@@ -294,7 +305,15 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "nhtoy" => {
             // --expert-cache (auto, auto:GIB or GIB) runs the model through the expert cache, how it serves a miss as --offload-mode (one mode), --cpu-threads and --cpu-pin say
             let cache = a.flag("expert-cache").map(|spec| glyd_engine::offload::offload_args(a).map(|o| (spec, o))).transpose()?;
-            glyd_engine::kcheck_nh::toy(Path::new(a.need(1, "DIR")?), Path::new(a.need(2, "IO_DIR")?), cache)
+            let cached = cache.is_some();
+            glyd_engine::kcheck_nh::toy(Path::new(a.need(1, "DIR")?), Path::new(a.need(2, "IO_DIR")?), cache).map_err(|e| {
+                let what = if cached {
+                    "through the expert cache nhtoy holds the model's other weights and the cache's places on the GPU (a release's own files are packed at its level in memory first)"
+                } else {
+                    "without --expert-cache nhtoy puts every expert of the model on the GPU; --expert-cache auto runs it through the cache"
+                };
+                memory_words(e, "nhtoy", a.need(1, "DIR").unwrap_or(""), what)
+            })
         }
         "diskcheck" => glyd_engine::kcheck_nh::disk(Path::new(a.need(1, "DIR")?), a.num("reads", 400usize)?, a.num("depth", 16usize)?),
         "nhoffload" => {
@@ -324,7 +343,11 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
             if !a.has("offload-mode") {
                 host.mode = glyd_engine::offload::Mode::Copy;
             }
-            if !glyd_engine::kcheck_nh::offload(Path::new(a.need(1, "DIR")?), Path::new(a.need(2, "IO_DIR")?), &slots, Some(host), &memory)? {
+            let held = glyd_engine::kcheck_nh::offload(Path::new(a.need(1, "DIR")?), Path::new(a.need(2, "IO_DIR")?), &slots, Some(host), &memory).map_err(|e| {
+                let what = "nhoffload's first pass puts every expert of the model on the GPU, the run its passes through the cache are held to: it takes a model whose experts all fit the GPU";
+                memory_words(e, "nhoffload", a.need(1, "DIR").unwrap_or(""), what)
+            })?;
+            if !held {
                 std::process::exit(1);
             }
             Ok(())

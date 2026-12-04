@@ -1,4 +1,4 @@
-//! `kindcheck [CASE...] [--prompt N] [--steps N] [--ctx N] [--chunk N] [--scratch DIR | --dir MODEL] [--chain | --sequence [--tokens T,T,...]]` (R2, #135): every layer kind the families' descriptions hold, run by the executor's CUDA
+//! `kindcheck [CASE...] [--prompt N] [--steps N] [--ctx N] [--chunk N] [--scratch DIR | --dir MODEL [--layers A..B]] [--chain | --sequence [--tokens T,T,...]]` (R2, #135): every layer kind the families' descriptions hold, run by the executor's CUDA
 //! kernels against its CPU f32 reference (`runtime::reference`), kind by kind, on each logits case's random model (Gemma 4, the Qwen3.5 layout,
 //! the plain dense block, the Mamba-2 layout, Muse Spark, Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, DeepSeek-V4.1, Qwen3.8-Flash-Next, ERNIE 5.5) at the lossless level.
 //! With lagged mHC (DeepSeek-V4.1's) each layer's pass is given the weights its first block takes as well (the first layer's one-hot, another's at
@@ -36,6 +36,14 @@
 //! figure has no bound (it is where a difference of the logits first shows, layer by layer); the bodies' and the residual rule's keep theirs.
 //! Not for a depth mix or lagged mHC, whose residual is more than the rows a block is handed. `--tokens T,T,...`: the sequence's own tokens (the prompt
 //! the ones before the last `--steps`: a sequence `usercheck --ref` served, as its worst row's line gives them). `--dir MODEL`: the one case asked, on MODEL.
+//! `--dir MODEL --layers A..B`: MODEL's layers A up to B (B not among them) alone, for a release that does not fit the GPU whole: a copy of the
+//! release cut to those layers is written under the scratch directory (`cut_layers`: their tensors, numbered from 0, and the model's other tensors:
+//! the embedding, the final norm and the head; config.json's lists of a layer each cut to the range) and checked as a model of B - A layers, then
+//! deleted. Each layer's weights are the release's own and each block is fed as above; with `--sequence` the first layer of the range reads the
+//! embedding of the tokens, not what the release's layers before it would leave, so its rows are real tokens' and not that layer's own inputs, and
+//! the head reads the range's last layer. The range's experts are loaded whole at the lossless level: the range must fit the GPU (and its f32
+//! reference the computer's memory, four bytes a weight); a check of a subset of a layer's experts is not here, so a layer that does not fit the GPU
+//! alone is out of reach. A config whose layers' kinds are not listed a layer each (they follow from the layer's number) takes a range from 0 only.
 //! GLYD_KINDCHECK_ROWS prints each body's rows one by one. DeepSeek-V4's simulated quantizations of the release (GLYD_V4_SIM) are turned
 //! off: no kind names them (GLYD_KINDCHECK_SIM=1 leaves them on, to see where they first take a body away from the reference).
 
@@ -1414,6 +1422,149 @@ pub const CASES: &[&str] = &[
 ];
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--ctx N] [--chunk N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
+/// `--layers A..B`: the layers A up to B, B not among them.
+fn layer_range(text: &str) -> Result<Range<usize>> {
+    let parsed = text.split_once("..").and_then(|(a, b)| Some(a.trim().parse::<usize>().ok()?..b.trim().parse::<usize>().ok()?));
+    parsed.filter(|r| r.start < r.end).ok_or_else(|| Error(format!("--layers {text}: A..B, the layers A up to B (B not among them), as in --layers 0..3")))
+}
+
+/// What `cut_layers` wrote: the release's count of layers, the range's kinds as config.json lists them (empty where it lists none), the tensors
+/// written, their bytes, and of those the range's layers' own.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Cut {
+    pub layers: usize,
+    pub kinds: Vec<String>,
+    pub tensors: usize,
+    pub bytes: u64,
+    pub layer_bytes: u64,
+}
+
+/// config.json's text model cut to the layers of `r`: `num_hidden_layers` where it is said, and each list of a layer each (as long as the `layers` the
+/// release has) cut to the range, at the top level and in the text model's own object (`text_config`, `llm_config`). Whether a list was cut.
+fn cut_config(v: &mut serde_json::Value, r: &Range<usize>, layers: usize) -> bool {
+    let mut listed = false;
+    let mut one = |o: &mut serde_json::Map<String, serde_json::Value>| {
+        for (k, x) in o.iter_mut() {
+            match x {
+                serde_json::Value::Number(_) if k == "num_hidden_layers" && x.as_u64() == Some(layers as u64) => *x = r.len().into(),
+                serde_json::Value::Array(xs) if xs.len() == layers => {
+                    *xs = xs[r.clone()].to_vec();
+                    listed = true;
+                }
+                _ => {}
+            }
+        }
+    };
+    if let Some(o) = v.as_object_mut() {
+        one(o);
+        for k in ["text_config", "llm_config"] {
+            if let Some(t) = o.get_mut(k).and_then(serde_json::Value::as_object_mut) {
+                one(t);
+            }
+        }
+    }
+    listed
+}
+
+/// A copy in `out` of the layers `r` of the release in `dir`, as a model of its own (`--layers`): config.json cut to them (`cut_config`), and one
+/// safetensors file of the text model's tensors of those layers, numbered from 0, with the text model's tensors that are no layer's (the embedding, the
+/// final norm, the head; a tower's are left out), each as the release stores it, byte for byte. Refused in words: a range past the release's layers; a
+/// range that does not start at 0 of a config that does not list its layers a layer each (their kinds would be other layers'); a layer of the range
+/// with no tensor in the directory.
+pub(crate) fn cut_layers(dir: &Path, r: &Range<usize>, out: &Path) -> Result<Cut> {
+    use std::io::Write;
+    let io = |e: std::io::Error| Error(e.to_string());
+    let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(format!("{}: {e}", dir.join("config.json").display())))?;
+    let c = crate::runtime::config::ModelConfig::parse(&text)?;
+    let layers = c.layers().ok_or_else(|| Error("config.json: no count of its layers".to_string()))?;
+    if r.end > layers {
+        return err(format!("--layers {}..{}: the release has {layers} layers (0 to {})", r.start, r.end, layers - 1));
+    }
+    let mut cfg: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error(format!("config.json: {e}")))?;
+    let kinds: Vec<String> = c
+        .text
+        .get("layers_block_type")
+        .and_then(|v| v.as_array())
+        .map_or(Vec::new(), |a| a[r.clone()].iter().map(|k| k.as_str().unwrap_or("?").to_string()).collect());
+    if !cut_config(&mut cfg, r, layers) && r.start > 0 {
+        return err(format!(
+            "--layers {}..{}: config.json does not list its {layers} layers one by one, so a range that does not start at 0 would not be the release's layers (their kinds follow from their numbers): --layers 0..{}",
+            r.start,
+            r.end,
+            r.len()
+        ));
+    }
+    // (the text model's tensors: those under the first part of its embedding's name, and a head at the top)
+    let d = crate::runtime::describe::describe(&cfg)?;
+    let top = d.embed.split_once('.').map_or(String::new(), |(a, _)| format!("{a}."));
+    let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(io)?;
+    let mut keep: Vec<(String, &glyd_gpu::safetensors::File, &glyd_gpu::safetensors::TensorInfo)> = Vec::new();
+    let (mut seen, mut layer_bytes) = (vec![false; r.len()], 0u64);
+    for f in &ck.files {
+        for (name, t) in &f.tensors {
+            if !(name.starts_with(&top) || name == "lm_head.weight") {
+                continue;
+            }
+            match crate::sizes::layer_of(name) {
+                Some(l) if r.contains(&l) => {
+                    (seen[l - r.start], layer_bytes) = (true, layer_bytes + t.bytes);
+                    keep.push((name.replacen(&format!("layers.{l}."), &format!("layers.{}.", l - r.start), 1), f, t));
+                }
+                Some(_) => {}
+                None => keep.push((name.clone(), f, t)),
+            }
+        }
+    }
+    if let Some(l) = seen.iter().position(|s| !s) {
+        return err(format!("{}: no tensor of layer {} ({top}...layers.{}.)", dir.display(), r.start + l, r.start + l));
+    }
+    keep.sort_by(|a, b| a.0.cmp(&b.0));
+    let (mut header, mut at) = (String::from("{"), 0u64);
+    for (i, (name, _, t)) in keep.iter().enumerate() {
+        header += &format!(
+            "{}{}:{{\"dtype\":\"{}\",\"shape\":{:?},\"data_offsets\":[{at},{}]}}",
+            if i == 0 { "" } else { "," },
+            serde_json::Value::from(name.as_str()),
+            t.dtype,
+            t.shape,
+            at + t.bytes
+        );
+        at += t.bytes;
+    }
+    header += "}";
+    while !header.len().is_multiple_of(8) {
+        header.push(' ');
+    }
+    std::fs::create_dir_all(out).map_err(io)?;
+    std::fs::write(out.join("config.json"), serde_json::to_string_pretty(&cfg).map_err(|e| Error(e.to_string()))?).map_err(io)?;
+    let mut w = std::io::BufWriter::with_capacity(1 << 22, std::fs::File::create(out.join("model.safetensors")).map_err(io)?);
+    w.write_all(&(header.len() as u64).to_le_bytes()).map_err(io)?;
+    w.write_all(header.as_bytes()).map_err(io)?;
+    for (_, f, t) in &keep {
+        w.write_all(&f.read(t).map_err(io)?).map_err(io)?;
+    }
+    w.flush().map_err(io)?;
+    Ok(Cut { layers, kinds, tensors: keep.len(), bytes: at, layer_bytes })
+}
+
+/// An out-of-memory of a case's load in words: what was being loaded and what the driver said (with the bytes asked and free: `device`'s), and the
+/// way to check a release that does not fit the GPU whole.
+fn memory_words(id: &str, dir: &Path, range: Option<&Range<usize>>, said: &str) -> String {
+    let stored = crate::sizes::Table::from_dir(dir).map_or(String::new(), |t| format!(", {:.1} GiB as stored", t.total_bytes() as f64 / (1u64 << 30) as f64));
+    match range {
+        Some(r) => format!(
+            "the GPU ran out of memory loading layers {}..{} of {} at the lossless level ({said}). The check loads the range's layers whole, their experts too: a shorter range, or a GPU with more memory free (nvidia-smi lists what uses it)",
+            r.start,
+            r.end,
+            dir.display()
+        ),
+        None => format!(
+            "the GPU ran out of memory loading {} whole at the lossless level for the case {id} ({said}). kindcheck loads every layer of the model on the GPU{stored}: for a release that does not fit, check a range of its layers at a time: --dir MODEL --layers A..B",
+            dir.display()
+        ),
+    }
+}
+
 pub fn run(a: &crate::args::Args) -> Result<()> {
     let want: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
     if let Some(w) = want.iter().find(|w| !CASES.contains(w)) {
@@ -1440,6 +1591,10 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     if a.flag("dir").is_some() && want.len() != 1 {
         return err("--dir: the model of the one case asked".to_string());
     }
+    let range = a.flag("layers").map(layer_range).transpose()?;
+    if range.is_some() && a.flag("dir").is_none() {
+        return err("--layers A..B: with --dir MODEL, the release whose layers they are".to_string());
+    }
     let how = match (a.has("chain"), a.has("sequence")) {
         (true, true) => return err("--chain or --sequence, not both".to_string()),
         (true, false) => Passes::Chain,
@@ -1458,11 +1613,40 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
     let mut all: Vec<Line> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for id in ids {
-        match case(id, &a.flag("dir").map_or(scratch.join(id), PathBuf::from), prompt, steps, how, given.as_deref(), sizes) {
+        let dir = a.flag("dir").map_or(scratch.join(id), PathBuf::from);
+        // (--layers: the cut copy of the release, checked in its place and deleted after)
+        let cut = match &range {
+            Some(r) => {
+                let out = scratch.join(format!("{id}-layers-{}-{}", r.start, r.end));
+                let _ = std::fs::remove_dir_all(&out);
+                let c = cut_layers(&dir, r, &out)?;
+                println!(
+                    "{id}: layers {}..{} of {}'s {} ({}), {} tensors, {:.2} GiB as stored ({:.2} GiB of them the range's own), in {}",
+                    r.start,
+                    r.end,
+                    dir.display(),
+                    c.layers,
+                    c.kinds.join(" "),
+                    c.tensors,
+                    c.bytes as f64 / (1u64 << 30) as f64,
+                    c.layer_bytes as f64 / (1u64 << 30) as f64,
+                    out.display()
+                );
+                Some(out)
+            }
+            None => None,
+        };
+        let r = case(id, cut.as_deref().unwrap_or(&dir), prompt, steps, how, given.as_deref(), sizes);
+        if let Some(out) = &cut {
+            let _ = std::fs::remove_dir_all(out);
+        }
+        match r {
             Ok(l) => all.extend(l),
             Err(e) => {
-                println!("FAIL {id}: {}", e.msg);
-                failed.push(format!("{id}: {}", e.msg));
+                // (out of memory: said with what was being loaded, and the way to check a release that does not fit)
+                let msg = if e.out_of_memory() { memory_words(id, &dir, range.as_ref(), &e.msg) } else { e.msg };
+                println!("FAIL {id}: {msg}");
+                failed.push(format!("{id}: {msg}"));
             }
         }
     }
@@ -1499,6 +1683,67 @@ mod tests {
     /// (`depth_input`), its body run on the reference, its output added as `post` adds it, and the final mix after the last. The first layer's attention
     /// has no `mix_norm` and no `mix_proj` (it reads the embedding): its input is the row's state as it is, and no other block lacks them. A GPU's
     /// kindcheck asked every block for both by role once, and stopped at the case with "no weight for role mix_norm" before any layer.
+    /// `--layers A..B` cuts a release to a range of its layers (`cut_layers`): on the random puzzle model (six layers "ME*EME", the three layers of
+    /// experts of 16, 24 and 12 experts of their own widths), the layers 2..5 are a model of three layers "*EM" whose config lists those layers'
+    /// own kinds and dicts and counts no more, whose tensors are the release's of those layers, byte for byte, numbered from 0, with the embedding, the
+    /// final norm and the head; the description of the cut is the release's blocks of those layers. A range past the model, an empty one and a word
+    /// that is no range are refused in words; a config that does not list its layers takes a range from 0 only.
+    #[test]
+    fn a_range_of_a_releases_layers_is_cut_as_a_model_of_its_own() {
+        let root = std::env::temp_dir().join(format!("glyd-kindcheck-cut-{}", std::process::id()));
+        let (model, out) = (root.join("puzzle"), root.join("cut"));
+        crate::kcheck_nh::random_puzzle(&model).unwrap();
+        assert_eq!((layer_range("2..5").unwrap(), layer_range(" 0 .. 1 ").unwrap()), (2..5, 0..1));
+        for bad in ["3", "5..2", "2..2", "a..b", "1..=2"] {
+            assert!(layer_range(bad).unwrap_err().msg.contains("A..B, the layers A up to B"), "{bad}");
+        }
+        let cut = cut_layers(&model, &(2..5), &out).unwrap();
+        assert_eq!((cut.layers, cut.kinds.join(" ")), (6, "attention moe mamba".to_string()));
+        let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join("config.json")).unwrap()).unwrap();
+        let llm = &cfg["llm_config"];
+        assert_eq!(llm["layers_block_type"], serde_json::json!(["attention", "moe", "mamba"]));
+        assert_eq!((llm["block_configs"].as_array().unwrap().len(), llm["block_configs"][1]["n_routed_experts"].as_u64()), (3, Some(24)));
+        assert_eq!(crate::runtime::config::ModelConfig::parse(&cfg.to_string()).unwrap().layers(), Some(3));
+        let (was, now) = (glyd_gpu::safetensors::Checkpoint::open(&model).unwrap(), glyd_gpu::safetensors::Checkpoint::open(&out).unwrap());
+        let (mut of_layers, mut others) = (0, 0);
+        for name in now.names() {
+            let source = match crate::sizes::layer_of(name) {
+                Some(l) => {
+                    of_layers += 1;
+                    name.replacen(&format!("layers.{l}."), &format!("layers.{}.", l + 2), 1)
+                }
+                None => {
+                    others += 1;
+                    name.to_string()
+                }
+            };
+            assert_eq!(now.read(name).unwrap(), was.read(&source).unwrap(), "{name} is the release's {source}");
+            assert_eq!(now.get(name).map(|x| (&x.1.dtype, &x.1.shape)), was.get(&source).map(|x| (&x.1.dtype, &x.1.shape)), "{name}");
+        }
+        let in_range = was.names().filter(|n| crate::sizes::layer_of(n).is_some_and(|l| (2..5).contains(&l))).count();
+        assert_eq!((of_layers, cut.tensors), (in_range, of_layers + others));
+        assert!(others >= 3 && cut.layer_bytes < cut.bytes, "the embedding, the final norm and the head: {others}");
+        // (the cut describes as the release's blocks of those layers)
+        let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(model.join("config.json")).unwrap()).unwrap();
+        let (dw, dc) = (crate::runtime::describe::describe(&whole).unwrap(), crate::runtime::describe::describe(&cfg).unwrap());
+        assert_eq!(format!("{:?}", &dw.desc.blocks[2..5]), format!("{:?}", dc.desc.blocks));
+        assert!(cut_layers(&model, &(4..7), &root.join("past")).unwrap_err().msg.contains("the release has 6 layers (0 to 5)"));
+        // (a config that counts its layers and does not list them: from 0 only)
+        let counted = root.join("counted");
+        std::fs::create_dir_all(&counted).unwrap();
+        std::fs::write(
+            counted.join("config.json"),
+            r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 64, "num_hidden_layers": 4}"#,
+        )
+        .unwrap();
+        let e = cut_layers(&counted, &(1..3), &root.join("no")).unwrap_err().msg;
+        assert!(e.contains("does not list its 4 layers one by one") && e.contains("--layers 0..2"), "{e}");
+        let said = memory_words("nemotron-puzzle", &model, None, "cuMemAlloc of 5120 MiB (311 MiB of the GPU's 16376 MiB free): out of memory (2)");
+        assert!(said.contains("whole at the lossless level") && said.contains("--dir MODEL --layers A..B") && said.contains("GiB as stored"), "{said}");
+        assert!(memory_words("nemotron-puzzle", &model, Some(&(0..3)), "x").contains("loading layers 0..3 of"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_depth_mix_block_with_no_mix_reads_the_rows_state() {
         let dir = std::env::temp_dir().join(format!("glyd-kindcheck-alice-mix-{}", std::process::id()));
