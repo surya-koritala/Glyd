@@ -2655,7 +2655,7 @@ pub fn kolibri_random(out: &Path) -> Result<()> {
 }
 
 /// The seed of `kolibri_random`'s draw.
-pub const KOLIBRI_SEED: u64 = 0x2026_1130_0000_0116;
+pub const KOLIBRI_SEED: u64 = 0x2026_1130_0000_0109;
 
 /// `kolibri_random` drawn from `seed` (not 0).
 pub fn kolibri_draw(out: &Path, seed: u64) -> Result<()> {
@@ -6121,7 +6121,8 @@ mod tests {
     /// decode token, the long prompt's last) each of its four blocks of experts' gap between the last expert chosen and the first left out (by the logits
     /// plus the choice bias) is past `kindcheck::NEAR` of the largest rank; and on those choices the reference with the storage roundings (`noise_floor`)
     /// is within a tenth of the bound of the reference without them. The seed is the one of 48 tried (0x2026_1130_0000_0100 and the 47 after it) whose
-    /// least gap on those rows is the largest, 1.96e-2 (seven others past it, 1.02e-2 to 1.73e-2; the rest 4.6e-6 to 9.9e-3).
+    /// least gap on those rows is the largest, 1.71e-2 (five others past it, 1.01e-2 to 1.25e-2; the rest 9.7e-5 to 9.6e-3), chosen again once the reference of
+    /// its attention took its readers' rounding points (the draw before, 0x..116, was the largest under the f32 function, 1.96e-2, and 7.8e-3 under these).
     #[test]
     fn kolibris_draw_is_far_from_a_tie_on_the_rows_it_holds() {
         let fx = Fixture::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits/kolibri.json.gz")).unwrap();
@@ -8083,8 +8084,9 @@ mod tests {
             ("sin", 0x5711_5a0d_0c52_44ad),
             ("cos", 0x70c1_6b13_6f7c_373b),
             ("powf", 0x71b8_385c_743f_d916),
-            ("dense", 0x243e_67d2_85e8_3078),
-            ("qwen35", 0x0be1_53a3_628b_566b),
+            // (the dense kind's and the Qwen3.5 layout's since 2026-12-04: the reference of their attentions rounds where their readers in bf16 do)
+            ("dense", 0xe762_52be_e332_9938),
+            ("qwen35", 0x6683_38e2_7650_774f),
             // (Gemma 4's since 2026-12-03: the reference takes the embedding's factor in bf16, as the model does)
             ("gemma4", 0xcfee_5ba0_5909_0f81),
         ];

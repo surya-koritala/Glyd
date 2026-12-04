@@ -307,7 +307,7 @@ impl AttnOp {
     /// (`kinds::AttnRounding`): Eager's and Sdpa's rope, norms, queries' scale and gate in bf16 arithmetic (`round`), Eager's scores the bf16 of their dot
     /// products and of their scale (`sbf16`), Sdpa's scale on the queries before the rope (the scores then unscaled); Flash's one rounding at the end of each.
     /// F32 (transformers in float32) runs as Flash: the executor's activations are bf16. The rotary's table is bf16 cos and sin whatever the rounding
-    /// (`FlashTable` names that in the reference too).
+    /// (`FlashTable` names that in the reference too, and every builder of a family with a rotary but Gemma 4's and Muse Spark's names it).
     pub fn of(a: &kinds::Attn, src: Slot, ring: usize, table: Option<usize>, qk: Option<(usize, usize)>) -> Result<AttnOp> {
         let (d, dv, nq, nk) = (a.head_dim, a.v_head_dim, a.heads, a.kv_heads);
         if !a.v_scale.is_finite() || a.v_scale == 0.0 {

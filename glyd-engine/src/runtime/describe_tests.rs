@@ -1602,6 +1602,28 @@ fn fixture_descriptions_are_unchanged() {
     assert!(refused.is_empty(), "{refused:?}");
 }
 
+/// No fixture's description names an attention in f32, and none with a rotary names f32 cos and sin: every family's readers run in bf16 and hold the
+/// products, the probabilities, the output and the rotary's cos and sin in it, as the executor does, and a reference that rounds less is one a release's
+/// own tensors fail on the rounding alone (Granite 4.2's did, five attention blocks past the layer check's bound). `ModelDesc::f32_arithmetic` is how a
+/// transformers fixture in float32 is read; a builder names its readers' rounding points.
+#[test]
+fn no_fixture_description_names_an_f32_attention() {
+    use super::kinds::{AttnRounding, Body, Mixer};
+    let (mut seen, mut turned) = (0, 0);
+    for (name, cfg) in crate::addfamily::fixture_configs(&crate::addfamily::tree()).unwrap() {
+        let Ok(d) = describe(&cfg) else { continue };
+        for (i, b) in d.desc.blocks.iter().chain(d.desc.mtp.iter().flat_map(|m| m.blocks.iter())).enumerate() {
+            if let Body::Mixer(Mixer::Attention(a)) = &b.body {
+                assert_ne!(a.rounding, AttnRounding::F32, "{name}: block {i}'s attention is the f32 function");
+                assert!(a.rope.is_none() || a.rounding != AttnRounding::Flash, "{name}: block {i}'s attention has a rotary and f32 cos and sin");
+                seen += 1;
+                turned += a.rope.is_some() as usize;
+            }
+        }
+    }
+    assert!(seen > 1000 && turned > 500, "{seen} attentions, {turned} with a rotary");
+}
+
 /// Nemotron 3's released configs (Nano, 3.5 Lightning) say `moe_shared_expert_overlap: true`, a schedule of the shared experts beside the exchange between GPUs,
 /// not arithmetic: the description is the same whichever it says.
 #[test]
@@ -3227,8 +3249,8 @@ fn granite_dense_defaults_are_its_config_classes() {
 }
 
 /// The dense Granite layout is Granite Swash's with no window and no sink: one small config read by both builders (Swash's every layer over the whole
-/// context) gives the same layers once Swash's sinks are taken out, and the same tensors but the sinks. The dense layout's attention names the
-/// rounding points of its bf16 readers (`AttnRounding::FlashTable`: its release's tensors were held to them); Swash's is still the f32 function.
+/// context) gives the same layers once Swash's sinks are taken out, and the same tensors but the sinks. Both layouts' attentions name the rounding
+/// points of their bf16 readers (`AttnRounding::FlashTable`: the dense release's tensors were held to them).
 #[test]
 fn dense_granite_is_granite_swash_with_no_window_and_no_sink() {
     let keys = serde_json::json!({
@@ -3241,8 +3263,8 @@ fn dense_granite_is_granite_swash_with_no_window_and_no_sink() {
     let mut swa = describe(&granite_tiny(swash)).unwrap_or_else(|e| panic!("{}", e.msg));
     for b in swa.desc.blocks.iter_mut() {
         if let super::kinds::Body::Mixer(super::kinds::Mixer::Attention(a)) = &mut b.body {
-            assert!(a.sinks && a.window.is_none() && a.rounding == super::kinds::AttnRounding::F32);
-            (a.sinks, a.rounding) = (false, super::kinds::AttnRounding::FlashTable);
+            assert!(a.sinks && a.window.is_none() && a.rounding == super::kinds::AttnRounding::FlashTable);
+            a.sinks = false;
         }
     }
     assert_eq!(format!("{:?}", dense.desc), format!("{:?}", swa.desc));

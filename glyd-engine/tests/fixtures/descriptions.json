@@ -2,7 +2,7 @@
   "apertus1p5_config.json": {
     "blocks": 64,
     "tensors": 451,
-    "kinds": "f5eb2044adbc399a",
+    "kinds": "2ecacc35975c6180",
     "weights": "a1f86eaa4bbb2737",
     "plan": "f0e965a6bcb9a8bd",
     "family": "Layers"
@@ -98,7 +98,7 @@
   "qwen35_configs.json:Qwen/Qwen3.5-0.8B": {
     "blocks": 48,
     "tensors": 320,
-    "kinds": "bda233415c893067",
+    "kinds": "057337651c9b44a8",
     "weights": "c3729361f78b75ae",
     "plan": "1055959b93e551d2",
     "family": "Qwen35"
@@ -106,7 +106,7 @@
   "qwen35_configs.json:Qwen/Qwen3.5-2B": {
     "blocks": 48,
     "tensors": 320,
-    "kinds": "ee56d6b6b0ad96a5",
+    "kinds": "f10b85da3b18b798",
     "weights": "f1491fd9db13c7c3",
     "plan": "c748494c1ab2d6f5",
     "family": "Qwen35"
@@ -114,7 +114,7 @@
   "qwen35_configs.json:Qwen/Qwen3.5-4B": {
     "blocks": 64,
     "tensors": 426,
-    "kinds": "691682a083f26cce",
+    "kinds": "dbe3fdab84fb27c9",
     "weights": "10f702e20466e2f2",
     "plan": "a5ede9be874b6789",
     "family": "Qwen35"
@@ -122,7 +122,7 @@
   "qwen35_configs.json:Qwen/Qwen3.5-9B": {
     "blocks": 64,
     "tensors": 427,
-    "kinds": "6ba2bbd047c5f08a",
+    "kinds": "24ba9ac5cfb3b4b4",
     "weights": "76ccd88e7379918a",
     "plan": "65f30b70b90bc42f",
     "family": "Qwen35"
@@ -130,7 +130,7 @@
   "qwen35_configs.json:Qwen/Qwen3.5-27B": {
     "blocks": 128,
     "tensors": 851,
-    "kinds": "66fbe26e00878140",
+    "kinds": "0083cea482d71888",
     "weights": "8220db925f51857e",
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
@@ -138,7 +138,7 @@
   "qwen35_configs.json:Qwen/Qwen3.6-27B": {
     "blocks": 128,
     "tensors": 851,
-    "kinds": "66fbe26e00878140",
+    "kinds": "0083cea482d71888",
     "weights": "8220db925f51857e",
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
@@ -146,7 +146,7 @@
   "qwen35_configs.json:Qwen/Qwen3.5-35B-A3B": {
     "blocks": 80,
     "tensors": 31333,
-    "kinds": "c55d2d920f378acb",
+    "kinds": "a56ded33efaf7cdc",
     "weights": "50315f61daf3a38b",
     "plan": "a40f6e602f26012f",
     "family": "Qwen35"
@@ -154,7 +154,7 @@
   "qwen35_configs.json:Qwen/Qwen3.8-27B": {
     "blocks": 128,
     "tensors": 851,
-    "kinds": "66fbe26e00878140",
+    "kinds": "0083cea482d71888",
     "weights": "8220db925f51857e",
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
@@ -162,7 +162,7 @@
   "qwen35_configs.json:Qwen/Qwen3.8-2.4T-A95B": {
     "blocks": 184,
     "tensors": 142718,
-    "kinds": "0bf40d99f98cab0a",
+    "kinds": "2af93a61acf9b833",
     "weights": "c71d637d2707d4a0",
     "plan": "987243fb38a4bf19",
     "family": "Qwen35"
@@ -170,7 +170,7 @@
   "qwen35moe_tiny_config.json": {
     "blocks": 8,
     "tensors": 448,
-    "kinds": "d9e0c20fa47bcabc",
+    "kinds": "cc6c10799c2242df",
     "weights": "694faae469d31951",
     "plan": "ea6bc4ddf5d9e53c",
     "family": "Qwen35"
@@ -178,7 +178,7 @@
   "qwen4x_config.json": {
     "blocks": 97,
     "tensors": 1658,
-    "kinds": "4fead01fb123df08",
+    "kinds": "2ef341d1ad818ce2",
     "weights": "752d76fa3cdc0164",
     "plan": "f9d4f83870b03b00",
     "family": "FlashNext"
@@ -194,7 +194,7 @@
   "headers/Aion-1.0-Instruct-2.3B.json": {
     "blocks": 56,
     "tensors": 310,
-    "kinds": "65f43919c4501857",
+    "kinds": "e6771db0eed09095",
     "weights": "ce737b0d091ada50",
     "plan": "d3757f57a63ea8bf",
     "family": "Layers"
@@ -202,7 +202,7 @@
   "headers/AliceAI-Foundation-80B-A3B-Base.json": {
     "blocks": 96,
     "tensors": 1287,
-    "kinds": "31c1e6e597506a41",
+    "kinds": "606a7736f901b088",
     "weights": "31b11cae4666ae49",
     "plan": "90e2270abeab6872",
     "family": "Ling"
@@ -210,7 +210,7 @@
   "headers/Alpamayo2-Edge.json": {
     "blocks": 56,
     "tensors": 227,
-    "kinds": "4374bff11eec9b23",
+    "kinds": "1e88900f30880b29",
     "weights": "d80b71060cb0def3",
     "plan": "f4e44917f62ddf17",
     "family": "Layers"
@@ -218,7 +218,7 @@
   "headers/Alpamayo2-Super.json": {
     "blocks": 128,
     "tensors": 707,
-    "kinds": "b465ae8f27e9dc53",
+    "kinds": "08a2cae255807870",
     "weights": "c82e9060213b78d7",
     "plan": "a551b6b306c98dd7",
     "family": "Layers"
@@ -226,7 +226,7 @@
   "headers/Beam-1.0-501B-A23B.json": {
     "blocks": 104,
     "tensors": 38366,
-    "kinds": "5611c24bee4d6ddf",
+    "kinds": "682f76fa601ddac5",
     "weights": "f4acb3595c1a994f",
     "plan": "734633de4db01699",
     "family": "Layers"
@@ -234,7 +234,7 @@
   "headers/Cosmos3-Edge.json": {
     "blocks": 56,
     "tensors": 227,
-    "kinds": "94534317520be017",
+    "kinds": "b2de212f88d2a58c",
     "weights": "ef00a111f6d41bb1",
     "plan": "0dca3f86e8f1245a",
     "family": "Layers"
@@ -242,7 +242,7 @@
   "headers/Cosmos3-Nano.json": {
     "blocks": 72,
     "tensors": 399,
-    "kinds": "faa74877b82bc522",
+    "kinds": "940e437c9c27d81f",
     "weights": "ede8ff14ed51c897",
     "plan": "40a9d6f4142480b2",
     "family": "Layers"
@@ -274,7 +274,7 @@
   "headers/Domyn-Edge-Base.json": {
     "blocks": 72,
     "tensors": 434,
-    "kinds": "71d898e75055f703",
+    "kinds": "c9921f5529e68037",
     "weights": "79d34a1836df6db2",
     "plan": "95218d17f177b31e",
     "family": "Layers"
@@ -290,7 +290,7 @@
   "headers/Ergo-bf16.json": {
     "blocks": 128,
     "tensors": 1149,
-    "kinds": "67213dd1066b501c",
+    "kinds": "ff6125a76c24abf3",
     "weights": "e7123a9e6f196a67",
     "plan": "9d1fc03778fac2ba",
     "family": "Layers"
@@ -298,7 +298,7 @@
   "headers/Ergo-mxfp8.json": {
     "blocks": 128,
     "tensors": 1275,
-    "kinds": "67213dd1066b501c",
+    "kinds": "ff6125a76c24abf3",
     "weights": "96a36a6cd6dd70d3",
     "plan": "9d1fc03778fac2ba",
     "family": "Layers"
@@ -354,7 +354,7 @@
   "headers/Intern-S2-Mobius.json": {
     "blocks": 80,
     "tensors": 585,
-    "kinds": "9e34f22a9a0461a8",
+    "kinds": "87b6ba2ea5f2a286",
     "weights": "16a896a11f2b97e8",
     "plan": "8f8b5daa55e07888",
     "family": "Qwen35"
@@ -378,7 +378,7 @@
   "headers/Kolibri-1.json": {
     "blocks": 100,
     "tensors": 116303,
-    "kinds": "288638c3f37e02f3",
+    "kinds": "931f0c2c09f49db8",
     "weights": "57e78fde90eb3332",
     "plan": "e573993f87371fd6",
     "family": "Layers"
@@ -386,7 +386,7 @@
   "headers/LFM3-1.7B.json": {
     "blocks": 48,
     "tensors": 286,
-    "kinds": "3dfecceb7c19b868",
+    "kinds": "f88d35298b1cb8f6",
     "weights": "b987f9af3f494f80",
     "plan": "0fa9ead20583f698",
     "family": "Layers"
@@ -394,7 +394,7 @@
   "headers/LFM3-VL-2B.json": {
     "blocks": 48,
     "tensors": 286,
-    "kinds": "3dfecceb7c19b868",
+    "kinds": "f88d35298b1cb8f6",
     "weights": "8a26d80bb6bd9ad5",
     "plan": "c5774f57179d71a1",
     "family": "Layers"
@@ -426,7 +426,7 @@
   "headers/Mellum2.1-12B-A2.5B-Instruct.json": {
     "blocks": 56,
     "tensors": 5631,
-    "kinds": "cd3b2f387aca00a2",
+    "kinds": "b1a2c3d5f18805fa",
     "weights": "6f5858688a341580",
     "plan": "a0bdbb7edb873bf4",
     "family": "Layers"
@@ -434,7 +434,7 @@
   "headers/MiMo-V2.6-Flash-RL.json": {
     "blocks": 96,
     "tensors": 72622,
-    "kinds": "e49591501c977bb3",
+    "kinds": "0fffab7ca025e81a",
     "weights": "a4359dec65860b12",
     "plan": "ab1b183f4358d678",
     "family": "Layers"
@@ -442,7 +442,7 @@
   "headers/MiniCPM-OCR-1.0.json": {
     "blocks": 48,
     "tensors": 320,
-    "kinds": "e9577473a929e9ec",
+    "kinds": "9e4a0d5c8e6a37a2",
     "weights": "d9bb5d6d0974dc8e",
     "plan": "3fc15fd8502619e3",
     "family": "Qwen35"
@@ -450,7 +450,7 @@
   "headers/MiniCPM-V-4.7-1B.json": {
     "blocks": 48,
     "tensors": 321,
-    "kinds": "6da6c19ea37342f8",
+    "kinds": "88dec1c621be088f",
     "weights": "322bbf8ab1caa7de",
     "plan": "c14da9bfee72d123",
     "family": "Qwen35"
@@ -458,7 +458,7 @@
   "headers/MiniCPM-V-4.7-35B-A3B.json": {
     "blocks": 80,
     "tensors": 31333,
-    "kinds": "bc84aaf4db576de6",
+    "kinds": "43202b23a078da4d",
     "weights": "a4a0c1cb6dcbbfa4",
     "plan": "c15cd36daad813ea",
     "family": "Qwen35"
@@ -466,7 +466,7 @@
   "headers/MiniMax-M3.1-Flash.json": {
     "blocks": 120,
     "tensors": 67221,
-    "kinds": "36b3d95b84f6f2eb",
+    "kinds": "f14c9a16563439b1",
     "weights": "d9a5c827b4c57721",
     "plan": "194189cdc0b77f67",
     "family": "Layers"
@@ -482,7 +482,7 @@
   "headers/Muse-Glimmer-30B.json": {
     "blocks": 104,
     "tensors": 627,
-    "kinds": "f0c9e311d663ecee",
+    "kinds": "fc09e98e170c89e7",
     "weights": "efd3c9653534f7cc",
     "plan": "60460eefb9c352e5",
     "family": "Layers"
@@ -514,7 +514,7 @@
   "headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json": {
     "blocks": 72,
     "tensors": 507,
-    "kinds": "ccd204a76aaf75be",
+    "kinds": "6d3ec2a1dcc1ea9d",
     "weights": "39b171095a3ef563",
     "plan": "453e3072ace894a5",
     "family": "Layers"
@@ -522,7 +522,7 @@
   "headers/Nanbeige4.2-3B.json": {
     "blocks": 44,
     "tensors": 201,
-    "kinds": "0c2a667a989c10f5",
+    "kinds": "79f04698c48cee9e",
     "weights": "c43da3d4371a30c5",
     "plan": "6770121e19128043",
     "family": "Layers"
@@ -530,7 +530,7 @@
   "headers/North-Micro-Vision-Instruct.json": {
     "blocks": 56,
     "tensors": 226,
-    "kinds": "fe9ad7824b40d267",
+    "kinds": "18664eb68996486a",
     "weights": "c64541d8c5efe3d6",
     "plan": "3015c64f3de50e7d",
     "family": "Layers"
@@ -538,7 +538,7 @@
   "headers/North-Mini-Code-1.0.json": {
     "blocks": 98,
     "tensors": 18730,
-    "kinds": "285630dc139de117",
+    "kinds": "ae80be3894e476f0",
     "weights": "bac79140d29cffa8",
     "plan": "604ac5bbbfd95465",
     "family": "Layers"
@@ -546,7 +546,7 @@
   "headers/Qwen3.8-2.4T-A95B.json": {
     "blocks": 184,
     "tensors": 142718,
-    "kinds": "0bf40d99f98cab0a",
+    "kinds": "2af93a61acf9b833",
     "weights": "c71d637d2707d4a0",
     "plan": "987243fb38a4bf19",
     "family": "Qwen35"
@@ -554,7 +554,7 @@
   "headers/Qwen3.8-27B.json": {
     "blocks": 128,
     "tensors": 851,
-    "kinds": "66fbe26e00878140",
+    "kinds": "0083cea482d71888",
     "weights": "8220db925f51857e",
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
@@ -562,7 +562,7 @@
   "headers/Ripple-65B-Preview.json": {
     "blocks": 160,
     "tensors": 1203,
-    "kinds": "4448fc252d3007a9",
+    "kinds": "a5d24d6b71ef7206",
     "weights": "b016912410b0c844",
     "plan": "d382414c8345adac",
     "family": "Layers"
@@ -570,7 +570,7 @@
   "headers/Step-5-Preview.json": {
     "blocks": 184,
     "tensors": 1963,
-    "kinds": "4055ffcfdd147a2d",
+    "kinds": "ae7a3416dc1eec84",
     "weights": "3fef332ac90167f2",
     "plan": "b75df4af742583e9",
     "family": "Layers"
@@ -578,7 +578,7 @@
   "headers/Unlimited-OCR-2.json": {
     "blocks": 24,
     "tensors": 2294,
-    "kinds": "ddaf5434fe978ff4",
+    "kinds": "b75aed19e29d2bb6",
     "weights": "e41b28b97142ca09",
     "plan": "d7c707b222b840d0",
     "family": "Layers"
@@ -586,7 +586,7 @@
   "headers/Unlimited-OCR.json": {
     "blocks": 24,
     "tensors": 2234,
-    "kinds": "e6b63b992c9fda4a",
+    "kinds": "dd8fd0ef0352f1f1",
     "weights": "7b0d083e83d428b0",
     "plan": "a2f1416501b9a517",
     "family": "Layers"
@@ -602,7 +602,7 @@
   "headers/flint.json": {
     "blocks": 98,
     "tensors": 36734,
-    "kinds": "38391a4fa74e8312",
+    "kinds": "903d53db4945889e",
     "weights": "33823caf8e1f8dfe",
     "plan": "fe242463b5f30e13",
     "family": "Layers"
@@ -674,7 +674,7 @@
   "headers/granite-swash-2b.json": {
     "blocks": 48,
     "tensors": 242,
-    "kinds": "a0eafeab9bfb45a0",
+    "kinds": "2a6f04163e4ddcbd",
     "weights": "d8f8a3787630c0f0",
     "plan": "d471c2ec3f600fbb",
     "family": "Layers"
@@ -682,7 +682,7 @@
   "headers/granite-swash-3b-a600m.json": {
     "blocks": 56,
     "tensors": 338,
-    "kinds": "2b7b1e62ff0ad19b",
+    "kinds": "fb6adc5959303ee2",
     "weights": "38d45bd3ba569922",
     "plan": "3ebe14c8b1277faf",
     "family": "Layers"
@@ -730,7 +730,7 @@
   "runtime/llama_model.json": {
     "blocks": 4,
     "tensors": 20,
-    "kinds": "d5706d8ea5b0856a",
+    "kinds": "cd2332b9453e1aa2",
     "weights": "b3f6c6919e016cc3",
     "plan": "3c50a67998f6d787",
     "family": "Qwen3"
@@ -738,7 +738,7 @@
   "runtime/qwen38_model.json": {
     "blocks": 8,
     "tensors": 56,
-    "kinds": "9032ae69dd36362f",
+    "kinds": "dd2d2993521b9bb4",
     "weights": "39a8b54ac7630049",
     "plan": "b35d904d403a36fb",
     "family": "refused: m: its config.json does not say what kind of model it is"
@@ -746,7 +746,7 @@
   "runtime/qwen38_moe_model.json": {
     "blocks": 8,
     "tensors": 160,
-    "kinds": "aa8ee1ed9b15d5db",
+    "kinds": "452f016abf7b7f2b",
     "weights": "46676f3f04f562d2",
     "plan": "c7752898499e0230",
     "family": "refused: m: its config.json does not say what kind of model it is"
