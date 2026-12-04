@@ -3920,6 +3920,10 @@ const GRANITE_DOCLING_TEXT: GraniteClass =
 ///    the older `rope_theta` and `rope_scaling`: Granite Speech's yarn) over the whole head on every layer;
 ///  - the gated MLP of `hidden_act`, `intermediate_size` wide, no biases (`mlp_bias` must be false);
 ///  - the embedding times `embedding_multiplier`; the logits divided by `logits_scaling`; the head the embedding where `tie_word_embeddings` says.
+/// The attention's rounding points are its bf16 readers' (`AttnRounding::FlashTable`): the releases are bf16, and both readers hold the products, the
+/// probabilities and the output in bf16 and the rotary's cos and sin as bf16 values (transformers' `cos.to(dtype)`, vLLM's `cos_sin_cache`), as the
+/// executor does. Held as the f32 function, granite-4.2-3b's own tensors on 800 real tokens put five attention blocks' decode steps past the layer
+/// check's bound (benchmarks/gpu/rtx4080s-granite-4.2-3b-2026-12-04).
 /// The defaults are the configuration class's (`GRANITE_CONFIG`: every multiplier 1, `rms_norm_eps` 1e-6, the head its own).
 fn granite(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     granite_dense(tc, prefix, mt, tied_top, &names::HF, &GRANITE_CONFIG, &[])
@@ -4058,7 +4062,7 @@ fn granite_dense(
             scale: attn_x,
             k_eq_v: false,
             indexer: None,
-            rounding: AttnRounding::F32,
+            rounding: AttnRounding::FlashTable,
             kv_from: None,
             v_scale: 1.0,
             q_pos_scale: None,

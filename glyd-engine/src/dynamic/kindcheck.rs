@@ -172,6 +172,7 @@ fn label(b: &Block) -> (Class, String) {
                 match a.rounding {
                     AttnRounding::F32 => "f32",
                     AttnRounding::Flash => "bf16 probabilities",
+                    AttnRounding::FlashTable => "bf16 probabilities, bf16 cos and sin",
                     AttnRounding::Eager => "bf16 scores",
                     AttnRounding::Sdpa => "bf16 rope, f32 softmax",
                 }
@@ -1027,11 +1028,15 @@ fn pass(
         let (class, kind) = label(&m.layers[b].block);
         let scale = want.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-30);
         let (mut worst, mut near) = (0f32, Vec::new());
+        if crate::tune!("GLYD_KINDCHECK_ROWS").is_some() {
+            println!("     L{l} B{b} the pass's scale (the reference's largest magnitude on its {n} rows): {scale:.3e}");
+        }
         for t in 0..n {
             let r = rel(&o[t * d..][..d], &want[t * d..][..d]) * want[t * d..][..d].iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-30) / scale;
             // (GLYD_KINDCHECK_ROWS: each row's difference, a body at a time)
             if crate::tune!("GLYD_KINDCHECK_ROWS").is_some() {
-                println!("     L{l} B{b} position {}: {r:.2e} (margin {:.1e})", at + t, margin[t]);
+                let own = want[t * d..][..d].iter().fold(0f32, |a, v| a.max(v.abs()));
+                println!("     L{l} B{b} position {}: {r:.2e} (margin {:.1e}; the row's own largest magnitude {own:.3e})", at + t, margin[t]);
             }
             if margin[t] < NEAR && r > bound(class) {
                 near.push(format!("position {} (margin {:.1e}, off by {r:.1e})", at + t, margin[t]));

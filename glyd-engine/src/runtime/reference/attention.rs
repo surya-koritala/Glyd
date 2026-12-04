@@ -69,7 +69,7 @@ pub fn mean_picks(
     q: &[f32],
     rot: &Rot,
     r16: &dyn Fn(f32) -> f32,
-    rope16: bool,
+    rope16: RopeArith,
 ) -> Result<(Vec<usize>, f32)> {
     let (b, dim) = (ix.block.max(1), ix.head_dim);
     let (pools, keep) = (seen.len() / b, ix.top_k / b);
@@ -503,13 +503,37 @@ pub fn dash_picks_taking(
     Ok(DashRead { picks, bias, blocks, gap, own, scores })
 }
 
-/// The rope on `x` at `pos`: in bf16 arithmetic where `rope16`, else in f32 then rounded by `r16`.
-fn turn(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: u32, r16: &dyn Fn(f32) -> f32, rope16: bool) {
-    if rope16 {
-        rope::apply_bf16(r, inv, af, x, pos);
-    } else {
-        rope::apply(r, inv, af, x, pos);
-        x.iter_mut().for_each(|h| *h = r16(*h));
+/// The arithmetic of a rounding's rope: f32 and rounded once (by the rounding's `r16`: not at all in f32); cos and sin bf16 values, the products and
+/// their sum f32, rounded once (`AttnRounding::FlashTable`); or bf16 arithmetic throughout (Eager and Sdpa).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RopeArith {
+    F32,
+    Table,
+    Bf16,
+}
+
+impl RopeArith {
+    fn of(r: AttnRounding) -> RopeArith {
+        match r {
+            AttnRounding::F32 | AttnRounding::Flash => RopeArith::F32,
+            AttnRounding::FlashTable => RopeArith::Table,
+            AttnRounding::Eager | AttnRounding::Sdpa => RopeArith::Bf16,
+        }
+    }
+}
+
+/// The rope on `x` at `pos` in the arithmetic `rope16` (`RopeArith`); what is not bf16 arithmetic is then rounded by `r16`.
+fn turn(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: u32, r16: &dyn Fn(f32) -> f32, rope16: RopeArith) {
+    match rope16 {
+        RopeArith::Bf16 => rope::apply_bf16(r, inv, af, x, pos),
+        RopeArith::Table => {
+            rope::apply_bf16_table(r, inv, af, x, pos);
+            x.iter_mut().for_each(|h| *h = r16(*h));
+        }
+        RopeArith::F32 => {
+            rope::apply(r, inv, af, x, pos);
+            x.iter_mut().for_each(|h| *h = r16(*h));
+        }
     }
 }
 
@@ -557,7 +581,7 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     use AttnRounding::*;
     let r16 = |v: f32| if a.rounding == F32 { v } else { bf16(v) };
     let (rope16, score16, probs16, prescale) =
-        (matches!(a.rounding, Eager | Sdpa), a.rounding == Eager, matches!(a.rounding, Flash | Eager), a.rounding == Sdpa);
+        (RopeArith::of(a.rounding), a.rounding == Eager, matches!(a.rounding, Flash | FlashTable | Eager), a.rounding == Sdpa);
     // (keys and values of inputs of their own, Inkling 2's full layers: `h` is the queries', the keys' and the values' normed inputs side by side)
     let (h, hk, hv) = match a.kv_in {
         true if h.len() % 3 == 0 && store.is_none() && !a.v_res && !a.k_eq_v => {
@@ -700,13 +724,8 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
                 head.iter_mut().for_each(|h| *h = r16(*h * by));
             }
             if let (true, Some((r, (inv, af)))) = (rotate, &rot) {
-                // (eager and SDPA: the rope in bf16 arithmetic; else in f32, then rounded once)
-                if rope16 {
-                    rope::apply_bf16(r, inv, *af, head, pos);
-                } else {
-                    rope::apply(r, inv, *af, head, pos);
-                    head.iter_mut().for_each(|h| *h = r16(*h));
-                }
+                // (eager and SDPA: the rope in bf16 arithmetic; else in f32, from a bf16 table where the rounding has one, then rounded once)
+                turn(r, inv, *af, head, pos, &r16, rope16);
             }
         }
     };
@@ -1280,6 +1299,50 @@ mod tests {
         }
     }
 
+    /// `FlashTable`'s key in the cache, by hand: a head with no q or k norm, its key the bf16 of the product; at position 3 each pair (i, i + 4) of a
+    /// head of 8 is turned with the bf16 of the angle's cos and sin, the two products and their sum in f32, and the sum rounded once. At position 0
+    /// (cos 1, sin 0: bf16 values) it is `Flash`'s key; at position 3 it is not, and it is not the bf16 arithmetic's (each product rounded) either.
+    /// Its probabilities and output round as `Flash`'s: with no rotary the two are one function.
+    #[test]
+    fn a_rotary_from_a_bf16_table_by_hand() {
+        let (hidden, hd) = (16, 8);
+        let (mut a, p) = layer(2, 1, hd, hidden);
+        (a.q_norm, a.k_norm, a.v_norm) = (None, None, None);
+        let x = fill("attn.table", 4 * hidden, -1.0, 1.0);
+        let key_at = |rounding: AttnRounding, pos: u32| -> Vec<f32> {
+            let mut c = KvCache::default();
+            step(&Attn { rounding, ..a.clone() }, &p, &mut c, &x[pos as usize * hidden..][..hidden], pos).unwrap();
+            c.k[0].clone()
+        };
+        let raw: Vec<f32> = p.prod("k", &x[3 * hidden..][..hidden]).unwrap().into_iter().map(bf16).collect();
+        let mut want = raw.clone();
+        for i in 0..4 {
+            // (the frequency theta^(-2i / dim) in f64, kept as an f32; the angle the position times it in f32; its cos and sin through f64)
+            let inv = (1.0 / 1e4f64.lpowf((2 * i) as f64 / hd as f64)) as f32;
+            let angle = 3.0f32 * inv;
+            let (c, sn) = (bf16((angle as f64).lcos() as f32), bf16((angle as f64).lsin() as f32));
+            want[i] = bf16(raw[i] * c - raw[i + 4] * sn);
+            want[i + 4] = bf16(raw[i + 4] * c + raw[i] * sn);
+        }
+        let table = key_at(AttnRounding::FlashTable, 3);
+        assert_eq!(table, want);
+        assert_ne!(table, key_at(AttnRounding::Flash, 3), "an f32 cos and sin make another key");
+        assert_ne!(table, key_at(AttnRounding::Eager, 3), "products rounded one by one make another key");
+        assert_eq!(key_at(AttnRounding::FlashTable, 0), key_at(AttnRounding::Flash, 0));
+        // (the angles' cos and sin are not bf16 values, or the table would change nothing)
+        let inv1 = (1.0 / 1e4f64.lpowf(2.0 / hd as f64)) as f32;
+        assert_ne!(bf16(((3.0f32 * inv1) as f64).lcos() as f32), ((3.0f32 * inv1) as f64).lcos() as f32);
+        let bare = Attn { rope: None, ..a.clone() };
+        assert_eq!(
+            run(&Attn { rounding: AttnRounding::FlashTable, ..bare.clone() }, &p, hidden, 6),
+            run(&Attn { rounding: AttnRounding::Flash, ..bare }, &p, hidden, 6)
+        );
+        // (and with the rotary the output is within bf16's size of the f32 function's, as the other roundings are)
+        let (f, t) = (run(&a, &p, hidden, 6), run(&Attn { rounding: AttnRounding::FlashTable, ..a.clone() }, &p, hidden, 6));
+        let r = rel(&t, &f);
+        assert!(r > 0.0 && r < 2e-2, "{r:.2e}");
+    }
+
     /// KV sharing (`Attn::kv_from`): a layer with the store's queries on the store's inputs reads the store's cache and gives the store's outputs
     /// bit for bit, at every rounding and with a window; it adds nothing to a cache; without the store's cache it is refused.
     #[test]
@@ -1416,7 +1479,8 @@ mod tests {
         let mut want: Vec<usize> = best[..2].iter().flat_map(|&j| [2 * j, 2 * j + 1]).collect();
         want.sort_unstable();
         want.push(8);
-        let got = mean_picks(a.indexer.as_ref().unwrap(), &n, &p, &c, &(0..9).collect::<Vec<_>>(), &q, &Some((&r, (inv, af))), &|v| v, false).unwrap().0;
+        let got =
+            mean_picks(a.indexer.as_ref().unwrap(), &n, &p, &c, &(0..9).collect::<Vec<_>>(), &q, &Some((&r, (inv, af))), &|v| v, RopeArith::F32).unwrap().0;
         assert_eq!(got, want);
         assert!(c.margin.is_finite() && c.margin > 0.0);
     }
