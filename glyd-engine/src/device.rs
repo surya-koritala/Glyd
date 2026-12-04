@@ -258,6 +258,19 @@ pub trait Device {
 /// functions by CUDA's names).
 pub struct CudaDevice;
 
+/// An allocation's out-of-memory with its numbers: the driver's words (`said`: "cuMemAlloc: out of memory (2)", whose status stays last, where a reader
+/// of the words finds it), the bytes asked for, and what the GPU had free of its total where it says.
+pub(crate) fn alloc_words(said: &str, bytes: usize, mem: Option<(usize, usize)>) -> String {
+    let asked = match mem {
+        Some((free, total)) => format!("cuMemAlloc of {} MiB ({} MiB of the GPU's {} MiB free): ", bytes >> 20, free >> 20, total >> 20),
+        None => format!("cuMemAlloc of {} MiB: ", bytes >> 20),
+    };
+    match said.strip_prefix("cuMemAlloc: ") {
+        Some(rest) => asked + rest,
+        None => format!("{asked}{said}"),
+    }
+}
+
 impl Device for CudaDevice {
     type Ctx = *mut c_void;
     type Stream = Stream;
@@ -384,7 +397,9 @@ impl Device for CudaDevice {
     fn alloc(bytes: usize) -> Result<u64> {
         let mut p = 0u64;
         // SAFETY: a host out-pointer; at least one byte is taken.
-        unsafe { cu("cuMemAlloc", (driver()?.cuMemAlloc_v2)(&mut p, bytes.max(1)))? };
+        let r = unsafe { cu("cuMemAlloc", (driver()?.cuMemAlloc_v2)(&mut p, bytes.max(1))) };
+        // (out of memory: what was asked for and what the GPU had, with the driver's words: every caller's error says the numbers)
+        r.map_err(|e| if e.out_of_memory() { crate::ffi::Error::of(e.kind, alloc_words(&e.msg, bytes, Self::mem_info().ok())) } else { e })?;
         Ok(p)
     }
 
@@ -701,6 +716,16 @@ fn cluster_config(grid: u32, threads: u32, smem: u32, cluster: u32, s: Stream, a
 
 #[cfg(test)]
 mod tests {
+    /// An allocation the GPU has no memory for says what was asked and what the GPU had, the driver's status last (`ffi::Error::status` reads it there).
+    #[test]
+    fn an_out_of_memory_says_its_numbers() {
+        let said = super::alloc_words("cuMemAlloc: out of memory (2)", 5120 << 20, Some((311 << 20, 16376 << 20)));
+        assert_eq!(said, "cuMemAlloc of 5120 MiB (311 MiB of the GPU's 16376 MiB free): out of memory (2)");
+        assert_eq!(super::alloc_words("cuMemAlloc: out of memory (2)", 3 << 20, None), "cuMemAlloc of 3 MiB: out of memory (2)");
+        let e = crate::ffi::Error::of(crate::ffi::Kind::Other, said);
+        assert_eq!((e.status(), e.out_of_memory()), (Some(2), true));
+    }
+
     use super::{Attr, CudaDevice, Device, HostMem};
 
     /// The attribute and flag numbers are the driver's (CUDA's cuda.h; an AMD build's table maps the attributes to HIP's).

@@ -1097,9 +1097,10 @@ pub fn random_puzzle(out: &Path) -> Result<()> {
     random_of(out, PUZZLE, 0x2026_1203_0000_0001)
 }
 
-/// The config of `random_puzzle`'s model.
+/// The config of `random_puzzle`'s model. As the release's, it lists its layers (`layers_block_type`, `block_configs`) and does not count them: no
+/// `num_hidden_layers`, so what packs and loads it reads the count as it must for the release (`ModelConfig::layers`).
 pub const PUZZLE: &str = r#"{"architectures": ["NemotronH_Omni_Reasoning_V3"], "model_type": "nemotron_h_omni", "tie_word_embeddings": false, "eos_token_id": 2,
-    "llm_config": {"architectures": ["NemotronHPuzzleForCausalLM"], "model_type": "nemotron_h_puzzle", "hidden_size": 2688, "num_hidden_layers": 6,
+    "llm_config": {"architectures": ["NemotronHPuzzleForCausalLM"], "model_type": "nemotron_h_puzzle", "hidden_size": 2688,
     "layers_block_type": ["mamba", "moe", "attention", "moe", "mamba", "moe"],
     "block_configs": [{"block_type": "mamba"}, {"block_type": "moe", "n_routed_experts": 16, "moe_intermediate_size": 1856, "num_experts_per_tok": 6},
     {"block_type": "attention"}, {"block_type": "moe", "n_routed_experts": 24, "moe_intermediate_size": 1280, "num_experts_per_tok": 4},

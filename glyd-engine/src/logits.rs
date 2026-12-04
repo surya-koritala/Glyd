@@ -5669,7 +5669,7 @@ const SERVED_PLAIN: &str = "{% for message in messages %}{{ message['content'] }
 pub fn codes_sidecar(dir: &Path) -> Result<()> {
     use crate::cb_random::{write_side, CodesExpert, Rng};
     let c = crate::runtime::config::ModelConfig::load(dir)?;
-    let (hidden, inter, nl) = (c.num("hidden_size").unwrap_or(0), c.num("moe_intermediate_size").unwrap_or(0), c.num("num_hidden_layers").unwrap_or(0));
+    let (hidden, inter, nl) = (c.num("hidden_size").unwrap_or(0), c.num("moe_intermediate_size").unwrap_or(0), c.layers().unwrap_or(0));
     let pack = crate::cb_pack::CbPack::open_dims(&dir.join("pack"), hidden, inter)?;
     let mut rng = Rng(0x2026_1126_0000_0dc5);
     let layers: Vec<(usize, Vec<(usize, CodesExpert)>)> = (0..=nl)

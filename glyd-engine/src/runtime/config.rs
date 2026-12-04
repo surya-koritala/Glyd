@@ -233,8 +233,10 @@ impl ModelConfig {
         }
         // (a Nemotron-H config that lists its layers' types and does not count them, Nemotron 3.5 Super-VL's `llm_config`: the count is the list's, as
         // the family's class takes it)
+        // (and a puzzle config's `block_configs`, a dict a layer, where it has no list of types: Nemotron 3.5 Bolt's release has both and no count)
         if !merged.contains_key("num_hidden_layers") {
-            if let Some(n) = text.get("layers_block_type").and_then(Value::as_array).map(Vec::len) {
+            let list = |k: &str| text.get(k).and_then(Value::as_array).map(Vec::len);
+            if let Some(n) = list("layers_block_type").or_else(|| list("block_configs")) {
                 merged.insert("num_hidden_layers".into(), n.into());
             }
         }
@@ -267,8 +269,9 @@ impl ModelConfig {
         self.top.get(key).or(self.text.get(key))?.as_u64().map(|x| x as usize)
     }
 
-    /// The model's layers as the planner and the loaders count them (`num_hidden_layers`; a family's own name for them where it has one, `SHARED_ALSO`:
-    /// LongCat-Flash's `num_layers`, each layer five blocks).
+    /// The model's layers as the planner, the packer and the loaders count them (`num_hidden_layers`; a family's own name for them where it has one,
+    /// `SHARED_ALSO`: LongCat-Flash's `num_layers`, each layer five blocks; a Nemotron-H config's list of its layers where it does not count them). The one
+    /// reading of the count: nothing that needs it asks for the key by name.
     pub fn layers(&self) -> Option<usize> {
         self.num("num_hidden_layers").or(self.shared.num_hidden_layers)
     }

@@ -167,10 +167,13 @@ fn planner(a: &Args, model: &str) -> Option<crate::plan::Planned> {
 /// a glyd-v7 directory and a pre-packed repo are their own level.
 /// A family whose default is penguin takes the planner's level where it is a lossy one: Qwen3.8-27B on a 24 GB card is linnet (the M1 gate on Windows, an A10G), its penguin
 /// needing two such cards or a larger one; a model the planner keeps lossless stays at penguin.
-fn load_level(a: &Args, model: &str, asked: Option<Layout>) -> Done<Option<Layout>> {
+fn load_level(a: &Args, model: &str, asked: Option<Layout>) -> Done<(Option<Layout>, Asked)> {
     let layout = run_level(model, asked)?;
     // (a tag is its own level, `:penguin` too, whose layout is the untagged one's: the ladder, not the planner, settles what a tagged model that does not fit loads at)
     let tagged = a.pos.get(1).is_some_and(|m| levels::split_tag(m).1.is_some());
+    if asked.is_some() || tagged || a.has("lossy") {
+        return Ok((layout, Asked::Named));
+    }
     if asked.is_none()
         && !tagged
         && !a.has("lossy")
@@ -183,7 +186,9 @@ fn load_level(a: &Args, model: &str, asked: Option<Layout>) -> Done<Option<Layou
                 Some(l) => {
                     let planned = l.layout.unwrap_or(Layout::Tiered);
                     if layout.is_some() || planned != Layout::Tiered {
-                        return Ok(Some(planned));
+                        // (each level above the one chosen and why it does not load here, as `fit` lists them)
+                        let above = p.plan.options.iter().take_while(|o| o.level != l.name).filter_map(|o| Some(format!("{}: {}", o.level, o.why.as_ref()?)));
+                        return Ok((Some(planned), Asked::Chosen(above.collect())));
                     }
                 }
                 // nothing fits this machine at any level the family runs: fit's refusal, before anything is downloaded (on a disk large enough, GLM-5.3-Flash's 328 GB
@@ -198,7 +203,7 @@ fn load_level(a: &Args, model: &str, asked: Option<Layout>) -> Done<Option<Layou
             }
         }
     }
-    Ok(layout)
+    Ok((layout, Asked::Chosen(Vec::new())))
 }
 
 /// The family of a model the dynamic engine runs from its release (DeepSeek-V4, GLM-5.3-Flash, Muse Spark, Nemotron-H, the Qwen3.5 layout), by
@@ -433,7 +438,22 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
     }
     let source = Source::find(model).map_err(cannot)?;
     first_run_checks(&name, pack_bytes, layout, Some(&source), 0)?;
+    // (what the packer leaves of its own working memory is not the next plan's to count against the machine: the plan above read the machine before
+    // the pack, and the one that follows, `prepare`'s or the load's, reads it the same way: src/offload.rs `pack_left`)
+    let own = crate::offload::own_memory();
     let dir = store::pack(&source, model, &*model_config(model)?, layout, pack_bytes, ui)?;
+    crate::os::trim_heap();
+    let left = crate::offload::left_by_packing(own, crate::offload::own_memory());
+    crate::offload::pack_left(left);
+    if crate::tune!("GLYD_ENGINE_VERBOSE").is_some() {
+        eprintln!(
+            "packing left {} MiB of this process's own memory ({} MiB before, {} MiB after the heap was given back); the computer's memory free now: {} MiB with it",
+            left >> 20,
+            own.unwrap_or(0) >> 20,
+            crate::offload::own_memory().unwrap_or(0) >> 20,
+            crate::offload::host_memory().unwrap_or(0) >> 20
+        );
+    }
     Ok((dir.clone(), Some(dir), layout))
 }
 
@@ -702,15 +722,24 @@ fn about(
 }
 
 /// MODEL's level (its tag, or --lossy), before anything reads the model; the args are given back with the model without its tag. A glyd-v7 directory is a lossy level's packs: it runs at its own level, or the one asked if that is the same.
-fn tagged(a: &Args) -> Done<(Args, Option<Layout>)> {
+fn tagged(a: &Args) -> Done<(Args, Option<Layout>, Asked)> {
     let (model, layout) = level(a.pos.get(1).map_or("", String::as_str), a.has("lossy")).map(|(m, l)| (m.to_string(), l))?;
-    let layout = load_level(a, &model, layout)?;
+    let (layout, asked) = load_level(a, &model, layout)?;
     table_check(&model, layout)?;
     let mut a = a.clone();
     if let Some(m) = a.pos.get_mut(1) {
         *m = model;
     }
-    Ok((a, layout))
+    Ok((a, layout, asked))
+}
+
+/// How the level a load goes on at was come by: named by the user (a tag, `:penguin` too, or `--lossy`), which is then that level or a refusal and never
+/// another; or chosen for this machine where none was named (`load_level`: the planner's, else the family's default), with what the planner said of each
+/// level above the one it chose (`LEVEL: why it does not load`), for the line that says which level was chosen and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    Named,
+    Chosen(Vec<String>),
 }
 
 /// The family and the level against the table `fit` reads (src/support.rs), which `run`, `serve`, `preflight` and `fetch` all check first; a glyd-v7 directory or a
@@ -744,10 +773,12 @@ pub(crate) fn degrade_decision(yes: bool, config: Option<&str>, can_ask: bool) -
 }
 
 /// Before the model is loaded: the ladder from the level asked for (src/plan.rs), said in the first lines where a step is taken, and the steps the user must agree to
-/// asked about (a lower level, or a step over a third of the speed): taken with `--yes`, asked in `run` at a terminal, else refused with the steps named (the same
+/// asked about (a step over a third of the speed, experts in the computer's memory that are copied in, or, where no level was named, a lower level): taken
+/// with `--yes`, asked in `run` at a terminal, else refused with the steps named. A level that was named (`how`) is never changed for another: where it
+/// does not load and a lower one does, the gate refuses in the level's own words and names the lower one, whatever `--yes` says (the same
 /// status `run` gave before the ladder, so a program that started the engine can run the model another way). `interactive`: `run`, which may ask.
 /// Returns the arguments and level the load goes on with: the lower level a step took, else those it was given.
-pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, interactive: bool, ui: &RefCell<Ui>) -> Done<(Args, Option<Layout>)> {
+pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &Asked, interactive: bool, ui: &RefCell<Ui>) -> Done<(Args, Option<Layout>)> {
     let same = || Ok((a.clone(), layout));
     // (a glyd-v7 directory or a pre-packed repo is at its own level; a model whose config is not to be had is the paths' own to say)
     if v7_layout(model)?.is_some() || levels::repo_level(model).is_some() {
@@ -767,12 +798,30 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, intera
     }
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a).unwrap_or(1) } else { 1 };
     let Some((_, target, devs, reach)) = crate::plan::sizing_inputs(&machine, true) else { return same() };
-    let want = a.flag("context").and_then(|c| c.parse().ok()).unwrap_or_else(|| row.default_ctx.unwrap_or(LOSSY_CTX).min(sh.max_ctx));
+    // (the context wanted: `--context`, or `--ctx`, its other name)
+    let want = a.flag("context").or(a.flag("ctx")).and_then(|c| c.parse().ok()).unwrap_or_else(|| row.default_ctx.unwrap_or(LOSSY_CTX).min(sh.max_ctx));
     let size = |l: &'static str, ctx: usize| {
         let q = if ctx == want { a.clone() } else { a.with(&["context", "ctx"], ctx.to_string()) };
         size(&q, model, &c, l, &devs, &target, &*reach, users)
     };
-    let ladder = crate::plan::ladder(&sh, &machine, row, model, asked, want, &size);
+    let named = *how == Asked::Named;
+    // (no level named: the one chosen for this machine and why, where it is not the model's first)
+    if let Asked::Chosen(above) = how {
+        if !above.is_empty() {
+            ui.borrow_mut().line(&format!(
+                "No level was named: {name} runs at the {asked} level, the first of its levels that loads on this machine ({}). Name a level to hold it: {model}:{asked}",
+                above.join("; ")
+            ));
+        }
+    }
+    let ladder = crate::plan::ladder(&sh, &machine, row, model, asked, named, want, &size);
+    // (a named level that does not load where a lower one does: refused in the level's own words, the lower one named, with --yes or without)
+    if let (None, Some((lower, ctx)), Some(r)) = (&ladder.plan, ladder.lower, &ladder.refusal) {
+        return Err(Refusal::unsupported(
+            r.what.clone(),
+            format!("{}. It loads at the {lower} level ({ctx} tokens of context): glyd run {model}:{lower}", crate::plan::NAMED_HOLDS),
+        ));
+    }
     if ladder.is_as_asked() || ladder.plan.is_none() || ladder.steps.is_empty() {
         return same();
     }
@@ -797,11 +846,19 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, intera
     };
     if !take {
         return Err(Refusal::unsupported(
-            format!("{name} does not load at the {asked} level as asked on this machine; it loads at {chosen} with the steps above, which need your word"),
-            format!(
-                "Take them: add --yes (or set GLYD_DEGRADE=yes); or choose the level yourself: glyd run {}:{chosen}",
-                level(model, false).map_or(model, |m| m.0)
-            ),
+            if chosen == asked {
+                format!("{name} loads at the {asked} level on this machine only with the steps above, which need your word")
+            } else {
+                format!("{name} does not load at the {asked} level on this machine; it loads at {chosen} with the steps above, which need your word")
+            },
+            if chosen == asked {
+                "Take them: add --yes (or set GLYD_DEGRADE=yes)".to_string()
+            } else {
+                format!(
+                    "Take them: add --yes (or set GLYD_DEGRADE=yes); or name the level yourself: glyd run {}:{chosen}",
+                    level(model, false).map_or(model, |m| m.0)
+                )
+            },
         ));
     }
     let layout = if chosen == asked { layout } else { levels::layout_of(chosen).map(|l| layout_for(model, l)) };
@@ -1150,9 +1207,9 @@ pub fn serve(a: &Args) -> i32 {
 
 /// What `serve` serves: the arguments with the level's tag read and its degrade steps taken, and the level's layout (None: no engine of this build takes the model).
 fn served(a: &Args, ui: &RefCell<Ui>) -> Done<(Args, Option<Layout>)> {
-    tagged(a).and_then(|(a, l)| {
+    tagged(a).and_then(|(a, l, how)| {
         let model = a.pos.get(1).cloned().unwrap_or_default();
-        degrade_gate(&a, &model, l, false, ui)
+        degrade_gate(&a, &model, l, &how, false, ui)
     })
 }
 
@@ -1387,9 +1444,9 @@ pub fn run(a: &Args) -> i32 {
     if let Err(r) = access_check(a) {
         return fail(&ui, &r);
     }
-    let (a, layout) = match tagged(a).and_then(|(a, l)| {
+    let (a, layout) = match tagged(a).and_then(|(a, l, how)| {
         let model = a.pos.get(1).cloned().unwrap_or_default();
-        degrade_gate(&a, &model, l, true, &ui)
+        degrade_gate(&a, &model, l, &how, true, &ui)
     }) {
         Ok(x) => x,
         Err(r) => return fail(&ui, &r),
@@ -1881,7 +1938,7 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
             // an expert that is not on the GPU is computed by the CPU (--cpu-threads) where the computer's memory holds a second copy of the experts' first matrices besides the experts; else it is copied
             let mut offload = crate::offload::offload_args(a).map_err(|e| Refusal::new(e.msg, "--cpu-threads takes a number of threads: --cpu-threads 8"))?;
             if let Some(c) = plan.experts {
-                if offload.mode != crate::offload::Mode::Copy && !c.host_half_fits(crate::offload::host_memory(), HOST_MARGIN) {
+                if offload.mode != crate::offload::Mode::Copy && c.copies(crate::offload::host_memory()) {
                     offload.mode = crate::offload::Mode::Copy;
                     ui.borrow_mut().line(&format!("The computer's memory holds the experts but not the {} more that the CPU needs to compute the experts that are not on the GPU: they are copied in as the router asks for them.", gib(c.host_half_bytes())));
                 } else if offload.mode != crate::offload::Mode::Copy {
@@ -2484,7 +2541,7 @@ fn check(a: &Args, ui: &RefCell<Ui>) -> Done<String> {
         None => (None, None),
     };
     let layout = match model {
-        Some(m) => load_level(a, m, layout)?,
+        Some(m) => load_level(a, m, layout)?.0,
         None => layout,
     };
     if let Some(m) = model {
@@ -3761,12 +3818,69 @@ mod tests {
         let tagged = format!("{m}:kestrel");
         let ui = RefCell::new(Ui::new());
         let a = Args::from(["run", tagged.as_str(), "--context", "262144", "--machine", "rtx4080s"].iter().map(|s| s.to_string()));
-        let (b, layout) = degrade_gate(&a, m, Some(Layout::Int6), false, &ui).unwrap();
+        let (b, layout) = degrade_gate(&a, m, Some(Layout::Int6), &Asked::Named, false, &ui).unwrap();
         assert_eq!((b.flag("context"), layout), (Some("131072"), Some(Layout::Int6)));
         // (one that fits as asked keeps its arguments)
         let a = Args::from(["run", tagged.as_str(), "--context", "32768", "--machine", "rtx4080s"].iter().map(|s| s.to_string()));
-        assert_eq!(degrade_gate(&a, m, Some(Layout::Int6), false, &ui).unwrap().0.flag("context"), Some("32768"));
+        assert_eq!(degrade_gate(&a, m, Some(Layout::Int6), &Asked::Named, false, &ui).unwrap().0.flag("context"), Some("32768"));
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// `--yes` takes the steps a level asks about and never another level: Nemotron 3.5 Bolt's release (its recorded header) on the 16 GB preset (56 GiB
+    /// of memory free), `serve --users 1 --ctx 4096 --no-draft`. Linnet named, with `--yes`, is linnet; without it the gate refuses and says the level
+    /// loads only with its steps. Kestrel (56.1 GiB of memory needed) and penguin named are refused with `--yes` too, in the level's own words, and the
+    /// refusal names linnet. With no level named the planner's level is said with why not the ones above it.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn yes_takes_a_named_levels_steps_and_never_another_level() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/headers/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16.json")).unwrap();
+        let dir = dir_with("named-bolt", v["config"].as_str().unwrap());
+        crate::sizes::Table::expand(&crate::sizes::groups_of(&v).unwrap()).write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let m = dir.to_str().unwrap();
+        let gate = |tag: &str, yes: bool| {
+            let model = format!("{m}{tag}");
+            let mut words = vec!["serve", model.as_str(), "--users", "1", "--ctx", "4096", "--no-draft", "--machine", "rtx4080s"];
+            if yes {
+                words.push("--yes");
+            }
+            let ui = RefCell::new(Ui::listening());
+            let a = Args::from(words.iter().map(|s| s.to_string()));
+            let r = tagged(&a).and_then(|(a, l, how)| degrade_gate(&a, m, l, &how, false, &ui).map(|x| (x.1, how)));
+            let heard = ui.borrow().heard().join("\n");
+            (r, heard)
+        };
+        let (r, heard) = gate(":linnet", true);
+        assert_eq!(r.unwrap(), (Some(Layout::Int5), Asked::Named));
+        assert!(
+            heard.contains("it loads at the linnet level") && heard.contains("experts in the computer's memory") && !heard.contains("lower level:"),
+            "{heard}"
+        );
+        // (and the context asked with `--ctx` is the one wanted: no step from a context no one asked for)
+        assert!(heard.contains("from linnet at 4096 tokens") && !heard.contains("shorter context:"), "{heard}");
+        let (r, _) = gate(":linnet", false);
+        let r = r.unwrap_err();
+        assert!(
+            r.code == CANNOT && r.what.contains("loads at the linnet level on this machine only with the steps above") && !r.fix.contains("glyd run"),
+            "{r}"
+        );
+        for tag in [":kestrel", ":penguin"] {
+            for yes in [true, false] {
+                let r = gate(tag, yes).0.unwrap_err();
+                assert!(r.code == CANNOT && r.fix.contains(crate::plan::NAMED_HOLDS) && r.fix.contains(&format!("glyd run {m}:linnet")), "{tag} {yes}: {r}");
+            }
+        }
+        assert!(gate(":kestrel", true).0.unwrap_err().what.contains("of the computer's memory"));
+        // (no level named: linnet is chosen, and the line says so and why not penguin and kestrel)
+        let (r, heard) = gate("", true);
+        let (layout, how) = r.unwrap();
+        assert_eq!(layout, Some(Layout::Int5));
+        assert!(matches!(&how, Asked::Chosen(above) if above.len() == 2 && above[0].starts_with("penguin: ") && above[1].starts_with("kestrel: ")), "{how:?}");
+        assert!(
+            heard.contains("No level was named: ") && heard.contains("runs at the linnet level, the first of its levels that loads on this machine (penguin: "),
+            "{heard}"
+        );
+        assert!(heard.contains(&format!("Name a level to hold it: {m}:linnet")), "{heard}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Run, serve and preflight without a tag load the level `fit` plans (P16, the M1 gate on an 8 GB card): Gemma 4 12B on a 16 GB card is kestrel, which the card holds,
@@ -3779,13 +3893,16 @@ mod tests {
         let m = dir.to_str().unwrap();
         let on = |machine: &str| Args::from(["serve", m, "--machine", machine].iter().map(|s| s.to_string()));
         assert_eq!(planner_level(&on("rtx4080s"), m), Some(Layout::Int6));
-        assert_eq!(load_level(&on("rtx4080s"), m, None).unwrap(), Some(Layout::Int6));
-        assert_eq!(load_level(&on("rtx4090"), m, None).unwrap(), Some(Layout::Tiered));
-        assert_eq!(load_level(&on("rtx4080s"), m, Some(Layout::Int4)).unwrap(), Some(Layout::Int4));
+        let (l, how) = load_level(&on("rtx4080s"), m, None).unwrap();
+        assert_eq!(l, Some(Layout::Int6));
+        // (and it says why not the level above: penguin's own refusal on this card)
+        assert!(matches!(&how, Asked::Chosen(above) if above.len() == 1 && above[0].starts_with("penguin: ")), "{how:?}");
+        assert_eq!(load_level(&on("rtx4090"), m, None).unwrap(), (Some(Layout::Tiered), Asked::Chosen(Vec::new())));
+        assert_eq!(load_level(&on("rtx4080s"), m, Some(Layout::Int4)).unwrap(), (Some(Layout::Int4), Asked::Named));
         // `:penguin` is asked for, not planned (its layout is the untagged one's): the 16 GB card's run goes to the ladder, which asks before kestrel
         let tagged = format!("{m}:penguin");
         let on_tag = Args::from(["run", tagged.as_str(), "--machine", "rtx4080s"].iter().map(|s| s.to_string()));
-        assert_eq!(load_level(&on_tag, m, None).unwrap(), Some(Layout::Tiered));
+        assert_eq!(load_level(&on_tag, m, None).unwrap(), (Some(Layout::Tiered), Asked::Named));
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         // Qwen3.8-27B untagged loads the planner's level: a lossy one on a 24 GB card (its penguin does not fit one), which the table takes, as it takes penguin
         let q35: Value = json::parse(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen35_configs.json")).unwrap()).unwrap();
@@ -3796,7 +3913,7 @@ mod tests {
         let q = dir_with("load-level-q38", &json::to_compact(&q38));
         let qp = q.to_str().unwrap();
         let onq = |machine: &str| Args::from(["serve", qp, "--machine", machine].iter().map(|s| s.to_string()));
-        let l = load_level(&onq("rtx4090"), qp, None).unwrap();
+        let l = load_level(&onq("rtx4090"), qp, None).unwrap().0;
         assert!(matches!(l, Some(Layout::Int6 | Layout::Int5 | Layout::Int4)), "{l:?}");
         assert!(table_check(qp, l).is_ok() && table_check(qp, None).is_ok());
         assert_eq!(run_level(qp, None).unwrap(), Some(Layout::Tiered), "penguin where nothing is asked, as the dynamic route's families");
@@ -3811,7 +3928,7 @@ mod tests {
         // a plain dense decoder the planner keeps lossless loads at penguin, on the executor
         let dense = dir_with("load-level-dense", DENSE);
         let dp = dense.to_str().unwrap();
-        assert_eq!(load_level(&Args::from(["serve", dp, "--machine", "rtx4090"].iter().map(|s| s.to_string())), dp, None).unwrap(), Some(Layout::Tiered));
+        assert_eq!(load_level(&Args::from(["serve", dp, "--machine", "rtx4090"].iter().map(|s| s.to_string())), dp, None).unwrap().0, Some(Layout::Tiered));
     }
 
     #[test]

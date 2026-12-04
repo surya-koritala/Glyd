@@ -441,7 +441,7 @@ pub(crate) fn serve_plan(
     use crate::ffi::Error;
     let table = crate::sizes::Table::from_dir(snap).map_err(Error)?;
     let row = crate::support::row_named(FAMILY).ok_or_else(|| Error(format!("no family named {FAMILY}")))?;
-    let nl = c.num("num_hidden_layers").unwrap_or(0);
+    let nl = c.layers().unwrap_or(0);
     let split = match a.flag("split") {
         None => None,
         Some(s) => {
@@ -614,7 +614,7 @@ pub fn http(snap: &Path, pack: &Path, a: &crate::args::Args) -> Result<()> {
 /// `/v1/glyd/status`'s `places`, the chat page's "Experts kept on the GPU"): their GB on the GPUs (each part's places a layer times its layers times a place's
 /// bytes, the largest expert's of the pack: `CbPack::place_bytes`), and the fewest places a layer of any part.
 pub(crate) fn monitor_places(sp: &crate::plan::Spread, m: &ModelConfig, pack: &Path, f: &Form) -> Result<(f64, usize)> {
-    let (nl, hidden, inter) = (m.num("num_hidden_layers").unwrap_or(0), m.num("hidden_size").unwrap_or(0), m.num("moe_intermediate_size").unwrap_or(0));
+    let (nl, hidden, inter) = (m.layers().unwrap_or(0), m.num("hidden_size").unwrap_or(0), m.num("moe_intermediate_size").unwrap_or(0));
     let mut cb = CbPack::open_dims(pack, hidden, inter)?;
     for side in &f.sides {
         cb = cb.with_side(side)?;

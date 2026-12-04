@@ -541,6 +541,13 @@ fn packable_rows(t: &TensorInfo) -> bool {
     t.dtype == "BF16" && t.shape.len() == 2 && o > 0 && k > 0 && o % 32 == 0 && (o * k) % pack::STEP == 0
 }
 
+/// A config's count of its layers: `num_hidden_layers`, or where the config lists its layers and does not count them (a Nemotron-H's `layers_block_type`,
+/// a puzzle config's `block_configs`) the list's length, as the engine counts them (glyd-engine's `ModelConfig::layers`).
+fn layer_count(config: &Value) -> Option<usize> {
+    let list = |k: &str| config.get(k).and_then(Value::as_array).map(|a| a.len());
+    config.get("num_hidden_layers").and_then(Value::as_u64).map(|n| n as usize).or_else(|| list("layers_block_type")).or_else(|| list("block_configs"))
+}
+
 impl Plan {
     /// What save_pretrained writes for this checkpoint, in its order: first as the model's modules come (the
     /// embedding as a GEmbedding; each layer's packs, a merged group's after its block's other Linears; experts';
@@ -552,7 +559,7 @@ impl Plan {
             let known: Vec<&str> = FAMILIES.iter().flat_map(|f| f.architectures.iter().copied()).collect();
             bad(format!("{arch}: not a family this packer knows ({}); glyd-engine pack MODEL OUT packs every family the engine runs", known.join(", ")))
         })?;
-        let layers = config.get("num_hidden_layers").and_then(Value::as_u64).ok_or_else(|| bad("config.json: no num_hidden_layers"))? as usize;
+        let layers = layer_count(config).ok_or_else(|| bad("config.json: no num_hidden_layers, and no list of its layers to count"))?;
         let get = |name: &str| src.get(name).map(|(_, t)| t.clone());
         let need = |name: &str| get(name).ok_or_else(|| bad(format!("{}: no {name}, which a {arch} has", src.dir.display())));
         for f in &src.files {
