@@ -473,8 +473,10 @@ every earlier format.
   and `run` then refused it at its load. The same holds with no headers to be had (offline, or a directory of its config alone), and for
   `glyd preflight` before anything is asked of the Hub.
 - A 16-bit GGUF file (BF16, or F16 and F32 where every value is a bf16 value) of more families now runs: Qwen (Qwen3 and the Qwen3.5 layout,
-  dense and with experts), Llama and Mistral's dense decoders, Gemma 4, Granite, Domyn Edge, Mellum, Nanbeige, Ricursive, Beam, Flint, Kolibri and
-  LFM. `glyd run`, `serve`, `fit` and the other commands that take a model take the file, a directory of GGUF files or a Hub repo of them, as before
+  dense and with experts), Llama and Mistral's dense decoders, Gemma 4, Granite's layouts with a window (a file whose architecture is
+  `granite_swa`), Domyn Edge, Mellum, Nanbeige, Ricursive, Beam, Flint, Kolibri and LFM. These are held on files built in the tests from each
+  family's small model; the one released GGUF tried, Granite 4.2's own 16-bit file, says its architecture is `granite` and is refused by name
+  ("no family the engine runs has this GGUF form"), so no released GGUF file of these families has been loaded yet. `glyd run`, `serve`, `fit` and the other commands that take a model take the file, a directory of GGUF files or a Hub repo of them, as before
   for Qwen3. The file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's converter
   changed undone (query and key rows turned for its rotary, norms stored as 1 + w, value heads reordered, products merged, experts stacked), so the
   engine describes and loads the file as it does the release. A decay the converter stores as -exp(A_log) (the Qwen3.5 layout's) is read back
