@@ -1,0 +1,23 @@
+$ glyd-engine prepare nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:wren --yes
+start 2026-12-04T18:24:06Z; containers: rounds-pg-build d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 ; gpu: 814 MiB; MemAvailable: 52946464 kB; disk:  125G
+The ladder, from wren at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 32768 tokens, with
+  1. experts in the computer's memory: 34.7 GiB there, a cache of them on the GPU (about 37% slower): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+There is no pre-packed download of NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 at the wren level.
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 for this GPU (i4), once: /w/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i4
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 10% (4.5 GB of 44.0 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 20% (9.3 GB of 44.0 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 30% (13.2 GB of 44.0 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 40% (18.5 GB of 44.0 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 50% (22.6 GB of 44.0 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 60% (26.4 GB of 44.0 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 70% (31.2 GB of 44.0 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 80% (35.8 GB of 44.0 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 90% (40.5 GB of 44.0 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 100% (44.0 GB of 44.0 GB)
+Packed in 4m56s (44.0 GB).
+/w/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i4
+exit 0; oom-killed false; seconds 301.2
+end 2026-12-04T18:29:07Z; containers: d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 ; disk:   82G; packs: 42 $W/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i4 
+done

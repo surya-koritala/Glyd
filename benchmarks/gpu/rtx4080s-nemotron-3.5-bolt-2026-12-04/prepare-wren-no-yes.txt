@@ -1,0 +1,11 @@
+$ glyd-engine prepare nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:wren
+start 2026-12-04T18:20:38Z; containers: ; gpu: 305 MiB; MemAvailable: 60151932 kB; disk:  130G
+The ladder, from wren at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 32768 tokens, with
+  1. experts in the computer's memory: 34.7 GiB there, a cache of them on the GPU (about 37% slower): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+glyd: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 does not load at the wren level as asked on this machine; it loads at wren with the steps above, which need your word.
+  Take them: add --yes (or set GLYD_DEGRADE=yes); or choose the level yourself: glyd run nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:wren
+exit 3; oom-killed false; seconds 5.4
+end 2026-12-04T18:20:43Z; containers: ; disk:  130G; packs: 
+done

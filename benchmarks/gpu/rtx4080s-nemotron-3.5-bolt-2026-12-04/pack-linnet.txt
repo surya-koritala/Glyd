@@ -1,0 +1,24 @@
+$ glyd-engine prepare nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:linnet --yes
+start 2026-12-04T18:41:09Z; containers: d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 ; gpu: 561 MiB; MemAvailable: 51452572 kB; disk:  124G
+The ladder, from linnet at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the linnet level, 32768 tokens, with
+  1. experts in the computer's memory: 42.4 GiB there, a cache of them on the GPU (about 33% slower): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+There is no pre-packed download of NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 at the linnet level.
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 for this GPU (i5), once: /w/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i5
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 10% (5.4 GB of 51.3 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 20% (10.7 GB of 51.3 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 30% (15.5 GB of 51.3 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 40% (21.1 GB of 51.3 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 50% (26.2 GB of 51.3 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 60% (31.4 GB of 51.3 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 70% (37.0 GB of 51.3 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 80% (41.8 GB of 51.3 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 90% (46.7 GB of 51.3 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 100% (51.3 GB of 51.3 GB)
+Packed in 3m21s (51.3 GB).
+glyd: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 at the linnet level takes about 49.9 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 14.8 GiB free; with its experts in the computer's memory it needs 48.4 GiB of the computer's memory besides at least 10.0 GiB of GPU memory, and this computer has 43.4 GiB free.
+  Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory
+exit 3; oom-killed false; seconds 204.0
+end 2026-12-04T18:44:33Z; containers: ; disk:   79G; packs: 48 $W/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i5 
+done

@@ -1,0 +1,110 @@
+host: MemTotal: 63906604 kB MemAvailable: 59928804 kB ; containers: 
+$ glyd-engine fit nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: NemotronH_Omni_Reasoning_V3 (MoE, 74.0B parameters, 9.6B active; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 56.7 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (6.5 bits) · experts in RAM, a 6.3 GiB cache on the GPU (~57% of expert reads), the CPU computes the rest · 32768 tokens of context · ~51 tokens/s (46-57)
+  kestrel level, 32768 tokens of context: 12.6 GiB of weights on the GPU, 0.4 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 44 places a layer of 496 on the GPU, 50.1 GiB in the computer's memory, 0.0 GiB on the disk
+  speeds: class prior: sm89's 4 records (error of one predicted from the others: -9% to +11%)
+  penguin        0.0 GiB  does not fit: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 needs about 99.7 GiB of GPU memory at penguin, and the 1 GPU here have 15.0 GiB free
+  kestrel       56.4 GiB    32768 ctx  ~  51 tok/s  experts in RAM, a 6.3 GiB cache on the GPU (~57% of expert reads), the CPU computes the rest  <- chosen
+  linnet        47.7 GiB    32768 ctx  ~  55 tok/s  experts in RAM, a 7.1 GiB cache on the GPU (~61% of expert reads), the CPU computes the rest
+  wren          41.0 GiB    32768 ctx  ~  60 tok/s  experts in RAM, a 6.3 GiB cache on the GPU (~62% of expert reads), the CPU computes the rest
+  hummingbird    0.0 GiB  does not fit: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's block_configs: each layer its own count of experts, their width and how many a token takes) at the hummingbird level, whose packs and places hold one count and one width for every layer; penguin and the kestrel, linnet and wren levels take each layer by its own
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read past the page cache; 50.1 GiB locked in the computer's memory (50.1 GiB of it pinned by the driver), 0 KiB left in the page cache.
+The ladder, from penguin at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 32768 tokens, with
+  1. experts in the computer's memory: 50.1 GiB there, a cache of them on the GPU (about 30% slower)
+  2. lower level: kestrel where penguin was asked for (not the level asked for: smaller weights, not lossless) (about 97% faster): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+  hummingbird  not measured
+exit 0
+$ glyd-engine fit nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:penguin
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: NemotronH_Omni_Reasoning_V3 (MoE, 74.0B parameters, 9.6B active; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 56.8 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: none fits
+  penguin        0.0 GiB  does not fit: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 needs about 99.7 GiB of GPU memory at penguin, and the 1 GPU here have 15.0 GiB free
+note: nothing fits this machine: a smaller model, or more memory (or other machines: glyd cluster, ROADMAP M4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+The ladder, from penguin at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 32768 tokens, with
+  1. experts in the computer's memory: 50.1 GiB there, a cache of them on the GPU (about 30% slower)
+  2. lower level: kestrel where penguin was asked for (not the level asked for: smaller weights, not lossless) (about 97% faster): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+glyd: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 needs about 99.7 GiB of GPU memory at penguin, and the 1 GPU here have 15.0 GiB free.
+  A machine whose GPUs have that much memory free runs it (nvidia-smi lists what uses them)
+exit 3
+$ glyd-engine fit nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:kestrel
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: NemotronH_Omni_Reasoning_V3 (MoE, 74.0B parameters, 9.6B active; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 56.8 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (6.5 bits) · experts in RAM, a 6.3 GiB cache on the GPU (~57% of expert reads), the CPU computes the rest · 32768 tokens of context · ~51 tokens/s (46-57)
+  kestrel level, 32768 tokens of context: 12.6 GiB of weights on the GPU, 0.4 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 44 places a layer of 496 on the GPU, 50.1 GiB in the computer's memory, 0.0 GiB on the disk
+  speeds: class prior: sm89's 4 records (error of one predicted from the others: -9% to +11%)
+  kestrel       56.4 GiB    32768 ctx  ~  51 tok/s  experts in RAM, a 6.3 GiB cache on the GPU (~57% of expert reads), the CPU computes the rest  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read past the page cache; 50.1 GiB locked in the computer's memory (50.1 GiB of it pinned by the driver), 0 KiB left in the page cache.
+The ladder, from kestrel at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 32768 tokens, with
+  1. experts in the computer's memory: 50.1 GiB there, a cache of them on the GPU (about 30% slower)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  kestrel      not measured
+exit 0
+$ glyd-engine fit nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:linnet
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: NemotronH_Omni_Reasoning_V3 (MoE, 74.0B parameters, 9.6B active; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 56.9 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: linnet (5.5 bits) · experts in RAM, a 7.1 GiB cache on the GPU (~61% of expert reads), the CPU computes the rest · 32768 tokens of context · ~55 tokens/s (50-61)
+  linnet level, 32768 tokens of context: 12.5 GiB of weights on the GPU, 0.4 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.9 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 59 places a layer of 496 on the GPU, 42.4 GiB in the computer's memory, 0.0 GiB on the disk
+  speeds: class prior: sm89's 4 records (error of one predicted from the others: -9% to +11%)
+  linnet        47.7 GiB    32768 ctx  ~  55 tok/s  experts in RAM, a 7.1 GiB cache on the GPU (~61% of expert reads), the CPU computes the rest  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read past the page cache; 42.4 GiB locked in the computer's memory (42.4 GiB of it pinned by the driver), 0 KiB left in the page cache.
+The ladder, from linnet at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the linnet level, 32768 tokens, with
+  1. experts in the computer's memory: 42.4 GiB there, a cache of them on the GPU (about 33% slower): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  linnet       not measured
+exit 0
+$ glyd-engine fit nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:wren
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: NemotronH_Omni_Reasoning_V3 (MoE, 74.0B parameters, 9.6B active; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 56.9 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: wren (4.8 bits) · experts in RAM, a 6.3 GiB cache on the GPU (~62% of expert reads), the CPU computes the rest · 32768 tokens of context · ~60 tokens/s (54-66)
+  wren level, 32768 tokens of context: 12.6 GiB of weights on the GPU, 0.4 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 64 places a layer of 496 on the GPU, 34.7 GiB in the computer's memory, 0.0 GiB on the disk
+  speeds: class prior: sm89's 4 records (error of one predicted from the others: -9% to +11%)
+  wren          41.0 GiB    32768 ctx  ~  60 tok/s  experts in RAM, a 6.3 GiB cache on the GPU (~62% of expert reads), the CPU computes the rest  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read past the page cache; 34.7 GiB locked in the computer's memory (34.7 GiB of it pinned by the driver), 0 KiB left in the page cache.
+The ladder, from wren at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 32768 tokens, with
+  1. experts in the computer's memory: 34.7 GiB there, a cache of them on the GPU (about 37% slower): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  wren         not measured
+exit 0
+$ glyd-engine fit nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:hummingbird
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: NemotronH_Omni_Reasoning_V3 (MoE, 74.0B parameters, 9.6B active; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 56.9 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: none fits
+  hummingbird    0.0 GiB  does not fit: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's block_configs: each layer its own count of experts, their width and how many a token takes) at the hummingbird level, whose packs and places hold one count and one width for every layer; penguin and the kestrel, linnet and wren levels take each layer by its own
+note: nothing fits this machine: a smaller model, or more memory (or other machines: glyd cluster, ROADMAP M4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+The ladder, from hummingbird at 32768 tokens: no step loads it (NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's block_configs: each layer its own count of experts, their width and how many a token takes) at the hummingbird level, whose packs and places hold one count and one width for every layer; penguin and the kestrel, linnet and wren levels take each layer by its own).
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  hummingbird  not measured
+glyd: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: mixture-of-experts layers that are not all alike (a puzzle Nemotron-H's block_configs: each layer its own count of experts, their width and how many a token takes) at the hummingbird level, whose packs and places hold one count and one width for every layer; penguin and the kestrel, linnet and wren levels take each layer by its own.
+  Run it at the linnet or kestrel level: glyd run nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:linnet
+exit 3

@@ -1,0 +1,2 @@
+{"question":"What is 17 times 23? Answer with the number only.","finish":"stop","prompt_tokens":32,"made":103,"last_ids":["token_id:1051","token_id:1057","token_id:1049","token_id:11"],"content":"391","reasoning_chars":191,"error":null}
+{"question":"Name three colours of the rainbow, one word each.","finish":"stop","prompt_tokens":27,"made":73,"last_ids":["token_id:37424","token_id:1044","token_id:40851","token_id:11"],"content":"Red, Orange, Yellow","reasoning_chars":289,"error":null}

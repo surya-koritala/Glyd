@@ -1,0 +1,8 @@
+{"id":"c-short","prompt_tokens":5}
+{"id":"c-code","prompt_tokens":15}
+{"id":"c-list","prompt_tokens":15}
+{"id":"c-long","prompt_tokens":1730}
+{"id":"chat-short","prompt_tokens":32}
+{"id":"chat-system","prompt_tokens":33}
+{"id":"chat-turns","prompt_tokens":51}
+{"id":"chat-long","prompt_tokens":1732}

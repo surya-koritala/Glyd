@@ -1,0 +1,39 @@
+host: MemTotal: 63906604 kB MemAvailable: 57641856 kB ; containers: rounds-pg-dev 
+$ glyd-engine fit nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:kestrel --users 1 --ctx 4096 --no-draft
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: NemotronH_Omni_Reasoning_V3 (MoE, 74.0B parameters, 9.6B active; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.2 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 54.8 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: none fits
+  kestrel        0.0 GiB  does not fit: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 at the kestrel level takes about 59.2 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 14.2 GiB free; with its experts in the computer's memory it needs 56.1 GiB of the computer's memory besides at least 11.7 GiB of GPU memory, and this computer has 54.8 GiB free
+note: nothing fits this machine: a smaller model, or more memory (or other machines: glyd cluster, ROADMAP M4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+The ladder, from kestrel at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the linnet level, 4096 tokens, with
+  1. shorter context: 4096 tokens where 32768 were wanted (no change in speed)
+  2. experts in the computer's memory: 42.4 GiB there, a cache of them on the GPU (about 33% slower): asks first (--yes takes it)
+  3. lower level: linnet where kestrel was asked for (not the level asked for: smaller weights, not lossless) (about 13% faster): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  kestrel      not measured
+glyd: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 at the kestrel level takes about 59.2 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 14.2 GiB free; with its experts in the computer's memory it needs 56.1 GiB of the computer's memory besides at least 11.7 GiB of GPU memory, and this computer has 54.8 GiB free.
+  Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory
+exit 3
+$ glyd-engine fit nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:penguin --users 1 --ctx 4096 --no-draft
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: NemotronH_Omni_Reasoning_V3 (MoE, 74.0B parameters, 9.6B active; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.2 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 54.7 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: none fits
+  penguin        0.0 GiB  does not fit: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 needs about 99.5 GiB of GPU memory at penguin, and the 1 GPU here have 14.2 GiB free
+note: nothing fits this machine: a smaller model, or more memory (or other machines: glyd cluster, ROADMAP M4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+The ladder, from penguin at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the linnet level, 4096 tokens, with
+  1. shorter context: 4096 tokens where 32768 were wanted (no change in speed)
+  2. experts in the computer's memory: 42.4 GiB there, a cache of them on the GPU (about 33% slower): asks first (--yes takes it)
+  3. lower level: linnet where penguin was asked for (not the level asked for: smaller weights, not lossless) (about 123% faster): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+glyd: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 needs about 99.5 GiB of GPU memory at penguin, and the 1 GPU here have 14.2 GiB free.
+  A machine whose GPUs have that much memory free runs it (nvidia-smi lists what uses them)
+exit 3

@@ -1,0 +1,8 @@
+$ glyd-engine nhoffload /w/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i4 /w/io --slots 3,8,14
+start 2026-12-04T18:38:27Z; containers: d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 ; gpu: 818 MiB; MemAvailable: 50000440 kB; disk:   84G
+the experts' second matrices: i4r (the row layout: the sparse product)
+== 4 tokens in chunks of 128, then 8 steps
+glyd-engine: cuMemAlloc: out of memory (2)
+exit 1; oom-killed false; seconds 10.4
+end 2026-12-04T18:38:38Z; containers: d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 ; disk:   84G; packs: 42 $W/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i4 
+done
