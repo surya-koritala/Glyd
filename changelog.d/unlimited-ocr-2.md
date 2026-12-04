@@ -47,7 +47,8 @@
   each) holds the release at penguin and at the three lossy levels: ready at penguin in 12.2 s on the first start with nothing packed, 398 to
   407, 302 to 303 and 202 tokens a second after prompts of 213, 2,250 and 10,124 tokens, the same 64 tokens in every run of a level, and GPU
   memory within 2% under the plan's sum. There the layer check on the release's tensors takes a longer context: with 800 real tokens and 21
-  remote blocks, 61 of 61 comparisons within bounds; with 800 random rows, one row of 804 in the second layer's attention past its bound, where
-  a block's score sits at the edge of the entmax's support and the router's products rounded to bf16 by the engine and not by the CPU
-  reference differ enough to show. No reference engine at hand reads
+  remote blocks, 61 of 61 comparisons within bounds; with 800 random rows, one row of 804 in the second layer's attention was past its bound in
+  that record, where a block's score sits at the edge of the entmax's support and the engine rounded the router's products where the CPU
+  reference did not; with the router rounded on both sides as the family's reader rounds (the entry on the router's rounding), that run is 61
+  of 61, by a later run by hand that no record holds. No reference engine at hand reads
   the release (vLLM 0.30.0 with transformers 5.18.0 ends on its config), so its output is held to nothing outside Glyd.
