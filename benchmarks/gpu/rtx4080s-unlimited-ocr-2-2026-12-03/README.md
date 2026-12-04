@@ -1,5 +1,12 @@
 # baidu/Unlimited-OCR-2 at penguin and at the three lossy levels, text prompts, RTX 4080 SUPER (2026-12-03)
 
+**Note, 2026-12-04: the engine's rounding changed after this record.** The router of the sparse attention (`runtime::kinds::Dash`) now rounds as the
+family's reader does, in the CPU reference and in the GPU's kernel (`qx_ds_prep`) alike: a router query or key is a bf16 value at its product, at its
+normed value and through its rotary (the cos and sin, each product and their sum), and everything after is f32. When this record was made the
+reference rounded at none of those points and the kernel at the product alone, which is what the row past the bound below shows. Every figure, file
+and sentence below is of the engine as it was (main at 85df9eebc) and is unchanged; the made tokens and the layer check's figures of a later engine
+are not these.
+
 The record of the same day (`../rtx4080s-real-models-vs-vllm-2026-12-03`) found that this release did not load at penguin. Pull request 772 changed
 that (penguin of a described release with experts is read as stored). This is the release on main after it, started as a user starts it, and the one
 row of the layer check that the pull request left unexplained.

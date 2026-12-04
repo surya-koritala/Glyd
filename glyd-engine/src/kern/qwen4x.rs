@@ -479,7 +479,7 @@ impl KernQx {
     }
 
     /// DASH's router's query and key of `n` rows at `pos` (kernels/qwen4x.cu qx_ds_prep): of the rows `x` (`xs` apart: the query, then the key, `dim` each), each
-    /// by the RMS norm at `eps` times one plus its weight (`wq`, `wk`), held to +-1e4 and turned at the row's position by the rotary of `theta` whose first
+    /// by the RMS norm at `eps` times one plus its weight (`wq`, `wk`), held to +-1e4 and rounded to bf16, and turned in bf16 arithmetic at the row's position by the rotary of `theta` whose first
     /// `turned` pairs turn at exponents over `freq_dim`; the query into `iq` [n, dim] fp32, the key into the row of the position of the ring `tk` (its block
     /// table and, for a step's rows that decode, the entries from a row's table to the next's).
     ///

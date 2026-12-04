@@ -547,7 +547,21 @@ pub enum IndexForm {
 /// every candidate block, the same priors while no more than `top_m` take part); only the prompt's keys remote (vLLM's default, the window the
 /// release's `_ring_window` and `sliding_window_size` say; SGLang's reads written keys remotely too, which is this kind with no window); the router's
 /// normed values held to +-1e4 (vLLM's; SGLang's norm has no clamp); the entmax's threshold by the sorted running sums in f32 (vLLM's; SGLang's a
-/// bisection). Both round the router's queries and keys to bf16; here they are f32, as the rest of the family's description is.
+/// bisection).
+///
+/// ROUNDING, as vLLM's reader states it (SGLang's rounds at the same three points, its norm with no clamp); the model's dtype is bf16, and the
+/// rounding is the router's own, whatever the attention's (`Attn::rounding`):
+///  - the two products are bf16 values (a linear layer of the model on its bf16 input);
+///  - the norm is f32 on those values (the mean square plus eps, its reciprocal root, the value held to +-1e4, times one plus the weight read as it is
+///    stored, held to +-1e4 again), and the normed value is rounded to bf16;
+///  - the rotary is bf16 arithmetic on the normed values: the angle and its cos and sin f32, the cos and sin rounded to bf16, each product of a
+///    value and a cos or sin rounded to bf16, and the sum of the two rounded to bf16. The cache holds that bf16 key, and the query is that bf16 row;
+///  - everything after is f32 and rounded nowhere: the keys' products with the learned vector (read as it is stored) and their clamp, the softmax
+///    weights and a block's summary; a query's score of a summary, its clamp and the layer's scale; the entmax (the sorted values' running sums, the
+///    threshold, the priors); the floor, the logs, their mean and the biases, which the attention's scores take in f32.
+/// A block whose score lies at the edge of the entmax's support has a prior near 0, and its bias, a log of it, is as steep in the score as one over
+/// the prior's root: there a rounding of a bf16 value's size in a query or a key is tens of times that in the bias. So the points above are the
+/// kind's, and the CPU reference and the GPU's kernels round at each of them and at no other.
 ///
 /// PAGES. The readers' rotary has two axes: of a head's `head_dim / 2` pairs the first turn by the token's position within its page and the last
 /// `pages.pairs` by its page (theta `pages.theta`, the page folded modulo `pages.modulo` where that is not 0), a page being an image the prompt holds
@@ -594,7 +608,7 @@ impl Dash {
     /// the kind for a prompt of text (`dynamic::lower::dense`: `Op::IdxDash`, the router's query and each token's key normed, held to the clamp and
     /// turned, a block's summary into a ring, kernels/qwen4x.cu `qx_ds_prep` and `qx_ds_sum`; `Op::IdxPick` of `IdxKeys::Dash`, `qx_ds_pick`, the
     /// blocks read by the entmax of the best scores, a mask of the keys a row reads and a bias a block; and the attention that reads them,
-    /// `AttnOp::dash`, kernels/attn.cu `AttnArgs::pbias`), in fp32 from the router's product's bf16 values, held to the CPU reference
+    /// `AttnOp::dash`, kernels/attn.cu `AttnArgs::pbias`), rounded at the kind's three points and fp32 after them, held to the CPU reference
     /// (`reference::attention::dash_picks`) on its own choices. The masks and the biases are the warp kernels' alone: no ring of 12-bit pages, and
     /// under the window that keeps the prompt the pick is told each sequence's prompt length, so no graph is captured, no draft model runs beside it
     /// and it runs on one GPU. The page coordinates of a prompt with images are the vision towers' work: an image is refused.

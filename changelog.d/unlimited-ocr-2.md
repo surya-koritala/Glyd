@@ -16,8 +16,8 @@
   attention against its parts). A small random model of the layout is a case of the logits checks and of `kindcheck`, its fixture the CPU
   reference's: on its fixed tokens every layer's router leaves remote blocks out and reads others with biases that are not 0, which a host test
   holds.
-- On the executor the dense lowering runs the kind (kernels/qwen4x.cu and kernels/attn.cu), in fp32 from the router's product's bf16 values as the
-  reference does: the router's query and each token's key, normed, held to the clamp and turned by the attention's rotary, the key into a ring; a
+- On the executor the dense lowering runs the kind (kernels/qwen4x.cu and kernels/attn.cu), rounded where the reference rounds
+  (`dash-router-rounding.md`): the router's query and each token's key, normed, held to the clamp and turned by the attention's rotary, the key into a ring; a
   block's summary, made once by the row that closes the block, into another; the pick, which scores the remote blocks, takes the 16 best, gives them
   their entmax priors and reads the best of those, writing a mask of the keys the row reads (its local window's and the read blocks' keys of the
   prompt) and a bias a block; and the attention over the masks, a key behind the window taking its block's bias before the softmax. The rotary is a

@@ -21,8 +21,9 @@
 //! token's key, normed, held to the clamp and turned by the attention's rotary; `qx_ds_sum`: the summary of each block of positions the call's rows close,
 //! its keys weighed by the softmax of their products with the learned vector), `Op::IdxPick` with `IdxKeys::Dash` (`qx_ds_pick`: the remote blocks of the
 //! best scores, their 1.5-entmax priors, the blocks read and their biases; a mask a row of the positions it reads, the local window's and the read blocks',
-//! and a bias a block, `KeptRun`), then the attention over the masks whose scores take the biases (`AttnOp::dash`, kernels/attn.cu `AttnArgs::pbias`). In
-//! fp32 from the router's product's bf16 values, as the CPU reference of the kind. A block's summary is the rows of its last positions in a ring of the
+//! and a bias a block, `KeptRun`), then the attention over the masks whose scores take the biases (`AttnOp::dash`, kernels/attn.cu `AttnArgs::pbias`). A
+//! router query or key is a bf16 value at the kind's three points (its product, its normed value, its rotary) and everything after them is fp32, as the
+//! CPU reference of the kind. A block's summary is the rows of its last positions in a ring of the
 //! pages, so it is made once, by the row that closes it, whatever a sequence's prompt; the block a prompt ends in is summarised by the pick itself.
 
 use super::attn::AttnOp;
@@ -56,9 +57,9 @@ pub struct IdxRegions {
 
 /// DASH's router (`runtime::kinds::IndexForm::Dash`) as `Op::IdxDash` runs it on the router's product's rows in Qr (`row` wide: the query, then the token's
 /// key, `dim` each, then the zero rows the product is padded with): each by the RMS norm at `eps` times one plus the small tensor `q_norm` or `k_norm`
-/// (bf16 [dim]), held to +-1e4 and turned at the token's position by the attention's rotary (`theta`, its first `turned` pairs at exponents over
+/// (bf16 [dim]), held to +-1e4 and rounded to bf16, and turned in bf16 arithmetic at the token's position by the attention's rotary (`theta`, its first `turned` pairs at exponents over
 /// `freq_dim`; the pairs after them, the page's, not turned: every token of a prompt of text is in page 0); the query into Iq (fp32, `dim` a row), the key
-/// into ring `keys` (fp32: 2 `dim` bf16 values' room a token), and the summary of each block of `block` positions the call's rows close (its keys' mean
+/// into ring `keys` (its bf16 values in fp32: 2 `dim` bf16 values' room a token), and the summary of each block of `block` positions the call's rows close (its keys' mean
 /// weighed by the softmax of their products with the small tensor `cls`) into ring `sums`: `dim` fp32 a block, held in the rows of the block's last `span`
 /// positions (`kern::qwen4x::dash_span`), `dim` / `span` fp32 each, which one block of the sequence's pages holds.
 #[derive(Clone, Copy, Debug, PartialEq)]

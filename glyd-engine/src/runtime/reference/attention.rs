@@ -326,6 +326,17 @@ pub fn entmax15(x: &[f32]) -> Vec<f32> {
     z.iter().map(|&v| (v - tau).max(0.0) * (v - tau).max(0.0)).collect()
 }
 
+/// A token's router query or key of DASH (`kinds::Dash`) from its product `prod`, rounded where the family's reader rounds (vLLM's, whose router's
+/// tensors are the model's bf16): the product's values to bf16; their norm `n` with the weight `w`, in f32, held to +-`DASH_CLAMP` and rounded to bf16;
+/// and the rotary at `pos` in bf16 arithmetic (`rope::apply_bf16`: the cos and sin rounded to bf16, each product rounded and their sum rounded). What
+/// is made of the rows after (`dash_summary`, the scores, `entmax15`, the priors, their logs and the biases) is f32 and rounded nowhere.
+pub fn dash_router_row(n: &Norm, w: &[f32], r: &Rope, inv: &[f32], af: f32, prod: &[f32], pos: u32) -> Vec<f32> {
+    let x: Vec<f32> = prod.iter().map(|&v| bf16(v)).collect();
+    let mut y: Vec<f32> = norm(n, &x, Some(w), None).into_iter().map(|v| bf16(v.clamp(-DASH_CLAMP, DASH_CLAMP))).collect();
+    rope::apply_bf16(r, inv, af, &mut y, pos);
+    y
+}
+
 /// A block's summary of DASH's router (`kinds::Dash`): the weighted mean of its `keys` (each a token's normed and turned router key), the weights the
 /// softmax over them of (key . `cls`) / sqrt(dim) held to +-`DASH_CLAMP`, their sum held to 1e-6 at least. In f32.
 pub fn dash_summary(keys: &[&[f32]], cls: &[f32]) -> Vec<f32> {
@@ -781,7 +792,7 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
         _ => None,
     };
     // (DASH's router: its query and this token's key, each from its own product, normed by one plus a weight, held to the clamp and turned at this
-    // token's position by the attention's rotary; f32 throughout, whatever the attention's rounding)
+    // token's position by the attention's rotary; rounded as `dash_router_row` says, whatever the attention's rounding)
     let idash = match &a.indexer {
         Some(ix @ Indexer { form: IndexForm::Dash(d), .. }) => {
             let dim = ix.head_dim;
@@ -806,16 +817,12 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
                     r.dim
                 ));
             }
-            let (mut q, mut key) = (p.prod("index_q", h)?, p.prod("index_k", h)?);
+            let (q, key) = (p.prod("index_q", h)?, p.prod("index_k", h)?);
             if q.len() != dim || key.len() != dim {
                 return err(format!("attention: a DASH router's products of {} and {} values for one head of {dim}", q.len(), key.len()));
             }
-            for (x, role) in [(&mut q, "index_q_norm"), (&mut key, "index_k_norm")] {
-                let y = norm(&d.norm, x, Some(p.vec(role)?), None);
-                x.iter_mut().zip(y).for_each(|(h, y)| *h = y.clamp(-DASH_CLAMP, DASH_CLAMP));
-                rope::apply(r, inv, *af, x, pos);
-            }
-            c.ikey.push(key);
+            let q = dash_router_row(&d.norm, p.vec("index_q_norm")?, r, inv, *af, &q, pos);
+            c.ikey.push(dash_router_row(&d.norm, p.vec("index_k_norm")?, r, inv, *af, &key, pos));
             Some((ix, d, q, windowed))
         }
         _ => None,
@@ -1795,6 +1802,124 @@ mod tests {
         assert!(step(&a, &own, &mut c, &fill("attn.input", hidden, -1.0, 1.0), 0).unwrap_err().msg.contains("output gate"));
     }
 
+    /// The three points at which a router row is a bf16 value (`dash_router_row`), each by hand in one pair of channels at a rotary frequency of 1.
+    ///  - The normed value. The product (3, 4) has the mean square 12.5: normed, 0.848528 and 1.131371, which lie between bf16 values (steps of
+    ///    1/256 below 1, 1/128 above): 217/256 and 145/128. At position 0 nothing turns, so those are the row.
+    ///  - The product. 3.0075 is no bf16 value (steps of 1/64 from 2 to 4): it is read as 3, and the row is that of (3, 4). Normed as it is, its
+    ///    first value would be 0.849884, nearer 218/256.
+    ///  - The rotary, at position 1: cos 1 = 0.540302 is 138/256 and sin 1 = 0.841471 is 215/256. Of a = 217/256 and b = 145/128 the products are
+    ///    a cos = 0.456940, 234/512; b sin = 0.951385, 244/256; b cos = 0.610657, 156/256; a sin = 0.711899, 182/256. The row is their difference and
+    ///    their sum, -254/512 and 169/128, both bf16 values. With the products left unrounded the first would be -0.494445, which is -253/512.
+    ///  - The clamp before the rounding: a weight of 3e4 carries the first value past 1e4, which is held there and rounded: 9984 (steps of 64).
+    #[test]
+    fn a_dash_router_row_is_bf16_at_three_points_by_hand() {
+        use crate::runtime::kinds::{RopeScaling, RopeStyle};
+        let n = Norm::rms_plus_one(0.0);
+        let r = Rope { theta: 1e4, dim: 2, freqs: 1, freq_dim: 2, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None };
+        let row = |prod: [f32; 2], w: [f32; 2], pos: u32| dash_router_row(&n, &w, &r, &[1.0], 1.0, &prod, pos);
+        let (a, b) = (217.0 / 256.0, 145.0 / 128.0);
+        // (the normed value)
+        let plain = norm(&n, &[3.0, 4.0], Some(&[0.0, 0.0]), None);
+        assert!((plain[0] - 0.848_528).abs() < 1e-6 && (plain[1] - 1.131_371).abs() < 1e-6, "{plain:?}");
+        assert_eq!(row([3.0, 4.0], [0.0, 0.0], 0), vec![a, b]);
+        // (the product)
+        assert_eq!(bf16(3.0075), 3.0);
+        assert_eq!(row([3.0075, 4.0], [0.0, 0.0], 0), vec![a, b]);
+        assert_eq!(bf16(norm(&n, &[3.0075, 4.0], Some(&[0.0, 0.0]), None)[0]), 218.0 / 256.0);
+        // (the rotary: its table, each product, the sum)
+        let (c, s) = (138.0 / 256.0, 215.0 / 256.0);
+        assert_eq!((bf16(1f32.lcos()), bf16(1f32.lsin())), (c, s));
+        assert_eq!((bf16(a * c), bf16(b * s), bf16(b * c), bf16(a * s)), (234.0 / 512.0, 244.0 / 256.0, 156.0 / 256.0, 182.0 / 256.0));
+        assert_eq!(row([3.0, 4.0], [0.0, 0.0], 1), vec![-254.0 / 512.0, 169.0 / 128.0]);
+        assert_eq!(bf16(a * c - b * s), -253.0 / 512.0);
+        // (the clamp, then the rounding)
+        assert_eq!(row([3.0, 4.0], [3e4, 0.0], 0), vec![9984.0, b]);
+    }
+
+    /// A score at the edge of the entmax's support, and what the router's rounding does there (the row a record found on a release's own tensors:
+    /// benchmarks/gpu/rtx4080s-unlimited-ocr-2-2026-12-03). The query at position 163 of blocks of 32 under a local window of 4 blocks has two remote
+    /// blocks, 0 and 1, and reads both. The layer's scale is set so that the lesser block's z is -0.977: its prior is the square of
+    /// (sqrt(2 - z^2) + z) / 2 = 0.023, and the bias, half the log of the two priors' ratio, moves by about 1 / 0.023 for each unit of z.
+    ///
+    /// The rows are made four ways from the same synthetic products, the arithmetic of the GPU's kernel written out here (`kernel_row`): rounded at
+    /// no point (the reference before this rule), at the product alone (the kernel before it), at the three points (the kernel now), and by the
+    /// reference (`dash_router_row`). Each way's biases are the reference's own arithmetic on its rows (`dash_picks`).
+    ///  - Before: the two sides' z differ by a bf16 rounding's size and their biases by tens of times that, far more than any bound on a row's
+    ///    output forgives.
+    ///  - Now: the kernel's arithmetic and the reference's make the same rows, bit for bit, so the same z and the same biases.
+    #[test]
+    fn a_score_at_the_entmax_edge_reads_the_same_bias_on_both_sides() {
+        use crate::runtime::kinds::{RopeScaling, RopeStyle};
+        let (dim, block, pos, eps) = (128usize, 32usize, 163usize, 1e-6f32);
+        let r = Rope { theta: 1e4, dim, freqs: dim / 2 - 1, freq_dim: dim - 2, style: RopeStyle::Half, scaling: RopeScaling::None, mrope: None };
+        let n = Norm::rms_plus_one(eps);
+        let (wq, wk) = (fill("edge.wq", dim, -0.1, 0.1), fill("edge.wk", dim, -0.1, 0.1));
+        let cls = fill("edge.cls", dim, -1.0, 1.0);
+        let (qs, ks) = (fill("edge.q", dim, -3.0, 3.0), fill("edge.k", (pos + 1) * dim, -3.0, 3.0));
+        // (qx_ds_prep's arithmetic, a rounding at each of the three points where `at` says)
+        let kernel_row = |prod: &[f32], w: &[f32], t: usize, at: [bool; 3]| -> Vec<f32> {
+            let rd = |on: bool, v: f32| if on { bf16(v) } else { v };
+            let (inv, _) = rope::inv_freq_at(&r, t as u32 + 1);
+            let a: Vec<f32> = prod.iter().map(|&v| rd(at[0], v)).collect();
+            let s = 1.0 / (a.iter().map(|&v| v * v).sum::<f32>() / dim as f32 + eps).sqrt();
+            let nrm: Vec<f32> = a.iter().zip(w).map(|(&a, &w)| rd(at[1], (a * s * (1.0 + w)).clamp(-1e4, 1e4))).collect();
+            let half = dim / 2;
+            (0..dim)
+                .map(|i| {
+                    let k = i % half;
+                    if k >= inv.len() {
+                        return nrm[i];
+                    }
+                    let ang = t as f32 * inv[k];
+                    let (c, sv) = (rd(at[2], (ang as f64).lcos() as f32), rd(at[2], (ang as f64).lsin() as f32));
+                    let (mine, other) = (rd(at[2], nrm[i] * c), rd(at[2], nrm[if i < half { i + half } else { i - half }] * sv));
+                    rd(at[2], if i < half { mine - other } else { mine + other })
+                })
+                .collect()
+        };
+        let reference_row = |prod: &[f32], w: &[f32], t: usize| {
+            let (inv, af) = rope::inv_freq_at(&r, t as u32 + 1);
+            dash_router_row(&n, w, &r, &inv, af, prod, t as u32)
+        };
+        // (a way's rows, then the reference's router on them: the scores as the entmax takes them and the two blocks' biases)
+        let read = |scale: f32, row: &dyn Fn(&[f32], &[f32], usize) -> Vec<f32>| {
+            let (ix, d) = dash_ix(dim, block, 4, 12, 16, scale, 1e-4, 1.0);
+            let ikey: Vec<Vec<f32>> = (0..=pos).map(|t| row(&ks[t * dim..][..dim], &wk, t)).collect();
+            let c = KvCache { pos: (0..=pos as u32).collect(), ikey: ikey.clone(), ..Default::default() };
+            let got = dash_picks(&ix, &d, &cls, &c, &row(&qs, &wq, pos), pos as u32, None).unwrap();
+            assert_eq!(got.blocks.iter().map(|b| b.0).collect::<Vec<_>>(), vec![0, 1], "both remote blocks are read");
+            let z = (got.scores[0].1 - got.scores[1].1) / 2.0;
+            (z, got.blocks[0].2, got.blocks[1].2, ikey)
+        };
+        // (the scale that puts the lesser block's z at -0.977 on the reference's rows; block 0 is the lesser where the unit z is negative)
+        let (unit, ..) = read(1.0, &reference_row);
+        let scale = 0.977 / unit.abs();
+        let lesser = |z: f32, b0: f32, b1: f32| if unit < 0.0 { (z, b0, b1) } else { (-z, b1, b0) };
+        let way = |at: [bool; 3]| {
+            let (z, b0, b1, keys) = read(scale, &|p: &[f32], w: &[f32], t: usize| kernel_row(p, w, t, at));
+            (lesser(z, b0, b1), keys)
+        };
+        let ((zr, lo, hi), keys_ref) = {
+            let (z, b0, b1, keys) = read(scale, &reference_row);
+            (lesser(z, b0, b1), keys)
+        };
+        assert!((zr + 0.977).abs() < 1e-4 && lo < -3.0 && (lo + hi).abs() < 1e-5, "the reference: z {zr}, biases {lo} and {hi}");
+        // (the slope there: half the log of the priors' ratio, by the edge's formula)
+        let edge = ((2.0 - zr * zr).sqrt() + zr) / 2.0;
+        assert!((edge - 0.023).abs() < 1e-3 && (lo - (edge / (edge - zr)).ln()).abs() < 1e-3, "the edge {edge}, the bias {lo}");
+        // (before: f32 rows against rows of bf16 products)
+        let (((z_f32, lo_f32, _), _), ((z_prod, lo_prod, _), _)) = (way([false; 3]), way([true, false, false]));
+        let (dz, db) = ((z_f32 - z_prod).abs(), (lo_f32 - lo_prod).abs());
+        assert!(dz < 2e-2 && db > 20.0 * dz && db > 2e-2, "before: z {z_f32} and {z_prod}, biases {lo_f32} and {lo_prod}");
+        // (rows rounded at the product alone against the reference's now: the two other points are of the same size)
+        assert!((lo_prod - lo).abs() > 20.0 * (z_prod - zr).abs() && z_prod != zr, "the product alone: z {z_prod} against {zr}");
+        // (now: the kernel's arithmetic makes the reference's rows)
+        let ((z_now, lo_now, hi_now), keys_now) = way([true; 3]);
+        assert_eq!(keys_now, keys_ref);
+        assert_eq!((z_now, lo_now, hi_now), (zr, lo, hi));
+        assert!(keys_ref.iter().flatten().all(|&v| v == bf16(v)));
+    }
+
     /// DASH's router's kind for the tests: blocks of `block` positions, `local` of them the window, `keep` remote blocks read of the `top_m` best.
     fn dash_ix(dim: usize, block: usize, local: usize, keep: usize, top_m: usize, scale: f32, floor: f32, sigma: f32) -> (Indexer, Dash) {
         use crate::runtime::kinds::PageAxis;
@@ -2045,10 +2170,8 @@ mod tests {
         assert_eq!((&c.k, &c.v, c.ikey.len()), (&all.k, &all.v, tokens));
         // (a token's router key, and a row's router query)
         let routed = |role: &str, t: usize| {
-            let mut v = norm(&d.norm, &p.prod(role, row(t)).unwrap(), p.opt(&format!("{role}_norm")), None);
             let (inv, af) = rope::inv_freq_at(&r, t as u32 + 1);
-            rope::apply(&r, &inv, af, &mut v, t as u32);
-            v
+            dash_router_row(&d.norm, p.vec(&format!("{role}_norm")).unwrap(), &r, &inv, af, &p.prod(role, row(t)).unwrap(), t as u32)
         };
         for t in 0..tokens {
             assert_eq!(c.ikey[t], routed("index_k", t), "token {t}'s router key");
