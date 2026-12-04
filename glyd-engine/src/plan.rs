@@ -903,7 +903,10 @@ pub enum Placement {
     Split(Vec<usize>),
     /// A mixture of experts' experts in the computer's memory, a cache of them on the GPU; `hit`: the share of expert reads the cache serves.
     /// `disk`: the bytes of experts the computer's memory does not hold, read from the packed directory as the router asks for them (0: none).
-    ExpertsInRam { gpu: usize, cache: u64, hit: f64, disk: u64 },
+    /// `copied`: an expert the GPU does not hold is copied to it as it is read, where the server on this machine will not have the CPU compute it
+    /// (`offload::CachePlan::copies`, the decision the server takes at the load: the computer's memory holds the experts and not the CPU's copies
+    /// besides).
+    ExpertsInRam { gpu: usize, cache: u64, hit: f64, disk: u64, copied: bool },
 }
 
 impl Placement {
@@ -994,8 +997,8 @@ impl Candidate {
         let placement = match &self.placement {
             Some(Placement::Gpu(i)) => serde_json::json!({"kind": "gpu", "gpus": [i]}),
             Some(Placement::Split(g)) => serde_json::json!({"kind": "split", "gpus": g}),
-            Some(Placement::ExpertsInRam { gpu, cache, hit, disk }) => {
-                serde_json::json!({"kind": "experts_in_ram", "gpus": [gpu], "cache_bytes": cache, "hit_rate": hit, "disk_bytes": disk})
+            Some(Placement::ExpertsInRam { gpu, cache, hit, disk, copied }) => {
+                serde_json::json!({"kind": "experts_in_ram", "gpus": [gpu], "cache_bytes": cache, "hit_rate": hit, "disk_bytes": disk, "misses": if *copied { "copied" } else { "computed" }})
             }
             None => serde_json::Value::Null,
         };
@@ -1437,6 +1440,15 @@ pub fn score_classes(records: &[serde_json::Value]) -> Vec<(String, Vec<f64>, Ve
 /// The share of expert reads a cache holding a share `f` of the experts serves at one row, f^HIT_EXPONENT: experts are used unevenly and a sequence uses its own again (Ibis: 70-76% at about a quarter;
 /// the routing record benchmarks/moe-skew-2026-10-09's decode traces' least-recently-used places: 61, 73 and 80% at 17, 32 and 46%, where this says 67, 77 and 84: offload.rs's test). A router that chooses uniformly (a random model's) is 1.
 pub const HIT_EXPONENT: f64 = 0.23;
+/// The exponents two records of a release's own reads measured, the least share and the most: 0.29 (benchmarks/moe-skew-2026-10-09's decode traces:
+/// 61, 73 and 80% at 17, 32 and 46% of the experts) and 0.26 (Nemotron 3.5 Bolt served on an RTX 4080 SUPER, 2026-12-04: 56.1% of 1,026,656 reads at 54
+/// places of 496 a layer, 56.5% of 999,527 at 56). `HIT_EXPONENT` says more than both; `fit` gives this range where the misses are copied in, whose
+/// count is the speed.
+pub const HIT_MEASURED: (f64, f64) = (0.29, 0.26);
+/// Why `fit` gives no speed for a level whose experts the GPU does not hold are copied to it as they are read (`Placement::ExpertsInRam::copied`):
+/// the planner's figures are the computing host's. Nemotron 3.5 Bolt on an RTX 4080 SUPER (2026-12-04) made 21 to 40 tokens a second at wren and
+/// linnet, 1.08 and 1.31 MiB copied an expert read, where those figures said 60 and 55.
+pub const COPIED_UNMODELLED: &str = "the experts the GPU does not hold are copied to it from the computer's memory as they are read, a cost the planner's figures do not hold (they are a CPU's that computes them)";
 /// How fast the reuse of the places between steps goes as a step's rows' distinct experts fill them (`step_hit`), fitted to the same record's decode traces at 4 to 20 rows (offload.rs's test).
 const ROWS_DECAY: f64 = 0.55;
 
@@ -1778,7 +1790,12 @@ pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
                 // (the misses the memory does not hold, at the disk's rate: the experts uniformly over the tiers)
                 let disk_t = active * (1.0 - hit) * (disk / experts) / (DISK_GBS * GB);
                 let t = gpu_t.max(cpu_t + disk_t) + SYNC_PER_MOE_LAYER * sh.moe_layers as f64;
-                options.push(option(Some(Placement::ExpertsInRam { gpu: main, cache: cache as u64, hit, disk: disk as u64 }), ctx, gain / t, None));
+                options.push(option(
+                    Some(Placement::ExpertsInRam { gpu: main, cache: cache as u64, hit, disk: disk as u64, copied: false }),
+                    ctx,
+                    gain / t,
+                    None,
+                ));
                 continue;
             }
         }
@@ -2255,6 +2272,8 @@ pub struct Step {
     pub kind: StepKind,
     pub what: String,
     pub cost_pct: f64,
+    /// The cost is not known: experts copied to the GPU as they are read (`COPIED_UNMODELLED`); `cost_pct` is then the computing host's and is not said.
+    pub unpriced: bool,
     /// Asked about: a cost over `CONFIRM_COST_PCT` of the speed; experts in the computer's memory that are copied to the GPU as they are read (the
     /// planner's cost is the computing host's); or any lower level (a step only where no level was named).
     pub confirm: bool,
@@ -2310,7 +2329,7 @@ impl Ladder {
                     StepKind::DenseInRam => "dense_in_ram",
                     StepKind::LowerLevel => "lower_level",
                 },
-                "what": s.what, "cost_percent": (s.cost_pct * 10.0).round() / 10.0, "confirm": s.confirm,
+                "what": s.what, "cost_percent": if s.unpriced { serde_json::Value::Null } else { serde_json::json!((s.cost_pct * 10.0).round() / 10.0) }, "confirm": s.confirm,
             })).collect::<Vec<_>>(),
             "refusal": self.refusal.as_ref().map(|r| r.what.clone()),
             "unavailable": UNAVAILABLE,
@@ -2349,7 +2368,9 @@ impl Ladder {
     pub fn text(&self) -> String {
         let mut s = String::new();
         for (i, st) in self.steps.iter().enumerate() {
-            let cost = if st.cost_pct > 0.5 {
+            let cost = if st.unpriced {
+                "slower, by how much is not estimated until it has run here: they are copied to the GPU as they are read".to_string()
+            } else if st.cost_pct > 0.5 {
                 format!("about {:.0}% slower", st.cost_pct)
             } else if st.cost_pct < -0.5 {
                 format!("about {:.0}% faster", -st.cost_pct)
@@ -2417,6 +2438,7 @@ pub fn ladder(
                         kind: StepKind::ShorterContext,
                         what: format!("shorter context: {} tokens where {} were wanted", lp.context, want_ctx),
                         cost_pct: 0.0,
+                        unpriced: false,
                         confirm: false,
                     });
                 }
@@ -2430,6 +2452,7 @@ pub fn ladder(
                 let in_memory = lp.experts.is_some() || lp.spread.as_ref().is_some_and(|s| s.host_bytes > 0);
                 if in_memory && level != "hummingbird" && !m.devices.is_empty() {
                     let (ideal, got) = (ideal_speed(sh, m, main, level, fam), speed_of(sh, m, main, &all_on_gpu));
+                    let copied = lp.experts.as_ref().is_some_and(|c| c.copies(Some(m.ram_free)));
                     let cost = if ideal > 0.0 { (1.0 - got / ideal) * 100.0 } else { 0.0 };
                     steps.push(Step {
                         kind: StepKind::ExpertsInRam,
@@ -2438,9 +2461,10 @@ pub fn ladder(
                             crate::ui::gib(lp.ram_bytes() + lp.disk_bytes())
                         ),
                         cost_pct: cost,
+                        unpriced: copied,
                         // (and where the experts the GPU does not hold are copied in, not computed by the CPU: the cost above is the planner's model
                         // of the computing host, which a copying one does not keep to, so it is no ground to take the step unasked)
-                        confirm: cost > CONFIRM_COST_PCT || lp.experts.as_ref().is_some_and(|c| c.copies(Some(m.ram_free))),
+                        confirm: cost > CONFIRM_COST_PCT || copied,
                     });
                 }
                 if let Some((layers, bytes)) = dense.filter(|_| !m.devices.is_empty()) {
@@ -2453,6 +2477,7 @@ pub fn ladder(
                             crate::ui::gib(bytes)
                         ),
                         cost_pct: cost,
+                        unpriced: false,
                         confirm: cost > CONFIRM_COST_PCT,
                     });
                 }
@@ -2464,6 +2489,7 @@ pub fn ladder(
                             "lower level: {level} where {asked} does not load (no level was named: the first that loads, smaller weights, not lossless)"
                         ),
                         cost_pct: if before > 0.0 { (1.0 - after / before) * 100.0 } else { 0.0 },
+                        unpriced: false,
                         confirm: true,
                     });
                 }
@@ -2484,6 +2510,7 @@ fn candidate_of(lp: LoadPlan, sh: &Shape, m: &Machine, main: usize, positions: f
             cache: sp.gpu_bytes,
             hit: (sp.places.iter().min().copied().unwrap_or(0) as f64 / sp.experts_per_layer.max(1) as f64).min(1.0).powf(HIT_EXPONENT),
             disk: lp.disk_bytes(),
+            copied: false,
         },
         (Some(sp), _) if sp.devices.len() > 1 => Placement::Split(sp.devices.iter().map(|&d| d as usize).collect()),
         (Some(sp), _) => Placement::Gpu(sp.devices.first().map_or(main, |&d| d as usize)),
@@ -2493,6 +2520,7 @@ fn candidate_of(lp: LoadPlan, sh: &Shape, m: &Machine, main: usize, positions: f
             cache: c.gpu_bytes(),
             hit: (c.slots as f64 / c.experts.max(1) as f64).min(1.0).powf(HIT_EXPONENT),
             disk: lp.disk_bytes(),
+            copied: c.copies(Some(m.ram_free)),
         },
     };
     let in_vram = matches!(placement, Placement::Gpu(_) | Placement::Split(_));
@@ -2711,7 +2739,8 @@ fn watch_of(root: &std::path::Path, model: &str, plan: &LoadPlan, sh: Shape, m: 
     let in_vram = plan.experts.is_none() && plan.spread.as_ref().is_none_or(|s| s.host_bytes == 0 && s.dense == 0);
     let prefill = if in_vram { prefill_of(&sh, &m.devices[main]) } else { None };
     let lp = plan.clone();
-    let unmodelled = sh.unmodelled.is_some();
+    // (and a plan whose missed experts are copied in, `COPIED_UNMODELLED`: its runs are its own, not what another model on this GPU is predicted with)
+    let unmodelled = sh.unmodelled.is_some() || plan.experts.as_ref().is_some_and(|c| c.copies(Some(m.ram_free)));
     Some(Watch {
         file: memo_file(root, model, plan.level, &plan.gpu),
         decode: Box::new(move |positions| speed_at(&sh, &m, main, &lp, positions)),
@@ -2816,6 +2845,16 @@ fn where_(p: &Placement, m: &Machine) -> String {
     match p {
         Placement::Gpu(i) => format!("GPU {i} ({})", m.devices[*i].name),
         Placement::Split(g) => format!("split over GPUs {}", g.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")),
+        // (copied in, not computed: the share as the two records of a release's reads measured it, `HIT_MEASURED`)
+        Placement::ExpertsInRam { cache, hit, copied: true, .. } => {
+            let (lo, hi) = (hit.powf(HIT_MEASURED.0 / HIT_EXPONENT), hit.powf(HIT_MEASURED.1 / HIT_EXPONENT));
+            format!(
+                "experts in RAM, a {} cache on the GPU (about {:.0}% to {:.0}% of expert reads), the rest copied to the GPU as they are read (the computer's memory holds the experts and not the copies the CPU would compute them from)",
+                gb(*cache),
+                lo * 100.0,
+                hi * 100.0
+            )
+        }
         Placement::ExpertsInRam { cache, hit, disk: 0, .. } => {
             format!("experts in RAM, a {} cache on the GPU (~{:.0}% of expert reads), the CPU computes the rest", gb(*cache), hit * 100.0)
         }
@@ -3171,6 +3210,12 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     if let Some(why) = sh.unmodelled {
         for o in p.options.iter_mut().chain(p.chosen.as_mut()).filter(|o| !ran.contains(&o.level)) {
             o.unmodelled = Some(why);
+        }
+    }
+    // (and a level whose experts are copied in, not computed by the CPU: no speed until it has run here, `COPIED_UNMODELLED`)
+    for o in p.options.iter_mut().chain(p.chosen.as_mut()).filter(|o| !ran.contains(&o.level) && o.unmodelled.is_none()) {
+        if matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. })) {
+            o.unmodelled = Some(COPIED_UNMODELLED);
         }
     }
     // (the machine's refusal first: `run` checks the GPU before it sizes anything)
@@ -12530,6 +12575,65 @@ mod tests {
         assert_eq!(l.plan.as_ref().map(|p| p.level), Some("wren"));
         assert!(l.steps.iter().any(|s| s.kind == StepKind::LowerLevel && s.confirm) && l.needs_confirmation(), "{}", l.text());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// `fit` says the policy the server takes for the experts the GPU does not hold, by the server's own decision (`CachePlan::copies`), and gives no
+    /// speed where they are copied. Nemotron 3.5 Bolt's release (its recorded header) on the 16 GB preset, 56 GiB of memory free: at linnet and wren the
+    /// memory holds the experts (42.4 and 34.7 GiB) and not the CPU's copies besides, the server copies every miss, and `fit` says so: the placement's
+    /// words, a range for the share of reads the cache serves, "no estimate" for the speed with the reason, null in the JSON; v0.36.0 said "the CPU
+    /// computes the rest" and ~55 and ~60 tokens a second where 21 to 40 were measured. A model whose host half fits (Nemotron 3 Super's fixture on
+    /// the same preset) keeps its words and its speed: there the CPU computes.
+    #[test]
+    fn fit_says_copied_where_the_server_copies_and_gives_no_speed_for_it() {
+        let name = "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16";
+        let (config, table) = recorded_release(name);
+        let dir = model_dir("bolt-copied", name, &config);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let model = dir.to_str().unwrap();
+        for level in ["linnet", "wren"] {
+            let f = planned(&args(&["fit", &format!("{model}:{level}"), "--users", "1", "--ctx", "4096", "--no-draft", "--machine", "rtx4080s"])).unwrap();
+            let c = f.plan.chosen.as_ref().unwrap_or_else(|| panic!("{level}: {:?}", f.refusal));
+            let k = c.load.as_ref().and_then(|l| l.experts.as_ref()).expect("a cache");
+            // (the server's decision at the load, on this machine's memory)
+            assert!(k.copies(Some(f.machine.ram_free)) && !k.host_half_fits(Some(f.machine.ram_free), HOST_MARGIN), "{level}");
+            assert!(matches!(c.placement, Some(Placement::ExpertsInRam { copied: true, .. })), "{level}: {:?}", c.placement);
+            assert_eq!(c.unmodelled, Some(COPIED_UNMODELLED), "{level}");
+            let t = text(&f.model, &f.shape, &f.machine, &f.plan);
+            assert!(t.contains("the rest copied to the GPU as they are read") && !t.contains("the CPU computes the rest"), "{t}");
+            assert!(
+                t.contains("no speed estimate") && t.contains("speeds: no estimate: the experts the GPU does not hold are copied") && !t.contains("tokens/s"),
+                "{t}"
+            );
+            // (the share of reads the cache serves: the measured range, which holds the 56% the record measured at 54 and 56 places and is under the
+            // one figure v0.36.0 gave)
+            let Some(Placement::ExpertsInRam { hit, .. }) = c.placement else { unreachable!() };
+            let (lo, hi) = (hit.powf(HIT_MEASURED.0 / HIT_EXPONENT), hit.powf(HIT_MEASURED.1 / HIT_EXPONENT));
+            assert!(lo < hi && hi < hit && t.contains(&format!("(about {:.0}% to {:.0}% of expert reads)", lo * 100.0, hi * 100.0)), "{lo} {hi} {hit}: {t}");
+            let j: serde_json::Value = serde_json::from_str(&c.json(&f.model, &f.machine)).unwrap();
+            assert!(j["tokens_per_second"].is_null() && j["prediction_basis"].as_str().is_some_and(|b| b.starts_with("no estimate: ")), "{j}");
+            // (the ladder's step: asked first, its cost not said)
+            let l = f.ladder.as_ref().expect("a ladder");
+            let st = l.steps.iter().find(|s| s.kind == StepKind::ExpertsInRam).expect("the step");
+            assert!(st.unpriced && st.confirm && l.text().contains("slower, by how much is not estimated until it has run here"), "{}", l.text());
+            assert!(l.json()["steps"].as_array().unwrap().iter().any(|s| s["kind"] == "experts_in_ram" && s["cost_percent"].is_null()));
+        }
+        // (56.0% and 56.5% of the reads were found at 54 and 56 places of 496: inside the range `fit` gives for them)
+        for (places, measured) in [(54.0f64, 0.561), (56.0, 0.565)] {
+            let f = places / 496.0;
+            assert!(f.powf(HIT_MEASURED.0) < measured && measured < f.powf(HIT_MEASURED.1) + 0.005 && f.powf(HIT_EXPONENT) > measured + 0.03, "{places}");
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        // (the CPU computes where the memory holds its copies too)
+        let nh = model_dir("nh-computed", "Nemotron-H", &fixture("nemotron_h_config.json"));
+        let f = planned(&args(&["fit", &format!("{}:linnet", nh.to_str().unwrap()), "--machine", "rtx4080s"])).unwrap();
+        if let Some(c) = f.plan.chosen.as_ref().filter(|c| matches!(c.placement, Some(Placement::ExpertsInRam { .. }))) {
+            let k = c.load.as_ref().and_then(|l| l.experts.as_ref()).expect("a cache");
+            let copied = k.copies(Some(f.machine.ram_free));
+            assert!(matches!(c.placement, Some(Placement::ExpertsInRam { copied: x, .. }) if x == copied));
+            assert_eq!(c.unmodelled.is_some(), copied);
+            assert_eq!(text(&f.model, &f.shape, &f.machine, &f.plan).contains("the CPU computes the rest"), !copied);
+        }
+        let _ = std::fs::remove_dir_all(nh.parent().unwrap());
     }
 
     /// A snapshot of the planner's own plans (tests/fixtures/plans_p2a.json): each family's fixture, on every preset, at every level this build has, alone and
