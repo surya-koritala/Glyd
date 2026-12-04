@@ -625,15 +625,19 @@ impl IndexForm {
 /// Where an attention rounds to bf16 inside: the arithmetic of the implementation a family's engine follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttnRounding {
-    /// Everything in f32 (transformers in float32).
+    /// Everything in f32 (transformers in float32: the fixtures of `tests/runtime`, `ModelDesc::f32_arithmetic`). No builder names it: no family's
+    /// release is served in f32.
     F32,
     /// FlashAttention's: each product's output, the normed and rotated queries and keys and the values bf16 (as a bf16 cache holds them),
     /// the scores and their softmax f32, the probabilities rounded to bf16 before they weigh the values, the output rounded, and again after
-    /// its norm and its gate (vLLM's; the Qwen3.5 layout, Nemotron-H).
+    /// its norm and its gate; a rotary's cos and sin f32. The families with no rotary name it (Inkling, Inkling 2, the Nemotron-H layout): with
+    /// none it is `FlashTable`'s function.
     Flash,
-    /// `Flash` with the rotary's cos and sin bf16 values, as the family's readers in bf16 hold them (transformers' `cos.to(dtype)`, vLLM's
-    /// `cos_sin_cache` in the activations' type) and as the executor's table does: each product and their sum f32, the turned query or key
-    /// rounded once (Granite).
+    /// `Flash` with the rotary's cos and sin bf16 values, as the family's readers in bf16 hold them (transformers' `cos.to(dtype)`, vLLM's and
+    /// SGLang's `cos_sin_cache` in the activations' type) and as the executor's table does: each product and their sum f32, the turned query or
+    /// key rounded once. Every family with a rotary whose readers run FlashAttention or SDPA in bf16 names it: Granite's release was the first
+    /// held to it on its own tensors (the f32 function put five of its attention blocks past the layer check's bound), and a builder that names
+    /// less than its readers round hides a release's real fault behind the rounding's difference.
     FlashTable,
     /// transformers' eager attention in bf16: as `Flash`, the rope in bf16 arithmetic (cos and sin bf16, each product and their sum
     /// rounded), and each score the bf16 of its dot product, times the scale and rounded again (and so through a soft-cap) (Gemma 4).
