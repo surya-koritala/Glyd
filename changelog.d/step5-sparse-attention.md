@@ -3,8 +3,8 @@
   full layer's indexer runs: its queries by their RMS norm and a token's key by its LayerNorm, the first channels of each turned by a rotary of the
   layer's theta over those channels alone; a closed region of positions one key, its tokens' keys weighed a channel by the softmax of their gates;
   each key-value head's group of index heads keeping the best closed regions by their weighted scores (equal scores the earlier region) and the
-  query's own; and the attention reads the masks of the regions kept, as it reads the block-max indexer's. In fp32 from the index product's bf16
-  values, as the CPU reference of the kind computes it. Three new kernels (the queries, keys and gates; a region's summary; the pick); the attention
+  query's own; and the attention reads the masks of the regions kept, as it reads the block-max indexer's. With the release's roundings (bf16 values, a
+  region's summary and a scored query in FP8, the scores fp32: a later entry), as the CPU reference of the kind computes it. Three new kernels (the queries, keys and gates; a region's summary; the pick); the attention
   kernels are unchanged.
 - The context cap is lifted: `glyd fit` and `run` plan Step-5-Preview at its own longest context (1,048,576 tokens), and the note that it ran up to
   4,104 is gone. A token's key and gate and a region's summary are held beside a full layer's keys and values and are counted: 1,664 bytes a token a

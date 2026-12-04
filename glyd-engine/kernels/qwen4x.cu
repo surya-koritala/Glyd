@@ -618,14 +618,48 @@ extern "C" __global__ void __launch_bounds__(256) qx_ix_max(const bf16* iq, cons
 }
 
 // ---- the indexer over closed regions (`IndexForm::Regions`, Step5's sparse attention) ------------------------------------------------------------------------------
-// In fp32 from the products' bf16 values, as the CPU reference of the kind computes it (no rounding between its operations, each product and sum its own: no
-// fused multiply-add). A token's row of the ring tk: its key, ID fp32, then its gate, ID bf16 (6 ID bytes).
-//
+// With the release's roundings, as the CPU reference of the kind computes it (`runtime::kinds::IndexForm::Regions`): the products, the norms' weights, each normed
+// value, the rotary's cos and sin and each turned value bf16; a region's summary rounded to bf16 and that to E4M3; a query scored as its E4M3 value; the arithmetic
+// between them fp32, each product and sum its own (no fused multiply-add). A token's row of the ring tk: its key, ID fp32 (bf16 values), then its gate, ID bf16
+// (6 ID bytes).
+
+// A value as the E4M3 value nearest it (the OCP FP8 format, no scale), a tie to the one whose last fraction bit is 0: 448 and more in size is 448, the values below
+// 2^-6 are 2^-9 apart (2^-10 or less in size is 0), the sign is kept and a NaN stays one (glyd-gpu src/fp8.rs `to_e4m3`, the same value).
+__device__ __forceinline__ float qx_e4m3(float x) {
+    const float a = fabsf(x);
+    if (a != a) return x;
+    float r;
+    if (a >= 448.f) {
+        r = 448.f;
+    } else if (a < 0.015625f) {
+        r = rintf(a * 512.f) * 0.001953125f;
+    } else {
+        const unsigned b = __float_as_uint(a);
+        r = __uint_as_float((b + 0x7FFFFu + ((b >> 20) & 1u)) & 0xFFF00000u);
+    }
+    return copysignf(r, x);
+}
+
+// The largest of v over the block's threads (a multiple of 32, 1024 at most), the same on every thread.
+__device__ float qx_block_max(float v) {
+    __shared__ float sh[32];
+    __syncthreads();
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float t = -INFINITY;
+    for (int w = 0; w < (int)(blockDim.x >> 5); w++) t = fmaxf(t, sh[w]);
+    return t;
+}
+
 // The indexer's rows x [n, xs]: IH query heads of ID, the token's key (ID), its gate (ID), a weight an index head (IH). Each query head by the RMS norm at eps_q
-// times its weight wq [ID] (1 + wq where `plus`), the key by the LayerNorm of wk and bk [ID] at eps_k (the mean and the biased variance of its ID values); the
-// first R channels of each then turned at the row's position p, pair k (channels k and k + R / 2) by the angle p theta^(-2k / R) (the frequency in fp64, rounded;
-// the angle fp32; its cos and sin in fp64, rounded). The queries into iq [n, IH ID] fp32; the key and the gate into the row of position p of tk (through the row's
-// block table, ml_row_tab). A row at a negative position (a graph's padding row) turns nothing and writes no key. Block (row, head; head IH the key), ID threads.
+// times its weight wq [ID] (1 + wq where `plus`), the key by the LayerNorm of wk and bk [ID] at eps_k (the mean of its ID values, the variance their mean square less
+// the mean's square), each normed value rounded to bf16; the first R channels of each then turned at the row's position p, pair k (channels k and k + R / 2) by the
+// angle p theta^(-2k / R) (the frequency in fp64, rounded; the angle fp32; its cos and sin in fp64, rounded to fp32 and then to bf16), the turned value rounded to
+// bf16. The queries as their E4M3 values (qx_e4m3: what they are scored as) into iq [n, IH ID] fp32; the key and the gate into the row of position p of tk (through
+// the row's block table, ml_row_tab). A row at a negative position (a graph's padding row) turns nothing and writes no key. Block (row, head; head IH the key), ID
+// threads.
 extern "C" __global__ void qx_rg_prep(const bf16* x, int xs, const bf16* wq, const bf16* wk, const bf16* bk, double theta, int R, const int* pos, float* iq, unsigned char* tk, const int* ttab,
                                       long long tts, int IH, int ID, float eps_q, float eps_k, int plus) {
     const int t = blockIdx.x, hh = blockIdx.y, i = threadIdx.x, p = pos[t];
@@ -634,22 +668,22 @@ extern "C" __global__ void qx_rg_prep(const bf16* x, int xs, const bf16* wq, con
     const float a = b2f(r[(size_t)hh * ID + i]);
     if (hh < IH) {
         const float s = 1.f / sqrtf(block_sum(__fmul_rn(a, a)) / (float)ID + eps_q);
-        nrm[i] = __fmul_rn(__fmul_rn(a, s), plus ? 1.f + b2f(wq[i]) : b2f(wq[i]));
+        nrm[i] = qx_r(__fmul_rn(__fmul_rn(a, s), plus ? 1.f + b2f(wq[i]) : b2f(wq[i])));
     } else {
-        const float mu = block_sum(a) / (float)ID, d = a - mu;
-        const float s = 1.f / sqrtf(block_sum(__fmul_rn(d, d)) / (float)ID + eps_k);
-        nrm[i] = __fadd_rn(__fmul_rn(__fmul_rn(d, s), b2f(wk[i])), b2f(bk[i]));
+        const float mu = block_sum(a) / (float)ID;
+        const float s = 1.f / sqrtf(__fsub_rn(block_sum(__fmul_rn(a, a)) / (float)ID, __fmul_rn(mu, mu)) + eps_k);
+        nrm[i] = qx_r(__fadd_rn(__fmul_rn(__fmul_rn(a - mu, s), b2f(wk[i])), b2f(bk[i])));
     }
     __syncthreads();
     float o = nrm[i];
     if (i < R && p >= 0) {
         const int half = R / 2, k = i < half ? i : i - half;
         const float inv = (float)(1.0 / pow(theta, (double)(2 * k) / (double)R)), ang = __fmul_rn((float)p, inv);
-        const float c = (float)cos((double)ang), sv = (float)sin((double)ang);
-        o = i < half ? __fsub_rn(__fmul_rn(nrm[i], c), __fmul_rn(nrm[i + half], sv)) : __fadd_rn(__fmul_rn(nrm[i], c), __fmul_rn(nrm[i - half], sv));
+        const float c = qx_r((float)cos((double)ang)), sv = qx_r((float)sin((double)ang));
+        o = qx_r(i < half ? __fsub_rn(__fmul_rn(nrm[i], c), __fmul_rn(nrm[i + half], sv)) : __fadd_rn(__fmul_rn(nrm[i], c), __fmul_rn(nrm[i - half], sv)));
     }
     if (hh < IH) {
-        iq[((size_t)t * IH + hh) * ID + i] = o;
+        iq[((size_t)t * IH + hh) * ID + i] = qx_e4m3(o);
         return;
     }
     if (p < 0) return;
@@ -659,8 +693,9 @@ extern "C" __global__ void qx_rg_prep(const bf16* x, int xs, const bf16* wq, con
 }
 
 // The summaries of the regions of B positions that the call's rows (at pos[0] .. pos[n-1], consecutive) close: region b's, a channel at a time, the sum of its B
-// tokens' keys weighed by the softmax over those tokens of their gates in that channel (each channel's gates shifted by its own largest; the tokens in the order of
-// their positions), into sm, ID fp32 a region: a ring of ID / B fp32 a position, region b's summary the rows of its B positions (B divides the 16 positions of a
+// tokens' keys weighed by the softmax over those tokens of their gates in that channel (every gate less the region's largest gate of any channel; the tokens in the
+// order of their positions; the weights' sum held to 1e-20 at least, and a channel with no weight left 0), rounded to bf16 and that to E4M3 (qx_e4m3), into sm, ID
+// fp32 a region: a ring of ID / B fp32 a position, region b's summary the rows of its B positions (B divides the 16 positions of a
 // block of the sequence's table, so a region's rows are in one block, the block its tokens' keys are written in: a sequence that shares another's first blocks has
 // the summaries of the regions closed in them). A block a region from pos[0] / B on (grid ceil(n / B) + 1); one whose last token is past the call's last row is
 // left to the call that closes it. ID threads. Grid y: a step's rows that decode, a sequence's each (n 1), as qx_ix_cmp's.
@@ -675,21 +710,22 @@ extern "C" __global__ void qx_rg_sum(const unsigned char* tk, const int* ttab, l
     const auto gate = [&](int j) { return b2f(reinterpret_cast<const bf16*>(row(j) + 4 * (size_t)ID)[i]); };
     float top = -INFINITY;
     for (int j = 0; j < B; j++) top = fmaxf(top, gate(j));
+    top = qx_block_max(top);
     float total = 0.f, sum = 0.f;
     for (int j = 0; j < B; j++) {
         const float e = expf(gate(j) - top);
         total = __fadd_rn(total, e);
         sum = __fadd_rn(sum, __fmul_rn(e, reinterpret_cast<const float*>(row(j))[i]));
     }
-    sm[ml_place(stab, B * b) * (size_t)(ID / B) + i] = sum / total;
+    sm[ml_place(stab, B * b) * (size_t)(ID / B) + i] = qx_e4m3(qx_r(total > 0.f ? sum / fmaxf(total, 1e-20f) : 0.f));
 }
 
 // The regions indexer's pick: for row t at position p = pos[t] and key-value head g, which regions of B positions the head's queries attend to, as the mask of a
 // bit a region that qx_ix_max writes, m [n, G, W] words, which the attention kind's warp kernels read (attn.cu at_kept). The regions closed before the row's own
 // are 0 .. p / B - 1. While they number no more than K every one is kept. Else region b's score is the sum over the head's `per` index heads h (g per .. g per +
-// per - 1) of (w_h per^-0.5) relu(q_h . summary_b): iq [n, G per ID] fp32 the normed and turned queries qx_rg_prep made, w the heads' weights (bf16, row t's at
-// w + t ws), sm the summaries qx_rg_sum made, region b's at the rows of its positions (through the row's block table where it has one); a dot product summed in the channels' order, the
-// heads in theirs. The K best are kept: K rounds, each taking the largest score left, the earlier region of equal ones. The row's own region is kept whatever it
+// per - 1) of (w_h per^-0.5) relu(q_h . summary_b): iq [n, G per ID] fp32 the queries qx_rg_prep made (E4M3 values), w the heads' weights (bf16, row t's at
+// w + t ws), sm the summaries qx_rg_sum made (E4M3 values), region b's at the rows of its positions (through the row's block table where it has one); a dot product
+// in fp32, summed in the channels' order, the heads in theirs. The K best are kept: K rounds, each taking the largest score left, the earlier region of equal ones. The row's own region is kept whatever it
 // would score. sc [n, G, NB] fp32 is the scores' room (a taken region's score is then -inf). Block (row, head), 256 threads, as qx_ix_max. A padding row (a
 // negative position), and a row whose regions are more than NB or than the mask's bits (neither is launched: the host refuses a context past the room), keep
 // nothing.

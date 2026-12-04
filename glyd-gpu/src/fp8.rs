@@ -32,6 +32,33 @@ pub static E4M3: [f32; 256] = {
     t
 };
 
+/// The E4M3 byte of an f32: the value of the format nearest it, a tie to the one whose last fraction bit is 0, held to the format's largest (448, bytes 0x7E and 0xFE: everything of that size or
+/// more, an infinity among them), as the GPU's own saturating conversion makes it (PTX `cvt.rn.satfinite.e4m3x2.f32`). Below 2^-6 the values are
+/// 2^-9 apart: a size of 2^-10 or less is zero. The sign is kept, a zero's too. A NaN is the format's NaN of its sign (0x7F, 0xFF).
+pub fn to_e4m3(x: f32) -> u8 {
+    let sign = ((x.to_bits() >> 31) as u8) << 7;
+    let a = x.abs();
+    if a.is_nan() {
+        return 0x7F | sign;
+    }
+    if a >= 448.0 {
+        return 0x7E | sign;
+    }
+    if a < f32::from_bits(0x3C80_0000) {
+        // (below 2^-6: a count of 2^-9, at most 8, which is the byte of 2^-6 itself)
+        return (a * 512.0).round_ties_even() as u8 | sign;
+    }
+    // (to three bits of fraction: half a step less one is added, and one more where the bit kept last is odd)
+    let b = a.to_bits();
+    let r = b + 0x7_FFFF + ((b >> 20) & 1);
+    (((r >> 23) - 120) << 3 | ((r >> 20) & 7)) as u8 | sign
+}
+
+/// An f32 rounded to E4M3 (`to_e4m3`), as an f32.
+pub fn round_e4m3(x: f32) -> f32 {
+    E4M3[to_e4m3(x) as usize]
+}
+
 /// An E8M0 scale's value (a byte that is a biased exponent alone, the OCP MX formats' scale): 2^(b - 127), 2^-127 for 0 (an f32 subnormal), and NaN for
 /// 255.
 pub fn e8m0(b: u8) -> f32 {
@@ -198,6 +225,40 @@ mod tests {
         // 254 finite bytes: 126 values of each sign and the two zeros; the codes run up with the values
         assert_eq!(E4M3.iter().filter(|v| v.is_finite()).count(), 254);
         assert!(E4M3[..0x7F].windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// `to_e4m3` against the table: every byte's value is its own byte; between two neighbours of the format a value below their middle is the lower, above it the upper, and the middle itself the
+    /// one whose last bit is 0 (the middles are f32s: the format's values have four significant bits). By hand: 1.0625 is halfway from 1 (0x38) to 1.125 (0x39) and goes to 1, 1.1875 halfway
+    /// from 1.125 to 1.25 (0x3A) and goes to 1.25; 448 and all past it, an infinity too, are 448; 2^-10 is halfway from 0 to the smallest value and is 0, just over it the smallest, and
+    /// 3 * 2^-10 is halfway from 2^-9 to 2^-8 and goes to 2^-8; 7.5 * 2^-9 is halfway from the largest subnormal to 2^-6 (0x08, even) and goes up. Signs are kept, zero's too.
+    #[test]
+    fn an_f32_rounds_to_the_nearest_e4m3_ties_to_even() {
+        for b in (0..=255u8).filter(|b| b & 0x7F != 0x7F) {
+            assert_eq!(to_e4m3(E4M3[b as usize]), b, "byte {b:#04x}");
+        }
+        for lo in 0..0x7Eu8 {
+            let (a, z) = (E4M3[lo as usize], E4M3[lo as usize + 1]);
+            let mid = (a + z) / 2.0;
+            assert_eq!(mid as f64, (a as f64 + z as f64) / 2.0);
+            let (below, above) = (f32::from_bits(mid.to_bits() - 1), f32::from_bits(mid.to_bits() + 1));
+            let even = if lo & 1 == 0 { lo } else { lo + 1 };
+            assert_eq!((to_e4m3(below), to_e4m3(mid), to_e4m3(above)), (lo, even, lo + 1), "between {a} and {z}");
+            assert_eq!((to_e4m3(-below), to_e4m3(-mid), to_e4m3(-above)), (lo | 0x80, even | 0x80, (lo + 1) | 0x80), "between -{a} and -{z}");
+        }
+        assert_eq!((round_e4m3(1.0625), round_e4m3(1.1875), round_e4m3(-1.0625), round_e4m3(1.0626)), (1.0, 1.25, -1.0, 1.125));
+        assert_eq!(
+            (round_e4m3(448.0), round_e4m3(463.9), round_e4m3(464.0), round_e4m3(480.0), round_e4m3(1e30), round_e4m3(f32::INFINITY)),
+            (448.0, 448.0, 448.0, 448.0, 448.0, 448.0)
+        );
+        assert_eq!((round_e4m3(-1e9), round_e4m3(f32::NEG_INFINITY)), (-448.0, -448.0));
+        let tiny = 2f32.powi(-10);
+        assert_eq!(
+            (round_e4m3(tiny), round_e4m3(f32::from_bits(tiny.to_bits() + 1)), round_e4m3(3.0 * tiny), round_e4m3(1e-30)),
+            (0.0, 2.0 * tiny, 4.0 * tiny, 0.0)
+        );
+        assert_eq!((to_e4m3(15.0 * tiny), to_e4m3(14.9 * tiny), to_e4m3(13.0 * tiny)), (0x08, 0x07, 0x06));
+        assert_eq!((to_e4m3(0.0), to_e4m3(-0.0), to_e4m3(-1e-30), to_e4m3(f32::NAN), to_e4m3(-f32::NAN)), (0x00, 0x80, 0x80, 0x7F, 0xFF));
+        assert!(round_e4m3(f32::NAN).is_nan());
     }
 
     #[test]

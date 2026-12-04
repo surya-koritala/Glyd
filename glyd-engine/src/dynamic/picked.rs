@@ -13,8 +13,8 @@
 //! And the sparse attention whose indexer keeps closed regions of positions by their summaries (`IndexForm::Regions`, Step5's): `Op::IdxRegions` (kernels/qwen4x.cu
 //! `qx_rg_prep`: the index queries normed and turned, each token's key normed by its LayerNorm and turned, and its gate; `qx_rg_sum`: the summary of each region
 //! the call's rows close), `Op::IdxPick` with `IdxKeys::Regions` (`qx_rg_pick`: each key-value head's group of index heads keeps the best closed regions by their
-//! weighted scores and the query's own, in the block-max indexer's masks, `KeptRun`), then the same attention over the masks (`AttnOp::kept`). In fp32 from the
-//! index product's bf16 values, as the CPU reference of the kind; a token's key and gate and a region's summary are rings, paged as every attention's (the
+//! weighted scores and the query's own, in the block-max indexer's masks, `KeptRun`), then the same attention over the masks (`AttnOp::kept`). With the
+//! release's roundings (bf16 values, summaries and scored queries E4M3), as the CPU reference of the kind; a token's key and gate and a region's summary are rings, paged as every attention's (the
 //! summaries' a row a position, so that every ring's block is the same positions').
 //!
 //! And DASH sparse attention (`IndexForm::Dash`, Unlimited OCR's second release's): `Op::IdxDash` (kernels/qwen4x.cu `qx_ds_prep`: the router's query and each
@@ -33,9 +33,9 @@ use crate::ffi::{err, Error, Result};
 /// The indexer over closed regions (`runtime::kinds::IndexForm::Regions`, Step5's) as `Op::IdxRegions` runs it on the index product's rows in Qr (`row` wide:
 /// `heads` query heads of `dim`, the token's key, its gate, a weight a head, then the zero rows the product is padded with): each query head by the RMS norm at
 /// `eps.0` times the small tensor `q_norm` (1 + it where `q_plus`), the key by the LayerNorm of `k_norm` and `k_bias` at `eps.1` (the three bf16 [dim]), the
-/// first `turned` channels of each turned at the token's position by the rotary of `theta` over those channels alone; the queries into Iq (fp32, `heads` `dim` a
-/// row), the key (fp32) and the gate (bf16) into ring `keys` (a token a row of 3 `dim` bf16 values' room), and the summary of each region of `block` positions the
-/// call's rows close into ring `sums` (`dim` fp32 a region, held as a ring of `dim` / `block` fp32 a position: a region's summary is its positions' rows, in
+/// first `turned` channels of each turned at the token's position by the rotary of `theta` over those channels alone; the queries into Iq (their E4M3 values in fp32, `heads` `dim` a
+/// row), the key (its bf16 value in fp32) and the gate (bf16) into ring `keys` (a token a row of 3 `dim` bf16 values' room), and the summary of each region of
+/// `block` positions the call's rows close into ring `sums` (`dim` E4M3 values in fp32 a region, held as a ring of `dim` / `block` fp32 a position: a region's summary is its positions' rows, in
 /// the block of the sequence's pages its tokens are in, `block` dividing a block's positions).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IdxRegions {

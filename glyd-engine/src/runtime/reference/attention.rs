@@ -165,21 +165,45 @@ pub fn max_choices(ix: &Indexer, local: usize, c: &KvCache, seen: &[usize], q: &
     Ok(out)
 }
 
-/// A closed region's summary of the regions indexer (`IndexForm::Regions`): a channel at a time, the sum of its tokens' `keys` (each normed and turned at
-/// its own position) weighed by the softmax over those tokens of their `gates`' values in that channel, the tokens in the order of their positions. In
-/// f32, each channel's gates shifted by its own largest. (The family's readers shift every channel by the region's largest gate of any channel and hold
-/// the sum of the weights to 1e-20 at least: the same softmax, but for a channel whose gates are all some hundred below that largest one, whose weights
-/// are 0 there and its summary with them.)
+/// A closed region's summary of the regions indexer (`IndexForm::Regions`), as the family's release computes and holds it: a channel at a time, the
+/// sum of its tokens' `keys` (each normed and turned at its own position, bf16) weighed by the softmax over those tokens of their `gates`' values in
+/// that channel (bf16), the tokens in the order of their positions. In f32: every gate less the region's largest gate of any channel, the weights
+/// their exponentials, the weighted sum over the weights' sum held to 1e-20 at least; a channel whose weights are all 0 there (its gates all some
+/// hundred below that largest one) is 0. Then rounded to bf16, and that to E4M3 (`region_e4m3`).
 pub fn region_summary(keys: &[&[f32]], gates: &[&[f32]]) -> Vec<f32> {
     let dim = keys.first().map_or(0, |k| k.len());
+    let top = gates.iter().flat_map(|g| g.iter().copied()).fold(f32::NEG_INFINITY, f32::max);
     (0..dim)
         .map(|ch| {
-            let top = gates.iter().map(|g| g[ch]).fold(f32::NEG_INFINITY, f32::max);
             let e: Vec<f32> = gates.iter().map(|g| (g[ch] - top).lexp()).collect();
             let total: f32 = e.iter().sum();
-            keys.iter().zip(&e).map(|(k, &w)| w * k[ch]).sum::<f32>() / total
+            let sum: f32 = keys.iter().zip(&e).map(|(k, &w)| w * k[ch]).sum();
+            region_e4m3(bf16(if total > 0.0 { sum / total.max(1e-20) } else { 0.0 }))
         })
         .collect()
+}
+
+/// The regions indexer's key under its LayerNorm `n`, as the family's release computes it in f32: the mean of the values, the variance their mean
+/// square less the mean's square (not the mean of the squared differences: another f32), each value less the mean over the root of the variance plus
+/// eps, times its weight `w`, plus its bias `b`.
+pub fn region_key_norm(n: &Norm, x: &[f32], w: Option<&[f32]>, b: &[f32]) -> Vec<f32> {
+    let dim = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / dim;
+    let r = 1.0 / (x.iter().map(|&v| v * v).sum::<f32>() / dim - mean * mean + n.eps).sqrt();
+    x.iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let y = (v - mean) * r;
+            w.map_or(y, |w| y * if n.weight == NormWeight::Plain { w[i] } else { 1.0 + w[i] }) + b[i]
+        })
+        .collect()
+}
+
+/// The regions indexer's FP8: a bf16 value as the E4M3 value nearest it (no scale; a tie to the value whose last fraction bit is 0; 448 and more
+/// in size is 448, a size of 2^-10 or less 0, the sign kept: `glyd_gpu::fp8::to_e4m3`, whose table of the format's values is the one the FP8
+/// matrices are read by). What a region's summary is held as and what a query is scored as (`kinds::IndexForm::Regions`).
+pub fn region_e4m3(x: f32) -> f32 {
+    glyd_gpu::fp8::round_e4m3(x)
 }
 
 /// Which of the cache's entries each KV head's queries attend to with the regions indexer (`IndexForm::Regions`, `ix`; `groups` the attention's KV
@@ -245,11 +269,19 @@ pub fn region_choices(ix: &Indexer, groups: usize, c: &KvCache, q: &[f32], w: &[
 }
 
 /// One key-value head's scores of the closed regions' `summary` and the `keep` it keeps (`region_choices`' rule): region j scores
-/// sum_h w_h per^-0.5 relu(q_h . summary_j) over the head's `per` index heads (`q` their queries of `dim` each, `w` their weights); the best `keep`,
-/// equal scores the earlier region first, in the order kept.
+/// sum_h w_h per^-0.5 relu(q_h . summary_j) over the head's `per` index heads (`q` their queries of `dim` each, `w` their weights), the queries and
+/// the summaries as their E4M3 values (`region_e4m3`: a summary is held so, and one given otherwise is rounded here), the products and the sums
+/// f32, the channels in order and the heads in theirs; the best `keep`, equal scores the earlier region first, in the order kept.
 fn region_scores(per: usize, dim: usize, keep: usize, q: &[f32], w: &[f32], summary: &[Vec<f32>]) -> (Vec<f32>, Vec<usize>) {
     let by = 1.0 / (per as f32).sqrt();
-    let score: Vec<f32> = summary.iter().map(|s| (0..per).map(|h| w[h] * by * dot(&q[h * dim..][..dim], s).max(0.0)).sum::<f32>()).collect();
+    let q: Vec<f32> = q.iter().map(|&v| region_e4m3(v)).collect();
+    let score: Vec<f32> = summary
+        .iter()
+        .map(|s| {
+            let s: Vec<f32> = s.iter().map(|&v| region_e4m3(v)).collect();
+            (0..per).map(|h| w[h] * by * dot(&q[h * dim..][..dim], &s).max(0.0)).sum::<f32>()
+        })
+        .collect();
     let mut ord: Vec<usize> = (0..summary.len()).collect();
     ord.sort_by(|&x, &y| score[y].total_cmp(&score[x]).then(x.cmp(&y)));
     ord.truncate(keep);
@@ -790,7 +822,8 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
     };
     // (the regions indexer, Step5's: its queries, this token's key and gate and its heads' weights, four products of the block's input; each query head
     // and the key normed, their first channels turned at this token's position by a rotary of the attention's theta and scaling over those channels
-    // alone; f32 throughout, whatever the attention's rounding)
+    // alone; the products, the norms' weights, the normed values, the rotary's cos and sin and the turned values each bf16, the arithmetic between
+    // them f32, as the family's release has them whatever the attention's own rounding)
     let iregion = match &a.indexer {
         Some(ix @ Indexer { form: IndexForm::Regions { query, key }, .. }) => {
             let dim = ix.head_dim;
@@ -810,7 +843,8 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
             }
             let ir = Rope { dim: ix.rope, freqs: ix.rope / 2, freq_dim: ix.rope, style: RopeStyle::Half, mrope: None, ..ar.clone() };
             let (inv, af) = rope::inv_freq_at(&ir, pos + 1);
-            let (mut q, key_raw, gate, w) = (p.prod("index_q", h)?, p.prod("index_k", h)?, p.prod("index_z", h)?, p.prod("index_w", h)?);
+            let prod = |role: &str| -> Result<Vec<f32>> { Ok(p.prod(role, h)?.into_iter().map(bf16).collect()) };
+            let (mut q, key_raw, gate, w) = (prod("index_q")?, prod("index_k")?, prod("index_z")?, prod("index_w")?);
             if q.len() != ix.heads * dim || key_raw.len() != dim || gate.len() != dim || w.len() != ix.heads {
                 return err(format!(
                     "attention: a regions indexer's products of {}, {}, {} and {} values for {} heads of {dim}, one key, its gate and a weight a head",
@@ -821,16 +855,25 @@ pub fn step_valued(a: &Attn, p: &Params, c: &mut KvCache, store: Option<&KvCache
                     ix.heads
                 ));
             }
-            let weight = |n: &Norm, role: &str| -> Result<Option<&[f32]>> { Ok(if n.weight == NormWeight::None { None } else { Some(p.vec(role)?) }) };
+            let held = |role: &str| -> Result<Vec<f32>> { Ok(p.vec(role)?.iter().map(|&v| bf16(v)).collect()) };
+            let weight = |n: &Norm, role: &str| -> Result<Option<Vec<f32>>> { Ok(if n.weight == NormWeight::None { None } else { Some(held(role)?) }) };
+            // (a normed head: rounded, its first channels turned from the rounded values by the rounded table, and rounded again)
+            let turned = |y: Vec<f32>, head: &mut [f32]| {
+                head.iter_mut().zip(y).for_each(|(h, y)| *h = bf16(y));
+                rope::apply_bf16_table(&ir, &inv, af, head, pos);
+                head.iter_mut().for_each(|h| *h = bf16(*h));
+            };
             let qw = weight(query, "index_q_norm")?;
             for head in q.chunks_mut(dim) {
-                let y = norm(query, head, qw, None);
-                head.copy_from_slice(&y);
-                rope::apply(&ir, &inv, af, head, pos);
+                turned(norm(query, head, qw.as_deref(), None), head);
             }
-            let bias = if key.kind == NormKind::Layer { Some(p.vec("index_k_norm_bias")?) } else { None };
-            let mut k = norm(key, &key_raw, weight(key, "index_k_norm")?, bias);
-            rope::apply(&ir, &inv, af, &mut k, pos);
+            let kw = weight(key, "index_k_norm")?;
+            let mut k = key_raw.clone();
+            let normed = match key.kind {
+                NormKind::Layer => region_key_norm(key, &key_raw, kw.as_deref(), &held("index_k_norm_bias")?),
+                _ => norm(key, &key_raw, kw.as_deref(), None),
+            };
+            turned(normed, &mut k);
             c.ikey.push(k);
             c.igate.push(gate);
             Some((ix, q, w))
@@ -2102,18 +2145,99 @@ mod tests {
         }
     }
 
-    /// A closed region's summary by hand: a channel at a time the keys weighed by the softmax of their gates in that channel. Equal gates, the keys'
-    /// mean; a gate ln 3 above the other, a quarter and three quarters; a gate far below the other, the other key alone, whatever the largest gate of
-    /// another channel is.
+    /// A closed region's summary by hand: a channel at a time the keys weighed by the softmax of their gates in that channel, rounded to bf16 and that
+    /// to E4M3. Equal gates, the keys' mean; a gate ln 3 above the other, a quarter and three quarters; a gate far below the other, the other key
+    /// alone. A channel whose gates are all 300 below the region's largest of any channel has no weight left in f32 and is 0. The rounding: a mean of
+    /// 1.0625 is halfway between E4M3's 1 and 1.125 and goes to 1, the even one; 1.1875 to 1.25; a mean of 500 is held to 448; one of 2^-10 is 0 and
+    /// one of 3 * 2^-10 is 2^-8. And the bf16 between: 1.0625 + 2^-9 is above the halfway point in f32 but 1.0625 in bf16, so it is 1, where its f32
+    /// rounded at once would be 1.125.
     #[test]
     fn a_regions_summary_by_hand() {
         let keys: [&[f32]; 2] = [&[1.0, 2.0, -8.0], &[3.0, 6.0, 4.0]];
-        let gates: [&[f32]; 2] = [&[0.5, 0.0, 300.0], &[0.5, 3f32.lln(), 0.0]];
+        let gates: [&[f32]; 2] = [&[0.5, 0.0, 30.0], &[0.5, 3f32.lln(), 0.0]];
         let got = region_summary(&keys, &gates);
-        assert_eq!((got[0], got[2]), (2.0, -8.0));
-        assert!((got[1] - (0.25 * 2.0 + 0.75 * 6.0)).abs() < 1e-6, "{got:?}");
+        // (the largest gate is 30: the weights of the others are e^-29.5 and less, and their ratios what they were)
+        assert_eq!(got, [2.0, 5.0, -8.0]);
+        let far: [&[f32]; 2] = [&[0.5, 0.0, 300.0], &[0.5, 3f32.lln(), 0.0]];
+        assert_eq!(region_summary(&keys, &far), [0.0, 0.0, -8.0]);
         // (one key: itself)
         assert_eq!(region_summary(&keys[..1], &gates[..1]), keys[0]);
+        // (the rounding, a channel each: the two keys' mean under equal gates)
+        let tiny = 2f32.powi(-10);
+        let means = [1.0625, 1.1875, -1.0625, 500.0, -1e6, tiny, 3.0 * tiny, -tiny, 1.0625 + 2f32.powi(-9), 0.3];
+        let (lo, hi): (Vec<f32>, Vec<f32>) = means.iter().map(|&m: &f32| (m - m / 4.0, m + m / 4.0)).unzip();
+        let zero = vec![0.0; means.len()];
+        let got = region_summary(&[&lo, &hi], &[&zero, &zero]);
+        assert_eq!(got, [1.0, 1.25, -1.0, 448.0, -448.0, 0.0, 4.0 * tiny, 0.0, 1.0, 0.3125]);
+        assert_eq!((got[7].to_bits(), region_e4m3(1.0625 + 2f32.powi(-9))), (0x8000_0000, 1.125));
+    }
+
+    /// A query is scored as its E4M3 value, and a score is the f32 sum of f32 products of E4M3 values: one index head of 4 with a weight of 1.5,
+    /// regions of 2 positions, one kept. The query [1.0625, 1.1875, -0.3, 600] is scored as [1, 1.25, -0.3125, 448]. Region 0's summary is
+    /// [1, 1, 0, 0]: 2.25, times the weight 3.375. Region 1's is [0, 0, 1, 0.0078125 (2^-7)]: -0.3125 + 3.5 = 3.1875, times the weight 4.78125: it is
+    /// kept. A summary another engine held unrounded is scored as its E4M3 value: against summaries [1, 0, ..] and [0, 1.03125, ..] the queries
+    /// [1.0625, 1, 0, 0] and [1, 1.0625, 0, 0] both score each region 1.5 (every value is 1 in E4M3) and keep the earlier, where in f32 the second
+    /// query scores them 1.5 and 1.6435547 and would keep the later.
+    #[test]
+    fn a_regions_score_is_of_e4m3_values_by_hand() {
+        let ix = regions(1, 4, 2, 2, 1);
+        let sums = vec![vec![1.0, 1.0, 0.0, 0.0], vec![0.0, 0.0, 1.0, 0.0078125]];
+        let on = regions_on(&ix, &[1.0625, 1.1875, -0.3, 600.0], &[1.5], &sums, 4);
+        assert_eq!((on.score.clone(), on.own.clone()), (vec![3.375, 4.78125], vec![2, 3, 4]));
+        // (a summary another engine held unrounded is scored as its E4M3 value: 1.03125 is 1)
+        let sums = vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.03125, 0.0, 0.0]];
+        let on = regions_on(&ix, &[1.0625, 1.0, 0.0, 0.0], &[1.5], &sums, 4);
+        assert_eq!((on.score.clone(), on.own.clone()), (vec![1.5, 1.5], vec![0, 1, 4]));
+        let on = regions_on(&ix, &[1.0, 1.0625, 0.0, 0.0], &[1.5], &sums, 4);
+        assert_eq!((on.score.clone(), on.own.clone()), (vec![1.5, 1.5], vec![0, 1, 4]));
+    }
+
+    /// On a long context the regions kept under the release's rounding are not the regions f32 would keep, and not at near ties alone: 512 tokens
+    /// in regions of 4 (127 closed before the last), 4 index heads of 64 one group, the 8 best kept. The keys, gates, queries and weights are drawn
+    /// (bf16 values); the f32 choice is made here from the plain summaries and scores. Of the 64 queries at positions 448 to 511, 16 keep another set
+    /// of regions than f32 does on this draw, and for 13 of those the f32 scores of the regions exchanged are more than a hundredth of the best
+    /// score apart (a bf16 value's rounding is 2^-9 of it, an f32's 2^-24): the rounding is the choice, which is why it is the kind's.
+    #[test]
+    fn the_regions_kept_under_the_rounding_are_not_f32s() {
+        let (dim, b, per, keep, tokens) = (64usize, 4usize, 4usize, 8usize, 512usize);
+        let ix = regions(per, dim, 16, b, keep);
+        let rows = |tag: &str, n: usize, w: usize, lo: f32, hi: f32| -> Vec<Vec<f32>> {
+            fill(tag, n * w, lo, hi).chunks(w).map(|r| r.iter().map(|&v| bf16(v)).collect()).collect()
+        };
+        let (ikey, igate) = (rows("rounded.key", tokens, dim, -2.0, 2.0), rows("rounded.gate", tokens, dim, -1.0, 1.0));
+        let (qs, ws) = (rows("rounded.q", 64, per * dim, -2.0, 2.0), rows("rounded.w", 64, per, -1.0, 1.0));
+        let plain: Vec<Vec<f32>> = (0..tokens / b)
+            .map(|r| {
+                (0..dim)
+                    .map(|ch| {
+                        let e: Vec<f32> = (0..b).map(|i| igate[r * b + i][ch].lexp()).collect();
+                        (0..b).map(|i| e[i] * ikey[r * b + i][ch]).sum::<f32>() / e.iter().sum::<f32>()
+                    })
+                    .collect()
+            })
+            .collect();
+        let (mut apart, mut clear) = (0, 0);
+        for (i, (q, w)) in qs.iter().zip(&ws).enumerate() {
+            let pos = tokens - 64 + i;
+            let c = KvCache { pos: (0..=pos as u32).collect(), ikey: ikey[..=pos].to_vec(), igate: igate[..=pos].to_vec(), ..Default::default() };
+            let got = region_choices(&ix, 1, &c, q, w, pos as u32).unwrap().remove(0);
+            let rounded: std::collections::BTreeSet<usize> = got.own.iter().map(|j| j / b).filter(|&r| r < pos / b).collect();
+            assert_eq!(rounded.len(), keep);
+            let score: Vec<f32> =
+                plain[..pos / b].iter().map(|s| (0..per).map(|h| w[h] / (per as f32).sqrt() * dot(&q[h * dim..][..dim], s).max(0.0)).sum()).collect();
+            let mut ord: Vec<usize> = (0..score.len()).collect();
+            ord.sort_by(|&x, &y| score[y].total_cmp(&score[x]).then(x.cmp(&y)));
+            let exact: std::collections::BTreeSet<usize> = ord[..keep].iter().copied().collect();
+            if exact != rounded {
+                apart += 1;
+                // (the least f32 score that f32 alone keeps against the largest that the rounding alone keeps)
+                let least = exact.difference(&rounded).map(|&r| score[r]).fold(f32::INFINITY, f32::min);
+                let most = rounded.difference(&exact).map(|&r| score[r]).fold(f32::NEG_INFINITY, f32::max);
+                clear += usize::from(least - most > 0.01 * score[ord[0]].abs());
+            }
+        }
+        println!("of 64 queries, {apart} keep other regions than f32, {clear} of them by more than a hundredth of the best score");
+        assert!(apart >= 12 && clear >= 8, "{apart} apart, {clear} clear");
     }
 
     /// The regions indexer's choice by hand: regions of 2 positions, 2 index heads of 2, one a key-value head, the best closed region kept beside the
@@ -2208,8 +2332,9 @@ mod tests {
     /// A layer with the regions indexer against its parts. Four heads of 8 over two key-value heads, a gate a head, the output product the identity
     /// (so a row's output is its heads' outputs side by side); four index heads of 8, two a key-value head, their first 4 channels turned, regions of 2
     /// positions, the best one kept beside the query's own. Each row's index queries, key, gate and weights are made here from the products, the
-    /// norms and a rotary of the attention's theta over 4 channels (not the attention's own, which spans the head); each closed region's summary by the
-    /// plain exponentials; each group's choice by its scores. A row's output is then, bit for bit and a key-value head at a time, the attention with
+    /// norms and a rotary of the attention's theta over 4 channels (not the attention's own, which spans the head), each product, norm weight, normed
+    /// value, cos, sin and turned value rounded to bf16 by its bits; each closed region's summary by its exponentials, rounded to bf16 and then to the
+    /// FP8 format by the format's definition; each group's choice by its scores of the queries' FP8 values. A row's output is then, bit for bit and a key-value head at a time, the attention with
     /// no indexer on a cache of the keys that group kept; while one region at most is closed (the first four rows) that is the attention over every
     /// key, and later rows leave regions out. The cache holds every token's key and gate, and the records are the choices made here. Under a window,
     /// with no rotary, or with index heads that are no whole groups, the layer is refused.
@@ -2238,29 +2363,57 @@ mod tests {
         let turn = Rope::plain(1e4, 4);
         let (inv, af) = rope::inv_freq(&turn);
         let (mut keys, mut gates, mut queries, mut weights) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for t in 0..tokens {
-            let mut q = p.prod("index_q", row(t)).unwrap();
-            for head in q.chunks_mut(8) {
-                let y = norm(&query, head, Some(p.vec("index_q_norm").unwrap()), None);
-                head.copy_from_slice(&y);
-                rope::apply(&turn, &inv, af, head, t as u32);
+        // (a bf16 value, and a value of the FP8 format by its definition: the nearest of the 127 sizes m 2^-9 (m 0 to 7) and (1 + m / 8) 2^(e - 7)
+        // (e 1 to 15, but for the last of e 15), a tie to the one of an even place among them)
+        let r16 = |v: f32| f32::from_bits((v.to_bits() + 0x7fff + ((v.to_bits() >> 16) & 1)) & 0xffff_0000);
+        let sizes: Vec<f64> =
+            (0..8).map(|m| m as f64 / 512.0).chain((1..16).flat_map(|e| (0..8).map(move |m| (1.0 + m as f64 / 8.0) * 2f64.powi(e - 7)))).take(127).collect();
+        let fp8 = |v: f32| -> f32 {
+            let a = v.abs() as f64;
+            let i = (0..127).min_by(|&x, &y| (sizes[x] - a).abs().total_cmp(&(sizes[y] - a).abs()).then((x % 2).cmp(&(y % 2)))).unwrap();
+            (sizes[i] as f32).copysign(v)
+        };
+        let bfs = |v: Vec<f32>| -> Vec<f32> { v.into_iter().map(r16).collect() };
+        let turn_at = |x: &mut [f32], t: usize| {
+            for (i, &f) in inv.iter().enumerate() {
+                let ang = t as f32 * f;
+                let (cos, sin) = (r16((ang as f64).lcos() as f32 * af), r16((ang as f64).lsin() as f32 * af));
+                let (re, im) = (x[i], x[i + 2]);
+                (x[i], x[i + 2]) = (r16(re * cos - im * sin), r16(im * cos + re * sin));
             }
-            let mut k = norm(&key, &p.prod("index_k", row(t)).unwrap(), Some(p.vec("index_k_norm").unwrap()), Some(p.vec("index_k_norm_bias").unwrap()));
-            rope::apply(&turn, &inv, af, &mut k, t as u32);
-            (keys.push(k), gates.push(p.prod("index_z", row(t)).unwrap()), queries.push(q), weights.push(p.prod("index_w", row(t)).unwrap()));
+        };
+        let (qn, kn, kb) =
+            (bfs(p.vec("index_q_norm").unwrap().to_vec()), bfs(p.vec("index_k_norm").unwrap().to_vec()), bfs(p.vec("index_k_norm_bias").unwrap().to_vec()));
+        for t in 0..tokens {
+            let mut q = bfs(p.prod("index_q", row(t)).unwrap());
+            for head in q.chunks_mut(8) {
+                let y = bfs(norm(&query, head, Some(&qn), None));
+                head.copy_from_slice(&y);
+                turn_at(head, t);
+            }
+            // (the key's LayerNorm with the variance as the mean square less the mean's square)
+            let raw = bfs(p.prod("index_k", row(t)).unwrap());
+            let mean = raw.iter().sum::<f32>() / 8.0;
+            let rstd = 1.0 / (raw.iter().map(|v| v * v).sum::<f32>() / 8.0 - mean * mean + key.eps).sqrt();
+            let mut k: Vec<f32> = (0..8).map(|i| r16((raw[i] - mean) * rstd * kn[i] + kb[i])).collect();
+            turn_at(&mut k, t);
+            (keys.push(k), gates.push(bfs(p.prod("index_z", row(t)).unwrap())), queries.push(q), weights.push(bfs(p.prod("index_w", row(t)).unwrap())));
         }
+        // (a region's summary: every gate less the region's largest of any channel, then bf16, then the FP8 value)
         let summary = |r: usize| -> Vec<f32> {
+            let top = (0..2).flat_map(|i| gates[2 * r + i].iter().copied()).fold(f32::NEG_INFINITY, f32::max);
             (0..8)
                 .map(|ch| {
-                    let e: Vec<f32> = (0..2).map(|i| gates[2 * r + i][ch].lexp()).collect();
-                    (e[0] * keys[2 * r][ch] + e[1] * keys[2 * r + 1][ch]) / (e[0] + e[1])
+                    let e: Vec<f32> = (0..2).map(|i| (gates[2 * r + i][ch] - top).lexp()).collect();
+                    fp8(r16((e[0] * keys[2 * r][ch] + e[1] * keys[2 * r + 1][ch]) / (e[0] + e[1])))
                 })
                 .collect()
         };
         let chosen = |t: usize, g: usize| -> Vec<usize> {
             let score = |r: usize| -> f32 {
                 let s = summary(r);
-                (0..2).map(|i| 2 * g + i).map(|h| weights[t][h] / 2f32.sqrt() * dot(&queries[t][h * 8..][..8], &s).max(0.0)).sum()
+                let q: Vec<f32> = queries[t].iter().map(|&v| fp8(v)).collect();
+                (0..2).map(|i| 2 * g + i).map(|h| weights[t][h] / 2f32.sqrt() * dot(&q[h * 8..][..8], &s).max(0.0)).sum()
             };
             let best = (0..t / 2).max_by(|&x, &y| score(x).total_cmp(&score(y)).then(y.cmp(&x)));
             (0..=t).filter(|&j| j / 2 == t / 2 || Some(j / 2) == best).collect()

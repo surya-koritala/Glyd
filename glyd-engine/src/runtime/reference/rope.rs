@@ -88,6 +88,12 @@ pub fn apply_bf16(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: u32) {
     turn(r, inv, af, x, |_| pos, super::bf16)
 }
 
+/// `apply` from a bf16 table: cos and sin rounded to bf16, the products and their sum in f32 and not rounded (Step5's indexer's rotary, whose table
+/// its release holds in bf16; the caller rounds what it stores).
+pub fn apply_bf16_table(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: u32) {
+    turn_with(r, inv, af, x, |_| pos, super::bf16, |v| v)
+}
+
 /// Rotates one head `x` to the three positions of M-RoPE (`pos`: the temporal one, the row's and the column's; `Rope::mrope`), each angle i by the one its
 /// section takes (`Rope::mrope_axis`), as transformers' `apply_interleaved_mrope` lays the angles out before their cos and sin (Qwen3-VL's rotary, which
 /// Cosmos3-Edge's text model keeps). A text token's three positions are one, and then this is `apply` at it.
@@ -102,13 +108,18 @@ pub fn apply_mrope_bf16(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: [u32
 
 /// The rotation of a head, angle i at the position `pos(i)`.
 fn turn(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) -> u32, rd: impl Fn(f32) -> f32) {
+    turn_with(r, inv, af, x, pos, &rd, &rd)
+}
+
+/// `turn` with the cos and sin rounded by `rt` and each product and sum by `rd`.
+fn turn_with(r: &Rope, inv: &[f32], af: f32, x: &mut [f32], pos: impl Fn(usize) -> u32, rt: impl Fn(f32) -> f32, rd: impl Fn(f32) -> f32) {
     let half = r.dim / 2;
     let cs: Vec<(f32, f32)> = inv
         .iter()
         .enumerate()
         .map(|(i, &f)| {
             let a = pos(i) as f32 * f;
-            (rd(((a as f64).lcos() as f32) * af), rd(((a as f64).lsin() as f32) * af))
+            (rt(((a as f64).lcos() as f32) * af), rt(((a as f64).lsin() as f32) * af))
         })
         .collect();
     let pair = |i: usize, j: usize| -> (usize, usize) {
