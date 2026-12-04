@@ -5,5 +5,7 @@
 - The executor runs a bank held once: a later layer runs the bank's router and experts on its own normed input and adds its own shared expert, and its
   block holds that shared expert alone. The selection kernel takes up to 2,560 experts (it took 1,024). `glyd fit` counts each bank once and plans the
   release at penguin on one GPU that holds it whole (an H100 or an A100 of 80 GB, a DGX Spark); a bank and the layers that read it are not cut over GPUs
-  nor kept in the expert cache, and are refused in those words. Its lossy levels are refused, as for other releases whose experts are stacked in one
-  tensor a layer.
+  nor kept in the expert cache, and are refused in those words. At kestrel, linnet and wren a save holds each bank's experts a pack an expert (the entry on
+  stacked experts).
+- A small random model of the layout is a case of the logits checks, of `levelcheck` and of `kindcheck` (`intern`). On a GPU it passes them (CI's
+  GPU job); no release of it has been loaded on a GPU.

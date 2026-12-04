@@ -1,5 +1,5 @@
 - Unlimited OCR's second release (`unlimited-ocr`) is described, its text model alone: the first release's layers, each attention DASH sparse
-  attention. `glyd run` and `glyd fit` take it by the dense loader, at penguin, for a prompt of text. Its vision encoders, its projector and the two
+  attention. `glyd fit`, `run` and `serve` take it by the dense loader, at penguin, kestrel, linnet and wren, for a prompt of text. Its vision encoders, its projector and the two
   vectors are left by name, as the first release's are, and with them the tensors of an earlier indexer that the family's readers drop beside the
   router.
 - A new form of the indexer kind, DASH's router (`IndexForm::Dash`), written from the family's two readers: a query and a key a token from products of
@@ -29,14 +29,19 @@
   the prompt, sinks, relative logits, a soft-cap or a rotary with a scaling beside it, a model with a vision tower. As with the first release's
   window, the pick is told each sequence's prompt length when a pass is launched: such a model captures no graph, runs on one GPU with no draft
   model, and its keys and values are not held in 12-bit pages. An image is refused: the model reads none.
-- A model whose attention's window keeps the prompt, either release, keeps no finished sequence in its slot and finds no start in its cache: each
-  request runs its prompt whole. A token the model wrote read the prompt and its last positions alone, which is not what the same token reads as
-  part of a later request's prompt, so a conversation's next turn that went on from the first turn's keys and values did not give the reply the
-  same prompt gives alone (`keepcheck` showed it on both releases' small models: 4 of its 16 comparisons). `keepcheck` now says so for such a case.
-- An RTX 4080 SUPER ran the second release's small model: `logitscheck` holds the engine to the reference on the engine's own choices (each of the
+- The small model on a GPU. An RTX 4080 SUPER ran it: `logitscheck` holds the engine to the reference on the engine's own choices (each of the
   router's choices apart judged by the reference's router on the engine's own router queries and keys: every one the reference's choice there),
   `kindcheck` holds each layer, and `usercheck` four sequences at once, prompts in one pass or one a pass. The same model with blocks of 32
   positions (a summary in its block's last 16 rows, as the release's; one remote block read of two, so no bias there) passes `kindcheck` too, and
-  so does a prompt that ends inside a block. A deliberate fault in the pick (the worst blocks
-  taken) and one in the bias (none written) each fail both checks. The release itself has not been run: `glyd fit` plans it at penguin on every
-  preset GPU, over 32,768 positions (30,052 on an 8 GB card).
+  so does a prompt that ends inside a block. A deliberate fault in the pick (the worst blocks taken) and one in the bias (none written) each fail
+  both checks. CI's GPU job runs its logits check and `kindcheck` and serves it at penguin through `serve`.
+- The release on a GPU. baidu/Unlimited-OCR-2 ran on an RTX 4080 SUPER, prompts of text alone
+  (benchmarks/gpu/rtx4080s-real-models-vs-vllm-2026-12-03). `glyd fit` plans it at every level there (penguin 3.7 GiB of weights, 7.8 GiB in all at
+  32,768 tokens of context) and at penguin on every preset GPU, over 32,768 positions (30,052 on an 8 GB card). Kestrel, linnet and wren load
+  and serve, 27 timed requests and none refused: 433, 452 and 584 tokens a second after a prompt of 213 tokens (wren's reply ended at 58 tokens),
+  352, 364 and 377 after 2,250 tokens, and 222, 227 and 232 after 10,124. The three levels part from each other within the first nine tokens on
+  every prompt. The layer check on the release's own tensors takes a prompt of at most 64 tokens there, inside the local window, so it reads no
+  remote block; it passed in two of its three runs (with 48 random tokens it failed: 4 of the 52 rows of one layer's experts past the bound near
+  a tie, more than the check allows). At penguin that record's load failed, a fault fixed since (pull request 772: the entry on penguin of
+  releases whose experts are a tensor each); no record in the repository holds a run of the release at penguin. No reference engine at hand reads
+  the release (vLLM 0.30.0 with transformers 5.18.0 ends on its config), so its output is held to nothing outside Glyd.

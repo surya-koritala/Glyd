@@ -11,6 +11,4 @@
 - `glyd fit` sizes LongCat-Flash-Chat from its files' headers, 1,121.3 GB of bf16 (560.7B parameters, 32.2B a token): penguin needs about 752.7 GiB of
   GPU memory, which no machine of the presets has, and the expert cache does not hold identity experts yet, so no expert is kept in the computer's
   memory and no plan is made.
-- LongCat-Flash-Lite and LongCat-Flash-Lite-Sparse are refused by name: their hashed n-gram embedding, averaged with the word embedding, has no
-  kind yet.
 - A small random model of the layout is a case of the logits checks and of `kindcheck`. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.

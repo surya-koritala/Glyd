@@ -18,5 +18,5 @@
   been run: its tables take about 63 GB of the computer's memory, and no machine here held it.
 - Where its readers differ: a token that is the end token reads its own n-grams in SGLang's kernel and unsloth's reader, which the description
   follows, and row 0 of every table in vLLM's kernel; mlx-lm's reader does not end the walk at an end token at all.
-- LongCat-Flash-Lite-Sparse (`LongcatCausalLM`) stays refused, now by what it adds to Flash-Lite: an indexer on each layer's first attention that
+- LongCat-Flash-Lite-Sparse (`LongcatCausalLM`) is refused by name, by what it adds to Flash-Lite: an indexer on each layer's first attention that
   none of its readers computes (they load its tensors and attend to every key), and its own names for the n-gram keys and tensors (`oe_*`).

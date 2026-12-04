@@ -6,5 +6,4 @@
   Kolibri-1 chooses its experts.
 - `glyd fit` sizes a Kolibri-1 release from its description, 156.2 GB of bf16: 105.5 GB at penguin, 63.8 GB at kestrel, 54.1 GB at linnet and 44.3 GB
   at wren. It plans kestrel on an A100 of 80 GB and an H100, and linnet on an RTX 4090 and an RTX 4080 SUPER with its experts in the computer's memory.
-- A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference on its routers' choices. No GPU has
-  run it yet.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference on its routers' choices. On a GPU its small model passes the logits check and `kindcheck` (CI's GPU job); no release of it has been loaded on a GPU.

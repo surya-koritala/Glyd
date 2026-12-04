@@ -1,5 +1,12 @@
 # Glyd against vLLM on released weights: the same prompts, greedy, token by token, RTX 4080 SUPER (2026-12-03)
 
+**Note added 2026-12-03, after this record was written.** The fault it records for baidu/Unlimited-OCR-2 at penguin (finding 2: it packs, then the
+loader does not find the pack it made) was fixed afterwards, in pull request 772: penguin of a release whose routed experts are a tensor each is
+read as stored, and nothing is packed. That pull request's description reports a run of the release at penguin after the fix; no changelog entry
+and no record gives its figures, so none are repeated here, and this record still holds no penguin run of the release. The same pull request
+changed what findings 1, 3 and 4 describe and the speed `fit` gives this model. The record below is as it was written: its numbers and text are
+unchanged.
+
 Until this record every family was checked on small random models against Glyd's own CPU reference. Here the releases that were on the machine, and one
 fetched for it, are run by Glyd and by vLLM with the same requests: the token ids each engine feeds, the tokens each makes at temperature 0, and the five
 likeliest tokens' log-probabilities at every place. Nothing in the engine was changed for it; what differs is written down as found.

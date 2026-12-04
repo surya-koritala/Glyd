@@ -2,7 +2,7 @@
   wrapper over a puzzle text model, `nemotron_h_puzzle`) at penguin, kestrel, linnet and wren, each mixture-of-experts layer by its own count of
   experts, their width and how many a token takes, as its `block_configs` say a layer. Before, it was refused in words. The family's reader holds
   those three numbers a layer (the latent, the shared expert and the router's scale are the model's), and the loader's packs, a layer's router and the
-  developer checks read them a layer. On a GPU its small model below passes its checks (an RTX 4080 SUPER); no release of it has been loaded on a GPU.
+  developer checks read them a layer. On a GPU its small model below passes its checks (an RTX 4080 SUPER, and the L4 of CI's GPU job); no release of it has been loaded on a GPU.
 - The expert cache is planned a layer by its own experts where a model's layers differ: a place of a layer is an expert of that layer's bytes, a layer
   of no more experts than the cache has places holds them all on the GPU, the GPU's bytes are counted a layer, and every expert's bytes are their sum.
   A model whose layers are all alike is planned and saved as before, to the byte. In a plan's JSON `experts_per_layer` is then the most a layer has.

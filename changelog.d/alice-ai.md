@@ -7,5 +7,4 @@
 - `glyd fit` plans an AliceAI release from its header, 162.6 GB of files: on a machine of eight H100s its layers cut over seven GPUs with every expert
   on them; on one GPU of 80 GB with 200 GiB of memory, its experts (103.7 GiB) in the computer's memory with 311 places a layer on the GPU. A card of
   24 GB or less with 56 GiB of memory holds none.
-- A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference on its routers' choices. No GPU has
-  run it yet.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference on its routers' choices.

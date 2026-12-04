@@ -9,5 +9,4 @@
   arguments of the attention's preparation kernel and one of its gate).
 - `glyd fit` sizes a Beam release from its description, 1,002.5 GB of bf16: 677.8 GB at penguin, 411.2 GB at kestrel, 348.7 GB at linnet and 286.3 GB
   at wren. It plans kestrel on a machine of H100s with 1,800 GiB of memory, its experts in the computer's memory.
-- A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference on its routers' choices. No GPU has
-  run it yet.
+- A small random model of the layout is a case of the logits checks and of `kindcheck`, held to the CPU reference on its routers' choices.
