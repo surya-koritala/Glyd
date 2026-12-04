@@ -438,7 +438,22 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
     }
     let source = Source::find(model).map_err(cannot)?;
     first_run_checks(&name, pack_bytes, layout, Some(&source), 0)?;
+    // (what the packer leaves of its own working memory is not the next plan's to count against the machine: the plan above read the machine before
+    // the pack, and the one that follows, `prepare`'s or the load's, reads it the same way: src/offload.rs `pack_left`)
+    let own = crate::offload::own_memory();
     let dir = store::pack(&source, model, &*model_config(model)?, layout, pack_bytes, ui)?;
+    crate::os::trim_heap();
+    let left = crate::offload::left_by_packing(own, crate::offload::own_memory());
+    crate::offload::pack_left(left);
+    if crate::tune!("GLYD_ENGINE_VERBOSE").is_some() {
+        eprintln!(
+            "packing left {} MiB of this process's own memory ({} MiB before, {} MiB after the heap was given back); the computer's memory free now: {} MiB with it",
+            left >> 20,
+            own.unwrap_or(0) >> 20,
+            crate::offload::own_memory().unwrap_or(0) >> 20,
+            crate::offload::host_memory().unwrap_or(0) >> 20
+        );
+    }
     Ok((dir.clone(), Some(dir), layout))
 }
 

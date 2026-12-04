@@ -766,15 +766,54 @@ pub fn parse_meminfo(text: &str) -> Option<u64> {
     line.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(1024)
 }
 
+/// `RssAnon` of a /proc/PID/status's text, in bytes: a process's resident memory that is no file's (its heap and its stacks; the files it has read or
+/// mapped are the page cache's).
+pub fn parse_rss_anon(text: &str) -> Option<u64> {
+    let line = text.lines().find(|l| l.starts_with("RssAnon:"))?;
+    line.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(1024)
+}
+
+/// This process's own anonymous memory now (`parse_rss_anon` of /proc/self/status). None where the system does not say (not Linux).
+pub fn own_memory() -> Option<u64> {
+    parse_rss_anon(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+/// What a pack made by this process left of its own working memory: its anonymous memory after the pack was written (and the heap given back,
+/// `os::trim_heap`) over what it held before. The packer's buffers are freed by then; what the allocator still keeps of them is this process's to use
+/// again, and gone with a process that ends (`prepare`). None on either side (a system that does not say): nothing.
+pub fn left_by_packing(before: Option<u64>, after: Option<u64>) -> u64 {
+    match (before, after) {
+        (Some(b), Some(a)) => a.saturating_sub(b),
+        _ => 0,
+    }
+}
+
+/// `left_by_packing` of the pack this process made, for `host_memory`.
+static PACK_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tells `host_memory` what the pack this process made left of its own memory (`left_by_packing`): from here on that much is not counted against the
+/// computer's memory, so the plan made after packing reads the machine as the plan made before it did.
+pub fn pack_left(bytes: u64) {
+    PACK_LEFT.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The memory a plan may count on where the system says `free` bytes are available and a pack this process made left `left` bytes of its own
+/// (`left_by_packing`): both. v0.36.0 counted the packer's leftover against the machine: `prepare` in a container limited to 50 GiB planned linnet
+/// (48.4 GiB of the computer's memory needed), packed it, and then refused it with "43.4 GiB free".
+pub fn free_with_own(free: u64, left: u64) -> u64 {
+    free.saturating_add(left)
+}
+
 /// What a control group has free for a process: its limit less what it holds besides the file cache the kernel gives back when asked (`stat`, its memory.stat: `inactive_file` and `active_file`; version 1 lists these
 /// for the group alone and, as `total_inactive_file` and `total_active_file`, with its children, which are the ones taken where they are there). A container that has read and written a few hundred GB holds that much
-/// cache and no room, to a reader of `current` alone.
+/// cache and no room, to a reader of `current` alone. The kernel's own reclaimable memory for those files (`slab_reclaimable`: their directory entries and inodes, the buffers of the pages written) is given
+/// back the same way and counted with the cache.
 pub fn cgroup_free(limit: u64, current: u64, stat: &str) -> u64 {
     let get = |k: &str| stat.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix(' ')).and_then(|r| r.trim().parse::<u64>().ok()));
     let cache = match (get("total_inactive_file"), get("total_active_file")) {
         (None, None) => get("inactive_file").unwrap_or(0) + get("active_file").unwrap_or(0),
         (i, a) => i.unwrap_or(0) + a.unwrap_or(0),
-    };
+    } + get("slab_reclaimable").unwrap_or(0);
     limit.saturating_sub(current.saturating_sub(cache))
 }
 
@@ -803,7 +842,8 @@ pub fn host_memory() -> Option<u64> {
     if let Some((limit, Some(current), stat)) = group {
         free = free.min(cgroup_free(limit, current, stat.as_deref().unwrap_or("")));
     }
-    Some(free)
+    // (and what a pack this process made left of its own memory: not the machine's to lack)
+    Some(free_with_own(free, PACK_LEFT.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 // ---- the store: the host tier, the places on the GPU, the copy stream ----------------------------------------------------------------------------------------------------------------------------
@@ -4824,9 +4864,37 @@ mod tests {
         assert_eq!(cgroup_free(100 * gib, 99 * gib, &v1), 61 * gib, "version 1 lists the group's and the total: the cache is counted once");
         assert_eq!(cgroup_free(100 * gib, 99 * gib, ""), gib, "no statistics: the group's own count");
         assert_eq!(cgroup_free(10 * gib, 99 * gib, &v2), 0, "no more than the limit");
+        // (the kernel's reclaimable memory for those files is given back with them)
+        let slab = format!("{v2}slab_reclaimable {}\nslab_unreclaimable {}\n", 2 * gib, gib);
+        assert_eq!(cgroup_free(100 * gib, 99 * gib, &slab), 63 * gib);
         if cfg!(target_os = "linux") {
             assert!(host_memory().is_some_and(|b| b > 0));
         }
+    }
+
+    /// The plan made after packing reads the machine as the plan before it did. The record of 2026-12-04 (Nemotron 3.5 Bolt at linnet, `prepare` in a
+    /// container limited to 50 GiB): before packing the group held next to nothing and 50 GiB were free, 48.4 were needed; after it, the group held the
+    /// pack's pages (the kernel's to give back) and 6.6 GiB of the packer's own memory, and v0.36.0 read 43.4 GiB free and refused the level it had just
+    /// packed. With what the pack left of the process's own memory not counted against it, the reading is the one before; a process that grew by nothing,
+    /// or a system that does not say, changes nothing.
+    #[test]
+    fn a_packers_own_memory_is_not_counted_against_the_plan_after_it() {
+        let gib = 1u64 << 30;
+        let status = |anon_kb: u64| format!("Name:\tglyd-engine\nVmRSS:\t  {} kB\nRssAnon:\t  {anon_kb} kB\nRssFile:\t   9000 kB\n", anon_kb + 9000);
+        assert_eq!((parse_rss_anon(&status(120_000)), parse_rss_anon("VmRSS: 5 kB\n")), (Some(120_000 * 1024), None));
+        let (limit, need) = (50 * gib, 48 * gib + 4 * (gib / 10));
+        let (before, after) = (parse_rss_anon(&status(100 * 1024)), parse_rss_anon(&status(100 * 1024 + 6_600 * 1024)));
+        // (before: the process's own 100 MiB)
+        let free_before = cgroup_free(limit, before.unwrap(), "");
+        assert!(free_before >= need);
+        // (after: the pack's pages in the cache, the packer's memory still the process's)
+        let stat = format!("inactive_file {}\nactive_file {}\n", 30 * gib, gib);
+        let free_after = cgroup_free(limit, 31 * gib + after.unwrap(), &stat);
+        assert!(free_after < need, "what v0.36.0 read: {} MiB", free_after >> 20);
+        let left = left_by_packing(before, after);
+        assert_eq!((left >> 20, free_with_own(free_after, left)), (6_600, free_before));
+        assert_eq!((left_by_packing(after, before), left_by_packing(None, after), left_by_packing(before, None)), (0, 0, 0));
+        assert_eq!(free_with_own(free_after, 0), free_after);
     }
 
     // ---- the cache against the record: the routing traces of 20 decode generations (benchmarks/moe-skew-2026-10-09/nemotron) ----------------------------------------------------------------------

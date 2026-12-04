@@ -70,6 +70,19 @@ pub fn sparse(f: &std::fs::File) {
     let _ = f;
 }
 
+/// The allocator's freed memory given back to the system (glibc's `malloc_trim`; nothing where the allocator is another's): after a pack is written,
+/// the packer's buffers are freed and a good part of them is still the process's until this is asked.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc's own call, which takes no pointer and may be made at any time; it returns whether it gave anything back.
+        unsafe { malloc_trim(0) };
+    }
+}
+
 /// /proc/meminfo's text, for the parsers that read it; on Windows its MemTotal and MemAvailable lines, made from GlobalMemoryStatusEx. None where the system does not say.
 pub fn meminfo() -> Option<String> {
     #[cfg(windows)]
