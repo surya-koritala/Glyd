@@ -1,1 +1,0 @@
-- `sha2` moves to 0.11.3: 0.11.2 was withdrawn from crates.io.

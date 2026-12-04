@@ -1,1 +1,0 @@
-- `glyd service`'s `/v1/models` says each model's `status`: `loaded`, `loading` or `unloaded` (mistral.rs's field), a variant's by the server it runs on.
