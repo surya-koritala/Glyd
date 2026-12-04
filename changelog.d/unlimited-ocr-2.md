@@ -42,6 +42,12 @@
   352, 364 and 377 after 2,250 tokens, and 222, 227 and 232 after 10,124. The three levels part from each other within the first nine tokens on
   every prompt. The layer check on the release's own tensors takes a prompt of at most 64 tokens there, inside the local window, so it reads no
   remote block; it passed in two of its three runs (with 48 random tokens it failed: 4 of the 52 rows of one layer's experts past the bound near
-  a tie, more than the check allows). At penguin that record's load failed, a fault fixed since (pull request 772: the entry on penguin of
-  releases whose experts are a tensor each); no record in the repository holds a run of the release at penguin. No reference engine at hand reads
+  a tie, more than the check allows). At penguin that record's load failed, a fault fixed since (the entry on penguin of
+  releases whose experts are a tensor each). A later record (benchmarks/gpu/rtx4080s-unlimited-ocr-2-2026-12-03, four users of 32,768 tokens
+  each) holds the release at penguin and at the three lossy levels: ready at penguin in 12.2 s on the first start with nothing packed, 398 to
+  407, 302 to 303 and 202 tokens a second after prompts of 213, 2,250 and 10,124 tokens, the same 64 tokens in every run of a level, and GPU
+  memory within 2% under the plan's sum. There the layer check on the release's tensors takes a longer context: with 800 real tokens and 21
+  remote blocks, 61 of 61 comparisons within bounds; with 800 random rows, one row of 804 in the second layer's attention past its bound, where
+  a block's score sits at the edge of the entmax's support and the router's products rounded to bf16 by the engine and not by the CPU
+  reference differ enough to show. No reference engine at hand reads
   the release (vLLM 0.30.0 with transformers 5.18.0 ends on its config), so its output is held to nothing outside Glyd.

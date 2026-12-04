@@ -132,6 +132,9 @@ pub struct Ui {
     tty: bool,
     live: bool,
     quiet: bool,
+    /// The lines said so far, where a test listens (`Ui::listening`); nothing is printed then.
+    #[cfg(test)]
+    heard: Option<Vec<String>>,
 }
 
 impl Default for Ui {
@@ -142,12 +145,36 @@ impl Default for Ui {
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { tty: std::io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb"), live: false, quiet: false }
+        Ui {
+            tty: std::io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb"),
+            live: false,
+            quiet: false,
+            #[cfg(test)]
+            heard: None,
+        }
     }
 
     /// A Ui that prints nothing (a one-shot answer's progress where the caller wants only the answer).
     pub fn silent() -> Ui {
-        Ui { tty: false, live: false, quiet: true }
+        Ui {
+            tty: false,
+            live: false,
+            quiet: true,
+            #[cfg(test)]
+            heard: None,
+        }
+    }
+
+    /// A Ui that prints nothing and keeps its lines (`heard`): a test's, of what a path says.
+    #[cfg(all(test, feature = "dev"))]
+    pub(crate) fn listening() -> Ui {
+        Ui { heard: Some(Vec::new()), ..Ui::silent() }
+    }
+
+    /// The lines said to a listening Ui, in order (a status line is not one).
+    #[cfg(all(test, feature = "dev"))]
+    pub(crate) fn heard(&self) -> &[String] {
+        self.heard.as_deref().unwrap_or(&[])
     }
 
     pub fn tty(&self) -> bool {
@@ -173,6 +200,10 @@ impl Ui {
     pub fn line(&mut self, text: &str) {
         crate::status::STATUS.beat();
         self.clear();
+        #[cfg(test)]
+        if let Some(h) = self.heard.as_mut() {
+            h.push(clean(text));
+        }
         self.write(&format!("{}\n", clean(text)));
     }
 

@@ -422,6 +422,7 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
     // (penguin of a release the packer makes no lossless save of, experts stacked in one tensor a layer or a matrix stored turned, interleaved or in
     // another type than bf16: the release's own files, read as stored, each matrix packed as it loads; nothing is written to the cache)
     if layout == Layout::Tiered && crate::pack::tiered_unsaved(&dir, &*model_config(model)?).is_some() {
+        ui.borrow_mut().line(&as_stored(&name));
         return Ok((dir, None, layout));
     }
     if layout == Layout::Hummingbird {
@@ -1635,6 +1636,33 @@ fn work_lossy(e: &mut dyn Gen, tok: &Tok, chat: Option<&Chat>, rx: &mpsc::Receiv
     }
 }
 
+/// The line that says the Hub has no pre-packed repo of the model NAME at LEVEL. It says no more: whether the model is then packed here or read as
+/// stored is in its tensors' headers, which are not on this computer before its download (`level_dir` says which once they are: `as_stored`, or the
+/// packer's own lines).
+fn no_pre_packed(name: &str, level: &str) -> String {
+    format!("There is no pre-packed download of {name} at the {level} level.")
+}
+
+/// The line of a release whose penguin is its own files (`pack::tiered_unsaved`): nothing is packed and the cache gets no copy, at this start or a later one.
+fn as_stored(name: &str) -> String {
+    format!("{name} at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.")
+}
+
+/// The status while a level's engine loads NAME: from a glyd-v7 directory (`packed`), else from a release read as stored (`level_dir` gives no other).
+fn loading_status(name: &str, packed: bool) -> String {
+    format!("Reading {name}{} and loading it onto the GPU...", if packed { "" } else { " as stored" })
+}
+
+/// The weights in the line that says a model is ready: the bytes the engine holds on the GPU once loaded, and, where they print as another figure
+/// than the plan's line gave (`LoadPlan::text`: `planned`, sized from the description before the load), both, each named.
+fn weights_said(loaded: u64, planned: u64) -> String {
+    if gib(loaded) == gib(planned) {
+        format!("{} of weights", gib(loaded))
+    } else {
+        format!("{} of weights loaded (the plan counted {})", gib(loaded), gib(planned))
+    }
+}
+
 /// The glyd-v7 directory of MODEL at `layout` that needs no packing here, or None (said in a line where the Hub has none): the pack in the cache, else the pre-packed repo (`packed_repo`) in the Hub cache or downloaded.
 /// A local directory, and a pre-packed repo given by its own name, are not looked up.
 fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<PathBuf>> {
@@ -1654,8 +1682,7 @@ fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<Path
         return Ok(Some(d));
     }
     let Some((hub, remote, wanted)) = store::hub_plan_packed(&repo, level, ui)? else {
-        ui.borrow_mut()
-            .line(&format!("There is no pre-packed download of {} at the {level} level: downloading the model and packing it here, once.", short_name(model)));
+        ui.borrow_mut().line(&no_pre_packed(&short_name(model), level));
         return Ok(None);
     };
     store::download(&hub, &remote, &wanted, &repo, ui)?;
@@ -1759,7 +1786,7 @@ fn load_lossy(
     for l in crate::load_mode::begin(a, &plan)? {
         ui.borrow_mut().line(&l);
     }
-    ui.borrow_mut().status(&format!("{} {name} and loading it onto the GPU...", if packed.is_some() { "Reading" } else { "Packing" }));
+    ui.borrow_mut().status(&loading_status(&name, packed.is_some()));
     let opened = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui);
     crate::load_mode::finish(&dir);
     let (mut e, bytes, vocab) = opened?;
@@ -1774,9 +1801,9 @@ fn load_lossy(
     let distinct = used.iter().map(|g| g.ordinal).collect::<std::collections::BTreeSet<_>>().len();
     let on = if distinct > 1 { format!("{distinct} GPUs") } else { format!("the {}", used.first().map_or(gpu.name.as_str(), |g| g.name.as_str())) };
     let line = format!(
-        "Ready in {}: {name} on {on}, {} of weights, {} tokens of context{}.",
+        "Ready in {}: {name} on {on}, {}, {} tokens of context{}.",
         fmt_time(t0.elapsed().as_secs_f64()),
-        gib(bytes as u64),
+        weights_said(bytes as u64, on_gpu),
         plan.context,
         if served.is_empty() { ", one user at a time" } else { "" }
     );
@@ -3385,6 +3412,63 @@ mod tests {
         assert_eq!(dynamic_family(granite.to_str().unwrap()), None);
         assert_eq!(crate::pack::tiered_unsaved(&granite, &model_config(granite.to_str().unwrap()).unwrap()), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// What a start says of a release whose penguin is its own files: one line, that they are read as stored and nothing is packed, for a directory
+    /// given by its path and for a model of the Hub by its name's last part; and no line or status of that path says it packs or downloads. The line
+    /// before a download says only that the Hub has no pre-packed repo, which is true of a release that is then packed here and of one read as stored:
+    /// which of the two it is stands in its tensors' headers, not on this computer until the download. The texts hold no path, so they read the same
+    /// on every system.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_release_read_as_stored_says_so_and_says_nothing_of_packing() {
+        let root = std::env::temp_dir().join(format!("glyd-as-stored-lines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let g = gpu("NVIDIA GeForce RTX 4080 SUPER", (8, 9), 15);
+        // (routed experts a tensor each, and experts stacked in one tensor a layer: both read as stored)
+        for case in ["unlimited-ocr-2", "granite-moe"] {
+            let dir = root.join(case);
+            crate::logits::random_model(case, &dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let model = dir.to_str().unwrap();
+            let ui = RefCell::new(Ui::listening());
+            let at = level_dir(&args(&["serve", model]), model, Layout::Tiered, &g, std::slice::from_ref(&g), &ui).unwrap_or_else(|r| panic!("{case}: {r}"));
+            assert_eq!(at, (dir.clone(), None, Layout::Tiered), "{case}");
+            let said = format!("{case} at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.");
+            assert_eq!(ui.borrow().heard(), [said], "{case}");
+        }
+        // (a dense release of the row is packed, and is not said to be read as stored: the packer's own lines are its)
+        let dense = root.join("granite");
+        crate::logits::random_model("granite", &dense).unwrap();
+        assert_eq!(crate::pack::tiered_unsaved(&dense, &model_config(dense.to_str().unwrap()).unwrap()), None);
+        std::fs::remove_dir_all(&root).unwrap();
+        // (a model of the Hub: its name's last part, as the other lines of a start name it)
+        assert_eq!(
+            as_stored(&short_name("baidu/Unlimited-OCR-2")),
+            "Unlimited-OCR-2 at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them."
+        );
+        // (before its download: no more than that the Hub has no pre-packed repo)
+        let before = no_pre_packed(&short_name("baidu/Unlimited-OCR-2"), "penguin");
+        assert_eq!(before, "There is no pre-packed download of Unlimited-OCR-2 at the penguin level.");
+        // (the status while it loads: "as stored" where no glyd-v7 directory is read)
+        assert_eq!(loading_status("Unlimited-OCR-2", false), "Reading Unlimited-OCR-2 as stored and loading it onto the GPU...");
+        assert_eq!(loading_status("Unlimited-OCR-2", true), "Reading Unlimited-OCR-2 and loading it onto the GPU...");
+        for line in [before, as_stored("Unlimited-OCR-2"), loading_status("Unlimited-OCR-2", false)] {
+            let l = line.to_lowercase();
+            assert!(!l.contains("packing") && !l.contains("downloading"), "{line}");
+        }
+    }
+
+    /// The weights of the line that says a model is ready, against the plan's line before the load. The two are two counts: the plan sizes the
+    /// description's matrices before anything is read (`sizing::level_of`), the ready line has the bytes of the buffers the engine then holds on the
+    /// GPU (`Dyn::weights_bytes`). Where they print the same there is one figure; where they do not (1.6 GiB planned and 1.5 GiB loaded, a real
+    /// model's wren), the ready line gives both and names each.
+    #[test]
+    fn the_ready_line_names_its_weights_where_they_are_not_the_plan_s() {
+        let gib_of = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        assert_eq!(weights_said(gib_of(3.71), gib_of(3.74)), "3.7 GiB of weights");
+        assert_eq!(weights_said(gib_of(1.56), gib_of(1.56)), "1.6 GiB of weights");
+        assert_eq!(weights_said(gib_of(1.54), gib_of(1.56)), "1.5 GiB of weights loaded (the plan counted 1.6 GiB)");
+        assert_eq!(weights_said(gib_of(15.26), gib_of(15.0)), "15.3 GiB of weights loaded (the plan counted 15.0 GiB)");
     }
 
     /// Penguin through the run path (`level_dir`, what `run`, `serve` and `prepare` load from) of small random models of the described layers' row
