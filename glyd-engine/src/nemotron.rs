@@ -259,10 +259,8 @@ impl ConfigNemotronH {
             return err(format!("{label}: {heads} query heads to {kv_heads} KV heads"));
         }
         let hidden = need(s.hidden_size, "hidden_size");
-        let head_dim = match s.head_dim {
-            Some(d) => d,
-            None => hidden.clone()? / heads,
-        };
+        // (the config class's head where the key is absent: 128 whatever the width, not hidden / heads)
+        let head_dim = s.head_dim.unwrap_or(128);
         // (a layer's own numbers: the config's, which a plain config must have; a puzzle's layer's dict's first, as the family's readers apply them)
         let own = (s.n_routed_experts, s.num_experts_per_tok, s.moe_intermediate_size);
         if !puzzle {
@@ -311,7 +309,12 @@ impl ConfigNemotronH {
         }
         let eos = eos_ids(&c.text, generation);
         let eps = match (&k.layer_norm_epsilon, &k.norm_eps) {
-            (Given::Some(e), _) | (Given::Missing, Given::Some(e)) => *e as f32,
+            (Given::Some(e), _) => *e as f32,
+            // (the reference engines read `layer_norm_epsilon` alone, 1e-5 where it is absent: another number under `norm_eps` only is refused)
+            (Given::Missing, Given::Some(e)) if *e != 1e-5 => {
+                return err(format!("{label}: norm_eps {e} with no layer_norm_epsilon, which is the key the norms' eps is read from"));
+            }
+            (Given::Missing, Given::Some(e)) => *e as f32,
             (Given::Null, _) | (Given::Missing, Given::Null) => return err(format!("{label}: layer_norm_epsilon: not a number")),
             (Given::Missing, Given::Missing) => 1e-5,
         };

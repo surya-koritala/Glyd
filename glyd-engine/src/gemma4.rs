@@ -161,6 +161,9 @@ impl ConfigG4 {
                 x => err(format!("a layer type {x:?}")),
             })
             .collect::<Result<_>>()?;
+        if kinds.last().is_some_and(|k| *k != KindG4::Global) {
+            return err(format!("config.json: {}", crate::runtime::describe::LAST_LAYER_NOT_FULL));
+        }
         let rope = c.get("rope_parameters").ok_or_else(|| Error("config.json: no rope_parameters".into()))?;
         let f = |v: Option<&Value>| v.and_then(Value::as_f64);
         let sliding_theta = f(rope.get("sliding_attention").and_then(|r| r.get("rope_theta"))).unwrap_or(10_000.0);
@@ -172,13 +175,18 @@ impl ConfigG4 {
             return err(format!("global rotary {gtype}: not supported"));
         }
         let head_dim = need("head_dim")?;
-        let global_head_dim = num("global_head_dim").unwrap_or(head_dim);
+        // (the global layers' head and key-value heads: the release's keys, or `per_layer_config`, which a newer transformers writes in their place
+        // (a layer's index to its `head_dim` and `num_key_value_heads`; the description holds every entry to the global layers' shape). With
+        // neither, the config class's head of 512)
+        let per = c.get("per_layer_config").and_then(Value::as_object);
+        let per_first = |k: &str| per.and_then(|o| o.values().find_map(|v| v.get(k).and_then(Value::as_u64))).map(|x| x as usize);
+        let global_head_dim = num("global_head_dim").or(per_first("head_dim")).unwrap_or(if per.is_some() { head_dim } else { 512 });
         if head_dim != 256 || global_head_dim != 512 {
             return err(format!("heads {head_dim} / {global_head_dim}: this engine runs Gemma 4's 256 / 512"));
         }
         let k_eq_v = c.get("attention_k_eq_v").and_then(Value::as_bool).unwrap_or(false);
         let kv_heads = need("num_key_value_heads")?;
-        let global_kv_heads = if k_eq_v { num("num_global_key_value_heads").unwrap_or(kv_heads) } else { kv_heads };
+        let global_kv_heads = if k_eq_v { num("num_global_key_value_heads").or(per_first("num_key_value_heads")).unwrap_or(kv_heads) } else { kv_heads };
         let eos = match top.get("eos_token_id").or_else(|| c.get("eos_token_id")) {
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).map(|x| x as i64).collect(),
             Some(v) => v.as_u64().map(|x| vec![x as i64]).unwrap_or_default(),

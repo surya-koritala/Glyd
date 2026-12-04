@@ -10,6 +10,12 @@ use crate::runtime::config::ModelConfig;
 use crate::weights::eos_ids;
 use std::path::Path;
 
+/// The epsilon of the latent attention's two latent norms (`q_a_layernorm`, `kv_a_layernorm`). The release's own model file (`modeling_kimi_linear.py`) builds
+/// both as `KimiRMSNorm(rank)` with no epsilon given, so they take the class's default, 1e-6, whatever `rms_norm_eps` is (1e-5 in the release); every other
+/// norm of the model is given `config.rms_norm_eps`. vLLM, SGLang and llama.cpp give these two the config's epsilon as well, which differs from the release
+/// in the last places of a bf16 latent; the engine holds the release's. The description, the GPU operation and the CPU reference all read this one value.
+pub const LATENT_NORM_EPS: f32 = 1e-6;
+
 /// The latent attention: `heads` heads, queries from a latent of `q_rank`, keys and values from one of `kv_rank`; a head's key is its `nope` channels and the
 /// `rope` channels every head shares (not rotated: this model has no positional encoding), its value `v`.
 #[derive(Clone, Debug, PartialEq)]

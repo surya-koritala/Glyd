@@ -14,6 +14,11 @@ pub const HC_N: usize = 4;
 
 /// A mixing kernel's `single` (kernels/residual.cu HC_SINGLE, HC_OUTSIDE): the normed value times its weight rounded once (`Rounding::Once`); and the
 /// streams' weightless norm with its epsilon outside the root (`StreamsP::eps_outside`).
+/// `depth_mix`'s mode besides the normed form's bit (1): no norm after the mix, y the mix itself rounded (`DM_RAW`); the partial sum's rows as far apart
+/// as the sources' rows, a column of them (`DM_ROWS`). And the largest rank of a message gate (`msg_gate`).
+pub const DM_RAW: i32 = 2;
+pub const DM_ROWS: i32 = 4;
+pub const MG_RANK: usize = 128;
 const HC_SINGLE: i32 = 1;
 const HC_OUTSIDE: i32 = 2;
 
@@ -72,6 +77,7 @@ pub struct KernRes {
     gate: crate::kt::res_gate,
     rms_in: crate::kt::rmsnorm_in,
     depth: crate::kt::depth_mix,
+    msg: crate::kt::msg_gate,
 }
 
 impl KernRes {
@@ -90,6 +96,7 @@ impl KernRes {
             gate: dev.typed()?,
             rms_in: dev.typed()?,
             depth: dev.typed()?,
+            msg: dev.typed()?,
         })
     }
 
@@ -277,7 +284,7 @@ impl KernRes {
         ys: usize,
         d: usize,
         eps: f32,
-        (plus1, normed): (bool, bool),
+        (plus1, mode): (bool, i32),
         n: u32,
     ) -> Result<()> {
         if nb + 1 > 16 || d > 8192 || d % 8 != 0 || rs % 8 != 0 || ys % 8 != 0 {
@@ -286,7 +293,35 @@ impl KernRes {
                 nb + 1
             ));
         }
-        launch!(self.depth, [n, 1, 1], [512, 1, 1], s; blk, rs as i64, nb as i32, x, o, wn, wp, push, w, y, ys as i32, d as i32, eps, plus1 as i32, normed as i32)
+        launch!(self.depth, [n, 1, 1], [512, 1, 1], s; blk, rs as i64, nb as i32, x, o, wn, wp, push, w, y, ys as i32, d as i32, eps, plus1 as i32, mode)
+    }
+
+    /// The message gate of a later pass's input and the norm after it (kernels/residual.cu `msg_gate`; `kinds::Between::Messages`): h [n, d] (rows `hs`
+    /// apart) and its message m (`ms` apart) through the gate of `rank` (down bf16 [rank, 2 d], forget and gain bf16 [d, rank]), then the RMS norm by
+    /// w into y (`ys` apart).
+    ///
+    /// # Safety
+    /// As `streams`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn msg_gate(
+        &self,
+        s: Stream,
+        (h, hs): (u64, usize),
+        (m, ms): (u64, usize),
+        (down, forget, gain): (u64, u64, u64),
+        w: u64,
+        (y, ys): (u64, usize),
+        (d, rank): (usize, usize),
+        eps: f32,
+        n: u32,
+    ) -> Result<()> {
+        if d > 8192 || d % 8 != 0 || hs % 8 != 0 || ms % 8 != 0 || ys % 8 != 0 || rank == 0 || rank > MG_RANK {
+            return err(format!(
+                "a message gate of rank {rank} over {d} values (rows {hs}, {ms} and {ys} apart): the kernel takes a rank up to {MG_RANK} and up to 8,192 \
+                 values, in 8s"
+            ));
+        }
+        launch!(self.msg, [n, 1, 1], [512, 1, 1], s; h, hs as i32, m, ms as i32, down, forget, gain, w, y, ys as i32, d as i32, rank as i32, eps)
     }
 }
 
@@ -304,11 +339,25 @@ mod tests {
         };
         assert_eq!((define("HC_N"), define("HC_NP")), (Some(HC_N), Some(HC_NP)));
         assert_eq!((define("HC_SINGLE"), define("HC_OUTSIDE")), (Some(HC_SINGLE as usize), Some(HC_OUTSIDE as usize)));
+        assert_eq!((define("DM_RAW"), define("DM_ROWS"), define("MG_RANK")), (Some(DM_RAW as usize), Some(DM_ROWS as usize), Some(MG_RANK)));
         // (the two bits of `single`: rounding once is 1 as it was before the second, so a kernel that tests it as a flag reads the same)
         assert_eq!((single_of(Rounding::Once, false), single_of(Rounding::Twice, false)), (1, 0));
         assert_eq!((single_of(Rounding::Once, true), single_of(Rounding::Twice, true)), (3, 2));
         assert_eq!((define("HC_CPB_F32"), define("HC_CPB_BF16")), (cpb(Rounding::Once).ok(), cpb(Rounding::Twice).ok()));
-        for name in ["hc_streams", "hc_mix", "hc_proj_f32", "hc_proj_bf16", "hc_fin", "hc_post", "hc_head", "res_add", "res_gate", "rmsnorm_in", "depth_mix"] {
+        for name in [
+            "hc_streams",
+            "hc_mix",
+            "hc_proj_f32",
+            "hc_proj_bf16",
+            "hc_fin",
+            "hc_post",
+            "hc_head",
+            "res_add",
+            "res_gate",
+            "rmsnorm_in",
+            "depth_mix",
+            "msg_gate",
+        ] {
             assert!(SRC.contains(&format!(" {name}(")), "no kernel {name} in kernels/residual.cu");
         }
     }

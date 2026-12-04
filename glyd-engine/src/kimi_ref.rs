@@ -357,9 +357,9 @@ impl RefKimi {
     fn mla(c: &ConfigKimi, m: &mut Mla, x: &[f32]) -> Vec<f32> {
         let d = &c.mla;
         let (nh, qw, kr) = (d.heads, d.nope + d.rope, d.kv_rank);
-        let q = m.q_b.mul(&rms(&m.q_a.mul(x), &m.q_norm, 1e-6));
+        let q = m.q_b.mul(&rms(&m.q_a.mul(x), &m.q_norm, crate::kimi::LATENT_NORM_EPS));
         let ckr = m.kv_a.mul(x);
-        let mut lat = rms(&ckr[..kr], &m.kv_norm, 1e-6);
+        let mut lat = rms(&ckr[..kr], &m.kv_norm, crate::kimi::LATENT_NORM_EPS);
         lat.extend_from_slice(&ckr[kr..]);
         m.keys.push(lat);
         let w = &m.kv_b.w;
