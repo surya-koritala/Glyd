@@ -460,5 +460,6 @@ pub(crate) fn glm_desc(
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: None,
     }
 }

@@ -511,7 +511,7 @@
     },
     "inkling i6": {
       "files": {
-        "config.json": "d8e56200ddc0eb498d0b46a178a3872b33679e1de2391719826862c777abeb45",
+        "config.json": "77e1e8754162f26ca8fc6e1afdb5ff4dabad8ce9fe7f29313e4fdf6f2dbace73",
         "glyd.json": "b4bc07ade6582513b1f3c1c701c4a1ef83c3d132244b1de9a0105a941c7df690",
         "model.safetensors": "1eeb322f1422f18c1fa477ccff24867e09628f17e0fc97a90661baeb361bc99c",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
@@ -520,7 +520,7 @@
     },
     "inkling i5": {
       "files": {
-        "config.json": "d8e56200ddc0eb498d0b46a178a3872b33679e1de2391719826862c777abeb45",
+        "config.json": "77e1e8754162f26ca8fc6e1afdb5ff4dabad8ce9fe7f29313e4fdf6f2dbace73",
         "glyd.json": "46c87ebc54068ca15f0c340e8a4c0f46e989463f2c1355d7168dc0d3be8e9fbc",
         "model.safetensors": "15674f2b203722de1a57847d73081198ea81cdc81f203d1a04ee7e5755781bf7",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
@@ -529,7 +529,7 @@
     },
     "inkling i4": {
       "files": {
-        "config.json": "d8e56200ddc0eb498d0b46a178a3872b33679e1de2391719826862c777abeb45",
+        "config.json": "77e1e8754162f26ca8fc6e1afdb5ff4dabad8ce9fe7f29313e4fdf6f2dbace73",
         "glyd.json": "dfddcc00048d93de566c22f67ed42ed7bfd57a9fc3175bcd580e027336db8011",
         "model.safetensors": "eab8eed8c5852cc4ec4b2c95f880b8c507e796ce2ca3ec128f8e593dbc3a6d7e",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"
@@ -541,7 +541,7 @@
     },
     "inkling i3": {
       "files": {
-        "config.json": "d8e56200ddc0eb498d0b46a178a3872b33679e1de2391719826862c777abeb45",
+        "config.json": "77e1e8754162f26ca8fc6e1afdb5ff4dabad8ce9fe7f29313e4fdf6f2dbace73",
         "glyd.json": "6678356ec0c76ecd01e316865aaaf33c88b8724d1f2c83b8d32f203b964d3d95",
         "model.safetensors": "279d4b3bbf6c190b34087a8429ae5a49b2d45892e7e568314923d1a7c68513fb",
         "tokenizer.json": "805b7b1cf166a484f0908f3c342fca1248cb8787d91c0833f3988ff2d6536ed4"

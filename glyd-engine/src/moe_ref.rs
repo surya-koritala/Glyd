@@ -83,7 +83,12 @@ pub fn route(r: &Router, logits: &[f32], bias: Option<&[f32]>, escale: Option<&[
             if let Some(es) = escale {
                 w *= es[e];
             }
-            w * r.scale
+            // (kernels/moe.cu MOE_WBF16)
+            if r.bf16_weights {
+                bf16(w * r.scale)
+            } else {
+                w * r.scale
+            }
         })
         .collect();
     (ord, w)
@@ -333,6 +338,7 @@ mod tests {
             bias_on_logits: false,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         };
         let r = Router { routers: 2, ..Router::sigmoid(3, 1.0) };
         let logits: Vec<f32> = (0..16).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.37).collect();
@@ -364,6 +370,7 @@ mod tests {
             bias_on_logits: true,
             groups_zero: false,
             learned_scale: false,
+            rounded: false,
         };
         let r = Router { renorm: false, bias_on_logits: true, ..Router::sigmoid(3, 1.0) };
         let logits: Vec<f32> = (0..8).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.61).collect();
@@ -394,6 +401,7 @@ mod tests {
             bias_on_logits: false,
             groups_zero: true,
             learned_scale: false,
+            rounded: false,
         };
         let r = Router { groups: Some((2, 1)), groups_zero: true, ..Router::sigmoid(3, 2.5) };
         let logits: Vec<f32> = (0..8).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.61).collect();
@@ -406,6 +414,21 @@ mod tests {
         let kept = ids[0] / 4;
         assert!(out.iter().all(|e| e / 4 == kept) && ids.iter().any(|e| e / 4 != kept), "{out:?} {ids:?}");
         assert_eq!(r.flags(), 128 | 1 | 2 | (2 << 8) | (1 << 16));
+    }
+
+    /// A router whose chosen weights round to bf16 (`Router::bf16_weights`, kernels/moe.cu MOE_WBF16): the same choice, each weight the bf16 nearest
+    /// the fp32 one after the scale, and the flag is the kernel's bit 24.
+    #[test]
+    fn chosen_weights_rounded_to_bf16() {
+        let plain = Router::sigmoid(3, 2.828_427);
+        let held = Router { bf16_weights: true, ..plain };
+        let logits = [0.3f32, -1.2, 2.1, 0.7, 1.9, -0.4, 0.05, 1.1];
+        let (ids, w) = route(&plain, &logits, None, None);
+        let (ids_held, w_held) = route(&held, &logits, None, None);
+        assert_eq!(ids, ids_held);
+        assert_eq!(w_held, w.iter().map(|&v| bf16(v)).collect::<Vec<_>>());
+        assert!(w.iter().any(|v| v.to_bits() & 0xffff != 0) && w_held.iter().all(|v| v.to_bits() & 0xffff == 0));
+        assert_eq!((held.flags(), plain.flags()), (plain.flags() | (1 << 24), 1 | 2));
     }
 
     /// Equal scores: the smaller expert first, whatever the scoring; and bf16 logits that round to the same value are equal.

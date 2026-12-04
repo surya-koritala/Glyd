@@ -263,6 +263,7 @@ pub fn cfg_shared(m: &kinds::Moe, hidden: usize, inter: usize) -> Result<(MoeCfg
         bias_on_logits: r.bias_on_logits,
         groups_zero: r.groups_zero,
         zero: m.zero_experts,
+        bf16_weights: r.rounded,
     };
     if r.groups_zero && r.groups.is_none() {
         return err(format!("experts of {m:?}: groups not kept at a rank of 0, with no groups"));
@@ -1182,7 +1183,10 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         (Some(Source::Rows(v)), None) if m.router.routers > 1 => f32s(v)?,
         // (a router stored turned, [hidden, experts] (Ergo's): fp32, an expert's weights a row, as the router of experts normed by their own weights reads them)
         (Some(Source::Transposed(n)), None) if m.out_norm.is_some() => {
-            let v: Vec<f32> = bias_f32(&dtype(n)?, &read(n)?)?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            // (a router its readers hold in bf16, `kinds::Router::rounded`: each value the bf16 nearest it, still fp32 words for the fp32 product)
+            let near = |v: f32| f32::from_bits(v.to_bits().wrapping_add(0x7fff + ((v.to_bits() >> 16) & 1)) & 0xffff_0000);
+            let held = |v: f32| if m.router.rounded && !v.is_nan() { near(v) } else { v };
+            let v: Vec<f32> = bias_f32(&dtype(n)?, &read(n)?)?.as_chunks::<4>().0.iter().map(|b| held(f32::from_le_bytes(*b))).collect();
             let w = super::turned(&v, m.experts).ok_or_else(|| Error(format!("{n}: stored transposed, and its values are not {} a row", m.experts)))?;
             upload_bytes(crate::weights::as_bytes(&w))?
         }
@@ -2437,6 +2441,7 @@ mod tests {
                 bias_on_logits: false,
                 groups_zero: false,
                 learned_scale: false,
+                rounded: false,
             },
             experts: 512,
             expert: mlp,

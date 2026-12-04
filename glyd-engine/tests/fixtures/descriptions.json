@@ -218,7 +218,7 @@
   "headers/Alpamayo2-Super.json": {
     "blocks": 128,
     "tensors": 707,
-    "kinds": "d67f81311bd483ff",
+    "kinds": "b465ae8f27e9dc53",
     "weights": "c82e9060213b78d7",
     "plan": "a551b6b306c98dd7",
     "family": "Layers"
@@ -290,7 +290,7 @@
   "headers/Ergo-bf16.json": {
     "blocks": 128,
     "tensors": 1149,
-    "kinds": "0bb945ca0603b3c1",
+    "kinds": "67213dd1066b501c",
     "weights": "e7123a9e6f196a67",
     "plan": "9d1fc03778fac2ba",
     "family": "Layers"
@@ -298,7 +298,7 @@
   "headers/Ergo-mxfp8.json": {
     "blocks": 128,
     "tensors": 1275,
-    "kinds": "0bb945ca0603b3c1",
+    "kinds": "67213dd1066b501c",
     "weights": "96a36a6cd6dd70d3",
     "plan": "9d1fc03778fac2ba",
     "family": "Layers"
@@ -330,7 +330,7 @@
   "headers/Inkling-2-Small-MXFP8.json": {
     "blocks": 96,
     "tensors": 1188,
-    "kinds": "4a0e783461a4aea8",
+    "kinds": "eb552ed1e352a85d",
     "weights": "ac8187cc06fb6b1b",
     "plan": "e04e5ef4dcab2879",
     "family": "Ling"
@@ -338,7 +338,7 @@
   "headers/Inkling-Small.json": {
     "blocks": 84,
     "tensors": 878,
-    "kinds": "d74b508e079b6796",
+    "kinds": "a579fc69125ec8b8",
     "weights": "903792eb3e33e280",
     "plan": "5effa78e70a0567f",
     "family": "Layers"
@@ -346,7 +346,7 @@
   "headers/Inkling.json": {
     "blocks": 132,
     "tensors": 1382,
-    "kinds": "0dae072155f1f8b5",
+    "kinds": "35a4baa85e1a95e5",
     "weights": "da10bb4146edfe86",
     "plan": "8b1bb2608642dea1",
     "family": "Layers"

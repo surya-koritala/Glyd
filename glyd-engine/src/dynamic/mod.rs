@@ -962,9 +962,12 @@ pub struct ModelDesc {
     /// entry's scale, then zeros: `SmallForm::Chan`), by which the head's bf16 logits are multiplied in place after its product, before its soft-cap
     /// (kernels/residual.cu `res_gate`); None: none.
     pub logit_chan: Option<usize>,
+    /// The vocabulary entries [from, to) the head never writes (`kinds::Head::masked`): each row's logits of them filled with the bytes of
+    /// `kinds::Head::MASKED` after the head's every other step, before its best token is taken; None: none.
+    pub masked: Option<(u32, u32)>,
 }
 
-/// The derived form, with `host`, `context`, `correction` and `logit_chan` said only where they hold something: the other descriptions read as they did before the fields (a lowering's
+/// The derived form, with `host`, `context`, `correction`, `logit_chan` and `masked` said only where they hold something: the other descriptions read as they did before the fields (a lowering's
 /// recorded digest is of this text). `stored` is not said: it is how the checkpoint is read, not what the executor runs.
 impl std::fmt::Debug for ModelDesc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1007,6 +1010,9 @@ impl std::fmt::Debug for ModelDesc {
         }
         if let Some(c) = self.logit_chan {
             s.field("logit_chan", &c);
+        }
+        if let Some(m) = self.masked {
+            s.field("masked", &m);
         }
         s.finish()
     }
@@ -4600,6 +4606,15 @@ impl Dyn {
         // (the logits' four-part correction after the cap, where the head has one)
         if let Some(c) = p.d.correction {
             launch!(self.kmuse.fix, [64, 1, 1], [256, 1, 1], s; p.logits.ptr, (head * p.d.vocab) as i32, p.small[c].ptr)?;
+        }
+        // (the entries the head never writes, last: a byte fill of each row's, `kinds::Head::MASKED`)
+        if let Some((from, to)) = p.d.masked {
+            let (from, to) = (from as usize, (to as usize).min(p.d.vocab));
+            for row in 0..head {
+                if from < to {
+                    crate::dev::memset_async(p.logits.ptr + ((row * p.d.vocab + from) * 2) as u64, 0xfe, (to - from) * 2, s)?;
+                }
+            }
         }
         self.kern.argmax_rows(s, p.logits.ptr, p.d.vocab as i32, head as u32, p.tok.ptr, p.val.ptr)?;
         self.mark("head")
