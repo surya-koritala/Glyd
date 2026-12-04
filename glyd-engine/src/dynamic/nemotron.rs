@@ -260,5 +260,6 @@ pub fn describe(c: &crate::nemotron::ConfigNemotronH, st: &Stage) -> Result<Mode
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: None,
     })
 }

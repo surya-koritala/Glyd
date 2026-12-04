@@ -573,6 +573,12 @@ impl Chat {
         self.mentions("<atem:function_calls>") && self.mentions("<|message|>")
     }
 
+    /// Whether the template writes Inkling's blocks (its replies are read through `reader::Inkling`): the model's turns under `<|message_model|>`, each
+    /// block a content mark and `<|end_message|>`, its calls `<|content_invoke_tool_json|>` blocks.
+    pub fn is_inkling(&self) -> bool {
+        self.mentions("<|message_model|>") && self.mentions("<|content_invoke_tool_json|>") && self.mentions("<|end_message|>")
+    }
+
     /// The special tokens (`bos_token` ...) the template may name.
     pub fn with_tokens(mut self, tokens: Vec<(&'static str, String)>) -> Chat {
         self.tokens = tokens;
@@ -1063,11 +1069,19 @@ mod tests {
             ("Ergo", include_str!("../tests/fixtures/chat_ergo.jinja"), "<ctrl100>", false),
             ("Muse", include_str!("../tests/fixtures/chat_muse_atem.jinja"), "<|eot|>", false),
             ("Kimi-K3", KIMI_CHAT, "<|close|>", true),
+            // (Inkling's two: a reply's message closes with `<|end_message|>`, which closes its thinking's message too, so it ends no reply; the
+            // turn's own end comes after it, `<|content_model_end_sampling|>`, which is the config's end token)
+            ("Inkling", include_str!("../tests/fixtures/chat_inkling.jinja"), "<|end_message|>", true),
+            ("Inkling 2", include_str!("../tests/fixtures/chat_inkling2.jinja"), "<|end_message|>", true),
         ] {
             let c = Chat::from_template(template).unwrap();
             let end = c.turn_end().unwrap_or_else(|| panic!("{family}: no end of a turn"));
             assert!(end.starts_with(mark), "{family}: {end:?}");
             assert_eq!(c.writes_within_turn(mark), within, "{family}");
+        }
+        for t in [include_str!("../tests/fixtures/chat_inkling.jinja"), include_str!("../tests/fixtures/chat_inkling2.jinja")] {
+            let end = Chat::from_template(t).unwrap().turn_end().unwrap();
+            assert!(end.starts_with("<|end_message|><|content_model_end_sampling|>"), "{end:?}");
         }
         // (a template that writes nothing after a reply has no end of a turn)
         assert_eq!(Chat::from_template("{% for m in messages %}{{ m.content }}{% endfor %}").unwrap().turn_end(), None);

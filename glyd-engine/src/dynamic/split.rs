@@ -1206,6 +1206,13 @@ pub fn not_run_except(d: &crate::runtime::describe::Described, own: &[&str]) -> 
             return Some(p);
         }
     }
+    // (entries the head never writes: the dense lowering and Inkling 2's mask them, `ModelDesc::masked`; asked after looped depth, so that a looped
+    // model another lowering is given is refused by its loop, the part that is its own)
+    if d.desc.head.masked.is_some() {
+        if let Some(p) = open(Head::MASK_NOT_RUN) {
+            return Some(p);
+        }
+    }
     // (a value residual is the dense lowering's alone, `lower::dense`)
     if mixer(&|m| matches!(m, Mixer::Attention(a) if a.v_res)) {
         if let Some(p) = open(crate::runtime::kinds::Attn::V_RES_NOT_RUN) {
@@ -1330,6 +1337,7 @@ pub const DENSE_RUNS: &[&str] = &[
     crate::runtime::kinds::Router::LEARNED_SCALE_NOT_RUN,
     DEINTERLEAVED_NOT_RUN,
     crate::runtime::kinds::Attn::PROMPT_KEPT_NOT_RUN,
+    crate::runtime::kinds::Head::MASK_NOT_RUN,
 ];
 
 /// The refusal of a matrix whose rows the checkpoint stores as two halves interleaved (`describe::Source::Deinterleaved`, Inkling's gate and up) by a

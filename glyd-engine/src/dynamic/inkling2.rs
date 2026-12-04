@@ -31,6 +31,7 @@ pub const RUNS: &[&str] = &[
     crate::runtime::kinds::Attn::LOG_SCALE_NOT_RUN,
     crate::runtime::kinds::ConvRes::NOT_RUN,
     super::split::DEINTERLEAVED_NOT_RUN,
+    crate::runtime::kinds::Head::MASK_NOT_RUN,
     crate::runtime::kinds::Looped::MESSAGES_NOT_RUN,
 ];
 
@@ -549,6 +550,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
         stored: Default::default(),
         correction: None,
         logit_chan: None,
+        masked: m.head.masked,
     })
 }
 
@@ -646,6 +648,8 @@ mod tests {
         let k = crate::runtime::describe::describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
         let d = lower(&k, Vec::new(), 4096, &super::super::Stage::whole(4)).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(format!("{d:?}"), format!("{:?}", super::super::split::lowered_described(&k, 4, 4096).unwrap()), "the planner's lowering is this one");
+        // (the head's rows past the unpadded vocabulary: filled after the cap, `ModelDesc::masked`)
+        assert_eq!(d.masked, Some((4000, 4096)));
         let Op::RmsNorm { x: Slot::X, w, y: Slot::X, .. } = d.first else { panic!("{:?}", d.first) };
         assert_eq!(d.small[w], "model.llm.embed_norm.weight");
         // (states: a sliding layer's keys and values side by side, a full layer's apart, each output's and each feed-forward's; the last 3 inputs, fp32)
@@ -712,6 +716,8 @@ mod tests {
         let k = crate::runtime::describe::describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
         let d = lower(&k, Vec::new(), 4096, &Stage::whole(8)).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!(format!("{d:?}"), format!("{:?}", super::super::split::lowered_described(&k, 8, 4096).unwrap()), "the planner's lowering is this one");
+        // (the Mini's head is padded as Inkling 2's is: its rows past the unpadded vocabulary are filled, `ModelDesc::masked`)
+        assert_eq!(d.masked, Some((4000, 4096)));
         // (the layers as they run: 0, 1, the run three times, 6, 7; a ring a layer and a pass)
         let order = [0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7];
         assert_eq!((d.layers.len(), d.rings.len()), (16, 16));

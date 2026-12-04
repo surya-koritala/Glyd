@@ -44,6 +44,8 @@ pub enum Turn {
     Gemma,
     /// Muse's messages to a recipient (`reader::Muse`).
     Muse,
+    /// Inkling's and Inkling 2's blocks (`reader::Inkling`).
+    Inkling,
 }
 
 /// The shape of a call, with its marks.
@@ -274,11 +276,13 @@ impl Row {
             Some(Turn::Gemma)
         } else if template.is_muse() {
             Some(Turn::Muse)
+        } else if template.is_inkling() {
+            Some(Turn::Inkling)
         } else {
             None
         };
         let written = match turn {
-            Some(Turn::Kimi | Turn::Gemma) => Some(Row::hermes()),
+            Some(Turn::Kimi | Turn::Gemma | Turn::Inkling) => Some(Row::hermes()),
             _ => Row::table().into_iter().find(|(marks, _)| marks.iter().all(|m| template.mentions(m))).map(|(_, r)| r),
         };
         let (mut row, refused) = match written {
@@ -298,6 +302,9 @@ impl Row {
                 row.name = s("gemma");
                 row.raw = Some(Box::new(Row::gemma_calls()));
             }
+            // (Inkling's reader passes its calls on as hermes ones; no row of the model's own markup: a call's name is written before its block, which no
+            // shape of the table writes, so no grammar is made of it and no call is forced, `Row::forces`)
+            Some(Turn::Inkling) => row.name = s("inkling"),
             _ => {}
         }
         row.turn = turn;
@@ -357,8 +364,16 @@ impl Row {
         match self.turn {
             Some(Turn::Kimi) => "<|open|>response<|sep|>",
             Some(Turn::Muse) => "<|start|>assistant to=user<|message|>",
+            Some(Turn::Inkling) => "<|message_model|><|content_text|>",
             _ => "",
         }
+    }
+
+    /// Why a call cannot be required of the family, None where one can: Inkling writes a call's name twice, before its block's mark and inside it, which
+    /// the opening of a forced call and the grammar of a call do not write yet. Its calls are read where the model makes them of its own accord.
+    pub fn forces(&self) -> Option<&'static str> {
+        (self.turn == Some(Turn::Inkling))
+            .then_some("this model writes a call's name before the call's block, which a required call's opening does not write yet: tool_choice \"auto\" is served, a required or a named call is not")
     }
 
     /// The canonical marks the reasoning split reads (`conv::Splitter`): a reader writes the thinking as `<think>` ... `</think>`; the others' own (`<think>` where none).
@@ -494,13 +509,15 @@ impl Marks {
 }
 
 /// The marks of a family's thinking in its reply's own text, by the markup its chat template writes (None: the template has no thinking): `<think>` ... `</think>` (Qwen,
-/// Nemotron, GLM, DeepSeek), Kimi-K3's think channel, Gemma 4's thought channel, and Muse's message to itself, which ends as any of its messages does.
+/// Nemotron, GLM, DeepSeek), Kimi-K3's think channel, Gemma 4's thought channel, Muse's message to itself, which ends as any of its messages does, and
+/// Inkling's thinking block, which ends as any of its blocks does.
 fn reasoning_of(chat: &Chat, turn: Option<Turn>) -> Option<(String, String)> {
     let pair = |o: &str, c: &str| Some((s(o), s(c)));
     match turn {
         Some(Turn::Kimi) => pair(crate::conv::XTML_THINK, "<|close|>think<|sep|>"),
         Some(Turn::Gemma) => pair("<|channel>", "<channel|>"),
         Some(Turn::Muse) => pair("self<|message|>", "<|eom|>"),
+        Some(Turn::Inkling) => pair(crate::reader::INK_THINK, crate::reader::INK_END),
         // (Ergo's control tokens around its thinking, which its template opens after the assistant's label)
         None if chat.mentions("<ctrl1>") && chat.mentions("<ctrl2>") => pair("<ctrl1>", "<ctrl2>"),
         None if chat.mentions("enable_thinking") || chat.mentions("<think>") || chat.mentions("</think>") => pair("<think>", "</think>"),

@@ -23,12 +23,12 @@ pub struct Tok {
 
 impl Tok {
     pub fn load(dir: &Path) -> Result<Tok> {
-        Ok(Tok::of(Tok::read(dir)?, dir))
+        Tok::of(Tok::read(dir)?, dir)
     }
 
     /// `load` of a config.json parsed once (`m`: `dir`'s): its end tokens are read from it.
     pub fn load_with(dir: &Path, m: &ModelConfig) -> Result<Tok> {
-        Ok(Tok::with_config(Tok::read(dir)?, dir, Some(m)))
+        Tok::with_config(Tok::read(dir)?, dir, Some(m))
     }
 
     /// The directory's tokenizer.
@@ -42,14 +42,19 @@ impl Tok {
         parse(&bytes).map_err(|e| Error(format!("{}: {e}", p.display())))
     }
 
-    fn of(t: Tokenizer, dir: &Path) -> Tok {
+    fn of(t: Tokenizer, dir: &Path) -> Result<Tok> {
         Tok::with_config(t, dir, ModelConfig::load(dir).ok().as_ref())
     }
 
-    /// The tokenizer `t` of `dir`, its end tokens read from the directory's config.json `config` (None where it has none that reads).
-    fn with_config(t: Tokenizer, dir: &Path, config: Option<&ModelConfig>) -> Tok {
+    /// The tokenizer `t` of `dir`, its end tokens read from the directory's config.json `config` (None where it has none that reads), with the tokens a
+    /// family's readers add to the repository's tokenizer in code (`alpamayo2_super_tokens`).
+    fn with_config(mut t: Tokenizer, dir: &Path, config: Option<&ModelConfig>) -> Result<Tok> {
+        if let Some(c) = config.filter(|c| c.model_type == "alpamayo2_super") {
+            alpamayo2_super_tokens(&mut t, c)?;
+        }
         let mut ends = ends_of(dir, config);
-        // (the tokenizer's own end token, as tokenizer_config.json names it: an end beside the config's, and the one end where the config has none)
+        // (the tokenizer's own end token, as tokenizer_config.json names it: an end beside the config's, and the one end where the config has none;
+        // looked up after a family's tokens are added, so one of those is found by its id where the config names it)
         let name = std::fs::read_to_string(dir.join("tokenizer_config.json")).ok().and_then(|t| glyd_gpu::json::parse(&t).ok()).and_then(|c| {
             match c.get("eos_token") {
                 Some(glyd_gpu::json::Value::String(s)) => Some(s.clone()),
@@ -59,7 +64,7 @@ impl Tok {
         });
         let own_end = name.and_then(|n| t.token_to_id(&n));
         ends.extend(own_end.filter(|e| !ends.contains(e)));
-        Tok { t, ends, own_end, grammars: std::sync::OnceLock::new(), breakers: Default::default(), specials: std::sync::OnceLock::new() }
+        Ok(Tok { t, ends, own_end, grammars: std::sync::OnceLock::new(), breakers: Default::default(), specials: std::sync::OnceLock::new() })
     }
 
     /// The tokens a reply ends at besides the engine's own end tokens (its config's): the tokenizer's own end token (`own_end`), and the token the
@@ -249,6 +254,83 @@ impl Tok {
     pub fn decode_with(&self, ids: &[u32], skip_special: bool) -> Result<String> {
         self.t.decode(ids, skip_special).map_err(|e| Error(e.to_string()))
     }
+}
+
+/// Alpamayo 2 Super's special tokens after its trajectory tokens, in the order of their ids (`alpamayo2_super_tokens`).
+pub const ALPAMAYO2_SUPER_SPECIALS: [&str; 29] = [
+    "prompt_start",
+    "prompt_end",
+    "image_start",
+    "image_pre_tkn",
+    "image_end",
+    "traj_history_start",
+    "traj_history_pre_tkn",
+    "traj_history_end",
+    "cot_start",
+    "cot_end",
+    "meta_action_start",
+    "meta_action_end",
+    "traj_future_start",
+    "traj_future_pre_tkn",
+    "traj_future_end",
+    "traj_history",
+    "traj_future",
+    // (Qwen3-VL's own: it keeps its id)
+    "image_pad",
+    "vectorized_wm",
+    "vectorized_wm_start",
+    "vectorized_wm_end",
+    "vectorized_wm_pre_tkn",
+    "route_start",
+    "route_pad",
+    "route_end",
+    "question_start",
+    "question_end",
+    "answer_start",
+    "answer_end",
+];
+
+/// Alpamayo 2 Super's tokens (`alpamayo2_super`): its repository holds Qwen3-VL's tokenizer, and the model's readers (vLLM's
+/// `tokenizers/alpamayo2_super.py`, after the model's own code) add the rest in code, which the embedding's rows and the config's `traj_ids` assume:
+/// the trajectory tokens `<i0>` ... `<i{traj_vocab_size - 1}>` as plain added tokens, then `ALPAMAYO2_SUPER_SPECIALS` as `<|name|>` special tokens, each
+/// the next id after the tokenizer's last (a token the tokenizer already has keeps its id and takes none). So a prompt that writes one is read as the
+/// model was trained on it, and a reply's `<|traj_future_start|>` is a token with a name. The ids are then held to the config's: `traj_ids`'s
+/// `history_id0` is `<i0>`'s, `future_id0` `<i{history_vocab_size}>`'s, and its starts, ends and pads the special tokens of those names; a tokenizer
+/// on which they come out otherwise is refused. Alpamayo 2 Edge's are not added: no reader of it says their names.
+fn alpamayo2_super_tokens(t: &mut Tokenizer, c: &ModelConfig) -> Result<()> {
+    use tokenizers::AddedToken;
+    let count = |key: &str| c.top.get(key).and_then(serde_json::Value::as_u64).ok_or_else(|| Error(format!("{}: no {key}", c.model_type)));
+    let (traj, history) = (count("traj_vocab_size")?, count("history_vocab_size")?);
+    if traj > 1 << 20 {
+        return Err(Error(format!("{}: traj_vocab_size = {traj}", c.model_type)));
+    }
+    let words: Vec<AddedToken> = (0..traj).map(|i| AddedToken::from(format!("<i{i}>"), false)).collect();
+    t.add_tokens(&words);
+    let specials: Vec<AddedToken> = ALPAMAYO2_SUPER_SPECIALS.iter().map(|n| AddedToken::from(format!("<|{n}|>"), true)).collect();
+    t.add_special_tokens(&specials);
+    let expected = [
+        ("history_id0", "<i0>".to_string()),
+        ("future_id0", format!("<i{history}>")),
+        ("history_start", "<|traj_history_start|>".into()),
+        ("history_end", "<|traj_history_end|>".into()),
+        ("history_pad", "<|traj_history|>".into()),
+        ("future_start", "<|traj_future_start|>".into()),
+        ("future_end", "<|traj_future_end|>".into()),
+        ("future_pad", "<|traj_future|>".into()),
+    ];
+    let ids = c.top.get("traj_ids").and_then(serde_json::Value::as_object);
+    for (key, token) in expected {
+        let Some(want) = ids.and_then(|m| m.get(key)).and_then(serde_json::Value::as_u64) else { continue };
+        let got = t.token_to_id(&token).map(u64::from);
+        if got != Some(want) {
+            return Err(Error(format!(
+                "{}: its tokenizer with the model's tokens added has {token} at {}, where the config's traj_ids has {key} = {want}",
+                c.model_type,
+                got.map_or("no id".to_string(), |g| g.to_string())
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A tokenizer.json read: its error in words, where the `tokenizers` crate gives one, and where it panics instead (its decoders' deserializer `expect`s the JSON to be well formed, so a syntax error inside a
@@ -581,7 +663,7 @@ pub(crate) mod tests {
     }
 
     fn tok() -> Tok {
-        Tok::of(Tokenizer::from_bytes(BOS_TOKENIZER.as_bytes()).unwrap(), Path::new("."))
+        Tok::of(Tokenizer::from_bytes(BOS_TOKENIZER.as_bytes()).unwrap(), Path::new(".")).unwrap()
     }
 
     /// A tokenizer for the tests of what is made of a model's tokens: `words` are the ids 1, 2, ... (0 is `<unk>`; a word of the form `<|name|>` is a special token), a text is read by its whitespace, and ids decode to
@@ -608,7 +690,59 @@ pub(crate) mod tests {
         let json = format!(
             r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{added}],"normalizer":null,"pre_tokenizer":{{"type":"Whitespace"}},"post_processor":null,"decoder":{{"type":"Fuse"}},"model":{{"type":"WordLevel","vocab":{{{vocab}}},"unk_token":"<unk>"}}}}"#
         );
-        Tok::of(Tokenizer::from_bytes(json.as_bytes()).unwrap(), Path::new("."))
+        Tok::of(Tokenizer::from_bytes(json.as_bytes()).unwrap(), Path::new(".")).unwrap()
+    }
+
+    /// Alpamayo 2 Super's tokens, on a tokenizer of four tokens standing for Qwen3-VL's (its own `<|image_pad|>` among them) and a config of six trajectory
+    /// tokens, two of them the history's: each `<iN>` takes the next id after the tokenizer's last in order, a plain added token; the 29 special tokens
+    /// follow in the reader's order, `<|image_pad|>` keeping the id it had and taking none; every id reads back as its text; a text that uses them is the
+    /// ids it was and decodes to itself; the ids are the config's `traj_ids`, and a config whose ids are others is refused in words.
+    #[test]
+    fn alpamayo_2_supers_tokens_are_added_as_its_reader_adds_them() {
+        let base = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":3,"content":"<|image_pad|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":{"type":"Fuse"},"model":{"type":"WordLevel","vocab":{"<unk>":0,"go":1,"left":2,"<|image_pad|>":3},"unk_token":"<unk>"}}"#;
+        let config = |history_start: u32| {
+            ModelConfig::parse(&format!(
+                r#"{{"model_type":"alpamayo2_super","traj_vocab_size":6,"history_vocab_size":2,"future_vocab_size":4,
+                "traj_ids":{{"history_id0":4,"future_id0":6,"history_start":{history_start},"history_end":17,"future_start":22,"future_end":24,"history_pad":25,"future_pad":26}},
+                "vlm_config":{{"model_type":"qwen3_vl","text_config":{{"model_type":"qwen3_vl_text","vocab_size":64}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let made = |c: &ModelConfig| Tok::with_config(Tokenizer::from_bytes(base.as_bytes()).unwrap(), Path::new("."), Some(c));
+        let t = made(&config(15)).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(t.vocab_size(), 4 + 6 + 28);
+        let added = t.added_tokens();
+        for i in 0..6u32 {
+            assert_eq!(added.iter().find(|a| a.0 == 4 + i), Some(&(4 + i, format!("<i{i}>"), false)));
+            assert_eq!(t.encode_with(&format!("<i{i}>"), false).unwrap(), [4 + i]);
+        }
+        let mut next = 10;
+        for name in ALPAMAYO2_SUPER_SPECIALS {
+            let (text, id) = (format!("<|{name}|>"), if name == "image_pad" { 3 } else { next });
+            next += u32::from(name != "image_pad");
+            assert_eq!(added.iter().find(|a| a.0 == id), Some(&(id, text.clone(), true)), "{name}");
+            assert_eq!(t.encode_with(&text, false).unwrap(), [id], "{name}");
+            assert_eq!(t.decode_with(&[id], false).unwrap(), text, "{name}");
+        }
+        assert_eq!(next, 38);
+        // (a text that uses them: the ids it was written from, and the same text again; a reply's text without its special tokens keeps the trajectory tokens)
+        let ids = t.encode_with("go <i3> <|traj_future_start|> left <i0> <|answer_end|>", false).unwrap();
+        assert_eq!(ids, [1, 7, 22, 2, 4, 37]);
+        assert_eq!(t.decode_with(&ids, false).unwrap(), "go<i3><|traj_future_start|>left<i0><|answer_end|>");
+        assert_eq!(t.decode_with(&ids, true).unwrap(), "go<i3>left<i0>");
+        // (none of the special tokens added is a turn's end: a reply ends at the token the template ends a turn with, where the tokenizer has it as a
+        // special token, and at no other; a template that ended a turn with an added one would end a reply there, as it should)
+        assert_eq!(t.turn_ends(None), [] as [u32; 0]);
+        let chatml = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}";
+        assert_eq!(t.turn_ends(Some(&crate::chat::Chat::from_template(chatml).unwrap())), [] as [u32; 0], "no <|im_end|> in this vocabulary");
+        let ends_with_added = "{% for m in messages %}{{ m.role }} {{ m.content }}<|answer_end|>{% endfor %}";
+        assert_eq!(t.turn_ends(Some(&crate::chat::Chat::from_template(ends_with_added).unwrap())), [37]);
+        // (the config's ids are held: one that names another id is refused)
+        let e = made(&config(16)).err().expect("refused");
+        assert!(e.msg.contains("<|traj_history_start|> at 15") && e.msg.contains("history_start = 16"), "{}", e.msg);
+        // (another family's tokenizer is its repository's alone)
+        let plain = Tok::of(Tokenizer::from_bytes(base.as_bytes()).unwrap(), Path::new(".")).unwrap();
+        assert_eq!(plain.vocab_size(), 4);
     }
 
     #[test]
@@ -741,7 +875,7 @@ pub(crate) mod tests {
             "decoder":{"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"\u2581"},"content":" "},{"type":"ByteFallback"},{"type":"Fuse"}]},
             "model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":true,
               "vocab":{"<pad>":0,"\u2581hello":1,"<0x0A>":2,"\u2581":3,"\u00e9":4,"<tool_call>":5},"merges":[]}}"#;
-        let t = Tok::of(Tokenizer::from_bytes(spm.as_bytes()).unwrap(), Path::new("."));
+        let t = Tok::of(Tokenizer::from_bytes(spm.as_bytes()).unwrap(), Path::new(".")).unwrap();
         let b = t.token_bytes(8).unwrap();
         assert_eq!(b[1], b" hello");
         assert_eq!(b[2], vec![10]);
@@ -757,7 +891,7 @@ pub(crate) mod tests {
             "post_processor":null,"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
             "model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,
               "vocab":{"a":0,"\u0120a":1,"\u010a":2,"\u00c3\u00a9":3},"merges":[]}}"#;
-        let t = Tok::of(Tokenizer::from_bytes(bl.as_bytes()).unwrap(), Path::new("."));
+        let t = Tok::of(Tokenizer::from_bytes(bl.as_bytes()).unwrap(), Path::new(".")).unwrap();
         let b = t.token_bytes(4).unwrap();
         assert_eq!((b[0].as_slice(), b[1].as_slice(), b[2].as_slice(), b[3].as_slice()), (&b"a"[..], &b" a"[..], &b"\n"[..], "é".as_bytes()));
     }

@@ -346,6 +346,7 @@ a sentence that says why, and `/v1/glyd/info` says it in `tool_calls.refused`.
 | Kimi-K3 | its tags (`xtml::Xtml`) | the think channel | grammar of its tags; the prompt opens the call |
 | Gemma 4 | `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>` (`reader::Gemma`) | `<|channel>thought\n...<channel|>` | grammar of its call syntax; the prompt opens the call |
 | Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`reader::Muse`), typed by the schema | a message to `self` | grammar of the block; the prompt opens the message and the block |
+| Inkling, Inkling 2 | a block `NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>` under `<|message_model|>` (`reader::Inkling`) | a `<|content_thinking|>` block | refused in words for now (a call's name comes before its block); `auto` is served |
 
 A mark that is a special token of the model's tokenizer (a family whose tokenizer has `<tool_call>`, `<arg_key>` or `</think>` as one) is read by its id, as vLLM's
 token-id terminals are: the mark is the token the model writes, not the same characters written as text (a reply that writes `<tool_call>` in its answer is that
@@ -528,7 +529,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
   no budget (`--reasoning-budget`; null: no bound); `max_logprobs` (version 8), the most likeliest tokens a place's log-probabilities may list
   (`--max-logprobs`, 20 unless set). The context is `limits.context_tokens`.
 - `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `hermes`, `xml`,
-  `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's), `derived` (a row derived from the template); null where the template has no tools or its calls are refused.
+  `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's), `inkling` (Inkling's blocks), `derived` (a row derived from the template); null where the template has no tools or its calls are refused.
   `row` says whose row it is: `written` (the table's) or `derived` (made from the template, since no row of the table fits it). `refused` is the sentence a request with
   tools is refused with, where the template takes tools and writes no call the server can read (`capabilities` then has no `tools`); else null. `strict` is the
   server's strict level (`off`, `forced`, `function`, `all`: Calls held to their schemas, above). `forced` says how a call that `tool_choice` asks for is

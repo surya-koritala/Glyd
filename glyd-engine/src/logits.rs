@@ -2515,7 +2515,13 @@ pub fn inkling2_random(out: &Path) -> Result<()> {
 
 /// A small random model of Inkling 2 Mini's layout (`inkling2_loop`): Inkling 2's layers, eight in groups of two, its layers 2 to 6 (a sliding and a full
 /// layer a group, two groups) run three times, each later pass from the run's entry with a message into every input through a gate of rank 16; two
-/// layers before the run and two after it.
+/// layers before the run and two after it; a vocabulary of 4096 whose head's last 96 rows are padding (`unpadded_vocab_size` 4000), never written.
+/// Its head is drawn at 0.4375 of a head's size and its message gates' matrices (`controllers.`) at a third of a matrix's (the manifest's `head` and
+/// `gates`), chosen together on this draw: 6 of the fixture's 14 rows have a best token with a clear lead (at a head of an eighth, one had), and the
+/// noise floor is KL mean 3.8e-6, 2.0e-5 at most, within a tenth of the kind's bound. The gates are what the floor turns on: a pass's message enters
+/// through tanh of a product of the rounded gate values, and at a matrix's full size the floor at this head is 20 times this one (measured: gates 1,
+/// 0.577, 0.4, 0.33 and 0.25 at a head of 0.5 give a mean of 9.9e-5, 1.7e-5, 1.1e-5, 5.7e-6 and 5.7e-6). At a third a message still weighs about
+/// a seventh of an input.
 pub fn inkling2_mini_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/inkling2_mini_tiny_manifest.json"), out, 0x2026_1203_0000_2a17, true, "Inkling 2 Mini model")
 }
@@ -3582,6 +3588,8 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
     let tied = !m["tensors"].as_array().is_some_and(|t| t.iter().any(|e| e[0].as_str().is_some_and(is_head)));
     // (the norms' weights about `norm_plus` where the manifest says: 0 for norms that are times (1 + w), MiniMax's; else the rule by the name and the kind)
     let norm_plus = m["norm_plus"].as_f64();
+    // (a looped run's message gates' matrices times `gates` where the manifest says, Inkling 2 Mini's `controllers.`: else as any matrix)
+    let gates = m["gates"].as_f64().unwrap_or(1.0);
     let mut tensors: Vec<(String, &str, Vec<u64>, Vec<u8>)> = Vec::new();
     for e in m["tensors"].as_array().ok_or_else(|| Error("manifest".into()))? {
         let name = e[0].as_str().unwrap_or_default().to_string();
@@ -3757,7 +3765,14 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             // (Step5's routed experts, three stacks a layer [experts, rows, cols]: each expert's matrix as a matrix of its own is drawn)
             (0..n).map(|_| (gauss(&mut u01) / (cols as f64).sqrt()) as f32).collect()
         } else if shape.len() == 2 || name.contains("experts.") {
-            let s = if is_head(&name) || name == "output.weight" { head } else { 1.0 } / (cols as f64).sqrt();
+            let part = if is_head(&name) || name == "output.weight" {
+                head
+            } else if name.contains(".controllers.") {
+                gates
+            } else {
+                1.0
+            };
+            let s = part / (cols as f64).sqrt();
             (0..n).map(|_| (gauss(&mut u01) * s) as f32).collect()
         } else {
             return err(format!("no rule for {name} {shape:?}"));
@@ -6839,7 +6854,9 @@ mod tests {
     #[test]
     fn every_case_held_to_a_reference_is_well_conditioned() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
-        let all: Vec<Case> = cases().into_iter().filter(|c| c.cpu.is_some() && c.id != "nemotron-h").collect();
+        // (GLYD_FLOOR_CASE=ID measures one case alone: what a draw being chosen is tried by, in a minute and not the suite's hour)
+        let only = std::env::var("GLYD_FLOOR_CASE").ok();
+        let all: Vec<Case> = cases().into_iter().filter(|c| c.cpu.is_some() && c.id != "nemotron-h" && only.as_deref().is_none_or(|o| o == c.id)).collect();
         // (eight cases at once: every case at once held each one's model and its two runs in memory together, near 5 GiB by the fifty-eighth case, half of a
         // CI runner's room on the project's machine beside the suite's other tests)
         let floors: Vec<(&str, Result<(Verdict, Bound)>)> = all
@@ -8588,6 +8605,7 @@ mod tests {
                 bias_on_logits: false,
                 groups_zero: false,
                 learned_scale: false,
+                rounded: false,
             },
             experts: 2,
             expert: Mlp { act: Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None },

@@ -358,6 +358,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         stored: d.stored(),
         correction: None,
         logit_chan,
+        masked: None,
     })
 }
 

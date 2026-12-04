@@ -1337,6 +1337,10 @@ fn calls_of(sh: &Shared, api: &Api) -> std::result::Result<Option<Arc<crate::con
     use crate::constrain::{try_auto_grammar, try_forced_grammar};
     let (Some(t), Some(whole)) = (api.tools.as_ref(), sh.chat.as_ref().map(|c| c.row())) else { return Ok(None) };
     let (forced, auto) = sh.operator.tool_strict.holds(t);
+    // (Inkling's calls have no grammar: a call's name comes before its block, `tools::Row::forces`)
+    if whole.turn == Some(tools::Turn::Inkling) {
+        return Ok(None);
+    }
     let (muse, kimi, gemma) = (whole.turn == Some(tools::Turn::Muse), whole.turn == Some(tools::Turn::Kimi), whole.turn == Some(tools::Turn::Gemma));
     // (the markup as the model writes it: Kimi-K3's tags and Gemma 4's calls, which their readers pass on as hermes calls; a mark that is a special token of the
     // model's, its token: `marks`)
@@ -2056,6 +2060,10 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
         }
         o.tools = Some(t.list.clone());
         let (choice, opening) = forced_of(c.row(), t, standalone);
+        // (a family of which no call can be required says so, in its words)
+        if let (ToolChoice::Required | ToolChoice::Named(_), Some(why)) = (&choice, c.row().forces()) {
+            return err(why);
+        }
         if c.is_xtml() {
             xtml_call = match &choice {
                 ToolChoice::Required => Some(None),
@@ -2088,7 +2096,9 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     // mark, before the grammar: `thinking_of`)
     // (vLLM's `enable_in_reasoning`: the grammar holds the reply from its first token and the prompt is left as the template writes it, the thinking open)
     let held_in_reasoning = grammar_reply && in_reasoning(v);
-    let mut wait = grammar_reply && r.thinking != Some(false) && thinking_marks(sh).is_some() && !held_in_reasoning;
+    // (Inkling's thinking is a block among others, closed by the mark that closes them all: a grammar does not wait for it, the reply is its answer)
+    let blocks = c.row().turn == Some(tools::Turn::Inkling);
+    let mut wait = grammar_reply && r.thinking != Some(false) && thinking_marks(sh).is_some() && !held_in_reasoning && !blocks;
     if let Some(rule) = json_rule(v) {
         if api.tools.is_some() {
             return err("response_format with tools is not supported yet: send one or the other");
@@ -2152,6 +2162,11 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
     // or must begin with a JSON object's brace, the prompt writes the head, since the grammar would not let the model write it and what follows no head is no answer)
     if c.is_muse() && ((grammar_reply && !wait) || (!prefix.is_empty() && api.tools.is_none())) {
         text.push_str(crate::reader::MUSE_ANSWER);
+    }
+    // (Inkling's answer is a text block, whose head the model writes: the prompt writes it where a grammar holds the reply from its first token or the reply
+    // must begin with a brace, as Muse's above)
+    if blocks && ((grammar_reply && !wait) || (!prefix.is_empty() && api.tools.is_none())) {
+        text.push_str(&crate::reader::inkling_answer(&text));
     }
     if let Some(name) = xtml_call {
         // (the think channel closed empty where the prompt opened it, else the response the prompt opened)
@@ -2579,7 +2594,10 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         include_stop: r.include_stop,
         skip_special: r.skip_special
             && reading.is_none()
-            && !matches!(reader_kind, Some(crate::reader::ReaderKind::Gemma { .. } | crate::reader::ReaderKind::Muse { .. })),
+            && !matches!(
+                reader_kind,
+                Some(crate::reader::ReaderKind::Gemma { .. } | crate::reader::ReaderKind::Muse { .. } | crate::reader::ReaderKind::Inkling { .. })
+            ),
         hide_reasoning: hide_reasoning || api.hide_reasoning,
         tools: tools_cfg,
         lead: if reading.is_none() { pr.prefix.clone() } else { String::new() },
@@ -2803,7 +2821,10 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 include_stop: r.include_stop,
                 skip_special: r.skip_special
                     && reading.is_none()
-                    && !matches!(reader_kind, Some(crate::reader::ReaderKind::Gemma { .. } | crate::reader::ReaderKind::Muse { .. })),
+                    && !matches!(
+                        reader_kind,
+                        Some(crate::reader::ReaderKind::Gemma { .. } | crate::reader::ReaderKind::Muse { .. } | crate::reader::ReaderKind::Inkling { .. })
+                    ),
                 hide_reasoning: api.hide_reasoning,
                 tools: tools_cfg,
                 lead,
