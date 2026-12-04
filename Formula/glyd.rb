@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.35.1"
+  version "0.36.0"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.35.1/glyd-v0.35.1-macos-arm64.tar.gz"
-      sha256 "0a2e622b4bbf5db8b7b3924a984d4b3b8d1f0dfe2d1aece8d70c66b143e5d620"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.0/glyd-v0.36.0-macos-arm64.tar.gz"
+      sha256 "025d669e3a2fc7247c6130b5cae53c2cdf38a0c1ebc07208a7a0fa875023d2e0"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.35.1.tar.gz"
-      sha256 "9b28322cb7a3683ebad5b7e6c4fcdcd838074f959fb9093aeaa0e56c422aa508"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.36.0.tar.gz"
+      sha256 "ef60bbc8dbafe5ec696181b6ec0c510affa018f5ce8f83803e8f65db711df914"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.35.1/glyd-v0.35.1-linux-x86_64.tar.gz"
-      sha256 "022d05fc4eb6118a271b3656e4f34676ea04d1a35778ce2d0243778f1f79b9dc"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.0/glyd-v0.36.0-linux-x86_64.tar.gz"
+      sha256 "2a2d2b203d362ebef2f09aa490aa66329e71169f2c9603316c826fb538d0366a"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.35.1/glyd-v0.35.1-linux-aarch64.tar.gz"
-      sha256 "f58df44a8dbe677ab4eb6d1a88275ebc99d87438964472d09a667cfaf9b77a92"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.0/glyd-v0.36.0-linux-aarch64.tar.gz"
+      sha256 "47df2b71abcb6fa3a967d6813f0aa63aa5d41dfe52641d56b58fa523d92ec4d5"
     end
   end
 
