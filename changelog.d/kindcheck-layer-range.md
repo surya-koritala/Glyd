@@ -10,3 +10,5 @@
   fits a 16 GB card with the embedding and the head (2 GiB); a layer that does not fit the GPU alone is still out of reach (there is no check
   of a subset of a layer's experts). With `--sequence` the range's first layer reads the embedding of the tokens, not the output of the release's
   layers before it. A config that does not list its layers one by one takes a range from 0 only.
+  Several ranges may be given in order (`--layers 7..8,84..88`): a family whose loader lays out a kind of layer needs one in the list (a
+  Nemotron-H's attention), and a list without one is refused in words.

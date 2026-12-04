@@ -1,4 +1,4 @@
-//! `kindcheck [CASE...] [--prompt N] [--steps N] [--ctx N] [--chunk N] [--scratch DIR | --dir MODEL [--layers A..B]] [--chain | --sequence [--tokens T,T,...]]` (R2, #135): every layer kind the families' descriptions hold, run by the executor's CUDA
+//! `kindcheck [CASE...] [--prompt N] [--steps N] [--ctx N] [--chunk N] [--scratch DIR | --dir MODEL [--layers A..B[,C..D]]] [--chain | --sequence [--tokens T,T,...]]` (R2, #135): every layer kind the families' descriptions hold, run by the executor's CUDA
 //! kernels against its CPU f32 reference (`runtime::reference`), kind by kind, on each logits case's random model (Gemma 4, the Qwen3.5 layout,
 //! the plain dense block, the Mamba-2 layout, Muse Spark, Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, DeepSeek-V4.1, Qwen3.8-Flash-Next, ERNIE 5.5) at the lossless level.
 //! With lagged mHC (DeepSeek-V4.1's) each layer's pass is given the weights its first block takes as well (the first layer's one-hot, another's at
@@ -36,7 +36,8 @@
 //! figure has no bound (it is where a difference of the logits first shows, layer by layer); the bodies' and the residual rule's keep theirs.
 //! Not for a depth mix or lagged mHC, whose residual is more than the rows a block is handed. `--tokens T,T,...`: the sequence's own tokens (the prompt
 //! the ones before the last `--steps`: a sequence `usercheck --ref` served, as its worst row's line gives them). `--dir MODEL`: the one case asked, on MODEL.
-//! `--dir MODEL --layers A..B`: MODEL's layers A up to B (B not among them) alone, for a release that does not fit the GPU whole: a copy of the
+//! `--dir MODEL --layers A..B`: MODEL's layers A up to B (B not among them) alone, or several such ranges in order (`7..8,84..88`), for a release that
+//! does not fit the GPU whole: a copy of the
 //! release cut to those layers is written under the scratch directory (`cut_layers`: their tensors, numbered from 0, and the model's other tensors:
 //! the embedding, the final norm and the head; config.json's lists of a layer each cut to the range) and checked as a model of B - A layers, then
 //! deleted. Each layer's weights are the release's own and each block is fed as above; with `--sequence` the first layer of the range reads the
@@ -44,6 +45,9 @@
 //! the head reads the range's last layer. The range's experts are loaded whole at the lossless level: the range must fit the GPU (and its f32
 //! reference the computer's memory, four bytes a weight); a check of a subset of a layer's experts is not here, so a layer that does not fit the GPU
 //! alone is out of reach. A config whose layers' kinds are not listed a layer each (they follow from the layer's number) takes a range from 0 only.
+//! The layers given must be a model the family's loader takes: a Nemotron-H's lays out its attention, so a list with no attention layer is refused
+//! in words, and one is added to it from elsewhere in the release (each layer is checked by itself; with `--sequence` the layers run in the list's
+//! order, which is then not the release's).
 //! GLYD_KINDCHECK_ROWS prints each body's rows one by one. DeepSeek-V4's simulated quantizations of the release (GLYD_V4_SIM) are turned
 //! off: no kind names them (GLYD_KINDCHECK_SIM=1 leaves them on, to see where they first take a body away from the reference).
 
@@ -1422,10 +1426,35 @@ pub const CASES: &[&str] = &[
 ];
 
 /// `kindcheck [CASE...] [--prompt N] [--steps N] [--ctx N] [--chunk N] [--scratch DIR] [--chain | --sequence]`: the cases (all unless named), then each class's worst against its bound.
-/// `--layers A..B`: the layers A up to B, B not among them.
-fn layer_range(text: &str) -> Result<Range<usize>> {
-    let parsed = text.split_once("..").and_then(|(a, b)| Some(a.trim().parse::<usize>().ok()?..b.trim().parse::<usize>().ok()?));
-    parsed.filter(|r| r.start < r.end).ok_or_else(|| Error(format!("--layers {text}: A..B, the layers A up to B (B not among them), as in --layers 0..3")))
+/// `--layers A..B[,C..D...]`: the layers A up to B (B not among them), and so each range after a comma, in the release's order (each range past the
+/// one before it).
+fn layer_range(text: &str) -> Result<Vec<usize>> {
+    let bad = || {
+        Error(format!(
+            "--layers {text}: A..B, the layers A up to B (B not among them), or such ranges in order with commas, as in --layers 0..3 or 7..8,84..88"
+        ))
+    };
+    let mut list: Vec<usize> = Vec::new();
+    for part in text.split(',') {
+        let r = part.split_once("..").and_then(|(a, b)| Some(a.trim().parse::<usize>().ok()?..b.trim().parse::<usize>().ok()?)).ok_or_else(bad)?;
+        if r.start >= r.end || list.last().is_some_and(|&l| r.start <= l) {
+            return Err(bad());
+        }
+        list.extend(r);
+    }
+    Ok(list)
+}
+
+/// A list of layers as `--layers` writes it: its runs, `0..3` or `7..8,84..88`.
+fn ranges_text(r: &[usize]) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &l in r {
+        match runs.last_mut() {
+            Some((_, end)) if *end == l => *end += 1,
+            _ => runs.push((l, l + 1)),
+        }
+    }
+    runs.iter().map(|(a, b)| format!("{a}..{b}")).collect::<Vec<_>>().join(",")
 }
 
 /// What `cut_layers` wrote: the release's count of layers, the range's kinds as config.json lists them (empty where it lists none), the tensors
@@ -1441,14 +1470,14 @@ pub(crate) struct Cut {
 
 /// config.json's text model cut to the layers of `r`: `num_hidden_layers` where it is said, and each list of a layer each (as long as the `layers` the
 /// release has) cut to the range, at the top level and in the text model's own object (`text_config`, `llm_config`). Whether a list was cut.
-fn cut_config(v: &mut serde_json::Value, r: &Range<usize>, layers: usize) -> bool {
+fn cut_config(v: &mut serde_json::Value, r: &[usize], layers: usize) -> bool {
     let mut listed = false;
     let mut one = |o: &mut serde_json::Map<String, serde_json::Value>| {
         for (k, x) in o.iter_mut() {
             match x {
                 serde_json::Value::Number(_) if k == "num_hidden_layers" && x.as_u64() == Some(layers as u64) => *x = r.len().into(),
                 serde_json::Value::Array(xs) if xs.len() == layers => {
-                    *xs = xs[r.clone()].to_vec();
+                    *xs = r.iter().map(|&l| xs[l].clone()).collect();
                     listed = true;
                 }
                 _ => {}
@@ -1471,26 +1500,27 @@ fn cut_config(v: &mut serde_json::Value, r: &Range<usize>, layers: usize) -> boo
 /// final norm, the head; a tower's are left out), each as the release stores it, byte for byte. Refused in words: a range past the release's layers; a
 /// range that does not start at 0 of a config that does not list its layers a layer each (their kinds would be other layers'); a layer of the range
 /// with no tensor in the directory.
-pub(crate) fn cut_layers(dir: &Path, r: &Range<usize>, out: &Path) -> Result<Cut> {
+pub(crate) fn cut_layers(dir: &Path, r: &[usize], out: &Path) -> Result<Cut> {
     use std::io::Write;
     let io = |e: std::io::Error| Error(e.to_string());
     let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(format!("{}: {e}", dir.join("config.json").display())))?;
     let c = crate::runtime::config::ModelConfig::parse(&text)?;
     let layers = c.layers().ok_or_else(|| Error("config.json: no count of its layers".to_string()))?;
-    if r.end > layers {
-        return err(format!("--layers {}..{}: the release has {layers} layers (0 to {})", r.start, r.end, layers - 1));
+    let said = ranges_text(r);
+    if r.last().is_none_or(|&l| l >= layers) {
+        return err(format!("--layers {said}: the release has {layers} layers (0 to {})", layers - 1));
     }
     let mut cfg: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error(format!("config.json: {e}")))?;
     let kinds: Vec<String> = c
         .text
         .get("layers_block_type")
         .and_then(|v| v.as_array())
-        .map_or(Vec::new(), |a| a[r.clone()].iter().map(|k| k.as_str().unwrap_or("?").to_string()).collect());
-    if !cut_config(&mut cfg, r, layers) && r.start > 0 {
+        .map_or(Vec::new(), |a| r.iter().map(|&l| a[l].as_str().unwrap_or("?").to_string()).collect());
+    // (a list that is not the release's first layers needs the config to say each layer's kind by itself)
+    let first = r.iter().enumerate().all(|(i, &l)| i == l);
+    if !cut_config(&mut cfg, r, layers) && !first {
         return err(format!(
-            "--layers {}..{}: config.json does not list its {layers} layers one by one, so a range that does not start at 0 would not be the release's layers (their kinds follow from their numbers): --layers 0..{}",
-            r.start,
-            r.end,
+            "--layers {said}: config.json does not list its {layers} layers one by one, so layers that are not its first would not be the release's (their kinds follow from their numbers): --layers 0..{}",
             r.len()
         ));
     }
@@ -1507,8 +1537,9 @@ pub(crate) fn cut_layers(dir: &Path, r: &Range<usize>, out: &Path) -> Result<Cut
             }
             match crate::sizes::layer_of(name) {
                 Some(l) if r.contains(&l) => {
-                    (seen[l - r.start], layer_bytes) = (true, layer_bytes + t.bytes);
-                    keep.push((name.replacen(&format!("layers.{l}."), &format!("layers.{}.", l - r.start), 1), f, t));
+                    let at = r.iter().position(|&x| x == l).unwrap_or(0);
+                    (seen[at], layer_bytes) = (true, layer_bytes + t.bytes);
+                    keep.push((name.replacen(&format!("layers.{l}."), &format!("layers.{at}."), 1), f, t));
                 }
                 Some(_) => {}
                 None => keep.push((name.clone(), f, t)),
@@ -1516,7 +1547,7 @@ pub(crate) fn cut_layers(dir: &Path, r: &Range<usize>, out: &Path) -> Result<Cut
         }
     }
     if let Some(l) = seen.iter().position(|s| !s) {
-        return err(format!("{}: no tensor of layer {} ({top}...layers.{}.)", dir.display(), r.start + l, r.start + l));
+        return err(format!("{}: no tensor of layer {} ({top}...layers.{}.)", dir.display(), r[l], r[l]));
     }
     keep.sort_by(|a, b| a.0.cmp(&b.0));
     let (mut header, mut at) = (String::from("{"), 0u64);
@@ -1549,13 +1580,12 @@ pub(crate) fn cut_layers(dir: &Path, r: &Range<usize>, out: &Path) -> Result<Cut
 
 /// An out-of-memory of a case's load in words: what was being loaded and what the driver said (with the bytes asked and free: `device`'s), and the
 /// way to check a release that does not fit the GPU whole.
-fn memory_words(id: &str, dir: &Path, range: Option<&Range<usize>>, said: &str) -> String {
+fn memory_words(id: &str, dir: &Path, range: Option<&[usize]>, said: &str) -> String {
     let stored = crate::sizes::Table::from_dir(dir).map_or(String::new(), |t| format!(", {:.1} GiB as stored", t.total_bytes() as f64 / (1u64 << 30) as f64));
     match range {
         Some(r) => format!(
-            "the GPU ran out of memory loading layers {}..{} of {} at the lossless level ({said}). The check loads the range's layers whole, their experts too: a shorter range, or a GPU with more memory free (nvidia-smi lists what uses it)",
-            r.start,
-            r.end,
+            "the GPU ran out of memory loading layers {} of {} at the lossless level ({said}). The check loads the range's layers whole, their experts too: a shorter range, or a GPU with more memory free (nvidia-smi lists what uses it)",
+            ranges_text(r),
             dir.display()
         ),
         None => format!(
@@ -1617,13 +1647,12 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
         // (--layers: the cut copy of the release, checked in its place and deleted after)
         let cut = match &range {
             Some(r) => {
-                let out = scratch.join(format!("{id}-layers-{}-{}", r.start, r.end));
+                let out = scratch.join(format!("{id}-layers-{}", ranges_text(r).replace("..", "-").replace(',', "_")));
                 let _ = std::fs::remove_dir_all(&out);
                 let c = cut_layers(&dir, r, &out)?;
                 println!(
-                    "{id}: layers {}..{} of {}'s {} ({}), {} tensors, {:.2} GiB as stored ({:.2} GiB of them the range's own), in {}",
-                    r.start,
-                    r.end,
+                    "{id}: layers {} of {}'s {} ({}), {} tensors, {:.2} GiB as stored ({:.2} GiB of them the range's own), in {}",
+                    ranges_text(r),
                     dir.display(),
                     c.layers,
                     c.kinds.join(" "),
@@ -1644,7 +1673,14 @@ pub fn run(a: &crate::args::Args) -> Result<()> {
             Ok(l) => all.extend(l),
             Err(e) => {
                 // (out of memory: said with what was being loaded, and the way to check a release that does not fit)
-                let msg = if e.out_of_memory() { memory_words(id, &dir, range.as_ref(), &e.msg) } else { e.msg };
+                let msg = if e.out_of_memory() {
+                    memory_words(id, &dir, range.as_deref(), &e.msg)
+                } else if range.is_some() && e.msg.contains("describe different models") {
+                    // (a cut with none of a kind the family's loader lays the model out for: a Nemotron-H's with no attention layer)
+                    format!("{} (the layers given are not a model this family's loader takes by themselves: it lays out a kind of layer they have none of, as a Nemotron-H's attention. Add a layer of that kind to the list, as in --layers 7..8,84..88)", e.msg)
+                } else {
+                    e.msg
+                };
                 println!("FAIL {id}: {msg}");
                 failed.push(format!("{id}: {msg}"));
             }
@@ -1693,11 +1729,18 @@ mod tests {
         let root = std::env::temp_dir().join(format!("glyd-kindcheck-cut-{}", std::process::id()));
         let (model, out) = (root.join("puzzle"), root.join("cut"));
         crate::kcheck_nh::random_puzzle(&model).unwrap();
-        assert_eq!((layer_range("2..5").unwrap(), layer_range(" 0 .. 1 ").unwrap()), (2..5, 0..1));
-        for bad in ["3", "5..2", "2..2", "a..b", "1..=2"] {
+        assert_eq!(
+            (layer_range("2..5").unwrap(), layer_range(" 0 .. 1 ").unwrap(), layer_range("2..3,4..6").unwrap()),
+            (vec![2, 3, 4], vec![0], vec![2, 4, 5])
+        );
+        assert_eq!(
+            (ranges_text(&[2, 3, 4]), ranges_text(&[2, 4, 5]), ranges_text(&[7, 84, 85, 86, 87])),
+            ("2..5".to_string(), "2..3,4..6".to_string(), "7..8,84..88".to_string())
+        );
+        for bad in ["3", "5..2", "2..2", "a..b", "1..=2", "4..6,2..3", "2..4,3..5", "2..3,"] {
             assert!(layer_range(bad).unwrap_err().msg.contains("A..B, the layers A up to B"), "{bad}");
         }
-        let cut = cut_layers(&model, &(2..5), &out).unwrap();
+        let cut = cut_layers(&model, &[2, 3, 4], &out).unwrap();
         assert_eq!((cut.layers, cut.kinds.join(" ")), (6, "attention moe mamba".to_string()));
         let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join("config.json")).unwrap()).unwrap();
         let llm = &cfg["llm_config"];
@@ -1727,7 +1770,7 @@ mod tests {
         let whole: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(model.join("config.json")).unwrap()).unwrap();
         let (dw, dc) = (crate::runtime::describe::describe(&whole).unwrap(), crate::runtime::describe::describe(&cfg).unwrap());
         assert_eq!(format!("{:?}", &dw.desc.blocks[2..5]), format!("{:?}", dc.desc.blocks));
-        assert!(cut_layers(&model, &(4..7), &root.join("past")).unwrap_err().msg.contains("the release has 6 layers (0 to 5)"));
+        assert!(cut_layers(&model, &[4, 5, 6], &root.join("past")).unwrap_err().msg.contains("the release has 6 layers (0 to 5)"));
         // (a config that counts its layers and does not list them: from 0 only)
         let counted = root.join("counted");
         std::fs::create_dir_all(&counted).unwrap();
@@ -1736,11 +1779,25 @@ mod tests {
             r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 64, "num_hidden_layers": 4}"#,
         )
         .unwrap();
-        let e = cut_layers(&counted, &(1..3), &root.join("no")).unwrap_err().msg;
+        let e = cut_layers(&counted, &[1, 2], &root.join("no")).unwrap_err().msg;
         assert!(e.contains("does not list its 4 layers one by one") && e.contains("--layers 0..2"), "{e}");
         let said = memory_words("nemotron-puzzle", &model, None, "cuMemAlloc of 5120 MiB (311 MiB of the GPU's 16376 MiB free): out of memory (2)");
         assert!(said.contains("whole at the lossless level") && said.contains("--dir MODEL --layers A..B") && said.contains("GiB as stored"), "{said}");
-        assert!(memory_words("nemotron-puzzle", &model, Some(&(0..3)), "x").contains("loading layers 0..3 of"));
+        assert!(memory_words("nemotron-puzzle", &model, Some(&[0, 1, 2]), "x").contains("loading layers 0..3 of"));
+        // (layers that are not one run: the attention layer and the last two, numbered 0, 1 and 2 in the cut)
+        let apart = cut_layers(&model, &[2, 4, 5], &root.join("apart")).unwrap();
+        assert_eq!(apart.kinds.join(" "), "attention mamba moe");
+        let now = glyd_gpu::safetensors::Checkpoint::open(&root.join("apart")).unwrap();
+        let moved = |from: usize, to: usize| {
+            let names: Vec<&str> = was.names().filter(|n| crate::sizes::layer_of(n) == Some(from)).collect();
+            assert!(!names.is_empty());
+            for n in names {
+                assert_eq!(now.read(&n.replacen(&format!("layers.{from}."), &format!("layers.{to}."), 1)).unwrap(), was.read(n).unwrap(), "{n}");
+            }
+        };
+        moved(2, 0);
+        moved(4, 1);
+        moved(5, 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 
