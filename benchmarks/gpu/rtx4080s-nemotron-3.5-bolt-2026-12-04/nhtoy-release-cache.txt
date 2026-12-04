@@ -1,0 +1,8 @@
+$ glyd-engine nhtoy /hub/models--nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/snapshots/e09a4cedb1787db1760375ee5539f222cae0c672 /w/io --expert-cache auto
+start 2026-12-04T18:58:59Z; containers: ; gpu: 305 MiB; MemAvailable: 59046164 kB; disk:  129G
+expert cache plan: 64 of 496 experts a layer on the GPU (6.31 GiB of its memory), all 19840 in the computer's memory (34.7 GiB pinned, and 17.3 GiB more for the host's half; 49.9 GiB to give)
+the computer's memory holds the experts but not the host's half besides: auto copies
+glyd-engine: cuMemAlloc: out of memory (2)
+exit 1; oom-killed false; seconds 141.9
+end 2026-12-04T19:01:21Z; containers: ; disk:  129G; packs: 
+done

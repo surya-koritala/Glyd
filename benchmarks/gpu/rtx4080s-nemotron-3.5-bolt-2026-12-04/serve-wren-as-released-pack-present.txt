@@ -1,0 +1,20 @@
+$ glyd-engine serve nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:wren --users 1 --ctx 4096 --no-draft --yes --port 8397
+start 2026-12-04T18:39:12Z; containers: rounds-pg-build d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 ; gpu: 818 MiB; MemAvailable: 48887900 kB; disk:   84G
+over the limit of 100 s: stopped
+The ladder, from wren at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 4096 tokens, with
+  1. shorter context: 4096 tokens where 32768 were wanted (no change in speed)
+  2. experts in the computer's memory: 34.7 GiB there, a cache of them on the GPU (about 37% slower): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: about 11.6 GiB on the GPU at the wren level (about 4.8 bits per weight, not lossless), in place of 137.9 GiB of bf16.
+54 experts of 496 a layer are on the GPU, chosen as the router asks for them; all of them are in the computer's memory (34.7 GiB).
+Plan: wren level, 4096 tokens of context: 11.6 GiB of weights on the GPU, 0.8 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.5 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.5 GiB free; experts: 54 places a layer of 496 on the GPU, 34.7 GiB in the computer's memory, 0.0 GiB on the disk.
+The computer's memory holds the experts but not the 17.3 GiB more that the CPU needs to compute the experts that are not on the GPU: they are copied in as the router asks for them.
+Ready in 47s: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 on the NVIDIA GeForce RTX 4080 SUPER, 11.4 GiB of weights loaded (the plan counted 11.6 GiB), 4096 tokens of context.
+Up to 1 users at once.
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:wren is served at http://127.0.0.1:8397: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+glyd: SIGTERM: not taking requests; 0 in flight, waited for up to 30s
+glyd: drained: every request ended
+exit timeout; oom-killed false; seconds 112.0
+end 2026-12-04T18:41:04Z; containers: d2fff86fd0cd4bf8be0049c48b10e810_nvidiacuda1303develubuntu2404_e1ec81 ; disk:   83G; packs: 42 $W/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i4 
+done

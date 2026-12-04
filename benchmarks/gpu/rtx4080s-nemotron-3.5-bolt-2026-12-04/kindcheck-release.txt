@@ -1,0 +1,8 @@
+$ glyd-engine kindcheck nemotron-puzzle --dir /hub/models--nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16/snapshots/e09a4cedb1787db1760375ee5539f222cae0c672 --scratch /w/kc --ctx 1024 --chunk 800 --prompt 800 --steps 4
+start 2026-12-04T18:58:23Z; containers: ; gpu: 305 MiB; MemAvailable: 60369348 kB; disk:  129G
+FAIL nemotron-puzzle: cuMemAlloc: out of memory (2)
+the worst of each kind (the largest difference over the reference's largest magnitude):
+glyd-engine: kindcheck: 1 not within bounds: nemotron-puzzle: cuMemAlloc: out of memory (2)
+exit 1; oom-killed false; seconds 35.8
+end 2026-12-04T18:58:59Z; containers: ; disk:  129G; packs: 
+done

@@ -1,0 +1,23 @@
+$ glyd-engine prepare nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:kestrel --yes
+start 2026-12-04T18:51:22Z; containers: ; gpu: 305 MiB; MemAvailable: 59836792 kB; disk:  127G
+The ladder, from kestrel at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 32768 tokens, with
+  1. experts in the computer's memory: 50.1 GiB there, a cache of them on the GPU (about 30% slower)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+There is no pre-packed download of NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 at the kestrel level.
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 for this GPU (i6), once: /w/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i6
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 10% (6.4 GB of 60.5 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 20% (12.1 GB of 60.5 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 30% (18.4 GB of 60.5 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 40% (24.6 GB of 60.5 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 50% (30.9 GB of 60.5 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 60% (36.9 GB of 60.5 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 70% (43.0 GB of 60.5 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 80% (48.6 GB of 60.5 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 90% (54.5 GB of 60.5 GB)
+Packing NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: 100% (60.5 GB of 60.5 GB)
+Packed in 2m20s (60.6 GB).
+glyd: NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16 at the kestrel level takes about 58.6 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.0 GiB free; with its experts in the computer's memory it needs 56.1 GiB of the computer's memory besides at least 11.3 GiB of GPU memory, and this computer has 50.9 GiB free.
+  Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory
+exit 3; oom-killed false; seconds 147.0
+end 2026-12-04T18:53:49Z; containers: ; disk:   71G; packs: 57 $W/home/.cache/glyd/engine/nvidia--NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16-e09a4ced-i6 
+done

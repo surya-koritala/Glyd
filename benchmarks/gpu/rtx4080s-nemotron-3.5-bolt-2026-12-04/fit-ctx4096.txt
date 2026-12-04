@@ -1,0 +1,33 @@
+host: MemTotal: 63906604 kB MemAvailable: 60208168 kB ; containers: 
+$ glyd-engine fit nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:wren --users 1 --ctx 4096 --no-draft
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: NemotronH_Omni_Reasoning_V3 (MoE, 74.0B parameters, 9.6B active; up to 262144 tokens of context)
+Plan: wren (4.8 bits) · experts in RAM, a 5.8 GiB cache on the GPU (~61% of expert reads), the CPU computes the rest · 4096 tokens of context · ~60 tokens/s (54-66)
+  wren level, 4096 tokens of context: 12.1 GiB of weights on the GPU, 0.8 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.9 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 59 places a layer of 496 on the GPU, 34.7 GiB in the computer's memory, 0.0 GiB on the disk
+  wren          41.0 GiB     4096 ctx  ~  60 tok/s  experts in RAM, a 5.8 GiB cache on the GPU (~61% of expert reads), the CPU computes the rest  <- chosen
+Load mode auto: the GPU's weights read past the page cache; 34.7 GiB locked in the computer's memory (34.7 GiB of it pinned by the driver), 0 KiB left in the page cache.
+The ladder, from wren at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 4096 tokens, with
+  1. shorter context: 4096 tokens where 32768 were wanted (no change in speed)
+  2. experts in the computer's memory: 34.7 GiB there, a cache of them on the GPU (about 37% slower): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+exit 0
+$ glyd-engine fit nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:linnet --users 1 --ctx 4096 --no-draft
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: NemotronH_Omni_Reasoning_V3 (MoE, 74.0B parameters, 9.6B active; up to 262144 tokens of context)
+Plan: linnet (5.5 bits) · experts in RAM, a 6.7 GiB cache on the GPU (~61% of expert reads), the CPU computes the rest · 4096 tokens of context · ~55 tokens/s (50-61)
+  linnet level, 4096 tokens of context: 12.1 GiB of weights on the GPU, 0.8 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 56 places a layer of 496 on the GPU, 42.4 GiB in the computer's memory, 0.0 GiB on the disk
+  linnet        47.7 GiB     4096 ctx  ~  55 tok/s  experts in RAM, a 6.7 GiB cache on the GPU (~61% of expert reads), the CPU computes the rest  <- chosen
+Load mode auto: the GPU's weights read past the page cache; 42.4 GiB locked in the computer's memory (42.4 GiB of it pinned by the driver), 0 KiB left in the page cache.
+The ladder, from linnet at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the linnet level, 4096 tokens, with
+  1. shorter context: 4096 tokens where 32768 were wanted (no change in speed)
+  2. experts in the computer's memory: 42.4 GiB there, a cache of them on the GPU (about 33% slower): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+exit 0
+$ glyd-engine fit nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16:kestrel --users 1 --ctx 4096 --no-draft
+nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16: NemotronH_Omni_Reasoning_V3 (MoE, 74.0B parameters, 9.6B active; up to 262144 tokens of context)
+Plan: kestrel (6.5 bits) · experts in RAM, a 5.8 GiB cache on the GPU (~56% of expert reads), the CPU computes the rest · 4096 tokens of context · ~51 tokens/s (46-57)
+  kestrel level, 4096 tokens of context: 12.1 GiB of weights on the GPU, 0.8 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 41 places a layer of 496 on the GPU, 50.1 GiB in the computer's memory, 0.0 GiB on the disk
+  kestrel       56.4 GiB     4096 ctx  ~  51 tok/s  experts in RAM, a 5.8 GiB cache on the GPU (~56% of expert reads), the CPU computes the rest  <- chosen
+Load mode auto: the GPU's weights read past the page cache; 50.1 GiB locked in the computer's memory (50.1 GiB of it pinned by the driver), 0 KiB left in the page cache.
+The ladder, from kestrel at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 4096 tokens, with
+  1. shorter context: 4096 tokens where 32768 were wanted (no change in speed)
+  2. experts in the computer's memory: 50.1 GiB there, a cache of them on the GPU (about 30% slower)
+exit 0
