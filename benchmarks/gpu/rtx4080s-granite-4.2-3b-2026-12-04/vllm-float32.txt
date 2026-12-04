@@ -1,0 +1,10 @@
+== --dtype float32 --gpu-memory-utilization 0.96 --max-model-len 8192 --max-logprobs 20 2026-12-04T14:56:04Z
+ValueError: Free memory on device cuda:0 (14.77/15.57 GiB) on startup is less than desired GPU memory utilization (0.96, 14.95 GiB). Decrease GPU memory utilization or reduce GPU memory used by other processes.
+== --dtype float32 --gpu-memory-utilization 0.96 --max-model-len 4096 --max-logprobs 20 2026-12-04T14:56:24Z
+ValueError: Free memory on device cuda:0 (14.77/15.57 GiB) on startup is less than desired GPU memory utilization (0.96, 14.95 GiB). Decrease GPU memory utilization or reduce GPU memory used by other processes.
+== --dtype float32 --gpu-memory-utilization 0.945 --max-model-len 2048 --max-logprobs 20 2026-12-04T15:06:32Z
+INFO 12-04 15:06:46 [model_runner.py:428] Model loading took 13.74 GiB memory and 4.134653 seconds
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 16.00 MiB. GPU 0 has a total capacity of 15.57 GiB of which 14.50 MiB is free. Including non-PyTorch memory, this process has 15.25 GiB memory in use. Of the allocated memory 14.60 GiB is allocated by PyTorch, with 94.00 MiB allocated in private pools (e.g., CUDA Graphs), and 19.46 MiB is reserved by PyTorch but unallocated. If reserved but unallocated mem
+== --dtype float32 --gpu-memory-utilization 0.92 --max-model-len 2048 --max-logprobs 20 2026-12-04T15:10:23Z
+INFO 12-04 15:10:36 [model_runner.py:428] Model loading took 13.74 GiB memory and 3.393878 seconds
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 16.00 MiB. GPU 0 has a total capacity of 15.57 GiB of which 14.50 MiB is free. Including non-PyTorch memory, this process has 15.25 GiB memory in use. Of the allocated memory 14.60 GiB is allocated by PyTorch, with 94.00 MiB allocated in private pools (e.g., CUDA Graphs), and 19.46 MiB is reserved by PyTorch but unallocated. If reserved but unallocated mem

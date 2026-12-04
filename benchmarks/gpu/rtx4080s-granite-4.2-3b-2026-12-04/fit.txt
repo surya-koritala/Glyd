@@ -1,0 +1,75 @@
+$ glyd-engine fit ibm-granite/granite-4.2-3b
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (680 measured here)
+RAM: 7.9 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~94 tokens/s (85-104) · prompts ~9033 tokens/s
+  penguin level, 32768 tokens of context: 4.6 GiB of weights on the GPU, 2.5 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 9.1 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free
+  speeds: class prior: sm89's 4 records (error of one predicted from the others: -9% to +11%)
+  penguin        4.6 GiB    32768 ctx  ~  94 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        2.8 GiB    32768 ctx  ~ 180 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         2.4 GiB    32768 ctx  ~ 201 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           1.9 GiB    32768 ctx  ~ 229 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 4.6 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0
+$ glyd-engine fit ibm-granite/granite-4.2-3b:penguin
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (680 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~94 tokens/s (85-104) · prompts ~9033 tokens/s
+  penguin level, 32768 tokens of context: 4.6 GiB of weights on the GPU, 2.5 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 9.1 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free
+  speeds: class prior: sm89's 4 records (error of one predicted from the others: -9% to +11%)
+  penguin        4.6 GiB    32768 ctx  ~  94 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 4.6 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+exit 0
+$ glyd-engine fit ibm-granite/granite-4.2-3b:kestrel
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (680 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (6.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~180 tokens/s (162-198) · prompts ~9033 tokens/s
+  kestrel level, 32768 tokens of context: 2.8 GiB of weights on the GPU, 2.5 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 7.3 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free
+  speeds: class prior: sm89's 4 records (error of one predicted from the others: -9% to +11%)
+  kestrel        2.8 GiB    32768 ctx  ~ 180 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 2.8 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  kestrel      not measured
+exit 0
+$ glyd-engine fit ibm-granite/granite-4.2-3b:linnet
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (680 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: linnet (5.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~201 tokens/s (181-222) · prompts ~9033 tokens/s
+  linnet level, 32768 tokens of context: 2.4 GiB of weights on the GPU, 2.5 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 6.9 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free
+  speeds: class prior: sm89's 4 records (error of one predicted from the others: -9% to +11%)
+  linnet         2.4 GiB    32768 ctx  ~ 201 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 2.4 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  linnet       not measured
+exit 0
+$ glyd-engine fit ibm-granite/granite-4.2-3b:wren
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (680 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: wren (4.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~229 tokens/s (206-252) · prompts ~9033 tokens/s
+  wren level, 32768 tokens of context: 1.9 GiB of weights on the GPU, 2.5 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 6.4 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free
+  speeds: class prior: sm89's 4 records (error of one predicted from the others: -9% to +11%)
+  wren           1.9 GiB    32768 ctx  ~ 229 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 1.9 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  wren         not measured
+exit 0
+$ glyd-engine fit /w/gguf/granite-4.2-3b-bf16.gguf
+glyd: GGUF architecture granite: no family the engine runs has this GGUF form.
+  Run the model's Hugging Face checkpoint (safetensors) instead
+exit 3
