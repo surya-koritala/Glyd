@@ -13,6 +13,8 @@ use std::ops::Range;
 pub(crate) fn residual_op(op: &Op) -> bool {
     match *op {
         Op::AddNorm { .. } | Op::NormAdd { .. } | Op::EmbedNorm { .. } | Op::EmbedKeep { .. } | Op::GatedResidual { .. } | Op::Nop => true,
+        // (an image's rows added to the residual at its tokens)
+        Op::Deep { .. } => true,
         Op::RmsNorm { x, y, .. } | Op::LayerNorm { x, y, .. } => x == Slot::X || x == y,
         // (a gated norm's gate of the block's normed input, in place)
         Op::NormGate { .. } => true,

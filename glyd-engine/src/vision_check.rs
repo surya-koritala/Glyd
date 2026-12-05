@@ -208,6 +208,7 @@ fn tower_case(what: &str, dir: &Path, v: &VisionDesc, roles: &VisionRoles, image
         merge: v.merge,
         frames: v.frames,
         place: crate::tools::IMAGE_PLACE,
+        tiles: None,
     };
     println!(
         "{what}: {} blocks of {} heads of {} ({}), {} neurons, a table of {} a side, rows of {}",

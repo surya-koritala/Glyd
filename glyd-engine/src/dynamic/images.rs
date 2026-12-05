@@ -41,6 +41,19 @@ pub struct Images {
     pub next: Vec<Arc<Image>>,
     /// A check's: every row turned at its own position, the M-RoPE positions off (`Dyn::plain_positions`).
     plain: std::cell::Cell<bool>,
+    /// The rows a tower of window projectors adds before layers of the text model (`kinds::Windows`, `Op::Deep`): None where an image's rows are
+    /// written over its tokens' embeddings.
+    pub(super) deep: Option<Deep>,
+}
+
+/// A pass's rows of the images' sets (deepstack): `rows` bf16 [sets, cap, hidden], set k's row for each row of the pass; `flags` i32 [cap], a row of
+/// the pass marked where it is an image's token (zero otherwise: every set's operation leaves the row, and the last clears the marks it met).
+pub(super) struct Deep {
+    pub(super) sets: usize,
+    pub(super) cap: usize,
+    pub(super) rows: Buf,
+    pub(super) flags: Buf,
+    pub(super) k: crate::kt::tw_deep,
 }
 
 struct SeqImages {
@@ -90,15 +103,31 @@ impl Images {
         // (a tower of stages: its rows at their places in the sequence, no row turned otherwise than the text's)
         if let (Some(t), Some(roles)) = (k.tower.as_ref(), k.vision.as_ref()) {
             let crate::runtime::kinds::ImagePositions::Sequence = t.splice.positions;
-            if t.projector.out != d.hidden {
-                return err(format!("{label}: a vision tower whose rows are {} wide, where the text's are {}", t.projector.out, d.hidden));
+            if t.projector.out() != d.hidden {
+                return err(format!("{label}: a vision tower whose rows are {} wide, where the text's are {}", t.projector.out(), d.hidden));
             }
             crate::tower::takes(t).map_err(|e| e.context(&label))?;
             let prep = Prep::load_stages(dir, t, most)?;
+            // (deepstack: every set's operation is among this stage's, so the model is whole on this GPU; its rows' room)
+            let deep = match t.projector.windows() {
+                None => None,
+                Some(w) => {
+                    let ops = d.layers.iter().flatten().filter(|op| matches!(op, Op::Deep { .. })).count();
+                    if ops != w.taps.len() || !tower {
+                        return err(format!(
+                            "{label}: its images' rows are added before {} layers of the text model, of which this GPU's part of the model has {ops}: images are read where the model is whole on one GPU",
+                            w.taps.len()
+                        ));
+                    }
+                    let cap = rows.max(1);
+                    Some(Deep { sets: w.taps.len(), cap, rows: Buf::zeroed(w.taps.len() * cap * d.hidden * 2)?, flags: Buf::zeroed(cap * 4)?, k: dev.typed()? })
+                }
+            };
             let tower =
                 if tower { Some(AnyTower::Stages(crate::tower::Stages::open(dir, t, roles, &k.shapes, dev).map_err(|e| e.context(&label))?)) } else { None };
             let reserve = if tower.is_some() { crate::tower::Stages::bytes(t, prep.max_pixels / (t.patches.patch * t.patches.patch)) } else { 0 };
             return Ok(Some(Images {
+                deep,
                 tower,
                 prep,
                 mrope: false,
@@ -145,6 +174,7 @@ impl Images {
             seqs: HashMap::new(),
             next: Vec::new(),
             plain: std::cell::Cell::new(false),
+            deep: None,
         }))
     }
 
@@ -276,6 +306,9 @@ impl Dyn {
         let (dev, kern, s) = (&self.dev, &self.kern, self.dev.stream);
         let hid = self.big.d.hidden;
         let x = self.big.slot(Slot::X);
+        // (deepstack: the pass's rows marked where they are an image's tokens, each set's rows for them beside)
+        let sets = v.deep.as_ref().map_or(1, |d| d.sets);
+        let mut marks: Vec<i32> = Vec::new();
         for &(slot, row0, start, n) in spans {
             let Some(seq) = v.seqs.get_mut(&slot) else { continue };
             for (at, img, rows) in seq.images.iter_mut() {
@@ -286,8 +319,8 @@ impl Dyn {
                 if rows.is_none() {
                     let t0 = std::time::Instant::now();
                     let r = v.tower.as_ref().ok_or_else(|| Error("an image's rows on a stage with no vision tower".into()))?.run(dev, kern, img)?;
-                    if r.len() != img.tokens() * hid {
-                        return err(format!("the vision tower made {} rows of {hid} for an image of {} tokens", r.len() / hid, img.tokens()));
+                    if r.len() != sets * img.tokens() * hid {
+                        return err(format!("the vision tower made {} rows of {hid} for an image of {} tokens in {sets} sets", r.len() / hid, img.tokens()));
                     }
                     eprintln!(
                         "an image of {} x {} patches, {} tokens: the vision tower {:.0} ms",
@@ -299,14 +332,41 @@ impl Dyn {
                     *rows = Some(r);
                 }
                 let r = rows.as_ref().expect("made above");
+                let (first, bytes) = (row0 + lo - start, (hi - lo) * hid * 2);
+                if let Some(dp) = v.deep.as_ref() {
+                    if first + (hi - lo) > dp.cap {
+                        return err(format!("a pass's rows to {}, where the images' rows hold {}", first + hi - lo, dp.cap));
+                    }
+                    // SAFETY: X holds the pass's rows and the sets' room `cap` rows a set (checked above); the image's rows lo..hi of set k are its
+                    // rows lo - at..hi - at of that set; the pageable rows are copied before each call returns, ordered after the embedding's rows on
+                    // the stream and before the pass's work.
+                    unsafe {
+                        // (the image's tokens' embeddings are zero: every set is added to them)
+                        crate::dev::memset_async(x + (first * hid * 2) as u64, 0, bytes, s)?;
+                        for k in 0..sets {
+                            let from = r[(k * img.tokens() + lo - *at) * hid..].as_ptr();
+                            copy_h2d_async(dp.rows.ptr + ((k * dp.cap + first) * hid * 2) as u64, from as *const _, bytes, s)?;
+                        }
+                    }
+                    if marks.len() < first + (hi - lo) {
+                        marks.resize(first + (hi - lo), 0);
+                    }
+                    marks[first..first + (hi - lo)].fill(1);
+                    continue;
+                }
                 // SAFETY: X holds the pass's rows (row0 + n at most, a chunk's); the image's rows lo..hi are its rows lo - at..hi - at; the pageable rows are copied
                 // before the call returns, ordered after the embedding's rows on the stream.
                 unsafe {
-                    copy_h2d_async(x + ((row0 + lo - start) * hid * 2) as u64, r[(lo - *at) * hid..].as_ptr() as *const _, (hi - lo) * hid * 2, s)?;
+                    copy_h2d_async(x + (first * hid * 2) as u64, r[(lo - *at) * hid..].as_ptr() as *const _, bytes, s)?;
                 }
             }
             // (an image whose last row this pass reads: its rows not wanted again)
             seq.images.retain(|(at, img, _)| at + img.tokens() > start + n);
+        }
+        if let (Some(dp), false) = (v.deep.as_ref(), marks.is_empty()) {
+            // SAFETY: the marks are within the room's `cap` rows (checked as each was set); the pageable vector is copied before the call returns,
+            // ordered before the pass's work. The rows past them keep their zero.
+            unsafe { copy_h2d_async(dp.flags.ptr, marks.as_ptr() as *const _, marks.len() * 4, s)? };
         }
         Ok(())
     }

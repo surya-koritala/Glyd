@@ -479,6 +479,9 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         None if m.embed.scale == 1.0 => Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: nw, eps },
         None => Op::EmbedNorm { scale: bf16_round(m.embed.scale), norm },
     };
+    // (the text layers a tower's window projectors add their rows before, a set each: `kinds::Tap::layer`)
+    let deep_sets: Vec<usize> = d.tower.as_ref().and_then(|t| t.projector.windows()).map_or(Vec::new(), |w| w.taps.iter().map(|t| t.layer).collect());
+    let mut lowered_sets = 0;
     for l in 0..layers {
         let (ab, fb) = (&m.blocks[2 * l], &m.blocks[2 * l + 1]);
         let (ar, fr) = (&d.blocks[2 * l], &d.blocks[2 * l + 1]);
@@ -1389,10 +1392,30 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         }
         if let Some((alpha, beta)) = gate {
             // (each block: its norm of the residual, its body into O, the residual plus the scale times O; the final norm after the last, into H for the head)
+            // (deepstack, `kinds::Windows`: an image's rows of the layer's set added to the residual at its tokens before the layer's norm; the first
+            // layer's norm is the embedding's own operation, which ran, so the layer norms the residual again after its set's rows are added: the
+            // norm every layer's first run makes its input with)
+            let deep = deep_sets.iter().position(|&at| at == l).map(|set| Op::Deep { set, last: deep_sets.iter().all(|&at| at <= l) });
+            let norm = Op::RmsNorm { x: Slot::X, w: norm_in, y: Slot::H, weight: NormW::Plain, eps };
             match l {
-                0 => first = Some(begin(norm_in, &mut layer)),
-                _ => layer.push(Op::RmsNorm { x: Slot::X, w: norm_in, y: Slot::H, weight: NormW::Plain, eps }),
+                0 => {
+                    first = Some(begin(norm_in, &mut layer));
+                    if let Some(op) = deep.clone() {
+                        if !layer.is_empty() || !matches!(first, Some(Op::EmbedNorm { .. } | Op::RmsNorm { weight: NormW::Plain, .. })) {
+                            return err(format!(
+                                "{what}: an image's rows added before the first layer of a model whose embedding is {:?}: not lowered",
+                                m.embed
+                            ));
+                        }
+                        layer.extend([op, norm]);
+                    }
+                }
+                _ => {
+                    layer.extend(deep.clone());
+                    layer.push(norm);
+                }
             }
+            lowered_sets += deep.is_some() as usize;
             layer.extend(mixer);
             layer.extend([Op::GatedResidual { alpha, beta }, Op::RmsNorm { x: Slot::X, w: post, y: Slot::H, weight: NormW::Plain, eps }]);
             layer.extend(feed(Slot::O));
@@ -1430,6 +1453,12 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         Some(at) => at,
         None => name(&mut small, d.final_norm.clone()),
     };
+    if lowered_sets != deep_sets.len() {
+        return err(format!(
+            "{what}: an image's rows are added before layers {deep_sets:?} (deepstack), which this lowering takes in a model whose blocks' residual is a scaled add: {lowered_sets} of {} lowered",
+            deep_sets.len()
+        ));
+    }
     // (looped depth, `kinds::Looped`: the run's layers listed again for each later pass, after the first pass's, over the same matrices and small
     // tensors; a pass's attention with a ring of its own, so a position's keys and values are held a pass. The layers above are the first pass's and
     // the layers outside the run, as a model with no loop has them. Between passes: where the loop norms the residual (`Between::FinalNorm`), the last
@@ -6345,7 +6374,9 @@ mod tests {
     /// the shape the manifest gives it, and the dense lowering names exactly what it reads: four layers of an attention over the whole context of 2 key heads
     /// of 128 and a gated SiLU MLP 1,024 wide, the embedding times 12, each part's output added by the gated residual (1 and the residual multiplier), the
     /// logits over `logits_scaling`; one rotary table over the whole head, Granite Speech's the yarn rotary's (its frequencies and factor scaled); the head its
-    /// own but Docling's and Vision's.
+    /// own but Docling's and Vision's. Granite Vision's tower's tensors are the tower's to name, and its four window projectors' rows are added
+    /// before the layers their taps say (`Op::Deep`): each layer's first operation, the layer's norm of the residual after it (the first layer's
+    /// too, again after the embedding's own), the last layer's the one that clears the rows' marks; no other Granite has one.
     #[cfg(feature = "dev")]
     #[test]
     fn the_random_granites_lower_with_their_multipliers() {
@@ -6372,7 +6403,31 @@ mod tests {
             let d = dense(&kinds, vec![2], 8192).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
             let named: std::collections::BTreeSet<String> =
                 d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().collect();
-            assert_eq!(named, kinds.names(), "{case}");
+            let tower: std::collections::BTreeSet<String> =
+                kinds.vision.iter().flat_map(|v| v.own.iter().chain(v.blocks.iter().flatten())).flat_map(|(_, s)| s.names()).collect();
+            assert_eq!(tower.len(), if case == "granite-vision" { 3 + 4 * 16 + 1 + 4 * 34 } else { 0 }, "{case}");
+            assert_eq!(named, kinds.names().difference(&tower).cloned().collect(), "{case}");
+            let deep: Vec<(usize, usize, &Op)> = d
+                .layers
+                .iter()
+                .enumerate()
+                .flat_map(|(l, ops)| ops.iter().enumerate().map(move |(i, o)| (l, i, o)))
+                .filter(|x| matches!(x.2, Op::Deep { .. }))
+                .collect();
+            match case {
+                "granite-vision" => {
+                    // (the small model's taps: the mean after layers 2 and 4 for the text's layers 0 and 1, two corners for layers 2 and 3)
+                    assert_eq!(deep.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(), [(0, 0), (1, 0), (2, 0), (3, 0)], "{:?}", d.layers[0]);
+                    assert!(matches!(deep[0].2, Op::Deep { set: 0, last: false }) && matches!(deep[1].2, Op::Deep { set: 1, last: false }));
+                    assert!(matches!(deep[3].2, Op::Deep { set: 3, last: true }));
+                    // (after it, the layer's own norm of the residual: the rows added are normed with the rest, the first layer's by the weight the
+                    // embedding's operation normed with)
+                    let Op::EmbedNorm { norm, .. } = d.first else { panic!("{:?}", d.first) };
+                    assert!((0..4).all(|l| matches!(d.layers[l][1], Op::RmsNorm { x: Slot::X, y: Slot::H, .. })));
+                    assert!(matches!(d.layers[0][1], Op::RmsNorm { w, .. } if w == norm), "{:?}", d.layers[0][1]);
+                }
+                _ => assert!(deep.is_empty(), "{case}"),
+            }
             assert!(matches!(d.first, Op::EmbedNorm { scale, .. } if scale == 12.0), "{case}: {:?}", d.first);
             assert_eq!((d.logit_mult, d.layers.len(), d.lm == d.embed), (logits, 4, tied), "{case}");
             assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 2, 0); 4], "{case}");

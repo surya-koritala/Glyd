@@ -1,0 +1,11 @@
+$ glyd-engine logitscheck granite-vision lfm3-vl --fixtures src/glyd-engine/tests/logits
+# 2026-12-05T15:07:35Z gpu 767 MiB load 5.57 3.58 11.67
+TMP/granite-vision: a random Granite Vision model, 242 tensors, 26 MB
+images are off: TMP/granite-vision/preprocessor_config.json: missing, where the checkpoint has a vision tower
+PASS granite-vision       penguin   14 rows: bits-equal 0, KL mean 2.64e-6 max 1.17e-5, best token 14/14 with a lead, largest logit difference 0.0246  [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; a reference] (0.0 s to load, 0.1 s)
+TMP/lfm3-vl: a random LFM3-VL model, 113 tensors, 37 MB
+images are off: TMP/lfm3-vl/preprocessor_config.json: missing, where the checkpoint has a vision tower
+PASS lfm3-vl              penguin   14 rows: bits-equal 0, KL mean 4.65e-6 max 7.16e-6, best token 4/4 with a lead, largest logit difference 0.0500  [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; a reference] (0.1 s to load, 0.1 s)
+2 comparisons in 0.6 s against tests/logits: 2 held to a reference, 0 pinned, 0 not held
+every comparison made is kept: a reference's bound, or a pin's bits unchanged (a pin does not show the logits are right)
+# exit 0 2026-12-05T15:07:36Z

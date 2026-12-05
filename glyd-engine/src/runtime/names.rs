@@ -110,7 +110,8 @@ pub const GRANITE_DOCLING: Convention = Convention { name: "Granite Docling", un
 /// Granite Vision's (its wrapper `granite4_vision`): Hugging Face's, the text model under `model.language_model.`, its head `lm_head` (the embedding where
 /// tied, as granite-vision-5.0-4b's is); the SigLIP vision tower (`model.vision_tower.`), the vector a row of image tiles ends with (`model.image_newline`)
 /// and the window Q-Former projectors of the deepstack and spatial features (`model.layerwise_projectors.`, `model.spatial_projectors.`), which the text
-/// model does not run.
+/// model does not run: left unread where the config says no tower of the kind, else read as a tower of tiles (`describe::granite_vision_tower`, which
+/// leaves the tower's pooling head and last norm alone).
 pub const GRANITE_VISION: Convention = Convention {
     name: "Granite Vision",
     unread: &["model.vision_tower.", "model.image_newline", "model.layerwise_projectors.", "model.spatial_projectors."],
@@ -1148,6 +1149,73 @@ pub mod part {
     /// Where the tower's tensors are, and its projector's.
     pub const TOWER_AT: &str = "model.vision_tower";
     pub const TOWER_PROJECTOR_AT: &str = "model.multi_modal_projector";
+
+    // ---- Granite Vision's SigLIP tower of tiles (`kinds::TowerDesc` with `Tiles`), under `model.vision_tower.vision_model`, and its window Q-Former
+    // projectors (`kinds::Windows`), under `model.layerwise_projectors.{i}` and `model.spatial_projectors.{i}`
+    /// The tower's own roles: the patch product, its bias and the learned rows of a tile's places.
+    pub const TILE_TOWER: Roles =
+        &[("patch", "embeddings.patch_embedding.weight"), ("patch_bias", "embeddings.patch_embedding.bias"), ("pos", "embeddings.position_embedding.weight")];
+    /// A plain layer (`kinds::TowerMixer::Plain`), under `model.vision_tower.vision_model.encoder.layers.{l}`.
+    pub const TILE_LAYER: Roles = &[
+        ("norm_in", "layer_norm1.weight"),
+        ("norm_in_bias", "layer_norm1.bias"),
+        ("q", "self_attn.q_proj.weight"),
+        ("q_bias", "self_attn.q_proj.bias"),
+        ("k", "self_attn.k_proj.weight"),
+        ("k_bias", "self_attn.k_proj.bias"),
+        ("v", "self_attn.v_proj.weight"),
+        ("v_bias", "self_attn.v_proj.bias"),
+        ("o", "self_attn.out_proj.weight"),
+        ("o_bias", "self_attn.out_proj.bias"),
+        ("norm_ffn", "layer_norm2.weight"),
+        ("norm_ffn_bias", "layer_norm2.bias"),
+        ("up", "mlp.fc1.weight"),
+        ("up_bias", "mlp.fc1.bias"),
+        ("down", "mlp.fc2.weight"),
+        ("down_bias", "mlp.fc2.bias"),
+    ];
+    /// A window Q-Former projector.
+    pub const WINDOW: Roles = &[
+        ("norm", "norm.weight"),
+        ("norm_bias", "norm.bias"),
+        ("places", "image_positions"),
+        ("query", "query"),
+        ("q_norm", "qformer.layernorm.weight"),
+        ("q_norm_bias", "qformer.layernorm.bias"),
+        ("self_q", "qformer.encoder.layer.0.attention.attention.query.weight"),
+        ("self_q_bias", "qformer.encoder.layer.0.attention.attention.query.bias"),
+        ("self_k", "qformer.encoder.layer.0.attention.attention.key.weight"),
+        ("self_k_bias", "qformer.encoder.layer.0.attention.attention.key.bias"),
+        ("self_v", "qformer.encoder.layer.0.attention.attention.value.weight"),
+        ("self_v_bias", "qformer.encoder.layer.0.attention.attention.value.bias"),
+        ("self_o", "qformer.encoder.layer.0.attention.output.dense.weight"),
+        ("self_o_bias", "qformer.encoder.layer.0.attention.output.dense.bias"),
+        ("self_norm", "qformer.encoder.layer.0.attention.output.LayerNorm.weight"),
+        ("self_norm_bias", "qformer.encoder.layer.0.attention.output.LayerNorm.bias"),
+        ("cross_q", "qformer.encoder.layer.0.crossattention.attention.query.weight"),
+        ("cross_q_bias", "qformer.encoder.layer.0.crossattention.attention.query.bias"),
+        ("cross_k", "qformer.encoder.layer.0.crossattention.attention.key.weight"),
+        ("cross_k_bias", "qformer.encoder.layer.0.crossattention.attention.key.bias"),
+        ("cross_v", "qformer.encoder.layer.0.crossattention.attention.value.weight"),
+        ("cross_v_bias", "qformer.encoder.layer.0.crossattention.attention.value.bias"),
+        ("cross_o", "qformer.encoder.layer.0.crossattention.output.dense.weight"),
+        ("cross_o_bias", "qformer.encoder.layer.0.crossattention.output.dense.bias"),
+        ("cross_norm", "qformer.encoder.layer.0.crossattention.output.LayerNorm.weight"),
+        ("cross_norm_bias", "qformer.encoder.layer.0.crossattention.output.LayerNorm.bias"),
+        ("up", "qformer.encoder.layer.0.intermediate_query.dense.weight"),
+        ("up_bias", "qformer.encoder.layer.0.intermediate_query.dense.bias"),
+        ("down", "qformer.encoder.layer.0.output_query.dense.weight"),
+        ("down_bias", "qformer.encoder.layer.0.output_query.dense.bias"),
+        ("ffn_norm", "qformer.encoder.layer.0.output_query.LayerNorm.weight"),
+        ("ffn_norm_bias", "qformer.encoder.layer.0.output_query.LayerNorm.bias"),
+        ("out", "out_linear.weight"),
+        ("out_bias", "out_linear.bias"),
+    ];
+    /// Where the tower's tensors are, the row that ends a row of an image's tiles, and the two lists of projectors.
+    pub const TILE_TOWER_AT: &str = "model.vision_tower.vision_model";
+    pub const TILE_NEWLINE: &str = "model.image_newline";
+    pub const WINDOW_MEAN_AT: &str = "model.layerwise_projectors";
+    pub const WINDOW_CORNER_AT: &str = "model.spatial_projectors";
 
     // ---- Gemma 4: sandwich norms and the layer's scalar
     pub const GEMMA_ATTN_OUT: Roles = &[("norm_out", "post_attention_layernorm.weight")];
