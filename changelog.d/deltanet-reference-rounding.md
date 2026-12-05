@@ -16,3 +16,6 @@
   - Not changed: the other builders of a linear attention (AliceAI, Qwen4's experimental layout, Kimi, GLM, Ling) still name the f32 function.
     With these points their small models are nearer too (the worst Kimi delta attention 1.95e-2 with f32, 6.0e-3 with them), but their readers were
     not read here and no release of theirs fits this card.
+  - Open: with these rounding points counted, the rounding noise of two of the layout's small models (`qwen35`, `qwen35-wide`) is just past a
+    tenth of their bound (KL mean 1.02e-5 and 1.01e-5 against 1.0e-5), which their draws were not chosen under. They are listed as open, not
+    passed: a new draw of each needs its engine pins recorded again on a GPU.
