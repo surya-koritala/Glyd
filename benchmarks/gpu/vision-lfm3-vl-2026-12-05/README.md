@@ -134,7 +134,9 @@ The release names a processor class of its own, which is code in its repository 
   far as the table says.
 - An image over 1,048,576 pixels is read smaller than the release's processor reads it unless `--image-pixels` is raised: the default was left
   as it is.
-- The small random model of the family now has a tower of this kind; no GPU run of it is in this record.
+- A check in CI. The family's small random model now has a tower of this kind, and on this machine its 6 stages pass `towercheck` on both
+  pictures (`out/tower-small-model.txt`, the release's `processor_config.json` copied beside it) and its text cases pass as before
+  (`out/kindcheck-small-model.txt`, `out/logitscheck-small-model.txt`); no job of CI runs `towercheck`.
 
 ## Files
 
