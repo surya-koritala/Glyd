@@ -137,22 +137,12 @@ extern "C" __global__ void tw_wattn(const bf16* q, int qs, const bf16* k, const 
 #undef TWK
 
 // The deepstack add of a set of an image's rows (kinds::Windows; src/dynamic/images.rs): each row of a pass whose flag is set (flags [rows]) takes x = bf16(x + d) (x, d
-// [rows, C]: d the set's row for it); with w, its h = rmsnorm(x) w as `rmsnorm` makes it (the text model's first layer's input, which the embedding's own norm made of a
-// zero row); with last (the pass's last set), its flag is cleared. A row with no flag is left as it is. Block a row.
-extern "C" __global__ void tw_deep(bf16* x, const bf16* d, int* flags, const bf16* w, bf16* h, int C, float eps, int last) {
+// [rows, C]: d the set's row for it); with last (the pass's last set), its flag is cleared. A row with no flag is left as it is. Block a row.
+extern "C" __global__ void tw_deep(bf16* x, const bf16* d, int* flags, int C, int last) {
     const size_t r = blockIdx.x;
     const int on = flags[r];
     __syncthreads();
     if (!on) return;
-    float q = 0.f;
-    for (int c = threadIdx.x; c < C; c += blockDim.x) {
-        const bf16 s = f2b(b2f(x[r * C + c]) + b2f(d[r * C + c]));
-        x[r * C + c] = s;
-        q += b2f(s) * b2f(s);
-    }
-    if (w) {
-        const float rs = rsqrtf(block_sum(q) / C + eps);
-        for (int c = threadIdx.x; c < C; c += blockDim.x) h[r * C + c] = f2b(b2f(x[r * C + c]) * rs * b2f(w[c]));
-    }
+    for (int c = threadIdx.x; c < C; c += blockDim.x) x[r * C + c] = f2b(b2f(x[r * C + c]) + b2f(d[r * C + c]));
     if (last && threadIdx.x == 0) flags[r] = 0;
 }

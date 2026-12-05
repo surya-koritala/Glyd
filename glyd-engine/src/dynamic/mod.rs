@@ -585,13 +585,12 @@ pub enum Op {
     /// Nothing (a model whose first operation is none)
     Nop,
     /// The deepstack add of an image's rows (`runtime::kinds::Windows`, Granite Vision's; src/dynamic/images.rs, kernels/tower.cu `tw_deep`): at each
-    /// row of the pass that is an image's token, X = bf16(X + the image's row of set `set`), before the layer the set's tap says; with `norm` (the
-    /// model's first layer's set: its norm's weight), that row's H = rmsnorm(X) norm too, since the layer's norm of the embedding ran before it; with
-    /// `last` (the set of the latest layer), the rows' marks are cleared. A row that is no image's token is left as it is, and so is every row where
-    /// the model is served for text.
+    /// row of the pass that is an image's token, X = bf16(X + the image's row of set `set`), before the layer the set's tap says and that layer's
+    /// norm of the residual (the first layer's too: its norm, which the embedding's own operation ran, is run again after this); with `last` (the
+    /// set of the latest layer), the rows' marks are cleared. A row that is no image's token is left as it is, and so is every row where the
+    /// model is served for text.
     Deep {
         set: usize,
-        norm: Option<usize>,
         last: bool,
     },
     /// The gated residual kind (`Residual::Gated`): X = bf16(alpha X + beta O), the factors small `alpha`, `beta` (fp32), the products and their sum fp32,
@@ -4224,15 +4223,14 @@ impl Dyn {
                 self.mark("MLP: xIELU")
             }
             Op::Nop => Ok(()),
-            Op::Deep { set, norm, last } => {
+            Op::Deep { set, last } => {
                 // (the model's own rows alone, and only where its images are open: else nothing is queued)
                 let Some(dp) = self.vis.as_ref().and_then(|v| v.deep.as_ref()).filter(|_| std::ptr::eq(p, &self.big)) else { return Ok(()) };
                 if n > dp.cap || set >= dp.sets {
                     return err(format!("a pass of {n} rows and set {set}, where the images' rows hold {} rows of {} sets", dp.cap, dp.sets));
                 }
                 let d = dp.rows.ptr + (set * dp.cap * hid as usize * 2) as u64;
-                let w = norm.map_or(0, |w| p.small[w].ptr);
-                launch!(dp.k, [nu, 1, 1], [nt, 1, 1], s; p.slot(Slot::X), d, dp.flags.ptr, w, p.slot(Slot::H), hid, eps, last as i32)?;
+                launch!(dp.k, [nu, 1, 1], [nt, 1, 1], s; p.slot(Slot::X), d, dp.flags.ptr, hid, last as i32)?;
                 self.mark("images: rows added")
             }
             Op::EmbedKeep { scale, norm } => {
