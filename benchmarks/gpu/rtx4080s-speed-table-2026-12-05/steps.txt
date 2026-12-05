@@ -1,0 +1,39 @@
+again: granite_glyd begins 2026-12-05T20:37:13Z
+again: granite_glyd ends 2026-12-05T20:40:01Z
+again: vllm granite-vllm-bf16 ibm-granite/granite-4.2-3b granite begins 2026-12-05T20:40:01Z
+again: vllm granite-vllm-bf16 ibm-granite/granite-4.2-3b granite ends 2026-12-05T20:43:26Z
+again: llama granite-llama-bf16 granite-4.2-3b-bf16.gguf granite begins 2026-12-05T20:43:26Z
+again: llama granite-llama-bf16 granite-4.2-3b-bf16.gguf granite ends 2026-12-05T20:45:03Z
+again: llama granite-llama-q6k granite-4.2-3b-Q6_K.gguf granite begins 2026-12-05T20:45:03Z
+again: llama granite-llama-q6k granite-4.2-3b-Q6_K.gguf granite ends 2026-12-05T20:46:53Z
+again: bash $W/scripts/session.sh granite-llama-bf16-ctx4096-u16 llama /w/gguf/granite-4.2-3b-bf16.gguf 16 bench $W/prompts/granite.json -ngl 99 -c 65536 -np 16 --repeat-penalty 1.0 begins 2026-12-05T20:46:53Z
+again: bash $W/scripts/session.sh granite-llama-bf16-ctx4096-u16 llama /w/gguf/granite-4.2-3b-bf16.gguf 16 bench $W/prompts/granite.json -ngl 99 -c 65536 -np 16 --repeat-penalty 1.0 ends 2026-12-05T20:47:25Z
+again: lfm_glyd begins 2026-12-05T20:47:25Z
+again: lfm_glyd ends 2026-12-05T20:49:34Z
+again: llama lfm-llama-bf16 LFM3-1.7B-BF16.gguf lfm begins 2026-12-05T20:49:34Z
+again: llama lfm-llama-bf16 LFM3-1.7B-BF16.gguf lfm ends 2026-12-05T20:50:49Z
+again: llama lfm-llama-q6k LFM3-1.7B-Q6_K.gguf lfm begins 2026-12-05T20:50:49Z
+again: llama lfm-llama-q6k LFM3-1.7B-Q6_K.gguf lfm ends 2026-12-05T20:51:48Z
+again: swash_glyd begins 2026-12-05T20:51:48Z
+again: swash_glyd ends 2026-12-05T20:55:38Z
+again: vllm swash-vllm-bf16 ibm-granite/granite-swash-3b-a600m swash begins 2026-12-05T20:55:38Z
+again: vllm swash-vllm-bf16 ibm-granite/granite-swash-3b-a600m swash ends 2026-12-05T20:57:26Z
+again: glyd mellum-glyd-kestrel JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel mellum begins 2026-12-05T20:57:26Z
+again: glyd mellum-glyd-kestrel JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel mellum ends 2026-12-05T20:59:16Z
+again: llama mellum-llama-q6k Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf mellum begins 2026-12-05T20:59:16Z
+again: llama mellum-llama-q6k Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf mellum ends 2026-12-05T21:00:48Z
+again: bash $W/scripts/session.sh granite-glyd-penguin-prof-u1 glyd ibm-granite/granite-4.2-3b:penguin 1 bench $W/prompts/granite.json --users 1 --ctx 8192 --no-draft begins 2026-12-05T21:00:48Z
+again: bash $W/scripts/session.sh granite-glyd-penguin-prof-u1 glyd ibm-granite/granite-4.2-3b:penguin 1 bench $W/prompts/granite.json --users 1 --ctx 8192 --no-draft ends 2026-12-05T21:01:18Z
+again: bash $W/scripts/session.sh granite-glyd-penguin-prof-u16 glyd ibm-granite/granite-4.2-3b:penguin 16 bench $W/prompts/granite.json --users 16 --ctx 8192 --no-draft begins 2026-12-05T21:01:18Z
+again: bash $W/scripts/session.sh granite-glyd-penguin-prof-u16 glyd ibm-granite/granite-4.2-3b:penguin 16 bench $W/prompts/granite.json --users 16 --ctx 8192 --no-draft ends 2026-12-05T21:01:45Z
+again: bash $W/scripts/session.sh lfm-glyd-penguin-prof-u1 glyd LiquidAI/LFM3-1.7B:penguin 1 bench $W/prompts/lfm.json --users 1 --ctx 8192 --no-draft begins 2026-12-05T21:01:45Z
+again: bash $W/scripts/session.sh lfm-glyd-penguin-prof-u1 glyd LiquidAI/LFM3-1.7B:penguin 1 bench $W/prompts/lfm.json --users 1 --ctx 8192 --no-draft ends 2026-12-05T21:02:05Z
+again: bash $W/scripts/session.sh lfm-glyd-penguin-prof-u16 glyd LiquidAI/LFM3-1.7B:penguin 16 bench $W/prompts/lfm.json --users 16 --ctx 8192 --no-draft begins 2026-12-05T21:02:05Z
+again: bash $W/scripts/session.sh lfm-glyd-penguin-prof-u16 glyd LiquidAI/LFM3-1.7B:penguin 16 bench $W/prompts/lfm.json --users 16 --ctx 8192 --no-draft ends 2026-12-05T21:02:23Z
+again: bash $W/scripts/session.sh swash-glyd-penguin-prof-u1 glyd ibm-granite/granite-swash-3b-a600m:penguin 1 bench $W/prompts/swash.json --users 1 --ctx 8192 --no-draft begins 2026-12-05T21:02:23Z
+again: bash $W/scripts/session.sh swash-glyd-penguin-prof-u1 glyd ibm-granite/granite-swash-3b-a600m:penguin 1 bench $W/prompts/swash.json --users 1 --ctx 8192 --no-draft ends 2026-12-05T21:02:58Z
+again: bash $W/scripts/session.sh swash-glyd-penguin-prof-u16 glyd ibm-granite/granite-swash-3b-a600m:penguin 16 bench $W/prompts/swash.json --users 16 --ctx 8192 --no-draft begins 2026-12-05T21:02:58Z
+again: bash $W/scripts/session.sh swash-glyd-penguin-prof-u16 glyd ibm-granite/granite-swash-3b-a600m:penguin 16 bench $W/prompts/swash.json --users 16 --ctx 8192 --no-draft ends 2026-12-05T21:03:35Z
+again: bash $W/scripts/session.sh mellum-glyd-kestrel-prof-u1 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel 1 bench $W/prompts/mellum.json --users 1 --ctx 8192 --no-draft begins 2026-12-05T21:03:35Z
+again: bash $W/scripts/session.sh mellum-glyd-kestrel-prof-u1 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel 1 bench $W/prompts/mellum.json --users 1 --ctx 8192 --no-draft ends 2026-12-05T21:04:01Z
+again: all done 2026-12-05T21:04:01Z

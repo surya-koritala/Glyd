@@ -1,0 +1,60 @@
+== ibm-granite/granite-4.2-3b-GGUF/resolve/c40945d7/granite-4.2-3b-bf16.gguf 2026-12-05T20:03:52Z
+http 200, 7323461152 bytes, 46.742678 s
+exit 0
+8aad15f38ab5796190c9701b1913fd8f0bef01968a42cd16ffe469831564ef47  granite-4.2-3b-bf16.gguf
+== LiquidAI/LFM3-1.7B-GGUF/resolve/cd0c74c5/LFM3-1.7B-BF16.gguf 2026-12-05T20:04:43Z
+http 200, 3466626336 bytes, 18.932001 s
+exit 0
+39158a79f56edb85e0c4252ce6447b8d7883ef82ffedd02f0cda7c84da5e9f68  LFM3-1.7B-BF16.gguf
+== gguf ibm-granite/granite-4.2-3b-GGUF c40945d7 granite-4.2-3b-Q6_K.gguf 2026-12-05T20:07:21Z; free on the disk:  251G
+http 200, 3006359072 bytes, 17.946204 s
+exit 0
+2e08e2790489162105be79b7f26a81fde28ea30119fa6df12594acd59f12dd96  granite-4.2-3b-Q6_K.gguf
+== end 2026-12-05T20:07:40Z; free on the disk:  248G
+== gguf LiquidAI/LFM3-1.7B-GGUF cd0c74c5 LFM3-1.7B-Q6_K.gguf 2026-12-05T20:07:40Z; free on the disk:  248G
+http 200, 1427638304 bytes, 8.201233 s
+exit 0
+54e1bd947c77167823d45bf495f1c3e2d226ca7fb242f83cfa141ee3a6ab55c6  LFM3-1.7B-Q6_K.gguf
+== end 2026-12-05T20:07:49Z; free on the disk:  247G
+== gguf JetBrains/Mellum2.1-12B-A2.5B-Instruct-GGUF a7b59537 Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf 2026-12-05T20:07:49Z; free on the disk:  247G
+http 200, 10879833184 bytes, 68.314043 s
+exit 0
+6bbaf390b6891acaa36a94accfb0dc5881e4560cdd3a0cdc4ab1de07ffd636ee  Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf
+== end 2026-12-05T20:09:03Z; free on the disk:  238G
+== gguf emredeveloper/granite-swash-3b-a600m-GGUF d20c88f1 granite-swash-3b-a600m-BF16.gguf 2026-12-05T20:09:31Z; free on the disk:  238G
+== release ibm-granite/granite-4.2-3b 2026-12-05T20:09:31Z; free on the disk:  238G
+Downloading granite-4.2-3b: 90% (6.6 GB of 7.3 GB)
+Downloading granite-4.2-3b: 100% (7.3 GB of 7.3 GB)
+Downloaded granite-4.2-3b (7.3 GB).
+exit 0
+7329258792	/w/hub/models--ibm-granite--granite-4.2-3b
+4e9c275e232f10211ec88644d106a1f6a1b60e06
+== end 2026-12-05T20:10:33Z; free on the disk:  226G
+http 200, 6047918368 bytes, 69.012380 s
+exit 0
+1961c3d8eb4e97536a2b95ebe0bd6830d508031443e81124516c05505af8c615  granite-swash-3b-a600m-BF16.gguf
+== end 2026-12-05T20:10:43Z; free on the disk:  225G
+== release LiquidAI/LFM3-1.7B 2026-12-05T20:20:03Z; free on the disk:  217G
+Downloading LFM3-1.7B: 90% (3.1 GB of 3.5 GB)
+Downloading LFM3-1.7B: 100% (3.5 GB of 3.5 GB)
+Downloaded LFM3-1.7B (3.5 GB).
+exit 0
+3475560083	/w/hub/models--LiquidAI--LFM3-1.7B
+f382538cba9c99c6706a608e91c567c7b530b751
+== end 2026-12-05T20:20:28Z; free on the disk:  214G
+== release ibm-granite/granite-swash-3b-a600m 2026-12-05T20:23:38Z; free on the disk:  209G
+Downloading granite-swash-3b-a600m: 90% (5.4 GB of 6.0 GB)
+Downloading granite-swash-3b-a600m: 100% (6.0 GB of 6.0 GB)
+Downloaded granite-swash-3b-a600m (6.0 GB).
+exit 0
+6047978601	/w/hub/models--ibm-granite--granite-swash-3b-a600m
+568a94fcfeff42a8cab9ee2ffea89fde12071282
+== end 2026-12-05T20:24:35Z; free on the disk:  205G
+== release JetBrains/Mellum2.1-12B-A2.5B-Instruct 2026-12-05T20:30:26Z; free on the disk:  203G
+Downloading Mellum2.1-12B-A2.5B-Instruct: 90% (21.9 GB of 24.3 GB)
+Downloading Mellum2.1-12B-A2.5B-Instruct: 100% (24.3 GB of 24.3 GB)
+Downloaded Mellum2.1-12B-A2.5B-Instruct (24.3 GB).
+exit 0
+24308171805	/w/hub/models--JetBrains--Mellum2.1-12B-A2.5B-Instruct
+f9626ec67e04619c0a7af7db7ee6c4aa576440a2
+== end 2026-12-05T20:33:00Z; free on the disk:  181G

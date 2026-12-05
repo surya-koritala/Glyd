@@ -1,0 +1,64 @@
+$ glyd-engine fit ibm-granite/granite-swash-3b-a600m --ctx 8192 --users 1
+ibm-granite/granite-swash-3b-a600m: GraniteMoeSWAForCausalLM (MoE, 3.0B parameters, 0.6B active; up to 8192 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~378 tokens/s (335-406) · prompts ~32626 tokens/s
+  penguin level, 8192 tokens of context: 3.8 GiB of weights on the GPU, 0.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 5.9 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: measured: the runs on this GPU (p10-p90 of their error -2% to +2%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  penguin        3.8 GiB     8192 ctx  ~ 378 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        2.3 GiB     8192 ctx  ~ 458 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         1.9 GiB     8192 ctx  ~ 481 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           1.6 GiB     8192 ctx  ~ 506 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 3.8 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0
+$ glyd-engine fit ibm-granite/granite-swash-3b-a600m:kestrel --ctx 8192 --users 1
+ibm-granite/granite-swash-3b-a600m: GraniteMoeSWAForCausalLM (MoE, 3.0B parameters, 0.6B active; up to 8192 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (6.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~458 tokens/s (405-492) · prompts ~32626 tokens/s
+  kestrel level, 8192 tokens of context: 2.3 GiB of weights on the GPU, 0.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 4.4 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: measured: the runs on this GPU (p10-p90 of their error -2% to +2%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  kestrel        2.3 GiB     8192 ctx  ~ 458 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 2.3 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  kestrel      not measured
+exit 0
+$ glyd-engine fit ibm-granite/granite-swash-3b-a600m --ctx 8192 --users 16
+ibm-granite/granite-swash-3b-a600m: GraniteMoeSWAForCausalLM (MoE, 3.0B parameters, 0.6B active; up to 8192 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~378 tokens/s (335-406) · prompts ~32626 tokens/s
+  penguin level, 8192 tokens of context for each of 16 users: 3.8 GiB of weights on the GPU, 1.7 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 7.5 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: measured: the runs on this GPU (p10-p90 of their error -2% to +2%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  penguin        3.8 GiB     8192 ctx  ~ 378 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        2.3 GiB     8192 ctx  ~ 458 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         1.9 GiB     8192 ctx  ~ 481 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           1.6 GiB     8192 ctx  ~ 506 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 3.8 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0
+$ glyd-engine fit ibm-granite/granite-swash-3b-a600m:kestrel --ctx 8192 --users 16
+ibm-granite/granite-swash-3b-a600m: GraniteMoeSWAForCausalLM (MoE, 3.0B parameters, 0.6B active; up to 8192 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (6.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~458 tokens/s (405-492) · prompts ~32626 tokens/s
+  kestrel level, 8192 tokens of context for each of 16 users: 2.3 GiB of weights on the GPU, 1.7 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 6.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: measured: the runs on this GPU (p10-p90 of their error -2% to +2%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  kestrel        2.3 GiB     8192 ctx  ~ 458 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 2.3 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  kestrel      not measured
+exit 0
