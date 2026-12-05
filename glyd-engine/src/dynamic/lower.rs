@@ -184,7 +184,7 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
         return err("Gemma 4: a head of its own, where the executor's Gemma 4 ties it to the embedding");
     }
     let eps = m.blocks.first().map_or(1e-6, |b| b.norm_in.eps);
-    Ok(ModelDesc {
+    pack_ends(ModelDesc {
         family: "Gemma 4",
         hidden: m.hidden,
         vocab: m.vocab,
@@ -1551,7 +1551,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     ] {
         widths[s as usize] = w;
     }
-    Ok(ModelDesc {
+    pack_ends(ModelDesc {
         family: what,
         hidden: m.hidden,
         vocab: m.vocab,
@@ -1862,7 +1862,7 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
     ] {
         widths[s as usize] = x;
     }
-    Ok(ModelDesc {
+    pack_ends(ModelDesc {
         family: what,
         hidden: d_,
         vocab: m.vocab,
@@ -2299,14 +2299,11 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
     let e = n_mats;
     let lm = if d.head.is_none() { e } else { e + 1 };
     small.push(d.final_norm.clone());
-    // (a vocabulary whose rows the library does not pack, not a multiple of 64 (MiniCPM-V 4.7's 248,094, MiniCPM-OCR's 248,100): the embedding and the
-    // head are padded with zero rows to rows that pack, and the head's entries past the vocabulary are never a logit, `ModelDesc::masked`. Held as
-    // saved, the embedding had no operation that reads it: such a release did not load)
-    let vocab = m.vocab.next_multiple_of(64);
-    let table = |name: &String| if vocab == m.vocab { item(vec![name.clone()], &shape) } else { padded(vec![name.clone()], &shape, 64) };
-    mats.push(table(&d.embed)?);
+    // (a vocabulary whose rows the library does not pack, MiniCPM-V 4.7's 248,094 and MiniCPM-OCR's 248,100: the two are padded and the entries past the
+    // vocabulary masked, `pack_ends`, with experts as without)
+    mats.push(item(vec![d.embed.clone()], &shape)?);
     if let Some(h) = &d.head {
-        mats.push(table(h)?);
+        mats.push(item(vec![h.clone()], &shape)?);
     }
     let q_w = nq * 256;
     let mut widths = [0usize; SLOTS];
@@ -2327,10 +2324,10 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
     ] {
         widths[s as usize] = w;
     }
-    Ok(ModelDesc {
+    pack_ends(ModelDesc {
         family: "Qwen3.5",
         hidden: m.hidden,
-        vocab,
+        vocab: m.vocab,
         eps,
         max_pos,
         widths,
@@ -2358,7 +2355,7 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
         stored: Default::default(),
         correction: None,
         logit_chan: None,
-        masked: (vocab != m.vocab).then_some((m.vocab as u32, vocab as u32)),
+        masked: None,
     })
 }
 
@@ -2498,7 +2495,7 @@ pub fn nemotron(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage)
     ] {
         widths[s as usize] = w;
     }
-    Ok(ModelDesc {
+    pack_ends(ModelDesc {
         family: "Nemotron-H",
         hidden: hid,
         vocab: m.vocab,
@@ -2665,7 +2662,7 @@ pub fn muse(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> 
     ] {
         widths[s as usize] = w;
     }
-    Ok(ModelDesc {
+    pack_ends(ModelDesc {
         family: "Muse Spark",
         hidden: d_,
         vocab: m.vocab,
@@ -2896,7 +2893,7 @@ pub fn glm(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -> R
     let eps = m.blocks.first().map_or(1e-5, |b| b.norm_in.eps);
     let mut out = glm_desc(m.hidden, qd, heads, inter, m.vocab, eps, max_pos, eos, hc, ops_all, (states, rings), e, lm);
     (out.mats, out.small, out.forms) = (mats, small, forms);
-    Ok(out)
+    pack_ends(out)
 }
 
 /// The Kimi delta rule's forget gate as its operation takes it (`Op::KdaDelta`'s `bound`): the gate's lower bound (below 0), or 0 for the gate with none,
@@ -3529,7 +3526,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             widths[s as usize] = w;
         }
     }
-    Ok(ModelDesc {
+    pack_ends(ModelDesc {
         // (GLM-5.3's layout: every layer a latent attention whose queries have a latent of their own, its norms plain, no loop)
         family: if qd > 0 {
             "a delta and latent attention model"
@@ -4106,7 +4103,7 @@ pub fn latent_streams(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::
     ] {
         widths[s as usize] = w;
     }
-    Ok(ModelDesc {
+    pack_ends(ModelDesc {
         family: "Hunyuan",
         hidden: h,
         vocab: m.vocab,
@@ -4161,6 +4158,46 @@ fn padded(members: Vec<String>, shape: Shape, to: usize) -> Result<Item> {
     it.rows = it.rows.div_ceil(to) * to;
     it.members.push(crate::weights::ZERO_ROWS.to_string());
     Ok(it)
+}
+
+/// The logits' width and the entries the head never writes of a vocabulary of `vocab` entries, of which the description says the head writes none of
+/// `masked`: the vocabulary itself where its rows pack (a multiple of 64), else the next 64 with the entries past the vocabulary masked too. Every
+/// lowering's embedding and head are tables of the vocabulary's rows, and the library packs a matrix whose rows are a multiple of 64: one of other rows was
+/// held as saved, and no operation reads an embedding held so ("the embedding is not packed": MiniCPM-V 4.7's 248,094 on the Qwen3.5 layout, Aion 1.0's
+/// 200,029, Domyn Edge's 115,272, Granite Docling's 133,800 and Granite Speech's 100,353 on the dense lowering). A description's own masked entries that end
+/// before such a vocabulary's last would be two ranges, which no release has: refused in words.
+pub(crate) fn packed_vocab(vocab: usize, masked: Option<(u32, u32)>) -> Result<(usize, Option<(u32, u32)>)> {
+    let to = vocab.next_multiple_of(64);
+    match masked {
+        _ if to == vocab => Ok((vocab, masked)),
+        None => Ok((to, Some((vocab as u32, to as u32)))),
+        Some((from, end)) if end as usize == vocab => Ok((to, Some((from, to as u32)))),
+        Some((from, end)) => err(format!(
+            "a vocabulary of {vocab} entries, which the library packs as {to}, whose head writes none of {from}..{end}: two ranges of entries never written"
+        )),
+    }
+}
+
+/// `d` with its ends packed (`packed_vocab`): where its vocabulary's rows do not pack, the embedding and the head it names (each one tensor of the
+/// vocabulary's rows; a table on the host too, whose rows past its tensor's are zeros) are their tensors and zero rows to the next 64 (`weights::ZERO_ROWS`),
+/// the logits are that wide, and the entries past the vocabulary are masked, so none is ever a token. A description that names no tensor (a family's own, which
+/// its lowering is held to: `agree`; a plan's, `lower_comp`) has the width and the mask alone. A vocabulary that packs is as it was. What every lowering
+/// returns.
+pub(crate) fn pack_ends(mut d: ModelDesc) -> Result<ModelDesc> {
+    let was = d.vocab;
+    let (vocab, masked) = packed_vocab(was, d.masked).map_err(|e| e.context(d.family))?;
+    if vocab == was {
+        return Ok(d);
+    }
+    for k in [Some(d.embed), (d.lm != d.embed).then_some(d.lm)].into_iter().flatten() {
+        let Some(it) = d.mats.get_mut(k) else { continue };
+        if it.rows == was && it.members.len() == 1 && it.members[0] != crate::weights::ZERO_ROWS {
+            it.rows = vocab;
+            it.members.push(crate::weights::ZERO_ROWS.to_string());
+        }
+    }
+    (d.vocab, d.masked) = (vocab, masked);
+    Ok(d)
 }
 
 /// Kimi-K3: Kimi delta attention (its forget gate bounded) or gated NoPE latent attention (its block's), a dense MLP in the first layers and latent experts with
@@ -4239,7 +4276,7 @@ pub fn kimi(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage, w32
     let mut out =
         kimi_desc(&KimiDims { h: m.hidden, qd, nh, kd, bound, inter, situ, eps, moe_rows, mla, mla_ix }, &ls, &starts, st, early, m.vocab, max_pos, eos);
     (out.mats, out.small, out.forms) = kimi_names(d, st)?;
-    Ok(out)
+    pack_ends(out)
 }
 
 /// Kimi-K3's tensors for stage `st`, in the order its operations index them (`dynamic::kimi::kimi_desc`), sized by the description's shapes. Small tensors: each
@@ -4554,7 +4591,7 @@ pub fn depth_gated(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Sta
     ] {
         widths[s as usize] = w;
     }
-    Ok(ModelDesc {
+    pack_ends(ModelDesc {
         family: what,
         hidden: h,
         vocab: m.vocab,
@@ -8643,5 +8680,50 @@ mod tests {
             let named = d.family != "DeepSeek-V4";
             assert_eq!(unnamed(&d).is_none(), named, "{}: {:?} of {} matrices named", d.family, unnamed(&d), d.mats.len());
         }
+    }
+    /// `packed_vocab` and `pack_ends` by hand: a vocabulary that packs is as it was, with the mask its description gave; one that does not is the next 64
+    /// wide with the entries past it masked, after a description's own where those end at its last, and a mask that ends before it is refused. The
+    /// embedding and a head of its own are padded with zero rows, a tied head once, a matrix of other rows or one already padded left alone, and a
+    /// description that names no tensor has the width and the mask.
+    #[test]
+    fn the_ends_of_a_vocabulary_that_does_not_pack_are_padded_and_masked() {
+        assert_eq!(packed_vocab(4096, None).unwrap(), (4096, None));
+        assert_eq!(packed_vocab(4096, Some((4000, 4096))).unwrap(), (4096, Some((4000, 4096))));
+        assert_eq!(packed_vocab(200_029, None).unwrap(), (200_064, Some((200_029, 200_064))));
+        assert_eq!(packed_vocab(4097, None).unwrap(), (4160, Some((4097, 4160))));
+        assert_eq!(packed_vocab(4126, Some((4000, 4126))).unwrap(), (4160, Some((4000, 4160))));
+        assert!(packed_vocab(4126, Some((4000, 4100))).unwrap_err().msg.contains("two ranges of entries never written"));
+        let man: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/qwen35_tiny_manifest.json")).unwrap();
+        let mut c: serde_json::Value = serde_json::from_str(man["config"].as_str().unwrap()).unwrap();
+        let t = if c.get("text_config").is_some() { &mut c["text_config"] } else { &mut c };
+        (t["vocab_size"], t["tie_word_embeddings"]) = (4096.into(), false.into());
+        c["tie_word_embeddings"] = false.into();
+        let base = qwen35(&crate::runtime::describe::describe(&c).unwrap(), vec![2], 1100, &super::super::Stage::whole(4)).unwrap();
+        assert_eq!((base.vocab, base.masked, base.lm != base.embed), (4096, None, true));
+        assert_eq!(format!("{:?}", pack_ends(base.clone()).unwrap()), format!("{base:?}"));
+        let odd = |d: &ModelDesc| {
+            let mut d = d.clone();
+            d.vocab = 4126;
+            for k in [d.embed, d.lm] {
+                d.mats[k].rows = 4126;
+            }
+            d
+        };
+        let p = pack_ends(odd(&base)).unwrap();
+        assert_eq!((p.vocab, p.masked), (4160, Some((4126, 4160))));
+        for k in [p.embed, p.lm] {
+            assert_eq!((p.mats[k].rows, &p.mats[k].members[..]), (4160, &[base.mats[k].members[0].clone(), crate::weights::ZERO_ROWS.to_string()][..]));
+        }
+        // (every other matrix as it was; packed twice is packed once)
+        assert!(p.mats.iter().zip(&base.mats).enumerate().all(|(k, (a, b))| k == p.embed || k == p.lm || (a.rows, &a.members) == (b.rows, &b.members)));
+        assert_eq!(format!("{:?}", pack_ends(p.clone()).unwrap()), format!("{p:?}"));
+        // (a tied head: one table, padded once)
+        let mut tied = odd(&base);
+        tied.lm = tied.embed;
+        let t = pack_ends(tied).unwrap();
+        assert_eq!((t.mats[t.embed].rows, t.mats[t.embed].members.len(), t.mats[base.lm].members.len()), (4160, 2, 1));
+        // (a description that names no tensor, a family's own: the width and the mask)
+        let n = pack_ends(nameless(&odd(&base))).unwrap();
+        assert_eq!((n.vocab, n.masked, n.mats.len()), (4160, Some((4126, 4160)), 0));
     }
 }

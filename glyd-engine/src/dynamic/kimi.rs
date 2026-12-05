@@ -295,7 +295,8 @@ pub fn describe(c: &ConfigKimi, st: &Stage, w32: &[(bool, bool)], early: bool) -
         .map(|l| KimiLayer { kda: c.kinds[l] == GlmKind::Kda, moe: c.moe[l], w32: w32.get(l).copied().unwrap_or_default(), ix: indexed(l) })
         .collect();
     let mla_ix = (0..c.layers).find(|&l| indexed(l)).map(|l| latent_at(c, l));
-    Ok(kimi_desc(
+    // (a vocabulary whose rows do not pack is padded and masked, as its lowering's: `lower::pack_ends`)
+    super::lower::pack_ends(kimi_desc(
         &KimiDims { h, qd, nh, kd: kd.dim, bound: kd.bound, inter: c.inter, situ: c.situ, eps: c.eps, moe_rows, mla: Some(latent(c)), mla_ix },
         &kinds,
         &starts,

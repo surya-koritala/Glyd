@@ -1091,6 +1091,14 @@ pub enum SmallForm {
         square: bool,
         n: usize,
     },
+    /// `Chan` (not squared) of n values held as a scale of each of `to` entries, `to` past n: fp32 [2 to], v f n times, zeros to `to`, then `to` zeros.
+    /// The logits' scale of a vocabulary whose rows do not pack, the head padded to `to` (`lower::pack_ends`): the entries past the vocabulary, which
+    /// are masked, are scaled by 0.
+    ChanTo {
+        f: f32,
+        n: usize,
+        to: usize,
+    },
     /// A weightless L2 norm's weight as the RMS norm's (`kinds::NormKind::L2` on `Op::RmsNorm` at eps / n: x / sqrt(sum x^2 + eps) is the RMS norm's
     /// value times 1 / sqrt(n)): n times 1 / sqrt(n), bf16, no tensor read.
     L2(usize),
@@ -1579,6 +1587,7 @@ fn form_f32(f: SmallForm) -> bool {
             | SmallForm::Blend(_)
             | SmallForm::Lerp(..)
             | SmallForm::Chan { .. }
+            | SmallForm::ChanTo { .. }
             | SmallForm::Scalar(_)
     )
 }
@@ -1661,6 +1670,13 @@ fn small_of(ck: &Checkpoint, name: &str, f: SmallForm) -> Result<Vec<u8>> {
             }
             let s = v.iter().map(|&x| if square { (x * k) * (x * k) } else { x * k });
             s.chain(std::iter::repeat_n(0.0, n)).collect()
+        }
+        SmallForm::ChanTo { f: k, n, to } => {
+            let v: Vec<f32> = name.split('|').map(one).collect::<Result<Vec<_>>>()?.concat();
+            if v.len() != n || to < n {
+                return err(format!("{name}: {} values, where a scale of each of {n} entries, held as {to}, is read", v.len()));
+            }
+            v.iter().map(|&x| x * k).chain(std::iter::repeat_n(0.0, 2 * to - n)).collect()
         }
         SmallForm::L2(n) => vec![1.0 / (n as f32).sqrt(); n],
         SmallForm::Scaled(k) => vals()?.iter().map(|&x| x * k).collect(),
@@ -5692,6 +5708,31 @@ mod tests {
         }
         assert_eq!(small_of(&ck, "g16", SmallForm::PlusOne).unwrap().len(), 8);
         assert!(small_of(&ck, "g32", SmallForm::PlusOne).unwrap_err().msg.contains("F32, where bf16 is read"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scale a vocabulary entry of a vocabulary whose rows do not pack (`SmallForm::ChanTo`, Dory's logits' scale where the head is padded,
+    /// `lower::pack_ends`): fp32, the tensor's values times the factor, zeros to the logits' width, then that many zeros, which the head's blend reads
+    /// as each logit's factor and the factor of nothing: an entry past the vocabulary is scaled by 0, and no factor is read past the tensor's own. The
+    /// values are `SmallForm::Chan`'s of the same tensor; a tensor of another count than the vocabulary's, or a width under it, is refused.
+    #[test]
+    fn a_padded_vocabularys_scale_is_its_values_then_zeros() {
+        let dir = std::env::temp_dir().join(format!("glyd-chanto-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let v: Vec<f32> = (0..70).map(|i| 0.25 + i as f32 / 64.0).collect();
+        let b32: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        crate::pack::write_safetensors(&dir.join("model.safetensors"), &[("format", "pt".to_string())], &[("s", "F32", vec![70], &b32)]).unwrap();
+        let ck = Checkpoint::open(&dir).unwrap();
+        let got = small_of(&ck, "s", SmallForm::ChanTo { f: 3.0, n: 70, to: 128 }).unwrap();
+        let want: Vec<f32> = v.iter().map(|x| x * 3.0).chain(std::iter::repeat_n(0.0, 58 + 128)).collect();
+        assert_eq!(got, crate::weights::as_bytes(&want));
+        assert!(form_f32(SmallForm::ChanTo { f: 3.0, n: 70, to: 128 }));
+        let plain = small_of(&ck, "s", SmallForm::Chan { f: 3.0, square: false, n: 70 }).unwrap();
+        assert_eq!((&got[..70 * 4], got.len(), plain.len()), (&plain[..70 * 4], 2 * 128 * 4, 2 * 70 * 4));
+        assert!(
+            small_of(&ck, "s", SmallForm::ChanTo { f: 3.0, n: 64, to: 128 }).is_err()
+                && small_of(&ck, "s", SmallForm::ChanTo { f: 3.0, n: 70, to: 64 }).is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

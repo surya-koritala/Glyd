@@ -412,34 +412,41 @@ mod tests {
         assert_eq!(dense, 7 + 2);
     }
 
-    /// A vocabulary whose rows the library does not pack (not a multiple of 64: MiniCPM-V 4.7's is 248,094, MiniCPM-OCR's 248,100) is padded: the embedding
-    /// and the head, where the model has one of its own, are their tensors and zero rows to the next 64, the logits are that wide, and the entries past the
-    /// vocabulary are masked. Held as saved the embedding had no operation that read it, and such a release was refused at its first step ("the embedding
-    /// is not packed"). A vocabulary that packs lowers as it did.
+    /// A vocabulary whose rows the library does not pack (not a multiple of 64: MiniCPM-V 4.7's is 248,094, MiniCPM-OCR's 248,100; with experts,
+    /// MiniCPM-V 4.7's 35B-A3B has 248,144) is padded: the embedding and the head, where the model has one of its own, are their tensors and zero rows to
+    /// the next 64, the logits are that wide, and the entries past the vocabulary are masked. Held as saved the embedding had no operation that read it, and
+    /// such a release was refused at its first step ("the embedding is not packed"). A vocabulary that packs lowers as it did. The dense layout and the
+    /// layout with experts alike, each tied and with a head of its own.
     #[test]
     fn a_vocabulary_that_does_not_pack_is_padded_and_masked() {
         let man: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/qwen35_tiny_manifest.json")).unwrap();
-        let config: serde_json::Value = serde_json::from_str(man["config"].as_str().unwrap()).unwrap();
-        let lowered = |vocab: usize, tie: bool| {
-            let mut c = config.clone();
-            let t = if c.get("text_config").is_some() { &mut c["text_config"] } else { &mut c };
-            t["vocab_size"] = vocab.into();
-            t["tie_word_embeddings"] = tie.into();
-            c["tie_word_embeddings"] = tie.into();
-            super::super::lower::qwen35(&describe(&c).unwrap(), vec![2], 1100, &Stage::whole(4)).unwrap()
-        };
-        for tie in [true, false] {
-            let (odd, even) = (lowered(248_094, tie), lowered(248_128, tie));
-            assert_eq!((odd.vocab, odd.masked, even.vocab, even.masked), (248_128, Some((248_094, 248_128)), 248_128, None), "tied {tie}");
-            let tables = if tie { vec![odd.embed] } else { vec![odd.embed, odd.lm] };
-            assert_eq!(odd.lm != odd.embed, !tie);
-            for k in tables {
-                let (o, e) = (&odd.mats[k], &even.mats[k]);
-                assert_eq!((o.rows, o.cols, o.members.len(), o.members.last().map(String::as_str)), (248_128, e.cols, 2, Some(crate::weights::ZERO_ROWS)));
-                assert_eq!((e.rows, e.members.len(), &e.members[0]), (248_128, 1, &o.members[0]));
-                assert!(!crate::dynamic::held_as_saved(&odd, k, &|_| Some(248_094)), "the padded table is packed");
+        let dense: serde_json::Value = serde_json::from_str(man["config"].as_str().unwrap()).unwrap();
+        for (layout, config, vocab) in [("dense", dense, 248_094), ("with experts", tiny(), 248_144)] {
+            let to = 64 * (vocab / 64 + 1);
+            let lowered = |vocab: usize, tie: bool| {
+                let mut c = config.clone();
+                let t = if c.get("text_config").is_some() { &mut c["text_config"] } else { &mut c };
+                t["vocab_size"] = vocab.into();
+                t["tie_word_embeddings"] = tie.into();
+                c["tie_word_embeddings"] = tie.into();
+                super::super::lower::qwen35(&describe(&c).unwrap(), vec![2], 1100, &Stage::whole(4)).unwrap()
+            };
+            for tie in [true, false] {
+                let (odd, even) = (lowered(vocab, tie), lowered(to, tie));
+                assert_eq!((odd.vocab, odd.masked, even.vocab, even.masked), (to, Some((vocab as u32, to as u32)), to, None), "{layout}, tied {tie}");
+                let tables = if tie { vec![odd.embed] } else { vec![odd.embed, odd.lm] };
+                assert_eq!(odd.lm != odd.embed, !tie, "{layout}");
+                for k in tables {
+                    let (o, e) = (&odd.mats[k], &even.mats[k]);
+                    assert_eq!((o.rows, o.cols, o.members.len(), o.members.last().map(String::as_str)), (to, e.cols, 2, Some(crate::weights::ZERO_ROWS)));
+                    assert_eq!((e.rows, e.members.len(), &e.members[0]), (to, 1, &o.members[0]));
+                    assert!(!crate::dynamic::held_as_saved(&odd, k, &|_| Some(vocab)), "{layout}: the padded table is packed");
+                }
+                assert_eq!(format!("{:?}", odd.layers), format!("{:?}", even.layers), "{layout}");
+                // (the layout with experts runs them: the lowering is the one its loader takes, `load_experts`)
+                let moe = odd.layers.iter().flatten().filter(|op| matches!(op, Op::Moe(_))).count();
+                assert_eq!(moe > 0, layout == "with experts", "{layout}: {moe} blocks of experts");
             }
-            assert_eq!(format!("{:?}", odd.layers), format!("{:?}", even.layers));
         }
     }
 
