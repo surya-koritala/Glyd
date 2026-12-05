@@ -27,7 +27,7 @@
 #   GLYD_NO_SERVICE   1: leave out the background service that the engine install sets up (a user unit of this account, 127.0.0.1:11434; docs/service.md)
 set -eu
 
-GLYD_VERSION="${GLYD_VERSION:-0.36.0}"
+GLYD_VERSION="${GLYD_VERSION:-0.36.1}"
 DRIVER_MIN=580  # the NVIDIA driver the engine's CUDA 13 kernels need (install_engine lowers it, ENGINE_DRIVER_MIN, where the release carries CUDA 12's too)
 REPO=https://github.com/surya-koritala/Glyd
 SIGNED_FROM=0.34.0  # the first release whose tarballs are signed (.github/workflows/release.yml, release-gpu.yml; docs/verify-releases.md)
