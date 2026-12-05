@@ -6,6 +6,191 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.36.1 — 2026-12-05
+
+- The layer check's CPU reference of the Qwen3.5 layout's Gated DeltaNet rounds where the layout's readers in bf16 round. Nothing served
+  changes: the engine's arithmetic is the same, and what moved is what its checks are held to. The reference was the f32 function, where
+  transformers and vLLM in bf16 hold as bf16 values each product's output (the queries, keys and values into the convolution, the gates'), the
+  convolution's output, beta, the rule's output and the gated norm's (the l2 norms, the decay and the state stay f32), and the engine's kernels round
+  at the same points but beta. On small random models the difference stays inside the bound; on a release's own tensors it does not.
+  - On an RTX 4080 SUPER, the layer check on MiniCPM-V-4.7-1B's own tensors (released 2026-10-06; its text model is this layout) along 800 real
+    tokens and 4 steps, no bound changed: with the f32 reference one of its 18 Gated DeltaNet blocks is past the bound on its decode steps
+    (3.65e-2 against 3e-2), and 11 of the prompt's 14,400 delta-rule rows are as far from the reference by their own size (up to 4.1e-2), so it is
+    not the decode path; with the readers' rounding points all 18 pass, the worst 6.23e-3, and one prompt row is past 3e-2 of its own size.
+    As a control, the reference with the state rounded to bf16 as well (which no reader does) fails the check.
+  - The whole layer check on the small models passes, and so does the whole logits check. The convolution's output is the point that matters most:
+    the rule reads bf16 queries, keys and values on the GPU, and its normed output magnifies a last place of them where a head's sum cancels.
+  - Recorded again, with no bound changed: the reference fixtures of the layout's five small models (every row; the bounds, notes and dates are the
+    same), the hash of the reference's rows that holds the layout to the same bits on every computer, and the kinds' digest of the 27 recorded
+    descriptions with a linear attention (no plan and no weight map moved).
+  - Not changed: the other builders of a linear attention (AliceAI, Qwen4's experimental layout, Kimi, GLM, Ling) still name the f32 function.
+    With these points their small models are nearer too (the worst Kimi delta attention 1.95e-2 with f32, 6.0e-3 with them), but their readers were
+    not read here and no release of theirs fits this card.
+  - Open: with these rounding points counted, the rounding noise of two of the layout's small models (`qwen35`, `qwen35-wide`) is just past a
+    tenth of their bound (KL mean 1.02e-5 and 1.01e-5 against 1.0e-5), which their draws were not chosen under. They are listed as open, not
+    passed: a new draw of each needs its engine pins recorded again on a GPU.
+- A GGUF file's sampling defaults are the model's, as a release's `generation_config.json`'s are. The keys `general.sampling.*` are what the file's
+  converter wrote of the release's recommended sampling, and llama.cpp samples a request that names none with them; Glyd read none of them, so the
+  same model answered a request with no temperature at 1.0 from its GGUF file and at the release's own from its safetensors. They are now read the
+  way a release's are, and a request's own values and the operator's flags (`--temperature`, `--top-k`, `--repetition-penalty`, ...) still come
+  first: `temp`, `top_k`, `top_p`, `min_p` and `penalty_repeat` as `temperature`, `top_k`, `top_p`, `min_p` and `repetition_penalty`;
+  `penalty_last_n` as the tokens the penalties look back over (-1: all of them; a file that does not give it leaves the penalty over the whole
+  context, as the release's `repetition_penalty` is, where llama.cpp looks back 64 tokens); `xtc_probability`, `xtc_threshold`, `mirostat`,
+  `mirostat_tau`, `mirostat_eta`; and `sequence` as the samplers' order. `fit`, `run` and `serve` of a GGUF say which were taken in one line, and
+  say in words each one that is not: a key of the group this engine has no sampler for, a value of another type, an order with a name that is no
+  sampler here. A release's `generation_config.json` is read for `min_p` too.
+  - LFM3-1.7B's 16-bit file gives a temperature of 0.1, a top-k of 50 and a repetition penalty of 1.1: served from the file, a request that names
+    none is now sampled with them, as from the release. A directory made of a GGUF by an earlier version is made again (the reading's version is 2).
+  - On an RTX 4080 SUPER, the release (LiquidAI/LFM3-1.7B, 2026-10-23) against its `LFM3-1.7B-BF16.gguf` at penguin, the record's eight prompts at
+    temperature 0 and nothing else set: before, the same prompt ids and 0 of 8 replies the same (the release's penalty of 1.1 moved its greedy
+    choice at the second or third token; the file's was not read), and of three prompts asked with no sampling field and one seed two gave other texts;
+    after, 8 of 8 replies the same with every log-probability equal (451 of 451 places), and the seeded replies byte for byte the same.
+    `fit` of the file says: "the file's sampling defaults are the model's here: top_k 50, temperature 0.1, repetition_penalty 1.1".
+- A release of the Qwen3.5 layout whose vocabulary is not a multiple of 64 loads. MiniCPM-V-4.7-1B (248,094 tokens; MiniCPM-OCR-1.0 has
+  248,100) stopped at its first step, at every level, in `run`, `serve` and the layer check alike: "the embedding is not packed". The library
+  packs a matrix whose rows are a multiple of 64; the embedding and the head of such a vocabulary were held as saved, and no operation reads an
+  embedding held so. They are now padded with zero rows to the next 64 and packed, the logits are that wide, and the entries past the vocabulary
+  are masked, so none is ever a token. The small models of the layout all had vocabularies that pack.
+  - On an RTX 4080 SUPER the release (2026-10-06) serves at penguin, kestrel, linnet and wren, repeats exactly, ends its three short chats at the
+    turn's end (4, 30 and 13 tokens), and lists no token past its vocabulary; the layer check on its own tensors along 800 real tokens passes.
+  - Not changed: the layout with experts and the other families' lowerings were not looked at for the same shape.
+- The computer's memory a plan needs is counted in full, and a machine that runs other things can say so. A level that keeps experts in the
+  computer's memory needed them and 6 GiB free; the server holds more than its experts (Nemotron 3.5 Bolt's held 2.5 and 3.0 GiB over them at
+  its peak at wren and linnet), which came out of those 6 GiB, and its kestrel was planned as loading on a 60.9 GiB machine with 0.7 GiB to
+  spare. The need is now three parts: the experts; the server's own besides them, 1 GiB and a twentieth of the experts, at most 4 GiB (an
+  allowance measured on that one model at two levels, whose peaks were 2.5 and 3.0 GiB: a larger server's own use is not measured, and nothing
+  measured supports more); and the margin kept for the system: 6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB.
+- `--host-margin GIB` (`GLYD_HOST_MARGIN`, `host_margin` in the config file) sets the margin, on `run`, `serve`, `service`, `fit` and
+  `prepare`, over the 6 and the 16 GiB either way: more on a computer that runs other programs (the plan reads the memory free at one moment and keeps nothing for what they take
+  later), less on one that runs nothing else.
+- `glyd fit` prints, for each level that loads from the computer's memory, what it holds there and what it leaves: `The computer's memory
+  (60.9 GiB in all, 56.9 GiB free; 6.1 GiB kept for the system and other programs: --host-margin GIB sets it):` and a line a level, `linnet
+  42.4 GiB of experts and 3.1 GiB the server's own: 11.4 GiB left of 56.9 GiB free, 5.3 GiB over the margin` (`host` in `--json`).
+- A level that loaded before and no longer does says why with the three parts and the flag: `it needs 59.6 GiB of the computer's memory (50.1
+  GiB of experts, 3.5 GiB the server's own besides them and 6.1 GiB kept for the system, which --host-margin GIB sets) ... and this computer
+  has 56.9 GiB free`. On the 60.9 GiB machine Bolt's kestrel is refused so with nothing else running; linnet and wren load. In a container
+  limited to 50 GiB its linnet (51.6 GiB needed) no longer loads without `--host-margin`.
+- `glyd doctor`'s memory line gives the same margin.
+- In a container (or under any control group) with a memory limit, the computer's memory in all is the limit, not the host's: the tenth is of
+  what the server may ever hold.
+- Nemotron 3.5 Bolt's release packs as downloaded. In 0.36.0 `glyd prepare` and `glyd serve` of `nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16`
+  stopped after five seconds at every lossy level with `config.json: no num_hidden_layers`, though `glyd fit` on the same files said the level
+  loads: the release's `llm_config` lists its 88 layers (`layers_block_type`, `block_configs`) and does not count them, the packer asked for the
+  count by its key, and the small random model the GPU job packs wrote the key. The planner, the packer and the loaders now read the count one way
+  (the key, else the family's own name for it, else the length of the list of layers; `block_configs` alone gives it too), and the GPU library's
+  own packer counts a list as well. A test plans the pack of the release's own config.json and tensor header, as downloaded, at kestrel, linnet
+  and wren; the random model of this layout has the release's shape now (no `num_hidden_layers`), so the GPU job packs and loads a config
+  without the key.
+- `glyd fit` says what the server will do with the experts the GPU does not hold. Where the computer's memory holds the experts and not the
+  copies the CPU would compute them from, the server copies each missed expert to the GPU as it is read; `fit` said `the CPU computes the rest`
+  of every such plan and gave the computing host's speed. It now takes the server's own decision for the machine it plans (one function, read by
+  both) and says `the rest copied to the GPU as they are read`, with no speed until the level has run there (`no estimate`, and why; `--json`:
+  `tokens_per_second` null and `"misses": "copied"`), as for a model whose step it has no figure for. On an RTX 4080 SUPER, Nemotron 3.5 Bolt
+  was predicted ~60 and ~55 tokens a second at wren and linnet and made 21 to 40. Once a level has run on the machine, `fit` gives what it
+  measured, as before.
+- The share of expert reads a cache serves is given as the range two records of a release's own reads measured (`about 54% to 59% of expert
+  reads`) where the misses are copied, in place of one figure that said more than both (61% where 56% to 58% were measured).
+- The ladder's step to experts in the computer's memory says `slower, by how much is not estimated until it has run here` where they are copied,
+  in place of a percentage from the computing host's figures (`cost_percent` null in `--json`).
+- After such a level has loaded, `fit` no longer gives the speed of the made-up prompt the engine times after a first load as "measured": for a
+  plan whose misses are copied that prompt is not timed (on an RTX 4080 SUPER it ran at 63.5 tokens a second after Nemotron 3.5 Bolt's wren
+  loaded, where the record's prompts made 24 to 40, and `fit` then said `~63 tokens/s ... measured: 1 replies`). `fit` says `no estimate` until a
+  reply of `glyd run` at that level has been timed there; a server's replies are not kept with the plan yet.
+- An allocation the GPU has no memory for says its numbers: `cuMemAlloc of 5120 MiB (311 MiB of the GPU's 16376 MiB free): out of memory (2)`
+  where every path said `cuMemAlloc: out of memory (2)`.
+- The developer tools say in words what they were loading when the GPU runs out of memory, and what they put there: `kindcheck` (the whole model
+  at the lossless level), `nhtoy` (every expert without `--expert-cache`) and `nhoffload` (every expert for the pass its cache runs are held to)
+  ended in the bare CUDA line on Nemotron 3.5 Bolt's release (99.5 GiB lossless on a 16 GB card).
+- `kindcheck CASE --dir MODEL --layers A..B` checks a range of a release's layers against the CPU reference, for a release that does not fit the
+  GPU whole: a copy of the release cut to the layers A up to B (their tensors as stored, the embedding, the final norm and the head; config.json's
+  lists of a layer each cut to the range) is written under the scratch directory, checked as a model of its own and deleted. The range's layers
+  load whole at the lossless level, their experts too: the largest layer of Nemotron 3.5 Bolt (496 experts 2,560 wide) is 4.9 GiB as stored and
+  fits a 16 GB card with the embedding and the head (2 GiB); a layer that does not fit the GPU alone is still out of reach (there is no check
+  of a subset of a layer's experts). With `--sequence` the range's first layer reads the embedding of the tokens, not the output of the release's
+  layers before it. A config that does not list its layers one by one takes a range from 0 only.
+  Several ranges may be given in order (`--layers 7..8,84..88`): a family whose loader lays out a kind of layer needs one in the list (a
+  Nemotron-H's attention), and a list without one is refused in words.
+- A level you name is that level or a refusal, never another. In 0.36.0 `glyd serve MODEL:kestrel --yes` could begin packing wren and
+  `MODEL:penguin --yes` linnet, by the memory free at that second: `--yes` took the ladder's step to a lower level with the others. Now a named
+  level (`MODEL:LEVEL`, `:penguin` too, or `--lossy`) has no step to another level: `--yes` (or `GLYD_DEGRADE=yes`) takes the steps that level
+  asks about (experts in the computer's memory, a shorter context) and nothing else, and where the level does not load the command stops in that
+  level's own words and names the first lower level that does (`It loads at the linnet level (4096 tokens of context): glyd run MODEL:linnet`),
+  with `--yes` or without. `glyd fit MODEL:LEVEL` prints the same (`"named"` and `"lower"` in `--json`'s `degrade`).
+- With no level named, `run`, `serve` and `prepare` choose one as before, and now say which and why: `No level was named: NAME runs at the linnet
+  level, the first of its levels that loads on this machine (penguin: ...; kestrel: ...). Name a level to hold it: MODEL:linnet`. A lower level
+  is then a step that asks first, as it was.
+- The step to experts in the computer's memory asks first at every level where the experts the GPU does not hold are copied in as they are read
+  (the computer's memory holds the experts and not the CPU's copies besides): the cost the ladder printed for it is the computing host's, and
+  Nemotron 3.5 Bolt's kestrel took the step unasked where its linnet and wren asked.
+- The ladder reads `--ctx` as it reads `--context`: `serve MODEL --ctx 4096` no longer prints a step from 32,768 tokens that no one asked for.
+- The refusal of a level that loads only with steps says so (`NAME loads at the wren level on this machine only with the steps above, which need
+  your word`) where it said the level "does not load at the wren level as asked ...; it loads at wren".
+- `glyd prepare` no longer packs a level and then refuses it. In a container with a memory limit, 0.36.0 planned Nemotron 3.5 Bolt's linnet (48.4
+  GiB of the computer's memory needed, 50 GiB allowed), packed it in 3m21s, planned again and stopped with `this computer has 43.4 GiB free`: the
+  second plan counted what the packer still held of its own working memory against the machine. After a pack is written the process now gives
+  its freed memory back to the system, and what it still holds of the packer's is not counted against the plan that follows (`prepare`'s, or the
+  load's in `serve` and `run`), so the plan after packing reads the machine as the plan before it did. The memory a control group has free also
+  counts the kernel's reclaimable memory for the files read and written (`slab_reclaimable`) with the file cache.
+- The layer check's CPU reference of an attention rounds where each family's readers in bf16 and the engine round, for every family and not for
+  Granite's dense layout alone. Nothing served changes: the engine's arithmetic is the same, and what moved is what its checks are held to. Until now
+  the reference of nineteen builders was the f32 function, and that of four more held the rotary's cos and sin in f32, where transformers
+  (`cos.to(dtype)`), vLLM and SGLang (their `cos_sin_cache` in the activations' type) and the engine's table hold bf16 values, and all of them hold
+  the query, key and value products, the probabilities and the output in bf16. On small random models the difference stays inside the bound; on a
+  release's own tensors it need not (Granite 4.2's did not), and a check that fails on rounding hides a real fault behind it.
+  - From the f32 function to the readers' rounding points (`AttnRounding::FlashTable`): Llama's layout (Llama, Mistral, Qwen3 and the families read
+    through it: Nanbeige, Alpamayo's text models, Cosmos3-Nano), Domyn Edge, Granite Swash, Mellum, Aion, LFM, MiMo, MiniMax, Flint, Cosmos3-Edge,
+    Cohere's Command A+ and North, Kolibri, Beam, Ricursive, Dory, Ergo, Apertus, Unlimited OCR and Step.
+  - From f32 cos and sin to bf16 ones, the rest as it was: the Qwen3.5 layout (Qwen3.5 to Qwen3.8, MiniCPM, Intern), Qwen4's experimental layout,
+    AliceAI and Muse Glimmer.
+  - As they were: Gemma 4 (transformers' eager attention, bf16 scores), Muse Spark (SDPA), Granite's dense layout (already so), and the families
+    with no rotary (Inkling, the Nemotron-H layout), where the two are one function.
+- On an RTX 4080 SUPER, the layer check on a release's own tensors with 800 real tokens and 4 steps, before and after, no bound changed:
+  Qwen3-0.6B passes both ways, its worst attention block 1.66e-2 before and 1.30e-2 after against 2e-2 (24 of its 28 attention blocks nearer).
+  Qwen3.5-0.8B's six attention blocks are within the bound both ways (worst 1.13e-2 before, 1.05e-2 after; three nearer, three farther), and its
+  check fails both ways on another kind, which this change does not touch: one Gated DeltaNet block's decode steps, 4.04e-2 against 3e-2.
+  The whole layer check on the small models passes (1,788 of 1,788 comparisons, the worst attention 1.26e-2 against 2e-2) and so does the whole
+  logits check (81 comparisons, 77 held to a reference and 4 pinned, none past its bound).
+- Recorded again, with no bound changed: the reference fixtures of 39 small models (every row moved; the bounds, notes and dates are the same), the
+  13 saved-pack digests the tiny Qwen3 decoder is held to, the two hashes of the reference's rows that hold it to the same bits on every computer
+  (the dense kind's and the Qwen3.5 layout's), and 49 of the 94 recorded descriptions (their kinds' digest alone: no plan and no weight map moved).
+  Kolibri's small model is drawn from another seed of the 48 its draw is chosen from: under the readers' rounding the old draw's nearest router
+  choice was 7.8e-3 from a tie, inside what the layer check leaves out as near one (1e-2); the new draw's is 1.71e-2. A test holds that no builder
+  names an f32 attention, or f32 cos and sin beside a rotary.
+- `glyd fit` no longer underpredicts penguin's speed on an RTX 4080 SUPER and the cards of its class. It said 94 tokens a second (85 to 104) for
+  granite-4.2-3b at penguin where the run made 121 to 126. No calibration record was of a lossless level, so the share of the memory rate that the
+  lossless layout's weights are read at was a default, 0.72 of the packs', on every GPU class; measured, it is the packs' own share on this card. The
+  class's records now hold that release's two penguin runs (997 and 6,811 prompt tokens, one user), and `fit` says 122 (110 to 135); a check of the
+  plan against the machine has penguin at 122.1 predicted and 122.7 made, 109.3 and 109.6 at 6,811 tokens, and the three lossy levels within 1.8%.
+- A run's speed kept on a machine refines later predictions there only where it was measured against the same figures: each kept run names the
+  figures it was held to, and one kept by a build with other figures is not counted. Without this the corrected prediction was multiplied by how far
+  the old one had been off (on the same card `fit` said 158 tokens a second from runs an earlier build had kept).
+- Not changed: prompt speed on this shape is underpredicted (9,061 tokens a second said, 11,036 to 11,307 made at 997 tokens and 9,942 to 10,067 at
+  6,811). The three prompt figures cannot hold this shape and gemma-4-12B's at once, so its prompt rates are not among the records.
+- Granite's dense layout (Granite 4.2, and Granite Speech's, Granite Docling's and Granite Vision's text models): the CPU reference of its attention
+  rounds where the family's readers in bf16 and the engine round. It was the f32 function, and the layer check on granite-4.2-3b's own tensors with
+  800 real tokens put five attention blocks' decode steps past the 2e-2 bound (up to 3.39e-2). The decode path was not at fault: the same positions
+  run as rows of a prompt of 804 differ from the f32 function by as much (up to 3.3e-2 of their own magnitude), and 2,758 of the prompt's 32,000
+  attention rows are past 2e-2 of their own magnitude; a prompt's pass is held to its largest row, and a decode step is a pass of one row. What
+  differed is rounding the reference did not have: the query, key and value products, the probabilities and the output in bf16 (with those, one block
+  of the five is still past the bound, at 2.77e-2), and the rotary's cos and sin as bf16 values, which transformers (`cos.to(dtype)`), vLLM (its
+  `cos_sin_cache`) and the engine's table all hold. With both (`AttnRounding::FlashTable`) the check passes 201 of 201 with no bound changed:
+  attention 1.14e-2 on the prompt's rows and 8.21e-3 on the steps, and the other split (804 rows and one step) passes too. The engine's arithmetic is
+  unchanged, so what it serves is unchanged. The four small models' reference fixtures are recorded again (every row moved; their bounds are the same).
+- `GLYD_KINDCHECK_ROWS` also prints each pass's scale and each row's own largest magnitude, which is how the above was read.
+- A 16-bit GGUF file of Granite's dense layout (Granite 4.2: `general.architecture: granite`) now runs. `glyd fit` and `serve` refused the release's own
+  file ("GGUF architecture granite: no family the engine runs has this GGUF form"): the table of GGUF architectures had rows for Granite Swash
+  (`granite_swa`) alone. The new row turns the file back into the release: Llama's keys and tensors, the query and key rows turned back from
+  llama.cpp's rotary order, the head's width the width over the heads (the converter drops `head_dim`), and Granite's four multipliers each read from
+  the file's metadata (`attention.scale`, `embedding_scale`, `residual_scale`, `logit_scale`; one the file does not give is the configuration class's).
+  On an RTX 4080 SUPER, `granite-4.2-3b-bf16.gguf` at penguin fed the same prompt ids and made the same tokens with the same log-probabilities, byte
+  for byte, as the safetensors release on the eight prompts of the record of 2026-12-04 (four completions, four chats through the file's own
+  template), and the same again at kestrel, linnet and wren; `fit` plans the file as it plans the release.
+- Two released GGUF files' headers are fixtures now (`glyd-engine/tests/fixtures/gguf`: the metadata and the tensor table as the file holds them, a
+  vocabulary by its length and digest, no weights), and a test holds each to the recorded header of its release: the config its metadata makes
+  describes as the release's does and its tensors are the release's, name for name at their shapes. The round-trip tests alone wrote a file by the
+  engine's own idea of the converter, so a real file's architecture key with no row went unseen. The second file is LFM3-1.7B's (`lfm3`), which its row
+  read as it stood. `glyd-engine intake FILE.gguf [--record DIR]` prints what a GGUF file is read as, or the refusal, and records its header.
+
 ## v0.36.0 — 2026-12-04
 
 - Unlimited OCR's second release: the router of its sparse attention rounds where the family's reader rounds. A router query or key is a bf16 value
