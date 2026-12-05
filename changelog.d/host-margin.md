@@ -15,3 +15,5 @@
   has 56.9 GiB free`. On the 60.9 GiB machine Bolt's kestrel is refused so with nothing else running; linnet and wren load. In a container
   limited to 50 GiB its linnet (51.6 GiB needed) no longer loads without `--host-margin`.
 - `glyd doctor`'s memory line gives the same margin.
+- In a container (or under any control group) with a memory limit, the computer's memory in all is the limit, not the host's: the tenth is of
+  what the server may ever hold.

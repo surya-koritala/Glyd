@@ -766,9 +766,42 @@ pub fn parse_memtotal(text: &str) -> Option<u64> {
     line.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(1024)
 }
 
-/// The computer's memory in all (`parse_memtotal` of the system's own count). None where the system does not say.
+/// A control group's memory limit of its file's text (version 2's `memory.max`, version 1's `memory.limit_in_bytes`): the bytes, None for "max" (no
+/// limit) and for text that is no number.
+pub fn parse_group_limit(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok()
+}
+
+/// The memory a process's machine has in all: /proc/meminfo's `MemTotal`, or the control group's limit where one is set below it (`limit`: a
+/// container's `--memory`, a systemd unit's MemoryMax). A server in a container limited to 9 GiB on a host of 61 runs on a machine of 9 GiB: the
+/// limit is what it may ever hold, and the margin kept for the system (`plan::margin_of`) is a share of that. A limit above the host's memory
+/// (version 1 writes one of 2^63 for none) is no limit.
+pub fn total_within(meminfo: &str, limit: Option<u64>) -> Option<u64> {
+    let total = parse_memtotal(meminfo)?;
+    Some(limit.map_or(total, |l| l.min(total)))
+}
+
+/// This process's control group's memory limit, where it has one: version 2's nearest `memory.max` from its own group up (as `host_memory` reads
+/// it), else version 1's.
+fn group_limit() -> Option<u64> {
+    let limit = |p: &std::path::Path| std::fs::read_to_string(p).ok().as_deref().and_then(parse_group_limit);
+    let own =
+        std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("0::").map(str::to_string))).unwrap_or_default();
+    let v2 = std::path::Path::new("/sys/fs/cgroup");
+    std::iter::successors(Some(v2.join(own.trim_start_matches('/'))), |d| d.parent().filter(|p| p.starts_with(v2)).map(std::path::Path::to_path_buf))
+        .find_map(|d| limit(&d.join("memory.max")))
+        .or_else(|| limit(std::path::Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes")))
+}
+
+/// The memory this process's machine has in all (`total_within` of the system's own count and its control group's limit). None where the system
+/// does not say, and in a test: a test's machine is the one it states (a described machine's "ram_total_gib", a preset), never the computer the
+/// test runs on, whose memory differs from one to the next (the margin's first tests passed on a Mac, which says nothing, and failed on a Linux runner
+/// of 60.9 GiB, where the margin read came to 6.1 GiB).
 pub fn host_total() -> Option<u64> {
-    parse_memtotal(&crate::os::meminfo()?)
+    if cfg!(test) {
+        return None;
+    }
+    total_within(&crate::os::meminfo()?, group_limit())
 }
 
 /// `MemAvailable` of a /proc/meminfo's text, in bytes.
@@ -4921,6 +4954,19 @@ mod tests {
         assert_eq!((left >> 20, free_with_own(free_after, left)), (6_600, free_before));
         assert_eq!((left_by_packing(after, before), left_by_packing(None, after), left_by_packing(before, None)), (0, 0, 0));
         assert_eq!(free_with_own(free_after, 0), free_after);
+        // (the machine's memory in all is the group's limit where it has one below the host's: fixture text of the record's machine in a container
+        // of 9 GiB, with no limit ("max"), and with version 1's limit of none)
+        let meminfo = "MemTotal:       63906604 kB\nMemFree:         1000000 kB\nMemAvailable:   59860364 kB\n";
+        assert_eq!(parse_memtotal(meminfo), Some(63_906_604 * 1024));
+        assert_eq!((parse_group_limit("9663676416\n"), parse_group_limit("max\n"), parse_group_limit("")), (Some(9 * gib), None, None));
+        assert_eq!(total_within(meminfo, parse_group_limit("9663676416\n")), Some(9 * gib));
+        assert_eq!(total_within(meminfo, parse_group_limit("max\n")), Some(63_906_604 * 1024));
+        assert_eq!(total_within(meminfo, parse_group_limit("9223372036854771712\n")), Some(63_906_604 * 1024));
+        assert_eq!(total_within("MemFree: 1 kB\n", Some(gib)), None);
+        // (the margin by it: 6 GiB in the 9 GiB container, a tenth of the host's 60.9 GiB outside one; and a test's own process says nothing)
+        assert_eq!(crate::plan::margin_of(total_within(meminfo, Some(9 * gib)), None), crate::plan::HOST_MARGIN);
+        assert_eq!(crate::plan::margin_of(total_within(meminfo, None), None), (63_906_604.0 * 1024.0 * 0.1) as u64);
+        assert_eq!((host_total(), crate::plan::host_margin()), (None, crate::plan::HOST_MARGIN));
         // (what the plan counts is never more than the group may hold: the pack's leftover is part of what the group holds now)
         assert!(free_with_own(free_after, left) <= limit);
         // (and the line a development build prints says the system's figure and the plan's apart: the record's linnet pack in 50 GiB)

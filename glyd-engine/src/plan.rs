@@ -1650,9 +1650,14 @@ pub fn margin_flag(a: &crate::args::Args) -> Result<Option<u64>, crate::ui::Refu
 }
 
 /// This computer's margin for the process, from the command's flags (`--host-margin`, its environment form and config key) and the computer's memory
-/// in all: what `run`, `serve` and `prepare` plan and load with on every thread.
+/// in all (`offload::host_total`: its control group's limit where it has one): what `run`, `serve` and `prepare` plan and load with on every thread.
 pub fn margin_init(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
     let m = margin_of(crate::offload::host_total(), margin_flag(a)?);
+    // (a test's command sets its own thread's margin and no other test's: tests run at once in one process)
+    if cfg!(test) {
+        MARGIN_HERE.with(|c| c.set(Some(m)));
+        return Ok(());
+    }
     // (a margin of none is kept as one byte: 0 is "not set")
     MARGIN.store(m.max(1), std::sync::atomic::Ordering::Relaxed);
     Ok(())
