@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.36.0"
+  version "0.36.1"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.0/glyd-v0.36.0-macos-arm64.tar.gz"
-      sha256 "025d669e3a2fc7247c6130b5cae53c2cdf38a0c1ebc07208a7a0fa875023d2e0"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.1/glyd-v0.36.1-macos-arm64.tar.gz"
+      sha256 "642939d0086e8ab583f9f8bc49fac53e98c146c71b2cc08f3fb1288612522f8d"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.36.0.tar.gz"
-      sha256 "ef60bbc8dbafe5ec696181b6ec0c510affa018f5ce8f83803e8f65db711df914"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.36.1.tar.gz"
+      sha256 "f4f49a18bd53f9bb90db4bacfc4dc32bbd0f53b8c44461518a08bc744b41a4fe"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.0/glyd-v0.36.0-linux-x86_64.tar.gz"
-      sha256 "2a2d2b203d362ebef2f09aa490aa66329e71169f2c9603316c826fb538d0366a"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.1/glyd-v0.36.1-linux-x86_64.tar.gz"
+      sha256 "fbfc6ea4aa9f75479b49df6445b17fcf7e2f44dd58e9946455033e99c0b6e63c"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.0/glyd-v0.36.0-linux-aarch64.tar.gz"
-      sha256 "47df2b71abcb6fa3a967d6813f0aa63aa5d41dfe52641d56b58fa523d92ec4d5"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.1/glyd-v0.36.1-linux-aarch64.tar.gz"
+      sha256 "c6335c5ef2f8c3975d65103ab87205ca9da318e9c2830ebf7351383cfb126da0"
     end
   end
 
