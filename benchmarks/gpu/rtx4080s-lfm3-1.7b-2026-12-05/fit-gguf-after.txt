@@ -1,0 +1,20 @@
+$ glyd-engine fit /w/gguf/LFM3-1.7B-BF16.gguf
+glyd: the file's sampling defaults are the model's here: top_k 50, temperature 0.1, repetition_penalty 1.1 (a request's own values come first)
+/w/home/.cache/glyd/gguf-plan/LFM3-1.7B-BF16-87696354c831: Lfm3ForCausalLM (dense, 1.7B parameters; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~234 tokens/s (179-245) · prompts ~20942 tokens/s
+  penguin level, 32768 tokens of context: 2.2 GiB of weights on the GPU, 0.4 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 4.6 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: measured: the runs on this GPU (p10-p90 of their error -4% to +32%)
+  penguin        2.2 GiB    32768 ctx  ~ 234 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        1.3 GiB    32768 ctx  ~ 343 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         1.1 GiB    32768 ctx  ~ 383 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           0.9 GiB    32768 ctx  ~ 434 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 2.2 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0
