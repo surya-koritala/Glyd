@@ -62,6 +62,8 @@ pub struct Machine {
     pub devices: Vec<Device>,
     /// The computer's free memory, and its read bandwidth (GB/s).
     pub ram_free: u64,
+    /// The computer's memory in all, which the margin kept for the system is a share of (`margin_of`).
+    pub ram_total: u64,
     pub ram_bandwidth: f64,
     pub cores: usize,
     /// The CPU architecture (`std::env::consts::ARCH`'s words: x86_64, aarch64).
@@ -286,7 +288,8 @@ impl Machine {
             _ => return None,
         };
         let arch = if name == "dgx-spark" { "aarch64" } else { "x86_64" }.into();
-        Some(Machine { name: name.into(), devices, ram_free: (ram_gib * GIB) as u64, ram_bandwidth: ram_bw, cores, arch })
+        let ram_free = (ram_gib * GIB) as u64;
+        Some(Machine { name: name.into(), devices, ram_free, ram_total: total_of_free(ram_free), ram_bandwidth: ram_bw, cores, arch })
     }
 
     pub const PRESETS: [&'static str; 13] = [
@@ -340,6 +343,8 @@ impl Machine {
             name: v.get("name").and_then(Value::as_str).unwrap_or("machine").into(),
             devices,
             ram_free: (num(&v, "ram_free_gib").unwrap_or(16.0) * GIB) as u64,
+            // ("ram_total_gib": the memory in all; where it is not said, what a described machine's free memory is seven eighths of)
+            ram_total: num(&v, "ram_total_gib").map_or_else(|| total_of_free((num(&v, "ram_free_gib").unwrap_or(16.0) * GIB) as u64), |t| (t * GIB) as u64),
             ram_bandwidth: num(&v, "ram_bandwidth").unwrap_or(50.0),
             cores: num(&v, "cores").unwrap_or(8.0) as usize,
             arch: v.get("arch").and_then(Value::as_str).unwrap_or("x86_64").into(),
@@ -386,6 +391,7 @@ impl Machine {
             name: "this computer".into(),
             devices,
             ram_free: crate::offload::host_memory().unwrap_or(8 << 30),
+            ram_total: crate::offload::host_total().unwrap_or(8 << 30),
             ram_bandwidth: ram_bandwidth.unwrap_or(50.0),
             cores,
             arch: std::env::consts::ARCH.into(),
@@ -1547,8 +1553,132 @@ pub fn dynamic_room_of(free: u64) -> u64 {
 /// The context the lossy paths take where none is asked, if it fits, and the least a plan takes.
 pub const LOSSY_CTX: usize = 32768;
 pub const LOSSY_MIN_CTX: usize = 4096;
-/// The computer's memory kept for the system and the engine's own besides the experts pinned in it.
+/// The least of the computer's memory kept for the system besides what a plan holds in it (`margin_of`: more on a larger machine, or what
+/// `--host-margin` says).
 pub const HOST_MARGIN: u64 = 6 << 30;
+/// The share of the computer's memory in all kept for the system where that is more than `HOST_MARGIN`: a tenth.
+pub const HOST_MARGIN_SHARE: f64 = 0.10;
+/// The most kept for the system by the machine's size: a tenth of a large machine's memory is more than a system and its other programs are known
+/// to need, and it refused models on machines of terabytes (a 2 TiB machine kept 205.7 GiB). `--host-margin` asks for more, or less.
+pub const HOST_MARGIN_MOST: u64 = 16 << 30;
+/// What a server holds of the computer's memory beyond the experts its plan keeps there (`host_own`): a GiB and a twentieth of the experts. A
+/// measured allowance, and of one model: Nemotron 3.5 Bolt served on an RTX 4080 SUPER (2026-12-04) held at its peak 38,102 MiB at wren, whose plan
+/// keeps 34.7 GiB of experts in memory, and 46,510 MiB at linnet, whose plan keeps 42.4 GiB: 2.5 and 3.0 GiB over the experts (1.6 and 1.9 GiB
+/// resident once loaded). What it is made of was not taken apart (the tokenizer and the tables the engine keeps on the host, the driver's own
+/// memory, the buffers a load reads through); the planner counted none of it, so it came out of the margin kept for the system.
+/// At most `HOST_OWN_MOST`, 4 GiB: the two peaks measured were 2.5 and 3.0 GiB, nothing measured supports more, and a larger server's own use is
+/// not measured (a twentieth of 1,794 GiB of experts would be 90.7 GiB, an extrapolation from a 74B model that refused a 2.4T one).
+pub const HOST_OWN_BASE: u64 = 1 << 30;
+pub const HOST_OWN_SHARE: u64 = 20;
+pub const HOST_OWN_MOST: u64 = 4 << 30;
+
+/// What a server holds of the computer's memory beyond `experts` bytes of experts kept there (`HOST_OWN_BASE`, `HOST_OWN_SHARE`, at most `HOST_OWN_MOST`); none where it
+/// keeps no experts there.
+pub fn host_own(experts: u64) -> u64 {
+    if experts == 0 {
+        0
+    } else {
+        (HOST_OWN_BASE + experts / HOST_OWN_SHARE).min(HOST_OWN_MOST)
+    }
+}
+
+/// The memory a machine of `ram_free` bytes free is taken to have in all where nothing says: its free memory is seven eighths of it (the presets': 56
+/// GiB free of 64, 14 of 16, 112 of 128).
+pub fn total_of_free(ram_free: u64) -> u64 {
+    ram_free / 7 * 8
+}
+
+/// The margin kept for the system on a machine of `total` bytes of memory (None: it does not say): what `asked` says (`--host-margin`), else the
+/// larger of `HOST_MARGIN` and `HOST_MARGIN_SHARE` of the memory in all, at most `HOST_MARGIN_MOST`. A machine that runs other things is given a larger one by its owner: the
+/// planner reads the memory free at one moment and keeps nothing for what another program takes later.
+pub fn margin_of(total: Option<u64>, asked: Option<u64>) -> u64 {
+    asked.unwrap_or_else(|| HOST_MARGIN.max((total.unwrap_or(0) as f64 * HOST_MARGIN_SHARE) as u64).min(HOST_MARGIN_MOST))
+}
+
+/// The process's margin (`margin_init`: this computer's), 0 where none is set yet.
+static MARGIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+std::thread_local! {
+    /// The margin of the machine a plan is being made for on this thread (`MarginFor`: `fit --machine`'s preset, a test's machine), over the process's.
+    static MARGIN_HERE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The margin kept for the system by every plan made now: the machine's being planned for on this thread (`MarginFor`), else this computer's
+/// (`margin_init`), else `HOST_MARGIN`.
+pub fn host_margin() -> u64 {
+    MARGIN_HERE.with(std::cell::Cell::get).unwrap_or_else(|| match MARGIN.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => HOST_MARGIN,
+        m => m,
+    })
+}
+
+/// The most bytes of experts a server holds in `room` bytes of the computer's memory with its own besides them (`host_own`): `host_own` solved for
+/// the experts, below its cap and at it.
+pub fn host_holds(room: u64) -> u64 {
+    let below = (room.saturating_sub(HOST_OWN_BASE) as u128 * HOST_OWN_SHARE as u128 / (HOST_OWN_SHARE as u128 + 1)) as u64;
+    below.max(room.saturating_sub(HOST_OWN_MOST))
+}
+
+/// What a plan with `experts` bytes of experts in the computer's memory needs free there besides them: the server's own (`host_own`) and the margin.
+pub fn host_keep(experts: u64) -> u64 {
+    host_own(experts) + host_margin()
+}
+
+/// `host_keep`'s need in words, for a refusal: the sum, its three parts, and the flag that sets the margin.
+pub fn host_need_words(experts: u64) -> String {
+    format!(
+        "{} of the computer's memory ({} of experts, {} the server's own besides them and {} kept for the system, which --host-margin GIB sets)",
+        crate::ui::gib(experts + host_keep(experts)),
+        crate::ui::gib(experts),
+        crate::ui::gib(host_own(experts)),
+        crate::ui::gib(host_margin())
+    )
+}
+
+/// `--host-margin GIB`: the computer's memory kept for the system, in GiB (0 keeps none); None where it is not given.
+pub fn margin_flag(a: &crate::args::Args) -> Result<Option<u64>, crate::ui::Refusal> {
+    match a.flag("host-margin") {
+        None => Ok(None),
+        Some(v) => match v.parse::<f64>() {
+            Ok(g) if g.is_finite() && g >= 0.0 => Ok(Some((g * (1u64 << 30) as f64) as u64)),
+            _ => Err(crate::ui::Refusal::new(
+                format!("--host-margin {v}: not a number of GiB"),
+                "Give the computer's memory to keep for the system and other programs, in GiB: --host-margin 12 (where it is not given: 6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB)",
+            )),
+        },
+    }
+}
+
+/// This computer's margin for the process, from the command's flags (`--host-margin`, its environment form and config key) and the computer's memory
+/// in all (`offload::host_total`: its control group's limit where it has one): what `run`, `serve` and `prepare` plan and load with on every thread.
+pub fn margin_init(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
+    let m = margin_of(crate::offload::host_total(), margin_flag(a)?);
+    // (a test's command sets its own thread's margin and no other test's: tests run at once in one process)
+    if cfg!(test) {
+        MARGIN_HERE.with(|c| c.set(Some(m)));
+        return Ok(());
+    }
+    // (a margin of none is kept as one byte: 0 is "not set")
+    MARGIN.store(m.max(1), std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// The margin of a machine a plan is made for on this thread, until this is dropped (the one before it then): `fit`'s and the gate's, whose machine
+/// may be a preset.
+pub struct MarginFor(Option<u64>);
+
+impl MarginFor {
+    pub fn machine(m: &Machine, a: &crate::args::Args) -> Result<MarginFor, crate::ui::Refusal> {
+        let margin = margin_of(Some(m.ram_total), margin_flag(a)?);
+        Ok(MarginFor(MARGIN_HERE.with(|c| c.replace(Some(margin)))))
+    }
+}
+
+impl Drop for MarginFor {
+    fn drop(&mut self) {
+        MARGIN_HERE.with(|c| c.set(self.0));
+    }
+}
 /// The swap area for sequences sent back for room (R4d), in times the GPU's keys, values and states it backs: SGLang's host cache is 2 times its device pool by default
 /// (`hicache_ratio`), which lets every sequence that runs be swapped out once while as many run again.
 pub const SWAP_SHARE: f64 = 2.0;
@@ -1559,7 +1689,7 @@ pub const SWAP_SHARE: f64 = 2.0;
 /// bounds it.
 pub fn swap_area(cache: u64, host: Option<u64>) -> u64 {
     let share = (cache as f64 * SWAP_SHARE) as u64;
-    host.map_or(share, |h| share.min(h.saturating_sub(HOST_MARGIN)))
+    host.map_or(share, |h| share.min(h.saturating_sub(host_margin())))
 }
 
 /// What the host tier of KV pages holds where `--kv-host-memory` does not say (#569; llama.cpp's prompt cache in RAM holds 8 GiB by default).
@@ -1570,7 +1700,7 @@ pub const KV_HOST_DEFAULT: u64 = 8 << 30;
 /// pinned (src/offload.rs `host_memory`), so the tier is counted against the same budget as the experts. None: the computer does not say, and the ask alone bounds it.
 pub fn kv_host_tier(asked: Option<u64>, host: Option<u64>, swap: u64) -> u64 {
     let want = asked.unwrap_or(KV_HOST_DEFAULT);
-    host.map_or(want, |h| want.min(h.saturating_sub(HOST_MARGIN).saturating_sub(swap)))
+    host.map_or(want, |h| want.min(h.saturating_sub(host_margin()).saturating_sub(swap)))
 }
 
 /// What `fit` counts of the host tier of KV pages in the computer's memory where `--kv-host-memory` asks for it (`asked` bytes, #569): the bytes `serve` gives it
@@ -1587,7 +1717,7 @@ pub fn kv_host_of(asked: u64, ram_free: u64, lp: Option<&LoadPlan>) -> (u64, u64
 /// plan holds in all, `all`, of `ram_free`).
 pub fn kv_host_text(asked: u64, tier: u64, all: u64, ram_free: u64) -> String {
     let held = if tier < asked {
-        format!("{} of the {} asked (what the computer has free after the plan's weights, less {} kept for the system)", gb(tier), gb(asked), gb(HOST_MARGIN))
+        format!("{} of the {} asked (what the computer has free after the plan's weights, less {} kept for the system)", gb(tier), gb(asked), gb(host_margin()))
     } else {
         gb(tier)
     };
@@ -1978,7 +2108,7 @@ impl LoadPlan {
         let experts = self.experts.map(|c| {
             serde_json::json!({
                 "places_per_layer": c.slots, "experts_per_layer": c.experts, "layers": c.layers,
-                "gpu_bytes": c.gpu_bytes(), "ram_bytes": self.ram_bytes(), "disk_bytes": self.disk_bytes(),
+                "gpu_bytes": c.gpu_bytes(), "ram_bytes": self.ram_bytes(), "host_own_bytes": host_own(self.ram_bytes()), "disk_bytes": self.disk_bytes(),
             })
         });
         serde_json::json!({
@@ -2065,10 +2195,11 @@ impl LoadPlan {
         }
         if let Some(c) = &self.experts {
             s += &format!(
-                "; experts: {} places a layer of {} on the GPU, {} in the computer's memory, {} on the disk",
+                "; experts: {} places a layer of {} on the GPU, {} in the computer's memory ({} more there for the server's own), {} on the disk",
                 c.slots,
                 c.experts,
                 gb(self.ram_bytes()),
+                gb(host_own(self.ram_bytes())),
                 gb(self.disk_bytes())
             );
         }
@@ -3106,6 +3237,8 @@ pub struct Planned {
     pub positions: f64,
     /// The level of the pack MODEL is, where it is one given by its own name (`pack_level`): the plan is of that level alone.
     pub packed: Option<&'static str>,
+    /// The computer's memory the plans keep for the system (`margin_of` the machine's memory in all, or `--host-margin`).
+    pub margin: u64,
 }
 
 /// The layout of the pack MODEL is, where it is one given by its own name: a glyd-v7 directory (its glyd.json's level), a lossless glyd-v4 one, a
@@ -3161,6 +3294,9 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
             .map_err(|e| Refusal::new(format!("{n}: {e}"), ""))?,
         },
     };
+    // (the margin of the machine planned for, for every plan made here: `--host-margin`, else by its memory in all)
+    let margin_for = MarginFor::machine(&machine, a)?;
+    let margin = host_margin();
     let name = crate::cli::short_name(model);
     // (config.json parsed once, every plan below sized from that one parse)
     let config = crate::support::parsed(&crate::cli::config_text(model)?, &name)?;
@@ -3261,7 +3397,47 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     if let Some(l) = packed {
         p.notes.insert(0, format!("{model} {PACK_NOTE} {l} level: this is the plan of that level alone, the one `glyd run {model}` loads"));
     }
-    Ok(Planned { model: model.to_string(), name, family: fam, shape: sh, machine, plan: p, refusal, ladder, positions: ask.positions(), packed })
+    drop(margin_for);
+    Ok(Planned { model: model.to_string(), name, family: fam, shape: sh, machine, plan: p, refusal, ladder, positions: ask.positions(), packed, margin })
+}
+
+/// What a level that loads with weights in the computer's memory takes of it and leaves: the bytes it keeps there (experts, and dense layers where
+/// it keeps those), the server's own besides (`host_own`), and what is then left of the machine's free memory. None for a level that keeps nothing
+/// there, or does not load.
+pub fn host_left(o: &Candidate, m: &Machine, _margin: u64) -> Option<(u64, u64, u64)> {
+    let held = o.load.as_ref().filter(|_| o.why.is_none())?.ram_bytes();
+    (held > 0).then(|| (held, host_own(held), m.ram_free.saturating_sub(held + host_own(held))))
+}
+
+/// `fit`'s lines for the computer's memory: for each level that loads from it, what it holds there, what is left, and how much of that is over the
+/// margin kept for the system (with the flag that sets the margin).
+pub fn host_text(p: &Plan, m: &Machine, margin: u64) -> String {
+    let lines: Vec<String> = p
+        .options
+        .iter()
+        .filter_map(|o| {
+            let (held, own, left) = host_left(o, m, margin)?;
+            Some(format!(
+                "  {:<12} {} of experts and {} the server's own: {} left of {} free, {} over the margin\n",
+                o.level,
+                gb(held),
+                gb(own),
+                gb(left),
+                gb(m.ram_free),
+                gb(left.saturating_sub(margin))
+            ))
+        })
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "The computer's memory ({} in all, {} free; {} kept for the system and other programs: --host-margin GIB sets it):\n{}",
+        gb(m.ram_total),
+        gb(m.ram_free),
+        gb(margin),
+        lines.concat()
+    )
 }
 
 fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
@@ -3283,6 +3459,12 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
         v["degrade"] = f.ladder.as_ref().map_or(serde_json::Value::Null, Ladder::json);
         v["positions"] = serde_json::json!(f.positions);
         v["pack_level"] = serde_json::json!(f.packed);
+        v["host"] = serde_json::json!({
+            "ram_free_bytes": f.machine.ram_free, "ram_total_bytes": f.machine.ram_total, "margin_bytes": f.margin,
+            "levels": p.options.iter().filter_map(|o| host_left(o, &f.machine, f.margin).map(|(experts, own, left)| serde_json::json!({
+                "level": o.level, "experts_bytes": experts, "own_bytes": own, "left_bytes": left, "over_margin_bytes": left.saturating_sub(f.margin),
+            }))).collect::<Vec<_>>(),
+        });
         v["quality"] = quality_json;
         // (this computer's limit of locked memory; none for another machine's plan)
         let limit = (!a.has("machine")).then(crate::os::lock_limit);
@@ -3293,6 +3475,7 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
         println!("{v}");
     } else {
         print!("{}", text(model, &f.shape, &f.machine, p));
+        print!("{}", host_text(p, &f.machine, f.margin));
         if let Some(l) = &load {
             println!("Load mode {}: {}.", mode.name(), l.text());
         }
@@ -3379,7 +3562,7 @@ fn index_total(model: &str) -> Option<f64> {
 
 /// The loaders' sizing (P2f): the plan `run`, `serve`, `preflight` and `fit` load and print.
 pub mod sizing {
-    use super::{reserve_of, Kind, LoadPlan, Target, HOST_MARGIN, LOSSY_CTX, LOSSY_MIN_CTX, LOSSY_WORK, QWEN3_WORK};
+    use super::{reserve_of, Kind, LoadPlan, Target, LOSSY_CTX, LOSSY_MIN_CTX, LOSSY_WORK, QWEN3_WORK};
     use crate::args::Args;
     use crate::cli::{cannot, draft_dir, level, level_name, qat_wren, shape_checks, short_name, supported_in, unrun_fix, users_of};
     use crate::dev::Gpu;
@@ -4571,7 +4754,8 @@ pub mod sizing {
     pub fn held_in_memory(experts_bytes: u64, asked: Option<u64>, host: Option<u64>) -> u64 {
         match (asked, host) {
             (Some(b), _) => b.min(experts_bytes),
-            (None, Some(h)) => h.saturating_sub(HOST_MARGIN).min(experts_bytes),
+            // (what it holds, its own besides that and the margin are what is free: `host_keep` of the bytes held, solved for them)
+            (None, Some(h)) => super::host_holds(h.saturating_sub(super::host_margin())).min(experts_bytes),
             (None, None) => experts_bytes,
         }
     }
@@ -5071,21 +5255,24 @@ pub mod sizing {
             match expert_cache_with(src, ask, &room, &kv, host) {
                 Ok(k) => return Ok(staged(lv, cut, layout, ctx, &kv, devs, k.cuts.clone(), k.devices.clone(), Some((src, k)))),
                 Err(CacheShort::Memory { free: h }) => {
-                    why = format!(
-                        "with its experts in the computer's memory it needs {} of the computer's memory, and this computer has {} free",
-                        gib(src.all + HOST_MARGIN),
-                        gib(h)
-                    )
+                    why =
+                        format!("with its experts in the computer's memory it needs {}, and this computer has {} free", super::host_need_words(src.all), gib(h))
                 }
                 Err(CacheShort::Asked { ram, free: h }) => {
-                    why = format!("--host-memory {}: the computer has {} free and keeps {} of them for the system", gib(ram), gib(h), gib(HOST_MARGIN))
+                    why = format!(
+                    "--host-memory {}: the computer has {} free and keeps {} of them for the system (--host-margin GIB sets that) and {} for the server's own",
+                    gib(ram),
+                    gib(h),
+                    gib(super::host_margin()),
+                    gib(super::host_own(ram))
+                )
                 }
                 Err(_) => {
                     let need = src.base + src.dense.iter().sum::<u64>() + seq + fixed + src.places_bytes(0..src.moe.len(), least);
                     why = format!(
                         "with its experts in the computer's memory it needs at least {} of GPU memory at {ctx} tokens of context (and {} of the computer's), and they have {} free",
                         gib(need),
-                        gib(src.all + HOST_MARGIN),
+                        gib(src.all + super::host_keep(src.all)),
                         gib(free)
                     )
                 }
@@ -5256,7 +5443,7 @@ pub mod sizing {
             ));
         }
         let room = cache.map_or(free.saturating_sub(LOSSY_WORK + reserve_of(free)), |b| held + kv + b);
-        let (host_need, least_ram) = (src.all + HOST_MARGIN, src.places_bytes(0..src.moe.len(), 2 * k));
+        let (host_need, least_ram) = (src.all + super::host_keep(src.all), src.places_bytes(0..src.moe.len(), 2 * k));
         let ask = CacheAsk { least: Some(least), ram_least: Some(2 * k), host_memory: asked_host };
         let mut kvs = vec![0; src.dense.len().max(1)];
         kvs[0] = kv;
@@ -5265,20 +5452,20 @@ pub mod sizing {
             Err(CacheShort::Gpu) => Err(format!(
                 "with its experts in the computer's memory it needs at least {} of GPU memory (and {} of the computer's)",
                 gib(need),
-                gib(if src.disk { least_ram + HOST_MARGIN } else { host_need })
+                gib(if src.disk { least_ram + super::host_keep(least_ram) } else { host_need })
             )),
             Err(CacheShort::Memory { free: h }) => Err(format!(
-                "with its experts in the computer's memory it needs {} of the computer's memory besides at least {} of GPU memory, and this computer has {} free",
-                gib(host_need),
+                "with its experts in the computer's memory it needs {} besides at least {} of GPU memory, and this computer has {} free",
+                super::host_need_words(src.all),
                 gib(need),
                 gib(h)
             )),
             Err(CacheShort::Asked { ram, free: h }) => {
-                Err(format!("--host-memory {}: the computer has {} free and keeps {} of them for the system", gib(ram), gib(h), gib(HOST_MARGIN)))
+                Err(format!("--host-memory {}: the computer has {} free and keeps {} of them for the system (--host-margin GIB sets that) and {} for the server's own", gib(ram), gib(h), gib(super::host_margin()), gib(super::host_own(ram))))
             }
             Err(CacheShort::Held { ram, least }) => Err(format!(
                 "with its experts read from the disk it needs at least {} of the computer's memory for them ({} for a step's choices in each width of each layer), and {} are to be given",
-                gib(least + HOST_MARGIN),
+                gib(least + super::host_keep(least)),
                 gib(least),
                 gib(ram)
             )),
@@ -5583,12 +5770,12 @@ pub mod sizing {
     /// Every layer across the GPUs (`c.across`): each GPU holds its share and the sequences' bytes whole, the least room of them sets the places, every GPU
     /// the same. Why not, with the figures, where the computer's memory or the GPUs hold too little.
     pub(crate) fn expert_cache_with(c: &CacheOf, ask: CacheAsk, room: &[(i32, u64)], kv: &[u64], host: Option<u64>) -> Result<Cached, CacheShort> {
-        if let Some(h) = host.filter(|&h| !c.disk && c.all + HOST_MARGIN > h) {
+        if let Some(h) = host.filter(|&h| !c.disk && c.all + super::host_keep(c.all) > h) {
             return Err(CacheShort::Memory { free: h });
         }
         // (the computer's memory for the experts: all of them, else (the disk holding the rest) what it gives, at least the least of each layer's)
         let ram = if c.disk { held_in_memory(c.all, ask.host_memory, host) } else { c.all };
-        if let Some(h) = host.filter(|&h| c.disk && ask.host_memory.is_some() && ram.saturating_add(HOST_MARGIN) > h) {
+        if let Some(h) = host.filter(|&h| c.disk && ask.host_memory.is_some() && ram.saturating_add(super::host_keep(ram)) > h) {
             return Err(CacheShort::Asked { ram, free: h });
         }
         let least_ram = c.places_bytes(0..c.moe.len(), ask.ram_least.unwrap_or(c.top_k).max(1));
@@ -5634,15 +5821,21 @@ pub mod sizing {
         expert_cache_with(c, CacheAsk::default(), room, kv, Some(host)).map_err(|why| match why {
             CacheShort::Memory { .. } if c.across > 1 => Refusal::unsupported(
                 format!(
-                    "{name} keeps the {} experts the GPUs do not hold in the computer's memory: they take {}, and {} is free",
+                    "{name} keeps the {} experts the GPUs do not hold in the computer's memory: they take {}, and {} is free, where it needs {}",
                     c.layers() * c.experts,
                     gib(c.all),
-                    gib(host)
+                    gib(host),
+                    super::host_need_words(c.all)
                 ),
                 "A machine with that much memory runs it",
             ),
             CacheShort::Memory { .. } => Refusal::unsupported(
-                format!("{name} keeps the experts its GPUs do not hold in the computer's memory: they take {}, and {} is free", gib(c.all), gib(host)),
+                format!(
+                    "{name} keeps the experts its GPUs do not hold in the computer's memory: they take {}, and {} is free, where it needs {}",
+                    gib(c.all),
+                    gib(host),
+                    super::host_need_words(c.all)
+                ),
                 if hb { "A machine with that much memory runs it, or its hummingbird level, whose experts the disk holds too" } else { "A machine with that much memory runs it" },
             ),
             CacheShort::Asked { .. } | CacheShort::Held { .. } => Refusal::unsupported(
@@ -5997,7 +6190,7 @@ pub mod sizing {
                     "Give its experts more of the computer's memory (--host-memory GIB), or free some",
                 ),
                 CacheShort::Asked { ram, free: h } => {
-                    Refusal::new(format!("--host-memory {}: the computer has {} free and keeps {} of them for the system", gib(ram), gib(h), gib(HOST_MARGIN)), "")
+                    Refusal::new(format!("--host-memory {}: the computer has {} free and keeps {} of them for the system (--host-margin GIB sets that) and {} for the server's own", gib(ram), gib(h), gib(super::host_margin()), gib(super::host_own(ram))), "")
                 }
                 CacheShort::Memory { .. } | CacheShort::Gpu => Refusal::unsupported(
                     format!(
@@ -7789,7 +7982,9 @@ mod tests {
         // cuts no layers over GPUs. Penguin, 391 GiB with every expert on the GPU, fits none; an RTX 4080 SUPER and an RTX 4090 hold no level)
         let (text, _) = recorded_release("MiMo-V2.6-Flash-RL");
         let dir = model_dir("described", "MiMo-V2.6-Flash-RL", &text);
-        for (machine, want) in [("a100-80g", Some("linnet")), ("8xh100", Some("kestrel")), ("rtx4080s", None), ("rtx4090", None)] {
+        // (an A100 with 200 GiB of memory free held its linnet's experts there with 6 GiB kept; with the server's own counted and a tenth of the
+        // machine's memory kept for the system, wren's)
+        for (machine, want) in [("a100-80g", Some("wren")), ("8xh100", Some("kestrel")), ("rtx4080s", None), ("rtx4090", None)] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
             let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
@@ -8149,8 +8344,9 @@ mod tests {
         for (machine, want, in_ram) in [
             ("a100-80g", Some("kestrel"), false),
             ("h100", Some("kestrel"), false),
-            ("rtx4090", Some("linnet"), true),
-            ("rtx4080s", Some("linnet"), true),
+            // (56 GiB free of 64: linnet's experts were held with 6 GiB kept; with the server's own and 6.4 GiB kept, wren's are)
+            ("rtx4090", Some("wren"), true),
+            ("rtx4080s", Some("wren"), true),
             ("l4", None, false),
             ("rtx4060-laptop", None, false),
         ] {
@@ -8580,7 +8776,10 @@ mod tests {
         let s8 = plan(&["serve", "q", "--users", "8", "--context", "4096"], 15, 56).unwrap();
         assert!(s8.users == 8 && s8.experts.unwrap().slots <= e.slots && s8.gpu_total() <= 15 << 30, "{}", s8.text());
         let r = plan(&["run", "q"], 15, 8).unwrap_err();
-        assert!(r.what.contains("of the computer's memory besides at least") && r.what.contains("this computer has 8.0 GiB free"), "{r}");
+        assert!(
+            r.what.contains("of the computer's memory (") && r.what.contains(") besides at least") && r.what.contains("this computer has 8.0 GiB free"),
+            "{r}"
+        );
         let asked = plan(&["run", "q", "--expert-cache", "2"], 40, 56).unwrap().experts.unwrap();
         assert_eq!(asked.slots, ((2u64 << 30) / (40 * src.place)) as usize);
     }
@@ -8658,7 +8857,14 @@ mod tests {
         let mach = Machine::preset("8xh100").unwrap();
         let devs: Vec<Target> = mach.devices.iter().enumerate().map(|(i, d)| Target::of(d, i as i32, Some(mach.ram_free))).collect();
         let c = mc(&config);
-        for (level, layout) in [("wren", crate::weights::Layout::Int4), ("linnet", crate::weights::Layout::Int5), ("kestrel", crate::weights::Layout::Int6)] {
+        // (linnet's 1,518 GiB of experts load on this machine's 1,800 GiB free with 4 GiB the server's own and 16 GiB kept, both at their most. Kestrel's
+        // 1,794 GiB were held with exactly the 6 GiB then kept; it needs 1,814 GiB now, 14 more than are free, and is refused with the parts;
+        // `--host-margin 2`, 1,800 GiB needed, loads it)
+        let no = fit("kestrel", "8xh100").refusal.expect("kestrel: the computer's memory");
+        assert!(no.what.contains("it needs 1814.0 GiB of the computer's memory (1794.0 GiB of experts, 4.0 GiB the server's own besides them and 16.0 GiB kept for the system, which --host-margin GIB sets)"), "{no}");
+        let two = planned(&args(&["fit", &format!("{m}:kestrel"), "--machine", "8xh100", "--host-margin", "2"])).unwrap();
+        assert!(two.refusal.is_none() && two.plan.chosen.is_some(), "{:?}", two.refusal);
+        for (level, layout) in [("wren", crate::weights::Layout::Int4), ("linnet", crate::weights::Layout::Int5)] {
             let f = fit(level, "8xh100");
             assert!(f.refusal.is_none(), "{level}: {:?}", f.refusal);
             let lp = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).expect("a plan");
@@ -8666,7 +8872,7 @@ mod tests {
             let (sp, e) = (lp.spread.as_ref().expect("in stages"), lp.experts.expect("its experts in the computer's memory"));
             assert!(lp.level == level && sp.devices.len() > 1 && !sp.across, "{level}: {}", lp.text());
             assert!(e.slots >= 2 * 10 && e.slots < 512 && e.experts == 512 && e.layers == 92, "{level}: {e:?}");
-            assert!(sp.host_bytes == e.host_bytes() && sp.host_bytes + HOST_MARGIN <= mach.ram_free, "{level}: {}", lp.text());
+            assert!(sp.host_bytes == e.host_bytes() && sp.host_bytes + host_own(sp.host_bytes) + HOST_MARGIN_MOST <= mach.ram_free, "{level}: {}", lp.text());
             assert_eq!(sp.host_per_stage.iter().sum::<u64>(), sp.host_bytes);
             assert!(lp.text().contains("stages from layer [0, "), "{}", lp.text());
             stages_within_rooms(&lp, &c, &devs, layout);
@@ -9583,7 +9789,8 @@ mod tests {
         assert!(chosen(&p).level == "penguin" && matches!(chosen(&p).placement, Some(Placement::Gpu(_) | Placement::Split(_))));
         // the context is the most that fits, to 32,768 (or what is asked); a machine with no GPU has no plan yet
         assert_eq!(chosen(&plan(&q9, &Machine::preset("rtx4090").unwrap(), Ask::default())).context, TARGET_CTX);
-        let none = Machine { name: "cpu".into(), devices: vec![], ram_free: 64 << 30, ram_bandwidth: 80.0, cores: 16, arch: "x86_64".into() };
+        let none =
+            Machine { name: "cpu".into(), devices: vec![], ram_free: 64 << 30, ram_total: 64 << 30, ram_bandwidth: 80.0, cores: 16, arch: "x86_64".into() };
         assert!(plan(&q9, &none, Ask::default()).chosen.is_none());
     }
 
@@ -10206,8 +10413,12 @@ mod tests {
         for (m, p) in &plans[1..3] {
             assert_eq!(p, &Ok(("penguin", Some((48, 512, 311, 120_602_681_616)), vec![], vec![0])), "{m}");
         }
-        assert_eq!(plans[3].1, Ok(("penguin", Some((48, 512, 188, 111_325_552_272)), vec![], vec![0])), "{plans:?}");
-        assert_eq!(plans[4].1, Ok(("penguin", Some((48, 512, 171, 111_325_552_272)), vec![24], vec![0, 1])), "{plans:?}");
+        // (an A6000 or two 3090s with 120 GiB of memory free held the 103.7 GiB of experts with 6 GiB kept; the server's own (6.2 GiB) and a tenth
+        // of the machine's memory (13.7 GiB) are now counted, and 123.6 GiB are needed: refused with the parts and the flag)
+        for (m, p) in &plans[3..5] {
+            let why = p.as_ref().unwrap_err();
+            assert!(why.contains("they take 103.7 GiB, and 120.0 GiB is free, where it needs ") && why.contains("--host-margin GIB sets"), "{m}: {why}");
+        }
         for (m, p) in &plans[5..] {
             assert!(p.as_ref().is_err_and(|w| w.contains("they take 103.7 GiB")), "{m}: {p:?}");
         }
@@ -10495,7 +10706,11 @@ mod tests {
                 assert!(p.gpu_total() <= p.free && p.free == m.devices[0].free, "{pack} on {machine}: {p:?}");
                 // (one more place a layer does not fit)
                 assert!(p.gpu_total() + nl as u64 * place > p.free, "{pack} on {machine}: room for more places");
-                assert_eq!(c.ram, held.min(m.ram_free - HOST_MARGIN), "{pack} on {machine}: the computer's memory holds what it can");
+                assert_eq!(
+                    c.ram,
+                    held.min(host_holds(m.ram_free - margin_of(Some(m.ram_total), None))),
+                    "{pack} on {machine}: the computer's memory holds what it can"
+                );
                 eprintln!(
                     "{pack} on {machine}: {} places a layer of {:.2} MB, {:.2} GiB on the GPU of {:.2} free, {:.2} GiB of experts ({:.2} in memory)",
                     c.slots,
@@ -11039,7 +11254,7 @@ mod tests {
                     &mc(&ttext),
                     r,
                     std::slice::from_ref(&gpu),
-                    Some(all + HOST_MARGIN + (1 << 30)),
+                    Some(all + host_keep(all) + (1 << 30)),
                     &|_| false,
                 )
             };
@@ -11952,7 +12167,7 @@ mod tests {
             });
             Target { ordinal: 0, name: "NVIDIA A10".into(), cc: (8, 6), total: free, free, host: None, cublas: Some(false) }
         };
-        let host = Some(src.all + HOST_MARGIN + (1 << 30));
+        let host = Some(src.all + host_keep(src.all) + (1 << 30));
         let at = ctx.to_string();
         let plan_on = |gpu: &Target, w: &[&str]| {
             sizing::size_dynamic(&args(w), "GLM-5.3", &table, None, &mc(&config), "GLM-5.3", std::slice::from_ref(gpu), host, &|_| false)
@@ -12221,7 +12436,13 @@ mod tests {
         assert!((c.experts, c.layers) == (256, 75) && some && sp.host_bytes > 600 << 30, "{c:?} {sp:?}");
         let r = plan(256 << 30).unwrap_err();
         // (the model's 75 layers of experts, 675 GiB: its draft layer's are not the model's)
-        assert_eq!(r.what, "GLM-5.3 keeps the experts its GPUs do not hold in the computer's memory: they take 675.2 GiB, and 256.0 GiB is free");
+        assert!(
+            r.what.starts_with(
+                "GLM-5.3 keeps the experts its GPUs do not hold in the computer's memory: they take 675.2 GiB, and 256.0 GiB is free, where it needs "
+            ),
+            "{r}"
+        );
+        assert!(r.what.contains(" kept for the system, which --host-margin GIB sets)"), "{r}");
         // (a split asked for at a layer that takes another stage's picks (7: the layer before it, 6, has its indexer's own) is refused by the plan in the loader's words, and one at a
         // layer with its own is not refused for that)
         let cut = |l: usize| {
@@ -12566,16 +12787,20 @@ mod tests {
             let size = |l: &'static str, ctx: usize| sizing::size(&a.with(&["context", "ctx"], ctx.to_string()), model, &c, l, &devs, &target, &*reach, 1);
             ladder(&sh, &m, fam, model, asked, named, 4096, &size)
         };
-        for level in ["kestrel", "linnet", "wren"] {
-            let l = on(57, level, true);
-            let p = l.plan.as_ref().unwrap_or_else(|| panic!("{level} with 57 GiB: {:?}", l.refusal));
+        for (gib, level) in [(60, "kestrel"), (57, "linnet"), (57, "wren")] {
+            let l = on(gib, level, true);
+            let p = l.plan.as_ref().unwrap_or_else(|| panic!("{level} with {gib} GiB: {:?}", l.refusal));
             assert_eq!((p.level, p.context, l.lower), (level, 4096, None));
             assert_eq!(l.steps.iter().map(|s| (s.kind, s.confirm)).collect::<Vec<_>>(), vec![(StepKind::ExpertsInRam, true)], "{level}: {}", l.text());
-            assert!(p.experts.as_ref().is_some_and(|k| k.copies(Some(57 << 30))), "{level}: copied, not computed");
+            assert!(p.experts.as_ref().is_some_and(|k| k.copies(Some(gib << 30))), "{level}: copied, not computed");
         }
-        for (gib, level, lower) in
-            [(46, "kestrel", Some("wren")), (46, "linnet", Some("wren")), (57, "penguin", Some("kestrel")), (49, "penguin", Some("linnet"))]
-        {
+        for (gib, level, lower) in [
+            (46, "kestrel", Some("wren")),
+            (46, "linnet", Some("wren")),
+            (57, "kestrel", Some("linnet")),
+            (60, "penguin", Some("kestrel")),
+            (49, "penguin", Some("wren")),
+        ] {
             let l = on(gib, level, true);
             assert!(l.plan.is_none() && l.steps.is_empty() && !l.needs_confirmation(), "{level} with {gib} GiB: {l:?}");
             assert_eq!(l.lower.map(|x| x.0), lower, "{level} with {gib} GiB");
@@ -12672,6 +12897,101 @@ mod tests {
             assert_eq!(text(&f.model, &f.shape, &f.machine, &f.plan).contains("the CPU computes the rest"), !copied);
         }
         let _ = std::fs::remove_dir_all(nh.parent().unwrap());
+    }
+
+    /// The computer's memory a plan needs free is the experts it keeps there, the server's own besides them (`host_own`, a measured allowance) and the
+    /// margin kept for the system (`margin_of`: 6 GiB, a tenth of the memory in all where that is more, or `--host-margin`); `fit` prints what each
+    /// level leaves. Nemotron 3.5 Bolt's release (its recorded header) on the record's machine, 60.9 GiB of memory in all (63,906,604 kB) beside a 16 GB
+    /// card, `--users 1 --ctx 4096 --no-draft`: with the 56.9 GiB the idle machine had free, wren and linnet load and leave 19.5 and 11.4 GiB, and
+    /// kestrel, which v0.36.0 planned as loading with 0.7 GiB to spare over a margin its own server spent, is refused in words that name its three
+    /// parts and the flag; with 46 GiB free (two other containers) linnet is refused the same way and wren loads. A 128 GiB machine keeps 12.8 GiB
+    /// and loads kestrel. `--host-margin 2` loads kestrel on the record's machine and `--host-margin 12` refuses linnet there; a word that is no
+    /// number is refused. The allowance covers what the record's servers held at their peaks beyond their experts.
+    #[test]
+    fn the_host_need_is_the_experts_the_servers_own_and_the_margin() {
+        let name = "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16";
+        let (config, table) = recorded_release(name);
+        let dir = model_dir("bolt-margin", name, &config);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let model = dir.to_str().unwrap();
+        let machine = |free: f64, total: f64| {
+            let file = dir.join(format!("machine-{free}-{total}.json"));
+            let gpu = r#"{"name": "NVIDIA GeForce RTX 4080 SUPER", "cc": [8, 9], "total_gib": 16, "free_gib": 15.0, "driver": 13000}"#;
+            std::fs::write(
+                &file,
+                format!(r#"{{"name": "pc", "ram_free_gib": {free}, "ram_total_gib": {total}, "cores": 32, "ram_bandwidth": 70, "gpus": [{gpu}]}}"#),
+            )
+            .unwrap();
+            file.to_str().unwrap().to_string()
+        };
+        let fit = |level: &str, m: &str, more: &[&str]| {
+            let tagged = format!("{model}:{level}");
+            let mut words = vec!["fit", tagged.as_str(), "--users", "1", "--ctx", "4096", "--no-draft", "--machine", m];
+            words.extend(more);
+            planned(&args(&words))
+        };
+        let total = 63_906_604.0 * 1024.0 / GIB;
+        let (idle, busy) = (machine(56.9, total), machine(46.0, total));
+        // (the margin: a tenth of 60.9 GiB, over the 6 GiB floor; a tenth of 128; the floor on a small machine; what is asked)
+        assert_eq!(margin_of(Some(63_906_604 * 1024), None), (63_906_604.0 * 1024.0 * 0.1) as u64);
+        assert_eq!((margin_of(Some(128 << 30), None), margin_of(Some(32 << 30), None), margin_of(None, None)), ((128u64 << 30) / 10, HOST_MARGIN, HOST_MARGIN));
+        // (and at most 16 GiB by the machine's size, 4 GiB the server's own: a 2 TiB machine, 1,794 GiB of experts; what is asked is over either)
+        assert_eq!((margin_of(Some(2048 << 30), None), host_own(1794 << 30), margin_of(Some(2048 << 30), Some(64 << 30))), (16 << 30, 4 << 30, 64 << 30));
+        assert_eq!((host_own(40 << 30), host_own(60 << 30), host_holds(64 << 30), host_holds(22 << 30)), (3 << 30, 4 << 30, 60 << 30, 20 << 30));
+        assert_eq!((margin_of(Some(128 << 30), Some(20 << 30)), margin_of(Some(16 << 30), Some(0))), (20 << 30, 0));
+        // (the allowance: over what the record's servers held at their peaks beyond their experts, 38,102 MiB at wren and 46,510 MiB at linnet)
+        for (level, peak_mib, left) in [("wren", 38_102u64, "19.5 GiB"), ("linnet", 46_510, "11.4 GiB")] {
+            let f = fit(level, &idle, &[]).unwrap();
+            let c = f.plan.chosen.as_ref().unwrap_or_else(|| panic!("{level}: {:?}", f.refusal));
+            let held = c.load.as_ref().unwrap().ram_bytes();
+            let over = (peak_mib << 20) - held;
+            assert!(host_own(held) >= over && host_own(held) < over + (1 << 29), "{level}: {} MiB allowed, {} MiB held", host_own(held) >> 20, over >> 20);
+            assert_eq!(f.margin, margin_of(Some(f.machine.ram_total), None));
+            let t = host_text(&f.plan, &f.machine, f.margin);
+            assert!(
+                t.starts_with(
+                    "The computer's memory (60.9 GiB in all, 56.9 GiB free; 6.1 GiB kept for the system and other programs: --host-margin GIB sets it):\n"
+                ),
+                "{t}"
+            );
+            assert!(t.contains(&format!("  {level:<12} ")) && t.contains(&format!("the server's own: {left} left of 56.9 GiB free, ")), "{t}");
+            assert!(c.load.as_ref().unwrap().text().contains("more there for the server's own)"), "{}", c.load.as_ref().unwrap().text());
+            let (h, own, l) = host_left(c, &f.machine, f.margin).unwrap();
+            assert!(h == held && own == host_own(held) && l >= f.margin && l == f.machine.ram_free - held - own);
+        }
+        // (kestrel: 50.1 GiB of experts, 3.5 GiB the server's own and 6.1 GiB kept: 59.6 GiB, where 56.9 are free)
+        let refused = |f: Planned, level: &str| {
+            assert!(f.plan.chosen.is_none() && host_text(&f.plan, &f.machine, f.margin).is_empty(), "{level} loads: {:?}", f.plan.chosen);
+            let why = f.plan.options.iter().find(|o| o.level == level).and_then(|o| o.why.clone()).expect("why not");
+            assert!(
+                why.contains(" of experts, ")
+                    && why.contains(" the server's own besides them and ")
+                    && why.contains(" kept for the system, which --host-margin GIB sets)"),
+                "{why}"
+            );
+            why
+        };
+        let why = refused(fit("kestrel", &idle, &[]).unwrap(), "kestrel");
+        assert!(
+            why.contains("it needs 59.6 GiB of the computer's memory (50.1 GiB of experts, 3.5 GiB the server's own besides them and 6.1 GiB kept")
+                && why.contains("this computer has 56.9 GiB free"),
+            "{why}"
+        );
+        let why = refused(fit("linnet", &busy, &[]).unwrap(), "linnet");
+        assert!(why.contains(" of the computer's memory (42.4 GiB of experts, 3.1 GiB the server's own") && why.contains("has 46.0 GiB free"), "{why}");
+        assert!(fit("wren", &busy, &[]).unwrap().plan.chosen.is_some());
+        // (128 GiB in all, 120 free: 12.8 GiB kept, and kestrel loads)
+        let f = fit("kestrel", &machine(120.0, 128.0), &[]).unwrap();
+        assert!(f.plan.chosen.is_some() && f.margin == (128u64 << 30) / 10);
+        assert!(host_text(&f.plan, &f.machine, f.margin).contains("(128.0 GiB in all, 120.0 GiB free; 12.8 GiB kept for the system"));
+        // (the flag: 2 GiB kept loads kestrel on the record's machine; 12 GiB kept refuses linnet; and it is the thread's own while the plan is made)
+        let f = fit("kestrel", &idle, &["--host-margin", "2"]).unwrap();
+        assert!(f.plan.chosen.is_some() && f.margin == 2 << 30 && host_margin() == HOST_MARGIN);
+        let why = refused(fit("linnet", &idle, &["--host-margin", "12"]).unwrap(), "linnet");
+        assert!(why.contains("(42.4 GiB of experts") && why.contains("12.0 GiB kept for the system"), "{why}");
+        let e = fit("linnet", &idle, &["--host-margin", "lots"]).map(|_| ()).unwrap_err();
+        assert!(e.what.contains("--host-margin lots: not a number of GiB") && e.fix.contains("--host-margin 12"), "{e}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     /// A snapshot of the planner's own plans (tests/fixtures/plans_p2a.json): each family's fixture, on every preset, at every level this build has, alone and
@@ -12864,7 +13184,7 @@ mod tests {
         let any = {
             let mut d = gpu("NVIDIA H100 80GB HBM3", Vendor::Nvidia, (9, 0), 80.0, 79.0, 13000);
             (d.total, d.free) = (1 << 52, 1 << 52);
-            Machine { name: "any release".into(), devices: vec![d], ram_free: 1 << 52, ram_bandwidth: 300.0, cores: 64, arch: "x86_64".into() }
+            Machine { name: "any release".into(), devices: vec![d], ram_free: 1 << 52, ram_total: 0, ram_bandwidth: 300.0, cores: 64, arch: "x86_64".into() }
         };
         let h100 = Machine::preset("h100").unwrap();
         let mut refused = Vec::new();

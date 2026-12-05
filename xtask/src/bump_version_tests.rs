@@ -172,6 +172,34 @@ fn days() {
     assert!(Date::today().y >= 2026);
 }
 
+/// A changelog with no `## Unreleased` heading, as a release leaves it (v0.36.0's was so, and bump-version stopped with "0 headings"): the release's
+/// heading is put before the last release's, with the entries waiting in changelog.d/ under it; the older headings stay as they are, and two
+/// unreleased headings are still refused.
+#[test]
+fn a_changelog_with_no_unreleased_heading_gets_the_releases() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let root = std::env::temp_dir().join(format!("xtask-bump-{}-no-heading", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for p in carriers() {
+        std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+        std::fs::copy(repo.join(p), root.join(p)).unwrap();
+    }
+    let intro = "# Changelog\n\nAll notable user-facing changes.\n\n";
+    py::write(&root.join(CHANGELOG), &format!("{intro}## v9.9.8 — 2031-01-01\n\n- The release before.\n")).unwrap();
+    std::fs::create_dir_all(root.join(FRAGMENTS)).unwrap();
+    py::write(&root.join(FRAGMENTS).join("a-thing.md"), "- A thing.\n").unwrap();
+    let day = Date::parse("2031-02-03").unwrap();
+    bump(&root, &parse("9.9.9").unwrap(), day).unwrap();
+    let text = read(&root, CHANGELOG).unwrap();
+    assert!(text.starts_with(&format!("{intro}## v9.9.9 — 2031-02-03\n\n- A thing.\n")), "{text}");
+    assert!(text.contains("\n## v9.9.8 — 2031-01-01\n\n- The release before.\n") && text.matches("## v").count() == 2, "{text}");
+    assert!(problems(&root, &parse("9.9.9").unwrap()).unwrap().is_empty());
+    assert_eq!(bump(&root, &parse("9.9.9").unwrap(), day).unwrap(), Vec::<String>::new(), "a second run changes nothing");
+    py::write(&root.join(CHANGELOG), &format!("{intro}## Unreleased\n\n## v9.9.9 (Unreleased)\n")).unwrap();
+    assert!(bump(&root, &parse("9.9.9").unwrap(), day).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// This checkout's own files: they agree, and a pre-release and a release of a copy of them do what the script's own test asked (its --selftest, on the real files).
 #[test]
 fn this_tree() {

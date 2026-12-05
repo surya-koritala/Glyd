@@ -174,7 +174,7 @@ impl Swap {
         }
         let made: usize = self.segs.iter().map(|s| s.bytes).sum();
         let size = SEGMENT.max(len).min(self.cap.saturating_sub(made));
-        let free = crate::offload::host_memory().map_or(u64::MAX, |h| h.saturating_sub(crate::plan::HOST_MARGIN));
+        let free = crate::offload::host_memory().map_or(u64::MAX, |h| h.saturating_sub(crate::plan::host_margin()));
         if size < len || size as u64 > free {
             return None;
         }
