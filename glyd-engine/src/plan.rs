@@ -1558,21 +1558,27 @@ pub const LOSSY_MIN_CTX: usize = 4096;
 pub const HOST_MARGIN: u64 = 6 << 30;
 /// The share of the computer's memory in all kept for the system where that is more than `HOST_MARGIN`: a tenth.
 pub const HOST_MARGIN_SHARE: f64 = 0.10;
+/// The most kept for the system by the machine's size: a tenth of a large machine's memory is more than a system and its other programs are known
+/// to need, and it refused models on machines of terabytes (a 2 TiB machine kept 205.7 GiB). `--host-margin` asks for more, or less.
+pub const HOST_MARGIN_MOST: u64 = 16 << 30;
 /// What a server holds of the computer's memory beyond the experts its plan keeps there (`host_own`): a GiB and a twentieth of the experts. A
 /// measured allowance, and of one model: Nemotron 3.5 Bolt served on an RTX 4080 SUPER (2026-12-04) held at its peak 38,102 MiB at wren, whose plan
 /// keeps 34.7 GiB of experts in memory, and 46,510 MiB at linnet, whose plan keeps 42.4 GiB: 2.5 and 3.0 GiB over the experts (1.6 and 1.9 GiB
 /// resident once loaded). What it is made of was not taken apart (the tokenizer and the tables the engine keeps on the host, the driver's own
 /// memory, the buffers a load reads through); the planner counted none of it, so it came out of the margin kept for the system.
+/// At most `HOST_OWN_MOST`, 4 GiB: the two peaks measured were 2.5 and 3.0 GiB, nothing measured supports more, and a larger server's own use is
+/// not measured (a twentieth of 1,794 GiB of experts would be 90.7 GiB, an extrapolation from a 74B model that refused a 2.4T one).
 pub const HOST_OWN_BASE: u64 = 1 << 30;
 pub const HOST_OWN_SHARE: u64 = 20;
+pub const HOST_OWN_MOST: u64 = 4 << 30;
 
-/// What a server holds of the computer's memory beyond `experts` bytes of experts kept there (`HOST_OWN_BASE`, `HOST_OWN_SHARE`); none where it keeps
-/// no experts there.
+/// What a server holds of the computer's memory beyond `experts` bytes of experts kept there (`HOST_OWN_BASE`, `HOST_OWN_SHARE`, at most `HOST_OWN_MOST`); none where it
+/// keeps no experts there.
 pub fn host_own(experts: u64) -> u64 {
     if experts == 0 {
         0
     } else {
-        HOST_OWN_BASE + experts / HOST_OWN_SHARE
+        (HOST_OWN_BASE + experts / HOST_OWN_SHARE).min(HOST_OWN_MOST)
     }
 }
 
@@ -1583,10 +1589,10 @@ pub fn total_of_free(ram_free: u64) -> u64 {
 }
 
 /// The margin kept for the system on a machine of `total` bytes of memory (None: it does not say): what `asked` says (`--host-margin`), else the
-/// larger of `HOST_MARGIN` and `HOST_MARGIN_SHARE` of the memory in all. A machine that runs other things is given a larger one by its owner: the
+/// larger of `HOST_MARGIN` and `HOST_MARGIN_SHARE` of the memory in all, at most `HOST_MARGIN_MOST`. A machine that runs other things is given a larger one by its owner: the
 /// planner reads the memory free at one moment and keeps nothing for what another program takes later.
 pub fn margin_of(total: Option<u64>, asked: Option<u64>) -> u64 {
-    asked.unwrap_or_else(|| HOST_MARGIN.max((total.unwrap_or(0) as f64 * HOST_MARGIN_SHARE) as u64))
+    asked.unwrap_or_else(|| HOST_MARGIN.max((total.unwrap_or(0) as f64 * HOST_MARGIN_SHARE) as u64).min(HOST_MARGIN_MOST))
 }
 
 /// The process's margin (`margin_init`: this computer's), 0 where none is set yet.
@@ -1604,6 +1610,13 @@ pub fn host_margin() -> u64 {
         0 => HOST_MARGIN,
         m => m,
     })
+}
+
+/// The most bytes of experts a server holds in `room` bytes of the computer's memory with its own besides them (`host_own`): `host_own` solved for
+/// the experts, below its cap and at it.
+pub fn host_holds(room: u64) -> u64 {
+    let below = (room.saturating_sub(HOST_OWN_BASE) as u128 * HOST_OWN_SHARE as u128 / (HOST_OWN_SHARE as u128 + 1)) as u64;
+    below.max(room.saturating_sub(HOST_OWN_MOST))
 }
 
 /// What a plan with `experts` bytes of experts in the computer's memory needs free there besides them: the server's own (`host_own`) and the margin.
@@ -1630,7 +1643,7 @@ pub fn margin_flag(a: &crate::args::Args) -> Result<Option<u64>, crate::ui::Refu
             Ok(g) if g.is_finite() && g >= 0.0 => Ok(Some((g * (1u64 << 30) as f64) as u64)),
             _ => Err(crate::ui::Refusal::new(
                 format!("--host-margin {v}: not a number of GiB"),
-                "Give the computer's memory to keep for the system and other programs, in GiB: --host-margin 12 (where it is not given: 6 GiB, or a tenth of the computer's memory where that is more)",
+                "Give the computer's memory to keep for the system and other programs, in GiB: --host-margin 12 (where it is not given: 6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB)",
             )),
         },
     }
@@ -4737,10 +4750,7 @@ pub mod sizing {
         match (asked, host) {
             (Some(b), _) => b.min(experts_bytes),
             // (what it holds, its own besides that and the margin are what is free: `host_keep` of the bytes held, solved for them)
-            (None, Some(h)) => {
-                let room = h.saturating_sub(super::host_margin() + super::HOST_OWN_BASE);
-                ((room as u128 * super::HOST_OWN_SHARE as u128 / (super::HOST_OWN_SHARE as u128 + 1)) as u64).min(experts_bytes)
-            }
+            (None, Some(h)) => super::host_holds(h.saturating_sub(super::host_margin())).min(experts_bytes),
             (None, None) => experts_bytes,
         }
     }
@@ -8836,23 +8846,19 @@ mod tests {
         let dir = model_dir("stages", "Qwen3.8-2.4T-A95B", &config);
         table.write(&dir.join(crate::sizes::GGUF_TENSORS));
         let m = dir.to_str().unwrap().to_string();
-        // (`--host-margin 6`: the stages are what is held here, on the margin they were recorded with; by its memory in all this machine keeps
-        // 205.7 GiB, a tenth, and then holds wren alone: the last lines)
-        let fit = |level: &str, machine: &str| planned(&args(&["fit", &format!("{m}:{level}"), "--machine", machine, "--host-margin", "6"])).unwrap();
+        let fit = |level: &str, machine: &str| planned(&args(&["fit", &format!("{m}:{level}"), "--machine", machine])).unwrap();
         let r = fit("penguin", "8xh100").refusal.expect("penguin: the machine's memory is the limit");
         assert!(r.what.contains("they take 3444.5 GiB, and 1800.0 GiB is free"), "{r}");
         let mach = Machine::preset("8xh100").unwrap();
         let devs: Vec<Target> = mach.devices.iter().enumerate().map(|(i, d)| Target::of(d, i as i32, Some(mach.ram_free))).collect();
         let c = mc(&config);
-        // (kestrel's 1,794 GiB of experts were held in this machine's 1,800 GiB with exactly the 6 kept; with the server's own counted, 90.7 GiB by
-        // the allowance, they are not: refused with the parts, on any margin. By its memory in all the machine keeps 205.7 GiB and holds wren alone)
+        // (linnet's 1,518 GiB of experts load on this machine's 1,800 GiB free with 4 GiB the server's own and 16 GiB kept, both at their most. Kestrel's
+        // 1,794 GiB were held with exactly the 6 GiB then kept; it needs 1,814 GiB now, 14 more than are free, and is refused with the parts;
+        // `--host-margin 2`, 1,800 GiB needed, loads it)
         let no = fit("kestrel", "8xh100").refusal.expect("kestrel: the computer's memory");
-        assert!(
-            no.what.contains("(1794.0 GiB of experts, 90.7 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets)"),
-            "{no}"
-        );
-        let by_total = |level: &str| planned(&args(&["fit", &format!("{m}:{level}"), "--machine", "8xh100"])).unwrap();
-        assert!(by_total("wren").refusal.is_none() && by_total("linnet").refusal.is_some_and(|r| r.what.contains("205.7 GiB kept for the system")));
+        assert!(no.what.contains("it needs 1814.0 GiB of the computer's memory (1794.0 GiB of experts, 4.0 GiB the server's own besides them and 16.0 GiB kept for the system, which --host-margin GIB sets)"), "{no}");
+        let two = planned(&args(&["fit", &format!("{m}:kestrel"), "--machine", "8xh100", "--host-margin", "2"])).unwrap();
+        assert!(two.refusal.is_none() && two.plan.chosen.is_some(), "{:?}", two.refusal);
         for (level, layout) in [("wren", crate::weights::Layout::Int4), ("linnet", crate::weights::Layout::Int5)] {
             let f = fit(level, "8xh100");
             assert!(f.refusal.is_none(), "{level}: {:?}", f.refusal);
@@ -8861,7 +8867,7 @@ mod tests {
             let (sp, e) = (lp.spread.as_ref().expect("in stages"), lp.experts.expect("its experts in the computer's memory"));
             assert!(lp.level == level && sp.devices.len() > 1 && !sp.across, "{level}: {}", lp.text());
             assert!(e.slots >= 2 * 10 && e.slots < 512 && e.experts == 512 && e.layers == 92, "{level}: {e:?}");
-            assert!(sp.host_bytes == e.host_bytes() && sp.host_bytes + HOST_MARGIN <= mach.ram_free, "{level}: {}", lp.text());
+            assert!(sp.host_bytes == e.host_bytes() && sp.host_bytes + host_own(sp.host_bytes) + HOST_MARGIN_MOST <= mach.ram_free, "{level}: {}", lp.text());
             assert_eq!(sp.host_per_stage.iter().sum::<u64>(), sp.host_bytes);
             assert!(lp.text().contains("stages from layer [0, "), "{}", lp.text());
             stages_within_rooms(&lp, &c, &devs, layout);
@@ -10697,10 +10703,7 @@ mod tests {
                 assert!(p.gpu_total() + nl as u64 * place > p.free, "{pack} on {machine}: room for more places");
                 assert_eq!(
                     c.ram,
-                    held.min(
-                        ((m.ram_free - margin_of(Some(m.ram_total), None) - HOST_OWN_BASE) as u128 * HOST_OWN_SHARE as u128 / (HOST_OWN_SHARE as u128 + 1))
-                            as u64
-                    ),
+                    held.min(host_holds(m.ram_free - margin_of(Some(m.ram_total), None))),
                     "{pack} on {machine}: the computer's memory holds what it can"
                 );
                 eprintln!(
@@ -12927,6 +12930,9 @@ mod tests {
         // (the margin: a tenth of 60.9 GiB, over the 6 GiB floor; a tenth of 128; the floor on a small machine; what is asked)
         assert_eq!(margin_of(Some(63_906_604 * 1024), None), (63_906_604.0 * 1024.0 * 0.1) as u64);
         assert_eq!((margin_of(Some(128 << 30), None), margin_of(Some(32 << 30), None), margin_of(None, None)), ((128u64 << 30) / 10, HOST_MARGIN, HOST_MARGIN));
+        // (and at most 16 GiB by the machine's size, 4 GiB the server's own: a 2 TiB machine, 1,794 GiB of experts; what is asked is over either)
+        assert_eq!((margin_of(Some(2048 << 30), None), host_own(1794 << 30), margin_of(Some(2048 << 30), Some(64 << 30))), (16 << 30, 4 << 30, 64 << 30));
+        assert_eq!((host_own(40 << 30), host_own(60 << 30), host_holds(64 << 30), host_holds(22 << 30)), (3 << 30, 4 << 30, 60 << 30, 20 << 30));
         assert_eq!((margin_of(Some(128 << 30), Some(20 << 30)), margin_of(Some(16 << 30), Some(0))), (20 << 30, 0));
         // (the allowance: over what the record's servers held at their peaks beyond their experts, 38,102 MiB at wren and 46,510 MiB at linnet)
         for (level, peak_mib, left) in [("wren", 38_102u64, "19.5 GiB"), ("linnet", 46_510, "11.4 GiB")] {

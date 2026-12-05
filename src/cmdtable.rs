@@ -374,7 +374,7 @@ pub const FLAGS: &[Flag] = &[
         "GIB",
         "the computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things",
     )
-    .global("6 GiB, or a tenth of the computer's memory where that is more"),
+    .global("6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB"),
     Flag::new(
         "load-mode",
         "MODE",

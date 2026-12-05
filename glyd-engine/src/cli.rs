@@ -4042,13 +4042,13 @@ mod tests {
         // a GPU that holds it whole needs no cache; a GPU too small for the rest of the model and the least cache is refused, with both memories
         assert!(plan(Layout::Int5, 140.0, 128).unwrap().experts.is_none());
         let r = plan(Layout::Int5, 12.0, 128).err().unwrap();
-        assert!(r.code == CANNOT && r.what.contains("it needs at least 14.2 GiB of GPU memory (and 82.8 GiB of the computer's)"), "{r}");
+        assert!(r.code == CANNOT && r.what.contains("it needs at least 14.2 GiB of GPU memory (and 82.2 GiB of the computer's)"), "{r}");
         assert!(plan(Layout::Int6, 16.0, 128).is_err() && plan(Layout::Int6, 17.0, 128).is_ok());
-        // the computer: 82.8 GiB of memory (72.2 of experts, 4.6 the server's own and 6 of margin) is the least
+        // the computer: 82.2 GiB of memory (72.2 of experts, 4 the server's own, its most, and 6 of margin) is the least
         let r = plan(Layout::Int5, 23.0, 64).err().unwrap();
         assert!(
             r.code == CANNOT
-                && r.what.contains("it needs 82.8 GiB of the computer's memory (72.2 GiB of experts, 4.6 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets) besides at least 14.2 GiB of GPU memory, and this computer has 64.0 GiB free"),
+                && r.what.contains("it needs 82.2 GiB of the computer's memory (72.2 GiB of experts, 4.0 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets) besides at least 14.2 GiB of GPU memory, and this computer has 64.0 GiB free"),
             "{r}"
         );
         assert!(plan(Layout::Int5, 23.0, 82).is_err() && plan(Layout::Int5, 23.0, 83).is_ok());
