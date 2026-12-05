@@ -1,0 +1,27 @@
+$ glyd-engine towercheck small/granite-vision img/shapes.png img/tall.png
+# 2026-12-05T15:07:36Z gpu 322 MiB load 5.57 3.58 11.67
+small/granite-vision/config.json: a tower of 4 layers over 128 (plain, plain, plain, plain), rows of 512; 25 steps
+  the patch stage: 5.814e-3 (bound 1e-2)
+  layer 0 (plain): 7.042e-3 (bound 2e-2)
+  layer 1 (plain): 1.081e-2 (bound 2e-2)
+  layer 2 (plain): 9.390e-3 (bound 2e-2)
+  layer 3 (plain): 7.634e-3 (bound 2e-2)
+  window projector 0 (after layer 2, Mean, for the text's layer 0): 7.634e-3 (bound 2e-2)
+  window projector 1 (after layer 4, Mean, for the text's layer 1): 7.752e-3 (bound 2e-2)
+  window projector 2 (after layer 4, Corner(0), for the text's layer 2): 9.132e-3 (bound 2e-2)
+  window projector 3 (after layer 4, Corner(1), for the text's layer 3): 9.174e-3 (bound 2e-2)
+img/shapes.png: 12 x 4 patches, 10 tokens; each stage on the engine's own input within its bound, the nearest 0.58 of it (the patch stage 5.814e-3 (bound 1e-2)); the whole tower 1.346e-2 from the reference (4028 of 24576 values the same bits) and 1.002e-2 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.947e-3; the tower 6 ms, the reference 23 ms
+  packed for the text: 4 sets of 10 tokens, 20480 values
+  the patch stage: 4.566e-3 (bound 1e-2)
+  layer 0 (plain): 6.369e-3 (bound 2e-2)
+  layer 1 (plain): 5.464e-3 (bound 2e-2)
+  layer 2 (plain): 9.615e-3 (bound 2e-2)
+  layer 3 (plain): 4.032e-3 (bound 2e-2)
+  window projector 0 (after layer 2, Mean, for the text's layer 0): 8.212e-3 (bound 2e-2)
+  window projector 1 (after layer 4, Mean, for the text's layer 1): 8.403e-3 (bound 2e-2)
+  window projector 2 (after layer 4, Corner(0), for the text's layer 2): 7.968e-3 (bound 2e-2)
+  window projector 3 (after layer 4, Corner(1), for the text's layer 3): 7.634e-3 (bound 2e-2)
+img/tall.png: 12 x 4 patches, 16 tokens; each stage on the engine's own input within its bound, the nearest 0.48 of it (layer 2 (plain) 9.615e-3 (bound 2e-2)); the whole tower 1.460e-2 from the reference (3924 of 24576 values the same bits) and 1.155e-2 from the reference in f32, the reference's own noise floor (its rounding points against f32) 7.652e-3; the tower 4 ms, the reference 23 ms
+  packed for the text: 4 sets of 16 tokens, 32768 values
+PASS towercheck
+# exit 0 2026-12-05T15:07:36Z

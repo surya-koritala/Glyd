@@ -584,6 +584,15 @@ pub enum Op {
     },
     /// Nothing (a model whose first operation is none)
     Nop,
+    /// The deepstack add of an image's rows (`runtime::kinds::Windows`, Granite Vision's; src/dynamic/images.rs, kernels/tower.cu `tw_deep`): at each
+    /// row of the pass that is an image's token, X = bf16(X + the image's row of set `set`), before the layer the set's tap says and that layer's
+    /// norm of the residual (the first layer's too: its norm, which the embedding's own operation ran, is run again after this); with `last` (the
+    /// set of the latest layer), the rows' marks are cleared. A row that is no image's token is left as it is, and so is every row where the
+    /// model is served for text.
+    Deep {
+        set: usize,
+        last: bool,
+    },
     /// The gated residual kind (`Residual::Gated`): X = bf16(alpha X + beta O), the factors small `alpha`, `beta` (fp32), the products and their sum fp32,
     /// one rounding (`muse::gated`).
     GatedResidual {
@@ -2902,11 +2911,12 @@ impl Dyn {
     fn see_with(&mut self, dir: &Path, m: &ModelConfig) -> Result<()> {
         match images::Images::open(dir, m, &self.big.d, self.chunk.max(VERIFY_ROWS), &self.dev, self.stage.first) {
             Ok(Some(v)) => {
-                eprintln!(
-                    "images: up to {} pixels each ({} tokens)",
-                    v.prep.max_pixels,
-                    v.prep.max_pixels / (v.prep.patch * v.prep.patch * v.prep.merge * v.prep.merge)
-                );
+                match &v.prep.tiles {
+                    Some((t, _)) => {
+                        eprintln!("images: as tiles of {} x {} pixels, up to {} tokens each", t.side, t.side, v.prep.most_tokens())
+                    }
+                    None => eprintln!("images: up to {} pixels each ({} tokens)", v.prep.max_pixels, v.prep.most_tokens()),
+                }
                 let _ = crate::vision::PREP.set(v.prep.clone());
                 self.vis = Some(v);
                 if self.graph.is_some() {
@@ -4229,6 +4239,16 @@ impl Dyn {
                 self.mark("MLP: xIELU")
             }
             Op::Nop => Ok(()),
+            Op::Deep { set, last } => {
+                // (the model's own rows alone, and only where its images are open: else nothing is queued)
+                let Some(dp) = self.vis.as_ref().and_then(|v| v.deep.as_ref()).filter(|_| std::ptr::eq(p, &self.big)) else { return Ok(()) };
+                if n > dp.cap || set >= dp.sets {
+                    return err(format!("a pass of {n} rows and set {set}, where the images' rows hold {} rows of {} sets", dp.cap, dp.sets));
+                }
+                let d = dp.rows.ptr + (set * dp.cap * hid as usize * 2) as u64;
+                launch!(dp.k, [nu, 1, 1], [nt, 1, 1], s; p.slot(Slot::X), d, dp.flags.ptr, hid, last as i32)?;
+                self.mark("images: rows added")
+            }
             Op::EmbedKeep { scale, norm } => {
                 let x = p.slot(Slot::X);
                 match scale == 1.0 {

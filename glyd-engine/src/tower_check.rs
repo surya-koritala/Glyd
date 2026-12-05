@@ -3,7 +3,9 @@
 //! at its kinds' bound (the patch stage, each layer, the projector), and the whole tower against the reference's, beside the reference's own noise
 //! floor (its rounding points against f32). With --out, the image's patches (D/NAME.patches.bf16, [patches, a patch's pixels], in the blocks' order),
 //! its grid (D/NAME.json) and its rows (D/NAME.rows.bf16, [tokens, the text's width]) are written, to set the patches beside another reader's
-//! (--patches=1: those two files of the preprocessing alone, on no GPU).
+//! (--patches=1: those two files of the preprocessing alone, on no GPU). A tower of tiles with window projectors (Granite Vision's): each projector
+//! is a stage, held on the engine's own rows of the layer it reads at a layer's bound; the whole tower is every projector's rows before they are
+//! packed for the text; the patches written are every tile's, the base tile first.
 
 use crate::args::Args;
 use crate::dev::Dev;
@@ -29,6 +31,12 @@ fn f32s(v: &[u16]) -> Vec<f32> {
 const PRODUCT_BOUND: f32 = 1e-2;
 const LAYER_BOUND: f32 = 2e-2;
 
+/// An image's grid as the files beside its patches say it: its patches' grid and its tokens, and its tiles where it is read as tiles.
+fn grid_json(img: &crate::vision::Image) -> String {
+    let tiles = img.tiles.map_or(String::new(), |g| format!(",\"tiles\":[{},{}],\"rows_a_tile\":{},\"keep\":{:?}", g.rows, g.cols, g.per, g.keep));
+    format!("{{\"grid_thw\":[1,{},{}],\"tokens\":{}{tiles}}}\n", img.gh, img.gw, img.tokens())
+}
+
 pub fn run(a: &Args) -> Result<()> {
     let dir = Path::new(a.need(1, "DIR")?);
     let images: Vec<String> = a.pos.iter().skip(2).cloned().collect();
@@ -48,9 +56,8 @@ pub fn run(a: &Args) -> Result<()> {
             let img = prep.image(&std::fs::read(path).map_err(|e| Error(format!("{path}: {e}")))?)?;
             let name = Path::new(path).file_stem().map_or("image".into(), |s| s.to_string_lossy().to_string());
             let bytes: Vec<u8> = img.patches.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let grid = format!("{{\"grid_thw\":[1,{},{}],\"tokens\":{}}}\n", img.gh, img.gw, img.tokens());
             std::fs::write(out.join(format!("{name}.patches.bf16")), bytes).map_err(|e| Error(e.to_string()))?;
-            std::fs::write(out.join(format!("{name}.json")), grid).map_err(|e| Error(e.to_string()))?;
+            std::fs::write(out.join(format!("{name}.json")), grid_json(&img)).map_err(|e| Error(e.to_string()))?;
             println!("{path}: {} x {} patches, {} tokens", img.gh, img.gw, img.tokens());
         }
         return Ok(());
@@ -61,13 +68,24 @@ pub fn run(a: &Args) -> Result<()> {
     let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
     let reference = RefTower::load(t, roles, &|n| crate::runtime::reference::model::checkpoint_tensor(&ck, n))?;
     let prep = Prep::load_stages(dir, t, pixels.or(Some(1 << 20)))?;
-    let kinds: Vec<&str> = t.layers.iter().map(|l| if matches!(l.mixer, TowerMixer::Attention { .. }) { "attention" } else { "convolution" }).collect();
+    let kinds: Vec<&str> = t
+        .layers
+        .iter()
+        .map(|l| match l.mixer {
+            TowerMixer::Attention { .. } => "attention",
+            TowerMixer::GatedConv { .. } => "convolution",
+            TowerMixer::Plain { .. } => "plain",
+        })
+        .collect();
+    // (the layers the tower runs: all of them, or those up to the last one a window projector reads)
+    let taps = t.projector.windows().map(|w| w.taps.clone()).unwrap_or_default();
+    let ran = if taps.is_empty() { t.layers.len() } else { taps.iter().map(|tap| tap.after).max().unwrap_or(0) };
     println!(
         "{label}: a tower of {} layers over {} ({}), rows of {}; {} steps",
         t.layers.len(),
         t.hidden,
         kinds.join(", "),
-        t.projector.out,
+        t.projector.out(),
         tower.steps.len()
     );
     let mut ok = true;
@@ -75,20 +93,27 @@ pub fn run(a: &Args) -> Result<()> {
         let bytes = std::fs::read(path).map_err(|e| Error(format!("{path}: {e}")))?;
         let img = prep.image(&bytes)?;
         let mut stages: Vec<Vec<u16>> = Vec::new();
+        let mut windows: Vec<Vec<u16>> = vec![Vec::new(); taps.len()];
         let t0 = std::time::Instant::now();
         let rows = tower.run_seen(
             &dev,
             &kern,
             &img,
-            Some(&mut |_, r| {
-                stages.push(r);
+            Some(&mut |stage, r| {
+                match stage.checked_sub(Stages::WINDOW_STAGE) {
+                    Some(k) => windows[k] = r,
+                    None => stages.push(r),
+                }
                 Ok(())
             }),
         )?;
         let gpu_ms = t0.elapsed().as_secs_f64() * 1e3;
-        if stages.len() != t.layers.len() + 1 {
-            return err(format!("the tower showed {} stages of its {}", stages.len(), t.layers.len() + 1));
+        if stages.len() != ran + 1 {
+            return err(format!("the tower showed {} stages of its {}", stages.len(), ran + 1));
         }
+        // (a tower of window projectors: the whole tower is the projectors' rows one after another, before an image's are packed)
+        let packed = rows.len();
+        let rows = if taps.is_empty() { rows } else { windows.concat() };
         let px = f32s(&img.patches);
         let t1 = std::time::Instant::now();
         let once = reference.run(&px, img.gh, img.gw, Rounding::Once)?;
@@ -107,11 +132,18 @@ pub fn run(a: &Args) -> Result<()> {
             }
         };
         judge("the patch stage".into(), far(&stages[0], &once.embedded), PRODUCT_BOUND);
-        for l in 0..t.layers.len() {
+        for l in 0..ran {
             let want = reference.layer_at(l, &f32s(&stages[l]), img.gh, img.gw, Rounding::Once)?;
             judge(format!("layer {l} ({})", kinds[l]), far(&stages[l + 1], &want), LAYER_BOUND);
         }
-        judge("the projector".into(), far(&rows, &reference.project_at(&f32s(&stages[t.layers.len()]), Rounding::Once)), PRODUCT_BOUND);
+        if taps.is_empty() {
+            judge("the projector".into(), far(&rows, &reference.project_at(&f32s(&stages[ran]), Rounding::Once)), PRODUCT_BOUND);
+        }
+        for (k, tap) in taps.iter().enumerate() {
+            let want = reference.window_at(k, &f32s(&stages[tap.after]), Rounding::Once)?;
+            let name = format!("window projector {k} (after layer {}, {:?}, for the text's layer {})", tap.after, tap.pick, tap.layer);
+            judge(name, far(&windows[k], &want), LAYER_BOUND);
+        }
         let scale = f.out.iter().fold(0f32, |m, x| m.max(x.abs())).max(f32::MIN_POSITIVE);
         let (whole, floor) = (far(&rows, &once.out), once.out.iter().zip(&f.out).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / scale);
         let from_f32 = far(&rows, &f.out);
@@ -125,6 +157,9 @@ pub fn run(a: &Args) -> Result<()> {
             worst.1,
             rows.len()
         );
+        if !taps.is_empty() {
+            println!("  packed for the text: {} sets of {} tokens, {packed} values", taps.len(), img.tokens());
+        }
         if let Some(out) = out {
             let name = Path::new(path).file_stem().map_or("image".into(), |s| s.to_string_lossy().to_string());
             let bytes_of = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -132,7 +167,7 @@ pub fn run(a: &Args) -> Result<()> {
             io(std::fs::create_dir_all(out))?;
             io(std::fs::write(out.join(format!("{name}.patches.bf16")), bytes_of(&img.patches)))?;
             io(std::fs::write(out.join(format!("{name}.rows.bf16")), bytes_of(&rows)))?;
-            io(std::fs::write(out.join(format!("{name}.json")), format!("{{\"grid_thw\":[1,{},{}],\"tokens\":{}}}\n", img.gh, img.gw, img.tokens())))?;
+            io(std::fs::write(out.join(format!("{name}.json")), grid_json(&img)))?;
         }
     }
     if !ok {

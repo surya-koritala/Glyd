@@ -12,12 +12,63 @@ use super::Libm;
 use super::{act, bf16, dot, matvec, silu, softmax};
 use crate::ffi::{err, Error, Result};
 use crate::runtime::describe::VisionRoles;
-use crate::runtime::kinds::{PatchEmbed, Rounding, TowerDesc, TowerMixer};
+use crate::runtime::kinds::{PatchEmbed, Pick, Rounding, TowerDesc, TowerMixer, TowerOut};
 
 /// A layer's mixer's weights (f32 values of the checkpoint's bf16).
 enum Mix {
-    Attention { q: Vec<f32>, k: Vec<f32>, v: Vec<f32>, o: Vec<f32>, q_norm: Vec<f32>, k_norm: Vec<f32> },
-    Conv { inp: Vec<f32>, taps: Vec<f32>, out: Vec<f32> },
+    Attention {
+        q: Vec<f32>,
+        k: Vec<f32>,
+        v: Vec<f32>,
+        o: Vec<f32>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+    },
+    Conv {
+        inp: Vec<f32>,
+        taps: Vec<f32>,
+        out: Vec<f32>,
+    },
+    /// A plain layer's, the whole of it (`TowerMixer::Plain`): the layer's own norms and MLP are then empty.
+    Plain(Box<Plain>),
+}
+
+/// A weight and its bias.
+type Wb = (Vec<f32>, Vec<f32>);
+
+/// A plain layer's weights: its two LayerNorms, its attention's four products and its MLP's two, each with a bias.
+struct Plain {
+    norm_in: Wb,
+    q: Wb,
+    k: Wb,
+    v: Wb,
+    o: Wb,
+    norm_ffn: Wb,
+    up: Wb,
+    down: Wb,
+}
+
+/// An attention of a window Q-Former: its three products, its output's product and the LayerNorm after its sum with its input.
+struct Att {
+    q: Wb,
+    k: Wb,
+    v: Wb,
+    o: Wb,
+    norm: Wb,
+}
+
+/// A window Q-Former projector's weights (`kinds::Windows`).
+struct Window {
+    norm: Wb,
+    places: Vec<f32>,
+    query: Vec<f32>,
+    q_norm: Wb,
+    own: Att,
+    cross: Att,
+    up: Wb,
+    down: Wb,
+    ffn_norm: Wb,
+    out: Wb,
 }
 
 struct Layer {
@@ -33,15 +84,21 @@ struct Layer {
 pub struct RefTower {
     pub t: TowerDesc,
     patch: Vec<f32>,
+    /// The patch stage's second tensor: the RMS norm's weight, or the patch product's bias.
     embed_norm: Vec<f32>,
+    /// The learned rows of a tile's places (`PatchEmbed::BiasPositions`; else empty).
+    pos: Vec<f32>,
     layers: Vec<Layer>,
     proj_norm: (Vec<f32>, Vec<f32>),
     proj_up: (Vec<f32>, Option<Vec<f32>>),
     proj_down: (Vec<f32>, Option<Vec<f32>>),
+    /// The window projectors, a tap each (`TowerOut::Windows`; else none, and the three tensors above are its MLP projector's).
+    windows: Vec<Window>,
 }
 
 /// What `RefTower::run` gives: the rows of the image's tokens (f32 values, bf16 where the rounding is), and the patches' rows after the patch stage and
-/// after each layer (a check holds each stage of an engine to the reference on the engine's own input: `RefTower::layer_at`, `project_at`).
+/// after each layer (a check holds each stage of an engine to the reference on the engine's own input: `RefTower::layer_at`, `project_at`). A tower of
+/// window projectors: `out` is each tap's rows in turn (`RefTower::window_at`), a tile's in its row order, before an image's rows are packed.
 pub struct TowerRows {
     pub out: Vec<f32>,
     pub embedded: Vec<f32>,
@@ -81,6 +138,27 @@ impl RefTower {
                     TowerMixer::GatedConv { kernel } => {
                         Mix::Conv { inp: get(at, "conv_in", 3 * h * h)?, taps: get(at, "conv", h * kernel * kernel)?, out: get(at, "conv_out", h * h)? }
                     }
+                    TowerMixer::Plain { .. } => {
+                        let wb = |r: &str, rows: usize, cols: usize| -> Result<Wb> { Ok((get(at, r, rows * cols)?, get(at, &format!("{r}_bias"), rows)?)) };
+                        let plain = Plain {
+                            norm_in: wb("norm_in", h, 1)?,
+                            q: wb("q", h, h)?,
+                            k: wb("k", h, h)?,
+                            v: wb("v", h, h)?,
+                            o: wb("o", h, h)?,
+                            norm_ffn: wb("norm_ffn", h, 1)?,
+                            up: wb("up", layer.inter, h)?,
+                            down: wb("down", h, layer.inter)?,
+                        };
+                        return Ok(Layer {
+                            norm_in: Vec::new(),
+                            norm_ffn: Vec::new(),
+                            gate: Vec::new(),
+                            up: Vec::new(),
+                            down: Vec::new(),
+                            mix: Mix::Plain(Box::new(plain)),
+                        });
+                    }
                 };
                 Ok(Layer {
                     norm_in: get(at, "norm_in", h)?,
@@ -92,7 +170,56 @@ impl RefTower {
                 })
             })
             .collect::<Result<_>>()?;
-        let p = &t.projector;
+        let patch = get(None, "patch", h * t.patches.dim())?;
+        let (embed_norm, pos) = match t.embed {
+            PatchEmbed::LinearRms { .. } => (get(None, "embed_norm", h)?, Vec::new()),
+            PatchEmbed::BiasPositions { side } => (get(None, "patch_bias", h)?, get(None, "pos", side * side * h)?),
+        };
+        let p = match &t.projector {
+            TowerOut::Mlp(p) => p,
+            TowerOut::Windows(w) => {
+                let windows = (0..w.taps.len())
+                    .map(|k| {
+                        let wb = |r: &str, rows: usize, cols: usize| -> Result<Wb> {
+                            Ok((get(None, &format!("p{k}.{r}"), rows * cols)?, get(None, &format!("p{k}.{r}_bias"), rows)?))
+                        };
+                        let att = |a: &str| -> Result<Att> {
+                            Ok(Att {
+                                q: wb(&format!("{a}_q"), h, h)?,
+                                k: wb(&format!("{a}_k"), h, h)?,
+                                v: wb(&format!("{a}_v"), h, h)?,
+                                o: wb(&format!("{a}_o"), h, h)?,
+                                norm: wb(&format!("{a}_norm"), h, 1)?,
+                            })
+                        };
+                        Ok(Window {
+                            norm: wb("norm", h, 1)?,
+                            places: get(None, &format!("p{k}.places"), w.window * w.window * h)?,
+                            query: get(None, &format!("p{k}.query"), w.queries * w.queries * h)?,
+                            q_norm: wb("q_norm", h, 1)?,
+                            own: att("self")?,
+                            cross: att("cross")?,
+                            up: wb("up", w.inter, h)?,
+                            down: wb("down", h, w.inter)?,
+                            ffn_norm: wb("ffn_norm", h, 1)?,
+                            out: wb("out", w.out, h)?,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                let none = || (Vec::new(), None);
+                return Ok(RefTower {
+                    t: t.clone(),
+                    patch,
+                    embed_norm,
+                    pos,
+                    layers,
+                    proj_norm: (Vec::new(), Vec::new()),
+                    proj_up: none(),
+                    proj_down: none(),
+                    windows,
+                });
+            }
+        };
         let m = h * t.patches.merge * t.patches.merge;
         let bias = |r: &str, size: usize| -> Result<Option<Vec<f32>>> {
             if p.bias {
@@ -103,13 +230,33 @@ impl RefTower {
         };
         Ok(RefTower {
             t: t.clone(),
-            patch: get(None, "patch", h * t.patches.dim())?,
-            embed_norm: get(None, "embed_norm", h)?,
+            patch,
+            embed_norm,
+            pos,
             layers,
             proj_norm: (get(None, "proj_norm", h)?, get(None, "proj_norm_bias", h)?),
             proj_up: (get(None, "proj_up", p.hidden * m)?, bias("proj_up_bias", p.hidden)?),
             proj_down: (get(None, "proj_down", p.out * p.hidden)?, bias("proj_down_bias", p.out)?),
+            windows: Vec::new(),
         })
+    }
+
+    /// The patch stage: the patches' rows (`patches`: [n, a patch's pixels]) after it, rounded at `r`'s points.
+    pub fn embed_at(&self, patches: &[f32], r: Rounding) -> Vec<f32> {
+        let (pd, h) = (self.t.patches.dim(), self.t.hidden);
+        let n = patches.len() / pd;
+        let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        match self.t.embed {
+            PatchEmbed::LinearRms { eps } => {
+                rows(n, |i| rms(&product(&self.patch, None, &patches[i * pd..(i + 1) * pd], r), &self.embed_norm, eps, r)).concat()
+            }
+            PatchEmbed::BiasPositions { side } => rows(n, |i| {
+                let at = i % (side * side) * h;
+                let e = product(&self.patch, Some(&self.embed_norm), &patches[i * pd..(i + 1) * pd], r);
+                e.iter().zip(&self.pos[at..at + h]).map(|(&e, &p)| rd(e + p)).collect()
+            })
+            .concat(),
+        }
     }
 
     /// The image of `gh` x `gw` patches (`patches`: bf16 values [gh gw, patch dim] in its blocks' order) through the tower, rounded at `r`'s points.
@@ -119,16 +266,159 @@ impl RefTower {
         if gh % mg != 0 || gw % mg != 0 || patches.len() != n * pd || n == 0 {
             return err(format!("an image of {gh} x {gw} patches and {} values, where the tower takes whole blocks of {mg} x {mg}", patches.len()));
         }
-        let PatchEmbed::LinearRms { eps } = t.embed;
-        let mut x: Vec<f32> = rows(n, |i| rms(&product(&self.patch, None, &patches[i * pd..(i + 1) * pd], r), &self.embed_norm, eps, r)).concat();
+        let mut x: Vec<f32> = self.embed_at(patches, r);
         let embedded = x.clone();
         let mut after = Vec::with_capacity(self.layers.len());
         for l in 0..self.layers.len() {
             x = self.layer_at(l, &x, gh, gw, r)?;
             after.push(x.clone());
         }
-        let out = self.project_at(&x, r);
+        let out = match &t.projector {
+            TowerOut::Mlp(_) => self.project_at(&x, r),
+            TowerOut::Windows(w) => {
+                let mut out = Vec::new();
+                for (k, tap) in w.taps.iter().enumerate() {
+                    out.extend(self.window_at(k, if tap.after == 0 { &embedded } else { &after[tap.after - 1] }, r)?);
+                }
+                out
+            }
+        };
         Ok(TowerRows { out, embedded, after })
+    }
+
+    /// Window projector `k` (`kinds::Windows`) on the tiles' rows `x` ([tiles side side, hidden], a tile after a tile, each in row order), rounded at
+    /// `r`'s points: its rows ([tiles per per, out], per the queries a side of a tile, a tile's in row order). The attention's rounding points are
+    /// the release's own operations': the scores (their scale, a division by a power of two where a head is 64, exact), the probabilities, the sum.
+    pub fn window_at(&self, k: usize, x: &[f32], r: Rounding) -> Result<Vec<f32>> {
+        let (t, h) = (&self.t, self.t.hidden);
+        let (TowerOut::Windows(w), PatchEmbed::BiasPositions { side }) = (&t.projector, t.embed) else { return err("the tower has no window projectors") };
+        let (p, tap) = (self.windows.get(k).ok_or_else(|| Error(format!("the tower has no window projector {k}")))?, w.taps[k]);
+        let (tile, win, qs) = (side * side, w.window, w.queries);
+        if x.len() % (tile * h) != 0 || x.is_empty() {
+            return err(format!("{} values, where whole tiles of {side} x {side} rows of {h} are wanted", x.len()));
+        }
+        let (tiles, nw, b, per) = (x.len() / (tile * h), side / win, win / qs, side / win * qs);
+        let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        let (hd, scale) = (h / w.heads, ((h / w.heads) as f32).lpowf(-0.5));
+        let ln = |row: &[f32], wb: &Wb, eps: f32| layer_norm(row, wb, eps, r);
+        let lin = |wb: &Wb, row: &[f32]| product(&wb.0, Some(&wb.1), row, r);
+        let sum = |a: &[f32], b: &[f32]| -> Vec<f32> { a.iter().zip(b).map(|(&a, &b)| rd(a + b)).collect() };
+        // the queries `q` over the keys' rows `kv` by `a`: its output's product
+        let attend = |a: &Att, q: &[Vec<f32>], kv: &[Vec<f32>]| -> Vec<Vec<f32>> {
+            let (qs, ks, vs): (Vec<_>, Vec<_>, Vec<_>) =
+                (q.iter().map(|x| lin(&a.q, x)).collect(), kv.iter().map(|x| lin(&a.k, x)).collect(), kv.iter().map(|x| lin(&a.v, x)).collect());
+            qs.iter()
+                .map(|qr| {
+                    let mut out = vec![0f32; h];
+                    for hh in 0..w.heads {
+                        let at = hh * hd..(hh + 1) * hd;
+                        let mut s: Vec<f32> = ks.iter().map(|kr| rd(rd(dot(&qr[at.clone()], &kr[at.clone()])) * scale)).collect();
+                        softmax(&mut s);
+                        let mut acc = vec![0f64; hd];
+                        for (u, &p) in s.iter().enumerate() {
+                            let p = rd(p) as f64;
+                            for (d, a) in acc.iter_mut().enumerate() {
+                                *a += p * vs[u][hh * hd + d] as f64;
+                            }
+                        }
+                        for (d, a) in acc.iter().enumerate() {
+                            out[hh * hd + d] = rd(*a as f32);
+                        }
+                    }
+                    lin(&a.o, &out)
+                })
+                .collect()
+        };
+        let windows = rows(tiles * nw * nw, |i| {
+            let (tl, wr, wc) = (i / (nw * nw), i / nw % nw, i % nw);
+            let normed = |row: usize, col: usize| ln(&x[(tl * tile + row * side + col) * h..][..h], &p.norm, w.norm_eps);
+            let keys: Vec<Vec<f32>> = (0..win * win).map(|j| sum(&normed(wr * win + j / win, wc * win + j % win), &p.places[j * h..(j + 1) * h])).collect();
+            let q0: Vec<Vec<f32>> = (0..qs * qs)
+                .map(|j| {
+                    let (r0, c0) = (wr * win + j / qs * b, wc * win + j % qs * b);
+                    let down: Vec<f32> = match tap.pick {
+                        Pick::Corner(o) => normed(r0 + o / 2, c0 + o % 2),
+                        Pick::Mean => {
+                            let block: Vec<Vec<f32>> = (0..b * b).map(|u| normed(r0 + u / b, c0 + u % b)).collect();
+                            (0..h).map(|d| rd(block.iter().map(|row| row[d]).sum::<f32>() / (b * b) as f32)).collect()
+                        }
+                    };
+                    ln(&sum(&p.query[j * h..(j + 1) * h], &down), &p.q_norm, w.eps)
+                })
+                .collect();
+            let q1: Vec<Vec<f32>> = attend(&p.own, &q0, &q0).iter().zip(&q0).map(|(o, q)| ln(&sum(o, q), &p.own.norm, w.eps)).collect();
+            let q2: Vec<Vec<f32>> = attend(&p.cross, &q1, &keys).iter().zip(&q1).map(|(o, q)| ln(&sum(o, q), &p.cross.norm, w.eps)).collect();
+            q2.iter()
+                .flat_map(|q| {
+                    let up: Vec<f32> = lin(&p.up, q).iter().map(|&u| rd(act(w.act, u))).collect();
+                    lin(&p.out, &ln(&sum(&lin(&p.down, &up), q), &p.ffn_norm, w.eps))
+                })
+                .collect()
+        });
+        // (a window's queries back in their tile's row order)
+        let mut out = vec![0f32; tiles * per * per * w.out];
+        for (i, rows) in windows.iter().enumerate() {
+            let (tl, wr, wc) = (i / (nw * nw), i / nw % nw, i % nw);
+            for j in 0..qs * qs {
+                let to = (tl * per * per + (wr * qs + j / qs) * per + wc * qs + j % qs) * w.out;
+                out[to..to + w.out].copy_from_slice(&rows[j * w.out..(j + 1) * w.out]);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A plain layer (`TowerMixer::Plain`) on the tiles' rows: each tile's patches over that tile's alone.
+    fn plain_at(&self, p: &Plain, kind: crate::runtime::kinds::TowerLayer, x: &[f32], r: Rounding) -> Result<Vec<f32>> {
+        let h = self.t.hidden;
+        let (TowerMixer::Plain { heads, act: a }, PatchEmbed::BiasPositions { side }) = (kind.mixer, self.t.embed) else {
+            return err("a plain layer of a tower whose patch stage says no tile");
+        };
+        let (n, tile, hd) = (x.len() / h, side * side, h / heads);
+        if n % tile != 0 {
+            return err(format!("{n} rows, where whole tiles of {tile} are wanted"));
+        }
+        let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        let lin = |wb: &Wb, row: &[f32]| product(&wb.0, Some(&wb.1), row, r);
+        let normed = rows(n, |i| layer_norm(&x[i * h..(i + 1) * h], &p.norm_in, kind.eps, r));
+        let (qs, ks, vs) = (rows(n, |i| lin(&p.q, &normed[i])), rows(n, |i| lin(&p.k, &normed[i])), rows(n, |i| lin(&p.v, &normed[i])));
+        let scale = (hd as f32).lpowf(-0.5);
+        let x1 = rows(n, |i| {
+            let t0 = i / tile * tile;
+            let mut out = vec![0f32; h];
+            for hh in 0..heads {
+                let at = hh * hd..(hh + 1) * hd;
+                let mut s: Vec<f32> = (t0..t0 + tile).map(|u| dot(&qs[i][at.clone()], &ks[u][at.clone()]) * scale).collect();
+                if r == Rounding::F32 {
+                    softmax(&mut s);
+                    for (u, p) in s.iter().enumerate() {
+                        for d in 0..hd {
+                            out[hh * hd + d] += p * vs[t0 + u][hh * hd + d];
+                        }
+                    }
+                } else {
+                    // (the probabilities unnormalized against the row's largest score, rounded for the values, the sum divided in f32: as `layer_at`'s)
+                    let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let pr: Vec<f32> = s.iter().map(|&x| (x - mx).lexp()).collect();
+                    let total: f32 = pr.iter().sum();
+                    let mut acc = vec![0f64; hd];
+                    for (u, &p) in pr.iter().enumerate() {
+                        let p = bf16(p) as f64;
+                        for (d, a) in acc.iter_mut().enumerate() {
+                            *a += p * vs[t0 + u][hh * hd + d] as f64;
+                        }
+                    }
+                    for (d, a) in acc.iter().enumerate() {
+                        out[hh * hd + d] = bf16((*a as f32) / total);
+                    }
+                }
+            }
+            lin(&p.o, &out).iter().zip(&x[i * h..(i + 1) * h]).map(|(&o, &x)| rd(x + o)).collect()
+        });
+        Ok(rows(n, |i| {
+            let up: Vec<f32> = lin(&p.up, &layer_norm(&x1[i], &p.norm_ffn, kind.eps, r)).iter().map(|&u| rd(act(a, u))).collect();
+            lin(&p.down, &up).iter().zip(&x1[i]).map(|(&d, &x)| rd(x + d)).collect()
+        })
+        .concat())
     }
 
     /// Layer `l` on the patches' rows `x` ([gh gw, hidden], in the blocks' order), rounded at `r`'s points: its rows after it.
@@ -140,6 +430,9 @@ impl RefTower {
             return err(format!("{} values for {gh} x {gw} patches of {h}", x.len()));
         }
         let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        if let Mix::Plain(p) = &layer.mix {
+            return self.plain_at(p, kind, x, r);
+        }
         let normed = rows(n, |i| rms(&x[i * h..(i + 1) * h], &layer.norm_in, kind.eps, r));
         let rc = places(gh, gw, t.patches.merge);
         let mixed: Vec<Vec<f32>> = match (&layer.mix, kind.mixer) {
@@ -249,12 +542,13 @@ impl RefTower {
     /// the activation between; rounded at `r`'s points.
     pub fn project_at(&self, x: &[f32], r: Rounding) -> Vec<f32> {
         let (t, h) = (&self.t, self.t.hidden);
+        let Some(p) = t.projector.mlp() else { return Vec::new() };
         let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
         let m = t.patches.merge * t.patches.merge;
-        let normed: Vec<f32> = x.chunks(h).flat_map(|row| layer_norm(row, &self.proj_norm, t.projector.norm_eps, r)).collect();
+        let normed: Vec<f32> = x.chunks(h).flat_map(|row| layer_norm(row, &self.proj_norm, p.norm_eps, r)).collect();
         rows(x.len() / h / m, |i| {
             let row = &normed[i * m * h..(i + 1) * m * h];
-            let up: Vec<f32> = product(&self.proj_up.0, self.proj_up.1.as_deref(), row, r).iter().map(|&u| rd(act(t.projector.act, u))).collect();
+            let up: Vec<f32> = product(&self.proj_up.0, self.proj_up.1.as_deref(), row, r).iter().map(|&u| rd(act(p.act, u))).collect();
             product(&self.proj_down.0, self.proj_down.1.as_deref(), &up, r)
         })
         .concat()
@@ -293,7 +587,7 @@ fn rms(x: &[f32], w: &[f32], eps: f32, r: Rounding) -> Vec<f32> {
 }
 
 /// LayerNorm (mean and the biased variance in f32, `eps` inside the root) with its weight and bias, rounded once at `r`'s points.
-fn layer_norm(x: &[f32], wb: &(Vec<f32>, Vec<f32>), eps: f32, r: Rounding) -> Vec<f32> {
+fn layer_norm(x: &[f32], wb: &Wb, eps: f32, r: Rounding) -> Vec<f32> {
     let n = x.len() as f32;
     let mean = x.iter().sum::<f32>() / n;
     let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
@@ -332,7 +626,7 @@ fn rows<F: Fn(usize) -> Vec<f32> + Sync>(n: usize, f: F) -> Vec<Vec<f32>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::runtime::kinds::{Act, ImagePositions, Patches, Projector, Splice, TowerLayer};
+    use crate::runtime::kinds::{Act, ImagePositions, Patches, Projector, Splice, TowerLayer, TowerOut};
 
     /// A small tower of the kind (two convolution layers and an attention layer between them, patches of 2 x 2 pixels two frames deep) and its roles.
     pub(crate) fn tiny() -> (TowerDesc, VisionRoles) {
@@ -344,8 +638,9 @@ pub(crate) mod tests {
             hidden: 32,
             embed: PatchEmbed::LinearRms { eps: 1e-5 },
             layers: vec![conv, attn, conv],
-            projector: Projector { norm_eps: 1e-6, hidden: 48, act: Act::Gelu, out: 24, bias: true },
+            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 48, act: Act::Gelu, out: 24, bias: true }),
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence },
+            tiles: None,
         };
         let mut own = roles(part::TOWER, "t", 0, |_| true);
         own.extend(roles(part::TOWER_PROJECTOR, "p", 0, |_| true));
@@ -449,6 +744,122 @@ pub(crate) mod tests {
         assert_eq!(t.project_at(&a.after[2], Rounding::Once), a.out);
         let other: Vec<f32> = px.iter().map(|x| -x).collect();
         assert_ne!(t.run(&other, gh, gw, Rounding::F32).unwrap().out, f.out);
+    }
+
+    /// A small tower of tiles with window projectors (tiles of 4 x 4 patches of 2 x 2 pixels, two plain layers, windows of 2 x 2 with one query: a
+    /// mean after the first layer, two corners after the second) and its roles.
+    pub(crate) fn tiny_tiles() -> (TowerDesc, VisionRoles) {
+        use crate::runtime::kinds::{Pick, Tap, Tiles, Windows};
+        use crate::runtime::names::{part, roles};
+        let plain = TowerLayer { mixer: TowerMixer::Plain { heads: 2, act: Act::GeluTanh }, inter: 40, eps: 1e-6 };
+        let taps = vec![
+            Tap { after: 1, pick: Pick::Mean, layer: 0 },
+            Tap { after: 2, pick: Pick::Corner(0), layer: 1 },
+            Tap { after: 2, pick: Pick::Corner(3), layer: 2 },
+        ];
+        let t = TowerDesc {
+            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 1 },
+            hidden: 32,
+            embed: PatchEmbed::BiasPositions { side: 4 },
+            layers: vec![plain; 2],
+            projector: TowerOut::Windows(Windows { norm_eps: 1e-6, window: 2, queries: 1, heads: 2, inter: 48, act: Act::Gelu, eps: 1e-12, out: 24, taps }),
+            splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence },
+            tiles: Some(Tiles { side: 8, grids: vec![(8, 8), (8, 16)] }),
+        };
+        let mut own = roles(part::TILE_TOWER, "t", 0, |_| true);
+        for k in 0..3 {
+            own.extend(roles(part::WINDOW, &format!("w.{k}"), 0, |_| true).into_iter().map(|(r, s)| (format!("p{k}.{r}"), s)));
+        }
+        let blocks = (0..2).map(|l| roles(part::TILE_LAYER, &format!("t.layers.{l}"), 0, |_| true)).collect();
+        (t, VisionRoles { own, blocks })
+    }
+
+    /// `tiny_tiles`'s tower with weights drawn from `seed`.
+    pub(crate) fn tiny_tiles_tower(seed: u64) -> RefTower {
+        let (t, roles) = tiny_tiles();
+        let mut s = seed;
+        let mut u = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f32 / (1u64 << 53) as f32 - 0.5
+        };
+        let (h, i, qi, out) = (32, 40, 48, 24);
+        let size = |n: &str| -> usize {
+            match () {
+                _ if n.ends_with("patch_embedding.weight") => h * 12,
+                _ if n.ends_with("position_embedding.weight") => 16 * h,
+                _ if n.ends_with("image_positions") => 4 * h,
+                _ if n.ends_with("fc1.weight") || n.ends_with("fc2.weight") => i * h,
+                _ if n.ends_with("fc1.bias") => i,
+                _ if n.ends_with("intermediate_query.dense.weight") || n.ends_with("output_query.dense.weight") => qi * h,
+                _ if n.ends_with("intermediate_query.dense.bias") => qi,
+                _ if n.ends_with("out_linear.weight") => out * h,
+                _ if n.ends_with("out_linear.bias") => out,
+                _ if n.ends_with("_proj.weight") || n.ends_with("y.weight") || n.ends_with("value.weight") || n.ends_with("output.dense.weight") => h * h,
+                _ => h,
+            }
+        };
+        let mut w = std::collections::HashMap::new();
+        for (_, src) in roles.own.iter().chain(roles.blocks.iter().flatten()) {
+            let crate::runtime::describe::Source::Tensor(n) = src else { unreachable!() };
+            let norm = (n.to_lowercase().contains("norm") || n.contains("layer_norm")) && n.ends_with("weight");
+            let scale = if n.ends_with("bias") { 0.2 } else { 0.6 };
+            let vals: Vec<f32> = (0..size(n)).map(|_| bf16(if norm { 1.0 + u() * 0.2 } else { u() * scale })).collect();
+            w.insert(n.clone(), vals);
+        }
+        RefTower::load(&t, &roles, &|n: &str| w.get(n).map(|x| (vec![x.len()], x.clone()))).unwrap()
+    }
+
+    /// A tower of tiles on a tiny random checkpoint, three tiles: rounded at the bf16 reader's points it is within bf16's rounding of itself in f32;
+    /// a layer alone on its input is the tower's own step and each projector alone on the rows its tap reads is its part of the tower's rows; a
+    /// tile's rows are of that tile's patches alone; a window's query is of its window's rows alone, and a corner's of other rows than the mean's.
+    #[test]
+    fn a_tiny_tower_of_tiles() {
+        let t = tiny_tiles_tower(17);
+        let (tiles, tile, pd, h, out) = (3, 16, 12, 32, 24);
+        let mut s = 5u64;
+        let px: Vec<f32> = (0..tiles * tile * pd)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                bf16((s >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0)
+            })
+            .collect();
+        let a = t.run(&px, tiles * 4, 4, Rounding::Once).unwrap();
+        let f = t.run(&px, tiles * 4, 4, Rounding::F32).unwrap();
+        // (three projectors, each a row a window: four a tile)
+        assert_eq!((a.out.len(), a.after.len(), a.embedded.len()), (3 * tiles * 4 * out, 2, tiles * tile * h));
+        let scale = f.out.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let far = a.out.iter().zip(&f.out).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / scale;
+        assert!(far < 5e-2 && far > 0.0, "{far}");
+        assert_eq!(t.embed_at(&px, Rounding::Once), a.embedded);
+        assert_eq!(t.layer_at(1, &a.after[0], tiles * 4, 4, Rounding::Once).unwrap(), a.after[1]);
+        let set = tiles * 4 * out;
+        assert_eq!(t.window_at(0, &a.after[0], Rounding::Once).unwrap(), a.out[..set]);
+        assert_eq!(t.window_at(2, &a.after[1], Rounding::Once).unwrap(), a.out[2 * set..]);
+        assert_ne!(a.out[set..2 * set], a.out[2 * set..], "two corners are two rows");
+        // (a tile's patches changed: the other tiles' rows are the ones they were, every stage)
+        let mut other = px.clone();
+        other[tile * pd..2 * tile * pd].reverse();
+        let b = t.run(&other, tiles * 4, 4, Rounding::Once).unwrap();
+        for (x, y, row) in [(&a.after[1], &b.after[1], tile * h), (&a.out, &b.out, 4 * out)] {
+            let sets = x.len() / (tiles * row);
+            for k in 0..sets {
+                let at = |tl: usize| (k * tiles + tl) * row..(k * tiles + tl + 1) * row;
+                assert_eq!((x[at(0)] == y[at(0)], x[at(1)] == y[at(1)], x[at(2)] == y[at(2)]), (true, false, true), "set {k}");
+            }
+        }
+        // (one row of the first tile's top right window changed, at the tower's rows the projectors read: the first projector's other three rows of
+        // the tile, its other windows', are the ones they were; and the corner that does not read the row is not moved by it through its query, only
+        // through the window's keys)
+        let mut moved = a.after[0].clone();
+        moved[3 * h..4 * h].reverse();
+        let (w0, w1) = (t.window_at(0, &a.after[0], Rounding::Once).unwrap(), t.window_at(0, &moved, Rounding::Once).unwrap());
+        let differ: Vec<usize> = (0..tiles * 4).filter(|&i| w0[i * out..(i + 1) * out] != w1[i * out..(i + 1) * out]).collect();
+        assert_eq!(differ, [1]);
+        assert!(t.window_at(3, &a.after[0], Rounding::Once).is_err() && t.window_at(0, &a.after[0][..h], Rounding::Once).is_err());
     }
 
     /// The convolution reads a patch's neighbours in the grid, not in the blocks' order: a tower whose first layer's taps are the centre alone gives a

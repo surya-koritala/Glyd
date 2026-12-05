@@ -5079,6 +5079,13 @@ pub mod sizing {
             return Err(Refusal::unsupported(format!("{name}: {}", e.msg), fix));
         }
         let (packs, kept) = crate::pack::described(&d, &low).map_err(refuse)?;
+        // (a vision tower of stages, `Described::tower`: a save keeps its tensors and the tower reads them from the save for each image, so no GPU
+        // holds them between images; what an image takes while it is read is the tower's own room, `tower::Stages::bytes`)
+        let tower: std::collections::BTreeSet<String> = match (&d.tower, &d.vision) {
+            (Some(_), Some(v)) => v.own.iter().chain(v.blocks.iter().flatten()).flat_map(|(_, s)| s.names()).collect(),
+            _ => Default::default(),
+        };
+        let kept: Vec<_> = kept.into_iter().filter(|t| !tower.contains(&t.name)).collect();
         let typed = a.pos.get(1).map_or(name, |m| level(m, false).map_or(m.as_str(), |(m, _)| m));
         // (the smaller download a penguin refusal names, its weights at its layout)
         let smaller = match qat_wren(typed).filter(|_| layout == Layout::Tiered) {
@@ -7542,8 +7549,9 @@ mod tests {
     /// 5.04 GB of files, 3.67 GB of them its text model (the speech encoder, its projector and the encoder's projection onto the vocabulary held at no
     /// level), penguin over its 16,384 positions on every preset GPU. Granite Docling v2 500M and 2B: 1.15 and 5.37 GB of files, 0.77 and 3.47 GB their text
     /// models (the vision encoder, the router, the draft layers and the 2B's copy of its tied head held at no level), penguin over 32,768 tokens everywhere.
-    /// Granite Vision 5.0 4B: 7.99 GB of files, 6.81 GB of them its text model (the SigLIP tower, the image-newline vector and the deepstack and spatial
-    /// projectors held at no level; penguin 4.59 GB, wren 1.93), penguin on every preset GPU, over 17,321 tokens on the laptop's RTX 4060.
+    /// Granite Vision 5.0 4B: 7.99 GB of files, 6.81 GB of them its text model (the SigLIP tower, the newline row and the window projectors are a
+    /// tower of stages', read from the save for each image and held on no GPU between images; penguin 4.59 GB, wren 1.93), penguin on every preset
+    /// GPU, over 17,321 tokens on the laptop's RTX 4060.
     #[test]
     fn granite_dense_releases_are_sized_as_their_text_models() {
         use crate::weights::Layout;
@@ -7655,8 +7663,12 @@ mod tests {
             let (text, table) = recorded_release(name);
             assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Layers, "{name}");
             let d = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+            // (a tower of stages' tensors are read for each image and held on no GPU: the text model's are what a level sizes)
+            let tower: std::collections::BTreeSet<String> =
+                d.vision.iter().flat_map(|v| v.own.iter().chain(v.blocks.iter().flatten())).flat_map(|(_, s)| s.names()).collect();
+            assert_eq!(tower.len(), if name == "granite-vision-5.0-4b" { 708 } else { 0 }, "{name}");
             let names = d.names();
-            let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name)).map(|r| r.bytes).sum();
+            let read: u64 = table.rows.iter().filter(|r| names.contains(&r.name) && !tower.contains(&r.name)).map(|r| r.bytes).sum();
             assert_eq!((table.total_bytes(), read), (files, bf16), "{name}");
             for (l, want) in [Layout::Tiered, Layout::Int6, Layout::Int5, Layout::Int4].into_iter().zip(levels) {
                 let lv = sizing::level_of(&args(&["run", "m"]), "m", name, l, &mc(&text), None, None, Some(LOSSY_CTX))

@@ -449,6 +449,8 @@ pub(super) fn row_wise(op: &Op) -> bool {
             | Op::Blend { .. }
             // (a gated norm's gate of each row's own normed values)
             | Op::NormGate { .. }
+            // (an image's rows added at its tokens: each row by its own mark)
+            | Op::Deep { .. }
             | Op::Nop
     )
 }

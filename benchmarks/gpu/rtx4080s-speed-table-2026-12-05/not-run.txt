@@ -1,0 +1,23 @@
+== lfm-vllm-bf16-u1
+ERROR 12-05 20:22:02 [repo_utils.py:119] Error parsing config for /w/hub/models--LiquidAI--LFM3-1.7B/snapshots/f382538cba9c99c6706a608e91c567c7b530b751: The repository /w/hub/models--LiquidAI--LFM3-1.7B/snapshots/f382538cba9c99c6706a608e91c567c7b530b751 contains custom code which must be executed to correctly load the model. You can inspect the repository content at /w/hub/models--LiquidAI--LFM3-1.7B/snapshots/f382538cba9c99c6706a608e91c567c7b530b751 .
+ERROR 12-05 20:22:02 [repo_utils.py:119] Please pass the argument `trust_remote_code=True` to allow custom code to be run., retrying 1 of 2
+ERROR 12-05 20:22:04 [repo_utils.py:117] Error parsing config for /w/hub/models--LiquidAI--LFM3-1.7B/snapshots/f382538cba9c99c6706a608e91c567c7b530b751: The repository /w/hub/models--LiquidAI--LFM3-1.7B/snapshots/f382538cba9c99c6706a608e91c567c7b530b751 contains custom code which must be executed to correctly load the model. You can inspect the repository content at /w/hub/models--LiquidAI--LFM3-1.7B/snapshots/f382538cba9c99c6706a608e91c567c7b530b751 .
+
+== swash-llama-bf16-u1
+0.00.212.250 E llama_model_load: error loading model: check_tensor_dims: tensor 'blk.0.ffn_up_shexp.weight' has wrong shape; expected   1280,   2560, got   1280,   1280,      1,      1
+0.00.212.258 E llama_model_load_from_file_impl: failed to load model
+0.00.212.474 E common_fit_params: encountered an error while trying to fit params to free device memory: failed to load model
+
+== mellum-glyd-penguin-u1
+glyd: Mellum2.1-12B-A2.5B-Instruct at the penguin level takes about 17.5 GiB of GPU memory at 8192 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.0 GiB free.
+  A level that is named is that level or a refusal, never another, with --yes or without. It loads at the kestrel level (8192 tokens of context): glyd run JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+
+== mellum-vllm-bf16-u1
+(EngineCore pid=171) ERROR 12-05 20:35:31 [core.py:1366] torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 504.00 MiB. GPU 0 has a total capacity of 15.57 GiB of which 373.38 MiB is free. Including non-PyTorch memory, this process has 14.90 GiB memory in use. Of the allocated memory 14.60 GiB is allocated by PyTorch, and 399.00 KiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes
+
+== granite-llama-bf16-u16
+0.00.971.532 E ggml_backend_cuda_buffer_type_alloc_buffer: allocating 10240.00 MiB on device 0: cudaMalloc failed: out of memory
+0.00.971.538 E ggml_backend_buft_alloc_buffer_n_default: failed to allocate CUDA0 buffer of size 10737418240
+0.00.977.025 E llama_init_from_model: failed to initialize the context: failed to allocate buffer for kv cache
+0.00.977.030 E cmn  common_init_: failed to create context with model '/w/gguf/granite-4.2-3b-bf16.gguf'
+

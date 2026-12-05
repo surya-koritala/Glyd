@@ -689,9 +689,9 @@
   },
   "headers/granite-vision-5.0-4b.json": {
     "blocks": 80,
-    "tensors": 362,
-    "kinds": "1ad6ea872cf0c293",
-    "weights": "09fc82eb7b9b8917",
+    "tensors": 1070,
+    "kinds": "b91b8e7d2b43c949",
+    "weights": "fc99ba3b6c77bb21",
     "plan": "cf74b2c0c7386098",
     "family": "Layers"
   },

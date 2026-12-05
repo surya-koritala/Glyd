@@ -1,0 +1,62 @@
+$ glyd-engine kindcheck granite-vision lfm3-vl --scratch small
+# 2026-12-05T15:07:34Z gpu 721 MiB load 5.57 3.58 11.67
+small/granite-vision: a random Granite Vision model, 242 tensors, 26 MB
+images are off: small/granite-vision/preprocessor_config.json: missing, where the checkpoint has a vision tower
+ok   granite-vision the embedding into B0  embedding: scale 12, 1 streams, and the residual (add times 0.22) and the RMS norm: prompt 3.75e-3, steps 5.35e-3 (bound 2e-2)
+ok   granite-vision L0 before B0           residual (add times 0.22) and the RMS norm: prompt 2.96e-3, steps 3.08e-3 (bound 2e-2)
+ok   granite-vision L0 B0                  attention: 4 heads over 2 of 128, scale 0.0078, bf16 probabilities, bf16 cos and sin: prompt 3.32e-3, steps 3.42e-3 (bound 2e-2)
+ok   granite-vision L0 before B1           residual (add times 0.22) and the RMS norm: prompt 5.29e-3, steps 4.43e-3 (bound 2e-2)
+ok   granite-vision L0 B1                  MLP: Silu, gated: prompt 4.44e-3, steps 4.48e-3 (bound 1e-2)
+ok   granite-vision L0 before B2           residual (add times 0.22) and the RMS norm: prompt 5.27e-3, steps 5.48e-3 (bound 2e-2)
+ok   granite-vision L1 before B2           residual (add times 0.22) and the RMS norm: prompt 2.93e-3, steps 3.20e-3 (bound 2e-2)
+ok   granite-vision L1 B2                  attention: 4 heads over 2 of 128, scale 0.0078, bf16 probabilities, bf16 cos and sin: prompt 2.68e-3, steps 3.84e-3 (bound 2e-2)
+ok   granite-vision L1 before B3           residual (add times 0.22) and the RMS norm: prompt 5.01e-3, steps 4.80e-3 (bound 2e-2)
+ok   granite-vision L1 B3                  MLP: Silu, gated: prompt 4.32e-3, steps 3.87e-3 (bound 1e-2)
+ok   granite-vision L1 before B4           residual (add times 0.22) and the RMS norm: prompt 5.94e-3, steps 5.21e-3 (bound 2e-2)
+ok   granite-vision L2 before B4           residual (add times 0.22) and the RMS norm: prompt 2.95e-3, steps 3.36e-3 (bound 2e-2)
+ok   granite-vision L2 B4                  attention: 4 heads over 2 of 128, scale 0.0078, bf16 probabilities, bf16 cos and sin: prompt 2.20e-3, steps 4.04e-3 (bound 2e-2)
+ok   granite-vision L2 before B5           residual (add times 0.22) and the RMS norm: prompt 4.53e-3, steps 4.89e-3 (bound 2e-2)
+ok   granite-vision L2 B5                  MLP: Silu, gated: prompt 4.79e-3, steps 4.32e-3 (bound 1e-2)
+ok   granite-vision L2 before B6           residual (add times 0.22) and the RMS norm: prompt 6.02e-3, steps 6.16e-3 (bound 2e-2)
+ok   granite-vision L3 before B6           residual (add times 0.22) and the RMS norm: prompt 2.98e-3, steps 3.22e-3 (bound 2e-2)
+ok   granite-vision L3 B6                  attention: 4 heads over 2 of 128, scale 0.0078, bf16 probabilities, bf16 cos and sin: prompt 2.71e-3, steps 3.90e-3 (bound 2e-2)
+ok   granite-vision L3 before B7           residual (add times 0.22) and the RMS norm: prompt 4.50e-3, steps 5.75e-3 (bound 2e-2)
+ok   granite-vision L3 B7                  MLP: Silu, gated: prompt 4.06e-3, steps 4.38e-3 (bound 1e-2)
+ok   granite-vision L3 before the final norm the final norm: prompt 4.79e-3, steps 5.89e-3 (bound 2e-2)
+ok   granite-vision the head               head: the LM head, times 0.1: prompt 4.22e-3, steps 4.63e-3 (bound 1e-2)
+small/lfm3-vl: a random LFM3-VL model, 113 tensors, 37 MB
+images are off: small/lfm3-vl/preprocessor_config.json: missing, where the checkpoint has a vision tower
+ok   lfm3-vl     the embedding into B0  embedding: scale 1, 1 streams, and the residual (add) and the RMS norm, with the block's post-norm: prompt 2.83e-3, steps 2.17e-3 (bound 2e-2)
+ok   lfm3-vl     L0 B0                  short convolution: 7 taps: prompt 3.99e-3, steps 3.96e-3 (bound 3e-2)
+ok   lfm3-vl     L0 before B1           residual (add) and the RMS norm, with the block's post-norm: prompt 4.80e-3, steps 3.92e-3 (bound 2e-2)
+ok   lfm3-vl     L0 B1                  MLP: Silu, gated: prompt 4.47e-3, steps 5.42e-3 (bound 1e-2)
+ok   lfm3-vl     L0 before B2           residual (add) and the RMS norm, with the block's post-norm: prompt 6.27e-3, steps 4.72e-3 (bound 2e-2)
+ok   lfm3-vl     L1 B2                  short convolution: 7 taps: prompt 3.84e-3, steps 5.52e-3 (bound 3e-2)
+ok   lfm3-vl     L1 before B3           residual (add) and the RMS norm, with the block's post-norm: prompt 4.61e-3, steps 5.88e-3 (bound 2e-2)
+ok   lfm3-vl     L1 B3                  MLP: Silu, gated: prompt 3.65e-3, steps 4.24e-3 (bound 1e-2)
+ok   lfm3-vl     L1 before B4           residual (add) and the RMS norm, with the block's post-norm: prompt 4.92e-3, steps 7.86e-3 (bound 2e-2)
+ok   lfm3-vl     L2 B4                  attention: 4 heads over 2 of 128, partial rope, Head gate, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 4.82e-3, steps 5.47e-3 (bound 2e-2)
+ok   lfm3-vl     L2 before B5           residual (add) and the RMS norm, with the block's post-norm: prompt 5.92e-3, steps 4.80e-3 (bound 2e-2)
+ok   lfm3-vl     L2 B5                  MLP: Silu, gated: prompt 4.56e-3, steps 4.34e-3 (bound 1e-2)
+ok   lfm3-vl     L2 before B6           residual (add) and the RMS norm, with the block's post-norm: prompt 6.51e-3, steps 5.16e-3 (bound 2e-2)
+ok   lfm3-vl     L3 B6                  short convolution: 7 taps: prompt 4.98e-3, steps 5.82e-3 (bound 3e-2)
+ok   lfm3-vl     L3 before B7           residual (add) and the RMS norm, with the block's post-norm: prompt 5.36e-3, steps 5.59e-3 (bound 2e-2)
+ok   lfm3-vl     L3 B7                  MLP: Silu, gated: prompt 3.96e-3, steps 5.43e-3 (bound 1e-2)
+ok   lfm3-vl     L3 before B8           residual (add) and the RMS norm, with the block's post-norm: prompt 5.93e-3, steps 7.05e-3 (bound 2e-2)
+ok   lfm3-vl     L4 B8                  attention: 4 heads over 2 of 128, window 9, Head gate, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 5.77e-3, steps 6.33e-3 (bound 2e-2)
+ok   lfm3-vl     L4 before B9           residual (add) and the RMS norm, with the block's post-norm: prompt 5.62e-3, steps 5.50e-3 (bound 2e-2)
+ok   lfm3-vl     L4 B9                  MLP: Silu, gated: prompt 3.89e-3, steps 4.71e-3 (bound 1e-2)
+ok   lfm3-vl     L4 before B10          residual (add) and the RMS norm, with the block's post-norm: prompt 7.58e-3, steps 4.96e-3 (bound 2e-2)
+ok   lfm3-vl     L5 B10                 short convolution: 7 taps: prompt 5.10e-3, steps 4.22e-3 (bound 3e-2)
+ok   lfm3-vl     L5 before B11          residual (add) and the RMS norm, with the block's post-norm: prompt 4.15e-3, steps 5.15e-3 (bound 2e-2)
+ok   lfm3-vl     L5 B11                 MLP: Silu, gated: prompt 4.53e-3, steps 3.46e-3 (bound 1e-2)
+ok   lfm3-vl     L5 before the final norm the final norm: prompt 6.29e-3, steps 8.89e-3 (bound 2e-2)
+ok   lfm3-vl     the head               head: the LM head: prompt 1.96e-3, steps 2.18e-3 (bound 1e-2)
+
+the worst of each kind (the largest difference over the reference's largest magnitude):
+  Attention    6.33e-3 (bound 2e-2) over 6 comparisons: granite-vision, lfm3-vl
+  Mamba2       5.82e-3 (bound 3e-2) over 4 comparisons: lfm3-vl
+  Mlp          5.43e-3 (bound 1e-2) over 12 comparisons: granite-vision, lfm3-vl
+  Residual     8.89e-3 (bound 2e-2) over 26 comparisons: granite-vision, lfm3-vl
+kindcheck: PASS
+# exit 0 2026-12-05T15:07:35Z

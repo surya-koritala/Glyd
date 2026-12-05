@@ -1,0 +1,76 @@
+$ glyd-engine fit ibm-granite/granite-4.2-3b --ctx 8192 --users 1
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 7.9 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~122 tokens/s (110-135) · prompts ~9068 tokens/s
+  penguin level, 8192 tokens of context: 4.6 GiB of weights on the GPU, 0.6 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 7.2 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: class prior: sm89's 6 records (error of one predicted from the others: -9% to +11%)
+  penguin        4.6 GiB     8192 ctx  ~ 122 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        2.8 GiB     8192 ctx  ~ 181 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         2.4 GiB     8192 ctx  ~ 203 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           1.9 GiB     8192 ctx  ~ 230 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 4.6 GiB left in the page cache.
+The ladder, from penguin at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the penguin level, 8192 tokens, with
+  1. shorter context: 8192 tokens where 32768 were wanted (no change in speed)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0
+$ glyd-engine fit ibm-granite/granite-4.2-3b:kestrel --ctx 8192 --users 1
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (6.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~181 tokens/s (163-199) · prompts ~9068 tokens/s
+  kestrel level, 8192 tokens of context: 2.8 GiB of weights on the GPU, 0.6 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 5.4 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: class prior: sm89's 6 records (error of one predicted from the others: -9% to +11%)
+  kestrel        2.8 GiB     8192 ctx  ~ 181 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 2.8 GiB left in the page cache.
+The ladder, from kestrel at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 8192 tokens, with
+  1. shorter context: 8192 tokens where 32768 were wanted (no change in speed)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  kestrel      not measured
+exit 0
+$ glyd-engine fit ibm-granite/granite-4.2-3b --ctx 8192 --users 16
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~122 tokens/s (110-135) · prompts ~9068 tokens/s
+  penguin level, 8192 tokens of context for each of 16 users: 4.6 GiB of weights on the GPU, 8.4 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: class prior: sm89's 6 records (error of one predicted from the others: -9% to +11%)
+  penguin        4.6 GiB     8192 ctx  ~ 122 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        2.8 GiB     8192 ctx  ~ 181 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         2.4 GiB     8192 ctx  ~ 203 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           1.9 GiB     8192 ctx  ~ 230 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 4.6 GiB left in the page cache.
+The ladder, from penguin at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the penguin level, 8192 tokens, with
+  1. shorter context: 8192 tokens where 32768 were wanted (no change in speed)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0
+$ glyd-engine fit ibm-granite/granite-4.2-3b:kestrel --ctx 8192 --users 16
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (6.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~181 tokens/s (163-199) · prompts ~9068 tokens/s
+  kestrel level, 8192 tokens of context for each of 16 users: 2.8 GiB of weights on the GPU, 10.0 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: class prior: sm89's 6 records (error of one predicted from the others: -9% to +11%)
+  kestrel        2.8 GiB     8192 ctx  ~ 181 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 2.8 GiB left in the page cache.
+The ladder, from kestrel at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 8192 tokens, with
+  1. shorter context: 8192 tokens where 32768 were wanted (no change in speed)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  kestrel      not measured
+exit 0

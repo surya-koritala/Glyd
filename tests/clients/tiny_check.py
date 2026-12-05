@@ -249,10 +249,6 @@ def main():
     from langchain_ollama import ChatOllama
     from langchain_openai import ChatOpenAI
 
-    def get_weather(city: str, days: int) -> str:
-        """Get the weather."""
-        return "sunny"
-
     @check
     def langchain_chat_models_and_forced_tools():
         models = [
@@ -264,9 +260,11 @@ def main():
         for m in models:
             r = m.invoke("Hi")
             assert isinstance(r.content, (str, list)), (m, r)
+        # (the tool the call is held to is the one bound: TOOL, whose schema the check reads. A tool made of a Python function is `city: str,
+        # days: int`, which any string and any whole number satisfy, so random weights that write a city fail a check against TOOL_SCHEMA)
         forced = [
-            models[0].bind_tools([get_weather], tool_choice="get_weather"),
-            models[1].bind_tools([get_weather], tool_choice={"type": "tool", "name": "get_weather"}),
+            models[0].bind_tools([TOOL], tool_choice="get_weather"),
+            models[1].bind_tools([TOOL], tool_choice={"type": "tool", "name": "get_weather"}),
         ]
         for m in forced:
             call = m.invoke("What is the weather in Paris?").tool_calls[0]

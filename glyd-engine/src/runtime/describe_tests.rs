@@ -3137,10 +3137,13 @@ fn granite_docling_describes_its_text_model_and_leaves_its_tower_and_drafts() {
 
 /// Granite Vision's text model: granite-vision-5.0-4b (its recorded header) describes as 40 layers of the dense Granite layout under the release's names
 /// (`model.language_model.`), the head the embedding: 40 query heads over 8 of 64, the embedding x 12, each part x 0.22, the scores x 1/64, the logits /
-/// 10, the rotary over the whole head at base 1e7. Every tensor read is the checkpoint's at its shape; the rest are the SigLIP tower's, the image-newline
-/// vector and the deepstack and spatial projectors' (`layerwise_projectors`, `spatial_projectors`), left by name.
+/// 10, the rotary over the whole head at base 1e7. Every tensor read is the checkpoint's at its shape. Its tower is one of tiles: tiles of 384 pixels
+/// in the release's 27 grids, patches of 16 with a bias and a learned row a place, 27 plain layers of 16 heads and 4,304 neurons, and eight window
+/// projectors of 4 x 4 queries a window of 8 x 8 (18 heads, 3,072 neurons) into the text's 2,560: four of the mean after layers 9, 15, 21 and 27 for
+/// the text's layers 9, 6, 3 and 0, four of a corner after layer 27 for layers 12, 15, 18 and 21. What is left by name is the tower's pooling head
+/// and its last norm, which no feature passes.
 #[test]
-fn granite_vision_describes_its_text_model_and_leaves_its_tower_and_projectors() {
+fn granite_vision_describes_its_text_model_its_tower_and_its_projectors() {
     use super::kinds::{Body, Mixer, Residual, RopeScaling};
     let h = fixture("headers/granite-vision-5.0-4b.json");
     let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
@@ -3159,11 +3162,75 @@ fn granite_vision_describes_its_text_model_and_leaves_its_tower_and_projectors()
         assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
-    assert_eq!(read.len(), 1 + 40 * 9 + 1);
+    assert_eq!(read.len(), 1 + 40 * 9 + 1 + (3 + 27 * 16) + 1 + 8 * 34);
     let left: Vec<&String> = have.iter().filter(|n| !read.contains(*n)).collect();
-    let parts = ["model.vision_tower.", "model.image_newline", "model.layerwise_projectors.", "model.spatial_projectors."];
+    let parts = ["model.vision_tower.vision_model.head.", "model.vision_tower.vision_model.post_layernorm."];
     assert!(left.iter().all(|n| parts.iter().any(|p| n.starts_with(p))), "{left:?}");
-    assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [448, 1, 136, 136]);
+    assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [11, 2]);
+    use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Pick, Splice, Tap, TowerLayer, TowerMixer, TowerOut, Windows};
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!((t.hidden, t.patches, t.embed), (1152, Patches { channels: 3, patch: 16, frames: 1, merge: 1 }, PatchEmbed::BiasPositions { side: 24 }));
+    assert_eq!(t.layers, vec![TowerLayer { mixer: TowerMixer::Plain { heads: 16, act: Act::GeluTanh }, inter: 4304, eps: 1e-6 }; 27]);
+    let tiles = t.tiles.as_ref().expect("its tiles");
+    assert_eq!((tiles.side, tiles.grids.len(), tiles.grids[0], tiles.grids[26]), (384, 27, (384, 384), (3840, 384)));
+    let mean = |after, layer| Tap { after, pick: Pick::Mean, layer };
+    let corner = |i, layer| Tap { after: 27, pick: Pick::Corner(i), layer };
+    let taps = vec![mean(9, 9), mean(15, 6), mean(21, 3), mean(27, 0), corner(0, 12), corner(1, 15), corner(2, 18), corner(3, 21)];
+    assert_eq!(
+        t.projector,
+        TowerOut::Windows(Windows { norm_eps: 1e-6, window: 8, queries: 4, heads: 18, inter: 3072, act: Act::Gelu, eps: 1e-12, out: 2560, taps })
+    );
+    assert_eq!(t.splice, Splice { image_token: 100_266, place: "<image>\n", positions: ImagePositions::Sequence });
+    assert_eq!((t.sets(), t.tile_rows()), (8, Some((24, 12))));
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (its tower's tensors at the shapes the checkpoint holds them)
+    let roles = d.vision.as_ref().expect("its roles");
+    for (role, shape) in
+        [("patch", vec![1152, 3, 16, 16]), ("pos", vec![576, 1152]), ("newline", vec![2560]), ("p4.query", vec![1, 16, 1152]), ("p7.out", vec![2560, 1152])]
+    {
+        assert_eq!(d.shapes.get(roles.tensor(None, role).unwrap()), Some(&shape), "{role}");
+    }
+    assert_eq!(roles.tensor(None, "p3.cross_k").unwrap(), "model.layerwise_projectors.3.qformer.encoder.layer.0.crossattention.attention.key.weight");
+    assert_eq!(roles.tensor(None, "p4.places").unwrap(), "model.spatial_projectors.0.image_positions");
+    assert_eq!(roles.tensor(Some(26), "up").unwrap(), "model.vision_tower.vision_model.encoder.layers.26.mlp.fc1.weight");
+}
+
+/// What Granite Vision's tower builder does not take is refused in words, and a config that says no tower of the kind is the text model alone:
+/// the feature selection that drops a first row, a Q-Former of two layers, a window its queries do not divide, a tap past the tower's layers, two
+/// sets of rows for one layer of the text model, a grid that is not whole tiles, a key of the tower's config no reader knows. Fewer corners than
+/// four leave the others' projectors unread.
+#[test]
+fn granite_vision_tower_refusals() {
+    let h = fixture("headers/granite-vision-5.0-4b.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let with = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = base.clone();
+        f(&mut c);
+        describe(&c).map_err(|e| e.msg)
+    };
+    for (e, word) in [
+        (with(&|c| c["vision_feature_select_strategy"] = "default".into()), "only \"full\" is supported"),
+        (with(&|c| c["qformer_config"]["num_hidden_layers"] = 2.into()), "only one layer"),
+        (with(&|c| c["downsample_rate"] = "3/8".into()), "the queries a window"),
+        (with(&|c| c["deepstack_layer_map"][0][0] = (-29).into()), "of a tower of 27 layers"),
+        (with(&|c| c["spatial_target_layers"][0] = 9.into()), "one set a layer"),
+        (with(&|c| c["deepstack_layer_map"][0][1] = 40.into()), "of a model of 40 layers"),
+        (with(&|c| c["image_grid_pinpoints"][3] = serde_json::json!([384, 400])), "whole tiles of 384"),
+        (with(&|c| c["vision_config"]["zz_pool"] = 1.into()), "zz_pool"),
+        (with(&|c| c["image_token_index"] = 200_000.into()), "one of the vocabulary's"),
+    ] {
+        assert!(e.as_ref().is_err_and(|e| e.contains(word)), "{word}: {:?}", e.map(|_| ()));
+    }
+    // (no deepstack map, or a tower of another kind: the text model alone, its tower left by name)
+    for f in [&(|c: &mut serde_json::Value| c["deepstack_layer_map"] = serde_json::Value::Null) as &dyn Fn(&mut serde_json::Value), &|c| {
+        c["vision_config"]["model_type"] = "clip_vision_model".into()
+    }] {
+        let d = with(f).unwrap_or_else(|e| panic!("{e}"));
+        assert!(d.tower.is_none() && d.vision.is_none() && d.unread.contains(&"model.vision_tower.".to_string()), "{:?}", d.unread);
+    }
+    let d = with(&|c| c["spatial_target_layers"] = serde_json::json!([12, 15])).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(d.tower.as_ref().map(|t| t.sets()), Some(6));
+    assert!(d.unread.contains(&"model.spatial_projectors.2.".to_string()) && d.unread.contains(&"model.spatial_projectors.3.".to_string()), "{:?}", d.unread);
 }
 
 /// Granite Vision's text model's defaults are its class's, Granite4VisionTextConfig's, which are GraniteConfig's: a config that says nothing of its text
@@ -3879,7 +3946,8 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
     assert_eq!(sorts, "ccacacacacacac");
     assert!(t.layers.iter().all(|l| l.inter == 2560 && l.eps == 1e-5));
     assert!(t.layers.iter().any(|l| l.mixer == TowerMixer::Attention { heads: 16, kv_heads: 8, theta: 1e6 }));
-    assert_eq!(t.projector, Projector { norm_eps: 1e-6, hidden: 4096, act: Act::Gelu, out: 2048, bias: true });
+    assert_eq!(t.projector, super::kinds::TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4096, act: Act::Gelu, out: 2048, bias: true }));
+    assert!(t.tiles.is_none());
     assert_eq!(t.splice, Splice { image_token: 125_030, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence });
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(crate::tower::lower(t, d.vision.as_ref().unwrap()).unwrap().len(), 1 + 5 * 14 + 1);

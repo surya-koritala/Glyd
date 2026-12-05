@@ -22,6 +22,8 @@ pub struct Chat {
     row: std::sync::OnceLock<(crate::tools::Row, Option<String>)>,
     /// The roles whose content the template reads as a list of typed parts (`typed_roles`), found once.
     typed: std::sync::OnceLock<[bool; 3]>,
+    /// What the template writes for an image part of a user's message (`image_part`), found once.
+    image: std::sync::OnceLock<Option<String>>,
 }
 
 /// One turn of a conversation: its role (system, user, assistant) and its text.
@@ -489,7 +491,15 @@ impl Chat {
             Ok(Value::from(s))
         });
         env.add_template_owned("chat", generation_plain(src)).map_err(|e| Error(format!("the chat template: {e}")))?;
-        Ok(Chat { env, src: src.to_string(), tokens: Vec::new(), origin: "model", row: std::sync::OnceLock::new(), typed: std::sync::OnceLock::new() })
+        Ok(Chat {
+            env,
+            src: src.to_string(),
+            tokens: Vec::new(),
+            origin: "model",
+            row: std::sync::OnceLock::new(),
+            typed: std::sync::OnceLock::new(),
+            image: std::sync::OnceLock::new(),
+        })
     }
 
     /// The operator's template, read from `file` at the start (`--chat-template FILE`): it stands in the place of the model's own, or gives a model that has none
@@ -855,6 +865,29 @@ impl Chat {
                 )),
             ]
         })
+    }
+
+    /// What the template writes for an image part (`{"type": "image"}`) of a user's message given as typed parts: the probe conversation rendered
+    /// with a part of text alone and with an image part before it, and what the second has where the first has nothing, before the text. None where
+    /// the template reads no typed parts of a user's, writes nothing for an image, or writes the two otherwise than alike around it. A message with
+    /// an image reaches such a template as its parts where what it writes for an image is the served model's own place for one
+    /// (`server::messages_for`): Granite Vision's writes the content of a string after eight spaces and a list's parts with none, so the two are
+    /// different prompts by a token, and the release's processor gives it the list.
+    pub fn image_part(&self) -> Option<String> {
+        self.image
+            .get_or_init(|| {
+                if !self.typed_roles()[1] {
+                    return None;
+                }
+                let render = |parts: &str| {
+                    let m = json::parse(&format!(r#"[{{"role":"user","content":[{parts}{{"type":"text","text":"glyd_probe_parts"}}]}}]"#)).ok()?;
+                    self.render_json(&m, &Options::new(false)).ok()
+                };
+                let (text, both) = (render("")?, render(r#"{"type":"image"},"#)?);
+                let (a, b) = (text.find("glyd_probe_parts")?, both.find("glyd_probe_parts")?);
+                (b > a && both[..a] == text[..a] && both[b..] == text[a..] && !both[a..b].contains("\"type\"")).then(|| both[a..b].to_string())
+            })
+            .clone()
     }
 
     /// What the template writes after an assistant's reply to end its turn (`<|im_end|>` and a new line; `<turn|>` and a new line): the probe

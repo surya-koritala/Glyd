@@ -2319,10 +2319,11 @@ pub fn granite_docling_random(out: &Path) -> Result<()> {
 /// The seed of `granite_docling_random`'s draw.
 pub const GRANITE_DOCLING_SEED: u64 = 0x2026_1201_0000_0726;
 
-/// Granite Vision's small model, its text model alone (`granite_random`'s layout with the logits over 10 and the head the embedding, drawn 2.5 times wider
-/// so that the logits over 10 are Granite Docling's in size) under the release's names (`model.language_model.`). Its config is the release's with a small
-/// vision tower's and Q-Former's keys and a deepstack map onto its four layers, whose tensors it has none of (a save holds only what the description
-/// reads). The family's case, no release's.
+/// Granite Vision's small model: its text model (`granite_random`'s layout with the logits over 10 and the head the embedding, drawn 2.5 times wider
+/// so that the logits over 10 are Granite Docling's in size) under the release's names (`model.language_model.`), and after its tensors, which are
+/// the ones they were, a small tower of the release's kind: tiles of 64 pixels in patches of 16, four plain layers 128 wide, and four window
+/// projectors of one query a window of 2 x 2, two of the mean and two of a corner, one for each layer of the text model (widths the executor's
+/// products take). Its config is the release's with those sizes. The family's case, no release's: its logits case is of text.
 pub fn granite_vision_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/granite_vision_tiny_manifest.json"), out, GRANITE_VISION_SEED, true, "Granite Vision model")
 }
@@ -3628,6 +3629,9 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             continue;
         }
         let cols = *shape.last().unwrap_or(&1) as usize;
+        // (Granite Vision's tower of tiles, its window projectors and its newline row, by its release's names)
+        let tiles = ["model.vision_tower.vision_model.", "model.layerwise_projectors.", "model.spatial_projectors."].iter().any(|p| name.starts_with(p))
+            || name == "model.image_newline";
         // (a layer's norms an index each, LongCat-Flash's `input_layernorm.0.weight`, are norms too)
         let indexed_norm = ["_layernorm.0.weight", "_layernorm.1.weight"].iter().any(|k| name.ends_with(k));
         let vals: Vec<f32> = if name.contains(".dash_router.") && name.ends_with("_norm.weight") {
@@ -3724,6 +3728,17 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         } else if name.ends_with(".gate_bias") {
             // (an output gate's bias a head, Beam's: about the gate's own values in size, so that it moves each head's gate without closing it)
             (0..n).map(|_| (gauss(&mut u01) * 0.5) as f32).collect()
+        } else if tiles && (name.ends_with(".layer_norm1.weight") || name.ends_with(".layer_norm2.weight") || name.ends_with(".LayerNorm.weight")) {
+            // (a tower of tiles' and its window projectors' LayerNorms' weights that no rule above names: about 1, where their classes begin them)
+            (0..n).map(|_| (u01() + 0.5) as f32).collect()
+        } else if tiles && name.ends_with(".bias") {
+            // (and every bias of theirs, a LayerNorm's or a product's: a tenth of what it is added to)
+            (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
+        } else if tiles && (shape.len() != 2 || name == "model.image_newline") {
+            // (the patch product stored as a convolution [rows, channels, patch, patch]; a window's queries and places [1, rows, width]; the newline
+            // row: each about its inputs' count's root, as the release's class begins the last three)
+            let inputs = if shape.len() == 4 { shape[1..].iter().product::<u64>() as usize } else { cols };
+            (0..n).map(|_| (gauss(&mut u01) / (inputs as f64).sqrt()) as f32).collect()
         } else if name.ends_with("_norm.bias") {
             // (a LayerNorm's bias: a tenth of its normed values)
             (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()

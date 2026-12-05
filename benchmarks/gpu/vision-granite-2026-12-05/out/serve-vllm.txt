@@ -1,0 +1,5 @@
+(APIServer pid=3938728) INFO 12-05 10:07:49 [api_utils.py:286] non-default args: {'model_tag': 'MODEL', 'port': 8112, 'model': 'MODEL', 'dtype': 'bfloat16', 'max_model_len': 8192, 'served_model_name': ['granite-vision'], 'gpu_memory_utilization': 0.85, 'limit_mm_per_prompt': {'image': 2}}
+(APIServer pid=3938728) INFO 12-05 10:07:49 [model.py:692] Resolved architecture: Granite4VisionForConditionalGeneration
+(APIServer pid=3938728) INFO 12-05 10:07:49 [model.py:2030] Using max model len 8192
+(EngineCore pid=3939016) INFO 12-05 10:07:59 [model_runner.py:428] Model loading took 7.55 GiB memory and 2.511641 seconds
+(APIServer pid=3938728) INFO 12-05 10:08:13 [entry.py:135] Supported tasks: ['generate']

@@ -1,0 +1,21 @@
+serve-glyd-penguin.log:granite-vision-5.0-4b: about 4.3 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 6.3 GiB of bf16.
+serve-glyd-penguin.log:Plan: penguin level, 8192 tokens of context: 4.3 GiB of weights on the GPU, 0.6 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 6.9 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.7 GiB free.
+serve-glyd-penguin.log:images: as tiles of 384 x 384 pixels, up to 1704 tokens each
+serve-glyd-penguin.log:Ready in 1s: granite-vision-5.0-4b on the NVIDIA GeForce RTX 4080 SUPER, 4.3 GiB of weights, 8192 tokens of context.
+serve-glyd-penguin.log:an image of 72 x 24 patches, 348 tokens: the vision tower 525 ms
+serve-glyd-penguin.log:an image of 240 x 24 patches, 1180 tokens: the vision tower 186 ms
+serve-glyd-penguin.log:an image of 168 x 24 patches, 1032 tokens: the vision tower 173 ms
+serve-glyd-penguin.log:an image of 72 x 24 patches, 348 tokens: the vision tower 96 ms
+serve-glyd-penguin.log:an image of 96 x 24 patches, 612 tokens: the vision tower 109 ms
+serve-glyd-penguin.log:an image of 72 x 24 patches, 348 tokens: the vision tower 97 ms
+serve-glyd-kestrel.log:Packed in 7s (3.9 GB).
+serve-glyd-kestrel.log:granite-vision-5.0-4b: about 2.6 GiB on the GPU at the kestrel level (about 6.5 bits per weight, not lossless), in place of 6.3 GiB of bf16.
+serve-glyd-kestrel.log:Plan: kestrel level, 8192 tokens of context: 2.6 GiB of weights on the GPU, 0.6 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 5.2 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.7 GiB free.
+serve-glyd-kestrel.log:images: as tiles of 384 x 384 pixels, up to 1704 tokens each
+serve-glyd-kestrel.log:Ready in 7s: granite-vision-5.0-4b on the NVIDIA GeForce RTX 4080 SUPER, 2.6 GiB of weights, 8192 tokens of context.
+serve-glyd-kestrel.log:an image of 72 x 24 patches, 348 tokens: the vision tower 96 ms
+serve-glyd-kestrel.log:an image of 240 x 24 patches, 1180 tokens: the vision tower 190 ms
+serve-glyd-kestrel.log:an image of 168 x 24 patches, 1032 tokens: the vision tower 142 ms
+serve-glyd-kestrel.log:an image of 72 x 24 patches, 348 tokens: the vision tower 101 ms
+serve-glyd-kestrel.log:an image of 96 x 24 patches, 612 tokens: the vision tower 111 ms
+serve-glyd-kestrel.log:an image of 72 x 24 patches, 348 tokens: the vision tower 94 ms

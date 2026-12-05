@@ -1,0 +1,24 @@
+shapes.png: 72 x 24 patches, 348 tokens
+shapes-800.png: 168 x 24 patches, 936 tokens
+shapes-photo.jpg: 240 x 24 patches, 1180 tokens
+tall.png: 96 x 24 patches, 612 tokens
+wide.png: 168 x 24 patches, 874 tokens
+photo.jpg: 168 x 24 patches, 1032 tokens
+transformers 5.18.0 Granite4VisionProcessor / LlavaNextImageProcessor: image 500 x 375 (PNG), pixel_values [3, 3, 384, 384], image_sizes [[375, 500]], 348 image tokens; the engine: 1 x 2 tiles beside the base, 348 tokens, 1327104 values
+values the same as the processor's rounded to bf16: 1327104 of 1327104 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); values a level or more apart: 0; the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+{"grid_thw":[1,72,24],"tokens":348,"tiles":[1,2],"rows_a_tile":12,"keep":[0, 12, 4, 20]}
+transformers 5.18.0 Granite4VisionProcessor / LlavaNextImageProcessor: image 800 x 600 (PNG), pixel_values [7, 3, 384, 384], image_sizes [[600, 800]], 936 image tokens; the engine: 2 x 3 tiles beside the base, 936 tokens, 3096576 values
+values the same as the processor's rounded to bf16: 3096576 of 3096576 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); values a level or more apart: 0; the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+{"grid_thw":[1,168,24],"tokens":936,"tiles":[2,3],"rows_a_tile":12,"keep":[0, 24, 2, 34]}
+transformers 5.18.0 Granite4VisionProcessor / LlavaNextImageProcessor: image 1500 x 1125 (JPEG), pixel_values [10, 3, 384, 384], image_sizes [[1125, 1500]], 1180 image tokens; the engine: 3 x 3 tiles beside the base, 1180 tokens, 4423680 values
+values the same as the processor's rounded to bf16: 4423680 of 4423680 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); values a level or more apart: 0; the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+{"grid_thw":[1,240,24],"tokens":1180,"tiles":[3,3],"rows_a_tile":12,"keep":[4, 32, 0, 36]}
+transformers 5.18.0 Granite4VisionProcessor / LlavaNextImageProcessor: image 300 x 900 (PNG), pixel_values [4, 3, 384, 384], image_sizes [[900, 300]], 612 image tokens; the engine: 3 x 1 tiles beside the base, 612 tokens, 1769472 values
+values the same as the processor's rounded to bf16: 1769472 of 1769472 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); values a level or more apart: 0; the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+{"grid_thw":[1,96,24],"tokens":612,"tiles":[3,1],"rows_a_tile":12,"keep":[0, 36, 0, 12]}
+transformers 5.18.0 Granite4VisionProcessor / LlavaNextImageProcessor: image 2000 x 300 (PNG), pixel_values [7, 3, 384, 384], image_sizes [[300, 2000]], 874 image tokens; the engine: 1 x 6 tiles beside the base, 874 tokens, 3096576 values
+values the same as the processor's rounded to bf16: 3096576 of 3096576 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); values a level or more apart: 0; the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+{"grid_thw":[1,168,24],"tokens":874,"tiles":[1,6],"rows_a_tile":12,"keep":[1, 11, 0, 72]}
+transformers 5.18.0 Granite4VisionProcessor / LlavaNextImageProcessor: image 1024 x 683 (JPEG), pixel_values [7, 3, 384, 384], image_sizes [[683, 1024]], 1032 image tokens; the engine: 2 x 3 tiles beside the base, 1032 tokens, 3096576 values
+values the same as the processor's rounded to bf16: 3096576 of 3096576 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); values a level or more apart: 0; the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+{"grid_thw":[1,168,24],"tokens":1032,"tiles":[2,3],"rows_a_tile":12,"keep":[0, 24, 0, 36]}

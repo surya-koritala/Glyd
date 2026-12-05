@@ -676,6 +676,29 @@ pub fn text_parts(v: &Value) -> Vec<Option<Vec<Value>>> {
     v.get("messages").and_then(Value::as_array).map(|l| l.iter().map(of).collect()).unwrap_or_default()
 }
 
+/// Each message of the request that was given as parts with an image among them, every part text or an image (`image_url`): those parts as a
+/// template reads typed parts, a text as `{"type": "text", "text": ...}` and an image as `{"type": "image"}`. None for any other message.
+pub fn image_parts(v: &Value) -> Vec<Option<Vec<Value>>> {
+    let part = |p: &Value| -> Option<Value> {
+        match p {
+            Value::String(s) => Some(obj(vec![("type", Value::from("text")), ("text", Value::from(s.as_str()))])),
+            Value::Object(_) => match p.get("type").and_then(Value::as_str).unwrap_or(if p.get("text").is_some() { "text" } else { "" }) {
+                "text" => p.get("text").and_then(Value::as_str).map(|t| obj(vec![("type", Value::from("text")), ("text", Value::from(t))])),
+                "image_url" => Some(obj(vec![("type", Value::from("image"))])),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let of = |m: &Value| match m.get("content") {
+        Some(Value::Array(parts)) if parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("image_url")) => {
+            parts.iter().map(part).collect::<Option<Vec<Value>>>()
+        }
+        _ => None,
+    };
+    v.get("messages").and_then(Value::as_array).map(|l| l.iter().map(of).collect()).unwrap_or_default()
+}
+
 /// An image's place in the text as Qwen's chat templates write it: the image's tokens are the one `<|image_pad|>` token repeated (the server's, once the image is read).
 pub const IMAGE_PLACE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
