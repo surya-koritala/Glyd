@@ -393,9 +393,9 @@
   },
   "headers/LFM3-VL-2B.json": {
     "blocks": 48,
-    "tensors": 286,
-    "kinds": "f88d35298b1cb8f6",
-    "weights": "8a26d80bb6bd9ad5",
+    "tensors": 424,
+    "kinds": "9d05ddf55a05292f",
+    "weights": "60d4bbdf58ff24d7",
     "plan": "c5774f57179d71a1",
     "family": "Layers"
   },

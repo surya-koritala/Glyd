@@ -93,6 +93,7 @@ const SWITCHES: &[&str] = &[
     "sidecar",
     "ties",
     "same",
+    "patches",
     "offline",
 ];
 #[cfg(not(feature = "dev"))]

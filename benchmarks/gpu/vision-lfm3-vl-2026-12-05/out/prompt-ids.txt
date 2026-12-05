@@ -1,0 +1,3 @@
+image-describe	llama.cpp prompt tokens 222	glyd 222	image tokens (125030) 192	text ids the same as llama.cpp/tokenize of its template text: true	penguin ids == kestrel ids: true
+image-count	llama.cpp prompt tokens 220	glyd 220	image tokens (125030) 192	text ids the same as llama.cpp/tokenize of its template text: true	penguin ids == kestrel ids: true
+text-only	llama.cpp prompt tokens 26	glyd 26	image tokens (125030) 0	text ids the same as llama.cpp/tokenize of its template text: true	penguin ids == kestrel ids: true

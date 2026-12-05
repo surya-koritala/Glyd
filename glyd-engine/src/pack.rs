@@ -115,7 +115,8 @@ impl Own {
 /// where its roles stack them); after the last layer the embedding and the head. Every other tensor a block's roles name is kept as saved: a layer's
 /// blocks' norms (`norm_in`, `norm_out`), then the residual streams' mixing tensors (`hc_*`), then each block's other tensors in its roles' order and the
 /// parts of its matrices the library does not pack (`Pack35::packable`), each after its own block's tensors or, `parts_last`, after all of them; the
-/// model's own: the final norm, its other roles, then the parts of the embedding and the head the library does not pack. Refused in words: a block of a
+/// model's own: the final norm, its other roles, then the parts of the embedding and the head the library does not pack, then the tensors of a vision
+/// tower of stages (`Described::tower`), as saved. Refused in words: a block of a
 /// kind with no products of this form, a product's bias, a routed expert's matrix the library does not pack (a block level's experts are read packed), a
 /// block of experts the kernels do not run (`dynamic::experts::cfg`). `shape`: each tensor's [rows, cols, ...]; `f32`: whether the loader holds a
 /// tensor (of a role) in fp32, the dtype a tensor kept is given (the sizer's).
@@ -265,6 +266,12 @@ pub(crate) fn walk(
         kept.extend(src.names().iter().map(|n| kept_of(n, r)).collect::<Result<Vec<_>>>()?);
     }
     kept.append(&mut parts);
+    // (a vision tower of stages, `Described::tower`: its tensors kept as saved, after the model's own. The tower reads them from the save for each image)
+    if let (Some(_), Some(v)) = (&d.tower, &d.vision) {
+        for (r, src) in v.own.iter().chain(v.blocks.iter().flatten()) {
+            kept.extend(src.names().iter().map(|n| kept_of(n, r)).collect::<Result<Vec<_>>>()?);
+        }
+    }
     groups.push(Group { packs, kept });
     Ok(groups)
 }
@@ -513,8 +520,8 @@ fn plain_level_plan(dir: &Path, layout: Layout, config: Option<&ModelConfig>, gl
 /// matrix where its roles name them, each packed, and its products of several (q, k and v; gate and up) after them, each one pack where every member is
 /// packed and all or none have a bias, else each member on its own; a block of routed experts' matrices expert by expert. The head after the layers where
 /// it is a matrix of its own the library packs. Then every tensor kept as it is: each block's own tensors and the matrices the library does not pack (each
-/// with its bias), in its roles' order, then the layer's norms; the final norm; the model's other roles; the head where the library does not pack it (the
-/// embedding's where it is tied). A product's bias is saved with its pack. Every tensor it reads is bf16 as the checkpoint holds it: these saves are the
+/// with its bias), in its roles' order, then the layer's norms; the final norm; the model's other roles; the tensors of a vision tower of stages
+/// (`Described::tower`); the head where the library does not pack it (the embedding's where it is tied). A product's bias is saved with its pack. Every tensor it reads is bf16 as the checkpoint holds it: these saves are the
 /// release's weights exactly. Refused in words: a block of a kind with no products of this form, a matrix stored transposed or interleaved, experts stacked
 /// in one tensor, a routed expert's matrix the library does not pack. `info`: each tensor's dtype and shape as the checkpoint holds it.
 fn plain_plan(c: &ModelConfig, d: &Described, info: &dyn Fn(&str) -> Option<(String, Vec<usize>)>) -> Result<String> {
@@ -665,6 +672,14 @@ fn plain_plan(c: &ModelConfig, d: &Described, info: &dyn Fn(&str) -> Option<(Str
     for (r, src) in &d.extra {
         for n in tensors(r, src)? {
             rest.push(copy(&n)?);
+        }
+    }
+    // (a vision tower of stages: its tensors as they are, which the tower reads from the save for each image)
+    if let (Some(_), Some(v)) = (&d.tower, &d.vision) {
+        for (r, src) in v.own.iter().chain(v.blocks.iter().flatten()) {
+            for n in tensors(r, src)? {
+                rest.push(copy(&n)?);
+            }
         }
     }
     match &d.head {
@@ -1643,6 +1658,38 @@ mod tests {
         assert_eq!(placeheld(&on_windows, &[(windows, "MODEL"), (r"C:\Users\u\AppData\Local\Temp\glyd-pack-saves-12", "ROOT")]), want);
         assert_eq!(placeheld(r"C:\t\r\other\x.json: y", &[(r"C:\t\r\m", "MODEL"), (r"C:\t\r", "ROOT")]), "ROOT/other/x.json: y");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A save keeps a vision tower of stages: the lossless plan of LFM3-VL's small model copies each of the tower's and the projector's tensors as it
+    /// is, and a level's walk holds them among the model's own tensors kept, in bf16, each once; LFM3's, which has no tower, names none.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_save_keeps_a_tower_of_stages() {
+        let root = std::env::temp_dir().join(format!("glyd-pack-tower-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (case, tower) in [("lfm3-vl", 43), ("lfm3", 0)] {
+            let src = root.join(case);
+            crate::logits::random_model(case, &src).unwrap();
+            let c = ModelConfig::load(&src).unwrap();
+            let plan = plain_level_plan(&src, Layout::Tiered, Some(&c), None).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let copies = |p: &str| plan.matches(&format!("{{\"copy\": \"{p}")).count();
+            assert_eq!(copies("model.vision_tower.") + copies("model.multi_modal_projector."), tower, "{case}");
+            let (d, _) = crate::runtime::describe::describe_dir_of(&src, &c).unwrap();
+            let groups = walk(&d, c.layers().unwrap(), &|n: &str| d.shapes.get(n).cloned(), false, &|_, _| false).unwrap();
+            let kept: Vec<&Tensor35> =
+                groups.last().unwrap().kept.iter().filter(|t| t.name.contains("vision_tower.") || t.name.contains("multi_modal_projector.")).collect();
+            assert_eq!(kept.len(), tower, "{case}");
+            assert!(kept.iter().all(|t| t.dtype == "BF16"), "{case}");
+            assert!(groups[..groups.len() - 1].iter().all(|g| g.kept.iter().all(|t| !t.name.contains("vision_tower."))), "{case}");
+            if tower > 0 {
+                assert!(
+                    plan.contains("{\"copy\": \"model.vision_tower.patchifier.weight\"}")
+                        && plan.contains("{\"copy\": \"model.multi_modal_projector.linear_2.bias\"}")
+                );
+                assert_eq!(d.vision.as_ref().map(|v| v.own.len() + v.blocks.iter().map(Vec::len).sum::<usize>()), Some(tower));
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The lossless saves no level's plan covers (`plain_plan`, from the description) are the files the frozen writer made of the architectures it lists

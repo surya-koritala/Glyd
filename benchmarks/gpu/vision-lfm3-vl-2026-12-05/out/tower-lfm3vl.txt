@@ -1,0 +1,22 @@
+$ glyd-engine towercheck /w/hub/models--LiquidAI--LFM3-VL-2B/snapshots/2c4698d322e04fd09df81e41d9a21dbe88b438ea /w/img/shapes.png --out /w/out/tower-lfm3vl
+start 2026-12-05T12:05:50Z; containers: 43f5e79fe8a34df6ba3cf30feb6cbfc9_nvidiacuda1303develubuntu2404_4b524a ; gpu: 565 MiB
+/w/hub/models--LiquidAI--LFM3-VL-2B/snapshots/2c4698d322e04fd09df81e41d9a21dbe88b438ea/config.json: a tower of 14 layers over 1024 (convolution, convolution, attention, convolution, attention, convolution, attention, convolution, attention, convolution, attention, convolution, attention, convolution), rows of 2048; 72 steps
+  the patch stage: 1.537e-3 (bound 1e-2)
+  layer 0 (convolution): 5.495e-3 (bound 2e-2)
+  layer 1 (convolution): 4.808e-3 (bound 2e-2)
+  layer 2 (attention): 5.051e-3 (bound 2e-2)
+  layer 3 (convolution): 5.525e-3 (bound 2e-2)
+  layer 4 (attention): 4.202e-3 (bound 2e-2)
+  layer 5 (convolution): 4.115e-3 (bound 2e-2)
+  layer 6 (attention): 4.219e-3 (bound 2e-2)
+  layer 7 (convolution): 2.232e-3 (bound 2e-2)
+  layer 8 (attention): 4.762e-3 (bound 2e-2)
+  layer 9 (convolution): 1.163e-3 (bound 2e-2)
+  layer 10 (attention): 2.347e-3 (bound 2e-2)
+  layer 11 (convolution): 1.185e-3 (bound 2e-2)
+  layer 12 (attention): 4.975e-3 (bound 2e-2)
+  layer 13 (convolution): 4.049e-3 (bound 2e-2)
+  the projector: 6.711e-3 (bound 1e-2)
+/w/img/shapes.png: 24 x 32 patches, 192 tokens; each stage on the engine's own input within its bound, the nearest 0.67 of it (the projector 6.711e-3 (bound 1e-2)); the whole tower 4.677e-2 from the reference (42411 of 393216 values the same bits) and 5.831e-2 from the reference in f32, the reference's own noise floor (its rounding points against f32) 6.502e-2; the tower 48 ms, the reference 45068 ms
+PASS towercheck
+exit 0; seconds 66.9

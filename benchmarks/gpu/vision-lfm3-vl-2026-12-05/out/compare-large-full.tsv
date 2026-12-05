@@ -1,0 +1,5 @@
+# the large JPEG with the engine given the release processor own top bound (--image-pixels 16777216): llama.cpp (A) against Glyd at penguin (B)
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	0	NO at 0	96	96	none	96	96/96	0.7054939664998265	83	-	-	-	-
+image-count	0	NO at 0	96	96	48	49	49/49	0.2938951161594119	9	2.1569367051124573	2	-2.2852747440338135	-0.14671424535852395
+text-only	0	NO at 0	96	96	86	87	87/87	0.19498836332905256	66	0.6010514497756958	0.625	-1.1084612607955933	-0.49700749659310617

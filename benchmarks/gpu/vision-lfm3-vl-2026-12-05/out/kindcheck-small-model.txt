@@ -1,0 +1,37 @@
+$ glyd-engine kindcheck lfm3-vl
+start 2026-12-05T12:27:13Z; containers: 2039dd40529b4c838d6070f713aa84cc_nvidiacuda1303develubuntu2404_d29c24 ; gpu: 777 MiB
+/w/tmp/glyd-kindcheck-1/lfm3-vl: a random LFM3-VL model, 113 tensors, 37 MB
+images are off: /w/tmp/glyd-kindcheck-1/lfm3-vl/preprocessor_config.json: missing, where the checkpoint has a vision tower
+ok   lfm3-vl     the embedding into B0  embedding: scale 1, 1 streams, and the residual (add) and the RMS norm, with the block's post-norm: prompt 2.83e-3, steps 2.17e-3 (bound 2e-2)
+ok   lfm3-vl     L0 B0                  short convolution: 7 taps: prompt 3.99e-3, steps 3.96e-3 (bound 3e-2)
+ok   lfm3-vl     L0 before B1           residual (add) and the RMS norm, with the block's post-norm: prompt 4.80e-3, steps 3.92e-3 (bound 2e-2)
+ok   lfm3-vl     L0 B1                  MLP: Silu, gated: prompt 4.47e-3, steps 5.42e-3 (bound 1e-2)
+ok   lfm3-vl     L0 before B2           residual (add) and the RMS norm, with the block's post-norm: prompt 6.27e-3, steps 4.72e-3 (bound 2e-2)
+ok   lfm3-vl     L1 B2                  short convolution: 7 taps: prompt 3.84e-3, steps 5.52e-3 (bound 3e-2)
+ok   lfm3-vl     L1 before B3           residual (add) and the RMS norm, with the block's post-norm: prompt 4.61e-3, steps 5.88e-3 (bound 2e-2)
+ok   lfm3-vl     L1 B3                  MLP: Silu, gated: prompt 3.65e-3, steps 4.24e-3 (bound 1e-2)
+ok   lfm3-vl     L1 before B4           residual (add) and the RMS norm, with the block's post-norm: prompt 4.92e-3, steps 7.86e-3 (bound 2e-2)
+ok   lfm3-vl     L2 B4                  attention: 4 heads over 2 of 128, partial rope, Head gate, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 4.82e-3, steps 5.47e-3 (bound 2e-2)
+ok   lfm3-vl     L2 before B5           residual (add) and the RMS norm, with the block's post-norm: prompt 5.92e-3, steps 4.80e-3 (bound 2e-2)
+ok   lfm3-vl     L2 B5                  MLP: Silu, gated: prompt 4.56e-3, steps 4.34e-3 (bound 1e-2)
+ok   lfm3-vl     L2 before B6           residual (add) and the RMS norm, with the block's post-norm: prompt 6.51e-3, steps 5.16e-3 (bound 2e-2)
+ok   lfm3-vl     L3 B6                  short convolution: 7 taps: prompt 4.98e-3, steps 5.82e-3 (bound 3e-2)
+ok   lfm3-vl     L3 before B7           residual (add) and the RMS norm, with the block's post-norm: prompt 5.36e-3, steps 5.59e-3 (bound 2e-2)
+ok   lfm3-vl     L3 B7                  MLP: Silu, gated: prompt 3.96e-3, steps 5.43e-3 (bound 1e-2)
+ok   lfm3-vl     L3 before B8           residual (add) and the RMS norm, with the block's post-norm: prompt 5.93e-3, steps 7.05e-3 (bound 2e-2)
+ok   lfm3-vl     L4 B8                  attention: 4 heads over 2 of 128, window 9, Head gate, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 5.77e-3, steps 6.33e-3 (bound 2e-2)
+ok   lfm3-vl     L4 before B9           residual (add) and the RMS norm, with the block's post-norm: prompt 5.62e-3, steps 5.50e-3 (bound 2e-2)
+ok   lfm3-vl     L4 B9                  MLP: Silu, gated: prompt 3.89e-3, steps 4.71e-3 (bound 1e-2)
+ok   lfm3-vl     L4 before B10          residual (add) and the RMS norm, with the block's post-norm: prompt 7.58e-3, steps 4.96e-3 (bound 2e-2)
+ok   lfm3-vl     L5 B10                 short convolution: 7 taps: prompt 5.10e-3, steps 4.22e-3 (bound 3e-2)
+ok   lfm3-vl     L5 before B11          residual (add) and the RMS norm, with the block's post-norm: prompt 4.15e-3, steps 5.15e-3 (bound 2e-2)
+ok   lfm3-vl     L5 B11                 MLP: Silu, gated: prompt 4.53e-3, steps 3.46e-3 (bound 1e-2)
+ok   lfm3-vl     L5 before the final norm the final norm: prompt 6.29e-3, steps 8.89e-3 (bound 2e-2)
+ok   lfm3-vl     the head               head: the LM head: prompt 1.96e-3, steps 2.18e-3 (bound 1e-2)
+the worst of each kind (the largest difference over the reference's largest magnitude):
+  Attention    6.33e-3 (bound 2e-2) over 2 comparisons: lfm3-vl
+  Mamba2       5.82e-3 (bound 3e-2) over 4 comparisons: lfm3-vl
+  Mlp          5.43e-3 (bound 1e-2) over 7 comparisons: lfm3-vl
+  Residual     8.89e-3 (bound 2e-2) over 13 comparisons: lfm3-vl
+kindcheck: PASS
+exit 0; seconds 1.1

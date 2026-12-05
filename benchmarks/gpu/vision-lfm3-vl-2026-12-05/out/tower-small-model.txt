@@ -1,0 +1,19 @@
+$ glyd-engine towercheck /w/small /w/img/shapes.png /w/img/shapes-mid.png
+start 2026-12-05T12:27:29Z; containers: 2039dd40529b4c838d6070f713aa84cc_nvidiacuda1303develubuntu2404_d29c24 ; gpu: 305 MiB
+/w/small/config.json: a tower of 4 layers over 128 (convolution, convolution, attention, convolution), rows of 512; 22 steps
+  the patch stage: 7.310e-4 (bound 1e-2)
+  layer 0 (convolution): 1.634e-3 (bound 2e-2)
+  layer 1 (convolution): 2.959e-3 (bound 2e-2)
+  layer 2 (attention): 5.882e-3 (bound 2e-2)
+  layer 3 (convolution): 3.289e-3 (bound 2e-2)
+  the projector: 5.051e-3 (bound 1e-2)
+/w/img/shapes.png: 24 x 32 patches, 192 tokens; each stage on the engine's own input within its bound, the nearest 0.51 of it (the projector 5.051e-3 (bound 1e-2)); the whole tower 1.413e-2 from the reference (19218 of 98304 values the same bits) and 2.398e-2 from the reference in f32, the reference's own noise floor (its rounding points against f32) 2.612e-2; the tower 1 ms, the reference 68 ms
+  the patch stage: 1.462e-3 (bound 1e-2)
+  layer 0 (convolution): 2.016e-3 (bound 2e-2)
+  layer 1 (convolution): 2.959e-3 (bound 2e-2)
+  layer 2 (attention): 5.650e-3 (bound 2e-2)
+  layer 3 (convolution): 5.587e-3 (bound 2e-2)
+  the projector: 5.208e-3 (bound 1e-2)
+/w/img/shapes-mid.png: 38 x 50 patches, 475 tokens; each stage on the engine's own input within its bound, the nearest 0.52 of it (the projector 5.208e-3 (bound 1e-2)); the whole tower 1.326e-2 from the reference (47188 of 243200 values the same bits) and 2.249e-2 from the reference in f32, the reference's own noise floor (its rounding points against f32) 2.281e-2; the tower 2 ms, the reference 183 ms
+PASS towercheck
+exit 0; seconds 1.1

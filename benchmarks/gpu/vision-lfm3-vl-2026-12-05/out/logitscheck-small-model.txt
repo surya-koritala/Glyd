@@ -1,0 +1,8 @@
+$ glyd-engine logitscheck lfm3-vl --fixtures /w/src/glyd-engine/tests/logits
+start 2026-12-05T12:27:14Z; containers: 2039dd40529b4c838d6070f713aa84cc_nvidiacuda1303develubuntu2404_d29c24 ; gpu: 755 MiB
+/w/tmp/glyd-logits-1-1796473635099510015/lfm3-vl: a random LFM3-VL model, 113 tensors, 37 MB
+images are off: /w/tmp/glyd-logits-1-1796473635099510015/lfm3-vl/preprocessor_config.json: missing, where the checkpoint has a vision tower
+PASS lfm3-vl              penguin   14 rows: bits-equal 0, KL mean 4.65e-6 max 7.16e-6, best token 4/4 with a lead, largest logit difference 0.0500  [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; a reference] (0.0 s to load, 0.1 s)
+1 comparisons in 0.4 s against /w/src/glyd-engine/tests/logits: 1 held to a reference, 0 pinned, 0 not held
+every comparison made is kept: a reference's bound, or a pin's bits unchanged (a pin does not show the logits are right)
+exit 0; seconds 0.9

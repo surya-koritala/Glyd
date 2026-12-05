@@ -200,7 +200,15 @@ fn tower_case(what: &str, dir: &Path, v: &VisionDesc, roles: &VisionRoles, image
     let tower = Tower::open(dir, v, roles, &dev)?;
     let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
     let reference = RefTower::load(v, roles, &|n| crate::runtime::reference::model::checkpoint_tensor(&ck, n))?;
-    let prep = Prep { min_pixels: 65536, max_pixels: 1 << 20, image_token: v.image_token, patch: v.patch, merge: v.merge, frames: v.frames };
+    let prep = Prep {
+        min_pixels: 65536,
+        max_pixels: 1 << 20,
+        image_token: v.image_token,
+        patch: v.patch,
+        merge: v.merge,
+        frames: v.frames,
+        place: crate::tools::IMAGE_PLACE,
+    };
     println!(
         "{what}: {} blocks of {} heads of {} ({}), {} neurons, a table of {} a side, rows of {}",
         v.blocks,

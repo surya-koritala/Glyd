@@ -43,6 +43,8 @@
 //!   glyd-engine visioncheck make|tower|logits|compare|sched ...   the vision tower kind on the executor (src/vision_check.rs): a random model of the release's shape with its tower, the
 //!                                                             tower against its CPU reference stage by stage, an image prompt's logits for the release's engine to be held to, prompts with
 //!                                                             images through the common scheduler against each alone
+//!   glyd-engine towercheck DIR IMAGE... [--pixels N] [--out D]   a vision tower of stages on the executor (src/tower_check.rs): each stage against its CPU reference on the engine's own
+//!                                                             input, the whole tower against the reference's; with --out, the image's patches and rows written
 //!   glyd-engine run MODEL [--prompt TEXT] [--no-think] [--context N] [--port N] [--host H] [--temp T]
 //!                                                             what `glyd run` starts: the model made ready on the first run (downloaded, packed for this GPU
 //!                                                             at its level), then a chat in the terminal, or one answer with --prompt
@@ -381,6 +383,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "qxtq" => glyd_engine::qx_trellis::cmd(a),
         "qxvision" => glyd_engine::vision::check(a),
         "visioncheck" => glyd_engine::vision_check::run(a),
+        "towercheck" => glyd_engine::tower_check::run(a),
         _ => err("usage: glyd-engine run|serve|doctor|login|supports|fetch|prepare, or a development command (see the top of src/devcmd.rs)"),
     }
 }

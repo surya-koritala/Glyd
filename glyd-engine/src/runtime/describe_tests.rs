@@ -3853,10 +3853,13 @@ fn lfm3_describes_its_three_sorts_of_layers() {
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
 }
 
-/// LFM3-VL's release (the recorded header, tests/fixtures/headers/LFM3-VL-2B.json) describes as its text model alone under the wrapper: the blocks an
-/// `lfm3` config of its own gives (24 layers of 2048: 13 gated short convolutions, 6 attentions over the whole context and 5 windowed to 256, the head
-/// the embedding), each tensor under `model.language_model.` at the header's shape. Left by name: the vision tower and its projector. A text model of
-/// another type is refused, and a wrapper's key nobody knows is named.
+/// LFM3-VL's release (the recorded header, tests/fixtures/headers/LFM3-VL-2B.json) describes as its text model under the wrapper and its vision tower:
+/// the blocks an `lfm3` config of its own gives (24 layers of 2048: 13 gated short convolutions, 6 attentions over the whole context and 5 windowed to
+/// 256, the head the embedding), each tensor under `model.language_model.` at the header's shape; the tower a `kinds::TowerDesc` of 14 layers over 1024
+/// (8 gated convolutions of 3 x 3 taps, 6 attentions of 16 heads to 8), patches of 16 x 16 pixels two frames deep in blocks of 2 x 2, a projector of
+/// 4096 neurons into the text's 2048, the image's rows at their places in the sequence. Every tensor of the release is read, each at the header's
+/// shape, and nothing is left by name. With no `vision_config` the text model alone is described and the tower left. A text model of another type is
+/// refused, a wrapper's key nobody knows is named, and so are a tower's layer of another sort and a projector of other blocks than the tower's.
 #[test]
 fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
     use super::kinds::{Body, Mixer};
@@ -3868,9 +3871,25 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
     assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::ShortConv(c)) if c.taps == 7 && !c.bias)), 13);
     assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.window.is_none())), 6);
     assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.window == Some(256))), 5);
-    assert!(d.desc.vision.is_none(), "it reads no image");
+    use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerMixer};
+    assert!(d.desc.vision.is_none() && d.unread.is_empty(), "the tower is one of stages, and nothing is left: {:?}", d.unread);
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!((t.hidden, t.patches, t.embed), (1024, Patches { channels: 3, patch: 16, frames: 2, merge: 2 }, PatchEmbed::LinearRms { eps: 1e-5 }));
+    let sorts: String = t.layers.iter().map(|l| if matches!(l.mixer, TowerMixer::GatedConv { kernel: 3 }) { 'c' } else { 'a' }).collect();
+    assert_eq!(sorts, "ccacacacacacac");
+    assert!(t.layers.iter().all(|l| l.inter == 2560 && l.eps == 1e-5));
+    assert!(t.layers.iter().any(|l| l.mixer == TowerMixer::Attention { heads: 16, kv_heads: 8, theta: 1e6 }));
+    assert_eq!(t.projector, Projector { norm_eps: 1e-6, hidden: 4096, act: Act::Gelu, out: 2048, bias: true });
+    assert_eq!(t.splice, Splice { image_token: 125_030, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence });
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(crate::tower::lower(t, d.vision.as_ref().unwrap()).unwrap().len(), 1 + 5 * 14 + 1);
+    // (with no vision_config: the text model alone, the tower and its projector left by name)
+    let mut bare = cfg.clone();
+    bare.as_object_mut().unwrap().remove("vision_config");
+    let b = describe(&bare).unwrap_or_else(|e| panic!("{}", e.msg));
     let left = ["model.vision_tower.", "model.multi_modal_projector."].map(String::from);
-    assert_eq!(d.unread.as_slice(), &left[..]);
+    assert!(b.tower.is_none() && b.vision.is_none());
+    assert_eq!((b.unread.as_slice(), b.names().len()), (&left[..], 286));
     assert_eq!((d.embed.as_str(), d.final_norm.as_str()), ("model.language_model.embed_tokens.weight", "model.language_model.embedding_norm.weight"));
     // (the text model's own config describes the same blocks: the wrapper changes the names and nothing else)
     let mut alone = cfg["text_config"].clone();
@@ -3881,7 +3900,7 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
     let (have, held, named) = (header_names(&h), header_tensors(&h), d.names());
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
     let parts = |p: &str| have.iter().filter(|n| n.starts_with(p)).count();
-    assert_eq!((named.len(), parts("model.vision_tower."), parts("model.multi_modal_projector."), have.len()), (286, 132, 6, 424));
+    assert_eq!((named.len(), parts("model.vision_tower."), parts("model.multi_modal_projector."), have.len()), (424, 132, 6, 424));
     assert_eq!(d.shapes.keys().cloned().collect::<BTreeSet<_>>(), named, "a shape for every tensor described");
     for (n, want) in &d.shapes {
         assert_eq!(&held[n].1, want, "{n}");
@@ -3893,6 +3912,9 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
     };
     assert!(refused(&|c| c["text_config"]["model_type"] = "lfm2".into()).contains("where its text_config is an lfm3 model"));
     assert!(refused(&|c| c["image_grid"] = 3.into()).contains("image_grid"));
+    assert!(refused(&|c| c["vision_config"]["layer_types"][0] = "sliding_attention".into()).contains("where a tower's layers are conv or full_attention"));
+    assert!(refused(&|c| c["downsample_factor"] = 3.into()).contains("where the tower's blocks are 2 patches a side"));
+    assert!(refused(&|c| c["vision_config"]["deepstack"] = 1.into()).contains("deepstack"));
 }
 
 /// A small config of the LFM layout: heads of 8 (4 over 2), a convolution of 3 taps, the layers' sorts as given, and `keys` over them.
