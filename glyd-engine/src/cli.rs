@@ -1478,7 +1478,7 @@ pub fn run(a: &Args) -> i32 {
 /// One answer on stdout (the thinking on stderr), and the exit status. `images`: the files of the prompt's images, in order, before its text (a model with a
 /// vision tower reads them: `vision::PREP`).
 fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>, ui: &RefCell<Ui>, images: &[String]) -> i32 {
-    let content = format!("{}{prompt}", crate::tools::IMAGE_PLACE.repeat(images.len()));
+    let content = format!("{}{prompt}", crate::tools::image_place().repeat(images.len()));
     let messages = vec![Message::new("user", &content)];
     let mut request = Request { params: defaults.clone(), thinking, ..Request::default() };
     request.params.seed = sampler::fresh_seed();

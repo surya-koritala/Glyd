@@ -1492,6 +1492,7 @@ __device__ __forceinline__ void next_pf(const NextPf& p, int b, int nb) {
 #include "cb2_prefill.cu"  // GLM-5.3-Flash's experts as codebook rows for the tokens of a prompt chunk (after moe_hb.cu: its tile helpers)
 #include "qwen4x.cu"  // Qwen3.8-Flash-Next's kernels (after qwen35.cu and glm.cu: they use their helpers)
 #include "vision.cu"  // its vision tower's (after the prompt attention's helpers)
+#include "tower.cu"  // a vision tower of described stages (after vision.cu, whose LayerNorm, bias and attention it runs too)
 #include "skinny.cu"  // the four-, five- and six-bit block layouts' products for a few rows (a decode step's and a verification's)
 #include "tp.cu"  // a model's layers across the GPUs of one machine: the gather of the slices of a product's rows
 #include "fold.cu"  // R17: the GPU library's kernels the engine runs from its own fatbin (gpu/glyd_gpu_kernels.h, the library's own source)

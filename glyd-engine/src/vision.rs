@@ -82,6 +82,9 @@ pub struct Prep {
     pub patch: usize,
     pub merge: usize,
     pub frames: usize,
+    /// The text an image part of a chat is written as before the template runs: the image token between its markers (`tools::IMAGE_PLACE`, Qwen's; a
+    /// tower of stages says its own, `kinds::Splice::place`).
+    pub place: &'static str,
 }
 
 /// An image as the tower reads it: its grid of patches (rows, columns: whole blocks), the patches (bf16 [rows cols, 3 x frames x patch x patch], in its blocks), the
@@ -110,26 +113,46 @@ impl Prep {
     /// The image bounds of the model in `dir` whose tower is `v` (preprocessor_config.json: its patches the tower's, its mean and deviation 0.5); `max_pixels`
     /// lowers the top bound (the processor's 16.8 M pixels are 16,384 tokens an image).
     pub fn load(dir: &Path, v: &VisionDesc, max_pixels: Option<usize>) -> Result<Prep> {
-        let p = dir.join("preprocessor_config.json");
-        let pc = match std::fs::read_to_string(&p) {
-            Ok(t) => json::parse(&t).map_err(|e| Error(format!("{}: {e}", p.display())))?,
-            Err(_) => return err(format!("{}: missing, where the checkpoint has a vision tower", p.display())),
+        let cut = crate::runtime::kinds::Patches { channels: v.channels, patch: v.patch, frames: v.frames, merge: v.merge };
+        Prep::load_cut(dir, &cut, v.image_token, crate::tools::IMAGE_PLACE, max_pixels)
+    }
+
+    /// `load` for a tower of stages: its patches' cut and its splice's token and place.
+    pub fn load_stages(dir: &Path, t: &crate::runtime::kinds::TowerDesc, max_pixels: Option<usize>) -> Result<Prep> {
+        Prep::load_cut(dir, &t.patches, t.splice.image_token, t.splice.place, max_pixels)
+    }
+
+    /// The image bounds of the model in `dir` whose tower cuts an image as `cut`: the image processor's settings (preprocessor_config.json, else
+    /// processor_config.json's `image_processor`: LFM3-VL's release has the one file), which must be the Qwen-VL processors' (the patches the tower's,
+    /// the mean and deviation 0.5, bicubic); `max_pixels` lowers the top bound.
+    fn load_cut(dir: &Path, cut: &crate::runtime::kinds::Patches, image_token: u32, place: &'static str, max_pixels: Option<usize>) -> Result<Prep> {
+        let (p, q) = (dir.join("preprocessor_config.json"), dir.join("processor_config.json"));
+        let (p, pc) = match (std::fs::read_to_string(&p), std::fs::read_to_string(&q)) {
+            (Ok(t), _) => (p.clone(), json::parse(&t).map_err(|e| Error(format!("{}: {e}", p.display())))?),
+            (Err(_), Ok(t)) => {
+                let all = json::parse(&t).map_err(|e| Error(format!("{}: {e}", q.display())))?;
+                match all.get("image_processor") {
+                    Some(ip @ Value::Object(_)) => (q, ip.clone()),
+                    _ => return err(format!("{}: no image_processor, where the checkpoint has a vision tower", q.display())),
+                }
+            }
+            (Err(_), Err(_)) => return err(format!("{}: missing, where the checkpoint has a vision tower", p.display())),
         };
         let num = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
         let size = |k: &str| pc.get("size").and_then(|s| s.get(k)).and_then(Value::as_u64).map(|x| x as usize);
-        if num("patch_size") != Some(v.patch)
-            || num("merge_size") != Some(v.merge)
-            || num("temporal_patch_size").is_some_and(|t| t != v.frames)
-            || v.channels != 3
+        if num("patch_size") != Some(cut.patch)
+            || num("merge_size") != Some(cut.merge)
+            || num("temporal_patch_size").is_some_and(|t| t != cut.frames)
+            || cut.channels != 3
         {
             return err(format!(
                 "{}: patches other than the tower's ({} x {} in blocks of {} x {}, {} frames, RGB): not supported",
                 p.display(),
-                v.patch,
-                v.patch,
-                v.merge,
-                v.merge,
-                v.frames
+                cut.patch,
+                cut.patch,
+                cut.merge,
+                cut.merge,
+                cut.frames
             ));
         }
         let halves = |k: &str| {
@@ -140,9 +163,15 @@ impl Prep {
         if !halves("image_mean") || !halves("image_std") {
             return err(format!("{}: a mean or deviation other than 0.5: not supported", p.display()));
         }
+        // (the resize is bicubic, PIL's 3, where the file says one; a rescale other than 1 / 255 is not the normalization here)
+        if num("resample").is_some_and(|r| r != 3)
+            || ["do_resize", "do_rescale", "do_normalize"].iter().any(|k| pc.get(k).and_then(Value::as_bool) == Some(false))
+        {
+            return err(format!("{}: a resize that is not bicubic, or a step of the processor turned off: not supported", p.display()));
+        }
         let (lo, hi) = (size("shortest_edge").unwrap_or(65536), size("longest_edge").unwrap_or(16_777_216));
         let hi = max_pixels.map_or(hi, |m| m.min(hi)).max(lo);
-        Ok(Prep { min_pixels: lo, max_pixels: hi, image_token: v.image_token, patch: v.patch, merge: v.merge, frames: v.frames })
+        Ok(Prep { min_pixels: lo, max_pixels: hi, image_token, patch: cut.patch, merge: cut.merge, frames: cut.frames, place })
     }
 
     /// An image's bytes as the tower reads them: decoded, resized, normalized, cut into patches.
@@ -1115,6 +1144,56 @@ mod tests {
         assert_eq!(base64("aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
         assert_eq!(base64("aGVs\nbG8").unwrap(), b"hello");
         assert!(base64("a*b").is_err());
+    }
+
+    /// A tower of stages reads the image processor's settings where a release has them: preprocessor_config.json, else processor_config.json's
+    /// `image_processor` (LFM3-VL's one file); the top bound lowered to the pixels asked; the tower's token and place. Patches other than the tower's,
+    /// another mean, another resize or no file at all are refused in words.
+    #[test]
+    fn a_tower_of_stages_reads_the_processors_settings() {
+        use crate::runtime::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc};
+        let t = TowerDesc {
+            patches: Patches { channels: 3, patch: 16, frames: 2, merge: 2 },
+            hidden: 128,
+            embed: PatchEmbed::LinearRms { eps: 1e-5 },
+            layers: Vec::new(),
+            projector: Projector { norm_eps: 1e-6, hidden: 256, act: Act::Gelu, out: 512, bias: true },
+            splice: Splice { image_token: 7, place: "<s><i><e>", positions: ImagePositions::Sequence },
+        };
+        let dir = std::env::temp_dir().join(format!("glyd-prep-stages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Prep::load_stages(&dir, &t, None).unwrap_err().msg.contains("missing, where the checkpoint has a vision tower"));
+        let ip = |more: &str| {
+            format!(
+                r#"{{"image_processor": {{"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "merge_size": 2, "patch_size": 16, "resample": 3,
+                "temporal_patch_size": 2, "do_resize": true, "size": {{"longest_edge": 16777216, "shortest_edge": 65536}}{more}}}, "processor_class": "X"}}"#
+            )
+        };
+        let write = |text: &str| std::fs::write(dir.join("processor_config.json"), text).unwrap();
+        write(&ip(""));
+        let p = Prep::load_stages(&dir, &t, Some(1 << 20)).unwrap();
+        assert_eq!((p.min_pixels, p.max_pixels, p.image_token, p.place, p.patch, p.merge, p.frames), (65536, 1 << 20, 7, "<s><i><e>", 16, 2, 2));
+        assert_eq!(Prep::load_stages(&dir, &t, None).unwrap().max_pixels, 16_777_216);
+        for (edit, word) in [
+            (ip("").replace(r#""patch_size": 16"#, r#""patch_size": 14"#), "patches other than the tower's"),
+            (ip("").replace("[0.5, 0.5, 0.5], \"image_std\"", "[0.48, 0.45, 0.4], \"image_std\""), "a mean or deviation other than 0.5"),
+            (ip("").replace(r#""resample": 3"#, r#""resample": 2"#), "a resize that is not bicubic"),
+            (ip(r#", "do_normalize": false"#), "a step of the processor turned off"),
+            (r#"{"processor_class": "X"}"#.to_string(), "no image_processor"),
+        ] {
+            write(&edit);
+            let e = Prep::load_stages(&dir, &t, None).unwrap_err().msg;
+            assert!(e.contains(word), "{word}: {e}");
+        }
+        // (preprocessor_config.json where a release has it is the one read)
+        write(r#"{"processor_class": "X"}"#);
+        std::fs::write(
+            dir.join("preprocessor_config.json"),
+            r#"{"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "merge_size": 2, "patch_size": 16, "size": {"shortest_edge": 4096}}"#,
+        )
+        .unwrap();
+        assert_eq!(Prep::load_stages(&dir, &t, Some(1 << 16)).unwrap().min_pixels, 4096);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

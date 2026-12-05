@@ -1,0 +1,5 @@
+== CUDA ==
+tr: misaligned [:upper:] and/or [:lower:] construct
+   https://docs.nvidia.com/datacenter/cloud-native/ .
+transformers 5.18.0 Qwen2VLImageProcessor: grid [1, 24, 32], pixel_values [768, 1536]; the engine's grid [1, 24, 32], 1179648 values
+largest difference 0.001930 (a pixel level is 0.007843); values the same as the reference rounded to bf16: 1179648 of 1179648 (100.000%); values a level or more apart: 0, two or more: 0

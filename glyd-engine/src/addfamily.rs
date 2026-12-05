@@ -73,8 +73,10 @@ fn digest(s: &str) -> String {
 fn digests(d: &crate::runtime::describe::Described) -> (String, String) {
     // (looped depth is said where a description has it: the others' digests are of the text they were)
     let looped = d.looped.map_or(String::new(), |l| format!(" {l:?}"));
+    // (and a tower of stages with its roles, likewise)
+    let tower = d.tower.as_ref().map_or(String::new(), |t| format!(" {t:?} {:?}", d.vision.as_ref().map(|v| (&v.own, &v.blocks))));
     (
-        digest(&format!("{:?} {}{looped}", d.desc, d.mtp_layers)),
+        digest(&format!("{:?} {}{looped}{tower}", d.desc, d.mtp_layers)),
         digest(&format!("{:?}", (&d.embed, &d.final_norm, &d.head, &d.blocks, &d.extra, &d.scales, &d.shapes))),
     )
 }

@@ -1,0 +1,17 @@
+# llama.cpp (A) against Glyd at penguin (B)
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	0	NO at 0	160	160	79	80	80/80	0.43622984434080436	28	0.6514338850975037	0.625	-0.9440743327140808	-1.5751473559647593
+image-count	0	NO at 0	160	160	61	62	62/62	0.26419092171089886	35	2.570642665028572	2.625	-0.0737188309431076	-2.6949528468883095
+text-only	0	NO at 0	160	160	86	87	87/87	0.19498836332905256	66	0.6010514497756958	0.625	-1.1084612607955933	-0.49700749659310617
+
+# llama.cpp (A) against Glyd at kestrel (B)
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	0	NO at 0	160	160	79	80	80/80	0.7510785535212392	31	0.6514338850975037	0.625	-0.9440743327140808	-1.6049018683850456
+image-count	0	NO at 0	160	160	60	61	61/61	1.2358084797278082	35	0.19490426778793335	0.625	-0.6796166300773621	-2.8636200549533086
+text-only	0	NO at 0	160	160	25	26	25/26	0.5704762510982917	22	0.056140899658203125	0	-1.3698978424072266	-1.3682711619387646
+
+# Glyd at penguin (A) against Glyd at kestrel (B)
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	222	yes	160	160	89	90	90/90	0.7749645520701343	42	2.25	2	-2.3517559837335646	-0.12805239540777436
+image-count	220	yes	160	160	60	61	61/61	1.499999401438707	35	0.125	0.625	-0.7116962534673981	-2.8636200549533086
+text-only	26	yes	160	160	25	26	25/26	0.5003936583484965	22	0.125	0	-1.4061941975212982	-1.3682711619387646
