@@ -1660,6 +1660,38 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A save keeps a vision tower of stages: the lossless plan of LFM3-VL's small model copies each of the tower's and the projector's tensors as it
+    /// is, and a level's walk holds them among the model's own tensors kept, in bf16, each once; LFM3's, which has no tower, names none.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_save_keeps_a_tower_of_stages() {
+        let root = std::env::temp_dir().join(format!("glyd-pack-tower-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (case, tower) in [("lfm3-vl", 43), ("lfm3", 0)] {
+            let src = root.join(case);
+            crate::logits::random_model(case, &src).unwrap();
+            let c = ModelConfig::load(&src).unwrap();
+            let plan = plain_level_plan(&src, Layout::Tiered, Some(&c), None).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let copies = |p: &str| plan.matches(&format!("{{\"copy\": \"{p}")).count();
+            assert_eq!(copies("model.vision_tower.") + copies("model.multi_modal_projector."), tower, "{case}");
+            let (d, _) = crate::runtime::describe::describe_dir_of(&src, &c).unwrap();
+            let groups = walk(&d, c.layers().unwrap(), &|n: &str| d.shapes.get(n).cloned(), false, &|_, _| false).unwrap();
+            let kept: Vec<&Tensor35> =
+                groups.last().unwrap().kept.iter().filter(|t| t.name.contains("vision_tower.") || t.name.contains("multi_modal_projector.")).collect();
+            assert_eq!(kept.len(), tower, "{case}");
+            assert!(kept.iter().all(|t| t.dtype == "BF16"), "{case}");
+            assert!(groups[..groups.len() - 1].iter().all(|g| g.kept.iter().all(|t| !t.name.contains("vision_tower."))), "{case}");
+            if tower > 0 {
+                assert!(
+                    plan.contains("{\"copy\": \"model.vision_tower.patchifier.weight\"}")
+                        && plan.contains("{\"copy\": \"model.multi_modal_projector.linear_2.bias\"}")
+                );
+                assert_eq!(d.vision.as_ref().map(|v| v.own.len() + v.blocks.iter().map(Vec::len).sum::<usize>()), Some(tower));
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// The lossless saves no level's plan covers (`plain_plan`, from the description) are the files the frozen writer made of the architectures it lists
     /// (glyd-gpu's `save::save`, the Python package's saves), byte for byte: the plain dense kind's random model in the 12-bit and the compact layouts, and
     /// Granite's (a family of the described layers' row, whose penguin is not a glyd-v7 save) in those and the tiered one.
