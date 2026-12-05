@@ -1,0 +1,16 @@
+0.03.038.552 I srv    load_model: loaded multimodal model, '/w/gguf/mmproj-LFM3-VL-2B-BF16.gguf'
+0.04.375.505 I slot print_timing: id  0 | task 0 | prompt eval time =     166.29 ms /   222 tokens (    0.75 ms per token,  1335.05 tokens per second)
+0.04.375.508 I slot print_timing: id  0 | task 0 |        eval time =    1095.20 ms /   160 tokens (    6.89 ms per token,   145.18 tokens per second)
+0.04.375.508 I slot print_timing: id  0 | task 0 |       total time =    1261.49 ms /   382 tokens
+0.04.375.513 I slot print_timing: id  0 | task 0 |    graphs reused =        158
+0.04.375.518 I slot print_timing: id  0 | task 0 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.05.570.071 I slot print_timing: id  0 | task 164 | prompt eval time =      44.09 ms /   220 tokens (    0.20 ms per token,  4989.23 tokens per second)
+0.05.570.074 I slot print_timing: id  0 | task 164 |        eval time =    1092.18 ms /   160 tokens (    6.87 ms per token,   145.58 tokens per second)
+0.05.570.075 I slot print_timing: id  0 | task 164 |       total time =    1136.27 ms /   380 tokens
+0.05.570.075 I slot print_timing: id  0 | task 164 |    graphs reused =        315
+0.05.570.076 I slot print_timing: id  0 | task 164 |   graph reallocs =          0    /     0        (same size) / (changed size)
+0.06.725.225 I slot print_timing: id  0 | task 328 | prompt eval time =      20.97 ms /    26 tokens (    0.81 ms per token,  1240.10 tokens per second)
+0.06.725.235 I slot print_timing: id  0 | task 328 |        eval time =    1087.17 ms /   160 tokens (    6.84 ms per token,   146.25 tokens per second)
+0.06.725.236 I slot print_timing: id  0 | task 328 |       total time =    1108.14 ms /   186 tokens
+0.06.725.237 I slot print_timing: id  0 | task 328 |    graphs reused =        473
+0.06.725.238 I slot print_timing: id  0 | task 328 |   graph reallocs =          0    /     0        (same size) / (changed size)

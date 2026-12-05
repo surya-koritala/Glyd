@@ -1,0 +1,6 @@
+shapes-large: transformers 5.18.0 Qwen2VLImageProcessor: grid [1, 54, 72], pixel_values [3888, 1536]; the engine's grid [1, 54, 72], 5971968 values
+shapes-large: largest difference 0.001930 (a pixel level is 0.007843); values the same as the reference rounded to bf16: 5971968 of 5971968 (100.000%); values a level or more apart: 0, two or more: 0
+shapes-photo: transformers 5.18.0 Qwen2VLImageProcessor: grid [1, 54, 72], pixel_values [3888, 1536]; the engine's grid [1, 54, 72], 5971968 values
+shapes-photo: largest difference 0.001930 (a pixel level is 0.007843); values the same as the reference rounded to bf16: 5971968 of 5971968 (100.000%); values a level or more apart: 0, two or more: 0
+shapes-mid: transformers 5.18.0 Qwen2VLImageProcessor: grid [1, 38, 50], pixel_values [1900, 1536]; the engine's grid [1, 38, 50], 2918400 values
+shapes-mid: largest difference 0.001930 (a pixel level is 0.007843); values the same as the reference rounded to bf16: 2918400 of 2918400 (100.000%); values a level or more apart: 0, two or more: 0

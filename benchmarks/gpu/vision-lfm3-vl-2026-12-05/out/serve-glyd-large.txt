@@ -1,0 +1,10 @@
+Plan: penguin level, 4096 tokens of context: 2.5 GiB of weights on the GPU, 0.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 4.6 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.4 GiB free.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 1s: LFM3-VL-2B on the NVIDIA GeForce RTX 4080 SUPER, 2.2 GiB of weights loaded (the plan counted 2.5 GiB), 4096 tokens of context.
+an image of 54 x 72 patches, 972 tokens: the vision tower 53 ms
+an image of 54 x 72 patches, 972 tokens: the vision tower 51 ms
+Plan: penguin level, 4096 tokens of context: 2.5 GiB of weights on the GPU, 0.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 4.6 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.5 GiB free.
+images: up to 16777216 pixels each (16384 tokens)
+Ready in 1s: LFM3-VL-2B on the NVIDIA GeForce RTX 4080 SUPER, 2.2 GiB of weights loaded (the plan counted 2.5 GiB), 4096 tokens of context.
+an image of 70 x 94 patches, 1645 tokens: the vision tower 83 ms
+an image of 70 x 94 patches, 1645 tokens: the vision tower 82 ms

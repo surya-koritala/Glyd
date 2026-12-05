@@ -1,0 +1,24 @@
+# the repetition penalty off in both engines (repetition_penalty 1.0; llama.cpp --repeat-penalty 1.0 and repeat_penalty 1.0)
+# llama.cpp (A) against Glyd at penguin (B)
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	0	NO at 0	160	160	none	160	160/160	0.43622984434080436	28	-	-	-	-
+image-count	0	NO at 0	160	160	138	139	138/139	0.4758964579793563	84	0.08372688293457031	0	-0.7749659419059753	-0.7319775421318617
+text-only	0	NO at 0	160	160	none	160	160/160	0.20836461988292854	67	-	-	-	-
+
+# llama.cpp (A) against Glyd at kestrel (B)
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	0	NO at 0	160	160	none	160	160/160	1.5967184349024635	95	-	-	-	-
+image-count	0	NO at 0	160	160	155	156	155/156	1.2358084797278082	35	0.08468544483184814	0.125	-1.1884435415267944	-1.2237906605275306
+text-only	0	NO at 0	160	160	25	26	25/26	0.5704762510982917	22	0.056140899658203125	0	-1.3698978424072266	-1.3682711619387646
+
+# Glyd at penguin (A) against Glyd at kestrel (B)
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	222	yes	160	160	none	160	160/160	1.7499939856166513	95	-	-	-	-
+image-count	220	yes	160	160	138	139	138/139	1.499999401438707	35	0	0.625	-0.7319775421318617	-1.0849085321197371
+text-only	26	yes	160	160	25	26	25/26	0.5003936583484965	22	0.125	0	-1.4061941975212982	-1.3682711619387646
+
+# the large JPEG, --image-pixels 16777216: llama.cpp (A) against Glyd at penguin (B)
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	0	NO at 0	104	104	none	104	104/104	0.7865753193782581	93	-	-	-	-
+image-count	0	NO at 0	160	160	none	160	160/160	0.3317896419443578	76	-	-	-	-
+text-only	0	NO at 0	160	160	none	160	160/160	0.20836461988292854	67	-	-	-	-

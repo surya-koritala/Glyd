@@ -1,0 +1,10 @@
+serve-glyd-penguin.log:Plan: penguin level, 4096 tokens of context: 2.5 GiB of weights on the GPU, 0.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 4.6 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.5 GiB free.
+serve-glyd-penguin.log:images: up to 1048576 pixels each (1024 tokens)
+serve-glyd-penguin.log:Ready in 1s: LFM3-VL-2B on the NVIDIA GeForce RTX 4080 SUPER, 2.2 GiB of weights loaded (the plan counted 2.5 GiB), 4096 tokens of context.
+serve-glyd-penguin.log:an image of 24 x 32 patches, 192 tokens: the vision tower 27 ms
+serve-glyd-penguin.log:an image of 24 x 32 patches, 192 tokens: the vision tower 26 ms
+serve-glyd-kestrel.log:Plan: kestrel level, 4096 tokens of context: 1.7 GiB of weights on the GPU, 0.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 3.7 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free.
+serve-glyd-kestrel.log:images: up to 1048576 pixels each (1024 tokens)
+serve-glyd-kestrel.log:Ready in 7s: LFM3-VL-2B on the NVIDIA GeForce RTX 4080 SUPER, 1.3 GiB of weights loaded (the plan counted 1.7 GiB), 4096 tokens of context.
+serve-glyd-kestrel.log:an image of 24 x 32 patches, 192 tokens: the vision tower 27 ms
+serve-glyd-kestrel.log:an image of 24 x 32 patches, 192 tokens: the vision tower 25 ms
