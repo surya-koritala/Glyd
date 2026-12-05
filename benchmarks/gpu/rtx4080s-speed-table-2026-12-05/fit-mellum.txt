@@ -1,0 +1,80 @@
+$ glyd-engine fit JetBrains/Mellum2.1-12B-A2.5B-Instruct --ctx 8192 --users 1
+JetBrains/Mellum2.1-12B-A2.5B-Instruct: MellumForCausalLM (MoE, 12.1B parameters, 2.4B active; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (6.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~242 tokens/s (216-262) · prompts ~16853 tokens/s
+  kestrel level, 8192 tokens of context: 9.2 GiB of weights on the GPU, 0.2 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 11.5 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: measured: the runs on this GPU (p10-p90 of their error -1% to +6%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  penguin        0.0 GiB  does not fit: Mellum2.1-12B-A2.5B-Instruct at the penguin level takes about 17.5 GiB of GPU memory at 8192 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.0 GiB free
+  kestrel        9.2 GiB     8192 ctx  ~ 242 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  linnet         7.8 GiB     8192 ctx  ~ 267 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           6.4 GiB     8192 ctx  ~ 298 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 9.2 GiB left in the page cache.
+The ladder, from penguin at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 8192 tokens, with
+  1. shorter context: 8192 tokens where 32768 were wanted (no change in speed)
+  2. lower level: kestrel where penguin does not load (no level was named: the first that loads, smaller weights, not lossless) (about 41% faster): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0
+$ glyd-engine fit JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel --ctx 8192 --users 1
+JetBrains/Mellum2.1-12B-A2.5B-Instruct: MellumForCausalLM (MoE, 12.1B parameters, 2.4B active; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (6.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~242 tokens/s (216-262) · prompts ~16853 tokens/s
+  kestrel level, 8192 tokens of context: 9.2 GiB of weights on the GPU, 0.2 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 11.5 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: measured: the runs on this GPU (p10-p90 of their error -1% to +6%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  kestrel        9.2 GiB     8192 ctx  ~ 242 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 9.2 GiB left in the page cache.
+The ladder, from kestrel at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 8192 tokens, with
+  1. shorter context: 8192 tokens where 32768 were wanted (no change in speed)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  kestrel      not measured
+exit 0
+$ glyd-engine fit JetBrains/Mellum2.1-12B-A2.5B-Instruct --ctx 8192 --users 16
+JetBrains/Mellum2.1-12B-A2.5B-Instruct: MellumForCausalLM (MoE, 12.1B parameters, 2.4B active; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (6.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~242 tokens/s (216-262) · prompts ~16853 tokens/s
+  kestrel level, 8192 tokens of context for each of 16 users: 9.2 GiB of weights on the GPU, 3.7 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: measured: the runs on this GPU (p10-p90 of their error -1% to +6%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  penguin        0.0 GiB  does not fit: Mellum2.1-12B-A2.5B-Instruct at the penguin level takes about 17.5 GiB of GPU memory at 8192 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.0 GiB free
+  kestrel        9.2 GiB     8192 ctx  ~ 242 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  linnet         7.8 GiB     8192 ctx  ~ 267 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           6.4 GiB     8192 ctx  ~ 298 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 9.2 GiB left in the page cache.
+The ladder, from penguin at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 8192 tokens, with
+  1. shorter context: 8192 tokens where 32768 were wanted (no change in speed)
+  2. lower level: kestrel where penguin does not load (no level was named: the first that loads, smaller weights, not lossless) (about 41% faster): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0
+$ glyd-engine fit JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel --ctx 8192 --users 16
+JetBrains/Mellum2.1-12B-A2.5B-Instruct: MellumForCausalLM (MoE, 12.1B parameters, 2.4B active; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (684 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (6.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~242 tokens/s (216-262) · prompts ~16853 tokens/s
+  kestrel level, 8192 tokens of context for each of 16 users: 9.2 GiB of weights on the GPU, 3.7 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: measured: the runs on this GPU (p10-p90 of their error -1% to +6%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  kestrel        9.2 GiB     8192 ctx  ~ 242 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 9.2 GiB left in the page cache.
+The ladder, from kestrel at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 8192 tokens, with
+  1. shorter context: 8192 tokens where 32768 were wanted (no change in speed)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  kestrel      not measured
+exit 0

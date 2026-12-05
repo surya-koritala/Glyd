@@ -1,0 +1,246 @@
+== lfm-glyd-kestrel-load1 glyd LiquidAI/LFM3-1.7B:kestrel users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 818 MiB, 99 % load 5.34 8.19 7.12 2026-12-05T20:21:51Z
+2c803f631adee6723ce99d5d3cd06986f102f35d221c5eba6c71b65649c95574
+seconds from the start of the container: to the first answer of /v1/models 1.3, to the end of a first request of one token 1.4 (http 200)
+served as: LiquidAI/LFM3-1.7B:kestrel
+gpu with the model loaded: 2708 MiB
+after the stop: containers [] gpu 565 MiB, 78 % load 5.34 8.19 7.12 2026-12-05T20:21:53Z
+== end
+== lfm-glyd-kestrel-load2 glyd LiquidAI/LFM3-1.7B:kestrel users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 565 MiB, 28 % load 5.34 8.19 7.12 2026-12-05T20:21:53Z
+eda99493c73b8ad509f50b0c6af4f8a3fc1f0cfc63a93ed5963387b63d77d0b5
+seconds from the start of the container: to the first answer of /v1/models 1.3, to the end of a first request of one token 1.4 (http 200)
+served as: LiquidAI/LFM3-1.7B:kestrel
+gpu with the model loaded: 2708 MiB
+after the stop: containers [] gpu 565 MiB, 0 % load 5.34 8.19 7.12 2026-12-05T20:21:55Z
+== end
+== lfm-glyd-kestrel-load3 glyd LiquidAI/LFM3-1.7B:kestrel users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 565 MiB, 0 % load 5.34 8.19 7.12 2026-12-05T20:21:55Z
+bb4d17f2de99c1e92f3f13dd84c1f55bbafaac0f78a5f63b2d4e602b020c5f0d
+seconds from the start of the container: to the first answer of /v1/models 1.3, to the end of a first request of one token 1.3 (http 200)
+served as: LiquidAI/LFM3-1.7B:kestrel
+gpu with the model loaded: 2708 MiB
+after the stop: containers [] gpu 565 MiB, 0 % load 5.15 8.11 7.10 2026-12-05T20:21:57Z
+== end
+== lfm-glyd-kestrel-u1 glyd LiquidAI/LFM3-1.7B:kestrel users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 818 MiB, 0 % load 5.56 8.55 7.19 2026-12-05T20:21:18Z
+6f11a8366ba47ebcb9e3bc8b89f41db066d5d210f6b44fec48ba3d8fe2c2e975
+seconds from the start of the container: to the first answer of /v1/models 7.7, to the end of a first request of one token 7.8 (http 200)
+served as: LiquidAI/LFM3-1.7B:kestrel
+gpu with the model loaded: 2961 MiB
+before the requests: containers [speedtab-serve ] gpu 2961 MiB, 96 % load 6.05 8.56 7.21 2026-12-05T20:21:25Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 2961 MiB, 78 % load 5.88 8.48 7.19 2026-12-05T20:21:34Z
+gpu, the most seen during the requests: 2961 MiB
+after the stop: containers [] gpu 818 MiB, 11 % load 5.88 8.48 7.19 2026-12-05T20:21:35Z
+== end
+== lfm-glyd-kestrel-u16 glyd LiquidAI/LFM3-1.7B:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 818 MiB, 0 % load 5.67 8.35 7.16 2026-12-05T20:21:43Z
+c24706726fafe0d4fb715dd3d06152b52b174f96752df2981bc7c24c020b8548
+seconds from the start of the container: to the first answer of /v1/models 1.3, to the end of a first request of one token 1.4 (http 200)
+served as: LiquidAI/LFM3-1.7B:kestrel
+gpu with the model loaded: 4813 MiB
+before the requests: containers [speedtab-serve ] gpu 4813 MiB, 0 % load 5.67 8.35 7.16 2026-12-05T20:21:44Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 4813 MiB, 99 % load 5.34 8.19 7.12 2026-12-05T20:21:51Z
+gpu, the most seen during the requests: 4813 MiB
+after the stop: containers [] gpu 818 MiB, 99 % load 5.34 8.19 7.12 2026-12-05T20:21:51Z
+== end
+== lfm-glyd-kestrel-u4 glyd LiquidAI/LFM3-1.7B:kestrel users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 818 MiB, 11 % load 5.88 8.48 7.19 2026-12-05T20:21:35Z
+f5a059a33d788d9178539eede82d98ed8043107dedb45bcc921d469a8d96bc87
+seconds from the start of the container: to the first answer of /v1/models 1.3, to the end of a first request of one token 1.3 (http 200)
+served as: LiquidAI/LFM3-1.7B:kestrel
+gpu with the model loaded: 3331 MiB
+before the requests: containers [speedtab-serve ] gpu 3331 MiB, 3 % load 5.81 8.43 7.18 2026-12-05T20:21:36Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 3331 MiB, 99 % load 5.67 8.35 7.16 2026-12-05T20:21:42Z
+gpu, the most seen during the requests: 3331 MiB
+after the stop: containers [] gpu 818 MiB, 0 % load 5.67 8.35 7.16 2026-12-05T20:21:42Z
+== end
+== lfm-glyd-penguin-load1 glyd LiquidAI/LFM3-1.7B:penguin users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 818 MiB, 0 % load 5.84 8.70 7.23 2026-12-05T20:21:10Z
+18714b46b5594789aa3d5bb277aaf23f47cf71aee7cb85637f1822d6e1299bb4
+seconds from the start of the container: to the first answer of /v1/models 1.9, to the end of a first request of one token 1.9 (http 200)
+served as: LiquidAI/LFM3-1.7B:penguin
+gpu with the model loaded: 3851 MiB
+after the stop: containers [] gpu 818 MiB, 0 % load 5.69 8.62 7.21 2026-12-05T20:21:12Z
+== end
+== lfm-glyd-penguin-load2 glyd LiquidAI/LFM3-1.7B:penguin users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 818 MiB, 0 % load 5.69 8.62 7.21 2026-12-05T20:21:12Z
+e42d1582f3ce59ab62a4171e0bc27d2f2c2e08d36b474d6fbf698abfaa0a8c12
+seconds from the start of the container: to the first answer of /v1/models 1.9, to the end of a first request of one token 2.0 (http 200)
+served as: LiquidAI/LFM3-1.7B:penguin
+gpu with the model loaded: 3851 MiB
+after the stop: containers [] gpu 818 MiB, 0 % load 5.69 8.62 7.21 2026-12-05T20:21:15Z
+== end
+== lfm-glyd-penguin-load3 glyd LiquidAI/LFM3-1.7B:penguin users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 818 MiB, 0 % load 5.69 8.62 7.21 2026-12-05T20:21:15Z
+b104896f262b90c64766b524ccba8a25d9750217e81dfe2ab4947a9e24593caf
+seconds from the start of the container: to the first answer of /v1/models 1.9, to the end of a first request of one token 2.0 (http 200)
+served as: LiquidAI/LFM3-1.7B:penguin
+gpu with the model loaded: 3851 MiB
+after the stop: containers [] gpu 818 MiB, 0 % load 5.56 8.55 7.19 2026-12-05T20:21:17Z
+== end
+== lfm-glyd-penguin-u1 glyd LiquidAI/LFM3-1.7B:penguin users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 818 MiB, 8 % load 5.85 9.05 7.27 2026-12-05T20:20:30Z
+23486df189bacdefe18b1e1d74e70b9182e8bf433fee43b9e1b158643a9da7ed
+seconds from the start of the container: to the first answer of /v1/models 4.9, to the end of a first request of one token 4.9 (http 200)
+served as: LiquidAI/LFM3-1.7B:penguin
+gpu with the model loaded: 3851 MiB
+before the requests: containers [speedtab-serve ] gpu 3851 MiB, 0 % load 6.98 9.24 7.34 2026-12-05T20:20:35Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 3851 MiB, 76 % load 6.46 9.01 7.29 2026-12-05T20:20:46Z
+gpu, the most seen during the requests: 3851 MiB
+after the stop: containers [] gpu 818 MiB, 0 % load 6.46 9.01 7.29 2026-12-05T20:20:46Z
+== end
+== lfm-glyd-penguin-u16 glyd LiquidAI/LFM3-1.7B:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 818 MiB, 46 % load 6.08 8.85 7.26 2026-12-05T20:20:57Z
+9cf6d170a4d2b311149f1d6598918c4640991eea5cf33215b4367a9bc440b848
+seconds from the start of the container: to the first answer of /v1/models 2.0, to the end of a first request of one token 2.0 (http 200)
+served as: LiquidAI/LFM3-1.7B:penguin
+gpu with the model loaded: 5699 MiB
+before the requests: containers [speedtab-serve ] gpu 5699 MiB, 90 % load 6.08 8.85 7.26 2026-12-05T20:20:59Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 5699 MiB, 99 % load 5.84 8.70 7.23 2026-12-05T20:21:09Z
+gpu, the most seen during the requests: 5699 MiB
+after the stop: containers [] gpu 818 MiB, 0 % load 5.84 8.70 7.23 2026-12-05T20:21:10Z
+== end
+== lfm-glyd-penguin-u4 glyd LiquidAI/LFM3-1.7B:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 818 MiB, 0 % load 6.46 9.01 7.29 2026-12-05T20:20:46Z
+d1b88f4f8829063d465cee9fae8b093faa0f770adb116fb2181f2c19a3d83906
+seconds from the start of the container: to the first answer of /v1/models 1.9, to the end of a first request of one token 1.9 (http 200)
+served as: LiquidAI/LFM3-1.7B:penguin
+gpu with the model loaded: 4217 MiB
+before the requests: containers [speedtab-serve ] gpu 4217 MiB, 0 % load 6.46 9.01 7.29 2026-12-05T20:20:48Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 4217 MiB, 99 % load 6.08 8.85 7.26 2026-12-05T20:20:57Z
+gpu, the most seen during the requests: 4217 MiB
+after the stop: containers [] gpu 818 MiB, 46 % load 6.08 8.85 7.26 2026-12-05T20:20:57Z
+== end
+== lfm-llama-bf16-load1 llama /w/gguf/LFM3-1.7B-BF16.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 305 MiB, 46 % load 3.80 7.24 6.86 2026-12-05T20:22:52Z
+824237d3fbea0967a8541b5714a208abd71e833b96e6fe4f53759aaf1146667e
+seconds from the start of the container: to the first answer of /v1/models 1.1, to the end of a first request of one token 1.2 (http 200)
+served as: /w/gguf/LFM3-1.7B-BF16.gguf
+gpu with the model loaded: 4089 MiB
+after the stop: containers [] gpu 305 MiB, 2 % load 3.80 7.24 6.86 2026-12-05T20:22:54Z
+== end
+== lfm-llama-bf16-load2 llama /w/gguf/LFM3-1.7B-BF16.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 305 MiB, 2 % load 3.80 7.24 6.86 2026-12-05T20:22:54Z
+148acdfd6fdbc0b43e19519a1b4d28ff433bf3f1e0bd197f59157c7465f2bd33
+seconds from the start of the container: to the first answer of /v1/models 1.1, to the end of a first request of one token 1.2 (http 200)
+served as: /w/gguf/LFM3-1.7B-BF16.gguf
+gpu with the model loaded: 4089 MiB
+after the stop: containers [] gpu 305 MiB, 27 % load 3.80 7.24 6.86 2026-12-05T20:22:55Z
+== end
+== lfm-llama-bf16-load3 llama /w/gguf/LFM3-1.7B-BF16.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 305 MiB, 0 % load 3.73 7.17 6.84 2026-12-05T20:22:55Z
+e6f4b14abf8102e8fd3eb59426ccefa5eddbbbb5b0133ab9d83d6f2647c4c7b9
+seconds from the start of the container: to the first answer of /v1/models 1.1, to the end of a first request of one token 1.2 (http 200)
+served as: /w/gguf/LFM3-1.7B-BF16.gguf
+gpu with the model loaded: 4089 MiB
+after the stop: containers [] gpu 305 MiB, 5 % load 3.73 7.17 6.84 2026-12-05T20:22:57Z
+== end
+== lfm-llama-bf16-u1 llama /w/gguf/LFM3-1.7B-BF16.gguf users=1 mode=bench -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 565 MiB, 0 % load 4.89 7.95 7.06 2026-12-05T20:22:05Z
+4ee60c90805076f8a8ecb9b738eaa6453b7da833c651c7ce834a0e4e95331b60
+seconds from the start of the container: to the first answer of /v1/models 2.1, to the end of a first request of one token 2.2 (http 200)
+served as: /w/gguf/LFM3-1.7B-BF16.gguf
+gpu with the model loaded: 4346 MiB
+before the requests: containers [speedtab-serve ] gpu 4346 MiB, 80 % load 4.89 7.95 7.06 2026-12-05T20:22:08Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 4360 MiB, 66 % load 4.54 7.73 7.00 2026-12-05T20:22:21Z
+gpu, the most seen during the requests: 4360 MiB
+after the stop: containers [] gpu 565 MiB, 35 % load 4.54 7.73 7.00 2026-12-05T20:22:21Z
+== end
+== lfm-llama-bf16-u16 llama /w/gguf/LFM3-1.7B-BF16.gguf users=16 mode=bench -ngl 99 -c 131072 -np 16 --repeat-penalty 1.0
+before the start: containers [] gpu 565 MiB, 51 % load 4.30 7.57 6.96 2026-12-05T20:22:34Z
+dcc32147aed8abc27d4faf544b5d44a18f96b59816d53234f85a7febe6d8c640
+seconds from the start of the container: to the first answer of /v1/models 1.1, to the end of a first request of one token 1.1 (http 200)
+served as: /w/gguf/LFM3-1.7B-BF16.gguf
+gpu with the model loaded: 5908 MiB
+before the requests: containers [speedtab-serve ] gpu 5908 MiB, 29 % load 4.12 7.48 6.93 2026-12-05T20:22:35Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 5663 MiB, 73 % load 3.80 7.24 6.86 2026-12-05T20:22:52Z
+gpu, the most seen during the requests: 5920 MiB
+after the stop: containers [] gpu 305 MiB, 46 % load 3.80 7.24 6.86 2026-12-05T20:22:52Z
+== end
+== lfm-llama-bf16-u4 llama /w/gguf/LFM3-1.7B-BF16.gguf users=4 mode=bench -ngl 99 -c 32768 -np 4 --repeat-penalty 1.0
+before the start: containers [] gpu 565 MiB, 35 % load 4.54 7.73 7.00 2026-12-05T20:22:21Z
+35ef8a658a83660c9842e1d18ec34e5114546652dcb6683d8776bc05151f94fa
+seconds from the start of the container: to the first answer of /v1/models 1.1, to the end of a first request of one token 1.2 (http 200)
+served as: /w/gguf/LFM3-1.7B-BF16.gguf
+gpu with the model loaded: 4660 MiB
+before the requests: containers [speedtab-serve ] gpu 4660 MiB, 0 % load 4.54 7.73 7.00 2026-12-05T20:22:22Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 4670 MiB, 91 % load 4.30 7.57 6.96 2026-12-05T20:22:34Z
+gpu, the most seen during the requests: 4670 MiB
+after the stop: containers [] gpu 565 MiB, 51 % load 4.30 7.57 6.96 2026-12-05T20:22:34Z
+== end
+== lfm-llama-q6k-load1 llama /w/gguf/LFM3-1.7B-Q6_K.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 305 MiB, 0 % load 2.83 6.56 6.65 2026-12-05T20:23:33Z
+1b155a37c428db228bc3b8836e4acabb20ddf6a35df42044d04612fe3d611579
+seconds from the start of the container: to the first answer of /v1/models 1.0, to the end of a first request of one token 1.1 (http 200)
+served as: /w/gguf/LFM3-1.7B-Q6_K.gguf
+gpu with the model loaded: 2133 MiB
+after the stop: containers [] gpu 305 MiB, 20 % load 2.83 6.56 6.65 2026-12-05T20:23:35Z
+== end
+== lfm-llama-q6k-load2 llama /w/gguf/LFM3-1.7B-Q6_K.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 305 MiB, 20 % load 2.83 6.56 6.65 2026-12-05T20:23:35Z
+34604bf05dda96cd705b9121672bc8f5700cf9ef945f1da13f0f2a6421474187
+seconds from the start of the container: to the first answer of /v1/models 1.1, to the end of a first request of one token 1.1 (http 200)
+served as: /w/gguf/LFM3-1.7B-Q6_K.gguf
+gpu with the model loaded: 2133 MiB
+after the stop: containers [] gpu 305 MiB, 18 % load 2.76 6.49 6.63 2026-12-05T20:23:36Z
+== end
+== lfm-llama-q6k-load3 llama /w/gguf/LFM3-1.7B-Q6_K.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 305 MiB, 0 % load 2.76 6.49 6.63 2026-12-05T20:23:36Z
+79093e40448516be050f366524ddf531bac33b9e70fe3856e2507b5961604391
+seconds from the start of the container: to the first answer of /v1/models 1.0, to the end of a first request of one token 1.1 (http 200)
+served as: /w/gguf/LFM3-1.7B-Q6_K.gguf
+gpu with the model loaded: 2133 MiB
+after the stop: containers [] gpu 305 MiB, 2 % load 2.76 6.49 6.63 2026-12-05T20:23:38Z
+== end
+== lfm-llama-q6k-u1 llama /w/gguf/LFM3-1.7B-Q6_K.gguf users=1 mode=bench -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 305 MiB, 5 % load 3.73 7.17 6.84 2026-12-05T20:22:57Z
+05478934a6fb1100c2c69a38327b4ae2f4f3ff9d9cc4822920b85b7900d72d07
+seconds from the start of the container: to the first answer of /v1/models 1.5, to the end of a first request of one token 1.5 (http 200)
+served as: /w/gguf/LFM3-1.7B-Q6_K.gguf
+gpu with the model loaded: 2133 MiB
+before the requests: containers [speedtab-serve ] gpu 2133 MiB, 53 % load 3.73 7.17 6.84 2026-12-05T20:22:58Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 2145 MiB, 99 % load 3.46 7.00 6.79 2026-12-05T20:23:07Z
+gpu, the most seen during the requests: 2145 MiB
+after the stop: containers [] gpu 305 MiB, 91 % load 3.46 7.00 6.79 2026-12-05T20:23:08Z
+== end
+== lfm-llama-q6k-u16 llama /w/gguf/LFM3-1.7B-Q6_K.gguf users=16 mode=bench -ngl 99 -c 131072 -np 16 --repeat-penalty 1.0
+before the start: containers [] gpu 305 MiB, 8 % load 3.17 6.82 6.73 2026-12-05T20:23:17Z
+f105a11ea40aa32869d291de0e48b069fde53e619b781df825b37d08ca0c6376
+seconds from the start of the container: to the first answer of /v1/models 1.1, to the end of a first request of one token 1.1 (http 200)
+served as: /w/gguf/LFM3-1.7B-Q6_K.gguf
+gpu with the model loaded: 3693 MiB
+before the requests: containers [speedtab-serve ] gpu 3693 MiB, 9 % load 3.17 6.82 6.73 2026-12-05T20:23:18Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 3705 MiB, 49 % load 2.83 6.56 6.65 2026-12-05T20:23:33Z
+gpu, the most seen during the requests: 3705 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 2.83 6.56 6.65 2026-12-05T20:23:33Z
+== end
+== lfm-llama-q6k-u4 llama /w/gguf/LFM3-1.7B-Q6_K.gguf users=4 mode=bench -ngl 99 -c 32768 -np 4 --repeat-penalty 1.0
+before the start: containers [] gpu 305 MiB, 0 % load 3.46 7.00 6.79 2026-12-05T20:23:08Z
+81f51b119fa453f47dfe804f236aab736a836f7931391364b6118340ae0a2617
+seconds from the start of the container: to the first answer of /v1/models 1.0, to the end of a first request of one token 1.1 (http 200)
+served as: /w/gguf/LFM3-1.7B-Q6_K.gguf
+gpu with the model loaded: 2445 MiB
+before the requests: containers [speedtab-serve ] gpu 2445 MiB, 49 % load 3.46 7.00 6.79 2026-12-05T20:23:09Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 2457 MiB, 76 % load 3.17 6.82 6.73 2026-12-05T20:23:17Z
+gpu, the most seen during the requests: 2457 MiB
+after the stop: containers [] gpu 305 MiB, 8 % load 3.17 6.82 6.73 2026-12-05T20:23:17Z
+== end
+== lfm-vllm-bf16-u1 vllm /w/hub/models--LiquidAI--LFM3-1.7B/snapshots/f382538cba9c99c6706a608e91c567c7b530b751 users=1 mode=bench --dtype bfloat16 --gpu-memory-utilization 0.9 --max-model-len 8192
+before the start: containers [] gpu 565 MiB, 0 % load 5.15 8.11 7.10 2026-12-05T20:21:57Z
+390b57c7d691b8302af0984d3f01e1ac0e2d28bad899b38b37a39a95dcd73629
+the server did not come up
+after the stop: containers [] gpu 565 MiB, 0 % load 4.89 7.95 7.06 2026-12-05T20:22:05Z
+== end

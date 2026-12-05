@@ -1,0 +1,270 @@
+== granite-glyd-kestrel-load1 glyd ibm-granite/granite-4.2-3b:kestrel users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 565 MiB, 0 % load 11.68 7.14 5.66 2026-12-05T20:15:22Z
+97c07174fae665701c9276116f017307a37ba8f1f988da66a80d12e168194596
+seconds from the start of the container: to the first answer of /v1/models 1.6, to the end of a first request of one token 1.7 (http 200)
+served as: ibm-granite/granite-4.2-3b:kestrel
+gpu with the model loaded: 4848 MiB
+after the stop: containers [] gpu 565 MiB, 16 % load 11.68 7.14 5.66 2026-12-05T20:15:24Z
+== end
+== granite-glyd-kestrel-load2 glyd ibm-granite/granite-4.2-3b:kestrel users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 565 MiB, 16 % load 11.68 7.14 5.66 2026-12-05T20:15:24Z
+760fa5b22db6b8075b84d96b334433f00c6ae4a4566fe8e82e94610bc4a9c30a
+seconds from the start of the container: to the first answer of /v1/models 1.6, to the end of a first request of one token 1.8 (http 200)
+served as: ibm-granite/granite-4.2-3b:kestrel
+gpu with the model loaded: 4848 MiB
+after the stop: containers [] gpu 565 MiB, 35 % load 11.94 7.27 5.71 2026-12-05T20:15:27Z
+== end
+== granite-glyd-kestrel-load3 glyd ibm-granite/granite-4.2-3b:kestrel users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 565 MiB, 35 % load 11.94 7.27 5.71 2026-12-05T20:15:27Z
+56c1bbcefa3e537f416cdc429f02bbb366cf93d7e0d52c2791dd549cafba892e
+seconds from the start of the container: to the first answer of /v1/models 1.7, to the end of a first request of one token 1.8 (http 200)
+served as: ibm-granite/granite-4.2-3b:kestrel
+gpu with the model loaded: 4848 MiB
+after the stop: containers [] gpu 565 MiB, 0 % load 11.94 7.27 5.71 2026-12-05T20:15:29Z
+== end
+== granite-glyd-kestrel-u1 glyd ibm-granite/granite-4.2-3b:kestrel users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 561 MiB, 0 % load 10.21 5.83 5.16 2026-12-05T20:14:25Z
+9b27a30b255a2b292ce59424ded362074cab6ffa899eb482be5bd313f6306e26
+seconds from the start of the container: to the first answer of /v1/models 12.7, to the end of a first request of one token 12.9 (http 200)
+served as: ibm-granite/granite-4.2-3b:kestrel
+gpu with the model loaded: 4846 MiB
+before the requests: containers [speedtab-serve ] gpu 4846 MiB, 97 % load 11.68 6.38 5.35 2026-12-05T20:14:38Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 4848 MiB, 100 % load 11.57 6.62 5.45 2026-12-05T20:14:53Z
+gpu, the most seen during the requests: 5138 MiB
+after the stop: containers [] gpu 565 MiB, 0 % load 11.57 6.62 5.45 2026-12-05T20:14:54Z
+== end
+== granite-glyd-kestrel-u16 glyd ibm-granite/granite-4.2-3b:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 565 MiB, 0 % load 12.13 6.98 5.59 2026-12-05T20:15:07Z
+f7734b2fe645e394040ccadba87ce520a702df6726b50e532950dff731891883
+seconds from the start of the container: to the first answer of /v1/models 2.0, to the end of a first request of one token 2.0 (http 200)
+served as: ibm-granite/granite-4.2-3b:kestrel
+gpu with the model loaded: 14530 MiB
+before the requests: containers [speedtab-serve ] gpu 14530 MiB, 48 % load 12.13 6.98 5.59 2026-12-05T20:15:09Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 14530 MiB, 98 % load 11.68 7.14 5.66 2026-12-05T20:15:21Z
+gpu, the most seen during the requests: 14530 MiB
+after the stop: containers [] gpu 565 MiB, 0 % load 11.68 7.14 5.66 2026-12-05T20:15:22Z
+== end
+== granite-glyd-kestrel-u4 glyd ibm-granite/granite-4.2-3b:kestrel users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 565 MiB, 0 % load 11.57 6.62 5.45 2026-12-05T20:14:54Z
+20290942bf491176f4707e7e6fbe844508bbe0aa694bd0091c1c559d4d0e4c95
+seconds from the start of the container: to the first answer of /v1/models 1.9, to the end of a first request of one token 1.9 (http 200)
+served as: ibm-granite/granite-4.2-3b:kestrel
+gpu with the model loaded: 6794 MiB
+before the requests: containers [speedtab-serve ] gpu 6794 MiB, 2 % load 11.45 6.67 5.47 2026-12-05T20:14:56Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 6794 MiB, 98 % load 12.13 6.98 5.59 2026-12-05T20:15:06Z
+gpu, the most seen during the requests: 6794 MiB
+after the stop: containers [] gpu 565 MiB, 0 % load 12.13 6.98 5.59 2026-12-05T20:15:06Z
+== end
+== granite-glyd-penguin-load1 glyd ibm-granite/granite-4.2-3b:penguin users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 100 % load 10.84 5.88 5.17 2026-12-05T20:14:15Z
+e22874f1b7ed60e9687f7324e9479f16eed627885134e4f4cf7fd5092fe8512d
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.3 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 6351 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 10.84 5.88 5.17 2026-12-05T20:14:18Z
+== end
+== granite-glyd-penguin-load2 glyd ibm-granite/granite-4.2-3b:penguin users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 10.84 5.88 5.17 2026-12-05T20:14:18Z
+2c94508a2cce7cf19348cfa0ca5e305ced431773b494ba46dd8bc2127194797f
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.3 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 6351 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 10.21 5.83 5.16 2026-12-05T20:14:21Z
+== end
+== granite-glyd-penguin-load3 glyd ibm-granite/granite-4.2-3b:penguin users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 10.21 5.83 5.16 2026-12-05T20:14:21Z
+aa0caaf6d375521dc1e32f3b10735017a4b1a331272d2a2670c256b6a94f623d
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.5 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 6351 MiB
+after the stop: containers [] gpu 561 MiB, 0 % load 10.21 5.83 5.16 2026-12-05T20:14:25Z
+== end
+== granite-glyd-penguin-u1 glyd ibm-granite/granite-4.2-3b:penguin users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 6.38 4.10 4.59 2026-12-05T20:13:15Z
+bc72aba4e248dd6f9d8b738a71f03f6108d9fffc9482e236c96af9395c410e60
+seconds from the start of the container: to the first answer of /v1/models 2.9, to the end of a first request of one token 3.1 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 6352 MiB
+before the requests: containers [speedtab-serve ] gpu 6352 MiB, 0 % load 7.47 4.36 4.67 2026-12-05T20:13:18Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 6352 MiB, 99 % load 9.10 4.94 4.85 2026-12-05T20:13:37Z
+gpu, the most seen during the requests: 6352 MiB
+after the stop: containers [] gpu 306 MiB, 70 % load 9.10 4.94 4.85 2026-12-05T20:13:37Z
+== end
+== granite-glyd-penguin-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 9.04 5.13 4.92 2026-12-05T20:13:55Z
+7941c18537c3e9c8d33fb87a4974b218311bfbcecb00d16a1fd70830370d93b4
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14442 MiB
+before the requests: containers [speedtab-serve ] gpu 14442 MiB, 94 % load 9.83 5.36 5.00 2026-12-05T20:13:57Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 14441 MiB, 99 % load 10.39 5.71 5.12 2026-12-05T20:14:15Z
+gpu, the most seen during the requests: 14442 MiB
+after the stop: containers [] gpu 305 MiB, 100 % load 10.84 5.88 5.17 2026-12-05T20:14:15Z
+== end
+== granite-glyd-penguin-u4 glyd ibm-granite/granite-4.2-3b:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 70 % load 9.10 4.94 4.85 2026-12-05T20:13:37Z
+dcedb512fde7699cf46738959a01a40a7336045a3e5091353de98a8ad2f6cb8d
+seconds from the start of the container: to the first answer of /v1/models 2.4, to the end of a first request of one token 2.4 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 8298 MiB
+before the requests: containers [speedtab-serve ] gpu 8298 MiB, 17 % load 9.10 4.94 4.85 2026-12-05T20:13:40Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 8298 MiB, 100 % load 9.04 5.13 4.92 2026-12-05T20:13:54Z
+gpu, the most seen during the requests: 8298 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 9.04 5.13 4.92 2026-12-05T20:13:55Z
+== end
+== granite-llama-bf16-load1 llama /w/gguf/granite-4.2-3b-bf16.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 0 % load 9.10 10.46 7.53 2026-12-05T20:19:05Z
+41655d6db7d4eddd01c25768639798efa5d47d357545a24ff52517a0b07110e8
+seconds from the start of the container: to the first answer of /v1/models 1.4, to the end of a first request of one token 1.4 (http 200)
+served as: /w/gguf/granite-4.2-3b-bf16.gguf
+gpu with the model loaded: 8335 MiB
+after the stop: containers [] gpu 818 MiB, 16 % load 9.10 10.46 7.53 2026-12-05T20:19:07Z
+== end
+== granite-llama-bf16-load2 llama /w/gguf/granite-4.2-3b-bf16.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 16 % load 9.10 10.46 7.53 2026-12-05T20:19:07Z
+d3563c949ad8708f8a54db29142252353f97bc6e51b5c304c9b134e1e30635d8
+seconds from the start of the container: to the first answer of /v1/models 1.4, to the end of a first request of one token 1.4 (http 200)
+served as: /w/gguf/granite-4.2-3b-bf16.gguf
+gpu with the model loaded: 8335 MiB
+after the stop: containers [] gpu 818 MiB, 95 % load 9.10 10.46 7.53 2026-12-05T20:19:09Z
+== end
+== granite-llama-bf16-load3 llama /w/gguf/granite-4.2-3b-bf16.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 95 % load 9.10 10.46 7.53 2026-12-05T20:19:09Z
+5b95b985d790b0d31a06390addfc4e02d0032ad2e172ba015633ce7bfa407816
+seconds from the start of the container: to the first answer of /v1/models 1.4, to the end of a first request of one token 1.4 (http 200)
+served as: /w/gguf/granite-4.2-3b-bf16.gguf
+gpu with the model loaded: 8335 MiB
+after the stop: containers [] gpu 818 MiB, 18 % load 8.61 10.34 7.50 2026-12-05T20:19:11Z
+== end
+== granite-llama-bf16-u1 llama /w/gguf/granite-4.2-3b-bf16.gguf users=1 mode=bench -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 56 % load 13.15 11.25 7.58 2026-12-05T20:18:15Z
+b98d0637a6ccfef262a620a62832c0475fb804b2d4b403e0f7d6e4ed752f4032
+seconds from the start of the container: to the first answer of /v1/models 1.4, to the end of a first request of one token 1.6 (http 200)
+served as: /w/gguf/granite-4.2-3b-bf16.gguf
+gpu with the model loaded: 8335 MiB
+before the requests: containers [speedtab-serve ] gpu 8335 MiB, 31 % load 12.74 11.19 7.59 2026-12-05T20:18:16Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 8343 MiB, 98 % load 10.84 10.87 7.57 2026-12-05T20:18:41Z
+gpu, the most seen during the requests: 8343 MiB
+after the stop: containers [] gpu 818 MiB, 68 % load 10.84 10.87 7.57 2026-12-05T20:18:41Z
+== end
+== granite-llama-bf16-u16 llama /w/gguf/granite-4.2-3b-bf16.gguf users=16 mode=bench -ngl 99 -c 131072 -np 16 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 65 % load 9.46 10.55 7.54 2026-12-05T20:19:04Z
+6c2ebbed0182e2087870d4c0ae98d30ae163cf0d3458a2101a32b92e053c0fe6
+the server did not come up
+after the stop: containers [] gpu 818 MiB, 0 % load 9.46 10.55 7.54 2026-12-05T20:19:05Z
+== end
+== granite-llama-bf16-u4 llama /w/gguf/granite-4.2-3b-bf16.gguf users=4 mode=bench -ngl 99 -c 32768 -np 4 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 68 % load 10.84 10.87 7.57 2026-12-05T20:18:41Z
+c29b6be6fc1d36077afeb1c6e606ef51015bb7f00a1d49775b654c4e7e6cc0d4
+seconds from the start of the container: to the first answer of /v1/models 1.4, to the end of a first request of one token 1.5 (http 200)
+served as: /w/gguf/granite-4.2-3b-bf16.gguf
+gpu with the model loaded: 10255 MiB
+before the requests: containers [speedtab-serve ] gpu 10255 MiB, 72 % load 10.84 10.87 7.57 2026-12-05T20:18:43Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 10259 MiB, 96 % load 9.46 10.55 7.54 2026-12-05T20:19:03Z
+gpu, the most seen during the requests: 10259 MiB
+after the stop: containers [] gpu 818 MiB, 65 % load 9.46 10.55 7.54 2026-12-05T20:19:04Z
+== end
+== granite-llama-q6k-load1 llama /w/gguf/granite-4.2-3b-Q6_K.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 48 % load 6.17 9.45 7.33 2026-12-05T20:20:00Z
+02987bbdb7165a040bd658d6e5a2bf170c56442dd969d45dc004539d8068095a
+seconds from the start of the container: to the first answer of /v1/models 0.8, to the end of a first request of one token 0.9 (http 200)
+served as: /w/gguf/granite-4.2-3b-Q6_K.gguf
+gpu with the model loaded: 4495 MiB
+after the stop: containers [] gpu 818 MiB, 58 % load 6.00 9.36 7.32 2026-12-05T20:20:01Z
+== end
+== granite-llama-q6k-load2 llama /w/gguf/granite-4.2-3b-Q6_K.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 58 % load 6.00 9.36 7.32 2026-12-05T20:20:01Z
+eee4f0260d8763e7371b51e0ac821fbce3dbba363485390ef05372d34729be0e
+seconds from the start of the container: to the first answer of /v1/models 0.8, to the end of a first request of one token 0.9 (http 200)
+served as: /w/gguf/granite-4.2-3b-Q6_K.gguf
+gpu with the model loaded: 4495 MiB
+after the stop: containers [] gpu 818 MiB, 29 % load 6.00 9.36 7.32 2026-12-05T20:20:02Z
+== end
+== granite-llama-q6k-load3 llama /w/gguf/granite-4.2-3b-Q6_K.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 29 % load 6.00 9.36 7.32 2026-12-05T20:20:02Z
+c24df19ddb418be1874cbab91f878d25536c072165c7286d91e1f22d14071534
+seconds from the start of the container: to the first answer of /v1/models 0.8, to the end of a first request of one token 0.9 (http 200)
+served as: /w/gguf/granite-4.2-3b-Q6_K.gguf
+gpu with the model loaded: 4495 MiB
+after the stop: containers [] gpu 818 MiB, 34 % load 6.00 9.36 7.32 2026-12-05T20:20:03Z
+== end
+== granite-llama-q6k-u1 llama /w/gguf/granite-4.2-3b-Q6_K.gguf users=1 mode=bench -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 18 % load 8.61 10.34 7.50 2026-12-05T20:19:11Z
+18fb55195eeef9b678dc73ae6a51d9203ed99fc332f59ba8ee3158ae176884db
+seconds from the start of the container: to the first answer of /v1/models 1.8, to the end of a first request of one token 1.8 (http 200)
+served as: /w/gguf/granite-4.2-3b-Q6_K.gguf
+gpu with the model loaded: 4495 MiB
+before the requests: containers [speedtab-serve ] gpu 4495 MiB, 0 % load 8.61 10.34 7.50 2026-12-05T20:19:13Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 4501 MiB, 97 % load 7.59 10.02 7.44 2026-12-05T20:19:28Z
+gpu, the most seen during the requests: 4501 MiB
+after the stop: containers [] gpu 818 MiB, 97 % load 7.59 10.02 7.44 2026-12-05T20:19:28Z
+== end
+== granite-llama-q6k-u16 llama /w/gguf/granite-4.2-3b-Q6_K.gguf users=16 mode=bench -ngl 99 -c 131072 -np 16 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 92 % load 6.79 9.73 7.39 2026-12-05T20:19:41Z
+e2b68ffc3920da27aeb8e97c033ce0cf27db01dfde9de6caff45479141e63dd6
+seconds from the start of the container: to the first answer of /v1/models 1.0, to the end of a first request of one token 1.0 (http 200)
+served as: /w/gguf/granite-4.2-3b-Q6_K.gguf
+gpu with the model loaded: 14095 MiB
+before the requests: containers [speedtab-serve ] gpu 14095 MiB, 1 % load 6.79 9.73 7.39 2026-12-05T20:19:42Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 14109 MiB, 80 % load 6.17 9.45 7.33 2026-12-05T20:19:59Z
+gpu, the most seen during the requests: 14109 MiB
+after the stop: containers [] gpu 818 MiB, 48 % load 6.17 9.45 7.33 2026-12-05T20:20:00Z
+== end
+== granite-llama-q6k-u4 llama /w/gguf/granite-4.2-3b-Q6_K.gguf users=4 mode=bench -ngl 99 -c 32768 -np 4 --repeat-penalty 1.0
+before the start: containers [] gpu 818 MiB, 97 % load 7.59 10.02 7.44 2026-12-05T20:19:28Z
+88a98f3ed610321317526a7eb5c7d15dc2c9c9023a6707dd23484e7265ad0db6
+seconds from the start of the container: to the first answer of /v1/models 0.8, to the end of a first request of one token 0.9 (http 200)
+served as: /w/gguf/granite-4.2-3b-Q6_K.gguf
+gpu with the model loaded: 6415 MiB
+before the requests: containers [speedtab-serve ] gpu 6415 MiB, 1 % load 7.59 10.02 7.44 2026-12-05T20:19:29Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 6417 MiB, 92 % load 6.79 9.73 7.39 2026-12-05T20:19:41Z
+gpu, the most seen during the requests: 6417 MiB
+after the stop: containers [] gpu 818 MiB, 92 % load 6.79 9.73 7.39 2026-12-05T20:19:41Z
+== end
+== granite-vllm-bf16-u1 vllm /w/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06 users=1 mode=bench --dtype bfloat16 --gpu-memory-utilization 0.9 --max-model-len 8192
+before the start: containers [] gpu 565 MiB, 0 % load 11.94 7.27 5.71 2026-12-05T20:15:29Z
+12da0322e84864bd75e8eb412329d4bfc6409299983af3d37a88b1a1bffda4e9
+seconds from the start of the container: to the first answer of /v1/models 35.4, to the end of a first request of one token 35.4 (http 200)
+served as: ref
+gpu with the model loaded: 15170 MiB
+before the requests: containers [speedtab-serve ] gpu 15170 MiB, 0 % load 15.33 8.47 6.16 2026-12-05T20:16:05Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 15310 MiB, 100 % load 19.12 9.98 6.73 2026-12-05T20:16:27Z
+gpu, the most seen during the requests: 15310 MiB
+after the stop: containers [] gpu 565 MiB, 0 % load 19.12 9.98 6.73 2026-12-05T20:16:28Z
+== end
+== granite-vllm-bf16-u16 vllm /w/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06 users=16 mode=bench --dtype bfloat16 --gpu-memory-utilization 0.9 --max-model-len 8192
+before the start: containers [] gpu 818 MiB, 11 % load 19.94 11.70 7.49 2026-12-05T20:17:19Z
+c82d6a944922a575f2399bfe3ad1e2c5fad9c3a2707f75641b345325fc896aae
+seconds from the start of the container: to the first answer of /v1/models 35.4, to the end of a first request of one token 35.4 (http 200)
+served as: ref
+gpu with the model loaded: 15423 MiB
+before the requests: containers [speedtab-serve ] gpu 15423 MiB, 0 % load 15.38 11.51 7.58 2026-12-05T20:17:55Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 15535 MiB, 100 % load 13.15 11.25 7.58 2026-12-05T20:18:14Z
+gpu, the most seen during the requests: 15535 MiB
+after the stop: containers [] gpu 818 MiB, 100 % load 13.15 11.25 7.58 2026-12-05T20:18:15Z
+== end
+== granite-vllm-bf16-u4 vllm /w/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06 users=4 mode=bench --dtype bfloat16 --gpu-memory-utilization 0.9 --max-model-len 8192
+before the start: containers [] gpu 565 MiB, 0 % load 19.12 9.98 6.73 2026-12-05T20:16:28Z
+3994a031e5d38b8d03882961cede1cdd30a5c7415c2bceb43ff5d081e4bf86e8
+seconds from the start of the container: to the first answer of /v1/models 31.8, to the end of a first request of one token 31.8 (http 200)
+served as: ref
+gpu with the model loaded: 15423 MiB
+before the requests: containers [speedtab-serve ] gpu 15423 MiB, 0 % load 21.46 11.38 7.30 2026-12-05T20:17:00Z
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 15425 MiB, 100 % load 19.94 11.70 7.49 2026-12-05T20:17:19Z
+gpu, the most seen during the requests: 15425 MiB
+after the stop: containers [] gpu 818 MiB, 11 % load 19.94 11.70 7.49 2026-12-05T20:17:19Z
+== end

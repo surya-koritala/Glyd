@@ -1,0 +1,132 @@
+== mellum-glyd-kestrel-load1 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.48 1.34 2.29 2026-12-05T20:58:48Z cpu busy 0% gpu processes []
+a2e56333f44a326ea4e4c05ab518d83ae5f38b7139e02341edf681f7c996d6f6
+seconds from the start of the container: to the first answer of /v1/models 5.7, to the end of a first request of one token 5.8 (http 200)
+served as: JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+gpu with the model loaded: 10760 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.41 1.33 2.27 2026-12-05T20:58:56Z cpu busy 0% gpu processes []
+== end
+== mellum-glyd-kestrel-load2 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.41 1.33 2.27 2026-12-05T20:58:58Z cpu busy 0% gpu processes []
+61cf1df14ebc80d6042c94dab7c856d976e2c8a85e1f0e5b28884d4e690d2211
+seconds from the start of the container: to the first answer of /v1/models 5.6, to the end of a first request of one token 5.8 (http 200)
+served as: JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+gpu with the model loaded: 10760 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.37 1.32 2.27 2026-12-05T20:59:05Z cpu busy 0% gpu processes []
+== end
+== mellum-glyd-kestrel-load3 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel users=1 mode=load --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.26 1.30 2.25 2026-12-05T20:59:07Z cpu busy 0% gpu processes []
+5e98f6e67dd32b689cf7a5252dae2ea86b2253ef0e5f4d44ba093d93ea8e39f6
+seconds from the start of the container: to the first answer of /v1/models 5.6, to the end of a first request of one token 5.8 (http 200)
+served as: JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+gpu with the model loaded: 10760 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.32 1.31 2.25 2026-12-05T20:59:15Z cpu busy 0% gpu processes []
+== end
+== mellum-glyd-kestrel-prof-u1 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 0.96 1.23 1.98 2026-12-05T21:03:36Z cpu busy 0% gpu processes []
+4bc7bf3cc10cf950598eaec247603813cd606784543e1c8401e783ac71dbd8ea
+seconds from the start of the container: to the first answer of /v1/models 6.0, to the end of a first request of one token 6.1 (http 200)
+served as: JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+gpu with the model loaded: 10760 MiB
+before the requests: containers [speedtab-serve ] gpu 10760 MiB, 94 % load 2.17 1.47 2.06 2026-12-05T21:03:43Z cpu busy 0% gpu processes [glyd-engine, 10446 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 10760 MiB, 98 % load 1.91 1.45 2.04 2026-12-05T21:03:58Z cpu busy 1% gpu processes [glyd-engine, 10446 MiB;]
+gpu, the most seen during the requests: 10760 MiB
+after the stop: containers [] gpu 306 MiB, 10 % load 1.91 1.45 2.04 2026-12-05T21:04:00Z cpu busy 0% gpu processes []
+== end
+== mellum-glyd-kestrel-u1 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 0.85 1.10 2.30 2026-12-05T20:57:27Z cpu busy 0% gpu processes []
+a6a3f6dba708d8cf832916210019505feb05a80a992eccaa298f0ccdbacb5aad
+seconds from the start of the container: to the first answer of /v1/models 7.1, to the end of a first request of one token 7.3 (http 200)
+served as: JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+gpu with the model loaded: 10760 MiB
+before the requests: containers [speedtab-serve ] gpu 10760 MiB, 100 % load 2.29 1.41 2.39 2026-12-05T20:57:36Z cpu busy 2% gpu processes [glyd-engine, 10446 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 10760 MiB, 99 % load 2.09 1.40 2.37 2026-12-05T20:57:49Z cpu busy 0% gpu processes [glyd-engine, 10446 MiB;]
+gpu, the most seen during the requests: 10760 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 2.00 1.39 2.36 2026-12-05T20:57:51Z cpu busy 0% gpu processes []
+== end
+== mellum-glyd-kestrel-u16 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.52 1.32 2.31 2026-12-05T20:58:16Z cpu busy 0% gpu processes []
+35741db6602c1cb8bc8d696d087f86cb78c546a1dbfce9bb097e74fea1557d6c
+seconds from the start of the container: to the first answer of /v1/models 5.7, to the end of a first request of one token 5.7 (http 200)
+served as: JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+gpu with the model loaded: 14438 MiB
+before the requests: containers [speedtab-serve ] gpu 14438 MiB, 100 % load 1.48 1.32 2.31 2026-12-05T20:58:23Z cpu busy 0% gpu processes [glyd-engine, 14124 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 14438 MiB, 100 % load 1.61 1.36 2.30 2026-12-05T20:58:45Z cpu busy 0% gpu processes [glyd-engine, 14124 MiB;]
+gpu, the most seen during the requests: 14438 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.48 1.34 2.29 2026-12-05T20:58:46Z cpu busy 0% gpu processes []
+== end
+== mellum-glyd-kestrel-u4 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 2.00 1.39 2.36 2026-12-05T20:57:53Z cpu busy 0% gpu processes []
+2b2930be34ad9368e61ab5be9f527244b74b7740ee317e054225c0ffec46a554
+seconds from the start of the container: to the first answer of /v1/models 5.7, to the end of a first request of one token 5.7 (http 200)
+served as: JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+gpu with the model loaded: 11500 MiB
+before the requests: containers [speedtab-serve ] gpu 11500 MiB, 99 % load 1.92 1.38 2.35 2026-12-05T20:58:00Z cpu busy 0% gpu processes [glyd-engine, 11186 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 11500 MiB, 100 % load 1.65 1.35 2.33 2026-12-05T20:58:13Z cpu busy 0% gpu processes [glyd-engine, 11186 MiB;]
+gpu, the most seen during the requests: 11500 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.65 1.35 2.33 2026-12-05T20:58:14Z cpu busy 0% gpu processes []
+== end
+== mellum-llama-q6k-load1 llama /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 306 MiB, 0 % load 1.08 1.25 2.15 2026-12-05T21:00:33Z cpu busy 0% gpu processes []
+1155f42e3c7372ed264485170ae53d997eaf89d8b9f5c68b45ab601c13ae2ecb
+seconds from the start of the container: to the first answer of /v1/models 1.8, to the end of a first request of one token 1.9 (http 200)
+served as: /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf
+gpu with the model loaded: 11094 MiB
+after the stop: containers [] gpu 306 MiB, 77 % load 1.07 1.24 2.14 2026-12-05T21:00:37Z cpu busy 1% gpu processes []
+== end
+== mellum-llama-q6k-load2 llama /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 306 MiB, 0 % load 1.07 1.24 2.14 2026-12-05T21:00:39Z cpu busy 0% gpu processes []
+9627781649dd6d8634b514c8f4942de572da1f0aae464c6ffde63d8882c656fc
+seconds from the start of the container: to the first answer of /v1/models 1.8, to the end of a first request of one token 1.9 (http 200)
+served as: /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf
+gpu with the model loaded: 11094 MiB
+after the stop: containers [] gpu 306 MiB, 90 % load 1.15 1.25 2.14 2026-12-05T21:00:42Z cpu busy 0% gpu processes []
+== end
+== mellum-llama-q6k-load3 llama /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf users=1 mode=load -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 306 MiB, 0 % load 1.15 1.25 2.14 2026-12-05T21:00:44Z cpu busy 0% gpu processes []
+accca9a9b2cad4389a3ba786a7f8a33f6f81fba1b3f5db3103d77ce5471a8446
+seconds from the start of the container: to the first answer of /v1/models 1.8, to the end of a first request of one token 1.9 (http 200)
+served as: /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf
+gpu with the model loaded: 11094 MiB
+after the stop: containers [] gpu 306 MiB, 15 % load 1.13 1.25 2.14 2026-12-05T21:00:47Z cpu busy 0% gpu processes []
+== end
+== mellum-llama-q6k-u1 llama /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf users=1 mode=bench -ngl 99 -c 8192 -np 1 --repeat-penalty 1.0
+before the start: containers [] gpu 306 MiB, 0 % load 1.54 1.36 2.26 2026-12-05T20:59:17Z cpu busy 0% gpu processes []
+a108662ac76d41bba23810c363b181fbe860b8fe9422c8bf175c607543c69efd
+seconds from the start of the container: to the first answer of /v1/models 1.8, to the end of a first request of one token 1.9 (http 200)
+served as: /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf
+gpu with the model loaded: 11094 MiB
+before the requests: containers [speedtab-serve ] gpu 11094 MiB, 0 % load 1.54 1.36 2.26 2026-12-05T20:59:20Z cpu busy 0% gpu processes [llama-server, 10780 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 11110 MiB, 96 % load 1.35 1.32 2.24 2026-12-05T20:59:34Z cpu busy 0% gpu processes [llama-server, 10796 MiB;]
+gpu, the most seen during the requests: 11110 MiB
+after the stop: containers [] gpu 306 MiB, 46 % load 1.35 1.32 2.24 2026-12-05T20:59:35Z cpu busy 0% gpu processes []
+== end
+== mellum-llama-q6k-u16 llama /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf users=16 mode=bench -ngl 99 -c 131072 -np 16 --repeat-penalty 1.0
+before the start: containers [] gpu 306 MiB, 0 % load 1.19 1.28 2.20 2026-12-05T20:59:59Z cpu busy 0% gpu processes []
+1dab12aa37391b744b50346e94a8330f31ae2a8c20221e7be1117137c048dc13
+seconds from the start of the container: to the first answer of /v1/models 1.8, to the end of a first request of one token 1.9 (http 200)
+served as: /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf
+gpu with the model loaded: 13718 MiB
+before the requests: containers [speedtab-serve ] gpu 13718 MiB, 0 % load 1.17 1.28 2.19 2026-12-05T21:00:02Z cpu busy 0% gpu processes [llama-server, 13404 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 13732 MiB, 89 % load 1.17 1.27 2.16 2026-12-05T21:00:30Z cpu busy 0% gpu processes [llama-server, 13418 MiB;]
+gpu, the most seen during the requests: 13732 MiB
+after the stop: containers [] gpu 306 MiB, 84 % load 1.08 1.25 2.15 2026-12-05T21:00:31Z cpu busy 0% gpu processes []
+== end
+== mellum-llama-q6k-u4 llama /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf users=4 mode=bench -ngl 99 -c 32768 -np 4 --repeat-penalty 1.0
+before the start: containers [] gpu 306 MiB, 0 % load 1.24 1.30 2.22 2026-12-05T20:59:37Z cpu busy 0% gpu processes []
+3768dcfdca6e7b15cce0fd02077edc67a5877e93eb03e05877095e88eb6d39cb
+seconds from the start of the container: to the first answer of /v1/models 1.8, to the end of a first request of one token 1.9 (http 200)
+served as: /w/gguf/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf
+gpu with the model loaded: 11618 MiB
+before the requests: containers [speedtab-serve ] gpu 11618 MiB, 53 % load 1.24 1.30 2.22 2026-12-05T20:59:40Z cpu busy 0% gpu processes [llama-server, 11304 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 11632 MiB, 94 % load 1.19 1.28 2.20 2026-12-05T20:59:56Z cpu busy 0% gpu processes [llama-server, 11318 MiB;]
+gpu, the most seen during the requests: 11632 MiB
+after the stop: containers [] gpu 306 MiB, 100 % load 1.19 1.28 2.20 2026-12-05T20:59:57Z cpu busy 0% gpu processes []
+== end
