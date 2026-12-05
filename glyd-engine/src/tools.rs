@@ -638,7 +638,7 @@ fn parts_text(parts: &[Value], mut images: Option<&mut Vec<String>>) -> Result<S
                     let url =
                         p.get("image_url").and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str))).ok_or("an image_url part with no url")?;
                     list.push(url.to_string());
-                    texts.push(IMAGE_PLACE);
+                    texts.push(image_place());
                     saw_image = true;
                     continue;
                 }
@@ -678,6 +678,11 @@ pub fn text_parts(v: &Value) -> Vec<Option<Vec<Value>>> {
 
 /// An image's place in the text as Qwen's chat templates write it: the image's tokens are the one `<|image_pad|>` token repeated (the server's, once the image is read).
 pub const IMAGE_PLACE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
+/// An image's place in the text for the model served: its tower's own (`vision::Prep::place`), Qwen's where no model that reads images is loaded.
+pub fn image_place() -> &'static str {
+    crate::vision::PREP.get().map_or(IMAGE_PLACE, |p| p.place)
+}
 
 /// An assistant's tool call as the template reads it: the arguments an object (a string is read as JSON; one that is not an object, or not JSON, is an empty object, as vLLM does so that a conversation with a bad
 /// turn can go on).

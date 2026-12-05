@@ -5,7 +5,8 @@
 //! going on from its last position. A pass's rows' positions are given to the kernels that turn rows by their position (the attention's preparation, the
 //! mean-pooled indexer's queries and pools: `Dyn::rope3`): [rows, 6] i32, a row's (t, h, w) and its pool's first token's (the pool's key turns by it), each
 //! rotary angle taking its row of the plain table from the position its section turns by (`kinds::Rope::mrope_axis`): the release's engine's own rows
-//! (`vision::rope_rows`, which it wrote into per-sequence tables), bit for bit.
+//! (`vision::rope_rows`, which it wrote into per-sequence tables), bit for bit. A tower of stages (`kinds::TowerDesc`, src/tower.rs) whose rows take their
+//! places in the sequence (`kinds::ImagePositions::Sequence`, LFM3-VL's) is staged the same way and turns no row otherwise than the text's own.
 
 use super::{Dyn, ModelDesc, Op, Part, Slot};
 use crate::dev::{copy_h2d_async, Buf};
@@ -20,8 +21,10 @@ const MOST_ANGLES: usize = 32;
 /// The images of a model with a vision tower: the tower (on the stage that stages the rows: a model's first, where it is split across GPUs; the stages after it
 /// turn their rows by the same positions), how images are read, the M-RoPE map, each sequence's positions and images, and the pass's rows' positions.
 pub struct Images {
-    pub tower: Option<Tower>,
+    pub tower: Option<AnyTower>,
     pub prep: Prep,
+    /// The rows turn by M-RoPE positions (the Qwen-VL tower's); else each by its place in the sequence, as with no image.
+    mrope: bool,
     /// Two bits an angle of the rotary: the position (0 t, 1 h, 2 w) its section turns by.
     axes: u64,
     /// The mean-pooled indexer's pools' tokens (1: no such indexer): a pool's key turns by its first token's position.
@@ -46,6 +49,22 @@ struct SeqImages {
     images: Vec<(usize, Arc<Image>, Option<Vec<u16>>)>,
 }
 
+/// A model's vision tower on the GPU: the Qwen-VL vision transformer (`kinds::VisionDesc`), or a tower of stages (`kinds::TowerDesc`).
+pub enum AnyTower {
+    Vit(Tower),
+    Stages(crate::tower::Stages),
+}
+
+impl AnyTower {
+    /// The image's rows for the text: bf16 [tokens, the text's width], its blocks in order.
+    pub fn run(&self, dev: &crate::dev::Dev, kern: &crate::kern::Kern, img: &Image) -> Result<Vec<u16>> {
+        match self {
+            AnyTower::Vit(t) => t.run(dev, kern, img),
+            AnyTower::Stages(t) => t.run(dev, kern, img),
+        }
+    }
+}
+
 /// The most pixels an image is resized to (the processor's top lowered: `--image-pixels`, 1,048,576 by default: up to 1,024 tokens an image of the release's tower),
 /// set before a model is loaded.
 pub static MAX_PIXELS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -67,6 +86,32 @@ impl Images {
             return Ok(None);
         }
         let (k, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
+        let most = Some(MAX_PIXELS.get().copied().unwrap_or(1 << 20));
+        // (a tower of stages: its rows at their places in the sequence, no row turned otherwise than the text's)
+        if let (Some(t), Some(roles)) = (k.tower.as_ref(), k.vision.as_ref()) {
+            let crate::runtime::kinds::ImagePositions::Sequence = t.splice.positions;
+            if t.projector.out != d.hidden {
+                return err(format!("{label}: a vision tower whose rows are {} wide, where the text's are {}", t.projector.out, d.hidden));
+            }
+            crate::tower::takes(t).map_err(|e| e.context(&label))?;
+            let prep = Prep::load_stages(dir, t, most)?;
+            let tower =
+                if tower { Some(AnyTower::Stages(crate::tower::Stages::open(dir, t, roles, &k.shapes, dev).map_err(|e| e.context(&label))?)) } else { None };
+            let reserve = if tower.is_some() { crate::tower::Stages::bytes(t, prep.max_pixels / (t.patches.patch * t.patches.patch)) } else { 0 };
+            return Ok(Some(Images {
+                tower,
+                prep,
+                mrope: false,
+                axes: 0,
+                block: 1,
+                rpos: Buf::zeroed(24)?,
+                rows: 1,
+                reserve,
+                seqs: HashMap::new(),
+                next: Vec::new(),
+                plain: std::cell::Cell::new(false),
+            }));
+        }
         let (Some(v), Some(roles)) = (k.desc.vision.as_ref(), k.vision.as_ref()) else { return Ok(None) };
         // (the text's rotary: every attention's the same M-RoPE, whose angles the kernels' map holds)
         let ropes: Vec<&crate::runtime::kinds::Rope> = k
@@ -85,12 +130,13 @@ impl Images {
         if blocks.windows(2).any(|w| w[0] != w[1]) {
             return err(format!("{label}: indexers of pools of {blocks:?} tokens"));
         }
-        let prep = Prep::load(dir, v, Some(MAX_PIXELS.get().copied().unwrap_or(1 << 20)))?;
-        let tower = if tower { Some(Tower::open(dir, v, roles, dev).map_err(|e| e.context(&label))?) } else { None };
+        let prep = Prep::load(dir, v, most)?;
+        let tower = if tower { Some(AnyTower::Vit(Tower::open(dir, v, roles, dev).map_err(|e| e.context(&label))?)) } else { None };
         let reserve = if tower.is_some() { Tower::bytes(v, prep.max_pixels / (v.patch * v.patch)) } else { 0 };
         Ok(Some(Images {
             tower,
             prep,
+            mrope: true,
             axes,
             block: blocks.first().copied().unwrap_or(1),
             rpos: Buf::zeroed(rows.max(1) * 24)?,
@@ -111,9 +157,18 @@ impl Images {
         }
         let t = self.prep.image_token;
         let grids: Vec<(usize, usize)> = images.iter().map(|i| i.grid()).collect();
-        let (pos, next) = crate::vision::positions(prompt, t, &grids)?;
-        let starts = (0..prompt.len()).filter(|&i| prompt[i] == t && (i == 0 || prompt[i - 1] != t));
-        let images = starts.zip(images).map(|(at, img)| (at, img.clone(), None)).collect();
+        let starts: Vec<usize> = (0..prompt.len()).filter(|&i| prompt[i] == t && (i == 0 || prompt[i - 1] != t)).collect();
+        let (pos, next) = if self.mrope {
+            crate::vision::positions(prompt, t, &grids)?
+        } else {
+            // (each image's place a run of its own, as long as its rows: the rows keep their places in the sequence)
+            let runs: Vec<usize> = starts.iter().map(|&at| prompt[at..].iter().take_while(|&&x| x == t).count()).collect();
+            if runs != images.iter().map(|i| i.tokens()).collect::<Vec<_>>() {
+                return err(format!("{} images of {grids:?} tokens a side and places of {runs:?} tokens for them in the prompt", images.len()));
+            }
+            (Vec::new(), 0)
+        };
+        let images = starts.into_iter().zip(images).map(|(at, img)| (at, img.clone(), None)).collect();
         self.seqs.insert(slot, SeqImages { pos, next, images });
         Ok(())
     }
@@ -137,7 +192,7 @@ impl Dyn {
     /// The pass's rows' positions for the kernels (`Images`), each row (sequence, position) in the pass's order (a negative position: a padding row, none), queued
     /// on the stream before the pass's work. Nothing where the model reads no images.
     pub(super) fn rope_write(&self, rows: &[(usize, i64)]) -> Result<()> {
-        let Some(v) = self.vis.as_ref() else { return Ok(()) };
+        let Some(v) = self.vis.as_ref().filter(|v| v.mrope) else { return Ok(()) };
         if rows.len() > v.rows {
             return err(format!("a pass of {} rows, where the images' positions hold {}", rows.len(), v.rows));
         }
@@ -160,7 +215,7 @@ impl Dyn {
     /// map: (0, 0) where the model reads no images or the part is not the model's (a draft's rows turn by their own positions).
     pub(super) fn rope3(&self, p: &Part) -> (u64, u64) {
         match &self.vis {
-            Some(v) if std::ptr::eq(p, &self.big) && !v.plain.get() => (v.rpos.ptr + self.rows_before(12), v.axes),
+            Some(v) if v.mrope && std::ptr::eq(p, &self.big) && !v.plain.get() => (v.rpos.ptr + self.rows_before(12), v.axes),
             _ => (0, 0),
         }
     }

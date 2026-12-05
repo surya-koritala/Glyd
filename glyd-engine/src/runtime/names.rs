@@ -1114,6 +1114,41 @@ pub mod part {
     /// Where the tower's tensors are.
     pub const VISION_AT: &str = "model.visual";
 
+    // ---- LFM3-VL's vision tower (`kinds::TowerDesc`), under `model.vision_tower`, and its projector, under `model.multi_modal_projector`
+    /// The tower's own roles: the patch product and its norm.
+    pub const TOWER: Roles = &[("patch", "patchifier.weight"), ("embed_norm", "embedding_norm.weight")];
+    /// The projector's.
+    pub const TOWER_PROJECTOR: Roles = &[
+        ("proj_norm", "layer_norm.weight"),
+        ("proj_norm_bias", "layer_norm.bias"),
+        ("proj_up", "linear_1.weight"),
+        ("proj_up_bias", "linear_1.bias"),
+        ("proj_down", "linear_2.weight"),
+        ("proj_down_bias", "linear_2.bias"),
+    ];
+    /// A layer's norms and MLP, under `model.vision_tower.layers.{l}`.
+    pub const TOWER_LAYER: Roles = &[
+        ("norm_in", "operator_norm.weight"),
+        ("norm_ffn", "ffn_norm.weight"),
+        ("gate", "feed_forward.w1.weight"),
+        ("up", "feed_forward.w3.weight"),
+        ("down", "feed_forward.w2.weight"),
+    ];
+    /// An attention layer's mixer.
+    pub const TOWER_ATTENTION: Roles = &[
+        ("q", "self_attn.q_proj.weight"),
+        ("k", "self_attn.k_proj.weight"),
+        ("v", "self_attn.v_proj.weight"),
+        ("o", "self_attn.out_proj.weight"),
+        ("q_norm", "self_attn.q_layernorm.weight"),
+        ("k_norm", "self_attn.k_layernorm.weight"),
+    ];
+    /// A convolution layer's mixer.
+    pub const TOWER_CONV: Roles = &[("conv_in", "conv.in_proj.weight"), ("conv", "conv.spatial_conv.weight"), ("conv_out", "conv.out_proj.weight")];
+    /// Where the tower's tensors are, and its projector's.
+    pub const TOWER_AT: &str = "model.vision_tower";
+    pub const TOWER_PROJECTOR_AT: &str = "model.multi_modal_projector";
+
     // ---- Gemma 4: sandwich norms and the layer's scalar
     pub const GEMMA_ATTN_OUT: Roles = &[("norm_out", "post_attention_layernorm.weight")];
     /// A layer's per-layer input branch (Gemma 4's E2B, E4B), and the model's tables of the inputs.

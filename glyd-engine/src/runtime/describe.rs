@@ -86,8 +86,11 @@ pub struct Described {
     pub unread: Vec<String>,
     /// Per draft head of `desc.mtp` whose tensors are mapped: its blocks' roles' sources, and its own roles' (DSpark's `main_proj`, `markov_embed`, ...).
     pub mtp: Vec<(Vec<Vec<(String, Source)>>, Vec<(String, Source)>)>,
-    /// The vision tower's roles (`desc.vision`), where the description reads one.
+    /// The vision tower's roles (`desc.vision`, or `tower`), where the description reads one.
     pub vision: Option<VisionRoles>,
+    /// A vision tower of described stages (`kinds::TowerDesc`), where the description reads one: its roles are `vision`'s (its own and its projector's,
+    /// then each layer's by its mixer).
+    pub tower: Option<crate::runtime::kinds::TowerDesc>,
     /// Looped depth (`kinds::Looped`): the run of `desc.blocks` (and of `blocks`, their roles) that runs more than once over the same tensors, where the
     /// model has one. The blocks and the weight map name each block once; `order` is what runs.
     pub looped: Option<crate::runtime::kinds::Looped>,
@@ -963,6 +966,7 @@ fn finish(k: &Keys, desc: ModelDesc, cv: &Convention, prefix: &str, blocks: Vec<
         unread: cv.unread(),
         mtp: Vec::new(),
         vision: None,
+        tower: None,
         looped: None,
     })
 }
@@ -5815,7 +5819,8 @@ fn lfm3(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>,
 /// is the text model's own computation: the wrapper puts an image's or a video's projected features in the place of its placeholder tokens' embeddings
 /// and changes nothing else, and a text token's position is its place in the sequence (transformers' modular_lfm3_vl.py; vLLM's lfm3_vl.py loads the
 /// text model as its own class). Left unread, by name: the vision tower (`model.vision_tower.`, `vision_config`) and its projector
-/// (`model.multi_modal_projector.`), with the wrapper's keys of the placeholder tokens and the projector. It reads no image.
+/// (`model.multi_modal_projector.`), with the wrapper's keys of the placeholder tokens and the projector, where the config has no `vision_config`; with
+/// one, its tower is described (`lfm3_tower`).
 fn lfm3_vl(c: &ModelConfig) -> Result<Described> {
     let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
     if !c.nested || mt != "lfm3" {
@@ -5838,7 +5843,158 @@ fn lfm3_vl(c: &ModelConfig) -> Result<Described> {
     top_keys(&c.top, top, &known)?;
     // (the wrapper's class ties the head where the key is absent, as the text model's does)
     let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
-    lfm3(&c.text, "model.language_model.", mt, tied_top, &names::LFM_VL)
+    lfm3_tower(lfm3(&c.text, "model.language_model.", mt, tied_top, &names::LFM_VL)?, c)
+}
+
+/// LFM3-VL's vision tower and projector (`kinds::TowerDesc`; the release's modeling_lfm3_vl.py `Lfm3VlVisionModel`, `Lfm3VlMultiModalProjector`) added to
+/// its text model's description `d`: patches of 16 x 16 pixels two frames deep in blocks of 2 x 2 (the release's image processor, the Qwen-VL one's
+/// cut), one product and an RMS norm, layers of a gated depthwise convolution over the grid or of attention under a 2-D axial rotary, each with a gated
+/// MLP, and the projector of a LayerNorm, a block's four rows as one and two products with a GELU between. An image's rows take their places in the
+/// sequence: the text's rotary turns by one position. `d` as it is where the config has no `vision_config`. Its tensors then read, no longer parts left.
+/// Video (`video_token_id`, frames two a patch) is not read: an image alone.
+fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
+    use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc, TowerLayer, TowerMixer};
+    let Some(v) = c.top.get("vision_config").filter(|v| !v.is_null()) else { return Ok(d) };
+    let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
+    let k = Keys::new(v, "vision_config");
+    let (hidden, inter, n) =
+        (k.opt_usize("hidden_size")?.unwrap_or(1024), k.opt_usize("intermediate_size")?.unwrap_or(2560), k.opt_usize("num_hidden_layers")?.unwrap_or(14));
+    let (heads, kv_heads) = (k.opt_usize("num_attention_heads")?.unwrap_or(16), k.opt_usize("num_key_value_heads")?.unwrap_or(8));
+    let patches = Patches {
+        channels: k.opt_usize("in_channels")?.unwrap_or(3),
+        patch: k.opt_usize("patch_size")?.unwrap_or(16),
+        frames: k.opt_usize("temporal_patch_size")?.unwrap_or(2),
+        merge: k.opt_usize("spatial_merge_size")?.unwrap_or(2),
+    };
+    let kernel = k.opt_usize("conv_kernel_size")?.unwrap_or(3);
+    let eps = k.opt_f64("norm_eps")?.unwrap_or(1e-5) as f32;
+    let theta = match k.raw("rope_parameters") {
+        None => 1_000_000.0,
+        Some(Value::Object(o)) => {
+            let r = Keys::new(o, "vision_config rope_parameters");
+            if r.str("rope_type")?.unwrap_or("axial") != "axial" {
+                return err(format!("vision_config: rope_parameters {}: only the axial rotary is supported", Value::Object(o.clone())));
+            }
+            let t = r.opt_f64("rope_theta")?.unwrap_or(1_000_000.0);
+            r.finish()?;
+            t
+        }
+        Some(x) => return err(format!("vision_config: rope_parameters {x}")),
+    };
+    // (the release's default: two convolution layers, then attention at the even layers)
+    let sorts: Vec<String> = match k.raw("layer_types") {
+        None => (0..n).map(|i| if i < 2 || i % 2 == 1 { "conv" } else { "full_attention" }.to_string()).collect(),
+        Some(Value::Array(a)) => {
+            a.iter().map(|x| x.as_str().map(str::to_string).ok_or_else(|| Error(format!("vision_config: layer_types {x}")))).collect::<Result<_>>()?
+        }
+        Some(x) => return err(format!("vision_config: layer_types {x}")),
+    };
+    k.finish()?;
+    if [hidden, inter, n, heads, kv_heads, patches.channels, patches.patch, patches.frames, patches.merge].contains(&0)
+        || sorts.len() != n
+        || hidden % heads != 0
+        || heads % kv_heads != 0
+        || (hidden / heads) % 4 != 0
+        || kernel % 2 == 0
+    {
+        return err(format!(
+            "vision_config: a tower of {n} layers ({} named) of {heads} heads to {kv_heads} over {hidden}, a kernel of {kernel}, patches {patches:?}: not a tower of this kind",
+            sorts.len()
+        ));
+    }
+    let layers: Vec<TowerLayer> = sorts
+        .iter()
+        .map(|t| {
+            let mixer = match t.as_str() {
+                "conv" => TowerMixer::GatedConv { kernel },
+                "full_attention" => TowerMixer::Attention { heads, kv_heads, theta },
+                x => return err(format!("vision_config: a layer of type {x:?}, where a tower's layers are conv or full_attention")),
+            };
+            Ok(TowerLayer { mixer, inter, eps })
+        })
+        .collect::<Result<_>>()?;
+    // (the projector's keys, at the top level; its block of patches is the tower's)
+    let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let merge = top("downsample_factor").map_or(Some(2), |x| x.as_u64().map(|x| x as usize));
+    if merge != Some(patches.merge) {
+        return err(format!("downsample_factor {merge:?}, where the tower's blocks are {} patches a side", patches.merge));
+    }
+    let act = act(top("projector_hidden_act").map_or(Some("gelu"), Value::as_str).ok_or_else(|| Error("projector_hidden_act is not a string".into()))?)?;
+    let bias = top("projector_bias").map_or(Some(true), Value::as_bool).ok_or_else(|| Error("projector_bias is not true or false".into()))?;
+    let proj_hidden = top("projector_hidden_size").map_or(Some(4096), |x| x.as_u64().map(|x| x as usize)).filter(|&x| x > 0);
+    let Some(proj_hidden) = proj_hidden else { return err("projector_hidden_size is not a count") };
+    let norm_eps =
+        top("projector_layer_norm_eps").map_or(Some(1e-6), Value::as_f64).ok_or_else(|| Error("projector_layer_norm_eps is not a number".into()))? as f32;
+    let image_token = match top("image_token_id").map_or(Some(125_030), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("image_token_id {t:?}: the image token must be one of the vocabulary's {}", d.desc.vocab)),
+    };
+    let out = d.desc.hidden;
+    let (at, pat) = (part::TOWER_AT, part::TOWER_PROJECTOR_AT);
+    let mut own = names::roles(part::TOWER, at, 0, all);
+    own.extend(names::roles(part::TOWER_PROJECTOR, pat, 0, |r| bias || !r.ends_with("_bias") || r == "proj_norm_bias"));
+    let m = hidden * patches.merge * patches.merge;
+    let mut shapes = std::mem::take(&mut d.shapes);
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, patches.dim()]),
+            ("embed_norm", vec![hidden]),
+            ("proj_norm", vec![hidden]),
+            ("proj_norm_bias", vec![hidden]),
+            ("proj_up", vec![proj_hidden, m]),
+            ("proj_up_bias", vec![proj_hidden]),
+            ("proj_down", vec![out, proj_hidden]),
+            ("proj_down_bias", vec![out]),
+        ],
+    );
+    let (hd, kvw) = (hidden / heads, kv_heads * (hidden / heads));
+    let roles: Vec<Vec<(String, Source)>> = layers
+        .iter()
+        .enumerate()
+        .map(|(l, layer)| {
+            let p = format!("{at}.layers.{l}");
+            let mut r = names::roles(part::TOWER_LAYER, &p, 0, all);
+            match layer.mixer {
+                TowerMixer::Attention { .. } => r.extend(names::roles(part::TOWER_ATTENTION, &p, 0, all)),
+                TowerMixer::GatedConv { .. } => r.extend(names::roles(part::TOWER_CONV, &p, 0, all)),
+            }
+            shape_roles(
+                &mut shapes,
+                &r,
+                &[
+                    ("norm_in", vec![hidden]),
+                    ("norm_ffn", vec![hidden]),
+                    ("gate", vec![inter, hidden]),
+                    ("up", vec![inter, hidden]),
+                    ("down", vec![hidden, inter]),
+                    ("q", vec![hidden, hidden]),
+                    ("k", vec![kvw, hidden]),
+                    ("v", vec![kvw, hidden]),
+                    ("o", vec![hidden, hidden]),
+                    ("q_norm", vec![hd]),
+                    ("k_norm", vec![hd]),
+                    ("conv_in", vec![3 * hidden, hidden]),
+                    ("conv", vec![hidden, 1, kernel, kernel]),
+                    ("conv_out", vec![hidden, hidden]),
+                ],
+            );
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    d.tower = Some(TowerDesc {
+        patches,
+        hidden,
+        embed: PatchEmbed::LinearRms { eps },
+        layers,
+        projector: Projector { norm_eps, hidden: proj_hidden, act, out, bias },
+        splice: Splice { image_token, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence },
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    d.unread.retain(|p| p != &format!("{at}.") && p != &format!("{pat}."));
+    Ok(d)
 }
 
 /// MiMo V2's `quantization_config` as released: FP8 E4M3 matrices in square blocks, each with its scales (`weight_scale_inv`), but the modules of

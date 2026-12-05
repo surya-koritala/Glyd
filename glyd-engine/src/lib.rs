@@ -180,6 +180,9 @@ pub mod term;
 pub mod tiering;
 pub mod tok;
 pub mod tools;
+pub mod tower;
+#[cfg(feature = "dev")]
+pub mod tower_check;
 pub mod trace;
 pub mod ui;
 pub mod variant;

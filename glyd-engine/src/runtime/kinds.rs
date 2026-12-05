@@ -2335,6 +2335,107 @@ impl VisionDesc {
     }
 }
 
+/// A vision tower of stages, each a described kind (LFM3-VL's is the first): an image's patches (`patches`) made rows of `hidden` (`embed`), the rows
+/// through `layers` in order, then the `projector` into the text model's width and the `splice` of its rows into the text. What a stage is not said to
+/// do, it does not: no class token, no position added to the rows (a layer's attention turns them by their place in the image). Its tensors are the
+/// description's `vision` roles (`names::part::TOWER`, `TOWER_ATTENTION`, `TOWER_CONV`, a layer's by its mixer). The CPU reference is
+/// src/runtime/reference/tower.rs; the executor's is src/tower.rs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TowerDesc {
+    pub patches: Patches,
+    pub hidden: usize,
+    pub embed: PatchEmbed,
+    pub layers: Vec<TowerLayer>,
+    pub projector: Projector,
+    pub splice: Splice,
+}
+
+/// How an image is cut for a tower: patches of `channels` x `frames` x `patch` x `patch` pixels (a still image's pixels `frames` times over), in blocks of
+/// `merge` x `merge` patches, a block after a block in the image's row order and a block's patches in theirs (the Qwen-VL processors' order). The image
+/// is resized so that each side is a whole number of blocks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Patches {
+    pub channels: usize,
+    pub patch: usize,
+    pub frames: usize,
+    pub merge: usize,
+}
+
+impl Patches {
+    /// A patch's pixels: channels x frames x patch x patch.
+    pub fn dim(&self) -> usize {
+        self.channels * self.frames * self.patch * self.patch
+    }
+}
+
+/// A tower's first stage: a patch's pixels to a row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PatchEmbed {
+    /// One product with no bias (role `patch`), then an RMS norm with a weight (role `embed_norm`, eps `eps`): the square mean in f32, the normed row
+    /// rounded, then the weight's product rounded (LFM3-VL's `patchifier` and `embedding_norm`).
+    LinearRms { eps: f32 },
+}
+
+/// A layer of a tower: x += mixer(norm(x)), then x += mlp(norm(x)), each norm an RMS norm with a weight (roles `norm_in`, `norm_ffn`, eps `eps`, rounded
+/// as `PatchEmbed::LinearRms`'s), the MLP a gated one of `inter` neurons with no bias: down(silu(gate x) * (up x)) (roles `gate`, `up`, `down`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TowerLayer {
+    pub mixer: TowerMixer,
+    pub inter: usize,
+    pub eps: f32,
+}
+
+/// What a tower's layer mixes its rows with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TowerMixer {
+    /// Attention of each patch over every patch of its image, no mask: `heads` query heads of hidden / heads over `kv_heads` key and value heads (a key
+    /// head serves heads / kv_heads consecutive query heads), products with no bias (roles `q`, `k`, `v`, `o`); each query and key head through an RMS norm
+    /// of its own weight (roles `q_norm`, `k_norm`, the layer's eps), then turned by the 2-D axial rotary of the patch's row and column: a quarter of a
+    /// head's channels by the row, a quarter by the column, twice over (`rotate_half`), frequencies theta^(-4j / head). The scores scaled by head^-0.5.
+    Attention { heads: usize, kv_heads: usize, theta: f64 },
+    /// A gated depthwise convolution over the image's grid of patches: one product (role `conv_in`, no bias) makes three rows of `hidden`, an input
+    /// gate, an output gate and the input; each channel of gate * input through its own `kernel` x `kernel` taps over the patch's neighbours in the grid
+    /// (role `conv`, zeros outside the image, no bias); the output gate times that through a product (role `conv_out`, no bias).
+    GatedConv { kernel: usize },
+}
+
+/// A tower's last stage: a LayerNorm with a bias of each patch's row (roles `proj_norm`, `proj_norm_bias`, eps `norm_eps`), each block of patches
+/// (`Patches::merge` a side) as one row, then two products with `act` between (roles `proj_up`, `proj_down`, and their `_bias` where `bias`), of `hidden`
+/// neurons, into `out`: the text model's width, a row a block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Projector {
+    pub norm_eps: f32,
+    pub hidden: usize,
+    pub act: Act,
+    pub out: usize,
+    pub bias: bool,
+}
+
+/// How a tower's rows enter the text: each image's one `image_token` of the prompt made as many as the image's rows (its blocks, in order), each row
+/// written in the place of its token's embedding; `positions` the rows' positions in the text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Splice {
+    pub image_token: u32,
+    /// The text the chat's image part is written as before the template runs: the image token between its markers, as the release's template writes an
+    /// image part.
+    pub place: &'static str,
+    pub positions: ImagePositions,
+}
+
+/// The positions an image's rows take in the text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ImagePositions {
+    /// Each row its place in the sequence, as a text token's (LFM3-VL: its text model's rotary turns by one position).
+    Sequence,
+}
+
+impl TowerDesc {
+    /// The widest head of the tower's attention layers (0 where it has none).
+    pub fn head_dim(&self) -> usize {
+        self.layers.iter().filter_map(|l| if let TowerMixer::Attention { heads, .. } = l.mixer { Some(self.hidden / heads) } else { None }).max().unwrap_or(0)
+    }
+}
+
 /// Which layer holds the router and routed experts that a layer's block of experts runs, among the layers as they run (`order`: each one's description block
 /// and pass, `describe::Described::order`; `blocks`: the description's): for the layer at `at`, the first pass's layer of the block that owns them, a
 /// bank's holder (`Moe::experts_block`) or its own block, every pass of a looped run alike (its weights are held once, by its first pass). A block of

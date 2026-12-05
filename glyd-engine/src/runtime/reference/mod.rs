@@ -63,6 +63,7 @@ pub mod ngram;
 pub mod norm;
 pub mod rope;
 pub mod short_conv;
+pub mod tower;
 pub mod vision;
 
 #[cfg(test)]

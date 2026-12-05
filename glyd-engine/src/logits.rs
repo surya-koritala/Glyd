@@ -2347,10 +2347,11 @@ pub fn lfm3_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/lfm3_tiny_manifest.json"), out, 0x2026_1127_0000_0051, true, "LFM model")
 }
 
-/// LFM3-VL's small model, its text model alone: `lfm3_random`'s layers (six layers 512 wide, gated short convolutions beside a full and a sliding
-/// attention, each part between two norms, the head the embedding) under the wrapper's names (`names::LFM_VL`: `model.language_model.`). Its config is
-/// the release's wrapper with a vision tower's keys (a small one's), whose tensors it has none of: the description leaves the tower, and the model
-/// reads no images. The family's case, no release's.
+/// LFM3-VL's small model: `lfm3_random`'s layers (six layers 512 wide, gated short convolutions beside a full and a sliding attention, each part
+/// between two norms, the head the embedding) under the wrapper's names (`names::LFM_VL`: `model.language_model.`), and a small vision tower of the
+/// release's kind after them (four layers 128 wide, three gated convolutions and an attention of 2 heads to 1, patches of 16 x 16 pixels two frames
+/// deep, a projector of 256 neurons into the text's 512: widths the executor's products take), drawn after the text model's tensors, which are the
+/// ones they were. Its config is the release's wrapper's. The family's case, no release's: its logits case is of text.
 pub fn lfm3_vl_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/lfm3_vl_tiny_manifest.json"), out, LFM3_VL_SEED, true, "LFM3-VL model")
 }
@@ -3640,8 +3641,8 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             (0..n).map(|_| (u01() * 15.0 + 1.0).ln() as f32).collect()
         } else if name.ends_with("dt_bias") {
             (0..n).map(|_| (gauss(&mut u01) + dt_bias) as f32).collect()
-        } else if name.contains("conv1d") || name.ends_with(".conv.conv.weight") {
-            // (a convolution's taps a channel: a linear attention's, Mamba-2's, the gated short convolution's)
+        } else if name.contains("conv1d") || name.ends_with(".conv.conv.weight") || name.ends_with(".conv.spatial_conv.weight") {
+            // (a convolution's taps a channel: a linear attention's, Mamba-2's, the gated short convolution's, a vision tower's over its grid)
             (0..n).map(|_| (gauss(&mut u01) * 0.4) as f32).collect()
         } else if name.ends_with("_residual.scale") {
             // (a residual gate's parameter a channel, Ergo's: about 0, where its class begins it, its sigmoid from about a tenth to nine tenths)
@@ -3709,6 +3710,9 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             (0..n).map(|_| (gauss(&mut u01) * 0.5) as f32).collect()
         } else if name.ends_with("_norm.bias") {
             // (a LayerNorm's bias: a tenth of its normed values)
+            (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
+        } else if name.contains(".multi_modal_projector.linear_") && name.ends_with(".bias") {
+            // (a vision projector's products' biases: a tenth of their products)
             (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
         } else if name.contains(".engram_layer.") && name.ends_with(".bias") {
             // (the n-gram memory's keys' and value's biases: a fifth of their products, which are about 1, before the norms)
