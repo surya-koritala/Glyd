@@ -143,8 +143,9 @@ pub enum Family {
     /// token's one position. Its vision tower and its action expert are left by name: it reads no images and writes no trajectory but as tokens.
     /// Granite, dense, is one (`granite`: Granite 4.2): Llama's layers with Granite's four multipliers (the embedding's, each part's output's, the scores'
     /// and a divisor of the logits); and by their wrappers' model types the text models of Granite Speech (`granite_speech`), Granite Docling
-    /// (`granite_docling`) and Granite Vision (`granite4_vision`), that layout under their releases' names. Their speech encoder, vision encoders,
-    /// connectors and projectors, and Docling's draft layers, are left by name: they read no audio and no images.
+    /// (`granite_docling`) and Granite Vision (`granite4_vision`), that layout under their releases' names. The speech encoder, Docling's vision
+    /// encoder, their connectors and projectors, and Docling's draft layers, are left by name: those two read no audio and no images. Granite
+    /// Vision's tower of tiles and its window projectors are read (`kinds::TowerDesc`): it reads images.
     /// Ergo is one (`ergo`): sliding and full attention of one stored q, k and v matrix (heads cut from its rows), each part between two norms and added by
     /// a gate a channel with no floor; a dense MLP of relu(x)^2 then relu(x)^2 experts, each one's output normed by its own weight, beside a shared expert
     /// normed so, which the lowering runs as its own operations. Its router, its shared expert and each expert's matrices are stored [in, out] and read

@@ -506,19 +506,22 @@ mod tests {
     }
 
     /// A release that describes says how much of it is read and by which names, each part it leaves by name with its tensors, and the row that runs it:
-    /// Granite Vision 5.0 4B reads its text model's 362 of 1,083 tensors and leaves its tower, its image-newline vector and its two kinds of projector,
-    /// and the described layers' row runs it at its four levels.
+    /// Granite Vision 5.0 4B reads 1,070 of its 1,083 tensors (its text model, its tower of tiles, its newline row and its eight window projectors)
+    /// and leaves the tower's pooling head and last norm, and the described layers' row runs it at its four levels.
     #[test]
     fn a_described_release_says_what_it_reads_and_what_runs_it() {
         let name = "granite-vision-5.0-4b.json";
         let (config, table, repo) = recorded(name);
         let r = inspect(&repo, &config, &table).unwrap();
         assert!(r.ok(), "{:?} {:?} {:?}", r.refusal, r.not_read, r.missing);
-        assert_eq!((r.read, r.tensors, r.convention.as_str()), (362, 1083, "Granite Vision"));
+        assert_eq!((r.read, r.tensors, r.convention.as_str()), (1070, 1083, "Granite Vision"));
         let left: Vec<(&str, usize)> = r.left.iter().map(|(p, n)| (p.as_str(), *n)).collect();
-        assert_eq!(left, [("model.vision_tower.", 448), ("model.image_newline", 1), ("model.layerwise_projectors.", 136), ("model.spatial_projectors.", 136)]);
+        assert_eq!(left, [("model.vision_tower.vision_model.head.", 11), ("model.vision_tower.vision_model.post_layernorm.", 2)]);
         let page = render(name, &r);
-        assert!(page.contains("Reads 362 of its 1083 tensors, by the Granite Vision names; leaves by name model.vision_tower. (448), "), "{page}");
+        assert!(
+            page.contains("Reads 1070 of its 1083 tensors, by the Granite Vision names; leaves by name model.vision_tower.vision_model.head. (11), "),
+            "{page}"
+        );
         assert_eq!(r.levels(), ["penguin", "kestrel", "linnet", "wren"]);
         assert!(page.contains("Runs: the support table's row \"described layers\"; each level as `glyd fit` and `glyd run` take it"), "{page}");
         assert!(page.contains("\n  penguin      runs\n  kestrel      runs\n  linnet       runs\n  wren         runs\n"), "{page}");

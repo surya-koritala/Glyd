@@ -85,22 +85,108 @@ pub struct Prep {
     /// The text an image part of a chat is written as before the template runs: the image token between its markers (`tools::IMAGE_PLACE`, Qwen's; a
     /// tower of stages says its own, `kinds::Splice::place`).
     pub place: &'static str,
+    /// The image read as tiles (`kinds::Tiles`, a tower of tiles') and the rows a side a tile gives the text; None: the whole image resized.
+    pub tiles: Option<(crate::runtime::kinds::Tiles, usize)>,
 }
 
 /// An image as the tower reads it: its grid of patches (rows, columns: whole blocks), the patches (bf16 [rows cols, 3 x frames x patch x patch], in its blocks), the
-/// blocks' side in patches, and a key of the bytes it came from.
+/// blocks' side in patches, and a key of the bytes it came from. An image read as tiles (`tiles`): the tiles' patches one tile after another, the base
+/// tile first, each tile's in row order (`gh` the rows of all of them, `gw` a tile's columns).
 pub struct Image {
     pub gh: usize,
     pub gw: usize,
     pub patches: Vec<u16>,
     pub merge: usize,
     pub key: u64,
+    pub tiles: Option<TileGrid>,
+}
+
+/// The tiles of an image read as tiles (`kinds::Tiles`), beside its base tile: the grid's `rows` x `cols` tiles, the rows of the text a side a tile
+/// gives (`per`), and the part of the grid's rows x cols x per x per rows that is the image and not its black padding (`keep`: rows [0]..[1],
+/// columns [2]..[3]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileGrid {
+    pub rows: usize,
+    pub cols: usize,
+    pub per: usize,
+    pub keep: [usize; 4],
+}
+
+impl TileGrid {
+    /// The image's tokens in the text: the base tile's, then each kept row of the grid and the newline that ends it.
+    pub fn tokens(&self) -> usize {
+        self.per * self.per + (self.keep[1] - self.keep[0]) * (self.keep[3] - self.keep[2] + 1)
+    }
+
+    /// A set of the image's rows for the text from the tiles' rows (`rows`: [tiles, per x per, `width`], the base tile first, a tile's in row
+    /// order): the base tile's, then the kept part of the grid row by row, each ended by `newline`.
+    pub fn pack(&self, rows: &[u16], width: usize, newline: &[u16]) -> Result<Vec<u16>> {
+        let (per, tile) = (self.per, self.per * self.per * width);
+        if rows.len() != (1 + self.rows * self.cols) * tile || newline.len() != width {
+            return err(format!("{} values of tiles' rows, where {} tiles of {per} x {per} rows of {width} are", rows.len(), 1 + self.rows * self.cols));
+        }
+        let mut out = Vec::with_capacity(self.tokens() * width);
+        out.extend_from_slice(&rows[..tile]);
+        for r in self.keep[0]..self.keep[1] {
+            for c in self.keep[2]..self.keep[3] {
+                let t = 1 + (r / per) * self.cols + c / per;
+                let at = t * tile + ((r % per) * per + c % per) * width;
+                out.extend_from_slice(&rows[at..at + width]);
+            }
+            out.extend_from_slice(newline);
+        }
+        Ok(out)
+    }
+}
+
+/// Of `grids` (each a height and a width), the one an image of `h` x `w` pixels is fitted into: the one that keeps the most of its pixels when it is
+/// scaled to fit, and of those the one with the fewest pixels over (the LLaVA-NeXT processors' select_best_resolution, its arithmetic).
+pub fn best_grid(h: usize, w: usize, grids: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let (mut best, mut most, mut least) = (None, 0usize, usize::MAX);
+    for &(gh, gw) in grids {
+        let scale = (gw as f64 / w as f64).min(gh as f64 / h as f64);
+        let (dw, dh) = ((w as f64 * scale) as usize, (h as f64 * scale) as usize);
+        let kept = (dw * dh).min(w * h);
+        let over = (gw * gh).saturating_sub(kept);
+        if kept > most || (kept == most && over < least) {
+            (best, most, least) = (Some((gh, gw)), kept, over);
+        }
+    }
+    best
+}
+
+/// The size an image of `h` x `w` pixels is resized to within `grid` (height, width), keeping its shape: the side that reaches the grid's first is the
+/// grid's, the other rounded up (the processors' get_patch_output_size).
+pub fn fitted(h: usize, w: usize, grid: (usize, usize)) -> (usize, usize) {
+    let (sw, sh) = (grid.1 as f64 / w as f64, grid.0 as f64 / h as f64);
+    if sw < sh {
+        (((h as f64 * sw).ceil() as usize).min(grid.0), grid.1)
+    } else {
+        (grid.0, ((w as f64 * sh).ceil() as usize).min(grid.1))
+    }
+}
+
+/// The part of a grid of `ch` x `cw` rows that an image of `h` x `w` pixels fitted in it covers (rows [0]..[1], columns [2]..[3]): the padding of the
+/// side the image does not fill cut off both ends alike (the release's unpad_image, its arithmetic: the covered length rounded at seven decimals,
+/// then down).
+pub fn kept(h: usize, w: usize, ch: usize, cw: usize) -> [usize; 4] {
+    let whole = |x: f64| format!("{x:.7}").parse::<f64>().map_or(0, |v| v as usize);
+    if w as f64 / h as f64 > cw as f64 / ch as f64 {
+        let pad = ch.saturating_sub(whole(h as f64 * (cw as f64 / w as f64))) / 2;
+        [pad, ch - pad, 0, cw]
+    } else {
+        let pad = cw.saturating_sub(whole(w as f64 * (ch as f64 / h as f64))) / 2;
+        [0, ch, pad, cw - pad]
+    }
 }
 
 impl Image {
-    /// Its tokens in the text: a block of patches each.
+    /// Its tokens in the text: a block of patches each; an image of tiles', its tiles' kept rows and their newlines.
     pub fn tokens(&self) -> usize {
-        self.gh * self.gw / (self.merge * self.merge)
+        match &self.tiles {
+            Some(t) => t.tokens(),
+            None => self.gh * self.gw / (self.merge * self.merge),
+        }
     }
 
     /// Its tokens' grid (rows, columns).
@@ -119,6 +205,12 @@ impl Prep {
 
     /// `load` for a tower of stages: its patches' cut and its splice's token and place.
     pub fn load_stages(dir: &Path, t: &crate::runtime::kinds::TowerDesc, max_pixels: Option<usize>) -> Result<Prep> {
+        if let (Some(tiles), Some((_, per))) = (&t.tiles, t.tile_rows()) {
+            return Prep::load_tiles(dir, t, tiles, per);
+        }
+        if t.tiles.is_some() {
+            return err("a vision tower of tiles with no window projectors: its rows a tile are not said");
+        }
         Prep::load_cut(dir, &t.patches, t.splice.image_token, t.splice.place, max_pixels)
     }
 
@@ -126,18 +218,7 @@ impl Prep {
     /// processor_config.json's `image_processor`: LFM3-VL's release has the one file), which must be the Qwen-VL processors' (the patches the tower's,
     /// the mean and deviation 0.5, bicubic); `max_pixels` lowers the top bound.
     fn load_cut(dir: &Path, cut: &crate::runtime::kinds::Patches, image_token: u32, place: &'static str, max_pixels: Option<usize>) -> Result<Prep> {
-        let (p, q) = (dir.join("preprocessor_config.json"), dir.join("processor_config.json"));
-        let (p, pc) = match (std::fs::read_to_string(&p), std::fs::read_to_string(&q)) {
-            (Ok(t), _) => (p.clone(), json::parse(&t).map_err(|e| Error(format!("{}: {e}", p.display())))?),
-            (Err(_), Ok(t)) => {
-                let all = json::parse(&t).map_err(|e| Error(format!("{}: {e}", q.display())))?;
-                match all.get("image_processor") {
-                    Some(ip @ Value::Object(_)) => (q, ip.clone()),
-                    _ => return err(format!("{}: no image_processor, where the checkpoint has a vision tower", q.display())),
-                }
-            }
-            (Err(_), Err(_)) => return err(format!("{}: missing, where the checkpoint has a vision tower", p.display())),
-        };
+        let (p, pc) = settings(dir)?;
         let num = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
         let size = |k: &str| pc.get("size").and_then(|s| s.get(k)).and_then(Value::as_u64).map(|x| x as usize);
         if num("patch_size") != Some(cut.patch)
@@ -171,11 +252,129 @@ impl Prep {
         }
         let (lo, hi) = (size("shortest_edge").unwrap_or(65536), size("longest_edge").unwrap_or(16_777_216));
         let hi = max_pixels.map_or(hi, |m| m.min(hi)).max(lo);
-        Ok(Prep { min_pixels: lo, max_pixels: hi, image_token, patch: cut.patch, merge: cut.merge, frames: cut.frames, place })
+        Ok(Prep { min_pixels: lo, max_pixels: hi, image_token, patch: cut.patch, merge: cut.merge, frames: cut.frames, place, tiles: None })
+    }
+
+    /// `load_stages` for a tower of tiles (`kinds::Tiles`): the image processor's settings must be the LLaVA-NeXT processor's with the tower's tiles
+    /// (its grids the description's, its size and its crop a tile, the mean and deviation 0.5, bicubic, no step turned off). An image's pixels are
+    /// bounded by the grids, not by a count asked: `max_pixels` is the most a grid and the base tile hold.
+    fn load_tiles(dir: &Path, t: &crate::runtime::kinds::TowerDesc, tiles: &crate::runtime::kinds::Tiles, per: usize) -> Result<Prep> {
+        let (p, pc) = settings(dir)?;
+        let pair = |v: &Value| -> Option<(usize, usize)> {
+            let a = v.as_array().filter(|a| a.len() == 2)?;
+            Some((a[0].as_u64()? as usize, a[1].as_u64()? as usize))
+        };
+        let grids: Option<Vec<(usize, usize)>> = pc.get("image_grid_pinpoints").and_then(Value::as_array).and_then(|a| a.iter().map(pair).collect());
+        let square = |k: &str| {
+            let s = pc.get(k)?;
+            let side = |d: &str| s.get(d).and_then(Value::as_u64).map(|x| x as usize);
+            (side("height") == side("width")).then(|| side("height")).flatten()
+        };
+        let halves = |k: &str| {
+            pc.get(k)
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.len() == 3 && a.iter().all(|x| matches!(x, Value::Number(n) if n.parse::<f64>().ok() == Some(0.5))))
+        };
+        let off = ["do_resize", "do_rescale", "do_normalize", "do_pad", "do_convert_rgb"].iter().any(|k| pc.get(k).and_then(Value::as_bool) == Some(false));
+        let class = pc.get("image_processor_type").and_then(Value::as_str);
+        if class.is_some_and(|c| c != "LlavaNextImageProcessor")
+            || grids.as_ref() != Some(&tiles.grids)
+            || square("size") != Some(tiles.side)
+            || square("crop_size").is_some_and(|c| c != tiles.side)
+            || !halves("image_mean")
+            || !halves("image_std")
+            || pc.get("resample").and_then(Value::as_u64).is_some_and(|r| r != 3)
+            || off
+            || t.patches.channels != 3
+            || t.patches.frames != 1
+            || t.patches.merge != 1
+        {
+            return err(format!(
+                "{}: not the tile processor of this tower (tiles of {} pixels in the description's {} grids, a mean and deviation of 0.5, bicubic, every step on): not supported",
+                p.display(),
+                tiles.side,
+                tiles.grids.len()
+            ));
+        }
+        let most = tiles.grids.iter().map(|g| g.0 * g.1).max().unwrap_or(0) + tiles.side * tiles.side;
+        Ok(Prep {
+            min_pixels: tiles.side * tiles.side,
+            max_pixels: most,
+            image_token: t.splice.image_token,
+            patch: t.patches.patch,
+            merge: 1,
+            frames: 1,
+            place: t.splice.place,
+            tiles: Some((tiles.clone(), per)),
+        })
+    }
+
+    /// The most tokens an image is in the text.
+    pub fn most_tokens(&self) -> usize {
+        match &self.tiles {
+            // (a grid's rows whole, each with its newline, and the base tile's)
+            Some((t, per)) => {
+                let side = t.side / per;
+                per * per + t.grids.iter().map(|g| (g.0 / side) * (g.1 / side + 1)).max().unwrap_or(0)
+            }
+            None => self.max_pixels / (self.patch * self.patch * self.merge * self.merge),
+        }
+    }
+
+    /// An image's bytes as a tower of tiles reads them: the base tile and the grid's tiles (`kinds::Tiles`), each normalized and cut into patches in
+    /// row order.
+    fn image_tiles(&self, bytes: &[u8], tiles: &crate::runtime::kinds::Tiles, per: usize) -> Result<Image> {
+        let (w, h, rgb) = crate::pixels::rgb(bytes).map_err(Error)?;
+        let (side, p) = (tiles.side, self.patch);
+        if w == 0 || h == 0 || side % p != 0 {
+            return err(format!("an image of {w} x {h} for tiles of {side} pixels in patches of {p}"));
+        }
+        let grid = best_grid(h, w, &tiles.grids).ok_or_else(|| Error(format!("an image of {w} x {h}: no grid of tiles takes it")))?;
+        if grid.0 % side != 0 || grid.1 % side != 0 {
+            return err(format!("a grid of {} x {} pixels, where a tile is {side}", grid.0, grid.1));
+        }
+        let (nh, nw) = fitted(h, w, grid);
+        let fit = resize(&rgb, w, h, nw, nh);
+        let (top, left) = ((grid.0 - nh) / 2, (grid.1 - nw) / 2);
+        // (the grid's canvas: black, the fitted image centred, the odd pixel of a padding after it)
+        let mut canvas = vec![0u8; grid.0 * grid.1 * 3];
+        for y in 0..nh {
+            let to = ((top + y) * grid.1 + left) * 3;
+            canvas[to..to + nw * 3].copy_from_slice(&fit[y * nw * 3..(y + 1) * nw * 3]);
+        }
+        let base = resize(&rgb, w, h, side, side);
+        let (tr, tc, g) = (grid.0 / side, grid.1 / side, side / p);
+        let mut patches = Vec::with_capacity((1 + tr * tc) * g * g * 3 * p * p);
+        let mut cut = |src: &[u8], stride: usize, y0: usize, x0: usize| {
+            for pr in 0..g {
+                for pc in 0..g {
+                    for ch in 0..3 {
+                        for y in 0..p {
+                            let row = ((y0 + pr * p + y) * stride + x0 + pc * p) * 3 + ch;
+                            patches.extend((0..p).map(|x| bf16((src[row + x * 3] as f32 - 127.5) / 127.5)));
+                        }
+                    }
+                }
+            }
+        };
+        cut(&base, side, 0, 0);
+        for r in 0..tr {
+            for c in 0..tc {
+                cut(&canvas, grid.1, r * side, c * side);
+            }
+        }
+        use std::hash::{Hash, Hasher};
+        let mut k = std::collections::hash_map::DefaultHasher::new();
+        (bytes, side, tiles.grids.len()).hash(&mut k);
+        let keep = kept(h, w, tr * per, tc * per);
+        Ok(Image { gh: (1 + tr * tc) * g, gw: g, patches, merge: 1, key: k.finish(), tiles: Some(TileGrid { rows: tr, cols: tc, per, keep }) })
     }
 
     /// An image's bytes as the tower reads them: decoded, resized, normalized, cut into patches.
     pub fn image(&self, bytes: &[u8]) -> Result<Image> {
+        if let Some((tiles, per)) = &self.tiles {
+            return self.image_tiles(bytes, tiles, *per);
+        }
         let (w, h, rgb) = crate::pixels::rgb(bytes).map_err(Error)?;
         let (p, m) = (self.patch, self.merge);
         let (nh, nw) = smart_resize(h, w, self.min_pixels, self.max_pixels, p * m)?;
@@ -202,7 +401,27 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, self.min_pixels, self.max_pixels).hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish() })
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None })
+    }
+}
+
+/// The image processor's settings of the model in `dir`: preprocessor_config.json, else processor_config.json's `image_processor` (LFM3-VL's and
+/// Granite Vision's releases have the one file); the file they came from.
+fn settings(dir: &Path) -> Result<(std::path::PathBuf, Value)> {
+    let (p, q) = (dir.join("preprocessor_config.json"), dir.join("processor_config.json"));
+    match (std::fs::read_to_string(&p), std::fs::read_to_string(&q)) {
+        (Ok(t), _) => {
+            let v = json::parse(&t).map_err(|e| Error(format!("{}: {e}", p.display())))?;
+            Ok((p, v))
+        }
+        (Err(_), Ok(t)) => {
+            let all = json::parse(&t).map_err(|e| Error(format!("{}: {e}", q.display())))?;
+            match all.get("image_processor") {
+                Some(ip @ Value::Object(_)) => Ok((q, ip.clone())),
+                _ => err(format!("{}: no image_processor, where the checkpoint has a vision tower", q.display())),
+            }
+        }
+        (Err(_), Err(_)) => err(format!("{}: missing, where the checkpoint has a vision tower", p.display())),
     }
 }
 
@@ -1151,14 +1370,15 @@ mod tests {
     /// another mean, another resize or no file at all are refused in words.
     #[test]
     fn a_tower_of_stages_reads_the_processors_settings() {
-        use crate::runtime::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc};
+        use crate::runtime::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc, TowerOut};
         let t = TowerDesc {
             patches: Patches { channels: 3, patch: 16, frames: 2, merge: 2 },
             hidden: 128,
             embed: PatchEmbed::LinearRms { eps: 1e-5 },
             layers: Vec::new(),
-            projector: Projector { norm_eps: 1e-6, hidden: 256, act: Act::Gelu, out: 512, bias: true },
+            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 256, act: Act::Gelu, out: 512, bias: true }),
             splice: Splice { image_token: 7, place: "<s><i><e>", positions: ImagePositions::Sequence },
+            tiles: None,
         };
         let dir = std::env::temp_dir().join(format!("glyd-prep-stages-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1196,6 +1416,127 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// An image read as tiles (Granite Vision's grids, tiles of 384 pixels, 12 rows of the text a side a tile): its grid, the size it is fitted to,
+    /// the part of the grid's rows kept and its tokens are the release's processor's (transformers 5.18.0's Granite4VisionProcessor counts these
+    /// tokens for images of these sizes); the patches are every tile's, the base tile first, and a set's rows are packed base first, then the kept
+    /// rows of the grid, a newline after each.
+    #[test]
+    fn an_image_of_tiles_as_the_processor_has_it() {
+        use crate::runtime::kinds::Tiles;
+        let mut grids: Vec<(usize, usize)> = (1..=10).map(|c| (384, 384 * c)).collect();
+        grids.extend([(768, 384), (768, 768), (768, 1152), (768, 1536), (768, 1920), (1152, 384), (1152, 768), (1152, 1152), (1536, 384), (1536, 768)]);
+        grids.extend([(1920, 384), (1920, 768), (2304, 384), (2688, 384), (3072, 384), (3456, 384), (3840, 384)]);
+        assert_eq!(grids.len(), 27);
+        // ((width, height) of the image: its grid, its fitted size, its kept rows and columns, its tokens)
+        for ((w, h), grid, fit, keep, tokens) in [
+            ((500, 375), (384, 768), (384, 512), [0, 12, 4, 20], 348),
+            ((800, 600), (768, 1152), (768, 1024), [0, 24, 2, 34], 936),
+            ((1500, 1125), (1152, 1152), (864, 1152), [4, 32, 0, 36], 1180),
+            ((300, 900), (1152, 384), (1152, 384), [0, 36, 0, 12], 612),
+            ((2000, 300), (384, 2304), (346, 2304), [1, 11, 0, 72], 874),
+            ((1024, 683), (768, 1152), (768, 1152), [0, 24, 0, 36], 1032),
+        ] {
+            let g = best_grid(h, w, &grids).unwrap();
+            assert_eq!((g, fitted(h, w, g)), (grid, fit), "{w} x {h}");
+            let k = kept(h, w, g.0 / 32, g.1 / 32);
+            let tg = TileGrid { rows: g.0 / 384, cols: g.1 / 384, per: 12, keep: k };
+            assert_eq!((k, tg.tokens()), (keep, tokens), "{w} x {h}");
+        }
+        // a small tower's: tiles of 4 pixels in patches of 2, one row of the text a side a tile; a picture of 6 x 4 pixels, each pixel its own grey
+        let tiles = Tiles { side: 4, grids: vec![(4, 4), (4, 8), (8, 4)] };
+        let prep = Prep { min_pixels: 16, max_pixels: 48, image_token: 7, patch: 2, merge: 1, frames: 1, place: "<i>", tiles: Some((tiles, 1)) };
+        assert_eq!(prep.most_tokens(), 1 + 2 * 2);
+        let mut png = vec![0u8; 0];
+        {
+            // (a 6 x 4 RGB picture, written as the smallest PNG: stored blocks)
+            let raw: Vec<u8> = (0..4u8).flat_map(|y| std::iter::once(0).chain((0..6u8).flat_map(move |x| [10 * (y * 6 + x); 3]))).collect();
+            let adler = raw.iter().fold((1u32, 0u32), |(a, b), &v| ((a + v as u32) % 65521, (b + (a + v as u32) % 65521) % 65521));
+            let mut z = vec![0x78, 0x01, 0x01];
+            z.extend((raw.len() as u16).to_le_bytes());
+            z.extend((!(raw.len() as u16)).to_le_bytes());
+            z.extend(&raw);
+            z.extend(((adler.1 << 16) | adler.0).to_be_bytes());
+            let crc = |d: &[u8]| {
+                !d.iter().fold(!0u32, |mut c, &b| {
+                    c ^= b as u32;
+                    for _ in 0..8 {
+                        c = (c >> 1) ^ (0xEDB8_8320 & (!(c & 1)).wrapping_add(1));
+                    }
+                    c
+                })
+            };
+            png.extend(b"\x89PNG\r\n\x1a\n");
+            let mut chunk = |tag: &[u8; 4], data: &[u8]| {
+                png.extend((data.len() as u32).to_be_bytes());
+                let body: Vec<u8> = tag.iter().chain(data).copied().collect();
+                png.extend(&body);
+                png.extend(crc(&body).to_be_bytes());
+            };
+            chunk(b"IHDR", &[0, 0, 0, 6, 0, 0, 0, 4, 8, 2, 0, 0, 0]);
+            chunk(b"IDAT", &z);
+            chunk(b"IEND", &[]);
+        }
+        let img = prep.image(&png).unwrap_or_else(|e| panic!("{}", e.msg));
+        // (6 x 4 fits the grid of 4 x 8 at 8 x 5.33, rounded up to 6 rows, cut to the grid's 4: the grid is filled, nothing black)
+        let g = img.tiles.expect("its tiles");
+        assert_eq!((img.gh, img.gw, img.merge, g), (6, 2, 1, TileGrid { rows: 1, cols: 2, per: 1, keep: [0, 1, 0, 2] }));
+        assert_eq!((img.tokens(), img.patches.len()), (1 + 3, 3 * 4 * 12));
+        // (a patch's values are its pixels' channel by channel, a row after a row: the grid's first tile's first patch is the picture's top left
+        // corner resized, whose first pixel is the darkest of the tile)
+        let v = |x: u16| f32::from_bits((x as u32) << 16);
+        let tile1 = &img.patches[4 * 12..2 * 4 * 12];
+        assert!(v(tile1[0]) < v(tile1[3]) && v(tile1[0]) < v(tile1[12]) && tile1[0] == tile1[4], "{:?}", &tile1[..16]);
+        // a set of its rows packed: the base tile's, then the grid's two side by side and the newline
+        let rows: Vec<u16> = (1..=3u16).flat_map(|t| [t, t + 10]).collect();
+        assert_eq!(g.pack(&rows, 2, &[90, 91]).unwrap(), [1, 11, 2, 12, 3, 13, 90, 91]);
+        assert!(g.pack(&rows[..4], 2, &[90, 91]).is_err());
+        // a grid of 2 x 1 tiles of two rows a side a tile whose first and last rows are padding: the kept rows in order, each with its newline
+        let tall = TileGrid { rows: 2, cols: 1, per: 2, keep: [1, 3, 0, 2] };
+        let rows: Vec<u16> = (0..3u16).flat_map(|t| (0..4).map(move |i| 10 * t + i)).collect();
+        assert_eq!(tall.pack(&rows, 1, &[99]).unwrap(), [0, 1, 2, 3, 12, 13, 99, 20, 21, 99]);
+        assert_eq!(tall.tokens(), 4 + 2 * 3);
+    }
+
+    /// A tower of tiles reads the tile processor's settings (processor_config.json's `image_processor`, the LLaVA-NeXT processor's): its grids must be
+    /// the description's and a tile its size; another class, other grids, another mean or a step turned off are refused in words.
+    #[test]
+    fn a_tower_of_tiles_reads_the_processors_settings() {
+        use crate::runtime::kinds::{Act, ImagePositions, PatchEmbed, Patches, Pick, Splice, Tap, Tiles, TowerDesc, TowerOut, Windows};
+        let taps = vec![Tap { after: 1, pick: Pick::Mean, layer: 0 }];
+        let t = TowerDesc {
+            patches: Patches { channels: 3, patch: 16, frames: 1, merge: 1 },
+            hidden: 128,
+            embed: PatchEmbed::BiasPositions { side: 4 },
+            layers: Vec::new(),
+            projector: TowerOut::Windows(Windows { norm_eps: 1e-6, window: 2, queries: 1, heads: 2, inter: 256, act: Act::Gelu, eps: 1e-12, out: 512, taps }),
+            splice: Splice { image_token: 7, place: "<image>\n", positions: ImagePositions::Sequence },
+            tiles: Some(Tiles { side: 64, grids: vec![(64, 64), (64, 128)] }),
+        };
+        let dir = std::env::temp_dir().join(format!("glyd-prep-tiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ip = r#"{"image_processor": {"crop_size": {"height": 64, "width": 64}, "do_pad": true, "image_grid_pinpoints": [[64, 64], [64, 128]],
+            "image_mean": [0.5, 0.5, 0.5], "image_processor_type": "LlavaNextImageProcessor", "image_std": [0.5, 0.5, 0.5], "resample": 3,
+            "size": {"height": 64, "width": 64}}, "processor_class": "X"}"#;
+        let write = |text: &str| std::fs::write(dir.join("processor_config.json"), text).unwrap();
+        write(ip);
+        let p = Prep::load_stages(&dir, &t, Some(1 << 10)).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((p.max_pixels, p.image_token, p.place, p.patch, p.merge, p.frames), (64 * 128 + 64 * 64, 7, "<image>\n", 16, 1, 1));
+        assert_eq!((p.tiles.as_ref().map(|x| x.1), p.most_tokens()), (Some(2), 4 + 2 * 5));
+        for (edit, word) in [
+            (ip.replace("LlavaNextImageProcessor", "Qwen2VLImageProcessor"), "not the tile processor"),
+            (ip.replace("[64, 128]]", "[128, 64]]"), "not the tile processor"),
+            (ip.replace(r#""size": {"height": 64"#, r#""size": {"height": 32"#), "not the tile processor"),
+            (ip.replace("[0.5, 0.5, 0.5], \"image_processor_type\"", "[0.48, 0.45, 0.4], \"image_processor_type\""), "not the tile processor"),
+            (ip.replace(r#""do_pad": true"#, r#""do_pad": false"#), "not the tile processor"),
+            (r#"{"processor_class": "X"}"#.to_string(), "no image_processor"),
+        ] {
+            write(&edit);
+            let e = Prep::load_stages(&dir, &t, None).unwrap_err().msg;
+            assert!(e.contains(word), "{word}: {e}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn smart_resize_as_the_processor_has_it() {
         // (values from transformers' smart_resize at factor 32, 65536 to 16777216 pixels; and with the top at 1048576)
@@ -1230,7 +1571,7 @@ mod tests {
         assert!(positions(&ids, 9, &[]).is_err());
         assert_eq!(positions(&[5, 6], 9, &[]).unwrap(), (vec![[0; 3], [1; 3]], 2));
         // the template's one place an image, made as long as its tokens
-        let img = |gh, gw| Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0 });
+        let img = |gh, gw| Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None });
         assert_eq!(expand(&[1, 9, 2, 9, 3], 9, &[img(2, 4), img(4, 2)]).unwrap(), [1, 9, 9, 2, 9, 9, 3]);
         assert!(expand(&[1, 9, 9], 9, &[img(2, 2)]).is_err());
     }

@@ -1,4 +1,4 @@
-// A vision tower of described stages (src/runtime/kinds.rs `TowerDesc`, LFM3-VL's the first; src/tower.rs): its kernels beside the engine's dense products and the Qwen-VL
+// A vision tower of described stages (src/runtime/kinds.rs `TowerDesc`, LFM3-VL's the first, Granite Vision's of tiles the second; src/tower.rs): its kernels beside the engine's dense products and the Qwen-VL
 // tower's (vision.cu: the LayerNorm, the bias and the attention over an image's patches, which this tower runs too). The definition is the CPU reference's
 // (src/runtime/reference/tower.rs); the rounding where a bf16 reader rounds, the rest in fp32. Included from engine.cu after vision.cu.
 
@@ -87,4 +87,72 @@ extern "C" __global__ void tw_conv(const bf16* z, const bf16* w, bf16* y, int C,
         }
         y[(size_t)t * C + c] = f2b(b2f(z[(size_t)t * 3 * C + C + c]) * b2f(f2b(acc)));
     }
+}
+
+// Rows picked from src [., C] into dst [m, C] (idx [m, k]: the rows each is made of): the row itself where k is 1, else bf16(the mean of its k rows), fp32; then, with tab
+// ([., C], tidx [m]: the row of it each takes), bf16(that + tab's row). A window's keys with their places, its queries with their rows brought down. Block a row.
+extern "C" __global__ void tw_pick(const bf16* src, const int* idx, int k, const bf16* tab, const int* tidx, bf16* dst, int C) {
+    const int i = blockIdx.x;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        float d;
+        if (k == 1) {
+            d = b2f(src[(size_t)idx[i] * C + c]);
+        } else {
+            float a = 0.f;
+            for (int j = 0; j < k; j++) a += b2f(src[(size_t)idx[i * k + j] * C + c]);
+            d = b2f(f2b(a / k));
+        }
+        dst[(size_t)i * C + c] = tab ? f2b(d + b2f(tab[(size_t)tidx[i] * C + c])) : f2b(d);
+    }
+}
+
+#define TWK 256  // the most keys a window's attention takes
+
+// Attention within windows: query row i (q, rows qs values apart: its H heads of D) over the nk key rows of its window i / nq (k and v, rows ks values apart), no mask;
+// out [m, H D] (H the grid's y). The scores bf16(bf16(q . k) * scale), the softmax in fp32, each probability rounded, the sum of the values in fp32 rounded once: the
+// rounding points of the same operations on bf16 tensors one after another. Block a query row and a head; nk at most 256.
+extern "C" __global__ void tw_wattn(const bf16* q, int qs, const bf16* k, const bf16* v, int ks, bf16* out, int nq, int nk, int D, float scale) {
+    __shared__ float p[TWK];
+    const int i = blockIdx.x, h = blockIdx.y, H = gridDim.y;
+    const bf16* qr = q + (size_t)i * qs + h * D;
+    const size_t k0 = (size_t)(i / nq) * nk;
+    for (int j = threadIdx.x; j < nk; j += blockDim.x) {
+        const bf16* kr = k + (k0 + j) * ks + h * D;
+        float a = 0.f;
+        for (int d = 0; d < D; d++) a += b2f(qr[d]) * b2f(kr[d]);
+        p[j] = b2f(f2b(b2f(f2b(a)) * scale));
+    }
+    __syncthreads();
+    float mx = p[0];
+    for (int j = 1; j < nk; j++) mx = fmaxf(mx, p[j]);
+    float total = 0.f;
+    for (int j = 0; j < nk; j++) total += expf(p[j] - mx);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float acc = 0.f;
+        for (int j = 0; j < nk; j++) acc += b2f(f2b(expf(p[j] - mx) / total)) * b2f(v[(k0 + j) * ks + h * D + d]);
+        out[((size_t)i * H + h) * D + d] = f2b(acc);
+    }
+}
+
+#undef TWK
+
+// The deepstack add of a set of an image's rows (kinds::Windows; src/dynamic/images.rs): each row of a pass whose flag is set (flags [rows]) takes x = bf16(x + d) (x, d
+// [rows, C]: d the set's row for it); with w, its h = rmsnorm(x) w as `rmsnorm` makes it (the text model's first layer's input, which the embedding's own norm made of a
+// zero row); with last (the pass's last set), its flag is cleared. A row with no flag is left as it is. Block a row.
+extern "C" __global__ void tw_deep(bf16* x, const bf16* d, int* flags, const bf16* w, bf16* h, int C, float eps, int last) {
+    const size_t r = blockIdx.x;
+    const int on = flags[r];
+    __syncthreads();
+    if (!on) return;
+    float q = 0.f;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        const bf16 s = f2b(b2f(x[r * C + c]) + b2f(d[r * C + c]));
+        x[r * C + c] = s;
+        q += b2f(s) * b2f(s);
+    }
+    if (w) {
+        const float rs = rsqrtf(block_sum(q) / C + eps);
+        for (int c = threadIdx.x; c < C; c += blockDim.x) h[r * C + c] = f2b(b2f(x[r * C + c]) * rs * b2f(w[c]));
+    }
+    if (last && threadIdx.x == 0) flags[r] = 0;
 }

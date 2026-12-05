@@ -3974,8 +3974,8 @@ fn granite_docling(c: &ModelConfig) -> Result<Described> {
 /// `GRANITE_CONFIG`), under the release's names (`names::GRANITE_VISION`: `model.language_model.`, the head `lm_head` or the embedding where tied). The
 /// logits are divided by the text model's `logits_scaling`, as the release's class and vLLM's `granite4_vision.py` divide them. The deepstack and spatial
 /// features the release adds to the hidden states at an image's tokens before some layers (`deepstack_layer_map`, `spatial_target_layers`) are zero at a
-/// text token, so a prompt of text runs the text model alone. Left unread, by name: the SigLIP vision tower, the image-newline vector and the window
-/// Q-Former projectors of those features (`vision_config`, `qformer_config` and the wrapper's keys of the image's path).
+/// text token, so a prompt of text runs the text model alone. The SigLIP vision tower, the image-newline vector and the window Q-Former projectors of
+/// those features are described where the config says them (`granite_vision_tower`); else they are left unread, by name.
 fn granite4_vision(c: &ModelConfig) -> Result<Described> {
     let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
     if !c.nested || mt != "granite4_vision_text" {
@@ -4000,7 +4000,201 @@ fn granite4_vision(c: &ModelConfig) -> Result<Described> {
     ];
     top_keys(&c.top, top, &[&["text_config", "tie_word_embeddings"][..], &IMAGE[..]].concat())?;
     let tied_top = c.top.get("tie_word_embeddings").and_then(Value::as_bool);
-    granite_dense(&c.text, "model.language_model.", mt, tied_top, &names::GRANITE_VISION, &GRANITE_CONFIG, &[])
+    granite_vision_tower(granite_dense(&c.text, "model.language_model.", mt, tied_top, &names::GRANITE_VISION, &GRANITE_CONFIG, &[])?, c)
+}
+
+/// Granite Vision's tower and projectors (`kinds::TowerDesc` of tiles; transformers' modeling_granite4_vision.py, vLLM's granite4_vision.py) added to
+/// its text model's description `d`: an image read as tiles of `vision_config.image_size` pixels in the grids of `image_grid_pinpoints`; a SigLIP
+/// vision transformer over each tile (a patch product with a bias, a learned row a place, plain layers); a window Q-Former projector for each pair of
+/// `deepstack_layer_map` (the tower's rows after a layer, a window's rows brought down by their mean, added before a layer of the text model) and
+/// one for each of the four corners of `spatial_target_layers` (the rows after `spatial_vision_layer`, one row of each block of four), the queries
+/// and keys a window `downsample_rate` says. The Q-Former's width and heads are the tower's (its width over 64), as the release's config class sets
+/// them whatever `qformer_config` says. `d` as it is where the config says no tower of the kind (no SigLIP `vision_config`, no deepstack map or no
+/// downsample rate): the text model alone. Its tensors then read; the tower's pooling head and its last norm, which no feature passes, stay unread.
+/// A corner's projector the list of `spatial_target_layers` does not reach is not run, and stays unread too.
+/// Refused in words: a feature selection that drops a first row (`vision_feature_select_strategy` default: SigLIP has no class token), a Q-Former of
+/// more than one layer or with text inputs, a window its queries do not divide, two sets of rows for one layer of the text model.
+fn granite_vision_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
+    use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Pick, Splice, Tap, Tiles, TowerDesc, TowerLayer, TowerMixer, TowerOut, Windows};
+    let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let (Some(Value::Object(v)), Some(map), Some(rate)) = (top("vision_config"), top("deepstack_layer_map"), top("downsample_rate")) else { return Ok(d) };
+    if v.get("model_type").and_then(Value::as_str) != Some("siglip_vision_model") {
+        return Ok(d);
+    }
+    let k = Keys::new(v, "vision_config");
+    let _ = (k.raw("model_type"), k.raw("attention_dropout"));
+    let (hidden, inter, n) =
+        (k.opt_usize("hidden_size")?.unwrap_or(768), k.opt_usize("intermediate_size")?.unwrap_or(3072), k.opt_usize("num_hidden_layers")?.unwrap_or(12));
+    let heads = k.opt_usize("num_attention_heads")?.unwrap_or(12);
+    let (side, patch, channels) =
+        (k.opt_usize("image_size")?.unwrap_or(224), k.opt_usize("patch_size")?.unwrap_or(16), k.opt_usize("num_channels")?.unwrap_or(3));
+    let eps = k.opt_f64("layer_norm_eps")?.unwrap_or(1e-6) as f32;
+    let tower_act = act(k.str("hidden_act")?.unwrap_or("gelu_pytorch_tanh"))?;
+    k.finish()?;
+    if [hidden, inter, n, heads, side, patch, channels].contains(&0) || hidden % heads != 0 || side % patch != 0 || hidden % 64 != 0 {
+        return err(format!(
+            "vision_config: a tower of {n} layers of {heads} heads over {hidden} (a Q-Former head is 64), tiles of {side} pixels in patches of {patch}: not a tower of this kind"
+        ));
+    }
+    if top("vision_feature_select_strategy").and_then(Value::as_str) != Some("full") {
+        return err("vision_feature_select_strategy: only \"full\" is supported (a SigLIP tower has no class token to drop)");
+    }
+    // (the Q-Former: one layer, every layer with its attention over the keys, no text inputs; its width and heads the tower's)
+    let (mut q_inter, mut q_eps, mut q_act) = (3072, 1e-12f32, Act::Gelu);
+    if let Some(Value::Object(q)) = top("qformer_config") {
+        let k = Keys::new(q, "qformer_config");
+        for inert in [
+            "model_type",
+            "hidden_size",
+            "encoder_hidden_size",
+            "num_attention_heads",
+            "attention_probs_dropout_prob",
+            "hidden_dropout_prob",
+            "max_position_embeddings",
+            "vocab_size",
+            "initializer_range",
+        ] {
+            let _ = k.raw(inert);
+        }
+        let (layers, every) = (k.opt_usize("num_hidden_layers")?.unwrap_or(1), k.opt_usize("cross_attention_frequency")?.unwrap_or(1));
+        if layers != 1 || every != 1 || k.bool("use_qformer_text_input", false)? {
+            return err(format!("qformer_config: a Q-Former of {layers} layers, its attention over the keys every {every}, or with text inputs: only one layer with it is supported"));
+        }
+        q_inter = k.opt_usize("intermediate_size")?.unwrap_or(3072);
+        q_eps = k.opt_f64("layer_norm_eps")?.unwrap_or(1e-12) as f32;
+        q_act = act(k.str("hidden_act")?.unwrap_or("gelu"))?;
+        k.finish()?;
+    }
+    let Some((queries, window)) = rate.as_str().and_then(|r| r.split_once('/')).and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+    else {
+        return err(format!("downsample_rate {rate}: not \"queries/window\""));
+    };
+    let grid = side / patch;
+    if queries == 0 || window == 0 || window % queries != 0 || grid % window != 0 || q_inter == 0 {
+        return err(format!(
+            "downsample_rate {queries}/{window} over tiles of {grid} x {grid} patches: the windows must divide a tile and the queries a window"
+        ));
+    }
+    // (each tap: the tower's hidden state it reads, counted from the patch stage's, so after that many layers)
+    let after = |x: &Value| -> Result<usize> {
+        let i = x.as_i64().ok_or_else(|| Error(format!("a vision layer {x}: not a whole number")))?;
+        let at = if i < 0 { i + n as i64 + 1 } else { i };
+        if at < 0 || at > n as i64 {
+            return err(format!("vision layer {i} of a tower of {n} layers"));
+        }
+        Ok(at as usize)
+    };
+    let text_layers = d.desc.blocks.len() / 2;
+    let layer = |x: &Value| -> Result<usize> {
+        match x.as_u64() {
+            Some(l) if (l as usize) < text_layers => Ok(l as usize),
+            _ => err(format!("a text layer {x} of a model of {text_layers} layers")),
+        }
+    };
+    let mut taps: Vec<Tap> = Vec::new();
+    let Value::Array(pairs) = map else { return err(format!("deepstack_layer_map {map}: not a list")) };
+    for p in pairs {
+        match p.as_array().map(Vec::as_slice) {
+            Some([v, l]) => taps.push(Tap { after: after(v)?, pick: Pick::Mean, layer: layer(l)? }),
+            _ => return err(format!("deepstack_layer_map: {p} is not a pair of a vision layer and a text layer")),
+        }
+    }
+    let spatial_at = after(top("spatial_vision_layer").unwrap_or(&Value::from(-1)))?;
+    // (a corner's projector for each layer listed, in order: the release's class makes four and runs as many as the list is long)
+    let corners: Vec<Value> = match top("spatial_target_layers") {
+        None => [12, 15, 18, 21].map(Value::from).to_vec(),
+        Some(Value::Array(a)) if a.len() <= 4 => a.clone(),
+        Some(x) => return err(format!("spatial_target_layers {x}: up to four layers of the text model are wanted, a corner each")),
+    };
+    if window != 2 * queries {
+        return err(format!("downsample_rate {queries}/{window}: the spatial projectors take one row of each block of 2 x 2"));
+    }
+    for (i, l) in corners.iter().enumerate() {
+        taps.push(Tap { after: spatial_at, pick: Pick::Corner(i), layer: layer(l)? });
+    }
+    let mut layers_hit: Vec<usize> = taps.iter().map(|t| t.layer).collect();
+    layers_hit.sort_unstable();
+    if taps.is_empty() || layers_hit.windows(2).any(|w| w[0] == w[1]) {
+        return err(format!("the projectors' rows are added before layers {layers_hit:?} of the text model: one set a layer is supported"));
+    }
+    let grids: Vec<(usize, usize)> = match top("image_grid_pinpoints") {
+        None => vec![(336, 672), (672, 336), (672, 672), (1008, 336), (336, 1008)],
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|g| match g.as_array().map(Vec::as_slice) {
+                Some([h, w]) => h.as_u64().zip(w.as_u64()).map(|(h, w)| (h as usize, w as usize)),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| Error("image_grid_pinpoints: not a list of heights and widths".into()))?,
+        Some(x) => return err(format!("image_grid_pinpoints {x}: not a list")),
+    };
+    if grids.is_empty() || grids.iter().any(|g| g.0 == 0 || g.1 == 0 || g.0 % side != 0 || g.1 % side != 0) {
+        return err(format!("image_grid_pinpoints {grids:?}: each must be whole tiles of {side} pixels"));
+    }
+    let image_token = match top("image_token_index").map_or(Some(32_000), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("image_token_index {t:?}: the image token must be one of the vocabulary's {}", d.desc.vocab)),
+    };
+    let out = d.desc.hidden;
+    let at = part::TILE_TOWER_AT;
+    let mut own = names::roles(part::TILE_TOWER, at, 0, all);
+    own.push(("newline".to_string(), Source::Tensor(part::TILE_NEWLINE.to_string())));
+    let mut shapes = std::mem::take(&mut d.shapes);
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[("patch", vec![hidden, channels, patch, patch]), ("patch_bias", vec![hidden]), ("pos", vec![grid * grid, hidden]), ("newline", vec![out])],
+    );
+    let lw = (0..pairs.len()).map(|i| format!("{}.{i}", part::WINDOW_MEAN_AT)).chain((0..corners.len()).map(|i| format!("{}.{i}", part::WINDOW_CORNER_AT)));
+    for (k, p) in lw.enumerate() {
+        let r = names::roles(part::WINDOW, &p, 0, all);
+        let (vec, sq) = (vec![hidden], vec![hidden, hidden]);
+        let mut want: Vec<(&str, Vec<usize>)> = vec![
+            ("places", vec![1, window * window, hidden]),
+            ("query", vec![1, queries * queries, hidden]),
+            ("up", vec![q_inter, hidden]),
+            ("up_bias", vec![q_inter]),
+            ("down", vec![hidden, q_inter]),
+            ("out", vec![out, hidden]),
+            ("out_bias", vec![out]),
+        ];
+        for (role, _) in part::WINDOW {
+            if !want.iter().any(|(w, _)| w == role) {
+                let matrix = ["self_q", "self_k", "self_v", "self_o", "cross_q", "cross_k", "cross_v", "cross_o"].contains(role);
+                want.push((role, if matrix { sq.clone() } else { vec.clone() }));
+            }
+        }
+        shape_roles(&mut shapes, &r, &want);
+        own.extend(r.into_iter().map(|(role, src)| (format!("p{k}.{role}"), src)));
+    }
+    let roles: Vec<Vec<(String, Source)>> = (0..n)
+        .map(|l| {
+            let r = names::roles(part::TILE_LAYER, &format!("{at}.encoder.layers.{l}"), 0, all);
+            let mut want: Vec<(&str, Vec<usize>)> = vec![("up", vec![inter, hidden]), ("up_bias", vec![inter]), ("down", vec![hidden, inter])];
+            for (role, _) in part::TILE_LAYER {
+                if !want.iter().any(|(w, _)| w == role) {
+                    want.push((role, if ["q", "k", "v", "o"].contains(role) { vec![hidden, hidden] } else { vec![hidden] }));
+                }
+            }
+            shape_roles(&mut shapes, &r, &want);
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels, patch, frames: 1, merge: 1 },
+        hidden,
+        embed: PatchEmbed::BiasPositions { side: grid },
+        layers: vec![TowerLayer { mixer: TowerMixer::Plain { heads, act: tower_act }, inter, eps }; n],
+        projector: TowerOut::Windows(Windows { norm_eps: 1e-6, window, queries, heads: hidden / 64, inter: q_inter, act: q_act, eps: q_eps, out, taps }),
+        splice: Splice { image_token, place: "<image>\n", positions: ImagePositions::Sequence },
+        tiles: Some(Tiles { side, grids }),
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    d.unread = vec![format!("{at}.head."), format!("{at}.post_layernorm.")];
+    d.unread.extend((corners.len()..4).map(|i| format!("{}.{i}.", part::WINDOW_CORNER_AT)));
+    Ok(d)
 }
 
 /// The dense Granite layout (`granite`) of the class `class`, its text model's names `cv` under `prefix`; `leave` the keys of the text config that say what
@@ -5853,7 +6047,7 @@ fn lfm3_vl(c: &ModelConfig) -> Result<Described> {
 /// sequence: the text's rotary turns by one position. `d` as it is where the config has no `vision_config`. Its tensors then read, no longer parts left.
 /// Video (`video_token_id`, frames two a patch) is not read: an image alone.
 fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
-    use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc, TowerLayer, TowerMixer};
+    use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
     let Some(v) = c.top.get("vision_config").filter(|v| !v.is_null()) else { return Ok(d) };
     let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
     let k = Keys::new(v, "vision_config");
@@ -5959,6 +6153,7 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             match layer.mixer {
                 TowerMixer::Attention { .. } => r.extend(names::roles(part::TOWER_ATTENTION, &p, 0, all)),
                 TowerMixer::GatedConv { .. } => r.extend(names::roles(part::TOWER_CONV, &p, 0, all)),
+                TowerMixer::Plain { .. } => unreachable!("the layers above are convolutions and attention"),
             }
             shape_roles(
                 &mut shapes,
@@ -5989,8 +6184,9 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         hidden,
         embed: PatchEmbed::LinearRms { eps },
         layers,
-        projector: Projector { norm_eps, hidden: proj_hidden, act, out, bias },
+        projector: TowerOut::Mlp(Projector { norm_eps, hidden: proj_hidden, act, out, bias }),
         splice: Splice { image_token, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence },
+        tiles: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|p| p != &format!("{at}.") && p != &format!("{pat}."));

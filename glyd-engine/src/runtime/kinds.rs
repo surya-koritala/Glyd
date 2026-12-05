@@ -2335,19 +2335,41 @@ impl VisionDesc {
     }
 }
 
-/// A vision tower of stages, each a described kind (LFM3-VL's is the first): an image's patches (`patches`) made rows of `hidden` (`embed`), the rows
-/// through `layers` in order, then the `projector` into the text model's width and the `splice` of its rows into the text. What a stage is not said to
-/// do, it does not: no class token, no position added to the rows (a layer's attention turns them by their place in the image). Its tensors are the
-/// description's `vision` roles (`names::part::TOWER`, `TOWER_ATTENTION`, `TOWER_CONV`, a layer's by its mixer). The CPU reference is
-/// src/runtime/reference/tower.rs; the executor's is src/tower.rs.
-#[derive(Clone, Debug, PartialEq)]
+/// A vision tower of stages, each a described kind (LFM3-VL's is the first, Granite Vision's the second): an image's patches (`patches`, of the whole
+/// image or of its `tiles`) made rows of `hidden` (`embed`), the rows through `layers` in order, then the `projector` into the text model's width and
+/// the `splice` of its rows into the text. What a stage is not said to do, it does not: no class token, no position added to the rows but where the
+/// patch stage says one. Its tensors are the description's `vision` roles (`names::part::TOWER`, `TOWER_ATTENTION`, `TOWER_CONV`, a layer's by its
+/// mixer; `names::part::TILE_TOWER` and its parts for a tower of tiles). The CPU reference is src/runtime/reference/tower.rs; the executor's is
+/// src/tower.rs.
+///
+/// Its `Debug` text is what a description's digest is made of (`addfamily::digests`): a tower with no tiles and an MLP projector is written as it was
+/// before a tower could have either, so that its recorded digest stands.
+#[derive(Clone, PartialEq)]
 pub struct TowerDesc {
     pub patches: Patches,
     pub hidden: usize,
     pub embed: PatchEmbed,
     pub layers: Vec<TowerLayer>,
-    pub projector: Projector,
+    pub projector: TowerOut,
     pub splice: Splice,
+    /// The image read as tiles (None: the whole image resized, `patches` its cut).
+    pub tiles: Option<Tiles>,
+}
+
+impl std::fmt::Debug for TowerDesc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("TowerDesc");
+        d.field("patches", &self.patches)
+            .field("hidden", &self.hidden)
+            .field("embed", &self.embed)
+            .field("layers", &self.layers)
+            .field("projector", &self.projector)
+            .field("splice", &self.splice);
+        if let Some(t) = &self.tiles {
+            d.field("tiles", t);
+        }
+        d.finish()
+    }
 }
 
 /// How an image is cut for a tower: patches of `channels` x `frames` x `patch` x `patch` pixels (a still image's pixels `frames` times over), in blocks of
@@ -2368,16 +2390,30 @@ impl Patches {
     }
 }
 
+/// An image read as square tiles of `side` pixels (the LLaVA-NeXT processors' "anyres"): the image resized whole to one tile, the base tile, with no
+/// regard for its shape; then, of `grids` (each a height and a width in pixels, whole tiles), the one that keeps the most of the image's pixels (and
+/// wastes the fewest of its own): the image resized into it keeping its shape, centred, the rest black, cut into its tiles in row order. The tower
+/// reads each tile alone, the base tile first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tiles {
+    pub side: usize,
+    pub grids: Vec<(usize, usize)>,
+}
+
 /// A tower's first stage: a patch's pixels to a row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PatchEmbed {
     /// One product with no bias (role `patch`), then an RMS norm with a weight (role `embed_norm`, eps `eps`): the square mean in f32, the normed row
     /// rounded, then the weight's product rounded (LFM3-VL's `patchifier` and `embedding_norm`).
     LinearRms { eps: f32 },
+    /// One product with a bias (roles `patch`, `patch_bias`: a convolution of a patch's stride), then the learned row of the patch's place in its tile
+    /// added (role `pos`, `side` x `side` rows in row order): SigLIP's embeddings at the size they were trained at.
+    BiasPositions { side: usize },
 }
 
 /// A layer of a tower: x += mixer(norm(x)), then x += mlp(norm(x)), each norm an RMS norm with a weight (roles `norm_in`, `norm_ffn`, eps `eps`, rounded
-/// as `PatchEmbed::LinearRms`'s), the MLP a gated one of `inter` neurons with no bias: down(silu(gate x) * (up x)) (roles `gate`, `up`, `down`).
+/// as `PatchEmbed::LinearRms`'s), the MLP a gated one of `inter` neurons with no bias: down(silu(gate x) * (up x)) (roles `gate`, `up`, `down`). A
+/// layer whose mixer is `TowerMixer::Plain` is the plain vision transformer's instead, as that mixer says.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TowerLayer {
     pub mixer: TowerMixer,
@@ -2397,9 +2433,58 @@ pub enum TowerMixer {
     /// gate, an output gate and the input; each channel of gate * input through its own `kernel` x `kernel` taps over the patch's neighbours in the grid
     /// (role `conv`, zeros outside the image, no bias); the output gate times that through a product (role `conv_out`, no bias).
     GatedConv { kernel: usize },
+    /// The plain vision transformer's layer (SigLIP's), the whole of it: both norms LayerNorms with a bias (roles `norm_in`, `norm_in_bias`,
+    /// `norm_ffn`, `norm_ffn_bias`, the layer's eps); attention of each patch over every patch of its tile, no mask and no rotary, `heads` heads of
+    /// hidden / heads, every product with a bias (roles `q`, `k`, `v`, `o` and their `_bias`), the scores scaled by head^-0.5; the MLP two products
+    /// with a bias and `act` between (roles `up`, `up_bias`, `down`, `down_bias`), of the layer's `inter` neurons.
+    Plain { heads: usize, act: Act },
 }
 
-/// A tower's last stage: a LayerNorm with a bias of each patch's row (roles `proj_norm`, `proj_norm_bias`, eps `norm_eps`), each block of patches
+/// A tower's last stage, into the text model's width.
+#[derive(Clone, PartialEq)]
+pub enum TowerOut {
+    /// One row a block of patches (`Projector`).
+    Mlp(Projector),
+    /// Rows for several of the text model's layers, each set from the tower's rows after some layer (`Windows`).
+    Windows(Windows),
+}
+
+impl std::fmt::Debug for TowerOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TowerOut::Mlp(p) => p.fmt(f),
+            TowerOut::Windows(w) => w.fmt(f),
+        }
+    }
+}
+
+impl TowerOut {
+    /// The width of its rows: the text model's.
+    pub fn out(&self) -> usize {
+        match self {
+            TowerOut::Mlp(p) => p.out,
+            TowerOut::Windows(w) => w.out,
+        }
+    }
+
+    /// The MLP projector, where it is one.
+    pub fn mlp(&self) -> Option<&Projector> {
+        match self {
+            TowerOut::Mlp(p) => Some(p),
+            TowerOut::Windows(_) => None,
+        }
+    }
+
+    /// The window projectors, where it is those.
+    pub fn windows(&self) -> Option<&Windows> {
+        match self {
+            TowerOut::Windows(w) => Some(w),
+            TowerOut::Mlp(_) => None,
+        }
+    }
+}
+
+/// A LayerNorm with a bias of each patch's row (roles `proj_norm`, `proj_norm_bias`, eps `norm_eps`), each block of patches
 /// (`Patches::merge` a side) as one row, then two products with `act` between (roles `proj_up`, `proj_down`, and their `_bias` where `bias`), of `hidden`
 /// neurons, into `out`: the text model's width, a row a block.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2409,6 +2494,51 @@ pub struct Projector {
     pub act: Act,
     pub out: usize,
     pub bias: bool,
+}
+
+/// Window Q-Former projectors (Granite Vision's): one a tap (`taps`, each with tensors of its own, roles `p{k}.*` of projector k), all of one shape.
+/// A projector reads a tile's rows after the tower's layer its tap says: a LayerNorm with a bias of each row (roles `norm`, `norm_bias`, eps
+/// `norm_eps`); the tile's grid of rows cut into windows of `window` x `window`; each window's keys its rows plus a learned row a place in the window
+/// (role `places`); its `queries` x `queries` queries a learned row each (role `query`) plus the window's rows brought down to that many (the tap's
+/// `pick`). The queries go through a LayerNorm (roles `q_norm`, `q_norm_bias`, eps `eps`) and one layer of the BLIP-2 Q-Former, each part followed by
+/// a product, its sum with the part's input and a LayerNorm (post-norm): attention among the window's queries (`heads` heads, roles `self_q`,
+/// `self_k`, `self_v`, `self_o`, `self_norm`, each with a `_bias`), attention of the queries over the window's keys (`cross_*`), and two products
+/// with `act` between, of `inter` neurons (`up`, `down`, `ffn_norm`); the scores scaled by head^-0.5. The queries, back in the tile's row order
+/// (tile side / window x queries a side), through a product with a bias into `out` (roles `out`, `out_bias`).
+///
+/// The rows an image gives a set: the base tile's, then the grid of the other tiles' rows side by side as the tiles lie, the rows and columns that
+/// were black padding cut off (as the image was fitted, to the nearest pair), each row of that grid ended by the model's newline row (the tower's
+/// role `newline`). The splice: an image's tokens' embeddings are zero, and set k's rows are added to the residual at the image's tokens before the
+/// text model's layer `taps[k].layer` (deepstack); the text's first layer's set is what the first layer reads at those tokens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Windows {
+    pub norm_eps: f32,
+    pub window: usize,
+    pub queries: usize,
+    pub heads: usize,
+    pub inter: usize,
+    pub act: Act,
+    pub eps: f32,
+    pub out: usize,
+    pub taps: Vec<Tap>,
+}
+
+/// One window projector's place: it reads the tower's rows after `after` of its layers, brings a window's rows down to its queries by `pick`, and
+/// its rows are added before the text model's layer `layer`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tap {
+    pub after: usize,
+    pub pick: Pick,
+    pub layer: usize,
+}
+
+/// How a window's rows are brought down to its queries, each query a block of rows (window / queries a side).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    /// The block's mean (an area interpolation).
+    Mean,
+    /// One row of the block: 0 its top left, 1 its top right, 2 its bottom left, 3 its bottom right (blocks of 2 x 2).
+    Corner(usize),
 }
 
 /// How a tower's rows enter the text: each image's one `image_token` of the prompt made as many as the image's rows (its blocks, in order), each row
@@ -2432,7 +2562,26 @@ pub enum ImagePositions {
 impl TowerDesc {
     /// The widest head of the tower's attention layers (0 where it has none).
     pub fn head_dim(&self) -> usize {
-        self.layers.iter().filter_map(|l| if let TowerMixer::Attention { heads, .. } = l.mixer { Some(self.hidden / heads) } else { None }).max().unwrap_or(0)
+        self.layers
+            .iter()
+            .filter_map(|l| match l.mixer {
+                TowerMixer::Attention { heads, .. } | TowerMixer::Plain { heads, .. } => Some(self.hidden / heads),
+                TowerMixer::GatedConv { .. } => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The sets of rows an image gives the text: one, or one a window projector.
+    pub fn sets(&self) -> usize {
+        self.projector.windows().map_or(1, |w| w.taps.len())
+    }
+
+    /// The patches a side of a tile and the rows a side a tile gives each set (a tower of tiles with window projectors), else None.
+    pub fn tile_rows(&self) -> Option<(usize, usize)> {
+        let (t, w) = (self.tiles.as_ref()?, self.projector.windows()?);
+        let side = t.side / self.patches.patch;
+        Some((side, side / w.window * w.queries))
     }
 }
 
