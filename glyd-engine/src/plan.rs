@@ -5034,7 +5034,7 @@ pub mod sizing {
             (Some(_), Some(v)) => v.own.iter().chain(v.blocks.iter().flatten()).flat_map(|(_, s)| s.names()).collect(),
             _ => Default::default(),
         };
-        let kept: Vec<crate::qwen35::Tensor35> = kept.into_iter().filter(|t| !tower.contains(&t.name)).collect();
+        let kept: Vec<_> = kept.into_iter().filter(|t| !tower.contains(&t.name)).collect();
         let typed = a.pos.get(1).map_or(name, |m| level(m, false).map_or(m.as_str(), |(m, _)| m));
         // (the smaller download a penguin refusal names, its weights at its layout)
         let smaller = match qat_wren(typed).filter(|_| layout == Layout::Tiered) {
