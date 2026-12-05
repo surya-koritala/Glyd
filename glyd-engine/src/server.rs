@@ -1986,8 +1986,11 @@ fn fim_tokens(tok: &Tok) -> Option<[&'static str; 3]> {
 /// `apply_chat_template` gives a template, the form the client sent: Gemma 4's template writes `text | trim + ' '` for each part of a system message
 /// and `content | trim` for a string, so the two are different prompts by a token, and Glyd flattened the first into the second. (vLLM hands this
 /// template every content as parts, a plain string too, by its own reading of the template; a string here stays what the template's own branch for
-/// strings writes.) `keep_first` and `keep_last`: the first message where it is a system one, and the last, are left as text (the JSON rule is
-/// appended to the one, and a reply goes on from the other's text).
+/// strings writes.) A user's message with an image among its parts is handed on as typed parts too, the image a `{"type": "image"}`, where the
+/// model reads images and the template writes such a part as the model's own place for an image (`Chat::image_part`, `tools::image_place`):
+/// then the template's own branch for a list writes the turn, as the release's processor has it write one (Granite Vision's template writes a
+/// string after eight spaces and a list's parts with none). `keep_first` and `keep_last`: the first message where it is a system one, and the
+/// last, are left as text (the JSON rule is appended to the one, and a reply goes on from the other's text).
 pub(crate) fn messages_for(
     c: Option<&Chat>,
     v: &Value,
@@ -1995,13 +1998,31 @@ pub(crate) fn messages_for(
     keep_first: bool,
     keep_last: bool,
 ) -> std::result::Result<Vec<Value>, String> {
+    messages_for_place(c, v, images, keep_first, keep_last, tools::image_place())
+}
+
+/// `messages_for`, `place` the served model's place for an image.
+fn messages_for_place(
+    c: Option<&Chat>,
+    v: &Value,
+    images: Option<&mut Vec<String>>,
+    keep_first: bool,
+    keep_last: bool,
+    place: &str,
+) -> std::result::Result<Vec<Value>, String> {
+    // (an image part as typed parts: where the model reads images and the template writes one as the model's place for an image)
+    let with_images = images.is_some() && c.and_then(Chat::image_part).is_some_and(|p| p == place);
     let mut messages = tools::template_messages_with(v, images)?;
     let typed = c.map_or([false; 3], Chat::typed_roles);
     if typed == [false; 3] {
         return Ok(messages);
     }
     let n = messages.len();
-    for (i, (m, parts)) in messages.iter_mut().zip(tools::text_parts(v)).enumerate() {
+    let parts_of: Vec<Option<Vec<Value>>> = match with_images {
+        true => tools::text_parts(v).into_iter().zip(tools::image_parts(v)).map(|(t, i)| t.or(i)).collect(),
+        false => tools::text_parts(v),
+    };
+    for (i, (m, parts)) in messages.iter_mut().zip(parts_of).enumerate() {
         let role = match m.get("role").and_then(Value::as_str) {
             Some("system" | "developer") => 0,
             Some("user") => 1,
@@ -7098,6 +7119,52 @@ pub(crate) mod tests {
         let mut r = BufReader::new(&b"GET / HTTP/1.1\r\nHost: x\r\nX-Name: caf\xe9\r\n\r\n"[..]);
         assert_eq!(read_head(&mut r).unwrap().unwrap().host, "x");
         assert!(read_head(&mut BufReader::new(&b""[..])).unwrap().is_none());
+    }
+
+    /// A user's message with an image reaches a template that writes an image part as the model's own place as typed parts: Granite Vision's
+    /// template (the release's) then writes the turn as the release's processor has it, `<image>` and a new line and the text with nothing before
+    /// them, where the same content flattened to a string would follow eight spaces (what the template writes before a string, and transformers
+    /// with it: a message given as a string stays so). The images' URLs are the request's, in order, a later turn's too. LFM3-VL's template (the
+    /// release's) writes a list's parts and the string they flatten to alike, so its prompts are the ones they were. A model whose place for an
+    /// image is another text than the template's, and one that reads no images, get the flattened string.
+    #[test]
+    fn a_message_with_an_image_is_the_templates_typed_parts() {
+        let fixture = |name: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap();
+        let granite = Chat::from_template(&fixture("chat_granite_vision.jinja")).unwrap();
+        assert_eq!((granite.typed_roles(), granite.image_part().as_deref()), ([true, true, true], Some("<image>\n")));
+        let v = json::parse(
+            r#"{"messages":[{"role":"user","content":"Name a colour."},{"role":"assistant","content":[{"type":"text","text":"Red."}]},
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:a"}},{"type":"image_url","image_url":"data:b"},{"type":"text","text":"Is it here?"}]}]}"#,
+        )
+        .unwrap();
+        let render = |c: &Chat, place: &str, images: bool| -> (String, Vec<String>) {
+            let mut urls = Vec::new();
+            let m = messages_for_place(Some(c), &v, images.then_some(&mut urls), false, false, place).unwrap();
+            (c.render_json(&Value::Array(m), &crate::chat::Options::new(true)).unwrap(), urls)
+        };
+        let (text, urls) = render(&granite, "<image>\n", true);
+        assert_eq!(urls, ["data:a", "data:b"]);
+        assert!(
+            text.ends_with(
+                "<|start_of_role|>user<|end_of_role|>        Name a colour.<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>Red.<|end_of_text|>\n\
+                 <|start_of_role|>user<|end_of_role|><image>\n<image>\nIs it here?<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+            ),
+            "{text:?}"
+        );
+        // (a model whose place is not what the template writes: the flattened string, each image this process's place for one, which this
+        // template writes after its eight spaces)
+        let here = crate::tools::image_place();
+        let (other, _) = render(&granite, "<img>", true);
+        assert!(other.contains(&format!("<|end_of_role|>        {here}{here}Is it here?<|end_of_text|>")), "{other:?}");
+        // (LFM3-VL's: the parts and the string are one prompt)
+        let lfm = Chat::from_template(&fixture("chat_lfm3_vl.jinja")).unwrap();
+        let place = "<|vision_start|><|image|><|vision_end|>";
+        assert_eq!(lfm.image_part().as_deref(), Some(place));
+        let (typed, urls) = render(&lfm, place, true);
+        assert_eq!((typed.clone(), urls.len()), (render(&lfm, "<another>", true).0.replace(here, place), 2));
+        assert!(typed.contains(&format!("{place}{place}Is it here?")), "{typed:?}");
+        // (a template that reads strings alone writes no image part)
+        assert_eq!(Chat::from_template(&qwen3_template()).unwrap().image_part(), None);
     }
 
     /// Qwen3's own chat template, from the fixture of its tests (as transformers renders it).
