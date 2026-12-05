@@ -13,7 +13,7 @@ pub use crate::levels::{packed_repo, ship_layout, short_name};
 use crate::machine;
 use crate::offload::ExpertStore;
 use crate::plan::sizing::{bits, lossy_plan_over, qwen3_plan, rooms, size, size_dynamic, static_family, target};
-use crate::plan::{LoadPlan, Target, HOST_MARGIN, LOSSY_CTX};
+use crate::plan::{LoadPlan, Target, LOSSY_CTX};
 use crate::runtime::config::ModelConfig;
 use crate::sampler::{self, Params};
 use crate::server::{self, Job, Piece};
@@ -718,6 +718,8 @@ fn about(
 
 /// MODEL's level (its tag, or --lossy), before anything reads the model; the args are given back with the model without its tag. A glyd-v7 directory is a lossy level's packs: it runs at its own level, or the one asked if that is the same.
 fn tagged(a: &Args) -> Done<(Args, Option<Layout>, Asked)> {
+    // (this computer's margin for the system, for every plan and load of the command: `--host-margin`, else by its memory in all)
+    crate::plan::margin_init(a)?;
     let (model, layout) = level(a.pos.get(1).map_or("", String::as_str), a.has("lossy")).map(|(m, l)| (m.to_string(), l))?;
     let (layout, asked) = load_level(a, &model, layout)?;
     table_check(&model, layout)?;
@@ -785,6 +787,7 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
     let row = crate::support::row(family);
     // (the machine the planner that picks an untagged run's level plans for: --machine's preset, else this one)
     let machine = a.flag("machine").and_then(crate::plan::Machine::preset).unwrap_or_else(crate::plan::Machine::probe);
+    let _margin = crate::plan::MarginFor::machine(&machine, a)?;
     // (the shape `fit` prices the steps on: the model's tensors where their headers can be had, so the run asks where fit says it will)
     let Ok(sh) = crate::plan::shape_of(model, &c) else { return same() };
     let asked = layout.map_or("penguin", level_name);
@@ -2150,7 +2153,7 @@ fn check_dynamic(a: &Args, model: &str, family: &str, layout: Layout, ui: &RefCe
             if let (Some(_), Some(share), true) = (row, share, bytes > all) {
                 let (experts, rest) = ((bytes as f64 * share) as u64, (bytes as f64 * (1.0 - share)) as u64);
                 let host = crate::offload::host_memory().unwrap_or(0);
-                if experts + HOST_MARGIN > host || rest > all {
+                if experts + crate::plan::host_keep(experts) > host || rest > all {
                     return Err(Refusal::unsupported(format!("{name} keeps the experts its GPUs do not hold in the computer's memory: about {} of experts, {} free, and about {} for the GPUs, {} free", gib(experts), gib(host), gib(rest), gib(all)), "A machine with that much memory runs it"));
                 }
                 return Ok(format!(
@@ -3028,14 +3031,14 @@ mod tests {
         let room = vec![(0, dense.iter().sum::<u64>() + base + kv + all / 3)];
         let table = crate::sizes::Table::from_dir(&dir).unwrap();
         let src = crate::plan::sizing::release_experts(&table, &mc(&text), nl, false).unwrap();
-        let k = expert_cache(&src, &room, "tiny", &[], Some(all + HOST_MARGIN + (1 << 30)), true).unwrap();
+        let k = expert_cache(&src, &room, "tiny", &[], Some(all + crate::plan::host_keep(all) + (1 << 30)), true).unwrap();
         let experts = k.experts;
         // (room for a token's experts beside the layers' weights: no dense layer in the computer's memory; DeepSeek-V4's loader keeps none there)
         assert_eq!(k.dense, (0, 0));
         assert!(k.cuts.is_empty() && k.devices == vec![0] && k.places[0] > 0 && k.places[0] < experts, "{:?} of {experts}", k.places);
         assert_eq!((k.all, k.ram), (all, all));
         assert!(k.on_gpus <= room[0].1);
-        let e = expert_cache(&src, &room, "tiny", &[], Some(all / 2 + HOST_MARGIN), true).unwrap_err();
+        let e = expert_cache(&src, &room, "tiny", &[], Some(all / 2 + crate::plan::HOST_MARGIN), true).unwrap_err();
         assert!(e.what.contains("keeps the experts its GPUs do not hold in the computer's memory"), "{}", e.what);
         // (the plan `run` loads and `fit` prints, on a GPU of that room: the cache's layers are the model's layers of experts, and its bytes all the experts')
         let free = (0..40).fold((0u64, 64u64 << 30), |(lo, hi), _| {
@@ -3047,7 +3050,7 @@ mod tests {
             }
         });
         let gpu = Target { ordinal: 0, name: "NVIDIA GeForce RTX 4080 SUPER".into(), cc: (8, 9), total: free.1, free: free.1, host: None, cublas: Some(false) };
-        let host = Some(all + HOST_MARGIN + (1 << 30));
+        let host = Some(all + crate::plan::host_keep(all) + (1 << 30));
         let p =
             size_dynamic(&args(&["run", "tiny", "--context", "16"]), "tiny", &table, Some(&dir), &mc(&text), "DeepSeek-V4", &[gpu], host, &|_| false).unwrap();
         let c = p.experts.expect("a release's expert cache is in the plan");
@@ -3087,17 +3090,17 @@ mod tests {
         // (each layer's sequences beside its weights: here the room's share of them)
         let kv_layers = vec![kv / nl as u64; nl];
         let src = hb_dir_experts(&out, &mc(&text), nl, false).unwrap();
-        let k = expert_cache(&src, &room, "tiny", &kv_layers, Some(all + HOST_MARGIN + (1 << 30)), true).unwrap();
+        let k = expert_cache(&src, &room, "tiny", &kv_layers, Some(all + crate::plan::host_keep(all) + (1 << 30)), true).unwrap();
         assert_eq!(k.dense, (0, 0));
         assert!(k.cuts.is_empty() && k.devices == vec![0] && k.places.len() == 1, "{:?} {:?} {:?}", k.cuts, k.devices, k.places);
         assert!(k.places[0] > 0 && k.places[0] < k.experts, "{:?} of {}", k.places, k.experts);
         assert_eq!((k.all, k.ram), (all, all));
         assert!(k.on_gpus <= room[0].1);
         // memory for half of them: the rest on the disk
-        let k = expert_cache(&src, &room, "tiny", &kv_layers, Some(all / 2 + HOST_MARGIN), true).unwrap();
+        let k = expert_cache(&src, &room, "tiny", &kv_layers, Some(all / 2 + crate::plan::host_keep(all / 2) + 1), true).unwrap();
         assert_eq!(k.ram, all / 2);
         // none to give: refused
-        let e = expert_cache(&src, &room, "tiny", &kv_layers, Some(HOST_MARGIN), true).unwrap_err();
+        let e = expert_cache(&src, &room, "tiny", &kv_layers, Some(crate::plan::HOST_MARGIN), true).unwrap_err();
         assert!(e.what.contains("in the computer's memory and on the disk"), "{}", e.what);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -4039,16 +4042,16 @@ mod tests {
         // a GPU that holds it whole needs no cache; a GPU too small for the rest of the model and the least cache is refused, with both memories
         assert!(plan(Layout::Int5, 140.0, 128).unwrap().experts.is_none());
         let r = plan(Layout::Int5, 12.0, 128).err().unwrap();
-        assert!(r.code == CANNOT && r.what.contains("it needs at least 14.2 GiB of GPU memory (and 78.2 GiB of the computer's)"), "{r}");
+        assert!(r.code == CANNOT && r.what.contains("it needs at least 14.2 GiB of GPU memory (and 82.8 GiB of the computer's)"), "{r}");
         assert!(plan(Layout::Int6, 16.0, 128).is_err() && plan(Layout::Int6, 17.0, 128).is_ok());
-        // the computer: 78 GiB of memory (72.2 of experts and 6 of margin) is the least
+        // the computer: 82.8 GiB of memory (72.2 of experts, 4.6 the server's own and 6 of margin) is the least
         let r = plan(Layout::Int5, 23.0, 64).err().unwrap();
         assert!(
             r.code == CANNOT
-                && r.what.contains("it needs 78.2 GiB of the computer's memory besides at least 14.2 GiB of GPU memory, and this computer has 64.0 GiB free"),
+                && r.what.contains("it needs 82.8 GiB of the computer's memory (72.2 GiB of experts, 4.6 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets) besides at least 14.2 GiB of GPU memory, and this computer has 64.0 GiB free"),
             "{r}"
         );
-        assert!(plan(Layout::Int5, 23.0, 78).is_err() && plan(Layout::Int5, 23.0, 79).is_ok());
+        assert!(plan(Layout::Int5, 23.0, 82).is_err() && plan(Layout::Int5, 23.0, 83).is_ok());
         // a computer that does not say how much it has is taken to have enough (the allocation says if it has not)
         assert!(lossy_plan_with(&a, model, Layout::Int5, &mc(text), None, 23 << 30, "NVIDIA RTX 4090", None, None).unwrap().experts.is_some());
         // (a server's plan, `fit --users N`, at the gate's 4,096 tokens: every user's states, their copies at its mark and its context beside the cache, which holds
@@ -4171,8 +4174,13 @@ mod tests {
         let c = plan(&[], hb, 128.0).unwrap().experts.unwrap();
         assert_eq!((c.ram, c.disk_bytes(), c.host_bytes()), (all, 0, all));
         let c = plan(&[], hb, 32.0).unwrap().experts.unwrap();
-        assert_eq!((c.ram, c.disk_bytes(), c.slots), (26 * gib, all - 26 * gib, 188), "a computer of 32 GiB: the places on the GPU are the same");
-        assert_eq!(plan(&["--host-memory", "auto"], hb, 32.0).unwrap().experts.unwrap().ram, 26 * gib);
+        // (32 GiB less the 6 kept for the system and the server's own of what is held: 23.8 GiB of them, where 26 were held with none counted)
+        let held = crate::plan::sizing::held_in_memory(all, None, Some(32 * gib));
+        assert!(
+            held > 23 * gib && held < 24 * gib && held + crate::plan::host_keep(held) <= 32 * gib && held + crate::plan::host_keep(held) > 32 * gib - (1 << 20)
+        );
+        assert_eq!((c.ram, c.disk_bytes(), c.slots), (held, all - held, 188), "a computer of 32 GiB: the places on the GPU are the same");
+        assert_eq!(plan(&["--host-memory", "auto"], hb, 32.0).unwrap().experts.unwrap().ram, held);
         // (asked for)
         assert_eq!(plan(&["--host-memory", "20"], hb, 128.0).unwrap().experts.unwrap().ram, 20 * gib);
         assert_eq!(plan(&["--host-memory", "19.5"], hb, 32.0).unwrap().experts.unwrap().ram, 19 * gib + gib / 2);
@@ -4181,7 +4189,7 @@ mod tests {
         let r = plan(&["--host-memory", "30"], hb, 32.0).err().unwrap();
         assert!(r.code == CANNOT && r.what.contains("--host-memory 30.0 GiB: the computer has 32.0 GiB free and keeps 6.0 GiB of them for the system"), "{r}");
         let r = plan(&["--host-memory", "2"], hb, 128.0).err().unwrap();
-        assert!(r.code == CANNOT && r.what.contains("with its experts read from the disk it needs at least 9.4 GiB of the computer's memory for them (3.4 GiB for a step's choices in each width of each layer), and 2.0 GiB are to be given"), "{r}");
+        assert!(r.code == CANNOT && r.what.contains("with its experts read from the disk it needs at least 10.5 GiB of the computer's memory for them (3.4 GiB for a step's choices in each width of each layer), and 2.0 GiB are to be given"), "{r}");
         assert!(plan(&["--host-memory", "3.5"], hb, 128.0).is_ok());
         let r = plan(&[], hb, 8.0).err().unwrap();
         assert!(r.code == CANNOT && r.what.contains("with its experts read from the disk it needs at least"), "a computer that gives 2 GiB: {r}");
@@ -4214,7 +4222,7 @@ mod tests {
                 held_in_memory(all, None, None),
                 held_in_memory(all, Some(gib), None)
             ),
-            (all, 26 * gib, all, gib)
+            (all, held, all, gib)
         );
     }
 

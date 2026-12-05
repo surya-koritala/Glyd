@@ -756,8 +756,19 @@ impl CachePlan {
     /// the computer's memory (`host` bytes to give) holds the experts and not the host's half besides, with the planner's margin. The one decision: the
     /// server takes it at the load, and `fit` and the ladder say the same of the machine they plan for.
     pub fn copies(&self, host: Option<u64>) -> bool {
-        !self.host_half_fits(host, crate::plan::HOST_MARGIN)
+        !self.host_half_fits(host, crate::plan::host_keep(self.ram))
     }
+}
+
+/// `MemTotal` of a /proc/meminfo's text, in bytes.
+pub fn parse_memtotal(text: &str) -> Option<u64> {
+    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+    line.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(1024)
+}
+
+/// The computer's memory in all (`parse_memtotal` of the system's own count). None where the system does not say.
+pub fn host_total() -> Option<u64> {
+    parse_memtotal(&crate::os::meminfo()?)
 }
 
 /// `MemAvailable` of a /proc/meminfo's text, in bytes.
@@ -4910,7 +4921,6 @@ mod tests {
         assert_eq!((left >> 20, free_with_own(free_after, left)), (6_600, free_before));
         assert_eq!((left_by_packing(after, before), left_by_packing(None, after), left_by_packing(before, None)), (0, 0, 0));
         assert_eq!(free_with_own(free_after, 0), free_after);
-
         // (what the plan counts is never more than the group may hold: the pack's leftover is part of what the group holds now)
         assert!(free_with_own(free_after, left) <= limit);
         // (and the line a development build prints says the system's figure and the plan's apart: the record's linnet pack in 50 GiB)
