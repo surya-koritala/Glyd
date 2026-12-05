@@ -1,0 +1,80 @@
+--- a/glyd-engine/src/runtime/reference/linear.rs	2026-12-04 23:11:52
++++ b/glyd-engine/src/runtime/reference/linear.rs	2026-12-04 23:11:52
+@@ -63,9 +63,9 @@
+             gate.len()
+         ));
+     }
+-    let stored = l.rounding == LinearRounding::Stored;
+-    let rb = |x: f32| if stored { super::bf16(x) } else { x };
+-    let x: Vec<f32> = conv_step(p.vec("conv")?, &mut st.conv, qkv, l.conv).into_iter().map(rb).collect();
++    let bits = diag_bits(l);
++    let rbc = |x: f32| if bits & 2 != 0 { super::bf16(x) } else { x };
++    let x: Vec<f32> = conv_step(p.vec("conv")?, &mut st.conv, qkv, l.conv).into_iter().map(rbc).collect();
+     let (a_log, dt_bias, w) = (p.vec("a_log")?, p.vec("dt_bias")?, p.vec("norm")?);
+     let (kd, r, scale) = (nk * dk, nv / nk, 1.0 / (dk as f32).sqrt());
+     let mut out = Vec::with_capacity(nv * dv);
+@@ -76,12 +76,15 @@
+         let v = &x[2 * kd + h * dv..][..dv];
+         l2norm(&mut q, 1e-6);
+         l2norm(&mut k, 1e-6);
++        if bits & 64 != 0 {
++            q.iter_mut().chain(k.iter_mut()).for_each(|e| *e = super::bf16(*e));
++        }
+         #[cfg(test)]
+         if chunked::FORM.get() == Some(chunked::Rounded::Stored) {
+             q.iter_mut().chain(k.iter_mut()).for_each(|e| *e = super::bf16(*e));
+         }
+         q.iter_mut().for_each(|e| *e *= scale);
+-        let b = rb(sigmoid(beta[h]));
++        let b = if bits & 4 != 0 { super::bf16(sigmoid(beta[h])) } else { sigmoid(beta[h]) };
+         let g = |i: usize| -> f32 {
+             let (a, dt) = if per_channel { (decay[h * dk + i], dt_bias[h * dk + i]) } else { (decay[h], dt_bias[h]) };
+             match l.decay {
+@@ -91,9 +94,9 @@
+         };
+         // (the per-head norm and the gate of the rule's output)
+         let tail = |o: &[f32]| -> Vec<f32> {
+-            let o: Vec<f32> = o.iter().map(|&x| rb(x)).collect();
++            let o: Vec<f32> = o.iter().map(|&x| if bits & 8 != 0 { super::bf16(x) } else { x }).collect();
+             let rr = 1.0 / (o.iter().map(|x| x * x).sum::<f32>() / dv as f32 + l.norm_eps).sqrt();
+-            (0..dv).map(|j| rb(o[j] * rr * w[j] * act(l.gate_act, gate[h * dv + j]))).collect()
++            (0..dv).map(|j| { let y = o[j] * rr * w[j] * act(l.gate_act, gate[h * dv + j]); if bits & 16 != 0 { super::bf16(y) } else { y } }).collect()
+         };
+         let s = &mut st.s[h * dk * dv..][..dk * dv];
+         #[cfg(test)]
+@@ -118,6 +121,9 @@
+             }
+         }
+         let o: Vec<f32> = (0..dv).map(|j| (0..dk).map(|i| s[i * dv + j] * q[i]).sum()).collect();
++        if bits & 32 != 0 {
++            s.iter_mut().for_each(|e| *e = super::bf16(*e));
++        }
+         out.extend(tail(&o));
+     }
+     Ok(out)
+@@ -125,7 +131,7 @@
+ 
+ /// One token through the layer: the products (bf16 values where the kind stores them so), the core, then `o`.
+ pub fn step(l: &Linear, p: &Params, st: &mut LinearState, h: &[f32]) -> Result<Vec<f32>> {
+-    let stored = l.rounding == LinearRounding::Stored;
++    let stored = diag_bits(l) & 1 != 0;
+     let prod = |role: &str| -> Result<Vec<f32>> {
+         let v = p.prod(role, h)?;
+         Ok(if stored { v.into_iter().map(super::bf16).collect() } else { v })
+@@ -305,6 +311,16 @@
+     }
+ }
+ 
++/// The rounding points of a diagnostic run (GLYD_LIN_POINTS): 1 the products, 2 the convolution's output, 4 beta, 8 the rule's output, 16 the gated
++/// norm's output; 32 the state after each token and 64 the normed q and k, which no reader's decode step rounds. Unset: the kind's own.
++pub fn diag_bits(l: &Linear) -> u32 {
++    match std::env::var("GLYD_LIN_POINTS").ok().and_then(|v| v.parse::<u32>().ok()) {
++        Some(b) => b,
++        None if l.rounding == LinearRounding::Stored => 31,
++        None => 0,
++    }
++}
++
+ #[cfg(test)]
+ mod rounding_tests {
+     use super::super::{bf16, sigmoid, softplus, Libm, Params};
