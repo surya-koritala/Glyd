@@ -974,6 +974,20 @@ impl Candidate {
         }
     }
 
+    /// The speeds of a plan whose experts are all on the GPUs: its range at least `MOE_SPREAD`'s, and its basis says so.
+    fn with_experts_on_gpu(mut self) -> Candidate {
+        let wide = (self.range.0.min(self.prior * MOE_SPREAD[0]), self.range.1.max(self.prior * MOE_SPREAD[1]));
+        if wide != self.range {
+            self.range = wide;
+            self.basis += &format!(
+                "; a mixture of experts: no record is of one, the range at least {:+.0}% to {:+.0}% (two releases' runs on an RTX 4080 SUPER)",
+                (MOE_SPREAD[0] - 1.0) * 100.0,
+                (MOE_SPREAD[1] - 1.0) * 100.0
+            );
+        }
+        self
+    }
+
     /// The speeds as `fit --json` has them.
     fn speed_json(&self, v: &mut serde_json::Value) {
         let r = |x: f64| (x * 10.0).round() / 10.0;
@@ -1044,6 +1058,19 @@ pub const STREAM_OF_SPEC: f64 = 0.9475;
 const EFF_LOSSY: f64 = 1.0;
 const EFF_LOSSLESS: f64 = 0.72;
 const LAYER_S: f64 = 35e-6;
+/// A layer of experts' time in a decode step besides its reads, every expert on the GPU (`Consts::moe_s`): its router's product, the choice and the
+/// chosen experts' products, each its own launch, where a dense layer's MLP is two products. NOT A FIT OF ONE MODEL, AND NOT A LAW: two releases ran
+/// on an RTX 4080 SUPER (2026-12-05, plancheck, one user, the median of 3) and their own figures differ. Granite Swash 3B (28 layers of 48 experts of
+/// 1,280, 4 a token, beside a shared expert) ran 21 to 27% under the figures without this term at every level (17 to 18 us a layer would close it at
+/// its lossy levels, 25 at penguin); Mellum 2.1 12B (28 layers of 64 experts of 2,304, 8 a token) ran 5 to 8% under them (about 7 us a layer).
+/// A time a layer, a time a chosen expert and a share of the experts' bytes were each tried and none holds both. 16 us is between them: with it the
+/// fourteen runs are predicted 7.1% slow (Mellum at wren) to 11.3% fast (Swash at penguin, 6,798 tokens), the ten at lossy levels within 7.9%, and a
+/// plan with experts on the GPU says so in its range (`MOE_SPREAD`). `the_experts_term_and_its_range_hold_the_two_releases_that_ran` has the runs.
+const MOE_LAYER_S: f64 = 16e-6;
+/// The least band of a prediction with experts on the GPU, made over predicted (p10 and p90's places): what `MOE_LAYER_S`'s fourteen runs came to
+/// (0.898 to 1.077), outward. A class's own band is of dense models' runs, none of a mixture of experts; a plan's range is the wider of the two at
+/// each end, until this model's own runs here are observed.
+pub const MOE_SPREAD: [f64; 2] = [0.89, 1.08];
 /// Of the computer's memory bandwidth, what the CPU's expert products reach; the time a mixture-of-experts layer with its experts in RAM adds for the GPU and host
 /// to meet besides `LAYER_S` (calibrated on Ibis's Qwen3.8-Flash-Next on an RTX 4080 SUPER, 0.20 ms a layer in all).
 const EFF_CPU: f64 = 0.70;
@@ -1067,7 +1094,9 @@ pub const SPREAD: [f64; 3] = [0.90, 1.0, 1.10];
 /// The figures a decode step and a prompt token are predicted with, for a GPU class. A decode step of `rows` sequences takes: its weights' bytes, read once for
 /// all of them, over the streamed rate times `w` (`wl` for the lossless layout, decoded in the product), every sequence's keys' and values' bytes over that rate
 /// times `kv` (attention reads them at its own share of the rate), a floor of `layer_s` + `width_s` x the hidden width a layer (its kernels' launches and their
-/// least times), and `row_s` a layer for each row past the first (a row's attention and the work of its own the weights do not share). A prompt token takes: its
+/// least times), `row_s` a layer for each row past the first (a row's attention and the work of its own the weights do not share), and `moe_s` a layer whose
+/// feed-forward is a mixture of experts held on the GPU (its router's product, the choice, and the chosen experts' products each launched apart, where a dense
+/// layer's MLP is two products). A prompt token takes: its
 /// products over the tensor rate times `f`, `prompt_layer_s` a layer, and its attention's reads (the keys and values of the positions before it) over the
 /// streamed rate times `attn`. (`w`, `wl`, `kv`, `f`, `attn`: the inverse of the share of the rate each reaches.)
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1078,6 +1107,10 @@ pub struct Consts {
     pub layer_s: f64,
     pub width_s: f64,
     pub row_s: f64,
+    /// A layer of experts' time in a step besides its reads, every expert on the GPU: `MOE_LAYER_S` in every class. No shipped record is of a mixture of
+    /// experts, so no class's records move it (a figure with no row is held at the one it starts from). Not in a plan whose experts are in the
+    /// computer's memory: that path's time a layer of experts is `SYNC_PER_MOE_LAYER`'s, fitted in all.
+    pub moe_s: f64,
     /// the 12-bit lossless layout's weights (a layout and kernels of their own: a 36-layer dense model on the A100 and the A10 read a byte faster than its packs; no shipped
     /// record has it, so it is the packs' share until a recent release's penguin run is recorded)
     pub w12: f64,
@@ -1087,15 +1120,15 @@ pub struct Consts {
 }
 
 impl Consts {
-    fn decode(&self) -> [f64; 7] {
-        [self.w, self.wl, self.kv, self.layer_s, self.width_s, self.row_s, self.w12]
+    fn decode(&self) -> [f64; 8] {
+        [self.w, self.wl, self.kv, self.layer_s, self.width_s, self.row_s, self.w12, self.moe_s]
     }
     fn prompt(&self) -> [f64; 3] {
         [self.f, self.prompt_layer_s, self.attn]
     }
 
     /// A decode step's seconds from its row of features (`rows_of`'s).
-    fn decode_s(&self, x: &[f64; 7]) -> f64 {
+    fn decode_s(&self, x: &[f64; 8]) -> f64 {
         self.decode().iter().zip(x).map(|(c, x)| c * x).sum()
     }
 
@@ -1108,16 +1141,16 @@ impl Consts {
         }
     }
 
-    /// A decode step's seconds: `weights` and `kv` bytes read at `rate` (bytes a second), `layers` of `hidden` width, `rows` sequences (their keys and values in
-    /// `kv`).
+    /// A decode step's seconds: `weights` and `kv` bytes read at `rate` (bytes a second), `layers` of `hidden` width, `moe` of them of experts held on the
+    /// GPU, `rows` sequences (their keys and values in `kv`).
     #[allow(clippy::too_many_arguments)]
-    pub fn step_s(&self, rate: f64, weights: f64, kv: f64, layers: f64, hidden: f64, read: Read, rows: f64) -> f64 {
-        (weights * self.w_of(read) + kv * self.kv) / rate + self.floor_s(layers, hidden, rows)
+    pub fn step_s(&self, rate: f64, weights: f64, kv: f64, layers: f64, hidden: f64, read: Read, rows: f64, moe: f64) -> f64 {
+        (weights * self.w_of(read) + kv * self.kv) / rate + self.floor_s(layers, hidden, rows, moe)
     }
 
-    /// A decode step's time besides its reads: `layers` of `hidden` width, `rows` sequences.
-    fn floor_s(&self, layers: f64, hidden: f64, rows: f64) -> f64 {
-        layers * (self.layer_s + self.width_s * hidden + self.row_s * (rows - 1.0).max(0.0))
+    /// A decode step's time besides its reads: `layers` of `hidden` width, `rows` sequences, `moe` layers of experts held on the GPU.
+    fn floor_s(&self, layers: f64, hidden: f64, rows: f64, moe: f64) -> f64 {
+        layers * (self.layer_s + self.width_s * hidden + self.row_s * (rows - 1.0).max(0.0)) + moe * self.moe_s
     }
 
     /// A prompt token's seconds: `flops` of products and `attn` bytes of attention's reads, each at its share of the streamed `rate`, and `layers`.
@@ -1136,6 +1169,7 @@ pub const DEFAULT_CONSTS: Consts = Consts {
     width_s: 0.0,
     row_s: 0.0,
     w12: 1.0 / EFF_LOSSY,
+    moe_s: MOE_LAYER_S,
     f: PROMPT_F,
     prompt_layer_s: PROMPT_LAYER_S,
     attn: 0.0,
@@ -1143,7 +1177,7 @@ pub const DEFAULT_CONSTS: Consts = Consts {
 /// How far a figure may move from the one it starts from for each unit of evidence against it: the ridge of the fit (`fit_rows`), in the figure's own scale.
 const RIDGE: f64 = 0.001;
 /// The scale of each decode and prompt figure, for the ridge (a figure that starts at 0 is held near 0 on this scale).
-const DECODE_SCALE: [f64; 7] = [1.0, 1.0, 4.0, 35e-6, 1e-8, 35e-6, 1.0];
+const DECODE_SCALE: [f64; 8] = [1.0, 1.0, 4.0, 35e-6, 1e-8, 35e-6, 1.0, 35e-6];
 const PROMPT_SCALE: [f64; 3] = [0.01, 1.0e-6, 10.0];
 
 /// `glyd-engine plancheck`'s records (`glyd-calib/1`, a JSON object a line), the ones shipped: the runs measured on each GPU class so far. More are collected
@@ -1245,7 +1279,7 @@ pub fn prompt_wait(n: usize, prompt: f64, prefill: f64) -> f64 {
 /// The decode and prompt rows of records (features against seconds): a decode step for the runs whose weights were all on the GPU (a drafting run's tokens a step
 /// divided out; the weights' bytes the lossless layout's or the packs', and the rows past the first a layer), a prompt token for the runs of one user.
 #[allow(clippy::type_complexity)]
-fn rows_of(records: &[&serde_json::Value]) -> (Vec<([f64; 7], f64)>, Vec<([f64; 3], f64)>) {
+fn rows_of(records: &[&serde_json::Value]) -> (Vec<([f64; 8], f64)>, Vec<([f64; 3], f64)>) {
     let (mut dec, mut pre) = (Vec::new(), Vec::new());
     for r in records {
         let f = |k: &str| r["features"][k].as_f64();
@@ -1270,7 +1304,9 @@ fn rows_of(records: &[&serde_json::Value]) -> (Vec<([f64; 7], f64)>, Vec<([f64; 
             let step = 1.0 / tok_s - wait;
             if tok_s > 0.0 && step > 0.0 {
                 let more = (users.max(1) - 1) as f64 * layers;
-                dec.push(([w / rate, wl / rate, kv / rate, layers, layers * hidden, more, w12 / rate], f("gain").unwrap_or(1.0) * step));
+                // (the layers of experts, every one on the GPU as the record's weights are: a record made before the figure has none)
+                let moe = f("moe_layers").unwrap_or(0.0);
+                dec.push(([w / rate, wl / rate, kv / rate, layers, layers * hidden, more, w12 / rate, moe], f("gain").unwrap_or(1.0) * step));
             }
         }
         if let (Some(flops), Some(tok_s)) = (f("prompt_flops"), r["measured"]["prefill"].as_f64()) {
@@ -1294,7 +1330,7 @@ pub fn fit_consts(records: &[&serde_json::Value], prior: Consts) -> Consts {
         }
     }
     let p = if pre.is_empty() { prior.prompt() } else { fit_rows(&pre, prior.prompt(), PROMPT_SCALE) };
-    Consts { w: d[0], wl: d[1], kv: d[2], layer_s: d[3], width_s: d[4], row_s: d[5], w12: d[6], f: p[0], prompt_layer_s: p[1], attn: p[2] }
+    Consts { w: d[0], wl: d[1], kv: d[2], layer_s: d[3], width_s: d[4], row_s: d[5], w12: d[6], moe_s: d[7], f: p[0], prompt_layer_s: p[1], attn: p[2] }
 }
 
 /// Where a class's figures come from: its own records (a fitted point), the other classes' (an extrapolation), or none (the defaults).
@@ -1838,6 +1874,8 @@ pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
     // (the draft head counts where the family's path drafts with it; a model no path runs yet is taken to)
     let gain = gain_of(sh, fam.is_none_or(|f| f.drafts));
     let step = sh.layers as f64 * (d0.consts.layer_s + d0.consts.width_s * sh.hidden as f64);
+    // (a layer of experts' own time where every expert is on the GPUs, `Consts::moe_s`; experts in the computer's memory have `SYNC_PER_MOE_LAYER`)
+    let moe_step = sh.moe_layers as f64 * d0.consts.moe_s;
     // (every level the family runs, or the one asked)
     let levels: Vec<&'static str> = levels::LEVELS
         .iter()
@@ -1864,7 +1902,7 @@ pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
         };
         let option = |placement: Option<Placement>, context: usize, prior: f64, why: Option<String>| {
             let in_vram = matches!(placement, Some(Placement::Gpu(_) | Placement::Split(_)));
-            Candidate {
+            let c = Candidate {
                 level,
                 bits: if experts > 0.0 && ebits != bits { (rest * 8.0 + experts * 8.0) / (sh.params()) } else { bits },
                 weights: weights as u64,
@@ -1874,11 +1912,16 @@ pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
                 why,
                 load: None,
                 ..Candidate::speeds(prior, d0, if in_vram { prefill_of(sh, d0) } else { None })
+            };
+            if in_vram && sh.moe_layers > 0 && prior > 0.0 {
+                c.with_experts_on_gpu()
+            } else {
+                c
             }
         };
         // one GPU
         if let Some(ctx) = ctx_in(room(d0) as f64, weights) {
-            options.push(option(Some(Placement::Gpu(main)), ctx, gain / (read / (d0.rate() * eff) + step), None));
+            options.push(option(Some(Placement::Gpu(main)), ctx, gain / (read / (d0.rate() * eff) + step + moe_step), None));
             continue;
         }
         // a split over the GPUs of the vendor (where the family's path splits at this level)
@@ -1888,6 +1931,7 @@ pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
                 // (one GPU at a time: each reads its share, in proportion to its room)
                 let t: f64 = same.iter().map(|&i| read * room(&m.devices[i]) as f64 / total_room / (m.devices[i].rate() * eff)).sum::<f64>()
                     + step
+                    + moe_step
                     + 0.1e-3 * (same.len() - 1) as f64;
                 options.push(option(Some(Placement::Split(same.clone())), ctx, gain / t, None));
                 continue;
@@ -2265,7 +2309,7 @@ fn read_of(level: &str, sh: &Shape, d: &Device, layout: Option<crate::weights::L
 /// A decode step's seconds for `users` at `positions` on `d` with every weight on it.
 fn step_on(sh: &Shape, d: &Device, level: &str, bits: f64, ebits: f64, positions: f64, users: usize) -> f64 {
     let (w, kv) = reads_of(sh, bits, ebits, positions, users as f64);
-    d.consts.step_s(d.rate(), w, kv, sh.layers as f64, sh.hidden as f64, read_of(level, sh, d, None), users as f64)
+    d.consts.step_s(d.rate(), w, kv, sh.layers as f64, sh.hidden as f64, read_of(level, sh, d, None), users as f64, sh.moe_layers as f64)
 }
 
 /// A prompt token's attention reads at a prompt of `n` tokens: the keys and values of the positions before it, on the mean (half the prompt).
@@ -2304,7 +2348,9 @@ pub fn speed_routed(sh: &Shape, m: &Machine, main: usize, lp: &LoadPlan, positio
     // (the step's floor, and its reads at the class's shares of the rate: the weights' share and the keys' and values')
     let (wb, kvb) = reads_of(sh, bits, ebits, positions, users as f64);
     let c = &d0.consts;
-    let step = c.floor_s(sh.layers as f64, sh.hidden as f64, users as f64);
+    // (a layer of experts' own time where every expert is on the GPUs: experts in the computer's memory have `SYNC_PER_MOE_LAYER`, below)
+    let on_gpus = lp.experts.is_none() && lp.spread.as_ref().is_none_or(|sp| sp.host_bytes == 0);
+    let step = c.floor_s(sh.layers as f64, sh.hidden as f64, users as f64, if on_gpus { sh.moe_layers as f64 } else { 0.0 });
     let w_share = c.w_of(read_of(lp.level, sh, d0, Some(lp.layout)));
     // (a byte of weights at the class's share; the keys' and values' bytes counted as weights' at the same time)
     let read = wb + kvb * c.kv / w_share;
@@ -2353,7 +2399,7 @@ pub fn features(sh: &Shape, m: &Machine, main: usize, lp: &LoadPlan, positions: 
     serde_json::json!({
         "weight_bytes": w, "kv_bytes": kv, "layers": sh.layers, "hidden": sh.hidden, "prompt_flops": 2.0 * (sh.dense + sh.routed_active()),
         "attn_bytes": attn_bytes(sh, (positions - 64.0).max(0.0)), "gain": gain_of(sh, drafts(lp)), "lossless": lossless(lp.level, sh),
-        "twelve": read_of(lp.level, sh, d0, Some(lp.layout)) == Read::Twelve, "in_vram": in_vram,
+        "twelve": read_of(lp.level, sh, d0, Some(lp.layout)) == Read::Twelve, "in_vram": in_vram, "moe_layers": sh.moe_layers,
     })
 }
 
@@ -2657,7 +2703,7 @@ fn candidate_of(lp: LoadPlan, sh: &Shape, m: &Machine, main: usize, positions: f
     };
     let in_vram = matches!(placement, Placement::Gpu(_) | Placement::Split(_));
     let d = &m.devices[main];
-    Candidate {
+    let c = Candidate {
         level: lp.level,
         bits: lp.weights as f64 * 8.0 / sh.params().max(1.0),
         weights: lp.weights,
@@ -2667,6 +2713,11 @@ fn candidate_of(lp: LoadPlan, sh: &Shape, m: &Machine, main: usize, positions: f
         why: None,
         load: Some(lp),
         ..Candidate::speeds(tok_s, d, if in_vram { prefill_of(sh, d) } else { None })
+    };
+    if in_vram && sh.moe_layers > 0 && tok_s > 0.0 {
+        c.with_experts_on_gpu()
+    } else {
+        c
     }
 }
 
@@ -9252,7 +9303,7 @@ mod tests {
         let (c, d) = (chosen(&plan(&big, &a6000, Ask::default())).clone(), &a6000.devices[0]);
         let (bits, ebits) = level_bits("penguin", &big, d, false).unwrap();
         let (w, kv) = reads_of(&big, bits, ebits, POSITIONS, 1.0);
-        let want = 1.0 / ((w * d.consts.wl + kv * d.consts.kv) / d.rate() + d.consts.floor_s(big.layers as f64, big.hidden as f64, 1.0));
+        let want = 1.0 / ((w * d.consts.wl + kv * d.consts.kv) / d.rate() + d.consts.floor_s(big.layers as f64, big.hidden as f64, 1.0, 0.0));
         assert!(c.level == "penguin" && (c.prior / want - 1.0).abs() < 1e-9, "{} at {}: {} against {want}", c.level, c.bits, c.prior);
     }
 
@@ -9432,6 +9483,100 @@ mod tests {
         Shape::from_config(h["config"].as_str().unwrap()).unwrap().with_table(&crate::sizes::Table::expand(&header_groups(&h)))
     }
 
+    /// A release's shape from its recorded header (tests/fixtures/headers: its config and its own table of tensors, as `fit` reads them).
+    fn header_shape(name: &str) -> Shape {
+        let h: serde_json::Value = serde_json::from_str(&fixture(&format!("headers/{name}.json"))).unwrap();
+        Shape::from_config(h["config"].as_str().unwrap()).unwrap().with_table(&crate::sizes::Table::expand(&header_groups(&h)))
+    }
+
+    /// The plancheck runs of 2026-12-05 on the RTX 4080 SUPER of the two releases with experts that fit it (one user, 8,192 tokens of context, the median of
+    /// 3, 128 made; 683.14 GB/s measured there): Granite Swash 3B (28 layers of 48 experts, 4 a token, beside a shared expert; 1,280 wide) at its four
+    /// levels and Mellum 2.1 12B (28 layers of 64 experts, 8 a token; 2,304 wide) at its three lossy ones (penguin does not fit the card), each at 1k and
+    /// at 85% of the context: the model, the level, the prompt's tokens, the tokens a second made.
+    const MOE_RUNS: [(&str, &str, f64, f64); 14] = [
+        (SWASH, "penguin", 984.0, 343.921763),
+        (SWASH, "penguin", 6798.0, 326.287621),
+        (SWASH, "kestrel", 984.0, 451.293993),
+        (SWASH, "kestrel", 6798.0, 416.136082),
+        (SWASH, "linnet", 984.0, 467.125782),
+        (SWASH, "linnet", 6798.0, 429.378087),
+        (SWASH, "wren", 984.0, 486.383873),
+        (SWASH, "wren", 6798.0, 445.550109),
+        (MELLUM, "kestrel", 932.0, 257.824869),
+        (MELLUM, "kestrel", 6381.0, 247.241179),
+        (MELLUM, "linnet", 932.0, 286.271705),
+        (MELLUM, "linnet", 6381.0, 273.131111),
+        (MELLUM, "wren", 932.0, 321.349381),
+        (MELLUM, "wren", 6381.0, 301.374563),
+    ];
+    const SWASH: &str = "ibm-granite/granite-swash-3b-a600m";
+    const MELLUM: &str = "JetBrains/Mellum2.1-12B-A2.5B-Instruct";
+    /// The rate the RTX 4080 SUPER's probe measured at `MOE_RUNS`.
+    const MOE_RUNS_GBS: f64 = 683.14;
+
+    /// Granite Swash 3B ran 21 to 27% under what `fit` said at every level (2026-12-05: 452 tokens a second said at penguin, 344 made), and Mellum
+    /// 2.1 12B 5 to 8% under: the step's time had no term for a layer of experts, and no calibration record is of one. With `MOE_LAYER_S` a
+    /// layer of experts on the GPU, every one of the fourteen plancheck runs of the two (`MOE_RUNS`) is within the range a plan with experts on the
+    /// GPU now has (`MOE_SPREAD` at the least), where before it eight of Swash's were outside the class's band; the ten at lossy levels are within 8%
+    /// either way. The figure is between the two releases' own (Swash's lossy runs alone are closed by 17 to 18 us a layer, Mellum's by 6 to 8), so
+    /// this pins it and the range, and is no evidence of a third release. The figures of the dense models' runs do not move: no record has a layer
+    /// of experts, so the class's fit is as it was. A plan whose experts are in the computer's memory has no such term (its own, `SYNC_PER_MOE_LAYER`).
+    #[test]
+    fn the_experts_term_and_its_range_hold_the_two_releases_that_ran() {
+        let records = records_of(CALIBRATION);
+        assert!(records.iter().all(|r| r["features"]["moe_layers"] == 0), "no shipped record is of a mixture of experts");
+        let (swash, mellum) = (header_shape("granite-swash-3b-a600m"), header_shape("Mellum2.1-12B-A2.5B-Instruct"));
+        assert_eq!((swash.moe_layers, swash.experts, swash.topk, mellum.moe_layers, mellum.experts, mellum.topk), (28, 48, 4, 28, 64, 8));
+        let m = Machine::preset("rtx4080s").unwrap();
+        let now = prior_from(&records, "sm89").consts;
+        assert_eq!(now.moe_s, MOE_LAYER_S, "no record moves the figure");
+        let before = Consts { moe_s: 0.0, ..now };
+        // (a run's step from a class's figures: the plan's features at its positions, the rate the machine measured)
+        let at = |c: Consts, model: &str, level: &'static str, prompt: f64| -> f64 {
+            let sh = if model == SWASH { &swash } else { &mellum };
+            let r = serde_json::json!({"stream_gbs": MOE_RUNS_GBS, "users": 1, "measured": {"decode": 1.0},
+                "features": features(sh, &m, 0, &loaded(Kind::Qwen3, level, [8, 9]), prompt + 64.0, 1)});
+            1.0 / c.decode_s(&rows_of(&[&r]).0[0].0)
+        };
+        let (mut lo, mut hi) = (f64::MAX, 0f64);
+        for (model, level, prompt, made) in MOE_RUNS {
+            let (was, is) = (at(before, model, level, prompt), at(now, model, level, prompt));
+            eprintln!(
+                "{model} {level} at {prompt}: {was:.1} before ({:+.1}%), {is:.1} now ({:+.1}%), {made:.1} made",
+                100.0 * (was / made - 1.0),
+                100.0 * (is / made - 1.0)
+            );
+            // (before: Swash said 27 to 38% faster than it ran, Mellum 5 to 9%)
+            assert_eq!(model == SWASH, was / made > 1.2, "{model} {level} {prompt}: {was} against {made}");
+            assert!(was / made > 1.04 && was / made < 1.4, "{model} {level} {prompt}: {was} against {made}");
+            assert!(made / is >= MOE_SPREAD[0] && made / is <= MOE_SPREAD[1], "{model} {level} {prompt}: {made} made of {is}, outside the range");
+            assert!(level == "penguin" || (is / made - 1.0).abs() < 0.08, "{model} {level} {prompt}: {is} against {made}");
+            (lo, hi) = (lo.min(made / is), hi.max(made / is));
+        }
+        assert!(lo < MOE_SPREAD[0] + 0.02 && hi > MOE_SPREAD[1] - 0.02, "the range is the runs': {lo:.3} to {hi:.3}");
+        // (what `fit` gives: the figure in the plan's speed, and the range at least the runs')
+        for (sh, family) in [(&swash, "granitemoe_swa"), (&mellum, "mellum")] {
+            let _ = family;
+            let c = chosen(&plan(sh, &m, Ask { level: Some("kestrel"), ..Default::default() })).clone();
+            assert!(matches!(c.placement, Some(Placement::Gpu(_))), "{:?}", c.placement);
+            assert!(
+                c.range.0 <= c.prior * MOE_SPREAD[0] && c.range.1 >= c.prior * MOE_SPREAD[1] && c.basis.contains("a mixture of experts"),
+                "{:?} {}",
+                c.range,
+                c.basis
+            );
+            let d = &m.devices[0];
+            let (bits, ebits) = level_bits("kestrel", sh, d, false).unwrap();
+            let (w, kv) = reads_of(sh, bits, ebits, POSITIONS, 1.0);
+            let want = 1.0 / ((w * d.consts.w + kv * d.consts.kv) / d.rate() + d.consts.floor_s(28.0, sh.hidden as f64, 1.0, 0.0) + 28.0 * MOE_LAYER_S);
+            assert!((c.prior / want - 1.0).abs() < 1e-9, "{} against {want}", c.prior);
+        }
+        // (a dense model's plan has the class's band and nothing of experts)
+        let (g, _) = measured_shapes();
+        let c = chosen(&plan(&g, &m, Ask { level: Some("wren"), ..Default::default() })).clone();
+        assert!(!c.basis.contains("experts") && c.range == (c.prior * m.devices[0].band()[0], c.prior * m.devices[0].band()[2]));
+    }
+
     /// The shipped calibration records (calibration/records.jsonl), with the features the planner reads of them: the RTX 4080 SUPER's runs (two of
     /// 2026-11-23, bench --loads 1k:1 --no-draft, the median of 3; prompts of 936 and 1,002 tokens, 128 made) and the A100 SXM4 40GB's runs at 63bdcdcb
     /// (2026-11-24, bench's gate suite with GLYD_KV=bf16, the median of 3, 128 made: one user and eight on short prompts, one at 1k and 4k; the
@@ -9590,7 +9735,8 @@ mod tests {
             {
                 let f = features(sh, &m, 0, &one_gpu_plan(Kind::Qwen35, level), positions, users);
                 let x = |k: &str| f[k].as_f64().unwrap();
-                let decode = 1.0 / c.step_s(stream * GB, x("weight_bytes"), x("kv_bytes"), x("layers"), x("hidden"), read_in(&f), users as f64);
+                let decode =
+                    1.0 / c.step_s(stream * GB, x("weight_bytes"), x("kv_bytes"), x("layers"), x("hidden"), read_in(&f), users as f64, x("moe_layers"));
                 let prefill = 1.0 / c.token_s(x("prompt_flops"), x("layers"), x("attn_bytes"), stream * GB);
                 out.push(serde_json::json!({"schema": CALIB_SCHEMA, "class": class, "stream_gbs": stream, "tflops": tflops, "users": users, "features": f,
                     "measured": {"decode": decode, "prefill": prefill}}));
@@ -9605,8 +9751,10 @@ mod tests {
     /// (leave-one-class-out): here two classes made at figures 40% apart, so it is wide. No records at all: the defaults and `SPREAD`.
     #[test]
     fn a_class_is_its_own_records_fit_and_an_unseen_one_the_others_with_their_error() {
-        let a = Consts { w: 1.0, wl: 1.4, kv: 1.5, layer_s: 35e-6, width_s: 0.0, row_s: 20e-6, w12: 1.0, f: 0.008, prompt_layer_s: 1.1e-6, attn: 0.0 };
-        let b = Consts { w: 1.6, wl: 1.1, kv: 6.0, layer_s: 60e-6, width_s: 8e-9, row_s: 50e-6, w12: 1.0, f: 0.02, prompt_layer_s: 2e-6, attn: 3.0 };
+        let a =
+            Consts { w: 1.0, wl: 1.4, kv: 1.5, layer_s: 35e-6, width_s: 0.0, row_s: 20e-6, w12: 1.0, moe_s: 0.0, f: 0.008, prompt_layer_s: 1.1e-6, attn: 0.0 };
+        let b =
+            Consts { w: 1.6, wl: 1.1, kv: 6.0, layer_s: 60e-6, width_s: 8e-9, row_s: 50e-6, w12: 1.0, moe_s: 0.0, f: 0.02, prompt_layer_s: 2e-6, attn: 3.0 };
         let mut records = records_at("smA", a);
         records.extend(records_at("smB", b));
         let rows = |k: &str| records.iter().filter(|r| r["class"] == k).collect::<Vec<_>>();
@@ -9617,8 +9765,8 @@ mod tests {
                 let f = |n: &str| r["features"][n].as_f64().unwrap();
                 let (read, users) = (read_in(&r["features"]), r["users"].as_f64().unwrap());
                 let (want, got) = (
-                    truth.step_s(700e9, f("weight_bytes"), f("kv_bytes"), f("layers"), f("hidden"), read, users),
-                    p.consts.step_s(700e9, f("weight_bytes"), f("kv_bytes"), f("layers"), f("hidden"), read, users),
+                    truth.step_s(700e9, f("weight_bytes"), f("kv_bytes"), f("layers"), f("hidden"), read, users, f("moe_layers")),
+                    p.consts.step_s(700e9, f("weight_bytes"), f("kv_bytes"), f("layers"), f("hidden"), read, users, f("moe_layers")),
                 );
                 assert!((got / want - 1.0).abs() < 0.05, "{k}: {got} against {want}");
                 let (want, got) = (

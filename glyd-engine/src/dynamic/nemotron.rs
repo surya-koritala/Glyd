@@ -227,7 +227,7 @@ pub fn describe(c: &crate::nemotron::ConfigNemotronH, st: &Stage) -> Result<Mode
     ] {
         widths[s as usize] = w;
     }
-    Ok(ModelDesc {
+    super::lower::pack_ends(ModelDesc {
         family: "Nemotron-H",
         hidden: hid,
         vocab: c.vocab,

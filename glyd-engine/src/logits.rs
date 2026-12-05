@@ -3154,15 +3154,26 @@ pub fn alice_draw(out: &Path, seed: u64) -> Result<()> {
 /// KL from a last-place difference goes as a power of. As first drawn, the GPU against itself (each prompt served alone against all 64 at once, its sums in another
 /// order: `usercheck --ref --floor`) moved rows by KL 3.8e-5 at most (A10, 2026-11-26), past a tenth of the kind's bound (2.5e-5), and one row of 320 held to the
 /// CPU reference was past the bound itself (2.6e-4, every operation of its sequence within its kind's bound: `kindcheck --sequence`); at 0.6, 0.7 and 0.75 the
-/// floor was 6.2e-6, 1.1e-5 and 1.3e-5 at most, the worst row 4.7e-5, 7.8e-5 and 9.9e-5, kestrel's 2.8e-3, 4.7e-3 and 5.9e-3 (its threshold 1.5e-2). 0.7 keeps the
-/// floor a fifth of the bound and the levels' rows nearest their thresholds.
+/// floor was 6.2e-6, 1.1e-5 and 1.3e-5 at most, the worst row 4.7e-5, 7.8e-5 and 9.9e-5, kestrel's 2.8e-3, 4.7e-3 and 5.9e-3 (its threshold 1.5e-2). 0.7 kept
+/// that floor a fifth of the bound and the levels' rows nearest their thresholds, and was the draw until 2026-12-05. Since then the reference's own noise
+/// floor counts the Gated DeltaNet's rounding points (`LinearRounding::Stored`), and at 0.7 it was past a tenth of the bound (KL mean 1.02e-5 and max
+/// 3.07e-5 against 1.0e-5 and 2.5e-5, `every_case_held_to_a_reference_is_well_conditioned`); at 0.65 its max was at the line (7.99e-6 and 2.48e-5), at
+/// 0.6 it is 6.10e-6 and 1.81e-5, at 0.55 4.68e-6 and 1.40e-5. Other seeds at 0.7 gave 8.65e-6 to 1.45e-5 in the mean: the scale, not the seed, sets
+/// it. 0.6 is the draw: the largest scale of those tried with both figures under three quarters of the tenth.
 pub fn qwen35_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/qwen35_tiny_manifest.json"), out, 0x2026_1120_0000_0007, false, "Qwen3.5-family")?;
     head_scaled(out, "model.norm.weight", QWEN35_HEAD)
 }
 
 /// The scale of `qwen35_random`'s final norm's (1 + w).
-pub const QWEN35_HEAD: f32 = 0.7;
+pub const QWEN35_HEAD: f32 = 0.6;
+
+/// The scale of `minicpm_random`'s final norm's (1 + w): `qwen35_random`'s until 2026-12-05, kept when that draw's changed (this case's floor is
+/// within a tenth of its bound at it, KL mean 9.08e-6 and max 1.95e-5 against 1.0e-5 and 2.5e-5).
+pub const MINICPM_HEAD: f32 = 0.7;
+
+/// The scale of `qwen35_wide_random`'s final norm's (1 + w).
+pub const QWEN35_WIDE_HEAD: f32 = 0.85;
 
 /// The checkpoint in `dir` with its (1 + w) norm `name`'s weights w made (1 + w) `f` - 1, rounded to bf16: the head's logits `f` times theirs.
 fn head_scaled(dir: &Path, name: &str, f: f32) -> Result<()> {
@@ -3498,10 +3509,10 @@ fn ties_of_head_weights(tensors: &mut [(String, &str, Vec<u64>, Vec<u8>)]) -> Re
 
 /// MiniCPM-V's small model, its text model alone, in the release's layout (MiniCPM-OCR's wrapper, `minicpm_ocr`): `qwen35_random`'s text model (three Gated
 /// DeltaNet layers and a gated full attention, 1,024 wide, the head the embedding) under `model.language_model.`, beside a tensor of the vision tower and one
-/// of the merger, which the description leaves; the final norm's (1 + w) times `QWEN35_HEAD`, as `qwen35_random`'s. The family's case, no release's.
+/// of the merger, which the description leaves; the final norm's (1 + w) times `MINICPM_HEAD`. The family's case, no release's.
 pub fn minicpm_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/minicpm_tiny_manifest.json"), out, MINICPM_SEED, false, "MiniCPM-V model")?;
-    head_scaled(out, "model.language_model.norm.weight", QWEN35_HEAD)
+    head_scaled(out, "model.language_model.norm.weight", MINICPM_HEAD)
 }
 
 /// The seed of `minicpm_random`'s draw.
@@ -3523,6 +3534,10 @@ pub const INTERN_SEED: u64 = 0x2026_1201_0000_0152;
 /// The Qwen3.5 family's layout in the shape its larger checkpoints have and `qwen35_random` lacks (Qwen3_5ForConditionalGeneration: the text model under `text_config`, its
 /// tensors under `model.language_model.`): three Gated DeltaNet layers and a gated full-attention one, twice; three value heads to a key head in the linear attention and
 /// six query heads to a key-value head; a head of its own (no tied embedding); an MTP layer and a part of a vision tower in the checkpoint, which the engine counts or leaves.
+/// Drawn by `manifest_random`'s rules, then, since 2026-12-05, the final norm's (1 + w) times `QWEN35_WIDE_HEAD` (`head_scaled`, as `qwen35_random`'s):
+/// as first drawn its noise floor, with the Gated DeltaNet's rounding points counted, was past a tenth of its bound in the mean (KL mean 1.01e-5 and
+/// max 1.48e-5 against 1.0e-5 and 2.5e-5); at 0.9 it is 6.81e-6 and 1.01e-5, at 0.85 5.46e-6 and 7.85e-6, at 0.8 4.48e-6 and 6.07e-6; two other seeds
+/// unscaled gave 1.17e-5 and 1.41e-5. 0.85 is the draw.
 pub fn qwen35_wide_random(out: &Path) -> Result<()> {
     manifest_random(
         include_str!("../tests/fixtures/qwen35_wide_tiny_manifest.json"),
@@ -3530,7 +3545,8 @@ pub fn qwen35_wide_random(out: &Path) -> Result<()> {
         0x2026_1125_0000_0038,
         false,
         "Qwen3.5-family model of the wide shape",
-    )
+    )?;
+    head_scaled(out, "model.language_model.norm.weight", QWEN35_WIDE_HEAD)
 }
 
 /// A random model of a manifest's tensors (names and shapes from a real checkpoint's header, cut down), their values from a fixed seed by the rules of tools/qwen4x_ref.py for each kind of tensor.
@@ -6700,12 +6716,9 @@ mod tests {
     /// The cases past a tenth of their bound today, each with why: printed, not held to the line (one near it may read either side of it on another
     /// machine's libm). Its draw is its family's owner's to fix, never its bound.
     /// (qwen35's, 1.04e-5 in KL mean against 1.0e-5, left with its draw of 2026-11-26: `qwen35_random`'s head, 3.1e-6.)
-    /// Since 2026-12-05 the floor counts the Gated DeltaNet's rounding points too (`LinearRounding::Stored` against the f32 function), which the
-    /// two draws below were not chosen under: a new draw of each means its engine pins recorded again on a GPU, which was not done with the change.
-    const NOISE_FLOOR_OPEN: [(&str, &str); 2] = [
-        ("qwen35", "KL mean 1.02e-5 and max 3.07e-5 against 1.0e-5 and 2.5e-5 with the Gated DeltaNet's rounding points counted"),
-        ("qwen35-wide", "KL mean 1.01e-5 against 1.0e-5 with the Gated DeltaNet's rounding points counted"),
-    ];
+    /// (qwen35's and qwen35-wide's, 1.02e-5 and 1.01e-5 once the floor counted the Gated DeltaNet's rounding points, 2026-12-05, left with new draws
+    /// the same day: `QWEN35_HEAD` 0.6, 6.10e-6, and `QWEN35_WIDE_HEAD` 0.85, 5.46e-6.)
+    const NOISE_FLOOR_OPEN: [(&str, &str); 0] = [];
 
     /// The second Unlimited OCR release's case reads what DASH is: on its fixed tokens (a prompt of 24, then 12 steps, the sequence's prompt said at
     /// the first step), every layer's router reads remote blocks from the ninth token on (blocks of 4 positions, the last 8 positions the window),
@@ -7740,6 +7753,9 @@ mod tests {
     /// the Hummingbird digests of tests/packs are `packcheck::hb_digest`'s. The two sm89 cards of the M2 gate have their own: the RTX 4080 SUPER's (the CI runner's,
     /// its first 13 rows the ones recorded on 2026-11-20 under the name sm89, the long prompt's row recorded again on 2026-11-26 after the attention kind's prompt
     /// kernels: the first and last hashes below; its qwen35 pin and Hummingbird digest recorded on 2026-11-26) and the L4's; the A10's as recorded on 2026-11-25.
+    /// The RTX 4080 SUPER's qwen35 pin recorded again on 2026-12-05 on that case's new draw (`QWEN35_HEAD`); the L4's pin of the case was of the draw
+    /// before it and is gone until an L4 records the new one (`logitsrecord qwen35 --from engine --bound bits --out tests/logits` there): an L4 holds
+    /// qwen35 to its reference alone till then.
     #[test]
     fn a_pin_is_found_by_its_kernel_set() {
         use crate::fold::kernel_set;
@@ -7760,7 +7776,7 @@ mod tests {
                     ("dense", "penguin") => ("c10bf3a7802bd57f", "26899fdc2b62608f"),
                     ("nemotron-h", "penguin") => ("6d103e0f42360970", "12d93c41a0347be4"),
                     ("nemotron-h", "kestrel") => ("3e37ca1da26d4ccd", "821f510efcda820e"),
-                    ("qwen35", "penguin") => ("7e366b09534f9cd2", "1befa773880536c4"),
+                    ("qwen35", "penguin") => ("1dc07bb64d5a584a", "b3e49a58f57f4984"),
                     other => panic!("{other:?}: a pin of the RTX 4080 SUPER not named here"),
                 };
                 let hash = |r: &Row| format!("{:016x}", r.hash);
@@ -7771,7 +7787,7 @@ mod tests {
             v.sort();
         }
         assert_eq!(by_key[&rtx], ["dense@penguin", "nemotron-h@kestrel", "nemotron-h@penguin", "qwen35@penguin"]);
-        assert_eq!(by_key[&l4], ["dense@penguin", "nemotron-h@kestrel", "nemotron-h@penguin", "qwen35@penguin"]);
+        assert_eq!(by_key[&l4], ["dense@penguin", "nemotron-h@kestrel", "nemotron-h@penguin"]);
         assert_eq!(by_key[&a10], ["gemma4@penguin"]);
         assert_eq!(fixture_name("nemotron-h", Some(&l4), "kestrel"), "nemotron-h.sm89-l4-58sm.kestrel.json.gz");
         assert_eq!(fixture_name("qwen35", None, "penguin"), "qwen35.json.gz");
@@ -8109,9 +8125,9 @@ mod tests {
             ("cos", 0x70c1_6b13_6f7c_373b),
             ("powf", 0x71b8_385c_743f_d916),
             // (the dense kind's since 2026-12-04: the reference of its attention rounds where its readers in bf16 do; the Qwen3.5 layout's since
-            // 2026-12-05: so does the reference of its Gated DeltaNet)
+            // 2026-12-05: so does the reference of its Gated DeltaNet, and its case's draw is that day's, `QWEN35_HEAD` 0.6)
             ("dense", 0xe762_52be_e332_9938),
-            ("qwen35", 0x32b8_12e6_c2c5_5790),
+            ("qwen35", 0xda16_52d0_d72e_17d7),
             // (Gemma 4's since 2026-12-03: the reference takes the embedding's factor in bf16, as the model does)
             ("gemma4", 0xcfee_5ba0_5909_0f81),
         ];

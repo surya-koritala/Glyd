@@ -2250,4 +2250,167 @@ mod tests {
         assert_eq!(one12(coded12 - 1), (coded, true, true, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// Every lowering packs the ends of a vocabulary whose rows the library does not pack (`lower::pack_ends`), on every fixture config that lowers and on
+    /// Muse Spark's random model: with its vocabulary 30 past a multiple of 64, the embedding and the head it names are their tensors and zero rows to the
+    /// next 64, neither is held as saved (an embedding held so has no operation that reads it: "the embedding is not packed"), the logits are that wide,
+    /// the entries past the vocabulary are masked (after the description's own, where it masks some up to its last), and the layers are those of the same
+    /// config with the padded vocabulary, which lowers as it did, unpadded. A config whose head masks entries that end before its vocabulary's last
+    /// (Alpamayo 2 Super's) is refused in words. Tied and with a head of its own, as the fixtures are: both among the dense lowering's and the Qwen3.5
+    /// layout's, with experts and without; a head of its own on every other.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn every_lowering_packs_the_ends_of_a_vocabulary_that_does_not_pack() {
+        use std::collections::BTreeMap;
+        fn set(v: &mut serde_json::Value, from: usize, to: usize) {
+            match v {
+                serde_json::Value::Object(o) => o.iter_mut().for_each(|(k, x)| {
+                    if k == "vocab_size" && x.as_u64() == Some(from as u64) {
+                        *x = to.into();
+                    } else {
+                        set(x, from, to);
+                    }
+                }),
+                serde_json::Value::Array(a) => a.iter_mut().for_each(|x| set(x, from, to)),
+                _ => {}
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("glyd-odd-vocab-{}", std::process::id()));
+        crate::muse_ref::random(&dir).unwrap();
+        let muse: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut configs = crate::addfamily::fixture_configs(&crate::addfamily::tree()).unwrap();
+        configs.push(("Muse Spark's random model".into(), muse));
+        // (each family's configs lowered: tied, with a head of its own, with experts)
+        let mut seen: BTreeMap<&'static str, [usize; 3]> = BTreeMap::new();
+        let mut two_ranges = Vec::new();
+        for (name, cfg) in configs {
+            let Ok(d0) = crate::runtime::describe::describe(&cfg) else { continue };
+            let v0 = d0.desc.vocab;
+            let (odd, to) = (v0.next_multiple_of(64) + 30, v0.next_multiple_of(64) + 64);
+            let lowered = |vocab: usize| {
+                let mut c = cfg.clone();
+                set(&mut c, v0, vocab);
+                let d = crate::runtime::describe::describe(&c).ok().filter(|d| d.desc.vocab == vocab)?;
+                let nl = crate::runtime::config::ModelConfig::from_value(&c).ok()?.layers().unwrap_or(0);
+                Some((super::lowered_described(&d, nl, 1024), d))
+            };
+            // (a config whose vocabulary is no one number of it, or that no lowering takes: a tiny model of heads the kernels do not run)
+            let (Some((Ok(even), _)), Some((low, d))) = (lowered(to), lowered(odd)) else { continue };
+            let low = match low {
+                Ok(low) => low,
+                Err(e) => {
+                    assert!(e.msg.contains("two ranges of entries never written") && even.masked.is_some_and(|m| (m.1 as usize) < to), "{name}: {}", e.msg);
+                    two_ranges.push(name);
+                    continue;
+                }
+            };
+            let from = even.masked.map_or(odd as u32, |m| m.0);
+            assert_eq!((low.vocab, low.masked, even.vocab), (to, Some((from, to as u32)), to), "{name}");
+            assert!(even.masked.is_none_or(|m| m == (from, to as u32)), "{name}: {:?}", even.masked);
+            assert_eq!((low.embed, low.lm, low.mats.len()), (even.embed, even.lm, even.mats.len()), "{name}");
+            // (the layers are the padded vocabulary's, but where an operation reads the vocabulary as a number: an averaged n-gram embedding's radix
+            // (LongCat-Flash-Lite's) is the model's vocabulary, not the logits' width)
+            let (a, b) = (format!("{:?}", low.layers), format!("{:?}", even.layers));
+            let counts = |d: &crate::dynamic::ModelDesc| d.layers.iter().map(Vec::len).collect::<Vec<_>>();
+            assert!(a == b || (a.contains(&format!("radix: {odd},")) && b.contains(&format!("radix: {to},")) && counts(&low) == counts(&even)), "{name}");
+            let rows_of = |n: &str| d.shapes.get(n).map(|s| s[0]);
+            let ends = if low.lm == low.embed { vec![low.embed] } else { vec![low.embed, low.lm] };
+            // (the compressed attention's lowering names its tensors in a plan: its loader pads the two, `deepseek_v4::ends_rows`)
+            for k in ends.into_iter().filter(|_| !low.mats.is_empty()) {
+                let (o, e) = (&low.mats[k], &even.mats[k]);
+                assert_eq!((o.rows, o.cols, &o.members[..]), (to, e.cols, &[e.members[0].clone(), crate::weights::ZERO_ROWS.to_string()][..]), "{name}");
+                // (the tensor's rows are the vocabulary's, where the description says its shape: Muse Spark's config alone says none)
+                assert_eq!((e.rows, e.members.len(), rows_of(&o.members[0]).unwrap_or(odd)), (to, 1, odd), "{name}");
+                assert!(!crate::dynamic::held_as_saved(&low, k, &rows_of) && !crate::dynamic::held_as_saved(&even, k, &|_| Some(to)), "{name}: matrix {k}");
+            }
+            // (a scale a vocabulary entry, Dory's: one of each entry the padded head has, zeros past the vocabulary's)
+            if let Some(c) = low.logit_chan {
+                let form = low.forms.iter().find(|x| x.0 == c).map(|x| x.1);
+                assert!(matches!(form, Some(crate::dynamic::SmallForm::ChanTo { n, to: t, .. }) if (n, t) == (odd, to)), "{name}: {form:?}");
+            }
+            // (a scale a vocabulary entry, Dory's: one of each entry the padded head has, zeros past the vocabulary's)
+            if let Some(c) = low.logit_chan {
+                let form = low.forms.iter().find(|x| x.0 == c).map(|x| x.1);
+                assert!(matches!(form, Some(crate::dynamic::SmallForm::ChanTo { n, to: t, .. }) if (n, t) == (odd, to)), "{name}: {form:?}");
+            }
+            let experts = low.layers.iter().flatten().any(|op| matches!(op, crate::dynamic::Op::Moe(_)));
+            let n = seen.entry(low.family).or_default();
+            (n[0], n[1], n[2]) = (n[0] + (d.head.is_none()) as usize, n[1] + d.head.is_some() as usize, n[2] + experts as usize);
+        }
+        assert_eq!(two_ranges, ["headers/Alpamayo2-Super.json"]);
+        let families: Vec<&str> = seen.keys().copied().collect();
+        let want = [
+            "DeepSeek-V4",
+            "ERNIE 5.5",
+            "GLM-5.3",
+            "GLM-5.3-Flash",
+            "Gemma 4",
+            "Hunyuan",
+            "Kimi-K3",
+            "Muse Spark",
+            "Nemotron-H",
+            "Qwen3.5",
+            "Qwen3.8-Flash-Next",
+            "a delta and gated attention model on the depth mix",
+            "a delta and latent attention model",
+            "a latent attention model",
+            "an Inkling 2 model",
+            "normalized layers",
+            "plain dense",
+        ];
+        assert_eq!(families, want, "every lowering's family: {seen:?}");
+        // (tied and with a head of its own, with experts and without, where a layout has releases of each)
+        for family in ["plain dense", "Qwen3.5"] {
+            let [tied, own, experts] = seen[family];
+            assert!(tied >= 3 && own >= 3 && experts >= 2 && experts < tied + own, "{family}: {:?}", seen[family]);
+        }
+        assert!(seen.values().map(|n| n[0] + n[1]).sum::<usize>() >= 80, "{seen:?}");
+    }
+    /// The families whose loader holds its lowering to a description of its own of the same config (`lower::agree`: Nemotron-H's, GLM-5.3-Flash's and
+    /// Kimi-K3's) agree on a vocabulary whose rows do not pack: both readings are the padded width with the entries past the vocabulary masked, so the
+    /// loader's lowering of the directory is the one `lowered_described` gives, and the model is not refused as two readings that differ.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_family_held_to_its_own_description_agrees_on_a_vocabulary_that_does_not_pack() {
+        use crate::dynamic::Stage;
+        let dir = std::env::temp_dir().join(format!("glyd-odd-vocab-agree-{}", std::process::id()));
+        // (the directory's config.json with its vocabulary 30 past the next 64: the vocabulary it then has)
+        let odd = |dir: &std::path::Path| -> usize {
+            let p = dir.join("config.json");
+            let text = std::fs::read_to_string(&p).unwrap();
+            let was = super::config_num(&text, "vocab_size").unwrap();
+            let now = was.next_multiple_of(64) + 30;
+            let edited = text
+                .replace(&format!("\"vocab_size\":{was}"), &format!("\"vocab_size\":{now}"))
+                .replace(&format!("\"vocab_size\": {was}"), &format!("\"vocab_size\": {now}"));
+            assert_ne!(edited, text, "{}", p.display());
+            std::fs::write(&p, edited).unwrap();
+            now
+        };
+        let held = |what: &str, low: crate::ffi::Result<crate::dynamic::ModelDesc>, vocab: usize| {
+            let low = low.unwrap_or_else(|e| panic!("{what}: {}", e.msg));
+            let to = vocab.next_multiple_of(64);
+            assert_eq!((low.vocab, low.masked), (to, Some((vocab as u32, to as u32))), "{what}");
+            for k in [low.embed, low.lm] {
+                assert_eq!((low.mats[k].rows, low.mats[k].members.last().map(String::as_str)), (to, Some(crate::weights::ZERO_ROWS)), "{what}: matrix {k}");
+            }
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::kcheck_nh::random(&dir, 0, 16).unwrap();
+        let v = odd(&dir);
+        let c = crate::nemotron::ConfigNemotronH::load(&dir).unwrap();
+        held("Nemotron-H", crate::dynamic::nemotron::lowered(&dir, &c, &Stage::whole(c.layers)), v);
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::glm::random(&dir, false, None).unwrap();
+        let v = odd(&dir);
+        let c = crate::glm::ConfigGlm::load(&dir).unwrap();
+        held("GLM-5.3-Flash", crate::dynamic::glm::lowered(&dir, &c, &Stage::whole(c.layers)), v);
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::kimi_ref::random(&dir, 1, true, 8).unwrap();
+        let v = odd(&dir);
+        let c = crate::kimi::ConfigKimi::load(&dir).unwrap();
+        let w32 = crate::dynamic::kimi::dtypes(&glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap(), &c).unwrap();
+        held("Kimi-K3", crate::dynamic::kimi::lowered(&dir, &c, &Stage::whole(c.layers), &w32, false), v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
