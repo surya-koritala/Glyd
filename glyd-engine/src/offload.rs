@@ -804,6 +804,21 @@ pub fn free_with_own(free: u64, left: u64) -> u64 {
     free.saturating_add(left)
 }
 
+/// What a development build says after a pack (GLYD_ENGINE_VERBOSE): what the pack left of the process's own memory, and the two figures apart: what
+/// the system says is free, and what the plan that follows counts (`counted`: `host_memory` after `pack_left`, the system's figure and what was
+/// left). The line said "free now: 51134 MiB with it" in a container limited to 51,200 MiB, which read as more free than the system gave (50,123).
+pub fn pack_left_words(left: u64, before: Option<u64>, after: Option<u64>, counted: Option<u64>) -> String {
+    let mib = |b: Option<u64>| b.map_or("unknown".to_string(), |b| format!("{} MiB", b >> 20));
+    format!(
+        "packing left {} MiB of this process's own memory ({} before, {} after the heap was given back). The system says {} of the computer's memory are free; the plan that follows counts {}: those and what the pack left, which is this process's to use again",
+        left >> 20,
+        mib(before),
+        mib(after),
+        mib(counted.map(|c| c.saturating_sub(left))),
+        mib(counted)
+    )
+}
+
 /// What a control group has free for a process: its limit less what it holds besides the file cache the kernel gives back when asked (`stat`, its memory.stat: `inactive_file` and `active_file`; version 1 lists these
 /// for the group alone and, as `total_inactive_file` and `total_active_file`, with its children, which are the ones taken where they are there). A container that has read and written a few hundred GB holds that much
 /// cache and no room, to a reader of `current` alone. The kernel's own reclaimable memory for those files (`slab_reclaimable`: their directory entries and inodes, the buffers of the pages written) is given
@@ -4895,6 +4910,13 @@ mod tests {
         assert_eq!((left >> 20, free_with_own(free_after, left)), (6_600, free_before));
         assert_eq!((left_by_packing(after, before), left_by_packing(None, after), left_by_packing(before, None)), (0, 0, 0));
         assert_eq!(free_with_own(free_after, 0), free_after);
+
+        // (what the plan counts is never more than the group may hold: the pack's leftover is part of what the group holds now)
+        assert!(free_with_own(free_after, left) <= limit);
+        // (and the line a development build prints says the system's figure and the plan's apart: the record's linnet pack in 50 GiB)
+        let said = pack_left_words(1011 << 20, Some(47 << 20), Some(1058 << 20), Some(51_134 << 20));
+        assert!(said.contains("packing left 1011 MiB") && said.contains("(47 MiB before, 1058 MiB after"), "{said}");
+        assert!(said.contains("The system says 50123 MiB of the computer's memory are free; the plan that follows counts 51134 MiB"), "{said}");
     }
 
     // ---- the cache against the record: the routing traces of 20 decode generations (benchmarks/moe-skew-2026-10-09/nemotron) ----------------------------------------------------------------------

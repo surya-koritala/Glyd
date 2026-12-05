@@ -446,13 +446,8 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
     let left = crate::offload::left_by_packing(own, crate::offload::own_memory());
     crate::offload::pack_left(left);
     if crate::tune!("GLYD_ENGINE_VERBOSE").is_some() {
-        eprintln!(
-            "packing left {} MiB of this process's own memory ({} MiB before, {} MiB after the heap was given back); the computer's memory free now: {} MiB with it",
-            left >> 20,
-            own.unwrap_or(0) >> 20,
-            crate::offload::own_memory().unwrap_or(0) >> 20,
-            crate::offload::host_memory().unwrap_or(0) >> 20
-        );
+        // (the figure the plan that follows reads: `host_memory` after `pack_left`, read here a moment before it)
+        eprintln!("{}", crate::offload::pack_left_words(left, own, crate::offload::own_memory(), crate::offload::host_memory()));
     }
     Ok((dir.clone(), Some(dir), layout))
 }
