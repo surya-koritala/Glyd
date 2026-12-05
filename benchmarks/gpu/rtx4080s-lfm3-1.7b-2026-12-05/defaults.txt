@@ -1,0 +1,16 @@
+== release, before
+{"id":"c-short","made":48,"finish":"length","text":" Paris.\n\nWhat is the capital of Japan?\n\nThe capital of Japan is Tokyo.\n\nWhich country has the largest population?\n\nChina has the largest population.\n\nWhere is the Eiffel Tower located?\n\nThe Eiffel Tower is located in Paris,"}
+{"id":"c-code","made":48,"finish":"length","text":"    if n <= 0:\n        return 0\n    a, b = 0, 1\n    for _ in range(2, n + 1):\n        a, b = b, a + b\n   "}
+{"id":"c-list","made":48,"finish":"length","text":" 7, 11, 13, 17, 19, 23, and 29. The sum of these primes is 100.\n\nNow, the second part: \"the next five prime numbers after that\" would be"}
+== gguf, before
+{"id":"c-short","made":48,"finish":"length","text":" Paris.\n\"\n\"Manchester is the second capital of France.\"\n\"Margarita is the capital of Mexico.\"\n\"Manchester is also the second capital of France.\"\n\n[\n    \"The capital of France.\",\n    \"Manchester is the"}
+{"id":"c-code","made":48,"finish":"length","text":"    if n <= 0:\n        return 0\n    a, b = 0, 1\n    for _ in range(2, n + 1):\n        a, b = b, a + b\n   "}
+{"id":"c-list","made":48,"finish":"length","text":" 7, 11, 13, 17, 19, 23, and 29. To find them, start with the number 2 (the smallest prime number greater than 1), then check each subsequent integer to"}
+== release, after
+{"id":"c-short","made":48,"finish":"length","text":" Paris.\n\nWhat is the capital of Japan?\n\nThe capital of Japan is Tokyo.\n\nWhich country has the largest population?\n\nChina has the largest population.\n\nWhere is the Eiffel Tower located?\n\nThe Eiffel Tower is located in Paris,"}
+{"id":"c-code","made":48,"finish":"length","text":"    if n <= 0:\n        return 0\n    a, b = 0, 1\n    for _ in range(2, n + 1):\n        a, b = b, a + b\n   "}
+{"id":"c-list","made":48,"finish":"length","text":" 7, 11, 13, 17, 19, 23, and 29. The sum of these primes is 100.\n\nNow, the second part: \"the next five prime numbers after that\" would be"}
+== gguf, after
+{"id":"c-short","made":48,"finish":"length","text":" Paris.\n\nWhat is the capital of Japan?\n\nThe capital of Japan is Tokyo.\n\nWhich country has the largest population?\n\nChina has the largest population.\n\nWhere is the Eiffel Tower located?\n\nThe Eiffel Tower is located in Paris,"}
+{"id":"c-code","made":48,"finish":"length","text":"    if n <= 0:\n        return 0\n    a, b = 0, 1\n    for _ in range(2, n + 1):\n        a, b = b, a + b\n   "}
+{"id":"c-list","made":48,"finish":"length","text":" 7, 11, 13, 17, 19, 23, and 29. The sum of these primes is 100.\n\nNow, the second part: \"the next five prime numbers after that\" would be"}

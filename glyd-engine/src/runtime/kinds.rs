@@ -1218,6 +1218,23 @@ pub struct Linear {
     pub norm_eps: f32,
     /// f32 on every family today.
     pub state_f32: bool,
+    pub rounding: LinearRounding,
+}
+
+/// Where a linear attention rounds to bf16 inside: the arithmetic of the family's readers in bf16 and of the executor's kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinearRounding {
+    /// Everything in f32 (transformers in float32: the fixtures of `tests/runtime`, `ModelDesc::f32_arithmetic`).
+    F32,
+    /// Each value a reader in bf16 stores is a bf16 value: the products' outputs (the queries, keys and values into the convolution, the
+    /// gates', beta's and the decay's), the convolution's output after its activation (the sum and the activation f32, rounded once), beta
+    /// (the sigmoid of a bf16 tensor), the rule's output, and the normed and gated output (f32, rounded once). The l2 norms of q and k, the
+    /// decay and the state stay f32: transformers' rule and vLLM's decode step (`qwen35_ref`) between the same roundings. The executor's
+    /// kernels round at the same points but beta, which they hold in f32. MiniCPM-V 4.7's 1B release was the first held to it on its own
+    /// tensors: the f32 function put one Gated DeltaNet block's decode steps past the layer check's bound (3.65e-2 against 3e-2). The Qwen3.5 layout's builder names it (Qwen3.5
+    /// to Qwen3.8, MiniCPM, Intern); the other builders of a linear attention (AliceAI, Qwen4's experimental layout, Kimi, GLM, Ling) name
+    /// `F32` until their readers' points are read and a release of theirs is held on its own tensors.
+    Stored,
 }
 
 /// Mamba-2 (Nemotron-H, Granite 4).
@@ -2491,6 +2508,7 @@ impl ModelDesc {
             }
             match &mut b.body {
                 Body::Mixer(Mixer::Attention(a)) => a.rounding = AttnRounding::F32,
+                Body::Mixer(Mixer::Linear(l)) => l.rounding = LinearRounding::F32,
                 Body::Mixer(Mixer::Mla(m)) => (m.q_norm.rounding, m.kv_norm.rounding) = (Rounding::F32, Rounding::F32),
                 // (a latent block's norms: Kimi-K3's on the weighed sum, Muse Spark's on the projected input and each expert's output)
                 Body::Ffn(Ffn::Moe(Moe { latent: Some(l), .. })) => {

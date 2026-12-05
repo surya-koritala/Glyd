@@ -1,0 +1,50 @@
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+mcpm-penguin | mcpm-penguin-again | 8/8 | 8/8 | 367/367 | 1835 | 0 | 0 | 0 | 0
+mcpm-penguin | mcpm-t-kestrel | 8/8 | 4/8 | 201/205 | 958 | 0.2975158122439188 | 0.18749871467913692 | 1.9374888760433038 | 4.302934193270797
+mcpm-penguin | mcpm-t-linnet | 8/8 | 1/8 | 110/117 | 527 | 0.48433297002401743 | 0.25006382714934716 | 2.8124632178552993 | 5.154273906475559
+mcpm-penguin | mcpm-t-wren | 8/8 | 1/8 | 92/99 | 374 | 0.9777365446415573 | 0.5001458823190887 | 6.482737457806991 | 14.999992244300724
+
+## mcpm-penguin (A) against mcpm-penguin-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1728           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   28             yes              4         4         none        4                4/4        0                 3         -                 -                 -                 -
+chat-system  34             yes              30        30        none        30               30/30      0                 29        -                 -                 -                 -
+chat-turns   48             yes              13        13        none        13               13/13      0                 12        -                 -                 -                 -
+chat-long    1731           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+
+## mcpm-penguin (A) against mcpm-t-kestrel (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        6           7                6/7        0.8649379212401307   0         0                 0.125             -2.4305288648696965  -2.585244515709988
+c-code       15             yes              64        64        none        64               64/64      2.370239857445121    50        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      3.999999515168625    49        -                 -                 -                    -
+c-long       1728           yes              64        64        7           8                7/8        0.45745953109409143  0         0                 0.25              -2.7823506250633123  -2.974433271184676
+chat-short   28             yes              4         4         none        4                4/4        2.3749965946412743   1         -                 -                 -                    -
+chat-system  34             yes              30        30        none        30               30/30      4.302934193270797    21        -                 -                 -                    -
+chat-turns   48             yes              13        15        0           1                0/1        0.9306854506045354   0         0                 0.125             -0.8575115843305561  -1.4268261337260206
+chat-long    1731           yes              64        64        26          27               26/27      1.3413312690390775   25        0.375             0.375             -1.5560405390127663  -1.6676405555568046
+
+## mcpm-penguin (A) against mcpm-t-linnet (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        1           2                1/2        0.4775188963793937  1         0.625             0                 -1.0969987254732239  -0.7444798290938301
+c-code       15             yes              64        64        51          52               51/52      4.06244831100954    44        0.125             0.375             -0.8332464138201345  -0.9680364181691736
+c-list       15             yes              64        64        30          31               30/31      1.9999999989702957  21        0.875             0.125             -2.506039142003729   -2.04338715124668
+c-long       1728           yes              64        64        5           6                5/6        0.62476105569068    1         0                 0                 -2.2405258755546207  -2.506356444293626
+chat-short   28             yes              4         4         none        4                4/4        2.374999385408749   3         -                 -                 -                    -
+chat-system  34             yes              30        26        7           8                7/8        5.154273906475559   4         0.625             1                 -1.053847548158899   -1.313365565139346
+chat-turns   48             yes              13        14        3           4                3/4        1.4538134555625994  3         0.625             0.125             -1.0538374814189382  -0.7576509369815376
+chat-long    1731           yes              64        64        9           10               9/10       2.9996178270838882  2         0.25              0.75              -1.2989386674988772  -1.6045110943235485
+
+## mcpm-penguin (A) against mcpm-t-wren (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        1           2                1/2        1.1757596584832548   0         0.625             0.375             -1.0969987254732239  -0.9521371775074847
+c-code       15             yes              64        64        13          14               13/14      5.281666548399684    9         0.375             0.5               -1.8569585286683932  -2.02694927370791
+c-list       15             yes              64        64        none        64               64/64      13.048586664240549   45        -                 -                 -                    -
+c-long       1728           yes              64        64        5           6                5/6        1.7007388471044287   5         0                 1.375             -2.4905258755546207  -2.8162647226590494
+chat-short   28             yes              4         4         1           2                1/2        14.999992244300724   1         15                12.125            -15.000000456704136  -12.125008212403412
+chat-system  34             yes              30        28        7           8                7/8        6.482737457806991    0         0.625             2.25              -1.053847548158899   -2.3507064305699714
+chat-turns   48             yes              13        64        0           1                0/1        0.45409434688501804  0         0                 0                 not listed           -1.3116059312155741
+chat-long    1731           yes              64        64        1           2                1/2        3.7637149394596676   1         4.75              0                 -4.770096847104291   -1.7563819076446237

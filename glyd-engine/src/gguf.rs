@@ -708,11 +708,80 @@ fn pretty(v: &serde_json::Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_default() + "\n"
 }
 
-/// generation_config.json: the end-of-sequence ids the metadata gives (`eos`, and `eot` where it has one).
+/// The file's sampling defaults (`general.sampling.*`: what its converter wrote of the release's generation_config.json, and what llama.cpp samples a
+/// request with that names none) as generation_config.json's keys, each read by `sampler::generation_defaults` as a release's are: the temperature,
+/// top-k, top-p, min-p and the repetition penalty under their Hugging Face names, the others (the tokens the penalty looks back over, XTC, Mirostat, the
+/// samplers' order) under the request's names. And, in words, each key of the group that is not taken: one this reading does not know, a value of
+/// another type, an order with a name that is no sampler here.
+pub fn sampling(g: &Gguf) -> (Vec<(String, J)>, Vec<String>) {
+    const KEYS: [(&str, &str, bool); 11] = [
+        ("temp", "temperature", false),
+        ("top_k", "top_k", true),
+        ("top_p", "top_p", false),
+        ("min_p", "min_p", false),
+        ("penalty_repeat", "repetition_penalty", false),
+        ("penalty_last_n", "repeat_last_n", true),
+        ("xtc_probability", "xtc_probability", false),
+        ("xtc_threshold", "xtc_threshold", false),
+        ("mirostat", "mirostat", true),
+        ("mirostat_tau", "mirostat_tau", false),
+        ("mirostat_eta", "mirostat_eta", false),
+    ];
+    let (mut taken, mut not) = (Vec::new(), Vec::new());
+    for (key, v) in g.meta.iter().filter_map(|(k, v)| k.strip_prefix("general.sampling.").map(|k| (k, v))) {
+        if key == "sequence" {
+            match v.as_str().map(|t| (t, crate::sampler::order_of(t))) {
+                Some((t, Ok(_))) => taken.push(("samplers".to_string(), J::String(t.to_string()))),
+                Some((t, Err(e))) => not.push(format!("general.sampling.sequence {t:?} is not taken ({e})")),
+                None => not.push("general.sampling.sequence is not text, and is not taken".to_string()),
+            }
+            continue;
+        }
+        let Some(&(_, name, whole)) = KEYS.iter().find(|k| k.0 == key) else {
+            not.push(format!("general.sampling.{key} is a sampling default this engine has no sampler for, and is not taken"));
+            continue;
+        };
+        let number = match *v {
+            Value::I(i) if whole => Some(i.to_string()),
+            Value::U(u) if whole => Some(u.to_string()),
+            // (a 32-bit float is written as its own shortest digits: 0.1, not 0.10000000149011612)
+            Value::F(f) if !whole && f.is_finite() => Some(if f64::from(f as f32) == f { format!("{:?}", f as f32) } else { format!("{f:?}") }),
+            _ => None,
+        };
+        match number {
+            Some(n) => taken.push((name.to_string(), J::Number(n))),
+            None => not.push(format!("general.sampling.{key} is not {}, and is not taken", if whole { "a whole number" } else { "a number" })),
+        }
+    }
+    (taken, not)
+}
+
+/// What a command says of the file's sampling defaults: one line of those taken (a request's own values and the operator's flags come before them),
+/// and a line for each that is not.
+pub fn sampling_said(g: &Gguf) -> Vec<String> {
+    let (taken, not) = sampling(g);
+    let mut out = Vec::new();
+    if !taken.is_empty() {
+        let list: Vec<String> = taken
+            .iter()
+            .map(|(k, v)| match v {
+                J::Number(n) | J::String(n) => format!("{k} {n}"),
+                _ => k.clone(),
+            })
+            .collect();
+        out.push(format!("glyd: the file's sampling defaults are the model's here: {} (a request's own values come first)", list.join(", ")));
+    }
+    out.extend(not.into_iter().map(|n| format!("glyd: {n}")));
+    out
+}
+
+/// generation_config.json: the end-of-sequence ids the metadata gives (`eos`, and `eot` where it has one), and the file's sampling defaults (`sampling`).
 pub fn generation_json(g: &Gguf) -> String {
     let ids: Vec<J> =
         ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"].iter().filter_map(|k| g.u64(k)).map(|i| J::Number(i.to_string())).collect();
-    json::to_python(&J::Object(vec![("eos_token_id".into(), J::Array(ids))]), 2)
+    let mut o = vec![("eos_token_id".to_string(), J::Array(ids))];
+    o.extend(sampling(g).0);
+    json::to_python(&J::Object(o), 2)
 }
 
 /// tokenizer.json and tokenizer_config.json from the vocabulary of `g` (src/gguf_tok.rs).
@@ -924,6 +993,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     }
     let (_, cfg, outs) = read(g, &|t| floats(t.ty, f.data(t).ok()?))?;
     let config = pretty(&cfg);
+    sampling_said(g).iter().for_each(|l| log(l));
     let (tokenizer, tokenizer_config) = crate::gguf_tok::files(g)?;
     let mut h = Sha256::new();
     // (the reading's version with the header: a directory made by an earlier reading of the same file is made again)
@@ -1138,7 +1208,9 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
         let dir = if plan {
             let f = File::open(p)?;
             let label = f.path.file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned());
-            plan_dir(&f.gguf, &label, &cache.join("gguf-plan"), &|t| floats(t.ty, f.data(t).ok()?))?
+            let dir = plan_dir(&f.gguf, &label, &cache.join("gguf-plan"), &|t| floats(t.ty, f.data(t).ok()?))?;
+            sampling_said(&f.gguf).iter().for_each(|l| log(l));
+            dir
         } else {
             materialize(p, &cache.join("gguf"), log)?
         };
@@ -1197,6 +1269,7 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
             (t.part == 0 && end <= bytes.len() as u64).then(|| floats(t.ty, &bytes[start as usize..end as usize])).flatten()
         };
         let dir = plan_dir(&g, &label, &cache.join("gguf-plan"), &data)?;
+        sampling_said(&g).iter().for_each(|l| log(l));
         return Ok(Some(format!("{}{level}", dir.display())));
     }
     log(&format!(

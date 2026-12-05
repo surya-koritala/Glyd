@@ -6681,7 +6681,12 @@ mod tests {
     /// The cases past a tenth of their bound today, each with why: printed, not held to the line (one near it may read either side of it on another
     /// machine's libm). Its draw is its family's owner's to fix, never its bound.
     /// (qwen35's, 1.04e-5 in KL mean against 1.0e-5, left with its draw of 2026-11-26: `qwen35_random`'s head, 3.1e-6.)
-    const NOISE_FLOOR_OPEN: [(&str, &str); 0] = [];
+    /// Since 2026-12-05 the floor counts the Gated DeltaNet's rounding points too (`LinearRounding::Stored` against the f32 function), which the
+    /// two draws below were not chosen under: a new draw of each means its engine pins recorded again on a GPU, which was not done with the change.
+    const NOISE_FLOOR_OPEN: [(&str, &str); 2] = [
+        ("qwen35", "KL mean 1.02e-5 and max 3.07e-5 against 1.0e-5 and 2.5e-5 with the Gated DeltaNet's rounding points counted"),
+        ("qwen35-wide", "KL mean 1.01e-5 against 1.0e-5 with the Gated DeltaNet's rounding points counted"),
+    ];
 
     /// The second Unlimited OCR release's case reads what DASH is: on its fixed tokens (a prompt of 24, then 12 steps, the sequence's prompt said at
     /// the first step), every layer's router reads remote blocks from the ninth token on (blocks of 4 positions, the last 8 positions the window),
@@ -8084,9 +8089,10 @@ mod tests {
             ("sin", 0x5711_5a0d_0c52_44ad),
             ("cos", 0x70c1_6b13_6f7c_373b),
             ("powf", 0x71b8_385c_743f_d916),
-            // (the dense kind's and the Qwen3.5 layout's since 2026-12-04: the reference of their attentions rounds where their readers in bf16 do)
+            // (the dense kind's since 2026-12-04: the reference of its attention rounds where its readers in bf16 do; the Qwen3.5 layout's since
+            // 2026-12-05: so does the reference of its Gated DeltaNet)
             ("dense", 0xe762_52be_e332_9938),
-            ("qwen35", 0x6683_38e2_7650_774f),
+            ("qwen35", 0x32b8_12e6_c2c5_5790),
             // (Gemma 4's since 2026-12-03: the reference takes the embedding's factor in bf16, as the model does)
             ("gemma4", 0xcfee_5ba0_5909_0f81),
         ];

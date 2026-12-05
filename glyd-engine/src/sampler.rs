@@ -721,11 +721,21 @@ pub fn select(v: &mut dyn View, q: &Query, target: Target, skip: Option<(u64, u6
     }
 }
 
-/// The model's own sampling defaults, from its generation_config.json (temperature, top_k, top_p, repetition_penalty), as vLLM takes them; the API's (temperature 1) where it has none.
+/// The model's own sampling defaults, from its generation_config.json (temperature, top_k, top_p, min_p, repetition_penalty), as vLLM takes them; the API's
+/// (temperature 1) where it has none. A directory made of a GGUF file has the file's `general.sampling.*` there (`gguf::sampling`): those five under the same
+/// names, and under the request's names what a release's file has no key for: `repeat_last_n` (the tokens the penalties look back over; below 0: all of
+/// them), `xtc_probability` and `xtc_threshold`, `mirostat` with `mirostat_tau` and `mirostat_eta`, and `samplers` (the order, as `order_of` reads it).
 pub fn generation_defaults(dir: &std::path::Path) -> Params {
-    let mut p = Params { temperature: 1.0, ..Params::default() };
-    let Ok(text) = std::fs::read_to_string(dir.join("generation_config.json")) else { return p };
-    let Ok(v) = glyd_gpu::json::parse(&text) else { return p };
+    let p = Params { temperature: 1.0, ..Params::default() };
+    match std::fs::read_to_string(dir.join("generation_config.json")) {
+        Ok(text) => generation_defaults_of(&text, p),
+        Err(_) => p,
+    }
+}
+
+/// `generation_defaults` of the file's text, over `p`.
+pub fn generation_defaults_of(text: &str, mut p: Params) -> Params {
+    let Ok(v) = glyd_gpu::json::parse(text) else { return p };
     let num = |k: &str| match v.get(k) {
         Some(glyd_gpu::json::Value::Number(n)) => n.parse::<f64>().ok(),
         _ => None,
@@ -742,8 +752,32 @@ pub fn generation_defaults(dir: &std::path::Path) -> Params {
     if let Some(x) = num("top_p") {
         p.top_p = x as f32;
     }
+    if let Some(x) = num("min_p") {
+        p.min_p = x as f32;
+    }
     if let Some(x) = num("repetition_penalty") {
         p.repetition_penalty = x as f32;
+    }
+    if let Some(x) = num("repeat_last_n") {
+        p.repeat_last_n = (x >= 0.0).then_some(x as usize);
+    }
+    if let Some(x) = num("xtc_probability") {
+        p.xtc_probability = x as f32;
+    }
+    if let Some(x) = num("xtc_threshold") {
+        p.xtc_threshold = x as f32;
+    }
+    if let Some(x) = num("mirostat") {
+        p.mirostat = x.clamp(0.0, 2.0) as u8;
+    }
+    if let Some(x) = num("mirostat_tau") {
+        p.mirostat_tau = x as f32;
+    }
+    if let Some(x) = num("mirostat_eta") {
+        p.mirostat_eta = x as f32;
+    }
+    if let Some(o) = v.get("samplers").and_then(glyd_gpu::json::Value::as_str).and_then(|t| order_of(t).ok()) {
+        p.order = o;
     }
     p
 }

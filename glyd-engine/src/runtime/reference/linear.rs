@@ -6,7 +6,7 @@
 use super::Libm;
 use super::{act, l2norm, sigmoid, softplus, Params};
 use crate::ffi::{err, Result};
-use crate::runtime::kinds::{Decay, Linear, LinearKind};
+use crate::runtime::kinds::{Decay, Linear, LinearKind, LinearRounding};
 
 /// A sequence's state in one layer: each channel's last `conv - 1` inputs (oldest first) and the state [v_heads, k_dim, v_dim].
 pub struct LinearState {
@@ -63,7 +63,9 @@ pub fn core(l: &Linear, p: &Params, st: &mut LinearState, qkv: &[f32], beta: &[f
             gate.len()
         ));
     }
-    let x = conv_step(p.vec("conv")?, &mut st.conv, qkv, l.conv);
+    let stored = l.rounding == LinearRounding::Stored;
+    let rb = |x: f32| if stored { super::bf16(x) } else { x };
+    let x: Vec<f32> = conv_step(p.vec("conv")?, &mut st.conv, qkv, l.conv).into_iter().map(rb).collect();
     let (a_log, dt_bias, w) = (p.vec("a_log")?, p.vec("dt_bias")?, p.vec("norm")?);
     let (kd, r, scale) = (nk * dk, nv / nk, 1.0 / (dk as f32).sqrt());
     let mut out = Vec::with_capacity(nv * dv);
@@ -79,7 +81,7 @@ pub fn core(l: &Linear, p: &Params, st: &mut LinearState, qkv: &[f32], beta: &[f
             q.iter_mut().chain(k.iter_mut()).for_each(|e| *e = super::bf16(*e));
         }
         q.iter_mut().for_each(|e| *e *= scale);
-        let b = sigmoid(beta[h]);
+        let b = rb(sigmoid(beta[h]));
         let g = |i: usize| -> f32 {
             let (a, dt) = if per_channel { (decay[h * dk + i], dt_bias[h * dk + i]) } else { (decay[h], dt_bias[h]) };
             match l.decay {
@@ -89,8 +91,9 @@ pub fn core(l: &Linear, p: &Params, st: &mut LinearState, qkv: &[f32], beta: &[f
         };
         // (the per-head norm and the gate of the rule's output)
         let tail = |o: &[f32]| -> Vec<f32> {
+            let o: Vec<f32> = o.iter().map(|&x| rb(x)).collect();
             let rr = 1.0 / (o.iter().map(|x| x * x).sum::<f32>() / dv as f32 + l.norm_eps).sqrt();
-            (0..dv).map(|j| o[j] * rr * w[j] * act(l.gate_act, gate[h * dv + j])).collect()
+            (0..dv).map(|j| rb(o[j] * rr * w[j] * act(l.gate_act, gate[h * dv + j]))).collect()
         };
         let s = &mut st.s[h * dk * dv..][..dk * dv];
         #[cfg(test)]
@@ -120,17 +123,15 @@ pub fn core(l: &Linear, p: &Params, st: &mut LinearState, qkv: &[f32], beta: &[f
     Ok(out)
 }
 
-/// One token through the layer: the products, the core, then `o`.
+/// One token through the layer: the products (bf16 values where the kind stores them so), the core, then `o`.
 pub fn step(l: &Linear, p: &Params, st: &mut LinearState, h: &[f32]) -> Result<Vec<f32>> {
-    let qkv = if p.has_prod("qkv") {
-        p.prod("qkv", h)?
-    } else {
-        let mut v = p.prod("q", h)?;
-        v.extend(p.prod("k", h)?);
-        v.extend(p.prod("v", h)?);
-        v
+    let stored = l.rounding == LinearRounding::Stored;
+    let prod = |role: &str| -> Result<Vec<f32>> {
+        let v = p.prod(role, h)?;
+        Ok(if stored { v.into_iter().map(super::bf16).collect() } else { v })
     };
-    let o = core(l, p, st, &qkv, &p.prod("beta", h)?, &p.prod("decay", h)?, &p.prod("gate", h)?)?;
+    let qkv = if p.has_prod("qkv") { prod("qkv")? } else { [prod("q")?, prod("k")?, prod("v")?].concat() };
+    let o = core(l, p, st, &qkv, &prod("beta")?, &prod("decay")?, &prod("gate")?)?;
     p.prod("o", &o)
 }
 
@@ -271,6 +272,7 @@ pub mod chunked {
             gate_act: Act::Silu,
             norm_eps: 1e-6,
             state_f32: true,
+            rounding: crate::runtime::kinds::LinearRounding::F32,
         };
         let mut p = Params::new();
         let cd = super::conv_dim(&l);
@@ -300,5 +302,124 @@ pub mod chunked {
         // (and the rounded forms are other values, near it)
         let four = run(Some(Rounded::Four));
         assert!(four.0 != got.0 && rel(&four.0, &want.0) < crate::runtime::reference::BF16_TOL, "{:e}", rel(&four.0, &want.0));
+    }
+}
+
+#[cfg(test)]
+mod rounding_tests {
+    use super::super::{bf16, sigmoid, softplus, Libm, Params};
+    use super::{core, step, LinearState};
+    use crate::runtime::kinds::{Act, Decay, Linear, LinearKind, LinearRounding};
+
+    fn kind(rounding: LinearRounding) -> Linear {
+        Linear {
+            kind: LinearKind::GatedDeltaNet,
+            k_heads: 1,
+            v_heads: 1,
+            k_dim: 2,
+            v_dim: 2,
+            conv: 1,
+            decay: Decay::Softplus,
+            gate_act: Act::Silu,
+            norm_eps: 1e-6,
+            state_f32: true,
+            rounding,
+        }
+    }
+
+    fn params() -> Params {
+        let mut p = Params::new();
+        p.put("conv", &[6, 1], vec![1.0, 0.5, -1.0, 0.75, 1.25, -0.5]);
+        p.put("a_log", &[1], vec![-0.5]);
+        p.put("dt_bias", &[1], vec![0.25]);
+        p.put("norm", &[2], vec![0.75, 1.5]);
+        // (a width of 3 into every product)
+        p.put("qkv", &[6, 3], (0..18).map(|i| (i as f32 * 0.37).lsin() * 1.3).collect());
+        p.put("beta", &[1, 3], vec![0.3, -0.7, 0.9]);
+        p.put("decay", &[1, 3], vec![-0.4, 0.2, 0.6]);
+        p.put("gate", &[2, 3], vec![0.9, -0.3, 0.4, -0.8, 0.5, 1.1]);
+        p.put("o", &[3, 2], vec![0.6, -0.2, 0.1, 0.8, -0.5, 0.3]);
+        p
+    }
+
+    /// The tokens of one head of two key and two value dims through the rule written out, a rounding at each point `round` is called with its name.
+    fn by_hand(tokens: &[[f32; 10]], round: &dyn Fn(&str, f32) -> f32) -> Vec<f32> {
+        let (w, a_log, dt, nw) = ([1.0f32, 0.5, -1.0, 0.75, 1.25, -0.5], -0.5f32, 0.25f32, [0.75f32, 1.5]);
+        let silu = |x: f32| x * sigmoid(x);
+        let mut s = [[0f32; 2]; 2];
+        let mut out = Vec::new();
+        for t in tokens {
+            let x: Vec<f32> = (0..6).map(|c| round("conv", silu(w[c] * t[c]))).collect();
+            let (qn, kn) = (1.0 / (x[0] * x[0] + x[1] * x[1] + 1e-6).sqrt(), 1.0 / (x[2] * x[2] + x[3] * x[3] + 1e-6).sqrt());
+            let scale = 1.0 / 2f32.sqrt();
+            let (q, k, v) = ([x[0] * qn * scale, x[1] * qn * scale], [x[2] * kn, x[3] * kn], [x[4], x[5]]);
+            let (beta, decay) = (round("beta", sigmoid(t[6])), (-a_log.lexp() * softplus(t[7] + dt)).lexp());
+            s.iter_mut().flatten().for_each(|e| *e *= decay);
+            let u = [beta * (v[0] - (s[0][0] * k[0] + s[1][0] * k[1])), beta * (v[1] - (s[0][1] * k[0] + s[1][1] * k[1]))];
+            for i in 0..2 {
+                for j in 0..2 {
+                    s[i][j] += k[i] * u[j];
+                }
+            }
+            let o = [round("rule", s[0][0] * q[0] + s[1][0] * q[1]), round("rule", s[0][1] * q[0] + s[1][1] * q[1])];
+            let rr = 1.0 / ((o[0] * o[0] + o[1] * o[1]) / 2.0 + 1e-6).sqrt();
+            out.extend((0..2).map(|j| round("norm", o[j] * rr * nw[j] * silu(t[8 + j]))));
+        }
+        out
+    }
+
+    /// The products of a token: qkv (6), beta, decay, gate (2).
+    fn products(h: &[f32]) -> [f32; 10] {
+        let p = params();
+        let v: Vec<f32> = ["qkv", "beta", "decay", "gate"].iter().flat_map(|r| p.prod(r, h).unwrap()).collect();
+        v.try_into().unwrap()
+    }
+
+    /// `LinearRounding::Stored` is the rule written out with a bf16 value at each point a reader in bf16 stores one (each product's output, the
+    /// convolution's output after its activation, beta, the rule's output, the normed and gated output), and nowhere else: the l2 norms, the
+    /// decay and the state are not rounded. `F32` is the same rule with none, and another value.
+    #[test]
+    fn stored_rounds_at_the_readers_points_and_nowhere_else() {
+        // (beta scales a head's first output whole, and the head's norm takes a scale out: its rounding shows from the second token's mix on)
+        let hs = [[0.71f32, -1.3, 0.44], [-0.52, 0.93, 1.7], [1.9, 0.2, -0.6], [-0.3, -1.1, 0.8], [0.4, 1.5, -1.2]];
+        let run = |rounding: LinearRounding| -> (Vec<f32>, Vec<f32>) {
+            let (l, p) = (kind(rounding), params());
+            let mut st = LinearState::new(&l);
+            let mut inner = Vec::new();
+            for h in &hs {
+                let t = products(h).map(|x| if rounding == LinearRounding::Stored { bf16(x) } else { x });
+                inner.extend(core(&l, &p, &mut st, &t[..6], &t[6..7], &t[7..8], &t[8..]).unwrap());
+            }
+            (inner, st.s)
+        };
+        let close = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 2e-6 * y.abs().max(1e-3));
+        let (stored, state) = run(LinearRounding::Stored);
+        let rounded: Vec<[f32; 10]> = hs.iter().map(|h| products(h).map(bf16)).collect();
+        let want = by_hand(&rounded, &|_, x| bf16(x));
+        assert!(close(&stored, &want), "{stored:?} against {want:?}");
+        assert!(stored.iter().all(|&x| x == bf16(x)), "the layer's output into `o` is bf16 values: {stored:?}");
+        assert!(state.iter().any(|&x| x != bf16(x)), "the state stays f32: {state:?}");
+        let (plain, _) = run(LinearRounding::F32);
+        let exact: Vec<[f32; 10]> = hs.iter().map(|h| products(h)).collect();
+        assert!(close(&plain, &by_hand(&exact, &|_, x| x)), "{plain:?}");
+        assert!(plain != stored && plain.iter().any(|&x| x != bf16(x)));
+        // each point alone moves the result: a rounding left out of the reference is a difference a release's tensors can show
+        for point in ["conv", "beta", "rule", "norm"] {
+            let without = by_hand(&rounded, &|name, x| if name == point { x } else { bf16(x) });
+            assert!(stored != without, "without the rounding of {point}: {without:?}");
+        }
+        assert!(!close(&stored, &by_hand(&exact, &|_, x| bf16(x))), "with the products not rounded");
+    }
+
+    /// A token through the layer: `step` rounds each product's output where the kind stores it, and `o` reads the core's bf16 values.
+    #[test]
+    fn a_step_rounds_its_products() {
+        let h = [0.71f32, -1.3, 0.44];
+        for rounding in [LinearRounding::Stored, LinearRounding::F32] {
+            let (l, p) = (kind(rounding), params());
+            let t = products(&h).map(|x| if rounding == LinearRounding::Stored { bf16(x) } else { x });
+            let inner = core(&l, &p, &mut LinearState::new(&l), &t[..6], &t[6..7], &t[7..8], &t[8..]).unwrap();
+            assert_eq!(step(&l, &p, &mut LinearState::new(&l), &h).unwrap(), p.prod("o", &inner).unwrap(), "{rounding:?}");
+        }
     }
 }

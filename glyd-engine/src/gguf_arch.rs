@@ -13,7 +13,7 @@ use crate::ui::{Done, Refusal};
 use serde_json::{Map, Value};
 
 /// The reading's version: a directory made of a GGUF by an earlier one is made again (`gguf::materialize`'s key).
-pub const VERSION: &str = "gguf-arch 1";
+pub const VERSION: &str = "gguf-arch 2";
 
 /// A config key's value, read from the file (`{arch}.KEY`: the file's architecture's own keys).
 #[derive(Clone, Copy, Debug)]
@@ -2273,6 +2273,68 @@ mod tests {
     #[test]
     fn the_released_lfm3_gguf_is_its_release() {
         a_recorded_gguf_is_its_release("LFM3-1.7B-BF16", "LFM3-1.7B", "LFM");
+    }
+
+    /// A released file's sampling defaults are the model's, as a release's generation_config.json's are: LFM3's recorded header gives a temperature of
+    /// 0.1, a top-k of 50 and a repetition penalty of 1.1 (llama.cpp samples with them; Glyd read none, and sampled a request that named none at
+    /// temperature 1), written as their own digits and read by the reader of a release's file. The group's other keys are taken under the request's
+    /// names; one the engine has no sampler for, a value of another type and an order with a name that is no sampler are said in words, not passed over.
+    #[test]
+    fn a_released_ggufs_sampling_defaults_are_the_models() {
+        use crate::sampler::{generation_defaults_of, order_of, Params};
+        let g = recorded_gguf("LFM3-1.7B-BF16");
+        let json = crate::gguf::generation_json(&g);
+        for line in ["\"temperature\": 0.1", "\"top_k\": 50", "\"repetition_penalty\": 1.1", "\"eos_token_id\": ["] {
+            assert!(json.contains(line), "{line} in\n{json}");
+        }
+        let api = || Params { temperature: 1.0, ..Params::default() };
+        let d = generation_defaults_of(&json, api());
+        assert_eq!((d.temperature, d.top_k, d.repetition_penalty), (0.1, 50, 1.1));
+        assert_eq!((d.top_p, d.min_p, d.repeat_last_n, d.mirostat, &d.order), (api().top_p, api().min_p, None, 0, &api().order));
+        let said = crate::gguf::sampling_said(&g);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("temperature 0.1, repetition_penalty 1.1") || said[0].contains("top_k 50"), "{said:?}");
+        // a file with none says nothing and is the API's defaults, as a release with no generation_config.json
+        let mut bare = g.clone();
+        bare.meta.retain(|(k, _)| !k.starts_with("general.sampling."));
+        assert!(crate::gguf::sampling_said(&bare).is_empty());
+        assert_eq!(generation_defaults_of(&crate::gguf::generation_json(&bare), api()).temperature, 1.0);
+        // the group's other keys
+        let mut more = g.clone();
+        for (k, v) in [
+            ("top_p", M::F(f64::from(0.95f32))),
+            ("min_p", M::F(f64::from(0.05f32))),
+            ("penalty_last_n", M::I(64)),
+            ("xtc_probability", M::F(0.5)),
+            ("xtc_threshold", M::F(f64::from(0.1f32))),
+            ("mirostat", M::I(2)),
+            ("mirostat_tau", M::F(4.0)),
+            ("mirostat_eta", M::F(f64::from(0.2f32))),
+            ("sequence", M::Str("penalties;top_k;top_p;temperature".into())),
+        ] {
+            more.meta.push((format!("general.sampling.{k}"), v));
+        }
+        assert_eq!(crate::gguf::sampling_said(&more).len(), 1);
+        let d = generation_defaults_of(&crate::gguf::generation_json(&more), api());
+        assert_eq!((d.top_p, d.min_p, d.repeat_last_n), (0.95, 0.05, Some(64)));
+        assert_eq!((d.xtc_probability, d.xtc_threshold, d.mirostat, d.mirostat_tau, d.mirostat_eta), (0.5, 0.1, 2, 4.0, 0.2));
+        assert_eq!(d.order, order_of("penalties;top_k;top_p;temperature").unwrap());
+        // (llama.cpp's -1: the whole context)
+        more.meta.iter_mut().find(|(k, _)| k == "general.sampling.penalty_last_n").unwrap().1 = M::I(-1);
+        assert_eq!(generation_defaults_of(&crate::gguf::generation_json(&more), api()).repeat_last_n, None);
+        // what is not taken is said, and the rest is still taken
+        let mut odd = g.clone();
+        odd.meta.push(("general.sampling.typical_mass".into(), M::F(0.9)));
+        odd.meta.push(("general.sampling.sequence".into(), M::Str("top_k;nucleus_of_doom".into())));
+        odd.meta.iter_mut().find(|(k, _)| k == "general.sampling.top_k").unwrap().1 = M::Str("fifty".into());
+        let said = crate::gguf::sampling_said(&odd);
+        assert_eq!(said.len(), 4, "{said:?}");
+        let has = |a: &str, b: &str| said.iter().any(|l| l.contains(a) && l.contains(b));
+        assert!(has("general.sampling.typical_mass", "no sampler for"), "{said:?}");
+        assert!(has("general.sampling.sequence", "nucleus_of_doom"), "{said:?}");
+        assert!(has("general.sampling.top_k", "not a whole number"), "{said:?}");
+        let d = generation_defaults_of(&crate::gguf::generation_json(&odd), api());
+        assert_eq!((d.temperature, d.top_k, d.repetition_penalty, &d.order), (0.1, api().top_k, 1.1, &api().order));
     }
 
     /// Granite's four scales are the file's: each one the metadata gives is the config's, whatever it is, and one it does not give is left to the

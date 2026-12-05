@@ -412,6 +412,37 @@ mod tests {
         assert_eq!(dense, 7 + 2);
     }
 
+    /// A vocabulary whose rows the library does not pack (not a multiple of 64: MiniCPM-V 4.7's is 248,094, MiniCPM-OCR's 248,100) is padded: the embedding
+    /// and the head, where the model has one of its own, are their tensors and zero rows to the next 64, the logits are that wide, and the entries past the
+    /// vocabulary are masked. Held as saved the embedding had no operation that read it, and such a release was refused at its first step ("the embedding
+    /// is not packed"). A vocabulary that packs lowers as it did.
+    #[test]
+    fn a_vocabulary_that_does_not_pack_is_padded_and_masked() {
+        let man: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/qwen35_tiny_manifest.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_str(man["config"].as_str().unwrap()).unwrap();
+        let lowered = |vocab: usize, tie: bool| {
+            let mut c = config.clone();
+            let t = if c.get("text_config").is_some() { &mut c["text_config"] } else { &mut c };
+            t["vocab_size"] = vocab.into();
+            t["tie_word_embeddings"] = tie.into();
+            c["tie_word_embeddings"] = tie.into();
+            super::super::lower::qwen35(&describe(&c).unwrap(), vec![2], 1100, &Stage::whole(4)).unwrap()
+        };
+        for tie in [true, false] {
+            let (odd, even) = (lowered(248_094, tie), lowered(248_128, tie));
+            assert_eq!((odd.vocab, odd.masked, even.vocab, even.masked), (248_128, Some((248_094, 248_128)), 248_128, None), "tied {tie}");
+            let tables = if tie { vec![odd.embed] } else { vec![odd.embed, odd.lm] };
+            assert_eq!(odd.lm != odd.embed, !tie);
+            for k in tables {
+                let (o, e) = (&odd.mats[k], &even.mats[k]);
+                assert_eq!((o.rows, o.cols, o.members.len(), o.members.last().map(String::as_str)), (248_128, e.cols, 2, Some(crate::weights::ZERO_ROWS)));
+                assert_eq!((e.rows, e.members.len(), &e.members[0]), (248_128, 1, &o.members[0]));
+                assert!(!crate::dynamic::held_as_saved(&odd, k, &|_| Some(248_094)), "the padded table is packed");
+            }
+            assert_eq!(format!("{:?}", odd.layers), format!("{:?}", even.layers));
+        }
+    }
+
     /// The dense layout lowers as it did: its MLP's two products, no block of experts.
     #[test]
     fn the_dense_layout_keeps_its_mlp() {

@@ -2299,9 +2299,14 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
     let e = n_mats;
     let lm = if d.head.is_none() { e } else { e + 1 };
     small.push(d.final_norm.clone());
-    mats.push(item(vec![d.embed.clone()], &shape)?);
+    // (a vocabulary whose rows the library does not pack, not a multiple of 64 (MiniCPM-V 4.7's 248,094, MiniCPM-OCR's 248,100): the embedding and the
+    // head are padded with zero rows to rows that pack, and the head's entries past the vocabulary are never a logit, `ModelDesc::masked`. Held as
+    // saved, the embedding had no operation that reads it: such a release did not load)
+    let vocab = m.vocab.next_multiple_of(64);
+    let table = |name: &String| if vocab == m.vocab { item(vec![name.clone()], &shape) } else { padded(vec![name.clone()], &shape, 64) };
+    mats.push(table(&d.embed)?);
     if let Some(h) = &d.head {
-        mats.push(item(vec![h.clone()], &shape)?);
+        mats.push(table(h)?);
     }
     let q_w = nq * 256;
     let mut widths = [0usize; SLOTS];
@@ -2325,7 +2330,7 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
     Ok(ModelDesc {
         family: "Qwen3.5",
         hidden: m.hidden,
-        vocab: m.vocab,
+        vocab,
         eps,
         max_pos,
         widths,
@@ -2353,7 +2358,7 @@ pub fn qwen35(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stage) -
         stored: Default::default(),
         correction: None,
         logit_chan: None,
-        masked: None,
+        masked: (vocab != m.vocab).then_some((m.vocab as u32, vocab as u32)),
     })
 }
 

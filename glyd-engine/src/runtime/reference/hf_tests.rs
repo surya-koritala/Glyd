@@ -135,6 +135,7 @@ fn qwen38_gated_deltanet() {
         gate_act: Act::Silu,
         norm_eps: 1e-6,
         state_f32: true,
+        rounding: LinearRounding::F32,
     };
     let p = params(
         &f,
@@ -168,6 +169,7 @@ fn glm53_kimi_delta_attention() {
         gate_act: Act::Sigmoid,
         norm_eps: 1e-5,
         state_f32: true,
+        rounding: LinearRounding::F32,
     };
     let p = params(
         &f,

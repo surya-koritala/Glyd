@@ -1,6 +1,7 @@
 //! `Ref`, the CPU f32 reference backend (`docs/design/runtime.md` §3, decision 6): one plain function per kind, written for clarity,
 //! the formula of the model's reference code. Products sum in f64 and round to f32; everything else is f32, rounded to bf16 only where a
-//! kind's parameters name a rounding point (`kinds::Rounding` of a norm, `kinds::AttnRounding` of an attention). Its weights are held as
+//! kind's parameters name a rounding point (`kinds::Rounding` of a norm, `kinds::AttnRounding` of an attention, `kinds::LinearRounding` of a
+//! linear attention). Its weights are held as
 //! stored (`Held`: a bf16 tensor's bits, each widened to its f32 where a product reads it, half the bytes; a tied head once), its sums are in
 //! a fixed order however many threads a product takes, and its exp, log, tanh, pow, sin and cos are the `libm` crate's (`Libm`): every
 //! computer makes the same bits of it (`logits::tests::the_reference_is_the_same_bits_on_every_computer`).
@@ -26,7 +27,7 @@
 //! | attention: GQA and MQA, windows, K = V, full, partial, proportional or no rope, an in-query or own gate after a norm, heads of 64 to 512 (Gemma 4, the Qwen3.5 layout, the Nemotron-H layout, Muse Spark) | 2e-2 | `Ref` rounds where the family's readers in bf16 and the executor do (`AttnRounding`: Gemma 4's eager bf16 scores and rope, Muse's SDPA, FlashAttention's bf16 probabilities and, with a rotary, its bf16 cos and sin for every other family); left: fp32 sums in another order than f64's, the GPU's exp2 and online softmax, a decode step's keys summed in parts | 5.4e-3 |
 //! | latent attention: Kimi-K3's gated NoPE MLA, GLM-5.3-Flash's with the pooled-key indexer | 2e-2 | the GPU keeps the latents, the absorbed queries and the pooled keys bf16, `Ref` f32; an indexer's choice nearer than 1e-2 to another (`kindcheck::NEAR`) can go the other way, and such a row past the bound is named, not compared (one row in each run, its margin 2.3e-3); a body may leave out one row in sixteen at most (`kindcheck::near_within`), and fails past that | 1.1e-2 |
 //! | compressed attention: DeepSeek-V4's window, ratio 16, ratio 4 with the indexer | 2e-2 | the window's keys and the compressed entries bf16 on the GPU; the indexer's near ties as above (2 rows of 260, 3 of 330; margins 1.2e-4 to 2.2e-3) | 7.3e-3 |
-//! | Gated DeltaNet (the Qwen3.5 layout) | 3e-2 | the state fp32 on both; q, k, v and the gates bf16 on the GPU; the prompt's chunked (WY) form against `Ref`'s token recurrence; the per-head norm after the recurrence divides by the output's RMS, so where a head's sum cancels its error is magnified | 8.6e-3 |
+//! | Gated DeltaNet (the Qwen3.5 layout) | 3e-2 | the state fp32 on both; `Ref` rounds where the family's readers in bf16 do (`LinearRounding::Stored`: the products, the convolution's output, beta, the rule's output and the gated norm's; the GPU holds beta fp32); the GPU's prompt keeps the normed q and k bf16; the prompt's chunked (WY) form against `Ref`'s token recurrence; the per-head norm after the recurrence divides by the output's RMS, so where a head's sum cancels its error is magnified | 8.6e-3 |
 //! | Kimi delta attention (Kimi-K3, GLM-5.3-Flash) | 3e-2 | as Gated DeltaNet (Kimi-K3's first layer, a step's row alone: single rows to 2.1e-2, most 3-7e-3, none growing with the position) | 2.1e-2 |
 //! | Mamba-2 (the Nemotron-H layout) | 3e-2 | as Gated DeltaNet, the prompt's chunked scan | 5.6e-3 |
 //! | MLP: SwiGLU, its limits, gelu-tanh, situ (Gemma 4, the Qwen3.5 layout, Kimi-K3, GLM-5.3-Flash) | 1e-2 | gate and up rounded before the activation, the activation's product rounded, down's sums in fp32 | 6.1e-3 |
@@ -1750,6 +1751,7 @@ mod tests {
             gate_act: Act::Silu,
             norm_eps: 1e-6,
             state_f32: true,
+            rounding: crate::runtime::kinds::LinearRounding::F32,
         };
         let block = Block { norm_in: Norm::rms_plus_one(1e-6), body: Body::Mixer(Mixer::Linear(l)), norm_out: None, residual: Residual::Add };
         let mut p = Params::new();

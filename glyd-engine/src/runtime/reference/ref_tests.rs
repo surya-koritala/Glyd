@@ -41,10 +41,11 @@ fn gated_deltanet_against_qwen35_ref() {
         gate_act: Act::Silu,
         norm_eps: 1e-6,
         state_f32: true,
+        rounding: LinearRounding::F32,
     };
     let bfv = |v: Vec<f32>| v.into_iter().map(bf16).collect::<Vec<_>>();
     let conv = bfv(fill("conv", n * 4, -0.5, 0.5));
-    let (a_log, dt_bias, norm) = (fill("a_log", 4, -1.0, 0.5), fill("dt_bias", 4, -0.5, 0.5), fill("norm", 8, 0.8, 1.2));
+    let (a_log, dt_bias, norm) = (fill("a_log", 4, -1.0, 0.5), fill("dt_bias", 4, -0.5, 0.5), bfv(fill("norm", 8, 0.8, 1.2)));
     let lp = q::LinearParams { conv: conv.clone(), a_log: a_log.clone(), dt_bias: dt_bias.clone(), norm: norm.clone(), eps: 1e-6 };
     let mut p = Params::new();
     p.put("conv", &[n, 4], conv);
@@ -52,14 +53,24 @@ fn gated_deltanet_against_qwen35_ref() {
     p.put("dt_bias", &[4], dt_bias);
     p.put("norm", &[8], norm);
     let (mut theirs, mut ours) = (q::LinearState::new(&d), linear::LinearState::new(&l));
-    let (mut want, mut got) = (Vec::new(), Vec::new());
+    let at_readers = Linear { rounding: LinearRounding::Stored, ..l.clone() };
+    let mut theirs_points = linear::LinearState::new(&l);
+    let (mut want, mut got, mut stored) = (Vec::new(), Vec::new(), Vec::new());
     for t in 0..6 {
         let g = |what: &str, k: usize, lo: f32, hi: f32| bfv(fill(&format!("{what}{t}"), k, lo, hi));
         let (qkv, z, b, a) = (g("qkv", n, -2.0, 2.0), g("z", 32, -2.0, 2.0), g("b", 4, -2.0, 2.0), g("a", 4, -2.0, 2.0));
         want.extend(q::mixer_step(&d, &lp, &mut theirs, &qkv, &z, &b, &a));
         got.extend(linear::core(&l, &p, &mut ours, &qkv, &b, &a, &z).unwrap());
+        stored.extend(linear::core(&at_readers, &p, &mut theirs_points, &qkv, &b, &a, &z).unwrap());
     }
     assert_close(&got, &want, BF16_TOL, "GDN against qwen35_ref");
+    // (with the readers' rounding points the kind is that reference's function: the same values but where a last place of an exp or a sum
+    // falls across a rounding, which moves one value one bf16 step)
+    let step = |y: f32| y.abs().max(1e-3) / 128.0;
+    let same = stored.iter().zip(&want).filter(|(x, y)| (*x - *y).abs() <= 1e-6 * y.abs().max(1e-3)).count();
+    assert!(stored.iter().zip(&want).all(|(x, y)| (x - y).abs() <= step(*y)) && same * 20 >= want.len() * 19, "{same} of {} the same", want.len());
+    let far = |v: &[f32]| v.iter().zip(&want).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+    assert!(far(&stored) < far(&got), "the readers' points {:e}, f32 {:e}", far(&stored), far(&got));
 }
 
 /// Kimi delta attention and Kimi-K3's gated NoPE MLA against `kimi_ref` on its random model (dense MLPs, so it stays small).
@@ -82,6 +93,7 @@ fn kimi_k3_mixers_against_kimi_ref() {
         gate_act: Act::Sigmoid,
         norm_eps: 1e-5,
         state_f32: true,
+        rounding: LinearRounding::F32,
     };
     let twice = Norm { rounding: Rounding::Twice, ..Norm::rms(1e-6) };
     let m = Mla {

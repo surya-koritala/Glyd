@@ -1,0 +1,96 @@
+== penguin
+3341 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	95	0.0091	222.0
+c-short	2	200	5	95	0.0087	222.2
+c-short	3	200	5	95	0.0085	222.3
+c-code	1	200	13	59	0.0100	222.1
+c-code	2	200	13	59	0.0093	222.1
+c-code	3	200	13	59	0.0098	222.2
+c-list	1	200	15	128	0.0093	222.0
+c-list	2	200	15	128	0.0093	222.0
+c-list	3	200	15	128	0.0092	222.1
+c-long	1	200	1687	128	0.0836	218.5
+c-long	2	200	1687	128	0.0843	218.8
+c-long	3	200	1687	128	0.0838	218.7
+3341 MiB
+== kestrel
+2451 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	95	0.0075	336.9
+c-short	2	200	5	95	0.0074	337.1
+c-short	3	200	5	95	0.0072	337.3
+c-code	1	200	13	59	0.0073	337.0
+c-code	2	200	13	59	0.0073	337.2
+c-code	3	200	13	59	0.0074	337.3
+c-list	1	200	15	128	0.0074	336.9
+c-list	2	200	15	128	0.0076	336.9
+c-list	3	200	15	128	0.0073	336.9
+c-long	1	200	1687	128	0.0821	329.0
+c-long	2	200	1687	128	0.0820	329.5
+c-long	3	200	1687	128	0.0822	329.6
+2451 MiB
+== linnet
+2229 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0071	375.9
+c-short	2	200	5	128	0.0070	375.7
+c-short	3	200	5	128	0.0068	376.0
+c-code	1	200	13	59	0.0068	376.5
+c-code	2	200	13	59	0.0071	376.1
+c-code	3	200	13	59	0.0069	375.7
+c-list	1	200	15	128	0.0068	375.8
+c-list	2	200	15	128	0.0071	375.9
+c-list	3	200	15	128	0.0070	375.6
+c-long	1	200	1687	128	0.0816	366.6
+c-long	2	200	1687	128	0.0820	367.5
+c-long	3	200	1687	128	0.0818	367.4
+2229 MiB
+== wren
+1979 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0069	426.9
+c-short	2	200	5	128	0.0065	427.8
+c-short	3	200	5	128	0.0067	427.9
+c-code	1	200	13	104	0.0067	427.8
+c-code	2	200	13	104	0.0068	427.5
+c-code	3	200	13	104	0.0069	427.7
+c-list	1	200	15	128	0.0067	427.7
+c-list	2	200	15	128	0.0073	427.5
+c-list	3	200	15	128	0.0072	427.8
+c-long	1	200	1687	128	0.0819	415.9
+c-long	2	200	1687	128	0.0815	417.2
+c-long	3	200	1687	128	0.0811	416.0
+1979 MiB
+== gguf
+3341 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	95	0.0096	221.9
+c-short	2	200	5	95	0.0089	222.0
+c-short	3	200	5	95	0.0090	222.0
+c-code	1	200	13	59	0.0094	222.0
+c-code	2	200	13	59	0.0093	222.0
+c-code	3	200	13	59	0.0092	222.0
+c-list	1	200	15	128	0.0094	221.8
+c-list	2	200	15	128	0.0090	221.8
+c-list	3	200	15	128	0.0092	221.9
+c-long	1	200	1687	128	0.0844	218.6
+c-long	2	200	1687	128	0.0836	219.0
+c-long	3	200	1687	128	0.0839	218.7
+3341 MiB
+== llama
+4073 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0307	173.8
+c-short	2	200	5	128	0.0127	173.8
+c-short	3	200	5	128	0.0111	173.9
+c-code	1	200	13	128	0.0746	173.8
+c-code	2	200	13	128	0.0129	173.9
+c-code	3	200	13	128	0.0107	173.9
+c-list	1	200	15	128	0.0215	173.8
+c-list	2	200	15	128	0.0134	173.9
+c-list	3	200	15	128	0.0108	174.0
+c-long	1	200	1687	128	0.1059	172.0
+c-long	2	200	1687	128	0.0132	172.4
+c-long	3	200	1687	128	0.0131	172.3
+4093 MiB

@@ -1,0 +1,64 @@
+== penguin
+4871 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0085	352.5
+c-short	2	200	5	128	0.0081	352.6
+c-short	3	200	5	128	0.0086	352.6
+c-code	1	200	13	61	0.0095	353.0
+c-code	2	200	13	61	0.0094	353.2
+c-code	3	200	13	61	0.0096	353.1
+c-list	1	200	15	128	0.0095	352.4
+c-list	2	200	15	128	0.0097	352.4
+c-list	3	200	15	128	0.0097	352.4
+c-long	1	200	1646	128	0.0684	343.0
+c-long	2	200	1646	128	0.0081	343.4
+c-long	3	200	1646	128	0.0079	345.3
+4871 MiB
+== kestrel
+3363 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0074	467.4
+c-short	2	200	5	128	0.0073	467.3
+c-short	3	200	5	128	0.0070	467.1
+c-code	1	200	13	61	0.0081	468.3
+c-code	2	200	13	61	0.0078	468.1
+c-code	3	200	13	61	0.0076	468.4
+c-list	1	200	15	128	0.0076	467.1
+c-list	2	200	15	128	0.0078	466.7
+c-list	3	200	15	128	0.0077	466.4
+c-long	1	200	1646	128	0.0596	450.0
+c-long	2	200	1646	128	0.0076	450.2
+c-long	3	200	1646	128	0.0074	453.5
+3363 MiB
+== linnet
+2901 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0072	483.0
+c-short	2	200	5	128	0.0066	482.0
+c-short	3	200	5	128	0.0065	481.9
+c-code	1	200	13	61	0.0071	482.8
+c-code	2	200	13	61	0.0075	482.8
+c-code	3	200	13	61	0.0071	483.0
+c-list	1	200	15	128	0.0075	481.6
+c-list	2	200	15	128	0.0076	481.6
+c-list	3	200	15	128	0.0076	481.5
+c-long	1	200	1646	128	0.0587	463.8
+c-long	2	200	1646	128	0.0074	468.0
+c-long	3	200	1646	128	0.0078	468.2
+2901 MiB
+== wren
+2525 MiB
+prompt	run	http	prompt_tokens	made	first_token_s	tokens_per_s
+c-short	1	200	5	128	0.0073	503.2
+c-short	2	200	5	128	0.0067	503.5
+c-short	3	200	5	128	0.0064	503.5
+c-code	1	200	13	61	0.0071	504.7
+c-code	2	200	13	61	0.0074	504.7
+c-code	3	200	13	61	0.0074	503.2
+c-list	1	200	15	128	0.0072	502.5
+c-list	2	200	15	128	0.0073	502.9
+c-list	3	200	15	128	0.0072	502.9
+c-long	1	200	1646	128	0.0591	483.1
+c-long	2	200	1646	128	0.0075	483.4
+c-long	3	200	1646	128	0.0073	487.1
+2525 MiB
