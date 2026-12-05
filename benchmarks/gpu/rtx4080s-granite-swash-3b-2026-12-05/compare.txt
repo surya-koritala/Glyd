@@ -1,0 +1,94 @@
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+swash-penguin | swash-penguin-again | 8/8 | 8/8 | 460/460 | 2300 | 0 | 0 | 0 | 0
+swash-ids-vllm | swash-ids-vllm-again | 8/8 | 8/8 | 509/509 | 2545 | 0 | 0 | 0 | 0
+swash-ids-vllm | swash-ids-glyd | 8/8 | 4/8 | 294/298 | 1438 | 0.08489094215465247 | 0.06224201899524573 | 0.4717844493648897 | 1.1103539535301294
+swash-vllm | swash-penguin | 2/4 | 1/2 | 84/85 | 412 | 0.07679486925655392 | 0.05158078172070901 | 0.4999787330836085 | 0.8125399420067545
+swash-penguin | swash-ids-glyd | 8/8 | 7/8 | 406/407 | 2035 | 0.0013349528080338344 | 0 | 0.05710433385058522 | 0.18737753063767926
+swash-penguin | swash-kestrel | 8/8 | 3/8 | 214/219 | 1023 | 0.1935080771966272 | 0.1249949270249111 | 0.9969192627721384 | 1.8729202121958295
+swash-penguin | swash-linnet | 8/8 | 1/8 | 177/184 | 836 | 0.3027680754590869 | 0.22573771314407054 | 1.3110904408399655 | 1.8749981820990556
+swash-penguin | swash-wren | 8/8 | 1/8 | 137/144 | 596 | 0.608157663010673 | 0.3872156936155271 | 2.8502536315644242 | 4.225253631564424
+
+## swash-penguin (A) against swash-penguin-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       13             yes              61        61        none        61               61/61      0                 60        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1646           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   18             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-system  23             yes              15        15        none        15               15/15      0                 14        -                 -                 -                 -
+chat-turns   29             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-long    1652           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+
+## swash-ids-vllm (A) against swash-ids-vllm-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       13             yes              61        61        none        61               61/61      0                 60        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1646           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   18             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-system  23             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-turns   29             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-long    1652           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+
+## swash-ids-vllm (A) against swash-ids-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        20          21               20/21      0.4862849027064442   17        0.125                0.125             -2.03475022315979    -1.9971909806818857
+c-code       13             yes              61        61        none        61               61/61      0.5622043873037583   10        -                    -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.8125399420067545   20        -                    -                 -                    -
+c-long       1646           yes              64        64        8           9                8/9        0.176600849087162    1         0.125                0                 -2.234149217605591   -2.120263198742766
+chat-short   18             yes              64        64        none        64               64/64      1.1103539535301294   20        -                    -                 -                    -
+chat-system  23             yes              64        15        13          14               13/14      0.3067839626672537   3         0.125                0.125             -1.2776820659637451  -1.301625023193811
+chat-turns   29             yes              64        64        none        64               64/64      0.49958704996223346  19        -                    -                 -                    -
+chat-long    1652           yes              64        64        0           1                0/1        0.11459334252175424  0         0.06249988079071045  0.0625            -2.0213623046875     -1.9692689621657458
+
+## swash-vllm (A) against swash-penguin (B)
+prompt   prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short  5              yes              64        64        20          21               20/21      0.4862849027064442   17        0.125             0.125             -2.03475022315979    -1.9971909806818857
+c-code   17             NO at 2          61        61        none        61               61/61      5.709043950609193    0         -                 -                 -                    -
+c-list   15             yes              64        64        none        64               64/64      0.8125399420067545   20        -                 -                 -                    -
+c-long   1742           NO at 9          64        64        4           5                4/5        0.42855584483365305  0         0                 0.375             -1.4366708993911743  -1.695895189188903
+
+## swash-penguin (A) against swash-ids-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                    63        -                 -                 -                    -
+c-code       13             yes              61        61        none        61               61/61      0                    60        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0                    63        -                 -                 -                    -
+c-long       1646           yes              64        64        10          11               10/11      0.18737753063767926  2         0                 0.125             -2.2488183420540295  -2.3500128733771035
+chat-short   18             yes              64        64        none        64               64/64      0                    63        -                 -                 -                    -
+chat-system  23             yes              15        15        none        15               15/15      0                    14        -                 -                 -                    -
+chat-turns   29             yes              64        64        none        64               64/64      0                    63        -                 -                 -                    -
+chat-long    1652           yes              64        64        none        64               64/64      0                    63        -                 -                 -                    -
+
+## swash-penguin (A) against swash-kestrel (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        7           8                7/8        0.4420157524548216  4         0.1875            0.5               -1.677009835405773   -1.7791143640770137
+c-code       13             yes              61        61        none        61               61/61      0.9999677408673477  14        -                 -                 -                    -
+c-list       15             yes              64        64        26          27               26/27      0.624989621547428   10        0.25              0                 -1.3083716891194506  -1.220076197610318
+c-long       1646           yes              64        64        4           5                4/5        0.5780930383610183  1         0.375             0                 -1.695895189188903   -1.5199134813483646
+chat-short   18             yes              64        64        none        64               64/64      1.6749278925584754  7         -                 -                 -                    -
+chat-system  23             yes              15        15        none        15               15/15      0.5070232053437778  14        -                 -                 -                    -
+chat-turns   29             yes              64        64        6           7                6/7        0.6865261434416077  4         0.25              0                 -1.2770443530011484  -1.155635957138756
+chat-long    1652           yes              64        64        31          32               31/32      1.8729202121958295  8         0.25              0.4375            -1.554026056965938   -1.7371642837181192
+
+## swash-penguin (A) against swash-linnet (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        7           8                7/8        0.5864448798879707  4         0.1875            0.3125            -1.677009835405773   -1.7842300613556397
+c-code       13             yes              61        61        none        61               61/61      1.8749981820990556  34        -                 -                 -                    -
+c-list       15             yes              64        64        26          27               26/27      1.248723775359288   13        0.25              0.25              -1.3083716891194506  -1.308468563349578
+c-long       1646           yes              64        64        3           4                3/4        1.1410961958171022  2         0.125             0.25              -1.1860723543063045  -1.2520949073265157
+chat-short   18             yes              64        64        1           2                1/2        0.6964030883985188  0         0.5               0.0625            -1.1164438681080888  -0.8643232641166207
+chat-system  23             yes              15        15        9           10               9/10       0.7270975943107665  9         0.25              0.125             -1.1648338003151153  -0.9544313946258818
+chat-turns   29             yes              64        64        59          60               59/60      1.556582547392562   13        0.5               0.25              -1.5636974309902492  -2.1351056877169228
+chat-long    1652           yes              64        64        11          12               11/12      1.7481721910762715  8         0.25              0                 -4.002459452728697   -4.004471506812212
+
+## swash-penguin (A) against swash-wren (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        7           8                7/8        0.9010912974266887  3         0.1875            0.5               -1.677009835405773   -2.2175051613768737
+c-code       13             yes              61        61        none        61               61/61      4.225253631564424   18        -                 -                 -                    -
+c-list       15             yes              64        64        21          22               21/22      3.248522866640627   2         0.375             0.5               -1.1505155587160445  -1.2135474551567036
+c-long       1646           yes              64        64        10          11               10/11      2.0394884146935723  1         0                 0.875             -2.2488183420540295  -3.4531086398318607
+chat-short   18             yes              64        64        17          18               17/18      1.4007522470637994  17        1.25              0.75              -2.5176668088818843  -1.866914561818085
+chat-system  23             yes              15        64        5           6                5/6        1.0674500886938247  3         0.125             0.625             -1.4972048045787005  -1.6187069232793334
+chat-turns   29             yes              64        64        6           7                6/7        2.4439260559907936  0         0.25              0.5               -1.2770443530011484  -1.2581767811888014
+chat-long    1652           yes              64        64        10          11               10/11      2.6072781777575074  5         1.375             1.25              not listed           -2.2551402068336586
