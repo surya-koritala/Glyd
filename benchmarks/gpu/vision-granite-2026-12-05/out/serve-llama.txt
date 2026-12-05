@@ -1,0 +1,23 @@
+0.01.265.448 I srv    load_model: loaded multimodal model, 'GGUF/mmproj-model-bf16.gguf'
+0.01.282.297 I srv  server_run_i: model loaded
+0.01.768.304 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 0, t_last = -1
+0.02.230.735 I slot print_timing: id  0 | task 0 | prompt eval time =     245.04 ms /   398 tokens (    0.62 ms per token,  1624.22 tokens per second)
+0.02.230.773 I slot      release: id  0 | task 0 | stop processing: n_tokens = 417, truncated = 0
+0.03.211.319 I slot print_timing: id  0 | task 22 | prompt eval time =     147.99 ms /   397 tokens (    0.37 ms per token,  2682.56 tokens per second)
+0.03.211.340 I slot      release: id  0 | task 22 | stop processing: n_tokens = 448, truncated = 0
+0.03.653.492 I slot print_timing: id  0 | task 76 | prompt eval time =      26.29 ms /    46 tokens (    0.57 ms per token,  1749.65 tokens per second)
+0.03.653.509 I slot      release: id  0 | task 76 | stop processing: n_tokens = 68, truncated = 0
+0.03.733.773 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 68, t_last = 674942655193
+0.04.514.912 I slot print_timing: id  0 | task 100 | prompt eval time =     552.32 ms /  1230 tokens (    0.45 ms per token,  2226.96 tokens per second)
+0.04.514.932 I slot      release: id  0 | task 100 | stop processing: n_tokens = 1249, truncated = 0
+0.04.594.053 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 1249, t_last = 674943516616
+0.05.282.603 I slot print_timing: id  0 | task 122 | prompt eval time =     380.04 ms /  1071 tokens (    0.35 ms per token,  2818.12 tokens per second)
+0.05.282.620 I slot      release: id  0 | task 122 | stop processing: n_tokens = 1092, truncated = 0
+0.05.340.108 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 1092, t_last = 674944284305
+0.07.297.684 I slot print_timing: id  0 | task 146 | prompt eval time =     396.23 ms /  1007 tokens (    0.39 ms per token,  2541.46 tokens per second)
+0.07.297.703 I slot      release: id  0 | task 146 | stop processing: n_tokens = 1098, truncated = 0
+0.07.341.639 I slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 1098, t_last = 674946299387
+0.08.242.422 I slot print_timing: id  0 | task 241 | prompt eval time =     152.49 ms /   418 tokens (    0.36 ms per token,  2741.09 tokens per second)
+0.08.242.440 I slot      release: id  0 | task 241 | stop processing: n_tokens = 461, truncated = 0
+0.08.675.269 I slot print_timing: id  0 | task 287 | prompt eval time =      20.62 ms /    47 tokens (    0.44 ms per token,  2279.67 tokens per second)
+0.08.675.283 I slot      release: id  0 | task 287 | stop processing: n_tokens = 69, truncated = 0

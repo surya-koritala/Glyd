@@ -1,0 +1,50 @@
+## vllm against glyd-penguin
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	397	yes	17	17	none	17	17/17	0.3740982363873542	9	-	-	-	-
+image-count	396	yes	38	38	none	38	38/38	0.3749739262044187	15	-	-	-	-
+text-only	46	yes	22	22	none	22	22/22	0.4999999154863346	16	-	-	-	-
+image-large	1229	yes	20	20	none	20	20/20	0.49992450563706825	17	-	-	-	-
+photo	1070	yes	22	22	none	22	22/22	0.24496615170428981	19	-	-	-	-
+two-images	1006	yes	96	96	82	83	82/83	0.4999974979633137	78	0	0.25	-1.0879989862442017	-1.1968874669312868
+later-turn	417	yes	44	44	none	44	44/44	0.2500814072316899	7	-	-	-	-
+text-string	46	NO at 25	23	23	none	23	23/23	2.6175267770024107	10	-	-	-	-
+## vllm against glyd-kestrel
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	397	yes	17	17	none	17	17/17	0.7499451239861443	16	-	-	-	-
+image-count	396	yes	38	52	7	8	7/8	1.2499987573870754	5	0.25	0	-0.8264483213424683	-0.6935998015502065
+text-only	46	yes	22	22	none	22	22/22	1.2499926927121976	14	-	-	-	-
+image-large	1229	yes	20	20	none	20	20/20	1.2497246001125575	11	-	-	-	-
+photo	1070	yes	22	29	8	9	8/9	0.2698839463208387	8	0.375	0	-1.0585110187530518	-0.8283947266553113
+two-images	1006	yes	96	86	20	21	20/21	1.9985263134351001	15	0.4999999403953552	0	-1.02935791015625	-0.7279090794053857
+later-turn	417	yes	44	44	none	44	44/44	1.241973163027314	2	-	-	-	-
+text-string	46	NO at 25	23	23	none	23	23/23	2.499998271137052	1	-	-	-	-
+## glyd-penguin against glyd-kestrel
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	397	yes	17	17	none	17	17/17	0.7500196301052355	16	-	-	-	-
+image-count	396	yes	38	52	7	8	7/8	1.2499985945387948	5	0.25	0	-0.826449590222964	-0.6935998015502065
+text-only	46	yes	22	22	none	22	22/22	1.2499926014320124	14	-	-	-	-
+image-large	1229	yes	20	20	none	20	20/20	1.4996923261951167	11	-	-	-	-
+photo	1070	yes	22	29	8	9	8/9	0.3744610482248021	1	0.25	0	-0.9782109124928624	-0.8283947266553113
+two-images	1006	yes	96	86	20	21	20/21	1.9985378415027384	15	0.5	0	-1.0297080472909528	-0.7279090794053857
+later-turn	417	yes	44	44	none	44	44/44	1.1181497863847696	2	-	-	-	-
+text-string	47	yes	23	23	none	23	23/23	1.4999995549996896	1	-	-	-	-
+## llama against glyd-penguin
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	0	NO at 0	20	17	1	2	1/2	0.34343529201292355	0	0.008224427700042725	0	-0.796105682849884	-0.8144967824248894
+image-count	0	NO at 0	52	38	7	8	7/8	0.4193018238460553	5	0.000850677490234375	0.25	-0.6940792798995972	-0.826449590222964
+text-only	0	NO at 0	23	22	11	12	11/12	0.22364193897106333	9	0.07389837503433228	0	-0.7310587167739868	-0.6934573025742026
+image-large	0	NO at 0	20	20	none	20	20/20	0.39216597070436165	7	-	-	-	-
+photo	0	NO at 0	22	22	none	22	22/22	0.24991273538542558	5	-	-	-	-
+two-images	0	NO at 0	92	96	90	91	90/91	1.2580200649799522	0	0.054561614990234375	0	-1.0638129711151123	-1.0564036014429874
+later-turn	0	NO at 0	44	44	none	44	44/44	0.5742008478627199	8	-	-	-	-
+text-string	0	NO at 0	23	23	none	23	23/23	0.4874719106936922	1	-	-	-	-
+## llama against vllm
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	0	NO at 0	20	17	1	2	1/2	0.3434896469116211	0	0.008224427700042725	0	-0.796105682849884	-0.8010573983192444
+image-count	0	NO at 0	52	38	7	8	7/8	0.6206874847412109	6	0.000850677490234375	0.25	-0.6940792798995972	-0.8264483213424683
+text-only	0	NO at 0	23	22	11	12	11/12	0.34285545349121094	6	0.07389837503433228	0	-0.7310587167739868	-0.693462073802948
+image-large	0	NO at 0	20	20	none	20	20/20	0.40059947967529297	6	-	-	-	-
+photo	0	NO at 0	22	22	none	22	22/22	0.26828527450561523	21	-	-	-	-
+two-images	0	NO at 0	92	96	82	83	82/83	0.8832368850708008	0	0.022491455078125	0	-1.1087093353271484	-1.0879989862442017
+later-turn	0	NO at 0	44	44	none	44	44/44	0.4114246368408203	8	-	-	-	-
+text-string	0	NO at 0	23	23	none	23	23/23	2.2178239822387695	10	-	-	-	-
