@@ -142,4 +142,4 @@ The release names a processor class of its own, which is code in its repository 
 
 `shapes.png`, `shapes-photo.jpg`, `make_image.py` (the pictures; `make_image.py OUT 1500 1125` and `800 600` make the larger PNGs),
 `scripts/` (the prompts, the two askers, the comparison, the processor's pixels), `out/` (every log and table named above; `*.gen.jsonl` the
-tokens made and the likeliest tokens at each place, `*.ids.jsonl` the prompts' ids, `*.text.jsonl` what was written).
+tokens made and the likeliest tokens at each place (their log-probabilities to five decimals here; the tables were made from the servers' own digits), `*.ids.jsonl` the prompts' ids, `*.text.jsonl` what was written).
