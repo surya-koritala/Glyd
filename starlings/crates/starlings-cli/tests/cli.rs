@@ -475,6 +475,8 @@ fn offline_the_model_provider_is_not_asked() {
             .env_remove("HF_HUB_OFFLINE")
             .env(variable, "1")
             .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .arg("--state-dir")
+            .arg(home.path().join("state"))
             .args(["model", "resolve", "test/model", "main"])
             .output()
             .unwrap();
