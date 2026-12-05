@@ -1,0 +1,171 @@
+
+==========
+== CUDA ==
+==========
+
+CUDA Version 13.0.3
+
+Container image Copyright (c) 2016-2023, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+This container image and its contents are governed by the NVIDIA Deep Learning Container License.
+By pulling and using the container, you accept the terms and conditions of this license:
+https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license
+
+A copy of this license is made available in this container at /NGC-DL-CONTAINER-LICENSE for your convenience.
+
+$ /w/bin/new usercheck gemma4 --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+gemma4: PASS
+exit 0
+$ GLYD_ENGINE_ONE_STEP=0 /w/bin/new usercheck gemma4 --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+gemma4: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 /w/bin/new usercheck gemma4 --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+gemma4: PASS
+exit 0
+$ /w/bin/new roundcheck gemma4
+SKIP prompts of [37, 9, 23, 5] in one pass: 4 of them fit (64 sequences, 64 prompts a pass, a sequence of 1024), and a pass holds 64 rows
+roundcheck gemma4: PASS
+exit 0
+$ /w/bin/new usercheck qwen35 --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+qwen35: PASS
+exit 0
+$ GLYD_ENGINE_ONE_STEP=0 /w/bin/new usercheck qwen35 --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+qwen35: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 /w/bin/new usercheck qwen35 --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+qwen35: PASS
+exit 0
+$ /w/bin/new roundcheck qwen35
+SKIP prompts of [37, 9, 23, 5] in one pass: 4 of them fit (64 sequences, 64 prompts a pass, a sequence of 1024), and a pass holds 64 rows
+roundcheck qwen35: PASS
+exit 0
+$ /w/bin/new usercheck qwen35-wide --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+qwen35-wide: PASS
+exit 0
+$ GLYD_ENGINE_ONE_STEP=0 /w/bin/new usercheck qwen35-wide --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+qwen35-wide: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 /w/bin/new usercheck qwen35-wide --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+qwen35-wide: PASS
+exit 0
+$ /w/bin/new roundcheck qwen35-wide
+SKIP prompts of [37, 9, 23, 5] in one pass: 4 of them fit (64 sequences, 64 prompts a pass, a sequence of 1024), and a pass holds 64 rows
+roundcheck qwen35-wide: PASS
+exit 0
+$ /w/bin/new usercheck dense --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+dense: PASS
+exit 0
+$ GLYD_ENGINE_ONE_STEP=0 /w/bin/new usercheck dense --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+dense: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 /w/bin/new usercheck dense --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+dense: PASS
+exit 0
+$ /w/bin/new roundcheck dense
+SKIP prompts of [37, 9, 23, 5] in one pass: 4 of them fit (64 sequences, 64 prompts a pass, a sequence of 1024), and a pass holds 64 rows
+roundcheck dense: PASS
+exit 0
+$ /w/bin/new usercheck muse --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+muse: PASS
+exit 0
+$ GLYD_ENGINE_ONE_STEP=0 /w/bin/new usercheck muse --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+muse: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 /w/bin/new usercheck muse --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+muse: PASS
+exit 0
+$ /w/bin/new roundcheck muse
+SKIP prompts of [37, 9, 23, 5] in one pass: 4 of them fit (64 sequences, 64 prompts a pass, a sequence of 1024), and a pass holds 64 rows
+roundcheck muse: PASS
+exit 0
+$ /w/bin/new usercheck kimi --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+kimi: PASS
+exit 0
+$ GLYD_ENGINE_ONE_STEP=0 /w/bin/new usercheck kimi --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+kimi: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 /w/bin/new usercheck kimi --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+kimi: PASS
+exit 0
+$ /w/bin/new roundcheck kimi
+SKIP prompts of [37, 9, 23, 5] in one pass: 4 of them fit (64 sequences, 64 prompts a pass, a sequence of 1024), and a pass holds 64 rows
+roundcheck kimi: PASS
+exit 0
+$ /w/bin/new usercheck glm --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm: PASS
+exit 0
+$ GLYD_ENGINE_ONE_STEP=0 /w/bin/new usercheck glm --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 /w/bin/new usercheck glm --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm: PASS
+exit 0
+$ /w/bin/new roundcheck glm
+SKIP prompts of [37, 9, 23, 5] in one pass: 4 of them fit (64 sequences, 64 prompts a pass, a sequence of 1024), and a pass holds 64 rows
+roundcheck glm: PASS
+exit 0
+$ /w/bin/new usercheck glm-dsa --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm-dsa: PASS
+exit 0
+$ GLYD_ENGINE_ONE_STEP=0 /w/bin/new usercheck glm-dsa --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm-dsa: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 /w/bin/new usercheck glm-dsa --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm-dsa: PASS
+exit 0
+$ /w/bin/new roundcheck glm-dsa
+SKIP prompts of [37, 9, 23, 5] in one pass: 4 of them fit (64 sequences, 64 prompts a pass, a sequence of 1024), and a pass holds 64 rows
+roundcheck glm-dsa: PASS
+exit 0
+$ /w/bin/new usercheck glm-dsa-f8 --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm-dsa-f8: PASS
+exit 0
+$ GLYD_ENGINE_ONE_STEP=0 /w/bin/new usercheck glm-dsa-f8 --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm-dsa-f8: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 /w/bin/new usercheck glm-dsa-f8 --users 4 --level penguin
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm-dsa-f8: PASS
+exit 0
+$ /w/bin/new roundcheck glm-dsa-f8
+SKIP prompts of [37, 9, 23, 5] in one pass: 4 of them fit (64 sequences, 64 prompts a pass, a sequence of 1024), and a pass holds 64 rows
+roundcheck glm-dsa-f8: PASS
+exit 0
+$ /w/bin/new usercheck dense --users 8 --level penguin
+PASS the step's candidates of 16 rows against their logits' 64 largest
+dense: PASS
+exit 0
+$ /w/bin/new kindcheck
+  Residual     1.28e-2 (bound 2e-2) over 1028 comparisons: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, intern, minicpm, dense, domynedge, granite-swa, granite-moe, granite, granite-speech, granite-docling, granite-vision, unlimited-ocr, unlimited-ocr-2, step5, step5-released, step5-sparse, mellum, lfm3, lfm3-vl, muse-glimmer, flint, cohere2-moe, north, kolibri, apertus, ricursive, beam, nanbeige, dory, inkling, mimo, mimo-released, minimax, minimax-released, cosmos, cosmos-nano, alpamayo-edge, alpamayo-super, ergo, nemotron-h, nemotron-puzzle, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa
+kindcheck: PASS
+exit 0
+$ /w/bin/new logitscheck --fixtures glyd-engine/tests/logits
+81 comparisons in 182.7 s against glyd-engine/tests/logits: 77 held to a reference, 4 pinned, 0 not held; held to a reference, no pin of this kernel set: gemma4
+every comparison made is kept: a reference's bound, or a pin's bits unchanged (a pin does not show the logits are right)
+exit 0

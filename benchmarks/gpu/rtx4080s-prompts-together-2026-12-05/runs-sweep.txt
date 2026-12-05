@@ -1,0 +1,300 @@
+== sweep-granite-penguin-t0-mixed glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 4.72 8.49 6.89 2026-12-05T21:36:04Z cpu busy 0% gpu processes []
+2046261438d36ef323207a00e43db775fc6ce37f3c11a351f36eeae6ad2eb1a6
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14441 MiB
+before the requests: containers [together-serve ] gpu 14441 MiB, 94 % load 4.50 8.38 6.86 2026-12-05T21:36:07Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 14441 MiB, 100 % load 3.12 7.68 6.67 2026-12-05T21:36:38Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+gpu, the most seen during the requests: 14441 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 3.12 7.68 6.67 2026-12-05T21:36:40Z cpu busy 0% gpu processes []
+== end
+== sweep-granite-penguin-t0-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 10.48 10.05 7.25 2026-12-05T21:35:03Z cpu busy 3% gpu processes []
+f65699dddf34cc617633268c807d9e74e824ee8742be02f3bdb7f5eca79bd0f2
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14441 MiB
+before the requests: containers [together-serve ] gpu 14441 MiB, 94 % load 9.80 9.92 7.22 2026-12-05T21:35:06Z cpu busy 3% gpu processes [sweep, 14128 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 14441 MiB, 100 % load 8.07 9.53 7.14 2026-12-05T21:35:25Z cpu busy 3% gpu processes [sweep, 14128 MiB;]
+gpu, the most seen during the requests: 14441 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 7.51 9.39 7.10 2026-12-05T21:35:27Z cpu busy 3% gpu processes []
+== end
+== sweep-granite-penguin-t0-u4 glyd ibm-granite/granite-4.2-3b:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 2.14 6.19 5.60 2026-12-05T21:32:36Z cpu busy 3% gpu processes []
+1484e83e88e3b247874ed649c59699afabadcf4ff6180dee7df99d66fd0d8021
+seconds from the start of the container: to the first answer of /v1/models 8.0, to the end of a first request of one token 8.0 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 8297 MiB
+before the requests: containers [together-serve ] gpu 8297 MiB, 17 % load 2.28 6.15 5.59 2026-12-05T21:32:45Z cpu busy 12% gpu processes [sweep, 7984 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 8297 MiB, 99 % load 3.32 6.18 5.61 2026-12-05T21:33:01Z cpu busy 27% gpu processes [sweep, 7984 MiB;]
+gpu, the most seen during the requests: 8297 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 5.54 6.59 5.75 2026-12-05T21:33:03Z cpu busy 27% gpu processes []
+== end
+== sweep-granite-penguin-t100000-mixed glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [804937aec4494eee93b8cb07 ] gpu 306 MiB, 0 % load 4.59 9.36 8.40 2026-12-05T21:57:02Z cpu busy 3% gpu processes []
+8df62b07fd415d6975d0ea77b7f91f688a4190d494a539c32eab420e7492e662
+seconds from the start of the container: to the first answer of /v1/models 2.5, to the end of a first request of one token 2.5 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14442 MiB
+before the requests: containers [together-serve 804937aec4494eee93b8cb07 ] gpu 14442 MiB, 9 % load 4.59 9.36 8.40 2026-12-05T21:57:06Z cpu busy 6% gpu processes [sweep, 14128 MiB;]
+client rc=0
+after the requests: containers [together-serve 804937aec4494eee93b8cb07 ] gpu 14442 MiB, 99 % load 20.39 12.87 9.61 2026-12-05T21:57:37Z cpu busy 31% gpu processes [sweep, 14128 MiB;]
+gpu, the most seen during the requests: 14442 MiB
+after the stop: containers [804937aec4494eee93b8cb07 ] gpu 306 MiB, 0 % load 20.39 12.87 9.61 2026-12-05T21:57:39Z cpu busy 30% gpu processes []
+== end
+== sweep-granite-penguin-t100000-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.23 2.53 4.41 2026-12-05T21:45:08Z cpu busy 0% gpu processes []
+3172455b707feb2b4d950c6f8e53f4a972c864a6e5a9b67714a2f08a4a2fa774
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14442 MiB
+before the requests: containers [together-serve ] gpu 14442 MiB, 99 % load 1.23 2.53 4.41 2026-12-05T21:45:11Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 14442 MiB, 99 % load 1.02 2.40 4.33 2026-12-05T21:45:29Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+gpu, the most seen during the requests: 14442 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.02 2.40 4.33 2026-12-05T21:45:31Z cpu busy 0% gpu processes []
+== end
+== sweep-granite-penguin-t100000-u4 glyd ibm-granite/granite-4.2-3b:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.25 2.75 4.59 2026-12-05T21:44:15Z cpu busy 0% gpu processes []
+47d3a0443a489ab1dd59cb48e849e793d008d492f77662a8d641ed1a29e06566
+seconds from the start of the container: to the first answer of /v1/models 2.1, to the end of a first request of one token 2.1 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 8298 MiB
+before the requests: containers [together-serve ] gpu 8298 MiB, 100 % load 1.95 2.87 4.62 2026-12-05T21:44:18Z cpu busy 0% gpu processes [sweep, 7984 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 8298 MiB, 100 % load 1.67 2.76 4.56 2026-12-05T21:44:33Z cpu busy 0% gpu processes [sweep, 7984 MiB;]
+gpu, the most seen during the requests: 8298 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.67 2.76 4.56 2026-12-05T21:44:35Z cpu busy 0% gpu processes []
+== end
+== sweep-granite-penguin-t1024-mixed glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.38 2.95 4.72 2026-12-05T21:43:37Z cpu busy 0% gpu processes []
+be1435aa7ede3e55dbf4adc739b9b875d4be8757dd3f2e1e287a81ac8248f7fd
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14442 MiB
+before the requests: containers [together-serve ] gpu 14442 MiB, 99 % load 1.38 2.95 4.72 2026-12-05T21:43:40Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 14442 MiB, 100 % load 1.35 2.80 4.62 2026-12-05T21:44:11Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+gpu, the most seen during the requests: 14442 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.25 2.75 4.59 2026-12-05T21:44:13Z cpu busy 0% gpu processes []
+== end
+== sweep-granite-penguin-t1024-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 2.05 3.38 4.97 2026-12-05T21:42:37Z cpu busy 0% gpu processes []
+355580ee7cf90bae3131256c6f8f6575ef86d72bdc87d92f1e3ba116ee6e4751
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14442 MiB
+before the requests: containers [together-serve ] gpu 14442 MiB, 94 % load 2.05 3.38 4.97 2026-12-05T21:42:40Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 14442 MiB, 100 % load 1.90 3.25 4.90 2026-12-05T21:42:58Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+gpu, the most seen during the requests: 14442 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.90 3.25 4.90 2026-12-05T21:43:00Z cpu busy 0% gpu processes []
+== end
+== sweep-granite-penguin-t1024-u4 glyd ibm-granite/granite-4.2-3b:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.03 3.35 5.05 2026-12-05T21:41:44Z cpu busy 0% gpu processes []
+460434f212a0d6db20726c1526944f4ce2c87656e5bf6967c534db7b37f27751
+seconds from the start of the container: to the first answer of /v1/models 2.1, to the end of a first request of one token 2.1 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 8298 MiB
+before the requests: containers [together-serve ] gpu 8298 MiB, 0 % load 3.43 3.81 5.19 2026-12-05T21:41:47Z cpu busy 0% gpu processes [sweep, 7984 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 8298 MiB, 100 % load 2.89 3.67 5.12 2026-12-05T21:42:02Z cpu busy 0% gpu processes [sweep, 7984 MiB;]
+gpu, the most seen during the requests: 8298 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 2.89 3.67 5.12 2026-12-05T21:42:04Z cpu busy 0% gpu processes []
+== end
+== sweep-granite-penguin-t256-mixed glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.39 5.56 6.01 2026-12-05T21:38:35Z cpu busy 0% gpu processes []
+e1ccd1194822b7bb8cb4f7ee1d9301d25bd181395e13bd5219b8a7898899a8b8
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14442 MiB
+before the requests: containers [together-serve ] gpu 14442 MiB, 20 % load 1.28 5.46 5.98 2026-12-05T21:38:39Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 14442 MiB, 100 % load 1.22 5.05 5.83 2026-12-05T21:39:10Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+gpu, the most seen during the requests: 14442 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.22 5.05 5.83 2026-12-05T21:39:11Z cpu busy 0% gpu processes []
+== end
+== sweep-granite-penguin-t256-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.91 6.55 6.34 2026-12-05T21:37:35Z cpu busy 0% gpu processes []
+de8adbc199a4a9af3f3984ac92e3f210618f07bb16df30e6f165df85aae981b7
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.3 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14442 MiB
+before the requests: containers [together-serve ] gpu 14442 MiB, 14 % load 1.84 6.46 6.32 2026-12-05T21:37:38Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 14442 MiB, 100 % load 1.60 6.11 6.20 2026-12-05T21:37:56Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+gpu, the most seen during the requests: 14442 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.60 6.11 6.20 2026-12-05T21:37:58Z cpu busy 0% gpu processes []
+== end
+== sweep-granite-penguin-t256-u4 glyd ibm-granite/granite-4.2-3b:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 2.95 7.56 6.64 2026-12-05T21:36:42Z cpu busy 0% gpu processes []
+1e0d3fe0bd55e8991638f4147dae0c95319f5bc9fdd6d960f34825af09b67968
+seconds from the start of the container: to the first answer of /v1/models 2.0, to the end of a first request of one token 2.1 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 8297 MiB
+before the requests: containers [together-serve ] gpu 8297 MiB, 98 % load 2.95 7.56 6.64 2026-12-05T21:36:45Z cpu busy 0% gpu processes [sweep, 7984 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 8298 MiB, 100 % load 2.38 7.21 6.54 2026-12-05T21:37:01Z cpu busy 0% gpu processes [sweep, 7984 MiB;]
+gpu, the most seen during the requests: 8298 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 2.18 7.09 6.51 2026-12-05T21:37:02Z cpu busy 0% gpu processes []
+== end
+== sweep-granite-penguin-t512-mixed glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 0.82 3.67 5.23 2026-12-05T21:41:06Z cpu busy 0% gpu processes []
+198fce2a36d32cb18b8edf690f8947d92f7d92052319e08f7fcc2896923c8d7b
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14442 MiB
+before the requests: containers [together-serve ] gpu 14442 MiB, 100 % load 0.76 3.61 5.20 2026-12-05T21:41:09Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 14442 MiB, 69 % load 0.85 3.36 5.06 2026-12-05T21:41:40Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+gpu, the most seen during the requests: 14442 MiB
+after the stop: containers [] gpu 306 MiB, 64 % load 1.03 3.35 5.05 2026-12-05T21:41:42Z cpu busy 0% gpu processes []
+== end
+== sweep-granite-penguin-t512-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 0.92 4.32 5.53 2026-12-05T21:40:06Z cpu busy 0% gpu processes []
+c848e156cb481cb5beb09709047655ae0dd7cb579d7322477b6538b2c74d0b6c
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14442 MiB
+before the requests: containers [together-serve ] gpu 14442 MiB, 100 % load 0.85 4.25 5.50 2026-12-05T21:40:09Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 14442 MiB, 100 % load 0.89 4.04 5.40 2026-12-05T21:40:27Z cpu busy 0% gpu processes [sweep, 14128 MiB;]
+gpu, the most seen during the requests: 14442 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 0.89 4.04 5.40 2026-12-05T21:40:29Z cpu busy 0% gpu processes []
+== end
+== sweep-granite-penguin-t512-u4 glyd ibm-granite/granite-4.2-3b:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.12 4.97 5.79 2026-12-05T21:39:13Z cpu busy 0% gpu processes []
+5405666fd38c1a35acc7b8e99877e18c62a3aecc6c12bff06002ab76189a6a36
+seconds from the start of the container: to the first answer of /v1/models 2.1, to the end of a first request of one token 2.1 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 8298 MiB
+before the requests: containers [together-serve ] gpu 8298 MiB, 74 % load 1.11 4.90 5.77 2026-12-05T21:39:16Z cpu busy 0% gpu processes [sweep, 7984 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 8298 MiB, 100 % load 1.09 4.71 5.69 2026-12-05T21:39:32Z cpu busy 0% gpu processes [sweep, 7984 MiB;]
+gpu, the most seen during the requests: 8298 MiB
+after the stop: containers [] gpu 306 MiB, 28 % load 1.09 4.71 5.69 2026-12-05T21:39:33Z cpu busy 0% gpu processes []
+== end
+== sweep-swash-penguin-t0-u16 glyd ibm-granite/granite-swash-3b-a600m:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 7.51 9.39 7.10 2026-12-05T21:35:29Z cpu busy 3% gpu processes []
+50aa9f73001cfea6ed3411fae23ec52de65435fdfb36a0e5db06e9fa259149b5
+seconds from the start of the container: to the first answer of /v1/models 17.8, to the end of a first request of one token 17.8 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 6569 MiB
+before the requests: containers [together-serve ] gpu 6569 MiB, 0 % load 5.79 8.88 6.98 2026-12-05T21:35:48Z cpu busy 0% gpu processes [sweep, 6256 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 6569 MiB, 99 % load 5.13 8.63 6.93 2026-12-05T21:36:00Z cpu busy 0% gpu processes [sweep, 6256 MiB;]
+gpu, the most seen during the requests: 6569 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 4.72 8.49 6.89 2026-12-05T21:36:02Z cpu busy 0% gpu processes []
+== end
+== sweep-swash-penguin-t0-u4 glyd ibm-granite/granite-swash-3b-a600m:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 17.47 11.02 7.42 2026-12-05T21:34:23Z cpu busy 5% gpu processes []
+d59b24a95d7014870d878efcd0cb1e94da765a04d242586bf7491a09af1a3f06
+seconds from the start of the container: to the first answer of /v1/models 20.9, to the end of a first request of one token 20.9 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 5215 MiB
+before the requests: containers [together-serve ] gpu 5215 MiB, 0 % load 14.04 10.65 7.38 2026-12-05T21:34:45Z cpu busy 5% gpu processes [sweep, 4902 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 5215 MiB, 99 % load 12.12 10.35 7.31 2026-12-05T21:34:54Z cpu busy 19% gpu processes [sweep, 4902 MiB;]
+gpu, the most seen during the requests: 5215 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 12.12 10.35 7.31 2026-12-05T21:34:55Z cpu busy 16% gpu processes []
+== end
+== sweep-swash-penguin-t100000-u16 glyd ibm-granite/granite-swash-3b-a600m:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 0.94 2.36 4.30 2026-12-05T21:45:33Z cpu busy 0% gpu processes []
+3f621ee08ba0fbffdcf2c940a3b1c609c19164adbcb074502a74e9b4aeb1b970
+seconds from the start of the container: to the first answer of /v1/models 17.9, to the end of a first request of one token 17.9 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 6570 MiB
+before the requests: containers [65e3d1002c1243cd98a271bd 12cfb6910baa4ebb912667d0 together-serve ] gpu 6570 MiB, 0 % load 0.96 2.27 4.23 2026-12-05T21:45:52Z cpu busy 8% gpu processes [sweep, 6256 MiB;]
+client rc=0
+after the requests: containers [65e3d1002c1243cd98a271bd 12cfb6910baa4ebb912667d0 together-serve ] gpu 6570 MiB, 99 % load 1.58 2.36 4.24 2026-12-05T21:46:04Z cpu busy 16% gpu processes [sweep, 6256 MiB;]
+gpu, the most seen during the requests: 6570 MiB
+after the stop: containers [65e3d1002c1243cd98a271bd 12cfb6910baa4ebb912667d0 ] gpu 306 MiB, 0 % load 1.58 2.36 4.24 2026-12-05T21:46:06Z cpu busy 12% gpu processes []
+== end
+== sweep-swash-penguin-t100000-u4 glyd ibm-granite/granite-swash-3b-a600m:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.53 2.72 4.53 2026-12-05T21:44:37Z cpu busy 0% gpu processes []
+d88da78d4e721fcd52ecbfbeb63855b0489e7eee46b5624778298b9b91793788
+seconds from the start of the container: to the first answer of /v1/models 17.8, to the end of a first request of one token 17.9 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 5216 MiB
+before the requests: containers [together-serve ] gpu 5216 MiB, 0 % load 1.49 2.65 4.48 2026-12-05T21:44:56Z cpu busy 0% gpu processes [sweep, 4902 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 5216 MiB, 99 % load 1.34 2.58 4.44 2026-12-05T21:45:04Z cpu busy 0% gpu processes [sweep, 4902 MiB;]
+gpu, the most seen during the requests: 5216 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.34 2.58 4.44 2026-12-05T21:45:05Z cpu busy 0% gpu processes []
+== end
+== sweep-swash-penguin-t1024-u16 glyd ibm-granite/granite-swash-3b-a600m:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.75 3.20 4.87 2026-12-05T21:43:02Z cpu busy 0% gpu processes []
+5bfa38eeefccd1398d8b424f74bf0c5a69b88ba061e7caab83ef0daee357fc92
+seconds from the start of the container: to the first answer of /v1/models 17.9, to the end of a first request of one token 17.9 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 6570 MiB
+before the requests: containers [together-serve ] gpu 6570 MiB, 51 % load 1.73 3.12 4.82 2026-12-05T21:43:21Z cpu busy 0% gpu processes [sweep, 6256 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 6570 MiB, 99 % load 1.50 3.00 4.75 2026-12-05T21:43:33Z cpu busy 0% gpu processes [sweep, 6256 MiB;]
+gpu, the most seen during the requests: 6570 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.50 3.00 4.75 2026-12-05T21:43:34Z cpu busy 0% gpu processes []
+== end
+== sweep-swash-penguin-t1024-u4 glyd ibm-granite/granite-swash-3b-a600m:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 2.89 3.67 5.12 2026-12-05T21:42:06Z cpu busy 1% gpu processes []
+24d2b4c352d1c26333ef1cbdcd0116fa3de576557b693d74d06cfc90fd3bebf5
+seconds from the start of the container: to the first answer of /v1/models 17.7, to the end of a first request of one token 17.7 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 5216 MiB
+before the requests: containers [together-serve ] gpu 5216 MiB, 15 % load 2.35 3.50 5.04 2026-12-05T21:42:25Z cpu busy 0% gpu processes [sweep, 4902 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 5216 MiB, 99 % load 2.14 3.42 4.99 2026-12-05T21:42:33Z cpu busy 0% gpu processes [sweep, 4902 MiB;]
+gpu, the most seen during the requests: 5216 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 2.14 3.42 4.99 2026-12-05T21:42:35Z cpu busy 0% gpu processes []
+== end
+== sweep-swash-penguin-t256-u16 glyd ibm-granite/granite-swash-3b-a600m:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.60 6.11 6.20 2026-12-05T21:38:00Z cpu busy 0% gpu processes []
+dcec22a266f21cdf215c777ca30f311babdc4c4687f94b69cd074b2e2243b5a5
+seconds from the start of the container: to the first answer of /v1/models 17.8, to the end of a first request of one token 17.9 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 6570 MiB
+before the requests: containers [together-serve ] gpu 6570 MiB, 2 % load 1.50 5.79 6.09 2026-12-05T21:38:19Z cpu busy 0% gpu processes [sweep, 6256 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 6570 MiB, 99 % load 1.39 5.56 6.01 2026-12-05T21:38:32Z cpu busy 0% gpu processes [sweep, 6256 MiB;]
+gpu, the most seen during the requests: 6570 MiB
+after the stop: containers [] gpu 306 MiB, 73 % load 1.39 5.56 6.01 2026-12-05T21:38:33Z cpu busy 0% gpu processes []
+== end
+== sweep-swash-penguin-t256-u4 glyd ibm-granite/granite-swash-3b-a600m:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 2.18 7.09 6.51 2026-12-05T21:37:04Z cpu busy 0% gpu processes []
+3e163d94d2abb82fd8da8d211aea507d39d10351d7b1e7981d9cd0499324a67c
+seconds from the start of the container: to the first answer of /v1/models 17.6, to the end of a first request of one token 17.7 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 5216 MiB
+before the requests: containers [together-serve ] gpu 5216 MiB, 0 % load 1.98 6.73 6.40 2026-12-05T21:37:23Z cpu busy 0% gpu processes [sweep, 4902 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 5216 MiB, 99 % load 1.91 6.55 6.34 2026-12-05T21:37:31Z cpu busy 0% gpu processes [sweep, 4902 MiB;]
+gpu, the most seen during the requests: 5216 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 1.91 6.55 6.34 2026-12-05T21:37:33Z cpu busy 0% gpu processes []
+== end
+== sweep-swash-penguin-t512-u16 glyd ibm-granite/granite-swash-3b-a600m:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 0.89 4.04 5.40 2026-12-05T21:40:31Z cpu busy 0% gpu processes []
+ab2ad91f62c509422dc1f9d63b611e38d1dc7f5b5ab6bc1acc645d3d7fc7f63b
+seconds from the start of the container: to the first answer of /v1/models 17.9, to the end of a first request of one token 17.9 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 6570 MiB
+before the requests: containers [together-serve ] gpu 6570 MiB, 3 % load 0.86 3.82 5.30 2026-12-05T21:40:50Z cpu busy 0% gpu processes [sweep, 6256 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 6570 MiB, 99 % load 0.82 3.67 5.23 2026-12-05T21:41:02Z cpu busy 0% gpu processes [sweep, 6256 MiB;]
+gpu, the most seen during the requests: 6570 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 0.82 3.67 5.23 2026-12-05T21:41:04Z cpu busy 0% gpu processes []
+== end
+== sweep-swash-penguin-t512-u4 glyd ibm-granite/granite-swash-3b-a600m:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 306 MiB, 0 % load 1.09 4.71 5.69 2026-12-05T21:39:35Z cpu busy 0% gpu processes []
+5f659cc3aa60986655ff3133915e61c27e7aad9c8801a906dc76a5b0f5a2ddcd
+seconds from the start of the container: to the first answer of /v1/models 17.7, to the end of a first request of one token 17.7 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 5216 MiB
+before the requests: containers [together-serve ] gpu 5216 MiB, 0 % load 1.00 4.45 5.58 2026-12-05T21:39:54Z cpu busy 0% gpu processes [sweep, 4902 MiB;]
+client rc=0
+after the requests: containers [together-serve ] gpu 5216 MiB, 99 % load 0.92 4.32 5.53 2026-12-05T21:40:02Z cpu busy 0% gpu processes [sweep, 4902 MiB;]
+gpu, the most seen during the requests: 5216 MiB
+after the stop: containers [] gpu 306 MiB, 0 % load 0.92 4.32 5.53 2026-12-05T21:40:04Z cpu busy 0% gpu processes []
+== end
