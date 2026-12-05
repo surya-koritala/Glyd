@@ -70,24 +70,24 @@
     "qwen35 i6": {
       "files": {
         "config.json": "ac1696dc11ba966ef99b776afd53f4f95ad86a8dc9a1e7e0efff92a7220b63b0",
-        "glyd.json": "274950f4376b39eca1d47441159c687fbc3877f0fe3e6f1220c428d0648c2872",
-        "model.safetensors": "a08062f60b5b1135ab21a677747a802421b108990c6a3a68590ea5761df03e9a"
+        "glyd.json": "8bcc863524c91c298247f1500e495c2458b685e94d1dacad075ead88b976adac",
+        "model.safetensors": "730c2e8ac9e2a0bf181ce6098a74f5d28e691db052c11617d400d07b1d28d771"
       },
       "plan": "bd902dc8c0c133ce647c68ae15d87668ee233333f7b3454a472fe1c95a8c45ab"
     },
     "qwen35 i5": {
       "files": {
         "config.json": "ac1696dc11ba966ef99b776afd53f4f95ad86a8dc9a1e7e0efff92a7220b63b0",
-        "glyd.json": "825c0a4a32d4285041bc0f213bc39a055224510b5a42821c29b84b27656d3dbe",
-        "model.safetensors": "c00efdb199caa23ef0cf9777ef3906166fe3ac6eb0cbac6e366f3674b38eacd6"
+        "glyd.json": "c910c719744c51e3585303c2fdf22e2cf3adc304d3b96d272507d920510dd677",
+        "model.safetensors": "70a36a6054aead8e3ab9e0ce2d45d8d9945d51535f1ace4fa8f58d9a2c39f966"
       },
       "plan": "bd902dc8c0c133ce647c68ae15d87668ee233333f7b3454a472fe1c95a8c45ab"
     },
     "qwen35 i4": {
       "files": {
         "config.json": "ac1696dc11ba966ef99b776afd53f4f95ad86a8dc9a1e7e0efff92a7220b63b0",
-        "glyd.json": "aa922dcc4e6a35189f7656164c8cb6ad2ae6616fdfe9fc26fbf6a2d4fbdf35b5",
-        "model.safetensors": "54931bb937a4d2acd82538f2af126111196c4ff6c0f518a25d8add4e07bef1ea"
+        "glyd.json": "85033f542196e3d525f3ea53345f28bec2a620f045641508186243052ae3e1b6",
+        "model.safetensors": "4f3ac52c1d7b87ba0bc9e43fbe2fa321bac7f03b3b6b81d1e6fef51505a7a4a9"
       },
       "plan": "bd902dc8c0c133ce647c68ae15d87668ee233333f7b3454a472fe1c95a8c45ab"
     },
@@ -97,8 +97,8 @@
     "qwen35 i3": {
       "files": {
         "config.json": "ac1696dc11ba966ef99b776afd53f4f95ad86a8dc9a1e7e0efff92a7220b63b0",
-        "glyd.json": "f6154b66a720545ef44145800ba266eb8de635dd68f7406db7f3bddc8e65b76e",
-        "model.safetensors": "8b52d092d441f77fff4e83bb031fea3567d43f5870b5fec40ee0daf5c0cee960"
+        "glyd.json": "f4ccb2a07cfe626b647f9814fb25e74f63401dd923c1c2f81b4a0e2307564f91",
+        "model.safetensors": "2ff68df8fd138193d8776695262db29a1cfcd4da3b65e434315289244567b50a"
       },
       "plan": "bd902dc8c0c133ce647c68ae15d87668ee233333f7b3454a472fe1c95a8c45ab"
     },
@@ -108,24 +108,24 @@
     "qwen35-wide i6": {
       "files": {
         "config.json": "164952cbd37b190250fafcdfd05c26a51aa95e7e8aafd0fe61bba086c409ed6e",
-        "glyd.json": "b7e106eae4949ce7a04ea14c250170087036af465172cd2463bf3fe3764b67f1",
-        "model.safetensors": "658f05d50bba906c32a23b54aae7e2eade178bce21598912c0e6dae1153f175f"
+        "glyd.json": "7046a3150197cccdbb48fbad583844eb40fdb1e0b0a5f78b06c44002102dd430",
+        "model.safetensors": "7cf05c00ed3cc9d16b147dedee8b720e799c4d2df058991d9fd177bd1a880f1e"
       },
       "plan": "d0bb46efcff430d096cc4c315213c7142c20064c9b30574295739b332c588fb4"
     },
     "qwen35-wide i5": {
       "files": {
         "config.json": "164952cbd37b190250fafcdfd05c26a51aa95e7e8aafd0fe61bba086c409ed6e",
-        "glyd.json": "e9cf78fb091f1538b0a77e548d1326f5b534a8d088eb53928bfaaed9cde10434",
-        "model.safetensors": "84c63104ada189ff2ceaf0d3fb10ae8af623e61b55ffba01acd5d4bd5d07c867"
+        "glyd.json": "164b311f6085dc235e5f6d2d416ff870e2e01ac3ff282179ec2db5d29a5f8cc7",
+        "model.safetensors": "8415c43c1021fb41b468b94bc3448f0a08f6b56af3ff045cf029f24da3d90b80"
       },
       "plan": "d0bb46efcff430d096cc4c315213c7142c20064c9b30574295739b332c588fb4"
     },
     "qwen35-wide i4": {
       "files": {
         "config.json": "164952cbd37b190250fafcdfd05c26a51aa95e7e8aafd0fe61bba086c409ed6e",
-        "glyd.json": "d30f15fef2bfea4765e62e777db148b8d3409f885f4fafa194f7f8ed5e0ef476",
-        "model.safetensors": "5dfe62021bc01dc0985d0a53b831ede5d93e624f49ed37b4cc4c4ed6563015b1"
+        "glyd.json": "793b024e38a53a93c34fe386dca39665640494d5b69543d6b378d9574ee58c95",
+        "model.safetensors": "910cd953e19f021c8bd8bf419878085769652e68fff636bf54a08fa00ee78de6"
       },
       "plan": "d0bb46efcff430d096cc4c315213c7142c20064c9b30574295739b332c588fb4"
     },
@@ -135,8 +135,8 @@
     "qwen35-wide i3": {
       "files": {
         "config.json": "164952cbd37b190250fafcdfd05c26a51aa95e7e8aafd0fe61bba086c409ed6e",
-        "glyd.json": "0690739a75c51d4b384cadb7134ecdea8b9bf01604aa9c8dc2a26c3347850630",
-        "model.safetensors": "77a7d0796ddbb1c7c9fa32f6c72d6f314790a7b926655317b4d7148fa88f518d"
+        "glyd.json": "3ba543fffb9610b7f15c37e6dec4a632feb844a5835b84ee3fb4241447f23156",
+        "model.safetensors": "ab5936e641caeb41aafd6fe52ca33b5f05dd3136a1aa9c4795770a8c43e6d615"
       },
       "plan": "d0bb46efcff430d096cc4c315213c7142c20064c9b30574295739b332c588fb4"
     },

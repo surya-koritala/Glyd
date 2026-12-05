@@ -235,6 +235,16 @@ pub fn load_drafting(dir: &Path, o: &Opts, k: usize, sim: Option<bool>) -> Resul
     load_with(dir, &m, o, Stage::whole(ends_of(dir, &m)?.0), None, vo, Some(k))
 }
 
+/// The rows a bf16 matrix of `rows` rows is held with by a description of the model of `vocab` entries whose logits are `wide`: a table of the vocabulary's
+/// rows (the embedding, the head) with zero rows to the logits' width where the vocabulary's rows do not pack (`lower::pack_ends`), any other matrix its own.
+fn ends_rows(rows: usize, vocab: usize, wide: usize) -> usize {
+    if rows == vocab && wide > vocab {
+        wide
+    } else {
+        rows
+    }
+}
+
 /// `load_stage_with`, with the model's draft head drafting `draft` tokens a round where given (the whole model on one GPU, no expert cache).
 fn load_with(
     dir: &Path,
@@ -370,7 +380,11 @@ fn load_with(
                 }
                 LinForm::Bf16 { slice } => {
                     let (rows, cols) = dims(&x.name)?;
-                    mats.push(pack_as(&words(&read(&x.name)?), rows, cols, label, slice)?);
+                    let mut w = words(&read(&x.name)?);
+                    // (the embedding and the head of a vocabulary whose rows do not pack: zero rows to the description's, `lower::pack_ends`)
+                    let held = ends_rows(rows, kinds.desc.vocab, desc.vocab);
+                    w.resize(held * cols, 0);
+                    mats.push(pack_as(&w, held, cols, label, slice)?);
                 }
                 LinForm::Table => {
                     let (rows, cols) = dims(&x.name)?;
@@ -402,7 +416,8 @@ fn load_with(
                     _ => None,
                 })
                 .ok_or_else(|| Error(format!("{label}: a compressed vocabulary, and no Engram block reads one")))?;
-            let v = crate::tok::engram_map(dir, desc.vocab, g.vocab, g.eos)?.ok_or_else(|| {
+            // (the model's vocabulary, not the padded one a description's logits may have: the map is a token's)
+            let v = crate::tok::engram_map(dir, kinds.desc.vocab, g.vocab, g.eos)?.ok_or_else(|| {
                 Error(format!("{}: no engram_token_map.json and no tokenizer.json, of which Engram's compressed vocabulary is made", dir.display()))
             })?;
             Ok(v.iter().flat_map(|&t| (t as i32).to_le_bytes()).collect())
@@ -767,5 +782,16 @@ impl V4Opts {
     /// The output groups' matrix (`rows` x `cols`, groups of `ol` rows) as one FP8 stack.
     pub(crate) fn stack(&self, rows: usize, cols: usize, ol: usize) -> bool {
         self.ostack && ol % 64 == 0 && self.f8(rows, cols, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The compressed attention's loader holds the embedding and the head of a vocabulary whose rows do not pack with zero rows to the description's
+    /// logits' width (`lower::pack_ends` of its lowering), and every other matrix with its own rows.
+    #[test]
+    fn the_ends_of_a_vocabulary_that_does_not_pack_are_held_padded() {
+        assert_eq!((super::ends_rows(129_310, 129_310, 129_344), super::ends_rows(4096, 129_310, 129_344)), (129_344, 4096));
+        assert_eq!((super::ends_rows(129_280, 129_280, 129_280), super::ends_rows(4096, 4096, 4096)), (129_280, 4096));
     }
 }

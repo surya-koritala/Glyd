@@ -541,7 +541,8 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage, vo: &V4Op
         logit_chan: None,
         masked: None,
     };
-    Ok((desc, plan))
+    // (a vocabulary whose rows do not pack: the logits' width and the mask here, the two tables' zero rows where the plan is loaded, `deepseek_v4::ends_rows`)
+    Ok((super::lower::pack_ends(desc)?, plan))
 }
 
 /// The whole of a description of compressed attention layers lowered (`lower`) with its loader's plan, as a draft head's blocks are lowered by its model's

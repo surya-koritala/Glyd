@@ -423,7 +423,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize, st: &Stage) -> Result
     ] {
         widths[sl as usize] = w;
     }
-    Ok(ModelDesc {
+    super::lower::pack_ends(ModelDesc {
         family: "ERNIE 5.5",
         hidden: h,
         vocab: m.vocab,

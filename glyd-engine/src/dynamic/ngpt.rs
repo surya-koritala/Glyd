@@ -295,7 +295,9 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     let logit_chan = match m.head.vocab_scale {
         Some(f) => {
             let at = name(&mut small, one(&d.extra, "logit_scale")?);
-            forms.push((at, SmallForm::Chan { f, square: false, n: m.vocab }));
+            // (a vocabulary whose rows do not pack: the head is padded, `lower::pack_ends`, and the scale is one of each entry it then has)
+            let to = super::lower::packed_vocab(m.vocab, None)?.0;
+            forms.push((at, if to == m.vocab { SmallForm::Chan { f, square: false, n: m.vocab } } else { SmallForm::ChanTo { f, n: m.vocab, to } }));
             Some(at)
         }
         None => None,
@@ -326,7 +328,7 @@ pub fn lower(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     ] {
         widths[s as usize] = w;
     }
-    Ok(ModelDesc {
+    super::lower::pack_ends(ModelDesc {
         family: what,
         hidden: hid,
         vocab: m.vocab,
