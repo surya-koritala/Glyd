@@ -5,7 +5,7 @@
 
 use crate::args::Args;
 use crate::dev::{Dev, Gpu};
-use crate::plan::{self, LoadPlan, Machine, HOST_MARGIN};
+use crate::plan::{self, LoadPlan, Machine};
 use crate::ui::{gb, gib};
 use crate::{hub, machine, store};
 use std::path::{Path, PathBuf};
@@ -250,6 +250,7 @@ impl Facts {
             name: "this computer".into(),
             devices,
             ram_free: self.ram.map_or(8 << 30, |r| r.1),
+            ram_total: self.ram.map_or(8 << 30, |r| r.0),
             ram_bandwidth: 50.0,
             cores: std::thread::available_parallelism().map_or(4, |n| n.get()),
             arch: self.arch.clone(),
@@ -477,20 +478,15 @@ pub fn checks(f: &Facts) -> Vec<Check> {
     }
     match f.ram {
         Some((total, avail)) => {
-            let room = avail.saturating_sub(HOST_MARGIN);
+            let margin = plan::margin_of(Some(total), None);
+            let room = avail.saturating_sub(margin);
             // a computer that cannot hold a small mixture's experts beside the system says so; below the margin nothing is left for experts at all
-            let status = if avail < HOST_MARGIN + (2 << 30) { Status::Note } else { Status::Ok };
+            let status = if avail < margin + (2 << 30) { Status::Note } else { Status::Ok };
             v.push(check(
                 "ram",
                 "RAM",
                 status,
-                format!(
-                    "{} available of {}; {} kept for the system: {} for experts held in memory",
-                    a_gib(avail),
-                    a_gib(total),
-                    a_gib(HOST_MARGIN),
-                    a_gib(room)
-                ),
+                format!("{} available of {}; {} kept for the system: {} for experts held in memory", a_gib(avail), a_gib(total), a_gib(margin), a_gib(room)),
                 (status == Status::Note).then_some(MATRIX[5].fix),
             ));
         }
@@ -836,7 +832,7 @@ pub fn bundle(
         "checks": cs.iter().map(|c| serde_json::json!({"id": c.id, "label": c.label, "status": c.status.word(), "found": c.found, "fix": c.fix})).collect::<Vec<_>>(),
         "gpus": gpus,
         "gpu_error": f.gpus.as_ref().err(),
-        "ram": f.ram.map(|(t, a)| serde_json::json!({"total_bytes": t, "available_bytes": a, "host_margin_bytes": HOST_MARGIN})),
+        "ram": f.ram.map(|(t, a)| serde_json::json!({"total_bytes": t, "available_bytes": a, "host_margin_bytes": plan::margin_of(Some(t), None)})),
         "memlock": {"limit_bytes": f.memlock.bytes, "set_by": f.memlock.what},
         "sample_plan": plan,
         "listeners": f.listeners.iter().map(|l| serde_json::json!({"port": l.port, "role": l.role, "held_by": l.held_by})).collect::<Vec<_>>(),
@@ -1098,7 +1094,7 @@ mod tests {
         assert!(b.contains(&format!("the engine keeps {}", a_gib(plan::reserve_of(g.free)))), "{b}");
         assert!(b.contains(&format!("its work takes {}", a_gib(plan::LOSSY_WORK))), "{b}");
         let ram = get(&checks(&f), "ram")[0].found.clone();
-        assert!(ram.contains("56.0 GiB available of 64.0 GiB") && ram.contains("6.0 GiB kept for the system: 50.0 GiB"), "{ram}");
+        assert!(ram.contains("56.0 GiB available of 64.0 GiB") && ram.contains("6.4 GiB kept for the system: 49.6 GiB"), "{ram}");
         assert_eq!(parse_ram("MemTotal:  65536000 kB\nMemFree: 1 kB\nMemAvailable:  32768000 kB\n"), Some((65536000 * 1024, 32768000 * 1024)));
         assert_eq!(parse_ram("MemTotal: 1 kB\n"), None);
     }

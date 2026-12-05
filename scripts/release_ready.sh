@@ -5,8 +5,8 @@
 #
 # It says, of COMMIT: CI's (ci.yml) result on that exact commit, in a push or a run by hand (release.yml refuses a tag whose commit
 # CI has not passed), whether its version files say the version (cargo xtask bump-version --check, COMMIT's own xtask on COMMIT's own files), whether
-# the tag exists already elsewhere, and says whether glyd-gpu VERSION is on PyPI already (release-gpu.yml publishes it on the same tag;
-# the extras pin glyd-gpu==VERSION, and install-check.yml retries until both are there).
+# the tag exists already elsewhere, and says whether glyd VERSION is on PyPI already (release.yml publishes the wheels of the glyd program on the
+# tag; no other package is published: the tag's crates.io step is skipped unless a registry token is configured, and none is).
 # Exit 0: ready to tag.
 set -euo pipefail
 [ $# -ge 1 ] && [ $# -le 2 ] || { sed -n '2,9p' "$0"; exit 2; }
@@ -43,7 +43,7 @@ t=$(gh api "repos/$here/commits/v$py" --jq .sha 2>/dev/null || true)
 if [[ "$t" =~ ^[0-9a-f]{40}$ ]]; then
   [ "$t" = "$sha" ] && echo "  (tag v$py exists already, at this commit)" || no "tag v$py exists already in $here at ${t:0:12}, not at this commit"
 fi
-echo "glyd-gpu $py (the extras' pin; release-gpu.yml publishes it on this tag):"
-if curl -fsS -o /dev/null "https://pypi.org/pypi/glyd-gpu/$py/json" 2>/dev/null; then echo "  on PyPI already"; else echo "  not on PyPI yet: the tag publishes it (its PyPI publisher must name $here release-gpu.yml, environment pypi)"; fi
+echo "glyd $py on PyPI (release.yml publishes the program's wheels on this tag; nothing goes to crates.io unless CARGO_REGISTRY_TOKEN is set, and it is not):"
+if curl -fsS -o /dev/null "https://pypi.org/pypi/glyd/$py/json" 2>/dev/null; then echo "  on PyPI already"; else echo "  not on PyPI yet: the tag publishes it"; fi
 
 if $ready; then echo "READY: tag v$py at $sha"; else echo "not ready to tag v$py"; exit 1; fi

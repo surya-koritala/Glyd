@@ -15,7 +15,8 @@
 //!
 //! What carries it: the four Cargo.toml (and glyd-store's dependency on glyd, and glyd's on glyd-engine), the four glyd entries in Cargo.lock, and
 //! scripts/install.sh and scripts/install.ps1 (the release they install), in every version. In a release (X.Y.Z) also ROADMAP.md and docs/index.html, where they name the current release, and CHANGELOG.md's heading
-//! (`## Unreleased` or `## vX.Y.Z (Unreleased)` becomes `## vX.Y.Z` with the date), with the entries waiting in changelog.d/ (one file per pull request) put under
+//! (`## Unreleased` or `## vX.Y.Z (Unreleased)` becomes `## vX.Y.Z` with the date; where the changelog has neither, the heading is put before the
+//! last release's), with the entries waiting in changelog.d/ (one file per pull request) put under
 //! it, newest first, and their files removed. Formula/glyd.rb is not here: it needs the release's files to exist.
 //!
 //! This is scripts/bump_version.py in Rust (the script through v0.35.0): the files it writes are that script's byte for byte, and the tests hold the outputs
@@ -440,7 +441,7 @@ pub fn bump(root: &Path, want: &Version, date: Date) -> Res<Vec<String>> {
         // `## Unreleased`, `## vX.Y.Z (Unreleased)` or `## vX.Y.Z — DATE`: the release's heading, dated
         let (heading, dated, mut k) = (format!("## v{v} {DASH} {}", date.iso()), format!("## v{v} {DASH} "), 0);
         let old = read(root, CHANGELOG)?;
-        let lines: Vec<&str> = old
+        let mut lines: Vec<&str> = old
             .split('\n')
             .map(|l| {
                 let is = l == "## Unreleased"
@@ -454,6 +455,13 @@ pub fn bump(root: &Path, want: &Version, date: Date) -> Res<Vec<String>> {
                 }
             })
             .collect();
+        // (none: the changelog as the release before left it, its first heading that release's. The new release's heading is put before it: the
+        // entries wait in changelog.d/, and no one has to add `## Unreleased` by hand first)
+        if k == 0 {
+            let at = lines.iter().position(|l| l.starts_with("## ")).unwrap_or(lines.len());
+            lines.splice(at..at, [heading.as_str(), ""]);
+            k = 1;
+        }
         if k != 1 {
             return Err(fail(format!("{CHANGELOG}: {k} headings '## Unreleased' or '## v{v} (Unreleased)', expected 1")));
         }

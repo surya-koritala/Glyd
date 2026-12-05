@@ -756,8 +756,52 @@ impl CachePlan {
     /// the computer's memory (`host` bytes to give) holds the experts and not the host's half besides, with the planner's margin. The one decision: the
     /// server takes it at the load, and `fit` and the ladder say the same of the machine they plan for.
     pub fn copies(&self, host: Option<u64>) -> bool {
-        !self.host_half_fits(host, crate::plan::HOST_MARGIN)
+        !self.host_half_fits(host, crate::plan::host_keep(self.ram))
     }
+}
+
+/// `MemTotal` of a /proc/meminfo's text, in bytes.
+pub fn parse_memtotal(text: &str) -> Option<u64> {
+    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+    line.split_whitespace().nth(1)?.parse::<u64>().ok()?.checked_mul(1024)
+}
+
+/// A control group's memory limit of its file's text (version 2's `memory.max`, version 1's `memory.limit_in_bytes`): the bytes, None for "max" (no
+/// limit) and for text that is no number.
+pub fn parse_group_limit(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok()
+}
+
+/// The memory a process's machine has in all: /proc/meminfo's `MemTotal`, or the control group's limit where one is set below it (`limit`: a
+/// container's `--memory`, a systemd unit's MemoryMax). A server in a container limited to 9 GiB on a host of 61 runs on a machine of 9 GiB: the
+/// limit is what it may ever hold, and the margin kept for the system (`plan::margin_of`) is a share of that. A limit above the host's memory
+/// (version 1 writes one of 2^63 for none) is no limit.
+pub fn total_within(meminfo: &str, limit: Option<u64>) -> Option<u64> {
+    let total = parse_memtotal(meminfo)?;
+    Some(limit.map_or(total, |l| l.min(total)))
+}
+
+/// This process's control group's memory limit, where it has one: version 2's nearest `memory.max` from its own group up (as `host_memory` reads
+/// it), else version 1's.
+fn group_limit() -> Option<u64> {
+    let limit = |p: &std::path::Path| std::fs::read_to_string(p).ok().as_deref().and_then(parse_group_limit);
+    let own =
+        std::fs::read_to_string("/proc/self/cgroup").ok().and_then(|t| t.lines().find_map(|l| l.strip_prefix("0::").map(str::to_string))).unwrap_or_default();
+    let v2 = std::path::Path::new("/sys/fs/cgroup");
+    std::iter::successors(Some(v2.join(own.trim_start_matches('/'))), |d| d.parent().filter(|p| p.starts_with(v2)).map(std::path::Path::to_path_buf))
+        .find_map(|d| limit(&d.join("memory.max")))
+        .or_else(|| limit(std::path::Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes")))
+}
+
+/// The memory this process's machine has in all (`total_within` of the system's own count and its control group's limit). None where the system
+/// does not say, and in a test: a test's machine is the one it states (a described machine's "ram_total_gib", a preset), never the computer the
+/// test runs on, whose memory differs from one to the next (the margin's first tests passed on a Mac, which says nothing, and failed on a Linux runner
+/// of 60.9 GiB, where the margin read came to 6.1 GiB).
+pub fn host_total() -> Option<u64> {
+    if cfg!(test) {
+        return None;
+    }
+    total_within(&crate::os::meminfo()?, group_limit())
 }
 
 /// `MemAvailable` of a /proc/meminfo's text, in bytes.
@@ -802,6 +846,21 @@ pub fn pack_left(bytes: u64) {
 /// (48.4 GiB of the computer's memory needed), packed it, and then refused it with "43.4 GiB free".
 pub fn free_with_own(free: u64, left: u64) -> u64 {
     free.saturating_add(left)
+}
+
+/// What a development build says after a pack (GLYD_ENGINE_VERBOSE): what the pack left of the process's own memory, and the two figures apart: what
+/// the system says is free, and what the plan that follows counts (`counted`: `host_memory` after `pack_left`, the system's figure and what was
+/// left). The line said "free now: 51134 MiB with it" in a container limited to 51,200 MiB, which read as more free than the system gave (50,123).
+pub fn pack_left_words(left: u64, before: Option<u64>, after: Option<u64>, counted: Option<u64>) -> String {
+    let mib = |b: Option<u64>| b.map_or("unknown".to_string(), |b| format!("{} MiB", b >> 20));
+    format!(
+        "packing left {} MiB of this process's own memory ({} before, {} after the heap was given back). The system says {} of the computer's memory are free; the plan that follows counts {}: those and what the pack left, which is this process's to use again",
+        left >> 20,
+        mib(before),
+        mib(after),
+        mib(counted.map(|c| c.saturating_sub(left))),
+        mib(counted)
+    )
 }
 
 /// What a control group has free for a process: its limit less what it holds besides the file cache the kernel gives back when asked (`stat`, its memory.stat: `inactive_file` and `active_file`; version 1 lists these
@@ -4895,6 +4954,25 @@ mod tests {
         assert_eq!((left >> 20, free_with_own(free_after, left)), (6_600, free_before));
         assert_eq!((left_by_packing(after, before), left_by_packing(None, after), left_by_packing(before, None)), (0, 0, 0));
         assert_eq!(free_with_own(free_after, 0), free_after);
+        // (the machine's memory in all is the group's limit where it has one below the host's: fixture text of the record's machine in a container
+        // of 9 GiB, with no limit ("max"), and with version 1's limit of none)
+        let meminfo = "MemTotal:       63906604 kB\nMemFree:         1000000 kB\nMemAvailable:   59860364 kB\n";
+        assert_eq!(parse_memtotal(meminfo), Some(63_906_604 * 1024));
+        assert_eq!((parse_group_limit("9663676416\n"), parse_group_limit("max\n"), parse_group_limit("")), (Some(9 * gib), None, None));
+        assert_eq!(total_within(meminfo, parse_group_limit("9663676416\n")), Some(9 * gib));
+        assert_eq!(total_within(meminfo, parse_group_limit("max\n")), Some(63_906_604 * 1024));
+        assert_eq!(total_within(meminfo, parse_group_limit("9223372036854771712\n")), Some(63_906_604 * 1024));
+        assert_eq!(total_within("MemFree: 1 kB\n", Some(gib)), None);
+        // (the margin by it: 6 GiB in the 9 GiB container, a tenth of the host's 60.9 GiB outside one; and a test's own process says nothing)
+        assert_eq!(crate::plan::margin_of(total_within(meminfo, Some(9 * gib)), None), crate::plan::HOST_MARGIN);
+        assert_eq!(crate::plan::margin_of(total_within(meminfo, None), None), (63_906_604.0 * 1024.0 * 0.1) as u64);
+        assert_eq!((host_total(), crate::plan::host_margin()), (None, crate::plan::HOST_MARGIN));
+        // (what the plan counts is never more than the group may hold: the pack's leftover is part of what the group holds now)
+        assert!(free_with_own(free_after, left) <= limit);
+        // (and the line a development build prints says the system's figure and the plan's apart: the record's linnet pack in 50 GiB)
+        let said = pack_left_words(1011 << 20, Some(47 << 20), Some(1058 << 20), Some(51_134 << 20));
+        assert!(said.contains("packing left 1011 MiB") && said.contains("(47 MiB before, 1058 MiB after"), "{said}");
+        assert!(said.contains("The system says 50123 MiB of the computer's memory are free; the plan that follows counts 51134 MiB"), "{said}");
     }
 
     // ---- the cache against the record: the routing traces of 20 decode generations (benchmarks/moe-skew-2026-10-09/nemotron) ----------------------------------------------------------------------
