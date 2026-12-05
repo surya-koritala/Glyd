@@ -7104,6 +7104,7 @@ fn qwen35(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         gate_act: lin_gate,
         norm_eps: eps,
         state_f32: true,
+        rounding: LinearRounding::Stored,
     };
     let mut dense_inter = None;
     let (mut moe_inter, mut shared_inter) = (0, 0);
@@ -7396,6 +7397,7 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
         gate_act: Act::Sigmoid,
         norm_eps: eps,
         state_f32: true,
+        rounding: LinearRounding::F32,
     };
     let (ne, moe_inter, shared_inter) = (k.usize("num_experts")?, k.usize("moe_intermediate_size")?, k.usize("shared_expert_intermediate_size")?);
     if ne == 0 {
@@ -7612,6 +7614,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         gate_act: lin_gate,
         norm_eps: eps,
         state_f32: true,
+        rounding: LinearRounding::F32,
     };
     let pn = Norm::rms_plus_one(eps);
     // the indexer: all five keys or none
@@ -8480,6 +8483,7 @@ fn glm(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, 
         gate_act: Act::Sigmoid,
         norm_eps: eps,
         state_f32: true,
+        rounding: LinearRounding::F32,
     };
     if types.iter().any(|&t| t) && lin.k_heads == 0 {
         return err(format!("{mt}: linear-attention layers without their heads"));
@@ -9810,6 +9814,7 @@ fn kimi(c: &ModelConfig) -> Result<Described> {
         // (the release gives the delta attention's output norm `config.rms_norm_eps`, as the GPU operation takes it)
         norm_eps: eps,
         state_f32: true,
+        rounding: LinearRounding::F32,
     };
     lk.finish()?;
     let heads = k.usize("num_attention_heads")?;
@@ -10223,6 +10228,7 @@ fn ling(c: &ModelConfig) -> Result<Described> {
         gate_act: Act::Sigmoid,
         norm_eps: eps,
         state_f32: true,
+        rounding: LinearRounding::F32,
     };
     // the latent attention
     let (nope, rd, vd, kvl) = (k.usize("qk_nope_head_dim")?, k.usize("qk_rope_head_dim")?, k.usize("v_head_dim")?, k.usize("kv_lora_rank")?);

@@ -8084,9 +8084,10 @@ mod tests {
             ("sin", 0x5711_5a0d_0c52_44ad),
             ("cos", 0x70c1_6b13_6f7c_373b),
             ("powf", 0x71b8_385c_743f_d916),
-            // (the dense kind's and the Qwen3.5 layout's since 2026-12-04: the reference of their attentions rounds where their readers in bf16 do)
+            // (the dense kind's since 2026-12-04: the reference of its attention rounds where its readers in bf16 do; the Qwen3.5 layout's since
+            // 2026-12-05: so does the reference of its Gated DeltaNet)
             ("dense", 0xe762_52be_e332_9938),
-            ("qwen35", 0x6683_38e2_7650_774f),
+            ("qwen35", 0x32b8_12e6_c2c5_5790),
             // (Gemma 4's since 2026-12-03: the reference takes the embedding's factor in bf16, as the model does)
             ("gemma4", 0xcfee_5ba0_5909_0f81),
         ];
