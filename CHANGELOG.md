@@ -6,6 +6,182 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.36.2 — 2026-12-06
+
+- `glyd fit` says a level's speeds are "measured" only where this model has run at that level on this GPU (`measured: N replies of this model at
+  this level on this GPU`). Once any model had run on a GPU, every other model's speeds there were said to be "measured: the runs on this GPU",
+  before a first run of it. They are a prediction scaled by those runs, and now say so: `predicted, and scaled by what the runs kept on this GPU,
+  any model's, reached against their predictions (...)`. The figures are unchanged.
+- A model packed by an earlier glyd is brought up to date where it lacks what this one keeps. A copy of LFM3-VL that 0.36.1 packed holds the text
+  model alone; this glyd took it as the model's copy and answered text alone from it ("images are off: ... no tensor
+  model.vision_tower.patchifier.weight"), while a fresh cache read images. A kept copy is now checked against the tensors a save made today keeps
+  as they are; where some are missing it is made again from the release's files, once, and the first lines say so: `The packed copy of NAME was
+  made by an earlier glyd and lacks tensors this one keeps (model.vision_tower.patchifier.weight and 42 more): packing it again for this GPU ...`.
+  Where the release's files are no longer all on the computer the copy is used as it is, for text, and the line that says images are off also
+  says what to run: `glyd pull ORG/NAME`, then start again. A copy made by this glyd is never made again for this.
+- With no level named, the line that says which level `run`, `serve` and `prepare` took now says that it is lossy: `No level was named: NAME runs
+  at the kestrel level, which is lossy (about 6.5 bits a weight, not the release's weights bit for bit): the first of its levels that loads on this
+  machine (penguin: ...). Name a level to hold it: MODEL:kestrel`. The rule is unchanged: no level named is the first level that loads, taken
+  without a question; a level you name is that level or a refusal.
+- `glyd fit MODEL` no longer says the opposite. With no level named its ladder started at penguin and printed the lower level as a step that
+  "asks first" and that a run with no terminal refuses without `--yes`; `run` never asked. The ladder now starts at the level `fit` chose, the one
+  `run` takes, and `fit` prints the same `No level was named` line. The guide's pages on levels and the first run said an untagged `run` uses
+  penguin and asks before a lower level; they now say what the commands do. `glyd help run` no longer calls penguin "the default".
+- `glyd run MODEL --prompt "..."` answers on a model that thinks by default. Such a model (Granite 4.2 3B's template opens the thinking unless told
+  not to) could think through the whole reply, and the command ended with "The model was still thinking when it ran out of room" and status 1. A
+  prompt answered once now gives the thinking at most half of the reply's room (the reply is 2,048 tokens at most, or what the context has left):
+  there the thinking is closed for the model, as the server's `--reasoning-budget` closes it, and the answer follows; a line says so. `run` reads
+  `--reasoning-budget N` (that many tokens; 0: none; -1: no bound, as before) and `--max-tokens N` (the reply's most tokens), which it took and
+  did not read. `--no-think` is as it was. The same bounds go with a prompt answered once through the service. A model whose thinking marks are
+  not tokens of their own is not bounded, as on the server.
+- A flag that no command reads is refused, on every command, before anything is read, downloaded or started: `glyd serve MODEL --exact-reply`
+  says "serve: --exact-reply is not a flag of glyd's, and nothing was started. Did you mean --exact-replies? glyd help serve lists this command's
+  flags" and exits 1. Until now such a flag was dropped without a word: a slip of the hand, or a flag of a later release given to an older one,
+  started a server without what the flag asked for. `--max_tokens` is answered with `--max-tokens`. A flag that another command reads is still
+  taken by every command (only `--json` and `--machine` are refused on a command that does not take them).
+- A long prompt is read faster on models with a mixture of experts, with every reply as it was. On an RTX 4080 SUPER a 6,000-token prompt's
+  first token comes at 0.160 s where it came at 0.202 s on Granite Swash 3B (37,500 prompt tokens a second for 29,700; at kestrel 0.145 s for
+  0.171 s), and at 0.527 s for 0.580 s on Mellum 2.1 12B at kestrel; a 2,000-token prompt's at 51 ms for 67 ms on Swash and at 166 ms for 184 ms
+  on Mellum. Short prompts, decoding, 16 users at once and dense models are as they were.
+  - The experts' two products of a prompt now run on a tiled kernel where an expert has many of the prompt's tokens (from 96 pairs of token
+    and expert an expert for the first product, 64 for the second): 128 pairs of an expert a block, a weight unpacked once for them. It adds
+    every sum in the order the kernel for a few tokens does, so a token has the same bits by either, at every level: no stored reference or
+    pin moved, and `glyd-engine moecheck --kernels` holds the two to the same bits (the GPU job runs it on small random models at the four
+    levels; on Granite Swash 3B at penguin and kestrel and Mellum 2.1 12B at kestrel, 2,352 products and 7.8 billion values, none differs).
+  - On GeForce Ada (RTX 40 series) alone, where it was measured; other GPUs, and AMD's, run the experts as before. A model whose layers have
+    few experts of few rows (their products split over blocks today) keeps the kernel it had.
+  - Still behind: Swash reads a 6,000-token prompt 1.4 times slower than vLLM's bf16 (1.75 times before).
+    `benchmarks/gpu/rtx4080s-experts-prompt-kernel-2026-12-06` has every figure, the crossover, and what was tried and was no faster.
+- A long prompt is read faster on models with sliding-window layers, and on those whose attention has sinks. On an RTX 4080 SUPER a 6,000-token
+  prompt's first token comes at 0.20 s where it came at 0.41 s on Granite Swash 3B (29,700 prompt tokens a second for 14,500; at kestrel 0.17 s
+  for 0.38 s), and at 0.58 s for 0.65 s on Mellum 2.1 12B at kestrel; a 2,000-token prompt's at 67 ms for 82 ms on Swash. Short prompts,
+  decoding, 16 users at once and dense models are as they were, and so is every reply.
+  - The host tier of KV pages copied a prompt's own blocks to the computer's memory between its passes a ring's 8 KiB at a time, with the GPU
+    idle: about 50 ms before each pass after the first on a model with sliding-window layers. The blocks of a pass are now copied together,
+    out of the GPU's memory before the pass and into their place beside it. The first such copy of a server makes 64 MiB of page-locked memory.
+  - An attention with sinks ran a prompt's rows one dot product at a time; with heads of 64 or 128 it now runs them on the tensor cores, as the
+    other attentions do.
+  - Not changed: the experts' own products, which are most of what is left (Swash still reads a long prompt 1.75 times slower than vLLM's
+    bf16). `benchmarks/gpu/rtx4080s-long-prompts-2026-12-06` has every figure, where the time went, and the kernel that part needs.
+- `--exact-replies` (on `serve` and `service`, with `GLYD_EXACT_REPLIES` and `exact_replies` in the config file, in `[global]` or a
+  model's section; on `run` the flag alone, as `--host-margin` is read there; off by default): a
+  request's reply is the same bits, tokens and log-probabilities, whether it runs alone, beside other requests, arrives while others
+  decode, is asked a second time, or is a conversation's next turn going on from what the server kept. Requests are still batched and
+  kept prompts still gone on from, which `GLYD_ENGINE_BATCH_PREFILL=0` gives up. A row is computed by what it is and not by the pass's
+  rows (a row that decodes by the step product, a prompt's row by one tile of the prompt kernel a launch), and the cache is gone on from
+  where it holds prompts alone (docs/serve-api.md, "Exact replies"). The mode is in the replies' `system_fingerprint` and in
+  `/v1/glyd/info` (`defaults.exact_replies`, `info_version` 13). A server without the flag runs as it did.
+  - Held for a model on one GPU whose layers are dense attention over every key and gated MLPs (the plain dense family), at every
+    level. Refused at the start, in words, for a model with experts, recurrent layers, latent or compressed attention, a sliding window,
+    images, a draft model, more than one GPU, layers in the computer's memory or 12-bit KV pages; and on a GPU whose kernels do not
+    pass the dozen passes the server compares at its start.
+  - On an RTX 4080 SUPER, Granite 4.2 3B at penguin, prompts of 10 to 6,000 tokens, greedy and drawn at temperature 0.8 with a seed:
+    3,328 replies on 15 new servers (16 at once, arriving 20 and 150 ms apart, arriving while others decode, asked two and three times,
+    a next turn after its first) were the reply alone, tokens and every listed log-probability, 3,328 of 3,328; the default gives 5 to 7
+    of 16. The same at kestrel: 1,024 of 1,024. A second ask found 22,452 of 22,483 prompt tokens in the cache. Granite Swash 3B
+    (experts) is refused at its start, in words (benchmarks/gpu/rtx4080s-exact-replies-2026-12-06).
+  - What it costs there: decoding nothing (one user 125.9 tokens a second with and without); a 6,000-token prompt's first token 0.57 to
+    0.73 s; at 16 users 2% of the tokens a second (1,560 to 1,528) and a first token 95 to 133 ms (median) and 137 to 203 ms (95th
+    percentile); a conversation's next turn reads the last reply again.
+  - `glyd-engine roundcheck CASE --exact` and `usercheck CASE --exact` hold it on every pull request, on random models at each level.
+- `glyd-engine usercheck --ref` (development builds, and the M2 gate's `logits-vs-ref` step) holds a release at the lossless level to a
+  bound in the size of its own logits. Its bound was the layer kinds' (KL mean 1e-4, largest 2.5e-4), set on the random test models, whose
+  logits are small. A release's largest logits are 8 to 32, where a bf16 is 1/16 or 1/8 from the next: a row of float32 logits written in
+  bf16 and nothing else is KL 8e-5 to 3.3e-4 from itself in the mean and 1.1e-3 at a row, so a faultless engine failed it. The check now
+  prints that grid floor of the reference's rows and holds the rows to the kinds' bound or, where it is wider, to 8 times the floor in the
+  mean and 100 times at the largest row. The random models keep the kinds' bound (a test holds every fixture to it).
+  - On an RTX 4080 SUPER, granite-4.2-3b at penguin against the model in transformers 5.18.0 in float32 on the same token ids (128 rows
+    of tokens by a rule, 256 of a text): Glyd 4.3e-4 and 8.7e-4 in KL, transformers in bf16 4.9e-4 to 5.6e-4 and 9.2e-4 to 9.8e-4. Glyd is
+    as near float32 as transformers' own bf16 runs. The CPU reference of the layer kinds in f32 is transformers in float32 to KL 1.6e-11.
+  - The guide says what lossless means (Choosing a level): every weight the release's, bit for bit; bf16 arithmetic and bf16 logits, which
+    no two bf16 readers make the same to the bit. "Answers exactly as before" is gone from its first page.
+  - The check draws its prompts from the model's own vocabulary. On a release whose vocabulary is not a multiple of 64 (Aion 1.0's 200,029)
+    it drew them from the engine's padded width: `usercheck --ref-from FILE` was refused there ("its 16 prompts are not this run's 16"), and a
+    prompt could hold an entry that is no token.
+  - Open: LFM3-1.7B at penguin is 6.4 to 30 floors from the reference in the mean and about 200 at its worst row, past the new bound too;
+    every layer passes the layer check, the block's post-norm on decode steps nearest its bound (1.98e-2 of 2e-2). No bf16 reader of that
+    release was run beside it. Aion-1.0-Instruct-2.3B is 3.3 floors in the mean and 54 at its worst row.
+  - Record: `benchmarks/gpu/rtx4080s-lossless-bound-2026-12-06`.
+- Prompts that arrive together are read together. A server read a prompt of more than 64 tokens in a pass of its own, so the first tokens of 16
+  requests sent at once came one pass apart; such prompts now share passes of up to 512 prompt tokens, the oldest first. On an RTX 4080 SUPER
+  with 16 prompts of 100 tokens at once, the slowest first tokens (95th percentile) come at 147 ms where they came at 218 ms on Granite 4.2 3B, and
+  at 82 ms where they came at 200 ms on Granite Swash 3B, the median at 95 for 115 ms and 59 for 107 ms, and all users' tokens a second are 3% and
+  7% more. One request at a time is as it was: the same reply, the same speed, the same time to the first token of a 6,000-token prompt.
+  - What it costs: with 4 prompts at once on Granite the median first token is 40 ms where it was 34 (the four now come together; the slowest
+    at 46 ms where it was 54), and a user whose reply is being written while 8 prompts arrive waits up to 42 ms for one token where the wait was
+    15 ms. `benchmarks/gpu/rtx4080s-prompts-together-2026-12-05` has every figure and the bounds that were tried.
+  - Not changed: `GLYD_ENGINE_BATCH_PREFILL=0` (every reply the reply alone, bit for bit) still reads prompts one a pass, and so does a model
+    whose sequences the server does not run in one pass.
+- Granite Vision reads images. Its vision tower and projectors were left by name and the model answered text alone; an image part of a request
+  is now read (asked here on the OpenAI chat API alone), one image or several, in the first turn or a later one.
+  - An image is read as the release's processor reads it: a base tile and a grid of tiles of 384 pixels, so a large or a long picture keeps its
+    detail. An image is up to 1,704 tokens of the prompt; `--image-pixels` does not apply to this model.
+  - A message with an image reaches the model's chat template as a list of parts, as the release's processor gives it one. A message given as
+    a plain string is written as transformers writes it, which for this template is after eight spaces: vLLM writes it without them, so the two
+    are different prompts by a token.
+  - `glyd fit` no longer counts a vision tower's tensors as weights on the GPU for this model and LFM3-VL: they are read for each image and
+    held between images by no GPU.
+  - On an RTX 4080 SUPER the release of 2026-10-14 answers image requests at penguin and at kestrel. With the repetition penalty off, its
+    tokens at penguin are vLLM 0.30.0's on the same images and prompts, whose token ids are the same: the whole answer on six of seven
+    prompts and 82 of 96 tokens on the seventh (two images). The pixel tensor is transformers' processor's to the bit for six images.
+    Record: `benchmarks/gpu/vision-granite-2026-12-05`.
+  - Not done: images where the model is split across GPUs (it is then served for text), and video.
+- LFM3-VL reads images. Its vision tower and projector were left by name and the model answered text alone; they are now described, computed by a
+  CPU reference and run on the GPU, and an image part of a request is read as for the engine's first tower (asked here on the OpenAI chat API alone).
+  - The tower is described as stages (`TowerDesc`): how an image is cut into patches, the patch stage (a product and an RMS norm), layers of a
+    gated depthwise convolution over the grid of patches or of attention under a 2-D axial rotary, each with a gated MLP, the projector (a
+    LayerNorm, a block of patches as one row, two products with a GELU between) and the splice of its rows into the text at their places in the
+    sequence. The description is lowered to steps the executor runs (`tower::lower`, `kernels/tower.cu`); a tower the kernels do not take is
+    refused in words and the model is served for text.
+  - The image processor's settings are read from `processor_config.json` where a release has no `preprocessor_config.json`, and an image part is
+    written into the prompt as the model's own template writes one.
+  - A save of the model keeps the tower's tensors as they are; a lossy level is lossy in the text model alone.
+  - `glyd-engine towercheck MODEL IMAGE...` (development) holds each stage to the reference on the engine's own input.
+  - On an RTX 4080 SUPER the release of 2026-10-19 answers image requests at penguin and at kestrel. With the repetition penalty off in both
+    engines its tokens at penguin are llama.cpp's on the same image and prompt for 160 of 160 and 138 of 160 tokens (a prompt of text alone:
+    160 of 160), and for a whole answer of 104 tokens on a larger picture; the prompts' token ids are the same, and the pixel tensor is
+    transformers' processor's to the bit for four images. Record: `benchmarks/gpu/vision-lfm3-vl-2026-12-05`.
+  - Not done: video, and a default of `--image-pixels` that is lower than the release's processor's own top bound, which makes an image over
+    1,048,576 pixels fewer tokens than another engine reads it as.
+- `fit` counts a mixture of experts' own time in a step, and says a wider range for one. With every expert on the GPU a step's time had no term
+  for a layer of experts (its router, the choice, each chosen expert's products), and no calibration record is of a mixture of experts: Granite
+  Swash 3B ran 21 to 27% under what `fit` said at every level on an RTX 4080 SUPER (452 tokens a second said at penguin, 344 made), Mellum 2.1 12B
+  5 to 8% under. A layer of experts now adds 16 microseconds to a step, and such a plan's range is at least -11% to +8% of its speed, with the reason
+  in the `speeds:` line.
+  - The 16 microseconds are not a fit of one model and not a law. The two releases' own figures differ: 17 to 18 a layer closes Swash's lossy
+    levels and 25 its penguin, about 7 closes Mellum's; a time a layer, a time a chosen expert and a share of the experts' bytes were each tried and
+    none holds both. With 16, the fourteen runs measured (2026-12-05, `plancheck`, one user, 8,192 tokens of context, the median of 3; Swash at four
+    levels, Mellum at kestrel, linnet and wren, each at about 1,000 and 6,800 prompt tokens) are predicted from 7.1% slow (Mellum at wren) to 11.3%
+    fast (Swash at penguin, 6,798 tokens); the ten at lossy levels are within 7.9%. The range is those runs', outward. A third release was not run.
+  - On the card, with no run of either model observed, `fit` now says Swash 376 tokens a second at penguin (335 to 414), 455 at kestrel (405 to
+    501), 478 at linnet (426 to 526) and 503 at wren (448 to 554), where 344, 451, 467 and 486 were made at 984 prompt tokens; Mellum 242 at
+    kestrel (216 to 266), 267 at linnet (238 to 294) and 298 at wren (265 to 328), where 258, 286 and 321 were made at 932.
+  - Not changed: a dense model's speeds and bands (no record moved); a plan with experts in the computer's memory, whose time a layer of experts is
+    its own figure (Nemotron 3.5 Bolt's record, 60 predicted and 24 to 40 made, is of that path, with experts copied as they are read, which `fit`
+    does not price); the prompt rate, which `fit` said 35 to 53% too fast for Mellum (13,527 tokens a second, 8,830 to 10,022 made), and for
+    Swash within 7% at its lossy levels and 13% too fast at penguin at 984 tokens, 74 to 91% too fast at 6,798.
+- A release whose vocabulary is not a multiple of 64 loads on every family's layers, not the Qwen3.5 layout alone. The library packs a
+  matrix whose rows are a multiple of 64; an embedding of other rows was held as saved, which no operation reads, and the model stopped as it
+  started: "the embedding is not packed". Every lowering now pads the embedding and the head with zero rows to the next 64, the logits are that
+  wide, and the entries past the vocabulary are masked, so none is ever a token: the plain dense layers (Aion 1.0's 200,029, Granite Docling's
+  133,800, Domyn Edge's 115,272, Granite Speech's 100,353) and each other family's, whose releases today all have vocabularies that pack. The
+  Qwen3.5 layout with experts (MiniCPM-V 4.7 35B's 248,144) was already padded with the dense layout: its lowering is the same one, now held by
+  a test with experts, tied and with a head of its own. A head that already masks entries up to its last keeps them masked; one whose
+  masked entries end before such a vocabulary's last is refused in words (no release has one).
+  - On an RTX 4080 SUPER: Aion-1.0-Instruct-2.3B (2026-11-18; a tied head) stopped at "the embedding is not packed" before, and now serves at
+    penguin, kestrel, linnet and wren at 8,192 tokens of context (186, 277, 311 and 356 tokens a second on short prompts), two fresh starts the same
+    token for token and log-probability for log-probability on eight prompts' first eight tokens (a third session, whose long prompt was already
+    in the cache, made the same tokens with other log-probabilities on that prompt, as the Granite Swash record found), its three short chats ended at the turn's end, no token past its
+    vocabulary listed; the layer check on its own tensors along 800 real tokens passes (attention 1.08e-2 of 2e-2, the head 3.0e-3 of 1e-2).
+    granite-docling-v2-500m (2026-07-24) stopped the same way and now serves at penguin. Small random models with 34 rows cut off their vocabulary
+    stopped the same way and now serve and pass the layer check: the dense layers with a head of its own, GLM-5.3-Flash and Kimi-K3; Nemotron-H's
+    passes the layer check (it has no tokenizer to serve with); the Qwen3.5 layout's with experts served before and after and passes it.
+  - Not run on a GPU: the other families' lowerings with such a vocabulary (held by a test that lowers every fixture's config with one), a release
+    with experts and such a vocabulary (MiniCPM-V 4.7 35B does not fit the card), a head of its own on a release (Granite Speech 5.0's is published
+    in a form the downloader refuses).
+  - Found and not changed: Aion-1.0-Instruct-2.3B with `--users 1 --ctx 4096` is refused at its start in other words ("their pools hold 256 blocks
+    of 16 tokens of a group whose one sequence takes 257"); at 8,192 tokens and at the defaults it loads.
+
 ## v0.36.1 — 2026-12-05
 
 - The layer check's CPU reference of the Qwen3.5 layout's Gated DeltaNet rounds where the layout's readers in bf16 round. Nothing served
