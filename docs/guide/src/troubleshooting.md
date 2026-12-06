@@ -14,7 +14,7 @@ addresses and your home folder are taken out of it (`~`); `--no-logs` leaves the
 | Code | Meaning |
 | :--- | :--- |
 | 0 | Done. For `supports` and `preflight`: the engine runs it. |
-| 1 | Something went wrong, or a wrong flag, or the Hub did not answer. The message says what and what to do. |
+| 1 | Something went wrong, or a wrong flag, or the Hub did not answer. The message says what and what to do. A flag that no command reads is refused before anything starts, with the nearest flag there is: `--exact-reply is not a flag of glyd's, and nothing was started. Did you mean --exact-replies?` |
 | 3 | The engine cannot run this model on this computer: the model's kind, the GPU, the driver, or not enough memory. The reason is on stderr. A program that started the engine can then run the model another way. |
 
 ## By doctor line

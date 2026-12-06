@@ -2205,15 +2205,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
 /// thinking, and for one whose closing mark does not begin and end with a token of its own (an added token), since a mark written in the vocabulary's ordinary
 /// pieces is split otherwise by what stands beside it and cannot be told by its tokens. Such a model takes a budget and is not held to it.
 fn thinking_marks(sh: &Shared) -> Option<&(Vec<u32>, Vec<u32>)> {
-    sh.rt
-        .thinking_marks
-        .get_or_init(|| {
-            let (open, close) = sh.chat.as_ref()?.row().reasoning.clone()?;
-            let ids = |t: &str| sh.tok.encode_with(t, false).ok().filter(|i| !i.is_empty());
-            let (open, close, own) = (ids(&open)?, ids(&close)?, sh.tok.added_ids());
-            (own.contains(close.first()?) && own.contains(close.last()?) && own.contains(open.last()?)).then_some((open, close))
-        })
-        .as_ref()
+    sh.rt.thinking_marks.get_or_init(|| crate::conv::thinking_ids(sh.chat.as_ref()?.row(), &sh.tok)).as_ref()
 }
 
 /// What the scheduler follows of a chat reply's thinking (`sched::Thinking`): the marks' tokens, whether the prompt ends inside the thinking, the request's budget, and

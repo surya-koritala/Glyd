@@ -78,13 +78,20 @@ fn the_help_the_man_page_and_the_flag_refusals_are_made_from_the_command_table()
     let o = run(&g, &["run", "gemma4", "--json"], &d, &[]);
     assert_eq!(o.status.code(), Some(1));
     assert!(
-        text(&o.stderr).contains("--json is not a flag of this command") && text(&o.stderr).contains("ls, ps, service, fit, doctor"),
+        text(&o.stderr).contains("--json is not a flag of this command") && text(&o.stderr).contains("ls, ps, service, config, fit, doctor"),
         "{}",
         text(&o.stderr)
     );
     let o = run(&g, &["ls", "--machine", "h100"], &d, &[]);
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o.stderr).contains("fit, doctor, bench"), "{}", text(&o.stderr));
+    // a flag that nothing reads is refused by every command before anything starts, with the nearest flag: exit 1, as the guide's table of exit codes says
+    for c in ["run", "serve", "service", "fit", "prepare", "pull", "ls", "doctor"] {
+        let o = run(&g, &[c, "gemma4", "--exact-reply"], &d, &[]);
+        assert_eq!(o.status.code(), Some(1), "{c}");
+        let said = format!("glyd: {c}: --exact-reply is not a flag of glyd's, and nothing was started. Did you mean --exact-replies? glyd help {c} lists this command's flags\n");
+        assert_eq!((text(&o.stderr), text(&o.stdout)), (said, String::new()), "{c}");
+    }
     // and `ls --json` is JSON
     let o = run(&g, &["ls", "--json"], &d, &[]);
     assert!(text(&o.stdout).starts_with("{\"models\":["), "{}", text(&o.stdout));

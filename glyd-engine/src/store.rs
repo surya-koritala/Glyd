@@ -280,22 +280,83 @@ fn cannot(e: impl std::fmt::Display) -> Refusal {
 
 /// `source` packed for this GPU into the cache (once; a run that stops leaves nothing half made), with a bar by the bytes written. `expect`: about what it comes to.
 /// `config`: its config.json, parsed once (the run's).
+///
+/// A copy that is there and lacks tensors a save made now keeps (`lacking`: an earlier glyd's, of a model whose vision tower it did not read) is made again from
+/// the release's files, once, the reason said.
 pub fn pack(source: &Source, model: &str, config: &crate::runtime::config::ModelConfig, layout: Layout, expect: u64, ui: &RefCell<Ui>) -> Done<PathBuf> {
-    let root = packed_root();
+    pack_in(&packed_root(), source, model, config, layout, expect, ui)
+}
+
+/// The tensors the copy of `source` at `layout` in the cache `root` lacks that a save made now would keep as they are (`pack::lacks`), by name. None where
+/// there is no copy, where it holds them all, and where it cannot be told: the release's files are not all on this computer, so no save could be made of them now.
+pub fn lacking_in(root: &Path, source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Vec<String> {
+    let dir = root.join(packed_name(source, layout));
+    if !dir.join("glyd.json").exists() {
+        return Vec::new();
+    }
+    crate::pack::lacks(source, Some(config), &dir, layout).unwrap_or_default()
+}
+
+/// `lacking_in` the engine's cache.
+pub fn lacking(source: &Source, config: &crate::runtime::config::ModelConfig, layout: Layout) -> Vec<String> {
+    lacking_in(&packed_root(), source, config, layout)
+}
+
+/// The line that says a copy is made again for what it lacks: how many tensors, and the first by name.
+fn lacking_words(name: &str, lacking: &[String], layout: Layout, dir: &Path) -> String {
+    let more = match lacking.len() - 1 {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!(
+        "The packed copy of {name} was made by an earlier glyd and lacks tensors this one keeps ({}{more}): packing it again for this GPU ({}) from the release's files, once: {}",
+        lacking[0],
+        layout.name(),
+        dir.display()
+    )
+}
+
+/// What `images are off` adds where a model's tower is not in the copy the run read, `dir`, a copy of the cache: the copy could not be brought up to date
+/// (`pack` makes it again where the release's files are here), and what to run so that it is.
+pub fn text_alone_hint(dir: &Path) -> Option<String> {
+    text_alone_hint_in(&packed_root(), dir)
+}
+
+fn text_alone_hint_in(root: &Path, dir: &Path) -> Option<String> {
+    let name = dir.strip_prefix(root).ok()?.to_str()?;
+    // (the copy's name: ORG--NAME-REVISION-LAYOUT, `packed_name`)
+    let mut parts = name.rsplitn(3, '-');
+    let (_, rev, base) = (parts.next()?, parts.next()?, parts.next()?);
+    let repo = (rev.len() == 8 && rev.bytes().all(|b| b.is_ascii_hexdigit())).then(|| base.replacen("--", "/", 1))?;
+    Some(format!(
+        "this packed copy ({}) holds the text model alone, and the release's files it is made again from are not all on this computer. Run: glyd pull {repo}   then start again: the copy is made again with the tower, once",
+        dir.display()
+    ))
+}
+
+fn pack_in(
+    root: &Path,
+    source: &Source,
+    model: &str,
+    config: &crate::runtime::config::ModelConfig,
+    layout: Layout,
+    expect: u64,
+    ui: &RefCell<Ui>,
+) -> Done<PathBuf> {
     let io = |r: std::io::Result<()>| {
         r.map_err(|e| Refusal::unsupported(format!("{}: {e}", root.display()), "Check that the folder can be written, or set GLYD_CACHE to another"))
     };
-    io(std::fs::create_dir_all(&root))?;
-    let dir = packed_dir(source, layout);
+    io(std::fs::create_dir_all(root))?;
+    let dir = root.join(packed_name(source, layout));
     // (a packed copy of a format this glyd does not read is made again, once; a level's is a glyd-v7 directory, which a rename puts in its place whole: penguin's too, the
     // executor's, where the 12-bit layout and the compact one are glyd-v4 saves with the embedding beside them)
     // (and penguin of a row that saves no glyd-v7 one, the described layers': the tiered layout's glyd-v4 save, `saved`)
     let v7 = !matches!(layout, Layout::Twelve | Layout::Compact);
     let have = |d: &Path| if v7 { saved(d, layout) } else { is_packed(d) };
-    if have(&dir) {
+    if have(&dir) && lacking_in(root, source, config, layout).is_empty() {
         return Ok(dir);
     }
-    if let Some(free) = hub::disk_free(&root) {
+    if let Some(free) = hub::disk_free(root) {
         if free < expect + (1 << 30) {
             return Err(Refusal::unsupported(
                 format!("the disk holding {} has {} left, and the packed model takes {}", root.display(), gb(free), gb(expect)),
@@ -306,12 +367,15 @@ pub fn pack(source: &Source, model: &str, config: &crate::runtime::config::Model
     // one process makes it at a time
     let lock = std::fs::File::create(root.join(".lock")).map_err(cannot)?;
     lock.lock().map_err(cannot)?;
-    if have(&dir) {
+    let lacking = if have(&dir) { lacking_in(root, source, config, layout) } else { Vec::new() };
+    if have(&dir) && lacking.is_empty() {
         return Ok(dir);
     }
     let old = dir.join("glyd.json").exists();
     let name = model.rsplit('/').next().unwrap_or(model);
-    if old {
+    if !lacking.is_empty() {
+        ui.borrow_mut().line(&lacking_words(name, &lacking, layout, &dir));
+    } else if old {
         ui.borrow_mut().line(&format!(
             "The packed copy of {name} is of a format this glyd does not read (the earlier dense engine's, or glyd 0.27's): packing it again for this GPU ({}), once: {}",
             layout.name(),
@@ -320,7 +384,7 @@ pub fn pack(source: &Source, model: &str, config: &crate::runtime::config::Model
     } else {
         ui.borrow_mut().line(&format!("Packing {name} for this GPU ({}), once: {}", layout.name(), dir.display()));
     }
-    remove_stale(&root, ".packing-");
+    remove_stale(root, ".packing-");
     let tmp = root.join(format!(".packing-{}", std::process::id()));
     let t0 = std::time::Instant::now();
     let mut bar = Bar::new(&format!("Packing {name}"), expect);
@@ -370,6 +434,62 @@ pub fn same_filesystem(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A copy an earlier glyd packed of a model whose vision tower it did not read is not reused as it is: it lacks the tower's tensors, which a save
+    /// made now keeps, and the model then answered text alone from it ("images are off: no tensor model.vision_tower.patchifier.weight") while a fresh
+    /// cache read images. It is made again from the release's files, once, and the copy made is not made again. Where the release's files are gone the
+    /// copy stays, and what to run is said.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_copy_that_lacks_what_this_glyd_keeps_is_made_again_once() {
+        use glyd_gpu::safetensors::Checkpoint;
+        let root = std::env::temp_dir().join(format!("glyd-store-lacking-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, cache) = (root.join("org").join("lfm3-vl"), root.join("cache"));
+        crate::logits::random_model("lfm3-vl", &src).unwrap();
+        let config = crate::runtime::config::ModelConfig::load(&src).unwrap();
+        let source = Source::find(src.to_str().unwrap()).unwrap();
+        let layout = Layout::Tiered;
+        let dir = cache.join(packed_name(&source, layout));
+        let ui = RefCell::new(Ui::silent());
+        let tower = "model.vision_tower.patchifier.weight";
+        // the earlier glyd's copy: the text model alone, a whole save at the level, which the cache took as the model's
+        assert_eq!(crate::pack::run_as_an_earlier(&source, &config, &dir, layout).unwrap(), 43);
+        assert!(saved(&dir, layout) && Checkpoint::open(&dir).unwrap().get(tower).is_none());
+        let lacking = lacking_in(&cache, &source, &config, layout);
+        assert!(lacking.len() == 43 && lacking[0] == tower, "{lacking:?}");
+        assert_eq!(
+            lacking_words("lfm3-vl", &lacking, layout, Path::new("/c/x")),
+            "The packed copy of lfm3-vl was made by an earlier glyd and lacks tensors this one keeps (model.vision_tower.patchifier.weight and 42 more): packing it \
+             again for this GPU (mma) from the release's files, once: /c/x"
+        );
+        // it is made again, with the tower; the old copy's files are gone with it
+        std::fs::write(dir.join("left-by-the-old-copy"), "x").unwrap();
+        assert_eq!(pack_in(&cache, &source, "org/lfm3-vl", &config, layout, 0, &ui).ok(), Some(dir.clone()));
+        assert!(saved(&dir, layout) && Checkpoint::open(&dir).unwrap().get(tower).is_some() && !dir.join("left-by-the-old-copy").exists());
+        assert!(lacking_in(&cache, &source, &config, layout).is_empty());
+        // and once: the copy made now is kept as it is
+        std::fs::write(dir.join("kept"), "x").unwrap();
+        assert_eq!(pack_in(&cache, &source, "org/lfm3-vl", &config, layout, 0, &ui).ok(), Some(dir.clone()));
+        assert!(dir.join("kept").exists());
+        // the release's files gone (the Hub cache pruned): the earlier copy cannot be made again, and stays, for text
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::pack::run_as_an_earlier(&source, &config, &dir, layout).unwrap();
+        std::fs::write(dir.join("kept"), "x").unwrap();
+        for f in std::fs::read_dir(&src).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|x| x == "safetensors")) {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+        assert!(lacking_in(&cache, &source, &config, layout).is_empty());
+        assert_eq!(pack_in(&cache, &source, "org/lfm3-vl", &config, layout, 0, &ui).ok(), Some(dir.clone()));
+        assert!(dir.join("kept").exists() && Checkpoint::open(&dir).unwrap().get(tower).is_none());
+        // what the run then says beside "images are off": the command that brings the copy up to date, for a copy of the cache made of a Hub release
+        let hub = cache.join("LiquidAI--LFM3-VL-1.6B-0123abcd-mma");
+        let hint = text_alone_hint_in(&cache, &hub).unwrap();
+        assert!(hint.contains("holds the text model alone") && hint.contains("Run: glyd pull LiquidAI/LFM3-VL-1.6B   then start again"), "{hint}");
+        // (a directory of the user's own, and a copy of one, have no release to pull)
+        assert_eq!((text_alone_hint_in(&cache, &src), text_alone_hint_in(&cache, &dir)), (None, None));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn checkpoints_that_are_not_bf16_are_refused() {

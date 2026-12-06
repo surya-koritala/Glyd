@@ -216,13 +216,20 @@ impl Device {
         self.stream.unwrap_or(self.bandwidth * STREAM_OF_SPEC) * GB
     }
 
+    /// (The runs observed on it are every model's: a prediction scaled by them is still a prediction, and is said so. "measured" is said of a level's
+    /// speeds only where this model has run at this level on this GPU: `planned`, from `observed_for`. It was said here, of a model that had never run.)
     /// What its predictions stand on, in words: the runs observed on it, else its class's records (a fitted point) with the error of each against the figures
     /// fitted without it, else the other classes' with the error a class with no records had (leave-one-class-out), else the defaults.
     pub fn basis(&self) -> String {
         let pct = |b: [f64; 3]| format!("{:+.0}% to {:+.0}%", (1.0 / b[2] - 1.0) * 100.0, (1.0 / b[0] - 1.0) * 100.0);
         let class = class_of(self.cc);
         match (self.observed, self.prior.source) {
-            (Some(b), _) => format!("measured: the runs on this GPU (p10-p90 of their error {})", pct(b)),
+            (Some(b), _) => {
+                format!(
+                    "predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error {})",
+                    pct(b)
+                )
+            }
             (None, Source::Own) => {
                 format!("class prior: {class}'s {} records (error of one predicted from the others: {})", self.prior.records, pct(self.prior.band))
             }
@@ -2561,6 +2568,22 @@ impl Ladder {
     }
 }
 
+/// What `run`, `serve`, `prepare` and `fit` say where no level was named and the level taken is a lossy one: which level, that it is lossy and by how
+/// much, why (`above`: each level above it and why it does not load here, where the planner said), and how to hold a level. The level is taken without a
+/// question, so the line is what tells a first run that its weights are not the release's. None at the lossless level, which is what no tag asks for.
+pub fn unnamed_words(name: &str, model: &str, level: &str, above: &[String]) -> Option<String> {
+    let l = crate::levels::by_name(level).filter(|l| !l.lossless)?;
+    let bits = match l.bits.strip_suffix(" on experts") {
+        Some(b) => format!("its experts at {b} bits"),
+        None => format!("about {} bits a weight", l.bits),
+    };
+    let why = if above.is_empty() { String::new() } else { format!(" ({})", above.join("; ")) };
+    Some(format!(
+        "No level was named: {name} runs at the {level} level, which is lossy ({bits}, not the release's weights bit for bit): the first of its levels that \
+         loads on this machine{why}. Name a level to hold it: {model}:{level}"
+    ))
+}
+
 /// The ladder of MODEL from `asked` at `want_ctx` tokens of context: each level from the one asked for down, asked of the loader's own sizing (`size`: the plan it
 /// loads, or the refusal it gives), the first that loads, and the steps that took it there: the context it had to shorten, the experts it keeps in the computer's
 /// memory and the dense layers it keeps there (each priced by itself, from the planner's model), the lower level. `confirm` marks the steps taken only when asked.
@@ -3399,16 +3422,8 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     // (what this model's own runs here reached at a level, where it ran before: its options' speeds and bands)
     let mut ran: Vec<&'static str> = Vec::new();
     if probed {
-        let root = crate::store::cache_root();
         if let Some(d) = machine.devices.iter().max_by_key(|d| d.free) {
-            for o in p.options.iter_mut().chain(p.chosen.as_mut()) {
-                let copied = matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. }));
-                if let Some((b, n)) = observed_for(&root, model, o.level, &d.name, copied) {
-                    (o.tok_s, o.range) = (o.prior * b[1], (o.prior * b[0], o.prior * b[2]));
-                    o.basis = format!("measured: {n} replies of this model at this level on this GPU");
-                    ran.push(o.level);
-                }
-            }
+            ran = measured_here(&crate::store::cache_root(), model, &d.name, &mut p);
         }
     }
     // (a model whose step the planner has no figure for: no speed at a level it has not run at here, `Shape::unmodelled`)
@@ -3433,7 +3448,11 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         })
     });
     // the ladder from the level asked for, as `run` takes it: the steps printed with their costs, and the plan it loads (what `fit` shows first of all)
-    let asked = level.or_else(|| fam.levels_now(model).first().copied());
+    // (no level named: from the level the planner chose, which is the one `run`, `serve` and `prepare` take without asking, `cli::load_level`; the
+    // ladder from the family's first level printed "a lower level: asks first" for a step those commands take unasked)
+    let levels_now = fam.levels_now(model);
+    let chosen = p.chosen.as_ref().and_then(|c| levels_now.iter().copied().find(|l| *l == c.level));
+    let asked = level.or(chosen).or_else(|| levels_now.first().copied());
     let ladder = asked.and_then(|asked| {
         let (_, target, devs, reach) = sizing_inputs(&machine, probed)?;
         let want = context.unwrap_or_else(|| fam.default_ctx.unwrap_or(LOSSY_CTX).min(sh.max_ctx));
@@ -3450,6 +3469,22 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     }
     drop(margin_for);
     Ok(Planned { model: model.to_string(), name, family: fam, shape: sh, machine, plan: p, refusal, ladder, positions: ask.positions(), packed, margin })
+}
+
+/// The levels of `p` that `model` has run at on the GPU `gpu`, by the replies kept in `root`: each one's speed and band are what those replies reached,
+/// and its basis says "measured", with how many. No other level's does: a level the model has not run at here is predicted, whatever other models
+/// ran on the GPU (`Device::basis`).
+fn measured_here(root: &std::path::Path, model: &str, gpu: &str, p: &mut Plan) -> Vec<&'static str> {
+    let mut ran = Vec::new();
+    for o in p.options.iter_mut().chain(p.chosen.as_mut()) {
+        let copied = matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. }));
+        if let Some((b, n)) = observed_for(root, model, o.level, gpu, copied) {
+            (o.tok_s, o.range) = (o.prior * b[1], (o.prior * b[0], o.prior * b[2]));
+            o.basis = format!("measured: {n} replies of this model at this level on this GPU");
+            ran.push(o.level);
+        }
+    }
+    ran
 }
 
 /// What a level that loads with weights in the computer's memory takes of it and leaves: the bytes it keeps there (experts, and dense layers where
@@ -3535,6 +3570,14 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
         }
         if let Some(l) = &f.ladder {
             print!("{}", l.report());
+            // (no level named and a lossy one chosen: the line `run` says of it, which takes the level without asking)
+            if let Some(c) = p.chosen.as_ref().filter(|_| !l.named) {
+                let above: Vec<String> =
+                    p.options.iter().take_while(|o| o.level != c.level).filter_map(|o| Some(format!("{}: {}", o.level, o.why.as_ref()?))).collect();
+                if let Some(words) = unnamed_words(&f.name, model, c.level, &above) {
+                    println!("{words}");
+                }
+            }
         }
         if !shown.is_empty() {
             print!("{quality_text}");
@@ -11966,11 +12009,31 @@ mod tests {
         d.observed = band;
         let c = Candidate::speeds(100.0, &d, None);
         assert!((c.tok_s - 97.5).abs() < 1e-9 && c.range == (100.0 * b[0], 100.0 * b[2]));
+        // (and said as a prediction: these are the GPU's runs, any model's, and "measured" is a model's own runs at the level, below)
+        assert!(
+            c.basis.starts_with(
+                "predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error "
+            ) && !c.basis.contains("measured"),
+            "{}",
+            c.basis
+        );
         // (no run observed: the prediction in its class's band)
         let b0 = m.devices[0].prior.band;
         assert_eq!(Candidate::speeds(100.0, &m.devices[0], None).range, (100.0 * b0[0], 100.0 * b0[2]));
         // the model's own runs, and the plan kept anew keeps them
         assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu, false).map(|x| x.0), band);
+        // `fit` says "measured" of the level this model ran at here, and of no other level and no other model: a fresh `fit` of a model that had never
+        // run said its speeds were "measured: the runs on this GPU", which were other models' runs
+        let said = |plan: &Plan| plan.options.iter().chain(&plan.chosen).map(|o| (o.level, o.basis.starts_with("measured: "))).collect::<Vec<_>>();
+        // (every level's plan: the model with no level named, whose runs are kept by the level each ran at)
+        let every = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().plan;
+        let mut own = every.clone();
+        assert_eq!(measured_here(&root, dir.to_str().unwrap(), &lp.gpu, &mut own), vec![lp.level; 2], "the level's option and the plan chosen");
+        assert!(said(&own).iter().all(|(level, measured)| *measured == (*level == lp.level)) && said(&own).len() > 2, "{:?}", said(&own));
+        assert_eq!(own.chosen.as_ref().unwrap().basis, "measured: 4 replies of this model at this level on this GPU");
+        let mut other = every.clone();
+        assert!(measured_here(&root, "another/model", &lp.gpu, &mut other).is_empty() && said(&other).iter().all(|x| !x.1), "{:?}", said(&other));
+        assert!(measured_here(&root, &model, "NVIDIA GeForce RTX 4090", &mut other).is_empty(), "another GPU's runs are not this one's");
         remember_in(&root, &model, &lp, lp.weights, 1 << 30);
         assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu, false).map(|x| x.0), band);
         // samples kept against other figures (an earlier build's, which named none, or another's) are not this build's to count: with every sample so,
@@ -13295,7 +13358,8 @@ mod tests {
         assert_eq!(Device::listed("NVIDIA GB10".into(), Vendor::Nvidia, (12, 1), 1, 1, 13000).cublas, None);
     }
 
-    /// `fit` prints the ladder: Gemma 4 12B lossless does not fit a 16 GB card, kestrel does. With no level named the step is a lower level that asks; with
+    /// `fit` prints the ladder: Gemma 4 12B lossless does not fit a 16 GB card, kestrel does. With no level named the ladder is from the level the planner
+    /// chose, kestrel, the one `run` takes without asking (it printed a lower level as a step that asks first, which `run` never asked about); with
     /// penguin named there is no step to another level, and the ladder says where it loads; as JSON too.
     #[test]
     fn fit_shows_every_step_and_the_json_has_them() {
@@ -13308,19 +13372,25 @@ mod tests {
         assert_eq!((l.json()["loads"].as_bool(), l.json()["named"].as_bool(), l.json()["lower"].as_str()), (Some(false), Some(true), l.lower.map(|x| x.0)));
         let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap();
         let l = f.ladder.as_ref().expect("a ladder");
-        assert_eq!((l.asked, l.named), ("penguin", false));
-        let p = l.plan.as_ref().expect("a lower level loads");
-        assert!(p.level != "penguin" && l.steps.iter().any(|s| s.kind == StepKind::LowerLevel && s.confirm), "{:?}", l.steps);
-        let report = l.report();
-        assert!(
-            report.starts_with("The ladder, from penguin at ")
-                && report.contains("asks first (--yes takes it)")
-                && report.contains("not available: the KV cache's type"),
-            "{report}"
-        );
+        assert_eq!((l.asked, l.named, f.plan.chosen.as_ref().map(|c| c.level)), ("kestrel", false, Some("kestrel")));
+        assert!(l.plan.as_ref().is_some_and(|p| p.level == "kestrel") && l.steps.iter().all(|s| s.kind != StepKind::LowerLevel), "{:?}", l.steps);
+        assert!(!l.report().contains("asks first") && !l.needs_confirmation(), "{}", l.report());
         let v = l.json();
-        assert_eq!((v["as_asked"].as_bool(), v["loads"].as_bool(), v["needs_confirmation"].as_bool()), (Some(false), Some(true), Some(true)));
-        assert!(v["steps"].as_array().unwrap().iter().any(|s| s["kind"] == "lower_level" && s["confirm"] == true));
+        assert_eq!(
+            (v["asked"].as_str(), v["loads"].as_bool(), v["needs_confirmation"].as_bool(), v["named"].as_bool()),
+            (Some("kestrel"), Some(true), Some(false), Some(false))
+        );
+        // (and the line that says the level is lossy, as `run` says it: `cli::degrade_gate`)
+        let words = unnamed_words("gemma-4-12B", "google/gemma-4-12B-it", "kestrel", &["penguin: too large".to_string()]).unwrap();
+        assert_eq!(
+            words,
+            "No level was named: gemma-4-12B runs at the kestrel level, which is lossy (about 6.5 bits a weight, not the release's weights bit for bit): the first \
+             of its levels that loads on this machine (penguin: too large). Name a level to hold it: google/gemma-4-12B-it:kestrel"
+        );
+        assert!(unnamed_words("m", "m", "hummingbird", &[]).unwrap().contains(
+            "which is lossy (its experts at 2-4 bits, not the release's weights bit for bit): the first of its levels that loads on this machine. Name"
+        ));
+        assert_eq!(unnamed_words("m", "m", "penguin", &[]), None);
         // (a model that loads as asked has nothing to say)
         let ok = planned(&args(&["fit", &format!("{}:kestrel", dir.to_str().unwrap()), "--machine", "rtx4090"])).unwrap();
         assert!(ok.ladder.as_ref().is_some_and(Ladder::is_as_asked) && ok.ladder.unwrap().report().is_empty());

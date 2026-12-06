@@ -3031,6 +3031,13 @@ pub fn attach(a: &Args) -> Option<i32> {
     let key = api_key();
     let mut messages: Vec<serde_json::Value> = Vec::new();
     let one_shot = a.flag("prompt").map(str::to_string);
+    let once = match one_shot.as_ref().map(|_| crate::cli::once_of(a)).transpose() {
+        Ok(b) => b,
+        Err(r) => {
+            eprintln!("glyd run: {r}");
+            return Some(1);
+        }
+    };
     let mut think = !a.has("no-think");
     let stdin = std::io::stdin();
     let read = |prompt: &str| -> Option<String> {
@@ -3086,6 +3093,13 @@ pub fn attach(a: &Args) -> Option<i32> {
         let mut body = serde_json::json!({"model": model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}});
         if !think {
             body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+        }
+        // (a prompt answered once: the reply's bounds as a run of its own has them, `cli::Once`, the thinking's half of the room where nothing was said)
+        if let Some(b) = once {
+            body["max_tokens"] = serde_json::json!(b.max_new);
+            if let Some(budget) = b.thinking.budget(b.max_new).filter(|_| think) {
+                body["thinking_token_budget"] = serde_json::json!(budget);
+            }
         }
         // (proved again for each request, just before it is sent: the program on the port is the account's own service when its prompt and its key go)
         if !verified(port) {

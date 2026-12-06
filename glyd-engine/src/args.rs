@@ -165,6 +165,323 @@ const BY_COMMAND: &[(&str, &str, bool)] = &[
     ("floortrace", "sequence", true),
 ];
 
+/// Every flag a command of the engine reads by name, the shared flags of the commands' table (src/cmdtable.rs) apart: a flag that is none of these, of that table's or of
+/// the switches above is read by nothing, and the program refuses it (`Args::unknown`) where it once ran as if the flag were not there. The list is the sources' own
+/// (`every_flag_the_sources_read_is_known`, which prints it), with the names `ALSO_READ` gives by hand.
+pub const KNOWN: &[&str] = &[
+    "a",
+    "after",
+    "against",
+    "b",
+    "background",
+    "bandwidth-gbs",
+    "bar",
+    "best",
+    "bf16-pct",
+    "bits",
+    "block",
+    "blocks",
+    "bound",
+    "box",
+    "buf",
+    "bundle",
+    "busy",
+    "by-layers",
+    "calibrate",
+    "card",
+    "case",
+    "cb2",
+    "cc",
+    "chain",
+    "chat",
+    "check",
+    "choice",
+    "chunk",
+    "chunks",
+    "codes",
+    "cold",
+    "cols",
+    "compare",
+    "conns",
+    "copy",
+    "copytest",
+    "costs",
+    "cpu-dump",
+    "cpu-pin",
+    "cpu-ref",
+    "cpu-threads",
+    "cut",
+    "cuts",
+    "date",
+    "decode",
+    "decoded",
+    "dense",
+    "depth",
+    "device",
+    "device-plan",
+    "dir",
+    "dirs",
+    "draft",
+    "draft-tokens",
+    "dump",
+    "eff",
+    "encode",
+    "engine",
+    "engines",
+    "eval",
+    "evals",
+    "evals-script",
+    "exact",
+    "exchange-us",
+    "expect-apart",
+    "expert",
+    "expert-cache",
+    "experts",
+    "factor",
+    "family",
+    "file",
+    "fills",
+    "fixed-us",
+    "fixtures",
+    "floor",
+    "fmt",
+    "fmts",
+    "fp8",
+    "from",
+    "gain",
+    "gap-us",
+    "gathers",
+    "gib",
+    "glm",
+    "glyd",
+    "gpu",
+    "gpu-experts",
+    "gpu-name",
+    "gpus",
+    "hb",
+    "head-rows",
+    "help",
+    "hf-token",
+    "hi",
+    "history",
+    "hit",
+    "home",
+    "huge",
+    "ids",
+    "ignore-eos",
+    "image-pixels",
+    "join",
+    "k",
+    "kernel",
+    "kl",
+    "kl-max",
+    "kv",
+    "kv-host",
+    "kv12",
+    "label",
+    "last",
+    "latent",
+    "layer",
+    "layers",
+    "layout",
+    "least",
+    "lengths",
+    "lens",
+    "level",
+    "levels",
+    "list-cases",
+    "load",
+    "loads",
+    "logprobs",
+    "long",
+    "lossy",
+    "m",
+    "max",
+    "max-tokens",
+    "maximum",
+    "mb",
+    "measured",
+    "mib",
+    "minimum",
+    "mirostat",
+    "misses",
+    "mla",
+    "mode",
+    "model",
+    "models",
+    "modes",
+    "moe",
+    "n",
+    "name",
+    "new",
+    "no-check",
+    "no-draft",
+    "no-gpu",
+    "no-graph",
+    "no-logs",
+    "no-mla",
+    "no-side",
+    "no-speed",
+    "no-weights",
+    "noise",
+    "none",
+    "note",
+    "offload-mode",
+    "offload-promote",
+    "offload-window",
+    "one",
+    "only",
+    "ops",
+    "out",
+    "pack",
+    "page",
+    "pair-ms",
+    "pairs",
+    "params",
+    "passes",
+    "patches",
+    "peaked",
+    "pin",
+    "pixels",
+    "placement",
+    "places",
+    "plain",
+    "plan",
+    "pos",
+    "positions",
+    "precise",
+    "predict",
+    "predict-only",
+    "prefill",
+    "prefix",
+    "prefixes",
+    "probe",
+    "prof",
+    "prompt",
+    "prompt-tokens",
+    "prompts",
+    "public",
+    "puzzle",
+    "quality",
+    "quality-ref",
+    "quiet",
+    "ram-experts",
+    "random-tokens",
+    "rates",
+    "read",
+    "reads",
+    "real",
+    "record",
+    "records",
+    "ref",
+    "ref-dir",
+    "ref-from",
+    "refuse",
+    "refused",
+    "released",
+    "repo",
+    "report",
+    "reps",
+    "resident",
+    "reuse",
+    "revision",
+    "rgb",
+    "rows",
+    "runs",
+    "same",
+    "score",
+    "scratch",
+    "seed",
+    "sequence",
+    "servable",
+    "serve-mode",
+    "sessions",
+    "shapes",
+    "share",
+    "side",
+    "sidecar",
+    "sim",
+    "skew",
+    "slots",
+    "snap",
+    "source",
+    "speed",
+    "split",
+    "stacked",
+    "stagger",
+    "stale-ok",
+    "stats",
+    "steps",
+    "suite",
+    "synthetic",
+    "t0-moe-us",
+    "t0-us",
+    "table",
+    "tables",
+    "tasks",
+    "threads",
+    "ties",
+    "times",
+    "title",
+    "tokens",
+    "top",
+    "tp",
+    "url",
+    "usage",
+    "value",
+    "version",
+    "vocab",
+    "wait",
+    "warm",
+    "warmup",
+    "weights-gib",
+    "widths",
+    "with",
+    "with-port",
+    "worker-exe",
+    "workers",
+    "z",
+];
+
+/// Flags read where the test's reading of the sources does not see their names: `run --image FILE` is read from the flags themselves, each one given.
+const ALSO_READ: &[&str] = &["image"];
+
+/// The fewest single-letter changes (a letter put in, left out or changed) that make `a` into `b`.
+fn changes(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut left_up = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let up = row[j + 1];
+            row[j + 1] = (left_up + usize::from(x != y)).min(up + 1).min(row[j] + 1);
+            left_up = up;
+        }
+    }
+    row[b.len()]
+}
+
+/// A flag that is given and that nothing reads: its name, and the known flag nearest to it where one is near (`Args::unknown`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unknown {
+    pub flag: String,
+    pub nearest: Option<&'static str>,
+}
+
+impl Unknown {
+    /// The refusal, in words, as `prog` (glyd, glyd-engine) says it of `command`.
+    pub fn refusal(&self, prog: &str, command: &str) -> String {
+        let near = self.nearest.map(|n| format!(" Did you mean --{n}?")).unwrap_or_default();
+        let lists = if crate::cmdtable::cmd(command).is_some() {
+            format!("{prog} help {command} lists this command's flags")
+        } else {
+            format!("{prog} --help lists the commands")
+        };
+        format!("{command}: --{} is not a flag of {prog}'s, and nothing was started.{near} {lists}", self.flag)
+    }
+}
+
 #[derive(Clone)]
 pub struct Args {
     pub pos: Vec<String>,
@@ -210,6 +527,27 @@ impl Args {
         a.flags.retain(|(k, _)| !names.contains(&k.as_str()));
         a.flags.push((names[0].to_string(), Some(value)));
         a
+    }
+
+    /// The first flag given that no command reads (`KNOWN`, the switches, the commands' table), with the nearest flag that one does: of the flags the command takes by
+    /// the table first, then of all. Near is a third of the name's letters changed, or two.
+    pub fn unknown(&self) -> Option<Unknown> {
+        let table = || crate::cmdtable::FLAGS.iter().flat_map(|f| std::iter::once(f.name).chain(f.also.iter().copied()));
+        let all = || KNOWN.iter().chain(ALSO_READ).chain(SWITCHES).copied().chain(BY_COMMAND.iter().map(|x| x.1)).chain(table());
+        let (flag, _) = self.flags.iter().find(|(k, _)| !k.is_empty() && !all().any(|n| n == k))?;
+        let own = self.pos.first().and_then(|c| crate::cmdtable::cmd(c)).map_or(&[][..], |c| c.flags);
+        // (`--max_tokens` is `--max-tokens`: the one change a name written with the other mark needs)
+        let near = |names: &mut dyn Iterator<Item = &'static str>| {
+            names
+                .map(|n| (changes(&flag.replace('_', "-"), n), n))
+                .filter(|(d, n)| *d <= (flag.len().max(n.len()) / 3).max(2) && *d < n.len())
+                .min_by_key(|(d, _)| *d)
+        };
+        let nearest = match (near(&mut own.iter().copied()), near(&mut all())) {
+            (Some(o), Some(a)) => Some(if o.0 <= a.0 { o.1 } else { a.1 }),
+            (o, a) => o.or(a).map(|x| x.1),
+        };
+        Some(Unknown { flag: flag.clone(), nearest })
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -339,6 +677,83 @@ mod tests {
             }
         }
         names
+    }
+
+    /// The names the sources read a flag by, every way they do: the readers' own calls, the readers a command makes for itself (`num("steps", 4)`, `list("devices")`,
+    /// `number(&["temperature", "temp"])`) and the names a loop passes on (`for f in ["ctx", "layout"]`), each name of a call that takes several.
+    #[cfg(feature = "dev")]
+    fn read_anyhow() -> std::collections::BTreeSet<String> {
+        const CALLS: &[&str] =
+            &[".has(\"", ".flag(\"", ".num(\"", ".either(\"", "num(\"", "list(\"", "size(\"", "secs(\"", "number(&[\"", "count(&[\"", "forfin[\""];
+        fn files(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("args.rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut all = Vec::new();
+        files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut all);
+        let mut names = std::collections::BTreeSet::new();
+        for f in all {
+            // (no white space: a call the formatter broke over lines is one call, and a loop's words run together)
+            let t: String = std::fs::read_to_string(&f).unwrap().chars().filter(|c| !c.is_whitespace()).collect();
+            for call in CALLS {
+                for (at, _) in t.match_indices(call) {
+                    // (a reader a command made is the whole word: `num("`, not `checksum("`)
+                    if !call.starts_with('.') && t[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let mut rest = &t[at + call.len()..];
+                    while let Some((name, after)) = rest.split_once('"') {
+                        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                            break;
+                        }
+                        names.insert(name.to_string());
+                        match after.strip_prefix(",\"") {
+                            Some(next) => rest = next,
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    /// `KNOWN` is the flags the sources read, each and no other: a flag a command reads and the list lacks would be refused as one nothing reads. Where this fails
+    /// the list to put in its place is printed.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn every_flag_the_sources_read_is_known() {
+        let table: Vec<&str> = crate::cmdtable::FLAGS.iter().flat_map(|f| std::iter::once(f.name).chain(f.also.iter().copied())).collect();
+        let read: Vec<String> = read_anyhow().into_iter().filter(|n| !table.contains(&n.as_str()) && !ALSO_READ.contains(&n.as_str())).collect();
+        let lines: Vec<String> = read.iter().map(|n| format!("    \"{n}\",")).collect();
+        assert!(read.iter().map(String::as_str).eq(KNOWN.iter().copied()), "KNOWN is not the flags the sources read; it is:\n{}", lines.join("\n"));
+        // (the names given by hand are flags the reading does not see, and no flag of the table's is a development command's alone)
+        assert!(ALSO_READ.iter().all(|n| !read_anyhow().contains(*n)), "{ALSO_READ:?}");
+    }
+
+    /// A flag nothing reads is found, with the nearest that something does: of the command's own first.
+    #[test]
+    fn a_flag_nothing_reads_is_found_with_the_nearest_one() {
+        let of = |w: &[&str]| Args::from(w.iter().map(|x| x.to_string())).unknown().map(|u| (u.flag, u.nearest));
+        assert_eq!(of(&["run", "m", "--prompt", "Hi", "--no-think", "--context=4096", "--yes", "-p", "x", "--image", "a.png", "--temp", "0.2"]), None);
+        assert_eq!(of(&["serve", "m", "--exact-reply"]), Some(("exact-reply".to_string(), Some("exact-replies"))));
+        assert_eq!(of(&["serve", "m", "--no-such-flag"]), Some(("no-such-flag".to_string(), None)));
+        assert_eq!(of(&["run", "m", "--max_tokens", "8"]), Some(("max_tokens".to_string(), Some("max-tokens"))));
+        assert_eq!(of(&["fit", "m", "--contxt", "4096"]), Some(("contxt".to_string(), Some("context"))));
+        assert_eq!(of(&["serve", "m", "--user", "2"]), Some(("user".to_string(), Some("users"))));
+        // (the first one given, and every other flag of the line read as before)
+        assert_eq!(of(&["serve", "m", "--port", "8001", "--nothink", "--zzz"]), Some(("nothink".to_string(), Some("no-think"))));
+        // (a word that is nothing like a flag has no nearest: two letters are not near one)
+        assert_eq!(of(&["serve", "m", "--qq"]), Some(("qq".to_string(), None)));
+        assert_eq!((changes("context", "contxt"), changes("", "abc"), changes("exact-reply", "exact-replies"), changes("same", "same")), (1, 3, 3, 0));
+        // (every switch and every flag a command reads its own way is known)
+        assert!(SWITCHES.iter().chain(BY_COMMAND.iter().map(|x| &x.1)).all(|s| of(&["x", &format!("--{s}")]).is_none()));
     }
 
     /// Every flag the sources read with `has` alone is a switch of the parser's (fourteen were not: `--stale-ok`, `doctor --no-logs`, `packcheck --record`, ...).
