@@ -112,8 +112,10 @@ Without `--features engine` the install is the file compression program alone.
   built for Ampere, Ada and Hopper (`GLYD_ENGINE_ARCHS="80 86 89 90a"` is the default); `GLYD_ENGINE_ARCHS="89"` builds for one
   architecture, which is quicker.
 - The engine's GPU kernels are in its own program: it loads no GPU library. `gpu/build_lib.sh DIR` writes the GPU library,
-  `libglyd_gpu_cuda13.so`, into `DIR`, for the Python package and for `glyd-engine foldcheck` (a development build's
-  comparison of the engine's kernels with the library's), which `GLYD_GPU_LIB=/path/to/it` names to the engine.
+  `libglyd_gpu_cuda13.so`, into `DIR`. Nothing you install needs it, and no Python package loads it: `pip install glyd` installs
+  the `glyd` program as a binary wheel, with no Python code and no GPU library in it. The library is for a program that calls
+  its C interface (`gpu/README-lib.md`) and for `glyd-engine foldcheck` (a development build's comparison of the engine's
+  kernels with the library's), which `GLYD_GPU_LIB=/path/to/it` names to the engine.
 - The engine needs the NVIDIA driver only. It does not link the CUDA runtime.
 
 The rest of the guide writes `glyd`. With a source build, run it as `target/release/glyd`.
