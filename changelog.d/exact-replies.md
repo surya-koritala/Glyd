@@ -1,4 +1,5 @@
-- `--exact-replies` (`GLYD_EXACT_REPLIES`, `exact_replies` in the config file; on `serve`, `run` and `service`; off by default): a
+- `--exact-replies` (on `serve` and `service`, with `GLYD_EXACT_REPLIES` and `exact_replies` in the config file, in `[global]` or a
+  model's section; on `run` the flag alone, as `--host-margin` is read there; off by default): a
   request's reply is the same bits, tokens and log-probabilities, whether it runs alone, beside other requests, arrives while others
   decode, is asked a second time, or is a conversation's next turn going on from what the server kept. Requests are still batched and
   kept prompts still gone on from, which `GLYD_ENGINE_BATCH_PREFILL=0` gives up. A row is computed by what it is and not by the pass's

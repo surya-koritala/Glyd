@@ -3491,6 +3491,40 @@ pub(crate) mod tests {
         Spec { arg: arg.into(), name: arg.into(), ..Spec::default() }
     }
 
+    /// `--exact-replies` on the service (issue 206): its flag or `GLYD_EXACT_REPLIES` starts every model's server with the flag; the file's `[global]` does for
+    /// every model but one whose section says false, and a section alone for its model. (A variable that says off leaves the file's sections as they are: a
+    /// switch a flag or the environment turns off is not passed, as `--no-think` is not.)
+    #[test]
+    fn the_service_starts_each_models_server_with_exact_replies() {
+        let id = |n: &str| {
+            let (rest, tag) = crate::levels::split_tag(n);
+            (rest.to_string(), tag)
+        };
+        let args = |w: &[&str]| Args::from(w.iter().map(|x| x.to_string()));
+        let none = |_: &str| None;
+        let var = |k: &str| (k == "GLYD_EXACT_REPLIES").then(|| "1".to_string());
+        let off = |k: &str| (k == "GLYD_EXACT_REPLIES").then(|| "0".to_string());
+        let parsed = |text: &str| crate::config::File::parse(text, Path::new("/c/config.toml")).unwrap();
+        let started = |a: &[&str], file: &str, env: &dyn Fn(&str) -> Option<String>, model: &str| -> bool {
+            let r = crate::config::resolve_with(&args(a), parsed(file), env, &id).unwrap();
+            let models = Models { variants: None, ..Models::of(Some(&r), &r.args) };
+            Processes::words(&Spec { own: models.own(model, &id), ..spec(model) }).contains(&"--exact-replies".to_string())
+        };
+        assert!(!started(&["service"], "", &none, "a/x"));
+        assert!(started(&["service", "--exact-replies"], "", &none, "a/x"));
+        assert!(started(&["service"], "", &var, "a/x"));
+        let sections = "[global]\nexact_replies = true\n[model.\"a/y\"]\nexact_replies = false\n";
+        assert!(started(&["service"], sections, &none, "a/x") && !started(&["service"], sections, &none, "a/y"));
+        let only = "[model.\"a/y\"]\nexact_replies = true\n";
+        assert!(!started(&["service"], only, &none, "a/x") && started(&["service"], only, &none, "a/y"));
+        // the flag and the variable go over a section that says false
+        assert!(started(&["service", "--exact-replies"], sections, &none, "a/y") && started(&["service"], sections, &var, "a/y"));
+        // a variable that says off is not passed: the sections stand
+        assert!(started(&["service"], only, &off, "a/y") && !started(&["service"], only, &off, "a/x"));
+        // (with no merged settings, a test's service: from its flags alone)
+        assert!(worker_flags(&args(&["service", "--exact-replies"])).contains(&("exact-replies".to_string(), None)));
+    }
+
     /// #566: the service starts each model with its section of the config file over `[global]`, and a flag or an environment variable of the service over both; a
     /// model's `level` is the one a request that names none gets, its `keep_alive` and `pin` how the service holds it.
     #[test]

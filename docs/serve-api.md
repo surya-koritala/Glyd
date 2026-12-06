@@ -1045,12 +1045,17 @@ curl -s http://127.0.0.1:8238/version
 
 ## Exact replies
 
-`glyd serve MODEL --exact-replies` (`GLYD_EXACT_REPLIES=1`; `exact_replies = true` in the config file, in `[global]` or a model's section;
-`run` and `service` take it too) makes a request's reply the same bits whatever the server is doing: its tokens and every log-probability
+`glyd serve MODEL --exact-replies` makes a request's reply the same bits whatever the server is doing: its tokens and every log-probability
 are the same whether the request runs alone, beside other requests, arrives while others decode, is asked a second time, or is a
 conversation's next turn that goes on from what the server kept of the turn before. Requests are still batched, a round is still one pass
 for the rows that decode and the prompts that come in, and a kept prompt is still gone on from. It is off by default, and a server without
 it runs as it did.
+
+Who reads what: `serve` and `service` take the flag, the variable `GLYD_EXACT_REPLIES` (1, true, yes or on) and the config file's
+`exact_replies = true`, in `[global]` or a model's section, a flag over the variable and the variable over the file, as every setting
+of theirs. The service starts each model's server with it where its flag or variable says so, or the file does for that model. `run`
+takes the flag alone, as it takes `--host-margin`: it reads neither the variable nor the file, and a chat it hands to a running service
+is served as that service was started.
 
 What is the same: a request with the same prompt tokens, the same sampling fields and the same `seed`, on the same build, model, level
 and GPU model (two replies with the same `system_fingerprint`, which has the mode in it). A request drawn with no `seed` draws its own.
