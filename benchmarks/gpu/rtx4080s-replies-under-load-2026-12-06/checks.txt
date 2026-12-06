@@ -1,0 +1,273 @@
+$ glyd-engine roundcheck dense --dir DIR --level penguin --users 64
+dense at penguin: 8 steps of a sequence after 40 prompt tokens (a text's tokens, the bench's passage); no mixture of experts: true; experts computed on the host: false; a chunk 512, a sequence 4096
+the reference (the row alone): its two largest logits are 3.75e-1 apart at the closest step; the text is 381 tokens
+PASS 2 rows a step, the row with 1 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 8 rows a step, the row with 7 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 16 rows a step, the row with 15 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     32 rows a step, the row with 31 other sequences' rows, against alone: 665588 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357777369356431e-3 (mean 4.3151791852943033e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     48 rows a step, the row with 47 other sequences' rows, against alone: 665588 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357777369356431e-3 (mean 4.3151791852943033e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     63 rows a step, the row with 62 other sequences' rows, against alone: 665588 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357777369356431e-3 (mean 4.3151791852943033e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     64 rows a step, the row with 63 other sequences' rows, against alone: 665588 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357777369356431e-3 (mean 4.3151791852943033e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 8 rows a step, the row with a prompt's chunk of 7, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 8 rows a step, the row with another prompt of 7 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 8 rows a step, a prompt of 56 (the text's) in chunks of 7 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 7, against alone in chunks of 512: 87865 of 100352 logits differ, the largest by 2.5e-1, KL at most 4.2307429250433605e-3 (mean 4.2307429250433605e-3), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+PASS 16 rows a step, the row with a prompt's chunk of 15, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 16 rows a step, the row with another prompt of 15 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 16 rows a step, a prompt of 120 (the text's) in chunks of 15 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 15, against alone in chunks of 512: 83774 of 100352 logits differ, the largest by 2.5e-1, KL at most 8.477568787384518e-4 (mean 8.477568787384518e-4), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     32 rows a step, the row with a prompt's chunk of 31, against alone: 665578 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357891370264123e-3 (mean 4.315193438450106e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 32 rows a step, the row with another prompt of 31 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     32 rows a step, a prompt of 248 (the text's) in chunks of 31 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 31, against alone in chunks of 512: 84488 of 100352 logits differ, the largest by 3.125e-1, KL at most 2.249638525065154e-3 (mean 2.249638525065154e-3), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     48 rows a step, the row with a prompt's chunk of 47, against alone: 665578 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357891370264123e-3 (mean 4.315193438450106e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 48 rows a step, the row with another prompt of 47 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     48 rows a step, a prompt of 376 (the text's) in chunks of 47 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 47, against alone in chunks of 512: 86417 of 100352 logits differ, the largest by 2.5e-1, KL at most 1.4221226579822824e-3 (mean 1.4221226579822824e-3), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     63 rows a step, the row with a prompt's chunk of 62, against alone: 503332 of 602112 logits differ, the largest by 3.90625e-1, KL at most 1.2357891370264123e-3 (mean 4.5833360232641233e-4), the largest logit the same token's in 6 of 6 (where the lead clears 0.1: 6 of 6)
+PASS 63 rows a step, the row with another prompt of 62 beside it, against the first: 0 of 602112 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 6 of 6 (where the lead clears 0.1: 6 of 6)
+     63 rows a step, a prompt of 372 (the text's) in chunks of 62 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 62, against alone in chunks of 512: 94394 of 100352 logits differ, the largest by 4.375e-1, KL at most 4.985765949971287e-4 (mean 4.985765949971287e-4), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     64 rows a step, the row with a prompt's chunk of 63, against alone: 503332 of 602112 logits differ, the largest by 3.90625e-1, KL at most 1.2357891370264123e-3 (mean 4.5833360232641233e-4), the largest logit the same token's in 6 of 6 (where the lead clears 0.1: 6 of 6)
+PASS 64 rows a step, the row with another prompt of 63 beside it, against the first: 0 of 602112 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 6 of 6 (where the lead clears 0.1: 6 of 6)
+     64 rows a step, a prompt of 378 (the text's) in chunks of 63 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 63, against alone in chunks of 512: 88315 of 100352 logits differ, the largest by 2.5e-1, KL at most 1.972255685585976e-3 (mean 1.972255685585976e-3), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     128 rows a step, the row with a prompt's chunk of 127, against alone: 242459 of 301056 logits differ, the largest by 2.8125e-1, KL at most 2.082157411049634e-4 (mean 1.0759556284829639e-4), the largest logit the same token's in 3 of 3 (where the lead clears 0.1: 3 of 3)
+PASS 128 rows a step, the row with another prompt of 127 beside it, against the first: 0 of 301056 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 3 of 3 (where the lead clears 0.1: 3 of 3)
+     128 rows a step, a prompt of 381 (the text's) in chunks of 127 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 127, against alone in chunks of 512: 88878 of 100352 logits differ, the largest by 2.5e-1, KL at most 1.8867359071672851e-3 (mean 1.8867359071672851e-3), the largest logit the same token's in 0 of 1 (where the lead clears 0.1: 0 of 0)
+     256 rows a step, the row with a prompt's chunk of 255, against alone: 670559 of 802816 logits differ, the largest by 3.4375e-1, KL at most 2.57846542089371e-3 (mean 1.0431672345054335e-3), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 256 rows a step, the row with another prompt of 255 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     256 rows a step, a prompt of 2040 (tokens by a rule) in chunks of 255 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 0 of 0)
+     (yardstick) that prompt alone in chunks of 255, against alone in chunks of 512: 77868 of 100352 logits differ, the largest by 1.25e-1, KL at most 3.038788112365674e-4 (mean 3.038788112365674e-4), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 0 of 0)
+     512 rows a step, the row with a prompt's chunk of 511, against alone: 670744 of 802816 logits differ, the largest by 2.8515625e-1, KL at most 1.6001815740267786e-3 (mean 5.413110897964252e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 512 rows a step, the row with another prompt of 511 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     512 rows a step, a prompt of 4088 (tokens by a rule) in chunks of 511 beside the row, against the chunks alone: 87031 of 100352 logits differ, the largest by 1.71875e-1, KL at most 7.451470848236193e-4 (mean 7.451470848236193e-4), the largest logit the same token's in 0 of 1 (where the lead clears 0.1: 0 of 1)
+     (yardstick) that prompt alone in chunks of 511, against alone in chunks of 512: 83013 of 100352 logits differ, the largest by 1.40625e-1, KL at most 7.598267879864039e-4 (mean 7.598267879864039e-4), the largest logit the same token's in 0 of 1 (where the lead clears 0.1: 0 of 0)
+PASS prompts of [7, 5, 3] in one pass (15 rows), each one's logits after it and after its next step, against alone: 0 of 602112 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 6 of 6 (where the lead clears 0.1: 6 of 6)
+PASS prompts of [7, 5, 3] in one pass, the first beside other prompts of those lengths, against beside the first ones: 0 of 200704 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 2 of 2 (where the lead clears 0.1: 2 of 2)
+     prompts of [23, 9, 19, 5] in one pass (56 rows), each one's logits after it and after its next step, against alone: 361704 of 802816 logits differ, the largest by 5e-1, KL at most 4.024090119839695e-3 (mean 1.0740844257013165e-3), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 6 of 6)
+PASS prompts of [23, 9, 19, 5] in one pass, the first beside other prompts of those lengths, against beside the first ones: 0 of 200704 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 2 of 2 (where the lead clears 0.1: 1 of 1)
+     prompts of [37, 9, 23, 5] in one pass (74 rows), each one's logits after it and after its next step, against alone: 718902 of 802816 logits differ, the largest by 4.6875e-1, KL at most 6.040542114172307e-3 (mean 1.8233332467046713e-3), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 5 of 5)
+PASS prompts of [37, 9, 23, 5] in one pass, the first beside other prompts of those lengths, against beside the first ones: 0 of 200704 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 2 of 2 (where the lead clears 0.1: 1 of 1)
+roundcheck dense: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 glyd-engine roundcheck dense --dir DIR --level penguin --users 64
+dense at penguin: 8 steps of a sequence after 40 prompt tokens (a text's tokens, the bench's passage); no mixture of experts: true; experts computed on the host: false; a chunk 512, a sequence 4096
+the reference (the row alone): its two largest logits are 3.75e-1 apart at the closest step; the text is 381 tokens
+PASS 2 rows a step, the row with 1 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 8 rows a step, the row with 7 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 16 rows a step, the row with 15 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 32 rows a step, the row with 31 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 48 rows a step, the row with 47 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 63 rows a step, the row with 62 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 64 rows a step, the row with 63 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+roundcheck dense: PASS
+exit 0
+$ GLYD_ENGINE_DECODE_FROM=1000000 glyd-engine roundcheck dense --dir DIR --level penguin --users 64
+dense at penguin: 8 steps of a sequence after 40 prompt tokens (a text's tokens, the bench's passage); no mixture of experts: true; experts computed on the host: false; a chunk 512, a sequence 4096
+the reference (the row alone): its two largest logits are 3.75e-1 apart at the closest step; the text is 381 tokens
+PASS 2 rows a step, the row with 1 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 8 rows a step, the row with 7 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 16 rows a step, the row with 15 other sequences' rows, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     32 rows a step, the row with 31 other sequences' rows, against alone: 665588 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357777369356431e-3 (mean 4.3151791852943033e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     48 rows a step, the row with 47 other sequences' rows, against alone: 665588 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357777369356431e-3 (mean 4.3151791852943033e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     63 rows a step, the row with 62 other sequences' rows, against alone: 665588 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357777369356431e-3 (mean 4.3151791852943033e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     64 rows a step, the row with 63 other sequences' rows, against alone: 665588 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357777369356431e-3 (mean 4.3151791852943033e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 8 rows a step, the row with a prompt's chunk of 7, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 8 rows a step, the row with another prompt of 7 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 8 rows a step, a prompt of 56 (the text's) in chunks of 7 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 7, against alone in chunks of 512: 87865 of 100352 logits differ, the largest by 2.5e-1, KL at most 4.2307429250433605e-3 (mean 4.2307429250433605e-3), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+PASS 16 rows a step, the row with a prompt's chunk of 15, against alone: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 16 rows a step, the row with another prompt of 15 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 16 rows a step, a prompt of 120 (the text's) in chunks of 15 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 15, against alone in chunks of 512: 83774 of 100352 logits differ, the largest by 2.5e-1, KL at most 8.477568787384518e-4 (mean 8.477568787384518e-4), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     32 rows a step, the row with a prompt's chunk of 31, against alone: 665578 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357891370264123e-3 (mean 4.315193438450106e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 32 rows a step, the row with another prompt of 31 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     32 rows a step, a prompt of 248 (the text's) in chunks of 31 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 31, against alone in chunks of 512: 84488 of 100352 logits differ, the largest by 3.125e-1, KL at most 2.249638525065154e-3 (mean 2.249638525065154e-3), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     48 rows a step, the row with a prompt's chunk of 47, against alone: 665578 of 802816 logits differ, the largest by 3.90625e-1, KL at most 1.2357891370264123e-3 (mean 4.315193438450106e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 48 rows a step, the row with another prompt of 47 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     48 rows a step, a prompt of 376 (the text's) in chunks of 47 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 47, against alone in chunks of 512: 86417 of 100352 logits differ, the largest by 2.5e-1, KL at most 1.4221226579822824e-3 (mean 1.4221226579822824e-3), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     63 rows a step, the row with a prompt's chunk of 62, against alone: 503332 of 602112 logits differ, the largest by 3.90625e-1, KL at most 1.2357891370264123e-3 (mean 4.5833360232641233e-4), the largest logit the same token's in 6 of 6 (where the lead clears 0.1: 6 of 6)
+PASS 63 rows a step, the row with another prompt of 62 beside it, against the first: 0 of 602112 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 6 of 6 (where the lead clears 0.1: 6 of 6)
+     63 rows a step, a prompt of 372 (the text's) in chunks of 62 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 62, against alone in chunks of 512: 94394 of 100352 logits differ, the largest by 4.375e-1, KL at most 4.985765949971287e-4 (mean 4.985765949971287e-4), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     64 rows a step, the row with a prompt's chunk of 63, against alone: 503332 of 602112 logits differ, the largest by 3.90625e-1, KL at most 1.2357891370264123e-3 (mean 4.5833360232641233e-4), the largest logit the same token's in 6 of 6 (where the lead clears 0.1: 6 of 6)
+PASS 64 rows a step, the row with another prompt of 63 beside it, against the first: 0 of 602112 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 6 of 6 (where the lead clears 0.1: 6 of 6)
+     64 rows a step, a prompt of 378 (the text's) in chunks of 63 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 63, against alone in chunks of 512: 88315 of 100352 logits differ, the largest by 2.5e-1, KL at most 1.972255685585976e-3 (mean 1.972255685585976e-3), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     128 rows a step, the row with a prompt's chunk of 127, against alone: 242459 of 301056 logits differ, the largest by 2.8125e-1, KL at most 2.082157411049634e-4 (mean 1.0759556284829639e-4), the largest logit the same token's in 3 of 3 (where the lead clears 0.1: 3 of 3)
+PASS 128 rows a step, the row with another prompt of 127 beside it, against the first: 0 of 301056 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 3 of 3 (where the lead clears 0.1: 3 of 3)
+     128 rows a step, a prompt of 381 (the text's) in chunks of 127 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 127, against alone in chunks of 512: 88878 of 100352 logits differ, the largest by 2.5e-1, KL at most 1.8867359071672851e-3 (mean 1.8867359071672851e-3), the largest logit the same token's in 0 of 1 (where the lead clears 0.1: 0 of 0)
+     256 rows a step, the row with a prompt's chunk of 255, against alone: 670559 of 802816 logits differ, the largest by 3.4375e-1, KL at most 2.57846542089371e-3 (mean 1.0431672345054335e-3), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 256 rows a step, the row with another prompt of 255 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     256 rows a step, a prompt of 2040 (tokens by a rule) in chunks of 255 beside the row, against the chunks alone: 0 of 100352 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 0 of 0)
+     (yardstick) that prompt alone in chunks of 255, against alone in chunks of 512: 77868 of 100352 logits differ, the largest by 1.25e-1, KL at most 3.038788112365674e-4 (mean 3.038788112365674e-4), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 0 of 0)
+     512 rows a step, the row with a prompt's chunk of 511, against alone: 670744 of 802816 logits differ, the largest by 2.8515625e-1, KL at most 1.6001815740267786e-3 (mean 5.413110897964252e-4), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+PASS 512 rows a step, the row with another prompt of 511 beside it, against the first: 0 of 802816 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 8 of 8)
+     512 rows a step, a prompt of 4088 (tokens by a rule) in chunks of 511 beside the row, against the chunks alone: 87031 of 100352 logits differ, the largest by 1.71875e-1, KL at most 7.451470848236193e-4 (mean 7.451470848236193e-4), the largest logit the same token's in 0 of 1 (where the lead clears 0.1: 0 of 1)
+     (yardstick) that prompt alone in chunks of 511, against alone in chunks of 512: 83013 of 100352 logits differ, the largest by 1.40625e-1, KL at most 7.598267879864039e-4 (mean 7.598267879864039e-4), the largest logit the same token's in 0 of 1 (where the lead clears 0.1: 0 of 0)
+PASS prompts of [7, 5, 3] in one pass (15 rows), each one's logits after it and after its next step, against alone: 0 of 602112 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 6 of 6 (where the lead clears 0.1: 6 of 6)
+PASS prompts of [7, 5, 3] in one pass, the first beside other prompts of those lengths, against beside the first ones: 0 of 200704 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 2 of 2 (where the lead clears 0.1: 2 of 2)
+     prompts of [23, 9, 19, 5] in one pass (56 rows), each one's logits after it and after its next step, against alone: 361704 of 802816 logits differ, the largest by 5e-1, KL at most 4.024090119839695e-3 (mean 1.0740844257013165e-3), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 6 of 6)
+PASS prompts of [23, 9, 19, 5] in one pass, the first beside other prompts of those lengths, against beside the first ones: 0 of 200704 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 2 of 2 (where the lead clears 0.1: 1 of 1)
+     prompts of [37, 9, 23, 5] in one pass (74 rows), each one's logits after it and after its next step, against alone: 718902 of 802816 logits differ, the largest by 4.6875e-1, KL at most 6.040542114172307e-3 (mean 1.8233332467046713e-3), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 5 of 5)
+PASS prompts of [37, 9, 23, 5] in one pass, the first beside other prompts of those lengths, against beside the first ones: 0 of 200704 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 2 of 2 (where the lead clears 0.1: 1 of 1)
+roundcheck dense: PASS
+exit 0
+$ glyd-engine usercheck dense --dir DIR --level penguin --users 16 --tokens 64 --prompt-tokens 100 --ctx 2048
+dense at penguin: layout mma
+PASS alone 0 (6 prompt tokens): the reply alone, token for token
+PASS alone 1 (12 prompt tokens): the reply alone, token for token
+PASS alone 2 (18 prompt tokens): the reply alone, token for token
+PASS alone 3 (25 prompt tokens): the reply alone, token for token
+PASS alone 4 (31 prompt tokens): the reply alone, token for token
+PASS alone 5 (37 prompt tokens): the reply alone, token for token
+PASS alone 6 (43 prompt tokens): the reply alone, token for token
+PASS alone 7 (50 prompt tokens): the reply alone, token for token
+PASS alone 8 (56 prompt tokens): the reply alone, token for token
+PASS alone 9 (62 prompt tokens): the reply alone, token for token
+PASS alone 10 (68 prompt tokens): the reply alone, token for token
+PASS alone 11 (75 prompt tokens): the reply alone, token for token
+PASS alone 12 (81 prompt tokens): the reply alone, token for token
+PASS alone 13 (87 prompt tokens): the reply alone, token for token
+PASS alone 14 (93 prompt tokens): the reply alone, token for token
+PASS alone 15 (100 prompt tokens): the reply alone, token for token
+at once: 11 of 16 replies the reply alone (prompts together); 16 sequences, rows in one pass: true; decode steps by rows [0, 1009, 1, 1, 1, 1, 1, 0, 64]; sequences sent back for room 0 (0 swapped)
+  at once against alone, logit for logit: 1 of 16 replies' every sample logit the same bits
+  at once, the replies' tokens and sample logits: digest 49d96fbf87fd4565f42f746e9233c8d7cfcb9ce6db690edafdf8053cfdd38954
+steps of rows that decode and a prompt's chunk together: 7
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+PASS graphs on against off: 16 of 16 replies at once the eager passes', token for token, 16 logit for logit; 8 passes replayed their pieces, 62 decode steps their graph
+PASS the step's candidates of 32 rows against their logits' 64 largest
+dense: PASS
+exit 0
+$ glyd-engine usercheck dense --dir DIR --level penguin --users 16 --tokens 64 --prompt-tokens 100 --ctx 2048
+dense at penguin: layout mma
+PASS alone 0 (6 prompt tokens): the reply alone, token for token
+PASS alone 1 (12 prompt tokens): the reply alone, token for token
+PASS alone 2 (18 prompt tokens): the reply alone, token for token
+PASS alone 3 (25 prompt tokens): the reply alone, token for token
+PASS alone 4 (31 prompt tokens): the reply alone, token for token
+PASS alone 5 (37 prompt tokens): the reply alone, token for token
+PASS alone 6 (43 prompt tokens): the reply alone, token for token
+PASS alone 7 (50 prompt tokens): the reply alone, token for token
+PASS alone 8 (56 prompt tokens): the reply alone, token for token
+PASS alone 9 (62 prompt tokens): the reply alone, token for token
+PASS alone 10 (68 prompt tokens): the reply alone, token for token
+PASS alone 11 (75 prompt tokens): the reply alone, token for token
+PASS alone 12 (81 prompt tokens): the reply alone, token for token
+PASS alone 13 (87 prompt tokens): the reply alone, token for token
+PASS alone 14 (93 prompt tokens): the reply alone, token for token
+PASS alone 15 (100 prompt tokens): the reply alone, token for token
+at once: 11 of 16 replies the reply alone (prompts together); 16 sequences, rows in one pass: true; decode steps by rows [0, 1009, 1, 1, 1, 1, 1, 0, 64]; sequences sent back for room 0 (0 swapped)
+  at once against alone, logit for logit: 1 of 16 replies' every sample logit the same bits
+  at once, the replies' tokens and sample logits: digest 49d96fbf87fd4565f42f746e9233c8d7cfcb9ce6db690edafdf8053cfdd38954
+steps of rows that decode and a prompt's chunk together: 7
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+PASS graphs on against off: 16 of 16 replies at once the eager passes', token for token, 16 logit for logit; 8 passes replayed their pieces, 62 decode steps their graph
+PASS the step's candidates of 32 rows against their logits' 64 largest
+dense: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 glyd-engine usercheck dense --dir DIR --level penguin --users 16 --tokens 64 --prompt-tokens 100 --ctx 2048
+dense at penguin: layout mma
+PASS alone 0 (6 prompt tokens): the reply alone, token for token
+PASS alone 1 (12 prompt tokens): the reply alone, token for token
+PASS alone 2 (18 prompt tokens): the reply alone, token for token
+PASS alone 3 (25 prompt tokens): the reply alone, token for token
+PASS alone 4 (31 prompt tokens): the reply alone, token for token
+PASS alone 5 (37 prompt tokens): the reply alone, token for token
+PASS alone 6 (43 prompt tokens): the reply alone, token for token
+PASS alone 7 (50 prompt tokens): the reply alone, token for token
+PASS alone 8 (56 prompt tokens): the reply alone, token for token
+PASS alone 9 (62 prompt tokens): the reply alone, token for token
+PASS alone 10 (68 prompt tokens): the reply alone, token for token
+PASS alone 11 (75 prompt tokens): the reply alone, token for token
+PASS alone 12 (81 prompt tokens): the reply alone, token for token
+PASS alone 13 (87 prompt tokens): the reply alone, token for token
+PASS alone 14 (93 prompt tokens): the reply alone, token for token
+PASS alone 15 (100 prompt tokens): the reply alone, token for token
+at once: 16 of 16 replies the reply alone (prompts one a pass); 16 sequences, rows in one pass: true; decode steps by rows [0, 1009, 2, 2, 2, 2, 2, 2, 64]; sequences sent back for room 0 (0 swapped)
+  at once against alone, logit for logit: 16 of 16 replies' every sample logit the same bits
+  at once, the replies' tokens and sample logits: digest 0fb4d08d40de38980f5d9beebd4703188ec4cd30146a5cf95e500464b350a871
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+PASS graphs on against off: 16 of 16 replies at once the eager passes', token for token, 16 logit for logit; 16 passes replayed their pieces, 76 decode steps their graph
+PASS the step's candidates of 32 rows against their logits' 64 largest
+dense: PASS
+exit 0
+$ glyd-engine usercheck dense --users 4 --level penguin
+/tmp/glyd-usercheck-dense-581: a random plain dense model, 47 tensors, 143 MB
+dense at penguin: layout mma
+PASS alone 0 (5 prompt tokens): the reply alone, token for token
+PASS alone 1 (34 prompt tokens): the reply alone, token for token
+PASS alone 2 (63 prompt tokens): the reply alone, token for token
+PASS alone 3 (92 prompt tokens): the reply alone, token for token
+at once: 1 of 4 replies the reply alone (prompts together); 4 sequences, rows in one pass: true; decode steps by rows [0, 94, 4, 2, 19, 0, 0, 0, 0]; sequences sent back for room 0 (0 swapped)
+  at once against alone, logit for logit: 1 of 4 replies' every sample logit the same bits
+  at once, the replies' tokens and sample logits: digest aadb026a53096992c490304ae6a56590a8b497dbaca06c638722a188690de9b4
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+dense: PASS
+exit 0
+$ GLYD_ENGINE_BATCH_PREFILL=0 glyd-engine usercheck dense --users 4 --level penguin
+/tmp/glyd-usercheck-dense-610: a random plain dense model, 47 tensors, 143 MB
+dense at penguin: layout mma
+PASS alone 0 (5 prompt tokens): the reply alone, token for token
+PASS alone 1 (34 prompt tokens): the reply alone, token for token
+PASS alone 2 (63 prompt tokens): the reply alone, token for token
+PASS alone 3 (92 prompt tokens): the reply alone, token for token
+at once: 4 of 4 replies the reply alone (prompts one a pass); 4 sequences, rows in one pass: true; decode steps by rows [0, 94, 2, 2, 20, 0, 0, 0, 0]; sequences sent back for room 0 (0 swapped)
+  at once against alone, logit for logit: 4 of 4 replies' every sample logit the same bits
+  at once, the replies' tokens and sample logits: digest 86c2a11bbe441c9413e5d84e0f5154f479ac07af692682b448bfc6fd47b1f7ce
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 5 passes replayed their pieces, 24 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+dense: PASS
+exit 0
+$ glyd-engine roundcheck dense
+/tmp/glyd-roundcheck-dense-639: a random plain dense model, 47 tensors, 143 MB
+dense at penguin: 8 steps of a sequence after 40 prompt tokens (tokens by a rule, not a text's); no mixture of experts: true; experts computed on the host: false; a chunk 64, a sequence 1024
+the reference (the row alone): its two largest logits are 0e0 apart at the closest step
+PASS 2 rows a step, the row with 1 other sequences' rows, against alone: 0 of 32768 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+PASS 8 rows a step, the row with 7 other sequences' rows, against alone: 0 of 32768 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+PASS 16 rows a step, the row with 15 other sequences' rows, against alone: 0 of 32768 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+     32 rows a step, the row with 31 other sequences' rows, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086160497951158e-5 (mean 2.5185119523978944e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+     48 rows a step, the row with 47 other sequences' rows, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086160497951158e-5 (mean 2.5185119523978944e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+     63 rows a step, the row with 62 other sequences' rows, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086160497951158e-5 (mean 2.5185119523978944e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+     64 rows a step, the row with 63 other sequences' rows, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086160497951158e-5 (mean 2.5185119523978944e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+PASS 8 rows a step, the row with a prompt's chunk of 7, against alone: 0 of 32768 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+PASS 8 rows a step, the row with another prompt of 7 beside it, against the first: 0 of 32768 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+PASS 8 rows a step, a prompt of 56 (tokens by a rule) in chunks of 7 beside the row, against the chunks alone: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 7, against alone in chunks of 64: 3164 of 4096 logits differ, the largest by 3.125e-2, KL at most 3.43703324333161e-5 (mean 3.43703324333161e-5), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+PASS 16 rows a step, the row with a prompt's chunk of 15, against alone: 0 of 32768 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+PASS 16 rows a step, the row with another prompt of 15 beside it, against the first: 0 of 32768 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+PASS 16 rows a step, a prompt of 120 (tokens by a rule) in chunks of 15 beside the row, against the chunks alone: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 0 of 0)
+     (yardstick) that prompt alone in chunks of 15, against alone in chunks of 64: 3053 of 4096 logits differ, the largest by 2.34375e-2, KL at most 2.7794824629196435e-5 (mean 2.7794824629196435e-5), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 0 of 0)
+     32 rows a step, the row with a prompt's chunk of 31, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086161577464262e-5 (mean 2.518512620641577e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+PASS 32 rows a step, the row with another prompt of 31 beside it, against the first: 0 of 32768 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+     32 rows a step, a prompt of 248 (tokens by a rule) in chunks of 31 beside the row, against the chunks alone: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 31, against alone in chunks of 64: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     48 rows a step, the row with a prompt's chunk of 47, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086161577464262e-5 (mean 2.518512620641577e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+PASS 48 rows a step, the row with another prompt of 47 beside it, against the first: 0 of 32768 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+     48 rows a step, a prompt of 376 (tokens by a rule) in chunks of 47 beside the row, against the chunks alone: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 47, against alone in chunks of 64: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     63 rows a step, the row with a prompt's chunk of 62, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086161577464262e-5 (mean 2.518512620641577e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+PASS 63 rows a step, the row with another prompt of 62 beside it, against the first: 0 of 32768 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+     63 rows a step, a prompt of 496 (tokens by a rule) in chunks of 62 beside the row, against the chunks alone: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 62, against alone in chunks of 64: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     64 rows a step, the row with a prompt's chunk of 63, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086161577464262e-5 (mean 2.518512620641577e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+PASS 64 rows a step, the row with another prompt of 63 beside it, against the first: 0 of 32768 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+     64 rows a step, a prompt of 504 (tokens by a rule) in chunks of 63 beside the row, against the chunks alone: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 63, against alone in chunks of 64: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+PASS prompts of [7, 5, 3] in one pass (15 rows), each one's logits after it and after its next step, against alone: 0 of 24576 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 6 of 6 (where the lead clears 0.1: 3 of 3)
+PASS prompts of [7, 5, 3] in one pass, the first beside other prompts of those lengths, against beside the first ones: 0 of 8192 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 2 of 2 (where the lead clears 0.1: 1 of 1)
+     prompts of [23, 9, 19, 5] in one pass (56 rows), each one's logits after it and after its next step, against alone: 12714 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.747964386360936e-5 (mean 1.6508893251123617e-5), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+PASS prompts of [23, 9, 19, 5] in one pass, the first beside other prompts of those lengths, against beside the first ones: 0 of 8192 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 2 of 2 (where the lead clears 0.1: 2 of 2)
+SKIP prompts of [37, 9, 23, 5] in one pass: 4 of them fit (64 sequences, 64 prompts a pass, a sequence of 1024), and a pass holds 64 rows
+roundcheck dense: PASS
+exit 0

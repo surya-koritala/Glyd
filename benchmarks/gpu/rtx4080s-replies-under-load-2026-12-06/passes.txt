@@ -1,0 +1,56 @@
+# a prompt pass's time by its rows, ms (three prompts a length, each alone, nothing found in the cache; the server's trace)
+1	 8.2 8.2 8.2
+8	 8.8 8.8 8.9
+16	 9.5 9.5 9.5
+17	 9.3 9.3 9.3
+32	 9.7 9.7 9.7
+48	 11.5 11.5 11.5
+64	 12.8 12.8 12.8
+65	 12.5 12.5 12.5
+80	 12.6 12.7 12.7
+100	 12.9 13.0 13.0 13.1
+# the steps of a server asked 16 at once (c7), without their times: rows that decode, prompts and their tokens
+      1 0 rows, 1 prompts [1] of 100 tokens; 1 active, 0 waiting
+      1 submit 2 (100 tokens)
+      1 submit 3 (100 tokens)
+      1 0 rows, 1 prompts [2] of 100 tokens; 2 active, 0 waiting
+      1 submit 4 (100 tokens)
+      1 submit 5 (100 tokens)
+      1 submit 6 (100 tokens)
+      1 submit 7 (100 tokens)
+      1 submit 8 (100 tokens)
+      1 submit 9 (100 tokens)
+      1 submit 10 (100 tokens)
+      1 submit 11 (100 tokens)
+      1 submit 12 (100 tokens)
+      1 submit 13 (100 tokens)
+      1 submit 14 (100 tokens)
+      1 submit 15 (100 tokens)
+      1 submit 16 (100 tokens)
+      1 submit 17 (100 tokens)
+      1 1 rows, 1 prompts [3] of 100 tokens; 16 active, 0 waiting
+      1 2 rows, 1 prompts [4] of 100 tokens; 16 active, 0 waiting
+      1 3 rows, 1 prompts [5] of 100 tokens; 16 active, 0 waiting
+      1 4 rows, 1 prompts [6] of 100 tokens; 16 active, 0 waiting
+      1 5 rows, 1 prompts [7] of 100 tokens; 16 active, 0 waiting
+      1 6 rows, 1 prompts [8] of 100 tokens; 16 active, 0 waiting
+      1 7 rows, 1 prompts [9] of 100 tokens; 16 active, 0 waiting
+      1 8 rows, 1 prompts [10] of 100 tokens; 16 active, 0 waiting
+      1 9 rows, 1 prompts [11] of 100 tokens; 16 active, 0 waiting
+      1 10 rows, 1 prompts [12] of 100 tokens; 16 active, 0 waiting
+      1 11 rows, 1 prompts [13] of 100 tokens; 16 active, 0 waiting
+      1 12 rows, 1 prompts [14] of 100 tokens; 16 active, 0 waiting
+      1 13 rows, 1 prompts [15] of 100 tokens; 16 active, 0 waiting
+      1 14 rows, 1 prompts [16] of 100 tokens; 16 active, 0 waiting
+      1 15 rows, 1 prompts [17] of 100 tokens; 16 active, 0 waiting
+     48 16 rows, 0 prompts [] of 0 tokens; 16 active, 0 waiting
+      1 15 rows, 0 prompts [] of 0 tokens; 15 active, 0 waiting
+      1 14 rows, 0 prompts [] of 0 tokens; 14 active, 0 waiting
+      1 13 rows, 0 prompts [] of 0 tokens; 13 active, 0 waiting
+      1 12 rows, 0 prompts [] of 0 tokens; 12 active, 0 waiting
+      1 11 rows, 0 prompts [] of 0 tokens; 11 active, 0 waiting
+      1 10 rows, 0 prompts [] of 0 tokens; 10 active, 0 waiting
+      1 9 rows, 0 prompts [] of 0 tokens; 9 active, 0 waiting
+      1 8 rows, 0 prompts [] of 0 tokens; 8 active, 0 waiting
+      1 7 rows, 0 prompts [] of 0 tokens; 7 active, 0 waiting
+      1 6 rows, 0 prompts [] of 0 tokens; 6 active, 0 waiting

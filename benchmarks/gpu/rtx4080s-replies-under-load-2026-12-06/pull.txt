@@ -1,0 +1,9 @@
+== release ibm-granite/granite-4.2-3b 2026-12-06T02:04:41Z; free on the disk:  258G
+tr: misaligned [:upper:] and/or [:lower:] construct
+Downloading granite-4.2-3b: 90% (6.6 GB of 7.3 GB)
+Downloading granite-4.2-3b: 100% (7.3 GB of 7.3 GB)
+Downloaded granite-4.2-3b (7.3 GB).
+exit 0
+7329258792	/w/hub/models--ibm-granite--granite-4.2-3b
+4e9c275e232f10211ec88644d106a1f6a1b60e06
+== end 2026-12-06T02:05:34Z; free on the disk:  254G
