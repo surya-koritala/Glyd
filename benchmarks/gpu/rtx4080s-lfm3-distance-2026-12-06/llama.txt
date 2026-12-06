@@ -1,0 +1,15 @@
+$ llama-server -m LFM3-1.7B-F32.gguf -ngl 0 -c 4096 -np 1 -t 12   (no device)
+warning: no usable GPU found, --gpu-layers option will be ignored
+15 sequences, 240 rows, the 4096 likeliest of each; every prompt's count of tokens evaluated is its count of ids
+$ llama-server -m LFM3-1.7B-F32.gguf -ngl 0 -c 4096 -np 1 -t 12 -ctk f32 -ctv f32   (no device)
+warning: no usable GPU found, --gpu-layers option will be ignored
+15 sequences, 240 rows, the 4096 likeliest of each; every prompt's count of tokens evaluated is its count of ids
+$ llama-server -m LFM3-1.7B-BF16.gguf -ngl 0 -c 4096 -np 1 -t 12   (no device)
+warning: no usable GPU found, --gpu-layers option will be ignored
+15 sequences, 240 rows, the 4096 likeliest of each; every prompt's count of tokens evaluated is its count of ids
+$ llama-server -m LFM3-1.7B-F32.gguf -ngl 0 -c 4096 -np 1 -t 12   (no device)
+warning: no usable GPU found, --gpu-layers option will be ignored
+16 sequences, 128 rows, the 4096 likeliest of each; every prompt's count of tokens evaluated is its count of ids
+$ llama-server -m LFM3-1.7B-BF16.gguf -ngl 0 -c 4096 -np 1 -t 12   (no device)
+warning: no usable GPU found, --gpu-layers option will be ignored
+16 sequences, 128 rows, the 4096 likeliest of each; every prompt's count of tokens evaluated is its count of ids

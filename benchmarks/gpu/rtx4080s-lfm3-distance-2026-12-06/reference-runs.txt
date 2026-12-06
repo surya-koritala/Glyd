@@ -1,0 +1,153 @@
+$ GLYD_REF_SEQS=seq11.txt GLYD_REF_F32=all glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 1 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 16 rows of 1 sequences (16 each) recorded to q-seq11.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 0.9 s to hash, 4.9 s to load, 6.8 s for 49 token passes, 139.4 ms a pass)
+exit 0
+$  glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 16 --tokens 8 --prompt-tokens 100
+PASS usercheck --ref --record domynedge at penguin: 128 rows of 16 sequences (8 each) recorded to r-desc.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 0.8 s to hash, 4.9 s to load, 131.1 s for 956 token passes, 137.1 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=rule.txt glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 16 --tokens 8 --prompt-tokens 100
+PASS usercheck --ref --record domynedge at penguin: 128 rows of 16 sequences (8 each) recorded to r-desc2.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.8 s to hash, 5.4 s to load, 228.8 s for 956 token passes, 239.3 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=rule.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m,final,head glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 16 --tokens 8 --prompt-tokens 100
+PASS usercheck --ref --record domynedge at penguin: 128 rows of 16 sequences (8 each) recorded to r-eng.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 5.4 s to load, 229.8 s for 956 token passes, 240.4 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=rule.txt GLYD_REF_F32=all glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 16 --tokens 8 --prompt-tokens 100
+PASS usercheck --ref --record domynedge at penguin: 128 rows of 16 sequences (8 each) recorded to r-f32.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 5.4 s to load, 229.2 s for 956 token passes, 239.7 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=rule.txt GLYD_REF_ROUND=res,pretwice,posttwice,prod,cu,cconv,cy,act,m,finaltwice,head glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 16 --tokens 8 --prompt-tokens 100
+PASS usercheck --ref --record domynedge at penguin: 128 rows of 16 sequences (8 each) recorded to r-torch.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 5.4 s to load, 230.1 s for 956 token passes, 240.7 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,act,pretwice,posttwice,finaltwice glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.act.twice.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.1 s to hash, 5.5 s to load, 43.7 s for 196 token passes, 223.0 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,act,pre,post,final glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.act.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 10.3 s to load, 103.3 s for 196 token passes, 527.0 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cconv,act,pretwice,posttwice,finaltwice glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cconv.act.twice.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.0 s to hash, 5.4 s to load, 43.8 s for 196 token passes, 223.5 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cconv,act,pre,post,final glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cconv.act.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.1 s to hash, 7.0 s to load, 67.3 s for 196 token passes, 343.6 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cconv,pretwice,posttwice,finaltwice glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cconv.twice.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.6 s to hash, 6.7 s to load, 67.6 s for 196 token passes, 344.7 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cconv,pre,post,final glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cconv.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 11.8 s to load, 102.5 s for 196 token passes, 522.9 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cu,act,pretwice,posttwice,finaltwice glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cu.act.twice.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.0 s to hash, 5.3 s to load, 43.8 s for 196 token passes, 223.5 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cu,act,pre,post,final glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cu.act.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.8 s to hash, 10.9 s to load, 103.2 s for 196 token passes, 526.3 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cu,cconv,act,pretwice,posttwice,finaltwice glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cu.cconv.act.twice.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 0.9 s to hash, 5.4 s to load, 43.8 s for 196 token passes, 223.5 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cu,cconv,act,pre,post,final glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cu.cconv.act.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.5 s to hash, 6.2 s to load, 67.6 s for 196 token passes, 344.9 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cu,cconv,pretwice,posttwice,finaltwice glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cu.cconv.twice.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.5 s to hash, 6.7 s to load, 67.5 s for 196 token passes, 344.6 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cu,cconv,pre,post,final glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cu.cconv.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 10.6 s to load, 103.4 s for 196 token passes, 527.6 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cu,pretwice,posttwice,finaltwice glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cu.twice.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 6.7 s to load, 67.6 s for 196 token passes, 344.8 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,cu,pre,post,final glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.cu.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.8 s to hash, 10.7 s to load, 103.3 s for 196 token passes, 527.0 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,pretwice,posttwice,finaltwice glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.twice.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.5 s to hash, 6.5 s to load, 67.8 s for 196 token passes, 345.7 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,prod,cy,m,head,pre,post,final glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to s.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 10.8 s to load, 103.3 s for 196 token passes, 526.8 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-desc.rec on linux x86_64 (6 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.3 s to hash, 5.4 s to load, 204.6 s for 735 token passes, 278.3 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m,final,head GLYD_REF_F32=attn glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng-attn.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.3 s to hash, 5.6 s to load, 204.0 s for 735 token passes, 277.6 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m GLYD_REF_ROUND_BLOCKS=0-15 glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng-b0-15.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.3 s to hash, 5.8 s to load, 258.1 s for 735 token passes, 351.2 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m GLYD_REF_ROUND_BLOCKS=16-31 glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng-b16-31.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.4 s to hash, 5.7 s to load, 257.8 s for 735 token passes, 350.8 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m GLYD_REF_ROUND_BLOCKS=32-47 glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng-b32-47.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.4 s to hash, 5.7 s to load, 257.9 s for 735 token passes, 350.8 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,prod,final,head glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng-cym.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 5.6 s to load, 204.6 s for 735 token passes, 278.4 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng-head.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.2 s to hash, 5.6 s to load, 204.1 s for 735 token passes, 277.7 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,prod,cy,m,final,head glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng-post.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 5.6 s to load, 205.2 s for 735 token passes, 279.1 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,post,prod,cy,m,final,head glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng-pre.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 2.0 s to hash, 5.7 s to load, 205.1 s for 735 token passes, 279.1 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,cy,m,final,head glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng-prod.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.8 s to hash, 5.6 s to load, 204.9 s for 735 token passes, 278.8 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=pre,post,prod,cy,m,final,head glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng-res.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 2.0 s to hash, 5.6 s to load, 205.0 s for 735 token passes, 278.9 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m,final,head,act glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng.act.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.5 s to hash, 5.6 s to load, 208.2 s for 735 token passes, 283.2 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m,final,head,cconv glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng.cconv.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.5 s to hash, 5.5 s to load, 208.5 s for 735 token passes, 283.7 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m,final,head,cu,cconv glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng.cu.cconv.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.5 s to hash, 5.6 s to load, 208.7 s for 735 token passes, 283.9 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m,final,head,cu glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng.cu.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.6 s to hash, 5.6 s to load, 208.6 s for 735 token passes, 283.8 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pretwice,posttwice,prod,cy,m,finaltwice,head glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng.twice.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.5 s to hash, 5.5 s to load, 208.4 s for 735 token passes, 283.6 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m,final,head glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-eng.rec on linux x86_64 (6 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.3 s to hash, 5.4 s to load, 205.0 s for 735 token passes, 279.0 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_F32=all glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-f32.rec on linux x86_64 (6 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.4 s to hash, 5.4 s to load, 204.3 s for 735 token passes, 277.9 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=cu GLYD_REF_F32=all glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-only-cu.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.5 s to hash, 5.8 s to load, 257.8 s for 735 token passes, 350.8 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=post GLYD_REF_F32=all glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-only-post.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.1 s to hash, 5.7 s to load, 203.6 s for 735 token passes, 277.0 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=pre GLYD_REF_F32=all glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-only-pre.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.2 s to hash, 5.7 s to load, 203.7 s for 735 token passes, 277.2 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=prod GLYD_REF_F32=all glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-only-prod.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.3 s to hash, 5.7 s to load, 257.6 s for 735 token passes, 350.5 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res GLYD_REF_F32=all glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-only-res.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.2 s to hash, 5.6 s to load, 203.7 s for 735 token passes, 277.2 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text-rev.txt GLYD_REF_F32=all glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-rev.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 0.9 s to hash, 4.9 s to load, 100.3 s for 735 token passes, 136.4 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=text.txt GLYD_REF_ROUND=res,pretwice,posttwice,prod,cu,cconv,cy,act,m,finaltwice,head glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 15 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 240 rows of 15 sequences (16 each) recorded to t-torch.rec on linux x86_64 (6 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.4 s to hash, 5.4 s to load, 205.2 s for 735 token passes, 279.2 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m,final,head,cu GLYD_REF_TRACE=x-eng.cu/trace glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to x-eng.cu.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 5.4 s to load, 46.8 s for 196 token passes, 238.8 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,pre,post,prod,cy,m,final,head GLYD_REF_TRACE=x-eng/trace glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to x-eng.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.8 s to hash, 5.4 s to load, 46.9 s for 196 token passes, 239.1 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_F32=all GLYD_REF_TRACE=x-f32/trace glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to x-f32.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.7 s to hash, 5.4 s to load, 46.7 s for 196 token passes, 238.1 ms a pass)
+exit 0
+$ GLYD_REF_SEQS=trace4.txt GLYD_REF_ROUND=res,pretwice,posttwice,prod,cu,cconv,cy,act,m,finaltwice,head GLYD_REF_TRACE=x-torch/trace glyd-engine usercheck --dir DIR --ref --record FILE --level penguin --users 4 --tokens 16 --prompt-tokens 64
+PASS usercheck --ref --record domynedge at penguin: 64 rows of 4 sequences (16 each) recorded to x-torch.rec on linux x86_64 (5 threads) (the reference's version 1, 3.22 GiB of weights held, sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5: 1.8 s to hash, 5.4 s to load, 46.9 s for 196 token passes, 239.2 ms a pass)
+exit 0
