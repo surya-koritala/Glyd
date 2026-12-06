@@ -395,18 +395,24 @@ impl Queue {
     }
 }
 
-/// The most owed blocks one copy beside a step takes (`Dyn::host_spare`): the step is looked at between two of them, so a step that ends early has at
-/// most these copied past its end.
+/// The most owed blocks one copy beside a step takes (`Dyn::host_spare`), and the seconds such a copy is expected to take at most (one block where a
+/// block alone takes longer): the step is looked at between two copies, so a step that ends sooner than such steps have has at most this copied past
+/// its end, with the GPU idle. Gemma 4 12B's blocks are 5.5 MB, 2.7 ms a copy: sixteen at a time were 34 ms a copy, and a pass that ended 9 ms
+/// before its copies did made a 4,000-token prompt's first token 0.8% later (measured, benchmarks/gpu/rtx4080s-long-prompts-2026-12-06); Granite
+/// Swash 3B's are 0.46 MB, and fifteen of them are one copy.
 const SPARE_BLOCKS: usize = 16;
+const SPARE_SECS: f64 = 0.004;
 
 /// How many of the first owed blocks a copy beside a step takes: `takes` their copies' expected seconds in order, `left` the seconds left of the step's
-/// share (None: the step is not timed, and every one given is taken). The blocks before the first whose copy would end past the share.
+/// share (None: the step is not timed, and what is left bounds nothing). The blocks before the first whose copy would end past the share, and no
+/// more than are together expected to take `SPARE_SECS` (one, where the first alone takes longer).
 fn spare_fit(takes: impl Iterator<Item = f64>, left: Option<f64>) -> usize {
     let mut secs = 0.0;
     takes
-        .take_while(|t| {
+        .enumerate()
+        .take_while(|&(i, t)| {
             secs += t;
-            left.is_none_or(|l| secs <= l)
+            (i == 0 || secs <= SPARE_SECS) && left.is_none_or(|l| secs <= l)
         })
         .count()
 }
@@ -1559,20 +1565,28 @@ mod tests {
         assert!(plan_blocks(&shape(), &[(1, &[(0, 1)])]).unwrap_err().to_string().contains("12-bit pages"));
     }
 
-    /// The copy beside a step takes the first owed blocks whose copies are together expected to end within what is left of the step's share: none where
-    /// the first would end past it, every one given where the step is not timed.
+    /// The copy beside a step takes the first owed blocks whose copies are together expected to end within what is left of the step's share, and to
+    /// take no more than SPARE_SECS together: none where the first would end past the share, one where a block alone takes longer than SPARE_SECS.
     #[test]
     fn a_copy_beside_a_step_takes_the_blocks_that_fit_what_is_left() {
-        let takes = [0.25, 0.25, 0.25, 0.5];
-        assert_eq!(spare_fit(takes.into_iter(), Some(1.0)), 3);
-        assert_eq!(spare_fit(takes.into_iter(), Some(1.25)), 4);
-        assert_eq!(spare_fit(takes.into_iter(), Some(0.75)), 3);
-        assert_eq!(spare_fit(takes.into_iter(), Some(0.2)), 0);
-        assert_eq!(spare_fit(takes.into_iter(), Some(-1.0)), 0);
-        assert_eq!(spare_fit(takes.into_iter(), None), 4);
-        assert_eq!(spare_fit(std::iter::empty(), Some(1.0)), 0);
+        let ms = |v: &[f64]| -> Vec<f64> { v.iter().map(|x| x * 1e-3).collect() };
+        let takes = ms(&[0.5, 0.5, 0.5, 1.0]);
+        let fit = |t: &[f64], left: Option<f64>| spare_fit(t.iter().copied(), left.map(|l| l * 1e-3));
+        assert_eq!(fit(&takes, Some(2.0)), 3);
+        assert_eq!(fit(&takes, Some(2.5)), 4);
+        assert_eq!(fit(&takes, Some(1.5)), 3);
+        assert_eq!(fit(&takes, Some(0.4)), 0);
+        assert_eq!(fit(&takes, Some(-1.0)), 0);
+        assert_eq!(fit(&takes, None), 4);
+        assert_eq!(fit(&[], Some(1.0)), 0);
         // (copies not timed yet are priced at nothing: all of them)
-        assert_eq!(spare_fit([0.0; 16].into_iter(), Some(0.0)), 16);
+        assert_eq!(fit(&[0.0; 16], Some(0.0)), 16);
+        // (blocks of 2.7 ms a copy, a pass's 100 ms left: one at a time, as a block alone was copied; blocks of 0.26 ms: fifteen)
+        assert_eq!(fit(&ms(&[2.7; 16]), Some(100.0)), 1);
+        assert_eq!(fit(&ms(&[2.7; 16]), None), 1);
+        assert_eq!(fit(&ms(&[0.26; 16]), Some(100.0)), 15);
+        assert_eq!(fit(&ms(&[6.0, 0.1, 0.1]), Some(100.0)), 1);
+        assert_eq!(fit(&ms(&[6.0, 0.1, 0.1]), Some(5.0)), 0);
     }
 
     /// A made-up engine's shape: group 0 full, a bf16 ring of keys and values and a 12-bit ring; group 1 sliding, a bf16 ring of keys alone; and two states.
