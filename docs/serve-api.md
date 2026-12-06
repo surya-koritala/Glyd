@@ -99,7 +99,8 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   the tables read by rows (the embedding's and the n-gram tables of a model that keeps them on the host) and the experts of a layer a codes pack leaves mapped.
 - `lock` reads the system's limit of locked memory first (RLIMIT_MEMLOCK, `ulimit -l`; on macOS also `sysctl vm.user_wire_limit`; on Linux none where the process has
   CAP_IPC_LOCK; on Windows the working set is raised for each lock). A range the limit does not hold, or that the system refuses, stays mapped, and the start says
-  so with the limit and how to raise it (`ulimit -l unlimited`, `LimitMEMLOCK=infinity` in a systemd unit): a lock that does not take is a warning, never a failure.
+  so with the limit and what to run to raise it (`ulimit -l unlimited` in the shell that starts glyd; the line `* - memlock unlimited` in /etc/security/limits.conf
+  where the hard limit is lower; `--ulimit memlock=-1:-1` for a container; `LimitMEMLOCK=infinity` in a systemd unit): a lock that does not take is a warning, never a failure.
   `glyd doctor` says the limit (`memlock`).
 - `direct` drops the pages of the model's files after the load where the system takes the advice (Linux; the pages a mapping still holds stay), which takes those of
   a file mapped for its upload (a GGUF's) too. On macOS and Windows a file mapped for its upload keeps its pages until the system needs the room.
