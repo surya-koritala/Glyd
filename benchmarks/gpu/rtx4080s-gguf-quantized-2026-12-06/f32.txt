@@ -1,0 +1,16 @@
+# Q4_K_M
+llama_model_quantize_impl: quant size  =  6594.85 MiB (32.00 BPW)
+llama_quantize: quantize time =  6046.54 ms
+llama_quantize:    total time =  6046.54 ms
+# Q8_0
+llama_model_quantize_impl: quant size  =  6594.85 MiB (32.00 BPW)
+llama_quantize: quantize time =  8220.97 ms
+llama_quantize:    total time =  8220.97 ms
+# Q5_K_M
+llama_model_quantize_impl: quant size  =  6594.85 MiB (32.00 BPW)
+llama_quantize: quantize time =  5479.92 ms
+llama_quantize:    total time =  5479.92 ms
+# QAD-Q4_0
+llama_model_quantize_impl: quant size  =  6594.85 MiB (32.00 BPW)
+llama_quantize: quantize time =  4543.69 ms
+llama_quantize:    total time =  4543.69 ms

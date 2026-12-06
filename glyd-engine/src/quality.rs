@@ -581,7 +581,16 @@ pub fn measured(model: &str, level: &str) -> Option<(String, Value)> {
 pub fn fit_block(model: &str, levels_shown: &[&str]) -> (String, Value) {
     let mut s = String::from("Quality against the lossless level (src/quality.rs; docs/quality.md):\n");
     let mut j = serde_json::Map::new();
+    // (a directory made of a quantized GGUF file, `gguf::quantized_of`: its lossless level keeps the file's quantized weights, not the release's)
+    let quantized = crate::gguf::quantized_of(model);
     for &l in levels_shown {
+        if let (Some(q), true) = (&quantized, levels::by_name(l).is_some_and(|x| x.lossless)) {
+            s += &format!(
+                "  {l:<12} every weight is the quantized GGUF file's ({q}), decoded and held as bf16: as lossy as the file, not the release's weights\n"
+            );
+            j.insert(l.into(), json!({"lossless": false, "gguf_quantized": q}));
+            continue;
+        }
         if levels::by_name(l).is_some_and(|x| x.lossless) {
             s += &format!("  {l:<12} lossless: every weight is the release's\n");
             j.insert(l.into(), json!({"lossless": true}));

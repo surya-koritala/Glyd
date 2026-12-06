@@ -4211,8 +4211,9 @@ pub const API: &str = "glyd-serve/1";
 /// the requests (`limits.max_in_flight`, `max_concurrent_requests`, `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds`, `running_timeout_seconds`).
 /// 11: the order the requests are served in (`limits.scheduling_policy`: `fcfs` or `priority`). 12: the bounds of the Responses API's store of finished
 /// responses (`limits.stored_responses`, `stored_response_bytes`, `stored_response_idle_seconds`). 13: whether replies are exact (`defaults.exact_replies`:
-/// `--exact-replies`).
-pub const INFO_VERSION: usize = 13;
+/// `--exact-replies`). 14: the quantized types of the GGUF file the model was read from (`model.gguf_quantized`; null for another model), whose level is
+/// then not lossless (`level.lossless` false at penguin too).
+pub const INFO_VERSION: usize = 14;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];

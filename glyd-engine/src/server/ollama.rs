@@ -85,9 +85,9 @@ fn gguf_of(name: &str) -> Option<(String, Option<String>)> {
         .map(|file| {
             let file = file.split(" (").next().unwrap_or(&file);
             let stem = file.strip_suffix(".gguf").or_else(|| file.strip_suffix(".GGUF")).unwrap_or(file);
-            // (the file's quantization is its last word: `-BF16`, `.F16`, `_F32`)
-            match stem.rfind(['-', '.', '_']).map(|i| (&stem[..i], &stem[i + 1..])) {
-                Some((model, q)) if ["bf16", "f16", "f32"].contains(&q.to_ascii_lowercase().as_str()) => (model.to_string(), Some(q.to_ascii_lowercase())),
+            // (the file's quantization is its last words: `-BF16`, `.F16`, `-Q4_K_M`)
+            match crate::gguf::quant_of(file) {
+                Some(q) if stem.len() > q.len() + 1 => (stem[..stem.len() - q.len() - 1].to_string(), Some(q)),
                 _ => (stem.to_string(), None),
             }
         });
@@ -956,6 +956,11 @@ mod tests {
         assert!(is_served("my-model-3b", &m) && is_served("my-model-3b:f16", &m) && !is_served("my-model-3b:bf16", &m));
         assert_eq!(listed_name(&made("p", "Plain.gguf")), "plain:latest");
         assert_eq!(listed_name(&made("s", "Big-Model-F32.gguf (3 parts)")), "big-model:f32");
+        // a quantized file is named by its quantization, as Ollama's tags are
+        let k = made("k", "My-Model-3B-Q4_K_M.gguf");
+        assert_eq!(listed_name(&k), "my-model-3b:q4_k_m");
+        assert!(is_served("my-model-3b:q4_k_m", &k) && details(&k).contains("\"quantization_level\":\"Q4_K_M\""), "{}", details(&k));
+        assert_eq!(listed_name(&made("k8", "Qwen3-8B.Q8_0.gguf")), "qwen3:8b-q8_0");
         // a Windows path is a path as a Unix one is: its last name (not the whole path), and the repo of a Hub cache's directory
         let win = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\glyd-ollama-none-1772";
         assert_eq!(listed_name(win), "glyd-ollama-none-1772:latest");

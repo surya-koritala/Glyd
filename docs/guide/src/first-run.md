@@ -29,8 +29,10 @@ Short names offer models released in the last six months. An older model still w
 
 ## GGUF files
 
-A GGUF file runs where it holds 16-bit weights: BF16, or F16 and F32 where every value is a bf16 value. The model can be the file, any part of a
-split file, a directory of GGUF files (the BF16 one is taken) or a Hub repo of them. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
+A GGUF file runs where it holds 16-bit weights (BF16, or F16 and F32 where every value is a bf16 value) or quantized ones of the types below.
+The model can be the file, any part of a split file, a directory of GGUF files or a Hub repo of them. Of several files the BF16 one is taken,
+else F32, F16, then the quantized one nearest the release (Q8_0, Q6_K, Q5_K_M, Q4_K_M ...); `MODEL:Q4_K_M` names one by its quantization, as
+llama.cpp and Ollama do. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
 layout, dense and with experts), Llama and Mistral's dense decoders, Gemma 4, Granite, Domyn Edge, Mellum, Nanbeige, Ricursive, Beam, Flint,
 Kolibri and LFM. The file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's
 converter changed undone, so the engine describes and runs the file as it does the release. Where the converter stored a decay as -exp(A_log)
@@ -38,8 +40,23 @@ converter changed undone, so the engine describes and runs the file as it does t
 reads from GGUF: byte-level BPE with a pre-tokenizer it knows, or SentencePiece. Another kind (Gemma 4's own) is refused, naming it.
 
 A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark and Mistral Large's GGUFs hold values the converter changed past
-undoing; the other families' GGUF forms are not read yet. Run their Hugging Face checkpoints instead. A quantized GGUF (Q4_K_M, Q8_0, ...) is
-refused, naming its types: the engine has no kernels for quantized GGUF types yet.
+undoing; the other families' GGUF forms are not read yet. Run their Hugging Face checkpoints instead.
+
+### Quantized GGUF files
+
+A quantized file (Q4_K_M, Q5_K_M, Q6_K, Q8_0, Q4_0 ...) of those families runs too. Each tensor is read by its own type (a Q4_K_M file mixes
+Q4_K and Q6_K, and keeps some tensors in F32): Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K are decoded, to the values
+llama.cpp computes from the same blocks, and held as bf16, rounded to the nearest. What that means:
+
+- The weights are the file's quantized ones: the model is as lossy as the file is. Glyd's penguin level then keeps those values exactly; it
+  does not bring the release's weights back, and no command calls such a model lossless. `run`, `serve` and `fit` say so in a line when
+  they read the file, `fit`'s quality lines and `/v1/glyd/info` (`model.gguf_quantized`, `level.lossless`) say it again, and `glyd ls` lists a
+  repo of GGUF files as `gguf` with its files' quantizations.
+- Memory and speed are a 16-bit model's at the level it runs at, not the file's: a Q4_K_M file of a 1.7B model is 1.1 GB on disk and 2.2 GiB
+  on the GPU at penguin. A lossy level (`FILE.gguf:kestrel`) packs the decoded values further. The first run decodes the file into a
+  directory of the cache (`$GLYD_CACHE/gguf/`, 2 bytes a weight), and later runs find it there.
+- A file with a type that is not decoded (the IQ types, the ternary ones, MXFP4, NVFP4) is refused, naming the types it holds.
+- Where the release is on the Hub, its own weights are the better choice: the same memory, and lossless.
 
 ## doctor
 

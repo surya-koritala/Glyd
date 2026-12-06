@@ -656,6 +656,13 @@ fn about(
 ) -> Vec<(&'static str, Value)> {
     use crate::tools::obj;
     let (s, opt) = (|t: &str| Value::from(t), |t: Option<String>| t.map_or(Value::Null, Value::String));
+    // (a directory made of a quantized GGUF file: no level of it is lossless, and the weights are said to be the file's)
+    let quantized = crate::gguf::quantized_of(&dir.to_string_lossy()).or_else(|| crate::gguf::quantized_of(served));
+    let lossless = lossless && quantized.is_none();
+    let weights = &match &quantized {
+        Some(q) => format!("{level} level: the weights of a quantized GGUF file ({q}), each tensor decoded to llama.cpp's values and held as bf16: as lossy as the file, not the release's weights"),
+        None => weights.to_string(),
+    };
     let manifest = std::fs::read_to_string(dir.join("glyd.json")).ok().and_then(|t| json::parse(&t).ok());
     let repo = dir
         .parent()
@@ -689,6 +696,7 @@ fn about(
                 ("revision", opt(revision)),
                 ("source", manifest.as_ref().and_then(|m| m.get("source")).cloned().unwrap_or(Value::Null)),
                 ("made_by", opt(made_by)),
+                ("gguf_quantized", opt(quantized.clone())),
                 ("files", Value::Array(files.collect())),
             ]),
         ),
@@ -1817,7 +1825,10 @@ fn load_lossy(
     let own = crate::support::row_named(plan.family).and_then(|r| r.lossy).is_some_and(|l| l.pack.is_some());
     let bits = if own { plan.weights as f64 * 16.0 / plan.bf16 as f64 } else { bits(layout) };
     let on_gpu = plan.weights_on_gpu();
+    // (a directory made of a quantized GGUF file: its weights are the file's, decoded, never the release's)
+    let quantized = crate::gguf::quantized_of(&dir.to_string_lossy()).or_else(|| crate::gguf::quantized_of(&model));
     let exact = match layout {
+        Layout::Tiered if quantized.is_some() => "every weight is the quantized GGUF file's, decoded: as lossy as the file",
         Layout::Tiered => "lossless: every weight is the original's",
         Layout::Int4H => "the QAT checkpoint's weights bit for bit",
         _ => "not lossless",
@@ -4502,6 +4513,29 @@ mod tests {
         // (no engine's account of itself: null, as before)
         let none = crate::tools::obj(about("m", &root, None, "penguin", true, "w", None, &gpu("g", (8, 9), 15)));
         assert_eq!(none.get("precision").and_then(|p| p.get("kv")), Some(&Value::Null));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// #177: a model read from a quantized GGUF file is never called lossless: /v1/glyd/info lists the file's quantized types (`model.gguf_quantized`, kept in
+    /// the directory by `gguf::materialize`), says the level is not lossless at penguin too, and says whose weights they are. Another directory: null.
+    #[test]
+    fn the_info_says_a_quantized_gguf_is_not_lossless() {
+        let root = std::env::temp_dir().join(format!("glyd-engine-cli-ggufq-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let said = || {
+            let v = crate::tools::obj(about("m", &root, None, "penguin", true, "penguin level: lossless", None, &gpu("g", (8, 9), 15)));
+            let at = |a: &str, b: &str| v.get(a).and_then(|x| x.get(b)).cloned().unwrap();
+            (at("model", "gguf_quantized"), at("level", "lossless"), at("precision", "weights"))
+        };
+        assert_eq!(said(), (Value::Null, Value::Bool(true), Value::from("penguin level: lossless")));
+        std::fs::write(root.join("gguf-source.json"), r#"{"file": "m-Q4_K_M.gguf", "size": 1, "files": "x", "quantized": "Q4_K (2 tensors)"}"#).unwrap();
+        let (types, lossless, weights) = said();
+        assert_eq!((types, lossless), (Value::from("Q4_K (2 tensors)"), Value::Bool(false)));
+        let weights = weights.as_str().unwrap().to_string();
+        assert!(
+            weights.starts_with("penguin level: the weights of a quantized GGUF file (Q4_K (2 tensors))") && weights.ends_with("not the release's weights"),
+            "{weights}"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
