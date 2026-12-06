@@ -6,6 +6,8 @@
 # lines twins hold the same rows as JSON objects (scripts/ext2_jsonl.py),
 # the shape of telemetry exported or logged as JSON. Every entry is
 # best-effort.
+# No `set -e`: best-effort on purpose. A download that fails is said on the standard error (WARNING, the file's name) and
+# its partial file removed, and the rest still download; what reads the corpus names the file it lacks.
 set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/corpus/ext2"
 mkdir -p "$DIR"

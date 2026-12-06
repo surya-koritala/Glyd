@@ -5,6 +5,8 @@
 # releases (from download_versions.sh and download_chain.sh, linked in),
 # two months of three Wikipedia tables, and twelve hours of GitHub
 # events. About 35 GB unpacked. Best-effort.
+# No `set -e`: best-effort on purpose. A download that fails is said on the standard error (WARNING, the file's name) and
+# its partial file removed, and the rest still download; what reads the corpus names the file it lacks.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIR="$ROOT/corpus/bucket"

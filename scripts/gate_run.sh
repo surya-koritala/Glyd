@@ -11,6 +11,8 @@
 # timing. With GATE_REBUILD=1 the metadata directory is then deleted,
 # rebuilt from the bucket and verified. Results in <results>/gate.txt.
 #   scripts/gate_run.sh <corpus dir> <s3://bucket/prefix> <work dir> <results dir>
+# No `set -e`: this is a measurement that must reach its end. A step that fails is a result (the put's exit code, the count of
+# reads that failed or differ, MISMATCH lines in get.err), written to gate.txt beside the steps that passed.
 set -uo pipefail
 CORPUS="$1"; S3="$2"; WORK="$3"; RESULTS="$4"
 GS="${GLYD_STORE:-glyd-store}"

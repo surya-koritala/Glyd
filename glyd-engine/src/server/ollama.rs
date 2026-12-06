@@ -731,9 +731,86 @@ fn delete(sh: &Shared, s: &mut dyn Conn, req: &Req) {
     }
 }
 
-/// What `/api/create` and `/api/copy` answer here: `glyd serve` has no account secret to hold a request that writes the store to (the service's management
-/// requests carry one), so the variants are made with `glyd create` and `glyd cp`, or through `glyd service`.
-const NO_STORE: &str = "glyd serve writes nothing in the model store: make a variant with `glyd create NAME -f Modelfile` or `glyd cp SOURCE DEST`, or through glyd service (POST /api/create and /api/copy, which carry the account's secret: docs/service.md)";
+/// Where `/api/create` and `/api/copy` keep a variant: the store's own folder (a test's server keeps its own, apart from the user's).
+#[cfg(not(test))]
+fn variants_dir() -> std::path::PathBuf {
+    crate::variant::dir()
+}
+
+#[cfg(test)]
+fn variants_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("glyd-serve-variants-{}", std::process::id()))
+}
+
+/// `POST /api/create` and `POST /api/copy` on `glyd serve` (#565): a variant over the one model this server runs, kept in the model store as `glyd create` and
+/// `glyd cp` keep it and as `glyd service` answers the same two requests. It is a request that manages the server, held as the service holds its own: from this
+/// computer's own address, with the account's secret in `X-Glyd-Auth` (`service::manage_check_of`), which the server's key does not stand in for. The variant
+/// is in the store from then on; this server goes on serving what it was started with, and `glyd serve NAME` or the service runs the variant.
+pub(super) fn store(s: &mut dyn Conn, req: &Req, port: u16, served: &str, path: &str) {
+    let cors = req.cors.as_str();
+    if let Err(why) = crate::service::manage_check_of("a request that writes the model store", req.peer, port, "POST", path, &req.body, req.control.as_deref())
+    {
+        return fail(s, cors, 403, &why);
+    }
+    // (the body as it inflates, where it came compressed; the secret's MAC is over the bytes as they came)
+    let body = match super::body_of(req) {
+        Ok(b) => b,
+        Err((code, why)) => return fail(s, cors, code, &why),
+    };
+    let asked = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(v) if v.is_object() => v,
+        _ => return fail(s, cors, 400, "invalid JSON"),
+    };
+    match store_in(&variants_dir(), &crate::models::Manifest::load(), served, path, &asked) {
+        Ok(_) if path == "/api/copy" => ok(s, cors, "{}"),
+        Ok(_) if asked.get("stream").and_then(|b| b.as_bool()) == Some(false) => ok(s, cors, "{\"status\":\"success\"}"),
+        Ok(x) => {
+            let said = serde_json::json!({ "status": format!("the variant {} over {}: glyd serve {} runs it", x.name, x.from, x.name) }).to_string();
+            let _ = start_lines(s, cors) && line(s, &said) && line(s, "{\"status\":\"success\"}") && s.write_all(b"0\r\n\r\n").is_ok();
+        }
+        Err((code, why)) => fail(s, cors, code, &why),
+    }
+}
+
+/// The variant `/api/create` (its body's fields, `variant::from_create`) or `/api/copy` (`source`, `destination`) asks for, kept in `dir`, where it is over the
+/// model `served`: this server runs one model, and a variant over another is `glyd create`'s or the service's to make. Err: the status and why.
+fn store_in(
+    dir: &std::path::Path,
+    manifest: &crate::models::Manifest,
+    served: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> std::result::Result<crate::variant::Variant, (u16, String)> {
+    // (the model a name stands for is the one served: as it is written, or as the manifest reads it)
+    let here = |from: &str| is_served(from, served) || crate::service::hub_model(from, manifest).is_ok_and(|(repo, _)| is_served(&repo, served));
+    let other = |from: &str| {
+        (
+            404,
+            format!(
+                "this server runs one model, {}, and {from} is another: `glyd create` or `glyd cp` makes a variant over it, as glyd service does",
+                listed_name(served)
+            ),
+        )
+    };
+    if path == "/api/copy" {
+        let (Some(src), Some(dst)) = (body["source"].as_str(), body["destination"].as_str()) else {
+            return Err((400, "source and destination are required".into()));
+        };
+        // (the source: the model served, or a variant over it)
+        let base = crate::variant::load_in(dir, src, manifest).map_or(src.to_string(), |x| x.from);
+        if !here(&base) {
+            return Err(other(&base));
+        }
+        return crate::variant::copy_in(dir, src, dst, manifest).map_err(|e| (400, e));
+    }
+    let mut x = crate::variant::from_create(body).map_err(|e| (400, e))?;
+    x.name = body.get("model").or_else(|| body.get("name")).and_then(|m| m.as_str()).unwrap_or("").to_string();
+    if !here(&x.from) {
+        return Err(other(&x.from));
+    }
+    crate::variant::save_in(dir, &x, manifest).map_err(|e| (400, e))?;
+    Ok(x)
+}
 
 /// `show`'s answer of a variant this server serves (`glyd serve NAME`): its Modelfile, its parameters, its system prompt and its base as `parent_model`.
 fn show_served(text: String) -> String {
@@ -778,7 +855,6 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         },
         ("POST", "/api/pull") => pull(sh, s, req),
         ("DELETE", "/api/delete") => delete(sh, s, req),
-        ("POST", "/api/create" | "/api/copy") => fail(s, cors, 501, NO_STORE),
         ("POST", "/api/embed" | "/api/embeddings") => fail(s, cors, 501, "embeddings are not served yet (F2b, issue 175): this API answers chat and generate"),
         ("POST", "/api/push") | ("HEAD", "/api/blobs") => fail(
             s,
@@ -1138,22 +1214,74 @@ mod tests {
         assert_eq!(st, 404);
         let (st, _, b) = post(addr, "/api/embed", r#"{"model":"fake","input":"x"}"#);
         assert!(st == 501 && at(&parse(&b), &["error"]).as_str().is_some(), "{b}");
-        // (#565) glyd serve writes nothing in the store (it has no account secret): a variant is made with glyd create, or through the service
-        for (p, body) in [("/api/create", r#"{"model":"mine","from":"fake"}"#), ("/api/copy", r#"{"source":"fake","destination":"mine"}"#)] {
-            let (st, _, b) = post(addr, p, body);
-            assert!(st == 501 && b.contains("glyd create"), "{p}: {b}");
+        // (#565) /api/create and /api/copy write the model store: held as the service holds them, by the account's secret for this port, this path and
+        // this body in X-Glyd-Auth, and never 501
+        for (p, body) in [("/api/create", r#"{"model":"mine","from":"other/model"}"#), ("/api/copy", r#"{"source":"other/model","destination":"mine"}"#)] {
+            let mac = |path: &str, b: &str, port: u16| {
+                format!("X-Glyd-Auth: {}\r\n", crate::service::control_auth(crate::service::tests::SECRET, port, "POST", path, b, crate::service::now_secs()))
+            };
+            for wrong in [
+                String::new(),
+                "X-Glyd-Auth: 1.00\r\n".to_string(),
+                mac(p, "{}", addr.port()),
+                mac(p, body, addr.port() + 1),
+                mac("/api/delete", body, addr.port()),
+            ] {
+                let (st, _, b) = http(addr, "POST", p, &wrong, body);
+                assert!(st == 403 && b.contains("secret"), "{p} {wrong:?}: {st} {b}");
+            }
+            // (with it, the request is read: a variant over a model this server does not run is the store's other commands' to make)
+            let (st, _, b) = http(addr, "POST", p, &mac(p, body, addr.port()), body);
+            assert!(st == 404 && b.contains("this server runs one model, fake") && b.contains("glyd create"), "{p}: {st} {b}");
         }
+        assert!(!variants_dir().exists(), "a refused request wrote the store");
         let (st, _, _) = http(addr, "GET", "/api/chat", "", "");
         assert_eq!(st, 405);
         let (st, _, _) = http(addr, "GET", "/api/nothing", "", "");
         assert_eq!(st, 404);
     }
 
+    /// #565: `glyd serve` keeps a variant over the model it runs, as `glyd create` and `glyd cp` do: `/api/create` by Ollama's fields, `/api/copy` of the model
+    /// or of a variant over it. A variant over another model, a field Glyd does not take and a name that is no variant's are refused in words, and nothing is kept.
+    #[test]
+    fn a_variant_is_kept_over_the_model_served_and_over_no_other() {
+        let dir = std::env::temp_dir().join(format!("glyd-serve-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = crate::models::Manifest::parse(include_str!("../../models.json")).unwrap();
+        let j = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
+        let made = store_in(&dir, &m, "a/x", "/api/create", &j(r#"{"model":"fr","from":"a/x","system":"Answer in French.","parameters":{"temperature":0.2}}"#))
+            .unwrap();
+        assert_eq!((made.name.as_str(), made.from.as_str(), made.system.as_deref()), ("fr", "a/x", Some("Answer in French.")));
+        let kept = crate::variant::load_in(&dir, "fr", &m).unwrap();
+        assert_eq!((kept.from.as_str(), kept.system.as_deref()), ("a/x", Some("Answer in French.")));
+        // a copy of the model (a second name for it) and of a variant over it (its settings with it)
+        assert_eq!(store_in(&dir, &m, "a/x", "/api/copy", &j(r#"{"source":"a/x","destination":"second"}"#)).unwrap().from, "a/x");
+        let copy = store_in(&dir, &m, "a/x", "/api/copy", &j(r#"{"source":"fr","destination":"fr2"}"#)).unwrap();
+        assert_eq!((copy.name.as_str(), copy.system.as_deref()), ("fr2", Some("Answer in French.")));
+        assert_eq!(crate::variant::list_in(&dir, &m).len(), 3);
+        // another model's: 404 with what makes it; what Glyd does not take, a name that is none and a body without its fields: 400
+        for (path, body, code, word) in [
+            ("/api/create", r#"{"model":"de","from":"b/y"}"#, 404, "this server runs one model, a/x:latest, and b/y is another"),
+            ("/api/copy", r#"{"source":"b/y","destination":"de"}"#, 404, "b/y is another"),
+            ("/api/create", r#"{"model":"de","from":"a/x","adapters":{}}"#, 400, "adapters"),
+            ("/api/create", r#"{"model":"de"}"#, 400, "from"),
+            ("/api/create", r#"{"model":"../de","from":"a/x"}"#, 400, ""),
+            ("/api/copy", r#"{"source":"a/x"}"#, 400, "source and destination are required"),
+        ] {
+            let (c, why) = store_in(&dir, &m, "a/x", path, &j(body)).map(|_| ()).unwrap_err();
+            assert!(c == code && why.contains(word), "{path} {body}: {c} {why}");
+        }
+        assert_eq!(crate::variant::list_in(&dir, &m).len(), 3, "a refused request kept a variant");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The key guards /api as it guards /v1.
     #[test]
     fn the_key_guards_the_api() {
         let addr = serve_fake_with(Fake::new(64, 32), None, 2, false, Some("k"), &[]);
-        for (m, p) in [("GET", "/api/tags"), ("GET", "/api/version"), ("POST", "/api/show"), ("POST", "/api/chat")] {
+        for (m, p) in
+            [("GET", "/api/tags"), ("GET", "/api/version"), ("POST", "/api/show"), ("POST", "/api/chat"), ("POST", "/api/create"), ("POST", "/api/copy")]
+        {
             let (st, _, b) = http(addr, m, p, "", "{}");
             assert!(st == 401 && b.contains("\"error\""), "{p}: {st} {b}");
             let (st, _, _) = http(addr, m, p, "Authorization: Bearer wrong\r\n", "{}");

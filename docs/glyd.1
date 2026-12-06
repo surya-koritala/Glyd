@@ -100,10 +100,10 @@ The level, where the weights go, the context and the predicted tokens a second. 
 .br
 Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-machine NAME|FILE, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-json
 .TP
-.B glyd doctor [\-\-bundle [FILE]] [\-\-no\-logs]
+.B glyd doctor [\-\-bundle [FILE]] [\-\-no\-logs] [\-\-report [MODEL ...]]
 What this computer has for running models, each check with the line that fixes it.
 .br
-\-\-bundle writes the same as one file to attach to an issue.
+\-\-bundle writes the same as one file to attach to an issue. \-\-report prints a short report to share in public: the computer's lines and the models named, with no folder, token or other model's name; it is sent nowhere.
 .br
 Flags: \-\-machine NAME|FILE, \-\-json
 .TP

@@ -142,16 +142,25 @@ pub fn cap_ipc_lock(status: &str) -> bool {
     status.lines().find_map(|l| l.strip_prefix("CapEff:")).and_then(|h| u64::from_str_radix(h.trim(), 16).ok()).is_some_and(|c| c & (1 << 14) != 0)
 }
 
-/// What raises the limit of memory locked in RAM on this system, in one line.
+/// What raises the limit of memory locked in RAM on this system, in one line: the warning of a lock that does not take ends with it, and `glyd doctor`
+/// gives it under a low limit.
 pub fn lock_fix() -> &'static str {
-    if cfg!(target_os = "linux") {
-        "raise it with `ulimit -l unlimited` in the shell that starts glyd (as root, or with a memlock line in /etc/security/limits.conf), or LimitMEMLOCK=infinity in the service's systemd unit"
-    } else if cfg!(target_os = "macos") {
-        "raise it with `ulimit -l unlimited` in the shell that starts glyd; macOS also caps wired memory at sysctl vm.user_wire_limit"
-    } else if cfg!(windows) {
-        "Windows raises the process's working set for each lock: one that is refused needs memory the system can spare, or a smaller host tier"
-    } else {
-        "this system's limit of locked memory"
+    lock_fix_on(std::env::consts::OS)
+}
+
+/// `lock_fix` for the system `os` names (`std::env::consts::OS`). On Linux it is each thing to run, as written: the shell's own command, the line that lifts
+/// the hard limit where the shell refuses, the container's flag and the service's unit setting.
+pub fn lock_fix_on(os: &str) -> &'static str {
+    match os {
+        "linux" => {
+            "to raise it, run `ulimit -l unlimited` in the shell that starts glyd; where the shell refuses (the hard limit is lower), add the line \
+             `* - memlock unlimited` to /etc/security/limits.conf as root and log in again; in a container start it with `--ulimit memlock=-1:-1`; \
+             for the service add `LimitMEMLOCK=infinity` under [Service] in its systemd unit, then run `systemctl --user daemon-reload` and \
+             `systemctl --user restart glyd`"
+        }
+        "macos" => "raise it with `ulimit -l unlimited` in the shell that starts glyd; macOS also caps wired memory at sysctl vm.user_wire_limit",
+        "windows" => "Windows raises the process's working set for each lock: one that is refused needs memory the system can spare, or a smaller host tier",
+        _ => "this system's limit of locked memory",
     }
 }
 

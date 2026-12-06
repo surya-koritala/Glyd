@@ -1,7 +1,7 @@
 //! Model variants (#565): a name that carries a base model and what a request to it gets where it says nothing itself: a system prompt, messages before the
 //! conversation, sampling defaults, and for the server that runs it a chat template, a context and a number of users. A variant holds no weights: it is a small
 //! file in Glyd's store (`variants/NAME.json`, and `NAME.jinja` beside it where it has a template), made by `glyd create NAME -f Modelfile`, `glyd cp`, or the
-//! service's `/api/create` and `/api/copy` (which carry the account's secret; `glyd serve` writes nothing in the store), and served over its base: `glyd serve NAME` serves the base with the variant's settings, and `glyd service` passes a request for it to the base's
+//! service's `/api/create` and `/api/copy` (which carry the account's secret; `glyd serve` takes the same two, with the same secret, for a variant over the model it runs), and served over its base: `glyd serve NAME` serves the base with the variant's settings, and `glyd service` passes a request for it to the base's
 //! server with the variant's defaults written into the request, so two variants of one base load the base once (one that sets a context, users or a template
 //! needs a server of its own).
 //!

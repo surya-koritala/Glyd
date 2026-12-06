@@ -7,7 +7,7 @@
 # bytes. Exit status is non-zero on any failure.
 #   scripts/verify_roundtrip.sh [file ...]
 # COLD=1 adds the cold level (--cold, --cold -r), at 1-2 MB/s per core.
-set -uo pipefail
+set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GLYD="${GLYD_BIN:-$ROOT/target/release/glyd}"
 [ -x "$GLYD" ] || cargo build --release --manifest-path "$ROOT/Cargo.toml" >/dev/null

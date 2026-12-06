@@ -336,6 +336,21 @@ mod tests {
         assert!(w.contains("a table") && w.contains("RLIMIT_MEMLOCK") && w.contains(crate::os::lock_fix()), "{w}");
         assert!(w.contains(&size(64 << 10)) && w.contains(&size(48 << 10)), "{w}");
         assert!(lock_room(u64::MAX / 2, u64::MAX / 2, &LockLimit { bytes: None, what: "none".into() }, "all").is_ok());
+        // (what raises it is each thing to run, as written: the shell's command, the hard limit's line, a container's flag, the service's unit setting)
+        let fix = crate::os::lock_fix_on("linux");
+        for run in [
+            "`ulimit -l unlimited`",
+            "`* - memlock unlimited`",
+            "/etc/security/limits.conf",
+            "`--ulimit memlock=-1:-1`",
+            "`LimitMEMLOCK=infinity`",
+            "[Service]",
+            "`systemctl --user restart glyd`",
+        ] {
+            assert!(fix.contains(run), "{run}: {fix}");
+        }
+        assert_eq!(crate::os::lock_fix(), crate::os::lock_fix_on(std::env::consts::OS));
+        assert!(crate::os::lock_fix_on("macos").contains("`ulimit -l unlimited`") && !crate::os::lock_fix_on("windows").contains("ulimit"));
         // (Linux's capability that lifts the limit, read from /proc/self/status)
         assert!(crate::os::cap_ipc_lock("Name:\tx\nCapEff:\t0000000000004000\n") && !crate::os::cap_ipc_lock("CapEff:\t0000000000000000\n"));
     }

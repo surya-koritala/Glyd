@@ -112,6 +112,12 @@ pub struct Cached {
 pub struct Facts {
     pub os: String,
     pub arch: String,
+    /// The kernel's release (Linux: /proc/sys/kernel/osrelease); None where the system does not say.
+    pub kernel: Option<String>,
+    /// The processor's model (Linux: /proc/cpuinfo's `model name`); None where the system does not say.
+    pub cpu: Option<String>,
+    /// The threads this process may run on (`std::thread::available_parallelism`).
+    pub threads: Option<usize>,
     pub gpus: Result<Vec<Gpu>, String>,
     pub library: Result<String, String>,
     pub cublas: Option<String>,
@@ -143,6 +149,23 @@ fn dir_of(p: &Path) -> Dir {
 pub fn parse_ram(text: &str) -> Option<(u64, u64)> {
     let kb = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024));
     Some((kb("MemTotal:")?, kb("MemAvailable:")?))
+}
+
+/// The processor's model of a /proc/cpuinfo's text: its first `model name` line.
+pub fn parse_cpu(text: &str) -> Option<String> {
+    let v = text.lines().find_map(|l| l.strip_prefix("model name")?.trim_start().strip_prefix(':'))?.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// The `system` line: the operating system, its kernel's release and the architecture; `unknown` for a kernel the system does not say.
+pub fn system_line(os: &str, kernel: Option<&str>, arch: &str) -> String {
+    format!("{os}, kernel {}, {arch}", kernel.unwrap_or("unknown"))
+}
+
+/// The `CPU` line: the processor's model and the threads the process may run on; `unknown` for what the system does not say.
+pub fn cpu_line(model: Option<&str>, threads: Option<usize>) -> String {
+    let n = threads.map_or("unknown".to_string(), |n| n.to_string());
+    format!("{}, {n} thread{}", model.unwrap_or("unknown"), if threads == Some(1) { "" } else { "s" })
 }
 
 fn bytes_in(dir: &Path) -> u64 {
@@ -219,6 +242,9 @@ impl Facts {
         Facts {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
+            kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+            cpu: std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|t| parse_cpu(&t)),
+            threads: std::thread::available_parallelism().ok().map(|n| n.get()),
             gpus,
             library: crate::ffi::Lib::find().map(|l| l.path.clone()).map_err(|e| e.msg),
             cublas: crate::ffi::Blas::find().map(|b| b.path.clone()),
@@ -252,7 +278,7 @@ impl Facts {
             ram_free: self.ram.map_or(8 << 30, |r| r.1),
             ram_total: self.ram.map_or(8 << 30, |r| r.0),
             ram_bandwidth: 50.0,
-            cores: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            cores: self.threads.unwrap_or(4),
             arch: self.arch.clone(),
         }
     }
@@ -339,10 +365,46 @@ pub const MATRIX: &[Failure] = &[
     Failure { class: "a certificate authority file that cannot be read or holds no certificate", check: "certificates", fix: CA_FIX },
 ];
 
+/// The id of every line `doctor` can print, in the order it says them. docs/doctor.md has one section for each (`## LABEL (\`id\`)`), which the tests hold:
+/// a line added here or to `checks` without its section fails them.
+pub const LINES: &[&str] = &[
+    "system",
+    "cpu",
+    "gpu",
+    "gpu-age",
+    "driver",
+    "wddm",
+    "gpus",
+    "layout",
+    "gpu-library",
+    "cublas",
+    "backend-cuda",
+    "backend-rocm",
+    "backend-metal",
+    "backend-cpu",
+    "machine",
+    "budget",
+    "ram",
+    "memlock",
+    "plan",
+    "cache",
+    "models",
+    "cached",
+    "hub-token",
+    "hub",
+    "proxy",
+    "certificates",
+    "service-port",
+    "server-port",
+];
+
 /// Every check, in the order `doctor` says them.
 pub fn checks(f: &Facts) -> Vec<Check> {
     let mut v = Vec::new();
     let m = f.machine();
+    // the computer itself: what the bug and hardware report forms ask for (never a failure: what cannot be read is `unknown`)
+    v.push(check("system", "system", Status::Ok, system_line(&f.os, f.kernel.as_deref(), &f.arch), None));
+    v.push(check("cpu", "CPU", Status::Ok, cpu_line(f.cpu.as_deref(), f.threads), None));
     let main = f.gpus.as_ref().ok().and_then(|all| machine::pick(all).cloned());
     match (&f.gpus, &main) {
         (Ok(all), Some(g)) => {
@@ -827,7 +889,7 @@ pub fn bundle(
     let v = serde_json::json!({
         "schema": SCHEMA,
         "glyd_engine": VERSION,
-        "os": f.os, "arch": f.arch,
+        "os": f.os, "arch": f.arch, "kernel": f.kernel, "cpu": f.cpu, "threads": f.threads,
         "ok": !cs.iter().any(|c| c.status == Status::Fail),
         "checks": cs.iter().map(|c| serde_json::json!({"id": c.id, "label": c.label, "status": c.status.word(), "found": c.found, "fix": c.fix})).collect::<Vec<_>>(),
         "gpus": gpus,
@@ -846,15 +908,76 @@ pub fn bundle(
     redact_with(&serde_json::to_string_pretty(&v).unwrap_or_default(), home, secrets)
 }
 
-/// `glyd doctor [--json] [--bundle [FILE]]`: the checks on the terminal; with `--json` the bundle on standard output instead; with `--bundle` the bundle in a
-/// file (`glyd-bundle-UNIXTIME.json` here where none is named) and where it is. Exit 0 where everything a run needs is here, else 1.
+/// The report's form, its first line.
+pub const REPORT: &str = "glyd-report/1";
+
+/// The lines of `doctor` a report to share holds: the computer and what the engine makes of it. The others stay out, since each can say something of the user
+/// and not of the machine: a folder (the GPU library's, cuBLAS's, the caches'), the models in the caches, the token, the Hub's or a proxy's address, the
+/// certificate files, the program that holds a port.
+const REPORT_LINES: &[&str] = &[
+    "system",
+    "cpu",
+    "gpu",
+    "gpu-age",
+    "driver",
+    "wddm",
+    "gpus",
+    "layout",
+    "backend-cuda",
+    "backend-rocm",
+    "backend-metal",
+    "backend-cpu",
+    "machine",
+    "budget",
+    "ram",
+    "memlock",
+    "plan",
+];
+
+/// `text` with every path under the home folder taken out whole, `~` and what follows it up to the next blank or quote (after `redact`, which writes the home
+/// folder as `~`): a report to share says nothing of what is where under it.
+fn no_home_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("~/").or_else(|| rest.find("~\\")) {
+        out += &rest[..i];
+        out += "<a path under the home folder>";
+        let tail = &rest[i..];
+        rest = &tail[tail.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';')).unwrap_or(tail.len())..];
+    }
+    out + rest
+}
+
+/// `glyd doctor --report [MODEL ...]` (#253): a short report a user may post in a public place. It is made only where it is asked for and sent nowhere. It holds
+/// the version, the lines about the computer (`REPORT_LINES`), the verdict and the models the user named on the command line, and nothing else: no prompt (doctor
+/// reads none), no model's name the user did not give (the sample plan's model is said as the built-in sample; the caches are not listed), no path under the
+/// home folder, no token, no environment, no logs.
+pub fn report(cs: &[Check], named: &[String], home: &str, secrets: &[String]) -> String {
+    let mut s = format!("glyd report ({REPORT}), made by `glyd doctor --report`; nothing was sent anywhere\nglyd engine {VERSION}\n");
+    for c in cs.iter().filter(|c| REPORT_LINES.contains(&c.id)) {
+        s += &format!("  {:<14}{}\n", c.label, c.found.replace(SAMPLE_MODEL, "the built-in sample model"));
+    }
+    for m in named {
+        s += &format!("  {:<14}{m} (named by the user; this report did not run it)\n", "model");
+    }
+    let bad = cs.iter().filter(|c| c.status == Status::Fail).count();
+    s += &if bad == 0 { "Everything glyd run needs is here.\n".to_string() } else { format!("{bad} thing(s) to fix.\n") };
+    no_home_paths(&redact_with(&s, home, secrets))
+}
+
+/// `glyd doctor [--json] [--bundle [FILE]] [--report [MODEL ...]]`: the checks on the terminal; with `--json` the bundle on standard output instead; with `--bundle` the bundle in a
+/// file (`glyd-bundle-UNIXTIME.json` here where none is named) and where it is; with `--report` the short report to share (`report`) in the checks' place. Exit 0 where everything a run needs is here, else 1.
 pub fn run(a: &Args) -> i32 {
     let f = Facts::probe();
     let cs = checks(&f);
     let (words, code) = text(&cs);
     let want_file = a.flag("bundle").is_some() || a.has("bundle");
+    let home = crate::os::home().to_string_lossy().into_owned();
+    if a.has("report") {
+        print!("{}", report(&cs, a.pos.get(1..).unwrap_or_default(), &home, &secrets()));
+        return code;
+    }
     if a.has("json") || want_file {
-        let home = crate::os::home().to_string_lossy().into_owned();
         let logs = (!a.has("no-logs")).then(|| recent_logs(&crate::service::log_dir(), 3, 40));
         let json = bundle(&f, &cs, logs, service_config(), environment(), &home, &secrets());
         if want_file {
@@ -893,6 +1016,9 @@ mod tests {
         Facts {
             os: "linux".into(),
             arch: "x86_64".into(),
+            kernel: Some("6.8.0-49-generic".into()),
+            cpu: Some("AMD Ryzen 7 7800X3D 8-Core Processor".into()),
+            threads: Some(16),
             gpus: Ok(vec![gpu("NVIDIA GeForce RTX 4080 SUPER", (8, 9), 16, 15, 13000)]),
             library: Ok("none: the engine runs its own kernels".into()),
             cublas: Some("/usr/lib/libcublas.so.13".into()),
@@ -1085,6 +1211,66 @@ mod tests {
         assert_eq!(text(&cs).1, 0, "a note, not a failure");
     }
 
+    /// #288: the operating system with its kernel and the processor with its threads are two lines, the first two; what the system does not say is `unknown`,
+    /// and never a failure.
+    #[test]
+    fn the_system_and_the_cpu_are_said_and_unknown_where_they_cannot_be_read() {
+        assert_eq!(system_line("linux", Some("6.8.0-49-generic"), "x86_64"), "linux, kernel 6.8.0-49-generic, x86_64");
+        assert_eq!(system_line("macos", None, "aarch64"), "macos, kernel unknown, aarch64");
+        assert_eq!(cpu_line(Some("AMD Ryzen 7 7800X3D 8-Core Processor"), Some(16)), "AMD Ryzen 7 7800X3D 8-Core Processor, 16 threads");
+        assert_eq!((cpu_line(None, Some(1)), cpu_line(None, None)), ("unknown, 1 thread".to_string(), "unknown, unknown threads".to_string()));
+        let info = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel\t\t: 97\nmodel name\t: AMD Ryzen 7 7800X3D 8-Core Processor\nmodel name\t: other\n";
+        assert_eq!(parse_cpu(info).as_deref(), Some("AMD Ryzen 7 7800X3D 8-Core Processor"));
+        assert_eq!((parse_cpu("processor\t: 0\nBogoMIPS\t: 2.00\n"), parse_cpu("model name\t:\n")), (None, None));
+        let cs = checks(&healthy());
+        let (words, code) = text(&cs);
+        assert_eq!((cs[0].id, cs[1].id, code), ("system", "cpu", 0));
+        assert!(
+            words.contains("  system        linux, kernel 6.8.0-49-generic, x86_64\n  CPU           AMD Ryzen 7 7800X3D 8-Core Processor, 16 threads\n"),
+            "{words}"
+        );
+        let mut f = healthy();
+        (f.kernel, f.cpu, f.threads) = (None, None, None);
+        let cs = checks(&f);
+        assert!(cs[..2].iter().all(|c| c.status == Status::Ok && c.found.contains("unknown") && c.fix.is_none()) && text(&cs).1 == 0, "{cs:#?}");
+    }
+
+    /// #289: docs/doctor.md explains every line `doctor` can print. `LINES` names them: every id this file gives a check (read from the source, so a line no
+    /// test's facts bring out is found too) is in it, and the page has one section for each and none for a line that is gone.
+    #[test]
+    fn every_line_doctor_can_print_has_its_section_in_the_page() {
+        let page = include_str!("../../docs/doctor.md");
+        let src = include_str!("doctor.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        // (the first argument of each `check(` and `disk(` where it is a literal, and the two ids a port's line takes)
+        let mut made: std::collections::BTreeSet<&str> = ["service-port", "server-port"].into();
+        for call in ["check(", "disk("] {
+            for piece in src.split(call).skip(1) {
+                if let Some(id) = piece.trim_start().strip_prefix('"').and_then(|r| r.split('"').next()) {
+                    made.insert(id);
+                }
+            }
+        }
+        assert!(made.len() >= 28, "{made:?}");
+        for id in &made {
+            assert!(LINES.contains(id), "doctor.rs makes the line `{id}`: add it to LINES and a section `## LABEL (`{id}`)` to docs/doctor.md");
+        }
+        let mut facts = vec![healthy()];
+        let mut f = healthy();
+        (f.wddm, f.arch) = (true, "riscv64".into());
+        f.gpus = Ok(vec![gpu("NVIDIA GeForce GTX 1080", (6, 1), 8, 7, 13000), gpu("NVIDIA GeForce RTX 4080 SUPER", (8, 9), 16, 15, 13000)]);
+        facts.push(f);
+        for c in facts.iter().flat_map(checks) {
+            assert!(LINES.contains(&c.id), "{c:?}");
+        }
+        let sections: Vec<&str> = page.lines().filter(|l| l.starts_with("## ")).filter_map(|l| l.rsplit_once("(`")?.1.strip_suffix("`)")).collect();
+        for id in LINES {
+            assert_eq!(sections.iter().filter(|s| *s == id).count(), 1, "docs/doctor.md needs one section `## LABEL (`{id}`)` for the line `{id}`");
+            assert!(made.contains(id), "LINES names `{id}`, which doctor.rs no longer makes");
+        }
+        assert_eq!(sections.len(), LINES.len(), "docs/doctor.md has a section for a line doctor does not print: {sections:?}");
+    }
+
     #[test]
     fn the_memory_terms_are_the_plans_constants() {
         let f = healthy();
@@ -1174,6 +1360,58 @@ mod tests {
         assert_eq!(v["matrix"].as_array().unwrap().len(), MATRIX.len());
         assert!(v["gpus"][0]["reserve_bytes"].as_u64().is_some());
         assert_eq!(v["logs"][0]["last_lines"].as_array().unwrap().len(), 2);
+    }
+
+    /// #253: the report to share holds the computer's lines and the models the user named, and none of: a model the user did not name (the caches', the sample
+    /// plan's), a path under the home folder, a token or a key, the environment, the logs. It is made only where `--report` is given.
+    #[test]
+    fn the_report_to_share_holds_no_model_path_or_token_the_user_did_not_give() {
+        let home = "/home/u";
+        let mut f = healthy();
+        f.hub_models.push(Cached { name: "private-org/secret-finetune".into(), bytes: 1 << 30 });
+        f.packed_models.push(Cached { name: "secret-finetune-wren".into(), bytes: 1 << 30 });
+        f.library = Ok("/home/u/build/libglyd_gpu_cuda13.so".into());
+        f.cublas = Some("/home/u/venv/lib/libcublas.so.13".into());
+        f.listeners[0].held_by = Some("ollama (pid 812)".into());
+        f.hub = HubState::Unreachable("https://user:pw123@mirror.corp".into(), "refused hf_SECRETSECRETSECRET1234".into());
+        // (a failure whose words carry a folder of the user's and a key this machine holds)
+        f.gpus = Err("no CUDA driver found (/home/u/.local/lib/libcuda.so.1: cannot open shared object file), key live-key-0123456789".into());
+        let cs = checks(&f);
+        let named = vec!["Qwen/Qwen3.5-0.8B".to_string(), "/home/u/models/mine".to_string()];
+        let r = report(&cs, &named, home, &["live-key-0123456789".to_string()]);
+        assert!(r.starts_with("glyd report (glyd-report/1)") && r.contains("  system        linux, kernel 6.8.0-49-generic, x86_64\n"), "{r}");
+        assert!(r.contains("  CPU           ") && r.contains("  RAM           ") && r.contains("  GPU           none usable: no CUDA driver found"), "{r}");
+        assert!(r.contains("Qwen/Qwen3.5-0.8B (named by the user") && r.ends_with("thing(s) to fix.\n"), "{r}");
+        for out in [
+            "gemma",
+            "secret-finetune",
+            "private-org",
+            "/home/u",
+            "~/",
+            ".local",
+            "models/mine",
+            "libglyd_gpu",
+            "venv",
+            "ollama",
+            "mirror.corp",
+            "pw123",
+            "hf_",
+            "live-key",
+            "huggingface",
+            "Hub",
+            "11434",
+        ] {
+            assert!(!r.contains(out), "the report holds `{out}`:\n{r}");
+        }
+        // (a healthy machine's: the sample plan with no model's name, and every line one of the report's own)
+        let ok = report(&checks(&healthy()), &[], home, &[]);
+        assert!(ok.contains("  sample plan   the built-in sample model: kestrel level") && ok.ends_with("Everything glyd run needs is here.\n"), "{ok}");
+        assert!(!ok.contains("gemma") && !ok.contains("/home/") && !ok.contains("(named by the user"), "{ok}");
+        assert_eq!(ok.lines().count(), 3 + checks(&healthy()).iter().filter(|c| REPORT_LINES.contains(&c.id)).count());
+        assert!(REPORT_LINES.iter().all(|id| LINES.contains(id)));
+        assert_eq!(no_home_paths("at ~/a/b c, and '~\\x y' end ~"), "at <a path under the home folder> c, and '<a path under the home folder> y' end ~");
+        // (off by default: without the flag doctor's own lines are printed, the folders among them)
+        assert!(text(&checks(&healthy())).0.contains("/home/u/.cache/glyd"));
     }
 
     #[test]

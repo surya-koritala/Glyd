@@ -282,17 +282,30 @@ fn account_secret() -> Option<String> {
 /// management requests have, `glyd stop`'s. It comes from this computer's own address (`peer`), and carries in `X-Glyd-Auth` (`header`) the MAC of this
 /// account's secret for this port, this request and a time within a minute (`control_auth`). Err: why not, in words.
 pub(crate) fn manage_check(peer: Option<std::net::IpAddr>, port: u16, method: &str, path: &str, body: &[u8], header: Option<&str>) -> Result<(), String> {
+    manage_check_of("a request that ends every request", peer, port, method, path, body, header)
+}
+
+/// `manage_check` for another request that manages the server, `what` in the refusal's words (`glyd serve`'s `/api/create` and `/api/copy`, which write the
+/// model store: "a request that writes the model store").
+pub(crate) fn manage_check_of(
+    what: &str,
+    peer: Option<std::net::IpAddr>,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    header: Option<&str>,
+) -> Result<(), String> {
     if !peer.is_some_and(|ip| ip.to_canonical().is_loopback()) {
-        return Err(format!(
-            "a request that ends every request is taken from this computer's own address only{}",
-            peer.map_or(String::new(), |ip| format!(", not from {ip}"))
-        ));
+        return Err(format!("{what} is taken from this computer's own address only{}", peer.map_or(String::new(), |ip| format!(", not from {ip}"))));
     }
     let Some(secret) = account_secret() else {
-        return Err("a request that ends every request carries this account's secret in X-Glyd-Auth (docs/service.md), and this account has none yet: glyd service makes it".into());
+        return Err(format!("{what} carries this account's secret in X-Glyd-Auth (docs/service.md), and this account has none yet: glyd service makes it"));
     };
     if !mac_ok(&secret, port, method, path, body, header) {
-        return Err("this is for the account that runs the server: a request that ends every request carries the account's secret in X-Glyd-Auth, as glyd stop does (docs/service.md)".into());
+        return Err(format!(
+            "this is for the account that runs the server: {what} carries the account's secret in X-Glyd-Auth, as glyd stop does (docs/service.md)"
+        ));
     }
     Ok(())
 }

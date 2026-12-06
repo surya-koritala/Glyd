@@ -9,6 +9,8 @@
 # and skipped. Parallel where the mirror allows (Wikimedia asks for two
 # connections).
 #   scripts/gate_corpus.sh <dir>
+# No `set -e`: best-effort on purpose. A download that fails is said on the standard error (FAILED, the file's name) and its
+# partial file removed, and the hundreds of others, fetched in parallel, still download; gate_run.sh counts the objects it found.
 set -uo pipefail
 DIR="${1:?a directory}"
 mkdir -p "$DIR"

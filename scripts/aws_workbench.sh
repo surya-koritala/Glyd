@@ -13,6 +13,8 @@
 # its key file) makes `sync` and `run` target it; `up` and `down` do
 # nothing. It needs build-essential, perf and zstd installed and the
 # files above in ~/data.
+# No `set -e`: `down` must try every deletion (instances, security group, key) though one fails, `sync` and `run` must
+# reach every machine though one is unreachable, and `sync`'s grep for build errors finds none on a good build.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ST=${GLYD_WORKBENCH:-$HOME/.glyd-workbench}

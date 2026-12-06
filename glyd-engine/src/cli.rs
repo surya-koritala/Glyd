@@ -3289,6 +3289,28 @@ mod tests {
         assert_ne!(serve(&a), 0, "an open server with no key started");
     }
 
+    /// `serve --host ::1` listens on the IPv6 loopback address, which is this computer's own: `/health` answers there under its name (`[::1]:PORT`), and the
+    /// checks of the Host are on as they are for 127.0.0.1. On a machine with no IPv6 loopback the test says so and checks nothing.
+    #[test]
+    fn a_server_on_the_ipv6_loopback_answers_under_its_own_name() {
+        if let Err(e) = std::net::TcpListener::bind("[::1]:0") {
+            eprintln!("skipped: this machine has no IPv6 loopback address to listen on ([::1]:0: {e})");
+            return;
+        }
+        let (tx, _rx) = mpsc::channel();
+        let addr = listen_after(&args(&["serve", "m", "--host", "::1", "--port", "0"]), "m", 4096, tx, None).map_err(|r| r.to_string()).unwrap();
+        assert!(addr.is_ipv6() && addr.ip().is_loopback() && addr.port() != 0, "it listens on {addr}");
+        let status = |host: &str| -> u16 {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            c.write_all(format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out.split_whitespace().nth(1).unwrap().parse().unwrap()
+        };
+        assert_eq!(status(&format!("[::1]:{}", addr.port())), 200);
+        assert_eq!((status("localhost"), status("evil.example")), (200, 421), "the Host check is on for the IPv6 loopback too");
+    }
+
     /// `--ollama-port N` makes the server listen on N too, where N is free, with the checks the server's own address has; a port in use is said and does not stop the server.
     #[test]
     fn ollamas_port_is_taken_only_where_it_is_free() {

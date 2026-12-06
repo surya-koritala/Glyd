@@ -4116,6 +4116,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 respond_with(&mut *s, 404, "application/json", &cors, error_body(&format!("The model `{asked}` does not exist"), 404).as_bytes());
             }
         }
+        // (a variant made over the model served: a request that writes the model store, answered here, where the server's port is known)
+        ("POST", p @ ("/api/create" | "/api/copy")) => ollama::store(&mut *s, &req, ctx.port, name, p),
         // (Ollama's API: the key guards it as it guards /v1; its errors are its own, `{"error": "..."}`)
         (_, p) if p.starts_with("/api/") => {
             if let Err(mut s) = send_job(tx, Job::Api { s, req, kind: Endpoint::Ollama, id }) {

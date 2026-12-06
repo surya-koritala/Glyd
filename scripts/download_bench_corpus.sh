@@ -4,6 +4,8 @@
 # corpus/bench/. Every entry is best-effort (a failed download is
 # reported and skipped). Small-object dictionaries are trained on
 # files in corpus/bench/train/, never on the measured files.
+# No `set -e`: best-effort on purpose. A download that fails is said on the standard error (WARNING, the file's name) and
+# its partial file removed, and the rest still download; what reads the corpus names the file it lacks.
 set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/corpus/bench"
 mkdir -p "$DIR/train"
