@@ -21,6 +21,14 @@
 //! the blocks it writes;
 //! 12-bit pages are copied as they are taken, as before.
 //!
+//! How a copy is made. One block: a ring's keys and values at a time, into the vector that keeps it. Several (a prompt's pass that takes the blocks its own
+//! pass before wrote out of a sliding-window group's pool, a pass's worth): together, each ring's blocks that are next to one another in its pool in one copy
+//! (`plan_blocks`), into page-locked memory on a stream of the tier's own (`Stage`), the blocks no step that may still run writes first and without a wait for
+//! such a step; each block's bytes then go to a vector of its own (`Dyn::host_finish`), for the blocks a step waited for after that step is queued, beside
+//! its work. The bytes on the host are the same either way. The measurement that asked for it: a ring's 8 KiB of a block a copy, 6,900 copies before a
+//! 2,048-token pass, was 37 to 57 ms of GPU idle before every pass after the first of a long prompt, 0.1 of the 0.41 s to a 6,000-token prompt's first
+//! token on Granite Swash 3B (benchmarks/gpu/rtx4080s-long-prompts-2026-12-06).
+//!
 //! A prompt whose start the host holds past what the pools hold by name has those blocks copied back (`Dyn::adopt_host_of`): the sequence takes what the pools
 //! hold by name and blocks of its own for the rest, named as they were (`Pages::hold_named`, `take_named`), the bytes are copied in before anything reads them,
 //! a recurrent model's states into the pool of them and the sequence, and it goes on from there: the bytes are what they were, bit for bit.
@@ -303,8 +311,8 @@ struct Owed {
 enum Which<'a> {
     /// Every one.
     All,
-    /// The first `n`, in the order they were noted.
-    Most(usize),
+    /// The first `n` that none of the steps that may still run writes (`Queue::cool`), in the order they were noted: what is copied beside a step's work.
+    Cool(usize),
     /// Those with a block among these (group, block), sorted: what a step is about to write.
     Blocks(&'a [(usize, u32)]),
     /// Those named so.
@@ -352,13 +360,26 @@ impl Queue {
         self.rates.out_rate().map(|r| COPY_SLACK * bytes as f64 / r.max(1.0))
     }
 
+    /// Whether no step that may still run writes a block of `o`: its bytes are the name's now, whatever is queued, and a copy of it waits for no step.
+    fn cool(&self, o: &Owed) -> bool {
+        !o.blocks.iter().any(|b| self.written[0].contains(b) || self.written[1].contains(b))
+    }
+
     /// The owed blocks `which` names, taken off the queue in the order they were noted.
     fn take(&mut self, which: Which) -> VecDeque<Owed> {
         match which {
             Which::All => std::mem::take(&mut self.owed),
-            Which::Most(n) => {
-                let n = n.min(self.owed.len());
-                self.owed.drain(..n).collect()
+            Which::Cool(n) => {
+                let (mut take, mut keep) = (VecDeque::new(), VecDeque::new());
+                for o in std::mem::take(&mut self.owed) {
+                    if take.len() < n && self.cool(&o) {
+                        take.push_back(o);
+                    } else {
+                        keep.push_back(o);
+                    }
+                }
+                self.owed = keep;
+                take
             }
             Which::Blocks(w) => {
                 let (take, keep) = std::mem::take(&mut self.owed).into_iter().partition(|o| o.blocks.iter().any(|b| w.binary_search(b).is_ok()));
@@ -372,6 +393,49 @@ impl Queue {
             }
         }
     }
+}
+
+/// The most owed blocks one copy beside a step takes (`Dyn::host_spare`): the step is looked at between two of them, so a step that ends early has at
+/// most these copied past its end.
+const SPARE_BLOCKS: usize = 16;
+
+/// How many of the first owed blocks a copy beside a step takes: `takes` their copies' expected seconds in order, `left` the seconds left of the step's
+/// share (None: the step is not timed, and every one given is taken). The blocks before the first whose copy would end past the share.
+fn spare_fit(takes: impl Iterator<Item = f64>, left: Option<f64>) -> usize {
+    let mut secs = 0.0;
+    takes
+        .take_while(|t| {
+            secs += t;
+            left.is_none_or(|l| secs <= l)
+        })
+        .count()
+}
+
+/// The staging memory's bytes (`Stage`): the blocks one copy reads together at most, a pass's of a model whose block is under half a megabyte (Granite
+/// Swash 3B's 128 blocks of a 2,048-token pass are 55 MB); more blocks are read in parts. What the tier holds page-locked once it has copied several
+/// blocks at once.
+const STAGE_BYTES: usize = 64 << 20;
+
+/// Where a ring's bytes of a block go (`plan_blocks`): the block in the ring's pool, and the piece `at` of the call's block `out`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place {
+    blk: u32,
+    out: usize,
+    at: usize,
+}
+
+/// `places` of one ring's pool as the runs one copy each reads: by block, the blocks of a run one after another in the pool, `most` of them at most. A
+/// block named twice begins a run of its own.
+fn runs(mut places: Vec<Place>, most: usize) -> Vec<Vec<Place>> {
+    places.sort_by_key(|p| p.blk);
+    let mut out: Vec<Vec<Place>> = Vec::new();
+    for p in places {
+        match out.last_mut() {
+            Some(run) if run.len() < most.max(1) && run.last().is_some_and(|l| l.blk.checked_add(1) == Some(p.blk)) => run.push(p),
+            _ => out.push(vec![p]),
+        }
+    }
+    out
 }
 
 /// Leaving blocks in the order a prompt's passes write the blocks it took for them (`Leaving::at`; those of one token as they were told): what is copied
@@ -396,12 +460,156 @@ fn step_blocks(pages: &super::pages::Pages, writes: &[(usize, usize, usize)]) ->
     w
 }
 
-/// The executor's side of the host tier: the shape of its blocks there, its copies (`Queue`), and two events of the engine's stream, recorded before the
-/// last step's work and after it: the stream is busy with that step until the second is done, and the two give the GPU's time of the step.
+/// The executor's side of the host tier: the shape of its blocks there, its copies (`Queue`), two events of the engine's stream, recorded before the
+/// last step's work and after it (the stream is busy with that step until the second is done, and the two give the GPU's time of the step), and the
+/// memory blocks are read into together (`Stage`) with the blocks read and not yet in vectors of their own (`Staged`).
 pub(crate) struct HostKv {
     pub shape: Shape,
     q: RefCell<Queue>,
     events: Option<(Ev, Ev)>,
+    stage: RefCell<Stage>,
+    staged: RefCell<Option<Staged>>,
+}
+
+/// The memory the blocks of one copy are read into together before each one's bytes go to a vector of its own (`Dyn::host_stage`): STAGE_BYTES page-locked
+/// by the driver with a stream of its own, made at the first copy of several blocks, or the computer's own where the driver gives neither. A copy from
+/// the GPU queued on a second stream into page-locked memory runs beside a step's kernels at the link's speed; the driver's own copy of more than a few
+/// tens of kilobytes, which the legacy stream runs, waited for them (16 blocks' 56 copies of 131 KB beside a pass took the pass's 65 ms, where 8 KB a
+/// copy took 10 microseconds: measured, benchmarks/gpu/rtx4080s-long-prompts-2026-12-06).
+#[derive(Default)]
+enum Stage {
+    #[default]
+    Unmade,
+    Locked(crate::dev::Pinned, crate::dev::Side),
+    Own(Vec<u8>),
+}
+
+impl Stage {
+    fn make(&mut self) {
+        if matches!(self, Stage::Unmade) {
+            *self = match crate::dev::Pinned::new(STAGE_BYTES).and_then(|p| Ok((p, crate::dev::Side::new()?))) {
+                Ok((p, side)) => Stage::Locked(p, side),
+                Err(_) => Stage::Own(vec![0; STAGE_BYTES]),
+            };
+        }
+    }
+
+    /// `n` of `buf`'s bytes at `from` to its bytes at `to`: queued (page-locked memory) or read now; complete after `done`.
+    fn read(&mut self, buf: &Buf, from: usize, to: usize, n: usize) -> Result<()> {
+        if from.checked_add(n).is_none_or(|end| end > buf.bytes) || to.checked_add(n).is_none_or(|end| end > STAGE_BYTES) {
+            return Err(Error(format!("a read of {n} bytes at {from} of a buffer's {} to {to} of the staging memory's {STAGE_BYTES}", buf.bytes)));
+        }
+        self.make();
+        match self {
+            // SAFETY: n of the buffer's bytes to n of the page-locked STAGE_BYTES (both checked above), which nothing reads before `done` has waited
+            // for the stream.
+            Stage::Locked(p, side) => unsafe { crate::dev::copy_d2h_async((p.ptr as *mut u8).add(to) as *mut _, buf.ptr + from as u64, n, side.stream) },
+            Stage::Own(v) => buf.read(from, &mut v[to..to + n]),
+            Stage::Unmade => unreachable!("made above"),
+        }
+    }
+
+    /// The reads queued are complete.
+    fn done(&self) -> Result<()> {
+        match self {
+            Stage::Locked(_, side) => side.sync(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Its bytes (none before the first read).
+    fn bytes(&mut self) -> &[u8] {
+        match self {
+            Stage::Locked(p, _) => p.as_slice_mut::<u8>(),
+            Stage::Own(v) => v,
+            Stage::Unmade => &[],
+        }
+    }
+}
+
+/// What a block's bytes on the host are made of after its head, in order (`plan_blocks`): a group's word, or bytes of the staging memory (from, length).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Piece {
+    Word(u32),
+    Bytes(usize, usize),
+}
+
+/// A block read into the staging memory: its name, its states, the groups' sections it has, and its pieces.
+struct StagedBlock {
+    key: u128,
+    states: Option<Vec<u8>>,
+    sections: u32,
+    pieces: Vec<Piece>,
+}
+
+/// Blocks read into the staging memory and not in vectors of their own yet (`Dyn::host_finish` makes those), and the seconds their reads took.
+struct Staged {
+    blocks: Vec<StagedBlock>,
+    secs: f64,
+}
+
+/// One copy from a ring's pool into the staging memory (`plan_blocks`): the ring, its values or its keys, the first block, the blocks, a block's bytes,
+/// and where in the staging memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Read {
+    ring: usize,
+    values: bool,
+    blk: u32,
+    blocks: usize,
+    per: usize,
+    to: usize,
+}
+
+/// The copies that read `take`'s blocks of `shape` into the staging memory and what each block's bytes are made of there: each ring's blocks that are next
+/// to one another in its pool one copy (`runs`), the copies one after another in the memory; and the memory's bytes they take. A ring in 12-bit pages
+/// is refused (its blocks are copied as they are taken).
+fn plan_blocks(shape: &Shape, take: &[(u128, &[(usize, u32)])]) -> Result<(Vec<Read>, Vec<(u32, Vec<Piece>)>, usize)> {
+    let mut blocks: Vec<(u32, Vec<Piece>)> = Vec::with_capacity(take.len());
+    let mut places: std::collections::BTreeMap<(usize, bool), (usize, Vec<Place>)> = std::collections::BTreeMap::new();
+    for (i, (_, held)) in take.iter().enumerate() {
+        let mut pieces = Vec::new();
+        for &(g, blk) in held.iter() {
+            pieces.push(Piece::Word(g as u32));
+            for &(r, form) in &shape.groups[g].1 {
+                let RingForm::Bf16 { per, values } = form else {
+                    return Err(Error(format!("ring {r} of group {g} is in 12-bit pages, whose blocks are copied as they are taken")));
+                };
+                for v in [false, true].into_iter().take(1 + values as usize) {
+                    places.entry((r, v)).or_insert_with(|| (per, Vec::new())).1.push(Place { blk, out: i, at: pieces.len() });
+                    pieces.push(Piece::Bytes(0, per));
+                }
+            }
+        }
+        blocks.push((held.len() as u32, pieces));
+    }
+    let (mut reads, mut to) = (Vec::new(), 0);
+    for ((ring, values), (per, at)) in places {
+        for run in runs(at, usize::MAX) {
+            reads.push(Read { ring, values, blk: run[0].blk, blocks: run.len(), per, to });
+            for p in &run {
+                blocks[p.out].1[p.at] = Piece::Bytes(to, per);
+                to += per;
+            }
+        }
+    }
+    Ok((reads, blocks, to))
+}
+
+/// A block's bytes on the host (`encode`'s layout for bf16 rings): its head, then its pieces, the staging memory's bytes where they are of it.
+fn assemble(shape: &Shape, key: u128, sections: u32, pieces: &[Piece], stage: &[u8]) -> Vec<u8> {
+    let size: usize = pieces.iter().map(|p| if let Piece::Bytes(_, n) = p { *n } else { 4 }).sum();
+    let mut b = Vec::with_capacity(HEAD + size);
+    b.extend_from_slice(MAGIC);
+    b.extend_from_slice(&shape.fingerprint);
+    b.extend_from_slice(&key.to_le_bytes());
+    b.extend_from_slice(&sections.to_le_bytes());
+    for p in pieces {
+        match *p {
+            Piece::Word(w) => b.extend_from_slice(&w.to_le_bytes()),
+            Piece::Bytes(from, n) => b.extend_from_slice(&stage[from..from + n]),
+        }
+    }
+    b
 }
 
 impl Dyn {
@@ -458,13 +666,19 @@ impl Dyn {
         if let Some(pg) = self.paged.as_mut() {
             pg.pages.host_keep(shape.is_some());
         }
-        self.host_kv = shape.map(|shape| HostKv { shape, q: RefCell::default(), events: Ev::new().and_then(|a| Ok((a, Ev::new()?))).ok() });
+        self.host_kv = shape.map(|shape| HostKv {
+            shape,
+            q: RefCell::default(),
+            events: Ev::new().and_then(|a| Ok((a, Ev::new()?))).ok(),
+            stage: RefCell::default(),
+            staged: RefCell::default(),
+        });
         // (the rates a copy back is first priced at; a GPU that refuses the copies leaves them unmeasured, and the first copies of the run measure them)
         let _ = self.host_calibrate();
     }
 
     /// The rates of this GPU's copies measured as the tier is turned on, before any request: a block's bytes of every group read from the pools to the host
-    /// as a leaving block's are (`host_read`), and written back as a copy back writes them (`host_load`), CALIBRATE times. The block is block 0 of every
+    /// as a leaving block's are (`host_read_one`), and written back as a copy back writes them (`host_load`), CALIBRATE times. The block is block 0 of every
     /// pool, which no sequence is ever given; it is written with the bytes just read from it, so it holds what it held. An engine with a ring in 12-bit
     /// pages is not measured here (its copies go through the library's save and load).
     fn host_calibrate(&mut self) -> Result<()> {
@@ -477,7 +691,7 @@ impl Dyn {
         let mut rates = Rates::default();
         for _ in 0..CALIBRATE {
             let t = std::time::Instant::now();
-            let (_, b) = self.host_read(&hx.shape, Owed { key: 0, blocks: blocks.clone(), states: None, bytes: 0 })?;
+            let (_, b) = self.host_read_one(&hx.shape, Owed { key: 0, blocks: blocks.clone(), states: None, bytes: 0 })?;
             rates.out(b.bytes.len(), t.elapsed().as_secs_f64());
             let d = decode(&hx.shape, 0, &b).map_err(Error)?;
             let (t, mut bytes) = (std::time::Instant::now(), 0);
@@ -501,6 +715,7 @@ impl Dyn {
 
     /// `ModelStep::host_spilled`: the blocks copied to the host since the last call.
     pub(super) fn host_made(&mut self) -> Vec<(u128, HostBlock)> {
+        self.host_finish();
         self.host_kv.as_mut().map_or_else(Vec::new, |h| std::mem::take(&mut h.q.get_mut().out))
     }
 
@@ -586,33 +801,110 @@ impl Dyn {
         Ok(())
     }
 
-    /// The owed blocks `which` names copied to the host, for the scheduler to keep (`ModelStep::host_spilled`): how many. Each block is read into the vector
-    /// that keeps it, each ring's bytes where the host's form has them (`encode`'s layout), once. The copies are the context's own, not the engine's stream's:
-    /// they run beside the step it runs, and are complete when this returns.
+    /// The owed blocks `which` names copied to the host, for the scheduler to keep (`ModelStep::host_spilled`): how many. The copies are the context's
+    /// own, not the engine's stream's: they run beside the step it runs, and are complete when this returns.
     fn host_copy(&self, which: Which) -> Result<usize> {
+        self.host_copy_of(which, false)
+    }
+
+    /// `host_copy`; with `later`, the last blocks read stay in the staging memory until `host_finish` (the caller's step is queued first: `host_window`).
+    /// A block a step that may still run writes is copied once that step is done, after the blocks that wait for none: those copies run beside the
+    /// step before where it is still on the GPU, as a prompt's pass is when the next one is set up.
+    fn host_copy_of(&self, which: Which, later: bool) -> Result<usize> {
         let Some(hx) = &self.host_kv else { return Ok(0) };
         let take = hx.q.borrow_mut().take(which);
         if take.is_empty() {
             return Ok(0);
         }
-        let t = std::time::Instant::now();
-        let (n, mut bytes) = (take.len(), 0);
-        let mut made = Vec::with_capacity(n);
-        for o in take {
-            self.host_settled(&o.blocks)?;
-            let b = self.host_read(&hx.shape, o)?;
-            bytes += b.1.size() as usize;
-            made.push(b);
+        let n = take.len();
+        let (cool, hot): (Vec<Owed>, Vec<Owed>) = {
+            let q = hx.q.borrow();
+            take.into_iter().partition(|o| q.cool(o))
+        };
+        self.host_read(hx, cool, later && hot.is_empty())?;
+        if !hot.is_empty() {
+            for o in &hot {
+                self.host_settled(&o.blocks)?;
+            }
+            self.host_read(hx, hot, later)?;
         }
-        let secs = t.elapsed().as_secs_f64();
-        let mut q = hx.q.borrow_mut();
-        q.out.extend(made);
-        q.rates.out(bytes, secs);
         Ok(n)
     }
 
+    /// Owed blocks read from the pools, for `Queue::out` as the host keeps them (`encode`'s bytes). One block: each ring's keys and values read into its
+    /// vector, a copy a ring. Several: read together into the staging memory (`host_stage`), as many at a time as it holds, and each then given a
+    /// vector of its own (`host_finish`); with `later` the last of them are left there for the caller to finish once its step is queued, so that a
+    /// step that waited for its blocks' copy waits for the copy from the GPU alone and not for the computer's memory. The time counted for the rate
+    /// is the copies' own (a wait for a step is not what a copy is priced at, or fitted beside a step by).
+    fn host_read(&self, hx: &HostKv, mut take: Vec<Owed>, later: bool) -> Result<()> {
+        self.host_finish();
+        if take.len() < 2 {
+            let Some(o) = take.pop() else { return Ok(()) };
+            let t = std::time::Instant::now();
+            let b = self.host_read_one(&hx.shape, o)?;
+            let mut q = hx.q.borrow_mut();
+            q.rates.out(b.1.size() as usize, t.elapsed().as_secs_f64());
+            q.out.push(b);
+            return Ok(());
+        }
+        let ring_bytes = |o: &Owed| o.blocks.iter().map(|&(g, _)| hx.shape.groups[g].1.iter().map(|r| r.1.bytes()).sum::<usize>()).sum::<usize>();
+        let mut rest = take.into_iter().peekable();
+        while rest.peek().is_some() {
+            let (mut part, mut bytes) = (Vec::new(), 0);
+            while let Some(o) = rest.next_if(|o| part.is_empty() || bytes + ring_bytes(o) <= STAGE_BYTES) {
+                bytes += ring_bytes(&o);
+                part.push(o);
+            }
+            self.host_stage(hx, part)?;
+            if rest.peek().is_some() || !later {
+                self.host_finish();
+            }
+        }
+        Ok(())
+    }
+
+    /// `take`'s blocks read into the staging memory, complete when this returns: the blocks next to one another in a ring's pool in one copy (`plan_blocks`).
+    /// A copy from the GPU costs microseconds whatever it moves, and a block is 16 tokens of each ring: a prompt pass of 2,048 tokens that waited for its
+    /// 128 blocks made 7,168 copies of 8 KiB over 28 rings, 37 to 57 ms of every pass after the first of a 6,000-token prompt (measured,
+    /// benchmarks/gpu/rtx4080s-long-prompts-2026-12-06). The bytes are the ones a copy a block and a ring gives (`host_read_one`).
+    fn host_stage(&self, hx: &HostKv, take: Vec<Owed>) -> Result<()> {
+        let t = std::time::Instant::now();
+        let held: Vec<(u128, &[(usize, u32)])> = take.iter().map(|o| (o.key, &o.blocks[..])).collect();
+        let (reads, blocks, _) = plan_blocks(&hx.shape, &held)?;
+        let mut stage = hx.stage.borrow_mut();
+        for r in &reads {
+            let (buf, off) = if r.values { (&self.vc, self.ring_off[r.ring].1) } else { (&self.kc, self.ring_off[r.ring].0) };
+            stage.read(buf, off as usize + r.blk as usize * r.per, r.to, r.blocks * r.per)?;
+        }
+        stage.done()?;
+        let blocks = take.into_iter().zip(blocks).map(|(o, (sections, pieces))| StagedBlock { key: o.key, states: o.states, sections, pieces }).collect();
+        *hx.staged.borrow_mut() = Some(Staged { blocks, secs: t.elapsed().as_secs_f64() });
+        Ok(())
+    }
+
+    /// The blocks read into the staging memory and not taken out of it yet (`host_stage`), each given its own vector, for the scheduler to keep
+    /// (`Queue::out`), and their time and bytes counted in the copies' rate. Before the staging memory is read into again, before the scheduler takes
+    /// the blocks copied, and beside the step whose set-up left them there (`host_window`).
+    pub(super) fn host_finish(&self) {
+        let Some(hx) = &self.host_kv else { return };
+        let Some(st) = hx.staged.borrow_mut().take() else { return };
+        let t = std::time::Instant::now();
+        let mut stage = hx.stage.borrow_mut();
+        let from = stage.bytes();
+        let form = hx.shape.form();
+        let made: Vec<(u128, HostBlock)> = st
+            .blocks
+            .into_iter()
+            .map(|b| (b.key, HostBlock { form, bytes: assemble(&hx.shape, b.key, b.sections, &b.pieces, from), states: b.states }))
+            .collect();
+        let bytes: usize = made.iter().map(|b| b.1.size() as usize).sum();
+        let mut q = hx.q.borrow_mut();
+        q.out.extend(made);
+        q.rates.out(bytes, st.secs + t.elapsed().as_secs_f64());
+    }
+
     /// An owed block as the host keeps it (`encode`'s bytes): each of its groups' section, each bf16 ring's keys and values read from the pools into their place.
-    fn host_read(&self, shape: &Shape, o: Owed) -> Result<(u128, HostBlock)> {
+    fn host_read_one(&self, shape: &Shape, o: Owed) -> Result<(u128, HostBlock)> {
         let size: usize = o.blocks.iter().map(|&(g, _)| 4 + shape.groups[g].1.iter().map(|r| r.1.bytes()).sum::<usize>()).sum();
         let mut b = Vec::with_capacity(HEAD + size);
         b.extend_from_slice(MAGIC);
@@ -673,7 +965,8 @@ impl Dyn {
         self.host_timed()?;
         let Some(pg) = self.paged.as_ref() else { return Ok(()) };
         let w = step_blocks(&pg.pages, writes);
-        let waited = self.host_copy(Which::Blocks(&w))?;
+        // (the blocks this step waits for: out of the GPU's memory before it is queued, and into vectors of their own beside its work, `host_window`)
+        let waited = self.host_copy_of(Which::Blocks(&w), true)?;
         let tokens: usize = writes.iter().map(|x| x.2).sum();
         let decode = writes.iter().all(|x| x.2 == 1);
         let (most, spare) = {
@@ -771,36 +1064,49 @@ impl Dyn {
         let most = {
             let mut q = hx.q.borrow_mut();
             if !std::mem::take(&mut q.armed) {
+                drop(q);
+                self.host_finish();
                 return Ok(());
             }
             q.began = Some(std::time::Instant::now());
             std::mem::take(&mut q.window)
         };
-        let Some((_, ended)) = &hx.events else { return Ok(()) };
-        ended.record(self.dev.stream)?;
+        if let Some((_, ended)) = &hx.events {
+            ended.record(self.dev.stream)?;
+        }
+        // (the blocks the step's set-up read out of the GPU's memory and left in the staging memory: into their vectors now, beside the step's work)
+        self.host_finish();
+        if hx.events.is_none() {
+            return Ok(());
+        }
         self.host_spare(most)
     }
 
-    /// Up to `most` owed blocks copied to the host, the first noted first, one at a time for as long as the engine's stream is still running the last step
+    /// Up to `most` owed blocks copied to the host, the first noted first, up to SPARE_BLOCKS at a time for as long as the engine's stream is still running the last step
     /// queued (its event) and the copy is expected to end before the step does (its bytes at the rate the copies have gone at, within the step's share of
     /// what such steps have taken: `Queue::until`; a step of a kind not timed yet is run beside until it is done): a copy made then costs the request
     /// nothing, and one made after the step is done would be the GPU idle.
     pub(super) fn host_spare(&self, most: usize) -> Result<()> {
         let Some(hx) = &self.host_kv else { return Ok(()) };
         let Some((_, ended)) = &hx.events else { return Ok(()) };
-        for _ in 0..most {
-            {
+        let mut left = most;
+        while left > 0 {
+            // (the first owed blocks that are together expected to end in time, SPARE_BLOCKS at most: one copy of each ring's runs of them. A block the
+            // step itself writes, or opens at its end, is not among them: its copy would wait for the step, and with it every copy behind it; the step
+            // that writes it next copies it first, when this one is done)
+            let n = {
                 let q = hx.q.borrow();
-                let Some(next) = q.owed.front() else { break };
-                let takes = q.takes(next.bytes).unwrap_or(0.0);
-                if q.until > 0.0 && q.began.is_some_and(|t| t.elapsed().as_secs_f64() + takes > q.until) {
-                    break;
-                }
-            }
-            if ended.done()? {
+                let spent = q.began.map(|t| t.elapsed().as_secs_f64());
+                spare_fit(
+                    q.owed.iter().filter(|o| q.cool(o)).take(left.min(SPARE_BLOCKS)).map(|o| q.takes(o.bytes).unwrap_or(0.0)),
+                    spent.filter(|_| q.until > 0.0).map(|s| q.until - s),
+                )
+            };
+            if n == 0 || ended.done()? {
                 break;
             }
-            self.host_copy(Which::Most(1))?;
+            self.host_copy(Which::Cool(n))?;
+            left -= n;
         }
         Ok(())
     }
@@ -1163,6 +1469,112 @@ mod tests {
     use crate::kv_host::{HostPages, Part};
     use std::collections::HashMap;
 
+    /// The blocks of one copy to the host are read a run at a time: the blocks next to one another in the pool together, in the pool's order whatever
+    /// the order they were owed in, each still going to its own place; a run is `most` blocks at most, a gap or a block named twice begins another.
+    #[test]
+    fn blocks_next_to_one_another_are_one_run() {
+        let at = |blk: u32, out: usize| Place { blk, out, at: 44 + 8 * out };
+        let blks = |r: &[Vec<Place>]| -> Vec<Vec<u32>> { r.iter().map(|x| x.iter().map(|p| p.blk).collect()).collect() };
+        // (owed out of order, a gap after 5, and 9 alone)
+        let r = runs(vec![at(5, 0), at(3, 1), at(4, 2), at(9, 3), at(7, 4), at(8, 5)], 64);
+        assert_eq!(blks(&r), vec![vec![3, 4, 5], vec![7, 8, 9]]);
+        assert_eq!(r[0].iter().map(|p| (p.out, p.at)).collect::<Vec<_>>(), vec![(1, 52), (2, 60), (0, 44)]);
+        // (128 blocks in a row, the 2,048 tokens of a pass: one run; in runs of 50 at most, three)
+        let row: Vec<Place> = (0..128).map(|b| at(100 + b, b as usize)).collect();
+        assert_eq!(runs(row.clone(), 4096).len(), 1);
+        assert_eq!(runs(row.clone(), 50).iter().map(Vec::len).collect::<Vec<_>>(), vec![50, 50, 28]);
+        // (every place is in exactly one run, whatever the bound; a bound of 0 is one block a run)
+        for most in [0, 1, 7, 128] {
+            let mut seen: Vec<Place> = runs(row.clone(), most).into_iter().flatten().collect();
+            seen.sort_by_key(|p| p.blk);
+            assert_eq!(seen, row, "most {most}");
+        }
+        assert_eq!(runs(row, 0).len(), 128);
+        // (a block named twice is two runs, and nothing: no run)
+        assert_eq!(blks(&runs(vec![at(6, 0), at(6, 1), at(7, 2)], 64)), vec![vec![6], vec![6, 7]]);
+        assert!(runs(Vec::new(), 64).is_empty());
+        // (the last block of the pool: no block after it)
+        assert_eq!(blks(&runs(vec![at(u32::MAX, 0), at(u32::MAX - 1, 1)], 64)), vec![vec![u32::MAX - 1, u32::MAX]]);
+    }
+
+    /// Several blocks are read together and each is then the bytes a copy of it alone gives (`encode`'s, a bf16 ring's keys then its values): the blocks
+    /// next to one another in a ring's pool one copy, the copies one after another in the staging memory, a block that holds one group alone among
+    /// blocks that hold both.
+    #[test]
+    fn blocks_read_together_are_the_bytes_of_each_read_alone() {
+        let s = Shape {
+            fingerprint: fingerprint(&[b"together"]),
+            groups: vec![
+                (1, vec![(0, RingForm::Bf16 { per: 8, values: true }), (1, RingForm::Bf16 { per: 6, values: false })]),
+                (1, vec![(2, RingForm::Bf16 { per: 4, values: true })]),
+            ],
+            states: Vec::new(),
+        };
+        // (the made-up GPU: a ring's keys and its values, each byte its ring's, its side's, its block's and its place's)
+        let pool = |ring: usize, values: bool, blk: u32, per: usize| -> Vec<u8> {
+            (0..per).map(|i| (ring * 97 + values as usize * 53 + blk as usize * 13 + i * 7) as u8).collect()
+        };
+        let take: Vec<(u128, Vec<(usize, u32)>)> =
+            vec![(11, vec![(0, 5), (1, 9)]), (12, vec![(0, 6), (1, 3)]), (13, vec![(1, 4)]), (14, vec![(0, 8)]), (15, vec![(0, 7), (1, 10)])];
+        let held: Vec<(u128, &[(usize, u32)])> = take.iter().map(|(k, b)| (*k, &b[..])).collect();
+        let (reads, blocks, bytes) = plan_blocks(&s, &held).unwrap();
+        // (ring 0, keys then values: blocks 5 to 8 in a row; ring 1's the same; ring 2's: 3 and 4, then 9 and 10)
+        let of = |ring: usize, values: bool| -> Vec<(u32, usize)> {
+            reads.iter().filter(|r| r.ring == ring && r.values == values).map(|r| (r.blk, r.blocks)).collect()
+        };
+        assert_eq!((of(0, false), of(0, true), of(1, false)), (vec![(5, 4)], vec![(5, 4)], vec![(5, 4)]));
+        assert_eq!((of(2, false), of(2, true), reads.len()), (vec![(3, 2), (9, 2)], vec![(3, 2), (9, 2)], 7));
+        assert_eq!(bytes, 4 * (8 + 8 + 6) + 4 * (4 + 4));
+        // (the copies fill the memory once, none over another)
+        let mut ends: Vec<(usize, usize)> = reads.iter().map(|r| (r.to, r.to + r.blocks * r.per)).collect();
+        ends.sort_unstable();
+        assert!(ends[0].0 == 0 && ends.windows(2).all(|w| w[0].1 == w[1].0) && ends.last().unwrap().1 == bytes, "{ends:?}");
+        let mut stage = vec![0xeeu8; bytes];
+        for r in &reads {
+            for j in 0..r.blocks {
+                stage[r.to + j * r.per..r.to + (j + 1) * r.per].copy_from_slice(&pool(r.ring, r.values, r.blk + j as u32, r.per));
+            }
+        }
+        for ((key, held), (sections, pieces)) in take.iter().zip(&blocks) {
+            let alone: Vec<(usize, Vec<Vec<u8>>)> = held
+                .iter()
+                .map(|&(g, blk)| {
+                    let rings = s.groups[g].1.iter().map(|&(r, form)| {
+                        let RingForm::Bf16 { per, values } = form else { unreachable!() };
+                        let mut b = pool(r, false, blk, per);
+                        if values {
+                            b.extend(pool(r, true, blk, per));
+                        }
+                        b
+                    });
+                    (g, rings.collect())
+                })
+                .collect();
+            let want = encode(&s, *key, &alone, None);
+            let got = assemble(&s, *key, *sections, pieces, &stage);
+            assert_eq!(got, want.bytes, "block {key}");
+            assert_eq!(decode(&s, *key, &HostBlock { form: Form::Bf16, bytes: got, states: None }).unwrap().groups(), held.iter().fold(0, |m, x| m | 1 << x.0));
+        }
+        // (a ring in 12-bit pages is not read so)
+        assert!(plan_blocks(&shape(), &[(1, &[(0, 1)])]).unwrap_err().to_string().contains("12-bit pages"));
+    }
+
+    /// The copy beside a step takes the first owed blocks whose copies are together expected to end within what is left of the step's share: none where
+    /// the first would end past it, every one given where the step is not timed.
+    #[test]
+    fn a_copy_beside_a_step_takes_the_blocks_that_fit_what_is_left() {
+        let takes = [0.25, 0.25, 0.25, 0.5];
+        assert_eq!(spare_fit(takes.into_iter(), Some(1.0)), 3);
+        assert_eq!(spare_fit(takes.into_iter(), Some(1.25)), 4);
+        assert_eq!(spare_fit(takes.into_iter(), Some(0.75)), 3);
+        assert_eq!(spare_fit(takes.into_iter(), Some(0.2)), 0);
+        assert_eq!(spare_fit(takes.into_iter(), Some(-1.0)), 0);
+        assert_eq!(spare_fit(takes.into_iter(), None), 4);
+        assert_eq!(spare_fit(std::iter::empty(), Some(1.0)), 0);
+        // (copies not timed yet are priced at nothing: all of them)
+        assert_eq!(spare_fit([0.0; 16].into_iter(), Some(0.0)), 16);
+    }
+
     /// A made-up engine's shape: group 0 full, a bf16 ring of keys and values and a 12-bit ring; group 1 sliding, a bf16 ring of keys alone; and two states.
     fn shape() -> Shape {
         let twelve = RingForm::Twelve { page: 512, image: 512 + CHUNKS + 2 * 2048, heads: 2 };
@@ -1375,7 +1787,7 @@ mod tests {
         let (mut store, mut q) = (HostPages::new(1 << 20), Queue::default());
         let owe =
             |q: &mut Queue, leaving: Vec<Leaving>| q.owed.extend(leaving.into_iter().map(|l| Owed { key: l.key, blocks: l.blocks, states: None, bytes: 0 }));
-        // (a copy: the block's bytes on the made-up GPU now, as `host_read` reads them)
+        // (a copy: the block's bytes on the made-up GPU now, as `host_read_one` reads them)
         let copy = |gpu: &[HashMap<u32, Vec<u8>>; 2], store: &mut HostPages, taken: VecDeque<Owed>| -> usize {
             let n = taken.len();
             for o in taken {
@@ -1396,7 +1808,7 @@ mod tests {
         assert_eq!(ahead.iter().map(|l| (l.key, l.blocks.len())).collect::<Vec<_>>(), vec![(keys[19], 2), (keys[18], 2)]);
         assert!(p.clean_next(&[], 8, 5, &[0, 1]).is_empty());
         owe(&mut q, ahead);
-        assert_eq!(copy(&gpu, &mut store, q.take(Which::Most(8))), 2);
+        assert_eq!(copy(&gpu, &mut store, q.take(Which::Cool(8))), 2);
         // another prompt of 352 tokens is let in: its whole room at once takes every block the conversation left but one in each group; those not copied
         // ahead are owed, and none of them is copied for being taken
         let other = toks(2, 352);
@@ -1405,13 +1817,17 @@ mod tests {
         assert_eq!((q.owed.len(), store.blocks()), (17, 2));
         // (owed in the order its passes write them: the blocks are given out the oldest first, the conversation's end first, so its names run backwards)
         assert_eq!(q.owed.iter().map(|o| o.key).collect::<Vec<_>>(), keys[1..18].iter().rev().copied().collect::<Vec<_>>());
-        // its passes of 32 tokens: each copies first what it writes of the owed, then one more beside its work
+        // its passes of 32 tokens: each copies first what it writes of the owed, then one more beside its work, which is never a block the pass itself
+        // writes or opens at its end (that one's copy would wait for the pass: the next pass, which writes it, copies it first)
         let (mut waited, mut beside) = (Vec::new(), 0);
         for from in (0..352).step_by(32) {
             let w = step_blocks(&p, &[(1, from, 32)]);
             waited.push(copy(&gpu, &mut store, q.take(Which::Blocks(&w))));
             write(&mut gpu, &p, 1, from, &other[..from + 32]);
-            beside += copy(&gpu, &mut store, q.take(Which::Most(1)));
+            q.written = [w.clone(), Vec::new()];
+            let taken = q.take(Which::Cool(1));
+            assert!(taken.iter().all(|o| o.blocks.iter().all(|b| !w.contains(b))), "a block the pass at {from} writes was copied beside it");
+            beside += copy(&gpu, &mut store, taken);
         }
         // (the first pass wrote the three free blocks and blocks copied ahead: it waited for no copy; some later pass did, and some blocks went beside)
         assert!(waited[0] == 0 && waited.iter().sum::<usize>() > 0 && beside > 0, "{waited:?} waited for, {beside} beside");
