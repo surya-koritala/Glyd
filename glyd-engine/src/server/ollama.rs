@@ -748,8 +748,7 @@ fn variants_dir() -> std::path::PathBuf {
 /// is in the store from then on; this server goes on serving what it was started with, and `glyd serve NAME` or the service runs the variant.
 pub(super) fn store(s: &mut dyn Conn, req: &Req, port: u16, served: &str, path: &str) {
     let cors = req.cors.as_str();
-    if let Err(why) =
-        crate::service::manage_check_of("a request that writes the model store", req.peer, port, "POST", path, &req.body, req.control.as_deref())
+    if let Err(why) = crate::service::manage_check_of("a request that writes the model store", req.peer, port, "POST", path, &req.body, req.control.as_deref())
     {
         return fail(s, cors, 403, &why);
     }
@@ -785,7 +784,13 @@ fn store_in(
     // (the model a name stands for is the one served: as it is written, or as the manifest reads it)
     let here = |from: &str| is_served(from, served) || crate::service::hub_model(from, manifest).is_ok_and(|(repo, _)| is_served(&repo, served));
     let other = |from: &str| {
-        (404, format!("this server runs one model, {}, and {from} is another: `glyd create` or `glyd cp` makes a variant over it, as glyd service does", listed_name(served)))
+        (
+            404,
+            format!(
+                "this server runs one model, {}, and {from} is another: `glyd create` or `glyd cp` makes a variant over it, as glyd service does",
+                listed_name(served)
+            ),
+        )
     };
     if path == "/api/copy" {
         let (Some(src), Some(dst)) = (body["source"].as_str(), body["destination"].as_str()) else {
@@ -1215,7 +1220,13 @@ mod tests {
             let mac = |path: &str, b: &str, port: u16| {
                 format!("X-Glyd-Auth: {}\r\n", crate::service::control_auth(crate::service::tests::SECRET, port, "POST", path, b, crate::service::now_secs()))
             };
-            for wrong in [String::new(), "X-Glyd-Auth: 1.00\r\n".to_string(), mac(p, "{}", addr.port()), mac(p, body, addr.port() + 1), mac("/api/delete", body, addr.port())] {
+            for wrong in [
+                String::new(),
+                "X-Glyd-Auth: 1.00\r\n".to_string(),
+                mac(p, "{}", addr.port()),
+                mac(p, body, addr.port() + 1),
+                mac("/api/delete", body, addr.port()),
+            ] {
                 let (st, _, b) = http(addr, "POST", p, &wrong, body);
                 assert!(st == 403 && b.contains("secret"), "{p} {wrong:?}: {st} {b}");
             }
@@ -1238,7 +1249,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let m = crate::models::Manifest::parse(include_str!("../../models.json")).unwrap();
         let j = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
-        let made = store_in(&dir, &m, "a/x", "/api/create", &j(r#"{"model":"fr","from":"a/x","system":"Answer in French.","parameters":{"temperature":0.2}}"#)).unwrap();
+        let made = store_in(&dir, &m, "a/x", "/api/create", &j(r#"{"model":"fr","from":"a/x","system":"Answer in French.","parameters":{"temperature":0.2}}"#))
+            .unwrap();
         assert_eq!((made.name.as_str(), made.from.as_str(), made.system.as_deref()), ("fr", "a/x", Some("Answer in French.")));
         let kept = crate::variant::load_in(&dir, "fr", &m).unwrap();
         assert_eq!((kept.from.as_str(), kept.system.as_deref()), ("a/x", Some("Answer in French.")));
@@ -1267,7 +1279,9 @@ mod tests {
     #[test]
     fn the_key_guards_the_api() {
         let addr = serve_fake_with(Fake::new(64, 32), None, 2, false, Some("k"), &[]);
-        for (m, p) in [("GET", "/api/tags"), ("GET", "/api/version"), ("POST", "/api/show"), ("POST", "/api/chat"), ("POST", "/api/create"), ("POST", "/api/copy")] {
+        for (m, p) in
+            [("GET", "/api/tags"), ("GET", "/api/version"), ("POST", "/api/show"), ("POST", "/api/chat"), ("POST", "/api/create"), ("POST", "/api/copy")]
+        {
             let (st, _, b) = http(addr, m, p, "", "{}");
             assert!(st == 401 && b.contains("\"error\""), "{p}: {st} {b}");
             let (st, _, _) = http(addr, m, p, "Authorization: Bearer wrong\r\n", "{}");

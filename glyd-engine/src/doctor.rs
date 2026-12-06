@@ -1225,7 +1225,10 @@ mod tests {
         let cs = checks(&healthy());
         let (words, code) = text(&cs);
         assert_eq!((cs[0].id, cs[1].id, code), ("system", "cpu", 0));
-        assert!(words.contains("  system        linux, kernel 6.8.0-49-generic, x86_64\n  CPU           AMD Ryzen 7 7800X3D 8-Core Processor, 16 threads\n"), "{words}");
+        assert!(
+            words.contains("  system        linux, kernel 6.8.0-49-generic, x86_64\n  CPU           AMD Ryzen 7 7800X3D 8-Core Processor, 16 threads\n"),
+            "{words}"
+        );
         let mut f = healthy();
         (f.kernel, f.cpu, f.threads) = (None, None, None);
         let cs = checks(&f);
@@ -1260,8 +1263,7 @@ mod tests {
         for c in facts.iter().flat_map(checks) {
             assert!(LINES.contains(&c.id), "{c:?}");
         }
-        let sections: Vec<&str> =
-            page.lines().filter(|l| l.starts_with("## ")).filter_map(|l| l.rsplit_once("(`")?.1.strip_suffix("`)")).collect();
+        let sections: Vec<&str> = page.lines().filter(|l| l.starts_with("## ")).filter_map(|l| l.rsplit_once("(`")?.1.strip_suffix("`)")).collect();
         for id in LINES {
             assert_eq!(sections.iter().filter(|s| *s == id).count(), 1, "docs/doctor.md needs one section `## LABEL (`{id}`)` for the line `{id}`");
             assert!(made.contains(id), "LINES names `{id}`, which doctor.rs no longer makes");
