@@ -2,7 +2,7 @@
 //! exponents' histograms. The plugin's `glyd_gpu.kvcal` reads the same corpus the same way. The legacy dense engine's tables (their sweep, meta and file format) went with
 //! it (R3c, #139); what was left of them here, used by nothing, went with the loop of their own the engines that ran one request at a time served by (R4a, #138).
 
-pub const TIERS: [usize; 5] = [4096, 8192, 16384, 32768, 40960]; // the positions a table is calibrated for
+pub const TIERS: [usize; 5] = [4096, 8192, 16384, 32768, 40960]; // the positions the legacy tables were calibrated for: no limit on a context (the pages hold any position)
 pub const WINDOW: usize = 8; // values of exponent >> 1 a base covers
 pub const CHUNK: usize = 512; // tokens of a kind of text a sequence takes at a time
 pub const LAP: usize = 211; // the offset a stream is read again from when the text is shorter than a sequence

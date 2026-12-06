@@ -3,7 +3,7 @@
 //! their refusals, so `fit` never plans a run that `run` refuses. The machine's side (vendor, compute capability, driver,
 //! CPU architecture) is `machine`, on the same constants `machine::gpu_refusal` uses.
 
-use crate::machine::{driver_min, driver_need, ARCHS, MAX_CONTEXT};
+use crate::machine::{driver_min, driver_need, ARCHS};
 use crate::plan::{Kind, Machine, Vendor, GEMMA_CHUNK, GEMMA_DRAFT_BYTES, LOSSY_CHUNK};
 use crate::runtime::config::ModelConfig;
 use crate::ui::Refusal;
@@ -373,7 +373,7 @@ pub static TABLE: [Support; 17] = [
         levels: PENGUIN_LOSSY,
         hummingbird_packed_only: false,
         default_ctx: Some(DEFAULT_CTX),
-        max_ctx: Some(MAX_CONTEXT),
+        max_ctx: None,
         split_levels: NONE,
         experts_in_ram_levels: NONE,
         drafts: false,

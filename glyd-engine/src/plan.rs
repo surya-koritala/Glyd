@@ -4731,7 +4731,7 @@ pub mod sizing {
                 let cfg = Config::of(c, "config.json", None).map_err(cannot)?;
                 // (penguin at the layout the GPU is fastest in, a lossy level at its own)
                 let (_, _, p) = dense_plan(a, &cfg, row, &name, t, levels::layout_of(level).filter(|l| *l != Layout::Tiered), users)?;
-                shape_checks(&name, &cfg, &p)?;
+                shape_checks(&name, &cfg)?;
                 Ok(Some(p))
             }
             Sizing::OneGpu => {
@@ -12246,10 +12246,9 @@ mod tests {
             (r.what.as_str(), r.fix.as_str()),
             ("dense-36l takes at most 40960 tokens of context here, and 100000 were asked for", "Ask for less: --context 40960")
         );
-        assert!(
-            crate::support::context_check("m", row, 262_144, Some(100_000)).unwrap_err().what.contains("at most 40960"),
-            "the tables' reach, not the window"
-        );
+        // (no limit but the model's own: a longer window takes a longer context, #181)
+        assert!(crate::support::context_check("m", row, 262_144, Some(100_000)).is_ok() && row.max_ctx.is_none());
+        assert!(crate::support::context_check("m", row, 262_144, Some(300_000)).unwrap_err().what.contains("at most 262144"), "the window");
         assert!(crate::support::context_check("m", row, 8192, None).is_ok() && crate::support::context_check("m", row, 8192, Some(8192)).is_ok());
         assert_eq!(crate::support::default_context(row, 40960), sizing::CTX_WANT);
         assert_eq!(crate::support::default_context(crate::support::row(crate::support::Family::Gemma4), 262_144), LOSSY_CTX);
