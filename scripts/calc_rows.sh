@@ -7,7 +7,7 @@
 # CORPUS_DIR holds bench/ (scripts/download_corpus.sh and the Parquet
 # files), ext2/ (scripts/download_ext_corpus.sh) and versions/
 # (scripts/download_versions.sh). GLYD, LZ4 name the binaries.
-set -u
+set -euo pipefail
 D="${1:?corpus directory}"
 G="${GLYD:-./target/release/glyd}"; LZ4="${LZ4:-lz4}"
 W="$(mktemp -d)"; mkdir -p "$W/in"
@@ -41,7 +41,7 @@ for row in logs sql json parquet parquet_snappy telemetry_csv telemetry_json; do
         ultra) "$G" --ultra "$f" -o "$o"; c=$(cpu "$G" -d "$o" -o /dev/null) ;;
         ultrarec) "$G" --ultra -r "$f" -o "$o"; c=$(cpu "$G" -d "$o" -o /dev/null) ;;
       esac
-      case $codec in max|maxrec|ultra|ultrarec) "$G" -d "$o" -o "$W/back" 2>/dev/null; cmp -s "$W/back" "$f" || echo "MISMATCH $row $codec $f" >&2; rm -f "$W/back" ;; esac
+      case $codec in max|maxrec|ultra|ultrarec) "$G" -d "$o" -o "$W/back" 2>/dev/null || true; cmp -s "$W/back" "$f" || echo "MISMATCH $row $codec $f" >&2; rm -f "$W/back" ;; esac
       size=$((size + $(stat -c %s "$o"))); cpus=$(echo "$cpus + $c" | bc); rm -f "$o"
     done
     printf "%s\t%s\t%s\t%s\t%s\n" $row $codec $raw $size $cpus

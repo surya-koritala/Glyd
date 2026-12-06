@@ -3,6 +3,8 @@
 # (corpus/versions/): two Wikipedia dumps of one table a month apart,
 # two Linux point releases, two builds of the Ubuntu 24.04 cloud root
 # filesystem. About 5 GB unpacked. Best-effort, like the other scripts.
+# No `set -e`: best-effort on purpose. A download that fails is said on the standard error (WARNING, the file's name) and
+# its partial file removed, and the rest still download; what reads the corpus names the file it lacks.
 set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/corpus/versions"
 mkdir -p "$DIR"

@@ -7,7 +7,7 @@
 # MODEL_DIR holds the files named below (Pythia-410M checkpoints from
 # EleutherAI/pythia-410m revisions step1000..step143000, Qwen2.5-0.5B
 # and Qwen2.5-0.5B-Instruct, each as one model.safetensors renamed).
-set -u
+set -euo pipefail
 A="${1:?model directory}"; G="${GLYD:-./target/release/glyd}"; W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
 now() { date +%s.%N; }

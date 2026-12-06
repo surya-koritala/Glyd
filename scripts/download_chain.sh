@@ -2,6 +2,8 @@
 # The Linux 6.10 point releases after the pair in download_versions.sh
 # (corpus/versions/linux-6.10.N.tar, N = 2..14): a chain of versions for
 # measuring base mode over many steps. About 20 GB unpacked.
+# No `set -e`: best-effort on purpose. A download that fails is said on the standard error (WARNING, the file's name) and
+# its partial file removed, and the rest still download; what reads the corpus names the file it lacks.
 set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/corpus/versions"
 mkdir -p "$DIR"
