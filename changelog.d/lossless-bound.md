@@ -9,6 +9,9 @@
     as near float32 as transformers' own bf16 runs. The CPU reference of the layer kinds in f32 is transformers in float32 to KL 1.6e-11.
   - The guide says what lossless means (Choosing a level): every weight the release's, bit for bit; bf16 arithmetic and bf16 logits, which
     no two bf16 readers make the same to the bit. "Answers exactly as before" is gone from its first page.
+  - The check draws its prompts from the model's own vocabulary. On a release whose vocabulary is not a multiple of 64 (Aion 1.0's 200,029)
+    it drew them from the engine's padded width: `usercheck --ref-from FILE` was refused there ("its 16 prompts are not this run's 16"), and a
+    prompt could hold an entry that is no token.
   - Open: LFM3-1.7B at penguin is 6.4 to 30 floors from the reference in the mean and about 200 at its worst row, past the new bound too;
     every layer passes the layer check, the block's post-norm on decode steps nearest its bound (1.98e-2 of 2e-2). No bf16 reader of that
     release was run beside it. Aion-1.0-Instruct-2.3B is 3.3 floors in the mean and 54 at its worst row.

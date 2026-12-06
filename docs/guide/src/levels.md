@@ -31,7 +31,7 @@ one release (a dense model of 3B parameters, 256 places of a text), as the KL of
 computed in float32 on the same tokens: Glyd at penguin 8.7e-4; transformers in bf16 9.2e-4 with its default attention and 9.8e-4
 with its eager one. About 3.5e-4 of each is the logits being written in bf16 at all. Glyd is 1.8e-3 from transformers in bf16, and
 transformers' two attentions are 1.6e-3 from each other. Wherever float32's likeliest token leads by more than 0.1, Glyd's is the same
-token (232 places of 232); at 6 of the other 24 it is the runner-up. The record is
+token (232 places of 232); at 6 of the other 24 it is another token. The record is
 `benchmarks/gpu/rtx4080s-lossless-bound-2026-12-06`: one model measured this way, on one GPU.
 
 ## What each costs

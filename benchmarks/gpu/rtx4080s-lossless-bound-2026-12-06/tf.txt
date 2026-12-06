@@ -1,0 +1,8 @@
+tf32 transformers 5.18.0 torch 2.13.0+cu130 float32 cpu default attention logits dtype torch.float32 sequences 16
+tfbf transformers 5.18.0 torch 2.13.0+cu130 bfloat16 cuda default attention logits dtype torch.bfloat16 sequences 16
+tfbfe transformers 5.18.0 torch 2.13.0+cu130 bfloat16 cuda eager logits dtype torch.bfloat16 sequences 16
+tf32g transformers 5.18.0 torch 2.13.0+cu130 float32 cuda default attention logits dtype torch.float32 sequences 16
+tf32 transformers 5.18.0 torch 2.13.0+cu130 float32 cpu default attention logits dtype torch.float32 sequences 16
+tfbf transformers 5.18.0 torch 2.13.0+cu130 bfloat16 cuda default attention logits dtype torch.bfloat16 sequences 16
+tfbfe transformers 5.18.0 torch 2.13.0+cu130 bfloat16 cuda eager logits dtype torch.bfloat16 sequences 16
+tf32g transformers 5.18.0 torch 2.13.0+cu130 float32 cuda default attention logits dtype torch.float32 sequences 16

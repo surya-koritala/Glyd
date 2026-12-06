@@ -1,0 +1,113 @@
+diff --git a/glyd-engine/src/logits.rs b/glyd-engine/src/logits.rs
+index b895d0711..0597af76f 100644
+--- a/glyd-engine/src/logits.rs
++++ b/glyd-engine/src/logits.rs
+@@ -891,7 +891,54 @@ fn dsv4_drive_with(dir: &Path, fx: &Fixture, take: Option<&Choices>, picks: Opti
+ 
+ /// A model directory's description (`runtime::describe`) on the CPU reference of the layer kinds: its weights read as they are stored (bf16 or f32).
+ fn ref_model(d: &Path) -> Result<crate::runtime::reference::model::RefModel> {
+-    ref_model_with(d, |_| {})
++    use crate::runtime::kinds::{AttnRounding, Body, Mixer, Rounding};
++    fn attn(d: &mut crate::runtime::describe::Described, r: AttnRounding) {
++        for b in d.desc.blocks.iter_mut() {
++            if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
++                a.rounding = r;
++            }
++        }
++    }
++    // (a measurement's switch, not a check's: the reference with some of its rounding points in f32)
++    match std::env::var("GLYD_REF_F32").as_deref() {
++        Ok("all") => ref_model_with(d, |d| d.desc.f32_arithmetic()),
++        Ok("attn") => ref_model_with(d, |d| attn(d, AttnRounding::F32)),
++        Ok("flash") => ref_model_with(d, |d| attn(d, AttnRounding::Flash)),
++        Ok("eager") => ref_model_with(d, |d| attn(d, AttnRounding::Eager)),
++        Ok("sdpa") => ref_model_with(d, |d| attn(d, AttnRounding::Sdpa)),
++        Ok("head") => ref_model_with(d, |d| d.desc.head.rounding = Rounding::F32),
++        Ok("headonce") => ref_model_with(d, |d| d.desc.head.rounding = Rounding::Once),
++        Ok("rest") => ref_model_with(d, |d| {
++            let (a, h): (Vec<_>, _) = (d.desc.blocks.iter().map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { Some(a.rounding) } else { None }).collect(), d.desc.head.rounding);
++            d.desc.f32_arithmetic();
++            d.desc.head.rounding = h;
++            for (b, r) in d.desc.blocks.iter_mut().zip(a) {
++                if let (Body::Mixer(Mixer::Attention(a)), Some(r)) = (&mut b.body, r) {
++                    a.rounding = r;
++                }
++            }
++        }),
++        _ => ref_model_with(d, |_| {}),
++    }
++}
++
++/// A measurement's sequences (GLYD_REF_SEQS: a file, a line a sequence of token ids with commas): `usercheck --ref` takes each line's tokens but its last
++/// `--tokens` as a prompt and gives the rest in the place of the reference's own choices.
++fn diag_seqs() -> Option<&'static Vec<Vec<u32>>> {
++    static S: std::sync::OnceLock<Option<Vec<Vec<u32>>>> = std::sync::OnceLock::new();
++    S.get_or_init(|| {
++        let f = std::env::var("GLYD_REF_SEQS").ok()?;
++        Some(std::fs::read_to_string(f).expect("GLYD_REF_SEQS").lines().filter(|l| !l.trim().is_empty()).map(|l| l.split(',').map(|x| x.trim().parse().expect("a token")).collect()).collect())
++    })
++    .as_ref()
++}
++
++/// A measurement's dump (GLYD_REF_DUMP: a directory): `rows` of full logits written as NAME-I.f32 (little-endian f32, row after row).
++fn diag_dump(name: &str, i: usize, rows: &[&[f32]]) {
++    if let Ok(d) = std::env::var("GLYD_REF_DUMP") {
++        let bytes: Vec<u8> = rows.iter().flat_map(|r| r.iter().flat_map(|x| x.to_le_bytes())).collect();
++        std::fs::write(Path::new(&d).join(format!("{name}-{i}.f32")), bytes).expect("GLYD_REF_DUMP");
++    }
+ }
+ 
+ /// `ref_model` of the description `edit` changes (a test's: another rounding point, say).
+@@ -11641,7 +11688,10 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
+     };
+     println!("{case} at {level}: layout {:?}", e.layout);
+     let vocab = e.desc().vocab as u32;
+-    let prompts: Vec<Vec<u32>> = (0..users).map(|k| user_prompt(k, len(k), vocab)).collect();
++    let prompts: Vec<Vec<u32>> = match diag_seqs() {
++        Some(s) if refd => s.iter().map(|l| l[..l.len() - tokens].to_vec()).collect(),
++        _ => (0..users).map(|k| user_prompt(k, len(k), vocab)).collect(),
++    };
+     let reply = Reply {
+         params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+         max_new: tokens,
+@@ -12307,6 +12357,13 @@ fn users_ref(
+     }
+     let given: Vec<Vec<u32>> = f.seqs.iter().map(|s| s.1.clone()).collect();
+     let (served, mut fails) = served_at_once(step, k, prompts, reply, taking, true, Some(&given))?;
++    for (i, s) in served.iter().enumerate() {
++        diag_dump("eng", i, &s.rows.iter().map(|r| &r.0[..]).collect::<Vec<_>>());
++    }
++    if let Ok(d) = std::env::var("GLYD_REF_DUMP") {
++        let lines: Vec<String> = prompts.iter().zip(&given).map(|(p, g)| p.iter().chain(g).map(u32::to_string).collect::<Vec<_>>().join(",")).collect();
++        std::fs::write(Path::new(&d).join("seqs.txt"), lines.join("\n") + "\n").expect("GLYD_REF_DUMP");
++    }
+     let floors = floor_beside(floor, step, k, prompts, reply, (taking, !moe.is_empty()), Some(&given), &served, &bound, &mut fails)?;
+     // (the engine's own best token against the token given: where it is the reference's at every row, the engine would have chosen the same tokens)
+     let own: usize =
+@@ -12640,8 +12697,10 @@ fn users_record(case: &str, dir: &Path, level: &str, users: usize, tokens: usize
+ fn ref_rows(m: &mut crate::runtime::reference::model::RefModel, prompts: &[Vec<u32>], n: usize) -> Result<Vec<(Vec<u32>, Vec<u32>, Vec<Row>)>> {
+     prompts
+         .iter()
+-        .map(|p| {
++        .enumerate()
++        .map(|(i, p)| {
+             let (toks, rows) = ref_greedy(m, p, n)?;
++            diag_dump("ref", i, &rows.iter().map(|r| &r[..]).collect::<Vec<_>>());
+             Ok((p.clone(), toks, rows.iter().map(|r| Row::from_logits(r)).collect::<Result<Vec<Row>>>()?))
+         })
+         .collect()
+@@ -12652,9 +12711,13 @@ fn ref_rows(m: &mut crate::runtime::reference::model::RefModel, prompts: &[Vec<u
+ fn ref_greedy(m: &mut crate::runtime::reference::model::RefModel, prompt: &[u32], n: usize) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+     let mut rows = ref_pass(m, prompt, prompt.len().saturating_sub(1), None, None)?.rows;
+     let mut toks = Vec::with_capacity(n);
++    let forced = diag_seqs().and_then(|s| s.iter().find(|l| l.len() == prompt.len() + n && l[..prompt.len()] == *prompt)).map(|l| l[prompt.len()..].to_vec());
+     while toks.len() < n {
+         let last = rows.last().ok_or_else(|| Error("a prompt without rows".into()))?;
+-        toks.push(Row::from_logits(last)?.ids[0]);
++        toks.push(match &forced {
++            Some(f) => f[toks.len()],
++            None => Row::from_logits(last)?.ids[0],
++        });
+         if toks.len() < n {
+             let at = (prompt.len() + toks.len() - 1) as u32;
+             rows.push(m.forward(&[toks[toks.len() - 1]], at)?.pop().ok_or_else(|| Error("a token without logits".into()))?);
