@@ -1737,7 +1737,10 @@ fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<Path
     if let Ok(s) = Source::find(model) {
         let dir = store::packed_dir(&s, layout);
         if store::cached_pack(&dir, layout) {
-            return Ok(Some(dir));
+            // (a copy an earlier glyd made that lacks tensors this one keeps, a vision tower's: `store::pack` makes it again from the release's files, which are
+            // here, and no pre-packed repo is asked for in its place)
+            let current = store::lacking(&s, &*model_config(model)?, layout).is_empty();
+            return Ok(current.then_some(dir));
         }
     }
     let repo = packed_repo(model, level);
