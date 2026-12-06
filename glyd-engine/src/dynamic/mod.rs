@@ -2934,7 +2934,11 @@ impl Dyn {
                 }
             }
             Ok(None) => {}
-            Err(e) => eprintln!("images are off: {}", e.msg),
+            // (a tower the copy read does not hold: a copy of the cache an earlier glyd made, which could not be made again; what to run is said)
+            Err(e) => match e.msg.contains("no tensor").then_some(dir).and_then(crate::store::text_alone_hint) {
+                Some(hint) => eprintln!("images are off: {}: {hint}", e.msg),
+                None => eprintln!("images are off: {}", e.msg),
+            },
         }
         Ok(())
     }

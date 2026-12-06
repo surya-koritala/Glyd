@@ -1328,8 +1328,8 @@ pub fn prediction_json(p: &Profile, w: &Workload, pl: Placement, rates: Rates, f
     )
 }
 
-/// `costs MODEL[:level] [--ctx N] [--prompt N] [--new N] [--chunk N] [--predict [--tiers FILE] [--placement NAME] [--gpu-experts F] [--hit F] [--ram-experts F]] [--load] [--no-gpu]`: the profile of the model
-/// at the level, one JSON document on stdout. `--predict`: the predictor's rows from the tiers of `--tiers FILE` (a `tiers` document), else the GPU's memory, its link and the computer's memory measured now (256 MiB,
+/// `costs MODEL[:level] [--ctx N] [--prompt N] [--new N] [--chunk N] [--predict [--rates FILE] [--placement NAME] [--gpu-experts F] [--hit F] [--ram-experts F]] [--load] [--no-gpu]`: the profile of the model
+/// at the level, one JSON document on stdout. `--predict`: the predictor's rows from the tiers of `--rates FILE` (a `tiers` document), else the GPU's memory, its link and the computer's memory measured now (256 MiB,
 /// 5 passes). `--load`: the model loaded on the GPU by the one-GPU route's loader of its layer kinds, its allocation measured and set beside the profile.
 pub fn costs_cmd(a: &crate::args::Args) -> Result<()> {
     let model = a.need(1, "MODEL[:level]")?;

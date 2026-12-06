@@ -1,8 +1,11 @@
 # ibm-granite/granite-4.2-3b: Glyd against vLLM and llama.cpp on the release's own weights, RTX 4080 SUPER (2026-12-04)
 
-The first comparison of a release under six months old (2026-08-25, Apache-2.0) between Glyd and two independent engines, and the first time a real GGUF
+The first comparison of a release under six months old (2026-08-07, Apache-2.0) between Glyd and two independent engines, and the first time a real GGUF
 file was given to Glyd. The method is the record of 2026-12-03's (`../rtx4080s-real-models-vs-vllm-2026-12-03`): the same eight prompts, greedy, 64 new
 tokens, five log-probabilities a place. Nothing in the engine was changed; what differs is written down as found.
+
+Corrected 2026-12-06: this record gave the release's date as 2026-08-25. The Hub's repository was created on 2026-08-07 (its API's `createdAt`,
+2026-08-07T16:26:43Z), the date the speed table of 2026-12-05 and the model survey give; nothing measured here depends on it.
 
 **Result. The release loads and serves at penguin, kestrel, linnet and wren; no request was refused. At penguin Glyd feeds the same token ids as vLLM and
 as llama.cpp on 8 of 8 prompts, ends the three short chats at the same token, and makes the same 64 tokens on 5 of 8 prompts against each; the likeliest

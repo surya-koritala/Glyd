@@ -4,7 +4,7 @@
 use crate::args::Args;
 use crate::ffi::{err, Result};
 
-pub const USAGE: &str = "usage: glyd-engine run MODEL[:LEVEL] [--prompt TEXT] [--host-memory GIB] | serve MODEL [--port N] [--host-memory GIB] | connect [TOOL] | doctor [--json | --bundle [FILE]] [--no-logs] | login | supports MODEL | preflight [MODEL[:LEVEL]] | fetch MODEL | prepare MODEL | verify MODEL | costs MODEL[:LEVEL] [--predict] | rates [--dir DIR] | fit MODEL[:LEVEL] [--machine NAME|FILE] | rangeworker --model MODEL[:LEVEL] --layers A..B | --version\n  LEVEL: penguin (lossless, the default), kestrel (about 6.5 bits per weight; --lossy is the same), linnet (about 5.5), wren (about 4.5) or hummingbird (a mixture of experts' routed experts at about 3)";
+pub const USAGE: &str = "usage: glyd-engine run MODEL[:LEVEL] [--prompt TEXT] [--host-memory GIB] | serve MODEL [--port N] [--host-memory GIB] | connect [TOOL] | doctor [--json | --bundle [FILE]] [--no-logs] | login | supports MODEL | preflight [MODEL[:LEVEL]] | fetch MODEL | prepare MODEL | verify MODEL | costs MODEL[:LEVEL] [--predict] | rates [--dir DIR] | fit MODEL[:LEVEL] [--machine NAME|FILE] | rangeworker --model MODEL[:LEVEL] --layers A..B | --version\n  LEVEL: penguin (lossless; with no level named, the first that loads on this computer), kestrel (about 6.5 bits per weight; --lossy is the same), linnet (about 5.5), wren (about 4.5) or hummingbird (a mixture of experts' routed experts at about 3)";
 
 /// The commands of the engine that `glyd` takes as its own where the engine is linked (the same words as `glyd-engine`'s): what a model is run, served, fetched, packed-for-this-GPU, checked or costed with.
 pub const COMMANDS: &[&str] = &[
@@ -71,6 +71,13 @@ pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
 }
 
 pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
+    // a flag that nothing reads (a slip of the hand, or a flag of a later release) is refused before anything is read or started: `serve MODEL --exact-reply` once
+    // served as if the flag were not there. `qwenserve` refuses its own, with what took the place of each flag of its old engine (src/dynamic/qwen4x.rs)
+    if let Some(c) = a.pos.first().filter(|c| *c != "qwenserve") {
+        if let Some(u) = a.unknown() {
+            return err(u.refusal(prog, c));
+        }
+    }
     // a variant (src/variant.rs): `glyd serve NAME` serves its base with its settings, and `glyd rm NAME` takes it out of the store, before a name is looked up
     // among the models
     match (a.pos.first().map(String::as_str), a.pos.get(1)) {
@@ -129,14 +136,6 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         }
         println!("{USAGE}");
         return Ok(());
-    }
-    // a flag that the command does not take (--json on glyd run) is refused, with the commands that take it
-    if let Some(c) = cmd {
-        let given: Vec<&str> = a.flags.iter().map(|(k, _)| k.as_str()).collect();
-        if let Some(why) = crate::cmdtable::refuse_flag(c, &given) {
-            eprintln!("{prog}: {why}");
-            std::process::exit(1);
-        }
     }
     match cmd {
         // where the service is running, the chat goes through it (src/service.rs); else a process of its own as before
@@ -204,5 +203,36 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
             (dev.unwrap())(c, &a)
         }
         _ => err(USAGE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every command refuses a flag that nothing reads, in words and before it does anything, with the nearest flag where one is near: `serve MODEL --no-such-flag`
+    /// served, and `--exact-reply` served with no exact replies and said nothing.
+    #[test]
+    fn every_command_refuses_a_flag_that_nothing_reads() {
+        let words = |w: &[&str]| Args::from(w.iter().map(|x| x.to_string()));
+        // (the commands of the table, the engine's own by name, and development commands, which a release build does not have: the refusal comes before the command is looked up)
+        let dev = ["generate", "pack", "kindcheck", "logitscheck", "usercheck", "packcheck", "calibrate-experts", "quality"];
+        let all: std::collections::BTreeSet<&str> = COMMANDS.iter().copied().chain(crate::cmdtable::CMDS.iter().map(|c| c.name)).chain(dev).collect();
+        assert!(["run", "serve", "service", "fit", "prepare"].iter().all(|c| all.contains(c)));
+        for c in all {
+            let e = run("glyd", words(&[c, "org/model", "--no-such-flag"]), None).unwrap_err().msg;
+            assert!(e.starts_with(&format!("{c}: --no-such-flag is not a flag of glyd's, and nothing was started.")), "{c}: {e}");
+            let e = run("glyd", words(&[c, "org/model", "--exact-reply", "--context", "4096"]), None).unwrap_err().msg;
+            assert!(e.contains("--exact-reply is not a flag") && e.contains("Did you mean --exact-replies?"), "{c}: {e}");
+            // (said where to read the flags: the command's own page where the table has one)
+            let page = if crate::cmdtable::cmd(c).is_some() {
+                format!("glyd help {c} lists this command's flags")
+            } else {
+                "glyd --help lists the commands".to_string()
+            };
+            assert!(e.ends_with(&page), "{c}: {e}");
+        }
+        // (as `--flag=value` too, and before a word)
+        assert!(run("glyd", words(&["serve", "--contxt=4096", "org/model"]), None).unwrap_err().msg.contains("Did you mean --context?"));
     }
 }

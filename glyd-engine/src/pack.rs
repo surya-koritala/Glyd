@@ -445,6 +445,27 @@ pub(crate) fn level_plan(dir: &Path, level: Layout, config: Option<&ModelConfig>
     planned(c, level, &form, Some(&held), &f32, &shape, &quantized, false).map(Some).map_err(|e| e.context(&label))
 }
 
+/// The plan `run_of` saves the release in `dir` by at `layout`: the level's plan where the family's row makes one, else the plain layouts' (the same choice).
+fn plan_of(dir: &Path, layout: Layout, config: Option<&ModelConfig>) -> Result<String> {
+    let level = matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4 | Layout::Int4H | Layout::Int3)
+        || (layout == Layout::Tiered && config.and_then(saves_of).is_some_and(|s| s.penguin));
+    match if level { level_plan(dir, layout, config, None)? } else { None } {
+        Some(plan) => Ok(plan),
+        None => plain_level_plan(dir, layout, config, None),
+    }
+}
+
+/// The tensors a save of the release `source` made now at `layout` would keep as they are (its plan's copies) that the save in `kept` does not hold, by
+/// name: a save an earlier glyd made of a model whose vision tower it did not yet read holds the text model alone, and the model then answers text alone
+/// from it for ever. None lacking for a save this glyd made. An error where the plan cannot be made (the release's files are not all here) or the save
+/// cannot be read: then it cannot be told.
+pub fn lacks(source: &Source, config: Option<&ModelConfig>, kept: &Path, layout: Layout) -> Result<Vec<String>> {
+    let plan = glyd_gpu::json::parse(&plan_of(&source.dir, layout, config)?).map_err(|e| Error(format!("the save plan: {e}")))?;
+    let have = io(Checkpoint::open(kept))?;
+    let puts = plan.get("puts").and_then(glyd_gpu::json::Value::as_array).ok_or_else(|| Error("the save plan has no puts".into()))?;
+    Ok(puts.iter().filter_map(|p| p.get("copy").and_then(glyd_gpu::json::Value::as_str)).filter(|n| have.get(n).is_none()).map(str::to_string).collect())
+}
+
 /// How the packer saves the model of config `c`: its family's row's `saves` (src/support.rs), where it has one.
 fn saves_of(c: &ModelConfig) -> Option<Saves> {
     c.family().and_then(|f| crate::support::row(f).saves)
@@ -709,6 +730,40 @@ pub fn run_with(model: &str, out: &Path, threads: usize, layout: Layout, quiet: 
 
 /// `run_with` of the model `source`, its config.json parsed once (`config`; `glm`: where its keys do not parse, a GLM-5.3-Flash release's error: `level_plan`).
 pub fn run_of(source: &Source, config: Option<&ModelConfig>, glm: Option<Error>, out: &Path, threads: usize, layout: Layout, quiet: bool) -> Result<()> {
+    run_by(source, config, glm, out, threads, layout, quiet, &|plan| plan)
+}
+
+/// A save as an earlier glyd made it of a model whose vision tower it did not read: `run_of` by the plan without the tower's and the projector's tensors.
+/// How many it left out.
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn run_as_an_earlier(source: &Source, config: &ModelConfig, out: &Path, layout: Layout) -> Result<usize> {
+    let left = std::cell::Cell::new(0);
+    let text_alone = |plan: String| {
+        let puts = glyd_gpu::json::parse(&plan).unwrap();
+        let names =
+            puts.get("puts").and_then(glyd_gpu::json::Value::as_array).unwrap().iter().filter_map(|p| p.get("copy").and_then(glyd_gpu::json::Value::as_str));
+        names.filter(|n| n.contains("vision_tower.") || n.contains("multi_modal_projector.")).fold(plan.clone(), |plan, n| {
+            let put = format!(", {{\"copy\": \"{n}\"}}");
+            left.set(left.get() + plan.matches(&put).count());
+            plan.replace(&put, "")
+        })
+    };
+    run_by(source, Some(config), None, out, 2, layout, true, &text_alone)?;
+    Ok(left.get())
+}
+
+/// `run_of`, the save made by its plan as `plan_as` gives it back (the plan itself; a test's, with tensors left out).
+#[allow(clippy::too_many_arguments)]
+fn run_by(
+    source: &Source,
+    config: Option<&ModelConfig>,
+    glm: Option<Error>,
+    out: &Path,
+    threads: usize,
+    layout: Layout,
+    quiet: bool,
+    plan_as: &dyn Fn(String) -> String,
+) -> Result<()> {
     // (a level the family's row does not run is refused in `run`'s words: a save of it no level reads)
     let row = config.and_then(ModelConfig::family).map(crate::support::row);
     if let Some(r) = row.and_then(|s| s.pack_refusal(layout, &source.repo, &crate::levels::short_name(&source.repo))) {
@@ -752,9 +807,9 @@ pub fn run_of(source: &Source, config: Option<&ModelConfig>, glm: Option<Error>,
             };
         // (the other lossless layouts' saves, from the description too, in their own order: `plain_plan`)
         let s = match planned {
-            Some(plan) if layout == Layout::Tiered => io(save::save_penguin(source, out, threads, 5 << 30, &plan))?,
-            Some(plan) => io(save::save_planned(source, out, threads, 5 << 30, layout, &plan))?,
-            None => io(save::save_planned(source, out, threads, 5 << 30, layout, &plain_level_plan(&source.dir, layout, config, glm)?))?,
+            Some(plan) if layout == Layout::Tiered => io(save::save_penguin(source, out, threads, 5 << 30, &plan_as(plan)))?,
+            Some(plan) => io(save::save_planned(source, out, threads, 5 << 30, layout, &plan_as(plan)))?,
+            None => io(save::save_planned(source, out, threads, 5 << 30, layout, &plan_as(plain_level_plan(&source.dir, layout, config, glm)?)))?,
         };
         if !quiet {
             eprintln!(
@@ -1758,6 +1813,9 @@ mod tests {
                 let out = root.join(format!("{case}-{word}"));
                 let entry = match run_with(model.to_str().unwrap(), &out, 4, layout, true) {
                     Ok(()) => {
+                        // (a save made now lacks nothing a save made now keeps: none is ever made again for it, `store::pack`)
+                        let lacking = lacks(&Source::find(model.to_str().unwrap()).unwrap(), config.as_ref(), &out, layout).unwrap_or_default();
+                        assert!(lacking.is_empty(), "{name}: {lacking:?}");
                         let mut e = json!({ "files": save_digests(&out) });
                         // (the plan text, where the save is a planned one: a lossy level's, or penguin's glyd-v7)
                         let planned = matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4 | Layout::Int4H | Layout::Int3)

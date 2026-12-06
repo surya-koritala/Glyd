@@ -15,7 +15,7 @@ With a command, glyd runs, serves and manages language models on Glyd's own engi
 .B glyd run MODEL[:LEVEL]
 Chat with a model in the terminal and at one URL.
 .br
-MODEL is a short name (gemma4, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless, the default), kestrel, linnet, wren or hummingbird. \-\-prompt TEXT answers once and exits. Where the service is running the chat goes through it.
+MODEL is a short name (gemma4, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, said in a line where it is a lossy one. \-\-prompt TEXT answers once and exits: within 2,048 tokens (\-\-max\-tokens N), of which the thinking of a model that thinks takes at most half (\-\-reasoning\-budget N: that many, \-1 no bound; \-\-no\-think: none). Where the service is running the chat goes through it.
 .br
 Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-exact\-replies, \-\-offline
 .TP

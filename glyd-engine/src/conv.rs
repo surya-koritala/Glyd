@@ -59,6 +59,8 @@ pub struct Outcome {
     pub finish: Finish,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    /// The reply's thinking was closed by its budget, not by the model (`Talk::reply_bounded`).
+    pub thinking_cut: bool,
 }
 
 /// Where Kimi-K3's generation prompt ends inside the think channel (`xtml::Xtml` then starts the reply with `<think>`).
@@ -434,6 +436,16 @@ pub fn chat_prompt(chat: Option<&Chat>, tok: &Tok, messages: &[Message], r: &Req
     }
 }
 
+/// The tokens of the marks that open and close a model's thinking (`tools::Row::reasoning`): None for a row with no thinking, and for one whose closing mark
+/// does not begin and end with a token of its own (an added token), since a mark written in the vocabulary's ordinary pieces is split otherwise by what stands
+/// beside it and cannot be told by its tokens (the server's rule and the terminal's: `server::thinking_marks`, `Talk::thinking_within`).
+pub(crate) fn thinking_ids(row: &crate::tools::Row, tok: &Tok) -> Option<(Vec<u32>, Vec<u32>)> {
+    let (open, close) = row.reasoning.clone()?;
+    let ids = |t: &str| tok.encode_with(t, false).ok().filter(|i| !i.is_empty());
+    let (open, close, own) = (ids(&open)?, ids(&close)?, tok.added_ids());
+    (own.contains(close.first()?) && own.contains(close.last()?) && own.contains(open.last()?)).then_some((open, close))
+}
+
 pub struct Talk<'a> {
     pub e: &'a mut dyn Gen,
     pub tok: &'a Tok,
@@ -464,8 +476,39 @@ impl Talk<'_> {
         self.reply_to(&prompt, r, on_text)
     }
 
+    /// The thinking of a reply to `messages` held to `budget` tokens (`reply_bounded`): the marks' tokens and whether the prompt ends inside the thinking, as
+    /// the server follows them (`server::thinking_of`). None for a model with no chat template, no thinking, or marks that cannot be told by their tokens
+    /// (`thinking_ids`): its thinking is not bounded.
+    pub fn thinking_within(&self, messages: &[Message], r: &Request, budget: usize) -> Option<crate::sched::Thinking> {
+        use crate::reader::ReaderKind;
+        let chat = self.chat?;
+        let (open, close) = thinking_ids(chat.row(), self.tok)?;
+        let text = chat.render_with(messages, &r.template_options()).ok()?;
+        let left_open = matches!(
+            ReaderKind::of(chat.row(), &text),
+            Some(ReaderKind::Kimi { in_think: true } | ReaderKind::Gemma { in_think: true } | ReaderKind::Muse { in_think: true, .. })
+        );
+        let inside = text.trim_end().ends_with(OPEN) || left_open;
+        Some(crate::sched::Thinking { open, close, inside, budget: Some(budget), ..Default::default() })
+    }
+
     /// A reply to a prompt already in tokens (a plain completion).
     pub fn reply_to(&mut self, prompt: &[u32], r: &Request, on_text: &mut dyn FnMut(&str) -> bool) -> Result<Outcome> {
+        self.reply_bounded(prompt, r, None, on_text)
+    }
+
+    /// `reply_to`, the reply's thinking held to a budget where `think` gives one (`thinking_within`): once the thinking has taken that many tokens the reply is
+    /// stopped, the closing mark is put after what it wrote, and the reply goes on from there to its answer, in the room that is left (the tokens asked for,
+    /// less the thinking's and the mark's). It is the scheduler's budget (`sched::Thinking`, llama.cpp's `--reasoning-budget`) on an engine that makes one
+    /// reply at a time and takes no token from its caller: the prompt, the thinking and the mark are read again as a prompt, which costs what reading that
+    /// many tokens costs. Without it a model that thinks by default could spend all its room thinking, and a prompt given once got no answer.
+    pub fn reply_bounded(
+        &mut self,
+        prompt: &[u32],
+        r: &Request,
+        think: Option<crate::sched::Thinking>,
+        on_text: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Outcome> {
         if prompt.len() + 1 > self.e.capacity() {
             return err(format!(
                 "This prompt has {} tokens, longer than the model's context of {} tokens: maximum context length (a longer one: --context N)",
@@ -483,6 +526,9 @@ impl Talk<'_> {
             progress: false,
         };
         let tok = self.tok;
+        let think = std::cell::RefCell::new(think.as_ref().map(crate::sched::Think::new));
+        // (the reply was stopped here, not by its caller: the thinking's budget is spent)
+        let cut = std::cell::Cell::new(false);
         // (a family's markup, Kimi-K3's tags or Gemma 4's, through its reader, from inside the think channel where the prompt ends in it)
         let reader = self.chat.and_then(|c| crate::reader::ReaderKind::of(c.row(), &tok.decode(&prompt[prompt.len().saturating_sub(6)..]).unwrap_or_default()));
         let (mut stream, mut stops) = (Stream::new().with_reader(reader), Stops::new(&r.stop));
@@ -503,18 +549,51 @@ impl Talk<'_> {
                     return false;
                 }
             }
-            !stops.hit
-        };
-        let (t0, first) = (std::time::Instant::now(), std::cell::Cell::new(None));
-        let (out, mut finish) = self.e.reply(prompt, &opts, &mut |t| {
-            if first.get().is_none() {
-                first.set(Some(std::time::Instant::now()));
+            if stops.hit {
+                return false;
             }
-            each(t)
-        })?;
-        if let Some(f) = first.get().filter(|_| self.e.own_speed()) {
-            crate::plan::observe(prompt.len(), (f - t0).as_secs_f64(), out.len(), f.elapsed().as_secs_f64());
-        }
+            if let Some(th) = think.borrow_mut().as_mut() {
+                th.saw(t);
+                if th.spent() {
+                    cut.set(true);
+                    return false;
+                }
+            }
+            true
+        };
+        // (the prompt of the part of the reply being made: the caller's, then with the thinking and its closing mark after it)
+        let (mut read, mut made) = (prompt.to_vec(), 0usize);
+        let mut finish = loop {
+            // (the budget spent, at once where it is none: the closing mark is the reply's next tokens, and the answer is asked for after them)
+            if think.borrow().as_ref().is_some_and(|th| th.spent()) {
+                let closing: Vec<u32> = std::iter::from_fn(|| think.borrow_mut().as_mut().and_then(|th| th.force())).collect();
+                for &c in &closing {
+                    each(c);
+                }
+                cut.set(false);
+                read.extend(&closing);
+                made += closing.len();
+                if made >= opts.max_new || read.len() + 1 > self.e.capacity() {
+                    break Finish::Length;
+                }
+            }
+            let part = Reply { max_new: opts.max_new - made, ..opts.clone() };
+            let (t0, first) = (std::time::Instant::now(), std::cell::Cell::new(None));
+            let (out, finish) = self.e.reply(&read, &part, &mut |t| {
+                if first.get().is_none() {
+                    first.set(Some(std::time::Instant::now()));
+                }
+                each(t)
+            })?;
+            if let Some(f) = first.get().filter(|_| self.e.own_speed()) {
+                crate::plan::observe(read.len(), (f - t0).as_secs_f64(), out.len(), f.elapsed().as_secs_f64());
+            }
+            made += out.len();
+            if !cut.get() {
+                break finish;
+            }
+            read.extend(&out);
+        };
         if let Some(f) = failure {
             return Err(f);
         }
@@ -529,7 +608,8 @@ impl Talk<'_> {
                 on_text(&tail);
             }
         }
-        Ok(Outcome { text, finish, prompt_tokens: prompt.len(), completion_tokens: out.len() })
+        let thinking_cut = think.borrow().as_ref().is_some_and(|th| th.cut());
+        Ok(Outcome { text, finish, prompt_tokens: prompt.len(), completion_tokens: made, thinking_cut })
     }
 }
 

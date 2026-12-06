@@ -813,13 +813,11 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
         size(&q, model, &c, l, &devs, &target, &*reach, users)
     };
     let named = *how == Asked::Named;
-    // (no level named: the one chosen for this machine and why, where it is not the model's first)
+    // (no level named and a lossy one chosen for this machine: which, that it is lossy, and why. The level is taken without a question, here and where no
+    // one can be asked, so this line is what says the weights are not the release's)
     if let Asked::Chosen(above) = how {
-        if !above.is_empty() {
-            ui.borrow_mut().line(&format!(
-                "No level was named: {name} runs at the {asked} level, the first of its levels that loads on this machine ({}). Name a level to hold it: {model}:{asked}",
-                above.join("; ")
-            ));
+        if let Some(words) = crate::plan::unnamed_words(&name, model, asked, above) {
+            ui.borrow_mut().line(&words);
         }
     }
     let ladder = crate::plan::ladder(&sh, &machine, row, model, asked, named, want, &size);
@@ -1468,6 +1466,11 @@ pub fn run(a: &Args) -> i32 {
     };
     let a = &a;
     let thinking = if a.has("no-think") { Some(false) } else { None };
+    // (the bounds of a prompt answered once, read before the model loads: `--max-tokens`, `--reasoning-budget`)
+    let bounds = match once_of(a) {
+        Ok(b) => b,
+        Err(r) => return fail(&ui, &r),
+    };
     // one answer for a prompt given, or piped in: a pipe is read once the engine is up, for where it stops before that the program that runs the model another way finds standard input as it was
     // (a pipe that is known to hold nothing, a file of no bytes or /dev/null, is refused now)
     let prompt = a.flag("prompt").map(str::to_string);
@@ -1487,17 +1490,70 @@ pub fn run(a: &Args) -> i32 {
     }
     sig::install();
     match layout {
-        Some(layout) => run_lossy(a, layout, &ui, prompt, piped, thinking, &images),
+        Some(layout) => run_lossy(a, layout, &ui, prompt, piped, thinking, &images, bounds),
         None => fail(&ui, &unrun(a.pos.get(1).map_or("", String::as_str))),
     }
 }
 
+/// The bounds of a prompt answered once (`run --prompt TEXT`, or a prompt piped in): the most tokens of the reply (`--max-tokens N`; 2,048, and never more
+/// than the context has left after the prompt) and the most of them its thinking may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Once {
+    pub max_new: usize,
+    pub thinking: Thought,
+}
+
+/// The most tokens a reply's thinking may take where a prompt is answered once. With nothing said it is half the reply's room, so the answer always has the
+/// other half: a model that thinks by default (its template's `enable_thinking`) could think through all 2,048 tokens, and the command then ended with no
+/// answer and status 1. `--reasoning-budget N` is that many tokens (0: the thinking is closed as it opens), `-1` no bound, as the server reads the flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Thought {
+    Half,
+    Within(usize),
+    Unbounded,
+}
+
+impl Thought {
+    /// The budget in a reply of `room` tokens; None: no bound.
+    pub(crate) fn budget(self, room: usize) -> Option<usize> {
+        match self {
+            Thought::Half => Some(room / 2),
+            Thought::Within(n) => Some(n),
+            Thought::Unbounded => None,
+        }
+    }
+}
+
+/// `Once` of the command line; a value that is not a number of its kind is a refusal, before the model loads.
+pub(crate) fn once_of(a: &Args) -> Done<Once> {
+    let max_new = match a.flag("max-tokens") {
+        None => Request::default().max_new,
+        Some(t) => t.trim().parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+            Refusal::new(format!("--max-tokens {t}: not a number of tokens"), "Give the most tokens the reply may be, 1 or more: --max-tokens 512")
+        })?,
+    };
+    let thinking = match a.flag("reasoning-budget") {
+        None => Thought::Half,
+        Some(b) => match b.trim().parse::<i64>() {
+            Ok(n) if n < 0 => Thought::Unbounded,
+            Ok(n) => Thought::Within(n as usize),
+            Err(_) => {
+                return Err(Refusal::new(
+                    format!("--reasoning-budget {b}: not a number of tokens"),
+                    "Give the most tokens the thinking may be: --reasoning-budget 512 (0: no thinking, -1: no bound)",
+                ))
+            }
+        },
+    };
+    Ok(Once { max_new, thinking })
+}
+
 /// One answer on stdout (the thinking on stderr), and the exit status. `images`: the files of the prompt's images, in order, before its text (a model with a
-/// vision tower reads them: `vision::PREP`).
-fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>, ui: &RefCell<Ui>, images: &[String]) -> i32 {
+/// vision tower reads them: `vision::PREP`). `bounds`: the reply's most tokens, and its thinking's (`Once`).
+fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>, ui: &RefCell<Ui>, images: &[String], bounds: Once) -> i32 {
     let content = format!("{}{prompt}", crate::tools::image_place().repeat(images.len()));
     let messages = vec![Message::new("user", &content)];
-    let mut request = Request { params: defaults.clone(), thinking, ..Request::default() };
+    let mut request = Request { params: defaults.clone(), thinking, max_new: bounds.max_new, ..Request::default() };
     request.params.seed = sampler::fresh_seed();
     let mut split = Splitter::new(talk.opens_thinking(&messages, &request));
     let (mut thought, mut answered, mut ended) = (false, false, true);
@@ -1535,24 +1591,37 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
         talk.e.see(read)?;
         Ok(Some(ids))
     };
-    let r = match seen() {
-        Ok(Some(ids)) => talk.reply_to(&ids, &request, &mut |t| {
-            show(split.feed(t));
-            true
-        }),
-        Ok(None) => talk.reply(&messages, &request, &mut |t| {
-            show(split.feed(t));
-            true
-        }),
+    let ids = match seen() {
+        Ok(Some(ids)) => Ok(ids),
+        Ok(None) => talk.prompt_ids(&messages, &request),
         Err(e) => Err(e),
     };
+    // (the thinking's budget: of the room the reply has, the tokens asked for or what the context has left after the prompt)
+    let mut budget = None;
+    let r = ids.and_then(|ids| {
+        let room = request.max_new.min(talk.e.capacity().saturating_sub(ids.len()));
+        let think = bounds.thinking.budget(room).and_then(|b| talk.thinking_within(&messages, &request, b));
+        budget = think.as_ref().and_then(|t| t.budget);
+        talk.reply_bounded(&ids, &request, think, &mut |t| {
+            show(split.feed(t));
+            true
+        })
+    });
     show(split.finish());
     match r {
         Ok(o) => {
             out("\n");
+            // (a thinking that never reached an answer ends its line before what is said of it)
+            if thought && !answered && !ended {
+                eprintln!();
+            }
+            // (the thinking was closed for the model, at its budget: said, with what sets the budget)
+            if let Some(b) = budget.filter(|_| o.thinking_cut) {
+                ui.borrow_mut().line(&thinking_cut_words(b));
+            }
             if !answered {
                 let why = if o.finish == crate::sched::Finish::Length && thought {
-                    "The model was still thinking when it ran out of room: ask again with --no-think"
+                    "The model was still thinking when it ran out of room: ask again with --no-think, or give it more room: --max-tokens N"
                 } else {
                     "The model sent no answer"
                 };
@@ -1566,6 +1635,13 @@ fn once(talk: &mut Talk, defaults: &Params, prompt: &str, thinking: Option<bool>
             1
         }
     }
+}
+
+/// What a prompt answered once says where its thinking was closed at the budget of `budget` tokens.
+fn thinking_cut_words(budget: usize) -> String {
+    format!(
+        "(The thinking was closed after {budget} tokens so that the answer had room. --reasoning-budget N gives it N tokens, -1 no bound; --no-think turns it off.)"
+    )
 }
 
 /// The terminal's chat: lines read, each sent to the engine's thread as a job, the pieces of the reply printed as they come (src/term.rs: the commands, the thinking
@@ -1745,7 +1821,10 @@ fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<Path
     if let Ok(s) = Source::find(model) {
         let dir = store::packed_dir(&s, layout);
         if store::cached_pack(&dir, layout) {
-            return Ok(Some(dir));
+            // (a copy an earlier glyd made that lacks tensors this one keeps, a vision tower's: `store::pack` makes it again from the release's files, which are
+            // here, and no pre-packed repo is asked for in its place)
+            let current = store::lacking(&s, &*model_config(model)?, layout).is_empty();
+            return Ok(current.then_some(dir));
         }
     }
     let repo = packed_repo(model, level);
@@ -2388,7 +2467,17 @@ fn open_dynamic(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig) -> Done<
 
 /// `run MODEL:kestrel` (or `:linnet`, or `--lossy`): the model (a directory in the Hub's layout, the cache's copy, else downloaded), every weight rounded and packed in `layout` once into the cache and read from there (a glyd-v7 directory: read
 /// as it is, at its level; a model with a pre-packed repo on the Hub, `glyd/NAME-LEVEL`: that is downloaded in place of the bf16 model), then one answer or the terminal's chat.
-fn run_lossy(a: &Args, layout: Layout, ui: &RefCell<Ui>, mut prompt: Option<String>, piped: bool, thinking: Option<bool>, images: &[String]) -> i32 {
+#[allow(clippy::too_many_arguments)]
+fn run_lossy(
+    a: &Args,
+    layout: Layout,
+    ui: &RefCell<Ui>,
+    mut prompt: Option<String>,
+    piped: bool,
+    thinking: Option<bool>,
+    images: &[String],
+    bounds: Once,
+) -> i32 {
     let started = load_lossy(a, layout, "", ui);
     let (mut e, tok, chat, defaults, _vocab, line, _) = match started {
         Ok(x) => x,
@@ -2411,7 +2500,7 @@ fn run_lossy(a: &Args, layout: Layout, ui: &RefCell<Ui>, mut prompt: Option<Stri
         }
     };
     if let Some(p) = prompt {
-        let code = once(&mut Talk { e: &mut *e, tok: &tok, chat: chat.as_ref() }, &defaults, p.trim(), thinking, ui, images);
+        let code = once(&mut Talk { e: &mut *e, tok: &tok, chat: chat.as_ref() }, &defaults, p.trim(), thinking, ui, images, bounds);
         profile();
         return code;
     }
@@ -3894,11 +3983,139 @@ mod tests {
         assert_eq!(layout, Some(Layout::Int5));
         assert!(matches!(&how, Asked::Chosen(above) if above.len() == 2 && above[0].starts_with("penguin: ") && above[1].starts_with("kestrel: ")), "{how:?}");
         assert!(
-            heard.contains("No level was named: ") && heard.contains("runs at the linnet level, the first of its levels that loads on this machine (penguin: "),
+            heard.contains("No level was named: ")
+                && heard.contains(
+                    "runs at the linnet level, which is lossy (about 5.5 bits a weight, not the release's weights bit for bit): the first of its levels that loads on this machine (penguin: "
+                ),
             "{heard}"
         );
         assert!(heard.contains(&format!("Name a level to hold it: {m}:linnet")), "{heard}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A prompt given once is answered by a model that thinks by default (`glyd run MODEL --prompt TEXT`, the README's first command): its thinking takes at
+    /// most half the reply's room, is closed for it there, and the answer follows. Without the bound such a model thought through all its room, and the
+    /// command ended with "The model was still thinking when it ran out of room" and status 1 (Granite 4.2 3B's release, whose template opens the
+    /// thinking unless told not to). `--no-think`, `--reasoning-budget N` and `--max-tokens N` are read as given.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_prompt_given_once_is_answered_by_a_model_that_thinks_by_default() {
+        use crate::sched::{Finish, Reply};
+        /// A model that thinks until its thinking is closed: one token over and over while its prompt has no closing mark, then its answer and its end.
+        struct Thinks {
+            window: usize,
+            close: Vec<u32>,
+            thought: u32,
+            /// It closes its thinking itself after this many tokens of it (None: never).
+            own: Option<usize>,
+            answer: Vec<u32>,
+            prompts: Vec<Vec<u32>>,
+            asked: Vec<usize>,
+        }
+        impl Gen for Thinks {
+            fn capacity(&self) -> usize {
+                self.window
+            }
+            fn reply(&mut self, prompt: &[u32], o: &Reply, each: &mut dyn FnMut(u32) -> bool) -> crate::ffi::Result<(Vec<u32>, Finish)> {
+                self.prompts.push(prompt.to_vec());
+                self.asked.push(o.max_new);
+                let closed = prompt.windows(self.close.len()).any(|w| w == self.close);
+                let mut out = Vec::new();
+                for i in 0.. {
+                    let t = match (closed, self.own) {
+                        (true, _) => self.answer.get(i).copied(),
+                        (false, Some(n)) if i >= n => self.close.iter().chain(&self.answer).nth(i - n).copied(),
+                        (false, _) => Some(self.thought),
+                    };
+                    let Some(t) = t else { return Ok((out, Finish::Stop)) };
+                    out.push(t);
+                    if !each(t) {
+                        return Ok((out, Finish::Stopped));
+                    }
+                    if out.len() >= o.max_new || prompt.len() + out.len() + 1 > self.window {
+                        break;
+                    }
+                }
+                Ok((out, Finish::Length))
+            }
+        }
+        // (a servable random model's tokenizer, a token a character, with Qwen3.8's template: its prompt ends in `<think>` unless thinking is turned off,
+        // and the marks are tokens of their own, as Granite 4.2's are)
+        let dir = std::env::temp_dir().join(format!("glyd-once-thinks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::logits::write_serving_files(&dir, include_str!("../tests/fixtures/chat_qwen38_tools.jinja")).unwrap();
+        let (tok, chat) = (Tok::load(&dir).unwrap(), Chat::load(&dir).unwrap().unwrap());
+        let (open, close) = crate::conv::thinking_ids(chat.row(), &tok).expect("the marks, as tokens");
+        assert_eq!((open.len(), close.len()), (1, 1));
+        let model = || Thinks {
+            window: 4096,
+            close: close.clone(),
+            thought: tok.encode("a").unwrap()[0],
+            own: None,
+            answer: tok.encode("ok").unwrap(),
+            prompts: Vec::new(),
+            asked: Vec::new(),
+        };
+        let ui = RefCell::new(Ui::silent());
+        let run = |m: &mut Thinks, thinking: Option<bool>, bounds: Once| {
+            once(&mut Talk { e: m, tok: &tok, chat: Some(&chat) }, &Params::default(), "Say hello", thinking, &ui, &[], bounds)
+        };
+        // nothing said: the thinking has half of the 64 tokens, the mark closes it, and the answer comes in what is left
+        let mut m = model();
+        assert_eq!(run(&mut m, None, Once { max_new: 64, thinking: Thought::Half }), 0);
+        let first = m.prompts[0].clone();
+        assert!(tok.decode(&first).unwrap().trim_end().ends_with("<think>"), "the template opens the thinking");
+        let again: Vec<u32> = first.iter().copied().chain(std::iter::repeat_n(m.thought, 32)).chain(close.iter().copied()).collect();
+        assert_eq!((m.prompts.len(), &m.prompts[1], &m.asked), (2, &again, &vec![64, 31]));
+        // (what the caller is given: the thinking, the mark and the answer as one reply, counted whole, and that the budget closed the thinking)
+        let mut m = model();
+        let mut talk = Talk { e: &mut m, tok: &tok, chat: Some(&chat) };
+        let messages = [Message::new("user", "Say hello")];
+        let request = Request { max_new: 64, ..Request::default() };
+        let think = talk.thinking_within(&messages, &request, 32).unwrap();
+        assert!(think.inside && think.budget == Some(32));
+        let ids = talk.prompt_ids(&messages, &request).unwrap();
+        let o = talk.reply_bounded(&ids, &request, Some(think), &mut |_| true).unwrap();
+        assert_eq!(
+            (o.text.as_str(), o.finish, o.completion_tokens, o.thinking_cut),
+            (format!("{}</think>ok", "a".repeat(32)).as_str(), Finish::Stop, 35, true)
+        );
+        // as it was, and as `--reasoning-budget -1` still asks: no bound, the room spent thinking, no answer, status 1
+        let mut m = model();
+        assert_eq!(run(&mut m, None, Once { max_new: 64, thinking: Thought::Unbounded }), 1);
+        assert_eq!((m.prompts.len(), &m.asked), (1, &vec![64]));
+        // a budget given is that budget; none at all closes the thinking as it opens, and nothing is read twice
+        let mut m = model();
+        assert_eq!(run(&mut m, None, Once { max_new: 64, thinking: Thought::Within(5) }), 0);
+        assert_eq!((m.prompts[1].len(), &m.asked), (first.len() + 5 + 1, &vec![64, 58]));
+        let mut m = model();
+        assert_eq!(run(&mut m, None, Once { max_new: 64, thinking: Thought::Within(0) }), 0);
+        assert_eq!((m.prompts.len(), m.prompts[0].len(), &m.asked), (1, first.len() + 1, &vec![63]));
+        // a model that closes its thinking itself is left alone, and so is one told not to think
+        let mut m = Thinks { own: Some(7), ..model() };
+        assert_eq!(run(&mut m, None, Once { max_new: 64, thinking: Thought::Half }), 0);
+        assert_eq!((m.prompts.len(), &m.asked), (1, &vec![64]), "it closed its thinking within the budget: one reply, read once");
+        let mut m = model();
+        assert_eq!(run(&mut m, Some(false), Once { max_new: 64, thinking: Thought::Half }), 0);
+        assert!(m.prompts.len() == 1 && m.prompts[0].windows(1).any(|w| w == close), "--no-think: the template closes the thinking in the prompt");
+        // the room is what the context has left where that is less than the tokens asked for
+        let mut m = Thinks { window: first.len() + 21, ..model() };
+        assert_eq!(run(&mut m, None, Once { max_new: 2048, thinking: Thought::Half }), 0);
+        assert_eq!(m.asked, vec![21, 10]);
+        // the flags: the defaults, each given, and a value that is no number refused before the model loads
+        let of = |w: &[&str]| once_of(&Args::from(["run", "m"].iter().chain(w).map(|s| s.to_string())));
+        assert_eq!(of(&[]).ok(), Some(Once { max_new: 2048, thinking: Thought::Half }));
+        assert_eq!(of(&["--max-tokens", "64", "--reasoning-budget", "8"]).ok(), Some(Once { max_new: 64, thinking: Thought::Within(8) }));
+        assert_eq!(of(&["--reasoning-budget", "-1"]).ok().map(|b| b.thinking), Some(Thought::Unbounded));
+        assert_eq!(of(&["--reasoning-budget=0"]).ok().map(|b| b.thinking), Some(Thought::Within(0)));
+        assert!(
+            of(&["--max-tokens", "0"]).unwrap_err().what.contains("--max-tokens 0")
+                && of(&["--reasoning-budget", "lots"]).unwrap_err().what.contains("--reasoning-budget lots")
+        );
+        assert_eq!((Thought::Half.budget(2048), Thought::Within(7).budget(2048), Thought::Unbounded.budget(2048)), (Some(1024), Some(7), None));
+        assert!(thinking_cut_words(1024).contains("closed after 1024 tokens") && thinking_cut_words(1024).contains("--reasoning-budget N"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Run, serve and preflight without a tag load the level `fit` plans (P16, the M1 gate on an 8 GB card): Gemma 4 12B on a 16 GB card is kestrel, which the card holds,

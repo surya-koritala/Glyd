@@ -89,7 +89,9 @@ it gives what the run measured. `--machine NAME` plans for another computer (`rt
 you can see the plan before you buy or rent. `--context N` and `--users N` change what it plans for.
 `glyd preflight MODEL` says whether the engine will certainly run the model here (exit 0 yes, 3 no with the reason).
 
-When a model does not load at the level asked for, `fit` prints the degrade ladder: a shorter context, experts in the computer's memory, the last layers' dense matrices there too, then a lower level, each with its cost in speed. `run` says the same steps in its first lines and asks before one that costs over 30% of the speed or lowers the level (`--yes`, or `GLYD_DEGRADE=yes`, takes them; `GLYD_DEGRADE=no` refuses); `serve` and the service never stop to ask and refuse without `--yes`.
+When a model does not load at the level asked for, `fit` prints the degrade ladder: a shorter context, experts in the computer's memory, the last layers' dense matrices there too, then a lower level, each with its cost in speed. `run` says the same steps in its first lines and asks before one that costs over 30% of the speed or lowers the level (`--yes`, or `GLYD_DEGRADE=yes`, takes them; `GLYD_DEGRADE=no` refuses); `serve`, the service and a `run` with no terminal never stop to ask and refuse without `--yes`.
+
+With no level named, nothing was asked for that a lower level would break: `run`, `serve` and `prepare` take the level `fit` shows, the first that loads on this computer, and do not ask, with a terminal or without. Where that level is lossy, one of the first lines says so: `No level was named: NAME runs at the kestrel level, which is lossy (about 6.5 bits a weight, not the release's weights bit for bit): the first of its levels that loads on this machine (penguin: ...). Name a level to hold it: MODEL:kestrel`. The ladder then starts at that level. A level you name (`MODEL:penguin`) is that level or a refusal that says which level loads; it is never changed for another.
 
 `fit` reads the model's file headers by range requests (two small reads a shard, kept in the cache), so a model's sizes are exact before anything is downloaded; nothing of the weights is fetched to plan. The plan is what loads. For every family of `glyd-engine/src/support.rs` (once its files are here, the models that run over several GPUs too), `fit` sizes the model with the
 functions `run` and `serve` do, from the same GPU's free memory: the weights, the cache for the context and the users, the engine's work, and a
@@ -107,7 +109,10 @@ model's first load, `fit` and `run` plan the GPU's memory with what that load to
 The first run downloads the model into the Hugging Face cache and packs it for this GPU (and makes the 12-bit KV tables where its plan has those pages: `GLYD_KV=lossless` asks for them). Later runs start
 from the packed copy.
 
-- `--prompt "TEXT"` gives one answer and exits. `--no-think` turns a thinking model's thinking off.
+- `--prompt "TEXT"` gives one answer and exits. The answer is 2,048 tokens at most (`--max-tokens N`), or what the context has left. A model
+  that thinks before it answers thinks on the standard error, and its thinking takes at most half of that room: there it is closed for the
+  model and the answer follows, with a line that says so. `--reasoning-budget N` gives the thinking N tokens (`-1`: no bound), and
+  `--no-think` turns it off.
 - In the chat: `/bye` (or Ctrl-D) leaves, `/clear` starts a new chat, `/think` turns the thinking on or off, `/?` lists these, and a
   line that starts with `"""` begins a message of several lines, which the next `"""` ends. Ctrl-C stops an answer. The thinking is
   shown dimmed (`NO_COLOR=1`: plain) between `Thinking...` and `...done thinking.`
