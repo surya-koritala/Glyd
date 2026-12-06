@@ -807,11 +807,8 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
     let named = *how == Asked::Named;
     // (no level named: the one chosen for this machine and why, where it is not the model's first)
     if let Asked::Chosen(above) = how {
-        if !above.is_empty() {
-            ui.borrow_mut().line(&format!(
-                "No level was named: {name} runs at the {asked} level, the first of its levels that loads on this machine ({}). Name a level to hold it: {model}:{asked}",
-                above.join("; ")
-            ));
+        if let Some(words) = crate::plan::unnamed_words(&name, model, asked, above) {
+            ui.borrow_mut().line(&words);
         }
     }
     let ladder = crate::plan::ladder(&sh, &machine, row, model, asked, named, want, &size);
@@ -3886,7 +3883,10 @@ mod tests {
         assert_eq!(layout, Some(Layout::Int5));
         assert!(matches!(&how, Asked::Chosen(above) if above.len() == 2 && above[0].starts_with("penguin: ") && above[1].starts_with("kestrel: ")), "{how:?}");
         assert!(
-            heard.contains("No level was named: ") && heard.contains("runs at the linnet level, the first of its levels that loads on this machine (penguin: "),
+            heard.contains("No level was named: ")
+                && heard.contains(
+                    "runs at the linnet level, which is lossy (about 5.5 bits a weight, not the release's weights bit for bit): the first of its levels that loads on this machine (penguin: "
+                ),
             "{heard}"
         );
         assert!(heard.contains(&format!("Name a level to hold it: {m}:linnet")), "{heard}");

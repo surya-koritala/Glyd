@@ -1,9 +1,19 @@
 # Choosing a level
 
 A level is how a model's weights are stored on the GPU. You pick one with a tag: `glyd run Qwen/Qwen3.8-27B:linnet`.
-With no tag, `run` uses penguin, and refuses a model that has none. `fit` lists every level and picks the first that fits:
-lossless if it fits, then the highest lossy level that does, then experts in RAM for a mixture of experts. `--lossy` is the
-same as `:kestrel`.
+`fit` lists every level and picks the first that fits: lossless if it fits, then the highest lossy level that does, then
+experts in RAM for a mixture of experts. `--lossy` is the same as `:kestrel`.
+
+With no tag, `run`, `serve` and `prepare` take the level `fit` picks, without asking: penguin where it loads on this computer,
+else the first lossy level that does. Where that is a lossy level, one of the first lines says so, and why:
+
+```text
+No level was named: gemma-4-12B-it runs at the kestrel level, which is lossy (about 6.5 bits a weight, not the release's
+weights bit for bit): the first of its levels that loads on this machine (penguin: ...). Name a level to hold it:
+google/gemma-4-12B-it:kestrel
+```
+
+A level you name is that level or a refusal, never another: `MODEL:penguin` runs lossless or stops and says which level loads.
 
 | Level | Bits a weight | Lossless | What it is |
 | :--- | :--- | :--- | :--- |
