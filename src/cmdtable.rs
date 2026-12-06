@@ -627,9 +627,9 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "doctor",
-        args: "[--bundle [FILE]] [--no-logs]",
+        args: "[--bundle [FILE]] [--no-logs] [--report [MODEL ...]]",
         summary: "what this computer has for running models, each check with the line that fixes it",
-        detail: "--bundle writes the same as one file to attach to an issue.",
+        detail: "--bundle writes the same as one file to attach to an issue. --report prints a short report to share in public: the computer's lines and the models named, with no folder, token or other model's name; it is sent nowhere.",
         flags: &["machine", "json"],
     },
     Cmd {

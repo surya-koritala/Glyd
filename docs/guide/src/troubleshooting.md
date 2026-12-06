@@ -9,6 +9,10 @@ free, its work, the computer's memory kept for the system), each backend detecte
 ports, the models in the caches, the `GLYD_*` and `HF_*` environment, the service's configuration and the end of its recent logs. Tokens, keys, credentials in
 addresses and your home folder are taken out of it (`~`); `--no-logs` leaves the logs out. Read it before you post it.
 
+For a public place, `glyd doctor --report` prints a shorter report instead: the lines about the computer (system, CPU, GPU, driver, memory, the
+backends, the sample plan), the verdict, and the models you name after it (`glyd doctor --report ORG/NAME`). It has no folder, no token, no
+environment, no logs and no model you did not name, and it is sent nowhere: you post it or not.
+
 ## Exit codes
 
 | Code | Meaning |

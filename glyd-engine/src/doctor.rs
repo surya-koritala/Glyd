@@ -908,15 +908,76 @@ pub fn bundle(
     redact_with(&serde_json::to_string_pretty(&v).unwrap_or_default(), home, secrets)
 }
 
-/// `glyd doctor [--json] [--bundle [FILE]]`: the checks on the terminal; with `--json` the bundle on standard output instead; with `--bundle` the bundle in a
-/// file (`glyd-bundle-UNIXTIME.json` here where none is named) and where it is. Exit 0 where everything a run needs is here, else 1.
+/// The report's form, its first line.
+pub const REPORT: &str = "glyd-report/1";
+
+/// The lines of `doctor` a report to share holds: the computer and what the engine makes of it. The others stay out, since each can say something of the user
+/// and not of the machine: a folder (the GPU library's, cuBLAS's, the caches'), the models in the caches, the token, the Hub's or a proxy's address, the
+/// certificate files, the program that holds a port.
+const REPORT_LINES: &[&str] = &[
+    "system",
+    "cpu",
+    "gpu",
+    "gpu-age",
+    "driver",
+    "wddm",
+    "gpus",
+    "layout",
+    "backend-cuda",
+    "backend-rocm",
+    "backend-metal",
+    "backend-cpu",
+    "machine",
+    "budget",
+    "ram",
+    "memlock",
+    "plan",
+];
+
+/// `text` with every path under the home folder taken out whole, `~` and what follows it up to the next blank or quote (after `redact`, which writes the home
+/// folder as `~`): a report to share says nothing of what is where under it.
+fn no_home_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("~/").or_else(|| rest.find("~\\")) {
+        out += &rest[..i];
+        out += "<a path under the home folder>";
+        let tail = &rest[i..];
+        rest = &tail[tail.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';')).unwrap_or(tail.len())..];
+    }
+    out + rest
+}
+
+/// `glyd doctor --report [MODEL ...]` (#253): a short report a user may post in a public place. It is made only where it is asked for and sent nowhere. It holds
+/// the version, the lines about the computer (`REPORT_LINES`), the verdict and the models the user named on the command line, and nothing else: no prompt (doctor
+/// reads none), no model's name the user did not give (the sample plan's model is said as the built-in sample; the caches are not listed), no path under the
+/// home folder, no token, no environment, no logs.
+pub fn report(cs: &[Check], named: &[String], home: &str, secrets: &[String]) -> String {
+    let mut s = format!("glyd report ({REPORT}), made by `glyd doctor --report`; nothing was sent anywhere\nglyd engine {VERSION}\n");
+    for c in cs.iter().filter(|c| REPORT_LINES.contains(&c.id)) {
+        s += &format!("  {:<14}{}\n", c.label, c.found.replace(SAMPLE_MODEL, "the built-in sample model"));
+    }
+    for m in named {
+        s += &format!("  {:<14}{m} (named by the user; this report did not run it)\n", "model");
+    }
+    let bad = cs.iter().filter(|c| c.status == Status::Fail).count();
+    s += &if bad == 0 { "Everything glyd run needs is here.\n".to_string() } else { format!("{bad} thing(s) to fix.\n") };
+    no_home_paths(&redact_with(&s, home, secrets))
+}
+
+/// `glyd doctor [--json] [--bundle [FILE]] [--report [MODEL ...]]`: the checks on the terminal; with `--json` the bundle on standard output instead; with `--bundle` the bundle in a
+/// file (`glyd-bundle-UNIXTIME.json` here where none is named) and where it is; with `--report` the short report to share (`report`) in the checks' place. Exit 0 where everything a run needs is here, else 1.
 pub fn run(a: &Args) -> i32 {
     let f = Facts::probe();
     let cs = checks(&f);
     let (words, code) = text(&cs);
     let want_file = a.flag("bundle").is_some() || a.has("bundle");
+    let home = crate::os::home().to_string_lossy().into_owned();
+    if a.has("report") {
+        print!("{}", report(&cs, a.pos.get(1..).unwrap_or_default(), &home, &secrets()));
+        return code;
+    }
     if a.has("json") || want_file {
-        let home = crate::os::home().to_string_lossy().into_owned();
         let logs = (!a.has("no-logs")).then(|| recent_logs(&crate::service::log_dir(), 3, 40));
         let json = bundle(&f, &cs, logs, service_config(), environment(), &home, &secrets());
         if want_file {
@@ -1297,6 +1358,58 @@ mod tests {
         assert_eq!(v["matrix"].as_array().unwrap().len(), MATRIX.len());
         assert!(v["gpus"][0]["reserve_bytes"].as_u64().is_some());
         assert_eq!(v["logs"][0]["last_lines"].as_array().unwrap().len(), 2);
+    }
+
+    /// #253: the report to share holds the computer's lines and the models the user named, and none of: a model the user did not name (the caches', the sample
+    /// plan's), a path under the home folder, a token or a key, the environment, the logs. It is made only where `--report` is given.
+    #[test]
+    fn the_report_to_share_holds_no_model_path_or_token_the_user_did_not_give() {
+        let home = "/home/u";
+        let mut f = healthy();
+        f.hub_models.push(Cached { name: "private-org/secret-finetune".into(), bytes: 1 << 30 });
+        f.packed_models.push(Cached { name: "secret-finetune-wren".into(), bytes: 1 << 30 });
+        f.library = Ok("/home/u/build/libglyd_gpu_cuda13.so".into());
+        f.cublas = Some("/home/u/venv/lib/libcublas.so.13".into());
+        f.listeners[0].held_by = Some("ollama (pid 812)".into());
+        f.hub = HubState::Unreachable("https://user:pw123@mirror.corp".into(), "refused hf_SECRETSECRETSECRET1234".into());
+        // (a failure whose words carry a folder of the user's and a key this machine holds)
+        f.gpus = Err("no CUDA driver found (/home/u/.local/lib/libcuda.so.1: cannot open shared object file), key live-key-0123456789".into());
+        let cs = checks(&f);
+        let named = vec!["Qwen/Qwen3.5-0.8B".to_string(), "/home/u/models/mine".to_string()];
+        let r = report(&cs, &named, home, &["live-key-0123456789".to_string()]);
+        assert!(r.starts_with("glyd report (glyd-report/1)") && r.contains("  system        linux, kernel 6.8.0-49-generic, x86_64\n"), "{r}");
+        assert!(r.contains("  CPU           ") && r.contains("  RAM           ") && r.contains("  GPU           none usable: no CUDA driver found"), "{r}");
+        assert!(r.contains("Qwen/Qwen3.5-0.8B (named by the user") && r.ends_with("thing(s) to fix.\n"), "{r}");
+        for out in [
+            "gemma",
+            "secret-finetune",
+            "private-org",
+            "/home/u",
+            "~/",
+            ".local",
+            "models/mine",
+            "libglyd_gpu",
+            "venv",
+            "ollama",
+            "mirror.corp",
+            "pw123",
+            "hf_",
+            "live-key",
+            "huggingface",
+            "Hub",
+            "11434",
+        ] {
+            assert!(!r.contains(out), "the report holds `{out}`:\n{r}");
+        }
+        // (a healthy machine's: the sample plan with no model's name, and every line one of the report's own)
+        let ok = report(&checks(&healthy()), &[], home, &[]);
+        assert!(ok.contains("  sample plan   the built-in sample model: kestrel level") && ok.ends_with("Everything glyd run needs is here.\n"), "{ok}");
+        assert!(!ok.contains("gemma") && !ok.contains("/home/") && !ok.contains("(named by the user"), "{ok}");
+        assert_eq!(ok.lines().count(), 3 + checks(&healthy()).iter().filter(|c| REPORT_LINES.contains(&c.id)).count());
+        assert!(REPORT_LINES.iter().all(|id| LINES.contains(id)));
+        assert_eq!(no_home_paths("at ~/a/b c, and '~\\x y' end ~"), "at <a path under the home folder> c, and '<a path under the home folder> y' end ~");
+        // (off by default: without the flag doctor's own lines are printed, the folders among them)
+        assert!(text(&checks(&healthy())).0.contains("/home/u/.cache/glyd"));
     }
 
     #[test]

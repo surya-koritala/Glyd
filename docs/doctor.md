@@ -11,7 +11,8 @@ The last line is the verdict:
   `fix:` but is not counted and does not change the exit code.
 
 `glyd doctor --json` prints the same checks as JSON, each with the `id` in the brackets of the headings below.
-`glyd doctor --bundle` writes that JSON to a file for a bug report. The guide's
+`glyd doctor --bundle` writes that JSON to a file for a bug report, and `glyd doctor --report` prints a short report that is
+safe to share (the last section of this page). The guide's
 [Troubleshooting](guide/src/troubleshooting.md) page lists the usual failures by the words of the line.
 
 ## An example
@@ -206,3 +207,11 @@ says. A note (not counted) when it is in use. Fix: stop the program named, or `g
 
 Whether port 8000, the first a `glyd serve` tries, is free. A note (not counted) when it is in use. Nothing to fix: a server
 takes the next free port up to 8020, and `--port N` chooses one.
+
+## The report to share
+
+`glyd doctor --report` prints a short report for a public place, such as a compatibility list. It is never made unless you ask
+for it, and nothing is sent anywhere: it is printed, and you post it or not. It holds the version, the lines above about the
+computer (system, CPU, GPU, driver, memory, the backends, the sample plan) and the verdict. It leaves out what the bundle has:
+the folders, the names of the models in the caches, the environment, the service's configuration and its logs. So it holds no
+prompt, no model you did not name, no path under your home folder and no token. Read it before you post it.
