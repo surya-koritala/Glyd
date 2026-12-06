@@ -1026,7 +1026,12 @@ fingerprint.
 
 What it promises: two replies with the same fingerprint came from the same build, model and settings. It does not promise
 that the same request and `seed` give the same bytes: a reply may depend in its last bits on what ran beside it (Requests,
-above: `GLYD_ENGINE_BATCH_PREFILL=0`, and the models whose expert cache computes on the host). The deterministic mode
+above: `GLYD_ENGINE_BATCH_PREFILL=0`, and the models whose expert cache computes on the host). The same holds for a
+request asked a second time of one server, which continues from the sequence the first left: its logits can differ in
+their last bits from the first's. Where two tokens are level, a last bit picks the other, and the reply differs from
+there on. Measured on one release at the lossless level, greedy: 16 requests at once, 5 to 7 replies of 16 were the
+reply alone, and 16 of 16 with `GLYD_ENGINE_BATCH_PREFILL=0`, for about 4% of the tokens a second and a later first
+token (`benchmarks/gpu/rtx4080s-replies-under-load-2026-12-06`). No request's reply depends on another's content. The deterministic mode
 (issue 206) is to state what a fingerprint and a seed promise together; until then the fingerprint tells a client when a
 difference between two replies can be the server's doing, and no more.
 
