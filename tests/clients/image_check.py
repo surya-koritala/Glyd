@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision DIR --servable`), and the
+refusal of an image by a model that reads text alone. The models' words are random characters: what is checked is what a client can rely on whatever
+the weights write. Each picture is made here and sent as a data: URL, so nothing is fetched.
+
+    image_check.py make DIR         the pictures as PNG files in DIR (for `glyd-engine towercheck`)
+    image_check.py see URL DIR      a served model that reads images, DIR its directory: an image's place in the prompt is as many tokens as its size
+                                    and the model's settings make it (worked out here from config.json and processor_config.json, apart from the
+                                    engine), the usage counts them, the same request twice is the same reply, two images and an image in a later
+                                    turn are answered, and the Anthropic image block and Ollama's `images` reach the same prompt
+    image_check.py text URL         a served model that reads text alone: an image is refused in words, or left out as the API reference says
+
+The standard library alone. Every check prints PASS or FAIL; the exit status is the number of failures.
+"""
+import base64
+import json
+import math
+import struct
+import sys
+import traceback
+import urllib.error
+import urllib.request
+import zlib
+from fractions import Fraction
+
+# (width, height): a wide picture and a tall one, neither side a whole number of blocks or tiles, so every reader resizes them; and one of the wide
+# one's size with other colours
+SIZES = {"wide": (320, 230), "tall": (150, 420), "other": (320, 230)}
+failures = []
+
+
+def png(w, h, dark=False):
+    """A red disc, a blue square and a green triangle on a pale ground with a grey ramp along its foot (`dark`: every colour its opposite)."""
+    k = min(w, h) / 375
+    rows = []
+    for y in range(h):
+        row = bytearray([0])
+        for x in range(w):
+            px = (244, 240, 230)
+            if y >= h - 45 * k:
+                g = x * 255 // (w - 1)
+                px = (g, g, g)
+            elif (x - w * 0.25) ** 2 + (y - h * 0.3) ** 2 <= (70 * k) ** 2:
+                px = (214, 40, 40)
+            elif w * 0.5 <= x < w * 0.5 + 120 * k and h * 0.15 <= y < h * 0.15 + 120 * k:
+                px = (38, 70, 200)
+            elif h * 0.55 <= y < h * 0.85 and abs(x - w * 0.7) <= (y - h * 0.55) * 0.5:
+                px = (40, 160, 70)
+            row += bytes(255 - v for v in px) if dark else bytes(px)
+        rows.append(bytes(row))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b"")
+
+
+PICTURES = {name: png(*size, dark=name == "other") for name, size in SIZES.items()}
+
+
+def b64(name):
+    return base64.b64encode(PICTURES[name]).decode()
+
+
+def data_url(name):
+    return "data:image/png;base64," + b64(name)
+
+
+class Settings:
+    """What an image is in the text, from the model's own files: its token and how many of them a picture of a size is."""
+
+    def __init__(self, directory):
+        config = json.load(open(f"{directory}/config.json"))
+        ip = json.load(open(f"{directory}/processor_config.json"))["image_processor"]
+        tower = config["vision_config"]
+        self.patch = tower["patch_size"]
+        if "image_grid_pinpoints" in ip:
+            # (tiles: the base tile and a grid of tiles, the LLaVA-NeXT processor's arithmetic)
+            self.image_token = config["image_token_index"]
+            self.side = ip["size"]["height"]
+            self.grids = [tuple(g) for g in ip["image_grid_pinpoints"]]
+            self.per = int(Fraction(config["downsample_rate"]) * (self.side // self.patch))
+            self.tokens = self.tiles
+        else:
+            # (the whole image resized to whole blocks of patches within the processor's bounds, the top lowered to the server's 1,048,576 pixels)
+            self.image_token = config["image_token_id"]
+            self.block = self.patch * ip["merge_size"]
+            self.low, self.high = ip["size"]["shortest_edge"], min(ip["size"]["longest_edge"], 1 << 20)
+            self.tokens = self.whole
+
+    def whole(self, w, h):
+        f = self.block
+        hb, wb = max(f, round(h / f) * f), max(f, round(w / f) * f)
+        if hb * wb > self.high:
+            beta = math.sqrt(h * w / self.high)
+            hb, wb = max(f, math.floor(h / beta / f) * f), max(f, math.floor(w / beta / f) * f)
+        elif hb * wb < self.low:
+            beta = math.sqrt(self.low / (h * w))
+            hb, wb = math.ceil(h * beta / f) * f, math.ceil(w * beta / f) * f
+        return (hb // f) * (wb // f)
+
+    def tiles(self, w, h):
+        best, most, least = None, 0, None
+        for gh, gw in self.grids:
+            scale = min(gw / w, gh / h)
+            kept = min(int(w * scale) * int(h * scale), w * h)
+            over = gh * gw - kept
+            if kept > most or (kept == most and over < least):
+                best, most, least = (gh, gw), kept, over
+        rows, cols = best[0] // self.side * self.per, best[1] // self.side * self.per
+        # (the padding of the side the picture does not fill, cut off both ends alike)
+        if w / h > cols / rows:
+            pad = (rows - int(round(h * (cols / w), 7))) // 2
+            rows -= 2 * pad
+        else:
+            pad = (cols - int(round(w * (rows / h), 7))) // 2
+            cols -= 2 * pad
+        return self.per * self.per + rows * (cols + 1)
+
+
+def post(url, path, body, headers=None):
+    """The status and the reply's JSON (an error's body too)."""
+    req = urllib.request.Request(url + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        text = e.read().decode(errors="replace")
+        try:
+            return e.code, json.loads(text)
+        except ValueError:
+            return e.code, {"raw": text}
+
+
+def served(url):
+    """The served model's name."""
+    with urllib.request.urlopen(url + "/v1/models", timeout=30) as r:
+        return json.loads(r.read())["data"][0]["id"]
+
+
+def check(fn):
+    try:
+        fn()
+        print(f"PASS {fn.__name__}")
+    except Exception:
+        failures.append(fn.__name__)
+        print(f"FAIL {fn.__name__}")
+        traceback.print_exc()
+    return fn
+
+
+def image_part(name):
+    return {"type": "image_url", "image_url": {"url": data_url(name)}}
+
+
+def text_part(text):
+    return {"type": "text", "text": text}
+
+
+def chat(messages, **more):
+    return {"model": "tiny", "messages": messages, "max_tokens": 8, "temperature": 0, **more}
+
+
+def see(url, directory):
+    s = Settings(directory)
+    count = {name: s.tokens(*size) for name, size in SIZES.items()}
+    print(f"an image's tokens by its size and the model's settings: {count}")
+    one = [{"role": "user", "content": [image_part("wide"), text_part("What is in the picture?")]}]
+
+    def prompt_of(messages, **more):
+        """The prompt's tokens as the server counts and lists them, nothing run."""
+        status, d = post(url, "/tokenize", {"messages": messages, **more})
+        assert status == 200, (status, d)
+        return d["tokens"]
+
+    def places(messages):
+        return prompt_of(messages).count(s.image_token)
+
+    def ask(messages, **more):
+        status, d = post(url, "/v1/chat/completions", chat(messages, **more))
+        assert status == 200, (status, d)
+        return d
+
+    @check
+    def the_model_says_it_reads_images():
+        status, d = post(url, "/api/show", {"model": served(url)})
+        assert status == 200 and "vision" in d["capabilities"], (status, d)
+
+    @check
+    def an_image_is_its_tokens_in_the_prompt():
+        tokens = prompt_of(one)
+        assert tokens.count(s.image_token) == count["wide"], (tokens.count(s.image_token), count["wide"])
+        d = ask(one)
+        assert d["usage"]["prompt_tokens"] == len(tokens), (d["usage"], len(tokens))
+        # (the same words with no image: the image's tokens fewer, and the marks its place has beside them)
+        plain = ask([{"role": "user", "content": [text_part("What is in the picture?")]}])
+        more = d["usage"]["prompt_tokens"] - plain["usage"]["prompt_tokens"]
+        assert count["wide"] <= more <= count["wide"] + 4, (d["usage"], plain["usage"])
+        assert d["usage"]["completion_tokens"] >= 1 and d["choices"][0]["finish_reason"] in ("length", "stop"), d
+
+    @check
+    def the_same_request_twice_is_the_same_reply():
+        # (the tokens themselves: their log-probabilities name each one written)
+        def said_of(name):
+            d = ask([{"role": "user", "content": [image_part(name), text_part("What is in the picture?")]}], logprobs=True, ignore_eos=True)
+            written = d["choices"][0]["logprobs"]["content"]
+            assert len(written) == 8, d
+            return [t["token"] for t in written], d["choices"][0]["message"]["content"], d["usage"]["prompt_tokens"], [t["logprob"] for t in written]
+
+        said = [said_of("wide"), said_of("wide")]
+        assert said[0][:3] == said[1][:3], said
+        # (a picture of the same size and other colours is the same count of tokens and another prompt to the model: its rows reach the text)
+        other = said_of("other")
+        assert other[2] == said[0][2] and (other[0], other[3]) != (said[0][0], said[0][3]), (other, said[0])
+        # (and another picture in its place is another prompt)
+        other = ask([{"role": "user", "content": [image_part("tall"), text_part("What is in the picture?")]}], ignore_eos=True)
+        assert other["usage"]["prompt_tokens"] - said[0][2] == count["tall"] - count["wide"], (other["usage"], said[0][2])
+
+    @check
+    def two_images_in_a_message():
+        messages = [{"role": "user", "content": [image_part("wide"), image_part("tall"), text_part("Which is taller?")]}]
+        assert places(messages) == count["wide"] + count["tall"], (places(messages), count)
+        d = ask(messages)
+        assert d["usage"]["prompt_tokens"] == len(prompt_of(messages)) and d["usage"]["completion_tokens"] >= 1, d["usage"]
+
+    @check
+    def an_image_in_a_later_turn():
+        messages = [
+            {"role": "user", "content": "Name a colour."},
+            {"role": "assistant", "content": "Red."},
+            {"role": "user", "content": [text_part("Is it in this picture?"), image_part("tall")]},
+        ]
+        assert places(messages) == count["tall"], (places(messages), count)
+        d = ask(messages)
+        assert d["usage"]["prompt_tokens"] == len(prompt_of(messages)) and d["usage"]["completion_tokens"] >= 1, d["usage"]
+        # (the conversation goes on: the picture of the turn before is still in the prompt, and a new one beside it)
+        messages += [{"role": "assistant", "content": "Yes."}, {"role": "user", "content": [image_part("wide"), text_part("And in this one?")]}]
+        assert places(messages) == count["tall"] + count["wide"], (places(messages), count)
+        assert ask(messages)["usage"]["prompt_tokens"] == len(prompt_of(messages))
+
+    @check
+    def a_stream_with_an_image():
+        req = urllib.request.Request(
+            url + "/v1/chat/completions",
+            data=json.dumps(chat(one, stream=True, stream_options={"include_usage": True})).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=120) as r:
+            lines = [line.decode().strip() for line in r]
+        events = [json.loads(line[6:]) for line in lines if line.startswith("data: ") and line != "data: [DONE]"]
+        usage = [e["usage"] for e in events if e.get("usage")]
+        assert lines[-2:] and "data: [DONE]" in lines and usage and usage[-1]["prompt_tokens"] == len(prompt_of(one)), (usage, lines[-3:])
+
+    @check
+    def the_anthropic_image_block():
+        body = {
+            "model": "tiny",
+            "max_tokens": 8,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64("wide")}},
+                        {"type": "text", "text": "What is in the picture?"},
+                    ],
+                }
+            ],
+        }
+        status, d = post(url, "/v1/messages", body, {"anthropic-version": "2023-06-01", "x-api-key": "none"})
+        assert status == 200 and d["type"] == "message", (status, d)
+        # (the prompt is the OpenAI request's of the same parts with the thinking off, as a Messages request that asks for none has it)
+        same = prompt_of(one, chat_template_kwargs={"enable_thinking": False})
+        assert same.count(s.image_token) == count["wide"] and d["usage"]["input_tokens"] == len(same), (d["usage"], len(same))
+        status, n = post(url, "/v1/messages/count_tokens", {k: v for k, v in body.items() if k != "max_tokens"}, {"anthropic-version": "2023-06-01"})
+        assert status == 200 and n["input_tokens"] == d["usage"]["input_tokens"], (status, n, d["usage"])
+
+    @check
+    def ollamas_images():
+        # (the library sends base64 with no data: prefix; the image's place follows the message's text)
+        same = [{"role": "user", "content": [text_part("What is in the picture?"), image_part("wide")]}]
+        body = {"model": "tiny", "stream": False, "options": {"num_predict": 8, "temperature": 0}}
+        status, d = post(url, "/api/chat", {**body, "messages": [{"role": "user", "content": "What is in the picture?", "images": [b64("wide")]}]})
+        assert status == 200 and d["done"] and d["eval_count"] >= 1, (status, d)
+        assert d["prompt_eval_count"] == len(prompt_of(same)), (d["prompt_eval_count"], len(prompt_of(same)))
+        status, d = post(url, "/api/generate", {**body, "prompt": "What is in the picture?", "images": [b64("wide"), b64("tall")]})
+        assert status == 200 and d["done"] and d["eval_count"] >= 1, (status, d)
+        both = [{"role": "user", "content": [text_part("What is in the picture?"), image_part("wide"), image_part("tall")]}]
+        assert d["prompt_eval_count"] == len(prompt_of(both)), (d["prompt_eval_count"], len(prompt_of(both)))
+
+    @check
+    def bytes_that_are_no_image_are_refused_in_words():
+        bad = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(b"not a picture").decode()}}]}]
+        status, d = post(url, "/v1/chat/completions", chat(bad))
+        assert status == 400 and d["error"]["message"], (status, d)
+        # (a system message carries none, as vLLM has it)
+        status, d = post(url, "/v1/chat/completions", chat([{"role": "system", "content": [image_part("wide")]}, {"role": "user", "content": "hi"}]))
+        assert status == 400 and "System message cannot contain images" in d["error"]["message"], (status, d)
+        # (and the server goes on answering)
+        assert ask(one)["usage"]["prompt_tokens"] == len(prompt_of(one))
+
+
+def text(url):
+    plain = [{"role": "user", "content": "abc abc"}]
+
+    def ask(messages):
+        status, d = post(url, "/v1/chat/completions", chat(messages))
+        assert status == 200, (status, d)
+        return d["usage"]["prompt_tokens"]
+
+    @check
+    def the_model_says_it_reads_text_alone():
+        status, d = post(url, "/api/show", {"model": served(url)})
+        assert status == 200 and "vision" not in d["capabilities"], (status, d)
+
+    @check
+    def an_image_url_part_is_refused_in_words():
+        for path, body in [
+            ("/v1/chat/completions", chat([{"role": "user", "content": [text_part("abc abc"), image_part("wide")]}])),
+            ("/tokenize", {"messages": [{"role": "user", "content": [image_part("wide")]}]}),
+        ]:
+            status, d = post(url, path, body)
+            assert status == 400, (path, status, d)
+            said = d["error"]["message"]
+            assert "image_url" in said and "this model reads text only" in said, (path, said)
+            assert d["error"].get("type") == "invalid_request_error", (path, d)
+
+    @check
+    def ollamas_images_are_refused_in_words():
+        body = {"model": "tiny", "stream": False, "options": {"num_predict": 8}}
+        for path, more in [
+            ("/api/chat", {"messages": [{"role": "user", "content": "abc abc", "images": [b64("wide")]}]}),
+            ("/api/generate", {"prompt": "abc abc", "images": [b64("wide")]}),
+        ]:
+            status, d = post(url, path, {**body, **more})
+            assert status == 400 and "this model reads text only" in str(d.get("error")), (path, status, d)
+
+    @check
+    def an_anthropic_image_block_is_left_out():
+        # (docs/serve-api.md: a model with no vision tower leaves an Anthropic image block out; the prompt is the text's alone)
+        def count(content):
+            status, d = post(url, "/v1/messages", {"model": "tiny", "max_tokens": 8, "messages": [{"role": "user", "content": content}]}, {"anthropic-version": "2023-06-01"})
+            assert status == 200 and d["type"] == "message", (status, d)
+            return d["usage"]["input_tokens"]
+
+        block = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64("wide")}}
+        assert count([block, {"type": "text", "text": "abc abc"}]) == count([{"type": "text", "text": "abc abc"}])
+
+    @check
+    def the_server_goes_on_answering():
+        assert ask(plain) >= 7
+
+
+def main():
+    mode, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("", [])
+    if mode == "make" and len(args) == 1:
+        for name in ("wide", "tall"):
+            open(f"{args[0]}/{name}.png", "wb").write(PICTURES[name])
+        return 0
+    if mode == "see" and len(args) == 2:
+        see(args[0].rstrip("/"), args[1])
+    elif mode == "text" and len(args) == 1:
+        text(args[0].rstrip("/"))
+    else:
+        print(__doc__)
+        return 2
+    print(f"{len(failures)} failed" if failures else "all passed")
+    return len(failures)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -253,6 +253,8 @@ the address stays this computer's own. A server on another interface (`--host 0.
 
 The GPU job runs the clients against a random model made there (`glyd-engine logitsmodel qwen35 DIR --servable`: Qwen3.8's layout, a character-level tokenizer and Qwen3.8's chat template; `tests/clients/tiny_check.py`): the weights write random characters, so it checks what a client can rely on whatever they write (the shape of every reply, stream and count, and, where a grammar holds the reply, a JSON schema's document and a forced tool call's arguments being valid) through the OpenAI SDK (chat and Responses), the Anthropic SDK, the `ollama` library and LangChain. Open WebUI and Continue against a real model are run in the testing phase.
 
+It sends images too, to small random models that read them (`logitsmodel lfm3-vl DIR --servable` and `granite-vision`: each family's own chat template and a small vision tower of its kind; `scripts/ci_serve_images.sh`, `tests/clients/image_check.py`): an image's place in the prompt is as many tokens as its size and the model's settings make it, worked out by the check apart from the engine; the same request twice is the same reply; two images, an image in a later turn and a stream are answered; an Anthropic `image` block and Ollama's `images` reach the same prompt as the `image_url` part; `--exact-replies` is refused at the start; and a model that reads text alone refuses an image in words. The pictures are made by the check and sent as data: URLs.
+
 The clients are checked in `tests/clients/`: `run.sh URL [KEY]` runs the OpenAI, Anthropic, Ollama, LangChain and Open Responses checks (the HTTP tests of the Open Responses compliance suite, with every response and stream event checked against the specification's schema in `tests/clients/openresponses/`), each with the newest release of its library, against a running server; `openwebui_check.py`
 checks an Open WebUI container. Claude Code and Open WebUI were run against Qwen3-8B on an RTX 4080 SUPER for v0.34.0 (the numbers are in the pull request).
 
@@ -1307,7 +1309,8 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   only these hosts, else `The URL must be from one of the allowed domains: [...]. Input URL domain: ...`), `--media-allow-private-urls` (llama.cpp's: hosts
   on this computer or its network too), `--limit-mm-per-prompt '{"image": 4}'` (vLLM's: `At most 4 image(s) may be provided in one prompt.`; another
   modality is refused at the start), `--image-fetch-timeout SECS`, `--max-image-fetch-size BYTES` (a data: URL's image too). A model with no vision tower
-  leaves a request's images out, as before, and fetches none.
+  fetches none: an `image_url` part and Ollama's `images` are refused (400, `a message part of type "image_url": this model reads text only`), and an
+  Anthropic `image` block is left out, as before.
 
 ## Differences from Glyd-Compute's service adapter
 
