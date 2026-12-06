@@ -1,0 +1,55 @@
+== bits-small-unsplit
+before: gpu 305 MiB 2026-12-06T18:10:24Z gpu processes []
+ok   granite-moe penguin: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 38684672 values, 0 differ
+ok   granite-moe kestrel: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 38684672 values, 0 differ
+ok   granite-moe linnet: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 38684672 values, 0 differ
+ok   granite-moe wren: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 38684672 values, 0 differ
+ok   qwen35moe penguin: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 294598656 values, 0 differ
+ok   qwen35moe kestrel: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 294598656 values, 0 differ
+ok   qwen35moe linnet: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 294598656 values, 0 differ
+ok   qwen35moe wren: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 294598656 values, 0 differ
+ok   cohere2-moe penguin: 6 stacks of experts (0 layers on another route), 84 products, 84 of them by both kernels, 29013504 values, 0 differ
+ok   cohere2-moe kestrel: 6 stacks of experts (0 layers on another route), 84 products, 84 of them by both kernels, 29013504 values, 0 differ
+ok   cohere2-moe linnet: 6 stacks of experts (0 layers on another route), 84 products, 84 of them by both kernels, 29013504 values, 0 differ
+ok   cohere2-moe wren: 6 stacks of experts (0 layers on another route), 84 products, 84 of them by both kernels, 29013504 values, 0 differ
+ok   mellum penguin: 6 stacks of experts (0 layers on another route), 84 products, 84 of them by both kernels, 35708928 values, 0 differ
+ok   mellum kestrel: 6 stacks of experts (0 layers on another route), 84 products, 84 of them by both kernels, 35708928 values, 0 differ
+ok   mellum linnet: 6 stacks of experts (0 layers on another route), 84 products, 84 of them by both kernels, 35708928 values, 0 differ
+ok   mellum wren: 6 stacks of experts (0 layers on another route), 84 products, 84 of them by both kernels, 35708928 values, 0 differ
+the same bits by both kernels: 1568 products of 1568 ran on both (1592023040 values compared; the rest keep the step products at their shape)
+exit 0
+== bits-small
+before: gpu 305 MiB 2026-12-06T18:10:40Z gpu processes []
+ok   granite-moe penguin: 8 stacks of experts (0 layers on another route), 112 products, 56 of them by both kernels, 38684672 values, 0 differ
+ok   granite-moe kestrel: 8 stacks of experts (0 layers on another route), 112 products, 56 of them by both kernels, 38684672 values, 0 differ
+ok   granite-moe linnet: 8 stacks of experts (0 layers on another route), 112 products, 56 of them by both kernels, 38684672 values, 0 differ
+ok   granite-moe wren: 8 stacks of experts (0 layers on another route), 112 products, 56 of them by both kernels, 38684672 values, 0 differ
+ok   qwen35moe penguin: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 294598656 values, 0 differ
+ok   qwen35moe kestrel: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 294598656 values, 0 differ
+ok   qwen35moe linnet: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 294598656 values, 0 differ
+ok   qwen35moe wren: 8 stacks of experts (0 layers on another route), 112 products, 112 of them by both kernels, 294598656 values, 0 differ
+ok   cohere2-moe penguin: 6 stacks of experts (0 layers on another route), 84 products, 42 of them by both kernels, 29013504 values, 0 differ
+ok   cohere2-moe kestrel: 6 stacks of experts (0 layers on another route), 84 products, 42 of them by both kernels, 29013504 values, 0 differ
+ok   cohere2-moe linnet: 6 stacks of experts (0 layers on another route), 84 products, 42 of them by both kernels, 29013504 values, 0 differ
+ok   cohere2-moe wren: 6 stacks of experts (0 layers on another route), 84 products, 42 of them by both kernels, 29013504 values, 0 differ
+ok   mellum penguin: 6 stacks of experts (0 layers on another route), 84 products, 63 of them by both kernels, 35708928 values, 0 differ
+ok   mellum kestrel: 6 stacks of experts (0 layers on another route), 84 products, 63 of them by both kernels, 35708928 values, 0 differ
+ok   mellum linnet: 6 stacks of experts (0 layers on another route), 84 products, 63 of them by both kernels, 35708928 values, 0 differ
+ok   mellum wren: 6 stacks of experts (0 layers on another route), 84 products, 63 of them by both kernels, 35708928 values, 0 differ
+the same bits by both kernels: 1092 products of 1568 ran on both (1592023040 values compared; the rest keep the step products at their shape)
+exit 0
+== bits-swash-penguin
+before: gpu 305 MiB 2026-12-06T18:10:56Z gpu processes []
+ok   swash penguin: 56 stacks of experts (0 layers on another route), 784 products, 784 of them by both kernels, 1437284352 values, 0 differ
+the same bits by both kernels: 784 products of 784 ran on both (1437284352 values compared; the rest keep the step products at their shape)
+exit 0
+== bits-swash-kestrel
+before: gpu 305 MiB 2026-12-06T18:11:19Z gpu processes []
+ok   swash kestrel: 56 stacks of experts (0 layers on another route), 784 products, 784 of them by both kernels, 1437284352 values, 0 differ
+the same bits by both kernels: 784 products of 784 ran on both (1437284352 values compared; the rest keep the step products at their shape)
+exit 0
+== bits-mellum-kestrel
+before: gpu 305 MiB 2026-12-06T18:11:31Z gpu processes []
+ok   mellum kestrel: 56 stacks of experts (0 layers on another route), 784 products, 784 of them by both kernels, 4936759296 values, 0 differ
+the same bits by both kernels: 784 products of 784 ran on both (4936759296 values compared; the rest keep the step products at their shape)
+exit 0
