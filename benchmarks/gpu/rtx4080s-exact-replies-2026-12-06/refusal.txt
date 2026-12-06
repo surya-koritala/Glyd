@@ -1,0 +1,15 @@
+## sw-refused
+tr: misaligned [:upper:] and/or [:lower:] construct
+There is no pre-packed download of granite-swash-3b-a600m at the penguin level.
+granite-swash-3b-a600m at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.
+granite-swash-3b-a600m: about 3.8 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 5.6 GiB of bf16.
+glyd: exact replies (--exact-replies) are not held for this model: it has experts, whose products group a pass's rows by expert. Without the flag it is served as before; GLYD_ENGINE_BATCH_PREFILL=0 holds every reply to the reply alone another way, with prompts one a pass and nothing kept (docs/serve-api.md).
+the server did not come up
+## sw-default
+tr: misaligned [:upper:] and/or [:lower:] construct
+There is no pre-packed download of granite-swash-3b-a600m at the penguin level.
+granite-swash-3b-a600m at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.
+granite-swash-3b-a600m: about 3.8 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 5.6 GiB of bf16.
+Up to 4 users at once.
+ibm-granite/granite-swash-3b-a600m:penguin is served at http://127.0.0.1:8411: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+sw-default alone group 0 g turn 1: 0.4 s, 0 of 33 prompt tokens found in the cache

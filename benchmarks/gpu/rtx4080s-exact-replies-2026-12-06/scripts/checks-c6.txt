@@ -1,0 +1,4 @@
+$E roundcheck dense --exact --dir $D --level kestrel --users 64 --chunk 1024 --ctx 4096
+$E usercheck dense --exact --dir $D --level kestrel --users 16 --tokens 32 --ctx 4096 --chunk 512
+$E roundcheck dense --exact --dir $D --level wren --users 64 --chunk 1024 --ctx 4096
+$E usercheck dense --exact --dir $D --level wren --users 16 --tokens 32 --ctx 4096 --chunk 512

@@ -1,0 +1,70 @@
+# the prompt tokens each ask found in the server's cache (servers that tell it: GLYD_ENGINE_CACHED_USAGE=1), and the ask's seconds
+pg-w3 together group 0 g turn 1: 3.6 s, 0 of 22483 prompt tokens found in the cache
+pg-w3 together group 0 g turn 1: 1.1 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 alone group 0 g turn 1: 8.6 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 together group 1 g turn 1: 3.6 s, 0 of 22483 prompt tokens found in the cache
+pg-w3 together group 1 g turn 1: 1.1 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 alone group 1 g turn 1: 8.6 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 together group 2 g turn 1: 3.6 s, 0 of 22483 prompt tokens found in the cache
+pg-w3 together group 2 g turn 1: 1.1 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 alone group 2 g turn 1: 8.6 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 together group 3 g turn 1: 3.6 s, 0 of 22483 prompt tokens found in the cache
+pg-w3 together group 3 g turn 1: 1.1 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 alone group 3 g turn 1: 8.6 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 together group 0 s turn 1: 1.2 s, 22352 of 22483 prompt tokens found in the cache
+pg-w3 together group 0 s turn 1: 1.2 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 alone group 0 s turn 1: 8.7 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 together group 1 s turn 1: 1.2 s, 22352 of 22483 prompt tokens found in the cache
+pg-w3 together group 1 s turn 1: 1.2 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 alone group 1 s turn 1: 8.8 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 together group 2 s turn 1: 1.3 s, 22352 of 22483 prompt tokens found in the cache
+pg-w3 together group 2 s turn 1: 1.3 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 alone group 2 s turn 1: 8.8 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 together group 3 s turn 1: 1.3 s, 22352 of 22483 prompt tokens found in the cache
+pg-w3 together group 3 s turn 1: 1.2 s, 22452 of 22483 prompt tokens found in the cache
+pg-w3 alone group 3 s turn 1: 8.8 s, 22452 of 22483 prompt tokens found in the cache
+pg-n4 alone group 0 g turn 1: 10.9 s, 0 of 22483 prompt tokens found in the cache
+pg-n4 alone group 0 g turn 2: 8.7 s, 22466 of 23987 prompt tokens found in the cache
+pg-n4 alone group 1 g turn 1: 10.9 s, 0 of 22483 prompt tokens found in the cache
+pg-n4 alone group 1 g turn 2: 8.7 s, 22466 of 23987 prompt tokens found in the cache
+pg-n4 alone group 2 g turn 1: 10.9 s, 0 of 22483 prompt tokens found in the cache
+pg-n4 alone group 2 g turn 2: 8.7 s, 22466 of 23987 prompt tokens found in the cache
+pg-n4 alone group 3 g turn 1: 10.9 s, 0 of 22483 prompt tokens found in the cache
+pg-n4 alone group 3 g turn 2: 8.7 s, 22466 of 23987 prompt tokens found in the cache
+pg-n4 alone group 0 s turn 1: 8.8 s, 22352 of 22483 prompt tokens found in the cache
+pg-n4 alone group 0 s turn 2: 8.8 s, 22574 of 23987 prompt tokens found in the cache
+pg-n4 alone group 1 s turn 1: 8.9 s, 22352 of 22483 prompt tokens found in the cache
+pg-n4 alone group 1 s turn 2: 8.9 s, 22520 of 23987 prompt tokens found in the cache
+pg-n4 alone group 2 s turn 1: 8.9 s, 22352 of 22483 prompt tokens found in the cache
+pg-n4 alone group 2 s turn 2: 9.0 s, 22470 of 23987 prompt tokens found in the cache
+pg-n4 alone group 3 s turn 1: 8.8 s, 22352 of 22483 prompt tokens found in the cache
+pg-n4 alone group 3 s turn 2: 8.9 s, 22480 of 23987 prompt tokens found in the cache
+pg-n5 together group 0 g turn 1: 3.7 s, 0 of 22483 prompt tokens found in the cache
+pg-n5 together group 0 g turn 2: 1.3 s, 22466 of 23987 prompt tokens found in the cache
+pg-n5 together group 1 g turn 1: 3.7 s, 0 of 22483 prompt tokens found in the cache
+pg-n5 together group 1 g turn 2: 1.3 s, 22466 of 23987 prompt tokens found in the cache
+pg-n5 together group 2 g turn 1: 3.7 s, 0 of 22483 prompt tokens found in the cache
+pg-n5 together group 2 g turn 2: 1.3 s, 22466 of 23987 prompt tokens found in the cache
+pg-n5 together group 3 g turn 1: 3.7 s, 0 of 22483 prompt tokens found in the cache
+pg-n5 together group 3 g turn 2: 1.3 s, 22466 of 23987 prompt tokens found in the cache
+pg-n5 together group 0 s turn 1: 1.2 s, 22352 of 22483 prompt tokens found in the cache
+pg-n5 together group 0 s turn 2: 1.4 s, 22574 of 23987 prompt tokens found in the cache
+pg-n5 together group 1 s turn 1: 1.2 s, 22352 of 22483 prompt tokens found in the cache
+pg-n5 together group 1 s turn 2: 1.4 s, 22516 of 23987 prompt tokens found in the cache
+pg-n5 together group 2 s turn 1: 1.3 s, 22352 of 22483 prompt tokens found in the cache
+pg-n5 together group 2 s turn 2: 1.4 s, 22462 of 23987 prompt tokens found in the cache
+pg-n5 together group 3 s turn 1: 1.2 s, 22352 of 22483 prompt tokens found in the cache
+pg-n5 together group 3 s turn 2: 1.4 s, 22480 of 23987 prompt tokens found in the cache
+# the same asks' seconds on servers that do not tell (w1: at once, at once again, alone)
+pg-w1 together group 0 g turn 1: 3.7 s
+pg-w1 together group 0 g turn 1: 1.1 s
+pg-w1 alone group 0 g turn 1: 8.7 s
+pg-w1 together group 1 g turn 1: 3.7 s
+pg-w1 together group 1 g turn 1: 1.1 s
+pg-w1 alone group 1 g turn 1: 8.7 s
+pg-w1 together group 2 g turn 1: 3.6 s
+pg-w1 together group 2 g turn 1: 1.1 s
+pg-w1 alone group 2 g turn 1: 8.7 s
+pg-w1 together group 3 g turn 1: 3.6 s
+pg-w1 together group 3 g turn 1: 1.1 s
+pg-w1 alone group 3 g turn 1: 8.7 s

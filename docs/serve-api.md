@@ -1026,16 +1026,15 @@ template or of a default says another (`the_fingerprint_is_the_builds_the_models
 it. `glyd service` passes each model's replies through as they are, so a reply through the service carries its model's
 fingerprint.
 
-What it promises: two replies with the same fingerprint came from the same build, model and settings. It does not promise
-that the same request and `seed` give the same bytes: a reply may depend in its last bits on what ran beside it (Requests,
+What it promises: two replies with the same fingerprint came from the same build, model and settings. By default it does not promise
+that the same request and `seed` give the same bytes (a server started with `--exact-replies` does: Exact replies, below): a reply may depend in its last bits on what ran beside it (Requests,
 above: `GLYD_ENGINE_BATCH_PREFILL=0`, and the models whose expert cache computes on the host). The same holds for a
 request asked a second time of one server, which continues from the sequence the first left: its logits can differ in
 their last bits from the first's. Where two tokens are level, a last bit picks the other, and the reply differs from
 there on. Measured on one release at the lossless level, greedy: 16 requests at once, 5 to 7 replies of 16 were the
 reply alone, and 16 of 16 with `GLYD_ENGINE_BATCH_PREFILL=0`, for about 4% of the tokens a second and a later first
-token (`benchmarks/gpu/rtx4080s-replies-under-load-2026-12-06`). No request's reply depends on another's content. The deterministic mode
-(issue 206) is to state what a fingerprint and a seed promise together; until then the fingerprint tells a client when a
-difference between two replies can be the server's doing, and no more.
+token (`benchmarks/gpu/rtx4080s-replies-under-load-2026-12-06`). No request's reply depends on another's content. Without
+exact replies the fingerprint tells a client when a difference between two replies can be the server's doing, and no more.
 
 `GET /version` answers the build's version with no key, as `/health` does:
 
@@ -1043,6 +1042,63 @@ difference between two replies can be the server's doing, and no more.
 curl -s http://127.0.0.1:8238/version
 {"version":"0.35.1","commit":null,"api":"glyd-serve/1"}
 ```
+
+## Exact replies
+
+`glyd serve MODEL --exact-replies` (`GLYD_EXACT_REPLIES=1`; `exact_replies = true` in the config file, in `[global]` or a model's section;
+`run` and `service` take it too) makes a request's reply the same bits whatever the server is doing: its tokens and every log-probability
+are the same whether the request runs alone, beside other requests, arrives while others decode, is asked a second time, or is a
+conversation's next turn that goes on from what the server kept of the turn before. Requests are still batched, a round is still one pass
+for the rows that decode and the prompts that come in, and a kept prompt is still gone on from. It is off by default, and a server without
+it runs as it did.
+
+What is the same: a request with the same prompt tokens, the same sampling fields and the same `seed`, on the same build, model, level
+and GPU model (two replies with the same `system_fingerprint`, which has the mode in it). A request drawn with no `seed` draws its own.
+Another GPU model, another driver's kernels or another build may round differently: the fingerprint says when.
+
+How it holds. By default a row's products are computed by the kernel that is fastest for the pass's row count, and two kernels differ in
+their sums' last bits. With exact replies a row is computed by what it is:
+
+- a row that decodes takes the step product in launches of at most 16 rows, whose bits are the row's own at 1 to 16 rows;
+- a prompt's row takes one tile of the prompt kernel a launch (128 rows at most), whose blocks and split of the sum are the matrix's and
+  the GPU's alone; the attention's prompt kernel whatever the chunk's length, where a short chunk took the decode kernel;
+- the keys and values of a token are then one thing as a prompt's row and another as a decode step's. So the cache is gone on from where
+  it holds prompts alone: a finished request's sequence is kept cut back to its prompt, blocks are found by name within prompts, and a
+  conversation's next turn finds the turn before's prompt and reads that turn's reply again, as the same conversation sent whole does. A
+  request sent back for room and run again reads its prompt as a prompt and each token it wrote a step, as it first ran.
+
+At its start the server runs about a dozen passes that compare a row's logits across these cases on the GPU it is on, and refuses the
+mode in words if one bit differs, so a GPU whose kernels do not hold it is told and not served.
+
+What it costs, measured on one release (Granite 4.2 3B at the lossless level, an RTX 4080 SUPER, 16 users; medians of five):
+
+| | default | `--exact-replies` |
+| :--- | ---: | ---: |
+| one user, 100-token prompt: first token, ms | 14.0 | 13.9 |
+| one user: decode, tokens/s | 125.9 | 125.9 |
+| one user, 6,000-token prompt: first token, s | 0.570 | 0.728 |
+| 4 users: all users' tokens/s | 478.9 | 472.1 |
+| 4 users: first token p50 / p95, ms | 39.7 / 46.5 | 49.9 / 59.6 |
+| 16 users: all users' tokens/s | 1,560 | 1,528 |
+| 16 users: first token p50 / p95, ms | 95 / 137 | 133 / 203 |
+| 8 decoding while 8 prompts arrive: a decoding user's tokens/s in the 250 ms after | 80 | 68 |
+| their longest wait for a token, ms | 42 | 60 |
+| the arriving prompts' first token, median / last, ms | 44 / 76 | 66 / 113 |
+
+Decoding costs nothing: a row that decodes takes the kernel it took. Prompts cost: a long prompt is read 22% slower (its first token 28%
+later), and a first token under load comes 39% (median) to 48% (95th percentile) later, for 2% of the tokens a second. A conversation's
+next turn reads the last reply again as part of its prompt (a reply of 500 tokens: about 60 ms here), where the default goes on from it.
+
+What it is refused for, at the start and in words: a model with experts (a product over the experts groups a pass's rows by expert), with
+recurrent layers, latent or compressed attention, a sliding window, images, or a matrix held as released in FP8; a draft model
+(`--no-draft` serves without it); a model on more than one GPU or with layers in the computer's memory; keys and values in 12-bit pages
+(`GLYD_KV=lossless`). For those, `GLYD_ENGINE_BATCH_PREFILL=0` holds every reply to the reply alone another way (Requests, above), with
+prompts one a pass and nothing kept. Held today: the plain dense family (a decoder of dense attention over every key and gated MLPs)
+at every level.
+
+`glyd-engine roundcheck CASE --exact` and `usercheck CASE --exact` hold it on every pull request (a random plain dense model at each
+level: every logit of a row at every row count, chunking and cache state; whole replies through the scheduler, greedy and drawn; the
+refusals), and `benchmarks/gpu/rtx4080s-exact-replies-2026-12-06` has the measurement on a release.
 
 ## A request by its id: status and cancel
 
