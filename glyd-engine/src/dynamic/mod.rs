@@ -31,11 +31,13 @@ pub(crate) use rows::batch_prefill;
 #[cfg(all(test, feature = "dev"))]
 pub(crate) use rows::pool_blocks;
 pub(crate) use rows::seq_blocks;
+pub use rows::set_exact;
 pub use rows::size_by_free_memory;
 #[cfg(all(test, feature = "dev"))]
 pub(crate) use rows::Hold;
 #[cfg(test)]
 pub(crate) use rows::BATCH_PREFILL_ASKED;
+pub(crate) use rows::{exact, exact_refused};
 pub(crate) use rows::{free_sized, layer_rooms, marks_kept, stage_holds, twelve_bit_rings, unplanned, SeqRoom};
 pub mod lower;
 pub mod lower_comp;
@@ -2256,6 +2258,10 @@ pub struct Dyn {
     /// In such a pass: its first rows that decode, a token of a sequence each, whose operations on their caches and states run as one for all of them (`Dyn::op_lead`,
     /// `attn::Dyn::attn_lead`, `Dyn::mla`, through `rows::RowTabs`); 0: none.
     lead: std::cell::Cell<usize>,
+    /// Exact replies (`rows::exact`): the pass's leading rows that decode (a token of a sequence each, as a decode step computes it); the rows after them are a
+    /// prompt's. `usize::MAX`: every row decodes (a step, a draft's passes); 0: a prompt's chunk. Read by the products (`lin`) and the attention (`attn_read`), which
+    /// take each row by what it is and not by the pass's rows.
+    pub(super) dec: std::cell::Cell<usize>,
     /// The CUDA graphs of steps of rows that decode, one for each padded row count met so far (`rows::Dyn::rows_replay`), whether such graphs may be captured (graphs on, and
     /// no block of experts that reads the host), the last one replayed (for `prof_take`), the replays, the captures made in a request's step rather than before the first,
     /// and the steps of several rows that decode that ran eager (`usercheck` counts them).
@@ -3153,6 +3159,12 @@ impl Dyn {
                 }
             }
         }
+        // (exact replies: a prompt's rows take the prompt kernel's tile at every length, the head's too)
+        if rows::exact() {
+            for p in packed.iter().copied().chain(big.mats[d.lm].packed_opt()) {
+                need = need.max(crate::fold::tile_workspace(&p.pack)?.unwrap_or(0));
+            }
+        }
         let ws = Buf::zeroed(need)?;
         let done = Buf::zeroed(4 << 18)?;
         let host = Pinned::new(4096)?;
@@ -3338,6 +3350,7 @@ impl Dyn {
             at: std::cell::Cell::new(None),
             head_rows: Vec::new(),
             lead: std::cell::Cell::new(0),
+            dec: std::cell::Cell::new(usize::MAX),
             rgraphs: Vec::new(),
             rgraph_on: false,
             rplayed: std::cell::Cell::new(None),
@@ -3561,6 +3574,9 @@ impl Dyn {
             // (FP8 as released: the library's product, its grid from the matrix's shape alone; this GPU's slice gathered where it holds one)
             Mat::F8(f) => return f.linear(&self.lib, x, m, y, self.ws.ptr, self.ws.bytes, self.done.ptr, s),
         };
+        if rows::exact() {
+            return self.lin_exact(p, x, m, y);
+        }
         // (this GPU's slice of the rows: its product, then every GPU's slices gathered into y: src/dynamic/tp.rs)
         if p.tp_rows > 0 {
             let c = tp::comm().ok_or_else(|| Error("a matrix sliced across GPUs, on a thread of no group of them".into()))?;
@@ -3570,6 +3586,41 @@ impl Dyn {
             return c.gather(s, t, m, sl, y, p.tp_rows);
         }
         self.lin_whole(p, x, m, y)
+    }
+
+    /// `lin` where replies are exact (`rows::exact`): each row by the kernel of what it is, in launches whose plan no row count changes. The pass's leading rows that
+    /// decode (`dec`) in launches of at most `EXACT_ROWS` rows of the step product (`lin_whole` at those sizes: the skinny product or the library's step kernel, which
+    /// give a row the same bits at 1 to 16 rows, `roundcheck`); the rows after them, a prompt's, in tiles of the prompt kernel (`fold::tile_linear`: one tile a launch),
+    /// or where the matrix has no prompt kernel (`fold::tile_takes`, the matrix's own matter) by the step product too. Never the decoded matrix's dense product, whose
+    /// tile is picked by the rows.
+    unsafe fn lin_exact(&self, p: &PackBuf, x: u64, m: usize, y: u64) -> Result<()> {
+        if p.tp_rows > 0 {
+            return err(rows::EXACT_ONE_GPU);
+        }
+        let (s, xs, ys) = (self.dev.stream, (p.pack.cols * 2) as u64, (p.pack.rows * 2) as u64);
+        let dec = self.dec.get().min(m);
+        let tiles = crate::fold::tile_takes(&p.pack);
+        let mut at = 0;
+        while at < m {
+            let prompt = at >= dec && tiles;
+            let most = if prompt { crate::fold::TILE as usize } else { rows::EXACT_ROWS };
+            let n = most.min(if at < dec { dec - at } else { m - at });
+            let (xa, ya) = (x + at as u64 * xs, y + at as u64 * ys);
+            if prompt {
+                if !crate::fold::tile_linear(&p.pack, xa, n as i64, ya, self.ws.ptr, self.ws.bytes, self.done.ptr, s)? {
+                    return err(format!(
+                        "exact replies: a product of {} by {} was not taken by the prompt kernel's tile ({n} rows, a workspace of {} bytes)",
+                        p.pack.rows, p.pack.cols, self.ws.bytes
+                    ));
+                }
+            } else if self.skinny_takes(p, n) {
+                self.skinny.gemv(s, &p.pack, xa, ya, n)?;
+            } else {
+                self.lib.linear(&p.pack, xa, n as i64, ya, self.ws.ptr, self.ws.bytes, self.done.ptr, s)?;
+            }
+            at += n;
+        }
+        Ok(())
     }
 
     /// `lin` of a packed matrix as it is (a slice of one: its rows alone).
@@ -3592,7 +3643,8 @@ impl Dyn {
 
     /// Whether a product of `m` rows decodes the matrix and multiplies dense (ModelDesc::decoded, where the model has that way: `decodes`), as Qwen3.5's engine.
     fn decoded_way(&self, p: &PackBuf, m: usize) -> Result<bool> {
-        if self.blas.is_none() && !self.own {
+        // (exact replies: never, the dense product's tile is picked by the pass's rows)
+        if (self.blas.is_none() && !self.own) || rows::exact() {
             return Ok(false);
         }
         Dyn::decodes(&self.lib, self.gpu_code, self.decode_from, p, m)
@@ -5236,10 +5288,10 @@ impl Dyn {
             unsafe { self.embed(&tokens[at..at + n])? };
             self.stage_images(&[(self.seq, 0, self.n, n)])?;
             // SAFETY: as above.
-            unsafe {
-                self.forward(&self.big, n, (pp, pp), last as usize)?;
-                self.draft_after_chunk(self.n, &tokens[at..at + n], last)?;
-            }
+            self.dec.set(0);
+            let r = unsafe { self.forward(&self.big, n, (pp, pp), last as usize).and_then(|_| self.draft_after_chunk(self.n, &tokens[at..at + n], last)) };
+            self.dec.set(usize::MAX);
+            r?;
             self.n += n;
             at += n;
             self.prof_pass(0, n)?;
@@ -5473,6 +5525,10 @@ impl crate::conv::Gen for Dyn {
         use crate::sched::Finish;
         if prompt.is_empty() || prompt.len() + 1 > self.ctx {
             return err(format!("{} prompt tokens, where the context holds {}", prompt.len(), self.ctx));
+        }
+        // (exact replies: a model they are not held for is refused in words, as `serve_rows` refuses it)
+        if let Some(why) = self.exact_refusal().filter(|_| rows::exact()) {
+            return err(rows::exact_refused(&why));
         }
         self.reset()?;
         // (the prompt's images, where `see` gave them for this reply: none for a reply it did not)

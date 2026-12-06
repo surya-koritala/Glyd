@@ -376,6 +376,12 @@ pub const FLAGS: &[Flag] = &[
     )
     .global("6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB"),
     Flag::new(
+        "exact-replies",
+        "",
+        "a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md)",
+    )
+    .model("off"),
+    Flag::new(
         "load-mode",
         "MODE",
         "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct",
@@ -403,7 +409,7 @@ pub const CMDS: &[Cmd] = &[
         summary: "chat with a model in the terminal and at one URL",
         detail: "MODEL is a short name (gemma4, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless, the default), kestrel, linnet, wren or hummingbird. \
                  --prompt TEXT answers once and exits. Where the service is running the chat goes through it.",
-        flags: &["context", "users", "devices", "port", "host", "load-mode", "host-margin", "offline"],
+        flags: &["context", "users", "devices", "port", "host", "load-mode", "host-margin", "exact-replies", "offline"],
     },
     Cmd {
         name: "serve",
@@ -470,6 +476,7 @@ pub const CMDS: &[Cmd] = &[
             "status-file",
             "host-memory",
             "host-margin",
+            "exact-replies",
             "load-mode",
             "kv-host-memory",
             "yes",
@@ -539,6 +546,7 @@ pub const CMDS: &[Cmd] = &[
             "users",
             "load-mode",
             "host-margin",
+            "exact-replies",
             "kv-host-memory",
             "config",
             "chat-template",

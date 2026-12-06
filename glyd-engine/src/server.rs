@@ -4508,6 +4508,11 @@ fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
     }
     // (prompts one a pass and decode steps a sequence each where it is 0: another reply in the last bits)
     put("batch prefill", &std::env::var("GLYD_ENGINE_BATCH_PREFILL").unwrap_or_default());
+    // (exact replies, `--exact-replies`: said only where on, so a server without them says what it said before. With them the same request and seed give the same
+    // bytes whatever ran beside it and whatever the cache held, so two replies of one fingerprint that differ did not come from the same request)
+    if crate::dynamic::exact() {
+        put("exact replies", "on");
+    }
     let digest: [u8; 32] = h.finalize().into();
     format!("glyd-{}-{:08x}", env!("CARGO_PKG_VERSION"), u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]))
 }

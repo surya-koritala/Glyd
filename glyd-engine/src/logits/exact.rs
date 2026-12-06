@@ -1,0 +1,546 @@
+//! The checks of exact replies (`--exact-replies`, src/dynamic/rows.rs `exact`): `roundcheck CASE --exact` holds a row's logits to the bit at every row count,
+//! chunking and cache state the step can give it, and `usercheck CASE --exact` holds whole replies through the scheduler: alone, beside others, asked again, and a
+//! conversation's next turn against the same conversation sent whole. Nothing here is counted: a logit that differs fails the check.
+
+use super::{fill, fill_from, level_layout, load_dyn, random_dyn_routed, room, user_prompt, DynOpts};
+use crate::dynamic::Dyn;
+use crate::ffi::{err, Error, Result};
+use std::path::Path;
+
+/// The case's model with exact replies on: the model in `--dir` (a real one, at `--ctx` and `--chunk`), else the case's random model (`--ctx`, 1,024 where none).
+/// With `--refuse`, the load and the step are expected to be refused in words: `Ok(None)` then, the words printed.
+fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
+    let case = a.need(1, "CASE")?;
+    let level = a.flag("level").unwrap_or("penguin");
+    crate::dynamic::set_exact(true);
+    let layout = a.layout()?.or(level_layout(level)?);
+    let made = match a.flag("dir") {
+        Some(dir) => {
+            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 512usize)?, graph: true, device: 0, layout };
+            load_dyn(case, Path::new(dir), &o, level)
+        }
+        None => {
+            let ctx = a.flag("ctx").map(|v| v.parse().map_err(|_| Error(format!("--ctx {v}: not a number")))).transpose()?;
+            random_dyn_routed(case, level, layout, tag, ctx).map(|x| x.0)
+        }
+    };
+    let refused = |why: &str| -> Result<Option<Dyn>> {
+        if a.has("refuse") && why.contains("--exact-replies") {
+            println!("PASS {case} at {level} is refused with exact replies, in words: {why}");
+            return Ok(None);
+        }
+        err(why.to_string())
+    };
+    let mut e = match made {
+        Ok(e) => e,
+        Err(x) => return refused(&x.msg),
+    };
+    println!("{case} at {level}: layout {:?}, exact replies", e.layout);
+    use crate::conv::Gen;
+    match e.as_step(users) {
+        Err(x) => return refused(&x.msg),
+        Ok(None) => return refused(&crate::dynamic::exact_refused("it runs one sequence a step")),
+        Ok(Some(_)) => {}
+    }
+    if a.has("refuse") {
+        return err(format!("{case} at {level}: expected to be refused with exact replies, and it was taken"));
+    }
+    Ok(Some(e))
+}
+
+/// The logits that differ between two lists of rows, and the rows compared (a list shorter than the other counts its missing rows' logits).
+fn differ(want: &[Vec<f32>], got: &[Vec<f32>]) -> (usize, usize) {
+    let mut d = 0;
+    for (w, g) in want.iter().zip(got) {
+        d += w.iter().zip(g).filter(|(a, b)| a.to_bits() != b.to_bits()).count() + w.len().abs_diff(g.len());
+    }
+    let short = want.len().abs_diff(got.len());
+    (d + short * want.first().map_or(1, Vec::len), want.len().max(got.len()))
+}
+
+/// A line of a check: PASS where no logit differs.
+fn line(fails: &mut usize, what: &str, want: &[Vec<f32>], got: &[Vec<f32>]) {
+    let (d, rows) = differ(want, got);
+    let total: usize = want.iter().map(Vec::len).sum();
+    *fails += (d > 0 || rows == 0) as usize;
+    println!("{} {what}: {d} of {total} logits differ ({rows} rows)", if d > 0 || rows == 0 { "FAIL" } else { "PASS" });
+}
+
+/// `roundcheck CASE --exact [--level L] [--users N] [--tokens T] [--dir MODEL --ctx N --chunk N]`: with exact replies, a sequence's logits by what its pass holds
+/// and by how its cache was written, every one against the sequence alone, bit for bit:
+///   - a row that decodes: alone, in decode steps of 2 to 64 rows with other sequences' rows, and in a step with another sequence's prompt chunk, the pass 17, 64, 65,
+///     200, 511, 512 and 1,000 rows (as far as a chunk and the context hold); with 15 other rows that decode and a chunk too;
+///   - a prompt: whole, in chunks of 1 to 255 tokens, beside a row that decodes, and with other prompts in one pass, each followed by steps of its own: the logits
+///     after its last token and after each step;
+///   - the cache: a prompt's last token run again from the kept prompt (a request asked a second time), a prompt gone on with from a kept start, and a sequence cut
+///     back to its prompt after it wrote tokens and gone on with, against the same tokens read whole (a conversation's next turn).
+pub fn rows(a: &crate::args::Args) -> Result<()> {
+    use crate::conv::Gen;
+    use crate::sched::{ModelStep, PrefillJob, Row};
+    let case = a.need(1, "CASE")?;
+    let steps: usize = a.num("tokens", 4usize)?;
+    let Some(mut e) = open(a, "exactrows", a.num("users", 64usize)?)? else { return Ok(()) };
+    let vocab = e.desc().vocab as u32;
+    let text: Option<Vec<u32>> = match a.flag("dir") {
+        Some(dir) => Some(crate::tok::Tok::load(Path::new(dir))?.encode(crate::bench::PASSAGE)?),
+        None => None,
+    };
+    let Some((k, s)) = e.as_step(a.num("users", 64usize)?)? else { return err(format!("{case}: no scheduler's step")) };
+    let (chunk, window) = (s.chunk(), s.window());
+    let toks = |n: usize, seed: u32| -> Vec<u32> {
+        match &text {
+            Some(t) => (0..n).map(|i| t[(i + 37 * seed as usize) % t.len()]).collect(),
+            None => user_prompt(seed as usize, n, vocab),
+        }
+    };
+    println!("{case}: {k} sequences a step, a chunk {chunk}, a sequence {window}; {steps} steps a comparison");
+    // (--probe N:C, with a development build's GLYD_OP_DUMP: a prompt of N tokens in chunks of C and nothing else, for two runs' operations to be compared row by row)
+    if let Some((n, c)) = a.flag("probe").and_then(|v| v.split_once(':')).and_then(|(n, c)| Some((n.parse::<usize>().ok()?, c.parse::<usize>().ok()?))) {
+        fill(s, 0, &toks(n, 7), c, true)?;
+        return Ok(());
+    }
+    let mut fails = 0;
+    // a row that decodes: the reference, the sequence alone a row a step
+    let (pa, fa) = (toks(40, 1), toks(steps, 2));
+    let alone = |s: &mut dyn ModelStep| -> Result<Vec<Vec<f32>>> {
+        fill(s, 0, &pa, chunk, false)?;
+        let mut out = Vec::new();
+        for (t, &f) in fa.iter().enumerate() {
+            room(s, 0, pa.len() + t + 2)?;
+            s.decode(&[Row::new(f, pa.len() + t, &[0])])?;
+            out.push(s.logits(0)?);
+        }
+        s.release(&[0])?;
+        Ok(out)
+    };
+    let reference = alone(s)?;
+    line(&mut fails, "the row alone, a second time", &reference, &alone(s)?);
+    for n in [2usize, 16, 17, 33, 64].into_iter().filter(|&n| n <= k) {
+        fill(s, 0, &pa, chunk, false)?;
+        let others: Vec<(Vec<u32>, Vec<u32>)> = (1..n).map(|j| (toks(9 + j % 5, 50 + j as u32), toks(steps, 100 + j as u32))).collect();
+        for (j, (p, _)) in others.iter().enumerate() {
+            fill(s, j as i32 + 1, p, chunk, false)?;
+        }
+        let slots: Vec<[i32; 1]> = (0..n as i32).map(|j| [j]).collect();
+        let mut got = Vec::new();
+        for t in 0..steps {
+            let mut rows = vec![Row::new(fa[t], pa.len() + t, &slots[0])];
+            room(s, 0, pa.len() + t + 2)?;
+            for (j, (p, f)) in others.iter().enumerate() {
+                room(s, j as i32 + 1, p.len() + t + 2)?;
+                rows.push(Row::new(f[t], p.len() + t, &slots[j + 1]));
+            }
+            s.decode(&rows)?;
+            got.push(s.logits(0)?);
+        }
+        s.release(&slots.concat())?;
+        line(&mut fails, &format!("{n} rows that decode a step, the row with {} other sequences' rows", n - 1), &reference, &got);
+    }
+    // the row in a step with another sequence's prompt chunk (`lead` more rows that decode before it), and that prompt's logits after its last chunk
+    let mixed = |s: &mut dyn ModelStep, c: usize, lead: usize, prompt: &[u32]| -> Result<(Vec<Vec<f32>>, Vec<f32>)> {
+        let n = prompt.len() / c;
+        fill(s, 0, &pa, chunk, false)?;
+        let others: Vec<(Vec<u32>, Vec<u32>)> = (0..lead).map(|j| (toks(11 + j % 7, 300 + j as u32), toks(n, 400 + j as u32))).collect();
+        for (j, (p, _)) in others.iter().enumerate() {
+            fill(s, j as i32 + 2, p, chunk, false)?;
+        }
+        let slots: Vec<[i32; 1]> = (0..lead as i32 + 2).map(|j| [j]).collect();
+        let (mut got, mut after) = (Vec::new(), Vec::new());
+        for t in 0..n {
+            let mut rows = Vec::new();
+            for (j, (p, f)) in others.iter().enumerate() {
+                room(s, j as i32 + 2, p.len() + t + 2)?;
+                rows.push(Row::new(f[t], p.len() + t, &slots[j + 2]));
+            }
+            room(s, 0, pa.len() + t + 2)?;
+            rows.push(Row::new(fa[t], pa.len() + t, &slots[0]));
+            let last = t + 1 == n;
+            room(s, 1, (t + 1) * c + last as usize)?;
+            s.round(&rows, &[PrefillJob { pages: &[1], start: t * c, tokens: &prompt[t * c..(t + 1) * c], last }])?;
+            got.push(s.logits(lead)?);
+            if last {
+                after = s.logits(lead + 1)?;
+            }
+        }
+        s.release(&slots.concat())?;
+        Ok((got, after))
+    };
+    let whole = |s: &mut dyn ModelStep, slot: i32, p: &[u32]| -> Result<Vec<f32>> {
+        let l = fill(s, slot, p, chunk, true)?.ok_or_else(|| Error("no logits after a prompt".into()))?;
+        s.release(&[slot])?;
+        Ok(l)
+    };
+    for (c, lead) in [(16usize, 0usize), (63, 0), (64, 0), (199, 0), (510, 0), (511, 0), (999, 0), (48, 15), (200, 15)] {
+        if c + lead + 1 > chunk || c + 2 > window || lead + 2 > k {
+            println!("SKIP a step of {} rows: a pass holds {chunk}, a sequence {window}, a step {k} sequences", c + lead + 1);
+            continue;
+        }
+        let n = steps.min((window - 2) / c);
+        let px = toks(n * c, 5 + c as u32);
+        let (got, after) = mixed(s, c, lead, &px)?;
+        let rows = c + lead + 1;
+        line(&mut fails, &format!("{rows} rows a step ({} that decode and a prompt's chunk of {c}), the row against alone", lead + 1), &reference[..n], &got);
+        let want = whole(s, 1, &px)?;
+        line(&mut fails, &format!("{rows} rows a step, the prompt of {} in chunks of {c} beside them against the prompt alone", px.len()), &[want], &[after]);
+    }
+    // a prompt: whole, then steps of its own; in chunks of other lengths; with other prompts in one pass
+    let len = (window.saturating_sub(steps + 48)).min(600).min(4 * chunk);
+    let (px, fx) = (toks(len, 7), toks(steps, 8));
+    let then_steps = |s: &mut dyn ModelStep, slot: i32, at: usize, first: Vec<f32>| -> Result<Vec<Vec<f32>>> {
+        let mut out = vec![first];
+        for (t, &f) in fx.iter().enumerate() {
+            room(s, slot, at + t + 2)?;
+            s.decode(&[Row::new(f, at + t, &[slot])])?;
+            out.push(s.logits(0)?);
+        }
+        s.release(&[slot])?;
+        Ok(out)
+    };
+    let by = |s: &mut dyn ModelStep, c: usize| -> Result<Vec<Vec<f32>>> {
+        let first = fill(s, 0, &px, c, true)?.ok_or_else(|| Error("no logits after a prompt".into()))?;
+        then_steps(s, 0, px.len(), first)
+    };
+    let want = by(s, chunk)?;
+    for c in [1usize, 3, 16, 17, 64, 100, 127, 128, 129, 255].into_iter().filter(|&c| c < chunk && c < len) {
+        // (a token a chunk: the first 48 tokens of the prompt, a pass each)
+        if c == 1 {
+            let short = &px[..48.min(len)];
+            let w = whole(s, 0, short)?;
+            let g = fill(s, 0, short, 1, true)?.ok_or_else(|| Error("no logits after a prompt".into()))?;
+            s.release(&[0])?;
+            line(&mut fails, &format!("a prompt of {} a token a pass, against whole", short.len()), &[w], &[g]);
+            continue;
+        }
+        line(&mut fails, &format!("a prompt of {len} in chunks of {c}, its logits and {steps} steps after it, against chunks of {chunk}"), &want, &by(s, c)?);
+    }
+    for set in [&[7usize, 5, 3][..], &[23, 9, 19, 5], &[37, 9, 23, 5], &[150, 7, 300, 40, 1, 100]] {
+        let lens: Vec<usize> = set.iter().copied().take(k.min(s.prefill_rows())).filter(|&l| l + steps + 2 < window).collect();
+        if lens.len() < 2 || lens.iter().sum::<usize>() > chunk {
+            println!("SKIP prompts of {set:?} in one pass: {} of them fit, and a pass holds {chunk} rows", lens.len());
+            continue;
+        }
+        let ps: Vec<Vec<u32>> = lens.iter().enumerate().map(|(j, &l)| toks(l, 3000 + j as u32)).collect();
+        let mut alone = Vec::new();
+        for p in &ps {
+            let first = fill(s, 0, p, chunk, true)?.ok_or_else(|| Error("no logits after a prompt".into()))?;
+            alone.extend(then_steps(s, 0, p.len(), first)?);
+        }
+        let slots: Vec<[i32; 1]> = (0..ps.len() as i32).map(|j| [j]).collect();
+        for (p, sl) in ps.iter().zip(&slots) {
+            room(s, sl[0], p.len() + 2)?;
+        }
+        let jobs: Vec<PrefillJob> = ps.iter().zip(&slots).map(|(p, sl)| PrefillJob { pages: sl, start: 0, tokens: p, last: true }).collect();
+        s.prefill_many(&jobs)?;
+        let firsts: Vec<Vec<f32>> = (0..ps.len()).map(|j| s.logits(j)).collect::<Result<_>>()?;
+        let mut got = Vec::new();
+        for ((p, sl), first) in ps.iter().zip(&slots).zip(firsts) {
+            got.extend(then_steps(s, sl[0], p.len(), first)?);
+        }
+        line(&mut fails, &format!("prompts of {lens:?} in one pass, each one's logits and {steps} steps after it, against alone"), &alone, &got);
+    }
+    // the cache: the prompt's last token again from the kept prompt; a prompt gone on with; a sequence cut back to its prompt after it wrote tokens, and gone on with
+    fill(s, 0, &px, chunk, true)?;
+    let kept = s.resume(0, len - 1)?;
+    if kept == 0 || kept >= len {
+        println!("FAIL a kept prompt of {len} cut to its last token's place: the step holds {kept}");
+        fails += 1;
+        s.release(&[0])?;
+    } else {
+        let first = fill_from(s, 0, kept, &px[kept..], chunk, true)?.ok_or_else(|| Error("no logits after a prompt".into()))?;
+        line(
+            &mut fails,
+            &format!("the prompt asked again: its last {} tokens run from the kept prompt, and {steps} steps, against the first time", len - kept),
+            &want,
+            &then_steps(s, 0, len, first)?,
+        );
+    }
+    for cut in [len / 3, len - 17].into_iter().filter(|&c| c > 0 && c < len) {
+        fill(s, 0, &px[..cut], chunk, true)?;
+        let first = fill_from(s, 0, cut, &px[cut..], chunk, true)?.ok_or_else(|| Error("no logits after a prompt".into()))?;
+        line(
+            &mut fails,
+            &format!("a prompt of {cut} gone on with to {len}, and {steps} steps, against the prompt whole"),
+            &want,
+            &then_steps(s, 0, len, first)?,
+        );
+    }
+    let turn = len.min(window.saturating_sub(2 * steps + 40) / 2);
+    if turn >= 8 {
+        let (p1, more) = (&px[..turn], toks(21, 9));
+        let next: Vec<u32> = p1.iter().chain(&fx).chain(&more).copied().collect();
+        let fresh = {
+            let first = fill(s, 0, &next, chunk, true)?.ok_or_else(|| Error("no logits after a prompt".into()))?;
+            then_steps(s, 0, next.len(), first)?
+        };
+        // (the first turn: its prompt, then the reply's tokens a step each; kept cut back to its prompt, as the scheduler keeps it; the next turn's prompt goes on from there)
+        fill(s, 0, p1, chunk, true)?;
+        for (t, &f) in fx.iter().enumerate() {
+            room(s, 0, turn + t + 2)?;
+            s.decode(&[Row::new(f, turn + t, &[0])])?;
+        }
+        let kept = s.resume(0, turn)?;
+        if kept != turn {
+            println!("FAIL a sequence of {} cut back to its prompt of {turn}: the step holds {kept}", turn + steps);
+            fails += 1;
+            s.release(&[0])?;
+        } else {
+            let first = fill_from(s, 0, turn, &next[turn..], chunk, true)?.ok_or_else(|| Error("no logits after a prompt".into()))?;
+            line(
+                &mut fails,
+                &format!(
+                    "a next turn of {} going on from the first turn's kept prompt of {turn}, and {steps} steps, against the conversation read whole",
+                    next.len()
+                ),
+                &fresh,
+                &then_steps(s, 0, next.len(), first)?,
+            );
+        }
+    }
+    if fails > 0 {
+        return err(format!("roundcheck {case} --exact: {fails} failed"));
+    }
+    println!("roundcheck {case} --exact: PASS");
+    Ok(())
+}
+
+/// One request's reply as the scheduler gave it: its tokens, the whole row of logits each was chosen from, and the prompt tokens found in the cache.
+#[derive(Clone, PartialEq)]
+struct Got {
+    tokens: Vec<u32>,
+    rows: Vec<Vec<f32>>,
+    cached: u32,
+}
+
+/// `usercheck CASE --exact [--users N] [--tokens T] [--level L] [--dir MODEL --ctx N --chunk N] [--refuse]`: with exact replies, whole replies through the
+/// scheduler as a server runs them (batching, the one-step round and kept sequences on), each against the reply alone: its tokens and every logit of every row a
+/// token was chosen from. Prompts of mixed lengths (some longer than a chunk where the context holds them); greedy, and drawn at temperature 0.8 with a seed.
+///   - at once, and arriving one, two and five rounds apart (a prompt's chunks then run beside rows that decode);
+///   - asked a second time on the same scheduler, at once and one at a time: the kept prompts are gone on from, which the count of prompt tokens found shows;
+///   - a conversation's next turn (the first prompt, its reply and more) going on from what the first turn left, against the same conversation sent whole to an
+///     empty cache; one at a time and all at once;
+///   - where GLYD_ENGINE_PAGES makes the pools too small for all at once (a development build's): sequences sent back and run again from their tokens.
+/// `--refuse`: the case is one exact replies are not held for, and the check passes where the engine refuses it in words.
+pub fn users(a: &crate::args::Args) -> Result<()> {
+    use crate::conv::Gen;
+    use crate::sched::{Ev, Finish, ModelStep, Reply, Sched, Submit, SwapMode};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    use std::sync::Arc;
+    let case = a.need(1, "CASE")?;
+    let users: usize = a.num("users", 4usize)?;
+    let tokens: usize = a.num("tokens", 24usize)?;
+    let Some(mut e) = open(a, "exactusers", users)? else { return Ok(()) };
+    let vocab = e.desc().vocab as u32;
+    let text: Option<Vec<u32>> = match a.flag("dir") {
+        Some(dir) => Some(crate::tok::Tok::load(Path::new(dir))?.encode(crate::bench::PASSAGE)?),
+        None => None,
+    };
+    let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
+    if k < users {
+        return err(format!("{case}: the step runs {k} sequences, {users} asked"));
+    }
+    let (chunk, window) = (step.chunk(), step.window());
+    // (a next turn is the prompt, the reply and 21 tokens more, with a reply of its own: every prompt leaves room for it)
+    let most = window.saturating_sub(2 * tokens + 40);
+    let lens = [9usize, 70, 23, 130, 41, 200, 33, 64, 65, 300, 16, 100, 450, 7, 128, 257];
+    let len = |i: usize| match a.flag("prompt-tokens").and_then(|v| v.parse::<usize>().ok()) {
+        Some(p) => (p * (i + 1) / users).clamp(1, most),
+        None => (lens[i % lens.len()] + 3 * (i / lens.len())).min(most),
+    };
+    let toks = |n: usize, seed: usize| -> Vec<u32> {
+        match &text {
+            Some(t) => (0..n).map(|i| t[(i + 53 * seed) % t.len()]).collect(),
+            None => user_prompt(seed, n, vocab),
+        }
+    };
+    let prompts: Vec<Vec<u32>> = (0..users).map(|i| toks(len(i), i)).collect();
+    println!(
+        "{case}: {users} requests of {:?} prompt tokens and {tokens} made; {k} sequences a step, a chunk {chunk}, a sequence {window}",
+        prompts.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    let reply = |seed: Option<u64>| Reply {
+        params: match seed {
+            Some(s) => crate::sampler::Params { temperature: 0.8, seed: s, ..Default::default() },
+            None => crate::sampler::Params { temperature: 0.0, ..Default::default() },
+        },
+        max_new: tokens,
+        ignore_eos: true,
+        logprobs: None,
+        stop_ids: Vec::new(),
+        progress: false,
+    };
+    // (rows recorded without the routers' choices traced: the passes run as a server's do, graphs and all)
+    let mut s = Sched::new(step, k).recording(true).recording_rows(true).tracing_choices(false);
+    // (the prompts `gap` rounds apart, in the cache scope `salt`: a scope of its own finds nothing of the runs before it; `drawn`: at temperature 0.8, each request its seed)
+    let ask = |s: &mut Sched<&mut dyn ModelStep>, ps: &[Vec<u32>], gap: usize, salt: u64, drawn: bool| -> Result<Vec<Got>> {
+        if let Some(r) = s.rows.as_mut() {
+            r.clear();
+        }
+        let (mut rx, mut cached) = (Vec::new(), Vec::new());
+        for p in ps {
+            let (tx, r) = std::sync::mpsc::channel();
+            let c = Arc::new(AtomicU32::new(0));
+            s.submit(Submit {
+                prompt: p.clone(),
+                reply: reply(drawn.then_some(77 + 13 * p.len() as u64)),
+                out: tx,
+                abort: Arc::new(AtomicBool::new(false)),
+                resumed: Default::default(),
+                cached: c.clone(),
+                created: Default::default(),
+                salt,
+                pin: 0,
+                priority: 0,
+                images: Vec::new(),
+            });
+            rx.push(r);
+            cached.push(c);
+            for _ in 0..gap {
+                if s.idle() {
+                    break;
+                }
+                s.tick()?;
+            }
+        }
+        while !s.idle() {
+            s.tick()?;
+        }
+        let mut by: std::collections::BTreeMap<u64, Vec<Vec<f32>>> = Default::default();
+        for (id, l, _) in s.rows.iter().flatten() {
+            by.entry(*id).or_default().push(l.clone());
+        }
+        let mut rows = by.into_values();
+        rx.iter()
+            .zip(cached)
+            .map(|(r, c)| {
+                let mut out = Vec::new();
+                loop {
+                    match r.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
+                        Ev::Token(t) => out.push(t),
+                        Ev::Lp(_) | Ev::Progress(_) => {}
+                        Ev::End(Ok(Finish::Length)) => break,
+                        Ev::End(f) => return err(format!("a sequence ended {f:?} before its {tokens} tokens")),
+                    }
+                }
+                Ok(Got { tokens: out, rows: rows.next().unwrap_or_default(), cached: c.load(Relaxed) })
+            })
+            .collect()
+    };
+    let mut fails = 0usize;
+    // (each reply against its reference: the tokens, and every logit of every row; the prompt tokens found in the cache where `found` asks for some)
+    let held = |what: &str, want: &[Got], got: &[Got], found: Option<bool>| -> usize {
+        let same = want.iter().zip(got).filter(|(w, g)| w.tokens == g.tokens).count();
+        let rows: usize = want.iter().map(|w| w.rows.len()).sum();
+        let logits: usize = want.iter().zip(got).map(|(w, g)| differ(&w.rows, &g.rows).0).sum();
+        let whole = got.iter().all(|g| g.rows.len() == g.tokens.len() && !g.tokens.is_empty());
+        let cached: u32 = got.iter().map(|g| g.cached).sum();
+        let cache_ok = found.is_none_or(|f| f == (cached > 0));
+        let ok = same == want.len() && want.len() == got.len() && logits == 0 && whole && cache_ok;
+        println!(
+            "{} {what}: {same} of {} replies the reference's tokens, {logits} logits differ in {rows} rows{}; {cached} prompt tokens found in the cache{}",
+            if ok { "PASS" } else { "FAIL" },
+            want.len(),
+            if whole { "" } else { " (a row was not recorded for every token)" },
+            match (found, cache_ok) {
+                (Some(true), false) => " (some were to be found: nothing was gone on from)",
+                (Some(false), false) => " (none was to be found)",
+                _ => "",
+            }
+        );
+        !ok as usize
+    };
+    let squeezed = std::env::var_os("GLYD_ENGINE_PAGES").is_some();
+    for drawn in [false, true] {
+        let how = if drawn { "drawn at 0.8 with a seed" } else { "greedy" };
+        let base = if drawn { 100 } else { 0 };
+        // the references: each request alone, nothing of it in the cache
+        let mut alone = Vec::new();
+        for p in &prompts {
+            alone.push(ask(&mut s, std::slice::from_ref(p), 0, base + 1, drawn)?.remove(0));
+        }
+        if alone.iter().any(|g| g.cached > 0) {
+            println!("FAIL {how}, alone: a reference found prompt tokens in the cache");
+            fails += 1;
+        }
+        let stat = |s: &Sched<&mut dyn ModelStep>, i: usize| s.context().sched[i].load(Relaxed);
+        let (rows0, mixed0, back0) = ((20..27).map(|i| stat(&s, i)).sum::<u64>(), stat(&s, 28), stat(&s, 2));
+        fails += held(&format!("{how}, {users} at once"), &alone, &ask(&mut s, &prompts, 0, base + 2, drawn)?, Some(false));
+        for gap in [1usize, 2, 5] {
+            fails += held(&format!("{how}, arriving {gap} rounds apart"), &alone, &ask(&mut s, &prompts, gap, base + 2 + gap as u64, drawn)?, Some(false));
+        }
+        let (rows1, mixed1, back1) = ((20..27).map(|i| stat(&s, i)).sum::<u64>(), stat(&s, 28), stat(&s, 2));
+        if users > 1 && (rows1 == rows0 || mixed1 == mixed0) {
+            println!(
+                "FAIL {how}: {} decode steps of several rows and {} steps of rows and a prompt's chunk, where both were to happen",
+                rows1 - rows0,
+                mixed1 - mixed0
+            );
+            fails += 1;
+        } else {
+            println!(
+                "     {how}: {} decode steps of several rows, {} steps of rows that decode and a prompt's chunk, {} sequences sent back",
+                rows1 - rows0,
+                mixed1 - mixed0,
+                back1 - back0
+            );
+        }
+        if squeezed && back1 == back0 {
+            println!("FAIL a page budget of GLYD_ENGINE_PAGES sent no sequence back");
+            fails += 1;
+        }
+        // asked again in a scope that holds them: the kept prompts are gone on from (where a prompt is long enough to be kept)
+        let keeps = prompts.iter().any(|p| p.len() > 48) && !squeezed;
+        fails += held(&format!("{how}, at once a second time"), &alone, &ask(&mut s, &prompts, 0, base + 2, drawn)?, keeps.then_some(true));
+        let mut again = Vec::new();
+        for p in &prompts {
+            again.push(ask(&mut s, std::slice::from_ref(p), 0, base + 2, drawn)?.remove(0));
+        }
+        fails += held(&format!("{how}, one at a time a third time"), &alone, &again, keeps.then_some(true));
+        // a conversation's next turn: the prompt, its reply and more, going on from what the first turn left, against the same sent whole
+        let next: Vec<Vec<u32>> =
+            prompts.iter().zip(&alone).enumerate().map(|(i, (p, g))| p.iter().chain(&g.tokens).copied().chain(toks(21, 900 + i)).collect()).collect();
+        let mut fresh = Vec::new();
+        for p in &next {
+            fresh.push(ask(&mut s, std::slice::from_ref(p), 0, base + 20, drawn)?.remove(0));
+        }
+        let mut turns = Vec::new();
+        for (p, n) in prompts.iter().zip(&next) {
+            ask(&mut s, std::slice::from_ref(p), 0, base + 21, drawn)?;
+            turns.push(ask(&mut s, std::slice::from_ref(n), 0, base + 21, drawn)?.remove(0));
+        }
+        fails += held(
+            &format!("{how}, a next turn going on from the first, one conversation at a time, against the conversation whole"),
+            &fresh,
+            &turns,
+            keeps.then_some(true),
+        );
+        ask(&mut s, &prompts, 0, base + 22, drawn)?;
+        fails += held(
+            &format!("{how}, the next turns of {users} conversations at once, against each whole"),
+            &fresh,
+            &ask(&mut s, &next, 1, base + 22, drawn)?,
+            keeps.then_some(true),
+        );
+        if squeezed && !drawn {
+            // (sequences sent back for room run again from their tokens, never swapped: the prompt as a prompt, what they wrote a step each)
+            s.set_swapping(SwapMode::Never);
+            let before = stat(&s, 2);
+            fails += held(
+                &format!("{how}, at once with sequences sent back run again from their tokens"),
+                &alone,
+                &ask(&mut s, &prompts, 0, base + 30, drawn)?,
+                Some(false),
+            );
+            if stat(&s, 2) == before {
+                println!("FAIL no sequence was sent back with swapping off");
+                fails += 1;
+            }
+            s.set_swapping(SwapMode::ByCost);
+        }
+    }
+    drop(s);
+    if fails > 0 {
+        return err(format!("usercheck {case} --exact: {fails} failed"));
+    }
+    println!("usercheck {case} --exact: PASS");
+    Ok(())
+}

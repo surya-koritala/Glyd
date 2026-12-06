@@ -144,7 +144,9 @@ impl super::Dyn {
     fn pieces_on(&self) -> bool {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let off = *OFF.get_or_init(|| crate::tune!("GLYD_ENGINE_PIECES").is_some_and(|v| v == "0") || crate::tune!("GLYD_OP_PROBE").is_some());
-        !off && !self.pieces.off
+        // (exact replies: a set of pieces is captured for a pass's rows, and a product's launches there turn on which of them decode: every such pass eager)
+        !off && !super::rows::exact()
+            && !self.pieces.off
             && !self.graphs_off.get()
             && self.rgraph_on
             && self.big.ram.is_none()

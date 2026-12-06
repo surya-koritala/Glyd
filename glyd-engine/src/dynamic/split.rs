@@ -638,6 +638,8 @@ impl crate::conv::Gen for Run {
     fn reply(&mut self, prompt: &[u32], o: &crate::sched::Reply, each: &mut dyn FnMut(u32) -> bool) -> Result<(Vec<u32>, crate::sched::Finish)> {
         match self {
             Run::One(e) => crate::conv::Gen::reply(e, prompt, o, each),
+            // (exact replies are held on one GPU: `Dyn::exact_refusal`)
+            Run::Split(_) | Run::Tp(_) if super::rows::exact() => err(super::rows::exact_refused("it is spread over more than one GPU")),
             Run::Split(e) => e.reply(prompt, o, each),
             Run::Tp(e) => e.reply(prompt, o, each),
         }
@@ -672,6 +674,7 @@ impl crate::conv::Gen for Run {
     fn as_step(&mut self, users: usize) -> Result<Option<(usize, &mut dyn crate::sched::ModelStep)>> {
         match self {
             Run::One(e) => crate::conv::Gen::as_step(e, users),
+            Run::Split(_) | Run::Tp(_) if super::rows::exact() => err(super::rows::exact_refused("it is spread over more than one GPU")),
             Run::Split(_) | Run::Tp(_) => {
                 self.reset()?;
                 Ok(Some((1, self as &mut dyn crate::sched::ModelStep)))
