@@ -77,11 +77,6 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         if let Some(u) = a.unknown() {
             return err(u.refusal(prog, c));
         }
-        // a flag that the command does not take (--json on glyd run) is refused, with the commands that take it: before a model's name is looked up, which may ask the Hub
-        let given: Vec<&str> = a.flags.iter().map(|(k, _)| k.as_str()).collect();
-        if let Some(why) = crate::cmdtable::refuse_flag(c, &given).filter(|_| !a.has("help") && !a.has("version")) {
-            return err(why);
-        }
     }
     // a variant (src/variant.rs): `glyd serve NAME` serves its base with its settings, and `glyd rm NAME` takes it out of the store, before a name is looked up
     // among the models
