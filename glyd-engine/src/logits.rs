@@ -5441,7 +5441,42 @@ fn level_kl(case: &str) -> &'static [(&'static str, f64, f64)] {
 /// where its lead clears `CLEAR_LEAD`. `logitscheck` holds each case's engine to it on the case's fixture, `usercheck --ref` each row a scheduler served.
 pub const KIND_BOUND: Bound = Bound::Kl { mean: BESIDE_KL.0, max: BESIDE_KL.1, top1: 0.85 };
 
-/// The bound `usercheck --ref` holds the rows of a level to: the lossless level's, the kind's (`KIND_BOUND`); a lossy level's, its threshold from the
+/// How many of their grid's floor (`grid_floor`, the rows' mean) the rows of a lossless level may be from the reference's, where that is wider than the
+/// kind's bound (`grid_bound`): the KL's mean, and its largest. The kind's bound was set on the random models, whose heads are drawn small (logits of an
+/// RMS about 0.5). A release's largest logits are 8 to 32; the engine writes its logits in bf16, as the release's readers in bf16 do, and a bf16 there is
+/// 1/16 or 1/8 from the next: a row of f32 logits rounded to bf16 and nothing else is KL 8e-5 to 3.3e-4 from itself in the mean (1.1e-3 at a row), past
+/// the kind's bound with no engine in it. What bf16 activations between the layers add grows with the logits' size as the floor does. Measured on
+/// granite-4.2-3b at penguin, 128 rows of tokens by a rule and 256 of a text (benchmarks/gpu/rtx4080s-lossless-bound-2026-12-06), in floors: the engine
+/// 2.3 to 3.4 in the mean and 14 to 17 at its worst row, from transformers in float32 and from the reference alike; transformers in bf16 from itself
+/// in float32, with its two attentions, 2.4 to 4.5 and 14 to 37. The mean's factor is about twice the worst reader's; the largest row's, which is one
+/// row's chance (Aion 1.0's engine: 3.3 and 54), nearly three times, and under what would widen a random model's bound (the fixtures' largest floor is
+/// 2.1e-6). LFM3-1.7B is past both (6.4 to 30 and about 200) and no reader of it in bf16 was run: it fails this bound too, and that is open.
+pub const GRID_TIMES: (f64, f64) = (8.0, 100.0);
+
+/// A reference's row against itself written as an engine writes logits, each the nearest bf16: `kl_of`'s KL (its largest logits, the rest as one bin whose
+/// sum is left as it is). The floor of any row of bf16 logits against this one, whatever computed it: it grows with the square of the logits' size.
+pub fn grid_floor(want: &Row) -> f64 {
+    let lq: Vec<f64> = want.logits.iter().map(|&l| crate::runtime::reference::bf16(l) as f64 - want.lse).collect();
+    let lp: Vec<f64> = want.logits.iter().map(|&l| l as f64 - want.lse).collect();
+    let rest = (1.0 - lp.iter().map(|x| x.exp()).sum::<f64>()).max(0.0);
+    let z = (lq.iter().map(|x| x.exp()).sum::<f64>() + rest).ln();
+    let kl: f64 = lp.iter().zip(&lq).map(|(p, q)| p.exp() * (p - (q - z))).sum::<f64>() + rest * z;
+    kl.max(0.0)
+}
+
+/// The bound a lossless level's rows are held to against the reference's rows `want` (`usercheck --ref`), and those rows' grid floor (`grid_floor`, their
+/// mean): the kind's bound `kind`, or where it is wider `GRID_TIMES` of the floor (the KL's mean and its largest; the best token's share as it is). The
+/// random models' rows keep the kind's bound (`tests::the_grid_bound_is_the_kinds_on_the_fixtures`).
+pub fn grid_bound(kind: &Bound, want: &[Row]) -> (Bound, f64) {
+    let floor = want.iter().map(grid_floor).sum::<f64>() / want.len().max(1) as f64;
+    match kind {
+        Bound::Kl { mean, max, top1 } => (Bound::Kl { mean: mean.max(GRID_TIMES.0 * floor), max: max.max(GRID_TIMES.1 * floor), top1: *top1 }, floor),
+        Bound::Bits => (Bound::Bits, floor),
+    }
+}
+
+/// The bound `usercheck --ref` holds the rows of a level to: the lossless level's, the kind's (`KIND_BOUND`; `grid_bound` of it, on the rows of a model
+/// whose logits are large); a lossy level's, its threshold from the
 /// lossless level (`LEVEL_KL`; Gemma 4's `LEVEL_KL_GEMMA4`, as `levelcheck` takes them): KL mean and max, with no floor of the best token (the levels
 /// record none).
 pub fn level_bound(case: &str, level: &str) -> Result<Bound> {
@@ -7795,6 +7830,106 @@ mod tests {
             let d = crate::packcheck::hb_digest(key);
             assert_eq!(Fixture::read(&d).unwrap().gpu.as_deref(), Some(key.as_str()), "{}", d.display());
         }
+    }
+
+    /// A row of logits the size of a release's (granite-4.2-3b's largest are 12 to 20), written as bf16 by an engine that makes no other difference, is
+    /// past the kind's bound against itself: the bound was set on the random models' small logits. Its grid floor is the bf16 step's square over 24, about
+    /// (1.6e-4 where the logits are 8 to 16, 6.5e-4 from 16 to 32), four times itself with every logit a power of two higher, and what `kl_of` gives of the rounded row; the
+    /// bound `usercheck --ref` holds a lossless level to is `GRID_TIMES` of it there, which that row keeps and a fault of half a logit on a share of the
+    /// row does not; and rows of small logits keep the kind's bound.
+    #[test]
+    fn a_lossless_levels_bound_is_in_grid_floors_where_the_logits_are_large() {
+        use crate::runtime::reference::bf16;
+        // (a row of 4,000 logits: 40 of them level within 3 of the largest, the rest 6 to 12 under it)
+        let row = |top: f32, k: u64| -> Vec<f32> {
+            let mut s = 0x2026_1206_0000_0000u64 + k;
+            let mut next = || {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (s >> 40) as f32 / (1u64 << 24) as f32
+            };
+            (0..4000).map(|i| if i % 100 == 0 { top - 3.0 * next() } else { top - 6.0 - 6.0 * next() }).collect()
+        };
+        let (mut floors, mut rounded, mut wants) = (Vec::new(), Vec::new(), Vec::new());
+        for (top, lo, hi) in [(15.5f32, 0.8e-4, 2.4e-4), (20.0, 3.5e-4, 1.0e-3)] {
+            let rows: Vec<Vec<f32>> = (0..32).map(|k| row(top, k)).collect();
+            let want: Vec<Row> = rows.iter().map(|r| Row::from_logits(r).unwrap()).collect();
+            let got: Vec<Vec<f32>> = rows.iter().map(|r| r.iter().map(|&x| bf16(x)).collect()).collect();
+            let (b, floor) = grid_bound(&KIND_BOUND, &want);
+            assert!(floor > lo && floor < hi, "logits to {top}: a floor of {floor:.2e}");
+            // (the floor is the rounded row's KL as the check takes it)
+            let v = compare_rows(&want, &b, &got);
+            assert!((v.mean_kl / floor - 1.0).abs() < 0.05, "{:.3e} against the floor {floor:.3e}", v.mean_kl);
+            assert_eq!(b, Bound::Kl { mean: GRID_TIMES.0 * floor, max: GRID_TIMES.1 * floor, top1: 0.85 });
+            // (the rounded row: past the kind's bound, within the floor's; rounded and every fourth logit a half up besides: past both)
+            assert!(v.ok && !compare_rows(&want, &KIND_BOUND, &got).ok, "logits to {top}: KL mean {:.2e} max {:.2e}", v.mean_kl, v.max_kl);
+            let far: Vec<Vec<f32>> = got.iter().map(|r| r.iter().enumerate().map(|(i, &x)| if i % 4 == 0 { x + 0.5 } else { x }).collect()).collect();
+            let w = compare_rows(&want, &b, &far);
+            assert!(!w.ok && w.mean_kl > b_mean(&b), "logits to {top}: a fault within the bound, KL mean {:.2e}", w.mean_kl);
+            floors.push(floor);
+            rounded.push(got);
+            wants.push(want);
+        }
+        // (a row that is bf16 already has no floor; every logit 15.5 more, the same softmax where a bf16 is twice as far from the next: four times the floor)
+        let exact: Vec<Row> = rounded[0].iter().map(|r| Row::from_logits(r).unwrap()).collect();
+        assert_eq!(grid_bound(&KIND_BOUND, &exact), (KIND_BOUND, 0.0));
+        let up: Vec<Row> = (0..32).map(|k| Row::from_logits(&row(31.0, k)).unwrap()).collect();
+        let (hb, hf) = grid_bound(&KIND_BOUND, &up);
+        assert!((hf / floors[0] / 4.0 - 1.0).abs() < 0.25, "{hf:.3e} of {:.3e}", floors[0]);
+        // (logits of an RMS about 0.5, as the random models': the kind's bound)
+        let small: Vec<Row> = (0..32).map(|k| Row::from_logits(&row(15.5, k).iter().map(|x| (x - 9.0) / 8.0).collect::<Vec<f32>>()).unwrap()).collect();
+        let (sb, sf) = grid_bound(&KIND_BOUND, &small);
+        assert!(sb == KIND_BOUND && sf < 1.9e-6 && hb != KIND_BOUND, "{sf:.3e}");
+        assert_eq!(grid_bound(&Bound::Bits, &wants[1]).0, Bound::Bits);
+        fn b_mean(b: &Bound) -> f64 {
+            match b {
+                Bound::Kl { mean, .. } => *mean,
+                Bound::Bits => 0.0,
+            }
+        }
+    }
+
+    /// A release whose vocabulary's rows do not pack (Aion 1.0's 200,029; the executor's logits are 200,064 wide, the last 35 masked): `usercheck --ref`'s
+    /// prompts are of the description's vocabulary. Drawn from the executor's width they are other prompts than the file `--ref --record` wrote (the
+    /// run was refused: "its 16 prompts are not this run's 16"), and they can hold an entry past the vocabulary.
+    #[test]
+    fn the_reference_checks_prompts_are_of_the_descriptions_vocabulary() {
+        let h = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Aion-1.0-Instruct-2.3B.json");
+        let h: Value = serde_json::from_str(&std::fs::read_to_string(h).unwrap()).unwrap();
+        let cfg: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        let vocab = crate::runtime::describe::describe(&cfg).unwrap().desc.vocab;
+        let (wide, masked) = crate::dynamic::lower::packed_vocab(vocab, None).unwrap();
+        assert_eq!((vocab, wide, masked), (200_029, 200_064, Some((200_029, 200_064))));
+        let d = std::env::temp_dir().join(format!("glyd-ref-vocab-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.json"), h["config"].as_str().unwrap()).unwrap();
+        assert_eq!(ref_vocab(&d).unwrap(), 200_029);
+        std::fs::remove_dir_all(&d).unwrap();
+        let (own, padded) = (ref_prompts(16, 100, vocab as u32), ref_prompts(16, 100, wide as u32));
+        assert!(own != padded && own.iter().flatten().all(|&t| (t as usize) < vocab));
+        // (over prompts enough, the executor's width draws entries that are no token: 3 + x mod (width - 3) reaches them)
+        assert!(ref_prompts(64, 4096, wide as u32).iter().flatten().any(|&t| t as usize >= vocab));
+    }
+
+    /// The random models' rows keep the kind's bound under `grid_bound`: every fixture of a CPU reference has a grid floor under the kind's mean over
+    /// `GRID_TIMES`' first and its max over the second (their heads are drawn small), so `usercheck --ref` holds a random model to what it held it to before.
+    #[test]
+    fn the_grid_bound_is_the_kinds_on_the_fixtures() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
+        let (mut seen, mut worst) = (0, (0f64, String::new()));
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let fx = Fixture::read(&e.unwrap().path()).unwrap();
+            if fx.gpu.is_some() || fx.provenance.get("source").is_some_and(|s| s.starts_with("transformers")) {
+                continue;
+            }
+            let (b, floor) = grid_bound(&KIND_BOUND, &fx.rows);
+            assert_eq!(b, KIND_BOUND, "{}: a grid floor of {floor:.2e}", fx.case);
+            if floor > worst.0 {
+                worst = (floor, fx.case.clone());
+            }
+            seen += 1;
+        }
+        let room = (BESIDE_KL.0 / GRID_TIMES.0).min(BESIDE_KL.1 / GRID_TIMES.1);
+        assert!(seen >= 15 && worst.0 < room, "{seen} fixtures, the largest floor {:.2e} ({})", worst.0, worst.1);
     }
 
     /// The kind's bound `usercheck --ref` holds a lossless level to is the one every fixture of a CPU reference of another implementation holds at
@@ -11640,7 +11775,11 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         )?,
     };
     println!("{case} at {level}: layout {:?}", e.layout);
-    let vocab = e.desc().vocab as u32;
+    // (--ref: the prompts are of the description's vocabulary, as the reference's and a recorded file's are, not of the executor's logits' width)
+    let vocab = match (refd, a.flag("ref-dir").or(a.flag("dir"))) {
+        (true, Some(d)) => ref_vocab(Path::new(d))?,
+        _ => e.desc().vocab as u32,
+    };
     let prompts: Vec<Vec<u32>> = (0..users).map(|k| user_prompt(k, len(k), vocab)).collect();
     let reply = Reply {
         params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
@@ -12204,7 +12343,8 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
 /// (`runtime::reference`: the model's description, `describe`, on the same weights, or on R's; `ref_greedy`, its largest logit) given in the place of the
 /// engine's own (`Sched::forcing`, a check's teacher forcing, as `logitscheck`'s fixed tokens): every row of logits of every sequence is the engine's at the
 /// reference's row's inputs, and is held to it:
-///   - at the lossless level, at the kind's bound (`KIND_BOUND`, `logitscheck`'s rule: `compare_rows`) on the run's own choices: where the description routes
+///   - at the lossless level, at the kind's bound (`KIND_BOUND`, `logitscheck`'s rule: `compare_rows`), or at `GRID_TIMES` of the reference's rows' own
+///     grid floor where that is wider (`grid_bound`: a release, whose logits are large; the line before the rows says which), on the run's own choices: where the description routes
 ///     to experts the passes trace each row's choices (eager), the reference runs again taking them, and at each choice apart from the reference's own its
 ///     router (fp32) is run on the engine's own input row there: the engine's choice, or one within `kindcheck::NEAR` of it by its ranks, or the row fails
 ///     (`held_on_choices`' rule). A row whose choices were not seen fails;
@@ -12306,6 +12446,18 @@ fn users_ref(
         return err(format!("the step holds {k} sequences at once, where {users} are asked: they would not all be served at once"));
     }
     let given: Vec<Vec<u32>> = f.seqs.iter().map(|s| s.1.clone()).collect();
+    // (the lossless level: the kind's bound, or the rows' own grid floor times `GRID_TIMES` where a release's logits make that the wider one)
+    let bound = if level == "penguin" {
+        let (b, floor) = grid_bound(&bound, &f.seqs.iter().flat_map(|s| s.2.iter().cloned()).collect::<Vec<Row>>());
+        println!(
+            "the reference's rows written as bf16 logits are KL mean {floor:.2e} from themselves (the grid's floor): the rows are held to {}{}",
+            bound_words(&b),
+            if b == bound { " (the kind's bound)".to_string() } else { format!(", the floor's mean times {} and {}", GRID_TIMES.0, GRID_TIMES.1) }
+        );
+        b
+    } else {
+        bound
+    };
     let (served, mut fails) = served_at_once(step, k, prompts, reply, taking, true, Some(&given))?;
     let floors = floor_beside(floor, step, k, prompts, reply, (taking, !moe.is_empty()), Some(&given), &served, &bound, &mut fails)?;
     // (the engine's own best token against the token given: where it is the reference's at every row, the engine would have chosen the same tokens)
@@ -12431,6 +12583,14 @@ fn ref_verdict(
 /// The k-th prompt of `usercheck`: `n` tokens, the i-th 3 + (7919 i + 104729 k) mod (vocab - 3).
 fn user_prompt(k: usize, n: usize, vocab: u32) -> Vec<u32> {
     (0..n as u32).map(|i| 3 + (i * 7919 + k as u32 * 104_729) % (vocab - 3)).collect()
+}
+
+/// The vocabulary `usercheck --ref` draws the prompts of the model in `dir` from: its description's, which the reference runs and a recorded file's
+/// prompts were drawn from (`users_record`). The executor's is wider where the vocabulary's rows do not pack (`dynamic::lower::packed_vocab`: the next 64,
+/// the entries past the vocabulary masked): prompts drawn from that width are not a recorded file's (Aion 1.0's 200,029 against 200,064: "its 16 prompts
+/// are not this run's"), and one may hold an entry that is no token.
+fn ref_vocab(dir: &Path) -> Result<u32> {
+    Ok(crate::runtime::describe::describe_dir(dir)?.0.desc.vocab as u32)
 }
 
 /// The prompts `usercheck --ref` asks of `users` users with prompts of up to `p` tokens: the k-th (p (k + 1) / users) tokens long, one at least.

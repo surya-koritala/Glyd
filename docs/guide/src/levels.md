@@ -18,9 +18,21 @@ Which families run at which level is on the [Models](models.md) page. A level a 
 ## How to choose
 
 1. Run `glyd fit MODEL`. It lists every level with its size on your GPU and says which fit.
-2. Take penguin if it fits. Nothing changes.
+2. Take penguin if it fits. The weights are the release's, bit for bit.
 3. If not, take the highest level that fits. Each step down changes more of the model's answers than the one above it.
 4. For code and long tool loops, stay at kestrel or above where you can.
+
+## What lossless means
+
+At penguin every weight is the release's, bit for bit: `glyd verify` checks a pack tensor by tensor against the release's sha256. The
+arithmetic is bf16 where the release's other bf16 readers round, and the logits are bf16. That does not make the logits another
+engine's to the bit: no two bf16 readers agree to the bit, since each rounds in its own places and sums in its own order. Measured on
+one release (a dense model of 3B parameters, 256 places of a text), as the KL of each reader's next-token distribution from the model
+computed in float32 on the same tokens: Glyd at penguin 8.7e-4; transformers in bf16 9.2e-4 with its default attention and 9.8e-4
+with its eager one. About 3.5e-4 of each is the logits being written in bf16 at all. Glyd is 1.8e-3 from transformers in bf16, and
+transformers' two attentions are 1.6e-3 from each other. Wherever float32's likeliest token leads by more than 0.1, Glyd's is the same
+token (232 places of 232); at 6 of the other 24 it is the runner-up. The record is
+`benchmarks/gpu/rtx4080s-lossless-bound-2026-12-06`: one model measured this way, on one GPU.
 
 ## What each costs
 

@@ -24,8 +24,8 @@
 #
 # logits-vs-ref runs the development command of --engine's build, `glyd-engine usercheck --ref --dir MODEL --level LEVEL --users 64` on the model the cache holds (serve fetched it):
 # 64 prompts asked at once through the one scheduler, 5 tokens each, and every row of logits a token was chosen from (the prompt's last position and 4 decode steps) held to the CPU
-# Ref backend running the model's description on the same weights, row by row: at penguin within the kind's bound on the run's own choices of experts, at a lossy level within the
-# level's threshold. Its line says how many rows were held and the worst row's KL. Without --engine it is a SKIP, which keeps the gate red: an installed glyd has no development
+# Ref backend running the model's description on the same weights, row by row: at penguin within the kind's bound (or 8 and 100 times the grid floor of the reference's rows, where a
+# release's large logits make that wider) on the run's own choices of experts, at a lossy level within the level's threshold. Its line says how many rows were held and the worst row's KL. Without --engine it is a SKIP, which keeps the gate red: an installed glyd has no development
 # commands. The reference holds the weights as stored (bf16: a model's parameters times 2 bytes, a tied head once, in the computer's memory); it is given four times --limit.
 # --ref-dir DIR: the reference's rows recorded on another computer, where this one's memory does not hold the model (gemma-4-12B's ~22 GiB, Nemotron-3.5-Lightning's ~58 GiB): a file
 # DIR/MODEL.LEVEL.ref.json.gz (MODEL's / written --) made on any CPU computer by `glyd-engine usercheck --ref --record FILE --dir MODEL --level LEVEL --users 64 --tokens 5
