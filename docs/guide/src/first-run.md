@@ -92,7 +92,10 @@ model's first load, `fit` and `run` plan the GPU's memory with what that load to
 The first run downloads the model into the Hugging Face cache and packs it for this GPU (and makes the 12-bit KV tables where its plan has those pages: `GLYD_KV=lossless` asks for them). Later runs start
 from the packed copy.
 
-- `--prompt "TEXT"` gives one answer and exits. `--no-think` turns a thinking model's thinking off.
+- `--prompt "TEXT"` gives one answer and exits. The answer is 2,048 tokens at most (`--max-tokens N`), or what the context has left. A model
+  that thinks before it answers thinks on the standard error, and its thinking takes at most half of that room: there it is closed for the
+  model and the answer follows, with a line that says so. `--reasoning-budget N` gives the thinking N tokens (`-1`: no bound), and
+  `--no-think` turns it off.
 - In the chat: `/bye` (or Ctrl-D) leaves, `/clear` starts a new chat, `/think` turns the thinking on or off, `/?` lists these, and a
   line that starts with `"""` begins a message of several lines, which the next `"""` ends. Ctrl-C stops an answer. The thinking is
   shown dimmed (`NO_COLOR=1`: plain) between `Thinking...` and `...done thinking.`

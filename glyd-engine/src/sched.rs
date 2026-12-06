@@ -160,7 +160,7 @@ pub struct Thinking {
 }
 
 /// Where a sequence is in its thinking (`Thinking`), token by token.
-struct Think {
+pub(crate) struct Think {
     spec: Thinking,
     inside: bool,
     /// The thinking has closed: the rest of the reply is its answer, and nothing more is followed.
@@ -175,7 +175,7 @@ struct Think {
 }
 
 impl Think {
-    fn new(spec: &Thinking) -> Think {
+    pub(crate) fn new(spec: &Thinking) -> Think {
         let mut t = Think { spec: spec.clone(), inside: spec.inside, over: false, thought: 0, tail: Vec::new(), closing: VecDeque::new(), forcing: false };
         t.arm();
         t
@@ -197,12 +197,22 @@ impl Think {
     }
 
     /// The token that stands for the step's sample, where the closing mark is being put.
-    fn force(&mut self) -> Option<u32> {
+    pub(crate) fn force(&mut self) -> Option<u32> {
         self.closing.pop_front()
     }
 
+    /// The budget closed the thinking, or is closing it: the model did not.
+    pub(crate) fn cut(&self) -> bool {
+        self.forcing
+    }
+
+    /// The budget is spent and the thinking is not closed yet: the closing mark is what the reply writes next (`force`).
+    pub(crate) fn spent(&self) -> bool {
+        self.forcing && !self.over
+    }
+
     /// A token the reply now holds.
-    fn saw(&mut self, tok: u32) {
+    pub(crate) fn saw(&mut self, tok: u32) {
         if self.over {
             return;
         }
