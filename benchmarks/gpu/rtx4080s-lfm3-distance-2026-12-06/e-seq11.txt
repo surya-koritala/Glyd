@@ -1,0 +1,11 @@
+$ GLYD_REF_SEQS=seq11.txt glyd-engine usercheck --dir DIR --ref-from q-seq11.rec --level penguin --users 1 --tokens 16 --prompt-tokens 64
+domynedge at penguin: layout mma
+the reference's rows from q-seq11.rec (recorded on linux x86_64 (5 threads), the reference's version 1, weights sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5)
+the reference's rows written as bf16 logits are KL mean 2.17e-4 from themselves (the grid's floor): the rows are held to KL mean <= 1.7e-3, max <= 2.2e-2, top-1 >= 85%, the floor's mean times 8 and 100
+1 prompts of 34 to 34 tokens asked at once, 16 tokens each, in 74 ms: 15 decode steps of 15 rows (1.0 a step; steps by rows [0, 15, 0, 0, 0, 0, 0, 0, 0])
+the reference's tokens given in the place of the engine's: the engine's own best token is the reference's at 2 of 16 rows
+  sequence  0: 34 prompt tokens, 16 rows: KL mean 4.28e-3 max 2.69e-2, the best token 16/16 where the lead clears 0.1
+the worst row's sequence 0: its prompt 3476,565,308,1354,312,30563,207,24652,76,21,20429,3682,3476,19062,1822,30563,308,1354,312,30563,3476,565,4559,30563,229,2178,19000,229,24,34,10491,20,229,25 and the tokens the engine chose 34,28492,342,1319,6974,383,377,48846,514,63956,2440,440,4559,309,278,3005
+FAIL usercheck --ref domynedge at penguin: 16 of 16 rows held to the CPU reference (1 sequences served at once, 16 rows each), the worst KL 2.689e-2 (sequence 0, row 7), KL mean 4.278e-3, the best token 16/16 where the reference's lead clears 0.1 [KL mean <= 1.7e-3, max <= 2.2e-2, top-1 >= 85%; the reference on its own choices, its rows from a file]: mean KL 4.278e-3 is past the bound 1.735e-3; sequence 0, row 7: KL 2.689e-2 is past the bound 2.168e-2
+glyd-engine: usercheck --ref: mean KL 4.278e-3 is past the bound 1.735e-3; sequence 0, row 7: KL 2.689e-2 is past the bound 2.168e-2
+exit 1

@@ -1,0 +1,9 @@
+# LFM3-1.7B, the text's sequence 11 in the engine's runs, against the CPU reference in f32 on the same tokens: alone (e-seq11), among four (e-trace4, first of kl-four.tsv's), among the 15 in the text's order (kl-text.tsv's e-text and e-text-bp0), among the 15 in the reverse order (e-rev: sequence 11 is its fourth, and each sequence's mean is listed in that order)
+# the grid floor of these rows (ref@q-seq11 from itself with its logits rounded to bf16, mean): 2.17e-04
+P	Q	rows	KL mean	KL median	KL max	mean, floors	median, floors	95th percentile, floors	max, floors	rows past 30 floors	past 100	best token same	not listed
+ref@q-seq11	eng@e-seq11	16	4.28e-03	3.00e-03	2.69e-02	19.7	13.8	50.0	124	1	1	16/16	0
+#   sequence 0, its rows: 1.8e-04 3.4e-03 1.1e-03 3.0e-03 3.5e-03 3.6e-03 5.5e-03 2.7e-02 3.0e-03 5.6e-04 3.0e-03 3.0e-03 1.8e-03 5.5e-03 2.6e-03 1.7e-03
+# the grid floor of these rows (ref@t-rev from itself with its logits rounded to bf16, mean): 3.28e-04
+P	Q	rows	KL mean	KL median	KL max	mean, floors	median, floors	95th percentile, floors	max, floors	rows past 30 floors	past 100	best token same	not listed	each sequence's mean
+ref@t-rev	eng@e-rev	240	1.94e-03	9.10e-04	5.88e-02	5.9	2.8	17.6	179	6	1	228/240	0	2.3e-03 6.7e-04 2.9e-03 1.2e-02 2.9e-04 4.2e-04 1.2e-03 1.0e-03 2.6e-03 1.0e-03 1.4e-03 6.0e-04 5.9e-04 6.1e-04 1.5e-03
+#   sequence 3, its rows: 7.2e-04 8.2e-03 2.3e-03 6.7e-03 5.3e-03 4.1e-03 4.7e-03 3.3e-02 5.8e-03 2.3e-03 5.9e-02 1.4e-02 1.1e-02 7.5e-03 7.9e-03 2.0e-02

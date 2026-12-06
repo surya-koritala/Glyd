@@ -1,0 +1,394 @@
+diff --git a/glyd-engine/src/dynamic/kindcheck.rs b/glyd-engine/src/dynamic/kindcheck.rs
+index 5afaf7f14..c64b81cf8 100644
+--- a/glyd-engine/src/dynamic/kindcheck.rs
++++ b/glyd-engine/src/dynamic/kindcheck.rs
+@@ -1282,10 +1282,15 @@ fn case(
+                 let v = rel(&after, want);
+                 if crate::tune!("GLYD_KINDCHECK_ROWS").is_some() {
+                     for t in 0..n.min(want.len() / sw.max(1)) {
++                        let (g, w) = (&after[t * sw..][..sw], &want[t * sw..][..sw]);
++                        let l2 = |v: &mut dyn Iterator<Item = f32>| v.map(|x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+                         println!(
+-                            "     L{l} after the layer, position {}: {:.2e} from the reference's own",
++                            "     L{l} after the layer, position {}: {:.2e} from the reference's own; l2 {:.3e} of {:.3e}, largest {:.3e}",
+                             at + t,
+-                            rel(&after[t * sw..][..sw], &want[t * sw..][..sw])
++                            rel(g, w),
++                            l2(&mut g.iter().zip(w).map(|(a, b)| a - b)),
++                            l2(&mut w.iter().copied()),
++                            w.iter().fold(0f32, |m, v| m.max(v.abs()))
+                         );
+                     }
+                 }
+diff --git a/glyd-engine/src/logits.rs b/glyd-engine/src/logits.rs
+index e66dc64d9..f5685a79b 100644
+--- a/glyd-engine/src/logits.rs
++++ b/glyd-engine/src/logits.rs
+@@ -891,7 +891,54 @@ fn dsv4_drive_with(dir: &Path, fx: &Fixture, take: Option<&Choices>, picks: Opti
+ 
+ /// A model directory's description (`runtime::describe`) on the CPU reference of the layer kinds: its weights read as they are stored (bf16 or f32).
+ fn ref_model(d: &Path) -> Result<crate::runtime::reference::model::RefModel> {
+-    ref_model_with(d, |_| {})
++    use crate::runtime::kinds::{AttnRounding, Body, Mixer, Rounding};
++    fn attn(d: &mut crate::runtime::describe::Described, r: AttnRounding) {
++        for b in d.desc.blocks.iter_mut() {
++            if let Body::Mixer(Mixer::Attention(a)) = &mut b.body {
++                a.rounding = r;
++            }
++        }
++    }
++    // (a measurement's switch, not a check's: the reference with some of its rounding points in f32)
++    match std::env::var("GLYD_REF_F32").as_deref() {
++        Ok("all") => ref_model_with(d, |d| d.desc.f32_arithmetic()),
++        Ok("attn") => ref_model_with(d, |d| attn(d, AttnRounding::F32)),
++        Ok("flash") => ref_model_with(d, |d| attn(d, AttnRounding::Flash)),
++        Ok("eager") => ref_model_with(d, |d| attn(d, AttnRounding::Eager)),
++        Ok("sdpa") => ref_model_with(d, |d| attn(d, AttnRounding::Sdpa)),
++        Ok("head") => ref_model_with(d, |d| d.desc.head.rounding = Rounding::F32),
++        Ok("headonce") => ref_model_with(d, |d| d.desc.head.rounding = Rounding::Once),
++        Ok("rest") => ref_model_with(d, |d| {
++            let (a, h): (Vec<_>, _) = (d.desc.blocks.iter().map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { Some(a.rounding) } else { None }).collect(), d.desc.head.rounding);
++            d.desc.f32_arithmetic();
++            d.desc.head.rounding = h;
++            for (b, r) in d.desc.blocks.iter_mut().zip(a) {
++                if let (Body::Mixer(Mixer::Attention(a)), Some(r)) = (&mut b.body, r) {
++                    a.rounding = r;
++                }
++            }
++        }),
++        _ => ref_model_with(d, |_| {}),
++    }
++}
++
++/// A measurement's sequences (GLYD_REF_SEQS: a file, a line a sequence of token ids with commas): `usercheck --ref` takes each line's tokens but its last
++/// `--tokens` as a prompt and gives the rest in the place of the reference's own choices.
++fn diag_seqs() -> Option<&'static Vec<Vec<u32>>> {
++    static S: std::sync::OnceLock<Option<Vec<Vec<u32>>>> = std::sync::OnceLock::new();
++    S.get_or_init(|| {
++        let f = std::env::var("GLYD_REF_SEQS").ok()?;
++        Some(std::fs::read_to_string(f).expect("GLYD_REF_SEQS").lines().filter(|l| !l.trim().is_empty()).map(|l| l.split(',').map(|x| x.trim().parse().expect("a token")).collect()).collect())
++    })
++    .as_ref()
++}
++
++/// A measurement's dump (GLYD_REF_DUMP: a directory): `rows` of full logits written as NAME-I.f32 (little-endian f32, row after row).
++fn diag_dump(name: &str, i: usize, rows: &[&[f32]]) {
++    if let Ok(d) = std::env::var("GLYD_REF_DUMP") {
++        let bytes: Vec<u8> = rows.iter().flat_map(|r| r.iter().flat_map(|x| x.to_le_bytes())).collect();
++        std::fs::write(Path::new(&d).join(format!("{name}-{i}.f32")), bytes).expect("GLYD_REF_DUMP");
++    }
+ }
+ 
+ /// `ref_model` of the description `edit` changes (a test's: another rounding point, say).
+@@ -900,6 +947,18 @@ fn ref_model_with(d: &Path, edit: fn(&mut crate::runtime::describe::Described))
+     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(d.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
+     let mut desc = crate::runtime::describe::describe(&cfg)?;
+     edit(&mut desc);
++    {
++        use crate::runtime::kinds::Rounding;
++        use crate::runtime::reference::diag::named;
++        if named("finaltwice") {
++            desc.desc.final_norm.rounding = Rounding::Twice;
++        } else if named("final") {
++            desc.desc.final_norm.rounding = Rounding::Once;
++        }
++        if named("head") {
++            desc.desc.head.rounding = Rounding::Once;
++        }
++    }
+     let ck = io(glyd_gpu::safetensors::Checkpoint::open(d))?;
+     let mut m = RefModel::load(&desc, &described_source(&ck, &desc))?;
+     put_token_map(&mut m, d)?;
+@@ -11780,7 +11839,10 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
+         (true, Some(d)) => ref_vocab(Path::new(d))?,
+         _ => e.desc().vocab as u32,
+     };
+-    let prompts: Vec<Vec<u32>> = (0..users).map(|k| user_prompt(k, len(k), vocab)).collect();
++    let prompts: Vec<Vec<u32>> = match diag_seqs() {
++        Some(s) if refd => s.iter().map(|l| l[..l.len() - tokens].to_vec()).collect(),
++        _ => (0..users).map(|k| user_prompt(k, len(k), vocab)).collect(),
++    };
+     let reply = Reply {
+         params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+         max_new: tokens,
+@@ -12459,6 +12521,9 @@ fn users_ref(
+         bound
+     };
+     let (served, mut fails) = served_at_once(step, k, prompts, reply, taking, true, Some(&given))?;
++    for (i, s) in served.iter().enumerate() {
++        diag_dump("eng", i, &s.rows.iter().map(|r| &r.0[..]).collect::<Vec<_>>());
++    }
+     let floors = floor_beside(floor, step, k, prompts, reply, (taking, !moe.is_empty()), Some(&given), &served, &bound, &mut fails)?;
+     // (the engine's own best token against the token given: where it is the reference's at every row, the engine would have chosen the same tokens)
+     let own: usize =
+@@ -12776,7 +12841,10 @@ fn users_record(case: &str, dir: &Path, level: &str, users: usize, tokens: usize
+     let hashed = t0.elapsed().as_secs_f64();
+     let mut m = ref_model(dir)?;
+     let loaded = t0.elapsed().as_secs_f64();
+-    let prompts = ref_prompts(users, p, m.desc.vocab as u32);
++    let prompts = match diag_seqs() {
++        Some(s) => s.iter().map(|l| l[..l.len() - tokens].to_vec()).collect(),
++        None => ref_prompts(users, p, m.desc.vocab as u32),
++    };
+     let seqs = ref_rows(&mut m, &prompts, tokens)?;
+     let passes: usize = prompts.iter().map(|q| q.len() + tokens - 1).sum();
+     let model = std::fs::canonicalize(dir).unwrap_or(dir.to_path_buf()).file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
+@@ -12800,8 +12868,10 @@ fn users_record(case: &str, dir: &Path, level: &str, users: usize, tokens: usize
+ fn ref_rows(m: &mut crate::runtime::reference::model::RefModel, prompts: &[Vec<u32>], n: usize) -> Result<Vec<(Vec<u32>, Vec<u32>, Vec<Row>)>> {
+     prompts
+         .iter()
+-        .map(|p| {
++        .enumerate()
++        .map(|(i, p)| {
+             let (toks, rows) = ref_greedy(m, p, n)?;
++            diag_dump("ref", i, &rows.iter().map(|r| &r[..]).collect::<Vec<_>>());
+             Ok((p.clone(), toks, rows.iter().map(|r| Row::from_logits(r)).collect::<Result<Vec<Row>>>()?))
+         })
+         .collect()
+@@ -12812,9 +12882,13 @@ fn ref_rows(m: &mut crate::runtime::reference::model::RefModel, prompts: &[Vec<u
+ fn ref_greedy(m: &mut crate::runtime::reference::model::RefModel, prompt: &[u32], n: usize) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+     let mut rows = ref_pass(m, prompt, prompt.len().saturating_sub(1), None, None)?.rows;
+     let mut toks = Vec::with_capacity(n);
++    let forced = diag_seqs().and_then(|s| s.iter().find(|l| l.len() == prompt.len() + n && l[..prompt.len()] == *prompt)).map(|l| l[prompt.len()..].to_vec());
+     while toks.len() < n {
+         let last = rows.last().ok_or_else(|| Error("a prompt without rows".into()))?;
+-        toks.push(Row::from_logits(last)?.ids[0]);
++        toks.push(match &forced {
++            Some(f) => f[toks.len()],
++            None => Row::from_logits(last)?.ids[0],
++        });
+         if toks.len() < n {
+             let at = (prompt.len() + toks.len() - 1) as u32;
+             rows.push(m.forward(&[toks[toks.len() - 1]], at)?.pop().ok_or_else(|| Error("a token without logits".into()))?);
+diff --git a/glyd-engine/src/runtime/reference/ffn.rs b/glyd-engine/src/runtime/reference/ffn.rs
+index 75f2f50ea..839bacfc4 100644
+--- a/glyd-engine/src/runtime/reference/ffn.rs
++++ b/glyd-engine/src/runtime/reference/ffn.rs
+@@ -10,6 +10,7 @@ fn activate(m: &Mlp, g: Option<f32>, u: f32) -> f32 {
+     match (g, m.clamp) {
+         (Some(g), Some(Clamp::Gate(l))) => gated(m.act, g.min(l), u.clamp(-l, l)),
+         (Some(g), Some(Clamp::Activated(l))) => super::act(m.act, g).min(l) * u.clamp(-l, l),
++        (Some(g), None) if super::diag::on("act") => super::bf16(super::act(m.act, g)) * u,
+         (Some(g), None) => gated(m.act, g, u),
+         (None, _) => super::act(m.act, u),
+     }
+@@ -23,6 +24,8 @@ fn finish(m: &Mlp, first: &[f32], down: impl FnOnce(&[f32]) -> Result<Vec<f32>>)
+     } else {
+         first.iter().map(|&u| activate(m, None, u)).collect()
+     };
++    let mut h = h;
++    super::diag::round("m", &mut h);
+     down(&h)
+ }
+ 
+diff --git a/glyd-engine/src/runtime/reference/mod.rs b/glyd-engine/src/runtime/reference/mod.rs
+index da94ea8cf..6a9e5a4c2 100644
+--- a/glyd-engine/src/runtime/reference/mod.rs
++++ b/glyd-engine/src/runtime/reference/mod.rs
+@@ -157,6 +157,61 @@ pub fn bf16(x: f32) -> f32 {
+     f32::from_bits(b.wrapping_add(0x7fff + ((b >> 16) & 1)) & 0xffff_0000)
+ }
+ 
++/// A measurement's switches, not a check's. GLYD_REF_ROUND: the points (names with commas) where the reference rounds to bf16 beyond its description's;
++/// GLYD_REF_ROUND_BLOCKS "LO-HI": only inside those blocks; GLYD_REF_TRACE: a directory the model's run appends its residual and each block's values to.
++pub mod diag {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::{Mutex, OnceLock};
++    pub static BLOCK: AtomicUsize = AtomicUsize::new(usize::MAX);
++    struct Cfg {
++        points: Vec<String>,
++        lo: usize,
++        hi: usize,
++    }
++    fn cfg() -> &'static Cfg {
++        static C: OnceLock<Cfg> = OnceLock::new();
++        C.get_or_init(|| {
++            let points = std::env::var("GLYD_REF_ROUND").map(|s| s.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()).unwrap_or_default();
++            let (lo, hi) = match std::env::var("GLYD_REF_ROUND_BLOCKS") {
++                Ok(s) => {
++                    let (a, b) = s.split_once('-').expect("GLYD_REF_ROUND_BLOCKS LO-HI");
++                    (a.parse().expect("LO"), b.parse().expect("HI"))
++                }
++                Err(_) => (0, usize::MAX),
++            };
++            Cfg { points, lo, hi }
++        })
++    }
++    /// Whether the reference rounds at `point` in the block it is in.
++    pub fn on(point: &str) -> bool {
++        let c = cfg();
++        if c.points.is_empty() {
++            return false;
++        }
++        let b = BLOCK.load(Ordering::Relaxed);
++        (b == usize::MAX || (c.lo..=c.hi).contains(&b)) && c.points.iter().any(|p| p == point)
++    }
++    /// Whether the run names `point` at all (the model's final norm and head, which are no block's).
++    pub fn named(point: &str) -> bool {
++        cfg().points.iter().any(|p| p == point)
++    }
++    pub fn round(point: &str, v: &mut [f32]) {
++        if on(point) {
++            v.iter_mut().for_each(|x| *x = super::bf16(*x));
++        }
++    }
++    pub fn trace(name: &str, v: &[f32]) {
++        static D: OnceLock<Option<String>> = OnceLock::new();
++        static L: Mutex<()> = Mutex::new(());
++        if let Some(d) = D.get_or_init(|| std::env::var("GLYD_REF_TRACE").ok()) {
++            use std::io::Write;
++            let _g = L.lock().unwrap();
++            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
++            std::fs::OpenOptions::new().create(true).append(true).open(format!("{d}/{name}.f32")).and_then(|mut f| f.write_all(&bytes)).expect("GLYD_REF_TRACE");
++        }
++    }
++}
++
+ pub fn sigmoid(x: f32) -> f32 {
+     1.0 / (1.0 + (-x).lexp())
+ }
+@@ -545,6 +600,9 @@ impl Params {
+         if let Some(b) = self.opt(&format!("{role}_bias")) {
+             y.iter_mut().zip(b).for_each(|(v, &b)| *v += b);
+         }
++        if diag::on("prod") || diag::on(&format!("prod:{role}")) {
++            y.iter_mut().for_each(|v| *v = bf16(*v));
++        }
+         Ok(y)
+     }
+ }
+@@ -1239,6 +1297,7 @@ impl RefLayer {
+     /// block ends a pass of a looped run that norms the residual between passes (`after`), that norm of the residual in place.
+     pub fn post(&self, xt: &mut [f32], o: &[f32], hc: Option<Hc>) -> Result<()> {
+         self.rule(xt, o, hc)?;
++        diag::round("res", xt);
+         if let Some((nm, w)) = &self.after {
+             if xt.len() != self.hidden {
+                 return err(format!("a looped run's norm between passes on a residual of {} values, where one stream is {}", xt.len(), self.hidden));
+@@ -1359,8 +1418,12 @@ impl RefLayer {
+ 
+     pub fn output_with(&mut self, store: Option<&RefLayer>, seq: u32, pos: u32, token: u32, input: &[f32]) -> Result<Vec<f32>> {
+         let h = self.norm_in(input);
++        diag::trace("h", &h);
+         let o = self.body_with(store, seq, pos, token, &h)?;
+-        Ok(self.norm_out(o))
++        diag::trace("o", &o);
++        let p = self.norm_out(o);
++        diag::trace("p", &p);
++        Ok(p)
+     }
+ 
+     /// The block whose keys and values this one's attention shares (`Attn::kv_from`), or whose latents its latent attention does (`Mla::kv_from`), or
+@@ -1390,7 +1453,15 @@ impl RefLayer {
+                 input.chunks(self.hidden).flat_map(|x| norm::norm(&self.block.norm_in, x, self.p.opt("norm_in"), None)).collect()
+             }
+             (_, Body::Ngram(_)) => norm_groups(&self.block.norm_in, input, self.p.opt("norm_in"), self.hidden),
+-            _ => self.gate_of("norm_in", &self.block.norm_in, norm::norm(&self.block.norm_in, input, self.p.opt("norm_in"), self.p.opt("norm_in_bias"))),
++            _ => {
++                let mut n = self.block.norm_in;
++                if diag::on("pretwice") {
++                    n.rounding = Rounding::Twice;
++                } else if diag::on("pre") {
++                    n.rounding = Rounding::Once;
++                }
++                self.gate_of("norm_in", &n, norm::norm(&n, input, self.p.opt("norm_in"), self.p.opt("norm_in_bias")))
++            }
+         }
+     }
+ 
+@@ -1407,7 +1478,14 @@ impl RefLayer {
+     /// The block's post-norm of its body's output, where it has one.
+     pub fn norm_out(&self, o: Vec<f32>) -> Vec<f32> {
+         match self.block.norm_out {
+-            Some(n) => self.gate_of("norm_out", &n, norm::norm(&n, &o, self.p.opt("norm_out"), self.p.opt("norm_out_bias"))),
++            Some(mut n) => {
++                if diag::on("posttwice") {
++                    n.rounding = Rounding::Twice;
++                } else if diag::on("post") {
++                    n.rounding = Rounding::Once;
++                }
++                self.gate_of("norm_out", &n, norm::norm(&n, &o, self.p.opt("norm_out"), self.p.opt("norm_out_bias")))
++            }
+             None => o,
+         }
+     }
+diff --git a/glyd-engine/src/runtime/reference/model.rs b/glyd-engine/src/runtime/reference/model.rs
+index ce18c265d..3e5c4e017 100644
+--- a/glyd-engine/src/runtime/reference/model.rs
++++ b/glyd-engine/src/runtime/reference/model.rs
+@@ -611,6 +611,8 @@ impl RefModel {
+         let mut held: std::collections::BTreeMap<usize, Vec<Vec<f32>>> = std::collections::BTreeMap::new();
+         for b in 0..self.layers.len() {
+             seen(&mut x);
++            super::diag::trace("x", &x);
++            super::diag::BLOCK.store(b, std::sync::atomic::Ordering::Relaxed);
+             if self.layers[b].enters.is_some() {
+                 if n != 1 {
+                     return err(format!("block {b}: a looped run's entry on {n} residual streams, where it is the one stream's"));
+@@ -741,6 +743,8 @@ impl RefModel {
+             return err("the last block is a parallel block, whose normed input no block after it reads");
+         }
+         seen(&mut x);
++        super::diag::trace("x", &x);
++        super::diag::BLOCK.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+         let mut out = Vec::with_capacity(tokens.len());
+         for (t, xt) in x.chunks(n * d).enumerate() {
+             let y = self.final_h_with(xt, Some(&depth[t]), &lag[t])?;
+diff --git a/glyd-engine/src/runtime/reference/short_conv.rs b/glyd-engine/src/runtime/reference/short_conv.rs
+index a9c59b8e7..bb40e529b 100644
+--- a/glyd-engine/src/runtime/reference/short_conv.rs
++++ b/glyd-engine/src/runtime/reference/short_conv.rs
+@@ -47,7 +47,8 @@ fn gates(p: &Params, h: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
+     if mix.len() != 3 * d {
+         return err(format!("short convolution: an input product of {} rows, where B, C and x are {d} each", mix.len()));
+     }
+-    Ok(((0..d).map(|i| mix[i] * mix[2 * d + i]).collect(), mix[d..2 * d].to_vec()))
++    let cu = super::diag::on("cu");
++    Ok(((0..d).map(|i| mix[i] * mix[2 * d + i]).map(|u| if cu { super::bf16(u) } else { u }).collect(), mix[d..2 * d].to_vec()))
+ }
+ 
+ /// One token through the layer: the input product, the convolution over the state and this token's u (which the state then takes), the output gate, the output
+@@ -57,6 +58,7 @@ pub fn step(c: &ShortConv, p: &Params, st: &mut ConvState, h: &[f32]) -> Result<
+     let (w, b) = weights(c, p, st, d)?;
+     let (u, cg) = gates(p, h)?;
+     let hist = k - 1;
++    let (cy, cc) = (super::diag::on("cy"), super::diag::on("cconv"));
+     let y: Vec<f32> = (0..d)
+         .map(|ch| {
+             // (channel ch's taps w[ch k ..], oldest first; its history takes this token's u)
+@@ -70,7 +72,12 @@ pub fn step(c: &ShortConv, p: &Params, st: &mut ConvState, h: &[f32]) -> Result<
+                 s.rotate_left(1);
+                 s[hist - 1] = u[ch];
+             }
+-            cg[ch] * acc
++            let acc = if cc { super::bf16(acc) } else { acc };
++            if cy {
++                super::bf16(cg[ch] * acc)
++            } else {
++                cg[ch] * acc
++            }
+         })
+         .collect();
+     p.prod("o", &y)
+@@ -100,6 +107,7 @@ pub fn prompt(c: &ShortConv, p: &Params, st: &mut ConvState, hs: &[f32], hidden:
+         cgs.push(cg);
+     }
+     let mut out = Vec::with_capacity(n * d);
++    let (cy, cc) = (super::diag::on("cy"), super::diag::on("cconv"));
+     for (t, cg) in cgs.iter().enumerate() {
+         let y: Vec<f32> = (0..d)
+             .map(|ch| {
+@@ -107,7 +115,12 @@ pub fn prompt(c: &ShortConv, p: &Params, st: &mut ConvState, hs: &[f32], hidden:
+                 for (j, &v) in line[ch * (hist + n) + t..][..k].iter().enumerate() {
+                     acc += w[ch * k + j] * v;
+                 }
+-                cg[ch] * acc
++                let acc = if cc { super::bf16(acc) } else { acc };
++                if cy {
++                    super::bf16(cg[ch] * acc)
++                } else {
++                    cg[ch] * acc
++                }
+             })
+             .collect();
+         out.extend(p.prod("o", &y)?);

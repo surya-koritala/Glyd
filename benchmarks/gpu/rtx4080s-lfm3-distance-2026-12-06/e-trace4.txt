@@ -1,0 +1,14 @@
+$ GLYD_REF_SEQS=trace4.txt glyd-engine usercheck --dir DIR --ref-from x-f32.rec --level penguin --users 4 --tokens 16 --prompt-tokens 64
+domynedge at penguin: layout mma
+the reference's rows from x-f32.rec (recorded on linux x86_64 (5 threads), the reference's version 1, weights sha256 b1cc9ed8818beb8537185e9a14580ad4dd222186cdada05c981469325b9811b5)
+the reference's rows written as bf16 logits are KL mean 2.85e-4 from themselves (the grid's floor): the rows are held to KL mean <= 2.3e-3, max <= 2.9e-2, top-1 >= 85%, the floor's mean times 8 and 100
+4 prompts of 34 to 34 tokens asked at once, 16 tokens each, in 97 ms: 15 decode steps of 60 rows (4.0 a step; steps by rows [0, 0, 0, 0, 15, 0, 0, 0, 0])
+the reference's tokens given in the place of the engine's: the engine's own best token is the reference's at 12 of 64 rows
+  sequence  0: 34 prompt tokens, 16 rows: KL mean 1.17e-2 max 6.11e-2, the best token 16/16 where the lead clears 0.1
+  sequence  1: 34 prompt tokens, 16 rows: KL mean 2.54e-3 max 6.03e-3, the best token 14/14 where the lead clears 0.1; near ties, not counted: row 7 (lead 7.15e-4: the engine's best token 393, the reference's 2043)
+  sequence  2: 34 prompt tokens, 16 rows: KL mean 8.26e-4 max 1.66e-3, the best token 16/16 where the lead clears 0.1
+  sequence  3: 34 prompt tokens, 16 rows: KL mean 3.01e-3 max 8.98e-3, the best token 14/14 where the lead clears 0.1; near ties, not counted: row 0 (lead 7.43e-2: the engine's best token 267, the reference's 513)
+the worst row's sequence 0: its prompt 3476,565,308,1354,312,30563,207,24652,76,21,20429,3682,3476,19062,1822,30563,308,1354,312,30563,3476,565,4559,30563,229,2178,19000,229,24,34,10491,20,229,25 and the tokens the engine chose 34,28492,342,1319,6974,383,377,48846,514,63956,2440,440,4559,309,278,3005
+FAIL usercheck --ref domynedge at penguin: 64 of 64 rows held to the CPU reference (4 sequences served at once, 16 rows each), the worst KL 6.115e-2 (sequence 0, row 10), KL mean 4.520e-3, the best token 60/60 where the reference's lead clears 0.1 [KL mean <= 2.3e-3, max <= 2.9e-2, top-1 >= 85%; the reference on its own choices, its rows from a file]: mean KL 4.520e-3 is past the bound 2.283e-3; sequence 0, row 10: KL 6.115e-2 is past the bound 2.853e-2
+glyd-engine: usercheck --ref: mean KL 4.520e-3 is past the bound 2.283e-3; sequence 0, row 10: KL 6.115e-2 is past the bound 2.853e-2
+exit 1
