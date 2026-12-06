@@ -5721,15 +5721,54 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             // (cases of the described layers' row, served for a completion through the run path at penguin: no template of the family's is made, each
             // message's text on a line)
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" => SERVED_PLAIN,
+            // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
+            // settings of the small tower)
+            "lfm3-vl" | "granite-vision" => return write_seeing_files(dir, base),
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, deepseek-v41), and granite, unlimited-ocr, unlimited-ocr-2, mellum and cohere2-moe with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, deepseek-v41, lfm3-vl, granite-vision), and granite, unlimited-ocr, unlimited-ocr-2, mellum and cohere2-moe with a plain one; not {id}"
                 ))
             }
         };
         write_serving_files(dir, template)?;
     }
     Ok(())
+}
+
+/// A small model that reads images (`lfm3-vl`, `granite-vision`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
+/// image token, and the marks around it, are the tokens config.json names by id, and `processor_config.json` with the image processor's settings of
+/// the small tower (LFM3-VL's: the release's bounds and steps with the tower's patches; Granite Vision's: the tile processor's with the config's
+/// grids and tile). With them `serve` reads an image part of a chat, and `towercheck` an image file.
+pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
+    let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", dir.display())));
+    let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(format!("{}: {e}", dir.join("config.json").display())))?;
+    let c: Value = serde_json::from_str(&text).map_err(|e| Error(format!("{}: {e}", dir.join("config.json").display())))?;
+    let id = |k: &str| c.get(k).and_then(Value::as_u64).map(|x| x as usize).ok_or_else(|| Error(format!("{case}: config.json has no {k}")));
+    let tower = |k: &str| c.get("vision_config").and_then(|v| v.get(k)).cloned().ok_or_else(|| Error(format!("{case}: vision_config has no {k}")));
+    let halves = json!([0.5, 0.5, 0.5]);
+    let (template, marks, processor) = match case {
+        "lfm3-vl" => (
+            include_str!("../tests/fixtures/chat_lfm3_vl.jinja"),
+            vec![("<|vision_start|>", id("vision_start_token_id")?), ("<|vision_end|>", id("vision_end_token_id")?), ("<|image|>", id("image_token_id")?)],
+            json!({"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true, "image_mean": halves, "image_std": halves,
+                "merge_size": tower("spatial_merge_size")?, "patch_size": tower("patch_size")?, "temporal_patch_size": tower("temporal_patch_size")?,
+                "resample": 3, "rescale_factor": 1.0 / 255.0, "size": {"longest_edge": 16_777_216, "shortest_edge": 65536}}),
+        ),
+        "granite-vision" => {
+            let side = tower("image_size")?;
+            let grids = c.get("image_grid_pinpoints").cloned().ok_or_else(|| Error(format!("{case}: config.json has no image_grid_pinpoints")))?;
+            (
+                include_str!("../tests/fixtures/chat_granite_vision.jinja"),
+                vec![("<|start_of_role|>", 4000), ("<|end_of_role|>", 4001), ("<|end_of_text|>", 4002), ("<image>", id("image_token_index")?)],
+                json!({"crop_size": {"height": side, "width": side}, "do_center_crop": false, "do_convert_rgb": true, "do_normalize": true, "do_pad": true,
+                    "do_rescale": true, "do_resize": true, "image_grid_pinpoints": grids, "image_mean": halves, "image_processor_type": "LlavaNextImageProcessor",
+                    "image_std": halves, "resample": 3, "rescale_factor": 1.0 / 255.0, "size": {"height": side, "width": side}}),
+            )
+        }
+        other => return err(format!("{other}: not a small model that reads images")),
+    };
+    write_serving_files_at(dir, template, &marks)?;
+    io(std::fs::write(dir.join("processor_config.json"), json!({"image_processor": processor, "processor_class": "ImageTextProcessor"}).to_string()))
 }
 
 /// The chat template `logitsmodel --servable` writes for a case whose family's own is not made: each message's text on a line.
@@ -5786,17 +5825,25 @@ pub fn write_serving_files(dir: &Path, template: &str) -> Result<()> {
 
 /// `write_serving_files` with `extra` special tokens after the others (a model that reads images: its image's markers and place).
 pub fn write_serving_files_with(dir: &Path, template: &str, extra: &[&str]) -> Result<()> {
+    let first = tiny_tokens().len();
+    let at: Vec<(&str, usize)> = extra.iter().enumerate().map(|(i, t)| (*t, first + i)).collect();
+    write_serving_files_at(dir, template, &at)
+}
+
+/// `write_serving_files` with `extra` special tokens, each at the id given beside it (past the others': a model whose config.json names its image
+/// token by id).
+pub fn write_serving_files_at(dir: &Path, template: &str, extra: &[(&str, usize)]) -> Result<()> {
     let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", dir.display())));
-    let mut tokens = tiny_tokens();
-    tokens.extend(extra.iter().map(|t| (t.to_string(), true)));
-    let vocab: serde_json::Map<String, Value> = tokens.iter().enumerate().map(|(i, (n, _))| (n.clone(), json!(i))).collect();
+    let mut tokens: Vec<(usize, String, bool)> = tiny_tokens().into_iter().enumerate().map(|(i, (n, s))| (i, n, s)).collect();
+    if let Some((t, i)) = extra.iter().find(|(_, i)| *i < tokens.len()) {
+        return err(format!("the token {t} at {i}, which is one of the {} tokens every servable random model has", tokens.len()));
+    }
+    tokens.extend(extra.iter().map(|(t, i)| (*i, t.to_string(), true)));
+    let vocab: serde_json::Map<String, Value> = tokens.iter().map(|(i, n, _)| (n.clone(), json!(i))).collect();
     let added: Vec<Value> = tokens
         .iter()
-        .enumerate()
-        .filter(|(i, (n, _))| *i > 0 && n.starts_with('<') && n.len() > 1)
-        .map(
-            |(i, (n, special))| json!({"id": i, "content": n, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special}),
-        )
+        .filter(|(i, n, _)| *i > 0 && n.starts_with('<') && n.len() > 1)
+        .map(|(i, n, special)| json!({"id": i, "content": n, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special}))
         .collect();
     let tok = json!({"version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": null,
         "pre_tokenizer": {"type": "Split", "pattern": {"Regex": "[\\s\\S]"}, "behavior": "Isolated", "invert": false}, "post_processor": null, "decoder": {"type": "Fuse"},

@@ -1604,4 +1604,95 @@ mod tests {
             }
         }
     }
+
+    /// The fixture's picture (tests/fixtures/shapes.png: 500 x 375 pixels, neither side a whole number of blocks, so it is resized) and a digest of an
+    /// image's patches as the tower reads them (sha256 of the bf16 values, little-endian, in the image's own order).
+    const SHAPES: &[u8] = include_bytes!("../tests/fixtures/shapes.png");
+
+    fn digest(img: &Image) -> String {
+        use sha2::{Digest, Sha256};
+        let bytes: Vec<u8> = img.patches.iter().flat_map(|x| x.to_le_bytes()).collect();
+        Sha256::digest(&bytes).iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// LFM3-VL's preprocessing on any machine: the fixture's picture at the release's settings (patches of 16 in blocks of 2, two frames, the bounds
+    /// 65,536 to 1,048,576 pixels) is resized to 512 x 384 and its pixel tensor is, value for value, the one transformers 5.18.0's
+    /// `Qwen2VLImageProcessor` makes with those settings, rounded to bf16: the digest is of the processor's tensor, taken apart from this code.
+    /// The decode, the bicubic resize, the normalization and the order of the patches are held by it.
+    #[test]
+    fn a_whole_images_pixels_are_the_processors() {
+        let prep = Prep { min_pixels: 65536, max_pixels: 1 << 20, image_token: 7, patch: 16, merge: 2, frames: 2, place: "<i>", tiles: None };
+        let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 1_179_648));
+        assert!(img.tiles.is_none());
+        assert_eq!(digest(&img), "b9b175f6a8b307e83da776c1ce498fa2e01921354b2d506cd820d86bf5250b5c");
+        // (the same bytes are the same image; another top bound is another: the key an image's rows are kept by)
+        let smaller = Prep { max_pixels: 1 << 17, ..prep.clone() }.image(SHAPES).unwrap();
+        assert_eq!((smaller.gh, smaller.gw, smaller.tokens()), (18, 26, 117));
+        assert!(prep.image(SHAPES).unwrap().key == img.key && smaller.key != img.key);
+    }
+
+    /// Granite Vision's preprocessing on any machine: the fixture's picture at the release's settings (tiles of 384 pixels in patches of 16, the
+    /// release's 27 grids, 12 rows of the text a side a tile) is the base tile and a grid of 1 x 2 tiles, 348 tokens, and its pixel tensor is, value
+    /// for value, the one transformers 5.18.0's `LlavaNextImageProcessor` makes with those settings, rounded to bf16, its tiles' patches in row
+    /// order: the digest is of the processor's tensor, taken apart from this code. The choice of the grid, the fit, the black padding, the base
+    /// tile's resize and the order of the tiles are held by it.
+    #[test]
+    fn an_image_of_tiles_pixels_are_the_processors() {
+        use crate::runtime::kinds::Tiles;
+        let mut grids: Vec<(usize, usize)> = (1..=10).map(|c| (384, 384 * c)).collect();
+        grids.extend([(768, 384), (768, 768), (768, 1152), (768, 1536), (768, 1920), (1152, 384), (1152, 768), (1152, 1152), (1536, 384), (1536, 768)]);
+        grids.extend([(1920, 384), (1920, 768), (2304, 384), (2688, 384), (3072, 384), (3456, 384), (3840, 384)]);
+        let tiles = Tiles { side: 384, grids };
+        let prep = Prep {
+            min_pixels: 384 * 384,
+            max_pixels: 384 * 3840 + 384 * 384,
+            image_token: 7,
+            patch: 16,
+            merge: 1,
+            frames: 1,
+            place: "<i>",
+            tiles: Some((tiles, 12)),
+        };
+        let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((img.gh, img.gw, img.merge, img.patches.len()), (72, 24, 1, 1_327_104));
+        assert_eq!((img.tiles, img.tokens()), (Some(TileGrid { rows: 1, cols: 2, per: 12, keep: [0, 12, 4, 20] }), 348));
+        assert_eq!(digest(&img), "c311ce853cae856b23a0b920c3c3ce5d9b22c3a2a27fb96767a8b3df58a3c456");
+    }
+
+    /// The small random models that read images, as `logitsmodel CASE DIR --servable` makes them for the GPU job's image checks: the description
+    /// has the tower, the image processor's settings written beside it are read, the tokenizer has the image's place with the image token at the
+    /// id config.json names, the release's chat template writes an image part as that place, and the fixture's picture is as many tokens as the
+    /// family's arithmetic says for the small tower (LFM3-VL's: 512 x 384 pixels in blocks of 32; Granite Vision's: tiles of 64 pixels, two rows a
+    /// side a tile, the base tile and the kept part of a grid of 1 x 2 tiles with a newline a row).
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_small_models_that_read_images_are_servable() {
+        for (case, place, tokens) in [("lfm3-vl", "<|vision_start|><|image|><|vision_end|>", 192), ("granite-vision", "<image>\n", 4 + 2 * 3)] {
+            let dir = std::env::temp_dir().join(format!("glyd-seeing-{}-{case}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            match case {
+                "lfm3-vl" => crate::logits::lfm3_vl_random(&dir),
+                _ => crate::logits::granite_vision_random(&dir),
+            }
+            .unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            crate::logits::write_seeing_files(&dir, case).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let (d, _) = crate::runtime::describe::describe_dir(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let t = d.tower.as_ref().unwrap_or_else(|| panic!("{case}: no tower of stages"));
+            let prep = Prep::load_stages(&dir, t, Some(1 << 20)).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            assert_eq!(prep.place, place, "{case}");
+            let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            assert_eq!(img.tokens(), tokens, "{case}");
+            assert!(img.tokens() <= prep.most_tokens(), "{case}");
+            // (the place is tokens of its own, one of them the image's; an image's place is then as long as its tokens)
+            let tok = crate::tok::Tok::load(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg));
+            let ids = tok.encode_with(&format!("a{place}b"), false).unwrap();
+            assert_eq!(ids.iter().filter(|&&i| i == prep.image_token).count(), 1, "{case}: {ids:?}");
+            assert!(!ids.contains(&0), "{case}: {ids:?}");
+            assert_eq!(expand(&ids, prep.image_token, &[Arc::new(img)]).unwrap().len(), ids.len() + tokens - 1, "{case}");
+            let chat = crate::chat::Chat::load(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg)).unwrap_or_else(|| panic!("{case}: no chat template"));
+            assert_eq!(chat.image_part().as_deref(), Some(place), "{case}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }
