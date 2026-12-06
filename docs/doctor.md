@@ -1,0 +1,208 @@
+# What each line of `glyd doctor` means
+
+`glyd doctor` reads this computer and prints one line for each thing it found. This page has one section for each line it can
+print: what the line shows, when it is a problem, and the fix. The sections are in the order `doctor` prints the lines.
+
+A line has a label and what was found. Under a line that is not fine, a second line starts with `fix:` and says what to do.
+The last line is the verdict:
+
+- `Everything glyd run needs is here.` and exit code 0, or
+- `N thing(s) to fix.` and exit code 1. N counts the lines that fail. A line that is only worth knowing (a note) shows its
+  `fix:` but is not counted and does not change the exit code.
+
+`glyd doctor --json` prints the same checks as JSON, each with the `id` in the brackets of the headings below.
+`glyd doctor --bundle` writes that JSON to a file for a bug report. The guide's
+[Troubleshooting](guide/src/troubleshooting.md) page lists the usual failures by the words of the line.
+
+## An example
+
+This is the output for a computer where everything is fine. It is made from the fixed facts the engine's own tests use
+(Linux, an RTX 4080 SUPER with 16 GiB, 64 GiB of memory), not captured on a real machine, so the paths and the sizes are examples:
+
+```
+glyd engine 0.36.1
+  system        linux, kernel 6.8.0-49-generic, x86_64
+  CPU           AMD Ryzen 7 7800X3D 8-Core Processor, 16 threads
+  GPU           NVIDIA GeForce RTX 4080 SUPER (compute capability 8.9), 15.0 GiB free of 16.0 GiB; the driver runs CUDA 13.0
+  driver        CUDA 13.0, the engine needs CUDA 13.0 (driver 580 or newer)
+  layout        mma (the default here: Ada: mma, the smallest layout, is as fast as mma12 (measured)); --layout mma12 for the other
+  GPU library   none: the engine runs its own kernels
+  cuBLAS        found (/usr/lib/libcublas.so.13): long prompts run through it
+  backend CUDA  detected (driver CUDA 13.0), accepted
+  backend ROCm  not in this build (a development build with GLYD_HIP=1 runs AMD GPUs: ROADMAP V1)
+  backend Metal not detected (planned: ROADMAP V3)
+  backend CPU   not built yet (ROADMAP V4): without a GPU glyd compresses files
+  GPU budget    15.0 GiB free of 16.0 GiB (1.0 GiB used by other programs and the driver); the engine keeps 0.8 GiB and its work takes 1.2 GiB (3.0 GiB on the dynamic route): 13.0 GiB for the weights and the cache
+  RAM           56.0 GiB available of 64.0 GiB; 6.4 GiB kept for the system: 49.6 GiB for experts held in memory
+  locked memory no limit (none: RLIMIT_MEMLOCK is unlimited): --load-mode lock locks the host tier
+  sample plan   google/gemma-4-12B-it: kestrel level, 32768 tokens of context: 9.1 GiB of weights on the GPU, 1.0 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.6 GiB for the draft model, 0.8 GiB kept free; 12.7 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  cache         /home/u/.cache/glyd (536.9 GB free)
+  models        /home/u/.cache/huggingface/hub (536.9 GB free)
+  cached        1 models, 25.8 GB in the Hub's cache, 0 models, 0 MB packed here
+  Hub token     found
+  Hub           https://huggingface.co reachable
+  proxy         none: the Hub is asked directly (HTTPS_PROXY names one; NO_PROXY the hosts past it)
+  certificates  built in (140), the system's store (150)
+  port          11434 is free for the service (glyd service)
+  port          8000 is free for a server (glyd serve; the next free port up to 8020 where this is taken)
+Everything glyd run needs is here.
+```
+
+## system (`system`)
+
+The operating system, the kernel's release and the processor's architecture. The kernel is read from
+`/proc/sys/kernel/osrelease`, so it is `unknown` on a system that is not Linux. Never a problem by itself: it is here because a
+bug report needs it. An architecture the engine is not built for is said on the `machine` line.
+
+## CPU (`cpu`)
+
+The processor's model (the first `model name` of `/proc/cpuinfo`) and the number of threads this process may run on. A
+container's or a `taskset`'s limit lowers the number. What the system does not say is `unknown`. Never a problem.
+
+## GPU (`gpu`)
+
+The GPU the engine would use: its name, its compute capability, its free and total memory and the CUDA version its driver
+runs. With several GPUs it is the one with the most free memory.
+
+A problem (counted) when the line says `none usable:` and the reason: no NVIDIA driver is loaded, or the process sees no GPU.
+Fix: check `nvidia-smi`; install a current NVIDIA driver; in a container give it the GPU (`--gpus all`); an empty
+`CUDA_VISIBLE_DEVICES` hides every GPU.
+
+## older than the engine runs on (`gpu-age`)
+
+A line with no label, printed under `GPU` only when the GPU's compute capability is below 8.0 (older than Ampere). A problem
+(counted). There is no fix on that card: RTX 30 series and later, A10, A100, L4, L40S and H100 run.
+
+## driver (`driver`)
+
+The CUDA version the driver runs and the one the engine's kernels need. A problem (counted) when the line starts with
+`too old:`. Fix: update the NVIDIA driver to the version the line names (on Ubuntu `sudo ubuntu-drivers install`, then reboot).
+
+## WDDM (`wddm`)
+
+Printed only on Windows, where the GPU runs under the Windows display driver model. It says what that changes: Windows can
+move GPU memory to the computer's memory without an error, which makes a model slow instead of failing. A note, not counted.
+The `fix:` line names the driver setting that stops it.
+
+## several GPUs (`gpus`)
+
+A line with no label, printed only when the driver shows more than one GPU: how many there are, and that the one with the most
+free memory is used. `CUDA_VISIBLE_DEVICES` names the ones to choose from. Never a problem.
+
+## layout (`layout`)
+
+The layout the lossy levels' weights take on this GPU by default (`mma` or `mma12`) and why, and the `--layout` value for the
+other. Never a problem.
+
+## GPU library (`gpu-library`)
+
+The GPU library in use. A CUDA build runs its own kernels and loads a library only where `GLYD_GPU_LIB` names one, so the usual
+line is `none: the engine runs its own kernels`. A problem (counted) when the line says `not found:`. Fix: unset `GLYD_GPU_LIB`,
+which names a library that does not load. On an AMD development build: `bash gpu/build_lib_hip.sh target/release`, or
+`GLYD_GPU_LIB=/path/to/libglyd_gpu_hip.so`.
+
+## cuBLAS (`cublas`)
+
+Whether NVIDIA's cuBLAS was found. Long prompts run through it when it is there. When it is not, they use the engine's own
+products, a little slower. A note, not counted. Optional fix: install the CUDA 13 cuBLAS where the loader finds it.
+
+## backend CUDA (`backend-cuda`)
+
+Whether an NVIDIA GPU was detected, its driver's CUDA version, and whether the engine accepts it. `rejected:` is followed by the
+refusal `glyd run` would give, and the `fix:` line is that refusal's. A note here; the `GPU`, `driver` or `machine` line carries
+the failure.
+
+## backend ROCm (`backend-rocm`)
+
+AMD GPUs. A release build says `not in this build`: AMD runs in a development build made with `GLYD_HIP=1`. In that build the
+line says detected, and accepted or rejected with the reason. A note, not counted.
+
+## backend Metal (`backend-metal`)
+
+Apple GPUs, which the engine does not run yet. On a Mac the line says detected and rejected; elsewhere, not detected. A note,
+not counted.
+
+## backend CPU (`backend-cpu`)
+
+The engine has no CPU backend yet: without a GPU, `glyd` compresses files and does not run models. A note, not counted.
+
+## machine (`machine`)
+
+Printed only when the GPU and the driver are new enough and the engine still refuses this computer: an architecture it is not
+built for, or a GPU of another maker in a build that does not run it. A problem (counted). The line is the refusal `glyd run`
+gives, and the `fix:` line is its fix.
+
+## GPU budget (`budget`)
+
+The numbers a plan is made from: the GPU's free and total memory, what other programs and the driver use, what the engine
+keeps free, what its work takes, and what is left for the weights and the cache. Never a problem by itself. When little is
+left, close the programs that use the GPU; `nvidia-smi` lists them.
+
+## RAM (`ram`)
+
+The computer's memory: what is available, the total, what the plans keep for the system, and what is left for a mixture of
+experts' experts held in memory. A container's memory limit lowers what is available. A note (not counted) when less than
+2 GiB is left after the system's share. Fix: a smaller model or a lower level, more memory, or `--host-memory GIB`. Where the
+system does not say (a system that is not Linux or Windows), the line says so.
+
+## locked memory (`memlock`)
+
+The system's limit of memory a process may lock in RAM (`RLIMIT_MEMLOCK`, `ulimit -l`; on macOS also
+`sysctl vm.user_wire_limit`), which is what `--load-mode lock` may lock. A note (not counted) when the limit is below 1 GiB.
+Fix: the `fix:` line gives the command, on Linux `ulimit -l unlimited` in the shell that starts glyd, or
+`LimitMEMLOCK=infinity` in the service's systemd unit. A lock that does not take is a warning when the model loads, and the
+model still loads.
+
+## sample plan (`plan`)
+
+What this computer can run, shown on one small model: the plan `glyd run` would load for Gemma 4 12B, whose `config.json` is in
+the program, so no network is needed. A note (not counted) when the line says `does not load here:` and why. Fix:
+`glyd fit MODEL` shows each level's size; a lower level, `--context 4096`, or another GPU.
+
+## cache (`cache`)
+
+The folder where the copies packed for this GPU are kept (`GLYD_CACHE`), and the disk space free there. A note (not counted)
+when less than 10 GiB is free. Fix: free space, or `GLYD_CACHE=/big/drive`.
+
+## models (`models`)
+
+The folder the models are downloaded to, which is the Hugging Face cache (`HF_HOME`), and the disk space free there. A note
+(not counted) when less than 10 GiB is free. Fix: free space, or `HF_HOME=/big/drive`.
+
+## cached (`cached`)
+
+How many models are in the Hugging Face cache and how many packed copies are in Glyd's cache, with the bytes each takes.
+Never a problem. `glyd ls` lists them and `glyd rm` removes one.
+
+## Hub token (`hub-token`)
+
+Whether a Hugging Face token was found. The token itself is never printed. `none` is a note (not counted): public models need
+no token. Fix for a gated model: accept the model's licence on its page, then `glyd login`, or set `HF_TOKEN`.
+
+## Hub (`hub`)
+
+Whether the Hugging Face Hub answers, at its address (`HF_ENDPOINT` names a mirror), or what switched the network off
+(`--offline`, `GLYD_OFFLINE`, `HF_HUB_OFFLINE`). A problem (counted) when the line is the address and an error. Fix: check the
+network; `GLYD_IPV4=1` forces IPv4; behind a proxy set `HTTPS_PROXY=http://HOST:PORT` and its certificate authority in
+`SSL_CERT_FILE`; a model that is already downloaded runs with `--offline`.
+
+## proxy (`proxy`)
+
+The proxy the Hub is asked through and the variable that names it, without the user and password, or `none`. A problem
+(counted) when a proxy variable holds something that is no proxy's address. Fix: `HTTPS_PROXY=http://HOST:PORT`, or unset it.
+
+## certificates (`certificates`)
+
+Where the certificate authorities come from, each with the number of certificates it gave. A problem (counted) when a file or
+folder named for them cannot be read or holds no certificate. Fix: name a PEM file in `SSL_CERT_FILE` or a folder of them in
+`SSL_CERT_DIR`, or unset the variable that names nothing.
+
+## port, the service's (`service-port`)
+
+Whether the port of `glyd service` (11434, or `GLYD_SERVICE_PORT`) is free, and the program that holds it where the system
+says. A note (not counted) when it is in use. Fix: stop the program named, or `glyd service --port N`.
+
+## port, a server's (`server-port`)
+
+Whether port 8000, the first a `glyd serve` tries, is free. A note (not counted) when it is in use. Nothing to fix: a server
+takes the next free port up to 8020, and `--port N` chooses one.

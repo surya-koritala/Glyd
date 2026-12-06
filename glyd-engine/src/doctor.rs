@@ -112,6 +112,12 @@ pub struct Cached {
 pub struct Facts {
     pub os: String,
     pub arch: String,
+    /// The kernel's release (Linux: /proc/sys/kernel/osrelease); None where the system does not say.
+    pub kernel: Option<String>,
+    /// The processor's model (Linux: /proc/cpuinfo's `model name`); None where the system does not say.
+    pub cpu: Option<String>,
+    /// The threads this process may run on (`std::thread::available_parallelism`).
+    pub threads: Option<usize>,
     pub gpus: Result<Vec<Gpu>, String>,
     pub library: Result<String, String>,
     pub cublas: Option<String>,
@@ -143,6 +149,23 @@ fn dir_of(p: &Path) -> Dir {
 pub fn parse_ram(text: &str) -> Option<(u64, u64)> {
     let kb = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024));
     Some((kb("MemTotal:")?, kb("MemAvailable:")?))
+}
+
+/// The processor's model of a /proc/cpuinfo's text: its first `model name` line.
+pub fn parse_cpu(text: &str) -> Option<String> {
+    let v = text.lines().find_map(|l| l.strip_prefix("model name")?.trim_start().strip_prefix(':'))?.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// The `system` line: the operating system, its kernel's release and the architecture; `unknown` for a kernel the system does not say.
+pub fn system_line(os: &str, kernel: Option<&str>, arch: &str) -> String {
+    format!("{os}, kernel {}, {arch}", kernel.unwrap_or("unknown"))
+}
+
+/// The `CPU` line: the processor's model and the threads the process may run on; `unknown` for what the system does not say.
+pub fn cpu_line(model: Option<&str>, threads: Option<usize>) -> String {
+    let n = threads.map_or("unknown".to_string(), |n| n.to_string());
+    format!("{}, {n} thread{}", model.unwrap_or("unknown"), if threads == Some(1) { "" } else { "s" })
 }
 
 fn bytes_in(dir: &Path) -> u64 {
@@ -219,6 +242,9 @@ impl Facts {
         Facts {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
+            kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+            cpu: std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|t| parse_cpu(&t)),
+            threads: std::thread::available_parallelism().ok().map(|n| n.get()),
             gpus,
             library: crate::ffi::Lib::find().map(|l| l.path.clone()).map_err(|e| e.msg),
             cublas: crate::ffi::Blas::find().map(|b| b.path.clone()),
@@ -252,7 +278,7 @@ impl Facts {
             ram_free: self.ram.map_or(8 << 30, |r| r.1),
             ram_total: self.ram.map_or(8 << 30, |r| r.0),
             ram_bandwidth: 50.0,
-            cores: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            cores: self.threads.unwrap_or(4),
             arch: self.arch.clone(),
         }
     }
@@ -339,10 +365,46 @@ pub const MATRIX: &[Failure] = &[
     Failure { class: "a certificate authority file that cannot be read or holds no certificate", check: "certificates", fix: CA_FIX },
 ];
 
+/// The id of every line `doctor` can print, in the order it says them. docs/doctor.md has one section for each (`## LABEL (\`id\`)`), which the tests hold:
+/// a line added here or to `checks` without its section fails them.
+pub const LINES: &[&str] = &[
+    "system",
+    "cpu",
+    "gpu",
+    "gpu-age",
+    "driver",
+    "wddm",
+    "gpus",
+    "layout",
+    "gpu-library",
+    "cublas",
+    "backend-cuda",
+    "backend-rocm",
+    "backend-metal",
+    "backend-cpu",
+    "machine",
+    "budget",
+    "ram",
+    "memlock",
+    "plan",
+    "cache",
+    "models",
+    "cached",
+    "hub-token",
+    "hub",
+    "proxy",
+    "certificates",
+    "service-port",
+    "server-port",
+];
+
 /// Every check, in the order `doctor` says them.
 pub fn checks(f: &Facts) -> Vec<Check> {
     let mut v = Vec::new();
     let m = f.machine();
+    // the computer itself: what the bug and hardware report forms ask for (never a failure: what cannot be read is `unknown`)
+    v.push(check("system", "system", Status::Ok, system_line(&f.os, f.kernel.as_deref(), &f.arch), None));
+    v.push(check("cpu", "CPU", Status::Ok, cpu_line(f.cpu.as_deref(), f.threads), None));
     let main = f.gpus.as_ref().ok().and_then(|all| machine::pick(all).cloned());
     match (&f.gpus, &main) {
         (Ok(all), Some(g)) => {
@@ -827,7 +889,7 @@ pub fn bundle(
     let v = serde_json::json!({
         "schema": SCHEMA,
         "glyd_engine": VERSION,
-        "os": f.os, "arch": f.arch,
+        "os": f.os, "arch": f.arch, "kernel": f.kernel, "cpu": f.cpu, "threads": f.threads,
         "ok": !cs.iter().any(|c| c.status == Status::Fail),
         "checks": cs.iter().map(|c| serde_json::json!({"id": c.id, "label": c.label, "status": c.status.word(), "found": c.found, "fix": c.fix})).collect::<Vec<_>>(),
         "gpus": gpus,
@@ -893,6 +955,9 @@ mod tests {
         Facts {
             os: "linux".into(),
             arch: "x86_64".into(),
+            kernel: Some("6.8.0-49-generic".into()),
+            cpu: Some("AMD Ryzen 7 7800X3D 8-Core Processor".into()),
+            threads: Some(16),
             gpus: Ok(vec![gpu("NVIDIA GeForce RTX 4080 SUPER", (8, 9), 16, 15, 13000)]),
             library: Ok("none: the engine runs its own kernels".into()),
             cublas: Some("/usr/lib/libcublas.so.13".into()),
@@ -1083,6 +1148,64 @@ mod tests {
         let c = get(&cs, "memlock")[0];
         assert!(c.status == Status::Note && c.found.contains("8 MiB (RLIMIT_MEMLOCK") && c.fix.as_deref() == Some(crate::os::lock_fix()), "{c:?}");
         assert_eq!(text(&cs).1, 0, "a note, not a failure");
+    }
+
+    /// #288: the operating system with its kernel and the processor with its threads are two lines, the first two; what the system does not say is `unknown`,
+    /// and never a failure.
+    #[test]
+    fn the_system_and_the_cpu_are_said_and_unknown_where_they_cannot_be_read() {
+        assert_eq!(system_line("linux", Some("6.8.0-49-generic"), "x86_64"), "linux, kernel 6.8.0-49-generic, x86_64");
+        assert_eq!(system_line("macos", None, "aarch64"), "macos, kernel unknown, aarch64");
+        assert_eq!(cpu_line(Some("AMD Ryzen 7 7800X3D 8-Core Processor"), Some(16)), "AMD Ryzen 7 7800X3D 8-Core Processor, 16 threads");
+        assert_eq!((cpu_line(None, Some(1)), cpu_line(None, None)), ("unknown, 1 thread".to_string(), "unknown, unknown threads".to_string()));
+        let info = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel\t\t: 97\nmodel name\t: AMD Ryzen 7 7800X3D 8-Core Processor\nmodel name\t: other\n";
+        assert_eq!(parse_cpu(info).as_deref(), Some("AMD Ryzen 7 7800X3D 8-Core Processor"));
+        assert_eq!((parse_cpu("processor\t: 0\nBogoMIPS\t: 2.00\n"), parse_cpu("model name\t:\n")), (None, None));
+        let cs = checks(&healthy());
+        let (words, code) = text(&cs);
+        assert_eq!((cs[0].id, cs[1].id, code), ("system", "cpu", 0));
+        assert!(words.contains("  system        linux, kernel 6.8.0-49-generic, x86_64\n  CPU           AMD Ryzen 7 7800X3D 8-Core Processor, 16 threads\n"), "{words}");
+        let mut f = healthy();
+        (f.kernel, f.cpu, f.threads) = (None, None, None);
+        let cs = checks(&f);
+        assert!(cs[..2].iter().all(|c| c.status == Status::Ok && c.found.contains("unknown") && c.fix.is_none()) && text(&cs).1 == 0, "{cs:#?}");
+    }
+
+    /// #289: docs/doctor.md explains every line `doctor` can print. `LINES` names them: every id this file gives a check (read from the source, so a line no
+    /// test's facts bring out is found too) is in it, and the page has one section for each and none for a line that is gone.
+    #[test]
+    fn every_line_doctor_can_print_has_its_section_in_the_page() {
+        let page = include_str!("../../docs/doctor.md");
+        let src = include_str!("doctor.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        // (the first argument of each `check(` and `disk(` where it is a literal, and the two ids a port's line takes)
+        let mut made: std::collections::BTreeSet<&str> = ["service-port", "server-port"].into();
+        for call in ["check(", "disk("] {
+            for piece in src.split(call).skip(1) {
+                if let Some(id) = piece.trim_start().strip_prefix('"').and_then(|r| r.split('"').next()) {
+                    made.insert(id);
+                }
+            }
+        }
+        assert!(made.len() >= 28, "{made:?}");
+        for id in &made {
+            assert!(LINES.contains(id), "doctor.rs makes the line `{id}`: add it to LINES and a section `## LABEL (`{id}`)` to docs/doctor.md");
+        }
+        let mut facts = vec![healthy()];
+        let mut f = healthy();
+        (f.wddm, f.arch) = (true, "riscv64".into());
+        f.gpus = Ok(vec![gpu("NVIDIA GeForce GTX 1080", (6, 1), 8, 7, 13000), gpu("NVIDIA GeForce RTX 4080 SUPER", (8, 9), 16, 15, 13000)]);
+        facts.push(f);
+        for c in facts.iter().flat_map(checks) {
+            assert!(LINES.contains(&c.id), "{c:?}");
+        }
+        let sections: Vec<&str> =
+            page.lines().filter(|l| l.starts_with("## ")).filter_map(|l| l.rsplit_once("(`")?.1.strip_suffix("`)")).collect();
+        for id in LINES {
+            assert_eq!(sections.iter().filter(|s| *s == id).count(), 1, "docs/doctor.md needs one section `## LABEL (`{id}`)` for the line `{id}`");
+            assert!(made.contains(id), "LINES names `{id}`, which doctor.rs no longer makes");
+        }
+        assert_eq!(sections.len(), LINES.len(), "docs/doctor.md has a section for a line doctor does not print: {sections:?}");
     }
 
     #[test]
