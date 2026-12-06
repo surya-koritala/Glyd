@@ -344,6 +344,13 @@ pub fn current() -> Option<&'static Resolved> {
     CURRENT.get()
 }
 
+/// Whether the command `a` reads its settings from the environment and the config file as well as its flags (`resolve`): `serve MODEL` and `service` with no
+/// word after it. Every other command reads its flags alone: `run`, `fit` and `prepare` take `--host-margin` or `--exact-replies` as a flag, and neither
+/// `GLYD_HOST_MARGIN`, `GLYD_EXACT_REPLIES` nor the file's keys reach them (a chat that `run` hands to the running service is served as the service was started).
+pub fn read_by(a: &Args) -> bool {
+    matches!((a.pos.first().map(String::as_str), a.pos.len()), (Some("serve"), _) | (Some("service"), 1)) && !a.has("help")
+}
+
 /// `resolve_with` from this process's environment and the config file `a` names (else the default one), kept for the rest of the process (`current`): the
 /// arguments `serve` and `service` read from here on.
 pub fn resolve(a: &Args) -> Result<Args, String> {
@@ -628,6 +635,67 @@ context = 4096
         // the service's port: its older variable still names it, under the rule's
         let old = |k: &str| (k == "GLYD_SERVICE_PORT").then(|| "7000".to_string());
         assert_eq!(resolve_with(&args(&["service"]), file(), &old, &id).unwrap().args.flag("port"), Some("7000"));
+    }
+
+    /// `--exact-replies` (issue 206) by each way a setting is given: `GLYD_EXACT_REPLIES` and the file's `exact_replies` each turn it on for `serve` and for
+    /// `service`, a model's section goes over `[global]`, the variable over the file (off too), and the flag over both. `run` is not a command that reads the
+    /// environment or the file (`read_by`): there the flag alone turns it on, as `--host-margin` is read there.
+    #[test]
+    fn exact_replies_are_set_by_the_flag_the_variable_and_the_file() {
+        let none = |_: &str| None;
+        let var = |v: &'static str| move |k: &str| (k == "GLYD_EXACT_REPLIES").then(|| v.to_string());
+        let parsed = |text: &str| File::parse(text, Path::new("/c.toml")).unwrap();
+        let global = "[global]\nexact_replies = true\n";
+        let of = |r: &Resolved| r.settings.iter().find(|s| s.flag.name == "exact-replies").map(|s| (s.value.is_some(), s.source.clone())).unwrap();
+        for command in [&["serve", "m"][..], &["service"]] {
+            // nothing says it: off
+            let r = resolve_with(&args(command), File::default(), &none, &id).unwrap();
+            assert_eq!((r.args.has("exact-replies"), of(&r)), (false, (false, Source::Default)), "{command:?}");
+            // the variable, in each spelling a switch takes
+            for on in ["1", "true", "yes", "on"] {
+                let r = resolve_with(&args(command), File::default(), &var(on), &id).unwrap();
+                assert_eq!((r.args.has("exact-replies"), of(&r)), (true, (true, Source::Env("GLYD_EXACT_REPLIES".into()))), "{command:?} {on}");
+                assert!(r.fixed("exact-replies").is_some());
+            }
+            // the file's [global]
+            let r = resolve_with(&args(command), parsed(global), &none, &id).unwrap();
+            assert_eq!((r.args.has("exact-replies"), of(&r)), (true, (true, Source::File("[global]".into()))), "{command:?}");
+            // the variable over the file, off too
+            let r = resolve_with(&args(command), parsed(global), &var("0"), &id).unwrap();
+            assert_eq!((r.args.has("exact-replies"), of(&r)), (false, (false, Source::Env("GLYD_EXACT_REPLIES".into()))), "{command:?}");
+            // the flag over the variable and the file
+            let with: Vec<&str> = command.iter().copied().chain(["--exact-replies"]).collect();
+            let r = resolve_with(&args(&with), parsed("[global]\nexact_replies = false\n"), &var("0"), &id).unwrap();
+            assert_eq!((r.args.has("exact-replies"), of(&r)), (true, (true, Source::Flag)), "{command:?}");
+            // a variable that holds what a switch does not take stops the start, named
+            let e = resolve_with(&args(command), File::default(), &var("maybe"), &id).err().unwrap();
+            assert!(e.contains("GLYD_EXACT_REPLIES=maybe") && e.contains("--exact-replies"), "{e}");
+        }
+        // a model's section over [global], on and off, for `serve MODEL`
+        let sections = "[global]\nexact_replies = true\n[model.m]\nexact_replies = false\n[model.n]\ncontext = 4096\n";
+        let r = resolve_with(&args(&["serve", "m"]), parsed(sections), &none, &id).unwrap();
+        assert_eq!((r.args.has("exact-replies"), of(&r).1), (false, Source::File("[model.\"m\"]".into())));
+        assert!(resolve_with(&args(&["serve", "n"]), parsed(sections), &none, &id).unwrap().args.has("exact-replies"));
+        let only = "[model.m]\nexact_replies = true\n";
+        assert!(resolve_with(&args(&["serve", "m"]), parsed(only), &none, &id).unwrap().args.has("exact-replies"));
+        assert!(!resolve_with(&args(&["serve", "n"]), parsed(only), &none, &id).unwrap().args.has("exact-replies"));
+        // which commands read the environment and the file at all: `serve` and `service`; `run` (and `fit`, `prepare`) its flags alone
+        assert!(read_by(&args(&["serve", "m"])) && read_by(&args(&["service"])));
+        for other in [&["run", "m"][..], &["run", "m", "--exact-replies"], &["fit", "m"], &["prepare", "m"], &["service", "status"], &["serve", "m", "--help"]]
+        {
+            assert!(!read_by(&args(other)), "{other:?}");
+        }
+        assert!(args(&["run", "m", "--exact-replies"]).has("exact-replies"), "the flag is a switch on run");
+        assert_eq!(args(&["run", "m", "--exact-replies", "--prompt", "hi"]).flag("prompt"), Some("hi"), "and takes no word after it");
+        // (the table lists it on the three commands, in a model's section and in [global])
+        let f = cmdtable::flag("exact-replies").unwrap();
+        assert_eq!(
+            (f.kind(), f.scope, f.env(), f.key()),
+            (Kind::Switch, cmdtable::Scope::Model, "GLYD_EXACT_REPLIES".to_string(), "exact_replies".to_string())
+        );
+        for c in ["serve", "run", "service"] {
+            assert!(cmdtable::cmd(c).unwrap().flags.contains(&"exact-replies"), "{c}");
+        }
     }
 
     /// #566: an unknown key stops the start and is named, with its section and the file; so is a section the file does not have, a value of the wrong kind, a level

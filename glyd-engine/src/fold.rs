@@ -1015,6 +1015,49 @@ unsafe fn prompt_linear(u: Unpacker, w: &Pack, x: u64, m: i64, y: u64, (ws, ws_b
     Ok(true)
 }
 
+/// The rows of one tile of the prompt kernel at its first variant (`big_plan`: 128 on every GPU and layout): a launch of at most this many rows is one tile, so its
+/// blocks, its split of K and its workspace are the matrix's and the GPU's alone, whatever the rows (`prompt_run`: `tiles` is 1, the variant 1).
+pub const TILE: i64 = 128;
+
+/// Whether `tile_linear` takes W: the engine's own kernels are on, the layout has a prompt kernel, rows and columns are multiples of 64. A matter of the matrix and
+/// the build alone, never of a pass.
+pub fn tile_takes(w: &Pack) -> bool {
+    let u = match unpacker(w) {
+        Ok(Unpacker::V1) | Err(_) => return false,
+        Ok(u) => u,
+    };
+    on() && !cfg!(glyd_hip) && w.rows % 64 == 0 && w.cols >= 64 && w.cols % 64 == 0 && big_name(u).is_some() && layout_args(u, w, None).is_some()
+}
+
+/// The workspace `tile_linear` needs for W at any row count of a tile; None where it does not take W.
+pub fn tile_workspace(w: &Pack) -> Result<Option<usize>> {
+    if !tile_takes(w) {
+        return Ok(None);
+    }
+    let Ok(u) = unpacker(w) else { return Ok(None) };
+    let (mut need, mut any) = (0, false);
+    for m in [1, TILE] {
+        if let Some(r) = prompt_run(u, w.rows, w.cols, m)? {
+            (need, any) = (need.max(r.bytes), true);
+        }
+    }
+    Ok(any.then_some(need))
+}
+
+/// Y [m, rows] = X [m, cols] W^T for at most `TILE` rows by one tile of the prompt kernel (`prompt_linear` at one tile): each row's sums are then the same kernel's, in the
+/// same split of K, whatever `m` is and wherever the row is in the launch. False where W is not taken (`tile_takes`) or the workspace does not hold it.
+///
+/// # Safety
+/// As `linear`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn tile_linear(w: &Pack, x: u64, m: i64, y: u64, ws: u64, ws_bytes: usize, done: u64, cs: Stream) -> Result<bool> {
+    if !(1..=TILE).contains(&m) || !tile_takes(w) {
+        return Ok(false);
+    }
+    let Ok(u) = unpacker(w) else { return Ok(false) };
+    prompt_linear(u, w, x, m, y, (ws, ws_bytes, done), cs)
+}
+
 /// An A100's tile of route MID for `mc` tokens (mma12_ws_kernel's four, two row blocks a unit): its kernel, tokens a unit, threads and shared memory.
 fn ws12_tile(mc: i64) -> (&'static str, i64, u32, u32) {
     match mc {

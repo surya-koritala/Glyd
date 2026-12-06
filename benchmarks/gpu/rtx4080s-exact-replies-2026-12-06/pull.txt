@@ -1,0 +1,18 @@
+== release ibm-granite/granite-4.2-3b 2026-12-06T03:09:56Z; free on the disk:  262G
+tr: misaligned [:upper:] and/or [:lower:] construct
+Downloading granite-4.2-3b: 90% (6.6 GB of 7.3 GB)
+Downloading granite-4.2-3b: 100% (7.3 GB of 7.3 GB)
+Downloaded granite-4.2-3b (7.3 GB).
+exit 0
+7329258792	/w/hub/models--ibm-granite--granite-4.2-3b
+4e9c275e232f10211ec88644d106a1f6a1b60e06
+== end 2026-12-06T03:10:53Z; free on the disk:  252G
+== release ibm-granite/granite-swash-3b-a600m 2026-12-06T05:26:57Z; free on the disk:  231G
+tr: misaligned [:upper:] and/or [:lower:] construct
+Downloading granite-swash-3b-a600m: 90% (5.4 GB of 6.0 GB)
+Downloading granite-swash-3b-a600m: 100% (6.0 GB of 6.0 GB)
+Downloaded granite-swash-3b-a600m (6.0 GB).
+exit 0
+6047978601	/w/hub/models--ibm-granite--granite-swash-3b-a600m
+568a94fcfeff42a8cab9ee2ffea89fde12071282
+== end 2026-12-06T05:27:35Z; free on the disk:  224G

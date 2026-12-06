@@ -1133,6 +1133,15 @@ impl Dyn {
         self.attn_read(p, a, n, pos)
     }
 
+    /// Exact replies: whether the rows an operation is on now are rows that decode (`Dyn::dec`): the sequence's part of the pass among its leading ones, or a pass of
+    /// one sequence that is a step.
+    pub(super) fn decodes_here(&self) -> bool {
+        match self.at.get() {
+            Some(k) => k < self.dec.get(),
+            None => self.dec.get() > 0,
+        }
+    }
+
     /// `Op::Attn` (op `i` of layer `l` of part `p`) on the pass's first `rows.0` rows (of `rows.1`), each a decode row of its own sequence (`Dyn::lead`): their preparation in one
     /// launch (unless the pass made it for every row already: `prepped`), their attention in one launch of the parts kernel or one call of the library's decode, each row through its
     /// own block table (`rows::RowTabs`, made at the pass's start). Each row's kernels and sums are its own pass's: the same bits (the decode's plan is a sequence's own, and
@@ -1357,13 +1366,16 @@ impl Dyn {
             let ((pick, words), (bias, nb)) = self.dash_at(a, block, self.rows_before(1) as usize / 2, n)?;
             (x.pick, x.pwords, x.pbias, x.bnb) = (pick, words as i32, bias, nb as i32);
         }
-        let decode = n <= self.split_rows || self.verifying.get();
+        // (exact replies: the kernel by what the rows are, a prompt's the prompt kernel's whatever the chunk's length and a row that decodes the decode kernel's, so
+        // that a prompt's last token run again from the cache, or a chunk cut elsewhere, is the same sums)
+        let short = if super::rows::exact() && std::ptr::eq(p, &self.big) { self.decodes_here() } else { n <= self.split_rows };
+        let decode = short || self.verifying.get();
         // (a ring of 12-bit pages: decode rows read the pages, then the gate; a prompt chunk's are unpacked to a bf16 ring the kernels below read, with no table)
         let twelve = self.pages12(p, a.ring).is_some();
         if twelve {
             self.kept_alone(a)?;
         }
-        if twelve && n <= self.split_rows {
+        if twelve && short {
             self.kv12_decode(a.ring, n, a.nq, x.qo, x.out)?;
             self.ka.gate(s, &x)?;
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });

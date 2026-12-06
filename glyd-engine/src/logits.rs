@@ -11,6 +11,8 @@
 //! `logitscheck [CASE...] [--fixtures DIR] [--cpu-ref]` runs the engine (or, with --cpu-ref, the CPU reference, to see the fixture is still what the reference makes), `logitsrecord CASE --from cpu|engine`
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
+mod exact;
+
 use crate::cpu_cb::Fmt;
 use crate::dynamic::{Dyn, Opts as DynOpts};
 use crate::ffi::{err, Error, Result};
@@ -9957,6 +9959,10 @@ fn fill_last(s: &mut dyn crate::sched::ModelStep, slot: i32, start: usize, t: &[
 /// host (`host_experts`: which pairs the host takes turns on the call and the places' state, and the host sums a pair in another order than the GPU), what is required bit for
 /// bit is held at the kind's lossless bound instead (`Beside`), and the line says why.
 pub fn round_check(a: &crate::args::Args) -> Result<()> {
+    // (--exact: with exact replies on, every comparison to the bit, `exact::rows`)
+    if a.has("exact") {
+        return exact::rows(a);
+    }
     use crate::conv::Gen;
     use crate::sched::{ModelStep, PrefillJob, Row};
     let case = a.need(1, "CASE")?;
@@ -11594,6 +11600,10 @@ fn replies_digest(tokens: &[Vec<u32>], logits: &[Vec<u32>]) -> String {
 /// With `--draft K` (the draft heads' cases: qwen4x, glm-dsa, glm-dsa-f8, deepseek-v4, deepseek-v41): `users_drafted`. With `--ref --dir DIR`: the rows held to
 /// the CPU reference, `users_ref`.
 pub fn users_check(a: &crate::args::Args) -> Result<()> {
+    // (--exact: with exact replies on, every reply held to the reply alone to the bit, `exact::users`)
+    if a.has("exact") {
+        return exact::users(a);
+    }
     use crate::conv::Gen;
     use crate::sched::{Ev, Finish, Reply, Sched, Submit, SwapMode};
     use std::sync::atomic::AtomicBool;

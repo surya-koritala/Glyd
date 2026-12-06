@@ -454,7 +454,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 12 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 13 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -527,7 +527,8 @@ How the model is served, so that a client does not have to guess it (`info_versi
   arguments); `chat_template_kwargs`, the operator's default template arguments as they were given, and `reasoning_effort_map`, the operator's table from a
   `reasoning_effort` to an effort or to template arguments (both `{}` where none was set: Requests, The chat template's arguments); `reasoning_budget`, the most tokens a reply's thinking may be where the request names
   no budget (`--reasoning-budget`; null: no bound); `max_logprobs` (version 8), the most likeliest tokens a place's log-probabilities may list
-  (`--max-logprobs`, 20 unless set). The context is `limits.context_tokens`.
+  (`--max-logprobs`, 20 unless set); `exact_replies` (version 13), whether a request's reply is the same bits alone, beside other requests and going on from the
+  cache (`--exact-replies`: Exact replies, below). The context is `limits.context_tokens`.
 - `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `hermes`, `xml`,
   `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's), `inkling` (Inkling's blocks), `derived` (a row derived from the template); null where the template has no tools or its calls are refused.
   `row` says whose row it is: `written` (the table's) or `derived` (made from the template, since no row of the table fits it). `refused` is the sentence a request with
@@ -594,8 +595,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   inside the thinking is held there, as vLLM holds it (its thinking is then not followed: no budget, no count of it). They do nothing to a regular
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
-  (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `GLYD_ENGINE_BATCH_PREFILL=0` makes every reply the one the same
-  request alone gets: prompts run one a pass, and a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
+  (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets, with
+  requests still batched and kept prompts still gone on from, for the models it is held for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` does it another way, for every model on one GPU: prompts run one a pass, and a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
   experts' products differ in the last bits at several rows). There is one exception: a model whose expert cache has the host compute
   some misses (Kimi-K3 at penguin, a Ibis codes pack). There, which pairs the host computes follows the copy link's timing. Such a
   reply holds within the kind's bound from one run to the next, not to the bit (docs/design/runtime.md, the expert cache's
@@ -1016,7 +1017,8 @@ The hash is over what serves and can change a reply:
 - the settings: the context, the chat template's text (the operator's file's, where one is given) and the special tokens it
   names, the default sampling (temperature, top_k, top_p, min_p, the penalties, the least length, and the samplers' order where it is not the default), the operator's defaults for
   the chat template (thinking, the other default arguments, the table from a reasoning effort), the default budget of a
-  reply's thinking, and `GLYD_ENGINE_BATCH_PREFILL`.
+  reply's thinking, `GLYD_ENGINE_BATCH_PREFILL`, and `--exact-replies` where it is on (a server without it says the fingerprint it
+  said before).
 
 Nothing of one run is in it: no time, no port, not the name or tag the model was started under, not the GPU's ordinal. So a
 server started again with the same build, model, GPU and settings says the same fingerprint, and a change of level, of
@@ -1024,16 +1026,15 @@ template or of a default says another (`the_fingerprint_is_the_builds_the_models
 it. `glyd service` passes each model's replies through as they are, so a reply through the service carries its model's
 fingerprint.
 
-What it promises: two replies with the same fingerprint came from the same build, model and settings. It does not promise
-that the same request and `seed` give the same bytes: a reply may depend in its last bits on what ran beside it (Requests,
+What it promises: two replies with the same fingerprint came from the same build, model and settings. By default it does not promise
+that the same request and `seed` give the same bytes (a server started with `--exact-replies` does: Exact replies, below): a reply may depend in its last bits on what ran beside it (Requests,
 above: `GLYD_ENGINE_BATCH_PREFILL=0`, and the models whose expert cache computes on the host). The same holds for a
 request asked a second time of one server, which continues from the sequence the first left: its logits can differ in
 their last bits from the first's. Where two tokens are level, a last bit picks the other, and the reply differs from
 there on. Measured on one release at the lossless level, greedy: 16 requests at once, 5 to 7 replies of 16 were the
 reply alone, and 16 of 16 with `GLYD_ENGINE_BATCH_PREFILL=0`, for about 4% of the tokens a second and a later first
-token (`benchmarks/gpu/rtx4080s-replies-under-load-2026-12-06`). No request's reply depends on another's content. The deterministic mode
-(issue 206) is to state what a fingerprint and a seed promise together; until then the fingerprint tells a client when a
-difference between two replies can be the server's doing, and no more.
+token (`benchmarks/gpu/rtx4080s-replies-under-load-2026-12-06`). No request's reply depends on another's content. Without
+exact replies the fingerprint tells a client when a difference between two replies can be the server's doing, and no more.
 
 `GET /version` answers the build's version with no key, as `/health` does:
 
@@ -1041,6 +1042,68 @@ difference between two replies can be the server's doing, and no more.
 curl -s http://127.0.0.1:8238/version
 {"version":"0.35.1","commit":null,"api":"glyd-serve/1"}
 ```
+
+## Exact replies
+
+`glyd serve MODEL --exact-replies` makes a request's reply the same bits whatever the server is doing: its tokens and every log-probability
+are the same whether the request runs alone, beside other requests, arrives while others decode, is asked a second time, or is a
+conversation's next turn that goes on from what the server kept of the turn before. Requests are still batched, a round is still one pass
+for the rows that decode and the prompts that come in, and a kept prompt is still gone on from. It is off by default, and a server without
+it runs as it did.
+
+Who reads what: `serve` and `service` take the flag, the variable `GLYD_EXACT_REPLIES` (1, true, yes or on) and the config file's
+`exact_replies = true`, in `[global]` or a model's section, a flag over the variable and the variable over the file, as every setting
+of theirs. The service starts each model's server with it where its flag or variable says so, or the file does for that model. `run`
+takes the flag alone, as it takes `--host-margin`: it reads neither the variable nor the file, and a chat it hands to a running service
+is served as that service was started.
+
+What is the same: a request with the same prompt tokens, the same sampling fields and the same `seed`, on the same build, model, level
+and GPU model (two replies with the same `system_fingerprint`, which has the mode in it). A request drawn with no `seed` draws its own.
+Another GPU model, another driver's kernels or another build may round differently: the fingerprint says when.
+
+How it holds. By default a row's products are computed by the kernel that is fastest for the pass's row count, and two kernels differ in
+their sums' last bits. With exact replies a row is computed by what it is:
+
+- a row that decodes takes the step product in launches of at most 16 rows, whose bits are the row's own at 1 to 16 rows;
+- a prompt's row takes one tile of the prompt kernel a launch (128 rows at most), whose blocks and split of the sum are the matrix's and
+  the GPU's alone; the attention's prompt kernel whatever the chunk's length, where a short chunk took the decode kernel;
+- the keys and values of a token are then one thing as a prompt's row and another as a decode step's. So the cache is gone on from where
+  it holds prompts alone: a finished request's sequence is kept cut back to its prompt, blocks are found by name within prompts, and a
+  conversation's next turn finds the turn before's prompt and reads that turn's reply again, as the same conversation sent whole does. A
+  request sent back for room and run again reads its prompt as a prompt and each token it wrote a step, as it first ran.
+
+At its start the server runs about a dozen passes that compare a row's logits across these cases on the GPU it is on, and refuses the
+mode in words if one bit differs, so a GPU whose kernels do not hold it is told and not served.
+
+What it costs, measured on one release (Granite 4.2 3B at the lossless level, an RTX 4080 SUPER, 16 users; medians of five):
+
+| | default | `--exact-replies` |
+| :--- | ---: | ---: |
+| one user, 100-token prompt: first token, ms | 14.0 | 13.9 |
+| one user: decode, tokens/s | 125.9 | 125.9 |
+| one user, 6,000-token prompt: first token, s | 0.570 | 0.728 |
+| 4 users: all users' tokens/s | 478.9 | 472.1 |
+| 4 users: first token p50 / p95, ms | 39.7 / 46.5 | 49.9 / 59.6 |
+| 16 users: all users' tokens/s | 1,560 | 1,528 |
+| 16 users: first token p50 / p95, ms | 95 / 137 | 133 / 203 |
+| 8 decoding while 8 prompts arrive: a decoding user's tokens/s in the 250 ms after | 80 | 68 |
+| their longest wait for a token, ms | 42 | 60 |
+| the arriving prompts' first token, median / last, ms | 44 / 76 | 66 / 113 |
+
+Decoding costs nothing: a row that decodes takes the kernel it took. Prompts cost: a long prompt is read 22% slower (its first token 28%
+later), and a first token under load comes 39% (median) to 48% (95th percentile) later, for 2% of the tokens a second. A conversation's
+next turn reads the last reply again as part of its prompt (a reply of 500 tokens: about 60 ms here), where the default goes on from it.
+
+What it is refused for, at the start and in words: a model with experts (a product over the experts groups a pass's rows by expert), with
+recurrent layers, latent or compressed attention, a sliding window, images, or a matrix held as released in FP8; a draft model
+(`--no-draft` serves without it); a model on more than one GPU or with layers in the computer's memory; keys and values in 12-bit pages
+(`GLYD_KV=lossless`). For those, `GLYD_ENGINE_BATCH_PREFILL=0` holds every reply to the reply alone another way (Requests, above), with
+prompts one a pass and nothing kept. Held today: the plain dense family (a decoder of dense attention over every key and gated MLPs)
+at every level.
+
+`glyd-engine roundcheck CASE --exact` and `usercheck CASE --exact` hold it on every pull request (a random plain dense model at each
+level: every logit of a row at every row count, chunking and cache state; whole replies through the scheduler, greedy and drawn; the
+refusals), and `benchmarks/gpu/rtx4080s-exact-replies-2026-12-06` has the measurement on a release.
 
 ## A request by its id: status and cancel
 

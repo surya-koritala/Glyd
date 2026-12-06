@@ -1,0 +1,308 @@
+== kg-a1 glyd ibm-granite/granite-4.2-3b:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lfm3dist-ref-t-eng-cym lfm3dist-ref-t-eng-post lfm3dist-ref-t-eng-prod lfm3dist-ref-t-eng-pre lfm3dist-ref-t-eng-res ] gpu 305 MiB, 0 % load 10.69 14.58 12.42 2026-12-06T05:12:21Z cpu busy 64% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 15.7, to the end of a first request of one token 15.8 (http 200)
+before the requests: containers [exact-serve lfm3dist-ref-t-eng-cym lfm3dist-ref-t-eng-post lfm3dist-ref-t-eng-prod lfm3dist-ref-t-eng-pre lfm3dist-ref-t-eng-res ] gpu 14281 MiB, 96 % load 14.72 15.27 12.69 2026-12-06T05:12:38Z cpu busy 61% gpu processes [exac
+client rc=0
+after the requests: containers [exact-serve lfm3dist-ref-t-eng-cym lfm3dist-ref-t-eng-post lfm3dist-ref-t-eng-prod lfm3dist-ref-t-eng-pre lfm3dist-ref-t-eng-res ] gpu 14281 MiB, 13 % load 19.70 16.66 13.34 2026-12-06T05:13:40Z cpu busy 61% gpu processes [exact
+== end
+== kg-a2 glyd ibm-granite/granite-4.2-3b:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lfm3dist-ref-t-only-post lfm3dist-ref-t-only-pre lfm3dist-ref-t-only-res lfm3dist-ref-t-eng-attn lfm3dist-ref-t-eng-head ] gpu 305 MiB, 0 % load 21.29 18.80 14.78 2026-12-06T05:16:38Z cpu busy 61% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.7, to the end of a first request of one token 2.7 (http 200)
+before the requests: containers [exact-serve lfm3dist-ref-t-only-post lfm3dist-ref-t-only-pre lfm3dist-ref-t-only-res lfm3dist-ref-t-eng-attn lfm3dist-ref-t-eng-head ] gpu 14281 MiB, 22 % load 21.29 18.80 14.78 2026-12-06T05:16:41Z cpu busy 61% gpu processes [
+client rc=0
+after the requests: containers [exact-serve lfm3dist-ref-t-only-post lfm3dist-ref-t-only-pre lfm3dist-ref-t-only-res lfm3dist-ref-t-eng-attn lfm3dist-ref-t-eng-head ] gpu 14281 MiB, 0 % load 21.42 19.41 15.27 2026-12-06T05:17:45Z cpu busy 61% gpu processes [ex
+== end
+== kg-m1 glyd ibm-granite/granite-4.2-3b:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [epic_stonebraker lfm3dist-ref-t-eng-b32-4 lfm3dist-ref-t-eng-b16-3 lfm3dist-ref-t-eng-b0-15 lfm3dist-ref-t-only-cu lfm3dist-ref-t-only-prod ] gpu 305 MiB, 0 % load 38.50 27.12 19.12 2026-12-06T05:21:47Z cpu busy 65% gpu processes 
+seconds from the start of the container: to the first answer of /v1/models 2.7, to the end of a first request of one token 2.7 (http 200)
+before the requests: containers [exact-serve epic_stonebraker lfm3dist-ref-t-eng-b32-4 lfm3dist-ref-t-eng-b16-3 lfm3dist-ref-t-eng-b0-15 lfm3dist-ref-t-only-cu lfm3dist-ref-t-only-prod ] gpu 14281 MiB, 97 % load 38.50 27.12 19.12 2026-12-06T05:21:51Z cpu busy 
+client rc=0
+after the requests: containers [exact-serve lfm3dist-ref-t-eng-b32-4 lfm3dist-ref-t-eng-b16-3 lfm3dist-ref-t-eng-b0-15 lfm3dist-ref-t-only-cu lfm3dist-ref-t-only-prod ] gpu 14281 MiB, 0 % load 34.52 27.08 19.32 2026-12-06T05:22:14Z cpu busy 61% gpu processes [
+== end
+== kg-n2 glyd ibm-granite/granite-4.2-3b:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lfm3dist-ref-t-eng.twice lfm3dist-ref-t-eng.cu lfm3dist-ref-t-eng.act lfm3dist-ref-t-eng.cu.cc lfm3dist-ref-t-eng.cconv ] gpu 305 MiB, 0 % load 24.52 25.66 19.57 2026-12-06T05:23:51Z cpu busy 61% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.8, to the end of a first request of one token 2.9 (http 200)
+before the requests: containers [exact-serve lfm3dist-ref-t-eng.twice lfm3dist-ref-t-eng.cu lfm3dist-ref-t-eng.act lfm3dist-ref-t-eng.cu.cc lfm3dist-ref-t-eng.cconv ] gpu 14281 MiB, 96 % load 24.56 25.65 19.60 2026-12-06T05:23:55Z cpu busy 61% gpu processes [e
+client rc=0
+after the requests: containers [exact-serve lfm3dist-ref-t-eng.twice lfm3dist-ref-t-eng.cu lfm3dist-ref-t-eng.act lfm3dist-ref-t-eng.cu.cc lfm3dist-ref-t-eng.cconv ] gpu 14281 MiB, 0 % load 23.51 25.27 19.70 2026-12-06T05:24:31Z cpu busy 61% gpu processes [exa
+== end
+== kg-p1 glyd ibm-granite/granite-4.2-3b:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [flamboyant_mahavira lfm3dist-ref-t-eng-b32-4 lfm3dist-ref-t-eng-b16-3 lfm3dist-ref-t-eng-b0-15 lfm3dist-ref-t-only-cu lfm3dist-ref-t-only-prod ] gpu 305 MiB, 0 % load 22.20 20.20 15.96 2026-12-06T05:19:20Z cpu busy 67% gpu process
+seconds from the start of the container: to the first answer of /v1/models 2.9, to the end of a first request of one token 2.9 (http 200)
+before the requests: containers [exact-serve flamboyant_mahavira lfm3dist-ref-t-eng-b32-4 lfm3dist-ref-t-eng-b16-3 lfm3dist-ref-t-eng-b0-15 lfm3dist-ref-t-only-cu lfm3dist-ref-t-only-prod ] gpu 14281 MiB, 11 % load 22.99 20.40 16.04 2026-12-06T05:19:24Z cpu bu
+client rc=0
+after the requests: containers [exact-serve lfm3dist-ref-t-eng-b32-4 lfm3dist-ref-t-eng-b16-3 lfm3dist-ref-t-eng-b0-15 lfm3dist-ref-t-only-cu lfm3dist-ref-t-only-prod ] gpu 14281 MiB, 0 % load 22.35 20.46 16.18 2026-12-06T05:19:48Z cpu busy 62% gpu processes [
+== end
+== kg-t1 glyd ibm-granite/granite-4.2-3b:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lfm3dist-ref-t-only-post lfm3dist-ref-t-only-pre lfm3dist-ref-t-only-res lfm3dist-ref-t-eng-attn lfm3dist-ref-t-eng-head ] gpu 305 MiB, 0 % load 23.20 20.19 15.79 2026-12-06T05:18:43Z cpu busy 63% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.6, to the end of a first request of one token 2.6 (http 200)
+before the requests: containers [exact-serve lfm3dist-ref-t-only-post lfm3dist-ref-t-only-pre lfm3dist-ref-t-only-res lfm3dist-ref-t-eng-attn lfm3dist-ref-t-eng-head ] gpu 14281 MiB, 0 % load 23.20 20.19 15.79 2026-12-06T05:18:47Z cpu busy 32% gpu processes [e
+client rc=0
+after the requests: containers [flamboyant_mahavira lfm3dist-ref-t-eng-b32-4 lfm3dist-ref-t-eng-b16-3 lfm3dist-ref-t-eng-b0-15 lfm3dist-ref-t-only-cu lfm3dist-ref-t-only-prod exact-serve ] gpu 14281 MiB, 0 % load 21.76 20.06 15.86 2026-12-06T05:19:09Z cpu busy
+== end
+== kg-w1 glyd ibm-granite/granite-4.2-3b:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lfm3dist-ref-t-eng-b32-4 lfm3dist-ref-t-eng-b16-3 lfm3dist-ref-t-eng-b0-15 lfm3dist-ref-t-only-cu lfm3dist-ref-t-only-prod ] gpu 305 MiB, 0 % load 33.68 27.03 19.35 2026-12-06T05:22:17Z cpu busy 62% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.7, to the end of a first request of one token 2.7 (http 200)
+before the requests: containers [exact-serve lfm3dist-ref-t-eng-b32-4 lfm3dist-ref-t-eng-b16-3 lfm3dist-ref-t-eng-b0-15 lfm3dist-ref-t-only-cu lfm3dist-ref-t-only-prod ] gpu 14281 MiB, 12 % load 33.68 27.03 19.35 2026-12-06T05:22:21Z cpu busy 63% gpu processes
+client rc=0
+after the requests: containers [lfm3dist-ref-t-eng.twice lfm3dist-ref-t-eng.cu lfm3dist-ref-t-eng.act lfm3dist-ref-t-eng.cu.cc lfm3dist-ref-t-eng.cconv exact-serve ] gpu 14281 MiB, 0 % load 24.52 25.66 19.57 2026-12-06T05:23:48Z cpu busy 62% gpu processes [exa
+== end
+== pg-a1 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lossless-held lossless-test ] gpu 305 MiB, 0 % load 5.64 13.73 13.57 2026-12-06T04:10:10Z cpu busy 35% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 3.4, to the end of a first request of one token 3.4 (http 200)
+before the requests: containers [exact-serve lossless-held lossless-test ] gpu 14433 MiB, 20 % load 6.31 13.73 13.57 2026-12-06T04:10:14Z cpu busy 36% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve lossless-held ] gpu 14433 MiB, 0 % load 12.51 13.87 13.63 2026-12-06T04:11:38Z cpu busy 34% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-a2 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lossless-held ] gpu 305 MiB, 0 % load 12.51 13.87 13.63 2026-12-06T04:11:41Z cpu busy 33% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.7, to the end of a first request of one token 2.7 (http 200)
+before the requests: containers [exact-serve lossless-held ] gpu 14433 MiB, 75 % load 12.31 13.80 13.61 2026-12-06T04:11:45Z cpu busy 32% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14433 MiB, 0 % load 5.49 11.55 12.86 2026-12-06T04:13:09Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-a3 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lossless-build ] gpu 305 MiB, 0 % load 1.83 6.44 10.54 2026-12-06T04:16:32Z cpu busy 23% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.4 (http 200)
+before the requests: containers [exact-serve lossless-build ] gpu 14433 MiB, 9 % load 1.83 6.44 10.54 2026-12-06T04:16:35Z cpu busy 31% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [lossless-test lossless-held exact-serve ] gpu 14433 MiB, 0 % load 8.25 7.31 10.48 2026-12-06T04:17:59Z cpu busy 36% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-m1 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [] gpu 305 MiB, 0 % load 1.15 6.82 10.79 2026-12-06T04:16:01Z cpu busy 0% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+before the requests: containers [lossless-build exact-serve ] gpu 14433 MiB, 95 % load 1.15 6.82 10.79 2026-12-06T04:16:04Z cpu busy 3% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [lossless-build exact-serve ] gpu 14433 MiB, 0 % load 1.64 6.48 10.57 2026-12-06T04:16:29Z cpu busy 3% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-n1 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lossless-test ] gpu 305 MiB, 0 % load 11.89 17.16 14.45 2026-12-06T04:23:07Z cpu busy 4% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.6, to the end of a first request of one token 2.6 (http 200)
+before the requests: containers [exact-serve lossless-test ] gpu 14433 MiB, 97 % load 11.89 17.16 14.45 2026-12-06T04:23:11Z cpu busy 3% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [lossless-held exact-serve lossless-test ] gpu 14433 MiB, 82 % load 13.23 15.20 14.09 2026-12-06T04:25:49Z cpu busy 35% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-n2 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lossless-held lossless-test ] gpu 305 MiB, 0 % load 14.57 15.44 14.18 2026-12-06T04:25:52Z cpu busy 33% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.7, to the end of a first request of one token 2.7 (http 200)
+before the requests: containers [exact-serve lossless-held lossless-test ] gpu 14433 MiB, 87 % load 14.57 15.44 14.18 2026-12-06T04:25:55Z cpu busy 35% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve lossless-held ] gpu 14433 MiB, 0 % load 14.04 15.25 14.17 2026-12-06T04:26:35Z cpu busy 32% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-n3 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lossless-held ] gpu 305 MiB, 0 % load 14.43 15.31 14.19 2026-12-06T04:26:38Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+before the requests: containers [exact-serve ] gpu 14433 MiB, 55 % load 14.43 15.31 14.19 2026-12-06T04:26:41Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14433 MiB, 0 % load 3.51 11.21 12.83 2026-12-06T04:28:19Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-n4 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lfm3dist-ref-t-eng-cym lfm3dist-ref-t-eng-post lfm3dist-ref-t-eng-prod lfm3dist-ref-t-eng-pre lfm3dist-ref-t-eng-res ] gpu 305 MiB, 0 % load 22.03 17.25 13.57 2026-12-06T05:13:50Z cpu busy 63% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 4.3, to the end of a first request of one token 4.3 (http 200)
+before the requests: containers [exact-serve lfm3dist-ref-t-eng-cym lfm3dist-ref-t-eng-post lfm3dist-ref-t-eng-prod lfm3dist-ref-t-eng-pre lfm3dist-ref-t-eng-res ] gpu 14433 MiB, 46 % load 22.43 17.42 13.64 2026-12-06T05:13:56Z cpu busy 62% gpu processes [exac
+client rc=0
+after the requests: containers [lfm3dist-ref-t-only-post lfm3dist-ref-t-only-pre lfm3dist-ref-t-only-res lfm3dist-ref-t-eng-attn lfm3dist-ref-t-eng-head exact-serve ] gpu 14433 MiB, 0 % load 21.06 18.71 14.73 2026-12-06T05:16:34Z cpu busy 62% gpu processes [ex
+== end
+== pg-n5 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lfm3dist-ref-t-only-post lfm3dist-ref-t-only-pre lfm3dist-ref-t-only-res lfm3dist-ref-t-eng-attn lfm3dist-ref-t-eng-head ] gpu 305 MiB, 0 % load 21.06 19.37 15.28 2026-12-06T05:17:48Z cpu busy 63% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 3.9, to the end of a first request of one token 4.0 (http 200)
+before the requests: containers [exact-serve lfm3dist-ref-t-only-post lfm3dist-ref-t-only-pre lfm3dist-ref-t-only-res lfm3dist-ref-t-eng-attn lfm3dist-ref-t-eng-head ] gpu 14433 MiB, 97 % load 21.46 19.48 15.33 2026-12-06T05:17:53Z cpu busy 61% gpu processes [
+client rc=0
+after the requests: containers [exact-serve lfm3dist-ref-t-only-post lfm3dist-ref-t-only-pre lfm3dist-ref-t-only-res lfm3dist-ref-t-eng-attn lfm3dist-ref-t-eng-head ] gpu 14433 MiB, 5 % load 21.59 19.77 15.61 2026-12-06T05:18:33Z cpu busy 62% gpu processes [ex
+== end
+== pg-p1 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [] gpu 305 MiB, 0 % load 1.80 8.51 11.63 2026-12-06T04:14:47Z cpu busy 1% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+before the requests: containers [exact-serve ] gpu 14433 MiB, 100 % load 1.80 8.51 11.63 2026-12-06T04:14:50Z cpu busy 2% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14433 MiB, 0 % load 1.60 7.92 11.35 2026-12-06T04:15:16Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-p2 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [] gpu 305 MiB, 0 % load 1.47 7.79 11.29 2026-12-06T04:15:18Z cpu busy 0% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+before the requests: containers [exact-serve ] gpu 14433 MiB, 53 % load 1.43 7.67 11.23 2026-12-06T04:15:22Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14433 MiB, 0 % load 1.17 6.92 10.85 2026-12-06T04:15:58Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-sp1-default-mixed glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 2.60 7.26 10.96 2026-12-06T04:31:35Z cpu busy 0% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+before the requests: containers [exact-serve ] gpu 14441 MiB, 100 % load 3.19 7.31 10.95 2026-12-06T04:31:38Z cpu busy 1% gpu processes [exact4, 14128 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14441 MiB, 100 % load 2.77 6.82 10.67 2026-12-06T04:32:09Z cpu busy 3% gpu processes [exact4, 14128 MiB;]
+== end
+== pg-sp1-default-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 5.98 8.95 11.77 2026-12-06T04:30:21Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+before the requests: containers [exact-serve ] gpu 14441 MiB, 29 % load 5.58 8.82 11.71 2026-12-06T04:30:24Z cpu busy 4% gpu processes [exact4, 14128 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14441 MiB, 100 % load 4.56 8.38 11.50 2026-12-06T04:30:42Z cpu busy 3% gpu processes [exact4, 14128 MiB;]
+== end
+== pg-sp1-default-u1 glyd ibm-granite/granite-4.2-3b:penguin users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 3.55 7.83 11.24 2026-12-06T04:31:08Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.1, to the end of a first request of one token 2.1 (http 200)
+before the requests: containers [exact-serve ] gpu 6351 MiB, 100 % load 3.55 7.83 11.24 2026-12-06T04:31:11Z cpu busy 1% gpu processes [exact4, 6038 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 6351 MiB, 100 % load 2.82 7.39 11.02 2026-12-06T04:31:31Z cpu busy 0% gpu processes [exact4, 6038 MiB;]
+== end
+== pg-sp1-default-u4 glyd ibm-granite/granite-4.2-3b:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 4.56 8.38 11.50 2026-12-06T04:30:46Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.0, to the end of a first request of one token 2.1 (http 200)
+before the requests: containers [exact-serve ] gpu 8297 MiB, 60 % load 4.28 8.25 11.44 2026-12-06T04:30:49Z cpu busy 3% gpu processes [exact4, 7984 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 8297 MiB, 100 % load 3.77 7.95 11.29 2026-12-06T04:31:04Z cpu busy 3% gpu processes [exact4, 7984 MiB;]
+== end
+== pg-sp1-exact-mixed glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --exact-replies
+before the start: containers [] gpu 305 MiB, 0 % load 1.86 5.59 9.92 2026-12-06T04:33:28Z cpu busy 0% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+before the requests: containers [exact-serve ] gpu 14433 MiB, 100 % load 1.79 5.51 9.87 2026-12-06T04:33:31Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14433 MiB, 100 % load 1.48 5.08 9.59 2026-12-06T04:34:03Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-sp1-exact-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --exact-replies
+before the start: containers [] gpu 305 MiB, 0 % load 2.63 6.72 10.62 2026-12-06T04:32:13Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+before the requests: containers [exact-serve ] gpu 14433 MiB, 98 % load 2.63 6.72 10.62 2026-12-06T04:32:16Z cpu busy 3% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14433 MiB, 100 % load 2.46 6.41 10.44 2026-12-06T04:32:34Z cpu busy 3% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-sp1-exact-u1 glyd ibm-granite/granite-4.2-3b:penguin users=1 mode=bench --users 1 --ctx 8192 --no-draft --exact-replies
+before the start: containers [] gpu 305 MiB, 0 % load 2.25 6.04 10.20 2026-12-06T04:33:00Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.0, to the end of a first request of one token 2.1 (http 200)
+before the requests: containers [exact-serve ] gpu 6347 MiB, 47 % load 2.15 5.96 10.16 2026-12-06T04:33:03Z cpu busy 3% gpu processes [exact4, 6034 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 6347 MiB, 100 % load 2.02 5.68 9.97 2026-12-06T04:33:24Z cpu busy 0% gpu processes [exact4, 6034 MiB;]
+== end
+== pg-sp1-exact-u4 glyd ibm-granite/granite-4.2-3b:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft --exact-replies
+before the start: containers [] gpu 305 MiB, 0 % load 2.35 6.32 10.38 2026-12-06T04:32:38Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.1, to the end of a first request of one token 2.1 (http 200)
+before the requests: containers [exact-serve ] gpu 8291 MiB, 90 % load 2.32 6.25 10.34 2026-12-06T04:32:41Z cpu busy 3% gpu processes [exact4, 7978 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 8291 MiB, 100 % load 2.25 6.04 10.20 2026-12-06T04:32:57Z cpu busy 3% gpu processes [exact4, 7978 MiB;]
+== end
+== pg-sp1-main-mixed glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 3.33 9.07 11.92 2026-12-06T04:29:42Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+before the requests: containers [exact-serve ] gpu 14441 MiB, 53 % load 3.33 9.07 11.92 2026-12-06T04:29:46Z cpu busy 4% gpu processes [main, 14128 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14441 MiB, 99 % load 5.98 8.95 11.77 2026-12-06T04:30:17Z cpu busy 4% gpu processes [main, 14128 MiB;]
+== end
+== pg-sp1-main-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 3.05 10.86 12.70 2026-12-06T04:28:28Z cpu busy 0% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+before the requests: containers [exact-serve ] gpu 14441 MiB, 100 % load 2.89 10.69 12.64 2026-12-06T04:28:31Z cpu busy 0% gpu processes [main, 14128 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14441 MiB, 100 % load 2.55 10.24 12.45 2026-12-06T04:28:50Z cpu busy 4% gpu processes [main, 14128 MiB;]
+== end
+== pg-sp1-main-u1 glyd ibm-granite/granite-4.2-3b:penguin users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 2.38 9.57 12.18 2026-12-06T04:29:16Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.0, to the end of a first request of one token 2.2 (http 200)
+before the requests: containers [exact-serve ] gpu 6351 MiB, 2 % load 2.27 9.43 12.12 2026-12-06T04:29:19Z cpu busy 3% gpu processes [main, 6038 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 6351 MiB, 100 % load 2.05 8.92 11.89 2026-12-06T04:29:39Z cpu busy 4% gpu processes [main, 6038 MiB;]
+== end
+== pg-sp1-main-u4 glyd ibm-granite/granite-4.2-3b:penguin users=4 mode=bench --users 4 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 2.42 10.08 12.39 2026-12-06T04:28:53Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+before the requests: containers [exact-serve ] gpu 8297 MiB, 60 % load 2.39 9.95 12.34 2026-12-06T04:28:57Z cpu busy 5% gpu processes [main, 7984 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 8297 MiB, 100 % load 2.38 9.57 12.18 2026-12-06T04:29:12Z cpu busy 4% gpu processes [main, 7984 MiB;]
+== end
+== pg-sp2-default-mixed glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 1.79 3.34 6.39 2026-12-06T04:54:03Z cpu busy 0% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+before the requests: containers [exact-serve ] gpu 14441 MiB, 98 % load 1.73 3.30 6.36 2026-12-06T04:54:07Z cpu busy 0% gpu processes [exact4, 14128 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14441 MiB, 100 % load 1.44 3.08 6.19 2026-12-06T04:54:38Z cpu busy 6% gpu processes [exact4, 14128 MiB;]
+== end
+== pg-sp2-default-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 2.32 3.57 6.54 2026-12-06T04:53:38Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+before the requests: containers [exact-serve ] gpu 14441 MiB, 1 % load 2.22 3.52 6.51 2026-12-06T04:53:42Z cpu busy 0% gpu processes [exact4, 14128 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14441 MiB, 100 % load 1.95 3.40 6.42 2026-12-06T04:54:00Z cpu busy 0% gpu processes [exact4, 14128 MiB;]
+== end
+== pg-sp2-exact-mixed glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --exact-replies
+before the start: containers [] gpu 305 MiB, 0 % load 22.92 20.48 13.67 2026-12-06T05:09:40Z cpu busy 5% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+before the requests: containers [exact-serve ] gpu 14433 MiB, 14 % load 22.53 20.43 13.70 2026-12-06T05:09:43Z cpu busy 5% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14433 MiB, 100 % load 14.29 18.64 13.31 2026-12-06T05:10:15Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-sp2-exact-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --exact-replies
+before the start: containers [lfm3dist-ref-t-desc lfm3dist-ref-t-torch lfm3dist-ref-t-f32 lfm3dist-ref-t-eng ] gpu 305 MiB, 0 % load 33.12 19.75 12.69 2026-12-06T05:08:04Z cpu busy 76% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 4.9, to the end of a first request of one token 5.0 (http 200)
+before the requests: containers [exact-serve lfm3dist-ref-t-desc lfm3dist-ref-t-torch lfm3dist-ref-t-f32 lfm3dist-ref-t-eng ] gpu 14433 MiB, 97 % load 33.35 20.02 12.81 2026-12-06T05:08:10Z cpu busy 81% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve lfm3dist-ref-t-desc lfm3dist-ref-t-torch lfm3dist-ref-t-f32 lfm3dist-ref-t-eng ] gpu 14433 MiB, 99 % load 32.15 20.62 13.16 2026-12-06T05:08:29Z cpu busy 81% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-sp2-main-mixed glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 1.16 4.66 9.30 2026-12-06T04:34:32Z cpu busy 0% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+before the requests: containers [exact-serve ] gpu 14441 MiB, 98 % load 1.16 4.66 9.30 2026-12-06T04:34:35Z cpu busy 1% gpu processes [main, 14128 MiB;]
+client rc=0
+after the requests: containers [587f3dd6279e4924bae7dbab exact-serve ] gpu 14694 MiB, 100 % load 3.23 4.78 9.19 2026-12-06T04:35:06Z cpu busy 44% gpu processes [main, 14128 MiB;glyd_engine-5ef71950e10afdb9, 248 MiB;]
+== end
+== pg-sp2-main-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 1.36 5.00 9.54 2026-12-06T04:34:06Z cpu busy 0% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+before the requests: containers [exact-serve ] gpu 14441 MiB, 8 % load 1.36 5.00 9.54 2026-12-06T04:34:10Z cpu busy 0% gpu processes [main, 14128 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14441 MiB, 100 % load 1.26 4.74 9.35 2026-12-06T04:34:28Z cpu busy 0% gpu processes [main, 14128 MiB;]
+== end
+== pg-t1 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [] gpu 305 MiB, 0 % load 5.05 11.35 12.79 2026-12-06T04:13:15Z cpu busy 2% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+before the requests: containers [exact-serve ] gpu 14433 MiB, 92 % load 4.65 11.17 12.72 2026-12-06T04:13:18Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14433 MiB, 0 % load 3.25 10.32 12.39 2026-12-06T04:13:43Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-t2 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [] gpu 305 MiB, 0 % load 3.25 10.32 12.39 2026-12-06T04:13:46Z cpu busy 0% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+before the requests: containers [exact-serve ] gpu 14433 MiB, 100 % load 2.99 10.14 12.33 2026-12-06T04:13:49Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14433 MiB, 0 % load 2.31 9.41 12.03 2026-12-06T04:14:13Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-t3 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [] gpu 305 MiB, 0 % load 2.37 9.30 11.98 2026-12-06T04:14:16Z cpu busy 0% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.3, to the end of a first request of one token 2.3 (http 200)
+before the requests: containers [exact-serve ] gpu 14433 MiB, 99 % load 2.37 9.30 11.98 2026-12-06T04:14:19Z cpu busy 1% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve ] gpu 14433 MiB, 0 % load 1.96 8.65 11.69 2026-12-06T04:14:44Z cpu busy 0% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-w1 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lossless-test lossless-held ] gpu 305 MiB, 0 % load 8.87 7.45 10.51 2026-12-06T04:18:02Z cpu busy 35% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.6, to the end of a first request of one token 2.6 (http 200)
+before the requests: containers [exact-serve lossless-test lossless-held ] gpu 14433 MiB, 0 % load 8.87 7.45 10.51 2026-12-06T04:18:05Z cpu busy 49% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve lossless-test ] gpu 14433 MiB, 0 % load 32.57 15.60 13.04 2026-12-06T04:19:58Z cpu busy 58% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-w2 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lossless-test ] gpu 305 MiB, 0 % load 36.40 16.99 13.53 2026-12-06T04:20:07Z cpu busy 52% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.6, to the end of a first request of one token 2.6 (http 200)
+before the requests: containers [exact-serve lossless-test ] gpu 14433 MiB, 93 % load 36.40 16.99 13.53 2026-12-06T04:20:10Z cpu busy 56% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [exact-serve lossless-test ] gpu 14433 MiB, 0 % load 13.69 17.68 14.58 2026-12-06T04:23:01Z cpu busy 3% gpu processes [exact4, 14120 MiB;]
+== end
+== pg-w3 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [peaceful_einstein ] gpu 305 MiB, 0 % load 12.25 18.06 13.18 2026-12-06T05:10:23Z cpu busy 3% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.2 (http 200)
+before the requests: containers [exact-serve peaceful_einstein ] gpu 14433 MiB, 99 % load 12.25 18.06 13.18 2026-12-06T05:10:26Z cpu busy 3% gpu processes [exact4, 14120 MiB;]
+client rc=0
+after the requests: containers [lfm3dist-ref-t-eng-cym lfm3dist-ref-t-eng-post lfm3dist-ref-t-eng-prod lfm3dist-ref-t-eng-pre lfm3dist-ref-t-eng-res exact-serve ] gpu 14433 MiB, 0 % load 10.69 14.58 12.42 2026-12-06T05:12:18Z cpu busy 62% gpu processes [exact4
+== end
+== sw-default glyd ibm-granite/granite-swash-3b-a600m:penguin users=4 mode=bench --users 4 --ctx 4096 --no-draft --return-tokens-as-token-ids
+before the start: containers [lfm3dist-ref-r-desc ] gpu 305 MiB, 0 % load 17.78 23.17 20.10 2026-12-06T05:27:58Z cpu busy 14% gpu processes []
+seconds from the start of the container: to the first answer of /v1/models 18.9, to the end of a first request of one token 18.9 (http 200)
+before the requests: containers [exact-serve lfm3dist-ref-r-desc ] gpu 5087 MiB, 0 % load 14.10 21.98 19.78 2026-12-06T05:28:18Z cpu busy 14% gpu processes [exact4, 4774 MiB;]
+client rc=0
+after the requests: containers [exact-serve lfm3dist-ref-r-desc ] gpu 5087 MiB, 0 % load 14.10 21.98 19.78 2026-12-06T05:28:20Z cpu busy 14% gpu processes [exact4, 4774 MiB;]
+== end
+== sw-refused glyd ibm-granite/granite-swash-3b-a600m:penguin users=4 mode=bench --users 4 --ctx 4096 --no-draft --return-tokens-as-token-ids --exact-replies
+before the start: containers [lfm3dist-ref-x-eng lfm3dist-ref-x-eng.cu lfm3dist-ref-x-torch lfm3dist-ref-x-f32 ] gpu 305 MiB, 0 % load 20.86 24.09 20.31 2026-12-06T05:27:35Z cpu busy 52% gpu processes []
+the server did not come up
+== end
+# runs that ended while a CI GPU job was in progress on the machine
+pg-sp2-main-mixed: a CI GPU job was in progress when this run ended 2026-12-06T04:35:09Z
+pg-sp2-default-mixed: a CI GPU job was in progress when this run ended 2026-12-06T04:54:40Z

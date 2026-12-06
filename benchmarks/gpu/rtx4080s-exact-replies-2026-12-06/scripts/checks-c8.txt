@@ -1,0 +1,6 @@
+$E kindcheck
+$E logitscheck --fixtures glyd-engine/tests/logits
+$E usercheck dense --users 4
+$E usercheck gemma4 --users 4
+$E roundcheck dense
+$E keepcheck dense

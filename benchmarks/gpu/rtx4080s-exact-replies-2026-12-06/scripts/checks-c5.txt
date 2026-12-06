@@ -1,0 +1,4 @@
+GLYD_ENGINE_PAGES=24 $E usercheck dense --exact --users 8
+$E roundcheck dense --exact --dir $D --level penguin --users 64 --chunk 1024 --ctx 4096
+$E usercheck dense --exact --dir $D --level penguin --users 16 --tokens 32 --ctx 4096 --chunk 512
+$E usercheck dense --exact --dir $D --level penguin --users 40 --tokens 16 --ctx 2048 --chunk 512

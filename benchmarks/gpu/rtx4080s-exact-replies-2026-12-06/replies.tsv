@@ -1,0 +1,280 @@
+# Granite 4.2 3B at penguin, --exact-replies: every ask of every new server against the same request alone on a new server (a1; the next turns: a2).
+# t1 to t3: 16 at once. p1, p2: a request every 20 and 150 ms. m1: 8 arrive once the other 8 have their first token. a3: alone, a second server.
+# w1, w2, w3: a group asked three times on one server (at once, at once, alone; alone, alone, at once). n1 to n5: a first turn, then its next turn on the same server.
+file	way	group	draw	turn	replies	tokens the same	every listed log-probability the same	steps	first step that differs	prompt tokens found in the cache
+pg-t1-0-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+pg-t1-1-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+pg-t1-2-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+pg-t1-3-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+pg-t1-4-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-t1-5-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-t1-6-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-t1-7-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-t2-0-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+pg-t2-1-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+pg-t2-2-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+pg-t2-3-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+pg-t2-4-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-t2-5-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-t2-6-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-t2-7-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-t3-0-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+pg-t3-1-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+pg-t3-2-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+pg-t3-3-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+pg-t3-4-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-t3-5-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-t3-6-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-t3-7-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-p1-0-spread-0-g-1	spread	0	greedy	1	16	16	16	1024	-	0
+pg-p1-1-spread-1-g-1	spread	1	greedy	1	16	16	16	1024	-	0
+pg-p1-2-spread-2-g-1	spread	2	greedy	1	16	16	16	1024	-	0
+pg-p1-3-spread-3-g-1	spread	3	greedy	1	16	16	16	1024	-	0
+pg-p1-4-spread-0-s-1	spread	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-p1-5-spread-1-s-1	spread	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-p1-6-spread-2-s-1	spread	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-p1-7-spread-3-s-1	spread	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-p2-0-spread-0-g-1	spread	0	greedy	1	16	16	16	1024	-	0
+pg-p2-1-spread-1-g-1	spread	1	greedy	1	16	16	16	1024	-	0
+pg-p2-2-spread-2-g-1	spread	2	greedy	1	16	16	16	1024	-	0
+pg-p2-3-spread-3-g-1	spread	3	greedy	1	16	16	16	1024	-	0
+pg-p2-4-spread-0-s-1	spread	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-p2-5-spread-1-s-1	spread	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-p2-6-spread-2-s-1	spread	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-p2-7-spread-3-s-1	spread	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-m1-0-mixed-0-g-1	mixed	0	greedy	1	16	16	16	1024	-	0
+pg-m1-1-mixed-1-g-1	mixed	1	greedy	1	16	16	16	1024	-	0
+pg-m1-2-mixed-2-g-1	mixed	2	greedy	1	16	16	16	1024	-	0
+pg-m1-3-mixed-3-g-1	mixed	3	greedy	1	16	16	16	1024	-	0
+pg-m1-4-mixed-0-s-1	mixed	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-m1-5-mixed-1-s-1	mixed	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-m1-6-mixed-2-s-1	mixed	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-m1-7-mixed-3-s-1	mixed	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-a3-0-alone-0-g-1	alone	0	greedy	1	16	16	16	1024	-	0
+pg-a3-1-alone-1-g-1	alone	1	greedy	1	16	16	16	1024	-	0
+pg-a3-2-alone-2-g-1	alone	2	greedy	1	16	16	16	1024	-	0
+pg-a3-3-alone-3-g-1	alone	3	greedy	1	16	16	16	1024	-	0
+pg-a3-4-alone-0-s-1	alone	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-a3-5-alone-1-s-1	alone	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-a3-6-alone-2-s-1	alone	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-a3-7-alone-3-s-1	alone	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-0-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+pg-w1-10-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+pg-w1-11-alone-3-g-1	alone	3	greedy	1	16	16	16	1024	-	0
+pg-w1-12-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-13-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-14-alone-0-s-1	alone	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-15-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-16-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-17-alone-1-s-1	alone	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-18-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-19-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-1-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+pg-w1-20-alone-2-s-1	alone	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-21-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-22-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-23-alone-3-s-1	alone	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-w1-2-alone-0-g-1	alone	0	greedy	1	16	16	16	1024	-	0
+pg-w1-3-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+pg-w1-4-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+pg-w1-5-alone-1-g-1	alone	1	greedy	1	16	16	16	1024	-	0
+pg-w1-6-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+pg-w1-7-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+pg-w1-8-alone-2-g-1	alone	2	greedy	1	16	16	16	1024	-	0
+pg-w1-9-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+pg-w2-0-alone-0-g-1	alone	0	greedy	1	16	16	16	1024	-	0
+pg-w2-10-alone-3-g-1	alone	3	greedy	1	16	16	16	1024	-	0
+pg-w2-11-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+pg-w2-12-alone-0-s-1	alone	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-13-alone-0-s-1	alone	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-14-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-15-alone-1-s-1	alone	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-16-alone-1-s-1	alone	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-17-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-18-alone-2-s-1	alone	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-19-alone-2-s-1	alone	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-1-alone-0-g-1	alone	0	greedy	1	16	16	16	1024	-	0
+pg-w2-20-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-21-alone-3-s-1	alone	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-22-alone-3-s-1	alone	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-23-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-w2-2-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+pg-w2-3-alone-1-g-1	alone	1	greedy	1	16	16	16	1024	-	0
+pg-w2-4-alone-1-g-1	alone	1	greedy	1	16	16	16	1024	-	0
+pg-w2-5-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+pg-w2-6-alone-2-g-1	alone	2	greedy	1	16	16	16	1024	-	0
+pg-w2-7-alone-2-g-1	alone	2	greedy	1	16	16	16	1024	-	0
+pg-w2-8-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+pg-w2-9-alone-3-g-1	alone	3	greedy	1	16	16	16	1024	-	0
+pg-w3-0-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+pg-w3-10-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	22452
+pg-w3-11-alone-3-g-1	alone	3	greedy	1	16	16	16	1024	-	22452
+pg-w3-12-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	22352
+pg-w3-13-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	22452
+pg-w3-14-alone-0-s-1	alone	0	seed, 0.8	1	16	16	16	1024	-	22452
+pg-w3-15-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	22352
+pg-w3-16-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	22452
+pg-w3-17-alone-1-s-1	alone	1	seed, 0.8	1	16	16	16	1024	-	22452
+pg-w3-18-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	22352
+pg-w3-19-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	22452
+pg-w3-1-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	22452
+pg-w3-20-alone-2-s-1	alone	2	seed, 0.8	1	16	16	16	1024	-	22452
+pg-w3-21-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	22352
+pg-w3-22-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	22452
+pg-w3-23-alone-3-s-1	alone	3	seed, 0.8	1	16	16	16	1024	-	22452
+pg-w3-2-alone-0-g-1	alone	0	greedy	1	16	16	16	1024	-	22452
+pg-w3-3-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+pg-w3-4-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	22452
+pg-w3-5-alone-1-g-1	alone	1	greedy	1	16	16	16	1024	-	22452
+pg-w3-6-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+pg-w3-7-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	22452
+pg-w3-8-alone-2-g-1	alone	2	greedy	1	16	16	16	1024	-	22452
+pg-w3-9-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+pg-n1-0-alone-0-g-1	alone	0	greedy	1	16	16	16	1024	-	0
+pg-n1-10-alone-1-s-1	alone	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-n1-11-alone-1-s-2	alone	1	seed, 0.8	2	16	16	16	1024	-	0
+pg-n1-12-alone-2-s-1	alone	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-n1-13-alone-2-s-2	alone	2	seed, 0.8	2	16	16	16	1024	-	0
+pg-n1-14-alone-3-s-1	alone	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-n1-15-alone-3-s-2	alone	3	seed, 0.8	2	16	16	16	1024	-	0
+pg-n1-1-alone-0-g-2	alone	0	greedy	2	16	16	16	1024	-	0
+pg-n1-2-alone-1-g-1	alone	1	greedy	1	16	16	16	1024	-	0
+pg-n1-3-alone-1-g-2	alone	1	greedy	2	16	16	16	1024	-	0
+pg-n1-4-alone-2-g-1	alone	2	greedy	1	16	16	16	1024	-	0
+pg-n1-5-alone-2-g-2	alone	2	greedy	2	16	16	16	1024	-	0
+pg-n1-6-alone-3-g-1	alone	3	greedy	1	16	16	16	1024	-	0
+pg-n1-7-alone-3-g-2	alone	3	greedy	2	16	16	16	1024	-	0
+pg-n1-8-alone-0-s-1	alone	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-n1-9-alone-0-s-2	alone	0	seed, 0.8	2	16	16	16	1024	-	0
+pg-n2-0-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+pg-n2-10-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-n2-11-together-1-s-2	together	1	seed, 0.8	2	16	16	16	1024	-	0
+pg-n2-12-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-n2-13-together-2-s-2	together	2	seed, 0.8	2	16	16	16	1024	-	0
+pg-n2-14-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-n2-15-together-3-s-2	together	3	seed, 0.8	2	16	16	16	1024	-	0
+pg-n2-1-together-0-g-2	together	0	greedy	2	16	16	16	1024	-	0
+pg-n2-2-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+pg-n2-3-together-1-g-2	together	1	greedy	2	16	16	16	1024	-	0
+pg-n2-4-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+pg-n2-5-together-2-g-2	together	2	greedy	2	16	16	16	1024	-	0
+pg-n2-6-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+pg-n2-7-together-3-g-2	together	3	greedy	2	16	16	16	1024	-	0
+pg-n2-8-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-n2-9-together-0-s-2	together	0	seed, 0.8	2	16	16	16	1024	-	0
+pg-n3-0-alone-0-g-1	alone	0	greedy	1	16	16	16	1024	-	0
+pg-n3-10-alone-1-s-1	alone	1	seed, 0.8	1	16	16	16	1024	-	0
+pg-n3-11-mixed-1-s-2	mixed	1	seed, 0.8	2	16	16	16	1024	-	0
+pg-n3-12-alone-2-s-1	alone	2	seed, 0.8	1	16	16	16	1024	-	0
+pg-n3-13-mixed-2-s-2	mixed	2	seed, 0.8	2	16	16	16	1024	-	0
+pg-n3-14-alone-3-s-1	alone	3	seed, 0.8	1	16	16	16	1024	-	0
+pg-n3-15-mixed-3-s-2	mixed	3	seed, 0.8	2	16	16	16	1024	-	0
+pg-n3-1-mixed-0-g-2	mixed	0	greedy	2	16	16	16	1024	-	0
+pg-n3-2-alone-1-g-1	alone	1	greedy	1	16	16	16	1024	-	0
+pg-n3-3-mixed-1-g-2	mixed	1	greedy	2	16	16	16	1024	-	0
+pg-n3-4-alone-2-g-1	alone	2	greedy	1	16	16	16	1024	-	0
+pg-n3-5-mixed-2-g-2	mixed	2	greedy	2	16	16	16	1024	-	0
+pg-n3-6-alone-3-g-1	alone	3	greedy	1	16	16	16	1024	-	0
+pg-n3-7-mixed-3-g-2	mixed	3	greedy	2	16	16	16	1024	-	0
+pg-n3-8-alone-0-s-1	alone	0	seed, 0.8	1	16	16	16	1024	-	0
+pg-n3-9-mixed-0-s-2	mixed	0	seed, 0.8	2	16	16	16	1024	-	0
+pg-n4-0-alone-0-g-1	alone	0	greedy	1	16	16	16	1024	-	0
+pg-n4-10-alone-1-s-1	alone	1	seed, 0.8	1	16	16	16	1024	-	22352
+pg-n4-11-alone-1-s-2	alone	1	seed, 0.8	2	16	16	16	1024	-	22520
+pg-n4-12-alone-2-s-1	alone	2	seed, 0.8	1	16	16	16	1024	-	22352
+pg-n4-13-alone-2-s-2	alone	2	seed, 0.8	2	16	16	16	1024	-	22470
+pg-n4-14-alone-3-s-1	alone	3	seed, 0.8	1	16	16	16	1024	-	22352
+pg-n4-15-alone-3-s-2	alone	3	seed, 0.8	2	16	16	16	1024	-	22480
+pg-n4-1-alone-0-g-2	alone	0	greedy	2	16	16	16	1024	-	22466
+pg-n4-2-alone-1-g-1	alone	1	greedy	1	16	16	16	1024	-	0
+pg-n4-3-alone-1-g-2	alone	1	greedy	2	16	16	16	1024	-	22466
+pg-n4-4-alone-2-g-1	alone	2	greedy	1	16	16	16	1024	-	0
+pg-n4-5-alone-2-g-2	alone	2	greedy	2	16	16	16	1024	-	22466
+pg-n4-6-alone-3-g-1	alone	3	greedy	1	16	16	16	1024	-	0
+pg-n4-7-alone-3-g-2	alone	3	greedy	2	16	16	16	1024	-	22466
+pg-n4-8-alone-0-s-1	alone	0	seed, 0.8	1	16	16	16	1024	-	22352
+pg-n4-9-alone-0-s-2	alone	0	seed, 0.8	2	16	16	16	1024	-	22574
+pg-n5-0-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+pg-n5-10-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	22352
+pg-n5-11-together-1-s-2	together	1	seed, 0.8	2	16	16	16	1024	-	22516
+pg-n5-12-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	22352
+pg-n5-13-together-2-s-2	together	2	seed, 0.8	2	16	16	16	1024	-	22462
+pg-n5-14-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	22352
+pg-n5-15-together-3-s-2	together	3	seed, 0.8	2	16	16	16	1024	-	22480
+pg-n5-1-together-0-g-2	together	0	greedy	2	16	16	16	1024	-	22466
+pg-n5-2-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+pg-n5-3-together-1-g-2	together	1	greedy	2	16	16	16	1024	-	22466
+pg-n5-4-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+pg-n5-5-together-2-g-2	together	2	greedy	2	16	16	16	1024	-	22466
+pg-n5-6-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+pg-n5-7-together-3-g-2	together	3	greedy	2	16	16	16	1024	-	22466
+pg-n5-8-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	22352
+pg-n5-9-together-0-s-2	together	0	seed, 0.8	2	16	16	16	1024	-	22574
+# all: 3328 replies, 3328 with the reference's tokens, 3328 with every listed log-probability the reference's
+# the same release at kestrel (a lossy level, packed on the machine): against its own references (kg-a1, kg-a2)
+file	way	group	draw	turn	replies	tokens the same	every listed log-probability the same	steps	first step that differs	prompt tokens found in the cache
+kg-t1-0-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+kg-t1-1-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+kg-t1-2-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+kg-t1-3-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+kg-t1-4-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	0
+kg-t1-5-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	0
+kg-t1-6-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	0
+kg-t1-7-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	0
+kg-p1-0-spread-0-g-1	spread	0	greedy	1	16	16	16	1024	-	0
+kg-p1-1-spread-1-g-1	spread	1	greedy	1	16	16	16	1024	-	0
+kg-p1-2-spread-2-g-1	spread	2	greedy	1	16	16	16	1024	-	0
+kg-p1-3-spread-3-g-1	spread	3	greedy	1	16	16	16	1024	-	0
+kg-p1-4-spread-0-s-1	spread	0	seed, 0.8	1	16	16	16	1024	-	0
+kg-p1-5-spread-1-s-1	spread	1	seed, 0.8	1	16	16	16	1024	-	0
+kg-p1-6-spread-2-s-1	spread	2	seed, 0.8	1	16	16	16	1024	-	0
+kg-p1-7-spread-3-s-1	spread	3	seed, 0.8	1	16	16	16	1024	-	0
+kg-m1-0-mixed-0-g-1	mixed	0	greedy	1	16	16	16	1024	-	0
+kg-m1-1-mixed-1-g-1	mixed	1	greedy	1	16	16	16	1024	-	0
+kg-m1-2-mixed-2-g-1	mixed	2	greedy	1	16	16	16	1024	-	0
+kg-m1-3-mixed-3-g-1	mixed	3	greedy	1	16	16	16	1024	-	0
+kg-m1-4-mixed-0-s-1	mixed	0	seed, 0.8	1	16	16	16	1024	-	0
+kg-m1-5-mixed-1-s-1	mixed	1	seed, 0.8	1	16	16	16	1024	-	0
+kg-m1-6-mixed-2-s-1	mixed	2	seed, 0.8	1	16	16	16	1024	-	0
+kg-m1-7-mixed-3-s-1	mixed	3	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-0-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+kg-w1-10-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+kg-w1-11-alone-3-g-1	alone	3	greedy	1	16	16	16	1024	-	0
+kg-w1-12-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-13-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-14-alone-0-s-1	alone	0	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-15-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-16-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-17-alone-1-s-1	alone	1	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-18-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-19-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-1-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+kg-w1-20-alone-2-s-1	alone	2	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-21-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-22-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-23-alone-3-s-1	alone	3	seed, 0.8	1	16	16	16	1024	-	0
+kg-w1-2-alone-0-g-1	alone	0	greedy	1	16	16	16	1024	-	0
+kg-w1-3-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+kg-w1-4-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+kg-w1-5-alone-1-g-1	alone	1	greedy	1	16	16	16	1024	-	0
+kg-w1-6-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+kg-w1-7-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+kg-w1-8-alone-2-g-1	alone	2	greedy	1	16	16	16	1024	-	0
+kg-w1-9-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+kg-n2-0-together-0-g-1	together	0	greedy	1	16	16	16	1024	-	0
+kg-n2-10-together-1-s-1	together	1	seed, 0.8	1	16	16	16	1024	-	0
+kg-n2-11-together-1-s-2	together	1	seed, 0.8	2	16	16	16	1024	-	0
+kg-n2-12-together-2-s-1	together	2	seed, 0.8	1	16	16	16	1024	-	0
+kg-n2-13-together-2-s-2	together	2	seed, 0.8	2	16	16	16	1024	-	0
+kg-n2-14-together-3-s-1	together	3	seed, 0.8	1	16	16	16	1024	-	0
+kg-n2-15-together-3-s-2	together	3	seed, 0.8	2	16	16	16	1024	-	0
+kg-n2-1-together-0-g-2	together	0	greedy	2	16	16	16	1024	-	0
+kg-n2-2-together-1-g-1	together	1	greedy	1	16	16	16	1024	-	0
+kg-n2-3-together-1-g-2	together	1	greedy	2	16	16	16	1024	-	0
+kg-n2-4-together-2-g-1	together	2	greedy	1	16	16	16	1024	-	0
+kg-n2-5-together-2-g-2	together	2	greedy	2	16	16	16	1024	-	0
+kg-n2-6-together-3-g-1	together	3	greedy	1	16	16	16	1024	-	0
+kg-n2-7-together-3-g-2	together	3	greedy	2	16	16	16	1024	-	0
+kg-n2-8-together-0-s-1	together	0	seed, 0.8	1	16	16	16	1024	-	0
+kg-n2-9-together-0-s-2	together	0	seed, 0.8	2	16	16	16	1024	-	0
+# all: 1024 replies, 1024 with the reference's tokens, 1024 with every listed log-probability the reference's

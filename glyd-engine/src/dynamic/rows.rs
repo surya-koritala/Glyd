@@ -580,6 +580,201 @@ thread_local! {
     pub(crate) static BATCH_PREFILL_ASKED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether this process serves exact replies (`--exact-replies`, `set_exact`): a request's reply is the same bits whether it runs alone, beside other requests or goes on
+/// from what the cache kept, with batching and the kept prompts left on. What holds it, each read from here:
+///   - a row's products are computed by what the row is, never by the pass's rows (`Dyn::lin`): a row that decodes in launches of at most `EXACT_ROWS` rows of the step
+///     product, a prompt's row in tiles of the prompt kernel (`fold::TILE` rows a launch, whose plan no row count changes);
+///   - a prompt's rows take the attention's prompt kernel whatever the chunk's length, a row that decodes the decode kernel (`Dyn::attn_read`);
+///   - a pass runs eager or as a graph of its rows that decode, never in pieces captured for another pass's split of rows;
+///   - the scheduler keeps, names and shares a sequence's prompt alone, never the keys and values of a token it wrote in a decode step (`Sched::exact`).
+///
+/// A description the mode does not hold for is refused at the start, in words (`Dyn::exact_refusal`).
+pub(crate) fn exact() -> bool {
+    EXACT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static EXACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--exact-replies` for this process, said before a model is loaded (`exact`).
+pub fn set_exact(on: bool) {
+    EXACT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The refusal of a matrix sliced across GPUs where replies are exact.
+pub(super) const EXACT_ONE_GPU: &str = "exact replies: a model on one GPU (a product sliced across GPUs is not held to the bit)";
+
+/// What `--exact-replies` is refused with: the model's name is the caller's to say, `why` what of it the mode does not hold.
+pub(crate) fn exact_refused(why: &str) -> String {
+    format!("exact replies (--exact-replies) are not held for this model: {why}. Without the flag it is served as before; GLYD_ENGINE_BATCH_PREFILL=0 holds every reply to the reply alone another way, with prompts one a pass and nothing kept (docs/serve-api.md)")
+}
+
+impl Dyn {
+    /// Why this model's replies cannot be held exact (`exact`), in words; None where they are. Held: a model whole on one GPU with no draft model, whose layers are
+    /// products of packed matrices, norms, activations and sums that act on each row alone and dense attention that reads every key (no window, no picked or
+    /// masked keys), its keys and values in bf16 pages. Everything else is refused until it is shown to hold: experts (a product over the experts groups the pass's
+    /// rows by expert), recurrent layers, latent and compressed attention, sliding windows, matrices held as released in FP8 or dense, layers in the computer's
+    /// memory, 12-bit pages (a step they cannot store is taken back and run again another way).
+    pub(crate) fn exact_refusal(&self) -> Option<String> {
+        let d = &self.big.d;
+        if self.draft.is_some() {
+            return Some("it runs with a draft model, whose rounds verify several tokens in one pass (--no-draft serves it without)".into());
+        }
+        if !self.stage.first || !self.stage.last || super::tp::comm().is_some() {
+            return Some("it is spread over more than one GPU".into());
+        }
+        if !self.big.moe.is_empty() || d.layers.iter().flatten().any(|op| matches!(op, Op::Moe(_) | Op::MoeEarly { .. })) {
+            return Some("it has experts, whose products group a pass's rows by expert".into());
+        }
+        if self.big.ram.is_some() {
+            return Some("some of its layers are kept in the computer's memory".into());
+        }
+        if self.lossless.is_some() {
+            return Some("its keys and values are in 12-bit pages (GLYD_KV=lossless)".into());
+        }
+        if self.vis.is_some() {
+            return Some("it reads images".into());
+        }
+        if !self.states.is_empty() {
+            return Some("it has recurrent layers".into());
+        }
+        let packed = |w: usize| matches!(self.big.mats.get(w), Some(super::Mat::Packed(p)) if p.tp_rows == 0);
+        for op in std::iter::once(&d.first).chain(d.layers.iter().flatten()) {
+            let ok = match op {
+                Op::Linear { w, .. } => packed(*w),
+                Op::Attn(a) => !a.picked && a.kept.is_none() && a.prompt_kept.is_none() && a.dash.is_none() && a.window == 0 && !a.warp_only(),
+                Op::EmbedNorm { .. }
+                | Op::AddNorm { .. }
+                | Op::GeluMul { .. }
+                | Op::Norm { .. }
+                | Op::RmsNorm { .. }
+                | Op::LayerNorm { .. }
+                | Op::NormAdd { .. }
+                | Op::GateUpSilu { .. }
+                | Op::GatedAct { .. }
+                | Op::Add { .. }
+                | Op::Nop => true,
+                _ => false,
+            };
+            if !ok {
+                return Some(format!("one of its layers' operations is not among those held to the bit ({})", op_name(op)));
+            }
+        }
+        if !packed(d.lm) || d.post.is_some_and(|w| !packed(w)) {
+            return Some("its head's matrix is not a packed one".into());
+        }
+        if d.rings.iter().any(|r| r.window != 0 && r.window != usize::MAX || !r.values || r.ratio > 1) {
+            return Some("one of its attention layers keeps a window, keys alone or compressed entries".into());
+        }
+        None
+    }
+
+    /// Exact replies, at the start of a server and once: this GPU's kernels held to what the mode rests on, on this model, with `k` sequences made ready
+    /// (`serve_rows`). The mode's kernels were measured on one GPU class (benchmarks/gpu/rtx4080s-exact-replies-2026-12-06); on any GPU a kernel that gave a row
+    /// other bits by the rows launched with it would break the promise unseen, so a few passes are compared here, bit for bit, and a difference refuses the mode in
+    /// words. A prompt of 40 tokens whole, in chunks of 17 and 23, and its last token again from the kept prompt; the step after it alone, with another
+    /// sequence's row (16 more where the step holds 17), and with another sequence's prompt chunk of up to 200 rows in the pass. About a dozen passes; every slot is
+    /// left empty.
+    pub(super) fn exact_self_check(&mut self, k: usize) -> Result<()> {
+        let (vocab, chunk, window) = (self.big.d.vocab as u32, self.chunk, ModelStep::window(self));
+        if window < 64 || chunk < 2 {
+            return Ok(());
+        }
+        let toks = |n: usize, seed: u32| -> Vec<u32> { (0..n as u32).map(|i| (3 + i * 7919 + seed * 104_729) % vocab).collect() };
+        let (p, next) = (toks(40, 1), toks(1, 2)[0]);
+        let room = |e: &mut Dyn, slot: i32, upto: usize| -> Result<()> {
+            match ModelStep::grow(e, slot, upto)? {
+                true => Ok(()),
+                false => err(format!("exact replies: no room for the start's check of {upto} tokens in sequence {slot}")),
+            }
+        };
+        // (the prompt in slot 0 in chunks of `by`, its logits after its last token)
+        let fill = |e: &mut Dyn, slot: i32, from: usize, t: &[u32], by: usize| -> Result<Vec<f32>> {
+            let n = t.len().div_ceil(by);
+            for (i, part) in t.chunks(by).enumerate() {
+                room(e, slot, from + i * by + part.len() + 1)?;
+                ModelStep::prefill(e, &[slot], from + i * by, part, i + 1 == n)?;
+            }
+            ModelStep::logits(e, 0)
+        };
+        let step = |e: &mut Dyn, others: &[(i32, usize, u32)], chunk_of: Option<(i32, &[u32])>| -> Result<Vec<f32>> {
+            room(e, 0, p.len() + 2)?;
+            let slots: Vec<[i32; 1]> = others.iter().map(|o| [o.0]).collect();
+            let mut rows = vec![Row::new(next, p.len(), &[0])];
+            for (o, sl) in others.iter().zip(&slots) {
+                room(e, o.0, o.1 + 2)?;
+                rows.push(Row::new(o.2, o.1, sl));
+            }
+            match chunk_of {
+                Some((slot, t)) => {
+                    room(e, slot, t.len() + 1)?;
+                    ModelStep::round(e, &rows, &[PrefillJob { pages: &[slot], start: 0, tokens: t, last: false }])?;
+                }
+                None => {
+                    ModelStep::decode(e, &rows)?;
+                }
+            }
+            ModelStep::logits(e, 0)
+        };
+        let same = |what: &str, a: &[f32], b: &[f32]| -> Result<()> {
+            let d = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count() + a.len().abs_diff(b.len());
+            match d {
+                0 => Ok(()),
+                d => err(exact_refused(&format!(
+                    "on this GPU its kernels did not give the same bits at the start's check ({what}: {d} of {} logits differ), so the mode's promise would not hold here",
+                    a.len()
+                ))),
+            }
+        };
+        let whole = fill(self, 0, 0, &p, chunk.min(p.len()))?;
+        let alone = step(self, &[], None)?;
+        ModelStep::release(self, &[0])?;
+        if chunk >= 23 {
+            same("a prompt in chunks of 17 and 23 tokens against the prompt whole", &whole, &fill(self, 0, 0, &p, 17.min(chunk))?)?;
+            ModelStep::release(self, &[0])?;
+        }
+        fill(self, 0, 0, &p, chunk.min(p.len()))?;
+        if ModelStep::resume(self, 0, p.len() - 1)? == p.len() - 1 {
+            same("a prompt's last token run again from the kept prompt", &whole, &fill(self, 0, p.len() - 1, &p[p.len() - 1..], 1)?)?;
+        }
+        ModelStep::release(self, &[0])?;
+        // (the step beside other sequences' rows: one, and 16 where the step holds them)
+        for n in [1usize, 16].into_iter().filter(|&n| n < k) {
+            fill(self, 0, 0, &p, chunk.min(p.len()))?;
+            let mut others = Vec::new();
+            for j in 1..=n {
+                let q = toks(5 + j % 3, 10 + j as u32);
+                room(self, j as i32, q.len() + 1)?;
+                ModelStep::prefill(self, &[j as i32], 0, &q, false)?;
+                others.push((j as i32, q.len(), toks(1, 40 + j as u32)[0]));
+            }
+            same(&format!("a row that decodes beside {n} other sequences' rows against the row alone"), &alone, &step(self, &others, None)?)?;
+            ModelStep::release(self, &(0..=n as i32).collect::<Vec<_>>())?;
+        }
+        // (the step in a pass with another sequence's prompt chunk)
+        let beside = 200.min(chunk.saturating_sub(1)).min(window.saturating_sub(2));
+        let one_step = ModelStep::one_step(self);
+        if k >= 2 && beside >= 1 && one_step {
+            fill(self, 0, 0, &p, chunk.min(p.len()))?;
+            same(
+                &format!("a row that decodes in a pass with a prompt's chunk of {beside} against the row alone"),
+                &alone,
+                &step(self, &[], Some((1, &toks(beside, 3))))?,
+            )?;
+            ModelStep::release(self, &[0, 1])?;
+        }
+        Ok(())
+    }
+
+    /// Exact replies: the packed matrices of the layers and the head whose prompt rows take the prompt kernel's tile, and those whose prompt rows take the step
+    /// product as its rows that decode do (`Dyn::lin_exact`: a matrix's own matter, `fold::tile_takes`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn exact_forms(&self) -> (usize, usize) {
+        let d = &self.big.d;
+        let packs = (0..self.big.mats.len()).filter(|&k| k != d.embed).filter_map(|k| self.big.mats[k].packed_opt());
+        packs.fold((0, 0), |(t, s), p| if crate::fold::tile_takes(&p.pack) { (t + 1, s) } else { (t, s + 1) })
+    }
+}
+
 /// Whether this process's engines that no plan sized take their pools (and an expert cache its places: src/dynamic/qwen4x.rs) from the GPU's free memory: a
 /// development check's, which says so (`size_by_free_memory`). Every product path (`run`, `serve`, `fit`, Ibis's `qwenserve`) loads by its plan
 /// (`Dyn::take_plan`, `split::open_plan`); an engine no plan sized is refused in words where none says so.
@@ -1271,11 +1466,13 @@ impl Dyn {
         unsafe { self.embed(tokens)? };
         self.stage_images(&[(slot, 0, self.n, n)])?;
         // SAFETY: as above.
-        unsafe {
-            self.pieces_pass(n, (pp, pp), last as usize)?;
+        self.dec.set(0);
+        let r = unsafe {
             // (a draft's part of the chunk, as `prefill` hands it: a draft model's first input, a draft head's rows)
-            self.draft_after_chunk(self.n, tokens, last)?;
-        }
+            self.pieces_pass(n, (pp, pp), last as usize).and_then(|_| self.draft_after_chunk(self.n, tokens, last))
+        };
+        self.dec.set(usize::MAX);
+        r?;
         self.n += n;
         self.prof_pass(0, n)?;
         if last {
@@ -1286,7 +1483,10 @@ impl Dyn {
     }
 
     /// One pass over the rows of several sequences: each `(slot, tokens, last)` at the sequence's place; a sample after the last row of each that is `last`, in order.
-    fn pass(&mut self, jobs: &[(usize, &[u32], bool)]) -> Result<Vec<Option<Sample>>> {
+    ///
+    /// `decoding`: the leading jobs that are rows that decode (a token each, sampled), the rest prompts' chunks. Exact replies take each row by it (`Dyn::dec`): a
+    /// prompt's chunk of one token is a prompt's row, not a step's.
+    fn pass(&mut self, jobs: &[(usize, &[u32], bool)], decoding: usize) -> Result<Vec<Option<Sample>>> {
         let n: usize = jobs.iter().map(|j| j.1.len()).sum();
         let asked = jobs.iter().filter(|j| j.2).count();
         if n > self.chunk || asked > self.head_room() {
@@ -1312,8 +1512,9 @@ impl Dyn {
         // (the leading rows that decode, a token of a sequence each: their attention one launch, or one call of the library's decode, a layer, each row through its own table
         // (`RowTabs`); a step of nothing else, padded to a graph's rows, that graph's replay (`rows_bucket`): its padding rows at position -1, which write and read no key)
         let room = self.paged.as_ref().and_then(|pg| pg.rows.as_ref()).map_or(0, |rt| rt.rows);
-        let lead = jobs.iter().take_while(|j| j.1.len() == 1).count().min(room);
-        let decode = lead == jobs.len() && asked == lead;
+        let exact = exact();
+        let lead = if exact { decoding.min(room) } else { jobs.iter().take_while(|j| j.1.len() == 1).count().min(room) };
+        let decode = if exact { decoding == jobs.len() && lead == decoding } else { lead == jobs.len() && asked == lead };
         let graph = if decode { self.rows_bucket(n) } else { None };
         // (a step of rows that decode alone, several, that runs eager: counted, for the checks that hold such steps to their graphs)
         if decode && n > 1 && graph.is_none() {
@@ -1353,6 +1554,7 @@ impl Dyn {
         let pieces = !whole || jobs.iter().any(|j| j.1.len() > 1 || !j.2);
         // (a step of rows that decode and nothing else: the expert cache's plan on the GPU takes its calls of up to `devplan::DEV_STEP_ROWS` rows, eager as in its graph)
         self.step_rows(decode);
+        self.dec.set(if graph.is_some() { usize::MAX } else { decoding });
         // SAFETY: live buffers of the engine and of each sequence, the pass's rows within a chunk's (a graph's padded rows within the head's).
         let r = unsafe { self.embed(&tokens) }.and_then(|_| self.stage_images(&spans)).and_then(|_| unsafe {
             match graph {
@@ -1362,6 +1564,7 @@ impl Dyn {
             }
         });
         self.step_rows(false);
+        self.dec.set(usize::MAX);
         self.parts.clear();
         self.head_rows.clear();
         self.lead.set(0);
@@ -1521,6 +1724,10 @@ impl Dyn {
     /// Ready to be a scheduler's step for up to `users` sequences: the head's room for a row each, and as many more sequences as the GPU's free memory holds (the first is this one's). None where this
     /// engine runs one sequence only (a draft model, a stage of a split model, a description `add_seqs` refuses).
     pub fn serve_rows(&mut self, users: usize) -> Result<Option<usize>> {
+        // (exact replies: a model they are not held for is refused here, before it takes a request)
+        if let Some(why) = self.exact_refusal().filter(|_| exact()) {
+            return err(exact_refused(&why));
+        }
         // (the pools are made on this engine's GPU, whatever looked at another one on this thread since the load)
         self.dev.make_current()?;
         if self.draft.is_some() && self.stage.first && self.stage.last {
@@ -1798,6 +2005,7 @@ impl Dyn {
         // (not a model whose attention's window keeps the prompt: its masks are made of what the host holds of each row's sequence when a step is launched,
         // one step after another)
         if !crate::sched::overlap_forced()
+            || exact()
             || super::keeps_prompt(&self.big.d)
             || !ModelStep::one_step(self)
             || !self.big.moe.iter().all(|b| !b.reads_host() && (b.resident().is_some() || b.graphable()))
@@ -2367,7 +2575,7 @@ impl Dyn {
         let ones: Vec<(usize, [u32; 1])> = rows.iter().map(|r| (r.pages[0] as usize, [r.token])).collect();
         let parts: Vec<(usize, &[u32], bool)> =
             ones.iter().map(|(s, t)| (*s, &t[..], true)).chain(jobs.iter().map(|j| (j.pages[0] as usize, j.tokens, j.last))).collect();
-        let mut out = self.pass(&parts)?.into_iter();
+        let mut out = self.pass(&parts, rows.len())?.into_iter();
         let decoded: Vec<Sample> = out.by_ref().take(rows.len()).map(|s| s.expect("every row samples")).collect();
         Ok((decoded, out.collect()))
     }
@@ -2417,7 +2625,7 @@ impl Dyn {
             let mut out = vec![None; rows.len()];
             for (g, part) in jobs.chunks(EXACT_ROWS).enumerate().collect::<Vec<_>>().into_iter().rev() {
                 let at = g * EXACT_ROWS;
-                for (j, s) in self.pass(part)?.into_iter().enumerate() {
+                for (j, s) in self.pass(part, part.len())?.into_iter().enumerate() {
                     out[at + j] = s;
                 }
                 if at > 0 {
@@ -2426,11 +2634,14 @@ impl Dyn {
             }
             return Ok(out.into_iter().map(|s| s.expect("every row samples")).collect());
         }
-        Ok(self.pass(&jobs)?.into_iter().map(|s| s.expect("every row samples")).collect())
+        Ok(self.pass(&jobs, jobs.len())?.into_iter().map(|s| s.expect("every row samples")).collect())
     }
 }
 
 impl ModelStep for Dyn {
+    fn exact(&self) -> bool {
+        exact()
+    }
     /// The context, or where the pools hold less for one sequence alone, that: a reply that reaches it ends there (its length), and a sequence alone always fits, so one sent back for room
     /// always runs again (an admitted request never fails for the memory).
     fn window(&self) -> usize {
@@ -2516,7 +2727,7 @@ impl ModelStep for Dyn {
         self.host_before(&jobs.iter().map(|j| (j.pages[0] as usize, j.start, j.tokens.len())).collect::<Vec<_>>(), jobs.iter().any(|j| j.last))?;
         let jobs: Vec<(usize, &[u32], bool)> = jobs.iter().map(|j| (j.pages[0] as usize, j.tokens, j.last)).collect();
         let timed = super::prof::begin();
-        let r = self.pass(&jobs)?;
+        let r = self.pass(&jobs, 0)?;
         self.host_window()?;
         self.kv12_stepped();
         self.cands.fresh(jobs.iter().filter(|j| j.2).count());

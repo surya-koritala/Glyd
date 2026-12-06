@@ -95,6 +95,9 @@ const SWITCHES: &[&str] = &[
     "same",
     "patches",
     "offline",
+    "exact",
+    "refuse",
+    "exact-replies",
 ];
 #[cfg(not(feature = "dev"))]
 const SWITCHES: &[&str] = &[
@@ -138,6 +141,7 @@ const SWITCHES: &[&str] = &[
     "no-side",
     "no-stream",
     "offline",
+    "exact-replies",
 ];
 
 /// A flag that one command reads the other way than its name is read elsewhere: (the command, the flag, whether it takes a value there).

@@ -259,6 +259,24 @@ jobs:
           "$E" twomodels muse kimi
           # (R1a: a buffer belongs to its context: one of a second context on the GPU written, read, zeroed and freed while the first is current)
           "$E" bufcheck
+      - name: Exact replies (--exact-replies; random plain dense models at every level, logits/exact.rs) every logit of a row the same at every row count, chunking and cache state; whole replies through the scheduler the replies alone; the families the mode does not hold refused in words
+        run: |
+          # (a row's logits to the bit: decode steps of 2 to 64 rows, passes of rows that decode and a prompt's chunk up to 512 rows, a prompt in chunks of 1 to 255 tokens,
+          # prompts together, a prompt's last token again from the kept prompt, a next turn from the kept prompt against the conversation whole)
+          "$E" roundcheck dense --exact --users 64 --chunk 512 --ctx 2048
+          # (whole replies, greedy and drawn with a seed: at once, arriving rounds apart, asked again from the cache, a conversation's next turn; 4 users, then 20:
+          # more rows that decode than the 16 of one launch of the step product)
+          "$E" usercheck dense --exact --users 4
+          "$E" usercheck dense --exact --users 20 --tokens 12
+          # (the pools too small for 8 at once: sequences sent back run again as they first ran, the prompt as a prompt and what they wrote a step each)
+          GLYD_ENGINE_PAGES=24 "$E" usercheck dense --exact --users 8
+          # (the lossy levels' layouts)
+          for l in kestrel linnet wren; do
+            "$E" roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level "$l"
+            "$E" usercheck dense --exact --users 4 --level "$l"
+          done
+          # (refused at the start, in words: experts, recurrent layers, latent attention, sliding windows)
+          for c in muse qwen35 gemma4 kimi glm; do "$E" usercheck "$c" --exact --refuse; done
       - name: Requests of every sampling at once through the scheduler, the rows their draws see made on the GPU (random Gemma 4, Qwen3.5-layout and plain dense models; logits.rs samplecheck, #138)
         run: |
           # (prompts one a pass: each request at once its run alone token for token and the host's draws from its whole rows; greedy, a top-k, a JSON schema's grammar, the penalties, a bias,

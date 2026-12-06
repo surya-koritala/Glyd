@@ -720,6 +720,8 @@ fn about(
 fn tagged(a: &Args) -> Done<(Args, Option<Layout>, Asked)> {
     // (this computer's margin for the system, for every plan and load of the command: `--host-margin`, else by its memory in all)
     crate::plan::margin_init(a)?;
+    // (exact replies, for every model this command loads: `--exact-replies`, said before a load, which sizes its workspace by it)
+    crate::dynamic::set_exact(a.has("exact-replies"));
     let (model, layout) = level(a.pos.get(1).map_or("", String::as_str), a.has("lossy")).map(|(m, l)| (m.to_string(), l))?;
     let (layout, asked) = load_level(a, &model, layout)?;
     table_check(&model, layout)?;
@@ -1153,6 +1155,10 @@ pub(crate) fn media_of(a: &Args) -> Done<crate::vision::Media> {
     Ok(m)
 }
 
+/// What a server started with `--exact-replies` says of itself.
+const EXACT_ON: &str =
+    "Exact replies: a request's reply is the same bits alone, beside other requests and going on from the cache (prompts are read slower: docs/serve-api.md).";
+
 pub fn serve(a: &Args) -> i32 {
     // (log-probabilities name their tokens by id where a request does not say, and list at most so many at a place: the operator's word)
     crate::server::set_token_ids(a.has("return-tokens-as-token-ids"));
@@ -1336,6 +1342,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         });
         if window < e.capacity() {
             ui.borrow_mut().line(&format!("A request holds up to {window} tokens of the {} of context: the GPU's memory holds no more for one.", e.capacity()));
+        }
+        if crate::dynamic::exact() {
+            ui.borrow_mut().line(EXACT_ON);
         }
         if let Some(i) = &mut info {
             (i.concurrency, i.refused, i.held, i.window) = (k, &[], e.held(), window);

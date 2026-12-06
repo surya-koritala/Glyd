@@ -1,0 +1,414 @@
+## c5
+$ GLYD_ENGINE_PAGES=24 $E usercheck dense --exact --users 8
+dense at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+dense: 8 requests of [9, 70, 23, 130, 41, 200, 33, 64] prompt tokens and 24 made; 8 sequences a step, a chunk 64, a sequence 384
+     greedy: 206 decode steps of several rows, 44 steps of rows that decode and a prompt's chunk, 3 sequences sent back
+     drawn at 0.8 with a seed: 206 decode steps of several rows, 44 steps of rows that decode and a prompt's chunk, 3 sequences sent back
+usercheck dense --exact: PASS
+(17 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E roundcheck dense --exact --dir $D --level penguin --users 64 --chunk 1024 --ctx 4096
+dense at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 161 of its 161 matrices and the step product in 0
+dense: 64 sequences a step, a chunk 1024, a sequence 4096; 4 steps a comparison
+PASS the row alone, a second time: 0 of 401408 logits differ (4 rows)
+PASS 2 rows that decode a step, the row with 1 other sequences' rows: 0 of 401408 logits differ (4 rows)
+PASS 16 rows that decode a step, the row with 15 other sequences' rows: 0 of 401408 logits differ (4 rows)
+PASS 17 rows that decode a step, the row with 16 other sequences' rows: 0 of 401408 logits differ (4 rows)
+PASS 33 rows that decode a step, the row with 32 other sequences' rows: 0 of 401408 logits differ (4 rows)
+PASS 64 rows that decode a step, the row with 63 other sequences' rows: 0 of 401408 logits differ (4 rows)
+PASS 17 rows a step (1 that decode and a prompt's chunk of 16), the row against alone: 0 of 401408 logits differ (4 rows)
+PASS 17 rows a step, the prompt of 64 in chunks of 16 beside them against the prompt alone: 0 of 100352 logits differ (1 rows)
+PASS 64 rows a step (1 that decode and a prompt's chunk of 63), the row against alone: 0 of 401408 logits differ (4 rows)
+PASS 64 rows a step, the prompt of 252 in chunks of 63 beside them against the prompt alone: 0 of 100352 logits differ (1 rows)
+PASS 65 rows a step (1 that decode and a prompt's chunk of 64), the row against alone: 0 of 401408 logits differ (4 rows)
+PASS 65 rows a step, the prompt of 256 in chunks of 64 beside them against the prompt alone: 0 of 100352 logits differ (1 rows)
+PASS 200 rows a step (1 that decode and a prompt's chunk of 199), the row against alone: 0 of 401408 logits differ (4 rows)
+PASS 200 rows a step, the prompt of 796 in chunks of 199 beside them against the prompt alone: 0 of 100352 logits differ (1 rows)
+PASS 511 rows a step (1 that decode and a prompt's chunk of 510), the row against alone: 0 of 401408 logits differ (4 rows)
+PASS 511 rows a step, the prompt of 2040 in chunks of 510 beside them against the prompt alone: 0 of 100352 logits differ (1 rows)
+PASS 512 rows a step (1 that decode and a prompt's chunk of 511), the row against alone: 0 of 401408 logits differ (4 rows)
+PASS 512 rows a step, the prompt of 2044 in chunks of 511 beside them against the prompt alone: 0 of 100352 logits differ (1 rows)
+PASS 1000 rows a step (1 that decode and a prompt's chunk of 999), the row against alone: 0 of 401408 logits differ (4 rows)
+PASS 1000 rows a step, the prompt of 3996 in chunks of 999 beside them against the prompt alone: 0 of 100352 logits differ (1 rows)
+PASS 64 rows a step (16 that decode and a prompt's chunk of 48), the row against alone: 0 of 401408 logits differ (4 rows)
+PASS 64 rows a step, the prompt of 192 in chunks of 48 beside them against the prompt alone: 0 of 100352 logits differ (1 rows)
+PASS 216 rows a step (16 that decode and a prompt's chunk of 200), the row against alone: 0 of 401408 logits differ (4 rows)
+PASS 216 rows a step, the prompt of 800 in chunks of 200 beside them against the prompt alone: 0 of 100352 logits differ (1 rows)
+PASS a prompt of 48 a token a pass, against whole: 0 of 100352 logits differ (1 rows)
+PASS a prompt of 600 in chunks of 3, its logits and 4 steps after it, against chunks of 1024: 0 of 501760 logits differ (5 rows)
+PASS a prompt of 600 in chunks of 16, its logits and 4 steps after it, against chunks of 1024: 0 of 501760 logits differ (5 rows)
+PASS a prompt of 600 in chunks of 17, its logits and 4 steps after it, against chunks of 1024: 0 of 501760 logits differ (5 rows)
+PASS a prompt of 600 in chunks of 64, its logits and 4 steps after it, against chunks of 1024: 0 of 501760 logits differ (5 rows)
+PASS a prompt of 600 in chunks of 100, its logits and 4 steps after it, against chunks of 1024: 0 of 501760 logits differ (5 rows)
+PASS a prompt of 600 in chunks of 127, its logits and 4 steps after it, against chunks of 1024: 0 of 501760 logits differ (5 rows)
+PASS a prompt of 600 in chunks of 128, its logits and 4 steps after it, against chunks of 1024: 0 of 501760 logits differ (5 rows)
+PASS a prompt of 600 in chunks of 129, its logits and 4 steps after it, against chunks of 1024: 0 of 501760 logits differ (5 rows)
+PASS a prompt of 600 in chunks of 255, its logits and 4 steps after it, against chunks of 1024: 0 of 501760 logits differ (5 rows)
+PASS prompts of [7, 5, 3] in one pass, each one's logits and 4 steps after it, against alone: 0 of 1505280 logits differ (15 rows)
+PASS prompts of [23, 9, 19, 5] in one pass, each one's logits and 4 steps after it, against alone: 0 of 2007040 logits differ (20 rows)
+PASS prompts of [37, 9, 23, 5] in one pass, each one's logits and 4 steps after it, against alone: 0 of 2007040 logits differ (20 rows)
+PASS prompts of [150, 7, 300, 40, 1, 100] in one pass, each one's logits and 4 steps after it, against alone: 0 of 3010560 logits differ (30 rows)
+PASS the prompt asked again: its last 1 tokens run from the kept prompt, and 4 steps, against the first time: 0 of 501760 logits differ (5 rows)
+PASS a prompt of 200 gone on with to 600, and 4 steps, against the prompt whole: 0 of 501760 logits differ (5 rows)
+PASS a prompt of 583 gone on with to 600, and 4 steps, against the prompt whole: 0 of 501760 logits differ (5 rows)
+PASS a next turn of 625 going on from the first turn's kept prompt of 600, and 4 steps, against the conversation read whole: 0 of 501760 logits differ (5 rows)
+roundcheck dense --exact: PASS
+exit 0
+$ $E usercheck dense --exact --dir $D --level penguin --users 16 --tokens 32 --ctx 4096 --chunk 512
+dense at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 161 of its 161 matrices and the step product in 0
+dense: 16 requests of [9, 70, 23, 130, 41, 200, 33, 64, 65, 300, 16, 100, 450, 7, 128, 257] prompt tokens and 32 made; 16 sequences a step, a chunk 512, a sequence 4096
+     greedy: 232 decode steps of several rows, 49 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+     drawn at 0.8 with a seed: 232 decode steps of several rows, 49 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+usercheck dense --exact: PASS
+(16 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck dense --exact --dir $D --level penguin --users 40 --tokens 16 --ctx 2048 --chunk 512
+dense at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 161 of its 161 matrices and the step product in 0
+dense: 40 requests of [9, 70, 23, 130, 41, 200, 33, 64, 65, 300, 16, 100, 450, 7, 128, 257, 12, 73, 26, 133, 44, 203, 36, 67, 68, 303, 19, 103, 453, 10, 131, 260, 15, 76, 29, 136, 47, 206, 39, 70] prompt tokens and 16 made; 40 sequences a step, a chunk 512, a sequence 2048
+     greedy: 366 decode steps of several rows, 128 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+     drawn at 0.8 with a seed: 366 decode steps of several rows, 128 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+usercheck dense --exact: PASS
+(16 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+## c6
+$ $E roundcheck dense --exact --dir $D --level kestrel --users 64 --chunk 1024 --ctx 4096
+dense at kestrel: layout i6, exact replies; a prompt's rows take the prompt kernel's tile in 161 of its 161 matrices and the step product in 0
+dense: 64 sequences a step, a chunk 1024, a sequence 4096; 4 steps a comparison
+roundcheck dense --exact: PASS
+(42 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck dense --exact --dir $D --level kestrel --users 16 --tokens 32 --ctx 4096 --chunk 512
+dense at kestrel: layout i6, exact replies; a prompt's rows take the prompt kernel's tile in 161 of its 161 matrices and the step product in 0
+dense: 16 requests of [9, 70, 23, 130, 41, 200, 33, 64, 65, 300, 16, 100, 450, 7, 128, 257] prompt tokens and 32 made; 16 sequences a step, a chunk 512, a sequence 4096
+     greedy: 232 decode steps of several rows, 49 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+     drawn at 0.8 with a seed: 232 decode steps of several rows, 49 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+usercheck dense --exact: PASS
+(16 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E roundcheck dense --exact --dir $D --level wren --users 64 --chunk 1024 --ctx 4096
+dense at wren: layout i4, exact replies; a prompt's rows take the prompt kernel's tile in 161 of its 161 matrices and the step product in 0
+dense: 64 sequences a step, a chunk 1024, a sequence 4096; 4 steps a comparison
+roundcheck dense --exact: PASS
+(42 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck dense --exact --dir $D --level wren --users 16 --tokens 32 --ctx 4096 --chunk 512
+dense at wren: layout i4, exact replies; a prompt's rows take the prompt kernel's tile in 161 of its 161 matrices and the step product in 0
+dense: 16 requests of [9, 70, 23, 130, 41, 200, 33, 64, 65, 300, 16, 100, 450, 7, 128, 257] prompt tokens and 32 made; 16 sequences a step, a chunk 512, a sequence 4096
+     greedy: 232 decode steps of several rows, 49 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+     drawn at 0.8 with a seed: 232 decode steps of several rows, 49 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+usercheck dense --exact: PASS
+(16 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+## c7
+$ $E roundcheck dense --exact --users 64 --chunk 512 --ctx 2048
+dense at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+dense: 64 sequences a step, a chunk 512, a sequence 2048; 4 steps a comparison
+SKIP a step of 1000 rows: a pass holds 512, a sequence 2048, a step 64 sequences
+SKIP prompts of [150, 7, 300, 40, 1, 100] in one pass: 6 of them fit, and a pass holds 512 rows
+roundcheck dense --exact: PASS
+(39 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck dense --exact --users 4
+dense at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+dense: 4 requests of [9, 70, 23, 130] prompt tokens and 24 made; 4 sequences a step, a chunk 64, a sequence 1024
+     greedy: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+     drawn at 0.8 with a seed: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+usercheck dense --exact: PASS
+(16 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck dense --exact --users 20 --tokens 12
+dense at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+dense: 20 requests of [9, 70, 23, 130, 41, 200, 33, 64, 65, 300, 16, 100, 450, 7, 128, 257, 12, 73, 26, 133] prompt tokens and 12 made; 20 sequences a step, a chunk 64, a sequence 1024
+     greedy: 233 decode steps of several rows, 174 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+     drawn at 0.8 with a seed: 233 decode steps of several rows, 174 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+usercheck dense --exact: PASS
+(16 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ GLYD_ENGINE_PAGES=24 $E usercheck dense --exact --users 8
+dense at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+dense: 8 requests of [9, 70, 23, 130, 41, 200, 33, 64] prompt tokens and 24 made; 8 sequences a step, a chunk 64, a sequence 384
+     greedy: 206 decode steps of several rows, 44 steps of rows that decode and a prompt's chunk, 3 sequences sent back
+     drawn at 0.8 with a seed: 206 decode steps of several rows, 44 steps of rows that decode and a prompt's chunk, 3 sequences sent back
+usercheck dense --exact: PASS
+(17 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level kestrel
+dense at kestrel: layout i6, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+dense: 64 sequences a step, a chunk 512, a sequence 2048; 4 steps a comparison
+SKIP a step of 1000 rows: a pass holds 512, a sequence 2048, a step 64 sequences
+SKIP prompts of [150, 7, 300, 40, 1, 100] in one pass: 6 of them fit, and a pass holds 512 rows
+roundcheck dense --exact: PASS
+(39 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck dense --exact --users 4 --level kestrel
+dense at kestrel: layout i6, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+dense: 4 requests of [9, 70, 23, 130] prompt tokens and 24 made; 4 sequences a step, a chunk 64, a sequence 1024
+     greedy: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+     drawn at 0.8 with a seed: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+usercheck dense --exact: PASS
+(16 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level linnet
+dense at linnet: layout i5, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+dense: 64 sequences a step, a chunk 512, a sequence 2048; 4 steps a comparison
+SKIP a step of 1000 rows: a pass holds 512, a sequence 2048, a step 64 sequences
+SKIP prompts of [150, 7, 300, 40, 1, 100] in one pass: 6 of them fit, and a pass holds 512 rows
+roundcheck dense --exact: PASS
+(39 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck dense --exact --users 4 --level linnet
+dense at linnet: layout i5, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+dense: 4 requests of [9, 70, 23, 130] prompt tokens and 24 made; 4 sequences a step, a chunk 64, a sequence 1024
+     greedy: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+     drawn at 0.8 with a seed: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+usercheck dense --exact: PASS
+(16 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level wren
+dense at wren: layout i4, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+dense: 64 sequences a step, a chunk 512, a sequence 2048; 4 steps a comparison
+SKIP a step of 1000 rows: a pass holds 512, a sequence 2048, a step 64 sequences
+SKIP prompts of [150, 7, 300, 40, 1, 100] in one pass: 6 of them fit, and a pass holds 512 rows
+roundcheck dense --exact: PASS
+(39 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck dense --exact --users 4 --level wren
+dense at wren: layout i4, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+dense: 4 requests of [9, 70, 23, 130] prompt tokens and 24 made; 4 sequences a step, a chunk 64, a sequence 1024
+     greedy: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+     drawn at 0.8 with a seed: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+usercheck dense --exact: PASS
+(16 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck muse --exact --refuse
+muse at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+(1 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck qwen35 --exact --refuse
+qwen35 at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 16 of its 16 matrices and the step product in 0
+(1 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck gemma4 --exact --refuse
+gemma4 at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 16 of its 16 matrices and the step product in 0
+(1 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck kimi --exact --refuse
+kimi at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 27 of its 27 matrices and the step product in 0
+(1 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck glm --exact --refuse
+glm at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 51 of its 51 matrices and the step product in 0
+(1 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+## c8
+$ $E kindcheck
+ok   qwen4x      L7 B16                 MoE: Softmax router, top 4 of 16, gated shared, Silu experts: prompt 4.57e-3, steps 4.84e-3 (bound 2e-2); past the bound near a tie, not compared: position 27 (margin 3.1e-4, off by 3.6e-1)
+ok   qwen4x      L7 before the final norm the final norm: prompt 6.19e-3, steps 6.10e-3 (bound 2e-2)
+ok   qwen4x      the head               head: the LM head: prompt 1.96e-3, steps 2.47e-3 (bound 1e-2)
+ok   qwen4x-s2   the embedding into B0  embedding: scale 1, 2 streams, and the residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 4.12e-3, steps 5.30e-3 (bound 2e-2)
+ok   qwen4x-s2   L0 before B0           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 5.60e-3, steps 5.05e-3 (bound 2e-2)
+ok   qwen4x-s2   L0 B0                  Gated DeltaNet: 2 key heads, 6 value heads: prompt 7.22e-3, steps 7.25e-3 (bound 3e-2)
+ok   qwen4x-s2   L0 before B1           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 6.17e-3, steps 1.11e-2 (bound 2e-2)
+ok   qwen4x-s2   L0 B1                  MoE: Softmax router, top 4 of 16, gated shared, Silu experts: prompt 3.80e-3, steps 5.86e-3 (bound 2e-2); past the bound near a tie, not compared: position 5 (margin 4.4e-4, off by 2.0e-1)
+ok   qwen4x-s2   L0 before B2           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 6.65e-3, steps 8.78e-3 (bound 2e-2)
+ok   qwen4x-s2   L1 before B2           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 5.92e-3, steps 6.10e-3 (bound 2e-2)
+ok   qwen4x-s2   L1 B2                  Gated DeltaNet: 2 key heads, 6 value heads: prompt 6.95e-3, steps 8.14e-3 (bound 3e-2)
+ok   qwen4x-s2   L1 before B3           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 7.68e-3, steps 6.21e-3 (bound 2e-2)
+ok   qwen4x-s2   L1 B3                  MoE: Softmax router, top 4 of 16, gated shared, Silu experts: prompt 4.10e-3, steps 6.10e-3 (bound 2e-2)
+ok   qwen4x-s2   L1 before B4           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 8.22e-3, steps 7.12e-3 (bound 2e-2)
+ok   qwen4x-s2   L2 before B4           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 5.01e-3, steps 7.93e-3 (bound 2e-2)
+ok   qwen4x-s2   L2 B4                  Gated DeltaNet: 2 key heads, 6 value heads: prompt 6.60e-3, steps 7.35e-3 (bound 3e-2)
+ok   qwen4x-s2   L2 before B5           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 6.33e-3, steps 5.32e-3 (bound 2e-2)
+ok   qwen4x-s2   L2 B5                  MoE: Softmax router, top 4 of 16, gated shared, Silu experts: prompt 5.42e-3, steps 6.86e-3 (bound 2e-2)
+ok   qwen4x-s2   L2 before B6           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 7.31e-3, steps 6.61e-3 (bound 2e-2)
+ok   qwen4x-s2   L3 before B6           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 7.28e-3, steps 5.56e-3 (bound 2e-2)
+ok   qwen4x-s2   L3 B6                  attention: 24 heads over 2 of 256, partial rope, InQuery gate, scale 0.0625, bf16 probabilities, bf16 cos and sin: prompt 2.52e-3, steps 4.27e-3 (bound 2e-2); past the bound near a tie, not compared: position 44 (margin 1.4e-3, off by 3.3e-1)
+ok   qwen4x-s2   L3 before B7           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 6.59e-3, steps 7.23e-3 (bound 2e-2)
+ok   qwen4x-s2   L3 B7                  MoE: Softmax router, top 4 of 16, gated shared, Silu experts: prompt 4.78e-3, steps 5.79e-3 (bound 2e-2)
+ok   qwen4x-s2   L3 before B8           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 6.62e-3, steps 5.58e-3 (bound 2e-2)
+ok   qwen4x-s2   L4 before B8           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 7.67e-3, steps 5.93e-3 (bound 2e-2)
+ok   qwen4x-s2   L4 B8                  Gated DeltaNet: 2 key heads, 6 value heads: prompt 7.11e-3, steps 5.08e-3 (bound 3e-2)
+ok   qwen4x-s2   L4 before B9           residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 4.91e-3, steps 4.74e-3 (bound 2e-2)
+ok   qwen4x-s2   L4 B9                  MoE: Softmax router, top 4 of 16, gated shared, Silu experts: prompt 4.71e-3, steps 4.46e-3 (bound 2e-2); past the bound near a tie, not compared: position 27 (margin 5.1e-4, off by 2.1e-1)
+ok   qwen4x-s2   L4 before B10          residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 7.93e-3, steps 9.55e-3 (bound 2e-2)
+ok   qwen4x-s2   L5 before B10          residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 6.45e-3, steps 5.92e-3 (bound 2e-2)
+ok   qwen4x-s2   L5 B10                 Gated DeltaNet: 2 key heads, 6 value heads: prompt 6.59e-3, steps 6.52e-3 (bound 3e-2)
+ok   qwen4x-s2   L5 before B11          residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 5.24e-3, steps 5.82e-3 (bound 2e-2)
+ok   qwen4x-s2   L5 B11                 MoE: Softmax router, top 4 of 16, gated shared, Silu experts: prompt 4.59e-3, steps 7.20e-3 (bound 2e-2)
+ok   qwen4x-s2   L5 before B12          residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 8.31e-3, steps 7.12e-3 (bound 2e-2)
+ok   qwen4x-s2   L6 before B12          residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 6.53e-3, steps 4.60e-3 (bound 2e-2)
+ok   qwen4x-s2   L6 B12                 Gated DeltaNet: 2 key heads, 6 value heads: prompt 6.17e-3, steps 5.76e-3 (bound 3e-2)
+ok   qwen4x-s2   L6 before B13          residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 7.40e-3, steps 6.25e-3 (bound 2e-2)
+ok   qwen4x-s2   L6 B13                 MoE: Softmax router, top 4 of 16, gated shared, Silu experts: prompt 4.19e-3, steps 5.18e-3 (bound 2e-2)
+ok   qwen4x-s2   L6 before B14          residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 6.39e-3, steps 8.02e-3 (bound 2e-2)
+ok   qwen4x-s2   L7 before B14          residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 5.57e-3, steps 5.63e-3 (bound 2e-2)
+ok   qwen4x-s2   L7 B14                 attention: 24 heads over 2 of 256, partial rope, InQuery gate, scale 0.0625, bf16 probabilities, bf16 cos and sin: prompt 3.22e-3, steps 4.48e-3 (bound 2e-2)
+ok   qwen4x-s2   L7 before B15          residual (gated residuals over 2 streams) and the RMS (1 + w) norm: prompt 7.13e-3, steps 7.36e-3 (bound 2e-2)
+ok   qwen4x-s2   L7 B15                 MoE: Softmax router, top 4 of 16, gated shared, Silu experts: prompt 5.31e-3, steps 4.07e-3 (bound 2e-2)
+ok   qwen4x-s2   L7 before the final norm the final norm: prompt 8.72e-3, steps 6.87e-3 (bound 2e-2)
+ok   qwen4x-s2   the head               head: the LM head: prompt 3.12e-3, steps 2.89e-3 (bound 1e-2)
+     L1 B2 indexer: head weights within 2.0e-7 of the reference's fp32 product; picks the reference's on 48 of 48 rows; bf16 head weights would pick another set on 0
+     L1 B2 indexer: head weights within 8.6e-8 of the reference's fp32 product; picks the reference's on 1 of 1 rows; bf16 head weights would pick another set on 0
+     L1 B2 indexer: head weights within 8.8e-8 of the reference's fp32 product; picks the reference's on 1 of 1 rows; bf16 head weights would pick another set on 0
+     L1 B2 indexer: head weights within 1.3e-7 of the reference's fp32 product; picks the reference's on 1 of 1 rows; bf16 head weights would pick another set on 0
+     L1 B2 indexer: head weights within 8.2e-8 of the reference's fp32 product; picks the reference's on 1 of 1 rows; bf16 head weights would pick another set on 0
+ok   ernie       the embedding into B0  embedding: scale 1, 4 streams, and the residual (mHC over 4 streams) and the RMS norm: prompt 3.36e-3, steps 2.17e-3 (bound 2e-2)
+ok   ernie       L0 before B0           residual (mHC over 4 streams) and the RMS norm: prompt 2.42e-3, steps 3.01e-3 (bound 2e-2)
+ok   ernie       L0 B0                  compressed attention: window 16, ratio 128: prompt 5.19e-3, steps 9.28e-3 (bound 2e-2)
+ok   ernie       L0 before B1           residual (mHC over 4 streams) and the RMS norm: prompt 4.16e-3, steps 2.60e-3 (bound 2e-2)
+ok   ernie       L0 B1                  MLP: Situ { beta: 4.0, linear: 25.0 }, gated: prompt 3.38e-3, steps 4.59e-3 (bound 1e-2)
+ok   ernie       L0 before B2           residual (mHC over 4 streams) and the RMS norm: prompt 4.44e-3, steps 3.40e-3 (bound 2e-2)
+ok   ernie       L1 before B2           residual (mHC over 4 streams) and the RMS norm: prompt 2.28e-3, steps 2.96e-3 (bound 2e-2)
+ok   ernie       L1 B2                  latent attention: 4 heads, rank 64, rope 64, gated, indexer of 4 of 64 keeping 32 (pools of 1), window 16, sinks: prompt 5.70e-3, steps 8.27e-3 (bound 2e-2)
+ok   ernie       L1 before B3           residual (mHC over 4 streams) and the RMS norm: prompt 3.63e-3, steps 2.79e-3 (bound 2e-2)
+ok   ernie       L1 B3                  MoE: Sigmoid router, top 2 of 8, shared, latent, Situ { beta: 4.0, linear: 25.0 } experts: prompt 5.17e-3, steps 6.99e-3 (bound 2e-2)
+ok   ernie       L1 before B4           residual (mHC over 4 streams) and the RMS norm: prompt 3.74e-3, steps 3.52e-3 (bound 2e-2)
+ok   ernie       L2 before B4           residual (mHC over 4 streams) and the RMS norm: prompt 2.30e-3, steps 2.89e-3 (bound 2e-2)
+ok   ernie       L2 B4                  compressed attention: window 16, ratio 128: prompt 6.40e-3, steps 7.98e-3 (bound 2e-2)
+ok   ernie       L2 before B5           residual (mHC over 4 streams) and the RMS norm: prompt 4.35e-3, steps 2.84e-3 (bound 2e-2)
+ok   ernie       L2 B5                  MoE: Sigmoid router, top 2 of 8, shared, latent, Situ { beta: 4.0, linear: 25.0 } experts: prompt 6.17e-3, steps 5.65e-3 (bound 2e-2)
+ok   ernie       L2 before the final norm the final norm: prompt 4.68e-3, steps 2.43e-3 (bound 2e-2)
+ok   ernie       the head               head: the LM head, corrected in four parts: prompt 1.45e-7, steps 2.91e-7 (bound 1e-2)
+the worst of each kind (the largest difference over the reference's largest magnitude):
+  Attention    1.26e-2 (bound 2e-2) over 195 comparisons (3 rows past the bound near a tie, not compared): gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, intern, minicpm, dense, domynedge, granite-swa, granite-moe, granite, granite-speech, granite-docling, granite-vision, unlimited-ocr, unlimited-ocr-2, step5, step5-released, step5-sparse, mellum, lfm3, lfm3-vl, muse-glimmer, flint, cohere2-mo
+  Compressed   9.28e-3 (bound 2e-2) over 13 comparisons: deepseek-v4, deepseek-v41, ernie
+  DeltaNet     1.30e-2 (bound 3e-2) over 30 comparisons: qwen35, qwen35-wide, qwen35moe, intern, minicpm, qwen4x, qwen4x-s2
+  KimiDelta    1.95e-2 (bound 3e-2) over 29 comparisons: kimi, kimi-dsa, glm, ling, ling-released, alice
+  Mamba2       5.82e-3 (bound 3e-2) over 12 comparisons: lfm3, lfm3-vl, nemotron-h, nemotron-puzzle
+  Mlp          6.28e-3 (bound 1e-2) over 227 comparisons: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, intern, minicpm, dense, domynedge, granite-swa, granite-moe, granite, granite-speech, granite-docling, granite-vision, unlimited-ocr, unlimited-ocr-2, step5, step5-released, step5-sparse, mellum, lfm3, lfm3-vl, muse-glimmer, flint, cohere2-moe, north, kolibri, apertus, ricursive, beam, nanb
+  Residual     1.28e-2 (bound 2e-2) over 1029 comparisons: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, intern, minicpm, dense, domynedge, granite-swa, granite-moe, granite, granite-speech, granite-docling, granite-vision, unlimited-ocr, unlimited-ocr-2, step5, step5-released, step5-sparse, mellum, lfm3, lfm3-vl, muse-glimmer, flint, cohere2-moe, north, kolibri, apertus, ricursive, beam, nan
+kindcheck: PASS
+exit 0
+$ $E logitscheck --fixtures glyd-engine/tests/logits
+       row 1, layer 2: the engine took [13] where the reference takes [6] (margin 1.08e-2 on the reference's own input, information); on the engine's input the reference's router takes [12, 5, 3, 13], margin 0.00e0
+       row 4, layer 0: the engine took [8] where the reference takes [3] (margin 7.60e-5 on the reference's own input, information); on the engine's input the reference's router takes [6, 11, 4, 8], margin 0.00e0
+       row 5, layer 3: the engine took [9] where the reference takes [0] (margin 2.03e-3 on the reference's own input, information); on the engine's input the reference's router takes [8, 11, 6, 9], margin 0.00e0
+       row 9, layer 1: the engine took [2] where the reference takes [15] (margin 1.10e-3 on the reference's own input, information); on the engine's input the reference's router takes [13, 3, 1, 2], margin 0.00e0
+       row 13 (the long prompt's token 1), layer 2: the engine took [10] where the reference takes [7] (margin 3.25e-3 on the reference's own input, information); on the engine's input the reference's router takes [13, 14, 2, 10], margin 0.00e0
+       row 13 (the long prompt's token 2), layer 3: the engine took [10] where the reference takes [11] (margin 1.77e-3 on the reference's own input, information); on the engine's input the reference's router takes [0, 8, 13, 10], margin 0.00e0
+       row 13 (the long prompt's token 16), layer 2: the engine took [14] where the reference takes [15] (margin 2.57e-3 on the reference's own input, information); on the engine's input the reference's router takes [12, 0, 4, 14], margin 0.00e0
+       row 13 (the long prompt's token 24), layer 2: the engine took [13] where the reference takes [6] (margin 1.08e-2 on the reference's own input, information); on the engine's input the reference's router takes [12, 5, 3, 13], margin 0.00e0
+       row 13 (the long prompt's token 27), layer 0: the engine took [8] where the reference takes [3] (margin 7.60e-5 on the reference's own input, information); on the engine's input the reference's router takes [6, 11, 4, 8], margin 0.00e0
+       row 13 (the long prompt's token 28), layer 3: the engine took [9] where the reference takes [0] (margin 2.03e-3 on the reference's own input, information); on the engine's input the reference's router takes [8, 11, 6, 9], margin 0.00e0
+       row 13 (the long prompt's token 29), layer 1: the engine took [6] where the reference takes [2] (margin 5.04e-4 on the reference's own input, information); on the engine's input the reference's router takes [1, 3, 0, 6], margin 0.00e0
+       row 13 (the long prompt's token 32), layer 1: the engine took [2] where the reference takes [15] (margin 1.10e-3 on the reference's own input, information); on the engine's input the reference's router takes [13, 3, 1, 2], margin 0.00e0
+       row 13 (the long prompt's token 33), layer 4: the engine took [4] where the reference takes [12] (margin 6.62e-3 on the reference's own input, information); on the engine's input the reference's router takes [0, 3, 11, 4], margin 0.00e0
+       row 13 (the long prompt's token 37), layer 2: the engine took [12] where the reference takes [7] (margin 3.61e-3 on the reference's own input, information); on the engine's input the reference's router takes [14, 5, 13, 12], margin 0.00e0
+       row 13 (the long prompt's token 40), layer 2: the engine took [12] where the reference takes [8] (margin 2.20e-2 on the reference's own input, information); on the engine's input the reference's router takes [0, 14, 10, 12], margin 0.00e0
+       row 13 (the long prompt's token 44), layer 2: the engine took [7] where the reference takes [11] (margin 1.93e-4 on the reference's own input, information); on the engine's input the reference's router takes [9, 13, 10, 7], margin 0.00e0
+       row 13 (the long prompt's token 54), layer 3: the engine took [15] where the reference takes [10] (margin 8.62e-3 on the reference's own input, information); on the engine's input the reference's router takes [1, 9, 2, 15], margin 0.00e0
+       row 13 (the long prompt's token 57), layer 1: the engine took [3] where the reference takes [12] (margin 3.20e-3 on the reference's own input, information); on the engine's input the reference's router takes [14, 2, 8, 3], margin 0.00e0
+       row 13 (the long prompt's token 61), layer 0: the engine took [1] where the reference takes [6] (margin 5.71e-3 on the reference's own input, information); on the engine's input the reference's router takes [14, 11, 3, 1], margin 0.00e0
+       row 13 (the long prompt's token 62), layer 3: the engine took [7] where the reference takes [5] (margin 4.95e-3 on the reference's own input, information); on the engine's input the reference's router takes [12, 11, 6, 7], margin 0.00e0
+       row 13 (the long prompt's token 64), layer 2: the engine took [12] where the reference takes [5] (margin 8.26e-4 on the reference's own input, information); on the engine's input the reference's router takes [14, 13, 4, 12], margin 0.00e0
+       row 13 (the long prompt's token 72), layer 4: the engine took [11] where the reference takes [10] (margin 2.15e-2 on the reference's own input, information); on the engine's input the reference's router takes [3, 2, 13, 11], margin 0.00e0
+       row 13 (the long prompt's token 79), layer 0: the engine took [6] where the reference takes [5] (margin 4.57e-3 on the reference's own input, information); on the engine's input the reference's router takes [7, 3, 0, 6], margin 0.00e0
+       row 13 (the long prompt's token 79), layer 3: the engine took [3] where the reference takes [5] (margin 1.35e-3 on the reference's own input, information); on the engine's input the reference's router takes [14, 6, 0, 3], margin 0.00e0
+       row 13 (the long prompt's token 82), layer 2: the engine took [10] where the reference takes [5] (margin 4.23e-3 on the reference's own input, information); on the engine's input the reference's router takes [8, 4, 12, 10], margin 0.00e0
+       row 13 (the long prompt's token 85), layer 2: the engine took [11] where the reference takes [3] (margin 3.66e-4 on the reference's own input, information); on the engine's input the reference's router takes [12, 14, 0, 11], margin 0.00e0
+       row 13 (the long prompt's token 95), layer 0: the engine took [11] where the reference takes [15] (margin 3.75e-4 on the reference's own input, information); on the engine's input the reference's router takes [7, 3, 14, 11], margin 0.00e0
+       row 13 (the long prompt's token 102), layer 1: the engine took [9] where the reference takes [12] (margin 8.76e-3 on the reference's own input, information); on the engine's input the reference's router takes [14, 11, 5, 9], margin 0.00e0
+       row 13 (the long prompt's token 115), layer 1: the engine took [15] where the reference takes [12] (margin 8.45e-3 on the reference's own input, information); on the engine's input the reference's router takes [1, 6, 4, 15], margin 0.00e0
+       row 13 (the long prompt's token 121), layer 3: the engine took [14] where the reference takes [12] (margin 1.11e-3 on the reference's own input, information); on the engine's input the reference's router takes [9, 0, 8, 14], margin 0.00e0
+       row 13 (the long prompt's token 121), layer 4: the engine took [1] where the reference takes [11] (margin 7.30e-3 on the reference's own input, information); on the engine's input the reference's router takes [13, 3, 10, 1], margin 0.00e0
+       row 13 (the long prompt's token 122), layer 1: the engine took [9] where the reference takes [12] (margin 4.24e-3 on the reference's own input, information); on the engine's input the reference's router takes [14, 8, 1, 9], margin 0.00e0
+       row 13 (the long prompt's token 123), layer 0: the engine took [5] where the reference takes [0] (margin 2.53e-3 on the reference's own input, information); on the engine's input the reference's router takes [14, 8, 2, 5], margin 0.00e0
+       row 13 (the long prompt's token 128), layer 4: the engine took [10] where the reference takes [6] (margin 2.26e-3 on the reference's own input, information); on the engine's input the reference's router takes [5, 0, 15, 10], margin 0.00e0
+       row 13 (the long prompt's token 130), layer 0: the engine took [15] where the reference takes [1] (margin 2.48e-3 on the reference's own input, information); on the engine's input the reference's router takes [12, 8, 7, 15], margin 0.00e0
+       row 13 (the long prompt's token 131), layer 2: the engine took [11] where the reference takes [4] (margin 5.75e-3 on the reference's own input, information); on the engine's input the reference's router takes [2, 10, 3, 11], margin 0.00e0
+       row 13 (the long prompt's token 147), layer 2: the engine took [3] where the reference takes [7] (margin 1.14e-2 on the reference's own input, information); on the engine's input the reference's router takes [10, 15, 13, 3], margin 0.00e0
+       row 13 (the long prompt's token 148), layer 1: the engine took [15] where the reference takes [1] (margin 8.25e-3 on the reference's own input, information); on the engine's input the reference's router takes [9, 14, 7, 15], margin 0.00e0
+     the engine on its own indexers' picks: 17 of its picks are not the reference's own there (78 against the reference's own run); on the engine's own indexer inputs the reference's indexer takes the engine's picks at 17 of them, a near tie (below 1e-2) at 0, and differs by 1e-2 or more at 0
+       row 13 (the long prompt's token 111), indexer 0: the engine took pools [4] where the reference takes [24] (margin 9.75e-3 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 118), indexer 0: the engine took pools [8] where the reference takes [28] (margin 5.43e-3 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 122), indexer 0: the engine took pools [28] where the reference takes [1] (margin 4.71e-2 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 138), indexer 0: the engine took pools [23] where the reference takes [5] (margin 2.58e-3 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 32), indexer 1: the engine took pools [2] where the reference takes [1] (margin 1.24e-5 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 38), indexer 1: the engine took pools [6] where the reference takes [8] (margin 2.51e-2 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 54), indexer 1: the engine took pools [12] where the reference takes [1] (margin 1.25e-2 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 71), indexer 1: the engine took pools [15] where the reference takes [10] (margin 1.95e-2 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 84), indexer 1: the engine took pools [15] where the reference takes [16] (margin 6.14e-3 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 86), indexer 1: the engine took pools [9] where the reference takes [13] (margin 7.06e-3 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 93), indexer 1: the engine took pools [14] where the reference takes [20] (margin 4.34e-3 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 96), indexer 1: the engine took pools [23] where the reference takes [2] (margin 6.25e-2 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 98), indexer 1: the engine took pools [5] where the reference takes [3] (margin 1.12e-2 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 104), indexer 1: the engine took pools [24] where the reference takes [9] (margin 1.35e-2 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 118), indexer 1: the engine took pools [3] where the reference takes [17] (margin 4.12e-3 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 137), indexer 1: the engine took pools [2] where the reference takes [15] (margin 4.97e-3 on the reference's own input, information); on the engine's input, margin 0.00e0
+       row 13 (the long prompt's token 138), indexer 1: the engine took pools [17] where the reference takes [32] (margin 1.08e-2 on the reference's own input, information); on the engine's input, margin 0.00e0
+     the engine against the reference taking its choices: KL mean 8.27e-6 max 1.46e-5, best token 7/7 with a lead (within the bound)
+       row  0: KL 4.85e-6 against the reference's own choices, 5.04e-6 against the engine's; 3 apart in its pass: layer 2 [10] for [7] (3.2e-3), layer 3 [10] for [11] (1.8e-3), layer 2 [14] for [15] (2.6e-3)
+       row  1: KL 1.09e-3 against the reference's own choices, 1.24e-5 against the engine's; 1 apart in its pass: layer 2 [13] for [6] (1.1e-2)
+       row  2: KL 1.95e-5 against the reference's own choices, 1.08e-5 against the engine's; no choice apart in its pass
+       row  3: KL 1.46e-5 against the reference's own choices, 9.78e-6 against the engine's; no choice apart in its pass
+       row  4: KL 3.87e-3 against the reference's own choices, 7.37e-6 against the engine's; 1 apart in its pass: layer 0 [8] for [3] (7.6e-5)
+       row  5: KL 2.25e-4 against the reference's own choices, 6.20e-6 against the engine's; 1 apart in its pass: layer 3 [9] for [0] (2.0e-3)
+       row  6: KL 8.09e-5 against the reference's own choices, 7.42e-6 against the engine's; no choice apart in its pass
+       row  7: KL 1.11e-4 against the reference's own choices, 6.21e-6 against the engine's; no choice apart in its pass
+       row  8: KL 6.40e-4 against the reference's own choices, 4.03e-6 against the engine's; no choice apart in its pass
+       row  9: KL 2.74e-3 against the reference's own choices, 1.46e-5 against the engine's; 1 apart in its pass: layer 1 [2] for [15] (1.1e-3)
+       row 10: KL 9.97e-4 against the reference's own choices, 1.13e-5 against the engine's; no choice apart in its pass
+       row 11: KL 8.57e-5 against the reference's own choices, 9.74e-6 against the engine's; no choice apart in its pass
+       row 12: KL 6.56e-5 against the reference's own choices, 3.62e-6 against the engine's; no choice apart in its pass
+       row 13: KL 3.86e-4 against the reference's own choices, 7.28e-6 against the engine's; 51 apart in its pass (each above): layer 2 [10] for [7] (3.2e-3), layer 3 [10] for [11] (1.8e-3), layer 2 [14] for [15] (2.6e-3), layer 2 [13] for [6] (1.1e-2), ...
+       row 4: the engine's best token is 1347 (1.7656), the reference's 1444 (1.7422)
+       row 7: the engine's best token is 1562 (1.8750), the reference's 144 (1.9297)
+       row 4: KL 3.867e-3 is past the bound 2.500e-4
+       mean KL 7.383e-4 is past the bound 1.000e-4
+       the best token agrees at 6 of 8 positions with a clear lead, 7 are needed
+       the experts on the GPU at the lossless level: 5 blocks, 0 of 11796480 words not the checkpoint's
+81 comparisons in 352.2 s against glyd-engine/tests/logits: 77 held to a reference, 4 pinned, 0 not held; held to a reference, no pin of this kernel set: gemma4
+every comparison made is kept: a reference's bound, or a pin's bits unchanged (a pin does not show the logits are right)
+(1 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck dense --users 4
+dense at penguin: layout mma
+at once: 1 of 4 replies the reply alone (prompts together); 4 sequences, rows in one pass: true; decode steps by rows [0, 94, 4, 2, 19, 0, 0, 0, 0]; sequences sent back for room 0 (0 swapped)
+  at once against alone, logit for logit: 1 of 4 replies' every sample logit the same bits
+  at once, the replies' tokens and sample logits: digest aadb026a53096992c490304ae6a56590a8b497dbaca06c638722a188690de9b4
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+dense: PASS
+(6 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E usercheck gemma4 --users 4
+gemma4 at penguin: layout mma
+at once: 4 of 4 replies the reply alone (prompts together); 4 sequences, rows in one pass: true; decode steps by rows [0, 94, 4, 2, 19, 0, 0, 0, 0]; sequences sent back for room 0 (0 swapped)
+  at once against alone, logit for logit: 1 of 4 replies' every sample logit the same bits
+  at once, the replies' tokens and sample logits: digest 5f22144df236315a0fa3912c022b269c65c34b2f7b7239e3f98d29832469e530
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+gemma4: PASS
+(6 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E roundcheck dense
+dense at penguin: 8 steps of a sequence after 40 prompt tokens (tokens by a rule, not a text's); no mixture of experts: true; experts computed on the host: false; a chunk 64, a sequence 1024
+the reference (the row alone): its two largest logits are 0e0 apart at the closest step
+     32 rows a step, the row with 31 other sequences' rows, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086160497951158e-5 (mean 2.5185119523978944e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+     48 rows a step, the row with 47 other sequences' rows, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086160497951158e-5 (mean 2.5185119523978944e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+     63 rows a step, the row with 62 other sequences' rows, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086160497951158e-5 (mean 2.5185119523978944e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+     64 rows a step, the row with 63 other sequences' rows, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086160497951158e-5 (mean 2.5185119523978944e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+     (yardstick) that prompt alone in chunks of 7, against alone in chunks of 64: 3164 of 4096 logits differ, the largest by 3.125e-2, KL at most 3.43703324333161e-5 (mean 3.43703324333161e-5), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 15, against alone in chunks of 64: 3053 of 4096 logits differ, the largest by 2.34375e-2, KL at most 2.7794824629196435e-5 (mean 2.7794824629196435e-5), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 0 of 0)
+     32 rows a step, the row with a prompt's chunk of 31, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086161577464262e-5 (mean 2.518512620641577e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+     32 rows a step, a prompt of 248 (tokens by a rule) in chunks of 31 beside the row, against the chunks alone: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 31, against alone in chunks of 64: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     48 rows a step, the row with a prompt's chunk of 47, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086161577464262e-5 (mean 2.518512620641577e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+     48 rows a step, a prompt of 376 (tokens by a rule) in chunks of 47 beside the row, against the chunks alone: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 47, against alone in chunks of 64: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     63 rows a step, the row with a prompt's chunk of 62, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086161577464262e-5 (mean 2.518512620641577e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+     63 rows a step, a prompt of 496 (tokens by a rule) in chunks of 62 beside the row, against the chunks alone: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 62, against alone in chunks of 64: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     64 rows a step, the row with a prompt's chunk of 63, against alone: 23630 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.086161577464262e-5 (mean 2.518512620641577e-5), the largest logit the same token's in 7 of 8 (where the lead clears 0.1: 7 of 7)
+     64 rows a step, a prompt of 504 (tokens by a rule) in chunks of 63 beside the row, against the chunks alone: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     (yardstick) that prompt alone in chunks of 63, against alone in chunks of 64: 0 of 4096 logits differ, the largest by 0e0, KL at most 0e0 (mean 0e0), the largest logit the same token's in 1 of 1 (where the lead clears 0.1: 1 of 1)
+     prompts of [23, 9, 19, 5] in one pass (56 rows), each one's logits after it and after its next step, against alone: 12714 of 32768 logits differ, the largest by 3.125e-2, KL at most 3.747964386360936e-5 (mean 1.6508893251123617e-5), the largest logit the same token's in 8 of 8 (where the lead clears 0.1: 7 of 7)
+SKIP prompts of [37, 9, 23, 5] in one pass: 4 of them fit (64 sequences, 64 prompts a pass, a sequence of 1024), and a pass holds 64 rows
+roundcheck dense: PASS
+(16 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0
+$ $E keepcheck dense
+dense at penguin: a chunk 64; a kept sequence can be cut back anywhere: true; its states are kept at a mark: false; experts computed on the host: false
+keepcheck dense: PASS
+(15 PASS lines, every one "0 logits differ" or held: not kept here)
+exit 0

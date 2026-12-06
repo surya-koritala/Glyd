@@ -401,6 +401,12 @@ pub trait ModelStep {
             Err(crate::ffi::Error::of(Kind::Request, "this model reads no images".to_string()))
         }
     }
+    /// Whether the step holds replies exact (`--exact-replies`, src/dynamic/rows.rs `exact`): a token's keys and values are then one thing as a prompt's row and
+    /// another as a decode step's, so the scheduler keeps, names and shares a sequence's prompt alone, and a sequence run again reads what it wrote a step each
+    /// (`Sched::exact`).
+    fn exact(&self) -> bool {
+        false
+    }
     /// The sequence that takes `slot` runs a request whose prompt is its first `n` tokens (all of them: those whose log-probabilities are read a step
     /// each too): told beside `images`, each time it takes a slot, a sequence run again from its tokens and one copied back from the host as well. A
     /// step whose model masks a written token's keys by its prompt reads it (an attention whose window keeps the prompt, `kinds::Attn::prompt_kept`:
@@ -665,6 +671,9 @@ pub fn stats_json_of(rt: &Context) -> String {
 impl ModelStep for &mut dyn ModelStep {
     fn window(&self) -> usize {
         (**self).window()
+    }
+    fn exact(&self) -> bool {
+        (**self).exact()
     }
     fn images(&mut self, slot: i32, prompt: &[u32], images: &[Arc<crate::vision::Image>]) -> Result<()> {
         (**self).images(slot, prompt, images)
@@ -939,6 +948,11 @@ struct Seq {
     /// read from the model's row as a reply's token's are and sent as an `Ev::Lp`, until the prompt is read and the reply begins. A prompt read so is read whole:
     /// a cached block holds no logits.
     scoring: VecDeque<u32>,
+    /// Exact replies (`Sched::exact`): the tokens it had written when it was sent back to run again, read again a step each after its prompt, each standing for its
+    /// step's sample (not drawn, not sent, not counted: the request has them), so that their keys and values are a decode step's as they were. Empty otherwise.
+    replay: VecDeque<u32>,
+    /// The tokens from its first whose blocks may be named and whose start a request may share: all of them, or with exact replies its prompt's (`prompt`).
+    nameable: usize,
 }
 
 /// Whether a sequence's next sample is read for log-probabilities (its reply's, or its prompt's while it is read a token a step).
@@ -1242,6 +1256,11 @@ pub struct Sched<B: ModelStep> {
     kept: VecDeque<Kept>,
     /// Whether finished sequences are kept (a slot step that `keeps`, unless `keeping(false)`).
     keep: bool,
+    /// Exact replies (`ModelStep::exact`): a reply is the same bits alone, beside others and going on from the cache. The step computes a prompt's rows and the rows
+    /// that decode by different kernels, each the same whatever shares its pass, so what the cache may be gone on from is prompts alone: a finished sequence is kept
+    /// cut back to its prompt (`finish`), blocks are named and a running sequence's start shared within its prompt (`Seq::nameable`), and a sequence sent back and
+    /// run again reads its prompt as a prompt and what it wrote a step each, as it was first computed (`Seq::replay`).
+    exact: bool,
     /// The step launched and not landed (a step that `overlaps`), and whether the next may be launched before it lands; whether it landed while the next step was planned
     /// (a sequence of it swapped for room: `ensure_pages`), which then plans again.
     flight: Option<Flight>,
@@ -1294,7 +1313,8 @@ impl<B: ModelStep> Sched<B> {
         };
         let eos = be.eos();
         let keep = slots.is_some() && be.keeps();
-        let overlap = be.one_step() && be.overlaps() && overlap_asked();
+        let exact = be.exact();
+        let overlap = be.one_step() && be.overlaps() && overlap_asked() && !exact;
         let (emit, batches) = std::sync::mpsc::channel::<Vec<(Sender<Ev>, Ev)>>();
         std::thread::spawn(move || {
             for batch in batches {
@@ -1329,6 +1349,7 @@ impl<B: ModelStep> Sched<B> {
             free: slots.map(|k| (0..k as i32).rev().collect()),
             kept: VecDeque::new(),
             keep,
+            exact,
             flight: None,
             chosen: None,
             rows: None,
@@ -1449,7 +1470,7 @@ impl<B: ModelStep> Sched<B> {
     /// the executor's step can only with GLYD_ENGINE_OVERLAP=1 (`overlap_forced`, src/dynamic/rows.rs `make_lanes`): a served model launches no step ahead unless
     /// asked to.
     pub fn overlapping(mut self, on: bool) -> Sched<B> {
-        self.overlap = on && self.be.one_step() && self.be.overlaps() && self.rows.is_none();
+        self.overlap = on && self.be.one_step() && self.be.overlaps() && self.rows.is_none() && !self.exact;
         self
     }
 
@@ -1614,8 +1635,11 @@ impl<B: ModelStep> Sched<B> {
             }
         }
         // where the step finds blocks by name the start is looked for so (below), whoever holds it. Else: the sequence whose start it shares the most of, (tokens, its slot)
-        let running =
-            self.active.iter().filter(|a| a.salt == salt && a.pages.len() == 1).map(|a| (common(&a.tokens[..a.done.min(a.tokens.len())], head), a.pages[0]));
+        let running = self
+            .active
+            .iter()
+            .filter(|a| a.salt == salt && a.pages.len() == 1)
+            .map(|a| (common(&a.tokens[..a.done.min(a.tokens.len()).min(a.nameable)], head), a.pages[0]));
         let source = self
             .kept
             .iter()
@@ -1697,6 +1721,8 @@ impl<B: ModelStep> Sched<B> {
         let caller = crate::otel::adopted(&s.abort);
         let seq = Seq {
             scoring,
+            replay: VecDeque::new(),
+            nameable: if self.exact { prompt_len } else { usize::MAX },
             id: self.next_id,
             out: s.out,
             abort: s.abort,
@@ -2419,8 +2445,12 @@ impl<B: ModelStep> Sched<B> {
                 return Ok(false);
             }
             self.be.swap_drop(ticket);
+            let exact = self.exact;
             let s = &mut self.waiting[k];
             (s.swapped, s.done, s.published, s.chain, s.head_names, s.prefilling) = (None, 0, 0, block_root(s.salt), None, true);
+            if exact {
+                Self::replay_of(s);
+            }
             return Ok(true);
         };
         let mut s = self.waiting.remove(k).expect("a waiting sequence");
@@ -2637,11 +2667,28 @@ impl<B: ModelStep> Sched<B> {
         // (its tokens are more than they were when it came)
         s.head_names = None;
         s.prefilling = true;
+        self.replays(&mut s);
         s.resumed.fetch_add(1, Relaxed);
         self.stats.preempted += 1;
         let at = self.place(&s, true);
         self.waiting.insert(at, s);
         Ok(at)
+    }
+
+    /// Exact replies: a sequence to be run again from its tokens runs its prompt again as a prompt and reads what it wrote after it a step each (`Seq::replay`).
+    fn replays(&self, s: &mut Seq) {
+        if self.exact {
+            Self::replay_of(s);
+        }
+    }
+
+    /// `replays`: the tokens after the prompt, the ones read so already and not yet read again first, taken off the sequence to be read a step each.
+    fn replay_of(s: &mut Seq) {
+        if s.tokens.len() > s.prompt {
+            let mut tail: VecDeque<u32> = s.tokens.split_off(s.prompt).into();
+            tail.extend(s.replay.drain(..));
+            s.replay = tail;
+        }
     }
 
     /// Whether sequence `s`, sent back for room, is swapped to the host rather than run again from its tokens (`SwapMode`): a slot step's sequence that holds tokens and that the step can swap
@@ -2698,7 +2745,20 @@ impl<B: ModelStep> Sched<B> {
             }
             let slot = s.pages.pop().expect("its slot");
             let pinned = (s.pin > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(s.pin as u64));
-            self.kept.push_back(Kept { slot, tokens: s.tokens[..s.done].to_vec(), salt: s.salt, pinned });
+            // (exact replies: kept cut back to its prompt, whose keys and values a later request's prompt has too; what it wrote was computed a step each, and the
+            // same tokens in a later prompt are a prompt's rows. Where the step cannot cut it there, or too little is left, nothing is kept)
+            let held = match self.exact && s.done > s.prompt {
+                true => self.be.resume(slot, s.prompt)?,
+                false => s.done,
+            };
+            if held >= KEEP_LEAST {
+                self.kept.push_back(Kept { slot, tokens: s.tokens[..held].to_vec(), salt: s.salt, pinned });
+            } else {
+                self.be.release(&[slot])?;
+                let free = self.free.as_mut().expect("a slot step");
+                free.push(slot);
+                free.sort_unstable_by(|a, b| b.cmp(a));
+            }
         } else {
             self.give_back(&mut s)?;
         }
@@ -2737,6 +2797,8 @@ impl<B: ModelStep> Sched<B> {
     /// `name_blocks` of the blocks of its first `upto` tokens (more than it has done where the step in flight writes the rest: `launch`). With the host tier on
     /// (`host`), each block's parent, part and tokens kept for when the step lets it go (`HostTier::named`).
     fn name_blocks_to(be: &mut B, s: &mut Seq, upto: usize, out: Option<&mut Vec<crate::kv_events::Event>>, host: Option<&mut HostTier>) -> Result<()> {
+        // (exact replies: the blocks of its prompt alone, `Seq::nameable`)
+        let upto = upto.min(s.nameable);
         let first = s.published;
         let parent = (first > 0).then_some(s.chain);
         let mut keys = Vec::new();
@@ -2833,6 +2895,11 @@ impl<B: ModelStep> Sched<B> {
     /// `ModelStep::processed`); the log-probabilities from the model's row's candidates, the token's logit and the row's sum of exponentials. The whole row is read only where the
     /// backend makes none of them (`Stats::row_reads`).
     fn pick(&mut self, i: usize, sample: Sample, row: usize) -> Result<(u32, Option<Lp>)> {
+        // (exact replies, a sequence run again: the token it wrote here before stands for the sample; nothing is chosen, so a check's record of the rows tokens were
+        // chosen from has this row once, from when it was)
+        if let Some(t) = self.active[i].replay.front().copied() {
+            return Ok((t, None));
+        }
         if let Some(c) = self.chosen.as_mut() {
             c.push((self.active[i].id, sample.token, sample.logit));
         }
@@ -2939,6 +3006,15 @@ impl<B: ModelStep> Sched<B> {
     fn accept(&mut self, i: usize, tok: u32, lp: Option<Lp>) -> Option<Finish> {
         let window = self.be.window();
         let s = &mut self.active[i];
+        // (exact replies, a sequence run again: a token it wrote before, read again: the request has it, with its log-probability, and it was counted then)
+        if s.replay.front() == Some(&tok) {
+            s.replay.pop_front();
+            s.tokens.push(tok);
+            if s.abort.load(Relaxed) {
+                return Some(Finish::Stopped);
+            }
+            return (s.tokens.len() > window).then_some(Finish::Length);
+        }
         if let Some(lp) = lp {
             self.pending.push((s.out.clone(), Ev::Lp(lp)));
         }
@@ -5539,6 +5615,9 @@ pub(crate) mod tests {
         pub drawn_rounds: usize,
         /// Asks that the next step be launched after the step in flight lands (`quiet`: an expert cache's end of a step).
         pub quiet: bool,
+        /// A step that holds replies exact (`ModelStep::exact`): a prompt pass may read no token past the prompt of the request its slot runs (what a sequence wrote
+        /// is read a step each when it runs again), which every pass is checked for.
+        pub exact: bool,
     }
 
     impl SlotFake {
@@ -5613,7 +5692,16 @@ pub(crate) mod tests {
                 rounds: 0,
                 drawn_rounds: 0,
                 quiet: false,
+                exact: false,
             }
+        }
+        /// A step that holds replies exact: the tokens of a prompt pass in `slot` are within the prompt the scheduler told the slot last (`prompt_len`).
+        fn within_prompt(&self, slot: i32, start: usize, n: usize) {
+            if !self.exact {
+                return;
+            }
+            let prompt = self.told.iter().rev().find(|t| t.0 == slot).map_or(0, |t| t.1);
+            assert!(start + n <= prompt, "exact replies: a prompt pass of tokens {start} to {} in slot {slot}, whose request's prompt is {prompt}", start + n);
         }
         /// `new` on the executor's blocks: pools as `Dyn::page` sizes them for `slots` sequences of `window` tokens, a full group and a sliding one of `slide` tokens.
         pub fn paged(slots: usize, window: usize, chunk: usize, slide: usize) -> SlotFake {
@@ -5707,7 +5795,11 @@ pub(crate) mod tests {
             self.told.push((slot, n));
             Ok(())
         }
+        fn exact(&self) -> bool {
+            self.exact
+        }
         fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
+            self.within_prompt(pages[0], start, tokens.len());
             self.stepping(pages.iter().copied());
             self.ran += tokens.len();
             self.chunks.push(vec![tokens.len()]);
@@ -5728,6 +5820,7 @@ pub(crate) mod tests {
             self.together.map_or(0, |t| t.1)
         }
         fn prefill_many(&mut self, jobs: &[PrefillJob]) -> Result<Vec<Option<Sample>>> {
+            jobs.iter().for_each(|j| self.within_prompt(j.pages[0], j.start, j.tokens.len()));
             self.stepping(jobs.iter().map(|j| j.pages[0]));
             self.chunks.push(jobs.iter().map(|j| j.tokens.len()).collect());
             self.ran += jobs.iter().map(|j| j.tokens.len()).sum::<usize>();
@@ -5756,6 +5849,7 @@ pub(crate) mod tests {
         }
         fn round(&mut self, rows: &[Row], jobs: &[PrefillJob]) -> Result<(Vec<Sample>, Vec<Option<Sample>>)> {
             assert!(self.one_step, "a step of both, of a model whose rounds are two passes");
+            jobs.iter().for_each(|j| self.within_prompt(j.pages[0], j.start, j.tokens.len()));
             let tokens: usize = jobs.iter().map(|j| j.tokens.len()).sum();
             assert!(rows.len() + tokens <= self.chunk, "{} rows and {tokens} prompt tokens in a step that holds {}", rows.len(), self.chunk);
             let mut seen: Vec<i32> = rows.iter().map(|r| r.pages[0]).chain(jobs.iter().map(|j| j.pages[0])).collect();
@@ -6276,6 +6370,79 @@ pub(crate) mod tests {
         assert_eq!(turn(&mut s, &p3, 6), reference(&p3, 6));
         assert_eq!(s.be.resumed[2], (0, 70, 70), "the prompt but its last token, which is run for its logits");
         assert_eq!((s.be.emptied, s.be.begun.len(), s.kept()), (0, 1, 1));
+    }
+
+    /// Exact replies (`ModelStep::exact`): a finished sequence is kept cut back to its prompt, so a conversation's next turn goes on from the first turn's prompt and
+    /// reads the first reply as a prompt's tokens, as the same conversation sent whole does; the same request again goes on from its prompt but the last token. Every
+    /// reply is the reply the whole prompt gives.
+    #[test]
+    fn exact_replies_keep_a_finished_sequence_to_its_prompt() {
+        for one_step in [false, true] {
+            let mut f = SlotFake::new(2, 512, 16);
+            (f.keeps, f.exact, f.one_step) = (true, true, one_step);
+            let mut s = Sched::new(f, 2);
+            let p1 = prompt(1, 40);
+            let r1 = turn(&mut s, &p1, 8);
+            assert_eq!(r1, reference(&p1, 8));
+            assert_eq!((s.be.resumed.clone(), s.kept(), s.be.emptied), (vec![(0, 40, 40)], 1, 0), "kept, cut back to its prompt as it ended");
+            let p2: Vec<u32> = [&p1[..], &r1[..], &prompt(2, 10)[..]].concat();
+            assert_eq!(turn(&mut s, &p2, 8), reference(&p2, 8));
+            // (the next turn found the first prompt and ran the first reply and what follows it as its prompt's tokens)
+            assert_eq!((s.stats.prompt, s.stats.hit, s.be.ran), (40 + 58, 40, 40 + 18));
+            assert_eq!(s.be.begun, vec![p1[0]], "the second turn did not begin at its first token");
+            // the same request again: from its prompt but the last token, which is run for its logits
+            assert_eq!(turn(&mut s, &p2, 8), reference(&p2, 8));
+            assert_eq!((s.stats.hit, s.be.ran), (40 + 57, 40 + 18 + 1));
+        }
+        // (the blocks named and found by name are a prompt's too: a second conversation that begins as the first's prompt and reply do finds the prompt's full blocks)
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.exact) = (true, true);
+        let mut s = Sched::new(f, 2);
+        let p1 = prompt(1, 40);
+        let r1 = turn(&mut s, &p1, 24);
+        let named: Vec<usize> = s.be.named.values().map(Vec::len).collect();
+        assert_eq!(named.iter().sum::<usize>(), 40 / PAGE * PAGE, "the prompt's full blocks named, none of the reply's: {named:?}");
+        let p2: Vec<u32> = [&p1[..], &r1[..], &prompt(2, 10)[..]].concat();
+        assert_eq!(turn(&mut s, &p2, 8), reference(&p2, 8));
+    }
+
+    /// Exact replies: a sequence sent back for room runs again as it first ran, its prompt as a prompt and each token it wrote a step (the fake refuses a prompt pass past
+    /// the request's prompt); the request is sent each token once, and every reply is the one it has alone. A sequence that shares a running one's start shares its
+    /// prompt's tokens alone.
+    #[test]
+    fn exact_replies_run_a_sequence_sent_back_as_it_first_ran() {
+        for (slots, budget, one_step) in [(4, 160, false), (8, 256, true), (8, 96, false), (8, 96, true)] {
+            let mut f = SlotFake::new(slots, 512, 16);
+            (f.budget, f.exact, f.one_step) = (Some(budget), true, one_step);
+            let mut s = Sched::new(f, slots);
+            let reqs: Vec<(Vec<u32>, usize)> = (0..10).map(|k| (prompt(k as u32 + 7, 5 + 7 * k), 20 + 3 * k)).collect();
+            let rx: Vec<_> = reqs.iter().map(|(p, n)| add(&mut s, p.clone(), *n).0).collect();
+            run(&mut s);
+            for ((p, n), rx) in reqs.iter().zip(&rx) {
+                match outcome(rx) {
+                    (got, Ok(f)) => assert_eq!((got, f), (reference(p, *n), Finish::Length), "budget {budget}"),
+                    (_, Err(e)) => assert!(p.len() + n + 1 > budget && e.contains("fewer with nothing else running"), "budget {budget}: {e}"),
+                }
+            }
+            assert!(s.stats.preempted > 0, "budget {budget}: the rooms ran out");
+            assert!(s.be.held.iter().all(|&h| h == 0) && s.be.rooms.iter().all(Vec::is_empty));
+        }
+        // a running sequence's start shared: within its prompt, though it has written the tokens the other's prompt goes on with
+        let mut f = SlotFake::new(2, 512, 16);
+        (f.keeps, f.exact) = (true, true);
+        let mut s = Sched::new(f, 2);
+        let p1 = prompt(1, 48);
+        let r1 = reference(&p1, 40);
+        let (rx1, _) = add(&mut s, p1.clone(), 40);
+        for _ in 0..30 {
+            s.tick().unwrap();
+        }
+        let p2: Vec<u32> = [&p1[..], &r1[..20], &prompt(2, 10)[..]].concat();
+        let (rx2, _) = add(&mut s, p2.clone(), 8);
+        run(&mut s);
+        assert_eq!(collect(&rx1), (r1, Finish::Length));
+        assert_eq!(collect(&rx2), (reference(&p2, 8), Finish::Length));
+        assert!(s.be.shared.iter().all(|x| x.3 <= 48) && s.be.adopted.iter().all(|x| x.1 <= 48), "{:?} {:?}", s.be.shared, s.be.adopted);
     }
 
     /// What a request found of its prompt is told to it (`Submit::cached`, for its usage): nothing the first time, the kept tokens on the next turn; and on pages, the full

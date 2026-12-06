@@ -89,7 +89,7 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     }
     // `serve` and the service read their settings in one order: a flag, then its environment variable, then the config file, then the default (src/config.rs). From
     // here on the arguments carry what the environment and the file set, as flags
-    if matches!((a.pos.first().map(String::as_str), a.pos.len()), (Some("serve"), _) | (Some("service"), 1)) && !a.has("help") {
+    if crate::config::read_by(&a) {
         match crate::config::resolve(&a) {
             Ok(merged) => a = merged,
             Err(e) => {

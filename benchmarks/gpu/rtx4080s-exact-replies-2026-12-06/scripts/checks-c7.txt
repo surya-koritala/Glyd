@@ -1,0 +1,15 @@
+$E roundcheck dense --exact --users 64 --chunk 512 --ctx 2048
+$E usercheck dense --exact --users 4
+$E usercheck dense --exact --users 20 --tokens 12
+GLYD_ENGINE_PAGES=24 $E usercheck dense --exact --users 8
+$E roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level kestrel
+$E usercheck dense --exact --users 4 --level kestrel
+$E roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level linnet
+$E usercheck dense --exact --users 4 --level linnet
+$E roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level wren
+$E usercheck dense --exact --users 4 --level wren
+$E usercheck muse --exact --refuse
+$E usercheck qwen35 --exact --refuse
+$E usercheck gemma4 --exact --refuse
+$E usercheck kimi --exact --refuse
+$E usercheck glm --exact --refuse
