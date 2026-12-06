@@ -3,7 +3,7 @@
 ## What Glyd does
 
 Glyd compresses an LLM and runs it. It packs the weights losslessly and decodes them inside the GPU kernels (the KV cache
-too, in 12-bit lossless pages, where `GLYD_KV=lossless` asks for them and the plan finds them no bigger than bf16 pages), so a model that does not fit your GPU in bf16 often fits and answers exactly as before. When lossless is not enough there are
+too, in 12-bit lossless pages, where `GLYD_KV=lossless` asks for them and the plan finds them no bigger than bf16 pages), so a model that does not fit your GPU in bf16 often fits with every weight the release's own ([what lossless means](levels.md#what-lossless-means)). When lossless is not enough there are
 lossy levels, experts kept in RAM, and more GPUs. It is one program written in Rust, from the compressed file to the
 tokens, with an OpenAI and Anthropic compatible server and a chat page.
 

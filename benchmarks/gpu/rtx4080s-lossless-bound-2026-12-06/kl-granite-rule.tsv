@@ -1,0 +1,15 @@
+# granite-4.2-3b, the check's own sequences (16 prompts of 6 to 100 tokens by its rule, 8 rows each): eng the engine at penguin, ref the CPU reference as described, tf32 transformers float32 on the CPU (tf32g on the GPU), tfbf transformers bf16 on the GPU with its default attention, tfbfe with its eager one
+P	Q	rows	KL mean	KL median	KL max	check's KL mean	check's KL max	best token same	max |dlogit| top 64	P on the bf16 grid	Q on the bf16 grid
+tf32@rule	eng@rule	128	4.28e-04	3.40e-04	1.63e-03	2.74e-04	1.23e-03	127/128	0.290	0.000	1.000	8.18e-05	3.3	15.0	11.93
+tf32@rule	tfbf@rule	128	4.92e-04	4.05e-04	2.06e-03	3.06e-04	1.67e-03	124/128	0.289	0.000	1.000	8.18e-05	3.7	20.4	11.93
+tf32@rule	tfbfe@rule	128	5.61e-04	4.08e-04	3.46e-03	3.66e-04	3.00e-03	127/128	0.291	0.000	1.000	8.18e-05	4.5	36.6	11.93
+tf32@rule	ref@rule	128	9.58e-05	6.59e-05	4.97e-04	5.80e-05	4.49e-04	127/128	0.197	0.000	0.000	8.18e-05	0.7	5.5	11.93
+tf32@rule	bf16(tf32@rule)	128	9.23e-05	7.72e-05	4.61e-04	8.18e-05	4.56e-04	127/128	0.062	0.000	1.000	8.18e-05	1.0	5.6	11.93
+tf32@rule	tf32g@rule	128	2.26e-11	1.45e-11	1.81e-10	1.90e-11	1.81e-10	128/128	0.000	0.000	0.000	8.18e-05	0.0	0.0	11.93
+tfbf@rule	eng@rule	128	7.89e-04	6.24e-04	3.28e-03	5.04e-04	2.56e-03	125/128	0.312	1.000	1.000	0.00e+00	inf	inf	11.94
+tfbfe@rule	eng@rule	128	9.10e-04	6.63e-04	5.79e-03	6.04e-04	4.89e-03	126/128	0.375	1.000	1.000	0.00e+00	inf	inf	11.91
+tfbf@rule	tfbfe@rule	128	8.62e-04	6.19e-04	5.83e-03	5.71e-04	5.23e-03	125/128	0.375	1.000	1.000	0.00e+00	inf	inf	11.94
+ref@rule	eng@rule	128	4.81e-04	4.12e-04	2.06e-03	3.03e-04	1.31e-03	126/128	0.294	0.000	1.000	8.80e-05	3.4	14.8	11.93
+ref@rule	bf16(ref@rule)	128	9.84e-05	7.06e-05	7.82e-04	8.80e-05	7.77e-04	127/128	0.062	0.000	1.000	8.80e-05	1.0	8.8	11.93
+tfbf@rule	ref@rule	128	5.72e-04	4.38e-04	2.67e-03	3.54e-04	1.97e-03	123/128	0.279	1.000	0.000	0.00e+00	inf	inf	11.94
+tfbfe@rule	ref@rule	128	6.45e-04	4.76e-04	4.08e-03	4.22e-04	3.83e-03	126/128	0.333	1.000	0.000	0.00e+00	inf	inf	11.91

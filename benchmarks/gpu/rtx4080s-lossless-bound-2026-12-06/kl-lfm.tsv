@@ -1,0 +1,12 @@
+# lfm: eng the engine at penguin, ref the CPU reference as described, NAME-all's ref the CPU reference with every rounding point f32; the rule's sequences (8 rows each), then 15 sequences of 50 tokens of the text (16 rows each)
+P	Q	rows	KL mean	KL median	KL max	check's KL mean	check's KL max	best token same	max |dlogit| top 64	P on the bf16 grid	Q on the bf16 grid
+ref@lfm-rule-all	eng@lfm-rule	128	2.52e-03	1.45e-03	1.64e-02	1.05e-03	6.11e-03	123/128	1.276	0.000	1.000	3.75e-05	27.9	163.1	12.37
+ref@lfm-rule-all	ref@lfm-rule	128	3.68e-04	1.56e-04	4.28e-03	1.68e-04	2.50e-03	126/128	0.301	0.000	0.000	3.75e-05	4.5	66.6	12.37
+ref@lfm-rule	eng@lfm-rule	128	2.77e-03	1.61e-03	1.78e-02	1.19e-03	8.83e-03	124/128	1.511	0.000	1.000	4.00e-05	29.6	220.5	12.34
+ref@lfm-rule-all	bf16(ref@lfm-rule-all)	128	4.39e-05	3.01e-05	2.58e-04	3.75e-05	2.57e-04	127/128	0.060	0.000	1.000	3.75e-05	1.0	6.9	12.37
+P	Q	rows	KL mean	KL median	KL max	check's KL mean	check's KL max	best token same	max |dlogit| top 64	P on the bf16 grid	Q on the bf16 grid
+ref@lfm-real-all	eng@lfm-real	240	2.71e-03	1.19e-03	7.72e-02	2.11e-03	6.67e-02	227/240	1.822	0.000	1.000	3.28e-04	6.4	203.2	19.21
+ref@lfm-real-all	ref@lfm-real	240	1.48e-04	7.53e-05	1.31e-03	1.13e-04	1.03e-03	238/240	0.243	0.000	0.000	3.28e-04	0.3	3.1	19.21
+ref@lfm-real-all	bf16(ref@lfm-real-all)	240	3.55e-04	3.36e-04	1.01e-03	3.28e-04	1.01e-03	233/240	0.062	0.000	1.000	3.28e-04	1.0	3.1	19.21
+P	Q	rows	KL mean	KL median	KL max	check's KL mean	check's KL max	best token same	max |dlogit| top 64	P on the bf16 grid	Q on the bf16 grid
+ref@lfm-real	eng@lfm-real	240	2.87e-03	1.31e-03	8.05e-02	2.24e-03	6.93e-02	227/240	1.880	0.000	1.000	3.24e-04	6.9	213.8	19.20

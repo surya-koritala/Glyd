@@ -1,0 +1,18 @@
+# granite-4.2-3b, the rule's sequences: the CPU reference with some of its rounding points moved (rule-all: every point f32; rule-attn: the attention f32; rule-flash: f32 cos and sin; rule-eager: the rotary in bf16 arithmetic and bf16 scores), and the engine with prompts one a pass (rule-bp0)
+P	Q	rows	KL mean	KL median	KL max	check's KL mean	check's KL max	best token same	max |dlogit| top 64	P on the bf16 grid	Q on the bf16 grid
+tf32@rule	ref@rule-all	128	1.61e-11	1.23e-11	7.42e-11	1.03e-11	6.47e-11	128/128	0.000	0.000	0.000	8.18e-05	0.0	0.0	11.93
+tf32@rule	ref@rule-attn	128	1.61e-11	1.23e-11	7.42e-11	1.03e-11	6.47e-11	128/128	0.000	0.000	0.000	8.18e-05	0.0	0.0	11.93
+tf32@rule	ref@rule-flash	128	9.37e-05	6.94e-05	1.91e-03	5.33e-05	1.26e-03	128/128	0.291	0.000	0.000	8.18e-05	0.7	15.4	11.93
+tf32@rule	ref@rule-eager	128	1.28e-04	9.03e-05	6.53e-04	8.05e-05	6.05e-04	126/128	0.155	0.000	0.000	8.18e-05	1.0	7.4	11.93
+ref@rule	ref@rule-flash	128	1.19e-04	8.40e-05	1.55e-03	6.90e-05	9.95e-04	127/128	0.280	0.000	0.000	8.80e-05	0.8	11.3	11.93
+ref@rule	ref@rule-eager	128	1.54e-04	1.07e-04	1.08e-03	9.40e-05	9.55e-04	127/128	0.169	0.000	0.000	8.80e-05	1.1	10.8	11.93
+ref@rule	eng@rule	128	4.81e-04	4.12e-04	2.06e-03	3.03e-04	1.31e-03	126/128	0.294	0.000	1.000	8.80e-05	3.4	14.8	11.93
+ref@rule-flash	eng@rule	128	4.98e-04	4.25e-04	2.87e-03	3.14e-04	1.64e-03	127/128	0.325	0.000	1.000	9.00e-05	3.5	18.2	11.95
+ref@rule-eager	eng@rule	128	5.47e-04	4.35e-04	2.13e-03	3.49e-04	1.59e-03	125/128	0.431	0.000	1.000	8.68e-05	4.0	18.3	11.92
+ref@rule-all	eng@rule	128	4.28e-04	3.40e-04	1.63e-03	2.74e-04	1.23e-03	127/128	0.290	0.000	1.000	8.18e-05	3.3	15.0	11.93
+tfbf@rule	ref@rule-eager	128	6.08e-04	4.78e-04	3.98e-03	3.81e-04	2.52e-03	122/128	0.302	1.000	0.000	0.00e+00	inf	inf	11.94
+tfbfe@rule	ref@rule-eager	128	6.56e-04	5.09e-04	3.41e-03	4.31e-04	2.92e-03	125/128	0.353	1.000	0.000	0.00e+00	inf	inf	11.91
+eng@rule	eng@rule-all	128	0.00e+00	0.00e+00	0.00e+00	0.00e+00	0.00e+00	128/128	0.000	1.000	1.000	0.00e+00	nan	nan	11.97
+eng@rule	eng@rule-bp0	128	6.64e-04	5.38e-04	2.79e-03	4.40e-04	2.50e-03	127/128	0.312	1.000	1.000	0.00e+00	inf	inf	11.97
+ref@rule	eng@rule-bp0	128	5.17e-04	4.09e-04	2.83e-03	3.30e-04	2.57e-03	125/128	0.322	0.000	1.000	8.80e-05	3.7	29.2	11.93
+tf32@rule	eng@rule-bp0	128	4.30e-04	3.67e-04	2.06e-03	2.79e-04	1.82e-03	126/128	0.258	0.000	1.000	8.18e-05	3.4	22.3	11.93
