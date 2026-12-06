@@ -61,7 +61,7 @@ Hub's (the repository's creation date; the bytes of the release's files).
 
 | Model | Repository, revision | Created | Size | Shape |
 | :--- | :--- | :--- | ---: | :--- |
-| Granite 4.2 3B | `ibm-granite/granite-4.2-3b`, 4e9c275e | 2026-08-07 (an earlier record of this tree gives its release as 2026-08-25) | 7.33 GB | dense, 3.7B parameters |
+| Granite 4.2 3B | `ibm-granite/granite-4.2-3b`, 4e9c275e | 2026-08-07 (the record of 2026-12-04 gave 2026-08-25, corrected there since: the Hub's repository was created on 2026-08-07) | 7.33 GB | dense, 3.7B parameters |
 | LFM3-1.7B | `LiquidAI/LFM3-1.7B`, f382538c | 2026-10-23 | 3.48 GB | short convolutions and attention |
 | Granite Swash 3B | `ibm-granite/granite-swash-3b-a600m`, 568a94fc | 2026-07-01 | 6.05 GB | 48 experts, 4 a token, and a shared one; full and sliding-window attention layers |
 | Mellum 2.1 12B Instruct | `JetBrains/Mellum2.1-12B-A2.5B-Instruct`, f9626ec6 | 2026-11-13 | 24.31 GB | 64 experts, 8 a token; larger than the card at 16 bits |
