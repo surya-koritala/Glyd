@@ -1,0 +1,230 @@
+# group 0 (the 16 short prompts before the file's last one): alone on a new server (b1) against 16 at once on ten new servers (c1 to c10) and as one list (l1)
+c1-together-0-5-0.json	0	43	0.12500	0.00000	" communicates"	" waits"	1	0.12500
+c1-together-0-5-0.json	2	5	0.00000	0.06250	"response"	"protocol"	1	0.00000
+c1-together-0-5-0.json	3	38	0.12500	0.00000	" output"	" text"	1	0.12500
+c1-together-0-5-0.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+c1-together-0-5-0.json	8	4	0.12500	0.00000	" B"	" the"	1	0.12500
+c1-together-0-5-0.json	10	36	0.00000	0.12500	" both"	" partial"	0	0.00000
+c1-together-0-5-0.json	12	1	0.00000	0.12500	" state"	" KV"	1	0.00000
+c1-together-0-5-0.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+c1-together-0-5-0.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# c1-together-0-5-0.json against b1-alone-0-5-0.json: 7 of 16 replies the same tokens
+c2-together-0-5-0.json	3	14	0.12500	0.00000	" few"	" `"	1	0.12500
+c2-together-0-5-0.json	4	11	0.00000	0.12500	" the"	" if"	1	0.00000
+c2-together-0-5-0.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+c2-together-0-5-0.json	8	7	0.12500	0.00000	"),"	")"	1	0.12500
+c2-together-0-5-0.json	11	15	0.12500	0.00000	" with"	" that"	1	0.12500
+c2-together-0-5-0.json	12	1	0.00000	0.12500	" state"	" KV"	1	0.00000
+c2-together-0-5-0.json	13	40	0.00000	0.12500	"\n"	" The"	1	0.00000
+c2-together-0-5-0.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+c2-together-0-5-0.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# c2-together-0-5-0.json against b1-alone-0-5-0.json: 7 of 16 replies the same tokens
+c3-together-0-5-0.json	0	43	0.12500	0.12500	" communicates"	" waits"	1	0.12500
+c3-together-0-5-0.json	3	14	0.12500	0.00000	" few"	" `"	1	0.12500
+c3-together-0-5-0.json	4	11	0.00000	0.12500	" the"	" if"	1	0.00000
+c3-together-0-5-0.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+c3-together-0-5-0.json	8	4	0.12500	0.00000	" B"	" the"	1	0.12500
+c3-together-0-5-0.json	10	50	0.00000	0.12500	" such"	" including"	1	0.00000
+c3-together-0-5-0.json	11	20	0.00000	0.12500	"_"	"`,"	1	0.00000
+c3-together-0-5-0.json	12	1	0.00000	0.12500	" state"	" KV"	1	0.00000
+c3-together-0-5-0.json	13	40	0.00000	0.12500	"\n"	" The"	1	0.00000
+c3-together-0-5-0.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+c3-together-0-5-0.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# c3-together-0-5-0.json against b1-alone-0-5-0.json: 5 of 16 replies the same tokens
+c4-together-0-5-0.json	0	43	0.12500	0.12500	" communicates"	" waits"	1	0.12500
+c4-together-0-5-0.json	2	28	0.00000	0.12500	" step"	" simplify"	1	0.00000
+c4-together-0-5-0.json	3	14	0.12500	0.00000	" few"	" `"	1	0.12500
+c4-together-0-5-0.json	4	11	0.00000	0.12500	" the"	" if"	1	0.00000
+c4-together-0-5-0.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+c4-together-0-5-0.json	8	7	0.12500	0.00000	"),"	")"	1	0.12500
+c4-together-0-5-0.json	11	19	0.00000	0.06250	"model"	"total"	1	0.00000
+c4-together-0-5-0.json	13	40	0.00000	0.12500	"\n"	" The"	1	0.00000
+c4-together-0-5-0.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+c4-together-0-5-0.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# c4-together-0-5-0.json against b1-alone-0-5-0.json: 6 of 16 replies the same tokens
+c5-together-0-5-0.json	0	43	0.12500	0.00000	" communicates"	" waits"	1	0.12500
+c5-together-0-5-0.json	2	5	0.00000	0.06250	"response"	"protocol"	1	0.00000
+c5-together-0-5-0.json	3	14	0.12500	0.00000	" few"	" `"	1	0.12500
+c5-together-0-5-0.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+c5-together-0-5-0.json	8	7	0.12500	0.00000	"),"	")"	1	0.12500
+c5-together-0-5-0.json	11	15	0.12500	0.00000	" with"	" that"	1	0.12500
+c5-together-0-5-0.json	12	1	0.00000	0.12500	" state"	" KV"	1	0.00000
+c5-together-0-5-0.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+c5-together-0-5-0.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# c5-together-0-5-0.json against b1-alone-0-5-0.json: 7 of 16 replies the same tokens
+c6-together-0-5-0.json	0	43	0.12500	0.00000	" communicates"	" waits"	1	0.12500
+c6-together-0-5-0.json	2	9	0.00000	0.12500	" the"	" `"	1	0.00000
+c6-together-0-5-0.json	4	11	0.00000	0.12500	" the"	" if"	1	0.00000
+c6-together-0-5-0.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+c6-together-0-5-0.json	8	7	0.12500	0.00000	"),"	")"	1	0.12500
+c6-together-0-5-0.json	10	36	0.00000	0.12500	" both"	" partial"	0	0.00000
+c6-together-0-5-0.json	11	15	0.12500	0.00000	" with"	" that"	1	0.12500
+c6-together-0-5-0.json	12	1	0.00000	0.12500	" state"	" KV"	1	0.00000
+c6-together-0-5-0.json	13	40	0.00000	0.12500	"\n"	" The"	1	0.00000
+c6-together-0-5-0.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+c6-together-0-5-0.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# c6-together-0-5-0.json against b1-alone-0-5-0.json: 5 of 16 replies the same tokens
+c7-together-0-5-0.json	2	28	0.00000	0.12500	" step"	" simplify"	1	0.00000
+c7-together-0-5-0.json	3	38	0.12500	0.00000	" output"	" text"	1	0.12500
+c7-together-0-5-0.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+c7-together-0-5-0.json	8	7	0.12500	0.00000	"),"	")"	1	0.12500
+c7-together-0-5-0.json	10	36	0.00000	0.12500	" both"	" partial"	0	0.00000
+c7-together-0-5-0.json	11	20	0.00000	0.12500	"_"	"`,"	1	0.00000
+c7-together-0-5-0.json	12	1	0.00000	0.12500	" state"	" KV"	1	0.00000
+c7-together-0-5-0.json	13	40	0.00000	0.12500	"\n"	" The"	1	0.00000
+c7-together-0-5-0.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+c7-together-0-5-0.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# c7-together-0-5-0.json against b1-alone-0-5-0.json: 6 of 16 replies the same tokens
+c8-together-0-5-0.json	0	43	0.12500	0.00000	" communicates"	" waits"	1	0.12500
+c8-together-0-5-0.json	2	9	0.00000	0.12500	" the"	" `"	1	0.00000
+c8-together-0-5-0.json	3	38	0.12500	0.00000	" output"	" text"	1	0.12500
+c8-together-0-5-0.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+c8-together-0-5-0.json	10	36	0.00000	0.12500	" both"	" partial"	0	0.00000
+c8-together-0-5-0.json	11	20	0.00000	0.12500	"_"	"`,"	1	0.00000
+c8-together-0-5-0.json	12	1	0.00000	0.12500	" state"	" KV"	1	0.00000
+c8-together-0-5-0.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+c8-together-0-5-0.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# c8-together-0-5-0.json against b1-alone-0-5-0.json: 7 of 16 replies the same tokens
+c9-together-0-5-0.json	0	43	0.12500	0.12500	" communicates"	" waits"	1	0.12500
+c9-together-0-5-0.json	2	9	0.00000	0.12500	" the"	" `"	1	0.00000
+c9-together-0-5-0.json	3	14	0.12500	0.00000	" few"	" `"	1	0.12500
+c9-together-0-5-0.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+c9-together-0-5-0.json	10	36	0.00000	0.12500	" both"	" partial"	0	0.00000
+c9-together-0-5-0.json	11	15	0.12500	0.00000	" with"	" that"	1	0.12500
+c9-together-0-5-0.json	12	1	0.00000	0.12500	" state"	" KV"	1	0.00000
+c9-together-0-5-0.json	13	40	0.00000	0.12500	"\n"	" The"	1	0.00000
+c9-together-0-5-0.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+c9-together-0-5-0.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# c9-together-0-5-0.json against b1-alone-0-5-0.json: 6 of 16 replies the same tokens
+c10-together-0-5-0.json	0	43	0.12500	0.00000	" communicates"	" waits"	1	0.12500
+c10-together-0-5-0.json	2	30	0.00000	0.12500	"."	" and"	1	0.00000
+c10-together-0-5-0.json	3	14	0.12500	0.00000	" few"	" `"	1	0.12500
+c10-together-0-5-0.json	4	11	0.00000	0.12500	" the"	" if"	1	0.00000
+c10-together-0-5-0.json	5	5	0.00000	0.12500	" last"	" chunk"	1	0.00000
+c10-together-0-5-0.json	8	4	0.12500	0.00000	" B"	" the"	1	0.12500
+c10-together-0-5-0.json	10	36	0.00000	0.12500	" both"	" partial"	0	0.00000
+c10-together-0-5-0.json	11	19	0.00000	0.00000	"model"	"alloc"	0	0.06250
+c10-together-0-5-0.json	13	40	0.00000	0.12500	"\n"	" The"	1	0.00000
+c10-together-0-5-0.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+c10-together-0-5-0.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# c10-together-0-5-0.json against b1-alone-0-5-0.json: 5 of 16 replies the same tokens
+l1-list-0-5-0.json	0	43	0.12500	0.12500	" communicates"	" waits"	1	0.12500
+l1-list-0-5-0.json	2	28	0.00000	0.12500	" step"	" simplify"	1	0.00000
+l1-list-0-5-0.json	3	14	0.12500	0.00000	" few"	" `"	1	0.12500
+l1-list-0-5-0.json	4	60	0.00000	0.12500	" each"	" multiple"	1	0.00000
+l1-list-0-5-0.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+l1-list-0-5-0.json	8	7	0.12500	0.00000	"),"	")"	1	0.12500
+l1-list-0-5-0.json	10	36	0.00000	0.12500	" both"	" partial"	0	0.00000
+l1-list-0-5-0.json	11	19	0.00000	0.00000	"model"	"alloc"	0	0.06250
+l1-list-0-5-0.json	12	1	0.00000	0.12500	" state"	" KV"	1	0.00000
+l1-list-0-5-0.json	13	40	0.00000	0.12500	"\n"	" The"	1	0.00000
+l1-list-0-5-0.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+# l1-list-0-5-0.json against b1-alone-0-5-0.json: 5 of 16 replies the same tokens
+# 110 divergences: gap alone between the two likeliest, nats: least 0.00000, median 0.00000, 90th percentile 0.12500, largest 0.12500; under 0.01: 78, 0.01 to 0.05: 0, 0.05 to 0.1: 0, over 0.1: 32
+# how far behind alone the token chosen instead was, nats: 0 (the same bf16 logit): 76, 0.0625: 2, 0.125: 32, 0.1875 to 0.25: 0, more: 0, not among alone's five: 0
+# alone, all 1024 steps: the two likeliest within 0.01 nat at 45, within 0.05 at 45, within 0.1 at 47
+# group 1: alone (g1) against 16 at once on two new servers (g2, g3)
+g2-together-1-5-0.json	0	10	0.06250	0.00000	"FP"	"model"	1	0.06250
+g2-together-1-5-0.json	2	18	0.12500	0.00000	" parts"	"'s"	1	0.12500
+g2-together-1-5-0.json	5	18	0.12500	0.00000	" sequence"	" stage"	1	0.12500
+g2-together-1-5-0.json	13	12	0.12500	0.00000	"10"	"1"	1	0.12500
+g2-together-1-5-0.json	14	20	0.12500	0.00000	" per"	" for"	1	0.12500
+g2-together-1-5-0.json	15	34	0.25000	0.25000	"7"	"o"	1	0.25000
+# g2-together-1-5-0.json against g1-alone-1-5-0.json: 10 of 16 replies the same tokens
+g3-together-1-5-0.json	0	10	0.06250	0.00000	"FP"	"model"	1	0.06250
+g3-together-1-5-0.json	2	18	0.12500	0.00000	" parts"	"'s"	1	0.12500
+g3-together-1-5-0.json	3	24	0.00000	0.12500	"\n"	" ("	1	0.00000
+g3-together-1-5-0.json	5	18	0.12500	0.00000	" sequence"	" stage"	1	0.12500
+g3-together-1-5-0.json	6	18	0.12500	0.00000	"\n"	"-"	1	0.12500
+g3-together-1-5-0.json	13	60	0.06250	0.00000	"device"	"max"	1	0.06250
+# g3-together-1-5-0.json against g1-alone-1-5-0.json: 10 of 16 replies the same tokens
+# 12 divergences: gap alone between the two likeliest, nats: least 0.00000, median 0.12500, 90th percentile 0.12500, largest 0.25000; under 0.01: 1, 0.01 to 0.05: 0, 0.05 to 0.1: 3, over 0.1: 8
+# how far behind alone the token chosen instead was, nats: 0 (the same bf16 logit): 1, 0.0625: 3, 0.125: 7, 0.1875 to 0.25: 1, more: 0, not among alone's five: 0
+# alone, all 1024 steps: the two likeliest within 0.01 nat at 29, within 0.05 at 29, within 0.1 at 37
+# group 2: alone (g1) against 16 at once on two new servers (g2, g3) and as one list (h1)
+g2-together-2-5-1.json	0	45	1.00000	0.50000	"bytes"	"cache"	1	1.00000
+g2-together-2-5-1.json	2	44	0.12500	0.00000	" stored"	" the"	1	0.12500
+g2-together-2-5-1.json	6	17	0.00000	0.12500	" parameters"	" behavior"	1	0.00000
+g2-together-2-5-1.json	9	9	0.00000	0.12500	" draft"	" drafted"	1	0.00000
+g2-together-2-5-1.json	13	9	0.12500	0.00000	" `"	" +"	1	0.12500
+g2-together-2-5-1.json	14	24	0.00000	0.12500	" the"	" split"	1	0.00000
+# g2-together-2-5-1.json against g1-alone-2-5-1.json: 10 of 16 replies the same tokens
+g3-together-2-5-1.json	0	45	1.00000	1.62500	"bytes"	"cache"	1	1.00000
+g3-together-2-5-1.json	3	25	0.12500	0.00000	"\n"	"-"	1	0.12500
+g3-together-2-5-1.json	6	17	0.00000	0.12500	" parameters"	" behavior"	1	0.00000
+g3-together-2-5-1.json	9	9	0.00000	0.12500	" draft"	" drafted"	1	0.00000
+g3-together-2-5-1.json	13	9	0.12500	0.00000	" `"	" +"	1	0.12500
+# g3-together-2-5-1.json against g1-alone-2-5-1.json: 11 of 16 replies the same tokens
+h1-list-2-5-0.json	0	45	1.00000	1.62500	"bytes"	"cache"	1	1.00000
+h1-list-2-5-0.json	2	44	0.12500	0.00000	" stored"	" the"	1	0.12500
+h1-list-2-5-0.json	3	25	0.12500	0.00000	"\n"	"-"	1	0.12500
+h1-list-2-5-0.json	6	17	0.00000	0.12500	" parameters"	" behavior"	1	0.00000
+h1-list-2-5-0.json	8	53	0.12500	0.00000	" If"	" The"	1	0.12500
+h1-list-2-5-0.json	9	9	0.00000	0.12500	" draft"	" drafted"	1	0.00000
+h1-list-2-5-0.json	13	16	0.06250	0.06250	" Accepted"	" Ref"	1	0.06250
+# h1-list-2-5-0.json against g1-alone-2-5-1.json: 9 of 16 replies the same tokens
+# 18 divergences: gap alone between the two likeliest, nats: least 0.00000, median 0.12500, 90th percentile 1.00000, largest 1.00000; under 0.01: 7, 0.01 to 0.05: 0, 0.05 to 0.1: 1, over 0.1: 10
+# how far behind alone the token chosen instead was, nats: 0 (the same bf16 logit): 7, 0.0625: 1, 0.125: 7, 0.1875 to 0.25: 0, more: 3, not among alone's five: 0
+# alone, all 1024 steps: the two likeliest within 0.01 nat at 26, within 0.05 at 26, within 0.1 at 27
+# group 3: alone (g1) against 16 at once on two new servers (g2, g3)
+g2-together-3-5-2.json	0	16	0.00000	0.12500	"graph"	"states"	1	0.00000
+g2-together-3-5-2.json	1	8	0.00000	0.06250	"--"	"limits"	1	0.00000
+g2-together-3-5-2.json	2	17	0.12500	0.12500	"op"	"params"	1	0.12500
+g2-together-3-5-2.json	8	3	0.00000	0.12500	" forward"	" decoding"	1	0.00000
+g2-together-3-5-2.json	9	42	0.12500	0.00000	"];"	"],"	1	0.12500
+g2-together-3-5-2.json	11	15	0.12500	0.00000	" rest"	" `"	1	0.12500
+g2-together-3-5-2.json	14	6	0.00000	0.12500	" be"	" generate"	1	0.00000
+# g2-together-3-5-2.json against g1-alone-3-5-2.json: 9 of 16 replies the same tokens
+g3-together-3-5-2.json	0	16	0.00000	0.12500	"graph"	"states"	1	0.00000
+g3-together-3-5-2.json	1	4	0.00000	0.12500	"\n"	" The"	1	0.00000
+g3-together-3-5-2.json	7	63	0.00000	0.12500	" list"	" dict"	1	0.00000
+g3-together-3-5-2.json	8	3	0.00000	0.12500	" forward"	" decoding"	1	0.00000
+g3-together-3-5-2.json	9	32	0.00000	0.12500	"`"	"`;"	1	0.00000
+g3-together-3-5-2.json	11	15	0.12500	0.00000	" rest"	" `"	1	0.12500
+g3-together-3-5-2.json	14	6	0.00000	0.12500	" be"	" generate"	1	0.00000
+# g3-together-3-5-2.json against g1-alone-3-5-2.json: 9 of 16 replies the same tokens
+# 14 divergences: gap alone between the two likeliest, nats: least 0.00000, median 0.00000, 90th percentile 0.12500, largest 0.12500; under 0.01: 10, 0.01 to 0.05: 0, 0.05 to 0.1: 0, over 0.1: 4
+# how far behind alone the token chosen instead was, nats: 0 (the same bf16 logit): 10, 0.0625: 0, 0.125: 4, 0.1875 to 0.25: 0, more: 0, not among alone's five: 0
+# alone, all 1024 steps: the two likeliest within 0.01 nat at 23, within 0.05 at 23, within 0.1 at 28
+# group 0, one request at a time: the second time on the same server (the kept sequence: os0-a's and df-a's third ask) against the first time on a new one (b1)
+os0-a-alone-0-5-2.json	0	43	0.12500	0.12500	" communicates"	" waits"	1	0.12500
+os0-a-alone-0-5-2.json	2	5	0.00000	0.06250	"response"	"protocol"	1	0.00000
+os0-a-alone-0-5-2.json	3	14	0.12500	0.00000	" few"	" `"	1	0.12500
+os0-a-alone-0-5-2.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+os0-a-alone-0-5-2.json	8	4	0.12500	0.00000	" B"	" the"	1	0.12500
+os0-a-alone-0-5-2.json	10	36	0.00000	0.12500	" both"	" partial"	0	0.00000
+os0-a-alone-0-5-2.json	11	20	0.00000	0.12500	"_"	"`,"	1	0.00000
+os0-a-alone-0-5-2.json	12	1	0.00000	0.12500	" state"	" KV"	1	0.00000
+os0-a-alone-0-5-2.json	13	40	0.00000	0.12500	"\n"	" The"	1	0.00000
+os0-a-alone-0-5-2.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+os0-a-alone-0-5-2.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# os0-a-alone-0-5-2.json against b1-alone-0-5-0.json: 5 of 16 replies the same tokens
+df-a-alone-0-5-2.json	0	43	0.12500	0.12500	" communicates"	" waits"	1	0.12500
+df-a-alone-0-5-2.json	2	5	0.00000	0.06250	"response"	"protocol"	1	0.00000
+df-a-alone-0-5-2.json	3	14	0.12500	0.00000	" few"	" `"	1	0.12500
+df-a-alone-0-5-2.json	5	14	0.00000	0.12500	" last"	" same"	1	0.00000
+df-a-alone-0-5-2.json	8	4	0.12500	0.00000	" B"	" the"	1	0.12500
+df-a-alone-0-5-2.json	10	36	0.00000	0.12500	" both"	" partial"	0	0.00000
+df-a-alone-0-5-2.json	11	20	0.00000	0.12500	"_"	"`,"	1	0.00000
+df-a-alone-0-5-2.json	12	1	0.00000	0.12500	" state"	" KV"	1	0.00000
+df-a-alone-0-5-2.json	13	40	0.00000	0.12500	"\n"	" The"	1	0.00000
+df-a-alone-0-5-2.json	14	3	0.00000	0.12500	" being"	" running"	1	0.00000
+df-a-alone-0-5-2.json	15	9	0.00000	0.12500	" after"	" removes"	1	0.00000
+# df-a-alone-0-5-2.json against b1-alone-0-5-0.json: 5 of 16 replies the same tokens
+# 22 divergences: gap alone between the two likeliest, nats: least 0.00000, median 0.00000, 90th percentile 0.12500, largest 0.12500; under 0.01: 16, 0.01 to 0.05: 0, 0.05 to 0.1: 0, over 0.1: 6
+# how far behind alone the token chosen instead was, nats: 0 (the same bf16 logit): 16, 0.0625: 0, 0.125: 6, 0.1875 to 0.25: 0, more: 0, not among alone's five: 0
+# alone, all 1024 steps: the two likeliest within 0.01 nat at 45, within 0.05 at 45, within 0.1 at 47
+# group 2, one request at a time: the second time on the same server against the first (h3)
+h3-alone-2-5-1.json	0	45	1.00000	1.12500	"bytes"	"cache"	1	1.00000
+h3-alone-2-5-1.json	1	1	0.00000	0.12500	"168"	"744"	1	0.00000
+h3-alone-2-5-1.json	2	38	0.12500	0.00000	"."	","	1	0.12500
+h3-alone-2-5-1.json	3	60	0.12500	0.00000	"reply"	"id"	1	0.12500
+h3-alone-2-5-1.json	8	43	0.00000	0.12500	" the"	" id"	1	0.00000
+h3-alone-2-5-1.json	9	31	0.12500	0.12500	" client"	" worker"	1	0.12500
+h3-alone-2-5-1.json	11	26	0.00000	0.12500	" output"	" convolution"	1	0.00000
+h3-alone-2-5-1.json	12	12	0.12500	0.00000	" that"	" in"	1	0.12500
+h3-alone-2-5-1.json	13	16	0.06250	0.06250	" Accepted"	" Ref"	1	0.06250
+# h3-alone-2-5-1.json against h3-alone-2-5-0.json: 7 of 16 replies the same tokens
+# 9 divergences: gap alone between the two likeliest, nats: least 0.00000, median 0.12500, 90th percentile 1.00000, largest 1.00000; under 0.01: 3, 0.01 to 0.05: 0, 0.05 to 0.1: 1, over 0.1: 5
+# how far behind alone the token chosen instead was, nats: 0 (the same bf16 logit): 3, 0.0625: 1, 0.125: 4, 0.1875 to 0.25: 0, more: 1, not among alone's five: 0
+# alone, all 1024 steps: the two likeliest within 0.01 nat at 26, within 0.05 at 26, within 0.1 at 27

@@ -1,0 +1,10 @@
+# 16 at once (ten servers) and as one list, against alone
+6329 steps with the same tokens before them, 11 files; the choice changed at 110 (1.74% of steps)
+the gap alone was 0 (the two likeliest the same bf16 value) at 287 steps, of which the choice changed at 78; one step of the grid at 326, changed at 32
+the gap's change (nats: steps): -0.0625: 70, -0.125: 1021, -0.1875: 11, -0.25: 29, -0.375: 3, -0.5: 11, -0.625: 1, -0.75: 2, 0.0: 3946, 0.0625: 35, 0.125: 1079, 0.1875: 6, 0.25: 85, 0.375: 10, 0.5: 3, 0.875: 2, 1.0: 3, 1.25: 3, 1.5: 3, 1.6875: 2, 2.0: 1, one of the two not among the other run's five: 3
+unchanged at 3946 of 6329 steps (62.3%)
+# one request at a time, the second time on the same server against the first time
+520 steps with the same tokens before them, 1 files; the choice changed at 11 (2.12% of steps)
+the gap alone was 0 (the two likeliest the same bf16 value) at 24 steps, of which the choice changed at 8; one step of the grid at 26, changed at 3
+the gap's change (nats: steps): -0.0625: 5, -0.125: 86, -0.1875: 1, -0.25: 2, 0.0: 306, 0.0625: 8, 0.125: 102, 0.1875: 1, 0.25: 6, 0.375: 1, 2.125: 1, one of the two not among the other run's five: 1
+unchanged at 306 of 520 steps (58.8%)

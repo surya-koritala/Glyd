@@ -1,0 +1,42 @@
+# sp1-bp0-mixed
+round	decoding_tps_a_user_before	during	after	longest_wait_ms	arriving_first_token_ms_min	median	max
+1	116.0	60.0	104.0	36.1	16.2	85.3	164.5
+2	116.0	60.0	104.0	36.1	16.3	85.7	164.7
+3	116.0	60.0	104.0	36.1	15.3	84.8	163.6
+4	116.0	60.0	104.0	36.0	16.0	85.2	164.4
+5	116.0	60.0	104.0	36.1	16.1	85.6	164.5
+# sp1-default-mixed
+round	decoding_tps_a_user_before	during	after	longest_wait_ms	arriving_first_token_ms_min	median	max
+1	116.0	88.0	104.0	14.7	22.7	71.3	120.5
+2	116.0	88.0	104.0	14.7	21.2	69.9	118.8
+3	116.0	88.0	104.0	14.7	22.3	71.1	119.9
+4	116.0	88.0	104.0	14.6	21.6	70.9	119.8
+5	116.0	88.0	104.0	14.7	22.1	70.5	119.6
+# sp1-os0keep0-mixed
+round	decoding_tps_a_user_before	during	after	longest_wait_ms	arriving_first_token_ms_min	median	max
+1	116.0	60.0	104.0	36.0	15.7	85.0	164.2
+2	116.0	60.0	104.0	36.0	15.5	84.8	163.6
+3	116.0	60.0	104.0	35.9	15.4	84.7	163.5
+4	116.0	60.0	104.0	36.0	15.4	84.8	164.0
+5	116.0	60.0	104.0	36.0	16.0	85.3	164.2
+# sp2-bp0-mixed
+round	decoding_tps_a_user_before	during	after	longest_wait_ms	arriving_first_token_ms_min	median	max
+1	116.0	60.0	104.0	36.1	16.1	85.7	164.5
+2	116.0	60.0	104.0	36.0	15.7	85.2	164.6
+3	116.0	60.0	104.0	36.0	15.4	84.8	164.2
+4	116.0	60.0	104.0	36.2	15.2	84.5	163.5
+5	116.0	60.0	104.0	36.1	15.8	85.3	164.1
+# sp2-default-mixed
+round	decoding_tps_a_user_before	during	after	longest_wait_ms	arriving_first_token_ms_min	median	max
+1	116.0	88.0	104.0	14.5	22.0	70.9	120.0
+2	116.0	88.0	104.0	14.7	22.5	71.2	120.1
+3	116.0	88.0	104.0	14.7	22.4	71.3	120.9
+4	116.0	88.0	104.0	14.9	21.8	70.3	119.9
+5	116.0	88.0	104.0	14.7	22.8	71.3	120.2
+# sp2-os0keep0-mixed
+round	decoding_tps_a_user_before	during	after	longest_wait_ms	arriving_first_token_ms_min	median	max
+1	116.0	60.0	104.0	36.0	15.1	84.4	163.4
+2	116.0	60.0	104.0	36.0	16.2	85.6	164.7
+3	116.0	60.0	104.0	36.1	15.8	85.4	164.0
+4	116.0	60.0	104.0	36.2	14.9	84.1	163.5
+5	116.0	60.0	104.0	35.9	15.4	84.6	163.5

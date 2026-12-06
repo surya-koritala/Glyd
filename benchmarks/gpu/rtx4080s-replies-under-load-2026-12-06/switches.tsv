@@ -1,0 +1,7 @@
+switch	at once = alone, group 0	group 1	alone again = alone	at once again = at once (a)	(b)	alone = alone with no switch
+bp0	16	16	16	16	16	16
+os0	16	16	5	9	7	16
+os0keep0	16	16	16	16	16	16
+keep0	6	10	16	13	6	16
+df	6	10	5	11	9	16
+dfkeep0	8	12	16	7	8	16

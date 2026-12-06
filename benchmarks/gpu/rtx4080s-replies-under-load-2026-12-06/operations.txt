@@ -1,0 +1,13 @@
+# the last token of a prompt of 100: in the prompt's pass of 100 rows (d1's pass 24, row 99) against a pass of that one row (the same request again, from the kept sequence: pass 25)
+opdump-d1.0 pass 24 row 99 against opdump-d1.0 pass 25 row 0: 280 operations
+  the same after the first 1 operations; first differs after layer 0 operation 0 (Linear), slots 2; an output differs after 279 operations in all
+  the operations up to there: -1.0:RmsNorm 0.0:Linear
+# a prompt of 100 alone (d4's pass 25) against the same prompt beside one row that decodes (d2's pass 25, 101 rows: its rows 1 to 100)
+opdump-d4.0 pass 25 row 0 against opdump-d2.0 pass 25 row 1: 280 operations
+  every output of the row the same after every operation
+opdump-d4.0 pass 25 row 99 against opdump-d2.0 pass 25 row 100: 280 operations
+  every output of the row the same after every operation
+of the prompt's 100 rows, those whose every output is the same after every operation: 100
+# the same prompt of 100 alone on two servers (d1's pass 24, d2's pass 24)
+opdump-d1.0 pass 24 row 99 against opdump-d2.0 pass 24 row 99: 280 operations
+  every output of the row the same after every operation

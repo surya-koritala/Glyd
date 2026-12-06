@@ -1,0 +1,154 @@
+$ glyd-engine usercheck dense --dir DIR --ref --level penguin --users 16 --tokens 8 --prompt-tokens 100
+dense at penguin: layout mma
+the CPU reference will hold 6.8 GiB of weights, bf16 as stored (39.0 GiB free)
+the reference (/w/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06, 6.82 GiB of weights held): 10.6 s to load, 180.4 s for 956 token passes (188.7 ms a pass)
+16 prompts of 6 to 100 tokens asked at once, 8 tokens each, in 202 ms: 14 decode steps of 112 rows (8.0 a step; steps by rows [0, 1, 1, 1, 1, 1, 1, 0, 8])
+the reference's tokens given in the place of the engine's: the engine's own best token is the reference's at 125 of 128 rows
+  sequence  0: 6 prompt tokens, 8 rows: KL mean 2.30e-4 max 4.33e-4, the best token 8/8 where the lead clears 0.1
+  sequence  1: 12 prompt tokens, 8 rows: KL mean 2.75e-4 max 4.88e-4, the best token 7/7 where the lead clears 0.1
+  sequence  2: 18 prompt tokens, 8 rows: KL mean 3.20e-4 max 5.85e-4, the best token 7/7 where the lead clears 0.1
+  sequence  3: 25 prompt tokens, 8 rows: KL mean 1.29e-4 max 2.38e-4, the best token 6/6 where the lead clears 0.1; near ties, not counted: row 3 (lead 1.14e-2: the engine's best token 7, the reference's 322)
+  sequence  4: 31 prompt tokens, 8 rows: KL mean 3.35e-4 max 6.28e-4, the best token 7/7 where the lead clears 0.1
+  sequence  5: 37 prompt tokens, 8 rows: KL mean 1.12e-4 max 2.00e-4, the best token 8/8 where the lead clears 0.1
+  sequence  6: 43 prompt tokens, 8 rows: KL mean 8.19e-4 max 3.88e-3, the best token 8/8 where the lead clears 0.1
+  sequence  7: 50 prompt tokens, 8 rows: KL mean 4.02e-4 max 1.15e-3, the best token 8/8 where the lead clears 0.1
+  sequence  8: 56 prompt tokens, 8 rows: KL mean 2.70e-4 max 5.90e-4, the best token 7/7 where the lead clears 0.1
+  sequence  9: 62 prompt tokens, 8 rows: KL mean 5.13e-4 max 1.99e-3, the best token 5/5 where the lead clears 0.1; near ties, not counted: row 1 (lead 4.51e-2: the engine's best token 1275, the reference's 5143)
+  sequence 10: 68 prompt tokens, 8 rows: KL mean 3.23e-4 max 1.04e-3, the best token 7/7 where the lead clears 0.1
+  sequence 11: 75 prompt tokens, 8 rows: KL mean 2.01e-4 max 6.37e-4, the best token 7/7 where the lead clears 0.1
+  sequence 12: 81 prompt tokens, 8 rows: KL mean 4.09e-4 max 1.18e-3, the best token 8/8 where the lead clears 0.1
+  sequence 13: 87 prompt tokens, 8 rows: KL mean 3.18e-4 max 5.17e-4, the best token 7/7 where the lead clears 0.1
+  sequence 14: 93 prompt tokens, 8 rows: KL mean 2.24e-4 max 5.17e-4, the best token 7/7 where the lead clears 0.1; near ties, not counted: row 3 (lead 1.15e-2: the engine's best token 543, the reference's 882)
+  sequence 15: 100 prompt tokens, 8 rows: KL mean 4.17e-4 max 1.26e-3, the best token 7/7 where the lead clears 0.1
+the worst row's sequence 6: its prompt 26283,34202,42121,50040,57959,65878,73797,81716,89635,97554,5124,13043,20962,28881,36800,44719,52638,60557,68476,76395,84314,92233,100152,7722,15641,23560,31479,39398,47317,55236,63155,71074,78993,86912,94831,2401,10320,18239,26158,34077,41996,49915,57834 and the tokens the engine chose 60,198,524,16577,29,198,524,16577
+FAIL usercheck --ref dense at penguin: 128 of 128 rows held to the CPU reference (16 sequences served at once, 8 rows each), the worst KL 3.885e-3 (sequence 6, row 7), KL mean 3.311e-4, the best token 114/114 where the reference's lead clears 0.1 [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; the reference on its own choices]: mean KL 3.311e-4 is past the bound 1.000e-4; sequence 6, row 7: KL 3.885e-3 is past the bound 2.500e-4
+glyd-engine: usercheck --ref: mean KL 3.311e-4 is past the bound 1.000e-4; sequence 6, row 7: KL 3.885e-3 is past the bound 2.500e-4
+exit 1
+$ glyd-engine usercheck dense --dir DIR --ref --record /w/out/ref16.rec --level penguin --users 16 --tokens 8 --prompt-tokens 100
+PASS usercheck --ref --record dense at penguin: 128 rows of 16 sequences (8 each) recorded to /w/out/ref16.rec on linux x86_64 (32 threads) (the reference's version 1, 6.82 GiB of weights held, sha256 04019d57feef1fe6d24f7cffd3167bfdb27e2a143fbe5035a2b8ca2e5c3c9af2: 1.5 s to hash, 10.3 s to load, 179.4 s for 956 token passes, 187.6 ms a pass)
+exit 0
+$ glyd-engine usercheck dense --dir DIR --ref-from /w/out/ref16.rec --level penguin --users 16 --tokens 8 --prompt-tokens 100
+dense at penguin: layout mma
+the reference's rows from /w/out/ref16.rec (recorded on linux x86_64 (32 threads), the reference's version 1, weights sha256 04019d57feef1fe6d24f7cffd3167bfdb27e2a143fbe5035a2b8ca2e5c3c9af2)
+16 prompts of 6 to 100 tokens asked at once, 8 tokens each, in 192 ms: 14 decode steps of 112 rows (8.0 a step; steps by rows [0, 1, 1, 1, 1, 1, 1, 0, 8])
+the reference's tokens given in the place of the engine's: the engine's own best token is the reference's at 125 of 128 rows
+  sequence  0: 6 prompt tokens, 8 rows: KL mean 2.30e-4 max 4.33e-4, the best token 8/8 where the lead clears 0.1
+  sequence  1: 12 prompt tokens, 8 rows: KL mean 2.75e-4 max 4.88e-4, the best token 7/7 where the lead clears 0.1
+  sequence  2: 18 prompt tokens, 8 rows: KL mean 3.20e-4 max 5.85e-4, the best token 7/7 where the lead clears 0.1
+  sequence  3: 25 prompt tokens, 8 rows: KL mean 1.29e-4 max 2.38e-4, the best token 6/6 where the lead clears 0.1; near ties, not counted: row 3 (lead 1.14e-2: the engine's best token 7, the reference's 322)
+  sequence  4: 31 prompt tokens, 8 rows: KL mean 3.35e-4 max 6.28e-4, the best token 7/7 where the lead clears 0.1
+  sequence  5: 37 prompt tokens, 8 rows: KL mean 1.12e-4 max 2.00e-4, the best token 8/8 where the lead clears 0.1
+  sequence  6: 43 prompt tokens, 8 rows: KL mean 8.19e-4 max 3.88e-3, the best token 8/8 where the lead clears 0.1
+  sequence  7: 50 prompt tokens, 8 rows: KL mean 4.02e-4 max 1.15e-3, the best token 8/8 where the lead clears 0.1
+  sequence  8: 56 prompt tokens, 8 rows: KL mean 2.70e-4 max 5.90e-4, the best token 7/7 where the lead clears 0.1
+  sequence  9: 62 prompt tokens, 8 rows: KL mean 5.13e-4 max 1.99e-3, the best token 5/5 where the lead clears 0.1; near ties, not counted: row 1 (lead 4.51e-2: the engine's best token 1275, the reference's 5143)
+  sequence 10: 68 prompt tokens, 8 rows: KL mean 3.23e-4 max 1.04e-3, the best token 7/7 where the lead clears 0.1
+  sequence 11: 75 prompt tokens, 8 rows: KL mean 2.01e-4 max 6.37e-4, the best token 7/7 where the lead clears 0.1
+  sequence 12: 81 prompt tokens, 8 rows: KL mean 4.09e-4 max 1.18e-3, the best token 8/8 where the lead clears 0.1
+  sequence 13: 87 prompt tokens, 8 rows: KL mean 3.18e-4 max 5.17e-4, the best token 7/7 where the lead clears 0.1
+  sequence 14: 93 prompt tokens, 8 rows: KL mean 2.24e-4 max 5.17e-4, the best token 7/7 where the lead clears 0.1; near ties, not counted: row 3 (lead 1.15e-2: the engine's best token 543, the reference's 882)
+  sequence 15: 100 prompt tokens, 8 rows: KL mean 4.17e-4 max 1.26e-3, the best token 7/7 where the lead clears 0.1
+the worst row's sequence 6: its prompt 26283,34202,42121,50040,57959,65878,73797,81716,89635,97554,5124,13043,20962,28881,36800,44719,52638,60557,68476,76395,84314,92233,100152,7722,15641,23560,31479,39398,47317,55236,63155,71074,78993,86912,94831,2401,10320,18239,26158,34077,41996,49915,57834 and the tokens the engine chose 60,198,524,16577,29,198,524,16577
+FAIL usercheck --ref dense at penguin: 128 of 128 rows held to the CPU reference (16 sequences served at once, 8 rows each), the worst KL 3.885e-3 (sequence 6, row 7), KL mean 3.311e-4, the best token 114/114 where the reference's lead clears 0.1 [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; the reference on its own choices, its rows from a file]: mean KL 3.311e-4 is past the bound 1.000e-4; sequence 6, row 7: KL 3.885e-3 is past the bound 2.500e-4
+glyd-engine: usercheck --ref: mean KL 3.311e-4 is past the bound 1.000e-4; sequence 6, row 7: KL 3.885e-3 is past the bound 2.500e-4
+exit 1
+$ GLYD_ENGINE_ONE_STEP=0 glyd-engine usercheck dense --dir DIR --ref-from /w/out/ref16.rec --level penguin --users 16 --tokens 8 --prompt-tokens 100
+dense at penguin: layout mma
+the reference's rows from /w/out/ref16.rec (recorded on linux x86_64 (32 threads), the reference's version 1, weights sha256 04019d57feef1fe6d24f7cffd3167bfdb27e2a143fbe5035a2b8ca2e5c3c9af2)
+16 prompts of 6 to 100 tokens asked at once, 8 tokens each, in 246 ms: 13 decode steps of 112 rows (8.6 a step; steps by rows [0, 1, 1, 1, 1, 1, 1, 0, 7])
+the reference's tokens given in the place of the engine's: the engine's own best token is the reference's at 127 of 128 rows
+  sequence  0: 6 prompt tokens, 8 rows: KL mean 2.40e-4 max 4.50e-4, the best token 8/8 where the lead clears 0.1
+  sequence  1: 12 prompt tokens, 8 rows: KL mean 3.51e-4 max 6.63e-4, the best token 7/7 where the lead clears 0.1
+  sequence  2: 18 prompt tokens, 8 rows: KL mean 4.33e-4 max 1.03e-3, the best token 7/7 where the lead clears 0.1
+  sequence  3: 25 prompt tokens, 8 rows: KL mean 1.63e-4 max 3.31e-4, the best token 6/6 where the lead clears 0.1
+  sequence  4: 31 prompt tokens, 8 rows: KL mean 2.84e-4 max 7.25e-4, the best token 7/7 where the lead clears 0.1
+  sequence  5: 37 prompt tokens, 8 rows: KL mean 1.05e-4 max 2.13e-4, the best token 8/8 where the lead clears 0.1
+  sequence  6: 43 prompt tokens, 8 rows: KL mean 5.21e-4 max 1.15e-3, the best token 8/8 where the lead clears 0.1
+  sequence  7: 50 prompt tokens, 8 rows: KL mean 2.76e-4 max 6.88e-4, the best token 8/8 where the lead clears 0.1
+  sequence  8: 56 prompt tokens, 8 rows: KL mean 4.17e-4 max 1.16e-3, the best token 7/7 where the lead clears 0.1
+  sequence  9: 62 prompt tokens, 8 rows: KL mean 4.05e-4 max 1.51e-3, the best token 5/5 where the lead clears 0.1
+  sequence 10: 68 prompt tokens, 8 rows: KL mean 3.49e-4 max 8.19e-4, the best token 7/7 where the lead clears 0.1
+  sequence 11: 75 prompt tokens, 8 rows: KL mean 1.17e-4 max 2.00e-4, the best token 7/7 where the lead clears 0.1
+  sequence 12: 81 prompt tokens, 8 rows: KL mean 2.17e-4 max 5.06e-4, the best token 8/8 where the lead clears 0.1
+  sequence 13: 87 prompt tokens, 8 rows: KL mean 5.69e-4 max 2.39e-3, the best token 7/7 where the lead clears 0.1
+  sequence 14: 93 prompt tokens, 8 rows: KL mean 2.11e-4 max 4.89e-4, the best token 7/7 where the lead clears 0.1; near ties, not counted: row 3 (lead 1.15e-2: the engine's best token 543, the reference's 882)
+  sequence 15: 100 prompt tokens, 8 rows: KL mean 4.17e-4 max 1.26e-3, the best token 7/7 where the lead clears 0.1
+the worst row's sequence 13: its prompt 56943,64862,72781,80700,88619,96538,4108,12027,19946,27865,35784,43703,51622,59541,67460,75379,83298,91217,99136,6706,14625,22544,30463,38382,46301,54220,62139,70058,77977,85896,93815,1385,9304,17223,25142,33061,40980,48899,56818,64737,72656,80575,88494,96413,3983,11902,19821,27740,35659,43578,51497,59416,67335,75254,83173,91092,99011,6581,14500,22419,30338,38257,46176,54095,62014,69933,77852,85771,93690,1260,9179,17098,25017,32936,40855,48774,56693,64612,72531,80450,88369,96288,3858,11777,19696,27615,35534 and the tokens the engine chose 13,198,198,40,2846,14931,11,719
+FAIL usercheck --ref dense at penguin: 128 of 128 rows held to the CPU reference (16 sequences served at once, 8 rows each), the worst KL 2.394e-3 (sequence 13, row 7), KL mean 3.172e-4, the best token 114/114 where the reference's lead clears 0.1 [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; the reference on its own choices, its rows from a file]: mean KL 3.172e-4 is past the bound 1.000e-4; sequence 13, row 7: KL 2.394e-3 is past the bound 2.500e-4
+glyd-engine: usercheck --ref: mean KL 3.172e-4 is past the bound 1.000e-4; sequence 13, row 7: KL 2.394e-3 is past the bound 2.500e-4
+exit 1
+$ GLYD_ENGINE_BATCH_PREFILL=0 glyd-engine usercheck dense --dir DIR --ref-from /w/out/ref16.rec --level penguin --users 16 --tokens 8 --prompt-tokens 100
+dense at penguin: layout mma
+the reference's rows from /w/out/ref16.rec (recorded on linux x86_64 (32 threads), the reference's version 1, weights sha256 04019d57feef1fe6d24f7cffd3167bfdb27e2a143fbe5035a2b8ca2e5c3c9af2)
+16 prompts of 6 to 100 tokens asked at once, 8 tokens each, in 376 ms: 21 decode steps of 112 rows (5.3 a step; steps by rows [0, 1, 2, 2, 2, 2, 2, 9, 1])
+the reference's tokens given in the place of the engine's: the engine's own best token is the reference's at 125 of 128 rows
+  sequence  0: 6 prompt tokens, 8 rows: KL mean 4.36e-4 max 1.31e-3, the best token 8/8 where the lead clears 0.1
+  sequence  1: 12 prompt tokens, 8 rows: KL mean 4.38e-4 max 1.02e-3, the best token 7/7 where the lead clears 0.1
+  sequence  2: 18 prompt tokens, 8 rows: KL mean 3.68e-4 max 7.76e-4, the best token 7/7 where the lead clears 0.1
+  sequence  3: 25 prompt tokens, 8 rows: KL mean 1.82e-4 max 3.50e-4, the best token 6/6 where the lead clears 0.1
+  sequence  4: 31 prompt tokens, 8 rows: KL mean 2.83e-4 max 7.68e-4, the best token 7/7 where the lead clears 0.1
+  sequence  5: 37 prompt tokens, 8 rows: KL mean 1.29e-4 max 2.34e-4, the best token 8/8 where the lead clears 0.1
+  sequence  6: 43 prompt tokens, 8 rows: KL mean 6.03e-4 max 2.57e-3, the best token 8/8 where the lead clears 0.1
+  sequence  7: 50 prompt tokens, 8 rows: KL mean 3.07e-4 max 8.26e-4, the best token 8/8 where the lead clears 0.1
+  sequence  8: 56 prompt tokens, 8 rows: KL mean 3.98e-4 max 8.68e-4, the best token 7/7 where the lead clears 0.1
+  sequence  9: 62 prompt tokens, 8 rows: KL mean 2.54e-4 max 4.43e-4, the best token 5/5 where the lead clears 0.1; near ties, not counted: row 1 (lead 4.51e-2: the engine's best token 1275, the reference's 5143), row 4 (lead 3.61e-2: the engine's best token 1924, the reference's 4422)
+  sequence 10: 68 prompt tokens, 8 rows: KL mean 3.49e-4 max 8.19e-4, the best token 7/7 where the lead clears 0.1
+  sequence 11: 75 prompt tokens, 8 rows: KL mean 1.17e-4 max 2.00e-4, the best token 7/7 where the lead clears 0.1
+  sequence 12: 81 prompt tokens, 8 rows: KL mean 2.17e-4 max 5.06e-4, the best token 8/8 where the lead clears 0.1
+  sequence 13: 87 prompt tokens, 8 rows: KL mean 5.69e-4 max 2.39e-3, the best token 7/7 where the lead clears 0.1
+  sequence 14: 93 prompt tokens, 8 rows: KL mean 2.11e-4 max 4.89e-4, the best token 7/7 where the lead clears 0.1; near ties, not counted: row 3 (lead 1.15e-2: the engine's best token 543, the reference's 882)
+  sequence 15: 100 prompt tokens, 8 rows: KL mean 4.17e-4 max 1.26e-3, the best token 7/7 where the lead clears 0.1
+the worst row's sequence 6: its prompt 26283,34202,42121,50040,57959,65878,73797,81716,89635,97554,5124,13043,20962,28881,36800,44719,52638,60557,68476,76395,84314,92233,100152,7722,15641,23560,31479,39398,47317,55236,63155,71074,78993,86912,94831,2401,10320,18239,26158,34077,41996,49915,57834 and the tokens the engine chose 60,198,524,16577,29,198,524,16577
+FAIL usercheck --ref dense at penguin: 128 of 128 rows held to the CPU reference (16 sequences served at once, 8 rows each), the worst KL 2.571e-3 (sequence 6, row 7), KL mean 3.298e-4, the best token 114/114 where the reference's lead clears 0.1 [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; the reference on its own choices, its rows from a file]: mean KL 3.298e-4 is past the bound 1.000e-4; sequence 6, row 7: KL 2.571e-3 is past the bound 2.500e-4
+glyd-engine: usercheck --ref: mean KL 3.298e-4 is past the bound 1.000e-4; sequence 6, row 7: KL 2.571e-3 is past the bound 2.500e-4
+exit 1
+$ glyd-engine usercheck dense --dir DIR --ref --level penguin --users 2 --tokens 8 --prompt-tokens 100
+dense at penguin: layout mma
+the CPU reference will hold 6.8 GiB of weights, bf16 as stored (38.9 GiB free)
+the reference (/w/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06, 6.82 GiB of weights held): 10.5 s to load, 31.2 s for 164 token passes (190.0 ms a pass)
+2 prompts of 50 to 100 tokens asked at once, 8 tokens each, in 85 ms: 8 decode steps of 14 rows (1.8 a step; steps by rows [0, 2, 6, 0, 0, 0, 0, 0, 0])
+the reference's tokens given in the place of the engine's: the engine's own best token is the reference's at 16 of 16 rows
+  sequence  0: 50 prompt tokens, 8 rows: KL mean 2.34e-4 max 6.01e-4, the best token 8/8 where the lead clears 0.1
+  sequence  1: 100 prompt tokens, 8 rows: KL mean 1.61e-4 max 2.37e-4, the best token 7/7 where the lead clears 0.1
+the worst row's sequence 0: its prompt 3,7922,15841,23760,31679,39598,47517,55436,63355,71274,79193,87112,95031,2601,10520,18439,26358,34277,42196,50115,58034,65953,73872,81791,89710,97629,5199,13118,21037,28956,36875,44794,52713,60632,68551,76470,84389,92308,100227,7797,15716,23635,31554,39473,47392,55311,63230,71149,79068,86987 and the tokens the engine chose 62,46,62,46,62,46,62,46
+FAIL usercheck --ref dense at penguin: 16 of 16 rows held to the CPU reference (2 sequences served at once, 8 rows each), the worst KL 6.006e-4 (sequence 0, row 4), KL mean 1.977e-4, the best token 15/15 where the reference's lead clears 0.1 [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; the reference on its own choices]: mean KL 1.977e-4 is past the bound 1.000e-4; sequence 0, row 4: KL 6.006e-4 is past the bound 2.500e-4
+glyd-engine: usercheck --ref: mean KL 1.977e-4 is past the bound 1.000e-4; sequence 0, row 4: KL 6.006e-4 is past the bound 2.500e-4
+exit 1
+$ GLYD_ENGINE_BATCH_PREFILL=0 glyd-engine usercheck dense --dir DIR --ref --level penguin --users 2 --tokens 8 --prompt-tokens 100
+dense at penguin: layout mma
+the CPU reference will hold 6.8 GiB of weights, bf16 as stored (38.9 GiB free)
+the reference (/w/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06, 6.82 GiB of weights held): 10.5 s to load, 31.0 s for 164 token passes (188.8 ms a pass)
+2 prompts of 50 to 100 tokens asked at once, 8 tokens each, in 85 ms: 7 decode steps of 14 rows (2.0 a step; steps by rows [0, 0, 7, 0, 0, 0, 0, 0, 0])
+the reference's tokens given in the place of the engine's: the engine's own best token is the reference's at 16 of 16 rows
+  sequence  0: 50 prompt tokens, 8 rows: KL mean 1.59e-4 max 5.73e-4, the best token 8/8 where the lead clears 0.1
+  sequence  1: 100 prompt tokens, 8 rows: KL mean 1.61e-4 max 2.37e-4, the best token 7/7 where the lead clears 0.1
+the worst row's sequence 0: its prompt 3,7922,15841,23760,31679,39598,47517,55436,63355,71274,79193,87112,95031,2601,10520,18439,26358,34277,42196,50115,58034,65953,73872,81791,89710,97629,5199,13118,21037,28956,36875,44794,52713,60632,68551,76470,84389,92308,100227,7797,15716,23635,31554,39473,47392,55311,63230,71149,79068,86987 and the tokens the engine chose 62,46,62,46,62,46,62,46
+FAIL usercheck --ref dense at penguin: 16 of 16 rows held to the CPU reference (2 sequences served at once, 8 rows each), the worst KL 5.731e-4 (sequence 0, row 5), KL mean 1.597e-4, the best token 15/15 where the reference's lead clears 0.1 [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; the reference on its own choices]: mean KL 1.597e-4 is past the bound 1.000e-4; sequence 0, row 5: KL 5.731e-4 is past the bound 2.500e-4
+glyd-engine: usercheck --ref: mean KL 1.597e-4 is past the bound 1.000e-4; sequence 0, row 5: KL 5.731e-4 is past the bound 2.500e-4
+exit 1
+$ glyd-engine usercheck dense --dir DIR --ref --level penguin --users 16 --tokens 8
+dense at penguin: layout mma
+the CPU reference will hold 6.8 GiB of weights, bf16 as stored (38.9 GiB free)
+the reference (/w/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06, 6.82 GiB of weights held): 10.5 s to load, 71.4 s for 384 token passes (186.0 ms a pass)
+16 prompts of 2 to 32 tokens asked at once, 8 tokens each, in 125 ms: 8 decode steps of 112 rows (14.0 a step; steps by rows [0, 1, 0, 0, 0, 0, 0, 0, 7])
+the reference's tokens given in the place of the engine's: the engine's own best token is the reference's at 126 of 128 rows
+  sequence  0: 2 prompt tokens, 8 rows: KL mean 3.88e-4 max 7.73e-4, the best token 8/8 where the lead clears 0.1
+  sequence  1: 4 prompt tokens, 8 rows: KL mean 4.49e-4 max 1.54e-3, the best token 8/8 where the lead clears 0.1
+  sequence  2: 6 prompt tokens, 8 rows: KL mean 5.62e-4 max 1.10e-3, the best token 7/7 where the lead clears 0.1; near ties, not counted: row 6 (lead 6.53e-2: the engine's best token 374, the reference's 6944)
+  sequence  3: 8 prompt tokens, 8 rows: KL mean 5.66e-4 max 1.35e-3, the best token 8/8 where the lead clears 0.1
+  sequence  4: 10 prompt tokens, 8 rows: KL mean 4.39e-4 max 1.38e-3, the best token 8/8 where the lead clears 0.1
+  sequence  5: 12 prompt tokens, 8 rows: KL mean 4.06e-4 max 1.03e-3, the best token 7/7 where the lead clears 0.1; near ties, not counted: row 1 (lead 3.21e-2: the engine's best token 315, the reference's 198)
+  sequence  6: 14 prompt tokens, 8 rows: KL mean 3.01e-4 max 6.03e-4, the best token 7/7 where the lead clears 0.1
+  sequence  7: 16 prompt tokens, 8 rows: KL mean 5.03e-4 max 1.22e-3, the best token 7/7 where the lead clears 0.1
+  sequence  8: 18 prompt tokens, 8 rows: KL mean 6.07e-4 max 1.84e-3, the best token 7/7 where the lead clears 0.1
+  sequence  9: 20 prompt tokens, 8 rows: KL mean 1.91e-4 max 4.04e-4, the best token 8/8 where the lead clears 0.1
+  sequence 10: 22 prompt tokens, 8 rows: KL mean 5.80e-4 max 1.65e-3, the best token 6/6 where the lead clears 0.1
+  sequence 11: 24 prompt tokens, 8 rows: KL mean 2.93e-4 max 1.23e-3, the best token 6/6 where the lead clears 0.1
+  sequence 12: 26 prompt tokens, 8 rows: KL mean 9.26e-5 max 1.59e-4, the best token 8/8 where the lead clears 0.1
+  sequence 13: 28 prompt tokens, 8 rows: KL mean 3.20e-4 max 1.07e-3, the best token 7/7 where the lead clears 0.1
+  sequence 14: 30 prompt tokens, 8 rows: KL mean 3.68e-4 max 9.56e-4, the best token 7/7 where the lead clears 0.1
+  sequence 15: 32 prompt tokens, 8 rows: KL mean 4.93e-4 max 1.38e-3, the best token 7/7 where the lead clears 0.1
+the worst row's sequence 8: its prompt 35043,42962,50881,58800,66719,74638,82557,90476,98395,5965,13884,21803,29722,37641,45560,53479,61398,69317 and the tokens the engine chose 14522,198,198,74694,198,198,198,74694
+FAIL usercheck --ref dense at penguin: 128 of 128 rows held to the CPU reference (16 sequences served at once, 8 rows each), the worst KL 1.842e-3 (sequence 8, row 0), KL mean 4.099e-4, the best token 116/116 where the reference's lead clears 0.1 [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; the reference on its own choices]: mean KL 4.099e-4 is past the bound 1.000e-4; sequence 8, row 0: KL 1.842e-3 is past the bound 2.500e-4
+glyd-engine: usercheck --ref: mean KL 4.099e-4 is past the bound 1.000e-4; sequence 8, row 0: KL 1.842e-3 is past the bound 2.500e-4
+exit 1

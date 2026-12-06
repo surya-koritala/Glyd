@@ -1,0 +1,91 @@
+# alone on a new server against alone on another, with and without log-probabilities asked
+n1-alone-0-0-0.json against b1-alone-0-5-0.json: 16 of 16 replies the same text
+keep0-a-alone-0-5-0.json against b1-alone-0-5-0.json: 16 of 16 replies the same text
+os0-a-alone-0-5-0.json against b1-alone-0-5-0.json: 16 of 16 replies the same text
+bp0-a-alone-0-5-0.json against b1-alone-0-5-0.json: 16 of 16 replies the same text
+df-a-alone-0-5-0.json against b1-alone-0-5-0.json: 16 of 16 replies the same text
+# 16 at once and as one list, each on a new server, each against each (texts the same of 16); the list's three servers last
+c1	16	8	8	6	11	8	9	11	10	7	8	8	8	
+c2	8	16	9	9	11	9	9	6	10	5	8	8	8	
+c3	8	9	16	8	8	9	8	9	8	8	9	9	9	
+c4	6	9	8	16	8	10	9	7	8	9	9	9	9	
+c5	11	11	8	8	16	8	8	10	11	5	9	9	9	
+c6	8	9	9	10	8	16	9	10	11	8	9	9	9	
+c7	9	9	8	9	8	9	16	11	9	7	10	10	10	
+c8	11	6	9	7	10	10	11	16	10	7	9	9	9	
+c9	10	10	8	8	11	11	9	10	16	6	9	9	9	
+c10	7	5	8	9	5	8	7	7	6	16	7	7	7	
+l1	8	8	9	9	9	9	10	9	9	7	16	16	16	
+l2	8	8	9	9	9	9	10	9	9	7	16	16	16	
+l3	8	8	9	9	9	9	10	9	9	7	16	16	16	
+# no log-probabilities asked: 16 at once on a new server (n2) against alone (n1)
+n2-together-0-0-0.json against n1-alone-0-0-0.json: 8 of 16 replies the same text
+# a server asked together, then a new server asked the same prompts as one list in the order of the first one's request ids (r10s: with the first two the other way round)
+r7-list-0-5-0.json against c7-together-0-5-0.json: 16 of 16 replies the same text
+r8-list-0-5-0.json against c8-together-0-5-0.json: 16 of 16 replies the same text
+r9-list-0-5-0.json against c9-together-0-5-0.json: 16 of 16 replies the same text
+r10-list-0-5-0.json against c10-together-0-5-0.json: 14 of 16 replies the same text
+r10s-list-0-5-0.json against c10-together-0-5-0.json: 16 of 16 replies the same text
+# the request ids of each prompt, in the prompts' order, on the four servers asked together
+c7 [19, 16, 6, 4, 18, 13, 10, 9, 12, 7, 17, 5, 8, 14, 15, 11]
+c8 [7, 16, 18, 17, 6, 4, 19, 11, 13, 15, 12, 5, 10, 8, 9, 14]
+c9 [17, 8, 16, 7, 19, 5, 6, 10, 13, 4, 18, 11, 9, 14, 12, 15]
+c10 [7, 6, 15, 10, 14, 17, 16, 9, 18, 13, 12, 8, 19, 4, 5, 11]
+# by the request's place in that order (c10's first two the other way round)
+place	the reply alone, of 4 servers	the steps where the others part
+1	1	38 14 3
+2	0	20 20 14 40
+3	3	28
+4	1	43 14 43
+5	2	1 19
+6	2	3 1
+7	2	1 14
+8	1	9 15 9
+9	0	7 36 3 36
+10	3	14
+11	0	40 9 40 11
+12	1	3 9 30
+13	3	9
+14	0	36 38 43 5
+15	1	9 36 4
+16	4	
+# one server asked many ways one after another (a1): every later ask against its second (alone again); and its first ask against a new server's (b1)
+a1-alone-0-5-2.json against a1-alone-0-0-1.json: 16 of 16 replies the same text
+a1-alone-0-5-14.json against a1-alone-0-0-1.json: 16 of 16 replies the same text
+a1-together-0-5-3.json against a1-alone-0-0-1.json: 16 of 16 replies the same text
+a1-together-0-5-6.json against a1-alone-0-0-1.json: 16 of 16 replies the same text
+a1-together-0-0-7.json against a1-alone-0-0-1.json: 16 of 16 replies the same text
+a1-list-0-5-9.json against a1-alone-0-0-1.json: 16 of 16 replies the same text
+a1-list-0-0-12.json against a1-alone-0-0-1.json: 16 of 16 replies the same text
+a1-alone-0-5-0.json against b1-alone-0-5-0.json: 16 of 16 replies the same text
+a1-alone-0-0-1.json against b1-alone-0-5-0.json: 5 of 16 replies the same text
+# a new server asked 16 at once twice (a2): the second time against the first
+a2-together-0-5-1.json against a2-together-0-5-0.json: 8 of 16 replies the same text
+# group 2 as one list on two new servers (h1, h1b); its first prompt beside other groups' prompts (h2: group 3's, h2b: group 1's)
+h1b-list-2-5-0.json against h1-list-2-5-0.json: 16 of 16 replies the same text
+h2: the first prompt's tokens the same as in h1: True; its every listed log-probability the same: True
+h2b: the first prompt's tokens the same as in h1: True; its every listed log-probability the same: True
+group 2's first prompt, step 45, alone (g1): chose 'bytes'; {'bytes': -0.331, 'cache': -1.331, 'cached': -4.706, 'state': -5.956, 'steps': -6.956}; the 45 tokens before it the same as alone: True
+group 2's first prompt, step 45, as one list (h1): chose 'cache'; {'cache': -0.21, 'bytes': -1.835, 'cached': -4.335, 'chunk': -5.585, 'steps': -6.085}; the 45 tokens before it the same as alone: True
+group 2's first prompt, step 45, alone, the second time on one server (h3): chose 'cache'; {'cache': -0.316, 'bytes': -1.441, 'cached': -4.191, 'chunk': -5.441, 'steps': -5.816}; the 45 tokens before it the same as alone: True
+group 2's first prompt sent as the list's k-th (from 0; p1 to p15, and h1 for 0): the 45 tokens before step 45 the same as alone, the token chosen there, bytes less cache in nats
+0	True	cache	-1.625
+1	True	bytes	1.375
+2	True	cache	-1.875
+3	True	cache	-3.000
+4	True	cache	-3.000
+5	True	bytes	1.250
+6	True	cache	-1.625
+7	True	cache	-0.875
+8	True	cache	-0.500
+9	True	cache	-1.625
+10	True	bytes	1.250
+11	True	cache	-1.125
+12	True	cache	-0.875
+13	True	cache	0.000
+14	True	cache	-2.125
+15	True	bytes	1.000
+ONE_STEP=0 and KEEP=0, group 2: as one list against alone, each on a new server: 16 of 16 replies the same tokens, 16 of 16 every listed log-probability the same
+ONE_STEP=0 and KEEP=0, group 3: as one list against alone, each on a new server: 16 of 16 replies the same tokens, 16 of 16 every listed log-probability the same
+BATCH_PREFILL=0, group 2: as one list against alone, each on a new server: 16 of 16 replies the same tokens, 16 of 16 every listed log-probability the same
+BATCH_PREFILL=0, group 3: as one list against alone, each on a new server: 16 of 16 replies the same tokens, 16 of 16 every listed log-probability the same
