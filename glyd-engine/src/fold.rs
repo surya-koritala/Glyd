@@ -2320,6 +2320,61 @@ pub fn moe_workspace(twelve: bool, experts: i64, o: i64, cols: i64, t: i64, k: i
     Ok(Some(bytes as usize))
 }
 
+/// The prompt kernel's block (MoeP in gpu/glyd_gpu_kernels.h): its threads, its shared memory, the pairs of a tile.
+const MOEP_THREADS: u32 = 256;
+const MOEP_SHARED: u32 = 16384 + 16384 + 65536;
+const MOEP_TILE: i64 = 128;
+
+/// The pairs an expert, on average over the call's experts, from which the experts' products take the prompt kernel (`moe_prompt_tiles`): the first
+/// product's (the rows a token's) and the second's. Measured on an RTX 4080 SUPER (benchmarks/gpu/rtx4080s-experts-prompt-kernel-2026-12-06): with
+/// the experts drawn evenly the second product is the faster from 55 to 64 pairs an expert and the first from about 80 to 96, on Granite Swash 3B's
+/// and Mellum 2.1 12B's shapes; a real router's uneven choices favour the prompt kernel more (its tiles fill).
+pub const MOE_PROMPT_FROM: [i64; 2] = [96, 64];
+
+/// A check's choice of the experts' kernel for the process (`moe_prompt_force`): 0 the rule's, 1 the step products always, 2 the prompt kernel wherever it
+/// can run.
+static MOE_PROMPT_FORCE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The prompt kernel's launches of the process: a check's proof of which kernel a product took.
+static MOE_PROMPT_LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The prompt kernel's launches so far.
+pub fn moe_prompt_launches() -> u64 {
+    MOE_PROMPT_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The experts' kernel a check asks for (`glyd-engine moecheck --kernels` holds the two to the same bits): None the rule's own, Some(false) the step products
+/// for every call, Some(true) the prompt kernel for every call it can take, whatever its pairs.
+pub fn moe_prompt_force(prompt: Option<bool>) {
+    MOE_PROMPT_FORCE.store(prompt.map_or(0, |p| 1 + p as i32), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the experts' products of a call of `p` pairs over `experts` experts take the prompt kernel (mma_moe_prompt_body: 128 pairs of an expert a block, a
+/// weight decoded once for them), and its grid's tiles of pairs an expert; None: the step products. Either kernel gives a pair the same bits (the prompt kernel
+/// adds each sum's terms in the step products' order), so the choice follows what is faster alone: from `MOE_PROMPT_FROM` pairs an expert on average, on
+/// GeForce Ada (sm_89), where it was measured; a layer whose step products split K over blocks (few experts of few rows) keeps them, as does AMD's build.
+fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bool) -> Result<Option<i64>> {
+    if cfg!(glyd_hip) || crate::dev::smem64() || splits != 1 || x % 16 != 0 || p < 1 {
+        return Ok(None);
+    }
+    let force = MOE_PROMPT_FORCE.load(std::sync::atomic::Ordering::Relaxed);
+    // (GLYD_ENGINE_MOE_PROMPT, and _GU and _DN for the first and the second product alone: the pairs an expert; negative: never)
+    let from = tuned(crate::tune!("GLYD_ENGINE_MOE_PROMPT"), MOE_PROMPT_FROM[!first as usize]);
+    let from = if first { tuned(crate::tune!("GLYD_ENGINE_MOE_PROMPT_GU"), from) } else { tuned(crate::tune!("GLYD_ENGINE_MOE_PROMPT_DN"), from) };
+    if force == 1 || (force == 0 && (from < 0 || p < from * experts)) {
+        return Ok(None);
+    }
+    let dev = D::current_device()?;
+    if force == 0 && (D::attribute(dev, Attr::CcMajor)?, D::attribute(dev, Attr::CcMinor)?) != (8, 9) {
+        return Ok(None);
+    }
+    // (a tile a block along x, and every tiles-th on by the same block while the expert has pairs: twice the average expert's tiles, so that few blocks find
+    // no pairs and an expert with many is still spread; GLYD_ENGINE_MOE_PROMPT_X: the number itself)
+    let most = (t + MOEP_TILE - 1) / MOEP_TILE;
+    let tiles = tuned(crate::tune!("GLYD_ENGINE_MOE_PROMPT_X"), (2 * p / experts.min(p) + MOEP_TILE - 1) / MOEP_TILE);
+    Ok(Some(tiles.clamp(1, most.max(1))))
+}
+
 /// `GpuOps::moe` and `moe_placed` (y = the experts' products of the plan's pairs, act 0, 1 SiLU or 2 GELU, weighted sums by `weights` and `ids`) by the
 /// engine's kernels where the library's plan takes its step products (mma_moe_kernel) in their default variants, as it does for every call; false where
 /// the library takes it (the prompt kernel and the rows kernel, which a development build's GLYD_GPU_MOE_BIG and GLYD_GPU_MOE_ROWS ask for; another
@@ -2404,6 +2459,28 @@ pub unsafe fn moe(
     if rows {
         // (the rows kernel, mma_moe_rows_kernel, which a development build's GLYD_GPU_MOE_ROWS asks for: the library's)
         return Ok(false);
+    }
+    if let Some(tiles) = moe_prompt_tiles(experts, p, t, splits, x, gather)? {
+        if trace {
+            eprintln!("moe-kernel fold prompt T={t} k={k} E={experts} O={o} K={kk} act={act} tiles={tiles}");
+        }
+        MOE_PROMPT_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let kname = leaked(format!("fold_moep_{lname}_{act}"));
+        per_sm(kname, MOEP_THREADS, MOEP_SHARED)?;
+        let mut a = lead.i64(o).i64(kk).p(plan).i32(experts as i32).i64(k).i32(gather as i32).p(x).p(0).p(weights).i32(1).p(y).p(y32);
+        crate::dev::here_named(kname)?.launch_smem(
+            [tiles as u32, (if act != 0 { o / 128 } else { (o / 64 + 1) / 2 }) as u32, hits as u32],
+            [MOEP_THREADS, 1, 1],
+            MOEP_SHARED,
+            cs,
+            &mut crate::dev::KernelArgs::ptrs(&mut a),
+        )?;
+        if weights != 0 {
+            use crate::kt;
+            use crate::launch;
+            launch!(crate::dev::here::<kt::fold_moe_sum>()?, [((t * o / 4 + 255) / 256) as u32, 1, 1], [256, 1, 1], cs; ws, ids, experts as i32, t, k, o, y)?;
+        }
+        return Ok(true);
     }
     if trace {
         eprintln!("moe-kernel fold step T={t} k={k} E={experts} O={o} K={kk} act={act} splits={splits}");
@@ -4796,6 +4873,13 @@ mod tests {
         assert_eq!(built(full(lead(Unpacker::Fp4R { ks: 4, mg: 1, sh: 1 }, tiers, None))), args_of::<kt::fold_moe_fp4r_1_1_8>());
         let twelve = Words::Twelve { exc: 0, exc_base: 0, sym: [0; 4] };
         assert_eq!(built(full(lead(Unpacker::Twelve { hb4: 0, xmax: 4 }, twelve, None))), args_of::<kt::fold_moe_twelve_4_2_2>());
+        // (the prompt kernel's: the layout's words and the common arguments)
+        assert_eq!(built(common(lead(Unpacker::Tiered, tiers, None))), args_of::<kt::fold_moep_tiered_1>());
+        assert_eq!(built(common(lead(Unpacker::Tiered, tiers, Some((1, 2))))), args_of::<kt::fold_moep_placed_0>());
+        assert_eq!(built(common(lead(Unpacker::Int5, tiers, None))), args_of::<kt::fold_moep_int5_2>());
+        assert_eq!(built(common(lead(Unpacker::Int4H(110), tiers, None))), args_of::<kt::fold_moep_int4h_0>());
+        assert_eq!(built(common(lead(Unpacker::Fp4R { ks: 4, mg: 1, sh: 1 }, tiers, None))), args_of::<kt::fold_moep_fp4r_1>());
+        assert_eq!(built(common(lead(Unpacker::Twelve { hb4: 0, xmax: 4 }, twelve, None))), args_of::<kt::fold_moep_twelve_0>());
     }
 
     /// The value of an integer expression of numbers, names (`var`), + and * and parentheses.

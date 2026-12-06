@@ -119,6 +119,13 @@ jobs:
           echo "moecheck peak GPU memory: ${peak:-unknown} MiB (${base} MiB before it) of the card's 16376 MiB"
           [ "$status" = 0 ]
           [ -n "$peak" ] && [ "$peak" -lt 12000 ]
+      - name: The experts' two kernels give a pair the same bits (the step products and the prompt kernel on small random models of four families at every level, 1 to 2,048 rows, experts of 0 to 300 pairs; kcheck_moe.rs moecheck --kernels)
+        run: |
+          set -e
+          # (GLYD_GPU_MOE_SLOTS=1: K in one block for the first products of these small layers too, which split it over blocks otherwise and so keep
+          # the step products; then as a layer is run, where the second products are the ones the prompt kernel takes)
+          GLYD_GPU_MOE_SLOTS=1 "$E" moecheck --kernels
+          "$E" moecheck --kernels
       - name: ${{ inputs.model }} end to end
         run: |
           out=$("$E" run "${{ inputs.model }}" --prompt "What is 17 + 25? Answer with the number only." --no-think)

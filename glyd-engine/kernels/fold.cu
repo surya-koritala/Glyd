@@ -521,6 +521,77 @@ FOLD_MOE_TWELVE(4, 1, 0, 1)
 FOLD_MOE_TWELVE(4, 1, 2, 1)
 FOLD_MOE_TWELVE(4, 2, 0, 1)
 FOLD_MOE_TWELVE(4, 2, 2, 1)
+// The experts' products of a prompt's pairs (src/fold.rs `moe`, where an expert has many pairs): mma_moe_prompt_body, 128 pairs of an expert by two row blocks a
+// block of 256 threads, a weight decoded once for the 128, each sum's terms added in the order of the step products above (the same bits a pair by either
+// kernel: `glyd-engine moecheck --kernels`). A kernel a layout and activation (0 none, 1 SiLU, 2 GELU). NVIDIA's alone (cp.async and ldmatrix as the
+// hardware has them).
+#if !defined(__HIPCC__)
+static_assert(glib::MoeP::THREADS == 256 && glib::MoeP::SHARED == 98304 && glib::MoeP::TM == 128, "fold.rs's MOEP_THREADS, MOEP_SHARED and MOEP_TILE");
+#define FOLD_MOEP_TIERED(ACT) \
+    extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_tiered_##ACT(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        glib::mma_moe_prompt_body<glib::Tiered, ACT>(glib::Tiered{data, blocks, block_base, glib::Tiers{s1, s2, s3}}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
+    }
+FOLD_MOEP_TIERED(0)
+FOLD_MOEP_TIERED(1)
+FOLD_MOEP_TIERED(2)
+#define FOLD_MOEP_PLACED(ACT) \
+    extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_placed_##ACT(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t per, int64_t stride, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        glib::mma_moe_prompt_body<glib::TieredPlaced, ACT>(glib::TieredPlaced{data, blocks, block_base, glib::Tiers{s1, s2, s3}, per, stride}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
+    }
+FOLD_MOEP_PLACED(0)
+FOLD_MOEP_PLACED(1)
+FOLD_MOEP_PLACED(2)
+#define FOLD_MOEP_INT6(ACT) \
+    extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_int6_##ACT(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        glib::mma_moe_prompt_body<glib::Int6, ACT>(glib::Int6{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
+    }
+FOLD_MOEP_INT6(0)
+FOLD_MOEP_INT6(1)
+FOLD_MOEP_INT6(2)
+#define FOLD_MOEP_INT5(ACT) \
+    extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_int5_##ACT(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        glib::mma_moe_prompt_body<glib::Int5, ACT>(glib::Int5{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
+    }
+FOLD_MOEP_INT5(0)
+FOLD_MOEP_INT5(1)
+FOLD_MOEP_INT5(2)
+#define FOLD_MOEP_INT4(ACT) \
+    extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_int4_##ACT(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        glib::mma_moe_prompt_body<glib::Int4, ACT>(glib::Int4{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
+    }
+FOLD_MOEP_INT4(0)
+FOLD_MOEP_INT4(1)
+FOLD_MOEP_INT4(2)
+#define FOLD_MOEP_INT4H(ACT) \
+    extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_int4h_##ACT(const uint8_t* data, const uint8_t* scales, uint32_t base, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        glib::mma_moe_prompt_body<glib::Int4H, ACT>(glib::Int4H{{data, scales}, base}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
+    }
+FOLD_MOEP_INT4H(0)
+FOLD_MOEP_INT4H(1)
+FOLD_MOEP_INT4H(2)
+#define FOLD_MOEP_FP4(ACT) \
+    extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_fp4_##ACT(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        glib::mma_moe_prompt_body<glib::Fp4, ACT>(glib::Fp4{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
+    }
+FOLD_MOEP_FP4(0)
+FOLD_MOEP_FP4(1)
+FOLD_MOEP_FP4(2)
+#define FOLD_MOEP_FP4R(ACT) \
+    extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_fp4r_##ACT(const uint8_t* data, const uint8_t* scales, uint32_t ks, uint32_t mg, uint32_t sh, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        glib::mma_moe_prompt_body<glib::Fp4R, ACT>(glib::Fp4R{data, scales, ks, mg, sh}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
+    }
+FOLD_MOEP_FP4R(0)
+FOLD_MOEP_FP4R(1)
+FOLD_MOEP_FP4R(2)
+#define FOLD_MOEP_TWELVE(ACT) \
+    extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_twelve_##ACT(const uint8_t* data, const uint32_t* exc, const int32_t* exc_base, uint32_t hb4, int xmax, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
+        glib::mma_moe_prompt_body<glib::Nib, ACT>(glib::Nib{data, exc, exc_base, hb4, xmax}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
+    }
+FOLD_MOEP_TWELVE(0)
+FOLD_MOEP_TWELVE(1)
+FOLD_MOEP_TWELVE(2)
+#endif
+
 extern "C" __global__ void fold_moe_sum(const float* y32, const int64_t* ids, int E, int64_t T, int64_t k, int64_t O, __nv_bfloat16* y) {
     glib::moe_sum_body(y32, ids, E, T, k, O, y);
 }

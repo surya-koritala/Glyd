@@ -6781,6 +6781,215 @@ __global__ void __launch_bounds__((Big<CW, PW, NB, RBB>::THREADS), 1) mma_gemm_b
     mma_gemm_big_body<Fmt, CW, PW, NB, RBB, MOE>(f, O, K, M, stages_per_split, X, bias, Y, Y32, moe);
 }
 
+#if !defined(__HIP_PLATFORM_AMD__)
+// The experts' product for a prompt's pairs with each sum's terms added in the order of the step products (mma_moe_kernel with K in one block, gridDim.z 1):
+// the same bits a pair, whichever of the two kernels a call takes. A block is 128 pairs of a hit expert (blockIdx.z the hit, blockIdx.x the tile of pairs,
+// and every gridDim.x on while the expert has pairs) by two row blocks (blockIdx.y: with the gate, ACT 1 or 2, a row block of the gate's half and the same of
+// the up's; else two of the expert's), a weight decoded once for the 128 where mma_moe_kernel decodes it once for 64. Its 8 warps all decode and all
+// multiply: a stage is four steps (64 columns) of the two row blocks; for a stage every thread copies its part of X's tile into shared memory (cp.async,
+// swizzled for ldmatrix) and each warp decodes one (row block, step) of it into B fragments, its bytes asked for a stage ahead; then every warp multiplies
+// its 64 pairs by half a row block (64 sums a thread), every operand from shared memory. Two barriers a stage (ready, and done with its buffers).
+// Measured on an RTX 4080 SUPER (benchmarks/gpu/rtx4080s-experts-prompt-kernel-2026-12-06): the decode is under a fifth of a product's time there and
+// the barriers a stage most of what is not the products themselves; producer and consumer warps with named barriers, and stages of two steps in two
+// buffers with one barrier, took the same time, and stages of twelve steps with the running sum in registers (192 a thread) took half as long again.
+//
+// The order kept. mma_moe_kernel gives each of its 8 warps a range of K (ceil(K / 16 / 8) steps, or with the gate ceil(K / 16 / 4) to a warp of the gate's
+// rows and one of the up's), sums each range from zero in step order, adds range c + 4's sum to range c's (with the gate: c + 2's) and those left to right.
+// Here the stages are cut where a range ends and go in the order c, c + half, c + 1, c + 1 + half, ...; a warp sums the first range of a pair in one set of
+// registers and the second in another, adds the two as warp_sums does, and adds that to the running sum, which is in shared memory (T: [64][thread] floats,
+// each thread its own). Both operands and the mma.sync are mma_steps's (X's 16 rows by 16 columns as A, a step's decoded weights as B), so a range's sum is
+// the same instruction on the same values in the same order. The epilogue is mma_moe_kernel's `finish`, expression for expression.
+struct MoeP {
+    static constexpr int KK = 4, TM = 128, THREADS = 256;  // a stage's steps, a tile's pairs
+    static constexpr int A_BYTES = TM * KK * 32;         // X's tile a stage: a row's 16 KK columns
+    static constexpr int B_UINT4 = 2 * KK * 4 * 32;      // W's fragments a stage: [row block][step][4][lane]
+    static constexpr int T_FLOATS = 64 * THREADS;        // the running sums
+    static constexpr int SHARED = A_BYTES + B_UINT4 * 16 + T_FLOATS * 4;
+};
+
+template <class Fmt, int ACT>
+__device__ __forceinline__ void mma_moe_prompt_body(Fmt f, int64_t O, int64_t K, const int* __restrict__ plan, int E, int64_t k, int gather, const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ bias, const void* __restrict__ w, int wf32, __nv_bfloat16* __restrict__ Y, float* __restrict__ Y32) {
+    using C = MoeP;
+    if ((int)blockIdx.z >= __ldg(plan)) return;  // the whole block: no expert this far down the hits
+    const int64_t e = __ldg(plan + 1 + blockIdx.z), p0 = __ldg(plan + 1 + E + blockIdx.z), M = __ldg(plan + 2 + E + blockIdx.z) - p0;
+    if ((int64_t)blockIdx.x * C::TM >= M) return;
+    const int* order = plan + 2 + 2 * E;
+    extern __shared__ uint4 smem[];  // X's tile of a stage [TM rows][8 16-byte chunks, swizzled], W's [B_UINT4], then T
+    __shared__ uint32_t tab[Fmt::kTable ? 256 : 1];
+    if constexpr (Fmt::kTable) fill_groups(tab);
+    __syncthreads();
+    const uint32_t a_base = (uint32_t)__cvta_generic_to_shared(smem);
+    uint4* Bs = smem + C::A_BYTES / 16;
+    float* Ts = (float*)(Bs + C::B_UINT4);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int64_t KS = K / 16, RB = O / 64, pair = blockIdx.y;
+    constexpr int chunks = ACT ? 4 : 8, half = chunks / 2;
+    const int64_t per = (KS + chunks - 1) / chunks;  // mma_moe_body's ranges of a block that has all of K
+    // The steps of the v-th range in the order taken: v even, range v / 2; odd, the range half on.
+    auto range = [&](int v, int64_t& s0, int64_t& s1) GLYD_LAMBDA_INLINE {
+        const int64_t c = (v >> 1) + (v & 1) * half;
+        s0 = min(KS, c * per);
+        s1 = min(KS, s0 + per);
+    };
+    // The first range at v or after that has steps (v: chunks where none).
+    auto seek = [&](int& v, int64_t& s0, int64_t& s1) GLYD_LAMBDA_INLINE {
+        for (; v < chunks; v++) {
+            range(v, s0, s1);
+            if (s0 < s1) return;
+        }
+    };
+    // The sums' part of this warp: row block warp / 4 of the block's two, pairs 64 (warp / 2 % 2) on of its 128, n-tiles 4 (warp % 2) on of the row block's 8.
+    const int g = lane >> 2, t = lane & 3, rbl = warp >> 2, wm = (warp >> 1) & 1, hf = warp & 1;
+    const int64_t my_rb = ACT ? pair + rbl * (RB / 2) : pair * 2 + rbl;
+    // Its part of a stage's decode: (row block warp / 4, step warp % 4).
+    const int drb = warp >> 2, dk = warp & 3;
+    const int64_t d_rb = ACT ? pair + drb * (RB / 2) : pair * 2 + drb;
+    const bool d_has = d_rb < RB;
+    const int64_t wbase = (e * RB + d_rb) * KS;
+    // ldmatrix rows: this lane's row of the 16 (0-7, then 8-15) and its 16-byte half of a step's k. Its chunks of X's tile: chunk tid % 8 of rows tid / 8 and each 32 on.
+    const uint32_t a_row = (uint32_t)(wm * 64 + (lane & 7) + ((lane >> 3) & 1) * 8) * 128, a_half = lane >> 4, a_sw = lane & 7;
+    const int xc = tid & 7;
+    float* T = Ts + tid;  // this thread's running sums: sum i at T[256 i]
+    for (int64_t tile = blockIdx.x;; tile += gridDim.x) {
+        // (the m-tiles of 16 pairs that hold pairs: the others are not multiplied; none where the expert has no such row block)
+        int nmt = 0;
+        if (my_rb < RB) {
+            const int64_t left = M - (tile * C::TM + wm * 64);
+            nmt = left >= 64 ? 4 : left <= 0 ? 0 : (int)((left + 15) >> 4);
+        }
+        int xr[4];  // X's row of each of this thread's chunks (-1: past the pairs)
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int64_t m = tile * C::TM + (tid >> 3) + 32 * i;
+            xr[i] = m < M ? (int)(gather ? __ldg(order + p0 + m) / k : p0 + m) : -1;
+        }
+        typename Fmt::St nx;  // this warp's step of the next stage, loaded a stage ahead
+        {
+            int v = 0;
+            int64_t s0 = 0, s1 = 0;
+            seek(v, s0, s1);
+            if (d_has && v < chunks && s0 + dk < s1) f.load(nx, wbase + s0 + dk, lane);
+        }
+        // A range's sums from zero, its steps in order: C fragments, pair rows g and g + 8 of each m-tile, columns 2t and 2t + 1 of each n-tile.
+        auto sweep = [&](float (&acc)[4][4][4], int v) GLYD_LAMBDA_INLINE {
+#pragma unroll
+            for (int mt = 0; mt < 4; mt++)
+#pragma unroll
+                for (int nn = 0; nn < 4; nn++)
+#pragma unroll
+                    for (int q = 0; q < 4; q++) acc[mt][nn][q] = 0.f;
+            int64_t s0, s1;
+            range(v, s0, s1);
+            for (int64_t s = s0; s < s1; s += C::KK) {
+                const int n = (int)min((int64_t)C::KK, s1 - s);
+                const uint32_t aslot = a_base;
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const int r = (tid >> 3) + 32 * i;
+                    const bool ok = xc < 2 * n && xr[i] >= 0;
+                    cp_async16(aslot + r * 128 + ((xc ^ (r & 7)) << 4), X + (ok ? (int64_t)xr[i] * K + s * 16 + xc * 8 : 0), ok ? 16 : 0);
+                }
+                cp_commit();
+                {
+                    const typename Fmt::St cur = nx;
+                    const bool mine = d_has && dk < n;
+                    // (the stage after's step asked for now, before this one's decode)
+                    int nv = v;
+                    int64_t ns = s + C::KK, ns1 = s1;
+                    if (ns >= s1) {
+                        nv = v + 1;
+                        seek(nv, ns, ns1);
+                    }
+                    if (d_has && nv < chunks && ns + dk < ns1) f.load(nx, wbase + ns + dk, lane);
+                    if (mine) {
+                        uint32_t R[16];
+                        uint4* slot = Bs + ((drb * C::KK + dk) * 4) * 32;
+                        if constexpr (!Fmt::kTable) f.decode_xz(cur, lane, (uint32_t*)slot, R);  // (12-bit) many exceptions: through the step's slot, its scratch till then
+                        else f.decode(cur, lane, (uint32_t*)slot, tab, R);  // (tiered) the step's slot its scratch till then
+                        uint4* d = slot + lane;
+#pragma unroll
+                        for (int q = 0; q < 4; q++) d[q * 32] = make_uint4(R[4 * q], R[4 * q + 1], R[4 * q + 2], R[4 * q + 3]);
+                    }
+                }
+                cp_wait<0>();
+                __syncthreads();  // the stage is ready
+                const uint4* bsrc = Bs + rbl * C::KK * 4 * 32 + lane;
+#pragma unroll
+                for (int kk = 0; kk < C::KK; kk++) {
+                    if (kk >= n) break;
+                    const uint4 b0 = bsrc[(kk * 4 + 2 * hf) * 32], b1 = bsrc[(kk * 4 + 2 * hf + 1) * 32];
+#pragma unroll
+                    for (int mt = 0; mt < 4; mt++) {
+                        if (mt >= nmt) continue;
+                        uint32_t a[4];
+                        ldmatrix_x4(a, aslot + a_row + mt * 16 * 128 + (((2 * kk + a_half) ^ a_sw) << 4));
+                        mma16816(acc[mt][0], a, b0.x, b0.y);
+                        mma16816(acc[mt][1], a, b0.z, b0.w);
+                        mma16816(acc[mt][2], a, b1.x, b1.y);
+                        mma16816(acc[mt][3], a, b1.z, b1.w);
+                    }
+                }
+                __syncthreads();  // every warp done with the stage's buffers
+            }
+        };
+        float lo[4][4][4], hi[4][4][4];
+#pragma unroll 1
+        for (int i = 0; i < half; i++) {
+            sweep(lo, 2 * i);
+            sweep(hi, 2 * i + 1);
+#pragma unroll
+            for (int mt = 0; mt < 4; mt++)
+#pragma unroll
+                for (int nn = 0; nn < 4; nn++)
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        float* at = T + ((mt * 4 + nn) * 4 + q) * 256;
+                        const float two = lo[mt][nn][q] + hi[mt][nn][q];  // (warp_sums: range c's sum + range c + half's)
+                        *at = i ? *at + two : two;
+                    }
+        }
+        if constexpr (ACT != 0) {
+            // The gate's warps take the up's sums of the same pairs and columns (the warp 4 on: T 128 threads on).
+            __syncthreads();
+            if (rbl == 0 && nmt > 0) {
+#pragma unroll 1
+                for (int i = 0; i < 64; i++) {
+                    const int mt = i >> 4, nn = (i >> 2) & 3, q = i & 3;
+                    const int64_t m = tile * C::TM + wm * 64 + mt * 16 + g + 8 * (q >> 1);
+                    if (m >= M) continue;
+                    const int64_t o = pair * 64 + hf * 32 + nn * 8 + t * 2 + (q & 1), at = e * O + o;  // the gate's row; the up's O / 2 on
+                    const float gate = T[i * 256] + (bias ? __bfloat162float(bias[at]) : 0.f), up = T[i * 256 + 128] + (bias ? __bfloat162float(bias[at + O / 2]) : 0.f);
+                    Y[(p0 + m) * (O / 2) + o] = __float2bfloat16((ACT == 1 ? silu(gate) : gelu_tanh(gate)) * up);
+                }
+            }
+        } else if (nmt > 0) {
+#pragma unroll 1
+            for (int i8 = 0; i8 < 8; i8++) {  // this thread's 8 pairs
+                const int mt = i8 >> 1, hh = i8 & 1;
+                const int64_t m = tile * C::TM + wm * 64 + mt * 16 + g + 8 * hh;
+                if (m >= M) continue;
+                int64_t jr = 0;
+                float wj = 0.f;
+                if (Y32) {
+                    jr = __ldg(order + p0 + m);
+                    wj = wf32 ? ((const float*)w)[jr] : __bfloat162float(((const __nv_bfloat16*)w)[jr]);
+                }
+#pragma unroll 1
+                for (int c8 = 0; c8 < 8; c8++) {
+                    const int nn = c8 >> 1, c = c8 & 1;
+                    const int64_t o = my_rb * 64 + hf * 32 + nn * 8 + t * 2 + c;
+                    const float y = T[((mt * 4 + nn) * 4 + hh * 2 + c) * 256] + (bias ? __bfloat162float(bias[e * O + o]) : 0.f);
+                    if (Y32) Y32[jr * O + o] = y * wj;
+                    else Y[(p0 + m) * O + o] = __float2bfloat16(y);
+                }
+            }
+        }
+        if ((tile + gridDim.x) * C::TM >= M) break;
+        __syncthreads();
+    }
+}
+#endif
+
 // A prompt's product on GeForce Ada (not a mixture of experts'): mma_gemm_big_kernel's blocks, TM tokens by RBB row blocks, and its
 // producer and consumer warps, as many blocks as the GPU holds at once, each taking an equal share of the units'
 // stages in turn (a unit: a tile of tokens by a pair of row blocks; units by pair, then tile), its stages kept in

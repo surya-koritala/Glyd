@@ -1113,6 +1113,9 @@ fn speed_sparse(dev: &Dev, lib: &Lib, p: &Preset, f: &Fmt, r: &mut Rng) -> Resul
 }
 
 pub fn run(a: &Args) -> Result<bool> {
+    if a.has("kernels") {
+        return kernels(a);
+    }
     let want: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
     let all: Vec<&'static str> = cases().iter().map(|c| c.name).chain(presets().iter().map(|p| p.name)).collect();
     if let Some(w) = want.iter().find(|w| !all.contains(w)) {
@@ -1148,6 +1151,231 @@ pub fn run(a: &Args) -> Result<bool> {
         tally.failed.extend(speed(&dev, &lib, &want));
     }
     Ok(tally.failed.is_empty())
+}
+
+/// The rows a call of the kernels' check holds, and the pairs the first experts are given (the rest take what is left, unevenly): around the edges of the
+/// prompt kernel's tile of 128 pairs, of its consumers' 64 and of the step products' m-tiles of 16.
+const KERNEL_ROWS: [usize; 7] = [1, 16, 64, 65, 200, 512, 2048];
+const KERNEL_PAIRS: [usize; 6] = [0, 1, 63, 64, 65, 300];
+/// The small random models the check makes where no directory is given: families whose experts are in the block layouts at every level.
+const KERNEL_CASES: [&str; 4] = ["granite-moe", "qwen35moe", "cohere2-moe", "mellum"];
+const KERNEL_LEVELS: [&str; 4] = ["penguin", "kestrel", "linnet", "wren"];
+
+/// The experts of `t` rows of `k` choices over `experts` experts (int64 [t, k], -1: a choice routed nowhere), an expert in a row once at most: expert i has
+/// `KERNEL_PAIRS[i]` pairs for the first of them (as many as the rows allow), the others an uneven share of the rest.
+fn uneven_ids(experts: usize, k: usize, t: usize, seed: u64) -> Vec<i64> {
+    let mut r = Rng(seed | 1);
+    let (mut ids, mut used) = (vec![-1i64; t * k], vec![0usize; t]);
+    let named: usize = KERNEL_PAIRS.iter().take(experts).map(|&c| c.min(t)).sum();
+    let share = (t * k).saturating_sub(named) / experts.saturating_sub(KERNEL_PAIRS.len()).max(1);
+    for e in 0..experts {
+        let mut want = match KERNEL_PAIRS.get(e) {
+            Some(&c) => c.min(t),
+            None => ((share / 2) as f32 + r.f(0.0, (share + 2) as f32)) as usize,
+        };
+        let start = (r.f(0.0, t as f32) as usize).min(t - 1);
+        for i in 0..t {
+            if want == 0 {
+                break;
+            }
+            let row = (start + i) % t;
+            if used[row] < k {
+                ids[row * k + used[row]] = e as i64;
+                used[row] += 1;
+                want -= 1;
+            }
+        }
+    }
+    ids
+}
+
+/// What the kernels' check saw of a model.
+#[derive(Default)]
+struct KernelsTally {
+    stacks: usize,
+    other: usize,
+    products: usize,
+    prompt: usize,
+    values: usize,
+    differ: usize,
+}
+
+/// The experts' two kernels on every grouped product of the model's layers (each `every`-th layer's): for each count of rows, the first product (with the
+/// layer's fused activation where it has one, and without) and the second (its weighted sum, and its rows alone) on the same uneven pairs.
+fn kernels_of(e: &crate::dynamic::Dyn, rows: &[usize], every: usize, verbose: bool) -> Result<KernelsTally> {
+    let (lib, layers) = e.moe_cores();
+    let mut tally = KernelsTally::default();
+    for (li, l) in layers.iter().enumerate().step_by(every.max(1)) {
+        // (hummingbird and FP8 experts have their own products; a slice of a layer across GPUs and an expert cache's places are not this check's)
+        let mut stacks: Vec<(&str, &ExpertStack)> = Vec::new();
+        if l.hb.is_none() && l.f8.is_none() {
+            stacks.push(("first", &l.w.up));
+            if let Down::Block(d) = &l.w.down {
+                stacks.push(("second", d));
+            }
+        }
+        stacks.retain(|(_, st)| st.tp_rows == 0 && st.placed == 0 && st.slots == st.experts);
+        if stacks.is_empty() {
+            tally.other += 1;
+            continue;
+        }
+        let k = l.cfg.router.top_k;
+        for (which, st) in stacks {
+            tally.stacks += 1;
+            for (ri, &t) in rows.iter().enumerate() {
+                let seed = 0x9E37_79B9_7F4A_7C15u64 ^ ((li as u64) << 20) ^ ((ri as u64) << 8) ^ (which.len() as u64);
+                let ids = uneven_ids(st.experts, k, t, seed);
+                // (act, gather, weighted)
+                let fused = if which == "first" && st.rows % 128 == 0 { l.cfg.fused() } else { 0 };
+                let mut modes = vec![(0, which == "first", false)];
+                if fused != 0 {
+                    modes.push((fused, true, false));
+                }
+                if which == "second" {
+                    modes.push((0, false, true));
+                }
+                for (act, gather, weighted) in modes {
+                    // SAFETY: the model's stacks are live while `e` is, and its context is current on this thread.
+                    let seen = unsafe {
+                        st.kernels_same(lib, e.dev.stream, st.experts, k, t, &ids, act, gather, weighted, seed ^ (act as u64 + 2 * weighted as u64))
+                    }?;
+                    tally.products += 1;
+                    tally.prompt += seen.prompt as usize;
+                    tally.values += seen.values;
+                    tally.differ += seen.differ;
+                    if seen.differ > 0 || verbose {
+                        println!(
+                            "  layer {li} {which} product [{} x {} of {} experts], {t} rows by {k}, act {act}{}: {} of {} values differ{}",
+                            st.rows,
+                            st.cols,
+                            st.experts,
+                            if weighted { ", weighted" } else { "" },
+                            seen.differ,
+                            seen.values,
+                            if seen.prompt { "" } else { " (the step products both times: the prompt kernel does not take this shape)" }
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(tally)
+}
+
+/// The experts of `t` rows of `k` choices, each row's `k` different experts drawn evenly (int64 [t, k]): what a router that favours none gives.
+fn even_ids(experts: usize, k: usize, t: usize, seed: u64) -> Vec<i64> {
+    let mut r = Rng(seed | 1);
+    let mut ids = Vec::with_capacity(t * k);
+    for _ in 0..t {
+        let mut row: Vec<i64> = Vec::with_capacity(k);
+        while row.len() < k.min(experts) {
+            let e = (r.f(0.0, experts as f32) as usize).min(experts - 1) as i64;
+            if !row.contains(&e) {
+                row.push(e);
+            }
+        }
+        row.resize(k, -1);
+        ids.extend(row);
+    }
+    ids
+}
+
+/// `moecheck --kernels --time`: the two kernels' milliseconds on the first layer's two products (the first with the layer's fused activation where it has
+/// one, the second with its weighted sum), at each count of rows, their experts drawn evenly: the pairs an expert from which the prompt kernel is the
+/// faster. A line a count of rows.
+fn kernels_time(e: &crate::dynamic::Dyn, rows: &[usize], reps: usize) -> Result<()> {
+    let (lib, layers) = e.moe_cores();
+    let Some(l) = layers.iter().find(|l| l.hb.is_none() && l.f8.is_none() && l.w.up.tp_rows == 0 && l.w.up.placed == 0) else {
+        return err("no layer of experts in a block layout, every expert on the GPU");
+    };
+    let (k, up) = (l.cfg.router.top_k, &l.w.up);
+    println!(
+        "  the first layer's products, {} experts, {k} a row: first [{} x {}]{}; ms a product, the median of {reps}",
+        up.experts,
+        up.rows,
+        up.cols,
+        if let Down::Block(d) = &l.w.down { format!(", second [{} x {}]", d.rows, d.cols) } else { String::new() }
+    );
+    println!(
+        "  {:>6} {:>14} | {:>10} {:>10} {:>7} | {:>10} {:>10} {:>7}",
+        "rows", "pairs/expert", "first:step", "prompt", "ratio", "second:step", "prompt", "ratio"
+    );
+    for &t in rows {
+        let ids = even_ids(up.experts, k, t, 0xC0FFEE ^ t as u64);
+        let fused = if up.rows % 128 == 0 { l.cfg.fused() } else { 0 };
+        // SAFETY: the model's stacks are live while `e` is, and its context is current on this thread.
+        let a = unsafe { up.kernels_time(lib, e.dev.stream, up.experts, k, t, &ids, fused, true, false, reps) }?;
+        let b = match &l.w.down {
+            // SAFETY: as above.
+            Down::Block(d) => unsafe { d.kernels_time(lib, e.dev.stream, d.experts, k, t, &ids, 0, false, true, reps) }?,
+            Down::Rows(_) => (0.0, 0.0, false),
+        };
+        let cell =
+            |x: (f64, f64, bool)| if x.2 { format!("{:>10.3} {:>10.3} {:>7.2}", x.0, x.1, x.1 / x.0) } else { format!("{:>10.3} {:>10} {:>7}", x.0, "-", "-") };
+        println!("  {t:>6} {:>14.1} | {} | {}", (t * k) as f64 / up.experts as f64, cell(a), cell(b));
+    }
+    Ok(())
+}
+
+/// `glyd-engine moecheck --kernels [CASE...] [--level LEVEL] [--dir DIR] [--layers-every N] [--rows A,B,...] [--verbose] [--time [--reps N]]`: the experts' two kernels (the step
+/// products and the prompt kernel, src/fold.rs `moe`) give every pair the same bits. On the small random models of the cases (default: `KERNEL_CASES`) at
+/// every level (or `--level`), or on the model in `--dir` (one case: its family's loader), for each layer's grouped products at 1 to 2,048 rows with experts
+/// of 0, 1, 63, 64, 65 and 300 pairs among uneven others. False where a value differs, or where the prompt kernel took no product at all. `--time`: the two
+/// kernels' time on the first layer's products instead (`kernels_time`), nothing compared.
+pub fn kernels(a: &Args) -> Result<bool> {
+    use crate::dynamic::Opts;
+    use crate::logits::{level_layout, load_dyn, random_dyn};
+    let want: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
+    let rows: Vec<usize> = match a.flag("rows") {
+        Some(r) => r.split(',').map(|x| x.parse().map_err(|_| Error(format!("--rows {r}: numbers")))).collect::<Result<_>>()?,
+        None => KERNEL_ROWS.to_vec(),
+    };
+    if rows.is_empty() || rows.contains(&0) {
+        return err("--rows: counts of one and more");
+    }
+    let (every, verbose) = (a.num("layers-every", 1usize)?, a.has("verbose"));
+    let levels: Vec<&str> = a.flag("level").map_or(KERNEL_LEVELS.to_vec(), |l| vec![l]);
+    let cases: Vec<&str> = if want.is_empty() { KERNEL_CASES.to_vec() } else { want };
+    if a.has("dir") && (cases.len() != 1 || levels.len() != 1) {
+        return err("--dir DIR: one CASE (the family's loader) and --level");
+    }
+    println!("the experts' products by the step kernel and by the prompt kernel, bit for bit; rows {rows:?}, the first experts' pairs {KERNEL_PAIRS:?}");
+    let (mut ok, mut prompt, mut products, mut values) = (true, 0, 0, 0);
+    for case in &cases {
+        for level in &levels {
+            let e = match a.flag("dir") {
+                Some(dir) => load_dyn(case, Path::new(dir), &Opts { ctx: 1024, chunk: 64, graph: false, device: 0, layout: level_layout(level)? }, level)?,
+                None => random_dyn(case, level, "moekernels")?,
+            };
+            if a.has("time") {
+                println!("{case} {level}:");
+                kernels_time(&e, &rows, a.num("reps", 15usize)?)?;
+                continue;
+            }
+            let t = kernels_of(&e, &rows, every, verbose)?;
+            println!(
+                "{} {case} {level}: {} stacks of experts ({} layers on another route), {} products, {} of them by both kernels, {} values, {} differ",
+                if t.differ == 0 && t.prompt > 0 { "ok  " } else { "FAIL" },
+                t.stacks,
+                t.other,
+                t.products,
+                t.prompt,
+                t.values,
+                t.differ
+            );
+            ok &= t.differ == 0 && t.prompt > 0;
+            (prompt, products, values) = (prompt + t.prompt, products + t.products, values + t.values);
+        }
+    }
+    if a.has("time") {
+        return Ok(true);
+    }
+    if ok {
+        println!("the same bits by both kernels: {prompt} products of {products} ran on both ({values} values compared; the rest keep the step products at their shape)");
+    } else {
+        println!("FAILED: a value differs between the experts' two kernels, or the prompt kernel took no product of a model");
+    }
+    Ok(ok)
 }
 
 #[cfg(test)]
