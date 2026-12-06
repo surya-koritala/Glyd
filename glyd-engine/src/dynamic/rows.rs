@@ -667,6 +667,112 @@ impl Dyn {
         }
         None
     }
+
+    /// Exact replies, at the start of a server and once: this GPU's kernels held to what the mode rests on, on this model, with `k` sequences made ready
+    /// (`serve_rows`). The mode's kernels were measured on one GPU class (benchmarks/gpu/rtx4080s-exact-replies-2026-12-06); on any GPU a kernel that gave a row
+    /// other bits by the rows launched with it would break the promise unseen, so a few passes are compared here, bit for bit, and a difference refuses the mode in
+    /// words. A prompt of 40 tokens whole, in chunks of 17 and 23, and its last token again from the kept prompt; the step after it alone, with another
+    /// sequence's row (16 more where the step holds 17), and with another sequence's prompt chunk of up to 200 rows in the pass. About a dozen passes; every slot is
+    /// left empty.
+    pub(super) fn exact_self_check(&mut self, k: usize) -> Result<()> {
+        let (vocab, chunk, window) = (self.big.d.vocab as u32, self.chunk, ModelStep::window(self));
+        if window < 64 || chunk < 2 {
+            return Ok(());
+        }
+        let toks = |n: usize, seed: u32| -> Vec<u32> { (0..n as u32).map(|i| (3 + i * 7919 + seed * 104_729) % vocab).collect() };
+        let (p, next) = (toks(40, 1), toks(1, 2)[0]);
+        let room = |e: &mut Dyn, slot: i32, upto: usize| -> Result<()> {
+            match ModelStep::grow(e, slot, upto)? {
+                true => Ok(()),
+                false => err(format!("exact replies: no room for the start's check of {upto} tokens in sequence {slot}")),
+            }
+        };
+        // (the prompt in slot 0 in chunks of `by`, its logits after its last token)
+        let fill = |e: &mut Dyn, slot: i32, from: usize, t: &[u32], by: usize| -> Result<Vec<f32>> {
+            let n = t.len().div_ceil(by);
+            for (i, part) in t.chunks(by).enumerate() {
+                room(e, slot, from + i * by + part.len() + 1)?;
+                ModelStep::prefill(e, &[slot], from + i * by, part, i + 1 == n)?;
+            }
+            ModelStep::logits(e, 0)
+        };
+        let step = |e: &mut Dyn, others: &[(i32, usize, u32)], chunk_of: Option<(i32, &[u32])>| -> Result<Vec<f32>> {
+            room(e, 0, p.len() + 2)?;
+            let slots: Vec<[i32; 1]> = others.iter().map(|o| [o.0]).collect();
+            let mut rows = vec![Row::new(next, p.len(), &[0])];
+            for (o, sl) in others.iter().zip(&slots) {
+                room(e, o.0, o.1 + 2)?;
+                rows.push(Row::new(o.2, o.1, sl));
+            }
+            match chunk_of {
+                Some((slot, t)) => {
+                    room(e, slot, t.len() + 1)?;
+                    ModelStep::round(e, &rows, &[PrefillJob { pages: &[slot], start: 0, tokens: t, last: false }])?;
+                }
+                None => {
+                    ModelStep::decode(e, &rows)?;
+                }
+            }
+            ModelStep::logits(e, 0)
+        };
+        let same = |what: &str, a: &[f32], b: &[f32]| -> Result<()> {
+            let d = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count() + a.len().abs_diff(b.len());
+            match d {
+                0 => Ok(()),
+                d => err(exact_refused(&format!(
+                    "on this GPU its kernels did not give the same bits at the start's check ({what}: {d} of {} logits differ), so the mode's promise would not hold here",
+                    a.len()
+                ))),
+            }
+        };
+        let whole = fill(self, 0, 0, &p, chunk.min(p.len()))?;
+        let alone = step(self, &[], None)?;
+        ModelStep::release(self, &[0])?;
+        if chunk >= 23 {
+            same("a prompt in chunks of 17 and 23 tokens against the prompt whole", &whole, &fill(self, 0, 0, &p, 17.min(chunk))?)?;
+            ModelStep::release(self, &[0])?;
+        }
+        fill(self, 0, 0, &p, chunk.min(p.len()))?;
+        if ModelStep::resume(self, 0, p.len() - 1)? == p.len() - 1 {
+            same("a prompt's last token run again from the kept prompt", &whole, &fill(self, 0, p.len() - 1, &p[p.len() - 1..], 1)?)?;
+        }
+        ModelStep::release(self, &[0])?;
+        // (the step beside other sequences' rows: one, and 16 where the step holds them)
+        for n in [1usize, 16].into_iter().filter(|&n| n < k) {
+            fill(self, 0, 0, &p, chunk.min(p.len()))?;
+            let mut others = Vec::new();
+            for j in 1..=n {
+                let q = toks(5 + j % 3, 10 + j as u32);
+                room(self, j as i32, q.len() + 1)?;
+                ModelStep::prefill(self, &[j as i32], 0, &q, false)?;
+                others.push((j as i32, q.len(), toks(1, 40 + j as u32)[0]));
+            }
+            same(&format!("a row that decodes beside {n} other sequences' rows against the row alone"), &alone, &step(self, &others, None)?)?;
+            ModelStep::release(self, &(0..=n as i32).collect::<Vec<_>>())?;
+        }
+        // (the step in a pass with another sequence's prompt chunk)
+        let beside = 200.min(chunk.saturating_sub(1)).min(window.saturating_sub(2));
+        let one_step = ModelStep::one_step(self);
+        if k >= 2 && beside >= 1 && one_step {
+            fill(self, 0, 0, &p, chunk.min(p.len()))?;
+            same(
+                &format!("a row that decodes in a pass with a prompt's chunk of {beside} against the row alone"),
+                &alone,
+                &step(self, &[], Some((1, &toks(beside, 3))))?,
+            )?;
+            ModelStep::release(self, &[0, 1])?;
+        }
+        Ok(())
+    }
+
+    /// Exact replies: the packed matrices of the layers and the head whose prompt rows take the prompt kernel's tile, and those whose prompt rows take the step
+    /// product as its rows that decode do (`Dyn::lin_exact`: a matrix's own matter, `fold::tile_takes`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn exact_forms(&self) -> (usize, usize) {
+        let d = &self.big.d;
+        let packs = (0..self.big.mats.len()).filter(|&k| k != d.embed).filter_map(|k| self.big.mats[k].packed_opt());
+        packs.fold((0, 0), |(t, s), p| if crate::fold::tile_takes(&p.pack) { (t + 1, s) } else { (t, s + 1) })
+    }
 }
 
 /// Whether this process's engines that no plan sized take their pools (and an expert cache its places: src/dynamic/qwen4x.rs) from the GPU's free memory: a

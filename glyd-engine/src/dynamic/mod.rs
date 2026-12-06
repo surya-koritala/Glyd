@@ -28,6 +28,9 @@ pub use kvpages::check as kvpages_check;
 pub(crate) use kvpages::room_of as kv12_room;
 #[cfg(feature = "dev")]
 pub(crate) use rows::batch_prefill;
+pub(crate) use rows::exact;
+#[cfg(feature = "dev")]
+pub(crate) use rows::exact_refused;
 #[cfg(all(test, feature = "dev"))]
 pub(crate) use rows::pool_blocks;
 pub(crate) use rows::seq_blocks;
@@ -37,7 +40,6 @@ pub use rows::size_by_free_memory;
 pub(crate) use rows::Hold;
 #[cfg(test)]
 pub(crate) use rows::BATCH_PREFILL_ASKED;
-pub(crate) use rows::{exact, exact_refused};
 pub(crate) use rows::{free_sized, layer_rooms, marks_kept, stage_holds, twelve_bit_rings, unplanned, SeqRoom};
 pub mod lower;
 pub mod lower_comp;
@@ -2262,6 +2264,8 @@ pub struct Dyn {
     /// prompt's. `usize::MAX`: every row decodes (a step, a draft's passes); 0: a prompt's chunk. Read by the products (`lin`) and the attention (`attn_read`), which
     /// take each row by what it is and not by the pass's rows.
     pub(super) dec: std::cell::Cell<usize>,
+    /// Exact replies: `exact_self_check` has passed on this engine.
+    exact_checked: bool,
     /// The CUDA graphs of steps of rows that decode, one for each padded row count met so far (`rows::Dyn::rows_replay`), whether such graphs may be captured (graphs on, and
     /// no block of experts that reads the host), the last one replayed (for `prof_take`), the replays, the captures made in a request's step rather than before the first,
     /// and the steps of several rows that decode that ran eager (`usercheck` counts them).
@@ -3351,6 +3355,7 @@ impl Dyn {
             head_rows: Vec::new(),
             lead: std::cell::Cell::new(0),
             dec: std::cell::Cell::new(usize::MAX),
+            exact_checked: false,
             rgraphs: Vec::new(),
             rgraph_on: false,
             rplayed: std::cell::Cell::new(None),
@@ -5480,7 +5485,13 @@ impl crate::conv::Gen for Dyn {
     }
 
     fn as_step(&mut self, users: usize) -> Result<Option<(usize, &mut dyn crate::sched::ModelStep)>> {
-        Ok(self.serve_rows(users)?.map(|k| (k, self as &mut dyn crate::sched::ModelStep)))
+        let Some(k) = self.serve_rows(users)? else { return Ok(None) };
+        // (exact replies: the kernels held to it on this GPU and this model before a request is taken, once: `exact_self_check`)
+        if rows::exact() && !self.exact_checked {
+            self.exact_self_check(k)?;
+            self.exact_checked = true;
+        }
+        Ok(Some((k, self as &mut dyn crate::sched::ModelStep)))
     }
 
     fn share_memory(&mut self, part: f64) {

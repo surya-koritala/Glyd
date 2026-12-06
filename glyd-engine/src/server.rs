@@ -4210,8 +4210,9 @@ pub const API: &str = "glyd-serve/1";
 /// (`defaults.max_logprobs`). 9: the process's own id (`instance_id`), and the cap on open connections said (`limits.max_connections`). 10: the operator's bounds of
 /// the requests (`limits.max_in_flight`, `max_concurrent_requests`, `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds`, `running_timeout_seconds`).
 /// 11: the order the requests are served in (`limits.scheduling_policy`: `fcfs` or `priority`). 12: the bounds of the Responses API's store of finished
-/// responses (`limits.stored_responses`, `stored_response_bytes`, `stored_response_idle_seconds`).
-pub const INFO_VERSION: usize = 12;
+/// responses (`limits.stored_responses`, `stored_response_bytes`, `stored_response_idle_seconds`). 13: whether replies are exact (`defaults.exact_replies`:
+/// `--exact-replies`).
+pub const INFO_VERSION: usize = 13;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -4312,6 +4313,8 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 ("return_tokens_as_token_ids", Value::Bool(TOKEN_IDS.load(Ordering::Relaxed))),
                 // (the most likeliest tokens a place's log-probabilities may list: `--max-logprobs`)
                 ("max_logprobs", Value::from(max_logprobs() as u64)),
+                // (whether a request's reply is the same bits alone, beside others and going on from the cache: `--exact-replies`)
+                ("exact_replies", Value::Bool(crate::dynamic::exact())),
             ]),
         ),
         (
@@ -4432,8 +4435,13 @@ pub(crate) fn fingerprint_json(sh: &Shared) -> String {
 /// development build, the kernels' build), the model (its repository, revision, source, maker and files with their digests, as /v1/glyd/info has them; its name where the
 /// server has no description), the level, the precision (the keys' and values' format with it), the device and its driver, the context, the chat template's text and the
 /// special tokens it names, the default sampling, the operator's defaults for the chat template (thinking, the other template arguments, the table from an effort to
-/// arguments) and GLYD_ENGINE_BATCH_PREFILL. Nothing of a run is in it: no time, port, name or tag the model was started under, or GPU ordinal.
+/// arguments), GLYD_ENGINE_BATCH_PREFILL, and exact replies where they are on (`--exact-replies`). Nothing of a run is in it: no time, port, name or tag the model was started under, or GPU ordinal.
 fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
+    fingerprint_with(sh, info, crate::dynamic::exact())
+}
+
+/// `fingerprint_of` with exact replies (`--exact-replies`) on or off, whatever the process says.
+fn fingerprint_with(sh: &Shared, info: Option<&Info>, exact: bool) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     let mut put = |k: &str, v: &str| {
@@ -4510,7 +4518,7 @@ fn fingerprint_of(sh: &Shared, info: Option<&Info>) -> String {
     put("batch prefill", &std::env::var("GLYD_ENGINE_BATCH_PREFILL").unwrap_or_default());
     // (exact replies, `--exact-replies`: said only where on, so a server without them says what it said before. With them the same request and seed give the same
     // bytes whatever ran beside it and whatever the cache held, so two replies of one fingerprint that differ did not come from the same request)
-    if crate::dynamic::exact() {
+    if exact {
         put("exact replies", "on");
     }
     let digest: [u8; 32] = h.finalize().into();
@@ -9792,6 +9800,9 @@ pub(crate) mod tests {
         sh.defaults.top_p = 0.9;
         assert_ne!(fingerprint_of(&sh, Some(&info)), base, "top_p");
         sh.defaults.top_p = 1.0;
+        // (exact replies are a setting that changes a reply's bits: another fingerprint with them, the same without)
+        assert_ne!(fingerprint_with(&sh, Some(&info), true), base, "exact replies");
+        assert_eq!(fingerprint_with(&sh, Some(&info), false), base);
         // what names a run and not what serves: the name typed, the level's tag as typed, the GPU's ordinal
         sh.name = "another name".to_string();
         info.about[0] = ("model", tools::obj(vec![("id", Value::from("/a/path")), ("revision", Value::from("073a2132"))]));

@@ -2,27 +2,26 @@
 //! chunking and cache state the step can give it, and `usercheck CASE --exact` holds whole replies through the scheduler: alone, beside others, asked again, and a
 //! conversation's next turn against the same conversation sent whole. Nothing here is counted: a logit that differs fails the check.
 
-use super::{fill, fill_from, level_layout, load_dyn, random_dyn_routed, room, user_prompt, DynOpts};
+use super::{fill, fill_from, level_layout, load_dyn, random_dyn_with, room, user_prompt, DynOpts};
 use crate::dynamic::Dyn;
 use crate::ffi::{err, Error, Result};
 use std::path::Path;
 
-/// The case's model with exact replies on: the model in `--dir` (a real one, at `--ctx` and `--chunk`), else the case's random model (`--ctx`, 1,024 where none).
+/// The case's model with exact replies on: the model in `--dir` (a real one, at `--ctx` and `--chunk`: 4,096 and 512 where none), else the case's random model
+/// (1,024 and 64 where none).
 /// With `--refuse`, the load and the step are expected to be refused in words: `Ok(None)` then, the words printed.
 fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
     let case = a.need(1, "CASE")?;
     let level = a.flag("level").unwrap_or("penguin");
     crate::dynamic::set_exact(true);
     let layout = a.layout()?.or(level_layout(level)?);
+    let num = |name: &str, default: usize| -> Result<usize> { a.num(name, default) };
     let made = match a.flag("dir") {
         Some(dir) => {
-            let o = DynOpts { ctx: a.num("ctx", 4096usize)?, chunk: a.num("chunk", 512usize)?, graph: true, device: 0, layout };
+            let o = DynOpts { ctx: num("ctx", 4096)?, chunk: num("chunk", 512)?, graph: true, device: 0, layout };
             load_dyn(case, Path::new(dir), &o, level)
         }
-        None => {
-            let ctx = a.flag("ctx").map(|v| v.parse().map_err(|_| Error(format!("--ctx {v}: not a number")))).transpose()?;
-            random_dyn_routed(case, level, layout, tag, ctx).map(|x| x.0)
-        }
+        None => random_dyn_with(case, level, tag, &DynOpts { ctx: num("ctx", 1024)?, chunk: num("chunk", 64)?, graph: true, device: 0, layout }).map(|x| x.0),
     };
     let refused = |why: &str| -> Result<Option<Dyn>> {
         if a.has("refuse") && why.contains("--exact-replies") {
@@ -35,7 +34,12 @@ fn open(a: &crate::args::Args, tag: &str, users: usize) -> Result<Option<Dyn>> {
         Ok(e) => e,
         Err(x) => return refused(&x.msg),
     };
-    println!("{case} at {level}: layout {:?}, exact replies", e.layout);
+    let (tiles, steps) = e.exact_forms();
+    println!(
+        "{case} at {level}: layout {:?}, exact replies; a prompt's rows take the prompt kernel's tile in {tiles} of its {} matrices and the step product in {steps}",
+        e.layout,
+        tiles + steps
+    );
     use crate::conv::Gen;
     match e.as_step(users) {
         Err(x) => return refused(&x.msg),
