@@ -216,13 +216,20 @@ impl Device {
         self.stream.unwrap_or(self.bandwidth * STREAM_OF_SPEC) * GB
     }
 
+    /// (The runs observed on it are every model's: a prediction scaled by them is still a prediction, and is said so. "measured" is said of a level's
+    /// speeds only where this model has run at this level on this GPU: `planned`, from `observed_for`. It was said here, of a model that had never run.)
     /// What its predictions stand on, in words: the runs observed on it, else its class's records (a fitted point) with the error of each against the figures
     /// fitted without it, else the other classes' with the error a class with no records had (leave-one-class-out), else the defaults.
     pub fn basis(&self) -> String {
         let pct = |b: [f64; 3]| format!("{:+.0}% to {:+.0}%", (1.0 / b[2] - 1.0) * 100.0, (1.0 / b[0] - 1.0) * 100.0);
         let class = class_of(self.cc);
         match (self.observed, self.prior.source) {
-            (Some(b), _) => format!("measured: the runs on this GPU (p10-p90 of their error {})", pct(b)),
+            (Some(b), _) => {
+                format!(
+                    "predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error {})",
+                    pct(b)
+                )
+            }
             (None, Source::Own) => {
                 format!("class prior: {class}'s {} records (error of one predicted from the others: {})", self.prior.records, pct(self.prior.band))
             }
@@ -3415,16 +3422,8 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     // (what this model's own runs here reached at a level, where it ran before: its options' speeds and bands)
     let mut ran: Vec<&'static str> = Vec::new();
     if probed {
-        let root = crate::store::cache_root();
         if let Some(d) = machine.devices.iter().max_by_key(|d| d.free) {
-            for o in p.options.iter_mut().chain(p.chosen.as_mut()) {
-                let copied = matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. }));
-                if let Some((b, n)) = observed_for(&root, model, o.level, &d.name, copied) {
-                    (o.tok_s, o.range) = (o.prior * b[1], (o.prior * b[0], o.prior * b[2]));
-                    o.basis = format!("measured: {n} replies of this model at this level on this GPU");
-                    ran.push(o.level);
-                }
-            }
+            ran = measured_here(&crate::store::cache_root(), model, &d.name, &mut p);
         }
     }
     // (a model whose step the planner has no figure for: no speed at a level it has not run at here, `Shape::unmodelled`)
@@ -3470,6 +3469,22 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     }
     drop(margin_for);
     Ok(Planned { model: model.to_string(), name, family: fam, shape: sh, machine, plan: p, refusal, ladder, positions: ask.positions(), packed, margin })
+}
+
+/// The levels of `p` that `model` has run at on the GPU `gpu`, by the replies kept in `root`: each one's speed and band are what those replies reached,
+/// and its basis says "measured", with how many. No other level's does: a level the model has not run at here is predicted, whatever other models
+/// ran on the GPU (`Device::basis`).
+fn measured_here(root: &std::path::Path, model: &str, gpu: &str, p: &mut Plan) -> Vec<&'static str> {
+    let mut ran = Vec::new();
+    for o in p.options.iter_mut().chain(p.chosen.as_mut()) {
+        let copied = matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. }));
+        if let Some((b, n)) = observed_for(root, model, o.level, gpu, copied) {
+            (o.tok_s, o.range) = (o.prior * b[1], (o.prior * b[0], o.prior * b[2]));
+            o.basis = format!("measured: {n} replies of this model at this level on this GPU");
+            ran.push(o.level);
+        }
+    }
+    ran
 }
 
 /// What a level that loads with weights in the computer's memory takes of it and leaves: the bytes it keeps there (experts, and dense layers where
@@ -11994,11 +12009,31 @@ mod tests {
         d.observed = band;
         let c = Candidate::speeds(100.0, &d, None);
         assert!((c.tok_s - 97.5).abs() < 1e-9 && c.range == (100.0 * b[0], 100.0 * b[2]));
+        // (and said as a prediction: these are the GPU's runs, any model's, and "measured" is a model's own runs at the level, below)
+        assert!(
+            c.basis.starts_with(
+                "predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error "
+            ) && !c.basis.contains("measured"),
+            "{}",
+            c.basis
+        );
         // (no run observed: the prediction in its class's band)
         let b0 = m.devices[0].prior.band;
         assert_eq!(Candidate::speeds(100.0, &m.devices[0], None).range, (100.0 * b0[0], 100.0 * b0[2]));
         // the model's own runs, and the plan kept anew keeps them
         assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu, false).map(|x| x.0), band);
+        // `fit` says "measured" of the level this model ran at here, and of no other level and no other model: a fresh `fit` of a model that had never
+        // run said its speeds were "measured: the runs on this GPU", which were other models' runs
+        let said = |plan: &Plan| plan.options.iter().chain(&plan.chosen).map(|o| (o.level, o.basis.starts_with("measured: "))).collect::<Vec<_>>();
+        // (every level's plan: the model with no level named, whose runs are kept by the level each ran at)
+        let every = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().plan;
+        let mut own = every.clone();
+        assert_eq!(measured_here(&root, dir.to_str().unwrap(), &lp.gpu, &mut own), vec![lp.level; 2], "the level's option and the plan chosen");
+        assert!(said(&own).iter().all(|(level, measured)| *measured == (*level == lp.level)) && said(&own).len() > 2, "{:?}", said(&own));
+        assert_eq!(own.chosen.as_ref().unwrap().basis, "measured: 4 replies of this model at this level on this GPU");
+        let mut other = every.clone();
+        assert!(measured_here(&root, "another/model", &lp.gpu, &mut other).is_empty() && said(&other).iter().all(|x| !x.1), "{:?}", said(&other));
+        assert!(measured_here(&root, &model, "NVIDIA GeForce RTX 4090", &mut other).is_empty(), "another GPU's runs are not this one's");
         remember_in(&root, &model, &lp, lp.weights, 1 << 30);
         assert_eq!(observed_for(&root, &model, lp.level, &lp.gpu, false).map(|x| x.0), band);
         // samples kept against other figures (an earlier build's, which named none, or another's) are not this build's to count: with every sample so,
