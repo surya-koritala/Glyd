@@ -6,12 +6,17 @@
 //!
 //! What a GGUF Qwen3 becomes is a Hugging Face directory in the cache (`$GLYD_CACHE/gguf/<name>-<key>/`: config.json from the metadata, the tokenizer and chat template from the vocabulary, merges
 //! and template there, generation_config.json, and model.safetensors holding the tensors under their Hugging Face names), which the engine then packs as it packs any checkpoint. Nothing is
-//! converted silently: BF16 tensors are copied as they are; F32 and F16 ones become bf16 only where every value is exactly a bf16 value (llama.cpp keeps a BF16 model's norms in F32: those are);
-//! every other type (the quantized ones, whose kernels the engine does not have yet) is refused, naming the types the file holds.
+//! converted silently: BF16 tensors are copied as they are; F32 and F16 ones become bf16 only where every value is exactly a bf16 value (llama.cpp keeps a BF16 model's norms in F32: those are).
+//!
+//! A quantized file (Q4_K_M, Q8_0 ...: tensors of the types `gguf_quant` decodes, each tensor by its own type) is read the same way: every quantized tensor is decoded to the values llama.cpp
+//! computes from it and stored as bf16, rounded to the nearest (a matrix the file keeps in F16 or F32 too). The weights are then the file's quantized ones, as lossy as the file is, held at
+//! 16 bits: said when the file is read, kept in the directory's `gguf-source.json` (`quantized_of`) and repeated wherever a command would call the weights the release's. A type not decoded (the
+//! IQ and ternary types, MXFP4, one this does not know) is refused, naming the types the file holds.
 
 use crate::args::Args;
 use crate::ffi::{err, Error, Result};
 use crate::gguf_arch::{self, Out, Values};
+use crate::gguf_quant;
 use crate::hub::{self, Hub};
 use crate::mapped::Mapping;
 use crate::ui::{Done, Refusal, Ui};
@@ -810,33 +815,108 @@ pub fn f16_to_f32(h: u16) -> f32 {
     })
 }
 
-/// The tensors of `g` that are not stored as BF16, F16 or F32 (the types, with how many tensors of each), or the ones with a type this does not know.
-fn unsupported_types(g: &Gguf) -> Vec<(String, usize)> {
+/// The tensors' types `keep` takes, with how many tensors of each, in the order they first appear.
+fn types_where(g: &Gguf, keep: impl Fn(u32) -> bool) -> Vec<(String, usize)> {
     let mut v: Vec<(String, usize)> = Vec::new();
-    for t in &g.tensors {
-        if !matches!(t.ty, F32 | F16 | BF16) {
-            let n = t.type_name();
-            match v.iter_mut().find(|(k, _)| *k == n) {
-                Some(e) => e.1 += 1,
-                None => v.push((n, 1)),
-            }
+    for t in g.tensors.iter().filter(|t| keep(t.ty)) {
+        let n = t.type_name();
+        match v.iter_mut().find(|(k, _)| *k == n) {
+            Some(e) => e.1 += 1,
+            None => v.push((n, 1)),
         }
     }
     v
 }
 
-fn quantized_refusal(file: &str, types: &[(String, usize)]) -> Refusal {
-    let list: Vec<String> = types.iter().map(|(t, n)| format!("{t} ({n} tensors)")).collect();
-    Refusal::unsupported(
-        format!("{file}: the GGUF holds {}; the engine has no kernels for quantized GGUF types yet", list.join(", ")),
-        "Run a BF16 GGUF of the model (or the model's Hugging Face checkpoint)",
+fn listed(types: &[(String, usize)]) -> String {
+    types.iter().map(|(t, n)| format!("{t} ({n} tensors)")).collect::<Vec<_>>().join(", ")
+}
+
+/// The tensors of `g` this does not read: of a type that is not BF16, F16, F32 or one decoded (`gguf_quant`), or of a type it does not know.
+fn unsupported_types(g: &Gguf) -> Vec<(String, usize)> {
+    types_where(g, |t| !matches!(t, F32 | F16 | BF16) && gguf_quant::block(t).is_none())
+}
+
+/// The quantized types of `g` that are decoded, as text (`Q4_K (133 tensors), Q6_K (17 tensors)`); None for a file that has none (a 16-bit one).
+pub fn quantized(g: &Gguf) -> Option<String> {
+    let q = types_where(g, |t| gguf_quant::block(t).is_some());
+    (!q.is_empty()).then(|| listed(&q))
+}
+
+/// What a command says of a quantized file `file` whose quantized types are `types` (`quantized`), before it reads or plans it.
+fn quantized_said(file: &str, types: &str) -> String {
+    format!(
+        "glyd: {file} holds quantized weights: {types}. Each is decoded to the values llama.cpp computes from it and held as bf16 (rounded to the nearest), so the model is as lossy as the \
+         file is, not the release's weights, and takes a 16-bit model's memory at the level it runs at"
     )
+}
+
+/// The quantized types of the GGUF file a directory was made from (`materialize` and `plan_dir` write them to its `gguf-source.json`); None for
+/// another directory or one made from a 16-bit file. `dir` may carry a level's tag (`DIR:kestrel`).
+pub fn quantized_of(dir: &str) -> Option<String> {
+    let p = Path::new(dir);
+    let p = if p.is_dir() { p } else { Path::new(split_level(dir).0) };
+    let v = json::parse(&std::fs::read_to_string(p.join(SOURCE)).ok()?).ok()?;
+    v.get("quantized").and_then(J::as_str).map(str::to_string)
+}
+
+/// The file a directory made of a GGUF keeps of where it came from.
+const SOURCE: &str = "gguf-source.json";
+
+fn quantized_refusal(file: &str, types: &[(String, usize)]) -> Refusal {
+    Refusal::unsupported(
+        format!("{file}: the GGUF holds {}, which the engine does not decode (it decodes {})", listed(types), gguf_quant::NAMES),
+        "Run a Q4_K_M, Q5_K_M, Q6_K or Q8_0 file of the model, its BF16 GGUF, or the model's Hugging Face checkpoint",
+    )
+}
+
+/// A value as the release has it: the converter's change `how` undone.
+fn undone(how: Values, v: f32, name: &str) -> Done<f32> {
+    Ok(match how {
+        Values::Stored => v,
+        Values::LessOne => v - 1.0,
+        Values::LogNeg => {
+            if !(v < 0.0 && v.is_finite()) {
+                return Err(Refusal::unsupported(format!("{name}: {v:e}, where the converter stores a decay as -exp(A_log) (negative)"), ""));
+            }
+            (-(v as f64)).ln() as f32
+        }
+    })
+}
+
+/// `rows_of` for a tensor of a quantized type: each row decoded from its blocks (a row is whole blocks: the parser holds a tensor's first dimension to
+/// its type's block; a quantized vector, which llama.cpp does not write, is refused).
+fn quantized_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
+    let t = &f.gguf.tensors[o.src];
+    let data = f.data(t)?;
+    let cols = o.cols as usize;
+    let bad = |what: &str| Refusal::new(format!("{}: {} tensor {} {what}", f.path.display(), t.type_name(), t.name), "");
+    let (values, size) = gguf_quant::block(t.ty).ok_or_else(|| bad("is of a type not decoded"))?;
+    if cols % values != 0 {
+        return Err(bad("has rows that are not whole blocks"));
+    }
+    let (mut stored, mut vals): (Vec<f32>, Vec<f32>) = (Vec::with_capacity(cols), Vec::with_capacity(cols));
+    for i in 0..o.rows {
+        let r = o.row(i) as usize;
+        let blocks = data.get(r * (cols / values) * size..(r + 1) * (cols / values) * size).ok_or_else(|| bad("is shorter than its rows"))?;
+        stored.clear();
+        gguf_quant::dequantize(t.ty, blocks, &mut stored);
+        vals.clear();
+        for j in 0..o.cols {
+            vals.push(undone(o.values, stored[o.col(j) as usize], &t.name)?);
+        }
+        each(&vals, None)?;
+    }
+    Ok(())
 }
 
 /// The release's tensor `o` of the file `f`, a row at a time: `each(row, values)` with its values (as f32, the converter's changes undone), or for a BF16
 /// tensor stored as released, its bytes (`raw`).
 fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     let t = &f.gguf.tensors[o.src];
+    if gguf_quant::block(t.ty).is_some() {
+        return quantized_rows(f, o, each);
+    }
     let data = f.data(t)?;
     let width = if t.ty == F32 { 4 } else { 2 };
     let cols = o.cols as usize;
@@ -868,16 +948,7 @@ fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Don
                 F16 => f16_to_f32(u16::from_le_bytes([x[0], x[1]])),
                 _ => f32::from_bits((u16::from_le_bytes([x[0], x[1]]) as u32) << 16),
             };
-            vals.push(match o.values {
-                Values::Stored => v,
-                Values::LessOne => v - 1.0,
-                Values::LogNeg => {
-                    if !(v < 0.0 && v.is_finite()) {
-                        return Err(Refusal::unsupported(format!("{}: {v:e}, where the converter stores a decay as -exp(A_log) (negative)", t.name), ""));
-                    }
-                    (-(v as f64)).ln() as f32
-                }
-            });
+            vals.push(undone(o.values, v, &t.name)?);
         }
         each(&vals, None)?;
     }
@@ -886,14 +957,19 @@ fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Don
 
 /// Whether `o` is written in bf16: a BF16 tensor stored as released, or one every value of which is a bf16 value (an F32 norm of a BF16 release, a norm
 /// stored as 1 + w); else in f32 where it is a vector (the decay's logarithm, a norm the release keeps in f32) or a tensor the converter stores in f32
-/// whatever the file's type (`kept_wide`: a router). Another matrix of values past bf16 is refused: the engine does not round a GGUF's weights.
-fn in_bf16(f: &File, o: &Out) -> Done<bool> {
+/// whatever the file's type (`kept_wide`: a router). Another matrix of values past bf16 is refused: the engine does not round a 16-bit GGUF's weights.
+/// `lossy`: the file is a quantized one, whose matrices are rounded to bf16 (a quantized tensor's decoded values, and a matrix it keeps in F16 or F32).
+fn in_bf16(f: &File, o: &Out, lossy: bool) -> Done<bool> {
     let t = &f.gguf.tensors[o.src];
     if t.ty == BF16 && o.values == Values::Stored {
         return Ok(true);
     }
     if o.values == Values::LogNeg {
         return Ok(false);
+    }
+    let wide = o.shape.len() <= 1 || kept_wide(&t.name, t.dims.len());
+    if gguf_quant::block(t.ty).is_some() {
+        return Ok(!wide);
     }
     let mut first: Option<f32> = None;
     rows_of(f, o, &mut |vals, _| {
@@ -904,7 +980,8 @@ fn in_bf16(f: &File, o: &Out) -> Done<bool> {
     })?;
     match first {
         None => Ok(true),
-        Some(_) if o.shape.len() <= 1 || kept_wide(&t.name, t.dims.len()) => Ok(false),
+        Some(_) if wide => Ok(false),
+        Some(_) if lossy => Ok(true),
         Some(v) => Err(Refusal::unsupported(
             format!(
                 "{}: {} tensor {} is not exactly bf16 (its value {v:e} has more than 8 bits of significand), and the engine does not round a GGUF's weights",
@@ -923,9 +1000,20 @@ fn kept_wide(name: &str, dims: usize) -> bool {
     dims <= 1 || name.ends_with("_norm.weight") || !name.ends_with(".weight") || name.contains(".ffn_gate_inp") || name.contains(".ssm_conv1d")
 }
 
+/// The bf16 value nearest `v`, ties to the even one (a bf16 value is itself; a finite value past the largest bf16 is the largest).
+fn bf16_nearest(v: f32) -> u16 {
+    let b = v.to_bits();
+    let r = b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16;
+    if v.is_nan() || (v.is_finite() && r & 0x7fff == 0x7f80) {
+        (b >> 16) as u16
+    } else {
+        r as u16
+    }
+}
+
 /// Writes the release's tensors `outs` of `f` to `out` as a safetensors file under their Hugging Face names: each in bf16, or in f32 where it is a vector
-/// whose values are past bf16 (`in_bf16`).
-fn write_safetensors(f: &File, outs: &[Out], out: &Path) -> Done<()> {
+/// whose values are past bf16 (`in_bf16`). `lossy`: the file is a quantized one, whose matrices are rounded to bf16.
+fn write_safetensors(f: &File, outs: &[Out], out: &Path, lossy: bool) -> Done<()> {
     let io = |e: std::io::Error| Refusal::new(format!("{}: {e}", out.display()), "");
     let mut entries = Vec::new();
     let mut plan: Vec<(&Out, bool)> = Vec::new();
@@ -934,7 +1022,7 @@ fn write_safetensors(f: &File, outs: &[Out], out: &Path) -> Done<()> {
     let mut sorted: Vec<&Out> = outs.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     for o in sorted {
-        let bf = in_bf16(f, o)?;
+        let bf = in_bf16(f, o, lossy)?;
         let bytes = o.rows * o.cols * if bf { 2 } else { 4 };
         entries.push((
             o.name.clone(),
@@ -968,7 +1056,7 @@ fn write_safetensors(f: &File, outs: &[Out], out: &Path) -> Done<()> {
             buf.clear();
             match raw {
                 Some(b) => buf.extend_from_slice(b),
-                None if bf => buf.extend(vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())),
+                None if bf => buf.extend(vals.iter().flat_map(|v| bf16_nearest(*v).to_le_bytes())),
                 None => buf.extend(vals.iter().flat_map(|v| v.to_le_bytes())),
             }
             w.write_all(&buf).map_err(io)
@@ -991,6 +1079,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     if !q.is_empty() {
         return Err(quantized_refusal(&file, &q));
     }
+    let lossy = quantized(g);
     let (_, cfg, outs) = read(g, &|t| floats(t.ty, f.data(t).ok()?))?;
     let config = pretty(&cfg);
     sampling_said(g).iter().for_each(|l| log(l));
@@ -1005,12 +1094,14 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     let dir = root.join(format!("{stem}-{key}"));
     // (the directory is the file's own while its length and modification time are the ones it was made from: the key is the header's, which a rewrite of the weights in place leaves as it was)
     let (size, stamp) = f.stamp();
-    let source = json::to_python(
-        &J::Object(vec![("file".into(), J::String(file.clone())), ("size".into(), J::Number(size.to_string())), ("files".into(), J::String(stamp))]),
-        2,
-    );
+    let mut source = vec![("file".into(), J::String(file.clone())), ("size".into(), J::Number(size.to_string())), ("files".into(), J::String(stamp))];
+    if let Some(types) = &lossy {
+        source.push(("quantized".into(), J::String(types.clone())));
+        log(&quantized_said(&file, types));
+    }
+    let source = json::to_python(&J::Object(source), 2);
     if dir.join("model.safetensors").exists() && dir.join("config.json").exists() {
-        if std::fs::read_to_string(dir.join("gguf-source.json")).is_ok_and(|t| t == source) {
+        if std::fs::read_to_string(dir.join(SOURCE)).is_ok_and(|t| t == source) {
             return Ok(dir);
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1021,7 +1112,8 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(io)?;
     log(&format!(
-        "glyd: reading {file} as a Hugging Face checkpoint ({:.1} GB of bf16 weights) in {}",
+        "glyd: {} {file} as a Hugging Face checkpoint ({:.1} GB of bf16 weights) in {}",
+        if lossy.is_some() { "decoding" } else { "reading" },
         g.tensors.iter().map(|t| t.elements() * 2).sum::<u64>() as f64 / 1e9,
         dir.display()
     ));
@@ -1043,8 +1135,8 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
         ] {
             std::fs::write(tmp.join(name), text).map_err(io)?;
         }
-        std::fs::write(tmp.join("gguf-source.json"), &source).map_err(io)?;
-        write_safetensors(&f, &outs, &tmp.join("model.safetensors"))
+        std::fs::write(tmp.join(SOURCE), &source).map_err(io)?;
+        write_safetensors(&f, &outs, &tmp.join("model.safetensors"), lossy.is_some())
     })();
     if let Err(e) = made {
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1086,28 +1178,68 @@ fn parts_of<'a>(names: &[&'a str], first: &'a str) -> Done<Vec<&'a str>> {
     Ok(out)
 }
 
-/// Which of the GGUF files `names` (a directory's or a repo's) to run: the BF16 one, else F32, else F16 (as the names say; the file's own header decides what it is); a split model is its first
-/// part (`parts_of` has the rest). An error, with the names said, where there is no unquantized one.
-fn choose<'a>(names: &[&'a str]) -> Done<&'a str> {
+/// The quantization a GGUF file's name ends with, lowercased (`m-Q4_K_M.gguf`, a split's `m-Q4_K_M-00001-of-00002.gguf`: `q4_k_m`; `m.BF16.gguf`: `bf16`): the
+/// words after a `-`, `.` or `_` that are a quantization's name (`is_quant`). None for a name that ends with none.
+pub fn quant_of(file: &str) -> Option<String> {
+    let stem = base(file);
+    let stem = split_of(stem).map_or(stem.strip_suffix(".gguf").or_else(|| stem.strip_suffix(".GGUF")).unwrap_or(stem), |(prefix, _, _)| prefix);
+    let low = stem.to_ascii_lowercase();
+    low.char_indices().filter(|(_, c)| matches!(c, '-' | '.' | '_')).map(|(i, _)| &low[i + 1..]).find(|q| is_quant(q)).map(str::to_string)
+}
+
+/// Whether `q` (lowercase) is a quantization's name as llama.cpp's files carry one: bf16, f16, f32, or q or iq, a digit, and letters, digits and `_`.
+fn is_quant(q: &str) -> bool {
+    let rest = q.strip_prefix("iq").or_else(|| q.strip_prefix('q'));
+    matches!(q, "bf16" | "f16" | "f32")
+        || rest.is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+}
+
+/// The quantizations a model's file is looked for by where none is asked for, the first there is: the 16-bit ones (the release's weights, where every
+/// value is a bf16 value), then the quantized ones from the nearest to the release to the farthest (each is held as bf16 once decoded, so a smaller
+/// file saves a download and no memory).
+const ORDER: [&str; 17] =
+    ["bf16", "f32", "f16", "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_1", "q5_0", "q4_k_m", "q4_k_s", "q4_1", "q4_0", "q3_k_l", "q3_k_m", "q3_k_s", "q2_k"];
+
+/// Which of the GGUF files `names` (a directory's or a repo's) to run: the one whose name ends with the quantization `want` (`Q4_K_M`, any case) where
+/// one is asked for; else the BF16 one, else F32, else F16, else the quantized one nearest the release (`ORDER`; as the names say: the file's own header
+/// decides what it is), else the only one; a split model is its first part (`parts_of` has the rest). An error, with the names said, where there is none.
+fn choose<'a>(names: &[&'a str], want: Option<&str>) -> Done<&'a str> {
     let ggufs: Vec<&str> = names.iter().copied().filter(|n| n.ends_with(".gguf") && !base(n).starts_with("mmproj")).collect();
     // one candidate for a model: its file, or its split's first part (a model in one file before the same in parts)
     let mut cands: Vec<&str> = ggufs.iter().copied().filter(|n| split_of(base(n)).is_none_or(|(_, k, _)| k == 1)).collect();
     cands.sort_by_key(|n| split_of(base(n)).is_some());
-    for want in ["bf16", "f32", "f16"] {
-        if let Some(n) = cands.iter().find(|n| base(n).to_ascii_lowercase().contains(want)) {
+    let asked = want.map(str::to_ascii_lowercase);
+    let wanted: Vec<&str> = asked.as_deref().map_or_else(|| ORDER.to_vec(), |w| vec![w]);
+    for want in wanted {
+        if let Some(n) = cands.iter().find(|n| quant_of(n).is_some_and(|q| q == want)) {
             parts_of(&ggufs, n)?;
             return Ok(n);
         }
+    }
+    let shown: Vec<&str> = ggufs.iter().copied().take(8).collect();
+    if let Some(w) = want {
+        return Err(Refusal::new(
+            format!("none of the GGUF files here is {w} ({})", shown.join(", ")),
+            "Name one of these by its quantization (MODEL:Q4_K_M), or the file itself",
+        ));
     }
     if let [only] = cands[..] {
         parts_of(&ggufs, only)?;
         return Ok(only);
     }
-    let shown: Vec<&str> = ggufs.iter().copied().take(8).collect();
     Err(Refusal::unsupported(
-        format!("none of the GGUF files here is BF16, F32 or F16 ({}): the engine has no kernels for quantized GGUF types yet", shown.join(", ")),
-        "Run a BF16 GGUF of the model (or the model's Hugging Face checkpoint)",
+        format!("none of the GGUF files here is one the engine picks by its name ({})", shown.join(", ")),
+        "Name the file itself, or run the model's Hugging Face checkpoint",
     ))
+}
+
+/// `MODEL:QUANT`'s model and its quantization (`ORG/NAME-GGUF:Q4_K_M`, a directory the same: llama.cpp's and Ollama's way to name one file of several),
+/// apart; a model with none is itself.
+fn split_quant(model: &str) -> (&str, Option<&str>) {
+    match model.rsplit_once(':') {
+        Some((m, q)) if !m.is_empty() && is_quant(&q.to_ascii_lowercase()) => (m, Some(q)),
+        _ => (model, None),
+    }
 }
 
 /// The `.gguf` files of `dir` and of its folders (as their paths from `dir`).
@@ -1140,7 +1272,7 @@ fn split_level(model: &str) -> (&str, &str) {
 }
 
 /// A planning command's directory for a GGUF's headers (what `fit`, `supports`, `preflight` and `costs` read of a model: its config.json and generation_config.json), made under `root` where it is
-/// not there: the same refusals as a run's (the architecture, the quantized types), and no weights, so that nothing is read of the data. `label` names the model in a refusal.
+/// not there: the same refusals as a run's (the architecture, the types not decoded), and no weights, so that nothing is read of the data. `label` names the model in a refusal.
 pub fn plan_dir(g: &Gguf, label: &str, root: &Path, data: gguf_arch::Data) -> Done<PathBuf> {
     gguf_arch::row_for(g)?;
     let q = unsupported_types(g);
@@ -1149,9 +1281,13 @@ pub fn plan_dir(g: &Gguf, label: &str, root: &Path, data: gguf_arch::Data) -> Do
     }
     let (_, cfg, outs) = read(g, data)?;
     let (config, generation) = (pretty(&cfg), generation_json(g));
+    // (a quantized file's directory says so, as a run's does: `quantized_of`; it is not a 16-bit file's of the same model)
+    let source =
+        quantized(g).map(|types| json::to_python(&J::Object(vec![("file".into(), J::String(label.to_string())), ("quantized".into(), J::String(types))]), 2));
     let mut h = Sha256::new();
     h.update(&config);
     h.update(&generation);
+    h.update(source.as_deref().unwrap_or(""));
     let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
     let stem: String =
         label.strip_suffix(".gguf").unwrap_or(label).chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c } else { '_' }).collect();
@@ -1163,6 +1299,9 @@ pub fn plan_dir(g: &Gguf, label: &str, root: &Path, data: gguf_arch::Data) -> Do
         std::fs::create_dir_all(&tmp).map_err(io)?;
         std::fs::write(tmp.join("generation_config.json"), &generation).map_err(io)?;
         std::fs::write(tmp.join("config.json"), &config).map_err(io)?;
+        if let Some(source) = &source {
+            std::fs::write(tmp.join(SOURCE), source).map_err(io)?;
+        }
         // the file's tensors by their headers, as the planner reads them (src/sizes.rs: the Hugging Face names the engine loads, the bytes the file holds)
         crate::sizes::Table::from_gguf(&outs).write(&tmp.join(crate::sizes::GGUF_TENSORS));
         if std::fs::rename(&tmp, &dir).is_err() {
@@ -1199,16 +1338,21 @@ fn hub_headers(hub: &Hub, remote: &hub::Remote, parts: &[hub::Entry]) -> Done<(G
 }
 
 /// MODEL as the engine's commands take it, made a Hugging Face directory where it is a GGUF: a `.gguf` file (or a part of a split), a directory that holds `.gguf` files and no config.json, or a Hub
-/// repo (in the local cache, else on the Hub) that has `.gguf` files and no safetensors. Some(the directory, with MODEL's `:level` kept), or None where MODEL is not one of these. `plan`: for a
+/// repo (in the local cache, else on the Hub) that has `.gguf` files and no safetensors; a directory or a repo may name one of its files by its quantization (`MODEL:Q4_K_M`; `choose` says which
+/// is taken where none is named). Some(the directory, with MODEL's `:level` kept), or None where MODEL is not one of these. `plan`: for a
 /// planning command (`plan_dir`): the directory has the config alone, and a repo that is not downloaded is read by its files' headers, not downloaded.
 pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<String>> {
     let (path, level) = split_level(model);
+    let (path, want) = if Path::new(path).exists() { (path, None) } else { split_quant(path) };
     let cache = crate::store::cache_root();
     let made = |p: &Path| -> Done<Option<String>> {
         let dir = if plan {
             let f = File::open(p)?;
             let label = f.path.file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned());
             let dir = plan_dir(&f.gguf, &label, &cache.join("gguf-plan"), &|t| floats(t.ty, f.data(t).ok()?))?;
+            if let Some(types) = quantized(&f.gguf) {
+                log(&quantized_said(&label, &types));
+            }
             sampling_said(&f.gguf).iter().for_each(|l| log(l));
             dir
         } else {
@@ -1228,7 +1372,7 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
         if names.is_empty() {
             return Ok(None);
         }
-        let pick = choose(&names.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let pick = choose(&names.iter().map(String::as_str).collect::<Vec<_>>(), want)?;
         return made(&p.join(pick));
     }
     if !crate::store::looks_like_repo(path) {
@@ -1243,7 +1387,7 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
         if names.is_empty() {
             return Ok(None);
         }
-        let pick = choose(&names.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let pick = choose(&names.iter().map(String::as_str).collect::<Vec<_>>(), want)?;
         return made(&s.dir.join(pick));
     }
     if hub::offline() {
@@ -1257,7 +1401,7 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
         return Ok(None);
     }
     let names: Vec<&str> = remote.files.iter().map(|e| e.path.as_str()).collect();
-    let pick = choose(&names)?;
+    let pick = choose(&names, want)?;
     let wanted: Vec<hub::Entry> = parts_of(&names, pick)?.iter().filter_map(|n| remote.files.iter().find(|e| e.path == *n).cloned()).collect();
     if plan {
         let (g, bytes) = hub_headers(&hub, &remote, &wanted)?;
@@ -1269,6 +1413,9 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
             (t.part == 0 && end <= bytes.len() as u64).then(|| floats(t.ty, &bytes[start as usize..end as usize])).flatten()
         };
         let dir = plan_dir(&g, &label, &cache.join("gguf-plan"), &data)?;
+        if let Some(types) = quantized(&g) {
+            log(&quantized_said(&label, &types));
+        }
         sampling_said(&g).iter().for_each(|l| log(l));
         return Ok(Some(format!("{}{level}", dir.display())));
     }
@@ -1410,6 +1557,21 @@ mod tests {
 
     /// `tiny_qwen3` as the `parts` files of a split: the metadata in the first (which holds no tensors where there are more files), the tensors dealt out to the others.
     fn tiny_parts(weights: u32, norm: u32, parts: usize) -> Vec<Vec<u8>> {
+        let ty_bytes = |ty: u32, x: &[f32]| -> Vec<u8> {
+            match ty {
+                BF16 => bf16s(x),
+                F32 => x.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                _ => unreachable!(),
+            }
+        };
+        tiny_model(parts, 4, &|name, x| {
+            let ty = if name.contains("norm") { norm } else { weights };
+            (ty, ty_bytes(ty, x))
+        })
+    }
+
+    /// `tiny_parts` of `hidden` channels, each tensor stored as `stored(its name, its values)` says: its type and its bytes.
+    fn tiny_model(parts: usize, hidden: u64, stored: &dyn Fn(&str, &[f32]) -> (u32, Vec<u8>)) -> Vec<Vec<u8>> {
         let mut vocab: Vec<String> = Vec::new();
         // the printable ASCII is its own token; the rest are not used here
         for b in 0u8..=255 {
@@ -1431,7 +1593,7 @@ mod tests {
         b.s("general.architecture", "qwen3")
             .s("general.name", "Tiny")
             .u32("qwen3.context_length", 128)
-            .u32("qwen3.embedding_length", 4)
+            .u32("qwen3.embedding_length", hidden as u32)
             .u32("qwen3.block_count", 1)
             .u32("qwen3.feed_forward_length", 8)
             .u32("qwen3.attention.head_count", 2)
@@ -1449,26 +1611,26 @@ mod tests {
         let n = vocab.len() as u64;
         // (values that are bf16 values, as a BF16 model's weights are)
         let w = |count: usize, scale: f32| -> Vec<f32> { (0..count).map(|i| f32::from_bits(((i as f32 + 1.0) * scale).to_bits() >> 16 << 16)).collect() };
-        let ty_bytes = |ty: u32, x: &[f32]| -> Vec<u8> {
-            match ty {
-                BF16 => bf16s(x),
-                F32 => x.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                _ => unreachable!(),
-            }
+        let h = hidden as usize;
+        let mut push = |name: &str, ne: Vec<u64>, x: &[f32]| {
+            let (ty, bytes) = stored(name, x);
+            tensors.push((name.to_string(), ne, ty, bytes));
         };
-        tensors.push(("token_embd.weight".to_string(), vec![4, n], weights, ty_bytes(weights, &w(4 * n as usize, 0.125))));
-        tensors.push(("output_norm.weight".to_string(), vec![4], norm, ty_bytes(norm, &[1.0, 2.0, 0.5, 4.0])));
-        tensors.push(("blk.0.attn_norm.weight".to_string(), vec![4], norm, ty_bytes(norm, &[1.0; 4])));
-        tensors.push(("blk.0.ffn_norm.weight".to_string(), vec![4], norm, ty_bytes(norm, &[1.0; 4])));
-        tensors.push(("blk.0.attn_q_norm.weight".to_string(), vec![2], norm, ty_bytes(norm, &[1.0; 2])));
-        tensors.push(("blk.0.attn_k_norm.weight".to_string(), vec![2], norm, ty_bytes(norm, &[1.0; 2])));
-        tensors.push(("blk.0.attn_q.weight".to_string(), vec![4, 4], weights, ty_bytes(weights, &w(16, 0.25))));
-        tensors.push(("blk.0.attn_k.weight".to_string(), vec![4, 2], weights, ty_bytes(weights, &w(8, 0.25))));
-        tensors.push(("blk.0.attn_v.weight".to_string(), vec![4, 2], weights, ty_bytes(weights, &w(8, 0.5))));
-        tensors.push(("blk.0.attn_output.weight".to_string(), vec![4, 4], weights, ty_bytes(weights, &w(16, 0.5))));
-        tensors.push(("blk.0.ffn_gate.weight".to_string(), vec![4, 8], weights, ty_bytes(weights, &w(32, 0.25))));
-        tensors.push(("blk.0.ffn_up.weight".to_string(), vec![4, 8], weights, ty_bytes(weights, &w(32, 0.5))));
-        tensors.push(("blk.0.ffn_down.weight".to_string(), vec![8, 4], weights, ty_bytes(weights, &w(32, 0.125))));
+        push("token_embd.weight", vec![hidden, n], &w(h * n as usize, 0.125));
+        let mut norm = vec![1.0f32; h];
+        norm[..4].copy_from_slice(&[1.0, 2.0, 0.5, 4.0]);
+        push("output_norm.weight", vec![hidden], &norm);
+        push("blk.0.attn_norm.weight", vec![hidden], &vec![1.0; h]);
+        push("blk.0.ffn_norm.weight", vec![hidden], &vec![1.0; h]);
+        push("blk.0.attn_q_norm.weight", vec![2], &[1.0; 2]);
+        push("blk.0.attn_k_norm.weight", vec![2], &[1.0; 2]);
+        push("blk.0.attn_q.weight", vec![hidden, 4], &w(4 * h, 0.25));
+        push("blk.0.attn_k.weight", vec![hidden, 2], &w(2 * h, 0.25));
+        push("blk.0.attn_v.weight", vec![hidden, 2], &w(2 * h, 0.5));
+        push("blk.0.attn_output.weight", vec![4, hidden], &w(4 * h, 0.5));
+        push("blk.0.ffn_gate.weight", vec![hidden, 8], &w(8 * h, 0.25));
+        push("blk.0.ffn_up.weight", vec![hidden, 8], &w(8 * h, 0.5));
+        push("blk.0.ffn_down.weight", vec![8, hidden], &w(8 * h, 0.125));
         let total = tensors.len();
         let mut out: Vec<Build> = (0..parts).map(|_| Build::new()).collect();
         for (i, o) in out.iter_mut().enumerate() {
@@ -1752,25 +1914,134 @@ mod tests {
     }
 
     #[test]
-    fn a_quantized_gguf_is_refused_naming_its_types() {
+    fn a_gguf_of_types_not_decoded_is_refused_naming_them() {
         let dir = temp("quant");
-        let file = dir.join("tiny-Q8_0.gguf");
+        let file = dir.join("tiny-IQ4_XS.gguf");
         let mut b = Build::new();
         b.s("general.architecture", "qwen3");
         b.tensor("token_embd.weight", &[32, 2], 8, &[0; 68]).tensor("blk.0.attn_norm.weight", &[4], 0, &[0; 16]).tensor(
             "blk.0.attn_q.weight",
             &[256],
-            12,
-            &[0; 144],
+            23,
+            &[0; 136],
         );
-        b.tensor("blk.0.attn_k.weight", &[256], 12, &[0; 144]).tensor("x", &[4], 77, &[0; 4]);
+        b.tensor("blk.0.attn_k.weight", &[256], 23, &[0; 136]).tensor("blk.0.attn_v.weight", &[32], 39, &[0; 17]).tensor("x", &[4], 77, &[0; 4]);
         std::fs::write(&file, b.bytes()).unwrap();
         let e = materialize(&file, &dir.join("cache"), &|_| {}).unwrap_err();
         assert_eq!(e.code, crate::ui::CANNOT);
         let e = e.to_string();
-        assert!(e.contains("Q8_0 (1 tensors), Q4_K (2 tensors), type 77 (1 tensors)") && e.contains("no kernels for quantized GGUF types"), "{e}");
+        // (the Q8_0 tensor is one it decodes: not in the list)
+        assert!(
+            e.contains("IQ4_XS (2 tensors), MXFP4 (1 tensors), type 77 (1 tensors), which the engine does not decode") && e.contains("Q4_K, Q5_K and Q6_K"),
+            "{e}"
+        );
         assert!(!dir.join("cache").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bytes for a test's quantized blocks: a fixed sequence, the half floats in them (the two bytes at each of `halves` in a block of `size`) made finite.
+    fn block_bytes(seed: u64, blocks: usize, size: usize, halves: &[usize]) -> Vec<u8> {
+        let mut x = seed;
+        let mut b: Vec<u8> = (0..blocks * size)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (x >> 56) as u8
+            })
+            .collect();
+        for block in b.chunks_exact_mut(size) {
+            for &at in halves {
+                block[at + 1] = block[at + 1] & 0x80 | 0x38 | block[at + 1] & 3;
+            }
+        }
+        b
+    }
+
+    /// A quantized file, a type a tensor (#177): every quantized tensor of the directory it becomes is the values `gguf_quant` decodes from its blocks,
+    /// rounded to bf16, at the release's names and shapes; the tensors the file keeps in F32 are as they were; and the file's types are said, kept in the directory and found again by `quantized_of`.
+    #[test]
+    fn a_quantized_gguf_becomes_a_checkpoint_of_its_decoded_values() {
+        use crate::gguf_quant as q;
+        let dir = temp("quantized");
+        let file = dir.join("tiny-Q4_K_M.gguf");
+        // (name, type, where a block's half floats are)
+        let kinds: [(&str, u32, &[usize]); 6] = [
+            ("token_embd.weight", q::Q4_K, &[0, 2]),
+            ("blk.0.attn_q.weight", q::Q6_K, &[208]),
+            ("blk.0.attn_k.weight", q::Q5_K, &[0, 2]),
+            ("blk.0.attn_v.weight", q::Q8_0, &[0]),
+            ("blk.0.ffn_gate.weight", q::Q4_0, &[0]),
+            ("blk.0.ffn_up.weight", q::Q5_1, &[0, 2]),
+        ];
+        let bytes = tiny_model(1, 256, &|name, x| match kinds.iter().find(|k| k.0 == name) {
+            Some(&(_, ty, halves)) => {
+                let (values, size) = q::block(ty).unwrap();
+                (ty, block_bytes(ty as u64, x.len() / values, size, halves))
+            }
+            None => (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        })
+        .remove(0);
+        std::fs::write(&file, &bytes).unwrap();
+        let said = std::cell::RefCell::new(Vec::new());
+        let out = materialize(&file, &dir.join("cache"), &|l| said.borrow_mut().push(l.to_string())).unwrap();
+        let types = "Q4_K (1 tensors), Q6_K (1 tensors), Q5_K (1 tensors), Q8_0 (1 tensors), Q4_0 (1 tensors), Q5_1 (1 tensors)";
+        assert!(
+            said.borrow()[0].contains(types) && said.borrow()[0].contains("as lossy as the file") && said.borrow()[1].contains("decoding tiny-Q4_K_M.gguf"),
+            "{said:?}"
+        );
+        assert_eq!(quantized_of(&out.to_string_lossy()).as_deref(), Some(types));
+        assert_eq!(quantized_of(&format!("{}:kestrel", out.display())).as_deref(), Some(types));
+        let g = Gguf::parse(&bytes).unwrap();
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&out).unwrap();
+        let hf = [
+            ("token_embd.weight", "model.embed_tokens.weight", vec![261, 256]),
+            ("blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight", vec![4, 256]),
+            ("blk.0.attn_k.weight", "model.layers.0.self_attn.k_proj.weight", vec![2, 256]),
+            ("blk.0.attn_v.weight", "model.layers.0.self_attn.v_proj.weight", vec![2, 256]),
+            ("blk.0.ffn_gate.weight", "model.layers.0.mlp.gate_proj.weight", vec![8, 256]),
+            ("blk.0.ffn_up.weight", "model.layers.0.mlp.up_proj.weight", vec![8, 256]),
+        ];
+        for (name, hf, shape) in hf {
+            let t = g.tensor(name).unwrap();
+            let at = (g.data_offset + t.offset) as usize;
+            let mut want = Vec::new();
+            assert!(q::dequantize(t.ty, &bytes[at..at + t.bytes.unwrap() as usize], &mut want), "{name}");
+            assert_eq!(ck.get(hf).unwrap().1.shape, shape, "{hf}");
+            let mut got = vec![0u16; want.len()];
+            ck.read_bf16(hf, &mut got).unwrap();
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                // (the nearest bf16: no other is nearer, and the value is not cut toward zero)
+                let (v, w) = (f32::from_bits((*g as u32) << 16) as f64, *w as f64);
+                let step = f32::from_bits(((*g as u32) << 16) + 0x10000) as f64 - v;
+                assert!((v - w).abs() <= step.abs() / 2.0, "{hf}: value {i} is {v:e}, the file's {w:e}");
+            }
+            assert!(want.iter().any(|w| w.to_bits() & 0xffff != 0), "{name}: nothing to round");
+        }
+        // a vector the file keeps in F32 is the file's
+        let mut norm = [0u16; 256];
+        ck.read_bf16("model.norm.weight", &mut norm).unwrap();
+        assert_eq!(norm[..4].iter().map(|b| f32::from_bits((*b as u32) << 16)).collect::<Vec<_>>(), [1.0, 2.0, 0.5, 4.0]);
+        // a second call finds the directory, and says what the file is again
+        assert_eq!(materialize(&file, &dir.join("cache"), &|l| said.borrow_mut().push(l.to_string())).unwrap(), out);
+        assert!(said.borrow().last().unwrap().contains("holds quantized weights"));
+        // a planning directory of the same file says it too, and is not a 16-bit file's of the same model
+        let plan = plan_dir(&g, "tiny-Q4_K_M.gguf", &dir.join("plan"), &|_| None).unwrap();
+        assert_eq!(quantized_of(&plan.to_string_lossy()).as_deref(), Some(types));
+        let (text, j) = crate::quality::fit_block(&plan.to_string_lossy(), &["penguin"]);
+        assert!(text.contains("penguin") && text.contains("as lossy as the file, not the release's weights") && j["penguin"]["lossless"] == false, "{text}");
+        let plain = Gguf::parse(&tiny_model(1, 256, &|_, x| (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect())).remove(0)).unwrap();
+        let plain = plan_dir(&plain, "tiny-Q4_K_M.gguf", &dir.join("plan"), &|_| None).unwrap();
+        assert!(plain != plan && quantized_of(&plain.to_string_lossy()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_nearest_bf16_is_the_nearest() {
+        let f = |b: u32| bf16_nearest(f32::from_bits(b));
+        assert_eq!((f(0x3f80_0000), f(0x3f80_7fff), f(0x3f80_8001), f(0xbf80_8001)), (0x3f80, 0x3f80, 0x3f81, 0xbf81));
+        // (a tie goes to the even one; a carry goes into the exponent)
+        assert_eq!((f(0x3f80_8000), f(0x3f81_8000), f(0x3fff_ffff)), (0x3f80, 0x3f82, 0x4000));
+        // (the largest finite value stays finite; an infinity and a NaN are themselves)
+        assert_eq!((f(0x7f7f_ffff), f(0x7f80_0000), f(0x7fc0_0001), f(0)), (0x7f7f, 0x7f80, 0x7fc0, 0));
     }
 
     /// R3a (#136): a GGUF maps to the same description as a Hugging Face checkpoint. The config.json its metadata makes describes (the description builder of
@@ -1798,12 +2069,29 @@ mod tests {
 
     #[test]
     fn the_file_to_run_is_the_unquantized_one() {
+        let choose = |names: &[&'static str]| super::choose(names, None);
         assert_eq!(choose(&["m-Q4_K_M.gguf", "m-BF16.gguf", "m-F16.gguf", "README.md"]).unwrap(), "m-BF16.gguf");
         assert_eq!(choose(&["m-Q4_K_M.gguf", "m-F16.gguf", "m-F32.gguf"]).unwrap(), "m-F32.gguf");
         assert_eq!(choose(&["only.gguf"]).unwrap(), "only.gguf");
         assert_eq!(choose(&["mmproj-F16.gguf", "m-BF16.gguf"]).unwrap(), "m-BF16.gguf");
-        let e = choose(&["m-Q4_K_M.gguf", "m-Q8_0.gguf"]).unwrap_err().to_string();
-        assert!(e.contains("m-Q4_K_M.gguf, m-Q8_0.gguf") && e.contains("no kernels for quantized"), "{e}");
+        // with no 16-bit file, the quantized one nearest the release; one named by its quantization is that one
+        assert_eq!(choose(&["m-Q4_K_M.gguf", "m-Q8_0.gguf", "m-IQ4_XS.gguf"]).unwrap(), "m-Q8_0.gguf");
+        assert_eq!(choose(&["m-Q4_0.gguf", "m.Q4_K_M.gguf", "m-Q4_K_S.gguf"]).unwrap(), "m.Q4_K_M.gguf");
+        assert_eq!(super::choose(&["m-Q4_K_M.gguf", "m-Q8_0.gguf", "m-BF16.gguf"], Some("q4_k_m")).unwrap(), "m-Q4_K_M.gguf");
+        assert_eq!(super::choose(&["m-QAD-Q4_0.gguf", "m-Q4_K_M.gguf"], Some("Q4_0")).unwrap(), "m-QAD-Q4_0.gguf");
+        let e = super::choose(&["m-Q4_K_M.gguf", "m-Q8_0.gguf"], Some("Q6_K")).unwrap_err().to_string();
+        assert!(e.contains("none of the GGUF files here is Q6_K (m-Q4_K_M.gguf, m-Q8_0.gguf)"), "{e}");
+        let e = choose(&["m-IQ4_XS.gguf", "m-NVFP4.gguf"]).unwrap_err().to_string();
+        assert!(e.contains("m-IQ4_XS.gguf, m-NVFP4.gguf") && e.contains("picks by its name"), "{e}");
+        assert_eq!(
+            ["m-Q4_K_M.gguf", "a/m.BF16.gguf", "m-Q5_K_M-00001-of-00002.gguf", "Qwen3-8B-q8_0.gguf", "m-IQ4_XS.gguf", "model.gguf", "m-8b.gguf"].map(quant_of),
+            [Some("q4_k_m"), Some("bf16"), Some("q5_k_m"), Some("q8_0"), Some("iq4_xs"), None, None].map(|q| q.map(String::from))
+        );
+        assert_eq!(split_quant("org/m-GGUF:Q4_K_M"), ("org/m-GGUF", Some("Q4_K_M")));
+        assert_eq!(
+            (split_quant("org/m-GGUF"), split_quant("qwen3:8b"), split_quant("m:kestrel")),
+            (("org/m-GGUF", None), ("qwen3:8b", None), ("m:kestrel", None))
+        );
         // a split is its first part, and every part must be there
         let split = ["BF16/m-BF16-00002-of-00002.gguf", "BF16/m-BF16-00001-of-00002.gguf", "m-Q4_K_M.gguf"];
         assert_eq!(choose(&split).unwrap(), "BF16/m-BF16-00001-of-00002.gguf");
@@ -2060,9 +2348,9 @@ mod tests {
         // refusals, with nothing made
         let before = std::fs::read_dir(&dir).unwrap().count();
         let mut q = Build::new();
-        q.s("general.architecture", "qwen3").tensor("blk.0.attn_q.weight", &[256], 12, &[0; 144]);
+        q.s("general.architecture", "qwen3").tensor("blk.0.attn_q.weight", &[256], 23, &[0; 136]);
         let e = plan_dir(&Gguf::parse(&q.bytes()).unwrap(), "q.gguf", &dir, &|_| None).unwrap_err();
-        assert!(e.code == crate::ui::CANNOT && e.to_string().contains("Q4_K (1 tensors)"), "{e}");
+        assert!(e.code == crate::ui::CANNOT && e.to_string().contains("IQ4_XS (1 tensors)"), "{e}");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }

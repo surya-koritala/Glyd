@@ -576,11 +576,33 @@ pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
             // (a snapshot with nothing in it: a download that stopped before its first file)
             let bytes = dir_bytes(&e.path().join("blobs"));
             let (level, name) = describe(&repo, m);
+            let level = gguf_level(&e.path()).unwrap_or(level);
             Some(Local { repo, bytes, level, name })
         })
         .collect();
     out.sort_by(|a, b| a.repo.to_ascii_lowercase().cmp(&b.repo.to_ascii_lowercase()));
     out
+}
+
+/// What `ls` says in place of a level of a Hub cache directory `dir` that holds GGUF files and no config.json: `gguf` and the files' quantizations as
+/// their names say them (`gguf q4_k_m,q8_0`: a quantized file's weights are the file's, not the release's). None for another repo.
+fn gguf_level(dir: &Path) -> Option<String> {
+    let mut quants: Vec<String> = Vec::new();
+    let mut any = false;
+    for snap in std::fs::read_dir(dir.join("snapshots")).ok()?.flatten() {
+        if snap.path().join("config.json").exists() {
+            return None;
+        }
+        for f in std::fs::read_dir(snap.path()).into_iter().flatten().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".gguf") && !name.starts_with("mmproj") {
+                any = true;
+                quants.extend(crate::gguf::quant_of(&name).filter(|q| !quants.contains(q)));
+            }
+        }
+    }
+    quants.sort();
+    any.then(|| if quants.is_empty() { "gguf".to_string() } else { format!("gguf {}", quants.join(",")) })
 }
 
 /// Whether `dir` (a name in the cache of packed copies) is the packed copy of `repo`: `ORG--NAME`, the revision's first eight characters where it has one, and the layout
@@ -1004,6 +1026,14 @@ mod tests {
         assert_eq!(row("someone/else").name, None);
         assert_eq!(row("glyd/Qwen3.5-27B-wren").name.as_deref(), Some("qwen3.5:27b"));
         assert_eq!(got.len(), 4, "a dataset is not a model");
+        // a repo of GGUF files is listed as one, with the quantizations its files' names say (a quantized file's weights are the file's, not the release's)
+        let snap = d.join("models--someone--else/snapshots/abc");
+        for f in ["m-Q4_K_M.gguf", "m-Q8_0.gguf", "mmproj-F16.gguf"] {
+            std::fs::write(snap.join(f), b"x").unwrap();
+        }
+        let got = scan(&d, &m);
+        assert_eq!(got.iter().find(|l| l.repo == "someone/else").unwrap().level, "gguf q4_k_m,q8_0");
+        assert_eq!(got.iter().find(|l| l.repo == "Qwen/Qwen3.5-9B").unwrap().level, "penguin");
         std::fs::remove_dir_all(d).ok();
     }
 

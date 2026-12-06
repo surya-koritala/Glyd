@@ -90,7 +90,7 @@ machine and says what to fix.
 
 ## Supported model families
 
-Glyd supports model families, not individual models: any size or fine-tune of these families runs, from the Hub or from 16-bit GGUF files.
+Glyd supports model families, not individual models: any size or fine-tune of these families runs, from the Hub or from GGUF files (16-bit ones as released; quantized ones such as Q4_K_M and Q8_0 decoded and held as 16-bit, as lossy as the file).
 
 | Family | Levels |
 | :--- | :--- |

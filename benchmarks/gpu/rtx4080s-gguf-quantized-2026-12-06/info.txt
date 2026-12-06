@@ -1,0 +1,54 @@
+# Q4_K_M
+{
+  "model": {
+    "id": "/w/home/.cache/glyd/gguf/LFM3-1.7B-Q4_K_M-636e3b211411:penguin",
+    "repo": null,
+    "revision": null,
+    "source": {
+      "repo": "/w/home/.cache/glyd/gguf/LFM3-1.7B-Q4_K_M-636e3b211411",
+      "revision": null
+    },
+    "made_by": "glyd 0.36.1",
+    "gguf_quantized": "Q6_K (18 tensors), Q4_K (136 tensors)"
+  },
+  "level": {
+    "requested": "penguin",
+    "effective": "penguin",
+    "lossless": false
+  },
+  "precision": {
+    "weights": "penguin level: the weights of a quantized GGUF file (Q6_K (18 tensors), Q4_K (136 tensors)), each tensor decoded to llama.cpp's values and held as bf16: as lossy as the file, not the release's weights",
+    "activations": "bf16",
+    "sums": "fp32",
+    "kv": "bf16",
+    "state": "not reported"
+  }
+}
+["lfm3-1.7b:q4_k_m"]
+# Q8_0
+{
+  "model": {
+    "id": "/w/home/.cache/glyd/gguf/LFM3-1.7B-Q8_0-ad578e6358eb:penguin",
+    "repo": null,
+    "revision": null,
+    "source": {
+      "repo": "/w/home/.cache/glyd/gguf/LFM3-1.7B-Q8_0-ad578e6358eb",
+      "revision": null
+    },
+    "made_by": "glyd 0.36.1",
+    "gguf_quantized": "Q8_0 (154 tensors)"
+  },
+  "level": {
+    "requested": "penguin",
+    "effective": "penguin",
+    "lossless": false
+  },
+  "precision": {
+    "weights": "penguin level: the weights of a quantized GGUF file (Q8_0 (154 tensors)), each tensor decoded to llama.cpp's values and held as bf16: as lossy as the file, not the release's weights",
+    "activations": "bf16",
+    "sums": "fp32",
+    "kv": "bf16",
+    "state": "not reported"
+  }
+}
+["lfm3-1.7b:q8_0"]

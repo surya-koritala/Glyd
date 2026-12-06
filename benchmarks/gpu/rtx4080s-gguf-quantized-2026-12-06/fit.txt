@@ -1,0 +1,50 @@
+$ glyd-engine fit /w/gguf/LFM3-1.7B-Q4_K_M.gguf
+glyd: LFM3-1.7B-Q4_K_M.gguf holds quantized weights: Q6_K (18 tensors), Q4_K (136 tensors). Each is decoded to the values llama.cpp computes from it and held as bf16 (rounded to the nearest), so the model is as lossy as the file is, not the release's weights, and takes a 16-bit model's memory at the level it runs at
+glyd: the file's sampling defaults are the model's here: top_k 50, temperature 0.1, repetition_penalty 1.1 (a request's own values come first)
+/w/home/.cache/glyd/gguf-plan/LFM3-1.7B-Q4_K_M-4377a68af008: Lfm3ForCausalLM (dense, 1.7B parameters; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (683 measured here)
+RAM: 7.9 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~236 tokens/s (212-260) · prompts ~17474 tokens/s
+  penguin level, 32768 tokens of context: 2.2 GiB of weights on the GPU, 0.4 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 4.6 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: class prior: sm89's 6 records (error of one predicted from the others: -9% to +11%)
+  penguin        2.2 GiB    32768 ctx  ~ 236 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        1.3 GiB    32768 ctx  ~ 345 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         1.1 GiB    32768 ctx  ~ 386 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           0.9 GiB    32768 ctx  ~ 437 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 2.2 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      every weight is the quantized GGUF file's (Q6_K (18 tensors), Q4_K (136 tensors)), decoded and held as bf16: as lossy as the file, not the release's weights
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0
+$ glyd-engine fit /w/gguf/LFM3-1.7B-Q8_0.gguf
+glyd: LFM3-1.7B-Q8_0.gguf holds quantized weights: Q8_0 (154 tensors). Each is decoded to the values llama.cpp computes from it and held as bf16 (rounded to the nearest), so the model is as lossy as the file is, not the release's weights, and takes a 16-bit model's memory at the level it runs at
+glyd: the file's sampling defaults are the model's here: top_k 50, temperature 0.1, repetition_penalty 1.1 (a request's own values come first)
+/w/home/.cache/glyd/gguf-plan/LFM3-1.7B-Q8_0-42221bd9901b: Lfm3ForCausalLM (dense, 1.7B parameters; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (683 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~231 tokens/s (208-254) · prompts ~21004 tokens/s
+  penguin level, 32768 tokens of context: 2.2 GiB of weights on the GPU, 0.4 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 4.6 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  speeds: measured: the runs on this GPU (p10-p90 of their error -7% to +14%)
+  penguin        2.2 GiB    32768 ctx  ~ 231 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        1.3 GiB    32768 ctx  ~ 338 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         1.1 GiB    32768 ctx  ~ 377 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           0.9 GiB    32768 ctx  ~ 427 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 2.2 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      every weight is the quantized GGUF file's (Q8_0 (154 tensors)), decoded and held as bf16: as lossy as the file, not the release's weights
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0
+$ glyd-engine fit /w/gguf
+glyd: LFM3-1.7B-Q8_0.gguf holds quantized weights: Q8_0 (154 tensors). Each is decoded to the values llama.cpp computes from it and held as bf16 (rounded to the nearest), so the model is as lossy as the file is, not the release's weights, and takes a 16-bit model's memory at the level it runs at
+/w/home/.cache/glyd/gguf-plan/LFM3-1.7B-Q8_0-42221bd9901b: Lfm3ForCausalLM (dense, 1.7B parameters; up to 262144 tokens of context)
+exit 0
+$ glyd-engine fit /w/gguf:Q5_K_M
+glyd: LFM3-1.7B-Q5_K_M.gguf holds quantized weights: Q6_K (18 tensors), Q5_K (136 tensors). Each is decoded to the values llama.cpp computes from it and held as bf16 (rounded to the nearest), so the model is as lossy as the file is, not the release's weights, and takes a 16-bit model's memory at the level it runs at
+/w/home/.cache/glyd/gguf-plan/LFM3-1.7B-Q5_K_M-49883187c988: Lfm3ForCausalLM (dense, 1.7B parameters; up to 262144 tokens of context)
+exit 0
