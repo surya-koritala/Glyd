@@ -1,0 +1,8 @@
+# aion: eng the engine at penguin, ref the CPU reference as described, NAME-all's ref the CPU reference with every rounding point f32; the rule's sequences (8 rows each), then 15 sequences of 50 tokens of the text (16 rows each)
+P	Q	rows	KL mean	KL median	KL max	check's KL mean	check's KL max	best token same	max |dlogit| top 64	P on the bf16 grid	Q on the bf16 grid
+ref@aion-rule-all	eng@aion-rule	128	5.43e-04	2.74e-04	6.21e-03	2.99e-04	3.25e-03	123/128	0.400	0.000	1.000	7.94e-05	3.8	41.0	10.84
+ref@aion-rule-all	ref@aion-rule	128	8.88e-05	3.71e-05	1.86e-03	4.94e-05	1.43e-03	126/128	0.208	0.000	0.000	7.94e-05	0.6	18.1	10.84
+ref@aion-rule	eng@aion-rule	128	5.12e-04	2.62e-04	5.32e-03	2.77e-04	4.51e-03	123/128	0.290	0.000	1.000	8.32e-05	3.3	54.1	10.84
+ref@aion-rule-all	bf16(ref@aion-rule-all)	128	8.43e-05	4.21e-05	9.24e-04	7.94e-05	9.22e-04	125/128	0.062	0.000	1.000	7.94e-05	1.0	11.6	10.84
+P	Q	rows	KL mean	KL median	KL max	check's KL mean	check's KL max	best token same	max |dlogit| top 64	P on the bf16 grid	Q on the bf16 grid
+ref@aion-real	eng@aion-real	240	4.24e-04	3.49e-04	2.21e-03	3.60e-04	2.11e-03	233/240	0.206	0.000	1.000	1.33e-04	2.7	15.8	14.58
