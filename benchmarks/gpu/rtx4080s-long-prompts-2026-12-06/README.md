@@ -4,6 +4,7 @@ Follow-up to the speed table of 2026-12-05 (`rtx4080s-speed-table-2026-12-05`, i
 Before is main at f9b23caca; after is the same tree with this change's two commits; both built on the machine with the same command and flags.
 The client and the method are the speed table's, with 2,000-token prompts added. Every figure is the median of five runs on a machine nothing
 else was using. Lower is better for seconds and milliseconds, higher for tokens a second.
+The table is of the change as first pushed; a fix made the same day (the section after it) left its figures where they are.
 
 | Model and level | | 6,000-token prompt: first token, s | prompt, tokens/s | 2,000-token prompt: first token, ms | prompt, tokens/s | 100-token prompt: first token, ms | decode, tokens/s | decode after the 6,000-token prompt, tokens/s | 16 users: all users' decode, tokens/s | first token p50, ms | p95, ms |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -33,6 +34,39 @@ where the median falls turns on how many of the prompts the first pass caught (o
 from round to round with either build. Two more sessions of each build (`requests/*-run2-*`, `*-run3-*`): Granite's median 95.1 and 95.2 ms
 before, 95.2 and 94.9 after; its 95th percentile 143.5 and 136.5 before, 142.9 and 143.2 after (so 136.5 to 143.5 with one build). Swash's
 median 59.4 and 58.5 before, 58.5 and 58.8 after; its 95th percentile 82.0 and 82.3 before, 82.1 and 82.3 after.
+
+## What the change first cost Gemma 4 12B, and the fix (the same day)
+
+The bench job of the pull request (CI's own model, `google/gemma-4-12B-it:wren`, which has sliding-window layers) flagged a 4,000-token prompt 1.1%
+slower with a band of 1.0%. Measured on a quiet machine with that job's command (`bench MODEL --suite gate --runs 5 --no-draft`, CI's cached copy
+of the model read only; `scripts/gemma.sh`), main and the change in sessions one after the other in alternating order, eight sessions each; a
+session's figure is its median of five, and the figure here the median of the eight sessions with the smallest and the largest (`gemma.tsv`):
+
+| Gemma 4 12B, wren, one user | | 4,000-token prompt (3,753): prompt, tokens/s | first token, s | 1,000-token prompt (935): prompt, tokens/s | first token, s | decode after the 4,000-token prompt, tokens/s |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| The change as first pushed | main | 3431.7 (3421.0 to 3444.1) | 1.0936 | 3574.6 (3563.0 to 3593.4) | 0.2618 | 85.66 |
+| | the change | 3404.0 (3399.9 to 3416.2) | 1.1025 | 3580.9 (3573.9 to 3590.8) | 0.2611 | 85.65 |
+| | | -0.8%: real (the two ranges do not meet) | +8.9 ms | level | level | level |
+| The change with the fix | main | 3433.1 (3421.1 to 3447.5) | 1.0932 | 3580.9 (3571.9 to 3595.2) | 0.2613 | 85.66 |
+| | the change | 3431.4 (3419.4 to 3443.6) | 1.0937 | 3580.8 (3571.2 to 3591.8) | 0.2612 | 85.67 |
+| | | level (-0.05%) | level | level | level | level |
+
+So it was real, 0.8% and not the bench job's 1.1%, and on the 4,000-token prompt alone. The cause: the copies made beside a pass took up to 16
+blocks at a time, and the pass is looked at only between two copies. Gemma's block is 5.5 MB (Swash's 0.46 MB): one copy of 16 was 34 ms
+(4.7 ms out of the GPU's memory, 30 ms into the blocks' vectors), where main copied a block in 2.7 ms and looked after each. A pass that ended
+sooner than its kind had been taking (Gemma's passes of 512 tokens are 125 to 155 ms by their place in the prompt) had its copy run on past its
+end with the GPU idle: four copies, 134 ms, beside a pass of 125.5 ms in the session read (a timed build's lines, not in the tree). The passes
+themselves were the same (155.3 and 155.7 ms, 125.5 and 125.6, 141.6 and 141.9): the copies beside a pass do not slow it. None of Gemma's
+blocks was waited for before a pass, so the change's gain on Swash (the blocks a pass waits for) was never Gemma's to have. The fix: a copy
+beside a step takes the blocks expected to take 4 ms together at most, one where a block alone takes longer (`SPARE_SECS`, `spare_fit`): Gemma's
+blocks go one at a time as on main, Swash's fifteen at a time.
+
+The first table above is of the change as first pushed. The same sessions run again with the fix (`results-fix.tsv`, `requests-fix/`,
+`runs-fix.txt`; 2026-12-06, 09:59 to 10:09 UTC; before every one the card with no other process and 0% of the threads busy), 6,000-token
+prompt's first token before and after: Swash at penguin 0.414 and 0.202 s (29,727 prompt tokens a second), at kestrel 0.380 and 0.170 s, Mellum
+at kestrel 0.649 and 0.581 s, Granite 4.2 0.569 and 0.569 s; the 2,000-token prompt's 81.9 and 66.5 ms, 70.2 and 55.0, 184.6 and 184.6, 167.8 and
+167.8; decode and 16 users level on all four (Granite's median first token at 16 users 95.4 and 102.6 ms, its 95th percentile 143.5 and 143.4:
+the first pass's catch again, as above). The GPU checks were run again with the fix (`checks-fix.txt`).
 
 ## What it is in words
 
@@ -200,7 +234,8 @@ N 1 or 16 (each a new server), the same releases at the same revisions. What dif
 ## Downloads and disk
 
 The three releases by `glyd-engine pull` into the record's own directory (37.7 GB), deleted with the builds when the record was done. Free on
-the disk: 262 GB before, 208 GB at the least seen, 263 GB after. CI's caches were not touched (the library CI built was read from its cache for
+the disk: 262 GB before, 208 GB at the least seen, 263 GB after; for the Gemma question and the sessions run again the three releases were fetched
+again and deleted again (264 GB before, 210 GB at the least seen, 264 GB after), and nothing was fetched for Gemma 4. CI's caches were not touched (the library CI built was read from its cache for
 `where.txt` section 5). No CI job used the GPU during a session of the table.
 
 ## Files
@@ -211,4 +246,6 @@ the disk: 262 GB before, 208 GB at the least seen, 263 GB after. CI's caches wer
 - `runs.txt`: each session's command, the card, the load and the other processes on the card before and after.
 - `where.txt`: the lines the ranking is read from, and the tiled kernel's measurement.
 - `checks.txt`: the GPU checks.
-- `scripts/`: `build.sh`, `pull.sh`, `mkprompts.py`, `session.sh`, `load.py`, `runall.sh`, `summarize.py`, `table.py`, `checks.sh`.
+- `gemma.tsv`: the Gemma 4 12B sessions (`g`: the change as first pushed, `h`: with the fix; a line a session and prompt length).
+- `results-fix.tsv`, `requests-fix/`, `runs-fix.txt`, `checks-fix.txt`: the table's sessions and the GPU checks again, with the fix.
+- `scripts/`: `build.sh`, `pull.sh`, `mkprompts.py`, `session.sh`, `load.py`, `runall.sh`, `summarize.py`, `table.py`, `checks.sh`, `gemma.sh`.
