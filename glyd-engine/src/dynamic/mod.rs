@@ -4363,6 +4363,12 @@ impl Dyn {
         }
     }
 
+    /// The model's layers of experts whose every expert is on the GPU (`MoeBlock::core`), and the library the engine's products go through: what
+    /// `glyd-engine moecheck --kernels` holds the experts' two kernels to the same bits on.
+    pub fn moe_cores(&self) -> (&crate::ffi::Lib, Vec<&crate::moe::MoeLayer>) {
+        (&self.lib, self.big.moe.iter().filter_map(|b| b.core()).collect())
+    }
+
     /// A mixture of experts (`MoeOp`) on n rows.
     unsafe fn moe(&self, p: &Part, m: &MoeOp, n: usize) -> Result<()> {
         if let Some(j) = m.bank {

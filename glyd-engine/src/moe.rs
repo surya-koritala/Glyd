@@ -417,6 +417,238 @@ pub struct ExpertStack {
     _bufs: Keep,
 }
 
+/// What `ExpertStack::kernels_same` found of one grouped product computed by each of the experts' two kernels on the same pairs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KernelsSeen {
+    /// The values compared: the product's bf16 rows, and a weighted product's fp32 rows of each pair.
+    pub values: usize,
+    /// Those whose bits differ.
+    pub differ: usize,
+    /// Whether the second run took the prompt kernel (false where the product's shape keeps the step products: nothing was compared but a kernel to itself).
+    pub prompt: bool,
+}
+
+/// A grouped product's buffers for `ExpertStack::kernels_same` and `kernels_time`: random activations and weights, the plan of the pairs, the output, the
+/// workspace and the counters.
+struct KernelsRun<'a> {
+    st: &'a ExpertStack,
+    lib: &'a Lib,
+    s: Stream,
+    experts: usize,
+    k: usize,
+    t: usize,
+    act: i64,
+    gather: bool,
+    weighted: bool,
+    x: Buf,
+    idb: Buf,
+    wb: Buf,
+    plan: Buf,
+    y: Buf,
+    ws: Buf,
+    done: Buf,
+    yn: usize,
+}
+
+impl<'a> KernelsRun<'a> {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn new(
+        st: &'a ExpertStack,
+        lib: &'a Lib,
+        s: Stream,
+        experts: usize,
+        k: usize,
+        t: usize,
+        ids: &[i64],
+        act: i64,
+        gather: bool,
+        weighted: bool,
+        seed: u64,
+    ) -> Result<Self> {
+        let (o, cols, p) = (st.rows, st.cols, t * k);
+        if st.tp_rows > 0 || ids.len() != p || p == 0 || (act != 0 && weighted) {
+            return err(format!(
+                "the experts' two kernels on {} ids of {t} rows by {k}, a slice of {} rows of an expert's: one GPU's whole experts, an id a pair",
+                ids.len(),
+                st.tp_rows
+            ));
+        }
+        let mut r = seed | 1;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            r
+        };
+        // (bf16 words of values in (-2, 2), an eighth of them zero)
+        let xv: Vec<u16> = (0..(if gather { t } else { p }) * cols)
+            .map(|_| {
+                let u = next();
+                let f = if u & 7 == 0 { 0.0 } else { ((u >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0 };
+                (f.to_bits() >> 16) as u16
+            })
+            .collect();
+        let wv: Vec<f32> = (0..p).map(|_| (next() >> 40) as f32 / (1u64 << 24) as f32).collect();
+        let (x, idb, wb) = (Buf::new(xv.len() * 2)?, Buf::new(p * 8)?, Buf::new(p * 4)?);
+        x.write(0, &xv)?;
+        idb.write(0, ids)?;
+        wb.write(0, &wv)?;
+        let plan = Buf::zeroed((2 + 2 * experts + p) * 4)?;
+        let yn = if act != 0 {
+            p * o / 2
+        } else if weighted {
+            t * o
+        } else {
+            p * o
+        };
+        let y = Buf::new(yn * 2)?;
+        let need = lib.moe_workspace(st.pack.is_twelve(), experts as i64, o as i64, cols as i64, t as i64, k as i64, act, weighted)?;
+        let ws = Buf::zeroed(need.max(16))?;
+        let done = Buf::zeroed((o / 64 * experts.min(p)).max(1) * 4)?;
+        lib.moe_way(idb.ptr, p as i64, experts as i64, plan.ptr, s)?;
+        Ok(KernelsRun { st, lib, s, experts, k, t, act, gather, weighted, x, idb, wb, plan, y, ws, done, yn })
+    }
+
+    /// The product queued on the stream by the step products (`prompt` false) or the prompt kernel; whether the prompt kernel took it.
+    unsafe fn call(&self, prompt: bool) -> Result<bool> {
+        let (e, tt, kk) = (self.experts as i64, self.t as i64, self.k as i64);
+        let (wts, idp) = if self.weighted { (self.wb.ptr, self.idb.ptr) } else { (0, 0) };
+        crate::fold::moe_prompt_force(Some(prompt));
+        let before = crate::fold::moe_prompt_launches();
+        let (st, ws) = (self.st, &self.ws);
+        let r = if st.placed > 0 {
+            self.lib.moe_placed(
+                &st.pack,
+                st.placed,
+                e,
+                self.x.ptr,
+                tt,
+                kk,
+                self.gather,
+                self.plan.ptr,
+                self.act,
+                wts,
+                idp,
+                self.y.ptr,
+                ws.ptr,
+                ws.bytes,
+                self.done.ptr,
+                self.s,
+                (0, 0),
+            )
+        } else {
+            self.lib.moe(
+                &st.pack,
+                e,
+                self.x.ptr,
+                tt,
+                kk,
+                self.gather,
+                self.plan.ptr,
+                self.act,
+                wts,
+                idp,
+                self.y.ptr,
+                ws.ptr,
+                ws.bytes,
+                self.done.ptr,
+                self.s,
+                (0, 0),
+            )
+        };
+        crate::fold::moe_prompt_force(None);
+        r?;
+        Ok(crate::fold::moe_prompt_launches() > before)
+    }
+}
+
+impl ExpertStack {
+    /// (a check's) One grouped product of this stack by the step products and then by the prompt kernel (`fold::moe_prompt_force`), on the same pairs:
+    /// `ids` (int64 [t, k]; outside 0 to experts - 1: a pair routed nowhere) the experts of `t` rows of random activations, `act` the fused activation,
+    /// `gather` the rows a token's (else a pair's), `weighted` the second product's sum by random weights. Every value of the output, and of the weighted
+    /// product's fp32 rows, is compared bit for bit (the buffers hold the same filler before each run, so a row a kernel leaves is seen too).
+    ///
+    /// # Safety
+    /// As `MoeLayer::route`: the stack's buffers are live and a context with the engine's module is current.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn kernels_same(
+        &self,
+        lib: &Lib,
+        s: Stream,
+        experts: usize,
+        k: usize,
+        t: usize,
+        ids: &[i64],
+        act: i64,
+        gather: bool,
+        weighted: bool,
+        seed: u64,
+    ) -> Result<KernelsSeen> {
+        let run = KernelsRun::new(self, lib, s, experts, k, t, ids, act, gather, weighted, seed)?;
+        let (yn, sn) = (run.yn, if weighted { t * k * self.rows } else { 0 });
+        let one = |prompt: bool| -> Result<(Vec<u16>, Vec<u32>, bool)> {
+            run.y.write(0, &vec![0x7fc1u16; yn])?;
+            if weighted {
+                run.ws.write(0, &vec![0x7fc0_0001u32; sn])?;
+            }
+            let took = run.call(prompt)?;
+            crate::dev::sync_stream(s)?;
+            let (mut yv, mut sv) = (vec![0u16; yn], vec![0u32; sn]);
+            run.y.read(0, &mut yv)?;
+            if weighted {
+                run.ws.read(0, &mut sv)?;
+            }
+            Ok((yv, sv, took))
+        };
+        let (y0, s0, took0) = one(false)?;
+        let (y1, s1, took1) = one(true)?;
+        if took0 {
+            return err("the step products were asked for and the prompt kernel ran");
+        }
+        let differ = y0.iter().zip(&y1).filter(|(a, b)| a != b).count() + s0.iter().zip(&s1).filter(|(a, b)| a != b).count();
+        Ok(KernelsSeen { values: y0.len() + s0.len(), differ, prompt: took1 })
+    }
+
+    /// (a check's) The milliseconds of one grouped product of this stack (`kernels_same`'s arguments) by the step products and by the prompt kernel: the
+    /// median of `reps` calls each, a call waited for alone, after two not timed; and whether the prompt kernel took its calls.
+    ///
+    /// # Safety
+    /// As `kernels_same`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn kernels_time(
+        &self,
+        lib: &Lib,
+        s: Stream,
+        experts: usize,
+        k: usize,
+        t: usize,
+        ids: &[i64],
+        act: i64,
+        gather: bool,
+        weighted: bool,
+        reps: usize,
+    ) -> Result<(f64, f64, bool)> {
+        let run = KernelsRun::new(self, lib, s, experts, k, t, ids, act, gather, weighted, 0x5EED)?;
+        let mut took = false;
+        let mut ms = [0f64; 2];
+        for (i, prompt) in [false, true].into_iter().enumerate() {
+            let mut all = Vec::with_capacity(reps);
+            for rep in 0..reps + 2 {
+                crate::dev::sync_stream(s)?;
+                let t0 = std::time::Instant::now();
+                took = run.call(prompt)?;
+                crate::dev::sync_stream(s)?;
+                if rep >= 2 {
+                    all.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            all.sort_by(f64::total_cmp);
+            ms[i] = all[all.len() / 2];
+        }
+        Ok((ms[0], ms[1], took))
+    }
+}
+
 /// What an `ExpertStack`'s pack reads: its codes and scales (a block layout), or a lossless pack's buffers.
 #[allow(dead_code)]
 enum Keep {
