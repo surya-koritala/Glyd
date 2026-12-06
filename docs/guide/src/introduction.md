@@ -30,6 +30,7 @@ The design is in [docs/architecture.md](https://github.com/surya-koritala/Glyd/b
 
 [Install](install.md), then [first run](first-run.md): a few commands. [Choosing a level](levels.md) when the model does not
 fit. [Serving](serve.md) and [connecting tools](tools.md) to use it from other programs.
+[What runs on a 16 GB card](16gb.md) is the short way through all of it on one page, with what was measured there.
 
 ## What runs today
 
@@ -62,8 +63,8 @@ model commands. File compression is the same program: `glyd FILE -o FILE.glyd`.
 
 ## Benchmarks
 
-This guide has no benchmark tables. Every measurement, with its machine, build and log, is in
-[benchmarks/](https://github.com/surya-koritala/Glyd/tree/main/benchmarks).
+This guide has one table of measured figures, on [What runs on a 16 GB card](16gb.md), each row with its record. Every measurement, with
+its machine, build and log, is in [benchmarks/](https://github.com/surya-koritala/Glyd/tree/main/benchmarks).
 
 ## Versions
 
