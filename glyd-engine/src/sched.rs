@@ -26,9 +26,15 @@ use std::sync::Arc;
 /// (the users a scheduler runs at once are its caller's, the plan's: at most `MAX_USERS`).
 pub const ROWS_COUNTED: usize = 8;
 
-/// The most rows of a product the library's own route takes whatever the GPU (`decoded_way`: past it a product may take the decoded matrix's way): a prompt chunk of at most this many
-/// tokens is run with others in one pass (a longer one is its own: it is compute-bound, and the weights are read once for it).
+/// The most rows of a product the library's own route takes whatever the GPU (`decoded_way`: past it a product may take the decoded matrix's way): prompt chunks of at most this many
+/// tokens each are run together in one pass, as many as a pass holds (such a pass is the weights read once; a longer chunk joins others by `PROMPTS_TOGETHER`).
 pub const FUSED_ROWS: usize = 64;
+
+/// The most prompt tokens a pass has in all for a chunk of more than `FUSED_ROWS` tokens to share it with other prompts' (`ModelStep::prefill_shared`): prompts that wait
+/// together are read in passes of up to this many tokens, the oldest first, and not one pass each. What bounds it is time, not room (a pass holds a chunk's tokens whoever they
+/// are of): the oldest prompt's first token and the rows that decode beside it wait for the whole pass, and past a few hundred rows a pass costs its rows (it is compute-bound),
+/// so one pass of everything gives every prompt the last one's time. benchmarks/gpu/rtx4080s-prompts-together-2026-12-05 has the measurement that set it.
+pub const PROMPTS_TOGETHER: usize = 512;
 
 /// What a request is sent when its sequence runs: each token as it is chosen, and last how the sequence ended. Where the request asks for log-probabilities, an `Lp` of a token comes before the token
 /// (the end-of-sequence token's, which is no token of the reply, before the end).
@@ -408,9 +414,13 @@ pub trait ModelStep {
     fn prefill_rows(&self) -> usize {
         1
     }
-    /// The most tokens a chunk has to run in a pass with others (each of the others' too; a longer one is run alone).
+    /// The most tokens a chunk has to run in a pass with others whatever the pass's tokens come to (each of the others' too; a longer one by `prefill_shared`, or alone).
     fn prefill_together(&self) -> usize {
         usize::MAX
+    }
+    /// The most prompt tokens a pass of several prompts has in all where a chunk of it is longer than `prefill_together` (0: such a chunk is run alone).
+    fn prefill_shared(&self) -> usize {
+        0
     }
     /// The chunks of several sequences' prompts in one pass: the sample after each that is `last`, in order (the logits and candidates of the j-th of them are row j, as a decode step's).
     fn prefill_many(&mut self, jobs: &[PrefillJob]) -> Result<Vec<Option<Sample>>> {
@@ -769,6 +779,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn prefill_together(&self) -> usize {
         (**self).prefill_together()
+    }
+    fn prefill_shared(&self) -> usize {
+        (**self).prefill_shared()
     }
     fn prefill_many(&mut self, jobs: &[PrefillJob]) -> Result<Vec<Option<Sample>>> {
         (**self).prefill_many(jobs)
@@ -1169,6 +1182,26 @@ pub struct Knobs {
     pub long_prefill: Option<usize>,
     pub prefill_interval: Option<u64>,
     pub batch_wait: Option<std::time::Duration>,
+}
+
+/// Which prompts' chunks share a pass (`Sched::prefill_step`, `Sched::plan`), the oldest first: chunks of at most `short` tokens each, as many as the pass holds
+/// (`ModelStep::prefill_together`: the weights are read once for them all); and a longer chunk where the pass's prompt tokens stay within `shared` in all
+/// (`ModelStep::prefill_shared`). The first chunk is always taken, whatever its length; a chunk that does not join ends the pass's prompts (no later one goes before it).
+#[derive(Clone, Copy)]
+struct Together {
+    short: usize,
+    shared: usize,
+}
+
+impl Together {
+    fn of<B: ModelStep>(be: &B) -> Together {
+        Together { short: be.prefill_together(), shared: be.prefill_shared() }
+    }
+
+    /// Whether a chunk of `n` tokens joins the pass that has `picks` (each a sequence and its chunk's tokens), of `used` tokens in all.
+    fn joins(&self, picks: &[(u64, usize)], used: usize, n: usize) -> bool {
+        picks.is_empty() || (n <= self.short && picks.iter().all(|p| p.1 <= self.short)) || used + n <= self.shared
+    }
 }
 
 /// The most tokens a prompt pass has for the round's decode step to wait on the prompts that are coming in, and the most rounds in a row it does.
@@ -2951,14 +2984,14 @@ impl<B: ModelStep> Sched<B> {
         let cands: Vec<u64> = self.active.iter().filter(|s| s.prefilling).take(self.be.prefill_rows().max(1)).map(|s| s.id).collect();
         let budget = self.be.chunk();
         let cap = self.prompt_cap();
-        let together = self.be.prefill_together();
+        let together = Together::of(&self.be);
         let mut picks: Vec<(u64, usize)> = Vec::new();
         let mut used = 0;
         for id in cands {
             let Some(i) = at(&self.active, id) else { continue };
             let left = self.active[i].tokens.len() - self.active[i].done;
             let n = self.snap_cut(self.active[i].done, if picks.is_empty() { left.min(budget) } else { left }.min(cap));
-            if n == 0 || used + n > budget || (!picks.is_empty() && n > together) {
+            if n == 0 || used + n > budget || !together.joins(&picks, used, n) {
                 break;
             }
             let upto = self.active[i].done + n;
@@ -2967,9 +3000,6 @@ impl<B: ModelStep> Sched<B> {
             }
             picks.push((id, n));
             used += n;
-            if n > together {
-                break; // (too long to run with others: alone)
-            }
         }
         // (the pages of a later one may have been taken from an earlier one, which went back to wait)
         let slots = self.free.is_some();
@@ -3091,7 +3121,7 @@ impl<B: ModelStep> Sched<B> {
         let rows: Vec<(u64, Option<usize>)> = self.active.iter().filter(|s| decoding(&self.flight, s)).map(|s| (s.id, ahead(&self.flight, s.id).1)).collect();
         let n_rows = rows.len();
         let budget = if n_rows == 0 { self.be.chunk() } else { self.be.prompt_budget(n_rows).min(self.be.chunk().saturating_sub(n_rows)) };
-        let together = self.be.prefill_together();
+        let together = Together::of(&self.be);
         // (as many prompts as a pass of prompts takes: with the rows that are decoding they are no more than the sequences the scheduler runs at once, which the step's head holds)
         let most = self.be.prefill_rows().max(1);
         let cands: Vec<u64> =
@@ -3104,7 +3134,7 @@ impl<B: ModelStep> Sched<B> {
             let done = self.active[i].done + ahead(&self.flight, id).0;
             let left = self.active[i].tokens.len() - done;
             let n = self.snap_cut(done, if picks.is_empty() { left.min(budget) } else { left }.min(cap));
-            if n == 0 || used + n > budget || (!picks.is_empty() && n > together) {
+            if n == 0 || used + n > budget || !together.joins(&picks, used, n) {
                 break;
             }
             if !self.ensure_pages(id, done + n)? {
@@ -3112,9 +3142,6 @@ impl<B: ModelStep> Sched<B> {
             }
             picks.push((id, n));
             used += n;
-            if n > together {
-                break; // (too long to run with other prompts: the only one of the step)
-            }
         }
         // (the room of a later one may have been taken from an earlier one, or from one that was decoding: those went back to wait)
         let slots = self.free.is_some();
@@ -5427,6 +5454,9 @@ pub(crate) mod tests {
         pub one_step: bool,
         pub beside: Option<usize>,
         pub stepped: Vec<(usize, usize)>,
+        /// Which prompts share a pass (`prefill_together`, `prefill_shared`; None: any that a pass holds), and each pass's prompt chunks in tokens, in order.
+        pub together: Option<(usize, usize)>,
+        pub chunks: Vec<Vec<usize>>,
         /// A finished sequence is kept in its slot (`keeps`); one whose state is only what it is after its last token (`whole_only`: a recurrent model) goes on from its end or not at
         /// all. Each `resume`: the slot, the tokens asked for, the tokens kept.
         pub keeps: bool,
@@ -5530,6 +5560,8 @@ pub(crate) mod tests {
                 one_step: false,
                 beside: None,
                 stepped: Vec::new(),
+                together: None,
+                chunks: Vec::new(),
                 keeps: false,
                 whole_only: false,
                 resumed: Vec::new(),
@@ -5678,6 +5710,7 @@ pub(crate) mod tests {
         fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
             self.stepping(pages.iter().copied());
             self.ran += tokens.len();
+            self.chunks.push(vec![tokens.len()]);
             let t = self.put(pages, start, tokens);
             let s = last.then_some(Sample { token: t, logit: 0.0, logprob: None });
             if let Some(s) = s {
@@ -5688,8 +5721,15 @@ pub(crate) mod tests {
         fn prefill_rows(&self) -> usize {
             self.batch
         }
+        fn prefill_together(&self) -> usize {
+            self.together.map_or(usize::MAX, |t| t.0)
+        }
+        fn prefill_shared(&self) -> usize {
+            self.together.map_or(0, |t| t.1)
+        }
         fn prefill_many(&mut self, jobs: &[PrefillJob]) -> Result<Vec<Option<Sample>>> {
             self.stepping(jobs.iter().map(|j| j.pages[0]));
+            self.chunks.push(jobs.iter().map(|j| j.tokens.len()).collect());
             self.ran += jobs.iter().map(|j| j.tokens.len()).sum::<usize>();
             let mut rows = Vec::new();
             let out: Vec<Option<Sample>> = jobs
@@ -5723,6 +5763,7 @@ pub(crate) mod tests {
             seen.dedup();
             assert_eq!(seen.len(), rows.len() + jobs.len(), "two parts of a step in one slot");
             self.stepped.push((rows.len(), tokens));
+            self.chunks.push(jobs.iter().map(|j| j.tokens.len()).collect());
             self.ran += tokens;
             // (the rows are checked and counted by `decode`)
             match rows.is_empty() {
@@ -6102,6 +6143,37 @@ pub(crate) mod tests {
             }
             if slots > 1 {
                 assert!(s.be.steps.iter().any(|&r| r > 1), "decode steps of several rows");
+            }
+        }
+    }
+
+    /// Prompts that wait together share passes, the oldest first: chunks of at most `prefill_together` tokens each as many as a pass holds, longer ones while the pass's
+    /// prompt tokens stay within `prefill_shared`, and a chunk that does not join keeps the later ones behind it. With no such bound a longer chunk is alone, as it was. A round
+    /// of two passes and a round of one step cut alike, and every reply is the reply alone.
+    #[test]
+    fn prompts_that_wait_together_share_a_pass_within_its_bound() {
+        let cases: [(&[usize], (usize, usize), &[&[usize]]); 6] = [
+            (&[100; 8], (64, 512), &[&[100; 5], &[100; 3]]),
+            (&[100; 3], (64, 0), &[&[100], &[100], &[100]]),
+            (&[30; 8], (64, 0), &[&[30; 8]]),
+            (&[30, 30, 100, 30], (64, 100), &[&[30, 30], &[100], &[30]]),
+            (&[300, 300, 30, 400], (64, 512), &[&[300], &[300, 30], &[400]]),
+            (&[3000, 100, 100], (64, 512), &[&[2048], &[952], &[100, 100]]),
+        ];
+        for one_step in [false, true] {
+            for (lens, together, passes) in cases {
+                let mut f = SlotFake::new(8, 4096, 2048);
+                (f.batch, f.together, f.one_step) = (8, Some(together), one_step);
+                let mut s = Sched::new(f, 8);
+                let reqs: Vec<Vec<u32>> = lens.iter().enumerate().map(|(k, &n)| prompt(k as u32 + 1, n)).collect();
+                let rx: Vec<_> = reqs.iter().map(|p| add(&mut s, p.clone(), 4).0).collect();
+                run(&mut s);
+                for (p, rx) in reqs.iter().zip(&rx) {
+                    assert_eq!(collect(rx), (reference(p, 4), Finish::Length), "{lens:?} with {together:?}, one step {one_step}");
+                }
+                let ran: Vec<Vec<usize>> = s.be.chunks.iter().filter(|c| !c.is_empty()).cloned().collect();
+                let want: Vec<Vec<usize>> = passes.iter().map(|p| p.to_vec()).collect();
+                assert_eq!(ran, want, "{lens:?} with {together:?}, one step {one_step}");
             }
         }
     }

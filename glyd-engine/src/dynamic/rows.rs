@@ -28,7 +28,7 @@ use super::snaps;
 use super::{Dyn, Op};
 use crate::dev::{copy_d2d_async, Buf};
 use crate::ffi::{err, Result};
-use crate::sched::{ModelStep, PrefillJob, Row, Sample, FUSED_ROWS};
+use crate::sched::{ModelStep, PrefillJob, Row, Sample, FUSED_ROWS, PROMPTS_TOGETHER};
 
 /// Paged keys and values: the blocks every sequence holds, each ring's layer group, and each sequence's block tables on the GPU (a buffer a group: every slot's row of `tlen`
 /// entries, int32 a BLOCK of tokens, slot after slot), and the tables of a pass's decode rows (`RowTabs`; None where an attention layer's calls cannot take them).
@@ -2497,6 +2497,11 @@ impl ModelStep for Dyn {
     }
     fn prefill_together(&self) -> usize {
         FUSED_ROWS
+    }
+    /// `PROMPTS_TOGETHER`; a development build's GLYD_ENGINE_PROMPTS_TOGETHER=N in its place (0: a chunk of more than `FUSED_ROWS` tokens alone, as it was).
+    fn prefill_shared(&self) -> usize {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| crate::tune!("GLYD_ENGINE_PROMPTS_TOGETHER").and_then(|v| v.parse().ok()).unwrap_or(PROMPTS_TOGETHER))
     }
     fn prefill_many(&mut self, jobs: &[PrefillJob]) -> Result<Vec<Option<Sample>>> {
         if jobs.len() == 1 {

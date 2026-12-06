@@ -78,4 +78,4 @@ state() { echo "$1: containers [$(docker ps --format '{{.Names}}' | cut -c1-24 |
     state "after the stop"
     echo "== end"
   } > $W/out/run-$TAG.log 2>&1
-) 9> ${GPU_LOCK:?the lock file the users of the machine's GPU share}
+) 9> ${GPU_LOCK:?the lock file that the users of the GPU share}
