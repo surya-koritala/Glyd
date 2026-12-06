@@ -4,6 +4,7 @@
 
 - [Install](install.md)
 - [First run](first-run.md)
+- [What runs on a 16 GB card](16gb.md)
 - [Choosing a level](levels.md)
 - [Serving and the APIs](serve.md)
 - [Connecting tools](tools.md)
