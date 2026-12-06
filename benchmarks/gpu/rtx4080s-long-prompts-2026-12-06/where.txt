@@ -1,0 +1,63 @@
+Where a long prompt's time went on Granite Swash 3B at penguin, before the change: what the README's ranking is read from.
+The lines are a build's own, with timing added for this record and not in the tree (wall-clock times on the scheduler's thread around the calls
+named; GLYD_PROF=1, which is in the tree, times the passes' operations on the GPU and is the speed table's profile.txt). One user, --ctx 8192,
+the speed table's client. Times in ms.
+
+== 1. A 6,000-token prompt is three passes (2,048, 2,048 and 1,904 tokens: a pass ends at a boundary the states are kept at); the stream waited
+==    for after each pass. "at": the pass's first position. "pass(drain)": the wait for the GPU. "since_last_end": from the end of the model's
+==    call for the pass before to the start of this one's.
+chunk n=2048 at=0     embed(queue)=0.483 pass(queue)=0.218 pass(drain)=76.216
+prefill n=2048 since_last_end=590.419 (the request before it)  host_before=0.006 chunk=76.967 after=0.014
+chunk n=2048 at=2048  embed(queue)=0.449 pass(queue)=0.216 pass(drain)=107.513
+prefill n=2048 since_last_end=57.355 host_before=0.009 chunk=108.230 after=0.499
+chunk n=1904 at=4096  embed(queue)=0.444 pass(queue)=1.159 pass(drain)=122.827
+prefill n=1904 since_last_end=55.729 host_before=0.010 chunk=121.195 after=0.002
+   the host's own time to queue a pass's operations (a pass of pieces replays graphs: 0.2 ms; the last pass, eager: 1.2 ms):
+   op Linear  calls=56 queue_ms=0.150 | op Attn calls=28 queue_ms=0.083 | op GatedResidual calls=56 queue_ms=0.069 | op RmsNorm calls=56
+   queue_ms=0.069 | op Moe calls=28 queue_ms=0.609
+   So: the three passes are 77 + 108 + 122 = 307 ms of GPU work, the host queues each in about a millisecond, and 57 + 56 = 113 ms pass between
+   one pass's end and the next one's start. 307 + 113 = 420: the client's 0.413 to 0.425 s.
+
+== 2. Where the 57 and 56 ms are: inside the scheduler's launch of the next pass, before the model's pass begins.
+round plan=0.003 launch=80.204 land=0.042       (the first pass: 80.2 ms, the pass's own 79.6)
+tick  one_step admit=0.157 step=80.258 flush=0.000 kv_flush=0.004 gauges=0.000
+round plan=0.135 launch=144.801 land=0.035      (the second: 144.8 ms, the pass's own 107.7: 37 ms before it)
+tick  one_step admit=0.001 step=144.979 flush=0.000 kv_flush=0.036 gauges=0.000
+
+== 3. What they are: the host tier of KV pages copying blocks before the pass that writes them (kvhost.rs host_before -> host_copy).
+host_copy blocks=123 bytes=56432892 ms=67.863   (before the second pass)
+host_copy blocks=119 bytes=54597676 ms=61.540   (before the third)
+host_copy blocks=1 bytes=458804 ms=0.876        (140 of these while the reply is written, a block or more a step: 0.45 to 0.9 ms each)
+   A block is 16 tokens of 28 layers' keys and values, 8,192 bytes a ring and side: 56 copies from the GPU a block, 6,900 a pass. The blocks
+   are the prompt's own: the sliding-window layers' pool gives the blocks the pass before wrote to the next pass (a sliding layer keeps the
+   window and a chunk), and each goes to the host with its name first. (These two runs were made while a build used the machine's processors:
+   62 to 68 ms where a quiet machine's were 37 to 57.)
+   After the first step of the change (the blocks of a copy read a run of blocks at a time), the same copies were 21 to 24 ms, at 2.2 GB a
+   second with the GPU idle, and 16 blocks copied beside a pass took the pass's 64 ms: a copy of 131 KB by the driver's own call waited for the
+   pass's kernels where 8 KB had not. Read into page-locked memory on a second stream, 8 blocks beside a pass took 1.9 ms. With each block given
+   its vector after the pass is queued, a 6,000-token prompt's first token went from 0.245 to 0.200 s.
+
+== 4. The GPU's 2,000-token pass by operation is the speed table's profile.txt (experts 48.9 ms, full attention 38.3, sliding attention 5.2,
+==    attention's products 5.2, norms 2.0 of 103.1 ms, the mean of the three passes). A layer of experts part by part, after the change (a pass
+==    at position 0, run eager, the stream waited for after each part; 28 layers summed):
+Granite Swash 3B, penguin (48 experts, 4 a token; the pass 66.0 ms)
+   router and choice                                1.934
+   the plan (pairs sorted by expert)                0.398
+   first product (gate and up, activation)         24.813
+   second product (down, weighted sum)             17.595
+   shared expert                                    7.033
+Mellum 2.1 12B, kestrel (64 experts, 8 a token; the pass 184.5 ms)
+   router and choice                                3.678
+   the plan                                         0.618
+   first product (gate and up, activation)         68.102
+   second product (down, weighted sum)             62.676
+   (no shared expert)
+
+== 5. The tiled product of the experts (kernels kept in the GPU library, off since the experts' products were made one kernel for every call:
+==    it adds a row's terms in another order), asked for with GLYD_GPU_MOE_BIG=64 and the CI's library loaded (GLYD_GPU_LIB), against the
+==    same server with the library loaded and nothing asked; before the change; first token of the five prompts, s:
+Granite Swash 3B, penguin   2,000 tokens  0.0828 0.0826 0.0815 0.0818 0.0811  ->  0.0584 0.0580 0.0584 0.0582 0.0583   (-24 ms a pass)
+                            6,000 tokens  0.4194 0.4215 0.4230 0.4229 0.4180  ->  0.3630 0.3579 0.3573 0.3590 0.3561
+Mellum 2.1 12B, kestrel     2,000 tokens  0.1835 0.1840 0.1844 0.1846 0.1843  ->  0.1450 0.1453 0.1449 0.1449 0.1446   (-39 ms a pass)
+                            6,000 tokens  0.7361 0.7332 0.7306 0.7306 0.7259  ->  0.6150 0.6103 0.6099 0.6118 0.6098
+   (the timing's waits were on in these sessions; the 6,000-token figures hold them)

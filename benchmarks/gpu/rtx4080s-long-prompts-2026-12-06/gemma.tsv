@@ -1,0 +1,65 @@
+session	build	load	prompt_tokens	ttft_s_median	prefill_tps_median	decode_tps_median	busy_before
+g01-base	main	1k	935.0	0.2603	3593.4	86.43	False
+g01-base	main	4k	3753.0	1.0923	3435.8	85.66	False
+g02-new	the change as first pushed	1k	935.0	0.2608	3584.9	86.39	False
+g02-new	the change as first pushed	4k	3753.0	1.1029	3403.0	85.64	False
+g03-new	the change as first pushed	1k	935.0	0.2614	3577.3	86.41	False
+g03-new	the change as first pushed	4k	3753.0	1.0986	3416.2	85.63	False
+g04-base	main	1k	935.0	0.2622	3569.2	86.42	False
+g04-base	main	4k	3753.0	1.0939	3431.0	85.67	False
+g05-base	main	1k	935.0	0.2614	3577.4	86.43	False
+g05-base	main	4k	3753.0	1.0945	3429.1	85.67	False
+g06-new	the change as first pushed	1k	935.0	0.2607	3590.8	86.45	False
+g06-new	the change as first pushed	4k	3753.0	1.1025	3404.0	85.65	False
+g07-new	the change as first pushed	1k	935.0	0.2617	3575.8	86.43	False
+g07-new	the change as first pushed	4k	3753.0	1.1025	3404.0	85.65	False
+g08-base	main	1k	935.0	0.2620	3570.7	86.42	False
+g08-base	main	4k	3753.0	1.0957	3425.1	85.66	False
+g09-new	the change as first pushed	1k	935.0	0.2608	3585.4	86.45	False
+g09-new	the change as first pushed	4k	3753.0	1.1038	3399.9	85.65	False
+g10-base	main	1k	935.0	0.2615	3576.1	86.39	False
+g10-base	main	4k	3753.0	1.0897	3444.1	85.62	False
+g11-base	main	1k	935.0	0.2624	3563.0	86.38	False
+g11-base	main	4k	3753.0	1.0934	3432.4	85.65	False
+g12-new	the change as first pushed	1k	935.0	0.2616	3574.1	86.39	False
+g12-new	the change as first pushed	4k	3753.0	1.1025	3404.0	85.64	False
+g13-new	the change as first pushed	1k	935.0	0.2608	3584.6	86.44	False
+g13-new	the change as first pushed	4k	3753.0	1.1023	3404.7	85.63	False
+g14-base	main	1k	935.0	0.2618	3574.7	86.39	False
+g14-base	main	4k	3753.0	1.0902	3442.4	85.62	False
+g15-base	main	1k	935.0	0.2617	3574.5	86.42	False
+g15-base	main	4k	3753.0	1.0970	3421.0	85.67	False
+g16-new	the change as first pushed	1k	935.0	0.2616	3573.9	86.43	False
+g16-new	the change as first pushed	4k	3753.0	1.1031	3402.1	85.66	False
+h01-new	the change with the fix	1k	935.0	0.2603	3591.8	86.45	False
+h01-new	the change with the fix	4k	3753.0	1.0923	3436.0	85.67	False
+h02-base	main	1k	935.0	0.2602	3595.2	86.45	False
+h02-base	main	4k	3753.0	1.0930	3433.7	85.67	False
+h03-base	main	1k	935.0	0.2618	3574.6	86.43	False
+h03-base	main	4k	3753.0	1.0930	3433.8	85.61	False
+h04-new	the change with the fix	1k	935.0	0.2614	3578.0	86.43	False
+h04-new	the change with the fix	4k	3753.0	1.0928	3434.2	85.67	False
+h05-new	the change with the fix	1k	935.0	0.2617	3574.2	86.40	False
+h05-new	the change with the fix	4k	3753.0	1.0942	3429.9	85.67	False
+h06-base	main	1k	935.0	0.2614	3580.8	86.39	False
+h06-base	main	4k	3753.0	1.0924	3435.4	85.67	False
+h07-base	main	1k	935.0	0.2618	3575.8	86.44	False
+h07-base	main	4k	3753.0	1.0951	3427.1	85.66	False
+h08-new	the change with the fix	1k	935.0	0.2618	3571.2	86.42	False
+h08-new	the change with the fix	4k	3753.0	1.0898	3443.6	85.64	False
+h09-base	main	1k	935.0	0.2618	3571.9	86.42	False
+h09-base	main	4k	3753.0	1.0934	3432.4	85.65	False
+h10-new	the change with the fix	1k	935.0	0.2615	3576.0	86.38	False
+h10-new	the change with the fix	4k	3753.0	1.0932	3432.9	85.64	False
+h11-new	the change with the fix	1k	935.0	0.2609	3583.5	86.43	False
+h11-new	the change with the fix	4k	3753.0	1.0972	3420.4	85.66	False
+h12-base	main	1k	935.0	0.2606	3592.4	86.45	False
+h12-base	main	4k	3753.0	1.0946	3428.8	85.66	False
+h13-base	main	1k	935.0	0.2613	3580.9	86.39	False
+h13-base	main	4k	3753.0	1.0886	3447.5	85.62	False
+h14-new	the change with the fix	1k	935.0	0.2607	3586.6	86.44	False
+h14-new	the change with the fix	4k	3753.0	1.0975	3419.4	85.67	False
+h15-new	the change with the fix	1k	935.0	0.2606	3589.4	86.45	False
+h15-new	the change with the fix	4k	3753.0	1.0967	3422.1	85.67	False
+h16-base	main	1k	935.0	0.2606	3590.6	86.46	False
+h16-base	main	4k	3753.0	1.0970	3421.1	85.65	False

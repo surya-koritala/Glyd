@@ -1,0 +1,251 @@
+$ glyd-engine attncheck
+ok   Granite Swash's sliding layers (head 64, 20 query heads over 4, window 32, a sink a query head): a prompt's rows on the tensor cores, the keys in pages, 64000 values, largest difference 3.48e-3 of the largest value (bound 1.0e-2)
+ok   Granite Swash's sliding layers (head 64, 20 query heads over 4, window 32, a sink a query head): a prompt's rows, a warp a head, the keys in pages, 64000 values, largest difference 3.48e-3 of the largest value (bound 1.0e-2)
+ok   Granite Swash's sliding layers (head 64, 20 query heads over 4, window 32, a sink a query head): each row a decode step, the keys in pages, 64000 values, largest difference 3.48e-3 of the largest value (bound 1.0e-2)
+ok   Granite Swash's sliding layers (head 64, 20 query heads over 4, window 32, a sink a query head): the same rows in two calls (the one call's bits), the keys in pages, 64000 values, largest difference 3.48e-3 of the largest value (bound 1.0e-2), 0 not the one call's bits
+ok   Granite Swash's sliding layers (head 64, 20 query heads over 4, window 32, a sink a query head): each row a decode step, each row through its own table, the last a padding row: 0 values not the bits above, 0 of the padding row's not zero
+all of the attention kind's kernels within their bounds
+exit 0
+$ glyd-engine kindcheck
+  KimiDelta    1.95e-2 (bound 3e-2) over 29 comparisons: kimi, kimi-dsa, glm, ling, ling-released, alice
+  Mamba2       5.82e-3 (bound 3e-2) over 12 comparisons: lfm3, lfm3-vl, nemotron-h, nemotron-puzzle
+  Mlp          6.28e-3 (bound 1e-2) over 227 comparisons: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, intern, minicpm, dense, domynedge, granite-swa, granite-moe, granite, granite-speech, granite-docling, granite-vision, unlimited-ocr, unlimited-ocr-2, step5, step5-released, step5-sparse, mellum, lfm3, lfm3-vl, muse-glimmer, flint, cohere2-moe, north, kolibri, apertus, ricursive, beam, nanb
+  Moe          1.64e-2 (bound 2e-2) over 189 comparisons (14 rows past the bound near a tie, not compared): qwen35moe, intern, granite-moe, unlimited-ocr, unlimited-ocr-2, step5, step5-released, step5-sparse, mellum, flint, cohere2-moe, kolibri, beam, inkling, mimo, mimo-released, minimax, minimax-released, ergo, nemotron-h, nemotron-puzzle, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, glm-loop
+  Residual     1.28e-2 (bound 2e-2) over 1029 comparisons: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, intern, minicpm, dense, domynedge, granite-swa, granite-moe, granite, granite-speech, granite-docling, granite-vision, unlimited-ocr, unlimited-ocr-2, step5, step5-released, step5-sparse, mellum, lfm3, lfm3-vl, muse-glimmer, flint, cohere2-moe, north, kolibri, apertus, ricursive, beam, nan
+kindcheck: PASS
+exit 0
+$ GLYD_ENGINE_PAGES=24 glyd-engine keepcheck gemma4 --kv-host
+TMP: a random Gemma 4, 57 tensors, 31 MB
+gemma4 at penguin: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 0; a prompt of 64, others of 336; experts computed on the host: false
+  /stats kv_host after the second turn: {"state":"on","limit_bytes":1073741824,"held_bytes":4458216,"blocks":34,"stored":34,"returned":5,"evicted":0,"refused":0,"declined":0,"owed":1,"waited":26,"out_bytes_per_s":180864858,"back_bytes_per_s":2499021277}
+PASS the first conversation's blocks left the GPU for the others' (27 blocks stored on the host) and its second turn found 80 of its 96 prompt tokens (it should 80), 5 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 80 of 83): the first token for token, the second token for token
+keepcheck gemma4 --kv-host: PASS
+exit 0
+$ GLYD_ENGINE_PAGES=24 glyd-engine keepcheck qwen35 --kv-host
+TMP: a random Qwen3.5-family, 55 tensors, 174 MB
+qwen35 at penguin: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 32; a prompt of 64, others of 336; experts computed on the host: false
+  /stats kv_host after the second turn: {"state":"on","limit_bytes":1073741824,"held_bytes":53249680,"blocks":35,"stored":35,"returned":4,"evicted":0,"refused":0,"declined":0,"owed":0,"waited":2,"out_bytes_per_s":2060306314,"back_bytes_per_s":554540396}
+PASS the first conversation's blocks left the GPU for the others' (28 blocks stored on the host) and its second turn found 64 of its 96 prompt tokens (it should 64), 4 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 64 of 83): the first token for token, the second token for token
+keepcheck qwen35 --kv-host: PASS
+exit 0
+$ GLYD_ENGINE_PAGES=24 glyd-engine keepcheck dense --kv-host
+TMP: a random plain dense model, 47 tensors, 143 MB
+dense at penguin: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 0; a prompt of 64, others of 336; experts computed on the host: false
+  /stats kv_host after the second turn: {"state":"on","limit_bytes":1073741824,"held_bytes":7865760,"blocks":30,"stored":30,"returned":5,"evicted":0,"refused":0,"declined":0,"owed":1,"waited":21,"out_bytes_per_s":330529302,"back_bytes_per_s":2476802962}
+PASS the first conversation's blocks left the GPU for the others' (24 blocks stored on the host) and its second turn found 80 of its 96 prompt tokens (it should 80), 5 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 80 of 83): the first token for token, the second token for token
+keepcheck dense --kv-host: PASS
+exit 0
+$ GLYD_ENGINE_PAGES=24 glyd-engine keepcheck kimi --kv-host
+TMP: a random Kimi-K3 model, 884 tensors, 21 MB
+kimi at penguin: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 32; a prompt of 64, others of 336; experts computed on the host: false
+  /stats kv_host after the second turn: {"state":"on","limit_bytes":1073741824,"held_bytes":13457040,"blocks":35,"stored":35,"returned":4,"evicted":0,"refused":0,"declined":0,"owed":0,"waited":2,"out_bytes_per_s":515389152,"back_bytes_per_s":444269696}
+PASS the first conversation's blocks left the GPU for the others' (28 blocks stored on the host) and its second turn found 64 of its 96 prompt tokens (it should 64), 4 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 64 of 83): the first token for token, the second token for token
+keepcheck kimi --kv-host: PASS
+exit 0
+$ GLYD_ENGINE_PAGES=24 glyd-engine keepcheck gemma4 --kv-host --kv12
+TMP: a random Gemma 4, 57 tensors, 31 MB
+gemma4 at penguin, keys and values in 12-bit pages: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 0; a prompt of 64, others of 336; experts computed on the host: false
+  /stats kv_host after the second turn: {"state":"on","limit_bytes":1073741824,"held_bytes":3936520,"blocks":34,"stored":34,"returned":5,"evicted":0,"refused":0,"declined":0,"owed":0,"waited":0,"out_bytes_per_s":2207545826,"back_bytes_per_s":1943480464}
+PASS the first conversation's blocks left the GPU for the others' (27 blocks stored on the host) and its second turn found 80 of its 96 prompt tokens (it should 80), 5 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 80 of 83): the first token for token, the second token for token
+keepcheck gemma4 --kv-host: PASS
+exit 0
+$ GLYD_ENGINE_PAGES=24 glyd-engine keepcheck qwen35 --kv-host --kv12
+TMP: a random Qwen3.5-family, 55 tensors, 174 MB
+qwen35 at penguin, keys and values in 12-bit pages: a chunk 64, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 32; a prompt of 64, others of 336; experts computed on the host: false
+  /stats kv_host after the second turn: {"state":"on","limit_bytes":1073741824,"held_bytes":43201560,"blocks":30,"stored":30,"returned":4,"evicted":0,"refused":0,"declined":0,"owed":0,"waited":0,"out_bytes_per_s":6366869657,"back_bytes_per_s":260593831}
+PASS the first conversation's blocks left the GPU for the others' (24 blocks stored on the host) and its second turn found 64 of its 96 prompt tokens (it should 64), 4 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 64 of 83): the first token for token, the second token for token
+keepcheck qwen35 --kv-host: PASS
+exit 0
+ALL PASSED
+$ glyd-engine logitscheck --fixtures glyd-engine/tests/logits
+       row 4: KL 3.867e-3 is past the bound 2.500e-4
+       mean KL 7.383e-4 is past the bound 1.000e-4
+       the best token agrees at 6 of 8 positions with a clear lead, 7 are needed
+       the experts on the GPU at the lossless level: 5 blocks, 0 of 11796480 words not the checkpoint's
+81 comparisons in 186.2 s against glyd-engine/tests/logits: 77 held to a reference, 4 pinned, 0 not held; held to a reference, no pin of this kernel set: gemma4
+every comparison made is kept: a reference's bound, or a pin's bits unchanged (a pin does not show the logits are right)
+exit 0
+$ glyd-engine usercheck gemma4 --users 4 --level penguin
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+decode steps of several rows replayed from a CUDA graph: 22, run eager: 0 (graphs up to 4 rows; replays by the graph's rows 2:2 4:20), graphs captured in a request's step: 0; decode steps of one row replayed from their sequence's graph: 94 of 94
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+gemma4: PASS
+exit 0
+$ glyd-engine usercheck qwen35 --users 4 --level penguin
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+decode steps of several rows replayed from a CUDA graph: 22, run eager: 0 (graphs up to 4 rows; replays by the graph's rows 2:2 4:20), graphs captured in a request's step: 0; decode steps of one row replayed from their sequence's graph: 94 of 94
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+qwen35: PASS
+exit 0
+$ glyd-engine usercheck qwen35-wide --users 4 --level penguin
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+decode steps of several rows replayed from a CUDA graph: 22, run eager: 0 (graphs up to 4 rows; replays by the graph's rows 2:2 4:20), graphs captured in a request's step: 0; decode steps of one row replayed from their sequence's graph: 94 of 94
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+qwen35-wide: PASS
+exit 0
+$ glyd-engine usercheck dense --users 4 --level penguin
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+decode steps of several rows replayed from a CUDA graph: 22, run eager: 0 (graphs up to 4 rows; replays by the graph's rows 2:2 4:20), graphs captured in a request's step: 0; decode steps of one row replayed from their sequence's graph: 94 of 94
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+dense: PASS
+exit 0
+$ glyd-engine usercheck muse --users 4 --level penguin
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+decode steps of several rows replayed from a CUDA graph: 22, run eager: 0 (graphs up to 4 rows; replays by the graph's rows 2:2 4:20), graphs captured in a request's step: 0; decode steps of one row replayed from their sequence's graph: 94 of 94
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+muse: PASS
+exit 0
+$ glyd-engine usercheck kimi --users 4 --level penguin
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+decode steps of several rows replayed from a CUDA graph: 22, run eager: 0 (graphs up to 4 rows; replays by the graph's rows 2:2 4:20), graphs captured in a request's step: 0; decode steps of one row replayed from their sequence's graph: 94 of 94
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+kimi: PASS
+exit 0
+$ glyd-engine usercheck glm --users 4 --level penguin
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+decode steps of several rows replayed from a CUDA graph: 22, run eager: 0 (graphs up to 4 rows; replays by the graph's rows 2:2 4:20), graphs captured in a request's step: 0; decode steps of one row replayed from their sequence's graph: 94 of 94
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm: PASS
+exit 0
+$ glyd-engine usercheck glm-dsa --users 4 --level penguin
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+decode steps of several rows replayed from a CUDA graph: 22, run eager: 0 (graphs up to 4 rows; replays by the graph's rows 2:2 4:20), graphs captured in a request's step: 0; decode steps of one row replayed from their sequence's graph: 94 of 94
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm-dsa: PASS
+exit 0
+$ glyd-engine usercheck glm-dsa-f8 --users 4 --level penguin
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+decode steps of several rows replayed from a CUDA graph: 22, run eager: 0 (graphs up to 4 rows; replays by the graph's rows 2:2 4:20), graphs captured in a request's step: 0; decode steps of one row replayed from their sequence's graph: 94 of 94
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+glm-dsa-f8: PASS
+exit 0
+$ glyd-engine roundcheck dense --exact --users 64 --chunk 512 --ctx 2048
+SKIP prompts of [150, 7, 300, 40, 1, 100] in one pass: 6 of them fit, and a pass holds 512 rows
+PASS the prompt asked again: its last 1 tokens run from the kept prompt, and 4 steps, against the first time: 0 of 20480 logits differ (5 rows)
+PASS a prompt of 200 gone on with to 600, and 4 steps, against the prompt whole: 0 of 20480 logits differ (5 rows)
+PASS a prompt of 583 gone on with to 600, and 4 steps, against the prompt whole: 0 of 20480 logits differ (5 rows)
+PASS a next turn of 625 going on from the first turn's kept prompt of 600, and 4 steps, against the conversation read whole: 0 of 20480 logits differ (5 rows)
+roundcheck dense --exact: PASS
+exit 0
+$ glyd-engine usercheck dense --exact --users 4
+     drawn at 0.8 with a seed: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+PASS drawn at 0.8 with a seed, at once a second time: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 208 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, one at a time a third time: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 214 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, a next turn going on from the first, one conversation at a time, against the conversation whole: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 216 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, the next turns of 4 conversations at once, against each whole: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 216 prompt tokens found in the cache
+usercheck dense --exact: PASS
+exit 0
+$ glyd-engine usercheck dense --exact --users 20 --tokens 12
+     drawn at 0.8 with a seed: 233 decode steps of several rows, 174 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+PASS drawn at 0.8 with a seed, at once a second time: 20 of 20 replies the reference's tokens, 0 logits differ in 240 rows; 1984 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, one at a time a third time: 20 of 20 replies the reference's tokens, 0 logits differ in 240 rows; 2062 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, a next turn going on from the first, one conversation at a time, against the conversation whole: 20 of 20 replies the reference's tokens, 0 logits differ in 240 rows; 2092 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, the next turns of 20 conversations at once, against each whole: 20 of 20 replies the reference's tokens, 0 logits differ in 240 rows; 2092 prompt tokens found in the cache
+usercheck dense --exact: PASS
+exit 0
+$ GLYD_ENGINE_PAGES=24 glyd-engine usercheck dense --exact --users 8
+     drawn at 0.8 with a seed: 206 decode steps of several rows, 44 steps of rows that decode and a prompt's chunk, 3 sequences sent back
+PASS drawn at 0.8 with a seed, at once a second time: 8 of 8 replies the reference's tokens, 0 logits differ in 192 rows; 0 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, one at a time a third time: 8 of 8 replies the reference's tokens, 0 logits differ in 192 rows; 0 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, a next turn going on from the first, one conversation at a time, against the conversation whole: 8 of 8 replies the reference's tokens, 0 logits differ in 192 rows; 554 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, the next turns of 8 conversations at once, against each whole: 8 of 8 replies the reference's tokens, 0 logits differ in 192 rows; 0 prompt tokens found in the cache
+usercheck dense --exact: PASS
+exit 0
+$ glyd-engine roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level kestrel
+SKIP prompts of [150, 7, 300, 40, 1, 100] in one pass: 6 of them fit, and a pass holds 512 rows
+PASS the prompt asked again: its last 1 tokens run from the kept prompt, and 4 steps, against the first time: 0 of 20480 logits differ (5 rows)
+PASS a prompt of 200 gone on with to 600, and 4 steps, against the prompt whole: 0 of 20480 logits differ (5 rows)
+PASS a prompt of 583 gone on with to 600, and 4 steps, against the prompt whole: 0 of 20480 logits differ (5 rows)
+PASS a next turn of 625 going on from the first turn's kept prompt of 600, and 4 steps, against the conversation read whole: 0 of 20480 logits differ (5 rows)
+roundcheck dense --exact: PASS
+exit 0
+$ glyd-engine usercheck dense --exact --users 4 --level kestrel
+     drawn at 0.8 with a seed: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+PASS drawn at 0.8 with a seed, at once a second time: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 208 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, one at a time a third time: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 214 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, a next turn going on from the first, one conversation at a time, against the conversation whole: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 216 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, the next turns of 4 conversations at once, against each whole: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 216 prompt tokens found in the cache
+usercheck dense --exact: PASS
+exit 0
+$ glyd-engine roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level linnet
+SKIP prompts of [150, 7, 300, 40, 1, 100] in one pass: 6 of them fit, and a pass holds 512 rows
+PASS the prompt asked again: its last 1 tokens run from the kept prompt, and 4 steps, against the first time: 0 of 20480 logits differ (5 rows)
+PASS a prompt of 200 gone on with to 600, and 4 steps, against the prompt whole: 0 of 20480 logits differ (5 rows)
+PASS a prompt of 583 gone on with to 600, and 4 steps, against the prompt whole: 0 of 20480 logits differ (5 rows)
+PASS a next turn of 625 going on from the first turn's kept prompt of 600, and 4 steps, against the conversation read whole: 0 of 20480 logits differ (5 rows)
+roundcheck dense --exact: PASS
+exit 0
+$ glyd-engine usercheck dense --exact --users 4 --level linnet
+     drawn at 0.8 with a seed: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+PASS drawn at 0.8 with a seed, at once a second time: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 208 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, one at a time a third time: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 214 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, a next turn going on from the first, one conversation at a time, against the conversation whole: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 216 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, the next turns of 4 conversations at once, against each whole: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 216 prompt tokens found in the cache
+usercheck dense --exact: PASS
+exit 0
+$ glyd-engine roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level wren
+SKIP prompts of [150, 7, 300, 40, 1, 100] in one pass: 6 of them fit, and a pass holds 512 rows
+PASS the prompt asked again: its last 1 tokens run from the kept prompt, and 4 steps, against the first time: 0 of 20480 logits differ (5 rows)
+PASS a prompt of 200 gone on with to 600, and 4 steps, against the prompt whole: 0 of 20480 logits differ (5 rows)
+PASS a prompt of 583 gone on with to 600, and 4 steps, against the prompt whole: 0 of 20480 logits differ (5 rows)
+PASS a next turn of 625 going on from the first turn's kept prompt of 600, and 4 steps, against the conversation read whole: 0 of 20480 logits differ (5 rows)
+roundcheck dense --exact: PASS
+exit 0
+$ glyd-engine usercheck dense --exact --users 4 --level wren
+     drawn at 0.8 with a seed: 97 decode steps of several rows, 22 steps of rows that decode and a prompt's chunk, 0 sequences sent back
+PASS drawn at 0.8 with a seed, at once a second time: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 208 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, one at a time a third time: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 214 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, a next turn going on from the first, one conversation at a time, against the conversation whole: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 216 prompt tokens found in the cache
+PASS drawn at 0.8 with a seed, the next turns of 4 conversations at once, against each whole: 4 of 4 replies the reference's tokens, 0 logits differ in 96 rows; 216 prompt tokens found in the cache
+usercheck dense --exact: PASS
+exit 0
+$ glyd-engine usercheck muse --exact --refuse
+TMP: a random Muse Spark, 75 tensors, 153 MB
+muse at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 17 of its 17 matrices and the step product in 0
+PASS muse at penguin is refused with exact replies, in words: exact replies (--exact-replies) are not held for this model: it has experts, whose products group a pass's rows by expert. Without the flag it is served as before; GLYD_ENGINE_BATCH_PREFILL=0 holds every reply to the reply alone another way, with prompts one a pass and nothing kept (docs/serve-api.md)
+exit 0
+$ glyd-engine usercheck qwen35 --exact --refuse
+TMP: a random Qwen3.5-family, 55 tensors, 174 MB
+qwen35 at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 16 of its 16 matrices and the step product in 0
+PASS qwen35 at penguin is refused with exact replies, in words: exact replies (--exact-replies) are not held for this model: it has recurrent layers. Without the flag it is served as before; GLYD_ENGINE_BATCH_PREFILL=0 holds every reply to the reply alone another way, with prompts one a pass and nothing kept (docs/serve-api.md)
+exit 0
+$ glyd-engine usercheck gemma4 --exact --refuse
+TMP: a random Gemma 4, 57 tensors, 31 MB
+gemma4 at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 16 of its 16 matrices and the step product in 0
+PASS gemma4 at penguin is refused with exact replies, in words: exact replies (--exact-replies) are not held for this model: one of its layers' operations is not among those held to the bit (Attn). Without the flag it is served as before; GLYD_ENGINE_BATCH_PREFILL=0 holds every reply to the reply alone another way, with prompts one a pass and nothing kept (docs/serve-api.md)
+exit 0
+$ glyd-engine usercheck kimi --exact --refuse
+TMP: a random Kimi-K3 model, 884 tensors, 21 MB
+kimi at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 27 of its 27 matrices and the step product in 0
+PASS kimi at penguin is refused with exact replies, in words: exact replies (--exact-replies) are not held for this model: it has experts, whose products group a pass's rows by expert. Without the flag it is served as before; GLYD_ENGINE_BATCH_PREFILL=0 holds every reply to the reply alone another way, with prompts one a pass and nothing kept (docs/serve-api.md)
+exit 0
+$ glyd-engine usercheck glm --exact --refuse
+TMP: a random GLM-5.3-Flash of the toy's shape, 459 tensors, 35 MB
+glm at penguin: layout mma, exact replies; a prompt's rows take the prompt kernel's tile in 51 of its 51 matrices and the step product in 0
+PASS glm at penguin is refused with exact replies, in words: exact replies (--exact-replies) are not held for this model: it has experts, whose products group a pass's rows by expert. Without the flag it is served as before; GLYD_ENGINE_BATCH_PREFILL=0 holds every reply to the reply alone another way, with prompts one a pass and nothing kept (docs/serve-api.md)
+exit 0
+ALL PASSED

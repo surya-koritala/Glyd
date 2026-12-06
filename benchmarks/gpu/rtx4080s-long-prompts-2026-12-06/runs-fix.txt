@@ -1,0 +1,192 @@
+== granite-penguin-base-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 1.37 1.63 1.44 2026-12-06T10:07:30Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.3 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14441 MiB
+before the requests: containers [speedtab-serve ] gpu 14441 MiB, 3 % load 1.26 1.60 1.43 2026-12-06T10:07:33Z cpu busy 0% gpu processes [glyd-engine.base, 14128 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 14441 MiB, 99 % load 1.19 1.56 1.42 2026-12-06T10:07:51Z cpu busy 0% gpu processes [glyd-engine.base, 14128 MiB;]
+gpu, the most seen during the requests: 14441 MiB
+after the stop: containers [] gpu 305 MiB, 18 % load 1.19 1.56 1.42 2026-12-06T10:07:53Z cpu busy 0% gpu processes []
+== end
+== granite-penguin-base-u1 glyd ibm-granite/granite-4.2-3b:penguin users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 1.67 1.62 1.41 2026-12-06T10:06:08Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 7.1, to the end of a first request of one token 7.2 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 6351 MiB
+before the requests: containers [speedtab-serve ] gpu 6351 MiB, 100 % load 2.75 1.86 1.49 2026-12-06T10:06:16Z cpu busy 0% gpu processes [glyd-engine.base, 6038 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 6351 MiB, 100 % load 2.16 1.79 1.48 2026-12-06T10:06:45Z cpu busy 0% gpu processes [glyd-engine.base, 6038 MiB;]
+gpu, the most seen during the requests: 6351 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 1.98 1.76 1.47 2026-12-06T10:06:47Z cpu busy 0% gpu processes []
+== end
+== granite-penguin-new-u16 glyd ibm-granite/granite-4.2-3b:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 1.17 1.55 1.42 2026-12-06T10:07:57Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 2.2, to the end of a first request of one token 2.3 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 14441 MiB
+before the requests: containers [speedtab-serve ] gpu 14441 MiB, 89 % load 1.16 1.54 1.41 2026-12-06T10:08:01Z cpu busy 0% gpu processes [glyd-engine.new, 14128 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 14441 MiB, 100 % load 1.20 1.53 1.41 2026-12-06T10:08:19Z cpu busy 0% gpu processes [glyd-engine.new, 14128 MiB;]
+gpu, the most seen during the requests: 14441 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 1.20 1.53 1.41 2026-12-06T10:08:20Z cpu busy 0% gpu processes []
+== end
+== granite-penguin-new-u1 glyd ibm-granite/granite-4.2-3b:penguin users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 1.90 1.74 1.46 2026-12-06T10:06:52Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 2.1, to the end of a first request of one token 2.3 (http 200)
+served as: ibm-granite/granite-4.2-3b:penguin
+gpu with the model loaded: 6351 MiB
+before the requests: containers [speedtab-serve ] gpu 6351 MiB, 95 % load 1.90 1.74 1.46 2026-12-06T10:06:55Z cpu busy 0% gpu processes [glyd-engine.new, 6038 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 6351 MiB, 100 % load 1.49 1.66 1.44 2026-12-06T10:07:23Z cpu busy 0% gpu processes [glyd-engine.new, 6038 MiB;]
+gpu, the most seen during the requests: 6351 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 1.49 1.66 1.44 2026-12-06T10:07:25Z cpu busy 0% gpu processes []
+== end
+== mellum-kestrel-base-u16 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 1.81 1.53 1.36 2026-12-06T10:05:00Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 5.9, to the end of a first request of one token 5.9 (http 200)
+served as: JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+gpu with the model loaded: 14437 MiB
+before the requests: containers [speedtab-serve ] gpu 14437 MiB, 5 % load 2.95 1.77 1.44 2026-12-06T10:05:07Z cpu busy 0% gpu processes [glyd-engine.base, 14124 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 14437 MiB, 100 % load 2.33 1.70 1.43 2026-12-06T10:05:28Z cpu busy 0% gpu processes [glyd-engine.base, 14124 MiB;]
+gpu, the most seen during the requests: 14437 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 2.33 1.70 1.43 2026-12-06T10:05:29Z cpu busy 0% gpu processes []
+== end
+== mellum-kestrel-base-u1 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 0.71 0.94 1.16 2026-12-06T10:03:30Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 31.3, to the end of a first request of one token 31.5 (http 200)
+served as: JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+gpu with the model loaded: 10759 MiB
+before the requests: containers [speedtab-serve ] gpu 10759 MiB, 93 % load 3.62 1.69 1.40 2026-12-06T10:04:03Z cpu busy 0% gpu processes [glyd-engine.base, 10446 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 10759 MiB, 98 % load 2.87 1.65 1.39 2026-12-06T10:04:22Z cpu busy 1% gpu processes [glyd-engine.base, 10446 MiB;]
+gpu, the most seen during the requests: 10759 MiB
+after the stop: containers [] gpu 305 MiB, 51 % load 2.87 1.65 1.39 2026-12-06T10:04:23Z cpu busy 0% gpu processes []
+== end
+== mellum-kestrel-new-u16 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 2.14 1.68 1.42 2026-12-06T10:05:34Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 5.9, to the end of a first request of one token 5.9 (http 200)
+served as: JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+gpu with the model loaded: 14437 MiB
+before the requests: containers [speedtab-serve ] gpu 14437 MiB, 91 % load 2.04 1.67 1.42 2026-12-06T10:05:41Z cpu busy 0% gpu processes [glyd-engine.new, 14124 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 14437 MiB, 100 % load 1.82 1.64 1.42 2026-12-06T10:06:02Z cpu busy 0% gpu processes [glyd-engine.new, 14124 MiB;]
+gpu, the most seen during the requests: 14437 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 1.82 1.64 1.42 2026-12-06T10:06:03Z cpu busy 0% gpu processes []
+== end
+== mellum-kestrel-new-u1 glyd JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 2.64 1.62 1.39 2026-12-06T10:04:28Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 6.0, to the end of a first request of one token 6.2 (http 200)
+served as: JetBrains/Mellum2.1-12B-A2.5B-Instruct:kestrel
+gpu with the model loaded: 10759 MiB
+before the requests: containers [speedtab-serve ] gpu 10759 MiB, 100 % load 2.46 1.61 1.39 2026-12-06T10:04:36Z cpu busy 0% gpu processes [glyd-engine.new, 10446 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 10759 MiB, 100 % load 2.14 1.58 1.38 2026-12-06T10:04:54Z cpu busy 0% gpu processes [glyd-engine.new, 10446 MiB;]
+gpu, the most seen during the requests: 10759 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 1.97 1.56 1.37 2026-12-06T10:04:56Z cpu busy 0% gpu processes []
+== end
+== swash-kestrel-base-u16 glyd ibm-granite/granite-swash-3b-a600m:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 0.98 1.00 1.19 2026-12-06T10:02:52Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 2.1, to the end of a first request of one token 2.2 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:kestrel
+gpu with the model loaded: 5061 MiB
+before the requests: containers [speedtab-serve ] gpu 5061 MiB, 0 % load 0.98 1.00 1.18 2026-12-06T10:02:55Z cpu busy 0% gpu processes [glyd-engine.base, 4748 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 5061 MiB, 99 % load 1.06 1.02 1.19 2026-12-06T10:03:05Z cpu busy 0% gpu processes [glyd-engine.base, 4748 MiB;]
+gpu, the most seen during the requests: 5061 MiB
+after the stop: containers [] gpu 305 MiB, 2 % load 0.98 1.00 1.18 2026-12-06T10:03:06Z cpu busy 0% gpu processes []
+== end
+== swash-kestrel-base-u1 glyd ibm-granite/granite-swash-3b-a600m:kestrel users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 0.97 1.02 1.20 2026-12-06T10:02:00Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 9.1, to the end of a first request of one token 9.2 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:kestrel
+gpu with the model loaded: 3363 MiB
+before the requests: containers [speedtab-serve ] gpu 3363 MiB, 10 % load 0.90 1.00 1.20 2026-12-06T10:02:10Z cpu busy 0% gpu processes [glyd-engine.base, 3050 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 3363 MiB, 98 % load 0.93 1.00 1.19 2026-12-06T10:02:23Z cpu busy 0% gpu processes [glyd-engine.base, 3050 MiB;]
+gpu, the most seen during the requests: 3363 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 0.93 1.00 1.19 2026-12-06T10:02:24Z cpu busy 0% gpu processes []
+== end
+== swash-kestrel-new-u16 glyd ibm-granite/granite-swash-3b-a600m:kestrel users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 0.90 0.99 1.18 2026-12-06T10:03:12Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 2.1, to the end of a first request of one token 2.2 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:kestrel
+gpu with the model loaded: 5061 MiB
+before the requests: containers [speedtab-serve ] gpu 5061 MiB, 0 % load 0.90 0.99 1.18 2026-12-06T10:03:15Z cpu busy 0% gpu processes [glyd-engine.new, 4748 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 5061 MiB, 99 % load 0.84 0.97 1.17 2026-12-06T10:03:24Z cpu busy 0% gpu processes [glyd-engine.new, 4748 MiB;]
+gpu, the most seen during the requests: 5061 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 0.77 0.95 1.16 2026-12-06T10:03:25Z cpu busy 0% gpu processes []
+== end
+== swash-kestrel-new-u1 glyd ibm-granite/granite-swash-3b-a600m:kestrel users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 0.87 0.99 1.18 2026-12-06T10:02:30Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 2.0, to the end of a first request of one token 2.1 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:kestrel
+gpu with the model loaded: 3363 MiB
+before the requests: containers [speedtab-serve ] gpu 3363 MiB, 9 % load 0.87 0.99 1.18 2026-12-06T10:02:33Z cpu busy 0% gpu processes [glyd-engine.new, 3050 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 3363 MiB, 99 % load 0.97 1.00 1.19 2026-12-06T10:02:45Z cpu busy 0% gpu processes [glyd-engine.new, 3050 MiB;]
+gpu, the most seen during the requests: 3363 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 0.89 0.99 1.18 2026-12-06T10:02:46Z cpu busy 0% gpu processes []
+== end
+== swash-penguin-base-u16 glyd ibm-granite/granite-swash-3b-a600m:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 0.84 1.01 1.22 2026-12-06T10:00:42Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 18.5, to the end of a first request of one token 18.5 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 6569 MiB
+before the requests: containers [speedtab-serve ] gpu 6569 MiB, 15 % load 1.02 1.04 1.23 2026-12-06T10:01:02Z cpu busy 0% gpu processes [glyd-engine.base, 6256 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 6569 MiB, 99 % load 1.02 1.04 1.22 2026-12-06T10:01:14Z cpu busy 0% gpu processes [glyd-engine.base, 6256 MiB;]
+gpu, the most seen during the requests: 6569 MiB
+after the stop: containers [] gpu 305 MiB, 38 % load 0.94 1.02 1.22 2026-12-06T10:01:15Z cpu busy 0% gpu processes []
+== end
+== swash-penguin-base-u1 glyd ibm-granite/granite-swash-3b-a600m:penguin users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 0.88 1.08 1.26 2026-12-06T09:59:20Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 19.6, to the end of a first request of one token 19.6 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 4871 MiB
+before the requests: containers [speedtab-serve ] gpu 4871 MiB, 16 % load 0.87 1.05 1.25 2026-12-06T09:59:40Z cpu busy 0% gpu processes [glyd-engine.base, 4558 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 4871 MiB, 81 % load 0.89 1.05 1.24 2026-12-06T09:59:55Z cpu busy 0% gpu processes [glyd-engine.base, 4558 MiB;]
+gpu, the most seen during the requests: 4871 MiB
+after the stop: containers [] gpu 305 MiB, 20 % load 0.82 1.04 1.24 2026-12-06T09:59:56Z cpu busy 0% gpu processes []
+== end
+== swash-penguin-new-u16 glyd ibm-granite/granite-swash-3b-a600m:penguin users=16 mode=bench --users 16 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 0.86 1.01 1.21 2026-12-06T10:01:21Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 18.2, to the end of a first request of one token 18.2 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 6569 MiB
+before the requests: containers [speedtab-serve ] gpu 6569 MiB, 3 % load 1.04 1.04 1.22 2026-12-06T10:01:40Z cpu busy 0% gpu processes [glyd-engine.new, 6256 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 6569 MiB, 80 % load 0.96 1.02 1.21 2026-12-06T10:01:52Z cpu busy 0% gpu processes [glyd-engine.new, 6256 MiB;]
+gpu, the most seen during the requests: 6569 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 0.96 1.02 1.21 2026-12-06T10:01:54Z cpu busy 0% gpu processes []
+== end
+== swash-penguin-new-u1 glyd ibm-granite/granite-swash-3b-a600m:penguin users=1 mode=bench --users 1 --ctx 8192 --no-draft
+before the start: containers [] gpu 305 MiB, 0 % load 0.75 1.02 1.23 2026-12-06T10:00:03Z cpu busy 0% gpu processes []
+
+seconds from the start of the container: to the first answer of /v1/models 18.1, to the end of a first request of one token 18.2 (http 200)
+served as: ibm-granite/granite-swash-3b-a600m:penguin
+gpu with the model loaded: 4871 MiB
+before the requests: containers [speedtab-serve ] gpu 4871 MiB, 28 % load 0.89 1.03 1.23 2026-12-06T10:00:22Z cpu busy 0% gpu processes [glyd-engine.new, 4558 MiB;]
+client rc=0
+after the requests: containers [speedtab-serve ] gpu 4871 MiB, 99 % load 0.92 1.03 1.23 2026-12-06T10:00:35Z cpu busy 0% gpu processes [glyd-engine.new, 4558 MiB;]
+gpu, the most seen during the requests: 4871 MiB
+after the stop: containers [] gpu 305 MiB, 0 % load 0.92 1.03 1.23 2026-12-06T10:00:37Z cpu busy 0% gpu processes []
+== end
