@@ -170,7 +170,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET`, `DELETE /v1/responses/ID` | yes | a kept response as it was answered, or let go (`{"id", "object": "response", "deleted": true}`); 404 where it is not kept for the request's key (see /v1/responses) |
 | `GET /v1/responses/ID/input_items` | yes | its own input items, OpenAI's list (`limit`, `order`, `after`) |
 | `POST /v1/responses/ID/cancel` | yes | 400 `Cannot cancel a synchronous response.` for a kept one (vLLM's answer: none runs in the background here); a running one is cancelled at `/v1/glyd/requests/ID/cancel` |
-| `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/embed`, `/api/push`, `/api/create` and `/api/copy` answer 501 (`glyd service` takes the last two, with the account's secret) |
+| `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/create` and `/api/copy` make a variant over the model served, with the account's secret (below); `/api/embed` and `/api/push` answer 501 |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
 | `POST /v1/glyd/tokenize`, `/tokenize` | yes | a request's prompt counted and, where asked for, its token ids listed, nothing run (see Counting a prompt) |
 | `POST /apply-template` | yes | a chat's rendered prompt with its ids: the same answer, for a body with `messages` |
@@ -325,8 +325,11 @@ model's own). 0, or none, is the server's context; below 4 is 4, as Ollama holds
 Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`. `glyd service` pulls a model with its progress and deletes one through `/api/pull` and `/api/delete`
 (with the account's secret, and a pull where the operator turned pulls on), and loads one and follows every change of state over `/v1/glyd/load` and
 `/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. A variant (a name over a model with a system prompt, sampling defaults and a
-template: the service's page, Variants) is made with `glyd create` or `glyd cp`, or through `glyd service`'s `/api/create` and `/api/copy` with the account's secret;
-`glyd serve`, which has no such secret, writes nothing in the store, and answers `/api/create` and `/api/copy` with 501 and where to make one. `glyd serve NAME` of a
+template: the service's page, Variants) is made with `glyd create` or `glyd cp`, or over HTTP with `POST /api/create` and `POST /api/copy`. Those two
+write the model store, so `glyd serve` holds them as `glyd service` does: the request comes from this computer's own address and carries the account's secret
+in `X-Glyd-Auth` (the service's page, Managing the models over HTTP), which the API key does not stand in for; without it the answer is 403. `glyd serve` keeps a variant
+over the one model it runs (`from`, or `source`, names that model or a variant over it; another model's is 404 with what makes it) and goes on serving what it
+was started with: `glyd serve NAME` or the service runs the variant. `glyd serve NAME` of a
 variant serves its base with its settings, its defaults written into each request that does not set them, and `/api/show` says its Modelfile.
 
 ## Tool calls and thinking by family
