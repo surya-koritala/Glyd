@@ -78,7 +78,7 @@ __device__ __forceinline__ float at_rs(float ss, int d, float eps, int round) { 
 
 // A score in log2 units: the scaled dot product, soft-capped (cap tanh(s / cap)) where the kind is; with `sbf16` (transformers' eager bf16) the dot product,
 // its scale and its cap each rounded to bf16.
-// (The prompt kernel attn_pf_t and the GPU library's kernels have no sink: an attention with sinks takes attn_rows_t and the parts kernel with attn_merge.)
+// (A sink: attn_rows_t, the parts kernel with attn_merge, and the prompt kernel attn_pf_t add it to a row's sum, `at_sink`. The GPU library's kernels have none.)
 __device__ __forceinline__ float at_score(const AttnArgs& a, float s) {
     if (a.sbf16) {
         s = b2f(f2b(b2f(f2b(s)) * a.scale));
@@ -611,6 +611,11 @@ __device__ __forceinline__ void attn_pf_t(const AttnArgs& a) {
                 mma16816(acc[2 * np + 1], p4, b[2], b[3]);
             }
         }
+    }
+    // (a sink's share of each row's sum, as attn_rows_t adds it: nothing where the attention has none, and the sums are then the bits they were)
+    if (a.sink) {
+        if (ia) sa += at_sink(a, ta, ha, ma);
+        if (ib) sb += at_sink(a, tb, hb, mb);
     }
 #pragma unroll
     for (int j = 0; j < D / 8; j++) {

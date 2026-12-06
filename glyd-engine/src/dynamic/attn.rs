@@ -8,7 +8,8 @@
 //! bits. A decode row likewise (`LibDecode`): over 12-bit pages `kv_decode_from`, over a bf16 cache `glyd_gpu_kv_decode_bf16`, one kernel, plan and merge, where
 //! the shape is the pages' (heads of 128 to 512, up to 8 query heads a kv head or one kv head, no soft-cap); others (heads of 64, or more than 8 query heads over several kv heads) the
 //! engine's parts kernel. An attention with sinks, heads of 192, or values narrower than its queries and keys (`AttnOp::warp_only`) takes the kind's warp kernel
-//! for a prompt chunk and the parts kernel for a decode row, and its ring stays bf16.
+//! for a prompt chunk and the parts kernel for a decode row, and its ring stays bf16; but a prompt chunk of an attention whose only such part is its sinks,
+//! with heads of 64 or 128, takes the prompt kernel, which adds the sink to a row's sum as the warp kernel does (`KernAttn::prompt`).
 //!
 //! One arithmetic for every family: the preparation, the decode and the gate are the kind's own kernels, a prompt chunk's sums the library's kernel, and
 //! Muse Spark's decode the parts kernel.
@@ -182,7 +183,8 @@ pub struct AttnOp {
     /// any attention's: a sparse attention (`Attn::indexer`). Heads of 256, the gate in the query.
     pub picked: bool,
     /// The kind's sinks (`kinds::Attn::sinks`): the small tensor of a logit a query head that joins every row's softmax and attends to nothing. Such an attention
-    /// runs on the kind's warp kernels and the parts kernel with its merge, which add the sink to a row's sum: not on the prompt kernel nor the GPU library's.
+    /// runs on the kernels that add the sink to a row's sum: the kind's warp kernels, the parts kernel with its merge, and for a prompt chunk of heads of 64 or
+    /// 128 the prompt kernel; not on the GPU library's.
     pub sinks: Option<usize>,
     /// The values' factor (`kinds::Attn::v_scale`; 1: none): the preparation multiplies each value by it as it writes the cache, in fp32, rounded once to the
     /// bf16 the cache holds, where the CPU reference multiplies. Every path reads the cache, so every path takes it.
@@ -215,8 +217,8 @@ pub struct AttnOp {
     /// 1) / floor)) after its norm, in fp32, rounded as the prepared queries are, and the relative bias of the row's scores is times tau. None: none.
     pub log_scale: Option<(f32, f32)>,
     /// A sink a row's own (`kinds::Attn::token_sinks`, Inkling 2's): each query row's logit a head at column `sink_col` + h of the projection's row (its product
-    /// stacked after the others'), beside the scaled scores in the head's softmax, attending to nothing (kernels/attn.cu `at_sink`, `sink_rs`). The warp kernels
-    /// and the parts kernel's merge alone add a sink (`warp_only`). None: none.
+    /// stacked after the others'), beside the scaled scores in the head's softmax, attending to nothing (kernels/attn.cu `at_sink`, `sink_rs`). The warp kernels,
+    /// the parts kernel's merge and the prompt kernel of heads of 64 and 128 add a sink (`warp_only`, `KernAttn::prompt`). None: none.
     pub sink_col: Option<usize>,
     /// The attention whose window keeps the prompt (`kinds::Attn::prompt_kept`, Unlimited OCR's reference sliding window), its window this many positions:
     /// over a ring that holds every key (`window` 0), each row scores the keys its mask holds, the positions of its sequence's prompt and its own last
@@ -744,7 +746,8 @@ impl AttnOp {
     /// Whether this attention runs on the kind's warp kernel (a prompt chunk) and its parts kernel with their merge (a decode row) alone: one with sinks, which
     /// those add to a row's sum; heads of 192, which only those have an instance for; values narrower than the head, whose output those write `dv` apart;
     /// relative logits, whose bias those add to a score (`rel`); masks of the keys a row attends to, which those read (`kept`, `prompt_kept`). Not the prompt
-    /// kernel on the tensor cores, not the GPU library's decode, and its ring is not held in 12-bit pages (`kv12::shapes`).
+    /// kernel on the tensor cores (but for sinks on heads of 64 and 128, which that kernel adds: `KernAttn::prompt`), not the GPU library's decode, and its ring
+    /// is not held in 12-bit pages (`kv12::shapes`).
     pub(crate) fn warp_only(&self) -> bool {
         self.sinks.is_some()
             || self.sink_col.is_some()
@@ -1012,9 +1015,10 @@ impl KernAttn {
     /// As `prep`; the rows are at positions `start` .. `start + a.n` (`a.kpos` holds them).
     pub(crate) unsafe fn prompt(&self, lib: &crate::ffi::Lib, s: Stream, a: &AttnArgs, start: usize) -> Result<()> {
         let (n, d, g, nk) = (a.n as usize, a.d as usize, (a.nq / a.nk) as usize, a.nk as i64);
-        // (an attention with sinks: the warp kernels, which add the sink to each row's sum; heads of 192, values narrower than the head, a block-max
-        // indexer's masks and relative logits: theirs alone too, `AttnOp::warp_only`)
-        if !self.fa || a.sink != 0 || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0 {
+        // (heads of 192, values narrower than the head, a block-max indexer's masks and relative logits: the warp kernels alone, `AttnOp::warp_only`; an
+        // attention with sinks too where the heads are the GPU library's, which adds none: the kind's own prompt kernel adds the sink to each row's sum as
+        // the warp kernels do, kernels/attn.cu `at_sink`)
+        if !self.fa || (a.sink != 0 && !KernAttn::own_prompt(d)) || a.d == 192 || (a.dv != 0 && a.dv != a.d) || a.pick != 0 || a.rel != 0 {
             return self.rows(s, a);
         }
         if KernAttn::own_prompt(d) {
@@ -1423,7 +1427,8 @@ impl Dyn {
 const SPLIT: &str = "the same rows in two calls (the one call's bits)";
 
 /// `glyd-engine attncheck`: the attention kind's kernels against an fp64 attention on the CPU, on random queries, keys, values and gates, with each family's head width
-/// and arithmetic (Gemma 4's sliding and global heads with their scores in bf16, heads of 128 with 16 query heads a kv head, Muse Spark's window and normed gate, a soft-capped head):
+/// and arithmetic (Gemma 4's sliding and global heads with their scores in bf16, heads of 128 with 16 query heads a kv head, Muse Spark's window and normed gate, a soft-capped head,
+/// Granite Swash's heads of 64 with a sink a query head, whole and in a window):
 /// a prompt's rows on the tensor cores and a warp a head, and each row as a decode step (its keys in SPLITS parts). The bound is on the largest difference, relative
 /// to the largest value (the kernels round their probabilities to bf16 for the values, the CPU does not). Exit status 1 where one is past it.
 #[cfg(feature = "dev")]
@@ -1449,22 +1454,54 @@ pub fn check() -> Result<bool> {
         Ok(b)
     };
     let bf = |x: f64| crate::muse::bf(x as f32) as f64;
-    // (what, head, query heads, kv heads, window, the scores in bf16, scale, soft-cap, gate (normed), round, first position, rows)
-    type Case = (&'static str, usize, usize, usize, usize, bool, f32, f32, Option<bool>, bool, usize, usize);
-    let cases: [Case; 8] = [
-        ("Gemma 4's sliding layers (head 256, window 64, scores in bf16)", 256, 16, 8, 64, true, 1.0, 0.0, None, true, 100, 70),
-        ("Gemma 4's global layers (head 512, scores in bf16)", 512, 16, 2, 0, true, 1.0, 0.0, None, true, 40, 37),
-        ("a head of 128, 32 query heads over 2", 128, 32, 2, 0, false, 128f32.powf(-0.5), 0.0, None, false, 124, 62),
-        ("the Qwen3.5 layout's (head 256, gated)", 256, 16, 4, 0, false, 1.0 / 16.0, 0.0, Some(false), false, 50, 20),
-        ("Muse Spark's (head 64, window 32, the gate normed)", 64, 8, 2, 32, false, 0.125, 0.0, Some(true), true, 90, 40),
-        ("a soft-capped head of 128 (cap 5)", 128, 8, 2, 0, false, 128f32.powf(-0.5), 5.0, None, false, 60, 33),
-        ("a head of 128, 32 query heads over 2, a whole chunk", 128, 32, 2, 0, false, 128f32.powf(-0.5), 0.0, None, false, 128, 64),
-        ("the plain dense shape (head 128, 32 query heads over 8)", 128, 32, 8, 0, false, 128f32.powf(-0.5), 0.0, None, false, 150, 100),
+    // (what, head, query heads, kv heads, window, the scores in bf16, scale, soft-cap, gate (normed), round, first position, rows, a sink a query head)
+    type Case = (&'static str, usize, usize, usize, usize, bool, f32, f32, Option<bool>, bool, usize, usize, bool);
+    let cases: [Case; 10] = [
+        ("Gemma 4's sliding layers (head 256, window 64, scores in bf16)", 256, 16, 8, 64, true, 1.0, 0.0, None, true, 100, 70, false),
+        ("Gemma 4's global layers (head 512, scores in bf16)", 512, 16, 2, 0, true, 1.0, 0.0, None, true, 40, 37, false),
+        ("a head of 128, 32 query heads over 2", 128, 32, 2, 0, false, 128f32.powf(-0.5), 0.0, None, false, 124, 62, false),
+        ("the Qwen3.5 layout's (head 256, gated)", 256, 16, 4, 0, false, 1.0 / 16.0, 0.0, Some(false), false, 50, 20, false),
+        ("Muse Spark's (head 64, window 32, the gate normed)", 64, 8, 2, 32, false, 0.125, 0.0, Some(true), true, 90, 40, false),
+        ("a soft-capped head of 128 (cap 5)", 128, 8, 2, 0, false, 128f32.powf(-0.5), 5.0, None, false, 60, 33, false),
+        ("a head of 128, 32 query heads over 2, a whole chunk", 128, 32, 2, 0, false, 128f32.powf(-0.5), 0.0, None, false, 128, 64, false),
+        ("the plain dense shape (head 128, 32 query heads over 8)", 128, 32, 8, 0, false, 128f32.powf(-0.5), 0.0, None, false, 150, 100, false),
+        (
+            "Granite Swash's full layers (head 64, 20 query heads over 4, a sink a query head)",
+            64,
+            20,
+            4,
+            0,
+            false,
+            1.0 / 64.0,
+            0.0,
+            None,
+            false,
+            150,
+            100,
+            true,
+        ),
+        (
+            "Granite Swash's sliding layers (head 64, 20 query heads over 4, window 32, a sink a query head)",
+            64,
+            20,
+            4,
+            32,
+            false,
+            1.0 / 64.0,
+            0.0,
+            None,
+            false,
+            90,
+            50,
+            true,
+        ),
     ];
     let mut ok = true;
-    for (what, d, nq, nk, window, sbf16, scale, softcap, gnorm, round, p0, n) in cases {
+    for (what, d, nq, nk, window, sbf16, scale, softcap, gnorm, round, p0, n, sinks) in cases {
         let cap = p0 + n;
         let (q, kk, vv, g) = (rnd(n * nq * d, -2.0, 2.0), rnd(cap * nk * d, -2.0, 2.0), rnd(cap * nk * d, -2.0, 2.0), rnd(n * nq * d, -4.0, 4.0));
+        // (a sink a query head: a logit beside the row's scores that attends to nothing, a share of the row's sum; drawn only where the case has them)
+        let sink = if sinks { rnd(nq, 0.0, 4.0) } else { Vec::new() };
         let mut want = vec![0f64; n * nq * d];
         for t in 0..n {
             let p = p0 + t;
@@ -1485,7 +1522,7 @@ pub fn check() -> Result<bool> {
                     .collect();
                 let m = sc.iter().cloned().fold(f64::MIN, f64::max);
                 let e: Vec<f64> = sc.iter().map(|x| (x - m).exp()).collect();
-                let l: f64 = e.iter().sum();
+                let l: f64 = e.iter().sum::<f64>() + sink.get(h).map_or(0.0, |&x| (x as f64 - m).exp());
                 let mut o: Vec<f64> = (0..d).map(|c| e.iter().enumerate().map(|(i, w)| w * vv[((lo + i) * nk + kv) * d + c] as f64).sum::<f64>() / l).collect();
                 if let Some(nrm) = gnorm {
                     o.iter_mut().for_each(|x| *x = bf(*x));
@@ -1513,6 +1550,7 @@ pub fn check() -> Result<bool> {
             o
         };
         let (qb, gb, pb, tb) = (up(&q)?, up(&g)?, Buf::new(4 * n)?, Buf::new(4 * nb)?);
+        let sb = if sinks { Some(up(&sink)?) } else { None };
         pb.write(0, &(0..n).map(|t| (p0 + t) as i32).collect::<Vec<i32>>())?;
         tb.write(0, &tab)?;
         let part = Buf::zeroed(n * nq * SPLITS * (d + 2) * 4)?;
@@ -1546,9 +1584,12 @@ pub fn check() -> Result<bool> {
             if gnorm.is_some() {
                 a.gate = gb.ptr;
             }
-            // (the library's decode where the shape takes it: each row a sequence of its own length and window, its query heads in calls of 8 at most)
+            if let Some(b) = &sb {
+                a.sink = b.ptr;
+            }
+            // (the library's decode where the shape takes it: each row a sequence of its own length and window, its query heads in calls of 8 at most; it has no sink)
             let g = nq / nk;
-            let lib_dec = d % 128 == 0 && (g <= MAX_DG || nk == 1) && softcap == 0.0;
+            let lib_dec = d % 128 == 0 && (g <= MAX_DG || nk == 1) && softcap == 0.0 && !sinks;
             let sp = g.div_ceil(MAX_DG);
             let lens: Vec<i32> = (0..n).flat_map(|t| std::iter::repeat_n((p0 + t + 1) as i32, sp)).collect();
             let firsts: Vec<i32> =
