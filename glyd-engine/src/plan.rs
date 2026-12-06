@@ -6104,14 +6104,19 @@ pub mod sizing {
         let asked = a.has("context") || a.has("ctx");
         let ctx = a.either("context", "ctx", crate::support::default_context(row, model_max)).map_err(|e| Refusal::new(e.msg, "--context 8192"))?;
         crate::support::context_check(name, row, model_max, asked.then_some(ctx))?;
+        // (a mode of the published packs named: the form it is served in, `Form::of_mode`, which the loader takes too: src/dynamic/qwen4x.rs `stage`)
+        let form = mode_asked(a).map(|m| crate::dynamic::qwen4x::Form::of_mode(m, pack));
         let ask = CodesAsk {
             ctx,
             users: users_asked(a)?,
             served: served(a),
             chunk: DYN_CHUNK,
-            layout: Layout::Tiered,
-            hi: None,
-            sides: crate::qwen4x::PackMode::of(pack, false).side(pack).into_iter().collect(),
+            layout: form.as_ref().map_or(Layout::Tiered, |f| f.layout),
+            hi: form.as_ref().and_then(|f| f.hi),
+            sides: match form {
+                Some(f) => f.sides,
+                None => crate::qwen4x::PackMode::of(pack, false).side(pack).into_iter().collect(),
+            },
             cut: false,
             split: None,
             places: None,
@@ -6419,11 +6424,15 @@ pub mod sizing {
         if let Some(d) = local_dir(model) {
             return codes_beside(&d);
         }
+        let mode = given.unwrap_or("precise");
+        // (the published download where the Hub's cache holds it: the pack `run` loads)
+        if let Some((_, pack)) = crate::qwen4x::PackMode::by_name(mode).and_then(|m| published_pack(model, m)) {
+            return Some(pack);
+        }
         if crate::hub::offline() || model.matches('/').count() != 1 {
             return None;
         }
         let repo = format!("glyd/{}-hummingbird", short_name(model));
-        let mode = given.unwrap_or("precise");
         let hub = crate::hub::Hub::from_env();
         for folder in [format!("{mode}-v2"), mode.to_string()] {
             let at = store::cache_root().join("codes").join(&repo).join(&folder);
@@ -6455,7 +6464,7 @@ pub mod sizing {
             format!(
                 "{name} ({family}) at the hummingbird level runs from a codes pack of its experts beside its weights (DIR/pack) or named by --pack, and {model} has none here"
             ),
-            "Name its pack (the release's: ibis/tools/download.sh): run DIR:hummingbird --pack PACK, or put it in DIR/pack, or serve it with qwenserve CKPT PACK",
+            "Run it by its name, which downloads its published packs (glyd run qwen3.8-flash-next), or name a pack: run DIR:hummingbird --pack PACK, or put it in DIR/pack",
         )
     }
 
@@ -6474,11 +6483,44 @@ pub mod sizing {
     /// release's download keeps its packs beside `model/` (ibis/tools/download.sh: `DIR/model`, `DIR/precise-v2`).
     static PACK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-    /// `--pack DIR` of `a` as this process's codes pack (`codes_of`), where it names one.
+    /// The mode of the model's published packs `--pack` names (`--pack precise | best | fast`: a word, where it is no pack's directory here), which a short
+    /// name's tag is too (`qwen3.8-flash-next:fast`: src/models.rs).
+    pub fn mode_asked(a: &Args) -> Option<crate::qwen4x::PackMode> {
+        let word = a.flag("pack").filter(|p| !p.is_empty() && codes_at(Path::new(p)).is_none())?;
+        crate::qwen4x::PackMode::by_name(word)
+    }
+
+    /// The mode this process serves its codes pack as (`mode_asked` of its command line: `name_pack`).
+    static MODE: std::sync::OnceLock<crate::qwen4x::PackMode> = std::sync::OnceLock::new();
+
+    /// `MODE`, where the command line named one.
+    pub fn mode_named() -> Option<crate::qwen4x::PackMode> {
+        MODE.get().copied()
+    }
+
+    /// `--pack DIR` of `a` as this process's codes pack (`codes_of`), where it names one; `--pack MODE` as the mode it serves its pack as (`mode_named`),
+    /// the pack the published one of that mode (`published_pack`, which `run` downloads: src/cli.rs).
     pub fn name_pack(a: &Args) {
-        if let Some(p) = a.flag("pack").filter(|p| !p.is_empty()) {
+        if let Some(m) = mode_asked(a) {
+            let _ = MODE.set(m);
+        } else if let Some(p) = a.flag("pack").filter(|p| !p.is_empty()) {
             let _ = PACK.set(PathBuf::from(p));
         }
+    }
+
+    /// `pack` as this process's codes pack (`codes_of`): the published one `run` found or downloaded for the mode named.
+    pub fn set_pack(pack: &Path) {
+        let _ = PACK.set(pack.to_path_buf());
+    }
+
+    /// The published download of the model `model` at the hummingbird level where the Hub's cache holds it (`glyd/NAME-hummingbird`: `model/`, the weights
+    /// outside the experts with the tokenizer and the configs, and a folder of experts a mode): its `model/` directory and the pack of `mode`, the newest of
+    /// the mode's folders that is there whole enough to open (its `meta.json`).
+    pub fn published_pack(model: &str, mode: crate::qwen4x::PackMode) -> Option<(PathBuf, PathBuf)> {
+        let snap = Source::find(&crate::levels::packed_repo(model, "hummingbird")).ok()?.dir;
+        let dir = snap.join("model");
+        let pack = mode.folders().iter().find_map(|f| codes_at(&snap.join(f)))?;
+        dir.join("config.json").exists().then_some((dir, pack))
     }
 
     /// The codes pack the experts of the model in `dir` are read from at the hummingbird level: the one `--pack` named (`name_pack`), else the one beside its

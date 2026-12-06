@@ -49,7 +49,12 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   numbers: [research/tp-8xa100-2026-10-22](../research/tp-8xa100-2026-10-22/README.md). The Qwen3.5 layout is cut over the GPUs at every level (the lossy levels in stages, one sequence at a time) and Nemotron-H at penguin.
   Qwen3.8-Flash-Next (penguin, `glyd run`, `serve` and `fit`) is cut over the GPUs too, the same way: one GPU where one holds it, its layers split where
   not (`--split CUTS --devices GPUS` chooses); Ibis's `qwenserve CKPT PACK --gpus 0,1` cuts the layers over those cards with each part's experts in a cache
-  of its own (one request at a time across GPUs, as the release did).
+  of its own (one request at a time across GPUs, as the release did). On one GPU its published packs are `glyd serve`'s own:
+  `glyd serve qwen3.8-flash-next` (or `:best`, `:fast`: the modes are tags on the name) downloads the weights outside the experts and that
+  mode's pack and serves them at the hummingbird level, as `qwenserve` did.
+- `--page DIR` serves the chat page in `DIR` (its `chat.html`, and the files in its `web/` under `/web/`) in place of the page built in, and
+  keeps the computer's live numbers for it at `GET /v1/glyd/status` (the GPU's load, memory and temperature, the CPU, the RAM). Ibis's
+  page is one: `--page ibis/tools`.
 - The chat template is the model's own unless `--chat-template FILE` (`--chat-template-file`, llama.cpp's name, is the same) gives a Jinja file in its place, which
   also gives a model that ships none its template. The file is parsed and rendered once, for a conversation of one user message, before the model loads: one that
   does not parse or render is refused with the file and the line (exit 1). `--chat-template-kwargs JSON` (`--default-chat-template-kwargs`, vLLM's name) sets default

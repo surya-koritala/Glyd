@@ -31,6 +31,34 @@ pub struct Entry {
     pub default: bool,
     /// The Hub repo's creation date (YYYY-MM-DD), where the manifest says it.
     pub released: Option<String>,
+    /// The published packs the model runs from where no level is asked (`"packs"`), where the manifest names them.
+    pub packs: Option<Packs>,
+}
+
+/// The published packs of a model (`"packs": {"repo": "glyd/NAME-hummingbird", "level": "hummingbird", "modes": ["precise", "best", "fast"]}`): the Hub repo that
+/// holds them, the level they are, and their modes, each a pack of its own in that repo; the first is the one a name with no mode takes. A mode is a tag on the
+/// name as a level is (`qwen3.8-flash-next:fast`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Packs {
+    pub repo: String,
+    pub level: String,
+    pub modes: Vec<String>,
+}
+
+impl Packs {
+    fn parse(v: &serde_json::Value, of: &str) -> Result<Packs, String> {
+        let repo =
+            v.get("repo").and_then(|x| x.as_str()).filter(|r| store::looks_like_repo(r)).ok_or_else(|| format!("{of}: \"packs\" has no Hub id (\"repo\")"))?;
+        let level =
+            v.get("level").and_then(|x| x.as_str()).filter(|l| levels::by_name(l).is_some()).ok_or_else(|| format!("{of}: \"packs\" names no level"))?;
+        let modes: Vec<String> =
+            v.get("modes").and_then(|x| x.as_array()).map_or(Vec::new(), |a| a.iter().filter_map(|x| x.as_str()).map(str::to_string).collect());
+        // (a mode is a tag: letters only, lowercase, and no level's name)
+        if modes.is_empty() || modes.iter().any(|m| m.is_empty() || !m.bytes().all(|b| b.is_ascii_lowercase()) || levels::by_name(m).is_some()) {
+            return Err(format!("{of}: the \"modes\" of \"packs\" are words of lowercase letters, none a level's name"));
+        }
+        Ok(Packs { repo: repo.to_string(), level: levels::current(level), modes })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,7 +141,8 @@ impl Manifest {
                     Some(serde_json::Value::String(r)) if !r.is_empty() && !r.starts_with('/') && !r.contains("..") => {}
                     Some(_) => return Err(format!("{name}:{size}: \"measured\" is null or a path in the repository")),
                 }
-                models.push(Entry { size, repo, default: m.get("default").and_then(|x| x.as_bool()).unwrap_or(false), released });
+                let packs = m.get("packs").map(|p| Packs::parse(p, &format!("{name}:{size}"))).transpose()?;
+                models.push(Entry { size, repo, default: m.get("default").and_then(|x| x.as_bool()).unwrap_or(false), released, packs });
             }
             if models.is_empty() || models.iter().filter(|e| e.default).count() != 1 {
                 return Err(format!("{name}: it needs models, and exactly one of them \"default\""));
@@ -172,6 +201,20 @@ impl Manifest {
         self.families.iter().find(|f| norm(&f.name) == key || f.aliases.iter().any(|a| norm(a) == key))
     }
 
+    /// A family and one of its sizes written as one word (`qwen3.8-flash-next` for `qwen3.8:flash-next`), where exactly one model is named so.
+    fn joined(&self, name: &str) -> Option<(&Family, &Entry)> {
+        let key = norm(name);
+        let mut found = self.families.iter().flat_map(|f| {
+            let key = &key;
+            f.models
+                .iter()
+                .filter(move |m| std::iter::once(&f.name).chain(f.aliases.iter()).any(|n| format!("{}{}", norm(n), norm(&m.size)) == *key))
+                .map(move |m| (f, m))
+        });
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    }
+
     /// The names a refusal offers: the families, each with its sizes.
     pub fn names(&self) -> String {
         let one = |f: &Family| format!("{} ({})", f.name, f.models.iter().map(|m| m.size.as_str()).collect::<Vec<_>>().join(", "));
@@ -228,6 +271,8 @@ pub struct Resolved {
     /// The family as the manifest names it (`qwen3.5`), and whether the size was given (`qwen3.5:9b`) or left to the family's default.
     pub family: String,
     pub size_given: bool,
+    /// The mode of the model's published packs it runs from (`Packs`): the one tagged, else the first, where no other level is asked.
+    pub mode: Option<String>,
 }
 
 impl Resolved {
@@ -259,7 +304,9 @@ fn resolve_with(arg: &str, m: &Manifest, exists: &dyn Fn(&str) -> bool) -> Resul
     let (rest, tag) = levels::split_tag(arg);
     let mut parts = rest.splitn(2, ':');
     let (name, size) = (parts.next().unwrap_or(""), parts.next());
-    let Some(fam) = m.family(name) else {
+    // (a family and a size as one word, `qwen3.8-flash-next`: that model)
+    let joined = if size.is_none() { m.joined(name).filter(|_| m.family(name).is_none()) } else { None };
+    let Some(fam) = joined.map(|j| j.0).or_else(|| m.family(name)) else {
         // (a name that is no family: a word with no digit may be a directory that is not there, which the old answer said; one the manifest nearly has says so)
         let near = m.nearest(name).map(|n| format!(" Did you mean {n}?")).unwrap_or_default();
         return Err(format!(
@@ -268,6 +315,7 @@ fn resolve_with(arg: &str, m: &Manifest, exists: &dyn Fn(&str) -> bool) -> Resul
         ));
     };
     let entry = match size {
+        None if joined.is_some() => joined.map(|j| j.1),
         None => fam.models.iter().find(|e| e.default),
         Some(s) => {
             let s = s.to_ascii_lowercase();
@@ -281,17 +329,25 @@ fn resolve_with(arg: &str, m: &Manifest, exists: &dyn Fn(&str) -> bool) -> Resul
         let sizes: Vec<&str> = fam.models.iter().map(|e| e.size.as_str()).collect();
         return Err(format!("{arg}: {} has no size {}. Its sizes: {}.", fam.name, size.unwrap_or(""), sizes.join(", ")));
     };
-    if let Some(t) = &tag {
-        if levels::by_name(t).is_none() {
-            return Err(format!("{arg}: :{t} is not a level. The levels: {}.", levels::names_now().join(", ")));
+    // (a model with published packs: a mode of them is a tag as a level is; with no tag, or its packs' level, it runs from the first mode's)
+    let packs = entry.packs.as_ref();
+    let (level, mode) = match (&tag, packs) {
+        (Some(t), Some(p)) if p.modes.contains(t) => (Some(p.level.clone()), Some(t.clone())),
+        (Some(t), _) if levels::by_name(t).is_none() => {
+            let modes = packs.map(|p| format!(" Its modes: {}.", p.modes.join(", "))).unwrap_or_default();
+            return Err(format!("{arg}: :{t} is not a level. The levels: {}.{modes}", levels::names_now().join(", ")));
         }
-    }
+        (Some(t), Some(p)) if levels::current(t) == p.level => (tag.clone(), p.modes.first().cloned()),
+        (None, Some(p)) => (Some(p.level.clone()), p.modes.first().cloned()),
+        _ => (tag.clone(), None),
+    };
     Ok(Some(Resolved {
         name: format!("{}:{}", fam.name, entry.size),
         repo: entry.repo.clone(),
-        level: tag,
+        level,
         family: fam.name.clone(),
-        size_given: size.is_some(),
+        size_given: size.is_some() || joined.is_some(),
+        mode,
     }))
 }
 
@@ -304,7 +360,11 @@ pub fn resolve_args(a: &mut Args) -> Result<(), String> {
     let Some(arg) = a.pos.get(1).cloned() else { return Ok(()) };
     // (`verify PATH` and `rm`'s Hub ids are taken as they are: only a name the manifest has changes)
     match resolve_refreshing(&arg) {
-        Ok(Some(r)) => {
+        Ok(Some(mut r)) => {
+            // (`rm` and `supports` of a name with no tag are of the model, every level of it: its packs' level is what a command that loads it takes)
+            if matches!(a.pos[0].as_str(), "rm" | "supports" | "verify") && levels::split_tag(&arg).1.is_none() {
+                (r.level, r.mode) = (None, None);
+            }
             // a family named with no size, for a command that plans: the size this computer takes (the largest that reaches the floors: src/choose.rs), said in a line
             if !r.size_given && matches!(a.pos[0].as_str(), "run" | "serve" | "fit" | "pull") {
                 let m = Manifest::load();
@@ -312,12 +372,29 @@ pub fn resolve_args(a: &mut Args) -> Result<(), String> {
                     let (c, line) = crate::choose::choose(fam, r.level.as_deref(), a)?;
                     eprintln!("glyd: {line}");
                     let level = r.level.clone();
-                    a.pos[1] =
-                        Resolved { name: format!("{}:{}", fam.name, c.picked.size), repo: c.picked.repo, level, family: r.family, size_given: true }.model();
+                    a.pos[1] = Resolved {
+                        name: format!("{}:{}", fam.name, c.picked.size),
+                        repo: c.picked.repo,
+                        level,
+                        family: r.family,
+                        size_given: true,
+                        mode: None,
+                    }
+                    .model();
                     return Ok(());
                 }
             }
-            eprintln!("glyd: {arg} is {}{}", r.repo, r.level.as_deref().map(|l| format!(" at level {l}")).unwrap_or_default());
+            // (a mode of its published packs is `--pack MODE` from here on, where the command line names no pack itself: src/plan.rs `codes_pack`)
+            let mode = r.mode.as_deref().filter(|_| !a.has("pack"));
+            eprintln!(
+                "glyd: {arg} is {}{}{}",
+                r.repo,
+                r.level.as_deref().map(|l| format!(" at level {l}")).unwrap_or_default(),
+                mode.map(|m| format!(", its {m} pack")).unwrap_or_default()
+            );
+            if let Some(m) = mode {
+                a.flags.push(("pack".to_string(), Some(m.to_string())));
+            }
             a.pos[1] = r.model();
             Ok(())
         }
@@ -716,6 +793,21 @@ pub fn pull(a: &Args) -> i32 {
     let (repo, tag) = levels::split_tag(arg);
     let level = tag.as_deref().and_then(levels::by_name).filter(|l| l.layout.is_some());
     let mut b = a.clone();
+    // (a mode of the model's published packs, `glyd pull qwen3.8-flash-next:fast`: the weights outside the experts and that mode's pack, nothing else)
+    if let Some(mode) = crate::plan::sizing::mode_asked(a).filter(|_| level.is_some_and(|l| l.name == "hummingbird")) {
+        let ui = std::cell::RefCell::new(ui::Ui::new());
+        return match crate::cli::fetch_published(repo, mode, &ui) {
+            Ok(()) if crate::plan::sizing::published_pack(repo, mode).is_some() => 0,
+            Ok(()) => {
+                eprintln!("glyd: {} has no {} pack to download", levels::packed_repo(repo, "hummingbird"), mode.name());
+                1
+            }
+            Err(r) => {
+                eprintln!("glyd: {}{}", r.what, if r.fix.is_empty() { String::new() } else { format!(". {}", r.fix) });
+                1
+            }
+        };
+    }
     if let Some(l) = level {
         let packed = levels::packed_repo(repo, l.name);
         let ui = std::cell::RefCell::new(ui::Ui::new());
@@ -937,6 +1029,51 @@ mod tests {
             assert_eq!(resolve(name, &m).unwrap().unwrap().name, "qwen3.5:9b", "{name}");
         }
         assert_eq!(resolve("nemotron", &m).unwrap().unwrap().repo, "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16");
+    }
+
+    /// A model with published packs: its name as one word, its modes as tags, the first mode where none is tagged, and `--pack MODE` on the commands that load it.
+    #[test]
+    fn a_model_with_published_packs_runs_from_them_and_its_modes_are_tags() {
+        let m = manifest();
+        let of = |arg: &str| {
+            let r = resolve(arg, &m).unwrap().unwrap();
+            (r.name.clone(), r.model(), r.mode)
+        };
+        let flash = |mode: &str| ("qwen3.8:flash-next".to_string(), "Qwen/Qwen3.8-Flash-Next:hummingbird".to_string(), Some(mode.to_string()));
+        for name in ["qwen3.8-flash-next", "Qwen3.8-Flash-Next", "qwen3.8:flash-next", "qwen-flash-next", "qwen3.8-flash-next:hummingbird"] {
+            assert_eq!(of(name), flash("precise"), "{name}");
+        }
+        assert_eq!(of("qwen3.8-flash-next:fast"), flash("fast"));
+        assert_eq!(of("qwen3.8:flash-next:best"), flash("best"));
+        // (another level is that level of the release, with no pack)
+        assert_eq!(of("qwen3.8-flash-next:penguin"), ("qwen3.8:flash-next".to_string(), "Qwen/Qwen3.8-Flash-Next:penguin".to_string(), None));
+        let e = resolve("qwen3.8-flash-next:quick", &m).unwrap_err();
+        assert!(e.contains(":quick is not a level") && e.contains("Its modes: precise, best, fast."), "{e}");
+        // (a family's name alone is still its default size, and a size with no packs has no modes)
+        assert_eq!(of("qwen3.8"), ("qwen3.8:27b".to_string(), "Qwen/Qwen3.8-27B".to_string(), None));
+        assert!(resolve("qwen3.8:27b:fast", &m).is_err());
+        let words = |v: &[&str]| Args::from(v.iter().map(|s| s.to_string()));
+        let mut a = words(&["serve", "qwen3.8-flash-next:fast", "--port", "8080"]);
+        resolve_args(&mut a).unwrap();
+        assert_eq!((a.pos[1].as_str(), a.flag("pack")), ("Qwen/Qwen3.8-Flash-Next:hummingbird", Some("fast")));
+        // (a pack the command line names is the one)
+        let mut a = words(&["run", "qwen3.8-flash-next", "--pack", "/packs/best-v2"]);
+        resolve_args(&mut a).unwrap();
+        assert_eq!((a.pos[1].as_str(), a.flag("pack")), ("Qwen/Qwen3.8-Flash-Next:hummingbird", Some("/packs/best-v2")));
+        // (`rm` of the name with no tag is every level of the model)
+        let mut a = words(&["rm", "qwen3.8-flash-next"]);
+        resolve_args(&mut a).unwrap();
+        assert_eq!((a.pos[1].as_str(), a.flag("pack")), ("Qwen/Qwen3.8-Flash-Next", None));
+        // (packs that name no repo, no level, or a level's name as a mode are refused)
+        let with = |packs: &str| {
+            Manifest::parse(&format!(
+                "{{\"version\":1,\"families\":[{{\"name\":\"x\",\"models\":[{{\"size\":\"1b\",\"repo\":\"a/b\",\"default\":true,\"packs\":{packs}}}]}}]}}"
+            ))
+        };
+        assert!(with("{\"repo\":\"glyd/b-hummingbird\",\"level\":\"hummingbird\",\"modes\":[\"precise\"]}").is_ok());
+        assert!(with("{\"level\":\"hummingbird\",\"modes\":[\"precise\"]}").unwrap_err().contains("Hub id"));
+        assert!(with("{\"repo\":\"glyd/b\",\"level\":\"quick\",\"modes\":[\"precise\"]}").unwrap_err().contains("no level"));
+        assert!(with("{\"repo\":\"glyd/b\",\"level\":\"hummingbird\",\"modes\":[\"wren\"]}").unwrap_err().contains("modes"));
     }
 
     #[test]
