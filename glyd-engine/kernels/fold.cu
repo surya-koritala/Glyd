@@ -523,7 +523,7 @@ FOLD_MOE_TWELVE(4, 2, 0, 1)
 FOLD_MOE_TWELVE(4, 2, 2, 1)
 // The experts' products of a prompt's pairs (src/fold.rs `moe`, where an expert has many pairs): mma_moe_prompt_body, 128 pairs of an expert by two row blocks a
 // block of 256 threads, a weight decoded once for the 128, each sum's terms added in the order of the step products above (the same bits a pair by either
-// kernel: `glyd-engine moecheck --kernels`). A kernel a layout and activation (0 none, 1 SiLU, 2 GELU). NVIDIA's alone (cp.async and ldmatrix as the
+// kernel: `glyd-engine moecheck --kernels`). A kernel a layout and activation (0 none, 1 SiLU, 2 GELU); an expert cache's places keep the step products. NVIDIA's alone (cp.async and ldmatrix as the
 // hardware has them).
 #if !defined(__HIPCC__)
 static_assert(glib::MoeP::THREADS == 256 && glib::MoeP::SHARED == 98304 && glib::MoeP::TM == 128, "fold.rs's MOEP_THREADS, MOEP_SHARED and MOEP_TILE");
@@ -534,13 +534,6 @@ static_assert(glib::MoeP::THREADS == 256 && glib::MoeP::SHARED == 98304 && glib:
 FOLD_MOEP_TIERED(0)
 FOLD_MOEP_TIERED(1)
 FOLD_MOEP_TIERED(2)
-#define FOLD_MOEP_PLACED(ACT) \
-    extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_placed_##ACT(const uint8_t* data, const uint8_t* blocks, const int32_t* block_base, uint32_t s1, uint32_t s2, uint32_t s3, int64_t per, int64_t stride, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
-        glib::mma_moe_prompt_body<glib::TieredPlaced, ACT>(glib::TieredPlaced{data, blocks, block_base, glib::Tiers{s1, s2, s3}, per, stride}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \
-    }
-FOLD_MOEP_PLACED(0)
-FOLD_MOEP_PLACED(1)
-FOLD_MOEP_PLACED(2)
 #define FOLD_MOEP_INT6(ACT) \
     extern "C" __global__ void __launch_bounds__(256, 1) fold_moep_int6_##ACT(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32) { \
         glib::mma_moe_prompt_body<glib::Int6, ACT>(glib::Int6{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32); \

@@ -2352,7 +2352,8 @@ pub fn moe_prompt_force(prompt: Option<bool>) {
 /// Whether the experts' products of a call of `p` pairs over `experts` experts take the prompt kernel (mma_moe_prompt_body: 128 pairs of an expert a block, a
 /// weight decoded once for them), and its grid's tiles of pairs an expert; None: the step products. Either kernel gives a pair the same bits (the prompt kernel
 /// adds each sum's terms in the step products' order), so the choice follows what is faster alone: from `MOE_PROMPT_FROM` pairs an expert on average, on
-/// GeForce Ada (sm_89), where it was measured; a layer whose step products split K over blocks (few experts of few rows) keeps them, as does AMD's build.
+/// GeForce Ada (sm_89), where it was measured; a layer whose step products split K over blocks (few experts of few rows) keeps them, as do AMD's build,
+/// the 64 KiB mode and an expert cache's places (the caller's).
 fn moe_prompt_tiles(experts: i64, p: i64, t: i64, splits: i64, x: u64, first: bool) -> Result<Option<i64>> {
     if cfg!(glyd_hip) || crate::dev::smem64() || splits != 1 || x % 16 != 0 || p < 1 {
         return Ok(None);
@@ -2460,7 +2461,8 @@ pub unsafe fn moe(
         // (the rows kernel, mma_moe_rows_kernel, which a development build's GLYD_GPU_MOE_ROWS asks for: the library's)
         return Ok(false);
     }
-    if let Some(tiles) = moe_prompt_tiles(experts, p, t, splits, x, gather)? {
+    // (an expert cache's places keep the step products: the prompt kernel was not checked over them)
+    if let Some(tiles) = moe_prompt_tiles(experts, p, t, splits, x, gather)?.filter(|_| placed.is_none()) {
         if trace {
             eprintln!("moe-kernel fold prompt T={t} k={k} E={experts} O={o} K={kk} act={act} tiles={tiles}");
         }
@@ -4875,7 +4877,6 @@ mod tests {
         assert_eq!(built(full(lead(Unpacker::Twelve { hb4: 0, xmax: 4 }, twelve, None))), args_of::<kt::fold_moe_twelve_4_2_2>());
         // (the prompt kernel's: the layout's words and the common arguments)
         assert_eq!(built(common(lead(Unpacker::Tiered, tiers, None))), args_of::<kt::fold_moep_tiered_1>());
-        assert_eq!(built(common(lead(Unpacker::Tiered, tiers, Some((1, 2))))), args_of::<kt::fold_moep_placed_0>());
         assert_eq!(built(common(lead(Unpacker::Int5, tiers, None))), args_of::<kt::fold_moep_int5_2>());
         assert_eq!(built(common(lead(Unpacker::Int4H(110), tiers, None))), args_of::<kt::fold_moep_int4h_0>());
         assert_eq!(built(common(lead(Unpacker::Fp4R { ks: 4, mg: 1, sh: 1 }, tiers, None))), args_of::<kt::fold_moep_fp4r_1>());
