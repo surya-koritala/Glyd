@@ -77,6 +77,14 @@ integer; or keys and values. A second call tells whether a block holds one call.
 mark the generation prompt ends with.
 
 `/v1/glyd/info` says `tool_calls.row: "derived"` for such a row. A template that writes no call the server can read gets no row, and a request with
-tools is refused with the reason. `families::rows_derived_from_the_templates_are_the_written_ones` derives a row from each family's template and holds it
-equal to the written one, or lists the difference: Gemma 4, Muse and Kimi-K3 write their calls inside a markup of their own, which only their readers
-read. The renders are bounded as every render is, and a call of more than 64 KiB is not read.
+tools is refused with the reason. The renders are bounded as every render is, and a call of more than 64 KiB is not read.
+
+The marks around a tool's answer and around a tool of the list of tools are taken the same way (`Chat::derive_tool_result`, `Chat::derive_tool_list`):
+the template is rendered with the tool's answer and without, with the list and without, and the marks around the probe's answer or the probe tool's
+definition in the difference are the pair of marks of one name nearest it (`<tool_response>` and `</tool_response>`, Gemma 4's `<|tool_response>` and
+`<tool_response|>`); for an answer with no such pair, the nearest marks on each side; for a list written as a fenced block of JSON, the fence.
+
+`families::every_template_is_derived_or_its_difference_listed` derives a row, the answer's marks and the list's marks from every template under
+`glyd-engine/tests/fixtures/` (and the two the engine writes, Kimi-K3's and DeepSeek-V4's), and holds each to the written row or to the difference listed
+in the test. A template fixture with no line there fails it, so a new family's template is compared when it is added. Gemma 4, Inkling 2, Muse and
+Kimi-K3 write their calls inside a markup of their own, which only their turn rows (or Kimi-K3's tag parser) read; the test lists why for each.

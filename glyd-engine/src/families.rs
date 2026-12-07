@@ -422,6 +422,15 @@ fn deepseek_v4() {
     reasoning(&format!("{THOUGHT}</think>\n\n"), None, true);
 }
 
+/// DeepSeek-V4.1 (its release's template): DSML with a space after `｜DSML｜` and the block `calls` (`Row::dsml_v41`), read back whole and in pieces.
+#[test]
+fn deepseek_v4_1() {
+    let src = include_str!("../tests/fixtures/chat_deepseek_v41.jinja");
+    let chat = Chat::from_template(src).unwrap();
+    assert_eq!(chat.row().call, Row::dsml_v41().call);
+    round_trip(cut(&rendered(src, vec![]), "<｜DSML｜ calls>", "</｜DSML｜ calls>"), chat.row());
+}
+
 // ---- the whole path: a recorded reply, token by token, as the server's choice reads it ----
 
 /// What a client sees of a reply made of tokens: the reasoning's deltas, the content, each call's name and its arguments' pieces, and how the reply ended.
@@ -798,31 +807,109 @@ fn marks_that_are_special_tokens_are_read_by_their_ids() {
 
 // ---- rows derived from the templates (#559) ----
 
-/// Each family's template, a row derived from it (`Chat::derive_row`: rendered with a call and without, the difference read for its marks), and the written row of the
-/// table. Where they differ the difference is listed: Gemma 4, Muse and Kimi-K3 write their calls inside a markup of their own (channels, messages to a recipient, tags), which
-/// their readers read; no call block in the text is derived from it, and the derivation says so.
+/// How a row derived from a family's template compares with the written one.
+enum Derived {
+    /// The same row.
+    Same,
+    /// A row that differs from the written one in these of its parts (of `reasoning`, `call`, `sep`, `gap`), each said why in the test.
+    Differs(&'static [&'static str]),
+    /// None: the derivation says why in a sentence that holds these words.
+    Refused(&'static str),
+}
+
+/// Every family with a template fixture (each `tests/fixtures/chat_*` file, and the two the engine writes itself, Kimi-K3's and DeepSeek-V4's): a row derived from its
+/// template (`Chat::derive_row`: rendered with a call and without, the difference read for its marks) is the written row of the table, or the difference is listed
+/// here; and the marks the template writes around a tool's answer and around a tool of the list (`Chat::derive_tool_result`, `Chat::derive_tool_list`, each the
+/// difference of a render with it and without) are the ones listed. A fixture with no line here fails the test. The listed differences:
+/// - Ergo: its thinking closes at `<ctrl2>`, which the written row says and the derivation, taking the close from the open mark, does not.
+/// - Granite Vision: its template writes a new line before a call (a gap), which the written hermes row leaves to the text.
+/// - Inkling: the derivation takes the header and the function's name it rendered for the call's opening; the family's turns are read by its row of the turn markups.
+/// - Gemma 4, Inkling 2, Muse and Kimi-K3: their calls are inside a markup of their own (a function syntax, blocks, messages to a recipient, tags), which no
+///   call block of the text is derived from: their turn rows (`tools::Turns`) and Kimi-K3's tag parser read them.
+/// - A tool's answer between marks of no one name is given by the nearest marks (Ergo's, Nemotron 3's, Inkling's, Kimi-K3's); a list of tools with no marks of
+///   one name around a tool has none (DeepSeek-V4's and V4.1's, in the system prompt's text; Muse's, a list of recipients; Inkling's, a block of JSON).
 #[test]
-fn rows_derived_from_the_templates_are_the_written_ones() {
-    let same = |a: &Row, b: &Row| (&a.reasoning, &a.call, &a.sep, &a.gap, a.turn) == (&b.reasoning, &b.call, &b.sep, &b.gap, b.turn);
-    for (family, src) in [("Qwen3.8", QWEN38), ("GLM-5.3", GLM53), ("DeepSeek-V4", crate::chat::DSV4_CHAT)] {
-        let chat = Chat::from_template(src).unwrap();
-        let derived = chat.derive_row().unwrap_or_else(|e| panic!("{family}: {e}"));
-        assert!(derived.derived && !chat.row().derived, "{family}");
-        assert!(same(&derived, chat.row()), "{family}:\n{derived:?}\n{:?}", chat.row());
+fn every_template_is_derived_or_its_difference_listed() {
+    use Derived::*;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures");
+    let file = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+    let qwen3 = parse(&file("chat_qwen3.json")).get("template").and_then(Value::as_str).unwrap().to_string();
+    type Marks = Option<(&'static str, &'static str)>;
+    let tr: Marks = Some(("<tool_response>", "</tool_response>"));
+    let tools: Marks = Some(("<tools>", "</tools>"));
+    let cases: Vec<(&str, &str, String, Derived, Marks, Marks)> = vec![
+        ("Qwen3", "chat_qwen3.json", qwen3, Same, tr, tools),
+        ("Qwen3.5", "chat_qwen35_tools.jinja", file("chat_qwen35_tools.jinja"), Same, tr, tools),
+        ("Qwen3.8", "chat_qwen38_tools.jinja", QWEN38.to_string(), Same, tr, tools),
+        (
+            "Nemotron 3",
+            "chat_nemotron3_tools.jinja",
+            file("chat_nemotron3_tools.jinja"),
+            Same,
+            Some(("<|im_start|>", "<|im_end|>")),
+            Some(("<function>", "</function>")),
+        ),
+        ("LFM3-VL", "chat_lfm3_vl.jinja", file("chat_lfm3_vl.jinja"), Same, tr, tools),
+        ("GLM-5.3", "chat_glm53_tools.jinja", GLM53.to_string(), Same, tr, tools),
+        ("DeepSeek-V4", "", crate::chat::DSV4_CHAT.to_string(), Same, Some(("<tool_result>", "</tool_result>")), None),
+        ("DeepSeek-V4.1", "chat_deepseek_v41.jinja", file("chat_deepseek_v41.jinja"), Same, Some(("<tool_result>", "</tool_result>")), None),
+        ("Ergo", "chat_ergo.jinja", ERGO.to_string(), Differs(&["reasoning"]), Some(("<ctrl0>", "<ctrl100>")), Some(("```json", "```"))),
+        ("Granite Vision", "chat_granite_vision.jinja", file("chat_granite_vision.jinja"), Differs(&["gap"]), tr, tools),
+        ("Inkling", "chat_inkling.jinja", INKLING.to_string(), Differs(&["reasoning", "call", "sep"]), Some(("<|content_text|>", "<|end_message|>")), None),
+        (
+            "Inkling 2",
+            "chat_inkling2.jinja",
+            INKLING2.to_string(),
+            Refused("not between marks of its own"),
+            Some(("<|content_text|>", "<|end_message|>")),
+            None,
+        ),
+        (
+            "Gemma 4",
+            "chat_gemma4_tools.jinja",
+            GEMMA4.to_string(),
+            Refused("not in order"),
+            Some(("<|tool_response>", "<tool_response|>")),
+            Some(("<|tool>", "<tool|>")),
+        ),
+        ("Muse", "chat_muse_atem.jinja", MUSE.to_string(), Refused("no marks between"), Some(("<tool_output name=\"{name}\">", "</tool_output>")), None),
+        ("Kimi-K3", "", crate::chat::KIMI_CHAT.to_string(), Refused("no marks between"), Some(("<|sep|>", "<|close|>")), Some(("```json", "```"))),
+    ];
+    // (every template fixture has its line)
+    for f in std::fs::read_dir(&dir).unwrap() {
+        let name = f.unwrap().file_name().to_string_lossy().to_string();
+        if name.starts_with("chat_") && (name.ends_with(".jinja") || name.ends_with(".json")) {
+            assert!(cases.iter().any(|c| c.1 == name), "{name}: a template fixture with no line in this test");
+        }
     }
-    // (Ergo's: its call derived as the written row has it; its thinking closes at `<ctrl2>`, which the written row says and the derivation, guessing the close
-    // from the open mark, does not)
-    let chat = Chat::from_template(ERGO).unwrap();
-    let derived = chat.derive_row().unwrap_or_else(|e| panic!("Ergo: {e}"));
-    let row = chat.row();
-    assert!((&derived.call, &derived.sep, &derived.gap, derived.turn) == (&row.call, &row.sep, &row.gap, row.turn), "Ergo:\n{derived:?}\n{row:?}");
-    assert_eq!((derived.reasoning, row.reasoning.clone()), (Some(("<ctrl1>".into(), "</ctrl1>".into())), Some(("<ctrl1>".into(), "<ctrl2>".into()))));
-    // (the families with a reader: listed, not derived)
-    for (family, src, why) in [("Gemma 4", GEMMA4, "not in order"), ("Muse", MUSE, "no marks between"), ("Kimi-K3", crate::chat::KIMI_CHAT, "no marks between")]
-    {
-        let chat = Chat::from_template(src).unwrap();
-        let e = chat.derive_row().map(|r| format!("{r:?}")).unwrap_err();
-        assert!(e.contains(why) && chat.row().turn.is_some() && chat.tools_refused().is_none(), "{family}: {e}");
+    let pair = |m: Marks| m.map(|(o, c)| (o.to_string(), c.to_string()));
+    for (family, _, src, want, result, list) in cases {
+        let chat = Chat::from_template(&src).unwrap();
+        let written = chat.row();
+        assert!(!written.derived && chat.tools_refused().is_none(), "{family}: a written row serves it");
+        match (chat.derive_row(), &want) {
+            (Ok(d), Same | Differs(_)) if d.derived => {
+                let parts = [
+                    ("reasoning", d.reasoning == written.reasoning),
+                    ("call", d.call == written.call),
+                    ("sep", d.sep == written.sep),
+                    ("gap", d.gap == written.gap),
+                ];
+                let differ: Vec<&str> = parts.iter().filter(|p| !p.1).map(|p| p.0).collect();
+                let listed: &[&str] = if let Differs(l) = want { l } else { &[] };
+                assert_eq!(differ, listed, "{family}:\n{d:?}\n{written:?}");
+            }
+            (Err(why), Refused(words)) => assert!(why.contains(words), "{family}: {why}"),
+            (got, _) => panic!("{family}: {got:?}"),
+        }
+        assert_eq!(chat.derive_tool_result(), pair(result), "{family}: a tool's answer");
+        assert_eq!(chat.derive_tool_list(), pair(list), "{family}: the list of tools");
+        // (a family whose turns are a row of the turn markups: the marks around a tool's answer are the row's, which it drops or reads)
+        if let Some(t) = written.turn.and_then(tools::Turn::markup) {
+            let (open, close) = chat.derive_tool_result().unwrap();
+            let known: Vec<&String> = t.opens.iter().map(|o| &o.0).chain(&t.closes).chain(&t.dropped).collect();
+            assert!(t.body == tools::Body::AsIs || (known.contains(&&open) && known.contains(&&close)), "{family}: {open} {close} {t:?}");
+        }
     }
 }
 

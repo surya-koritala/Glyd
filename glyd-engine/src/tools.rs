@@ -287,16 +287,28 @@ impl Row {
     /// DeepSeek-V4's DSML: `<｜DSML｜tool_calls>`, in it `<｜DSML｜invoke name="NAME">`, in that `<｜DSML｜parameter name="KEY" string="true|false">VALUE</｜DSML｜parameter>`; the two new
     /// lines before the block are not text.
     pub fn dsml() -> Row {
+        Row::dsml_of("｜DSML｜", "tool_calls")
+    }
+
+    /// DeepSeek-V4.1's DSML, as its release's template writes it: a space after the marks' `｜DSML｜`, and the block `calls`: `<｜DSML｜ calls>`, in it
+    /// `<｜DSML｜ invoke name="NAME">`, in that `<｜DSML｜ parameter name="KEY" string="true|false">VALUE</｜DSML｜ parameter>` (found by the row derived from the
+    /// template, `families::every_template_is_derived_or_its_difference_listed`).
+    pub fn dsml_v41() -> Row {
+        Row::dsml_of("｜DSML｜ ", "calls")
+    }
+
+    /// DSML whose marks begin with `dsml` and whose block is `block`.
+    fn dsml_of(dsml: &str, block: &str) -> Row {
         let mut r = Row::plain(
             "dsml",
             Shape::Tagged(Tagged {
-                open: s("<｜DSML｜tool_calls>"),
-                close: s("</｜DSML｜tool_calls>"),
-                func: s("<｜DSML｜invoke name=\""),
+                open: format!("<{dsml}{block}>"),
+                close: format!("</{dsml}{block}>"),
+                func: format!("<{dsml}invoke name=\""),
                 name_end: s("\">"),
-                func_end: s("</｜DSML｜invoke>"),
-                param: s("<｜DSML｜parameter name=\""),
-                param_end: s("</｜DSML｜parameter>"),
+                func_end: format!("</{dsml}invoke>"),
+                param: format!("<{dsml}parameter name=\""),
+                param_end: format!("</{dsml}parameter>"),
                 typing: Typing::Flag { attr: s("\" string=\""), end: s("\">"), json: s("false"), text: s("true") },
                 one_per_block: false,
             }),
@@ -403,6 +415,7 @@ impl Row {
     pub fn table() -> Vec<(&'static [&'static str], Row)> {
         vec![
             (&["<atem:function_calls>"], Row::atem()),
+            (&["<｜DSML｜ calls>"], Row::dsml_v41()),
             (&["｜DSML｜"], Row::dsml()),
             (&["<arg_key>"], Row::glm()),
             (&["<ctrl3>", "<ctrl4>"], Row::ergo()),

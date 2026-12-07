@@ -816,7 +816,118 @@ fn json_call(t: &str, name: &str, key: &str) -> Option<(usize, usize, String, St
     None
 }
 
+/// The angle marks of `t` (`<...>`, no `<` or new line inside), each with where it begins and ends.
+fn angle_marks(t: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(a) = t[from..].find('<').map(|i| from + i) {
+        let Some(len) = t[a + 1..].find(['<', '>', '\n']).filter(|&j| t.as_bytes()[a + 1 + j] == b'>') else {
+            from = a + 1;
+            continue;
+        };
+        out.push((a, a + len + 2));
+        from = a + len + 2;
+    }
+    out
+}
+
+/// The name a mark opens or closes, its attributes and its `/` and `|` left out (`<tools>` and `</tools>`, `<|tool>` and `<tool|>`, `<tool_output name="f">`
+/// and `</tool_output>` name the same).
+fn mark_name(m: &str) -> String {
+    let inner = m.trim_start_matches('<').trim_end_matches('>');
+    inner.split_whitespace().next().unwrap_or("").chars().filter(|c| *c != '/' && *c != '|').collect()
+}
+
+/// The marks a template writes around `first` ... `last` (two places in `t`, `last` at or after `first`), looked for within `from..to`: the nearest pair that
+/// opens before and closes after under one name (`mark_name`) and are not the same mark (a quote's, Gemma 4's `<|"|>`); else the nearest marks on each side that
+/// are not the same mark (where `nearest`). None where a side has no mark.
+fn marks_around(t: &str, (from, to): (usize, usize), first: usize, last: usize, nearest: bool) -> Option<(String, String)> {
+    let all = angle_marks(&t[from..to]);
+    let before: Vec<&str> = all.iter().rev().filter(|m| from + m.1 <= first).map(|m| &t[from + m.0..from + m.1]).collect();
+    let after: Vec<&str> = all.iter().filter(|m| from + m.0 >= last).map(|m| &t[from + m.0..from + m.1]).collect();
+    for open in &before {
+        let name = mark_name(open);
+        if let Some(close) = after.iter().find(|c| !name.is_empty() && mark_name(c) == name && c != &open) {
+            return Some((open.to_string(), close.to_string()));
+        }
+    }
+    if !nearest {
+        return None;
+    }
+    before.iter().zip(&after).find(|(o, c)| o != c).map(|(o, c)| (o.to_string(), c.to_string()))
+}
+
+/// Where `d`, a slice of `with` (`difference`), lies in it, widened to take in a mark that touches either end of it.
+fn span_of(with: &str, d: &str) -> (usize, usize) {
+    let a = d.as_ptr() as usize - with.as_ptr() as usize;
+    let b = a + d.len();
+    let a = if with[..a].ends_with('>') { with[..a].rfind('<').unwrap_or(a) } else { a };
+    let b = if with[b..].starts_with('<') { with[b..].find('>').map_or(b, |j| b + j + 1) } else { b };
+    (a, b)
+}
+
+/// The probe's answer of a tool.
+const PROBE_RESULT: &str = "glyd_probe_result";
+
 impl Chat {
+    /// The marks the template writes around a tool's answer, as llama.cpp finds a template's markup: the conversation of a call is rendered with the tool's
+    /// answer after it and without, and the marks are those around the answer in the difference (`marks_around`; a tool's name in a mark is `{name}`). None
+    /// where the template writes no answer of a tool, or no mark around it.
+    pub fn derive_tool_result(&self) -> Option<(String, String)> {
+        let call = format!(r#"{{"id":"call_1","type":"function","function":{{"name":"{PROBE_FN}","arguments":{{"{}":"{}"}}}}}}"#, PROBE_TEXT.0, PROBE_TEXT.1);
+        let turns = |answer: bool| {
+            let tool = format!(r#",{{"role":"tool","tool_call_id":"call_1","name":"{PROBE_FN}","content":"{PROBE_RESULT}"}}"#);
+            json::parse(&format!(
+                r#"[{{"role":"user","content":"glyd_probe_question"}},{{"role":"assistant","content":"","tool_calls":[{call}]}}{}]"#,
+                if answer { tool.as_str() } else { "" }
+            ))
+            .ok()
+        };
+        let o = Options { tools: Some(vec![self.probe_tool().ok()?]), ..Options::new(false) };
+        let with = self.render_json(&turns(true)?, &o).ok()?;
+        let without = self.render_json(&turns(false)?, &o).ok()?;
+        let d = difference(&with, &without);
+        let i = with.find(PROBE_RESULT).filter(|_| d.contains(PROBE_RESULT) && d.len() <= PROBE_MAX)?;
+        // (a mark that names the tool, Muse's `<tool_output name="...">`, with `{name}` for the name)
+        let (open, close) = marks_around(&with, span_of(&with, d), i, i + PROBE_RESULT.len(), true)?;
+        Some((open.replace(PROBE_FN, "{name}"), close.replace(PROBE_FN, "{name}")))
+    }
+
+    /// The marks the template writes around a tool of the list of tools: a user's question rendered with the probe's tool and without tools, and the pair of
+    /// marks of one name around the tool's definition (from its name to the last of its probe words) in the difference (`marks_around`), else the fence of a
+    /// block of JSON. None where the template writes no list of tools, or no such marks around one.
+    pub fn derive_tool_list(&self) -> Option<(String, String)> {
+        let question = json::parse(r#"[{"role":"user","content":"glyd_probe_question"}]"#).ok()?;
+        let with = self.render_json(&question, &Options { tools: Some(vec![self.probe_tool().ok()?]), ..Options::new(false) }).ok()?;
+        let without = self.render_json(&question, &Options::new(false)).ok()?;
+        let d = difference(&with, &without);
+        let (a, b) = span_of(&with, d);
+        let mut first = a + with[a..b].find(PROBE_FN)?;
+        let mut last = [PROBE_FN, "A probe.", PROBE_TEXT.0, PROBE_COUNT.0].iter().filter_map(|w| with[a..b].rfind(w).map(|i| a + i + w.len())).max()?;
+        // (a pair that holds the tool's name alone is a field of its definition, Nemotron 3's `<name>`: the pair around it is looked for)
+        for _ in 0..4 {
+            let Some((open, close)) = marks_around(&with, (a, b), first, last, false) else { break };
+            if !(with[..first].ends_with(&open) && with[last..].starts_with(&close)) {
+                return Some((open, close));
+            }
+            (first, last) = (first - open.len(), last + close.len());
+        }
+        // (a list written as a fenced block of JSON, Kimi-K3's: the fence's marks)
+        let fence = with[a..first].rfind("```").map(|i| a + i)?;
+        let close = with[last..b].find("```")?;
+        let open = with[fence..first].split_whitespace().next()?;
+        (close > 0).then(|| (open.to_string(), "```".to_string()))
+    }
+
+    /// The tool of the probe: a function of a text and an integer parameter.
+    fn probe_tool(&self) -> std::result::Result<Json, String> {
+        json::parse(&format!(
+            r#"{{"type":"function","function":{{"name":"{PROBE_FN}","description":"A probe.","parameters":{{"type":"object","properties":{{"{}":{{"type":"string"}},"{}":{{"type":"integer"}}}},"required":["{}"]}}}}}}"#,
+            PROBE_TEXT.0, PROBE_COUNT.0, PROBE_TEXT.0
+        ))
+        .map_err(|e| e.to_string())
+    }
+
     /// The probe conversation: the user's question, the assistant's turn (its calls of the probe function, each with its two parameters, the first's text in `calls`; its
     /// thinking; its answer), and, where `next`, the user's next question.
     fn probe(&self, calls: &[&str], thought: Option<&str>, answer: &str, next: bool) -> std::result::Result<String, String> {
@@ -836,12 +947,7 @@ impl Chat {
             msgs.push(r#"{"role":"user","content":"glyd_probe_next"}"#.to_string());
         }
         let messages = json::parse(&format!("[{}]", msgs.join(","))).map_err(|e| e.to_string())?;
-        let tool = json::parse(&format!(
-            r#"{{"type":"function","function":{{"name":"{PROBE_FN}","description":"A probe.","parameters":{{"type":"object","properties":{{"{}":{{"type":"string"}},"{}":{{"type":"integer"}}}},"required":["{}"]}}}}}}"#,
-            PROBE_TEXT.0, PROBE_COUNT.0, PROBE_TEXT.0
-        ))
-        .map_err(|e| e.to_string())?;
-        let o = Options { tools: Some(vec![tool]), ..Options::new(false) };
+        let o = Options { tools: Some(vec![self.probe_tool()?]), ..Options::new(false) };
         self.render_json(&messages, &o).map_err(|e| e.to_string())
     }
 
@@ -931,8 +1037,13 @@ impl Chat {
             return no("writes no tool call in an assistant's turn");
         }
         let gap: String = d.chars().take_while(|c| c.is_whitespace()).collect();
-        let t = &d[gap.len()..];
         let reasoning = self.derive_reasoning();
+        // (an empty thinking the template writes before a call where the turn has none, Nemotron 3's `<think></think>`: the reasoning split reads it, not the call)
+        let t = &d[gap.len()..];
+        let t = match &reasoning {
+            Some((o, c)) => t.strip_prefix(o.as_str()).and_then(|r| r.trim_start().strip_prefix(c.as_str())).map_or(t, str::trim_start),
+            None => t,
+        };
         let row = |name: &str, call: Shape, sep: &str| Row {
             name: name.to_string(),
             derived: true,
