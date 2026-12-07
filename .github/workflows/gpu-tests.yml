@@ -181,10 +181,10 @@ jobs:
         run: |
           "$E" doctor --bundle /tmp/doctor-bundle.json
           cargo xtask ci-doctor-check /tmp/doctor-bundle.json
-      - name: The clients against a random model made here (Qwen3.8's layout, a character-level tokenizer, its chat template; tests/clients/tiny_check.py), whatever its weights write
+      - name: The clients against a random model made here (Qwen3.8's layout, a character-level tokenizer, its chat template; the SDKs, LangChain and the agent frameworks, a forced call to its end; tests/clients/tiny_check.py), whatever its weights write
         run: |
           [ -x /tmp/clients/bin/python ] || python3 -m venv /tmp/clients
-          /tmp/clients/bin/pip install -q openai anthropic ollama requests jsonschema langchain-openai langchain-anthropic langchain-ollama
+          /tmp/clients/bin/pip install -q openai anthropic ollama requests jsonschema langchain-openai langchain-anthropic langchain-ollama openai-agents llama-index-llms-openai-like
           "$E" logitsmodel qwen35 /tmp/tiny-qwen --servable
           # (untagged: penguin, the Qwen3.5 layout on the dynamic route, lossless)
           "$E" serve /tmp/tiny-qwen --port 8351 --ctx 4096 > /tmp/tiny-serve.log 2>&1 &
