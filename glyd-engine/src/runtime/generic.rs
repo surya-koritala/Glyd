@@ -194,6 +194,7 @@ const VOCABULARY: &[&str] = &[
     "num_nextn_predict_layers",
     "mtp_num_hidden_layers",
     "quantization_config",
+    "is_causal",
     "layer_norm_eps",
     "layer_norm_epsilon",
     "norm_epsilon",
@@ -498,6 +499,7 @@ impl Reading<'_> {
         for key in ["num_nextn_predict_layers", "mtp_num_hidden_layers"] {
             self.only(key, &Value::from(0), "draft layers, which this reading does not take");
         }
+        self.only("is_causal", &Value::Bool(true), "every token reads the tokens after it too: an encoder, which this reading of decoders does not take");
         let feeds: Vec<Option<&Feed>> = layout.iter().map(|x| x.2.as_ref()).collect();
         self.experts_keys(&feeds);
         let moe_said = self.moe(&feeds);
