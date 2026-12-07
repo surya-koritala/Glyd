@@ -167,11 +167,11 @@ caps_text() { local a ci cid; read -r a ci cid <<< "$1"; echo "\$$a this month o
 # Jobs queued for a pool, in the runs in progress of the workflows that have pool jobs and of this repository's own code (never a fork's pull request:
 # a second guard beside the workflows' own): run id, pool label, seconds queued
 WATCH=${AWS_WATCH:-".github/workflows/ci.yml .github/workflows/tree.yml .github/workflows/dco.yml"}
-own_runs() { # runs JSON on stdin -> the ids of the watched workflows' runs of this repository's own code
+own_runs() { # runs JSON on stdin -> "<id> <updated_at>" of the watched workflows' runs of this repository's own code
   jq -r --arg w " $WATCH " --arg repo "$REPO" '.workflow_runs[]
     | select(. as $r | $w | contains(" " + $r.path + " "))
     | select(.head_repository.full_name == $repo and (.event != "pull_request" or .head_repository.fork == false))
-    | .id'
+    | "\(.id) \(.updated_at)"'
 }
 queued_jobs() {
   local s run
@@ -181,12 +181,16 @@ queued_jobs() {
       || { sleep 5; gh api "repos/$REPO/actions/runs?status=$s&per_page=100" > "$work/runs-$s.json" 2> /dev/null; } \
       || { sleep 15; gh api "repos/$REPO/actions/runs?status=$s&per_page=100" > "$work/runs-$s.json"; } || return 1
   done
-  cat "$work/runs-queued.json" "$work/runs-in_progress.json" | own_runs | sort -u > "$work/runs"
-  # (eight runs at a time)
+  cat "$work/runs-queued.json" "$work/runs-in_progress.json" | own_runs | sort -u > "$work/runs-at"
+  cut -d' ' -f1 "$work/runs-at" > "$work/runs"
+  # A run's jobs are asked for again only when the run has changed since the last pass of this process (GitHub's API allows the workflow's token
+  # 1,000 requests an hour): "<run id> <label> <queued since>", kept per run and its updated_at; eight runs at a time.
+  mkdir -p "$work/jobs"
   echo '.jobs[] | select(.status == "queued") | .run_id as $r | (.created_at | fromdateiso8601) as $c
-    | .labels[] | select(startswith("aws-") or . == "ci-cpu") | "\($r) \(.) \($now - $c)"' > "$work/queued.jq"
-  xargs -P 8 -I RUN sh -c 'gh api "repos/$1/actions/runs/RUN/jobs?filter=latest&per_page=100" | jq -r --argjson now "$2" -f "$3" || true' _ "$REPO" "$NOW" "$work/queued.jq" \
-    < "$work/runs" > "$work/queued"
+    | .labels[] | select(startswith("aws-") or . == "ci-cpu") | "\($r) \(.) \($c)"' > "$work/queued.jq"
+  while read -r run at; do [ -e "$work/jobs/$run-$at" ] || echo "$run $at"; done < "$work/runs-at" \
+    | xargs -P 8 -n 2 sh -c 'f="$3/jobs/$4-$5"; gh api "repos/$1/actions/runs/$4/jobs?filter=latest&per_page=100" | jq -r -f "$2" > "$f.tmp" && mv "$f.tmp" "$f" || rm -f "$f.tmp"' _ "$REPO" "$work/queued.jq" "$work"
+  while read -r run at; do cat "$work/jobs/$run-$at" 2> /dev/null; done < "$work/runs-at" | awk -v now="$NOW" '{ print $1, $2, now - $3 }' > "$work/queued"
   wc -l < "$work/runs" | tr -d ' ' > "$work/active"
 }
 
@@ -399,7 +403,7 @@ case "${1:-tick}" in
       {id: 2, path: ".github/workflows/ci.yml", event: "pull_request", head_repository: {full_name: "someone/repo", fork: true}},
       {id: 3, path: ".github/workflows/ci.yml", event: "push", head_repository: {full_name: "owner/repo", fork: false}},
       {id: 4, path: ".github/workflows/tree.yml", event: "pull_request", head_repository: {full_name: "owner/repo", fork: true}},
-      {id: 5, path: ".github/workflows/gpu.yml", event: "push", head_repository: {full_name: "owner/repo", fork: false}}]}' | own_runs | tr '\n' ' ')
+      {id: 5, path: ".github/workflows/gpu.yml", event: "push", head_repository: {full_name: "owner/repo", fork: false}}]}' | own_runs | cut -d' ' -f1 | tr '\n' ' ')
     [ "$got" = "1 3 " ] || { say "selftest: the run filter kept '$got', not '1 3 '"; exit 1; }
     d=$(jq -nr --argjson t "$NOW" '$t | strftime("%Y-%m-%d")')
     # (CI $0.20 under its day's cap: refused; the account's month at $580 with CI well under its caps: refused too)
