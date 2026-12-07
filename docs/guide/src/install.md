@@ -82,6 +82,18 @@ The models and the cache (`~/.cache/huggingface/hub`, `~/.cache/glyd`) and the c
 are; delete those folders to free the space. `GLYD_UNINSTALL=1` in front of `sh` does the same. A `glyd` from Homebrew, pip or uv is removed by
 that tool (`brew uninstall glyd`, `pip uninstall glyd`, `uv tool uninstall glyd`).
 
+On Windows, in PowerShell:
+
+```powershell
+& ([scriptblock]::Create((irm https://getglyd.com/install.ps1))) -Uninstall
+```
+
+Takes out `glyd.exe`, `glyd-engine.exe`, the engine's licence and its GPU libraries from the install folder (`%LOCALAPPDATA%\Glyd`, or `$env:GLYD_HOME`),
+the folder's entry on your user PATH, and the folder itself where nothing else is left in it: it removes those files by name, never the folder as a whole.
+The models and the cache (`%USERPROFILE%\.cache\huggingface\hub`, `%USERPROFILE%\.cache\glyd`) and the config file (`%APPDATA%\glyd`) stay, and it says where they
+are. `$env:GLYD_UNINSTALL = '1'` before `irm https://getglyd.com/install.ps1 | iex` does the same. A `glyd.exe` that is still running is not removed: the script
+says which file, and stopping glyd and running it again takes it out.
+
 ## Updating: `glyd update`
 
 ```bash
@@ -106,6 +118,12 @@ A `glyd` that Homebrew, pip, uv or `cargo install` installed is not replaced: `g
 `GLYD_RELEASE_URL=file:///DIR` holds the named release's files. It goes through `HTTPS_PROXY` and trusts a company's certificate authority
 (`SSL_CERT_FILE`) by the same rules as every other command ([Proxies, company certificates and no network](corporate-networks.md)).
 `GLYD_UPDATE_DIR=FOLDER` updates the install in that folder in place of the one the running `glyd` is in.
+
+`glyd run` and `glyd serve` also look for a newer release when they start, at most once a day, and say in one line on the standard error where one is
+out (`glyd 0.38.0 is out (this is 0.37.0): glyd update moves to it.`). The look asks one thing, where the repository's `releases/latest` sends, and
+downloads nothing; it holds a start up for two seconds at the most, and nothing that goes wrong with it is said. `GLYD_NO_UPDATE_CHECK=1`, or
+`update_check = false` in `[global]` of [the config file](config.md), turns it off. It is not made with `--offline`, `GLYD_OFFLINE` or `HF_HUB_OFFLINE`, nor
+where `CI` is set. The day's stamp is the file `update.checked` in the cache folder (`GLYD_CACHE`).
 
 ## Behind a proxy, or with no network
 

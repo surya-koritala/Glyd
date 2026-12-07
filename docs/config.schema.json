@@ -80,7 +80,8 @@
         "load_mode": {"type": "string", "description": "How the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct (--load-mode, GLYD_LOAD_MODE; default: auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory)"},
         "kv_host_memory": {"type": "number", "description": "The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) (--kv-host-memory, GLYD_KV_HOST_MEMORY; default: 8 GiB, within what the computer has free after the experts' memory)"},
         "yes": {"type": "boolean", "description": "Take the steps a level that does not load as asked needs, without asking (--yes, GLYD_YES; default: off)"},
-        "offline": {"type": "boolean", "description": "Ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where (HF_HUB_OFFLINE=1 says the same) (--offline, GLYD_OFFLINE; default: off)"}
+        "offline": {"type": "boolean", "description": "Ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where (HF_HUB_OFFLINE=1 says the same) (--offline, GLYD_OFFLINE; default: off)"},
+        "update_check": {"type": "boolean", "description": "False stops glyd run and glyd serve from looking for a newer release when they start (at most once a day, one line where one is out; GLYD_NO_UPDATE_CHECK=1 stops it too, and it is never made offline or where CI is set)"}
       }
     },
     "model": {

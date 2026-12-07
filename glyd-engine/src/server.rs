@@ -4236,7 +4236,8 @@ pub const API: &str = "glyd-serve/1";
 /// (`memory.pressure`).
 /// 16: the stored form of the quantized safetensors checkpoint the model was read from (`model.checkpoint_quantized`: AWQ, GPTQ, ModelOpt NVFP4
 /// or compressed-tensors' packed integers; null for another model), whose level is then not lossless either.
-pub const INFO_VERSION: usize = 16;
+/// 17: the marks the template writes around a tool's answer and around a tool of the list (`tool_calls.result_marks`, `tool_calls.list_marks`).
+pub const INFO_VERSION: usize = 17;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -4363,10 +4364,24 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                     ids.sort_by_key(|x| x.1);
                     names(ids.iter().map(|x| x.0.as_str()))
                 }),
+                // (what the template writes around a tool's answer and around a tool of the list, found by rendering it with and without one: `Chat::derive_tool_result`
+                // and `Chat::derive_tool_list`; the opening and the closing mark, a tool's name in a mark as `{name}`; null where it writes none. Said, not used)
+                ("result_marks", marks_of(sh, Chat::derive_tool_result)),
+                ("list_marks", marks_of(sh, Chat::derive_tool_list)),
             ]),
         ),
         ("reply_forms", names(REPLY_FORMS.into_iter())),
     ]
+}
+
+/// The opening and closing marks a derivation (`Chat::derive_tool_result`, `Chat::derive_tool_list`) finds in the model's template, as a list of the two; null where the model
+/// has no template that takes tools, or the derivation finds none.
+fn marks_of(sh: &Shared, derive: fn(&Chat) -> Option<(String, String)>) -> Value {
+    sh.chat
+        .as_ref()
+        .filter(|c| c.mentions("tools"))
+        .and_then(derive)
+        .map_or(Value::Null, |(open, close)| tools::obj(vec![("open", Value::from(open.as_str())), ("close", Value::from(close.as_str()))]))
 }
 
 /// `GET /props`' answer, in the shape llama.cpp's clients read: the default generation settings (the context as `n_ctx`, the sampling under llama.cpp's names), the
@@ -7687,6 +7702,11 @@ pub(crate) mod tests {
 
     /// `serve_script_with` where the reply's special token is `mark` (a piece of its own, and a special token of the tokenizer).
     pub(crate) fn serve_script_marked(reply: &str, template: &str, mark: &str) -> std::net::SocketAddr {
+        serve_script_named(reply, template, mark, "fake")
+    }
+
+    /// `serve_script_marked` for the model of the name `name` (a Hub id, `ORG/NAME`, where a test makes a variant over it).
+    pub(crate) fn serve_script_named(reply: &str, template: &str, mark: &str, name: &str) -> std::net::SocketAddr {
         // (a special token of the reply is a piece of its own)
         let mut pieces: Vec<String> = Vec::new();
         for (k, part) in reply.split(mark).enumerate() {
@@ -7711,7 +7731,7 @@ pub(crate) mod tests {
         let shared = Arc::new(Shared {
             tok: crate::tok::tests::toy_with(&refs, &[mark]),
             chat: Some(Chat::from_template(template).unwrap()),
-            name: "fake".into(),
+            name: name.into(),
             defaults: Params { temperature: 0.0, ..Params::default() },
             window,
             vocab: 2048,
@@ -7720,7 +7740,7 @@ pub(crate) mod tests {
             rt: crate::runtime::context::Context::process().clone(),
         });
         let (tx, rx) = std::sync::mpsc::channel();
-        let addr = listen("127.0.0.1:0", "fake", window, None, false, tx.clone()).unwrap();
+        let addr = listen("127.0.0.1:0", name, window, None, false, tx.clone()).unwrap();
         std::thread::spawn(move || work_with(&mut Sched::new(f, 4), shared, &rx, &tx));
         addr
     }
@@ -10004,6 +10024,11 @@ pub(crate) mod tests {
         assert_eq!((at(&d, &["tool_calls", "reader"]).as_str(), at(&d, &["tool_calls", "forced"]).as_str()), (Some("hermes"), Some("grammar")));
         assert_eq!((at(&d, &["tool_calls", "row"]).as_str(), at(&d, &["tool_calls", "refused"])), (Some("written"), &Value::Null));
         assert_eq!(at(&d, &["tool_calls", "strict"]).as_str(), Some("forced"));
+        // (version 17: what the template writes around a tool's answer and around a tool of the list, found by rendering it with and without one)
+        let pair =
+            |k: &str| (at(&d, &["tool_calls", k, "open"]).as_str().map(str::to_string), at(&d, &["tool_calls", k, "close"]).as_str().map(str::to_string));
+        assert_eq!(pair("result_marks"), (Some("<tool_response>".to_string()), Some("</tool_response>".to_string())));
+        assert_eq!(pair("list_marks"), (Some("<tools>".to_string()), Some("</tools>".to_string())));
         assert!(strs(at(&d, &["reply_forms"])).contains(&"json_schema") && strs(at(&d, &["reply_forms"])).contains(&"regex"));
         // (#577, version 7: how the weights were read and held; a made-up server loaded none, and says the mode with nothing locked by it)
         let load = at(&d, &["load"]);
@@ -10053,6 +10078,7 @@ pub(crate) mod tests {
         assert_eq!((at(t, &["tools"]), at(t, &["thinking"]), at(t, &["system_role"])), (&Value::Bool(false), &Value::Bool(false), &Value::Bool(false)));
         assert_eq!(strs(at(&d, &["capabilities"])), ["completion"]);
         assert_eq!((at(&d, &["tool_calls", "reader"]), at(&d, &["tool_calls", "forced"])), (&Value::Null, &Value::Null));
+        assert_eq!((at(&d, &["tool_calls", "result_marks"]), at(&d, &["tool_calls", "list_marks"])), (&Value::Null, &Value::Null));
         let show = post_k(addr, "/api/show", r#"{"model":"fake"}"#);
         assert_eq!(strs(at(&show, &["capabilities"])), ["completion"]);
         let caps = whole_get(addr, "/props");

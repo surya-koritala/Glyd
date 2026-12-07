@@ -53,7 +53,8 @@ glyd serve google/gemma-4-12B-it    # the API for your tools; glyd connect says 
 ```
 
 `glyd run` loads the plan `glyd fit` prints. Pre-packed models download from [huggingface.co/glyd](https://huggingface.co/glyd);
-any other model is packed on your machine once. The [guide](https://surya-koritala.github.io/Glyd/guide/) covers installs, levels,
+any other model is packed on your machine once. `glyd update` moves an install made by the installer to the latest release, or back to one you name
+(`glyd update --check` says what is newest and changes nothing). The [guide](https://surya-koritala.github.io/Glyd/guide/) covers installs, levels,
 serving, tools and troubleshooting.
 
 ## Compression levels

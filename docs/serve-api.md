@@ -470,7 +470,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 16 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 17 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`; 17: `tool_calls.result_marks` and `tool_calls.list_marks`). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -532,7 +532,8 @@ How the model is served, so that a client does not have to guess it (`info_versi
  "modalities":{"input":["text"],"output":["text"]},
  "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,"samplers":["top_n_sigma","top_k","temperature","typical_p","top_p","min_p","xtc"],
              "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{},"reasoning_budget":null},
- "tool_calls":{"reader":"hermes","forced":"grammar","row":"written","refused":null,"strict":"forced","by_id":[]},
+ "tool_calls":{"reader":"hermes","forced":"grammar","row":"written","refused":null,"strict":"forced","by_id":[],
+               "result_marks":{"open":"<tool_response>","close":"</tool_response>"},"list_marks":{"open":"<tools>","close":"</tools>"}},
  "reply_forms":["json_object","json_schema","regex","choice","grammar","gbnf"]}
 ```
 
@@ -560,6 +561,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
   are not held to the schema: every family at the strict level `off`, and Kimi-K3 and Gemma 4 where the tokenizer makes no grammar). `by_id` (`info_version` 8) lists the marks of the calls and the thinking that
   are special tokens of the model's tokenizer, which the reader, the sampler and the grammar find by their ids (Tool calls and thinking by family, above); `[]` where
   none is.
+  `result_marks` and `list_marks` (`info_version` 17) are what the template writes around a tool's answer in a conversation and around a tool in the list of tools,
+  found by rendering the template with and without one (`{"open": ..., "close": ...}`; a tool's name in a mark is `{name}`). They are said and not used:
+  the reader, the sampler and the grammar do not read them, and a request is answered as it was. Null where the template takes no tools or writes no such marks.
 - `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, vLLM's `regex`, `choice` and `grammar`, and llama.cpp's
   `gbnf`, since `info_version` 4).
 
