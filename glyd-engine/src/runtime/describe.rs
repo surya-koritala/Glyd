@@ -720,8 +720,39 @@ fn shape_roles(shapes: &mut std::collections::BTreeMap<String, Vec<usize>>, r: &
     }
 }
 
-/// The model types the `llama` builder reads: the pre-norm dense decoders of one attention and one gated MLP a layer.
-pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
+/// The model types the `llama` builder reads: the pre-norm dense decoders of one attention and one gated MLP a layer. Ministral 3's (`ministral3`) is read
+/// alone, as its embedding releases have it (Nemotron 3 Embed's Ministral3Model): `ministral3_rope`.
+pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "ministral3"];
+
+/// Why a Ministral 3 that writes text is not read (`ministral3` with `is_causal` true or unsaid).
+pub const MINISTRAL3_TEXT_NOT_READ: &str = "Ministral 3 as a model that writes text is not read yet: its queries are scaled by 1 + beta ln(1 + \
+     floor(position / original_max_position_embeddings)) (`llama_4_scaling`), which no attention kind makes past that position; its embedding releases \
+     (is_causal false), whose input is one pass of fewer tokens, are read";
+
+/// Ministral 3's rotary parameters (`rope_parameters`, a text config of `ministral3`) as the rotary reader takes them, read as transformers reads them:
+/// `llama_4_scaling_beta` is the queries' scale by position (1 below `original_max_position_embeddings`, past which no input of an embedding release
+/// reaches: src/embed.rs holds an input to it), with the config's own `llama_4_scaling`, which says the same, read beside it; `apply_yarn_scaling`, which
+/// SGLang reads as the yarn attention factor on or off, where that factor is 1 either way (`mscale` equal to `mscale_all_dim`), and refused where it is not;
+/// the config's `rope_theta` beside the parameters' own, where they agree; `nemo_version`, the converter's.
+fn ministral3_rope(k: &Keys, o: &Map<String, Value>) -> Result<Map<String, Value>> {
+    let mut o = o.clone();
+    let beta = o.remove("llama_4_scaling_beta").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if let Some(l4) = k.raw("llama_4_scaling") {
+        if l4.get("beta").and_then(Value::as_f64).is_some_and(|b| b != beta) {
+            return err(format!("ministral3: llama_4_scaling {l4} beside rope_parameters' llama_4_scaling_beta {beta}"));
+        }
+    }
+    if o.remove("apply_yarn_scaling").and_then(|v| v.as_bool()) == Some(false) && o.get("mscale") != o.get("mscale_all_dim") {
+        return err("ministral3: apply_yarn_scaling false with mscale and mscale_all_dim apart: the readers differ on the yarn attention factor");
+    }
+    if let (Some(t), Some(p)) = (k.opt_f64("rope_theta")?, o.get("rope_theta").and_then(Value::as_f64)) {
+        if t != p {
+            return err(format!("ministral3: rope_theta {t} beside rope_parameters' {p}"));
+        }
+    }
+    k.raw("nemo_version");
+    Ok(o)
+}
 
 /// The model types of the families whose description is the whole of them (`support::Family::Layers`): each has a builder here whose blocks the dense
 /// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list (a wrapper's
@@ -851,6 +882,14 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
     // (Mistral Large by its text model's type, in the vision-language wrapper `mistral_large4` or alone)
     if c.text_type == "mistral_large4_text" {
         return mistral_large4(c);
+    }
+    // (Ministral 3 is read alone, as its embedding releases have it, and not inside Mistral 3's vision-language wrapper)
+    if c.nested && c.text_type == "ministral3" {
+        return err(format!(
+            "{}: Ministral 3 inside its vision-language wrapper is not read yet (its vision tower and projector, and a text model that writes text): \
+             it is read alone, as an embedding release has it (Ministral3Model)",
+            c.model_type
+        ));
     }
     match c.model_type.as_str() {
         "muse_spark" => return muse(c),
@@ -1006,9 +1045,18 @@ fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
     };
     let max_pos = k.opt_usize("max_position_embeddings")?;
     let rp = match k.raw("rope_parameters") {
+        Some(Value::Object(o)) if mt == "ministral3" => rope(&ministral3_rope(&k, o)?, hd, max_pos, &format!("{mt} rope_parameters"))?,
         Some(Value::Object(o)) => rope(o, hd, max_pos, &format!("{mt} rope_parameters"))?,
         _ => legacy_rope_or(&k, hd, max_pos, if qwen3_vl { 500_000.0 } else { 10_000.0 })?,
     };
+    // (`is_causal: false`, an embedding release's whose every token reads the tokens after it too, as transformers' masks read the config: the layers
+    // are the same, and the embedding path runs them so (src/embed.rs `Spec::both_ways`); a model that writes text reads its tokens in order)
+    let causal = k.bool("is_causal", true)?;
+    if mt == "ministral3" && causal {
+        return err(format!("{mt}: {MINISTRAL3_TEXT_NOT_READ}"));
+    }
+    // (an embedding release's pooling, which its embedding path reads: src/embed.rs)
+    k.raw("pooling");
     let bias = k.bool("attention_bias", mt == "qwen2")?;
     // (Qwen2's attention has a bias on q, k and v and none on o. In Llama's, Mistral's and Qwen3's classes `attention_bias` puts one on the output
     // product too, `o_proj.bias`: the role `o_bias`, named below beside the output product, so that a checkpoint's is read and not left)
@@ -1437,10 +1485,17 @@ pub const LONGCAT: &[&str] = &["LongcatFlashForCausalLM", "LongcatFlashNgramForC
 /// an indexer on each layer's first attention that none of the family's readers computes: unsloth's reader runs every key and keeps the indexer's tensors
 /// to load and save, SGLang's loads the checkpoint as Flash's with no indexer, vLLM has no reader of it. What the indexer keeps past `index_topk` keys is
 /// then written nowhere the description could be held to.
+///
+/// It is not Step5's sparse attention (`kinds::IndexForm::Regions`: regions of positions summed under gates of their own, `index_q`, `index_k`, `index_z`
+/// and `index_w`). Its tensors are those of a key a token (`IndexForm::Gated` with `Indexer::block` 1, GLM-5.3's and Kimi-K3.1's on the latent attention):
+/// `wq_b` of the query latent, `wk` normed by `k_norm` (`index_k_norm_type` rms), `weights_proj` a head. What no kind holds is the choice its config adds
+/// beside the `index_topk` best: `index_local_tokens` (1,024) and `index_init_tokens` (16) kept whatever they score, `cli_factor` (2) and `dsa_mtp_cli`,
+/// and where its rotary turns (`indexer_rope_interleave`), which no published code computes.
 pub const LONGCAT_SPARSE_NOT_DESCRIBED: &str =
     "LongCat-Flash-Lite-Sparse's layers, whose indexer no reader computes: an indexer on each layer's first latent attention \
-     (`self_attn.0.indexer`: `index_n_heads` heads of `index_head_dim`, the `index_topk` best keys kept), which the family's readers load and \
-     never run (they attend to every key), so the keys it keeps are written in no reader";
+     (`self_attn.0.indexer`: `index_n_heads` heads of `index_head_dim`, the `index_topk` best keys kept beside `index_local_tokens` recent and \
+     `index_init_tokens` first ones, `cli_factor`), which the family's readers load and never run (they attend to every key), so the keys it keeps \
+     are written in no reader";
 
 /// LongCat-Flash (`LongcatFlashForCausalLM`; LongCat-Flash-Chat), read as transformers' `longcat_flash` and vLLM's and SGLang's readers read the release's
 /// config. A layer of the checkpoint (`num_layers` of them) is five blocks, in the order they add to the residual:
@@ -2779,7 +2834,11 @@ fn step5(c: &ModelConfig) -> Result<Described> {
 pub const INKLING2: &[&str] = &["inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"];
 
 /// The refusal of Inkling 2 Mini's stored form (`quantization_config`'s `quant_method` "modelopt", `quant_algo` "NVFP4"): the experts of its first
-/// twenty layers are NVFP4 as modelopt writes it and those of its last four MXFP8, and the config names neither the layers nor the scales.
+/// twenty layers are NVFP4 as modelopt writes it and those of its last four MXFP8, and the config names neither the layers nor the scales. Its release's
+/// header: layers 0 to 19 hold `mlp.experts.w13_weight` and `w2_weight` as U8 [128 experts, rows, columns / 2] beside `X_scale` F8_E4M3 [128, rows,
+/// columns / 16], `X_amax` F32 [128] and `X_outer_scale_denominator` F32 [1]; layers 20 to 23 the MXFP8 this builder reads for Inkling 2 (`X` F8_E4M3,
+/// `X_scale` U8 a run of 32). The quantized checkpoints' reader (`crate::quantized`) reads ModelOpt's NVFP4 a module at a time (`X.weight`,
+/// `X.weight_scale`, one `X.weight_scale_2` a matrix), not experts stacked a layer with a factor an expert, and no checkpoint of two stored forms.
 pub const INKLING2_MODELOPT_NOT_READ: &str =
     "experts stored by modelopt as NVFP4 (two 4-bit codes a byte, an E4M3 scale a run of 16 of a row in X_scale, and an fp32 factor an expert, X_amax over \
      X_outer_scale_denominator) on some layers and as MXFP8 on the others, which no loader reads yet: a weight is its code times its run's scale, exact \
@@ -8865,15 +8924,15 @@ fn indexer_types(k: &Keys, layers: usize, mt: &str) -> Result<Vec<String>> {
     Ok(types)
 }
 
-/// The key of Glyd's own by which a test model of the GLM layout says a looped span (`test_looped`). No release has it.
+/// The key of Glyd's own by which a test model of the GLM layout or of Ling's says a looped span (`test_looped`). No release has it.
 #[cfg(feature = "dev")]
 pub const TEST_LOOPED_KEY: &str = "glyd_test_looped";
 
-/// A looped span of a test model of the GLM layout on plain residuals (`glm_moe_dsa`), by a key of Glyd's own that no release has (`TEST_LOOPED_KEY`):
-/// `{"layers": [a, b], "passes": n, "between": "as_is" | "final_norm" | "final_norm_plus_entry"}`, decoder layers a..b run n times over the same
-/// weights (`kinds::Looped` over their blocks, keys and values a pass: `PassCache::Own`). It is how the logits checks' made-up model of the layout with a
-/// looped run (`glm-looped`) says its loop, so that every reader of its directory (the CPU reference, kindcheck, the loader, the planner) describes it
-/// alike. A development build's alone: a release build reads no such key, and refuses it as a key no builder understands. None where the key is
+/// A looped span of a test model of the GLM layout on plain residuals (`glm_moe_dsa`) or of Ling's (`bailing_hybrid`), by a key of Glyd's own that no
+/// release has (`TEST_LOOPED_KEY`): `{"layers": [a, b], "passes": n, "between": "as_is" | "final_norm" | "final_norm_plus_entry"}`, decoder layers a..b
+/// run n times over the same weights (`kinds::Looped` over their blocks, keys and values a pass and a recurrent layer's state a pass: `PassCache::Own`).
+/// It is how the logits checks' made-up models of the layouts with a looped run (`glm-looped`, `ling-looped`) say their loops, so that every reader of
+/// their directories (the CPU reference, kindcheck, the loader, the planner) describes them alike. A development build's alone: a release build reads no such key, and refuses it as a key no builder understands. None where the key is
 /// absent. A release that loops its layers says so by keys of its own, read from its authors' code when it comes; none is guessed here.
 #[cfg(feature = "dev")]
 fn test_looped(k: &Keys, mt: &str, streams: bool, layers: usize) -> Result<Option<Looped>> {
@@ -10994,7 +11053,13 @@ fn ling(c: &ModelConfig) -> Result<Described> {
         vision: None,
         rope: Some(rope),
     };
+    // (a test model's looped span, by a key of Glyd's own that no release has: a development build's alone, `test_looped`)
+    #[cfg(feature = "dev")]
+    let looped = test_looped(&k, mt, false, layers)?;
+    #[cfg(not(feature = "dev"))]
+    let looped = None;
     let mut out = finish(&k, desc, &names::LING, prefix, roles, mtp_layers)?;
+    out.looped = looped;
     shapes.insert(out.embed.clone(), vec![vocab, d]);
     shapes.insert(out.final_norm.clone(), vec![d]);
     if let Some(h) = &out.head {

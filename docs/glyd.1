@@ -103,7 +103,7 @@ Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-machine NAME|FILE, \-\-
 .B glyd doctor [\-\-bundle [FILE]] [\-\-no\-logs] [\-\-report [MODEL ...]]
 What this computer has for running models, each check with the line that fixes it.
 .br
-\-\-bundle writes the same as one file to attach to an issue. \-\-report prints a short report to share in public: the computer's lines and the models named, with no folder, token or other model's name; it is sent nowhere.
+\-\-bundle writes the same as one file to attach to an issue. \-\-report prints a short report to share in public: the computer's lines, the models named and the latest crash record (glyd run, serve or service ended by a panic or an engine error: written in the state folder, the last 5 kept, GLYD_NO_CRASH_RECORD=1 turns it off), with no folder, token, prompt or other model's name; it is sent nowhere.
 .br
 Flags: \-\-machine NAME|FILE, \-\-json
 .TP
@@ -117,7 +117,7 @@ Flags: \-\-json
 .B glyd update [VERSION] [\-\-check]
 Move this glyd to the latest release, or to the one named (to go back).
 .br
-For a glyd that install.sh or install.ps1 installed: the release's files for this system, each checked against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), put in place in one step; models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed and what is newest and changes nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files.
+For a glyd that install.sh or install.ps1 installed: the release's files for this system, each checked against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), put in place in one step; models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed and what is newest and changes nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve look for a newer release when they start, at most once a day, and say in one line where one is out; GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops that, and it is never made offline, where CI is set, or for more than two seconds.
 .TP
 .B glyd login
 Save a Hugging Face token (for a gated model).
@@ -436,6 +436,12 @@ A Hugging Face token.
 .TP
 .B GLYD_SERVICE_PORT
 The service's port, for glyd ps, stop and run.
+.TP
+.B GLYD_NO_UPDATE_CHECK
+1 stops glyd run and glyd serve from looking for a newer release when they start (update_check = false in the config file does too).
+.TP
+.B GLYD_NO_CRASH_RECORD
+1 stops glyd run, serve and service from writing a record of a crash (a panic, or an engine error nothing can go on after) in the state folder. A record is sent nowhere; glyd doctor \-\-report includes the latest.
 .TP
 .B GLYD_FLAG_NAME
 Every flag of glyd serve and glyd service: GLYD_ and the flag's name in capitals, _ for \- (GLYD_KEEP_ALIVE is \-\-keep\-alive). A flag goes over it, and it goes over the config file.

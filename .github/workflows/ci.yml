@@ -127,7 +127,7 @@ jobs:
           while IFS= read -r f; do
             case "$f" in
               .github/workflows/ci.yml) code=true ;;
-              *.md | docs/* | benchmarks/* | research/* | ibis/* | starlings/* | cards/* | tools/* | .github/workflows/*) ;;
+              *.md | docs/* | benchmarks/* | research/* | ibis/* | starlings/* | cards/* | tools/* | docker/* | winget/* | .github/workflows/*) ;;
               *) code=true ;;
             esac
           done < "$RUNNER_TEMP/changed"
@@ -396,6 +396,8 @@ jobs:
         with:
           toolchain: "1.97.1"
           components: clippy, rustfmt
+          # (the guide's fit calculator: the engine built for WebAssembly, checked below)
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         # (GitHub's machines only: on the PC target/ is kept by pc-job)
         if: runner.environment == 'github-hosted'
@@ -405,6 +407,9 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p glyd-engine --no-default-features --all-targets -- -D warnings
+      # (the guide's fit calculator is the engine's library built for WebAssembly, scripts/build_fitcalc.sh: a change the target does not build stops here, not on the
+      # Pages build after it is merged)
+      - run: cargo check -p glyd-engine --lib --no-default-features --target wasm32-unknown-unknown
       - name: Dependency policy
         run: |
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \

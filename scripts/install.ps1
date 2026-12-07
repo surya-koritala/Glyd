@@ -8,8 +8,12 @@
 #   $env:GLYD_RELEASE_URL  a mirror (https://...) or a folder (C:\dir) holding glyd-engine-vX.Y.Z-windows-x86_64.zip and its .sha256, in place of the GitHub release's
 #   $env:GLYD_HOME         the folder to install into (default %LOCALAPPDATA%\Glyd)
 #   $env:GLYD_NO_PATH      1: leave the PATH alone
+#   -Uninstall             (or $env:GLYD_UNINSTALL = '1': a piped `irm ... | iex` takes no option) take out what this installer put in: the program, glyd-engine.exe, the engine's
+#                          licence and GPU libraries in the install folder, and the folder's entry on your user PATH. Models, the cache and the config file stay (it says where they are):
+#                          & ([scriptblock]::Create((irm https://getglyd.com/install.ps1))) -Uninstall
 #   $env:HTTPS_PROXY       curl.exe's own: a proxy (a company's certificate authority is the Windows certificate store's). With no network: GLYD_RELEASE_URL, a folder
 #                          (docs/guide/src/corporate-networks.md)
+param([switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
 $GlydVersion = if ($env:GLYD_VERSION) { $env:GLYD_VERSION } else { '0.37.0' }
 $Repo = 'https://github.com/surya-koritala/Glyd'
@@ -21,54 +25,92 @@ if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -and $env:PROCESSOR_ARCHITEW6432 -ne
 $Home_ = if ($env:GLYD_HOME) { $env:GLYD_HOME } else { Join-Path $env:LOCALAPPDATA 'Glyd' }
 $Name = "glyd-engine-v$GlydVersion-windows-x86_64"
 $Base = if ($env:GLYD_RELEASE_URL) { $env:GLYD_RELEASE_URL.TrimEnd('\', '/') } else { "$Repo/releases/download/v$GlydVersion" }
-$Tmp = Join-Path ([IO.Path]::GetTempPath()) "glyd-install-$([guid]::NewGuid().ToString('N'))"
-New-Item -ItemType Directory -Force $Tmp | Out-Null
-try {
-    Say "Installing Glyd $GlydVersion for Windows x86_64 (the release's zip, checked against its sha256)"
-    foreach ($f in "$Name.zip", "$Name.zip.sha256") {
-        $to = Join-Path $Tmp $f
-        if (Test-Path -LiteralPath $Base) { Copy-Item -LiteralPath (Join-Path $Base $f) $to }
-        else {
-            curl.exe --proto '=https' --tlsv1.2 -fsSL --retry 3 -o $to "$Base/$f"
-            if ($LASTEXITCODE) { throw "could not download $Base/${f}: check the network, and that release $GlydVersion has a Windows zip ($Repo/releases)." }
+# What the install below puts in, taken out again, and nothing else: the files this installer writes in the install folder (never the folder as a whole, and never with
+# -Recurse: GLYD_HOME may be a folder that holds other programs), its entry on the user PATH, and the folder where it is then empty. What the models need stays: the Hub's
+# downloads, Glyd's cache and the config file.
+function Uninstall-Glyd {
+    $ours = 'glyd.exe', 'glyd-engine.exe', 'LICENSE-engine', 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll'
+    $gone = @()
+    $stuck = @()
+    foreach ($f in $ours) {
+        # (and the file a running program was moved aside to: `.old`)
+        foreach ($p in (Join-Path $Home_ $f), (Join-Path $Home_ "$f.old")) {
+            if (-not (Test-Path -LiteralPath $p)) { continue }
+            try { Remove-Item -Force -LiteralPath $p; $gone += $p }
+            catch { $stuck += $p }
         }
     }
-    $want = ((Get-Content -LiteralPath (Join-Path $Tmp "$Name.zip.sha256") -TotalCount 1) -split '\s+')[0].ToLower()
-    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Tmp "$Name.zip")).Hash.ToLower()
-    if (-not $want -or $got -ne $want) { throw "the download is not the file the release lists (its sha256 is $got, the release says '$want'). Run this again; if it happens again, tell the Glyd project." }
-    Expand-Archive -LiteralPath (Join-Path $Tmp "$Name.zip") -DestinationPath $Tmp -Force
-    $src = Join-Path $Tmp $Name
-    foreach ($f in 'glyd.exe', 'LICENSE') {
-        if (-not (Test-Path -LiteralPath (Join-Path $src $f))) { throw "the zip is not laid out as this installer expects ($Name\$f is missing): run this again, or take it from $Repo/releases." }
+    $entries = @(([Environment]::GetEnvironmentVariable('Path', 'User')) -split ';' | Where-Object { $_ })
+    $rest = @($entries | Where-Object { $_.TrimEnd('\') -ne $Home_.TrimEnd('\') })
+    if ($rest.Count -ne $entries.Count) {
+        [Environment]::SetEnvironmentVariable('Path', ($rest -join ';'), 'User')
+        $gone += "$Home_ (on your user PATH)"
     }
-    New-Item -ItemType Directory -Force $Home_ | Out-Null
-    # (a release before the engine took its kernels in holds the GPU library DLLs too; a later one, none)
-    $files = @('glyd.exe') + @('libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll' | Where-Object { Test-Path -LiteralPath (Join-Path $src $_) })
-    foreach ($f in $files) {
-        # (a running glyd.exe cannot be overwritten: move it aside first)
-        $dest = Join-Path $Home_ $f
-        if (Test-Path -LiteralPath $dest) { Move-Item -Force -LiteralPath $dest "$dest.old" }
-        Copy-Item -Force -LiteralPath (Join-Path $src $f) $dest
-        Remove-Item -Force -ErrorAction SilentlyContinue "$dest.old"
+    if ((Test-Path -LiteralPath $Home_) -and -not (Get-ChildItem -Force -LiteralPath $Home_ | Select-Object -First 1)) {
+        Remove-Item -Force -LiteralPath $Home_
+        $gone += $Home_
     }
-    foreach ($f in 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll') { if ($files -notcontains $f) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Home_ $f) } }
-    Copy-Item -Force -LiteralPath (Join-Path $src 'LICENSE') (Join-Path $Home_ 'LICENSE-engine')
-    # glyd-engine.exe: the engine's old command line, which glyd takes the name it is started by for
-    Copy-Item -Force -LiteralPath (Join-Path $Home_ 'glyd.exe') (Join-Path $Home_ 'glyd-engine.exe')
-    Say "glyd $GlydVersion is installed in $Home_"
-    if ($env:GLYD_NO_PATH -ne '1') {
-        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        if (($userPath -split ';') -notcontains $Home_) {
-            [Environment]::SetEnvironmentVariable('Path', (($userPath, $Home_) -join ';').Trim(';'), 'User')
-            Say "$Home_ is now on your user PATH: open a new terminal to use glyd"
-        }
-        if (($env:Path -split ';') -notcontains $Home_) { $env:Path = "$env:Path;$Home_" }
-    }
-    Say 'Checking this machine (glyd doctor)'
-    & (Join-Path $Home_ 'glyd.exe') doctor
-    if ($LASTEXITCODE -eq 0) { Say 'Next: glyd run gemma4:12b:wren (glyd pull MODEL:LEVEL downloads without running)' }
-    else { Say 'Fix the lines marked NO above, then run: glyd doctor' }
+    if ($gone.Count) { Say ('Removed: ' + ($gone -join ', ')) } else { Say "Nothing of this installer's is in $Home_: nothing to remove." }
+    foreach ($p in $stuck) { Write-Warning "$p is in use (a glyd that is still running? glyd stop, then run this again) and was not removed." }
+    $cache = if ($env:GLYD_CACHE) { $env:GLYD_CACHE } elseif ($env:XDG_CACHE_HOME) { Join-Path $env:XDG_CACHE_HOME 'glyd' } else { Join-Path $env:USERPROFILE '.cache\glyd' }
+    $hub = if ($env:HF_HUB_CACHE) { $env:HF_HUB_CACHE } elseif ($env:HF_HOME) { Join-Path $env:HF_HOME 'hub' } else { Join-Path $env:USERPROFILE '.cache\huggingface\hub' }
+    $configBase = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { $env:APPDATA }
+    Say "Kept: the models and the cache ($hub, $cache) and the config file ($(Join-Path $configBase 'glyd')). Delete those folders to free the space."
+    $other = Get-Command glyd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($other -and -not ([string]$other.Source).StartsWith($Home_, [StringComparison]::OrdinalIgnoreCase)) { Say "Another glyd is on your PATH: $($other.Source) (this installer did not make it)." }
 }
-finally {
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Tmp
+
+if ($Uninstall -or $env:GLYD_UNINSTALL -eq '1') { Uninstall-Glyd }
+else {
+    $Tmp = Join-Path ([IO.Path]::GetTempPath()) "glyd-install-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Force $Tmp | Out-Null
+    try {
+        Say "Installing Glyd $GlydVersion for Windows x86_64 (the release's zip, checked against its sha256)"
+        foreach ($f in "$Name.zip", "$Name.zip.sha256") {
+            $to = Join-Path $Tmp $f
+            if (Test-Path -LiteralPath $Base) { Copy-Item -LiteralPath (Join-Path $Base $f) $to }
+            else {
+                curl.exe --proto '=https' --tlsv1.2 -fsSL --retry 3 -o $to "$Base/$f"
+                if ($LASTEXITCODE) { throw "could not download $Base/${f}: check the network, and that release $GlydVersion has a Windows zip ($Repo/releases)." }
+            }
+        }
+        $want = ((Get-Content -LiteralPath (Join-Path $Tmp "$Name.zip.sha256") -TotalCount 1) -split '\s+')[0].ToLower()
+        $got = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Tmp "$Name.zip")).Hash.ToLower()
+        if (-not $want -or $got -ne $want) { throw "the download is not the file the release lists (its sha256 is $got, the release says '$want'). Run this again; if it happens again, tell the Glyd project." }
+        Expand-Archive -LiteralPath (Join-Path $Tmp "$Name.zip") -DestinationPath $Tmp -Force
+        $src = Join-Path $Tmp $Name
+        foreach ($f in 'glyd.exe', 'LICENSE') {
+            if (-not (Test-Path -LiteralPath (Join-Path $src $f))) { throw "the zip is not laid out as this installer expects ($Name\$f is missing): run this again, or take it from $Repo/releases." }
+        }
+        New-Item -ItemType Directory -Force $Home_ | Out-Null
+        # (a release before the engine took its kernels in holds the GPU library DLLs too; a later one, none)
+        $files = @('glyd.exe') + @('libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll' | Where-Object { Test-Path -LiteralPath (Join-Path $src $_) })
+        foreach ($f in $files) {
+            # (a running glyd.exe cannot be overwritten: move it aside first)
+            $dest = Join-Path $Home_ $f
+            if (Test-Path -LiteralPath $dest) { Move-Item -Force -LiteralPath $dest "$dest.old" }
+            Copy-Item -Force -LiteralPath (Join-Path $src $f) $dest
+            Remove-Item -Force -ErrorAction SilentlyContinue "$dest.old"
+        }
+        foreach ($f in 'libglyd_gpu_cuda13.dll', 'libglyd_gpu_cuda12.dll') { if ($files -notcontains $f) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Home_ $f) } }
+        Copy-Item -Force -LiteralPath (Join-Path $src 'LICENSE') (Join-Path $Home_ 'LICENSE-engine')
+        # glyd-engine.exe: the engine's old command line, which glyd takes the name it is started by for
+        Copy-Item -Force -LiteralPath (Join-Path $Home_ 'glyd.exe') (Join-Path $Home_ 'glyd-engine.exe')
+        Say "glyd $GlydVersion is installed in $Home_"
+        if ($env:GLYD_NO_PATH -ne '1') {
+            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            if (($userPath -split ';') -notcontains $Home_) {
+                [Environment]::SetEnvironmentVariable('Path', (($userPath, $Home_) -join ';').Trim(';'), 'User')
+                Say "$Home_ is now on your user PATH: open a new terminal to use glyd"
+            }
+            if (($env:Path -split ';') -notcontains $Home_) { $env:Path = "$env:Path;$Home_" }
+        }
+        Say 'Checking this machine (glyd doctor)'
+        & (Join-Path $Home_ 'glyd.exe') doctor
+        if ($LASTEXITCODE -eq 0) { Say 'Next: glyd run gemma4:12b:wren (glyd pull MODEL:LEVEL downloads without running)' }
+        else { Say 'Fix the lines marked NO above, then run: glyd doctor' }
+    }
+    finally {
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $Tmp
+    }
 }

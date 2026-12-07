@@ -16,9 +16,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::timeout;
 
-/// How long a connection that has had an answer may wait for its next request before it is closed.
-pub const IDLE: Duration = Duration::from_secs(60);
-
 /// Requests answered by the process so far: a reply's id names one of them (/v1/glyd/requests/ID finds it).
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
@@ -27,9 +24,6 @@ static REQUESTS: AtomicU64 = AtomicU64::new(0);
 const BODY_BUDGET_BYTES: usize = 1 << 30;
 static BODY_BUDGET: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(BODY_BUDGET_BYTES)));
 
-/// The most connections open at once: far past what a load needs, and under what a process's files allow; the next is answered 503 and let go. (Not a cap in the sense of the 64 it had: a
-/// connection that sends nothing is closed by its time, so these are connections that are doing something.)
-pub const MAX_OPEN: usize = 50_000;
 static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How much a client may send while its answer is made (the beginning of its next request): past it the connection is let go.

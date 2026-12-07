@@ -601,7 +601,7 @@ One block is 16 tokens for every kind. What a block holds depends on the layer g
 | :--- | :--- | :--- |
 | GQA, MHA, MQA | K and V of 16 tokens, every KV head of the group's layers | - |
 | sliding window | the same; blocks past the window return to the pool | - |
-| MLA | 16 tokens of the latent (kv_lora + rope dims) | - |
+| MLA | 16 tokens of the latent (kv_lora + rope dims); a sliding latent layer's blocks past its window return to the pool | - |
 | sparse (indexer) | K/V as GQA, or the MLA latent, plus the indexer keys of the block | - |
 | compressed entries (DeepSeek-V4) | the window's tokens in the window group; compressed entries in a group of their own, 16 entries a block (16 x ratio tokens), addressed by table index / ratio | the pooling state of the unfinished entry |
 | GDN, KDA, Mamba-2 | nothing | one state slot (and the conv tail) |
@@ -621,6 +621,10 @@ false: no room in the value pool), kv_lora + rope values a token, and GLM-5.3's 
 A pool of `kpool` tokens is keyed when its last token is written, and its key is written over that token's key (only the pooling read it,
 in the same call), so a block that a name or another sequence holds is never written. Both rings sit in the full group's pools, so these
 models take the same page budget, swap (R4d) and prefix sharing (R4c, at the marks of their delta-attention states) as the dense kinds.
+A latent layer with a window of its own and no indexer (Hunyuan's and dots3.note's sliding layers) keeps its latents in the pools of its
+window, a sliding group as a sliding plain layer's (`Ring::latents`): the window and a chunk of blocks, which the planner counts the same
+way. Not paged, the latent kernels read a position's row at the position itself, so there the ring holds every position (`Ring::by_position`);
+its 12-bit pages are not made (the ring stays bf16).
 The indexer's pick is one operation and kernel for GLM-5.3's pools and DeepSeek-V4's compressed entries (`IdxPick`, `idx_pick`).
 
 What is built for the compressed kind (`Op::CompKv`, `Compress`, `IdxPick`, `CompAttn`, `dynamic/comp.rs`): DeepSeek-V4's window is a

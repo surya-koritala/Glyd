@@ -23,6 +23,8 @@ pub struct Section {
     pub pin: Option<bool>,
     /// The service loads the model when it starts (llama.cpp's preset key `load-on-startup`).
     pub load_on_startup: Option<bool>,
+    /// `[global]`'s `update_check`: whether `glyd run` and `glyd serve` look for a newer release when they start (src/update_check.rs).
+    pub update_check: Option<bool>,
 }
 
 /// The file, read: where it was, `[global]`'s flags and the models' sections in the order they are written.
@@ -30,6 +32,8 @@ pub struct Section {
 pub struct File {
     pub path: Option<PathBuf>,
     pub global: Vec<(&'static str, Val)>,
+    /// `[global]`'s `update_check` (a key that is no flag's).
+    pub update_check: Option<bool>,
     pub models: Vec<Section>,
 }
 
@@ -132,11 +136,13 @@ impl File {
                     (true, "pin", _) => return Err(wrong("true or false")),
                     (true, "load_on_startup", toml::Value::Boolean(b)) => out.load_on_startup = Some(*b),
                     (true, "load_on_startup", _) => return Err(wrong("true or false")),
+                    (false, "update_check", toml::Value::Boolean(b)) => out.update_check = Some(*b),
+                    (false, "update_check", _) => return Err(wrong("true or false")),
                     _ => {
                         // (said in the words that help: the same key with a hyphen, or a key that is the server's own and not a model's)
                         let hint = if cmdtable::file_flags(false).any(|x| x.name == *k && x.key() != *k) {
                             format!(" (it is written {})", k.replace('-', "_"))
-                        } else if model && cmdtable::file_flags(false).any(|x| x.key() == *k) {
+                        } else if model && (cmdtable::file_flags(false).any(|x| x.key() == *k) || cmdtable::GLOBAL_KEYS.iter().any(|g| g.name == *k)) {
                             " (it is a key of [global] alone)".to_string()
                         } else {
                             String::new()
@@ -153,6 +159,7 @@ impl File {
                     let mut g = Section::default();
                     read("[global]", false, t, &mut g)?;
                     f.global = g.set;
+                    f.update_check = g.update_check;
                 }
                 ("model", toml::Value::Table(models)) => {
                     for (name, section) in models {
@@ -695,6 +702,23 @@ context = 4096
         );
         for c in ["serve", "run", "service"] {
             assert!(cmdtable::cmd(c).unwrap().flags.contains(&"exact-replies"), "{c}");
+        }
+    }
+
+    /// #250: `update_check` is a key of `[global]` that no flag sets: true or false, read into the file's `update_check`, and refused in a model's section and for any
+    /// other kind of value, in words. Every key the table gives `[global]` besides the flags is read.
+    #[test]
+    fn update_check_is_a_key_of_global_alone() {
+        let p = Path::new("/etc/glyd/config.toml");
+        assert_eq!(File::parse("", p).unwrap().update_check, None, "not set: the check is on");
+        assert_eq!(File::parse("[global]\nupdate_check = false\n", p).unwrap().update_check, Some(false));
+        assert_eq!(File::parse("[global]\nupdate_check = true\ncontext = 4096\n", p).unwrap().update_check, Some(true));
+        let e = File::parse("[global]\nupdate_check = \"no\"\n", p).unwrap_err();
+        assert!(e.contains("[global] update_check: it holds true or false"), "{e}");
+        let e = File::parse("[model.m]\nupdate_check = false\n", p).unwrap_err();
+        assert!(e.contains("[model.\"m\"] update_check: not a key of the config file (it is a key of [global] alone)"), "{e}");
+        for k in cmdtable::GLOBAL_KEYS {
+            assert!(File::parse(&format!("[global]\n{} = true\n", k.name), p).is_ok(), "{}", k.name);
         }
     }
 

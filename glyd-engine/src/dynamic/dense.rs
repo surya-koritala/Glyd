@@ -47,8 +47,9 @@ pub fn load_of(dir: &Path, m: &ModelConfig, o: &Opts) -> Result<Dyn> {
 }
 
 /// `load_of`, its experts in the expert cache where `caching` is given (a plan that keeps them in the computer's memory: src/tiering.rs, its places a
-/// layer on the GPU, the cache's layer a block's number among the model's blocks of experts), as the Qwen3.5 layout's loader takes one; a model with no
-/// experts refuses a caching.
+/// layer on the GPU, the cache's layer a block's number among the model's blocks of experts), as the Qwen3.5 layout's loader takes one; and the last
+/// layers' matrices in the computer's memory where the caching says so (src/dense_ram.rs: each copied to the GPU before it runs, at any level). A model
+/// with no experts refuses every other caching but one of its last layers' matrices alone (`HbCaching::dense_only`: a dense model larger than its GPU).
 pub fn load_cached(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
     let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
     let (eos, max_pos) = ends(dir, m);
@@ -58,13 +59,18 @@ pub fn load_cached(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate
         return crate::ffi::err(format!("{label}: {}", super::lower::past_whole(o.ctx, most, super::lower::whole_why(&kinds))));
     }
     let d = super::lower::dense(&kinds, eos, max_pos).map_err(|e| e.context(&label))?;
-    if super::experts::of_layers(&kinds, (0, d.layers.len()), 2).next().is_none() {
-        if caching.is_some() {
-            return crate::ffi::err(format!("{label}: it has no experts to keep in the expert cache"));
-        }
-        return Dyn::new(dir, m, d, None, o);
-    }
     let st = super::Stage::whole(d.layers.len());
+    if super::experts::of_layers(&kinds, (0, d.layers.len()), 2).next().is_none() {
+        return match caching {
+            None => Dyn::new(dir, m, d, None, o),
+            // (a dense model larger than its GPU: its last layers' matrices in the computer's memory, the rest on the GPU)
+            Some(c) if c.dense_only() => {
+                let placing = super::Placing { across: false, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, c.dense), hi: None };
+                Dyn::new_placed(dir, m, d, None, st, o, &|_, _| Ok(Vec::new()), &placing).map_err(|e| e.context(&label))
+            }
+            Some(_) => crate::ffi::err(format!("{label}: it has no experts to keep in the expert cache")),
+        };
+    }
     let store = caching.map(crate::hbg_store::store_for);
     // (experts a release stores quantized, by the scales its description names: dequantised as they are read, then held at the level as bf16 ones are;
     // but stacks in FP8 with an fp32 scale a block of each expert's matrix (Step5's release), whose weights no bf16 holds: held as released at

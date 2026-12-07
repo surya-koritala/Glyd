@@ -52,6 +52,10 @@ impl Mapping {
         }
         #[cfg(windows)]
         let ptr = crate::os::win::map_read(&f).map_err(|e| Error(format!("{}: cannot be mapped: {e}", path.display())))?;
+        // (WebAssembly, the guide's calculator: no file is mapped there)
+        #[cfg(not(any(unix, windows)))]
+        return err(format!("{}: cannot be mapped on this system", path.display()));
+        #[cfg(any(unix, windows))]
         Ok(Mapping { ptr, len, pinned: None, locked: Default::default() })
     }
 
@@ -114,6 +118,12 @@ impl Mapping {
         let end = (offset + len).min(self.len);
         // SAFETY: a range inside the mapping, page aligned at its start; the pages are only read in.
         end > start && unsafe { crate::os::win::prefetch((self.ptr as *mut u8).add(start) as *mut c_void, end - start) }
+    }
+
+    /// (WebAssembly, the guide's calculator: no mapping is made there)
+    #[cfg(not(any(unix, windows)))]
+    pub fn populate(&self, _offset: usize, _len: usize) -> bool {
+        false
     }
 
     /// Asks the system to read `len` bytes from `offset` ahead of their use.

@@ -1,6 +1,10 @@
 //! glyd-engine: Glyd's own inference engine. The families of `support.rs` as descriptions of layer kinds run by one executor (`dynamic/`) through one scheduler
 //! (`sched.rs`), on NVIDIA GPUs from Glyd-packed weights or the release's own, with a chat and the OpenAI, Anthropic and Ollama APIs. See REFERENCE.md.
 
+// The library built for WebAssembly is the guide's fit calculator (src/calculator.rs): no server listens there and no library, file or network is reached,
+// so what only those reach is unused in that build.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports, unused_variables, unused_mut))]
+
 /// A tuning variable of a development build (the `dev` feature, on by default): its value from the process's environment. A release build
 /// (`--no-default-features`) reads none: this is `None` there, and its binary does not name the variable.
 #[macro_export]
@@ -25,6 +29,8 @@ macro_rules! tmark {
 
 pub mod args;
 pub mod bench;
+/// The user guide's fit calculator: `fit` of a release given by its files, the library built for WebAssembly (docs/guide/src/fit-calculator.md).
+pub mod calculator;
 pub mod calib;
 pub mod cb2_prefill;
 pub mod cb_pack;
@@ -53,6 +59,7 @@ pub mod cpu_fp4;
 pub mod cpu_hb;
 pub mod cpu_hbg;
 mod cpu_simd;
+pub mod crash;
 pub mod deepseek_v4;
 pub mod dense_ram;
 pub mod dev;
@@ -71,6 +78,7 @@ pub mod doctor;
 #[cfg(feature = "dev")]
 pub mod dsv4_ref;
 pub mod dynamic;
+pub mod embed;
 pub mod engine_api;
 pub mod entry;
 pub mod f8;
@@ -187,6 +195,7 @@ pub mod tower;
 pub mod tower_check;
 pub mod trace;
 pub mod ui;
+pub mod update_check;
 pub mod variant;
 pub mod vision;
 #[cfg(feature = "dev")]

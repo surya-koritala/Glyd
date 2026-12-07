@@ -432,6 +432,12 @@ pub fn same_filesystem(a: &Path, b: &Path) -> bool {
     matches!((root(a), root(b)), (Some(x), Some(y)) if x == y)
 }
 
+/// (WebAssembly, the guide's calculator: it has no folders)
+#[cfg(not(any(unix, windows)))]
+pub fn same_filesystem(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

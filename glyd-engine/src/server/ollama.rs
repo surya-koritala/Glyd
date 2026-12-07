@@ -218,6 +218,10 @@ fn model_entry(sh: &Shared, extra: &str) -> String {
 
 /// What the model can do, as `/api/show` says (and the clients read to offer tools, thinking or images): from its template and what the server loaded.
 pub(super) fn capabilities(sh: &Shared) -> Vec<&'static str> {
+    // (an embedding model gives vectors alone)
+    if sh.rt.embedding.get().is_some() {
+        return vec!["embedding"];
+    }
     let mut c = vec!["completion"];
     if let Some(chat) = sh.chat.as_ref() {
         // (a template that takes tools and writes calls the server reads: by a row of the table, or one derived from it)
@@ -856,7 +860,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         },
         ("POST", "/api/pull") => pull(sh, s, req),
         ("DELETE", "/api/delete") => delete(sh, s, req),
-        ("POST", "/api/embed" | "/api/embeddings") => fail(s, cors, 501, "embeddings are not served yet (F2b, issue 175): this API answers chat and generate"),
+        ("POST", "/api/embed") => super::embeddings::ollama(sh, tx, s, req, false),
+        ("POST", "/api/embeddings") => super::embeddings::ollama(sh, tx, s, req, true),
         ("POST", "/api/push") | ("HEAD", "/api/blobs") => fail(
             s,
             cors,
@@ -875,7 +880,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::tests::{at, serve_fake_with, serve_script, Fake};
+    use crate::server::tests::{at, qwen3_template, serve_fake_with, serve_script, serve_script_named, Fake};
     use std::io::Read;
 
     const CALL: &str = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
@@ -1222,14 +1227,15 @@ mod tests {
         assert!(st == 400 && at(&parse(&b), &["error"]).as_str().unwrap().contains("is being served"), "{b}");
         let (st, _, _) = http(addr, "DELETE", "/api/delete", "", r#"{"model":"other"}"#);
         assert_eq!(st, 404);
+        // (a model that writes text gives no vectors: refused in words, src/server/embeddings.rs)
         let (st, _, b) = post(addr, "/api/embed", r#"{"model":"fake","input":"x"}"#);
-        assert!(st == 501 && at(&parse(&b), &["error"]).as_str().is_some(), "{b}");
+        assert!(st == 400 && at(&parse(&b), &["error"]).as_str().is_some_and(|m| m.contains("not an embedding model")), "{b}");
         // (#565) /api/create and /api/copy write the model store: held as the service holds them, by the account's secret for this port, this path and
         // this body in X-Glyd-Auth, and never 501
+        let mac = |path: &str, b: &str, port: u16| {
+            format!("X-Glyd-Auth: {}\r\n", crate::service::control_auth(crate::service::tests::SECRET, port, "POST", path, b, crate::service::now_secs()))
+        };
         for (p, body) in [("/api/create", r#"{"model":"mine","from":"other/model"}"#), ("/api/copy", r#"{"source":"other/model","destination":"mine"}"#)] {
-            let mac = |path: &str, b: &str, port: u16| {
-                format!("X-Glyd-Auth: {}\r\n", crate::service::control_auth(crate::service::tests::SECRET, port, "POST", path, b, crate::service::now_secs()))
-            };
             for wrong in [
                 String::new(),
                 "X-Glyd-Auth: 1.00\r\n".to_string(),
@@ -1245,6 +1251,36 @@ mod tests {
             assert!(st == 404 && b.contains("this server runs one model, fake") && b.contains("glyd create"), "{p}: {st} {b}");
         }
         assert!(!variants_dir().exists(), "a refused request wrote the store");
+        // (and the requests that are right, over HTTP, are answered as Ollama answers them and kept in the store `glyd create` and `glyd cp` write: on a server that
+        // runs a model of a Hub id, a variant over it made from Ollama's fields, once whole and once streamed; a copy of it; and a copy of the model itself, which is a
+        // second name for it)
+        let served = serve_script_named(THINK, &qwen3_template(), "<|im_end|>", "acme/fake");
+        let manifest = crate::models::Manifest::load();
+        let signed = |p: &str, body: &str| http(served, "POST", p, &mac(p, body, served.port()), body);
+        let (st, _, b) =
+            signed("/api/create", r#"{"model":"fr","from":"acme/fake","system":"Answer in French.","parameters":{"temperature":0.2},"stream":false}"#);
+        assert!(st == 200 && at(&parse(&b), &["status"]).as_str() == Some("success"), "{st} {b}");
+        let (st, head, b) = signed("/api/create", r#"{"model":"de","from":"acme/fake","system":"Answer in German."}"#);
+        let said = lines(&b);
+        assert!(st == 200 && head.contains("chunked") && said.len() == 2, "{st} {head} {b}");
+        assert!(at(&said[0], &["status"]).as_str().is_some_and(|t| t.contains("the variant de over acme/fake") && t.contains("glyd serve de")), "{b}");
+        assert_eq!(at(&said[1], &["status"]).as_str(), Some("success"), "{b}");
+        let (st, _, b) = signed("/api/copy", r#"{"source":"fr","destination":"fr2"}"#);
+        assert_eq!((st, b.trim()), (200, "{}"), "Ollama's copy answers with nothing to read");
+        let (st, _, b) = signed("/api/copy", r#"{"source":"acme/fake","destination":"second"}"#);
+        assert_eq!((st, b.trim()), (200, "{}"));
+        let kept = |name: &str| crate::variant::load_in(&variants_dir(), name, &manifest).unwrap_or_else(|| panic!("{name} is not in the store"));
+        let (fr, fr2, de, second) = (kept("fr"), kept("fr2"), kept("de"), kept("second"));
+        assert_eq!((fr.from.as_str(), fr.system.as_deref()), ("acme/fake", Some("Answer in French.")));
+        assert_eq!(de.system.as_deref(), Some("Answer in German."));
+        assert_eq!((fr2.from.as_str(), fr2.system.as_deref()), ("acme/fake", Some("Answer in French.")), "a copy of a variant has its settings and its base");
+        assert_eq!((second.from.as_str(), second.system.as_deref()), ("acme/fake", None), "a copy of the model is a variant of it with nothing of its own");
+        assert_eq!(crate::variant::list_in(&variants_dir(), &manifest).len(), 4);
+        // (a source that is neither the model nor a variant over it is another model's: refused, and nothing is kept)
+        let (st, _, b) = signed("/api/copy", r#"{"source":"other/model","destination":"third"}"#);
+        assert!(st == 404 && b.contains("this server runs one model, acme/fake"), "{st} {b}");
+        assert_eq!(crate::variant::list_in(&variants_dir(), &manifest).len(), 4, "a refused copy kept nothing");
+        std::fs::remove_dir_all(variants_dir()).unwrap();
         let (st, _, _) = http(addr, "GET", "/api/chat", "", "");
         assert_eq!(st, 405);
         let (st, _, _) = http(addr, "GET", "/api/nothing", "", "");
