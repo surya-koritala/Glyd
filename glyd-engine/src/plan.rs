@@ -11644,6 +11644,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(qdir.parent().unwrap());
     }
 
+    /// #614: a model cut into stages holds every user's sequence where they fit beside the stages (each stage each user's keys, values and states of its layers,
+    /// `Dyn::add_seqs`), and one where they do not, which it says. Qwen3.5-9B at penguin on two 16 GB GeForce cards (a machine of no peer access, made up):
+    /// for 4 users its two stages hold 4 sequences, four times one's bytes at the same context; for 64 they hold one, and `fit` says why.
+    #[test]
+    fn stages_hold_every_users_sequence_where_they_fit() {
+        let q35 = json::parse(&fixture("qwen35_configs.json")).unwrap();
+        let dir = model_dir("staged-many", "Qwen3.5-9B", &json::to_compact(q35.get("Qwen/Qwen3.5-9B").unwrap()));
+        header_only_checkpoint(&dir, &qwen35_tensors("Qwen3.5-9B").unwrap());
+        let gpu = serde_json::json!({"name": "NVIDIA GeForce RTX 4080 SUPER", "cc": [8, 9], "total_gib": 16});
+        let machine = dir.parent().unwrap().join("2x4080s.json");
+        std::fs::write(&machine, serde_json::json!({"name": "2x4080s", "ram_free_gib": 56, "gpus": [gpu.clone(), gpu]}).to_string()).unwrap();
+        let plan = |users: &str| -> LoadPlan {
+            let words = ["fit", &format!("{}:penguin", dir.to_str().unwrap()), "--machine", machine.to_str().unwrap(), "--context", "8192", "--users", users];
+            let f = planned(&args(&words)).unwrap();
+            f.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{users} users: {:?}", f.refusal))
+        };
+        let (one, four, many) = (plan("1"), plan("4"), plan("64"));
+        for lp in [&one, &four, &many] {
+            assert!(lp.spread.as_ref().is_some_and(|s| s.cuts.len() == 1 && s.devices == vec![0, 1] && !s.across), "{lp:?}");
+        }
+        assert_eq!((one.users, four.users, four.kv, four.context), (1, 4, 4 * one.kv, one.context));
+        assert_eq!(super::users_note(4, &four), None);
+        assert_eq!(many.users, 1);
+        assert!(super::users_note(64, &many).is_some_and(|n| n.contains("its layers in stages over GPUs hold one sequence here")));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// ERNIE 5.5 as released, by its recorded header (bf16: no stored form), planned as `fit` plans it from its files' headers, its DSpark drafter left
     /// (`sizes::Part::Mtp`: `model.mtp.`): the files hold 599.6 GB, the model without the drafter's 40.0 GB is 559.6 GB of bf16, and penguin holds it in
     /// 403.2 GB (375.5 GiB, 11.5 bits a weight), its only level. `fit` plans it on a machine of eight H100s, its 43 layers cut into stages over seven of
