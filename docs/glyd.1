@@ -114,6 +114,11 @@ A name that is not known is looked up once a day in the latest release's manifes
 .br
 Flags: \-\-json
 .TP
+.B glyd update [VERSION] [\-\-check]
+Move this glyd to the latest release, or to the one named (to go back).
+.br
+For a glyd that install.sh or install.ps1 installed: the release's files for this system, each checked against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), put in place in one step; models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed and what is newest and changes nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files.
+.TP
 .B glyd login
 Save a Hugging Face token (for a gated model).
 .br
