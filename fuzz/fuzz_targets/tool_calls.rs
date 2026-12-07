@@ -7,7 +7,7 @@ use glyd_gpu::json;
 
 // A reply's tool calls read back out of the model's text, whole and as the stream's pieces come, by each row of the table of parsers, against the tools of a request (after a line
 // holding a NUL): nothing a model writes makes the parser panic, and text with no call in it stays text. And by the readers of the families whose replies are turns of a
-// markup of their own (Gemma 4's calls in its own syntax, a function with arguments that are not JSON; Muse's messages), whose calls the table's rows then read: whole
+// markup of their own (Gemma 4's calls in its own syntax, a function with arguments that are not JSON; Muse's messages; Inkling's blocks), whose calls the table's rows then read: whole
 // and in pieces, from a prompt that left the thinking open and from one that did not.
 fuzz_target!(|data: &[u8]| {
     let p = glyd_fuzz::parts(data, 2);
@@ -17,7 +17,7 @@ fuzz_target!(|data: &[u8]| {
             vec![json::parse(r#"{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}}}"#)
                 .unwrap()]
         });
-    for row in [Row::hermes(), Row::xml(), Row::dsml(), Row::glm(), Row::atem(), Row::ergo()] {
+    for row in [Row::hermes(), Row::xml(), Row::dsml(), Row::dsml_v41(), Row::glm(), Row::atem(), Row::ergo()] {
         let e = tools::extract(text, &row, &tools);
         if !text.contains(row.call.open()) && !matches!(&row.call, tools::Shape::Tagged(t) if text.contains(t.func.as_str())) {
             assert!(!e.called && e.content.as_deref() == Some(text), "{}: a reply with no call is its text", row.name);
@@ -41,6 +41,8 @@ fuzz_target!(|data: &[u8]| {
         (ReaderKind::Muse { in_think: false, in_answer: false }, Row::atem()),
         (ReaderKind::Muse { in_think: true, in_answer: false }, Row::atem()),
         (ReaderKind::Muse { in_think: false, in_answer: true }, Row::atem()),
+        (ReaderKind::Inkling { in_answer: false }, Row::hermes()),
+        (ReaderKind::Inkling { in_answer: true }, Row::hermes()),
     ];
     for (i, (kind, row)) in kinds.into_iter().enumerate() {
         let mut whole = kind.build();

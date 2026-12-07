@@ -8,7 +8,7 @@
 //! value) where no property is listed, an array's `items`, `prefixItems`, `minItems` and `maxItems`, a number's `minimum`, `maximum`, `exclusiveMinimum`,
 //! `exclusiveMaximum` and `multipleOf` (a number is written as JSON writes it, so the JSON grammar holds it), `anyOf`, `oneOf` of types that cannot meet, `allOf` of one
 //! schema, and `$ref` into the tool's own parameters (a schema that names itself too). `format` is the annotation JSON Schema says it is. The reader of the family's calls
-//! (`reader::Gemma`) reads every call these grammars take: the tests below hold the two together.
+//! (`reader::Turned` with `tools::Turns::gemma`) reads every call these grammars take: the tests below hold the two together.
 
 use super::{first_special, lark_lit, lark_of, less, name_of, Hold, Piece, GBNF_MAX_DEPTH, GBNF_MAX_REPEAT};
 use glyd_gpu::json::{to_compact, Value};
@@ -604,7 +604,7 @@ pub(super) fn grammar(
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use crate::reader::{Gemma, Reader};
+    use crate::reader::{Reader, Turned};
     use crate::tools::Row;
     use glyd_gpu::json::{self, Value};
 
@@ -633,7 +633,7 @@ mod tests {
 
     /// What Gemma 4's reader makes of a reply, read in pieces of `n` characters.
     fn read(reply: &str, n: usize) -> String {
-        let mut g = Gemma::new(false);
+        let mut g = Turned::new(crate::tools::Turns::gemma(), false, false);
         let chars: Vec<char> = reply.chars().collect();
         let mut out = String::new();
         for c in chars.chunks(n.max(1)) {

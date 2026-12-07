@@ -696,7 +696,7 @@ pub fn read(g: &Gguf, data: gguf_arch::Data) -> Done<(&'static gguf_arch::Row, s
     }
     let d =
         crate::runtime::describe::describe(&cfg).map_err(|e| Refusal::unsupported(format!("the config made of the GGUF ({}): {}", row.family, e.msg), ""))?;
-    let mut outs = gguf_arch::plan(g, row, &cfg)?;
+    let mut outs = gguf_arch::plan(g, row, &cfg, &d.names())?;
     gguf_arch::hold(&mut outs, &d)?;
     Ok((row, cfg, outs))
 }
@@ -881,7 +881,51 @@ fn undone(how: Values, v: f32, name: &str) -> Done<f32> {
             }
             (-(v as f64)).ln() as f32
         }
+        Values::Log => {
+            if !(v > 0.0 && v.is_finite()) {
+                return Err(Refusal::unsupported(format!("{name}: {v:e}, where the converter stores a decay as exp(A_log) (positive)"), ""));
+            }
+            (v as f64).ln() as f32
+        }
     })
+}
+
+/// A stored tensor's values whole, as f32: a 16-bit or f32 tensor's, a quantized one's decoded from its blocks.
+fn values_of(f: &File, t: &Tensor) -> Done<Vec<f32>> {
+    let data = f.data(t)?;
+    let bad = |what: &str| Refusal::new(format!("{}: {} tensor {} {what}", f.path.display(), t.type_name(), t.name), "");
+    if gguf_quant::block(t.ty).is_some() {
+        let mut v = Vec::with_capacity(t.elements() as usize);
+        if !gguf_quant::dequantize(t.ty, data, &mut v) {
+            return Err(bad("is not whole blocks"));
+        }
+        return Ok(v);
+    }
+    floats(t.ty, data).ok_or_else(|| bad("is of a type not read"))
+}
+
+/// `rows_of` for a release's tensor the file stores as parts of its heads (`Out::join`): each part's values whole (decoded where quantized), then each
+/// row of the release's from its part, a part stored turned read down its columns.
+fn joined_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
+    let per: u64 = o.join.iter().map(|p| p.rows).sum();
+    let heads = if per == 0 { 0 } else { o.rows / per };
+    let mut parts = Vec::with_capacity(o.join.len());
+    for p in &o.join {
+        let t = &f.gguf.tensors[p.src];
+        let v = values_of(f, t)?;
+        if Some(v.len() as u64) != heads.checked_mul(p.rows).and_then(|x| x.checked_mul(o.cols)) {
+            return Err(Refusal::new(format!("{}: {} values, where {heads} heads of {} rows of {} are", t.name, v.len(), p.rows, o.cols), ""));
+        }
+        parts.push(v);
+    }
+    let mut row: Vec<f32> = Vec::with_capacity(o.cols as usize);
+    for i in 0..o.rows {
+        let (k, first, step) = o.joined(i).ok_or_else(|| Refusal::new(format!("{}: row {i} is in none of its parts", o.name), ""))?;
+        row.clear();
+        row.extend((0..o.cols).map(|j| parts[k][(first + j * step) as usize]));
+        each(&row, None)?;
+    }
+    Ok(())
 }
 
 /// `rows_of` for a tensor of a quantized type: each row decoded from its blocks (a row is whole blocks: the parser holds a tensor's first dimension to
@@ -913,6 +957,9 @@ fn quantized_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>)
 /// The release's tensor `o` of the file `f`, a row at a time: `each(row, values)` with its values (as f32, the converter's changes undone), or for a BF16
 /// tensor stored as released, its bytes (`raw`).
 fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
+    if !o.join.is_empty() {
+        return joined_rows(f, o, each);
+    }
     let t = &f.gguf.tensors[o.src];
     if gguf_quant::block(t.ty).is_some() {
         return quantized_rows(f, o, each);
@@ -961,10 +1008,11 @@ fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Don
 /// `lossy`: the file is a quantized one, whose matrices are rounded to bf16 (a quantized tensor's decoded values, and a matrix it keeps in F16 or F32).
 fn in_bf16(f: &File, o: &Out, lossy: bool) -> Done<bool> {
     let t = &f.gguf.tensors[o.src];
-    if t.ty == BF16 && o.values == Values::Stored {
+    // (a tensor joined from parts is stored as released where every part is BF16)
+    if o.values == Values::Stored && std::iter::once(o.src).chain(o.join.iter().map(|p| p.src)).all(|s| f.gguf.tensors[s].ty == BF16) {
         return Ok(true);
     }
-    if o.values == Values::LogNeg {
+    if matches!(o.values, Values::LogNeg | Values::Log) {
         return Ok(false);
     }
     let wide = o.shape.len() <= 1 || kept_wide(&t.name, t.dims.len());
@@ -1118,13 +1166,15 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
         dir.display()
     ));
     // (what is read back within an ulp and not bit for bit, said)
-    let near: Vec<&str> = outs.iter().filter(|o| o.values == Values::LogNeg).map(|o| o.name.as_str()).collect();
-    if let Some(n) = near.first() {
-        log(&format!(
-            "glyd: {} tensors ({n}{}) are stored by llama.cpp's converter as -exp(A_log): read back as their logarithm, within an ulp of the release's",
-            near.len(),
-            if near.len() > 1 { ", ..." } else { "" }
-        ));
+    for (how, stored) in [(Values::LogNeg, "-exp(A_log)"), (Values::Log, "exp(A_log)")] {
+        let near: Vec<&str> = outs.iter().filter(|o| o.values == how).map(|o| o.name.as_str()).collect();
+        if let Some(n) = near.first() {
+            log(&format!(
+                "glyd: {} tensors ({n}{}) are stored by llama.cpp's converter as {stored}: read back as their logarithm, within an ulp of the release's",
+                near.len(),
+                if near.len() > 1 { ", ..." } else { "" }
+            ));
+        }
     }
     let made = (|| -> Done<()> {
         for (name, text) in [
