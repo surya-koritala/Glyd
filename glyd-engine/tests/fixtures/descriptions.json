@@ -263,6 +263,14 @@
     "plan": "5549ab30d8b60545",
     "family": "DeepSeekV4"
   },
+  "headers/DeepSeek-V4-Pro-DSpark.json": {
+    "blocks": 122,
+    "tensors": 149782,
+    "kinds": "92ae7d662add356f",
+    "weights": "3988c36674432731",
+    "plan": "e32c28bfe2d95e56",
+    "family": "DeepSeekV4"
+  },
   "headers/DeepSeek-V4.1-Flash-1017.json": {
     "blocks": 82,
     "tensors": 95776,

@@ -56,7 +56,7 @@ On every pull request and push to main (`.github/workflows/`):
 GPU tests (`gpu.yml`) run on one self-hosted machine, the one `vars.GPU_RUNNER` names (`tools/ci/setup-gpu-runner.sh` registers
 an Ubuntu machine's GPU). They run on pushes to main that touch `glyd-engine/`, `gpu/`, `glyd-gpu/`, `tests/clients/`, the lockfile or the job's own scripts and workflows, on a
 pull request from this repository labeled `gpu`, and by hand, never for a fork. They build the engine for sm_89 (set
-`vars.GPU_RUNNER_ARCHS` for another GPU), run its kernel checks, google/gemma-4-12B-it end to end, and every family's checks on small random models of its
+`vars.GPU_RUNNER_ARCHS` for another GPU), run its kernel checks, ibm-granite/granite-4.2-3b end to end (the client checks on it at the kestrel level), and every family's checks on small random models of its
 layout made in the job (`gpu-tests.yml`: logits, several users at once, the lossy levels, the expert cache). That covers one GPU
 architecture and one released model: other releases, other GPUs and multi-GPU runs are tested by hand (the table above). `gpu-cloud.yml` starts a cloud instance for a run you ask for; it never runs by itself.
 

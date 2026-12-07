@@ -1502,7 +1502,7 @@ pub(crate) fn engine_at(case: &str, dir: &Path, level: &str, layout: Layout) -> 
     let o = dyn_opts(Some(layout));
     match case_of_form(case) {
         "gemma4" | "gemma4-kv" => gemma4_at(dir, Some(layout)),
-        "qwen35" | "qwen35-wide" | "qwen35moe" => boxed(crate::dynamic::qwen35::load(dir, &o)),
+        "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen38moe" => boxed(crate::dynamic::qwen35::load(dir, &o)),
         "dense" => boxed(crate::dynamic::dense::load(dir, &o)),
         "nemotron-h" => nemotron_at(dir, Some(layout)),
         other => err(format!("{other}: no saved format of this case is checked (packcheck::SAVED)")),
@@ -3297,6 +3297,17 @@ pub fn qwen35moe_stacked(out: &Path, real: Option<(usize, usize, Option<String>)
     std::fs::remove_dir_all(&at).map_err(|e| Error(format!("{}: {e}", at.display())))
 }
 
+/// The Qwen3.5 layout with experts as Qwen3.8-2.4T-A95B has it, scaled down (the qwen38moe case): `qwen35moe_random`'s config with the release's ratios of
+/// heads, 8 linear-attention value heads to a key head (2 key heads and 16 value heads, of 128 as released) and 16 query heads to a key-value head (16 heads
+/// of 256 and 1), its 10 experts a token with the gated shared expert; drawn as `qwen35moe_random` draws its model.
+pub fn qwen38moe_random(out: &Path) -> Result<()> {
+    let mut c: Value = serde_json::from_str(include_str!("../tests/fixtures/qwen35moe_tiny_config.json")).map_err(|e| Error(e.to_string()))?;
+    for (k, v) in [("linear_num_key_heads", 2), ("linear_num_value_heads", 16), ("num_attention_heads", 16), ("num_key_value_heads", 1)] {
+        c[k] = v.into();
+    }
+    qwen35moe_draw(&c.to_string(), out, 1.0)
+}
+
 /// `qwen35moe_random`'s draw of the model of config `text`, its LM head `head` times the manifest's rule.
 fn qwen35moe_draw(text: &str, out: &Path, head: f64) -> Result<()> {
     let d = crate::runtime::describe::describe(&serde_json::from_str(text).map_err(|e| Error(e.to_string()))?)?;
@@ -4656,6 +4667,16 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "qwen38moe",
+            family: "Qwen3.8-2.4T-A95B's layout (the Qwen3.5 layout with experts at the release's ratios of heads: 8 linear-attention value heads to a key head, 16 query heads to a key-value head; 10 experts a token and the gated shared expert)",
+            weights: Weights::Random(qwen38moe_random),
+            engine: qwen35_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
             id: "intern",
             family: "Intern-S2 (the Qwen3.5 layout with experts, its routers and routed experts banks several layers read, each layer its own gated shared expert)",
             weights: Weights::Random(intern_random),
@@ -4690,6 +4711,16 @@ pub fn cases() -> Vec<Case> {
             id: "kimi-dsa",
             family: "Kimi-K3 family with the newer config's sparse attention (latent attention over the tokens its indexer picks, a key a token, RMS-normed)",
             weights: Weights::Random(crate::kimi_ref::random_dsa),
+            engine: kimi_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "kimi-k31",
+            family: "Kimi-K3.1-Pro's layout as released (Kimi-K3's under the kimi_k31 wrapper; its sparse attention's keys LayerNorm-ed with a bias, index heads of 128)",
+            weights: Weights::Random(crate::kimi_ref::random_k31),
             engine: kimi_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -5735,24 +5766,26 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
         codes_sidecar(dir)?;
     }
     // (`--servable`: the files a server needs besides the weights, for a client to talk to it: a tokenizer, the chat template and the end token; the
-    // family's chat template where one is made: Qwen's for the Qwen3.5 layout's and Qwen3.8-Flash-Next's cases, GLM-5.3's for its layout's and
-    // GLM-5.3-Flash's, Kimi-K3's own (src/chat.rs `KIMI_CHAT`) for its cases, DeepSeek-V4.1's release's own (tests/fixtures/chat_deepseek_v41.jinja, its
-    // chat_template.jinja) for its case)
+    // family's chat template where one is made: Qwen's for the Qwen3.5 layout's and Qwen3.8-Flash-Next's cases (Qwen3.8-2.4T-A95B's own for its
+    // layout's), GLM-5.3-Flash's for its case and GLM-5.3's own for its layout's, Kimi-K3's own (src/chat.rs `KIMI_CHAT`) for its cases,
+    // DeepSeek-V4.1's release's own (tests/fixtures/chat_deepseek_v41.jinja, its chat_template.jinja) for its case)
     if a.has("servable") {
         let template = match base {
             "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen4x" | "qwen4x-s2" | "qwen4x-cb" | "qwen4x-rel" => include_str!("../tests/fixtures/chat_qwen38_tools.jinja"),
-            "glm" | "glm-dsa" | "glm-dsa-f8" => include_str!("../tests/fixtures/chat_glm53_tools.jinja"),
-            "kimi" | "kimi-dsa" => crate::chat::KIMI_CHAT,
+            "qwen38moe" => include_str!("../tests/fixtures/chat_qwen38_moe.jinja"),
+            "glm" => include_str!("../tests/fixtures/chat_glm53_tools.jinja"),
+            "glm-dsa" | "glm-dsa-f8" => include_str!("../tests/fixtures/chat_glm_moe_dsa.jinja"),
+            "kimi" | "kimi-dsa" | "kimi-k31" => crate::chat::KIMI_CHAT,
             "deepseek-v41" => include_str!("../tests/fixtures/chat_deepseek_v41.jinja"),
             // (cases of the described layers' row, served for a completion through the run path at penguin: no template of the family's is made, each
             // message's text on a line)
-            "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" => SERVED_PLAIN,
+            "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
             "lfm3-vl" | "granite-vision" => return write_seeing_files(dir, base),
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, deepseek-v41, lfm3-vl, granite-vision), and granite, unlimited-ocr, unlimited-ocr-2, mellum and cohere2-moe with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -7191,11 +7224,17 @@ mod tests {
     fn noise_floor_against_fp32() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
         let mut wrong = Vec::new();
-        for (id, dsa) in [("kimi", false), ("kimi-dsa", true)] {
+        type Draw = fn(&Path, u64) -> Result<()>;
+        let draws: [(&str, Draw); 3] = [
+            ("kimi", |d, s| crate::kimi_ref::random_seeded(d, false, s)),
+            ("kimi-dsa", |d, s| crate::kimi_ref::random_seeded(d, true, s)),
+            ("kimi-k31", crate::kimi_ref::random_k31_seeded),
+        ];
+        for (id, draw) in draws {
             let fx = Fixture::read(&fixtures.join(format!("{id}.json.gz"))).unwrap();
             for k in 0..4u64 {
                 let dir = std::env::temp_dir().join(format!("glyd-fp32floor-{id}-{k}-{}", std::process::id()));
-                crate::kimi_ref::random_seeded(&dir, dsa, crate::kimi_ref::RANDOM_SEED ^ (k << 32)).unwrap();
+                draw(&dir, crate::kimi_ref::RANDOM_SEED ^ (k << 32)).unwrap();
                 let v = noise_floor_with(&dir, &fx, true, &TENTH, |d| d.desc.f32_arithmetic()).unwrap_or_else(|e| panic!("{id}: {}", e.msg));
                 let _ = std::fs::remove_dir_all(&dir);
                 println!(
@@ -8959,14 +8998,14 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             let c = crate::gemma4::ConfigG4::load(dir)?;
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
-        "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" | "intern" => crate::dynamic::qwen35::load(dir, o)?,
+        "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen38moe" | "minicpm" | "intern" => crate::dynamic::qwen35::load(dir, o)?,
         "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "lfm3-vl" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" | "cosmos-nano" | "alpamayo-edge" | "alpamayo-super" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
-        "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
+        "kimi" | "kimi-dsa" | "kimi-k31" => crate::dynamic::kimi::load(dir, o)?,
         "glm-dsa" | "glm-dsa-f8" | "glm-looped" | "ling" | "ling-looped" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "longcat-lite" | "dots3" => {
             crate::dynamic::glm::load_plain(dir, o)?
         }

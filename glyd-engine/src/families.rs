@@ -169,6 +169,36 @@ fn glm_5_3_flash() {
     reasoning(cut(&t, "<think>", "</think>"), None, false);
 }
 
+/// The releases larger than one machine, each through its own release's template (#333): GLM-5.3's (`glm_moe_dsa`, not -Flash's: its media are a
+/// reminder, not marks), Qwen3.8-2.4T-A95B's (no vision marks; thinking cannot be turned off) and the first DeepSeek-V4.1-Flash's (before -1017's
+/// effort names and content blocks). Each is read by its family's row, whole and in pieces, and its thinking split as the family's is.
+#[test]
+fn the_large_releases_own_templates() {
+    let glm = include_str!("../tests/fixtures/chat_glm_moe_dsa.jinja");
+    let chat = Chat::from_template(glm).unwrap();
+    assert_eq!((chat.row().name.as_str(), chat.row().reasoning.clone()), ("glm", Some(("<think>".into(), "</think>".into()))));
+    let t = rendered(glm, vec![]);
+    round_trip(cut(&t, "<tool_call>", "</tool_call>"), chat.row());
+    reasoning(cut(&t, "<think>", "</think>"), None, false);
+    let qwen = include_str!("../tests/fixtures/chat_qwen38_moe.jinja");
+    let chat = Chat::from_template(qwen).unwrap();
+    assert_eq!((chat.row().name.as_str(), chat.row().reasoning.clone()), ("xml", Some(("<think>".into(), "</think>".into()))));
+    let t = rendered(qwen, vec![]);
+    round_trip(cut(&t, "<tool_call>", "</tool_call>"), chat.row());
+    reasoning(cut(&t, "<think>", "</think>"), None, false);
+    // (its template refuses a request that turns thinking off, in its own words)
+    let c = Chat::from_template(qwen).unwrap();
+    let mut o = Options::new(false);
+    o.kwargs = vec![("enable_thinking".to_string(), Value::Bool(false))];
+    let user = parse(r#"[{"role":"user","content":"hi"}]"#);
+    let e = c.render_json(&user, &o).unwrap_err().msg;
+    assert!(e.contains("Disabling thinking is not supported"), "{e}");
+    let ds = include_str!("../tests/fixtures/chat_deepseek_v41_first.jinja");
+    let chat = Chat::from_template(ds).unwrap();
+    assert_eq!(chat.row().call, Row::dsml_v41().call);
+    round_trip(cut(&rendered(ds, vec![]), "<｜DSML｜ calls>", "</｜DSML｜ calls>"), chat.row());
+}
+
 /// Ergo: `<ctrl3>{"name":NAME,"arguments":{...}}<ctrl4>` a call (its release's control tokens), the thinking in `<ctrl1>` ... `<ctrl2>`, which the generation
 /// prompt opens after the assistant's label (and closes at once where `enable_thinking` is false).
 #[test]
@@ -841,6 +871,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         ("Qwen3", "chat_qwen3.json", qwen3, Same, tr, tools),
         ("Qwen3.5", "chat_qwen35_tools.jinja", file("chat_qwen35_tools.jinja"), Same, tr, tools),
         ("Qwen3.8", "chat_qwen38_tools.jinja", QWEN38.to_string(), Same, tr, tools),
+        ("Qwen3.8-2.4T-A95B", "chat_qwen38_moe.jinja", file("chat_qwen38_moe.jinja"), Same, tr, tools),
         (
             "Nemotron 3",
             "chat_nemotron3_tools.jinja",
@@ -850,9 +881,18 @@ fn every_template_is_derived_or_its_difference_listed() {
             Some(("<function>", "</function>")),
         ),
         ("LFM3-VL", "chat_lfm3_vl.jinja", file("chat_lfm3_vl.jinja"), Same, tr, tools),
-        ("GLM-5.3", "chat_glm53_tools.jinja", GLM53.to_string(), Same, tr, tools),
+        ("GLM-5.3-Flash", "chat_glm53_tools.jinja", GLM53.to_string(), Same, tr, tools),
+        ("GLM-5.3", "chat_glm_moe_dsa.jinja", file("chat_glm_moe_dsa.jinja"), Same, tr, tools),
         ("DeepSeek-V4", "", crate::chat::DSV4_CHAT.to_string(), Same, Some(("<tool_result>", "</tool_result>")), None),
         ("DeepSeek-V4.1", "chat_deepseek_v41.jinja", file("chat_deepseek_v41.jinja"), Same, Some(("<tool_result>", "</tool_result>")), None),
+        (
+            "DeepSeek-V4.1 (first)",
+            "chat_deepseek_v41_first.jinja",
+            file("chat_deepseek_v41_first.jinja"),
+            Same,
+            Some(("<tool_result>", "</tool_result>")),
+            None,
+        ),
         ("Ergo", "chat_ergo.jinja", ERGO.to_string(), Differs(&["reasoning"]), Some(("<ctrl0>", "<ctrl100>")), Some(("```json", "```"))),
         ("Granite Vision", "chat_granite_vision.jinja", file("chat_granite_vision.jinja"), Differs(&["gap"]), tr, tools),
         ("Inkling", "chat_inkling.jinja", INKLING.to_string(), Differs(&["reasoning", "call", "sep"]), Some(("<|content_text|>", "<|end_message|>")), None),
