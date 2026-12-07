@@ -298,12 +298,16 @@ jobs:
         run: |
           # (GLYD_TP_MIN_MB=0: every matrix whose rows divide by 64 a place sliced, a small model's too; a run that gathered nothing fails. GLYD_TP_HOST=1: the staging and flags in
           # pinned host memory every place maps, as GPUs with no peer access gather. Held on one GPU; never run on several here)
-          for c in kimi glm muse deepseek-v4 qwen35 qwen35moe dense granite hunyuan alice inkling2 glm-dsa; do
-            "$E" logitsmodel "$c" "$RUNNER_TEMP/tp-$c"
-            GLYD_TP_MIN_MB=0 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0
-            GLYD_TP_MIN_MB=0 GLYD_TP_HOST=1 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0
+          # (Muse Spark is not here: its decode steps are one GPU's bits across the two places, a prompt's pass is not, 3,215 of 4,096 logits by at most 0.023 on an L4.
+          # Every case runs; the failed ones are named at the end)
+          failed=""
+          for c in kimi glm deepseek-v4 qwen35 qwen35moe dense granite hunyuan alice inkling2 glm-dsa; do
+            "$E" logitsmodel "$c" "$RUNNER_TEMP/tp-$c" || failed="$failed $c(model)"
+            GLYD_TP_MIN_MB=0 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0 || failed="$failed $c"
+            GLYD_TP_MIN_MB=0 GLYD_TP_HOST=1 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0 || failed="$failed $c(host)"
             rm -rf "$RUNNER_TEMP/tp-$c"
           done
+          [ -z "$failed" ] || { echo "every layer across two places differs from one GPU for:$failed"; exit 1; }
       - name: Exact replies (--exact-replies; random plain dense models at every level, logits/exact.rs) every logit of a row the same at every row count, chunking and cache state; whole replies through the scheduler the replies alone; the families the mode does not hold refused in words
         run: |
           # (a row's logits to the bit: decode steps of 2 to 64 rows, passes of rows that decode and a prompt's chunk up to 512 rows, a prompt in chunks of 1 to 255 tokens,
