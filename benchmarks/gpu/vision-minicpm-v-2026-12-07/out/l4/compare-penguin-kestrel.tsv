@@ -1,0 +1,10 @@
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+image-describe	99	yes	21	21	none	21	21/21	2.4918769867977915	16	-	-	-	-
+image-count	98	yes	96	96	10	11	10/11	2.2499999511266537	7	0.25	0	-0.8277638793398054	-0.6964778714219868
+text-only	28	yes	23	23	none	23	23/23	2.2382713988105856	10	-	-	-	-
+image-large	686	yes	21	21	none	21	21/21	4.342790807348663	4	-	-	-	-
+photo	384	yes	39	39	none	39	39/39	2.2494389751368047	31	-	-	-	-
+two-images	371	yes	96	96	4	5	4/5	1.4999426982392983	4	0.125	0.125	-0.757665340346481	-0.7577226421071828
+later-turn	123	yes	64	36	13	14	13/14	2.3746085525088034	10	0.5	0.25	not listed	-1.8899717965511371
+sliced	354	yes	96	96	38	39	38/39	5.370940532305561	30	0.375	0.125	-0.9109500074243186	-0.7686103361880683
+text-string	28	yes	23	23	none	23	23/23	2.2382713988105856	10	-	-	-	-
