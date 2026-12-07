@@ -2318,6 +2318,9 @@ pub struct Dyn {
     /// whether a piece's capture is open (to end it on an error), the set the last pass replayed and where its pieces' events go among the eager ones (`prof_take`), the
     /// pieces the last pass replayed, and the passes replayed so (`usercheck` counts them).
     pieces: pieces::Pieces,
+    /// The pass being made reads every key of its sequence's input, those after a row too (an embedding model whose attention is not causal: `Dyn::hidden`,
+    /// whose rows' last keys are the input's last): its attention is the warp kernels', which bound a row's keys by that alone (`attn_read`).
+    pub(crate) both: std::cell::Cell<bool>,
     pmode: std::cell::Cell<pieces::Mode>,
     pcap: std::cell::RefCell<Vec<pieces::Piece>>,
     popen: std::cell::Cell<bool>,
@@ -3406,6 +3409,7 @@ impl Dyn {
             one_replays: std::cell::Cell::new(0),
             rows_lost: std::cell::Cell::new(0),
             pieces: Default::default(),
+            both: std::cell::Cell::new(false),
             pmode: std::cell::Cell::new(pieces::Mode::Eager),
             pcap: Default::default(),
             popen: std::cell::Cell::new(false),

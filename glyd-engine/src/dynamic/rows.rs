@@ -1448,6 +1448,173 @@ impl Dyn {
         Ok(())
     }
 
+    /// Whether this executor gives hidden states (`ModelStep::hidden`): its model whole on this GPU, no draft model beside it; and where `both_ways`, every
+    /// layer's mixing of the tokens an attention over every position of the input (no window, no pick, no recurrent or convolution state), which reads both
+    /// ways where its rows' last keys are the input's last (`Dyn::both`).
+    pub(super) fn hidden_fits(&self, both_ways: bool) -> Result<()> {
+        if !self.stage.first || !self.stage.last {
+            return err("an embedding model in stages across GPUs: its hidden states are read on one GPU that holds every layer");
+        }
+        if self.drafting() {
+            return err("an embedding model with a draft model: it writes no tokens to draft");
+        }
+        if !both_ways {
+            return Ok(());
+        }
+        let d = &self.big.d;
+        if !d.states.is_empty() {
+            return err(format!("{}: layers with a recurrent or convolution state read the tokens before a token alone, not both ways", d.family));
+        }
+        // (the operations that mix a token's row with others' other than the attention: each reads the tokens before it alone)
+        const ONE_WAY: [&str; 23] = [
+            "GdnConv",
+            "GdnDelta",
+            "MambaConv",
+            "MambaScan",
+            "ShortConv",
+            "ConvRes",
+            "ConvDyn",
+            "KdaConv",
+            "KdaDelta",
+            "KdaOut",
+            "CompQ",
+            "CompKv",
+            "Compress",
+            "CompAttn",
+            "IdxKeys",
+            "IdxQ",
+            "IdxPick",
+            "IdxRegions",
+            "IdxDash",
+            "IdxMean",
+            "Mla",
+            "LinearAt",
+            "MsgMix",
+        ];
+        for (l, ops) in d.layers.iter().enumerate() {
+            for op in ops {
+                match op {
+                    Op::Attn(a) if a.window > 0 || a.picked || a.kept.is_some() || a.prompt_kept.is_some() || a.dash.is_some() || a.rel.is_some() => {
+                        return err(format!(
+                            "{}: layer {l}'s attention is over a window, a pick or relative positions, which the rows' last keys alone do not make both ways",
+                            d.family
+                        ))
+                    }
+                    _ => {
+                        let name = format!("{op:?}");
+                        let kind = name.split([' ', '(', '{']).next().unwrap_or("");
+                        if ONE_WAY.contains(&kind) {
+                            return err(format!("{}: layer {l}'s {kind} reads the tokens before a token alone, not both ways", d.family));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `ModelStep::hidden` on this executor: the input run as a sequence alone in slot 0 (an embedding model's engine runs no other: `Sched::embed`), in
+    /// chunks where it reads its tokens in order and in one pass where it reads both ways (every row's last key the input's last, `Dyn::both`), eager and
+    /// with no head; after each pass its rows' final normed hidden states read back (`final_rows`); the slot emptied after, whatever the passes did.
+    pub(super) fn hidden_of(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
+        self.hidden_fits(both_ways)?;
+        let (total, slot) = (tokens.len(), 0usize);
+        if total == 0 {
+            return err("an input of no tokens");
+        }
+        if both_ways && total > self.chunk {
+            return err(format!("an input of {total} tokens: a model that reads both ways takes its input in one pass, of at most {} tokens", self.chunk));
+        }
+        if total + 1 > self.ctx {
+            return err(format!("an input of {total} tokens, where the context holds {}", self.ctx));
+        }
+        self.settle_slot(slot)?;
+        if self.seq_n(slot) != 0 {
+            return err("the engine holds a sequence in slot 0: an embedding pass runs on an engine that runs none");
+        }
+        if !ModelStep::grow(self, slot as i32, total)? {
+            return err(format!("the cache has no room for an input of {total} tokens"));
+        }
+        let rows = self.hidden_passes(slot, tokens, both_ways);
+        let emptied = ModelStep::release(self, &[slot as i32]);
+        let rows = rows?;
+        emptied?;
+        Ok(rows)
+    }
+
+    /// `hidden_of`'s passes over the input in slot `slot`.
+    fn hidden_passes(&mut self, slot: usize, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
+        self.select(slot)?;
+        let total = tokens.len();
+        let mut out = Vec::with_capacity(total * self.big.d.hidden);
+        // (both ways: every row's last key the input's last, which the attention's warp kernels read as the bound of its keys)
+        let last = match both_ways {
+            true => {
+                let b = Buf::new(4 * total)?;
+                b.write(0, &vec![(total - 1) as i32; total])?;
+                Some(b)
+            }
+            false => None,
+        };
+        let mut at = 0;
+        while at < total {
+            let n = self.chunk.min(total - at);
+            let chunk = &tokens[at..at + n];
+            self.host_before(&[(slot, self.n, n)], false)?;
+            let pos: Vec<i32> = (0..n).map(|i| (self.n + i) as i32).collect();
+            self.dev.sync()?;
+            self.pos.write(0, &pos)?;
+            self.rope_write(&pos.iter().map(|&p| (slot, p as i64)).collect::<Vec<_>>())?;
+            let pp = self.pos.ptr;
+            self.start.set(self.n);
+            // SAFETY: live buffers of the engine, sized for a chunk; `last` holds a position for each of the pass's rows.
+            unsafe { self.embed(chunk)? };
+            self.dec.set(0);
+            self.both.set(both_ways);
+            // SAFETY: as above.
+            let r = unsafe { self.forward(&self.big, n, (pp, last.as_ref().map_or(pp, |b| b.ptr)), 0) };
+            self.both.set(false);
+            self.dec.set(usize::MAX);
+            r?;
+            self.n += n;
+            out.extend(self.final_rows(n)?);
+            self.host_window()?;
+            self.kv12_stepped();
+            self.end_expert_step()?;
+            at += n;
+        }
+        Ok(out)
+    }
+
+    /// The final normed hidden state of the last pass's `n` rows, widened from bf16: H, where the last layer's norm wrote it, else the final norm the head
+    /// makes on its rows (`ModelDesc::final_norm`: the residual plus a slot, normed) made here on every row into a buffer of its own.
+    fn final_rows(&self, n: usize) -> Result<Vec<f32>> {
+        let (p, s) = (&self.big, self.dev.stream);
+        let hid = p.d.hidden;
+        let mut words = vec![0u16; n * hid];
+        match p.d.final_norm {
+            Some((w, y, plus1)) => {
+                let out = Buf::new(n * hid * 2)?;
+                let (x, y, w) = (p.slot(super::Slot::X), p.slot(y), p.small[w].ptr);
+                // SAFETY: the pass's n rows of X and of the slot added, the norm's weight, and room for n rows.
+                unsafe {
+                    if plus1 {
+                        self.k35.rmsnorm_add(s, x, y, w, out.ptr, n as u32, hid as i32, p.d.eps)?;
+                    } else {
+                        self.kern.rmsnorm_add(s, x, y, w, out.ptr, n as u32, hid as i32, p.d.eps)?;
+                    }
+                }
+                self.dev.sync()?;
+                out.read(0, &mut words)?;
+            }
+            None => {
+                self.dev.sync()?;
+                p.slots[super::Slot::H as usize].read(0, &mut words)?;
+            }
+        }
+        Ok(words.into_iter().map(|w| f32::from_bits((w as u32) << 16)).collect())
+    }
+
     /// Sequence `slot`'s prompt chunk `tokens` (at its place in the sequence), as `prefill` runs one chunk: the head on its last row where `last`.
     fn chunk_alone(&mut self, slot: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
         self.settle_slot(slot)?;
@@ -2948,6 +3115,12 @@ impl ModelStep for Dyn {
         let mut vals = vec![0f32; idx.len()];
         ob.read(0, &mut vals)?;
         Ok(toks.into_iter().zip(vals).collect())
+    }
+    fn embeds(&self, both_ways: bool) -> Result<()> {
+        self.hidden_fits(both_ways)
+    }
+    fn hidden(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
+        self.hidden_of(tokens, both_ways)
     }
     fn lost(&mut self) -> crate::kv::Lost {
         // (a status that cannot be read: every running sequence's step taken back)

@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod anthropic;
+mod embeddings;
 #[cfg(not(target_arch = "wasm32"))]
 mod frontend;
 /// (WebAssembly, the guide's calculator: no server listens there)
@@ -86,6 +87,8 @@ pub enum Job {
     Term { messages: Vec<Message>, request: Request, out: Sender<Piece>, abort: Arc<AtomicBool> },
     /// A sequence for the scheduler (what a request's thread sends: `Remote`).
     Seq(Submit),
+    /// An embedding request's inputs, run on the engine's thread between the scheduler's rounds (`Sched::embed`).
+    Embed(crate::sched::Embed),
     /// The engine's thread returns.
     Stop,
 }
@@ -3780,7 +3783,8 @@ fn guarded(path: &str) -> bool {
         || not_here(path).is_some()
 }
 
-const POOLING: &str = "Glyd runs generative models: it serves no embeddings, classification, scores or reranking.";
+const POOLING: &str = "Glyd serves an embedding model's vectors at POST /v1/embeddings (and Ollama's /api/embed): it has no classification, score, \
+     rerank or raw pooling route.";
 const AUDIO: &str = "Glyd serves text and images in: it has no audio, transcription or realtime API.";
 const PICTURES: &str = "Glyd writes text: it makes no images or videos.";
 const ADAPTERS: &str = "Glyd loads LoRA adapters as it starts (glyd serve MODEL --lora NAME=PATH, or a variant's ADAPTER), not while it runs: start the server again with the adapter.";
@@ -3799,7 +3803,6 @@ const KSERVE: &str =
 /// The routes other servers have that Glyd will not, by path (one that ends in `/` stands for every path under it), each with why in one sentence: answered 501
 /// with it, not 404, so a client of another server learns the route is not here and what to use, not that it mistyped.
 const NOT_HERE: &[(&str, &str)] = &[
-    ("/v1/embeddings", POOLING),
     ("/embeddings", POOLING),
     ("/v2/embed", POOLING),
     ("/pooling", POOLING),
@@ -3892,8 +3895,8 @@ fn counts(path: &str) -> bool {
     matches!(path, "/v1/glyd/tokenize" | "/tokenize" | "/apply-template" | "/chat_tokenize")
 }
 
-/// The route a SageMaker `POST /invocations` stands for, by its body's keys as vLLM and SGLang read them: `messages` a chat, `prompt` a plain completion. A body
-/// with `input` is an embedding's, which Glyd does not serve (501). Err: (status, why).
+/// The route a SageMaker `POST /invocations` stands for, by its body's keys as vLLM and SGLang read them: `messages` a chat, `prompt` a plain completion,
+/// `input` an embedding's. Err: (status, why).
 fn invocation_route(body: &[u8]) -> std::result::Result<&'static str, (u16, String)> {
     let v = std::str::from_utf8(body).ok().and_then(|t| json::parse(t).ok()).ok_or((400, "the body is not JSON".to_string()))?;
     if !matches!(v, Value::Object(_)) {
@@ -3904,9 +3907,12 @@ fn invocation_route(body: &[u8]) -> std::result::Result<&'static str, (u16, Stri
     } else if v.get("prompt").is_some() {
         Ok("/v1/completions")
     } else if v.get("input").is_some() {
-        Err((501, "Glyd serves no embeddings: an invocation with `input` is an embedding's".to_string()))
+        Ok("/v1/embeddings")
     } else {
-        Err((400, "Cannot determine the request type: expected one of 'messages' (chat completions) or 'prompt' (completions)".to_string()))
+        Err((
+            400,
+            "Cannot determine the request type: expected one of 'messages' (chat completions), 'prompt' (completions) or 'input' (embeddings)".to_string(),
+        ))
     }
 }
 
@@ -4017,7 +4023,10 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     }
     // a request for an API that goes to the engine is counted as in flight until its answer ends, and is not taken while the server drains (a 503 that says so: the load balancer's next try goes elsewhere)
     let to_engine = (req.method == "POST"
-        && matches!(path.as_str(), "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens"))
+        && matches!(
+            path.as_str(),
+            "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/embeddings"
+        ))
         || path.starts_with("/api/")
         || (req.method == "GET" && path == "/health_generate");
     if to_engine {
@@ -4042,6 +4051,19 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             ctx.rt.figures.refused_for(code, reason);
             return respond_with(&mut *s, code, "application/json", &format!("{cors}Retry-After: 1\r\n"), refusal_body(&path, code, why).as_bytes());
         }
+    }
+    // (an embedding model writes no text: a request for a reply is refused in words, in its API's own form, before anything runs)
+    if ctx.rt.embedding.get().is_some() && generates(&req.method, &path) {
+        let why = embeddings::not_text(name);
+        ctx.rt.figures.refused(400);
+        let body = if path.starts_with("/v1/messages") {
+            anthropic::anthropic_body(400, &why)
+        } else if path.starts_with("/api/") {
+            format!("{{\"error\":{}}}", jstr(&why))
+        } else {
+            error_body(&why, 400)
+        };
+        return respond_with(&mut *s, 400, "application/json", &cors, body.as_bytes());
     }
     match (req.method.as_str(), path.as_str()) {
         ("GET" | "HEAD", "/") | ("GET" | "HEAD", "/index.html") => {
@@ -4183,7 +4205,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             let body = format!("{{\"object\":\"list\",\"data\":[{data}],\"has_more\":false,\"first_id\":{},\"last_id\":{}}}", jstr(name), jstr(last));
             respond_with(&mut *s, 200, "application/json", &cors, body.as_bytes());
         }
-        ("POST", p) if matches!(p, "/v1/chat/completions" | "/v1/completions") || counts(p) || decodes(p) => {
+        ("POST", p) if matches!(p, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings") || counts(p) || decodes(p) => {
             let chat = p == "/v1/chat/completions";
             if let Err(mut s) = send_job(tx, Job::Http { s, req, chat, id }) {
                 respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
@@ -4226,7 +4248,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         (_, "/v1/messages" | "/v1/messages/count_tokens") => {
             respond_with(&mut *s, 405, "application/json", &cors, anthropic::anthropic_body(405, "method not allowed").as_bytes())
         }
-        (_, "/v1/chat/completions") | (_, "/v1/completions") | (_, "/v1/models") | (_, "/v1/responses") => {
+        (_, "/v1/chat/completions") | (_, "/v1/completions") | (_, "/v1/models") | (_, "/v1/responses") | (_, "/v1/embeddings") => {
             respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
         }
         (_, p) if INFO_PATHS.contains(&p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
@@ -4940,6 +4962,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
         Job::Http { s, req, chat, id } => spawn_handler(s, move |s| {
             crate::otel::with_parent(req.trace, || match req.path.split('?').next() {
                 Some(p) if decodes(p) => detokenize(&sh, s, &req),
+                Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
                 Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
                 Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
                 Some("/health_generate") => health_generate(&sh, &tx, s, &req),
@@ -5026,6 +5049,7 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                         return;
                     }
                     Job::Seq(sub) => sched.submit(sub),
+                    Job::Embed(e) => sched.embed(e),
                     _ => {} // (the requests' own jobs went to their threads at the dispatcher)
                 }
                 next = wrx.try_recv().ok();
@@ -9552,7 +9576,8 @@ pub(crate) mod tests {
     }
 
     /// The routes of other servers' clients, in their shapes and behind the key: SageMaker's /ping (open, as /health) and /invocations (a chat or a completion by
-    /// the body's keys; an embedding's is 501), vLLM's /load and /tokenizer_info, SGLang's /health_generate, TGI's /chat_tokenize.
+    /// the body's keys; an embedding's goes to /v1/embeddings, which a model that writes text refuses), vLLM's /load and /tokenizer_info, SGLang's
+    /// /health_generate, TGI's /chat_tokenize.
     #[test]
     fn the_other_servers_routes_answer_in_their_shapes() {
         let addr = serve_fake_with(Fake::new(64, 32), Some(&qwen3_template()), 4, false, Some("k"), &[]);
@@ -9594,11 +9619,11 @@ pub(crate) mod tests {
         let (st, b) = post("/invocations", r#"{"prompt":"hi","max_tokens":3}"#, true);
         assert!(st == 200 && at(&json::parse(&b).unwrap(), &["object"]).as_str() == Some("text_completion"), "{st} {b}");
         let (st, b) = post("/invocations", r#"{"input":"hi"}"#, true);
-        assert!(st == 501 && b.contains("embeddings"), "{st} {b}");
+        assert!(st == 400 && b.contains("not an embedding model"), "{st} {b}");
         assert_eq!(post("/invocations", "{}", true).0, 400);
         assert_eq!(ask(addr, "GET", "/invocations", &[("Host", "x"), key]).0, 405);
         // another server's route that Glyd has not: 501 with what to use, behind the key as the API is
-        for p in ["/v1/embeddings", "/generate", "/v2/models/m/infer", "/sleep", "/v1/audio/transcriptions", "/cohere/v2/chat"] {
+        for p in ["/v1/rerank", "/generate", "/v2/models/m/infer", "/sleep", "/v1/audio/transcriptions", "/cohere/v2/chat"] {
             assert_eq!(post(p, "{}", false).0, 401, "{p}");
             let (st, b) = post(p, "{}", true);
             assert!(st == 501 && at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().is_some_and(|m| m.starts_with("Glyd")), "{p}: {st} {b}");

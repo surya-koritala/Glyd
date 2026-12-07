@@ -224,6 +224,11 @@ jobs:
           wait "$server" 2> /dev/null || true
           [ "$status" = 0 ] || tail -40 /tmp/tiny-serve.log
           exit "$status"
+      - name: Embeddings on a small random model made here (the plain dense kind with sentence-transformers' files; OpenAI's and Ollama's clients, the first token's row read in order and both ways; scripts/ci_serve_embed.sh, tests/clients/embed_check.py)
+        run: |
+          [ -x /tmp/clients/bin/python ] || python3 -m venv /tmp/clients
+          /tmp/clients/bin/pip install -q openai ollama
+          bash scripts/ci_serve_embed.sh "$E" /tmp/clients/bin/python
       - name: Penguin through serve of small random models of the described layers' row (the run path, which the checks that load a directory themselves do not take; two starts and a completion each; scripts/ci_serve_small.sh)
         run: bash scripts/ci_serve_small.sh "$E"
       - name: Images on small random models made here (LFM3-VL's vision tower and Granite Vision's, each stage against its CPU reference; then through serve an image's tokens in the prompt, the same reply twice, two images, an image in a later turn, the Anthropic and Ollama forms; an image refused by a model of text alone; scripts/ci_serve_images.sh, tests/clients/image_check.py)
@@ -337,7 +342,7 @@ jobs:
           "$E" nhtoy "$d/puzzle" "$d/io"
           "$E" nhoffload "$d/puzzle" "$d/io" --slots 3,8,14
           rm -rf "$d"
-      - name: The expert cache against every expert on the GPU (R12 and hummingbird; random DeepSeek-V4, GLM-5.3-Flash, Muse Spark, Kimi-K3, Qwen3.5-with-experts and GLM-5.3 models; tiering.rs tiercheck)
+      - name: The expert cache against every expert on the GPU (R12 and hummingbird; random DeepSeek-V4, GLM-5.3-Flash, Muse Spark, Kimi-K3, Qwen3.5-with-experts, GLM-5.3 and the described layers' models with experts; tiering.rs tiercheck)
         run: |
           # (copy mode: the products over the cache's places are the resident layer's. The same bits where the cache's calls are the resident pass's; where they are not, the differences are printed with --report: tiering.rs says which and why)
           # (DeepSeek-V4's FP4 experts: 4 choices a token over 2 places, so every call is waves, a decode step's too)
@@ -374,6 +379,14 @@ jobs:
           "$E" logitsmodel qwen35 /tmp/q35d-tier
           "$E" tiercheck /tmp/q35d-tier --places 0 --dense 2
           "$E" tiercheck /tmp/q35d-tier --places 0 --dense 2 --layout i4
+          # (the families of the described layers with experts, at penguin (#648): the dense loader's lossless experts in the expert cache, each stack's tiered pack cut
+          # per expert, copied to a place as the router asks (no host computes them); 4 places hold a step's choices, 2 make every call waves; the same bits either way)
+          for c in mellum cohere2-moe granite-moe mimo minimax flint; do
+            "$E" logitsmodel "$c" "/tmp/$c-tier"
+            "$E" tiercheck "/tmp/$c-tier" --places 4 --tokens 6
+            "$E" tiercheck "/tmp/$c-tier" --places 2
+            rm -rf "/tmp/$c-tier"
+          done
           # (the plain dense kind and a family of the described layers, Granite's: the same step on the dense loader, #636; the same bits, lossless and at wren's layout)
           for c in dense granite; do
             "$E" logitsmodel "$c" "/tmp/$c-tier"

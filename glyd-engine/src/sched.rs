@@ -604,6 +604,17 @@ pub trait ModelStep {
         let l = self.logits(row)?;
         Ok(tokens.iter().filter_map(|&t| l.get(t as usize).map(|&x| (t, x))).collect())
     }
+    /// Whether `hidden` can be asked of this step, its rows reading every key of their input where `both_ways` (an embedding model whose attention is not
+    /// causal): Err with why not. By default none: the step gives no hidden states.
+    fn embeds(&self, _both_ways: bool) -> Result<()> {
+        Err(Error("this engine gives no hidden states: an embedding model is served on one GPU by the description executor".into()))
+    }
+    /// The final normed hidden state of each of `tokens`, f32 [tokens, the model's width] row after row: an embedding model's input, run as a sequence
+    /// alone in an empty slot and let go after (nothing of it is kept for later prompts). `both_ways`: every row reads every key of the input, those after
+    /// it too (the model's attention is not causal), so the input runs in one pass of at most `chunk` tokens. Asked only while no sequence runs.
+    fn hidden(&mut self, _tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
+        self.embeds(both_ways).and_then(|_| Err(Error("this engine gives no hidden states".into())))
+    }
 }
 
 /// What the scheduler has done (read by the server's /stats): prompt tokens run or found in the cache, sequences sent back to wait for pages, steps and the rows in them.
@@ -924,6 +935,20 @@ impl ModelStep for &mut dyn ModelStep {
     fn gather(&mut self, row: usize, tokens: &[u32]) -> Result<Vec<(u32, f32)>> {
         (**self).gather(row, tokens)
     }
+    fn embeds(&self, both_ways: bool) -> Result<()> {
+        (**self).embeds(both_ways)
+    }
+    fn hidden(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
+        (**self).hidden(tokens, both_ways)
+    }
+}
+
+/// An embedding request's inputs for the engine's thread (`Sched::embed`): each input's tokens, whether the model reads both ways, and where the hidden
+/// states of each go (f32 [tokens, width] an input, in order), or the error that stopped them.
+pub struct Embed {
+    pub inputs: Vec<Vec<u32>>,
+    pub both_ways: bool,
+    pub out: Sender<Result<Vec<Vec<f32>>>>,
 }
 
 struct Seq {
@@ -1770,6 +1795,17 @@ impl<B: ModelStep> Sched<B> {
             return Ok(());
         }
         self.be.release(&clear)
+    }
+
+    /// An embedding request's inputs run on the step one after the other (`ModelStep::hidden`), between the scheduler's rounds: each one's hidden states
+    /// sent back, or the first error. Asked of an embedding model's engine, on which no sequence runs; one that runs sequences refuses it.
+    pub fn embed(&mut self, e: Embed) {
+        let r = if self.idle() {
+            e.inputs.iter().map(|t| self.be.hidden(t, e.both_ways)).collect()
+        } else {
+            Err(Error("the engine is writing replies: an embedding model's engine runs no sequence".into()))
+        };
+        let _ = e.out.send(r);
     }
 
     pub fn submit(&mut self, s: Submit) {
@@ -3726,6 +3762,16 @@ pub(crate) mod tests {
         r
     }
 
+    /// The width of the made-up model's hidden states (`hidden_of`).
+    pub const FAKE_WIDTH: usize = 4;
+
+    /// The made-up model's hidden states of `tokens` (`FAKE_WIDTH` values a token): token t at place i has ((t (j + 1) + i) mod 13) + 1 at dimension j, and
+    /// where it reads both ways each value has the input's token count added (a row that reads the tokens after it), so that the two differ.
+    pub fn hidden_of(tokens: &[u32], both_ways: bool) -> Vec<f32> {
+        let after = if both_ways { tokens.len() as f32 } else { 0.0 };
+        tokens.iter().enumerate().flat_map(|(i, &t)| (0..FAKE_WIDTH).map(move |j| ((t as usize * (j + 1) + i) % 13) as f32 + 1.0 + after)).collect()
+    }
+
     pub fn next_of(toks: &[u32]) -> u32 {
         let mut h = 17u64;
         for &t in toks {
@@ -3953,6 +3999,16 @@ pub(crate) mod tests {
         fn gather(&mut self, row: usize, tokens: &[u32]) -> Result<Vec<(u32, f32)>> {
             let r = self.rows.get(row).ok_or_else(|| crate::ffi::Error("no logits".into()))?;
             Ok(tokens.iter().filter_map(|&t| r.get(t as usize).map(|&x| (t, x))).collect())
+        }
+        fn embeds(&self, _both_ways: bool) -> Result<()> {
+            Ok(())
+        }
+        /// `hidden_of`'s rows: an input of more tokens than a chunk refused where it reads both ways, as the executor refuses it.
+        fn hidden(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
+            if tokens.is_empty() || (both_ways && tokens.len() > self.chunk) {
+                return Err(crate::ffi::Error(format!("an input of {} tokens, where a pass holds {}", tokens.len(), self.chunk)));
+            }
+            Ok(hidden_of(tokens, both_ways))
         }
         // (as a GPU's totals, bins and tokens of the row the draw sees, where it has candidates: a token taken out in none)
         fn total(&mut self, row: usize, max: f32, temperature: f32) -> Option<u64> {
