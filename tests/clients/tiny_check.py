@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The clients against `glyd serve` on a random model (`glyd-engine logitsmodel qwen35 DIR --servable`: Qwen3.8's layout, a character-level tokenizer, Qwen3.8's chat template). Its words are random characters, so
 what is checked is what a client can rely on whatever the weights write: the shape of every reply and stream, the counts, the usage, and what a grammar holds: a JSON schema's document and a forced tool call's arguments
-are valid (checked against the schema), through the OpenAI SDK (chat, Responses), the Anthropic SDK, the `ollama` library, LangChain's three chat models, and two agent frameworks: the OpenAI Agents SDK
+are valid (checked against the schema, its required keys too), through the OpenAI SDK (chat, Responses), the Anthropic SDK, the `ollama` library, LangChain's three chat models, and two agent frameworks: the OpenAI Agents SDK
 (on chat completions and on Responses) and LlamaIndex's FunctionAgent (a forced call, its result, and the model's reply).
 
     pip install openai anthropic ollama requests jsonschema langchain-openai langchain-anthropic langchain-ollama openai-agents llama-index-llms-openai-like
-    python3 tests/clients/tiny_check.py http://127.0.0.1:8238
+    python3 tests/clients/tiny_check.py http://127.0.0.1:8238 [--seed N] [--only NAME]
 
 Every check prints PASS or FAIL; the exit status is the number of failures.
 """
@@ -40,16 +40,19 @@ TOOL_SCHEMA = {"type": "object", "properties": {"city": {"type": "string", "enum
 TOOL = {"type": "function", "function": {"name": "get_weather", "description": "Get the weather", "parameters": TOOL_SCHEMA}}
 OTHER = {"type": "function", "function": {"name": "get_time", "description": "Get the time", "parameters": {"type": "object", "properties": {"zone": {"enum": ["UTC", "CET"]}}, "required": ["zone"]}}}
 NOTHINK = {"chat_template_kwargs": {"enable_thinking": False}}
-# (every forced call is sampled with this seed, so the same request writes the same call. Of the seeds 1 to 40, this is one whose calls on the GPU job's model carry both of get_weather's
-# parameters, so the arguments are checked and not only their absence: a call's parameters are held to the tool's but not in number, and most seeds write none.
+# (every forced call is sampled with one seed, so the same request writes the same call; `--seed N` picks another. Every call carries the tool's required keys whatever the
+# seed, as the grammar holds them.
 # A call's token budget is far past what a call takes, as a call is as long as the weights make it: 1,200 forced calls at random seeds took 14 to 349 tokens, and a budget of 300 once
 # ended one as `length`, half-written. The prompt of a tool's request is some 1,400 tokens of this model's characters, and the context is 4,096.)
 SEED = 17
 CALL_TOKENS = 1500
+only = []
 failures = []
 
 
 def check(fn):
+    if only and not any(o in fn.__name__ for o in only):
+        return fn
     try:
         fn()
         print(f"PASS {fn.__name__}")
@@ -65,8 +68,10 @@ def valid(doc, schema=SCHEMA):
 
 
 def valid_call(args, schema):
-    """A forced call's arguments: each one written is of its schema (a call's parameters are the tool's, in any order and any number: `required` is not held)."""
-    jsonschema.validate(args, {k: v for k, v in schema.items() if k != "required"})
+    """A forced call's arguments are valid against the tool's schema, its `required` keys there: a call of `{}` to a tool that requires keys is not."""
+    for k in schema.get("required", []):
+        assert k in args, f"the required key {k!r} is not in the call's arguments {args}"
+    jsonschema.validate(args, schema)
 
 
 def bare(schema):
@@ -134,9 +139,14 @@ class Wire:
 
 
 def main():
+    global SEED
     ap = argparse.ArgumentParser()
     ap.add_argument("base")
+    ap.add_argument("--seed", type=int, default=SEED, help="the seed of every forced call")
+    ap.add_argument("--only", action="append", default=[], help="run only the checks whose name holds this (again for more)")
     a = ap.parse_args()
+    SEED = a.seed
+    only.extend(a.only)
     base = a.base.rstrip("/")
     c = OpenAI(base_url=base + "/v1", api_key="none", max_retries=0, timeout=300)
     model = c.models.list().data[0].id
@@ -353,10 +363,11 @@ def main():
     # included. The tool is TOOL_SCHEMA itself, or a model of it that the check reads off the wire: `Wire.held_to`. Every request is seeded and has the budget of a forced call)
     def round_trip(wire, calls):
         trips = wire.round_trips()
-        assert trips and trips[0][0] == "get_weather" and trips[0][2] == "18 C", (trips, wire.bodies)
+        assert trips and trips[0][0] == "get_weather", (trips, wire.bodies)
         args = json.loads(trips[0][1])
         print(f"     the call: {trips[0][0]}({args})")
         valid_call(args, TOOL_SCHEMA)
+        assert trips[0][2] == "18 C", (trips, wire.bodies)
         assert calls and calls[0] == args, (calls, args)
         wire.held_to("get_weather", TOOL_SCHEMA)
 
@@ -420,9 +431,9 @@ def main():
             city: Literal["Paris", "Rome"]
             days: int = Field(ge=1, le=9)
 
-        # (a forced call's parameters are held to the tool's schema but not in number: the call may have a few of them, or none, so each has a default)
-        def get_weather(city: str = "", days: int = 0) -> str:
-            calls.append({k: v for k, v in (("city", city), ("days", days)) if v})
+        # (a forced call holds the tool's schema, its required keys too: the tool takes both)
+        def get_weather(city: str, days: int) -> str:
+            calls.append({"city": city, "days": days})
             return "18 C"
 
         tool = FunctionTool.from_defaults(fn=get_weather, name="get_weather", description="Get the weather", fn_schema=Weather)

@@ -873,7 +873,9 @@ pub struct Rope {
 
 /// A layer's keys and values, `nk` heads of `d`: a ring of the window and a chunk where `window` > 0, else the whole context. `values` false: keys alone, in kc
 /// (a latent cache, an indexer's keys, DeepSeek-V4's window whose keys are its values), no room in vc. `ratio` > 1: a row an entry of `ratio` tokens, not a token
-/// (DeepSeek-V4's compressed entries, the attention's and the indexer's: entry e at row e), whose blocks then cover BLOCK `ratio` tokens.
+/// (DeepSeek-V4's compressed entries, the attention's and the indexer's: entry e at row e), whose blocks then cover BLOCK `ratio` tokens. `by_position`: a ring
+/// whose kernels read a position's row at the position itself where it is not paged (a latent attention's latents: kernels/mla.cu `ml_place`), so that there
+/// it holds every position whatever its window; paged, its window is its group's as any ring's (`rows::ring_groups`: the window and a chunk of blocks).
 #[derive(Clone, Debug)]
 pub struct Ring {
     pub d: usize,
@@ -881,22 +883,29 @@ pub struct Ring {
     pub window: usize,
     pub values: bool,
     pub ratio: usize,
+    pub by_position: bool,
 }
 
 impl Ring {
     /// A ring of keys and values.
     pub const fn kv(d: usize, nk: usize, window: usize) -> Ring {
-        Ring { d, nk, window, values: true, ratio: 1 }
+        Ring { d, nk, window, values: true, ratio: 1, by_position: false }
     }
 
     /// A ring of keys alone.
     pub const fn keys(d: usize, nk: usize, window: usize) -> Ring {
-        Ring { d, nk, window, values: false, ratio: 1 }
+        Ring { d, nk, window, values: false, ratio: 1, by_position: false }
+    }
+
+    /// A latent attention's latents, `d` wide a token (keys alone), read at a position's own row where they are not paged (`by_position`): its window's
+    /// blocks where they are paged (`window` > 0: the latent attention's own window, `MlaOp::window`), else every position's.
+    pub const fn latents(d: usize, window: usize) -> Ring {
+        Ring { d, nk: 1, window, values: false, ratio: 1, by_position: true }
     }
 
     /// The compressed entries of every `ratio` tokens, `d` wide (keys alone, the whole context).
     pub const fn entries(d: usize, ratio: usize) -> Ring {
-        Ring { d, nk: 1, window: 0, values: false, ratio }
+        Ring { d, nk: 1, window: 0, values: false, ratio, by_position: false }
     }
 
     /// Bytes a token takes in it (bf16; an entry's over its tokens, rounded up).
@@ -904,12 +913,13 @@ impl Ring {
         ((1 + self.values as usize) * self.nk * self.d * 2).div_ceil(self.ratio.max(1))
     }
 
-    /// Rows it holds for a context of `ctx` tokens: a window's ring the window and a chunk of `chunk`, compressed entries one for every `ratio` tokens (and two more:
-    /// a pass's last entry is written past its last complete one), else a row a token.
+    /// Rows it holds for a context of `ctx` tokens where it is not paged: a window's ring the window and a chunk of `chunk` (a ring read by position, every
+    /// position's: `by_position`), compressed entries one for every `ratio` tokens (and two more: a pass's last entry is written past its last complete one),
+    /// else a row a token.
     pub fn rows(&self, ctx: usize, chunk: usize) -> usize {
         if self.ratio > 1 {
             ctx / self.ratio + 2
-        } else if self.window > 0 {
+        } else if self.window > 0 && !self.by_position {
             (self.window + chunk).min(ctx)
         } else {
             ctx
@@ -1214,6 +1224,25 @@ impl Op {
             }) => vec![r],
             _ => Vec::new(),
         }
+    }
+
+    /// The operation with its one state at `to` in the place of its own (a looped run's later pass: a state of its own, `lower::looped_passes`); None where
+    /// it carries no state or more than one.
+    pub(super) fn with_state(&self, to: usize) -> Option<Op> {
+        let mut op = self.clone();
+        match &mut op {
+            Op::GdnConv { state, .. }
+            | Op::GdnDelta { state, .. }
+            | Op::MambaConv { state, .. }
+            | Op::MambaScan { state, .. }
+            | Op::ShortConv { state, .. }
+            | Op::ConvRes { state, .. }
+            | Op::ConvDyn { state, .. }
+            | Op::KdaConv { state, .. }
+            | Op::KdaDelta { state, .. } => *state = to,
+            _ => return None,
+        }
+        Some(op)
     }
 
     fn states(&self) -> Vec<usize> {

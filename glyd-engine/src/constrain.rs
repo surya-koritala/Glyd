@@ -619,6 +619,25 @@ enum Piece {
     Rule(String),
 }
 
+/// A parameter of a tool as a call's grammar writes it in a markup of parameters (`table_grammar`): its key, whether its value is text (`tools::is_text`), its schema's
+/// compact text, the values a text value is limited to (an `enum`'s, a `const`), and whether the schema's `required` names it.
+struct Param {
+    key: String,
+    text: bool,
+    schema: String,
+    values: Option<Vec<String>>,
+    required: bool,
+}
+
+/// A call's parameters, each a Lark sequence with whether it is required, as the arguments' rule: in the order the schema lists them, each required one there and each
+/// other there or not, none twice, as the JSON grammar holds an object of the schema (`""` where there are none).
+fn in_order(params: &[(String, bool)]) -> String {
+    if params.is_empty() {
+        return "\"\"".to_string();
+    }
+    params.iter().map(|(p, required)| format!("({p}){}", if *required { "" } else { "?" })).collect::<Vec<_>>().join(" ")
+}
+
 /// A call's pieces less the text `written` (what the prompt already holds of it): the text it begins with taken off, white space where it has some; None where the call does not
 /// begin with it (it runs into a rule, or the text differs).
 fn less(pieces: &[Piece], written: &str) -> Option<Vec<Piece>> {
@@ -717,7 +736,8 @@ fn lark_of(pieces: &[Piece], ids: &[(String, u32)]) -> String {
 /// already holds: a forced call's opening, `Row::forced`, less the mark; none for a call the model opens itself). Each shape: a JSON object whose arguments are JSON of the tool's
 /// schema; functions of parameters and keys and values, each parameter written with the row's marks, its value text where the reader takes it as text (`tools::is_text`: up to its
 /// closing mark, a lazy rule, since a lexeme of any characters would take the rest of the call too; one of its values where an `enum` or a `const` limits it) and JSON of the
-/// property's schema else, the tool's parameters in any order and any number; a block of the reply's calls together has one or more. `named`: the function, where the call is of one
+/// property's schema else, the tool's parameters in the order its schema lists them, each that its `required` names there and none twice (`in_order`: what the JSON
+/// grammar holds of an object); a block of the reply's calls together has one or more. `named`: the function, where the call is of one
 /// (else the reply names it, among `tools`). None where the tool is not among them, or `written` is not how the row's call begins. A function with its arguments in a syntax
 /// of the family's own (`Shape::Func`, Gemma 4's) has its grammar written from the tool's schema in that syntax (constrain/func.rs): None too where the schema cannot be
 /// written there (`try_auto_grammar` and `try_forced_grammar` say why).
@@ -793,24 +813,37 @@ fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &cra
     if pick.is_empty() {
         return None;
     }
-    // (a tool's parameters: each name, whether its value is text (the reader's rule: `tools::is_text`), its schema, and the values a text parameter is limited to by an `enum`
-    // or a `const`, as the text the reader takes: a string's characters, any other value's JSON)
-    let props = |t: &Value| -> Vec<(String, bool, String, Option<Vec<String>>)> {
-        match t.get("function").and_then(|f| f.get("parameters")).and_then(|p| p.get("properties")) {
-            Some(Value::Object(o)) => o
-                .iter()
-                .map(|(k, p)| {
-                    let as_text = |v: &Value| v.as_str().map_or_else(|| glyd_gpu::json::to_compact(v), str::to_string);
-                    let values = match (p.get("enum"), p.get("const")) {
-                        (Some(Value::Array(vs)), _) if !vs.is_empty() => Some(vs.iter().map(as_text).collect()),
-                        (_, Some(c)) => Some(vec![as_text(c)]),
-                        _ => None,
-                    };
-                    (k.clone(), crate::tools::is_text(p), glyd_gpu::json::to_compact(p), values)
-                })
-                .collect(),
+    // (a tool's parameters in the order its schema lists them, none twice: each name, whether its value is text (the reader's rule: `tools::is_text`), its schema, the
+    // values a text parameter is limited to by an `enum` or a `const`, as the text the reader takes (a string's characters, any other value's JSON), and whether the
+    // schema's `required` names it; then each key `required` names that the schema does not list, of any value: text, as the reader reads a key it has no schema of)
+    let props = |t: &Value| -> Vec<Param> {
+        let params = t.get("function").and_then(|f| f.get("parameters"));
+        let required: Vec<&str> = match params.and_then(|p| p.get("required")) {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
+        };
+        let mut out: Vec<Param> = Vec::new();
+        if let Some(Value::Object(o)) = params.and_then(|p| p.get("properties")) {
+            for (k, p) in o.iter() {
+                if out.iter().any(|q| q.key == *k) {
+                    continue;
+                }
+                let as_text = |v: &Value| v.as_str().map_or_else(|| glyd_gpu::json::to_compact(v), str::to_string);
+                let values = match (p.get("enum"), p.get("const")) {
+                    (Some(Value::Array(vs)), _) if !vs.is_empty() => Some(vs.iter().map(as_text).collect()),
+                    (_, Some(c)) => Some(vec![as_text(c)]),
+                    _ => None,
+                };
+                let required = required.contains(&k.as_str());
+                out.push(Param { key: k.clone(), text: crate::tools::is_text(p), schema: glyd_gpu::json::to_compact(p), values, required });
+            }
         }
+        for k in required {
+            if !out.iter().any(|q| q.key == k) {
+                out.push(Param { key: k.to_string(), text: true, schema: "{}".to_string(), values: None, required: true });
+            }
+        }
+        out
     };
     // (a text value limited to its values, each one a literal)
     let one_of = |values: &[String]| format!("({})", values.iter().map(|v| lark_str(v)).collect::<Vec<_>>().join(" | "));
@@ -887,22 +920,24 @@ fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &cra
                         }
                     }
                 }
-                for (k, string, schema, values) in props(t).into_iter().filter(|_| pinned(t)) {
+                let mut held = Vec::new();
+                for p in props(t).into_iter().filter(|_| pinned(t)) {
+                    let k = &p.key;
                     let (head, nl) = match &tg.typing {
                         Typing::Schema { key_end, trim } => (format!("{}{k}{key_end}", tg.param), if *trim { "\n" } else { "" }),
                         Typing::Flag { attr, end, json, text } => {
-                            let flag = match (string, json.as_str()) {
+                            let flag = match (p.text, json.as_str()) {
                                 (true, _) => text.as_str(),
-                                (false, "{json-type}") => json_type(&schema),
+                                (false, "{json-type}") => json_type(&p.schema),
                                 (false, j) => j,
                             };
                             (format!("{}{k}{attr}{flag}{end}", tg.param), "")
                         }
                     };
-                    params.push(param(format!("{head}{nl}"), &format!("{nl}{}", tg.param_end), string, &schema, values));
+                    held.push((param(format!("{head}{nl}"), &format!("{nl}{}", tg.param_end), p.text, &p.schema, p.values), p.required));
                 }
                 let rule = format!("params{i}");
-                rules.push(if params.is_empty() { format!("{rule}: \"\"") } else { format!("{rule}: ({})*", params.join(" | ")) });
+                rules.push(format!("{rule}: {}", if pinned(t) { in_order(&held) } else { format!("({})*", params.join(" | ")) }));
                 let head = Text(format!("{}{}{}", tg.func, name_of(t)?, tg.name_end));
                 if tg.one_per_block {
                     alts.push(vec![text(sep), head, text(sep), Rule(rule), Text(format!("{}{sep}{}", tg.func_end, tg.close))]);
@@ -933,11 +968,13 @@ fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &cra
                     let k = text_rule(key_end.clone());
                     params.push(format!("ws {} {k} ws {}", lit(key), param(value.clone(), value_end, true, "", None)));
                 }
-                for (k, string, schema, values) in props(t).into_iter().filter(|_| pinned(t)) {
-                    params.push(format!("ws {} ws {}", lit(&format!("{key}{k}{key_end}")), param(value.clone(), value_end, string, &schema, values)));
+                let mut held = Vec::new();
+                for p in props(t).into_iter().filter(|_| pinned(t)) {
+                    let head = lit(&format!("{key}{}{key_end}", p.key));
+                    held.push((format!("ws {head} ws {}", param(value.clone(), value_end, p.text, &p.schema, p.values)), p.required));
                 }
                 let rule = format!("params{i}");
-                rules.push(if params.is_empty() { format!("{rule}: \"\"") } else { format!("{rule}: ({})*", params.join(" | ")) });
+                rules.push(format!("{rule}: {}", if pinned(t) { in_order(&held) } else { format!("({})*", params.join(" | ")) }));
                 alts.push(vec![text(sep), text(name_of(t)?), Rule(rule), Ws, text(close)]);
             }
         }
@@ -2231,6 +2268,122 @@ mod tests {
         let body = text.strip_suffix("}\n</tool_call>").unwrap_or_else(|| panic!("{text}"));
         let v: serde_json::Value = serde_json::from_str(body).unwrap();
         assert!(v["city"].is_string(), "{text}");
+    }
+
+    /// A call is held to its schema's `required` in every call format, as the JSON grammar holds an object of the schema: a call that closes with a required key left
+    /// out is not taken, forced or made by the model itself, and a model that would close the call at once (it likes the call's closing marks best, then the end, then
+    /// a `}`) writes every required key, a nested object's too, and may leave the optional one out. Each format's call is read back by its reader. A random model of
+    /// the Qwen3.8 layout wrote `{}` for such a tool at 17 of 20 seeds when the XML grammar took the parameters in any number.
+    #[test]
+    fn a_call_holds_the_required_keys_in_every_format() {
+        use crate::tools::{extract, Row, Shape, ToolChoice};
+        let tools = glyd_gpu::json::parse(
+            r#"[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"units":{"enum":["C","F"]},"city":{"type":"string","enum":["Paris","Rome"]},"days":{"type":"integer","minimum":1,"maximum":9},"opts":{"type":"object","properties":{"hourly":{"type":"boolean"}},"required":["hourly"]}},"required":["city","days","opts"]}}}]"#,
+        )
+        .unwrap();
+        let tools = tools.as_array().unwrap();
+        let g =
+            Grammars::new((0..=255u8).map(|b| vec![b]).chain([[&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat()]).collect(), &[256], 300).unwrap();
+        // (what closes a call from where its arguments begin: an object's brace and the block's close for JSON, the function's close and the block's else)
+        let closing = |row: &Row| match &row.call {
+            Shape::Json { close, .. } => format!("}}}}{}{close}", row.sep),
+            Shape::Tagged(t) if t.one_per_block => format!("{}{}{}", t.func_end, row.sep, t.close),
+            Shape::Tagged(t) => format!("{}{}", t.func_end, t.close),
+            Shape::Pairs { close, .. } => close.clone(),
+            Shape::Func { close, .. } => format!("}}{close}"),
+        };
+        let rows = [
+            Row::hermes(),
+            Row::ergo(),
+            Row::xml(),
+            Row::glm(),
+            Row::dsml(),
+            Row::dsml_v41(),
+            Row::atem(),
+            Row::kimi_tags(),
+            Row::gemma_calls(),
+            crate::tools::tests::made_up(),
+        ];
+        // (the bytes of `text` a grammar takes from its start, and whether it is whole there)
+        let takes = |c: &Arc<Constraint>, text: &str| {
+            let mut gram = c.start();
+            for (i, &b) in text.as_bytes().iter().enumerate() {
+                if !gram.allowed()[b as usize] {
+                    return (i, false);
+                }
+                gram.consume(b as u32);
+            }
+            (text.len(), gram.accepting())
+        };
+        // (a model that would close the call at once: the next byte of the closing marks (after what it has written of them), else the end, else a `}`; no white
+        // space; any other byte by a fixed liking. What the grammar lets it write, from `start`)
+        let close_early = |c: &Arc<Constraint>, start: &str, close: &str| -> String {
+            let mut gram = c.start();
+            for &b in start.as_bytes() {
+                gram.consume(u32::from(b));
+            }
+            let mut out: Vec<u8> = Vec::new();
+            for step in 0..600usize {
+                let next = (0..close.len()).rev().find(|&k| out.ends_with(&close.as_bytes()[..k])).map_or(close.as_bytes()[0], |k| close.as_bytes()[k]);
+                let mut logits: Vec<f32> = (0..300usize)
+                    .map(|t| match t {
+                        256 => 9.0,
+                        t if t == usize::from(b'}') => 8.0,
+                        t if t < 256 && (t as u8).is_ascii_whitespace() => -5.0,
+                        t => ((t * 2654435761 + step * 40503) % 1000) as f32 / 1000.0,
+                    })
+                    .collect();
+                logits[usize::from(next)] = 10.0;
+                gram.apply(&mut logits);
+                let (best, _) = logits.iter().enumerate().fold((0, f32::NEG_INFINITY), |a, (i, &x)| if x > a.1 { (i, x) } else { a });
+                if best == 256 {
+                    return String::from_utf8(out).unwrap();
+                }
+                gram.consume(best as u32);
+                out.push(best as u8);
+            }
+            panic!("the call did not end: {:?}", String::from_utf8_lossy(&out));
+        };
+        for row in rows {
+            let name = row.name.clone();
+            let opening = row.forced(&ToolChoice::Named("get_weather".into())).unwrap();
+            let close = closing(&row);
+            // (the call with no argument: a JSON object's `{}`, the function's close at once in the others)
+            let empty = format!("{}{close}", if matches!(row.call, Shape::Json { .. }) { "{" } else { "" });
+            let forced = forced_grammar(tools, Some("get_weather"), &row, &opening).unwrap_or_else(|| panic!("{name}: no grammar"));
+            let forced = g.compile(&Spec::Grammar(forced.clone())).unwrap_or_else(|e| panic!("{name}: {e}\n{forced}"));
+            // (a call the model makes itself: its grammar from the block's opening mark, the same function opened)
+            let after_mark = opening.strip_prefix(&format!("{}{}", row.gap, row.call.open())).unwrap().to_string();
+            let auto = auto_grammar(tools, &row).unwrap_or_else(|| panic!("{name}: no grammar of its own calls"));
+            let auto = g.compile(&Spec::Grammar(auto.clone())).unwrap_or_else(|e| panic!("{name}: {e}\n{auto}"));
+            for (how, c, start) in [("forced", &forced, String::new()), ("its own", &auto, after_mark.clone())] {
+                let (n, whole) = takes(c, &format!("{start}{empty}"));
+                assert!(!whole, "{name} {how}: a call with no argument was taken");
+                assert!(n >= start.len(), "{name} {how}: the call's opening was not taken ({n} bytes of {:?})", format!("{start}{empty}"));
+                let walked = close_early(c, &start, &close);
+                assert!(walked.ends_with(&close), "{name} {how}: {walked:?}");
+                let text = format!("{opening}{walked}");
+                let words: Vec<String> = match &row.call {
+                    // (Kimi-K3's tags and Gemma 4's calls are read by their families' readers: the keys as they write them)
+                    Shape::Tagged(t) if row.name == "xtml" => ["city", "days", "opts"].map(|k| format!("{}{k}\"", t.param)).to_vec(),
+                    Shape::Func { .. } => ["city:", "days:", "opts:{hourly:"].map(str::to_string).to_vec(),
+                    _ => {
+                        let e = extract(&text, &row, tools);
+                        assert!(e.called && e.calls.len() == 1 && e.calls[0].name == "get_weather", "{name} {how}: {text:?}: {e:?}");
+                        let args = glyd_gpu::json::parse(&e.calls[0].arguments).unwrap();
+                        let city = args.get("city").and_then(glyd_gpu::json::Value::as_str);
+                        let days = args.get("days").and_then(glyd_gpu::json::Value::as_u64);
+                        let hourly = args.get("opts").and_then(|o| o.get("hourly")).and_then(glyd_gpu::json::Value::as_bool);
+                        assert!(matches!(city, Some("Paris" | "Rome")), "{name} {how}: {text:?}: {}", e.calls[0].arguments);
+                        assert!(days.is_some_and(|d| (1..=9).contains(&d)) && hourly.is_some(), "{name} {how}: {text:?}: {}", e.calls[0].arguments);
+                        Vec::new()
+                    }
+                };
+                for w in words {
+                    assert!(walked.contains(&w), "{name} {how}: {w:?} is not in {walked:?}");
+                }
+            }
+        }
     }
 
     /// The tokenizers of the model families, from the directories `GLYD_TEST_TOKENIZERS` names (separated by `:`; a model's directory with its tokenizer.json or tiktoken.model, and its config.json): each writes a JSON

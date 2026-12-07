@@ -378,7 +378,11 @@ tokenizer that makes no grammar), the model's own arguments are not held to the 
 ### Calls held to their schemas: the strict level
 
 A grammar made from the family's row holds a call's arguments to the tool's JSON schema: the function is one of the request's tools (several tools make one grammar
-that is the choice among them), a text value is text up to its closing mark, any other value is JSON of the property's schema. A forced call's grammar goes on from
+that is the choice among them), a text value is text up to its closing mark, any other value is JSON of the property's schema. The parameters are held as the JSON
+grammar holds an object of the schema (`response_format`): in the order the schema lists them, each key its `required` names there and none twice; a value's own
+object holds its `required` and `additionalProperties`. A call in a markup of parameters (XML, GLM's keys and values, DSML, ATEM, Kimi-K3's tags) has no key the
+schema does not list (a required key it does not list is text); a JSON call takes other keys where the schema's `additionalProperties` lets it, as `response_format`
+does. A forced call's grammar goes on from
 the opening the prompt ends with. A call the model makes of its own accord is held from its opening mark: the reply's free text has no mask, the grammar starts at the
 call's opening mark (whatever token writes it; a mark that is a special token, its token alone), and lets go of the reply at the call's closing mark, so the model may
 write more text or call again (each call held anew); a mark inside the thinking starts nothing. A mark that is a special token of the model's is written by the grammar as
