@@ -19,19 +19,19 @@
 # Spot first in every subnet, then on-demand. Each machine runs ONE job: its runner is registered just in time (generate-jitconfig: a one-use configuration,
 # no registration token on the machine), the job runs as an unprivileged user that cannot reach the instance metadata service, and the machine ends after
 # the job. No inbound port, no instance role, IMDSv2 only, its disk deleted with it, tagged Project=glyd-ci, Pool=<label> and Runner=<runner name>. At most
-# 6 CPU machines at once, 4 of a pool. Only this repository's own runs are served: a fork's pull request is never given a machine (and its jobs never ask
+# 10 CPU machines at once (AWS_MAX_MACHINES), 8 of a pool. Only this repository's own runs are served: a fork's pull request is never given a machine (and its jobs never ask
 # for one: the workflows send them to GitHub's runners).
 #
-# The spend caps (the owner's: $600 a month for ALL of Glyd's AWS use, untagged spend included (Starlings, in the same account, has a budget of
-# its own: its machines, named or tagged starlings-*, are counted apart and not in the cap); of it $350 for CI, the machines tagged Project=glyd-ci, GPU
-# runners included; and $25 a day for CI). The ledger (repository variable AWS_CI_LEDGER) counts every running machine of the account in the region, by its Project tag, at
+# The spend caps (the owner's: $1,500 a month for ALL of Glyd's AWS use, untagged spend included (Starlings, in the same account, has a budget of
+# its own: its machines, named or tagged starlings-*, are counted apart and not in the cap); of it $1,200 for CI, the machines tagged Project=glyd-ci,
+# GPU runners included; and $60 a day for CI). The ledger (repository variable AWS_CI_LEDGER) counts every running machine of the account in the region, by its Project tag, at
 # its on-demand price (spot costs less: the ledger errs high) plus 2 cents an hour for its disk and address, and the rest of the account's spend at the
 # hourly rate Cost Explorer last gave for it; Cost Explorer itself (asked every 6 hours: each request costs a cent) gives each past day of the whole
 # account, which it has in full a day or so later: a day of the whole account counts at the higher of the two. (CI's own share is the ledger's: Cost
 # Explorer does not split by tag.) The ledger's `state` is the one truth; AWS_CI, which the workflows read, follows it (at once on a change, and
 # again with every write of the ledger, every 5 minutes):
 #   on        the pools (each pool also needs its variable: LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER; the PC's overflow CI_POOL_RUNNER)
-#   capped    within $20 of AWS_CAP_MONTH (600, Glyd), $15 of AWS_CAP_CI_MONTH (350, CI) or $3 of AWS_CAP_DAY (25, CI today): new jobs go to
+#   capped    within $20 of AWS_CAP_MONTH (1500, Glyd), $15 of AWS_CAP_CI_MONTH (1200, CI) or $3 of AWS_CAP_DAY (60, CI today): new jobs go to
 #             GitHub's runners (the PC's to the PC); jobs already queued for a pool still get a machine until one more hour of it would pass a cap
 #   fallback  no machine could be started (capacity, quota, an AWS error) for 10 minutes: GitHub's runners for 30 minutes, then the pools again
 # A job left queued for a pool that gets no machine (a cap reached, no capacity) is cancelled with its run and the run's failed jobs run again, on
@@ -40,11 +40,12 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=${GITHUB_REPOSITORY:-surya-koritala/Glyd}
 export AWS_DEFAULT_REGION=${AWS_REGION:-us-east-1}
-CAP_MONTH=${AWS_CAP_MONTH:-600}
-CAP_CI=${AWS_CAP_CI_MONTH:-350}
-CAP_DAY=${AWS_CAP_DAY:-25}
-MAX_CPU=6
-MAX_POOL=4
+CAP_MONTH=${AWS_CAP_MONTH:-1500}
+CAP_CI=${AWS_CAP_CI_MONTH:-1200}
+CAP_DAY=${AWS_CAP_DAY:-60}
+# (10 machines of 8 vCPU: 80 of the account's 96 on-demand vCPU for these types, beside the 32-vCPU build machine only when spot takes 3 of them)
+MAX_CPU=${AWS_MAX_MACHINES:-10}
+MAX_POOL=8
 IDLE_MIN=${IDLE_MIN:-10}
 OVERFLOW_AFTER=${AWS_OVERFLOW_AFTER:-120}
 MARKETS=${AWS_MARKETS:-spot on-demand}  # ("on-demand" alone: no spot machine, which AWS may take back mid-job)

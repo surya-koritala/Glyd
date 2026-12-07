@@ -11,7 +11,9 @@ name: CI
 # machine for one only when it has waited 2 minutes, so the PC (free) stays first. The jobs that are not the PC's run on the project's own runners on AWS
 # where a pool's variable names them (LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER: a label list) and AWS_CI is `on` (.github/workflows/aws-runners.yml starts a machine for each queued job and sets AWS_CI to `capped` near its spending cap); on GitHub's
 # runners otherwise, and always for a fork's pull request. macOS runs on main, nightly and by hand, not on a pull request.
-# A run on main or by hand always runs to the end, each in its own group: release.yml needs CI's success on a release's exact commit.
+# A push to main stops the run of the main commit before it (only the newest commit needs CI; stale main runs held the queue for hours); the nightly
+# run and a run by hand go to the end, each in its own group. release.yml needs CI's success on a release's exact commit: where a newer push stopped
+# that commit's run, run CI on it by hand (gh workflow run ci.yml --ref <the release's commit or tag>).
 # The check to require on main is `CI result` (the last job): it passes when every job above succeeded or was skipped, which is what a pull request that changes only docs gets.
 on:
   push:
@@ -30,8 +32,9 @@ on:
 permissions:
   contents: read
 
+# (a pull request's newer push stops its older run; so does a newer push to main: only the newest main commit needs its run)
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
