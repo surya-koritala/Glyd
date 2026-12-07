@@ -647,9 +647,20 @@ fn error_body(msg: &str, code: u16) -> String {
 pub(crate) fn failure_status(e: &Error) -> u16 {
     match e.kind {
         crate::ffi::Kind::Request => 400,
-        crate::ffi::Kind::Busy => 503,
+        // (and one the GPU had no memory for: another program took it, and it may be free again soon)
+        crate::ffi::Kind::Busy | crate::ffi::Kind::OutOfMemory => 503,
         _ => 500,
     }
+}
+
+/// The headers of a failure's answer: `cors`, and where it is a 503 for GPU memory another program took (`sched::MEMORY_TAKEN`, or the driver's out of memory)
+/// `Retry-After: 5` unless they have one. A timeout's 503 has none, as SGLang's.
+pub(crate) fn retry_headers(cors: &str, code: u16, msg: &str) -> String {
+    let memory = msg == crate::sched::MEMORY_TAKEN || msg.contains("out of memory");
+    if code != 503 || !memory || cors.to_ascii_lowercase().contains("retry-after:") {
+        return cors.to_string();
+    }
+    format!("{cors}Retry-After: 5\r\n")
 }
 
 /// The server runs alone (qwenserve): `tool_choice: "none"` keeps the tools out of the prompt (the model would write calls that are not read), and a call
@@ -3004,7 +3015,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
             let _ = sse(s, "[DONE]");
             let _ = s.write_all(b"0\r\n\r\n");
         } else if fault != 400 {
-            respond_with(s, fault, "application/json", &req.cors, error_body(&msg, fault).as_bytes())
+            respond_with(s, fault, "application/json", &retry_headers(&req.cors, fault, &msg), error_body(&msg, fault).as_bytes())
         } else {
             bad(s, &msg)
         };
@@ -4206,8 +4217,9 @@ pub const API: &str = "glyd-serve/1";
 /// 11: the order the requests are served in (`limits.scheduling_policy`: `fcfs` or `priority`). 12: the bounds of the Responses API's store of finished
 /// responses (`limits.stored_responses`, `stored_response_bytes`, `stored_response_idle_seconds`). 13: whether replies are exact (`defaults.exact_replies`:
 /// `--exact-replies`). 14: the quantized types of the GGUF file the model was read from (`model.gguf_quantized`; null for another model), whose level is
-/// then not lossless (`level.lossless` false at penguin too).
-pub const INFO_VERSION: usize = 14;
+/// then not lossless (`level.lossless` false at penguin too). 15: GPU memory other programs took while the model is served, and the steps that found none
+/// (`memory.pressure`).
+pub const INFO_VERSION: usize = 15;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -4654,6 +4666,8 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
                 ),
             ),
             ("not_counted", names(["the CUDA context and the kernels' code", "cuBLAS's own workspace", "the computer's memory"].into_iter())),
+            // (GPU memory other programs took while the model is served, and the steps that found none: #247)
+            ("pressure", json::parse(&rt.pressure().json()).unwrap_or(Value::Null)),
         ]),
     ));
     // (how the weights were read and held: the load mode and what it did, the computer's side of the memory; src/load_mode.rs)
@@ -4893,6 +4907,11 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                 next = wrx.try_recv().ok();
             }
             if let Err(err) = sched.tick() {
+                if err.out_of_memory() && !err.sticky() {
+                    // (GPU memory another program took: the sequences wait for it and run again, the server goes on and is not failed; `Sched::squeeze`)
+                    sched.squeeze(&err);
+                    continue;
+                }
                 eprintln!("glyd: {err}");
                 rt.fail(&err.to_string());
                 sched.fail(&err);
@@ -6384,6 +6403,43 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(lost(700), 1, "the server ended itself for the lost context, once");
+    }
+
+    /// #247: a step that finds no GPU memory (another program took it) neither fails the request nor the server: the sequence is sent back and runs again, the
+    /// reply is whole (200), `/v1/glyd/info` still says `ready`, and its `memory.pressure` says a step found none. A request the memory holds back too long is
+    /// answered 503 with a `Retry-After`.
+    #[test]
+    fn a_step_without_gpu_memory_is_run_again_and_the_server_stays_ready() {
+        use crate::runtime::context::Context;
+        let ask = |addr: std::net::SocketAddr| {
+            let body = r#"{"messages":[{"role":"user","content":"hello there"}],"max_tokens":6,"temperature":0}"#;
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(
+                format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            raw_status(&mut c)
+        };
+        let rt = Context::new();
+        let mut f = Fake::new(512, 64);
+        f.fault = Some((2, 2));
+        let addr = serve_fake_in(f, None, 4, false, None, &[], rt.clone());
+        let (status, text) = ask(addr);
+        assert_eq!(status, 200, "{text}");
+        assert!(rt.failed.lock().unwrap().is_none(), "the server is not failed for it");
+        let p = rt.pressure();
+        assert!(p.shorts == 1 && p.sent_back == 1 && p.ended == 0, "{p:?}");
+        assert_eq!(ask(addr).0, 200);
+        // (the answer of a request memory held back too long, as `respond_with` writes a failure's)
+        let h = retry_headers("", failure_status(&Error::of(crate::ffi::Kind::Busy, crate::sched::MEMORY_TAKEN)), crate::sched::MEMORY_TAKEN);
+        assert_eq!(h, "Retry-After: 5\r\n");
+        assert_eq!(failure_status(&Error::of(crate::ffi::Kind::OutOfMemory, "cuMemAlloc of 3 MiB: out of memory (2)")), 503);
+        assert_eq!(retry_headers("Retry-After: 2\r\n", 503, crate::sched::MEMORY_TAKEN), "Retry-After: 2\r\n");
+        assert_eq!(retry_headers("", 503, crate::ops::WAITING_TIMEOUT), "", "a timeout's 503 has none");
     }
 
     /// Two models in one process (R16), one of which hits a sticky device error: its request is answered with the error at once (no wait on the GPU it lost), the server ends itself

@@ -1172,6 +1172,9 @@ impl Pool {
     }
 
     pub fn status_json(&self, port: u16) -> String {
+        // (what each model's own server says of GPU memory other programs took while it serves: asked outside the lock, briefly)
+        let ports: Vec<(String, u16)> = self.lock().entries.iter().map(|e| (e.spec.arg.clone(), e.handle.port())).collect();
+        let pressure: std::collections::HashMap<String, serde_json::Value> = ports.into_iter().filter_map(|(key, p)| Some((key, model_pressure(p)?))).collect();
         let st = self.lock();
         let now = Instant::now();
         let models: Vec<serde_json::Value> = st
@@ -1188,6 +1191,7 @@ impl Pool {
                     "pinned": pinned, "keep_alive_secs": keep.filter(|_| !pinned).map(|k| k.as_secs()),
                     "unload_in_secs": unload_in.map(|d| d.as_secs()),
                     "expires_at": unload_in.map(|d| crate::server::rfc3339(now_secs() + d.as_secs())),
+                    "gpu_pressure": pressure.get(&e.spec.arg),
                 })
             })
             .collect();
@@ -1246,6 +1250,14 @@ impl Pool {
             .collect();
         serde_json::json!({ "models": models }).to_string()
     }
+}
+
+/// What the model's server on `port` says of GPU memory other programs took while it serves (`/v1/glyd/info`'s `memory.pressure`); None where it does not answer
+/// soon or says nothing of it.
+fn model_pressure(port: u16) -> Option<serde_json::Value> {
+    let (code, body) = get(("127.0.0.1", port), "/v1/glyd/info", api_key().as_deref(), Duration::from_millis(500)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok().filter(|_| code == 200)?;
+    Some(v["memory"]["pressure"].clone()).filter(|p| p.is_object())
 }
 
 /// A request's `keep_alive` (Ollama's field, in any request that names a model): how long its model stays loaded when idle from this request on. A time as a
@@ -2621,6 +2633,12 @@ pub fn ps(a: &Args) -> i32 {
                 _ => "-".to_string(),
             }
         );
+    }
+    // (GPU memory another program took while a model is served, as its server says it)
+    for m in &models {
+        if let Some(w) = m["gpu_pressure"]["words"].as_str() {
+            println!("{}: {w}", m["name"].as_str().unwrap_or(""));
+        }
     }
     0
 }
