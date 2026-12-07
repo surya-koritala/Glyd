@@ -44,7 +44,13 @@ pub struct Context {
     /// GPU memory other programs took while the model is served, and what the scheduler did when a step found none (#247): the scheduler's thread writes it,
     /// `/v1/glyd/info` and `/v1/glyd/status` read it.
     pub pressure: Mutex<Pressure>,
+    /// The rate this model's prompts ran at on this GPU in tokens a second, as its plan's kept runs measured it (#150: `plan::recorded_prefill`), set where
+    /// its server starts: what a first-token target (`ops::Admission::first_token_target`) is read at until the server's own passes have run enough.
+    pub recorded_prefill: OnceLock<f64>,
 }
+
+/// The prompt tokens the server's own passes must have read before their rate is the one a first-token target is read at (`Context::prefill_rate`).
+pub const RATE_FROM: u64 = 2048;
 
 /// Less than this beyond what other programs held of the GPU when the model began serving is not said to be taken (the driver's and the libraries' own growth).
 pub const PRESSURE_FLOOR: u64 = 256 << 20;
@@ -160,7 +166,19 @@ impl Context {
             admission: OnceLock::new(),
             responses: Default::default(),
             pressure: Mutex::new(Pressure::default()),
+            recorded_prefill: OnceLock::new(),
         })
+    }
+
+    /// The rate the model's prompts run at here, in tokens a second: the server's own prompt passes' once they have read `RATE_FROM` tokens (the scheduler's
+    /// figures: the tokens of its passes over their time), else the rate its plan's kept runs measured on this GPU (`recorded_prefill`); None: neither yet.
+    pub fn prefill_rate(&self) -> Option<f64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (tokens, ns) = (self.sched[32].load(Relaxed), self.sched[33].load(Relaxed));
+        if tokens >= RATE_FROM && ns > 0 {
+            return Some(tokens as f64 * 1e9 / ns as f64);
+        }
+        self.recorded_prefill.get().copied()
     }
 
     /// The bounds of the model's requests (`admission`): the operator's, else the defaults.

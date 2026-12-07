@@ -127,7 +127,7 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | metric | kind | what |
 |---|---|---|
 | `glyd_requests_total{api}` | counter | requests taken for `chat_completions`, `completions`, `messages`, `responses`, `ollama` |
-| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests, or `--max-in-flight`), `connections` (50,000), `bodies` (the bodies' 1 GiB), `threads` (no thread to answer on), `queue_full` (`--max-queued-requests`), `queued_tokens` (`--max-queued-tokens`); `concurrency` (429: `--max-concurrent-requests`); and the sequences an operator's bound ended, 503: `waiting_timeout`, `running_timeout` (a request of `n` choices counts each); and those GPU memory another program took ended, 503: `gpu_memory` (The scheduler) |
+| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests, or `--max-in-flight`), `connections` (50,000), `bodies` (the bodies' 1 GiB), `threads` (no thread to answer on), `queue_full` (`--max-queued-requests`), `queued_tokens` (`--max-queued-tokens`, `--first-token-target`), `kv_floor` (`--kv-free-floor`); `concurrency` (429: `--max-concurrent-requests`); and the sequences an operator's bound ended, 503: `waiting_timeout`, `running_timeout` (a request of `n` choices counts each); and those GPU memory another program took ended, 503: `gpu_memory` (The scheduler) |
 | `glyd_requests_in_flight` | gauge | requests taken and not yet answered to their end |
 | `glyd_prompt_tokens_total`, `glyd_prefix_cache_hit_tokens_total`, `glyd_generated_tokens_total` | counter | prompt tokens run or found in the prefix cache, those found, tokens written |
 | `glyd_sequences_finished_total{reason}` | counter | `stop`, `length`, `stopped` (the client left or cancelled), `error` |
@@ -137,7 +137,10 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | `glyd_queue_depth`, `glyd_sequences_running` | gauge | sequences waiting for room, sequences running |
 | `glyd_queue_prompt_tokens` | gauge | prompt tokens still to run before their first tokens, of the sequences waiting and of those whose prompt is being read (a start the prefix cache holds is counted until it is found, as vLLM's admission counts it): what a router compares engines by |
 | `glyd_queue_prefill_seconds` | gauge | an estimate of the time those tokens take: `glyd_queue_prompt_tokens` at the rate the server's prompt passes have run at (there once a prompt has run) |
+| `glyd_queue_uncached_prompt_tokens` | gauge | `glyd_queue_prompt_tokens` less what the prefix cache holds of the waiting prompts, as the scheduler last looked (as each came, and with a cache-aware `--admission-order` as it last ranked them): the prompt work that waits, which a router and the planner read |
 | `glyd_batch_tokens` | gauge | the tokens the running sequences hold in the KV cache now: their prompts and replies so far |
+| `glyd_sequences_admitted_total{priority,key}`, `glyd_queue_depth_by_class{priority,key}` | counter, gauge | sequences let in to run, and those waiting, by their request's priority (`0` unless served by priority; the first 16 values seen, then `other`) and key (`--key-policy`'s label of its key, `other` for one it does not name, `none` for a request with no key) |
+| `glyd_key_tokens_total{key}` | counter | with `--key-policy`: what each key's requests cost in the fairness among keys, their prompt tokens not found in the cache and their tokens made (The scheduler) |
 | `glyd_sequences_preempted_total`, `glyd_sequences_swapped_total` | counter | sequences sent back to wait for room (their tokens run again, or their cache swapped to the host), and of them the swapped ones (`/stats`' `preemptions` and `swapped`) |
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
 | `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` | gauge | the host tier of KV pages: its bound, the bytes and blocks it holds (where it is on: The host tier of KV pages, below) |
@@ -495,6 +498,9 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 - The operator's bounds of the requests (version 10; Limits, below): `limits.max_in_flight` (8,192 unless `--max-in-flight` says), `max_concurrent_requests`,
   `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds` and `running_timeout_seconds`, each null where there is none (the default).
 - `limits.scheduling_policy` (version 11; The scheduler, below): `fcfs` (the default) or `priority`, the order the requests are served in.
+- The queue's further bounds and orders (version 18; Limits and The scheduler, below): `limits.first_token_target_seconds`, `kv_free_floor`,
+  `wait_cap_seconds`, `priority_preemption_threshold` and `key_rules` (the number of keys `--key-policy` names), each null where it is not set;
+  `admission_order` (`fcfs` unless `--admission-order` says) and `admission_aging_seconds` (10 unless `--admission-aging` says).
 - The Responses API's store of finished responses (version 12; /v1/responses, above): `limits.stored_responses` (1,024 unless `--responses-store` says;
   0: none kept), `stored_response_bytes` (256 MiB unless `--responses-store-bytes` says) and `stored_response_idle_seconds` (1,800 unless
   `--responses-store-ttl` says; null: no time).
@@ -669,8 +675,10 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   a template that does not write the message's text (in transformers' words), a call `tool_choice` requires, and a grammar for the reply (it would begin
   where the message ends). A model with no template has the last line open. The Anthropic, Responses and Ollama APIs do not continue a last assistant message.
 - A field this server does not know is answered without it, and said once on stderr.
-- `priority` (vLLM's field; chat, completions and Responses): an integer, the lower served first, read where the server serves by priority
-  (`--scheduling-policy priority`; The scheduler, below); else one other than 0 is refused, 400.
+- `priority` (vLLM's field; chat, completions and Responses, and on the Messages API and Ollama's `/api/chat` and `/api/generate` as the same top-level
+  field): an integer, the lower served first, read where the server serves by priority (`--scheduling-policy priority`; The scheduler, below); else one
+  other than 0 is refused, 400. With `--key-policy`, one outside the range the request's API key may use is refused, 400 (`priority 7 is outside the range
+  this API key may use, -5 to 5`), and a request that names none runs at 0 brought into that range.
 - `model` is not checked: one model is served, and the reply names it.
 - The context holds the prompt and the reply. A prompt of the context's size or more is refused, unless the request asks for its oldest turns to be dropped
   (A prompt longer than the context, below; Ollama's API asks unless told not to); with `max_tokens` (or
@@ -988,8 +996,8 @@ data: [DONE]
 - `stream_interval: N` (vLLM's field, 1 or more; chat and completions) sends a delta every N tokens instead of every token: the first token's at once, then
   one for each N tokens, and what is left with the last chunk. The text is the same; a delta's thinking, answer and calls stay in their order (where a token
   would put them out of it, what is held goes first). Below 1 is refused (`stream_interval must be at least 1, got 0.`); a reply that is not streamed does
-  not read it. The Anthropic, Responses and Ollama streams send a delta every token. `--stream-interval N` (vLLM's flag) is the interval of every stream whose
-  request names none, the four APIs' alike; a request's own goes over it.
+  not read it. The text and the usage (`stream_options.include_usage`) are the same at every interval. The Anthropic, Responses and Ollama streams send a delta
+  every token. `--stream-interval N` (vLLM's flag) is the interval of every stream whose request names none, the four APIs' alike; a request's own goes over it.
 - An error after the stream began: `data: {"error":{"message":"...","type":"server_error"}}`, then `data: [DONE]`.
 - Every stream's head (the completions', the Messages', the Responses' and Ollama's lines) has `X-Accel-Buffering: no`, so that a proxy such as nginx passes
   each event on as it comes rather than holding it in its buffer (TGI's streams say the same), and two of TGI's timing headers that are known as a stream
@@ -1275,13 +1283,18 @@ counts those found on the GPU, and tells them by the same rule (a request with a
 ## The scheduler
 
 The engine's thread runs the sequences of up to `--users` requests at once, a round at a time: waiting sequences are let in while there are places and room,
-a chunk of a prompt is run, and the sequences that decode take a step. Four settings change that, each off where it is not set (each a flag, its `GLYD_`
+a chunk of a prompt is run, and the sequences that decode take a step. These settings change that, each off where it is not set (each a flag, its `GLYD_`
 variable and its config key; `glyd service` passes them to each model). A reply is the same with or without them; what they change is when its tokens come.
 
 - `--max-num-active-seqs N` (vLLM's): at most N sequences run at once, fewer than `--users`, which sizes the step; the others wait their turn.
 - `--long-prefill-token-threshold N` (vLLM's): a prompt runs at most N tokens in a step where another sequence is there (running or waiting), so a long
   prompt does not hold the others' steps back for a whole chunk; alone it runs the step's whole chunk. A later prompt of a pass then joins with N of its
-  tokens, not only with its whole rest.
+  tokens, not only with its whole rest. A short prompt's first token so does not wait for a long prompt to end: it runs beside the long one's chunk.
+  - `--long-prefill-token-threshold-adaptive` (vLLM's): the bound is at least an equal share of the step's prompt tokens among the sequences there, running
+    and waiting (vLLM's adaptive floor), so long prompts read together move on together, each its share of every step (`--long-prefill-token-threshold 1`
+    with it: the share alone).
+  - `--max-long-partial-prefills N` (vLLM's): at most N prompts longer than the threshold are read in one step; a shorter one goes beside them, and the next
+    long one waits for a later step.
 - `--prefill-schedule-interval N` (vLLM's): while a sequence decodes, prompts run in one round of every N and the rounds between decode alone: a steadier
   time between tokens, a later first token for the new requests (a long prompt takes up to N times the rounds).
 - `--batch-wait-timeout-ms N` (TensorRT-LLM's): requests that have not run are let in once as many wait as there are places free, or once the first of them has
@@ -1299,11 +1312,38 @@ The order the waiting sequences are let in, and which running one gives its room
   keeps its place until it ends or the cache runs out, as in vLLM. With `--max-queued-requests N`, a request that finds the queue full takes the place of the
   least preferred waiting sequence where it is strictly more preferred (that one ends, 503 `The request is aborted by a higher priority request.`), else it is
   refused 503 `The request queue is full.`, as SGLang does with priority scheduling; both are counted as `queue_full`.
-  A less preferred request waits as long as more preferred ones keep coming: vLLM does nothing against that (TensorRT-LLM's `waiting_queue_max_wait_s`, a
-  prototype, moves a request that has waited that long ahead of the rest; Glyd has not taken it). `--waiting-timeout SECS` (Limits, below) ends a sequence that
-  waits too long, 503, in either order.
-- The Anthropic and Ollama APIs have no `priority` (vLLM's Anthropic API has none either): their requests are served at 0. vLLM's `X-Vllm-Priority`
-  header is not read.
+  A less preferred request waits as long as more preferred ones keep coming, as in vLLM, unless the operator sets a wait cap (below).
+  `--waiting-timeout SECS` (Limits, below) ends a sequence that waits too long, 503, in either order.
+- The Messages API and Ollama's `/api/chat` and `/api/generate` take the same `priority` field (theirs have none; vLLM's Anthropic API has none either): a
+  request that names none is served at 0. vLLM's `X-Vllm-Priority` header is not read.
+- `--priority-scheduling-preemption-threshold N` (SGLang's flag, served by priority; none where not set): a request that finds every place taken (or no room)
+  has the least preferred running request sent back for it where its priority is lower than that one's by more than N (SGLang's default is 10; Glyd's lower
+  number is SGLang's higher). The one sent back is copied to the host where that costs less than running its tokens again, else runs them again; either way
+  its stream pauses and goes on where it was, with no token missing or sent twice, and it counts in `glyd_sequences_preempted_total`. Without the flag a
+  running request is sent back only where the cache runs out, as in vLLM.
+
+### Wait cap, order and keys
+
+Within a priority (all requests are one under `fcfs`) three further settings say who is let in next, each a flag, its `GLYD_` variable and its config key
+(`glyd service` passes them to each model), each off where it is not set; a request sent back to wait (for room, or for another) is let in first, as it was.
+
+- `--wait-cap SECS` (TensorRT-LLM's `waiting_queue_max_wait_s`): a request that has waited this long is let in next, before every one that has not, whatever its
+  priority, its key or the order; those past the cap go in the order they came. Under a steady stream of more preferred requests a less preferred one is
+  let in after the cap (the made-up model's test: a cap of 40 ms, let in at 40.5 ms), not when they stop.
+- `--admission-order fcfs|lpm|shortest-prefill-first` (SGLang's `--schedule-policy` values; `fcfs` the default): over the first 64 waiting requests of the
+  priority (SGLang's bounded window), `lpm` lets in first the one with the most prompt tokens the KV cache holds (a request that reuses a cached system
+  prompt or conversation goes before a cold one), `shortest-prefill-first` the one with the fewest prompt tokens the cache does not hold (TensorRT-LLM's
+  `shortest_uncached_first`); ties by arrival. `--admission-aging SECS` (10 where not set) bounds the wait the order adds: a request that has waited that long
+  goes before the ones the order put ahead of it, in the order they came. A request that begins as a running prompt does still waits for it to share its
+  start, whatever the order. `fcfs` stays the default: the other two have not been measured on a GPU under load.
+- `--key-policy JSON`: rules of the API keys. A key is named by the first 16 (or more) hex digits of its SHA-256, so neither the file nor the command line
+  holds it (`printf %s KEY | sha256sum`), and `*` is every other key and a request with none: `{"sha256:5e88...": {"weight": 2, "priority": [0, 10]}, "*":
+  {"weight": 1, "priority": [5, 20]}}`. A request's key is its bearer token (`Authorization: Bearer KEY`, or `x-api-key`): a server with one `--api-key` has
+  one key; one with none tells callers apart by the tokens they send, as a gateway in front of it sets them. Given, the turns within each priority are
+  shared among the keys that wait by deficit round robin (Dynamo's router's): each key earns 512 tokens a round times its weight, and a request costs its
+  prompt tokens the cache does not hold when it is let in and each token it makes as it is made. Two keys of equal weight, one sending three times as many
+  requests, each had half the tokens let in while both waited (0.499 in the made-up model's test), a key of twice the weight two thirds (0.655). `priority`
+  is held to the key's range (Requests, above). The metrics label each request by its key's rule (Operations, above).
 
 ### GPU memory another program takes
 
@@ -1336,18 +1376,29 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   - `--max-concurrent-requests N` (TGI's): the requests for a reply in flight at once, this one among them; past it 429 at once, `Model is overloaded`
     (`concurrency`). None where not set (TGI's own default is 128).
   - `--max-queued-requests N` (SGLang's): the sequences waiting for their turn (`glyd_queue_depth`); a request that finds N waiting is 503, `The request queue
-    is full.` (`queue_full`). None where not set. Served by priority (`--scheduling-policy priority`, The scheduler, above) the scheduler holds the bound,
-    and a more preferred request takes the least preferred waiting one's place, as SGLang's does: those 503s are answered once the request is read, as a
-    timeout's are, without `Retry-After`.
+    is full.` (`queue_full`). None where not set. Served by priority (`--scheduling-policy priority`, The scheduler, above) a more preferred request takes the
+    least preferred waiting one's place, as SGLang's does (that one ends 503 `The request is aborted by a higher priority request.`).
   - `--max-queued-tokens N` (vLLM's `--max-num-queued-tokens`, the same flag): the prompt tokens still to run before their first tokens
     (`glyd_queue_prompt_tokens`; vLLM counts a whole prompt until its first token, Glyd what is left of it); a request that finds N is 503, `The engine has
-    reached its prefill token backlog limit. Please try again later or on a different instance.` (`queued_tokens`). Set it to the time to a first token you
-    want times the prompt tokens a second the server reads. None where not set.
+    reached its prefill token backlog limit. Please try again later or on a different instance.` (`queued_tokens`). None where not set.
+  - `--first-token-target SECS` (decimals taken, 0.5): the same bound set from a time to a first token: the prompt tokens this model's prompts run in that
+    time here. The rate is the one its plan's runs measured on this GPU (`glyd fit` and the first use keep it with the plan) until the server's own prompt
+    passes have read 2,048 tokens, then theirs; with neither yet, no bound. With `--max-queued-tokens` too, the lower of the two holds (`queued_tokens`).
+  - `--kv-free-floor X` (a share from 0 to 1): while requests wait and less than that share of the KV cache's pages is free (free, or cached and held by
+    none; for a model whose sequences are slots, its slots), a new request for a reply is 503, `The KV cache is nearly full and requests are waiting for
+    room. Please try again later or on a different instance.` (`kv_floor`). None where not set.
   - `--waiting-timeout SECS` and `--running-timeout SECS` (SGLang's `SGLANG_REQ_WAITING_TIMEOUT` and `SGLANG_REQ_RUNNING_TIMEOUT`): a sequence that has waited
     that long since it came and has not run, or has run that long since it was first let in (sent back to wait or not), is ended, and its request answered 503
     `Request waiting timeout reached.` or `Request running timeout reached.` where its reply has not begun, else with the stream's error event (a stream's head
     goes out after a second of waiting); counted as `waiting_timeout` or `running_timeout`. 0, the default, is none.
-  - The counts are read as the scheduler's last round left them, so requests that come together may pass a bound by a few, as vLLM's and SGLang's may.
+  - Each of the queue's bounds is held twice: at the door, before the prompt is made, as the scheduler's last round left its counts (a bound that is reached
+    refuses at once and costs no tokenizing), and by the scheduler as it takes the request in, the prompt counted (a prompt that would pass the token bound
+    is refused; one alone longer than it is let in where nothing else is counted, or it would never run). The scheduler's thread owns the queue, so it never
+    holds more than its bounds, however the requests come; vLLM's and SGLang's counts may be passed by a few.
+  - Every refusal of these bounds, and every sequence a bound ended, is 503 with `Retry-After: 1` (5 for GPU memory another program took), in the shape of
+    its API, at once: a refused request does not wait.
+  - `glyd service` holds a request that waits for a place among its loaded models (every one in use) to `--waiting-timeout SECS` where it is given (0: no
+    bound), the same setting its models' servers hold their waiting requests to; 30 seconds where it is not. Its 503s carry `Retry-After: 1` too.
 
 - A body may come compressed: `Content-Encoding: gzip` or `deflate` (SGLang's `x-body-compressed` header is read as the same). It is read as the body it
   inflates to, never past the body's bound once inflated (413 past it: a small body that inflates to much is refused, not held); another coding is 415, a body that does

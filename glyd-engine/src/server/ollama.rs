@@ -367,9 +367,12 @@ fn set_overflow(o: &mut Vec<(&'static str, Value)>, v: &Value) {
     if v.get("shift").and_then(Value::as_bool) == Some(true) {
         o.push(("shift", Value::Bool(true)));
     }
-    // (not Ollama's: llama.cpp's `return_progress`, a line with `prompt_progress` while the prompt is read)
-    if let Some(x) = v.get("return_progress") {
-        o.push(("return_progress", x.clone()));
+    // (not Ollama's: llama.cpp's `return_progress`, a line with `prompt_progress` while the prompt is read; and vLLM's `priority`, read where the server serves
+    // by priority)
+    for k in ["return_progress", "priority"] {
+        if let Some(x) = v.get(k) {
+            o.push((k, x.clone()));
+        }
     }
     // (not Ollama's either: llama.cpp's `n_keep` and `n_discard`, what a shift keeps and drops; `options.num_keep` is Ollama's `n_keep`)
     for k in ["n_keep", "n_discard"] {

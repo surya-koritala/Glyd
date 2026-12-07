@@ -394,6 +394,7 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
                 salt,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             rx.push(r);

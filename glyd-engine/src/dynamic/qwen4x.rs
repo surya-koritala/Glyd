@@ -907,6 +907,7 @@ pub fn serve_check(a: &crate::args::Args) -> Result<()> {
             salt: 0,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         while !s.idle() {

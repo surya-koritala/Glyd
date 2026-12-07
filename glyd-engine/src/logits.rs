@@ -9214,6 +9214,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             rx.push(r);
@@ -9490,6 +9491,7 @@ pub fn two_models_check(a: &crate::args::Args) -> Result<()> {
             salt: 0,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         rx
@@ -10710,6 +10712,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             while !sched.idle() {
@@ -10947,6 +10950,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
             salt,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         while !sched.idle() {
@@ -11154,6 +11158,7 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
                     salt: 0,
                     pin: 0,
                     priority: 0,
+                    key: 0,
                     images: Vec::new(),
                 });
                 rx
@@ -11344,6 +11349,7 @@ pub fn prompt_lp_check(a: &crate::args::Args) -> Result<()> {
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             while !s.idle() {
@@ -11479,6 +11485,7 @@ fn sample_routes(
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             while !s.idle() {
@@ -11950,6 +11957,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             rx.push(r);
@@ -12082,6 +12090,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
                     salt: 0,
                     pin: 0,
                     priority: 0,
+                    key: 0,
                     images: Vec::new(),
                 });
                 let at = std::time::Instant::now();
@@ -12962,6 +12971,7 @@ pub(crate) fn served_at_once(
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             r

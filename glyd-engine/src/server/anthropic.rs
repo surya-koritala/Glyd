@@ -150,7 +150,9 @@ pub fn openai_of_with(v: &Value, images: bool) -> std::result::Result<Value, Str
         }
     }
     // (a prompt too long for the context: refused unless the request asks for its oldest turns to be dropped, as the OpenAI API's request does)
-    for k in ["max_tokens", "temperature", "top_p", "top_k", "stream", "cache_salt", "truncate_prompt_tokens", "truncation_side", "return_progress"] {
+    // (and vLLM's `priority`, which the Messages API has not: a server that serves by priority reads it here too)
+    for k in ["max_tokens", "temperature", "top_p", "top_k", "stream", "cache_salt", "truncate_prompt_tokens", "truncation_side", "return_progress", "priority"]
+    {
         if let Some(x) = v.get(k) {
             o.push((k, x.clone()));
         }

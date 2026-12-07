@@ -882,6 +882,7 @@ pub fn served(e: &mut Run, prompt: &[u32], tokens: usize, k: Option<usize>) -> R
         salt: 0,
         pin: 0,
         priority: 0,
+        key: 0,
         images: Vec::new(),
     });
     while !s.idle() {
