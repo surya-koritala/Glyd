@@ -293,7 +293,7 @@ jobs:
         run: |
           # (GLYD_TP_MIN_MB=0: every matrix whose rows divide by 64 a place sliced, a small model's too; a run that gathered nothing fails. GLYD_TP_HOST=1: the staging and flags in
           # pinned host memory every place maps, as GPUs with no peer access gather. Held on one GPU; never run on several here)
-          for c in TP_CASES; do
+          for c in kimi glm muse deepseek-v4 qwen35 qwen35moe dense granite hunyuan alice inkling2 glm-dsa; do
             "$E" logitsmodel "$c" "$RUNNER_TEMP/tp-$c"
             GLYD_TP_MIN_MB=0 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0
             GLYD_TP_MIN_MB=0 GLYD_TP_HOST=1 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0
