@@ -145,7 +145,8 @@ fn env_on(name: &str) -> bool {
 
 /// Whether nothing is to be asked of the network: `--offline`, GLYD_OFFLINE or HF_HUB_OFFLINE (src/net.rs).
 pub fn offline() -> bool {
-    crate::net::offline().is_some()
+    // (and while a release is given by its files, `plan::Given`: the guide's calculator, which asks nothing of the network)
+    crate::net::offline().is_some() || crate::plan::given_release(None).is_some()
 }
 
 /// The Hub's address: HF_ENDPOINT (a mirror) where it is set, else huggingface.co.
@@ -301,7 +302,7 @@ impl Hub {
     /// network that reaches the Hub over IPv6 but not the storage it redirects to does all three) once more over IPv4; if that works, IPv4 is the way for the rest of the run. A failure on both
     /// is the first one's (a machine with no IPv4 address to try says nothing of what went wrong). Offline, nothing is asked.
     fn send(&self, url: &str, headers: &[(&str, String)]) -> Res<ureq::http::Response<ureq::Body>> {
-        if let Some(by) = crate::net::offline() {
+        if let Some(by) = crate::net::offline().or_else(|| crate::plan::given_release(None).map(|_| "a release given by its files")) {
             return Err(other(format!("offline ({by}): {} is not asked", crate::net::shown(url))));
         }
         let via = crate::net::route(url).map_err(other)?;
@@ -1081,7 +1082,7 @@ pub fn save_token(token: &str) -> std::io::Result<PathBuf> {
     // (Windows: a file under the user's profile is the user's alone by its folder's rights)
     #[cfg(unix)]
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&path)?;
     f.write_all(token.trim().as_bytes())?;
     Ok(path)

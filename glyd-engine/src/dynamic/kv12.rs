@@ -328,8 +328,9 @@ pub fn shapes(d: &super::ModelDesc) -> Vec<Option<KvShape>> {
                         width: a.nk * a.d,
                     })
                 }
-                // (a latent attention with another layer's latents writes none: the ring is its writer's)
-                Op::Mla(a) if !a.borrowed() => {
+                // (a latent attention with another layer's latents writes none: the ring is its writer's. A ring its window keeps, the window's blocks
+                // alone (`Ring::latents`), stays bf16: the pages of its latents are unpacked from the first position on, which its group gives back)
+                Op::Mla(a) if !a.borrowed() && d.rings.get(a.ring).is_none_or(|r| r.window == 0) => {
                     let w = a.kv_rank + a.rope;
                     Some(KvShape { ring: a.ring, heads: w.div_ceil(128), channels: 128, one: true, window: 0, scale: a.scale as f64, round: false, width: w })
                 }

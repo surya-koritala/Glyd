@@ -98,9 +98,13 @@ impl Config {
 impl Config {
     /// What the model's matrices take in bf16 (the layers' and the embedding, and the LM head where it is its own): the Linears the layouts pack.
     pub fn matrix_bytes(&self) -> u64 {
+        self.layers as u64 * self.layer_matrix_bytes() + 2 * self.vocab as u64 * self.hidden as u64 * if self.tie { 1 } else { 2 }
+    }
+
+    /// What one layer's matrices take in bf16: its attention's q, k, v and o and its MLP's gate, up and down.
+    pub fn layer_matrix_bytes(&self) -> u64 {
         let (h, d, i, kv) = (self.hidden as u64, self.head_dim as u64, self.inter as u64, self.kv_heads as u64);
-        let layer = (self.heads as u64 + 2 * kv) * d * h + h * self.heads as u64 * d + 2 * i * h + h * i;
-        2 * (self.layers as u64 * layer + self.vocab as u64 * h * if self.tie { 1 } else { 2 })
+        2 * ((self.heads as u64 + 2 * kv) * d * h + h * self.heads as u64 * d + 2 * i * h + h * i)
     }
 }
 

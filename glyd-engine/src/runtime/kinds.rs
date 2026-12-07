@@ -2649,7 +2649,8 @@ pub enum Between {
 /// What a pass of a looped run holds of a sequence's past (`Looped::cache`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PassCache {
-    /// Keys and values of its own, a pass: pass p of a layer attends over what pass p of that layer wrote at the positions before.
+    /// Keys and values of its own, a pass: pass p of a layer attends over what pass p of that layer wrote at the positions before; and a recurrent
+    /// layer's state of its own, a pass, carried from token to token by that pass alone.
     Own,
     /// The last pass's alone: the earlier passes attend over the last pass's past and their own tokens and write nothing (Dory's
     /// `recurrent_kv_cache_mode` "last_loop"). Named so that a builder can say it; not run yet (`Looped::unbuilt`).
@@ -2681,6 +2682,11 @@ impl Looped {
     /// pass in one step, which the cache's places and its guesses of a layer's next experts were not made for. Every expert on the GPU runs it.
     pub const CACHED_NOT_RUN: &'static str = "looped depth with its experts in the expert cache (a block's experts read again by each pass in one step), \
                                               which is not run yet: every expert on the GPU runs it";
+    /// The refusal of a looped model with its last layers' matrices in the computer's memory (src/dense_ram.rs): a layer there is copied into one slot
+    /// before it runs, and the same matrices run again in each pass as another layer of the run, which that slot was not made for. The whole model on
+    /// the GPU runs it.
+    pub const RAM_NOT_RUN: &'static str = "looped depth with its last layers' matrices in the computer's memory (the same matrices run again in each \
+                                           pass as another layer), which is not run yet: the whole model on the GPU runs it";
     /// The refusal of a looped run whose first latent attention takes another's picks (a `shared` indexer): in a later pass the layer before it is the
     /// run's last, of the pass before, and which picks the release's code hands it there is not known. A shared indexer whose lender is in the run
     /// takes that pass's picks.

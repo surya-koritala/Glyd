@@ -1724,7 +1724,7 @@ fn decode(dir: &Checkpoint, name: &str, e: &Value, old: bool, decoder: &Decoder)
         }
     };
     let (rows, cols) = (shape[0] as usize, shape[1] as usize);
-    if rows == 0 || rows % 64 != 0 || cols == 0 || cols % 16 != 0 || rows > (1 << 40) / cols {
+    if rows == 0 || rows % 64 != 0 || cols == 0 || cols % 16 != 0 || rows as u64 > (1u64 << 40) / cols as u64 {
         return Err(what("not an mma layout's shape"));
     }
     let key = pack_key(name, e);
@@ -1851,7 +1851,7 @@ fn decode_rows(dir: &Checkpoint, name: &str, e: &Value, layout: Layout, bits: u3
         return Err(what("a pack's sizes are not its layout's"));
     }
     let (rows, cols) = (shape[0] as usize, shape[1] as usize);
-    if rows == 0 || cols == 0 || cols % 32 != 0 || rows > (1 << 40) / cols || (rows * cols) % pack::STEP != 0 {
+    if rows == 0 || cols == 0 || cols % 32 != 0 || rows as u64 > (1u64 << 40) / cols as u64 || (rows * cols) % pack::STEP != 0 {
         return Err(what("not a row layout's shape"));
     }
     let key = pack_key(name, e);
@@ -1890,7 +1890,7 @@ fn decode_cb(dir: &Checkpoint, name: &str, e: &Value, bits: u32, shape: &[u64]) 
         return Err(what("a pack's sizes are not its layout's"));
     }
     let (rows, cols) = (shape[0] as usize, shape[1] as usize);
-    if rows == 0 || cols == 0 || !cols.is_multiple_of(32) || rows > (1 << 40) / cols {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(32) || rows as u64 > (1u64 << 40) / cols as u64 {
         return Err(what("not a codebook row layout's shape"));
     }
     let key = pack_key(name, e);

@@ -3499,7 +3499,7 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             }
             let fin = fin.ok_or_else(|| Error(format!("{what}: no final norm")))?;
             let starts = RunStarts { per, norm_at: &norm_at, final_norm: fin, eps, first_in_layer: first.is_none() };
-            looped_passes(lp, &starts, &mut ops_all, &mut rings).map_err(|e| e.context(what))?;
+            looped_passes(lp, &starts, &mut ops_all, &mut rings, &mut states).map_err(|e| e.context(what))?;
             if lp.blocks.0 == 0 {
                 // (the run's first layer is the model's: its first norm is the layer's own operation, `looped_passes`)
                 first = None;
@@ -3555,6 +3555,8 @@ pub fn latent_moe(d: &Described, eos: Vec<i64>, max_pos: usize, st: &super::Stag
             widths[s as usize] = w;
         }
     }
+    // (a sliding layer's latents in its window's blocks where paged, unless another layer reads them by another window: `mla::windowed_rings`)
+    super::mla::windowed_rings(&ops_all, &mut rings);
     pack_ends(ModelDesc {
         // (GLM-5.3's layout: every layer a latent attention whose queries have a latent of their own, its norms plain, no loop)
         family: if qd > 0 {
@@ -3618,6 +3620,8 @@ pub(crate) struct RunStarts<'a> {
 /// - each latent attention's rings, its latents' and its indexer's keys' (`PassCache::Own`: pass p attends over what pass p wrote at the positions before);
 ///   a shared indexer takes the picks its lender of the same pass made (`MlaOp::lent`, its keys that pass's ring); a layer after the run whose indexer is
 ///   shared takes the last pass's picks;
+/// - each recurrent layer's states (the Kimi delta attention's: its convolutions' last inputs and its rule's state, `Op::KdaConv`, `Op::KdaDelta`), of the
+///   first pass's sizes (`Op::with_state`): pass p's state is carried from token to token by pass p alone, as its keys and values are;
 /// - nothing else: a block of experts is the same block every pass (`MoeOp::block`: its router, its routed experts and its shared expert, held once),
 ///   chosen again by each pass's input.
 ///
@@ -3632,9 +3636,15 @@ pub(crate) struct RunStarts<'a> {
 ///
 /// Refused in words: a loop that is not the model's or a form not run yet (`Looped::held_by`, `unbuilt`); a run that is not whole layers, or of layers of
 /// more than one pair of blocks (LongCat-Flash's); a model with a layer that attends to another's latents (Mistral Large's, by its place); a run whose
-/// first latent attention takes the picks of the layer before it (`Looped::SHARED_FIRST_NOT_RUN`); a layer of the run with a sequence's state (the Kimi
-/// delta attention's), whose pass of its own is not made yet.
-pub(crate) fn looped_passes(lp: &crate::runtime::kinds::Looped, s: &RunStarts, ops_all: &mut Vec<Vec<Op>>, rings: &mut Vec<Ring>) -> Result<()> {
+/// first latent attention takes the picks of the layer before it (`Looped::SHARED_FIRST_NOT_RUN`); an operation of the run that keeps a sequence's past
+/// other than these (rings, or more than one state), whose pass of its own is not made.
+pub(crate) fn looped_passes(
+    lp: &crate::runtime::kinds::Looped,
+    s: &RunStarts,
+    ops_all: &mut Vec<Vec<Op>>,
+    rings: &mut Vec<Ring>,
+    states: &mut Vec<usize>,
+) -> Result<()> {
     use super::mla::IdxKeys;
     use crate::runtime::kinds::{Between, Looped};
     let layers = ops_all.len();
@@ -3658,9 +3668,6 @@ pub(crate) fn looped_passes(lp: &crate::runtime::kinds::Looped, s: &RunStarts, o
     }
     if ops_all[la].iter().any(|op| matches!(op, Op::Mla(a) if a.lent.is_some())) {
         return err(format!("looped depth over layer {la}: {}", Looped::SHARED_FIRST_NOT_RUN));
-    }
-    if let Some(l) = (la..lb).find(|&l| ops_all[l].iter().any(|op| !op.states().is_empty())) {
-        return err(format!("looped depth over layer {l}: a pass of its own of a mixer's state (the Kimi delta attention's) is not run yet"));
     }
     // (the run's first layer: its start (the add of the output the layer before left, where it is not the model's first, and its first norm), then the rest)
     let norm0 = Op::RmsNorm { x: Slot::X, w: s.norm_at[la], y: Slot::H, weight: NormW::Rounded, eps: s.eps };
@@ -3705,8 +3712,11 @@ pub(crate) fn looped_passes(lp: &crate::runtime::kinds::Looped, s: &RunStarts, o
     let n = lb - la;
     let mut run: Vec<Vec<Op>> = Vec::with_capacity((lp.passes - 1) * n);
     let mut map = std::collections::HashMap::new();
+    // (each pass's states for the first pass's: a state of each op's own, of its size, made once a pass however many of the pass's ops name it)
+    let mut smap: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for pass in 1..lp.passes {
         map.clear();
+        smap.clear();
         for l in la..lb {
             let src: Vec<Op> = if l == la { start(pass).into_iter().chain(body.iter().cloned()).collect() } else { ops_all[l].clone() };
             let mut layer = Vec::with_capacity(src.len() + 2);
@@ -3727,6 +3737,17 @@ pub(crate) fn looped_passes(lp: &crate::runtime::kinds::Looped, s: &RunStarts, o
                         Op::Mla(a)
                     }
                     op if op.rings().is_empty() && op.states().is_empty() => op,
+                    op if op.rings().is_empty() && op.states().len() == 1 => {
+                        let old = op.states()[0];
+                        let new = *smap.entry(old).or_insert_with(|| {
+                            let bytes = states[old];
+                            states.push(bytes);
+                            states.len() - 1
+                        });
+                        op.with_state(new).ok_or_else(|| {
+                            Error(format!("looped depth over layer {l}: {}'s state, which no pass of its own is made for", super::rows::op_name(&op)))
+                        })?
+                    }
                     op => {
                         return err(format!(
                             "looped depth over layer {l}: {} keeps a sequence's past, which no pass of its own is made for",
@@ -5053,6 +5074,48 @@ mod tests {
         refused(lp, Stage { layers: (0, 2), first: true, last: false }, Looped::SPLIT_NOT_RUN);
     }
 
+    /// Looped depth over the Kimi delta attention (`looped_passes`): the ling-looped case's config (Ling's small layout, its layers 1 to 3 run twice: a
+    /// delta attention, the latent attention that closes the first group, the next group's first delta attention). The later pass's delta attentions carry
+    /// states of their own, two a layer (the convolutions' last inputs and the rule's), of the first pass's sizes, and its latent attention a ring of its
+    /// own; the first pass's and the other layers' states are the model's with no loop, and the weights are the same, named once. (A development build's:
+    /// its loop is said by the key of Glyd's own that a release build refuses.)
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_looped_run_gives_each_pass_its_own_delta_states() {
+        use super::super::Stage;
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ling_looped_tiny_manifest.json")).unwrap(),
+        )
+        .unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(manifest["config"].as_str().unwrap()).unwrap();
+        let kinds = crate::runtime::describe::describe(&cfg).unwrap();
+        assert_eq!(kinds.looped.map(|l| (l.blocks, l.passes)), Some(((2, 8), 2)));
+        let plain = latent_moe(&Described { looped: None, ..kinds.clone() }, vec![2], 4096, &Stage::whole(6)).unwrap();
+        let d = latent_moe(&kinds, vec![2], 4096, &Stage::whole(6)).unwrap();
+        // (layers 0, 1 to 3, 1 to 3 again, 4 and 5; the weights the model's with no loop)
+        assert_eq!(d.layers.len(), 9);
+        assert_eq!(format!("{:?}", (&d.mats, &d.small, &d.forms)), format!("{:?}", (&plain.mats, &plain.small, &plain.forms)));
+        let states = |ops: &[Op]| ops.iter().flat_map(Op::states).collect::<Vec<_>>();
+        for l in [0, 1, 2, 3] {
+            assert_eq!(states(&d.layers[l]), states(&plain.layers[l]), "layer {l}: the first pass's states");
+        }
+        for (l, again) in [(7, 4), (8, 5)] {
+            assert_eq!(states(&d.layers[l]), states(&plain.layers[again]), "layer {again}, after the run");
+        }
+        for (first, again) in [(1, 4), (3, 6)] {
+            let (a, b) = (states(&d.layers[first]), states(&d.layers[again]));
+            assert_eq!(a.len(), 2, "layer {first}: a delta attention's two states");
+            assert!(b.iter().all(|&s| s >= plain.states.len()), "layer {first}'s second pass: {b:?}, states of its own");
+            assert_eq!(b.iter().map(|&s| d.states[s]).collect::<Vec<_>>(), a.iter().map(|&s| d.states[s]).collect::<Vec<_>>());
+        }
+        assert!(states(&d.layers[2]).is_empty() && states(&d.layers[5]).is_empty(), "the latent attention keeps a ring and no state");
+        assert_eq!((d.states.len(), &d.states[..plain.states.len()]), (plain.states.len() + 4, &plain.states[..]));
+        let mut named: Vec<usize> = d.layers.iter().flat_map(|ops| states(ops)).collect();
+        (named.sort_unstable(), named.dedup());
+        assert_eq!(named, (0..d.states.len()).collect::<Vec<_>>(), "every state named by an operation");
+        assert_eq!(d.rings.len(), plain.rings.len() + 1, "the second pass's latent attention: a ring of its own");
+    }
+
     /// GLM-5.3's draft head (its MTP layer, DeepSeek-V3's joined form) lowers by the model's own lowering (`latent_moe`) to a draft part: `Op::MtpIn`'s joined
     /// front (the two norms and eh_proj [hidden, 2 hidden] of the layer after the model's), then the head's layer as the model's (its first norm, the latent
     /// attention with an indexer of its own, the experts, the head's final norm), two rings of its own (its latents', its indexer's keys) that move after the
@@ -5883,6 +5946,17 @@ mod tests {
             ]
         );
         assert_eq!((d.ropes.len(), d.ropes[0].theta, d.ropes[1].theta), (2, 80_000_000.0, 50_000.0));
+        // (the latents' rings: the sliding layers' their window's (9), paged in a group of their own that keeps the window and a chunk of blocks, and
+        // every position's where not paged; the indexed layers' every position's, beside their indexers' keys, and their pages 12-bit where asked for, the
+        // sliding layers' bf16)
+        let lat = |a: &MlaOp| (d.rings[a.ring].d, d.rings[a.ring].window, d.rings[a.ring].by_position, d.rings[a.ring].rows(4096, 256));
+        assert_eq!(mla.iter().map(|a| lat(a)).collect::<Vec<_>>(), [(192, 0, true, 4096), (1088, 9, true, 4096), (1088, 9, true, 4096), (192, 0, true, 4096)]);
+        let seq = super::super::SeqRoom::of(&d, 4096, 256);
+        let (group, windows) = super::super::rows::ring_groups(&d.rings, &vec![true; d.rings.len()]);
+        let sliding = group[mla[1].ring];
+        assert_eq!((windows[sliding], seq.least[sliding], seq.least[group[mla[0].ring]]), ((9, 1), (9 + 256usize).div_ceil(16) + 1, 4096 / 16 + 1));
+        let twelve = super::super::rows::twelve_bit_rings(&d);
+        assert!(twelve[mla[0].ring].is_some() && twelve[mla[1].ring].is_none() && twelve[mla[2].ring].is_none());
         for (l, a) in mla.iter().enumerate() {
             let (w, eps) = a.k_rope_norm.unwrap_or_else(|| panic!("layer {l}: no norm of the shared key part"));
             assert!(d.small[w].ends_with(&format!("layers.{l}.self_attn.k_rope_only_layernorm.weight")) && eps == 1e-5, "layer {l}: {}", d.small[w]);

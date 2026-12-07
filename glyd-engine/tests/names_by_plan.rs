@@ -43,6 +43,7 @@ fn glyd(d: &Path, args: &[&str]) -> std::process::Output {
         .env("HF_HUB_OFFLINE", "1")
         .env("GLYD_CACHE", d.join("cache"))
         .env("GLYD_NO_REFRESH", "1")
+        .env("GLYD_NO_UPDATE_CHECK", "1")
         .env("GLYD_NO_PROBE", "1")
         .output()
         .unwrap()

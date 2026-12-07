@@ -141,9 +141,9 @@ impl Mcp {
                 #[cfg(windows)]
                 use std::os::windows::process::CommandExt;
                 let f = std::fs::OpenOptions::new().create(true).append(true).open(&log).map_err(|e| format!("{}: {e}", log.display()))?;
-                #[cfg(unix)]
+                #[cfg(not(windows))]
                 let mut cmd = std::process::Command::new("bash");
-                #[cfg(unix)]
+                #[cfg(not(windows))]
                 {
                     cmd.arg(self.repo.join("tools/serve.sh"));
                     match args.get("mode").and_then(Value::as_str) {

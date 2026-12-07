@@ -856,7 +856,7 @@ impl SeqRoom {
 
     /// The pools' budget (`pool_blocks`'s) of `k` sequences' blocks in every group, each one's at most (`least`): what one sequence's context takes, and every user's.
     fn budget_of(&self, k: usize) -> u64 {
-        (0..self.per.len()).map(|g| (k * self.least[g] * self.covers[g] * self.per[g]) as u64).sum()
+        (0..self.per.len()).map(|g| k as u64 * self.least[g] as u64 * self.covers[g] as u64 * self.per[g] as u64).sum()
     }
 
     /// What `users` sequences take whatever their keys and values: pooled, their states, where the engine keeps them, a copy of each at its mark and the pool of

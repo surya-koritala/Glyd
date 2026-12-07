@@ -1,0 +1,98 @@
+name: Winget manifests
+
+# The winget manifests of Glyd.Glyd for the last release, regenerated from the release's own files (scripts/winget_manifest.sh) and checked (scripts/check_winget.sh):
+# the three files are there, they say this package and this version, and the installer's sha256 is the line of the release's SHA256SUMS-engine for its Windows zip. Where
+# winget/ holds that release's manifests (what a submission to microsoft/winget-pkgs adds), they must be the regenerated ones, byte for byte. winget's schemas are not
+# vendored in this repository, so the files are not validated against them. The signature of SHA256SUMS-engine is checked where the script finds cosign, which this job installs.
+#
+# "The last release" is the version in Cargo.toml (the bump is made for a release); where that release is not published yet, which is a release's own pull request, there is
+# nothing to check and the job says so. A release that is published is checked at its own version, and the last one weekly (the release's files can change after
+# the fact); by hand for any version. A pull request runs it when the manifests, the two scripts or this file change. Read-only, no secret but the repository's own token.
+on:
+  pull_request:
+    paths:
+      - "winget/**"
+      - "scripts/winget_manifest.sh"
+      - "scripts/check_winget.sh"
+      - ".github/workflows/winget.yml"
+  release:
+    types: [published]
+  schedule:
+    - cron: "41 8 * * 1"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The release to check (e.g. 0.37.0; default: the version in Cargo.toml)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winget-${{ github.event_name }}-${{ github.event.release.tag_name || github.event.inputs.version || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Regenerate and check the manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: The release to check
+        id: release
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          fail() { printf '::error::%s\n' "$*"; exit 1; }
+          case "$EVENT" in
+            release) v=${RELEASE_TAG#v} ;;
+            workflow_dispatch) v=${INPUT_VERSION#v} ;;
+            *) v= ;;
+          esac
+          if [ -z "$v" ]; then
+            v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+            [ -n "$v" ] || fail "no version in Cargo.toml"
+          fi
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$(printf '%q' "$v") is not a release version"
+          if gh release view "v$v" -R "$REPO" > /dev/null 2>&1; then
+            echo "version=$v" >> "$GITHUB_OUTPUT"
+            echo "checking the winget manifests of v$v"
+          else
+            echo "version=" >> "$GITHUB_OUTPUT"
+            echo "release v$v is not published yet: there is nothing to check"
+          fi
+      - name: Regenerate the manifests from the release's files, and check them
+        if: steps.release.outputs.version != ''
+        env:
+          V: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          # (the release's files can lag the release: the lists are the last to be uploaded)
+          ok=0
+          for i in $(seq 1 40); do
+            if sh scripts/winget_manifest.sh "$V" "$RUNNER_TEMP/regenerated" > winget.log 2>&1; then cat winget.log; ok=1; break; fi
+            cat winget.log
+            echo "winget_manifest.sh did not finish (attempt $i/40: the release's files can lag the release); retrying in 30s"
+            sleep 30
+          done
+          [ "$ok" = 1 ] || { echo "::error::the manifests of v$V could not be made from the release's files"; exit 1; }
+          grep -q 'signature checked' winget.log || echo "::warning::SHA256SUMS-engine's signature was not checked"
+          sh scripts/check_winget.sh "$V" "$RUNNER_TEMP/regenerated"
+          if [ -d "winget/manifests/g/Glyd/Glyd/$V" ]; then
+            sh scripts/check_winget.sh "$V" winget
+            diff -r "winget/manifests/g/Glyd/Glyd/$V" "$RUNNER_TEMP/regenerated/manifests/g/Glyd/Glyd/$V" \
+              || { echo "::error::winget/ holds manifests of v$V that are not the ones the release's files make: run sh scripts/winget_manifest.sh $V"; exit 1; }
+            echo "winget/ holds the manifests of v$V, and they are the regenerated ones"
+          else
+            echo "::warning::winget/ holds no manifests of v$V: sh scripts/winget_manifest.sh $V makes them"
+          fi

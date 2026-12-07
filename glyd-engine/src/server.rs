@@ -26,7 +26,15 @@ use std::time::Duration;
 
 mod anthropic;
 mod embeddings;
+#[cfg(not(target_arch = "wasm32"))]
 mod frontend;
+/// (WebAssembly, the guide's calculator: no server listens there)
+#[cfg(target_arch = "wasm32")]
+mod frontend {
+    pub(crate) fn serve(_addr: &str, _make: impl FnOnce(u16) -> super::Ctx) -> std::io::Result<std::net::SocketAddr> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
 mod ollama;
 mod overflow;
 mod responses;
@@ -248,6 +256,13 @@ pub(crate) fn access_line(peer: Option<std::net::IpAddr>, method: &str, path: &s
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(120);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a connection that has had an answer may wait for its next request before it is closed (the front end's, `frontend`).
+pub const IDLE: Duration = Duration::from_secs(60);
+
+/// The most connections the front end holds open at once: far past what a load needs, and under what a process's files allow; the next is answered 503 and let go. (Not a cap in the
+/// sense of the 64 it had: a connection that sends nothing is closed by its time, so these are connections that are doing something.)
+pub const MAX_OPEN: usize = 50_000;
 
 /// A read of `s` that waits no longer than `until`: the stream's timeout is what is left of it, and past it the read fails as a timeout does (the background service's proxy reads its requests so).
 pub fn read_until_deadline(s: &mut std::net::TcpStream, until: std::time::Instant, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -3645,7 +3660,7 @@ pub fn listen_in(
     let _ = rt.figures.model.set(name.to_string());
     let key = Arc::new(key.map(|k| key_digest(&k)));
     let name = Arc::new(name.to_string());
-    // (the connections are the front end's: tasks of its own runtime, up to frontend::MAX_OPEN at once; what answers a request runs on threads, as before)
+    // (the connections are the front end's: tasks of its own runtime, up to MAX_OPEN at once; what answers a request runs on threads, as before)
     let bound = frontend::serve(addr, move |port| Ctx { name, window, key, local_only, port, tx, loading, life, times: Times::default(), rt })
         .map_err(|e| Error(format!("{addr}: {e}")))?;
     Ok(bound)
@@ -3684,7 +3699,7 @@ pub(crate) struct Times {
 
 impl Default for Times {
     fn default() -> Times {
-        Times { head: HEAD_TIMEOUT, body: BODY_TIMEOUT, idle: frontend::IDLE }
+        Times { head: HEAD_TIMEOUT, body: BODY_TIMEOUT, idle: IDLE }
     }
 }
 
@@ -4243,7 +4258,8 @@ pub const API: &str = "glyd-serve/1";
 /// (`memory.pressure`).
 /// 16: the stored form of the quantized safetensors checkpoint the model was read from (`model.checkpoint_quantized`: AWQ, GPTQ, ModelOpt NVFP4
 /// or compressed-tensors' packed integers; null for another model), whose level is then not lossless either.
-pub const INFO_VERSION: usize = 16;
+/// 17: the marks the template writes around a tool's answer and around a tool of the list (`tool_calls.result_marks`, `tool_calls.list_marks`).
+pub const INFO_VERSION: usize = 17;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -4370,10 +4386,24 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                     ids.sort_by_key(|x| x.1);
                     names(ids.iter().map(|x| x.0.as_str()))
                 }),
+                // (what the template writes around a tool's answer and around a tool of the list, found by rendering it with and without one: `Chat::derive_tool_result`
+                // and `Chat::derive_tool_list`; the opening and the closing mark, a tool's name in a mark as `{name}`; null where it writes none. Said, not used)
+                ("result_marks", marks_of(sh, Chat::derive_tool_result)),
+                ("list_marks", marks_of(sh, Chat::derive_tool_list)),
             ]),
         ),
         ("reply_forms", names(REPLY_FORMS.into_iter())),
     ]
+}
+
+/// The opening and closing marks a derivation (`Chat::derive_tool_result`, `Chat::derive_tool_list`) finds in the model's template, as a list of the two; null where the model
+/// has no template that takes tools, or the derivation finds none.
+fn marks_of(sh: &Shared, derive: fn(&Chat) -> Option<(String, String)>) -> Value {
+    sh.chat
+        .as_ref()
+        .filter(|c| c.mentions("tools"))
+        .and_then(derive)
+        .map_or(Value::Null, |(open, close)| tools::obj(vec![("open", Value::from(open.as_str())), ("close", Value::from(close.as_str()))]))
 }
 
 /// `GET /props`' answer, in the shape llama.cpp's clients read: the default generation settings (the context as `n_ctx`, the sampling under llama.cpp's names), the
@@ -4616,7 +4646,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("max_header_bytes", num(MAX_HEAD)),
             ("max_headers", num(MAX_HEADERS)),
             // (the front end's tasks, up to its cap)
-            ("max_connections", num(frontend::MAX_OPEN)),
+            ("max_connections", num(MAX_OPEN)),
             ("read_timeout_seconds", num(30)),
             // (the operator's bounds of the requests: null where there is none)
             ("max_in_flight", num(bounds.max_in_flight)),
@@ -6625,7 +6655,7 @@ pub(crate) mod tests {
         idle
     }
 
-    /// Connections are held far past the 64 of the server this replaces (`frontend::MAX_OPEN`): a thousand that send nothing are held (a task each, and no thread), the server answers a request from another meanwhile, and a connection that sends
+    /// Connections are held far past the 64 of the server this replaces (`MAX_OPEN`): a thousand that send nothing are held (a task each, and no thread), the server answers a request from another meanwhile, and a connection that sends
     /// nothing is let go by its time. The two are two servers, and neither stands on how fast the machine runs the test: the first gives its connections a time far above the test's steps
     /// (it ends them by dropping them), the second a short one, and the test ends only when each of its hundred has been let go.
     #[test]
@@ -7696,6 +7726,11 @@ pub(crate) mod tests {
 
     /// `serve_script_with` where the reply's special token is `mark` (a piece of its own, and a special token of the tokenizer).
     pub(crate) fn serve_script_marked(reply: &str, template: &str, mark: &str) -> std::net::SocketAddr {
+        serve_script_named(reply, template, mark, "fake")
+    }
+
+    /// `serve_script_marked` for the model of the name `name` (a Hub id, `ORG/NAME`, where a test makes a variant over it).
+    pub(crate) fn serve_script_named(reply: &str, template: &str, mark: &str, name: &str) -> std::net::SocketAddr {
         // (a special token of the reply is a piece of its own)
         let mut pieces: Vec<String> = Vec::new();
         for (k, part) in reply.split(mark).enumerate() {
@@ -7720,7 +7755,7 @@ pub(crate) mod tests {
         let shared = Arc::new(Shared {
             tok: crate::tok::tests::toy_with(&refs, &[mark]),
             chat: Some(Chat::from_template(template).unwrap()),
-            name: "fake".into(),
+            name: name.into(),
             defaults: Params { temperature: 0.0, ..Params::default() },
             window,
             vocab: 2048,
@@ -7729,7 +7764,7 @@ pub(crate) mod tests {
             rt: crate::runtime::context::Context::process().clone(),
         });
         let (tx, rx) = std::sync::mpsc::channel();
-        let addr = listen("127.0.0.1:0", "fake", window, None, false, tx.clone()).unwrap();
+        let addr = listen("127.0.0.1:0", name, window, None, false, tx.clone()).unwrap();
         std::thread::spawn(move || work_with(&mut Sched::new(f, 4), shared, &rx, &tx));
         addr
     }
@@ -8527,6 +8562,22 @@ pub(crate) mod tests {
             let p = prepare(&sh, &chat(&format!("{tool}{choice}"))).unwrap();
             assert!(p.pr.text.contains("<tool_call>") && p.r.params.constraint.is_some(), "{choice}: {}", p.pr.text);
         }
+        // (the named call's grammar, in the served tokenizer's tokens: the call with both required keys is taken, one that closes with none or with one is not)
+        let p = prepare(&sh, &chat(&format!(r#"{tool},"tool_choice":{{"type":"function","function":{{"name":"get_weather"}}}}"#))).unwrap();
+        let c = p.r.params.constraint.clone().unwrap();
+        let takes = |text: &str| {
+            let mut g = c.start();
+            for t in sh.tok.encode_with(text, false).unwrap() {
+                if !g.allowed()[t as usize] {
+                    return false;
+                }
+                g.consume(t);
+            }
+            g.accepting()
+        };
+        let (city, days, close) = ("<parameter=city>\nParis\n</parameter>\n", "<parameter=days>\n3\n</parameter>\n", "</function>\n</tool_call>");
+        assert!(takes(&format!("{city}{days}{close}")));
+        assert!(!takes(close) && !takes(&format!("{city}{close}")) && !takes(&format!("{days}{close}")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10014,6 +10065,11 @@ pub(crate) mod tests {
         assert_eq!((at(&d, &["tool_calls", "reader"]).as_str(), at(&d, &["tool_calls", "forced"]).as_str()), (Some("hermes"), Some("grammar")));
         assert_eq!((at(&d, &["tool_calls", "row"]).as_str(), at(&d, &["tool_calls", "refused"])), (Some("written"), &Value::Null));
         assert_eq!(at(&d, &["tool_calls", "strict"]).as_str(), Some("forced"));
+        // (version 17: what the template writes around a tool's answer and around a tool of the list, found by rendering it with and without one)
+        let pair =
+            |k: &str| (at(&d, &["tool_calls", k, "open"]).as_str().map(str::to_string), at(&d, &["tool_calls", k, "close"]).as_str().map(str::to_string));
+        assert_eq!(pair("result_marks"), (Some("<tool_response>".to_string()), Some("</tool_response>".to_string())));
+        assert_eq!(pair("list_marks"), (Some("<tools>".to_string()), Some("</tools>".to_string())));
         assert!(strs(at(&d, &["reply_forms"])).contains(&"json_schema") && strs(at(&d, &["reply_forms"])).contains(&"regex"));
         // (#577, version 7: how the weights were read and held; a made-up server loaded none, and says the mode with nothing locked by it)
         let load = at(&d, &["load"]);
@@ -10063,6 +10119,7 @@ pub(crate) mod tests {
         assert_eq!((at(t, &["tools"]), at(t, &["thinking"]), at(t, &["system_role"])), (&Value::Bool(false), &Value::Bool(false), &Value::Bool(false)));
         assert_eq!(strs(at(&d, &["capabilities"])), ["completion"]);
         assert_eq!((at(&d, &["tool_calls", "reader"]), at(&d, &["tool_calls", "forced"])), (&Value::Null, &Value::Null));
+        assert_eq!((at(&d, &["tool_calls", "result_marks"]), at(&d, &["tool_calls", "list_marks"])), (&Value::Null, &Value::Null));
         let show = post_k(addr, "/api/show", r#"{"model":"fake"}"#);
         assert_eq!(strs(at(&show, &["capabilities"])), ["completion"]);
         let caps = whole_get(addr, "/props");

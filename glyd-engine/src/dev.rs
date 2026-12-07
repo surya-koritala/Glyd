@@ -19,6 +19,10 @@ static FATBIN12: &[u8] = &[];
 
 /// Whether this build carries the kernels for a driver of CUDA 12 beside its own (a release's, built with NVCC12), which a driver of CUDA 12 runs.
 pub fn has_kernels12() -> bool {
+    // (WebAssembly, the guide's calculator, carries no kernels: it says what the release's build says, whose cfg `kernels12` it is built with)
+    if cfg!(target_arch = "wasm32") {
+        return cfg!(kernels12);
+    }
     !FATBIN12.is_empty()
 }
 

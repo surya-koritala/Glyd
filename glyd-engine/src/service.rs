@@ -1381,9 +1381,18 @@ fn reason(code: u16) -> &'static str {
     }
 }
 
-/// An error as Ollama's API says one (`{"error": "..."}`): the answer to its own routes, `/api/pull` and `/api/delete`.
+/// An error as Ollama's API says one (`{"error": "..."}`): the answer to its own routes (`error_for`).
 fn ollama_error(s: &mut TcpStream, code: u16, why: &str) {
     respond(s, code, "application/json; charset=utf-8", &serde_json::json!({ "error": why }).to_string());
+}
+
+/// An error in the shape of the API `path` is: Ollama's `{"error": "..."}` for its own routes (`/api/...`), which its clients read, OpenAI's for the rest.
+fn error_for(s: &mut TcpStream, path: &str, code: u16, why: &str) {
+    if path.starts_with("/api/") {
+        ollama_error(s, code, why);
+    } else {
+        error(s, code, why);
+    }
 }
 
 fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) {
@@ -2101,7 +2110,7 @@ impl Server {
         let path = path.to_string();
         // a name that DNS points at this computer, and another web page's script, are refused as `glyd serve` refuses them (an address the user chose with --host turns this off)
         if let Some((code, why)) = crate::server::refusal(req.header("host").unwrap_or(""), req.header("origin").unwrap_or(""), self.local_only) {
-            return error(&mut s, code, &why);
+            return error_for(&mut s, &path, code, &why);
         }
         // (the token endpoints under other servers' names are a model's own, as /v1's are: behind the key, and passed to the model the body names)
         let tokens = matches!(path.as_str(), "/tokenize" | "/detokenize" | "/apply-template");
@@ -2111,7 +2120,7 @@ impl Server {
         let other = crate::server::OTHER_GUARDED.contains(&path.as_str()) || crate::server::not_here(&path).is_some();
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
-            return error(&mut s, 401, "an API key is needed: Authorization: Bearer KEY");
+            return error_for(&mut s, &path, 401, "an API key is needed: Authorization: Bearer KEY");
         }
         // (pulling, deleting, loading and unloading a model, pinning one and stopping the service are this account's to do: from this computer's own address unless the
         // operator allowed others, a pull only where the operator turned pulls on, and each carrying the account's secret; another user of the computer who reaches the
@@ -2234,7 +2243,7 @@ impl Server {
                 }
             }
             // (another server's route that Glyd has not: what to use instead, before a model is loaded for it)
-            (_, p) if crate::server::not_here(p).is_some() => error(&mut s, 501, crate::server::not_here(p).unwrap_or("")),
+            (_, p) if crate::server::not_here(p).is_some() => error_for(&mut s, p, 501, crate::server::not_here(p).unwrap_or("")),
             // (what Ollama's clients ask of the service itself: the models loaded, each with its own expiry)
             ("GET" | "HEAD", "/api/ps") => respond(&mut s, 200, "application/json", &self.pool.ollama_ps()),
             ("POST", p)
@@ -2247,12 +2256,12 @@ impl Server {
                 crate::ops::request(p);
                 let Some(_inflight) = self.life.enter() else {
                     crate::ops::refused_for(503, "draining");
-                    return error(&mut s, 503, "the service is shutting down: it takes no new requests");
+                    return error_for(&mut s, p, 503, "the service is shutting down: it takes no new requests");
                 };
                 // (how long the model stays loaded from this request on: its `keep_alive`, else the model's own)
                 let keep = match keep_of(&req.body) {
                     Ok(k) => k,
-                    Err(why) => return error(&mut s, 400, &why),
+                    Err(why) => return error_for(&mut s, p, 400, &why),
                 };
                 // (`/api/show` names its model as `model`, or as `name`, the field Ollama's earlier clients send: `glyd serve` reads both)
                 let name =
@@ -2260,7 +2269,7 @@ impl Server {
                 let local = (self.local)();
                 let spec = match self.models.spec(&name, &self.manifest, &local, &crate::config::ident) {
                     Ok(sp) => sp,
-                    Err((code, why)) => return error(&mut s, code, &why),
+                    Err((code, why)) => return error_for(&mut s, p, code, &why),
                 };
                 // (no prompt and a keep-alive of 0: Ollama's word to unload the model, which is not loaded for it; a pinned model stays)
                 if keep == Keep::For(Some(Duration::ZERO)) && no_prompt(p, &req.body) {
@@ -2285,7 +2294,7 @@ impl Server {
                         }
                         self.pool.release_with(lease, keep);
                     }
-                    Err((code, why)) => error(&mut s, code, &why),
+                    Err((code, why)) => error_for(&mut s, p, code, &why),
                 }
             }
             (m, p)
@@ -2324,7 +2333,7 @@ impl Server {
                     None => error(&mut s, 404, "no model is loaded: a request that names one loads it"),
                 }
             }
-            _ => error(&mut s, 404, "not found"),
+            _ => error_for(&mut s, &path, 404, "not found"),
         }
     }
 }
@@ -4046,6 +4055,53 @@ pub(crate) mod tests {
         assert_eq!(p.loaded(), ["a/big"]);
         p.release(l);
         p.shutdown();
+    }
+
+    /// #563: what Ollama's routes get wrong they answer in Ollama's shape, `{"error": "..."}` with the words in a string, as its clients read it (an error that is an
+    /// object with a `message` is OpenAI's): a model that fails to load (`/api/show`, `/api/chat`), a name that is not downloaded, a keep-alive that is no time, a key
+    /// that is missing, a route that is not there. The same failures of an OpenAI route stay OpenAI's.
+    #[test]
+    fn ollamas_routes_answer_their_errors_in_ollamas_shape() {
+        let f = Arc::new(Fakes { fail_when_more_than: Some(0), ..Arc::try_unwrap(Fakes::new()).ok().unwrap() });
+        let (addr, _sv) = live_service(&f, None, Some("k"), true);
+        let auth = [("Authorization", "Bearer k")];
+        let ollama = |c: u16, b: &str, code: u16, words: &str| {
+            let v: serde_json::Value = serde_json::from_str(b).unwrap_or_default();
+            assert!(c == code && v["error"].as_str().is_some_and(|e| e.contains(words)) && v.as_object().is_some_and(|o| o.len() == 1), "{c}: {b}");
+        };
+        let openai = |c: u16, b: &str, code: u16, words: &str| {
+            let v: serde_json::Value = serde_json::from_str(b).unwrap_or_default();
+            assert!(c == code && v["error"]["message"].as_str().is_some_and(|e| e.contains(words)), "{c}: {b}");
+        };
+        let show = r#"{"model":"a/x"}"#;
+        let chat = r#"{"model":"a/x","messages":[{"role":"user","content":"hi"}]}"#;
+        // the model fails to load (the fake has no room for any): Ollama's routes say so as Ollama does; OpenAI's as OpenAI does
+        let (c, b) = http(addr, "POST", "/api/show", &auth, show);
+        ollama(c, &b, 503, "out of memory");
+        let (c, b) = http(addr, "POST", "/api/chat", &auth, chat);
+        ollama(c, &b, 503, "out of memory");
+        let (c, b) = http(addr, "POST", "/api/generate", &auth, r#"{"model":"a/x","prompt":"hi"}"#);
+        ollama(c, &b, 503, "out of memory");
+        let (c, b) = http(addr, "POST", "/v1/chat/completions", &auth, chat);
+        openai(c, &b, 503, "out of memory");
+        // a name that is not downloaded, a keep-alive that is no time
+        let (c, b) = http(addr, "POST", "/api/show", &auth, r#"{"model":"b/nothere"}"#);
+        ollama(c, &b, 404, "is not downloaded: glyd pull b/nothere");
+        let (c, b) = http(addr, "POST", "/api/chat", &auth, r#"{"model":"a/x","messages":[],"keep_alive":"soon"}"#);
+        ollama(c, &b, 400, "keep_alive");
+        let (c, b) = http(addr, "POST", "/v1/chat/completions", &auth, r#"{"model":"b/nothere"}"#);
+        openai(c, &b, 404, "is not downloaded");
+        // no key, a route that is not there, a host that is not this computer's
+        let (c, b) = http(addr, "POST", "/api/show", &[], show);
+        ollama(c, &b, 401, "API key");
+        let (c, b) = http(addr, "GET", "/v1/models", &[], "");
+        openai(c, &b, 401, "API key");
+        let (c, b) = http(addr, "GET", "/api/nothing", &auth, "");
+        ollama(c, &b, 404, "not found");
+        let (c, b) = http(addr, "GET", "/api/tags", &[("Authorization", "Bearer k"), ("Host", "evil.example:11434")], "");
+        assert_eq!(c, 421, "{b}");
+        ollama(c, &b, 421, "");
+        assert_eq!(f.starts.load(Ordering::SeqCst), 0, "no model was started by these");
     }
 
     #[test]

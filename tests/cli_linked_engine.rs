@@ -22,7 +22,13 @@ fn install(name: &str) -> PathBuf {
 
 fn run(exe: &Path, args: &[&str], home: &Path, env: &[(&str, &str)]) -> Output {
     let mut c = Command::new(exe);
-    c.args(args).env_clear().env("PATH", "/nonexistent").env("HOME", home).env("HF_HOME", home.join("hf")).env("GLYD_CACHE", home.join("cache"));
+    c.args(args)
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .env("HOME", home)
+        .env("HF_HOME", home.join("hf"))
+        .env("GLYD_CACHE", home.join("cache"))
+        .env("GLYD_NO_UPDATE_CHECK", "1");
     for (k, v) in env {
         c.env(k, v);
     }

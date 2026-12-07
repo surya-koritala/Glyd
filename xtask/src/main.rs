@@ -10,6 +10,7 @@
 //!     cargo xtask wheel --bin target/release/glyd --version 0.36.0 --platform TAG --out DIR   # the PyPI package: the glyd program as a binary wheel (wheel.rs)
 //!     cargo xtask gate-docs                                # every step of the milestone gates is on its guide page (gate_docs.rs)
 //!     cargo xtask gen-models [OUT.md]                      # the guide's models page from the engine's table (gen_models.rs)
+//!     cargo xtask gen-fit-models OUT.json                  # the releases the guide's fit calculator offers (gen_fit_models.rs)
 //!     cargo xtask gen-reference [OUT_DIR]                  # the guide's API, service and config pages from docs/ (gen_reference.rs)
 //!     cargo xtask route-tables SWEEP... --record DIR | --render TABLES.json   # the library's route tables from a sweep (route_tables.rs)
 //!     cargo xtask kernel-regs PTXAS_OUTPUT KERNELS_DIR     # a kernel past 64 registers a thread names its block size (kernel_regs.rs)
@@ -28,6 +29,7 @@ mod ci_restore_mtimes;
 mod corrupt;
 mod fuzz_seed;
 mod gate_docs;
+mod gen_fit_models;
 mod gen_models;
 mod gen_reference;
 mod gzip;
@@ -78,6 +80,7 @@ const TASKS: &str = "tasks:
   wheel --bin PATH --version V --platform TAG --out DIR [--license FILE]
   gate-docs
   gen-models [OUT.md]
+  gen-fit-models OUT.json
   gen-reference [OUT_DIR]
   route-tables SWEEP.json|LAYOUTS_DIR [...] --record DIR [--header H] | --render TABLES.json [--header H]
   kernel-regs PTXAS_OUTPUT KERNELS_DIR
@@ -99,6 +102,7 @@ fn main() {
         Some("wheel") => wheel::main(&repo(), &args[1..], &mut out),
         Some("gate-docs") => gate_docs::main(&repo(), &args[1..], &mut out),
         Some("gen-models") => gen_models::main(&repo(), &args[1..], &mut out),
+        Some("gen-fit-models") => gen_fit_models::main(&repo(), &args[1..], &mut out),
         Some("gen-reference") => gen_reference::main(&repo(), &args[1..], &mut out),
         Some("route-tables") => route_tables::main(&repo(), &args[1..], &mut out),
         Some("kernel-regs") => kernel_regs::main(&args[1..], &mut out),

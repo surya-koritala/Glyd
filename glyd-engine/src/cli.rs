@@ -1506,6 +1506,12 @@ fn stdin_is_empty() -> bool {
     std::io::stdin().as_handle().try_clone_to_owned().is_ok_and(|h| is_empty_input(&std::fs::File::from(h)))
 }
 
+/// (WebAssembly, the guide's calculator: it reads no input)
+#[cfg(not(any(unix, windows)))]
+fn stdin_is_empty() -> bool {
+    false
+}
+
 pub fn run(a: &Args) -> i32 {
     let ui = RefCell::new(Ui::new());
     status_file(a);
@@ -2080,7 +2086,13 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
             cannot(e.msg)
         }
     };
-    if plan.spread.is_some() {
+    // (the loader of the description's layer kinds, as the dynamic route's is chosen: src/dynamic/split.rs `one_gpu`)
+    let d = crate::runtime::describe::describe_config(m).map_err(cannot)?;
+    let one = crate::dynamic::split::one_gpu(&d).map_err(cannot)?;
+    // (a dense model larger than its GPU, its last layers' matrices in the computer's memory (#636): one GPU's plan, which that loader loads where it keeps
+    // the experts it is given in the expert cache's caching, the form that says those layers (`HbCaching::dense_only`))
+    let dense_only = plan.spread.as_ref().filter(|s| s.dense_only() && one.kept == KeptIn::Cache).map(|s| s.dense);
+    if plan.spread.is_some() && dense_only.is_none() {
         let offload = crate::offload::offload_args(a).map_err(|e| Refusal::new(e.msg, "--cpu-threads takes a number of threads: --cpu-threads 8"))?;
         let e = crate::dynamic::split::open_plan(dir, m, plan, offload).map_err(|e| {
             if e.out_of_memory() {
@@ -2095,9 +2107,6 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         let vocab = crate::runtime::config::ModelConfig::load(dir).map_err(cannot)?.num("vocab_size").unwrap_or(0);
         return Ok((Box::new(e), plan.weights_on_gpu() as usize, vocab));
     }
-    // (the loader of the description's layer kinds, as the dynamic route's is chosen: src/dynamic/split.rs `one_gpu`)
-    let d = crate::runtime::describe::describe_config(m).map_err(cannot)?;
-    let one = crate::dynamic::split::one_gpu(&d).map_err(cannot)?;
     // (drafted where its loader takes a draft model and one is found: the big model checks every draft token, so the tokens are its own; greedy replies draft,
     // sampled ones step)
     let draft =
@@ -2109,12 +2118,14 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     let experts = match one.kept {
         KeptIn::Gpu => None,
         // (the experts the GPU does not hold whole in the expert cache of the plan's places, every one in the computer's memory at the level: src/tiering.rs)
-        KeptIn::Cache => match plan.experts {
-            Some(c) => {
+        KeptIn::Cache => match (plan.experts, dense_only) {
+            (Some(c), _) => {
                 let offload = crate::offload::offload_args(a).map_err(|e| Refusal::new(e.msg, "--cpu-threads takes a number of threads: --cpu-threads 8"))?;
                 Some(Kept::Cache(crate::hbg_store::HbCaching { places: c.slots, ram: None, offload, dense: 0 }))
             }
-            None => None,
+            // (no experts, the last layers' matrices in the computer's memory: src/dense_ram.rs)
+            (None, Some(dense)) => Some(Kept::Cache(crate::hbg_store::HbCaching { places: 0, ram: None, offload: Default::default(), dense })),
+            (None, None) => None,
         },
         KeptIn::Store => {
             // (the experts the computer's memory does not hold stay in the packed directory: src/offload.rs `Tier`)
@@ -2669,6 +2680,10 @@ fn run_lossy(
 
 /// The model's config.json as text: from the directory it is, or its snapshot in the cache, else from the Hub (that one file: nothing is downloaded).
 pub(crate) fn config_text(model: &str) -> Done<String> {
+    // (a release given by its files: the guide's calculator, `plan::Given`)
+    if let Some(g) = crate::plan::given_release(Some(model)) {
+        return Ok(g.config.clone());
+    }
     let read = |p: PathBuf| std::fs::read_to_string(&p).map_err(|e| Refusal::new(format!("{}: {e}", p.display()), ""));
     if Path::new(model).join("config.json").exists() {
         return read(Path::new(model).join("config.json"));
@@ -4700,11 +4715,14 @@ mod tests {
         let l4 = gpu("NVIDIA L4", (8, 9), 22);
         let (layout, _, fit) = qwen3_plan(&args(&["run", "org/dense-36l"]), &cfg, "dense-36l", &l4, None, 1).unwrap();
         assert!(fit.context == 8192 && layout == Layout::Tiered && shape_checks("dense-36l", &cfg).is_ok());
-        // a card with too little room: the vLLM way, with the numbers
-        let small = qwen3_plan(&args(&["run", "org/dense-36l"]), &cfg, "dense-36l", &gpu("NVIDIA L4", (8, 9), 8), None, 1).unwrap_err();
-        assert!(small.code == CANNOT && small.what.contains("takes about") && small.what.contains("has 8.0 GiB free"), "{small}");
-        // a context that does not fit
-        let big = qwen3_plan(&args(&["run", "org/dense-36l", "--context", "40960"]), &cfg, "dense-36l", &gpu("NVIDIA L4", (8, 9), 13), None, 1).unwrap_err();
+        // a card with too little room, even with every layer's matrices in the computer's memory (#636: on 8 GiB it loads so, where this computer has the
+        // memory): the vLLM way, with the numbers
+        let small = qwen3_plan(&args(&["run", "org/dense-36l"]), &cfg, "dense-36l", &gpu("NVIDIA L4", (8, 9), 2), None, 1).unwrap_err();
+        assert!(small.code == CANNOT && small.what.contains("takes about") && small.what.contains("has 2.0 GiB free"), "{small}");
+        assert!(small.what.contains("with every layer's matrices in the computer's memory it needs about"), "{small}");
+        // a context that does not fit, on a computer with no memory to spare for the last layers' matrices (where it has, they go there: #636)
+        let none = Target { host: Some(0), ..target(&gpu("NVIDIA L4", (8, 9), 13)) };
+        let big = crate::plan::sizing::dense_plan_on(&args(&["run", "org/dense-36l", "--context", "40960"]), &cfg, "dense-36l", &none, None, 1).unwrap_err();
         assert!(big.code == CANNOT && big.fix.contains("--context"), "{big}");
         // a context past 40,960 on a model whose own window is longer: planned, its keys and values counted (#181); past the window, refused by the window
         let long = Config { max_pos: 262_144, ..cfg.clone() };

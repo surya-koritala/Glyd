@@ -70,7 +70,7 @@ sections fit, the one that names the level goes over the one that does not.
 
 ## The keys of `[global]`
 
-Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`. A command reads the keys of the flags it takes and leaves the rest.
+Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`, but those with none in the Flag column. A command reads the keys of the flags it takes and leaves the rest.
 
 | Key | Flag | Environment | Holds | Where nothing sets it | What |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -144,6 +144,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `kv_host_memory` | `--kv-host-memory GIB` | `GLYD_KV_HOST_MEMORY` | a number | 8 GiB, within what the computer has free after the experts' memory | The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) |
 | `yes` | `--yes` | `GLYD_YES` | true or false | off | Take the steps a level that does not load as asked needs, without asking |
 | `offline` | `--offline` | `GLYD_OFFLINE` | true or false | off | Ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where (HF_HUB_OFFLINE=1 says the same) |
+| `update_check` | none | none | true or false | true | False stops glyd run and glyd serve from looking for a newer release when they start (at most once a day, one line where one is out; GLYD_NO_UPDATE_CHECK=1 stops it too, and it is never made offline or where CI is set) |
 
 ## The keys of a model's section
 

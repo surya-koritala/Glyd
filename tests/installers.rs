@@ -1,0 +1,277 @@
+//! The installers' scripts, read as text.
+//!
+//! `scripts/install.ps1 -Uninstall` was written without a PowerShell to run it on, so this file does what a reading can: it takes the script apart as text and holds
+//! to what the uninstall may touch. It proves nothing about how PowerShell runs the script: the first run on Windows is still to come.
+
+use std::path::Path;
+
+fn script(name: &str) -> String {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts").join(name);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// The text of `function NAME { ... }`: from its line to the closing brace at the start of a line.
+fn function_body(text: &str, name: &str) -> String {
+    let start = text.find(&format!("function {name} {{")).unwrap_or_else(|| panic!("no function {name}"));
+    let rest = &text[start..];
+    let end = rest.find("\n}\n").unwrap_or_else(|| panic!("function {name} does not end with a brace at the start of a line"));
+    rest[..end + 2].to_string()
+}
+
+/// The single-quoted words of one line.
+fn quoted(line: &str) -> Vec<String> {
+    line.split('\'').skip(1).step_by(2).map(str::to_string).collect()
+}
+
+/// The braces of PowerShell text that are code: the ones in strings and comments are not. (PowerShell's strings: `'...'` with `''` for a quote, `"..."` with a
+/// backtick to escape; a `#` outside a string begins a comment.) Err: where they do not pair.
+fn braces_pair(text: &str) -> Result<(), String> {
+    let (mut depth, mut line) = (0i32, 1);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => line += 1,
+            '#' => {
+                for d in chars.by_ref() {
+                    if d == '\n' {
+                        line += 1;
+                        break;
+                    }
+                }
+            }
+            '\'' => {
+                while let Some(d) = chars.next() {
+                    match d {
+                        '\n' => line += 1,
+                        '\'' if chars.peek() == Some(&'\'') => {
+                            chars.next();
+                        }
+                        '\'' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '"' => {
+                while let Some(d) = chars.next() {
+                    match d {
+                        '\n' => line += 1,
+                        '`' => {
+                            chars.next();
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!("a closing brace with none open, at line {line}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        Ok(())
+    } else {
+        Err(format!("{depth} brace(s) left open at the end"))
+    }
+}
+
+/// What `install.ps1 -Uninstall` may remove: the files the installer itself writes in its folder, the folder's entry on the PATH and the folder when it is empty;
+/// never a model, the cache or the config file, and nothing by wildcard or recursively. Read as text (this was not run: there is no PowerShell here).
+#[test]
+fn install_ps1_uninstall_takes_out_what_the_installer_put_in_and_never_the_models_the_cache_or_the_config() {
+    let ps1 = script("install.ps1");
+    let body = function_body(&ps1, "Uninstall-Glyd");
+    let install = &ps1[ps1.find(&body).unwrap() + body.len()..];
+
+    // the option is the first statement of the script (PowerShell takes `param` nowhere else), and the function is what it and the variable call
+    let first = ps1.lines().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).unwrap();
+    assert_eq!(first, "param([switch]$Uninstall)");
+    assert!(install.contains("if ($Uninstall -or $env:GLYD_UNINSTALL -eq '1') { Uninstall-Glyd }"), "the option and the variable run the function");
+    braces_pair(&ps1).expect("the script's braces pair");
+    braces_pair(&body).expect("the function's braces pair");
+
+    // the files it removes are the ones the installer writes in the install folder, no more and no fewer
+    let ours_line = body.lines().find(|l| l.trim_start().starts_with("$ours =")).expect("a list of the installer's files");
+    let mut ours = quoted(ours_line);
+    let mut written: Vec<String> = install
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .flat_map(quoted)
+        .filter(|w| w.ends_with(".exe") || w.ends_with(".dll") || w == "LICENSE-engine")
+        .collect();
+    ours.sort();
+    written.sort();
+    written.dedup();
+    assert_eq!(ours, written, "the uninstall's list is what the install writes");
+    assert!(ours.iter().all(|f| !f.contains(['*', '?', '\\', '/'])), "a name, not a pattern or a path: {ours:?}");
+
+    // every removal is of one name in the install folder (`$p` is made from it alone) or of the folder itself, once it is empty; none is recursive or by pattern
+    let removals: Vec<&str> = body.lines().filter(|l| l.contains("Remove-Item")).collect();
+    assert!(!removals.is_empty());
+    for l in &removals {
+        assert!(l.contains("-LiteralPath $p") || l.contains("-LiteralPath $Home_"), "a removal of something else: {l}");
+        assert!(!l.contains("-Recurse") && !l.contains('*') && !l.contains("-Path "), "a recursive or pattern removal: {l}");
+    }
+    assert!(!body.contains("-Recurse") && !body.contains("-Include") && !body.contains("-Exclude"), "nothing is removed by tree or by pattern");
+    for other in ["Remove-ItemProperty", "rmdir", "[IO.", "[System.IO", "Clear-Content", "Set-Content", "Out-File", "Move-Item", "Rename-Item"] {
+        assert!(!body.contains(other), "{other} in the uninstall");
+    }
+    let p_from = body.lines().find(|l| l.contains("foreach ($p in")).expect("the names removed");
+    assert!(p_from.matches("Join-Path $Home_ ").count() == 2 && !p_from.contains("$env:"), "each name is in the install folder: {p_from}");
+    let empty_first = body.lines().find(|l| l.contains("Get-ChildItem")).expect("the folder is removed only when it is empty");
+    assert!(empty_first.contains("-not (Get-ChildItem") && empty_first.contains("-LiteralPath $Home_"), "{empty_first}");
+
+    // the three folders the models need are named only to be said as kept: never in a line that removes, lists to remove, or sets the PATH
+    let folders = ["cache", "hub", "huggingface", "hf_", "config", "model", "appdata", "userprofile", "xdg_", ".cache"];
+    for l in removals.iter().chain(std::iter::once(&ours_line)) {
+        let low = l.to_ascii_lowercase();
+        assert!(!folders.iter().any(|f| low.contains(f)), "a line that removes names models, the cache or the config: {l}");
+    }
+    let kept = body.lines().find(|l| l.contains("Say \"Kept:")).expect("it says what it keeps");
+    assert!(kept.contains("$hub") && kept.contains("$cache") && kept.contains("the config file") && kept.contains("$configBase"), "{kept}");
+    for var in ["$cache =", "$hub =", "$configBase ="] {
+        let l = body.lines().find(|l| l.trim_start().starts_with(var)).unwrap_or_else(|| panic!("no {var}"));
+        assert!(!l.contains("Remove-") && !l.contains("$gone") && !l.contains("$stuck"), "a folder that is kept is only named: {l}");
+    }
+    // (and the places they are looked for are where the engine keeps them: the Hub's cache, Glyd's cache, %APPDATA%\glyd)
+    for place in ["HF_HUB_CACHE", "HF_HOME", "GLYD_CACHE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "$env:APPDATA", ".cache\\glyd", ".cache\\huggingface\\hub"] {
+        assert!(body.contains(place), "the kept folders are named by {place}");
+    }
+
+    // the PATH loses the install folder's entry and no other
+    let rest = body.lines().find(|l| l.trim_start().starts_with("$rest =")).expect("the PATH without the install folder");
+    assert!(rest.contains("-ne $Home_.TrimEnd('\\')"), "{rest}");
+    let sets: Vec<&str> = body.lines().filter(|l| l.contains("SetEnvironmentVariable")).collect();
+    assert!(sets.len() == 1 && sets[0].contains("'Path', ($rest -join ';'), 'User'"), "one write of the user's PATH from the rest: {sets:?}");
+    assert!(!body.contains("'Machine'"), "the machine's PATH needs administrator rights and is not touched");
+}
+
+/// scripts/winget_manifest.sh makes the three manifests from a release's `SHA256SUMS-engine`, and scripts/check_winget.sh holds them to it: their files, their
+/// package and version, the schema they name, the release's zip and its sha256 as the list has it. Run here against a made-up release in a folder
+/// (GLYD_RELEASE_URL=file:///DIR), with a `cosign` that says yes or no standing in for the real one, and against the manifests this repository keeps (the structure,
+/// with their own hash as the list: the job in .github/workflows/winget.yml checks those hashes against the real release).
+#[cfg(unix)]
+#[test]
+fn the_winget_manifests_are_made_from_a_releases_list_and_the_check_holds_them_to_it() {
+    use std::process::{Command, Output};
+    if Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("no curl on this computer: the winget scripts' test is not run");
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let d = std::env::temp_dir().join(format!("glyd-winget-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let (release, bin, out) = (d.join("release"), d.join("bin"), d.join("out"));
+    for p in [&release, &bin] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let v = "0.98.1";
+    let zip = format!("glyd-engine-v{v}-windows-x86_64.zip");
+    let sha = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    let list = |zip_line: bool| {
+        let mut t = format!("{}  glyd-engine-v{v}-linux-x86_64.tar.gz\n", "0".repeat(64));
+        if zip_line {
+            t.push_str(&format!("{sha}  {zip}\n"));
+        }
+        std::fs::write(release.join("SHA256SUMS-engine"), t).unwrap();
+    };
+    list(true);
+    std::fs::write(release.join("SHA256SUMS-engine.sigstore.json"), "{}").unwrap();
+    // (a cosign that is on the PATH ahead of any real one: the script checks the list's signature where it finds one)
+    let cosign = |ok: bool| {
+        use std::os::unix::fs::PermissionsExt;
+        let p = bin.join("cosign");
+        std::fs::write(&p, format!("#!/bin/sh\nexit {}\n", if ok { 0 } else { 1 })).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let sh = |script: &str, args: &[&str], url: &Path| -> Output {
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        Command::new("sh")
+            .arg(root.join("scripts").join(script))
+            .args(args)
+            .env("PATH", path)
+            .env("GLYD_RELEASE_URL", format!("file://{}", url.display()))
+            .output()
+            .unwrap()
+    };
+    let said = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let out_s = out.to_str().unwrap();
+    let manifests = out.join("manifests/g/Glyd/Glyd").join(v);
+
+    // a signed list: the three manifests, the zip's hash as the list has it, in capitals as winget's own files have it
+    cosign(true);
+    let o = sh("winget_manifest.sh", &[v, out_s], &release);
+    assert!(o.status.success(), "{}", said(&o));
+    assert!(said(&o).contains("signature checked"), "{}", said(&o));
+    let installer = std::fs::read_to_string(manifests.join("Glyd.Glyd.installer.yaml")).unwrap();
+    assert!(installer.contains(&format!("InstallerSha256: {}\n", sha.to_ascii_uppercase())), "{installer}");
+    assert!(installer.contains(&format!("InstallerUrl: https://github.com/surya-koritala/Glyd/releases/download/v{v}/{zip}\n")), "{installer}");
+    let o = sh("check_winget.sh", &[v, out_s], &release);
+    assert!(o.status.success() && said(&o).contains("are ok"), "{}", said(&o));
+
+    // each way a manifest can be wrong is said, and fails the check
+    let edit = |file: &str, from: &str, to: &str| {
+        let p = manifests.join(file);
+        let t = std::fs::read_to_string(&p).unwrap();
+        assert!(t.contains(from), "{file} has no {from}");
+        std::fs::write(&p, t.replace(from, to)).unwrap();
+        (p, t)
+    };
+    let fails = |words: &str| {
+        let o = sh("check_winget.sh", &[v, out_s], &release);
+        assert!(!o.status.success() && said(&o).contains(words), "wanted {words:?}: {}", said(&o));
+    };
+    let (p, t) = edit("Glyd.Glyd.installer.yaml", &sha.to_ascii_uppercase(), &"A".repeat(64));
+    fails("SHA256SUMS-engine of v0.98.1 lists");
+    std::fs::write(p, t).unwrap();
+    let (p, t) = edit("Glyd.Glyd.installer.yaml", &format!("releases/download/v{v}/"), "releases/download/v0.0.1/");
+    fails("InstallerUrl");
+    std::fs::write(p, t).unwrap();
+    let (p, t) = edit("Glyd.Glyd.yaml", &format!("PackageVersion: {v}"), "PackageVersion: 0.0.1");
+    fails("Glyd.Glyd.yaml does not say: PackageVersion");
+    std::fs::write(p, t).unwrap();
+    let (p, t) = edit("Glyd.Glyd.locale.en-US.yaml", "ManifestVersion: 1.10.0", "ManifestVersion: 1.9.0");
+    fails("does not say: ManifestVersion: 1.10.0");
+    std::fs::write(p, t).unwrap();
+    let (p, t) = edit("Glyd.Glyd.yaml", "winget-manifest.version.1.10.0", "winget-manifest.installer.1.10.0");
+    fails("does not name the schema");
+    std::fs::write(p, t).unwrap();
+    let gone = manifests.join("Glyd.Glyd.locale.en-US.yaml");
+    let kept = std::fs::read(&gone).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    fails("Glyd.Glyd.locale.en-US.yaml is missing");
+    std::fs::write(&gone, kept).unwrap();
+    // a list that does not name the zip: no manifest is made and the check has nothing to compare with
+    list(false);
+    let o = sh("winget_manifest.sh", &[v, d.join("none").to_str().unwrap()], &release);
+    assert!(!o.status.success() && said(&o).contains("does not list"), "{}", said(&o));
+    fails("does not list");
+    list(true);
+    // a list whose signature does not verify makes no manifest
+    cosign(false);
+    let o = sh("winget_manifest.sh", &[v, d.join("unsigned").to_str().unwrap()], &release);
+    assert!(!o.status.success() && said(&o).contains("is not signed by release-gpu.yml"), "{}", said(&o));
+    assert!(!d.join("unsigned").exists(), "nothing was made of an unsigned list");
+
+    // the manifests this repository keeps: each release's three files are well formed, with their own hash as the list's
+    let kept_dir = root.join("winget/manifests/g/Glyd/Glyd");
+    let mut versions = 0;
+    for e in std::fs::read_dir(&kept_dir).unwrap().flatten() {
+        let ver = e.file_name().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(e.path().join("Glyd.Glyd.installer.yaml")).unwrap();
+        let own = text.lines().find_map(|l| l.trim_start().strip_prefix("InstallerSha256: ")).expect("a hash").to_ascii_lowercase();
+        let own_release = d.join(format!("own-{ver}"));
+        std::fs::create_dir_all(&own_release).unwrap();
+        std::fs::write(own_release.join("SHA256SUMS-engine"), format!("{own}  glyd-engine-v{ver}-windows-x86_64.zip\n")).unwrap();
+        let o = sh("check_winget.sh", &[&ver, root.join("winget").to_str().unwrap()], &own_release);
+        assert!(o.status.success(), "winget/ holds a manifest of {ver} that is not well formed: {}", said(&o));
+        versions += 1;
+    }
+    assert!(versions >= 1, "winget/ holds no release's manifests");
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -142,6 +142,10 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    // a newer release, said in a line where there is one (at most once a day, never offline or in CI: src/update_check.rs)
+    if matches!(cmd, Some("run" | "serve")) {
+        crate::update_check::notice(&a);
+    }
     match cmd {
         // where the service is running, the chat goes through it (src/service.rs); else a process of its own as before
         Some("run") => std::process::exit(crate::service::attach(&a).unwrap_or_else(|| crate::cli::run(&a))),

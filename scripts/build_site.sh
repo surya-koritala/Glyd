@@ -1,6 +1,6 @@
 #!/bin/sh
-# The user guide, built: the models page from the code, then mdBook.
-#   scripts/build_site.sh OUT_DIR        (needs cargo and mdbook 0.4.x on the PATH)
+# The user guide, built: the models page from the code, then mdBook, then the fit calculator's planner and data (scripts/build_fitcalc.sh).
+#   scripts/build_site.sh OUT_DIR        (needs cargo and mdbook 0.4.x on the PATH; the calculator, the wasm32-unknown-unknown target)
 # The Pages workflow (.github/workflows/pages.yml) runs this for main and for each release tag.
 set -eu
 [ $# -eq 1 ] || { echo "usage: scripts/build_site.sh OUT_DIR" >&2; exit 2; }
@@ -10,3 +10,4 @@ cargo xtask gate-docs
 cargo xtask gen-models
 cargo xtask gen-reference
 mdbook build docs/guide -d "$out"
+scripts/build_fitcalc.sh "$out/fit"

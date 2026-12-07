@@ -148,6 +148,11 @@ pub const CUDA_DRIVER: &str = "nvcuda.dll";
 const CUBLAS: [&str; 2] = ["libcublas.so.13", "libcublas.so.12"];
 #[cfg(windows)]
 const CUBLAS: [&str; 2] = ["cublas64_13.dll", "cublas64_12.dll"];
+// (WebAssembly, the guide's calculator: it loads no library, `dl::open` refuses every one)
+#[cfg(all(not(any(unix, windows)), not(glyd_hip)))]
+pub const CUDA_DRIVER: &str = "libcuda";
+#[cfg(not(any(unix, windows)))]
+const CUBLAS: [&str; 1] = ["libcublas"];
 // (an AMD build: the library hipcc made of the same source, gpu/build_lib_hip.sh)
 #[cfg(all(unix, glyd_hip))]
 const GPU_LIB: [&str; 1] = ["libglyd_gpu_hip.so"];
@@ -207,6 +212,18 @@ mod dl {
     #[cfg(unix)]
     pub unsafe fn sym(handle: *mut c_void, name: &str) -> *mut c_void {
         dlsym(handle, name.as_ptr() as *const c_char)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub fn open(path: &str) -> Result<*mut c_void, String> {
+        Err(format!("{path}: this system loads no library"))
+    }
+
+    /// # Safety
+    /// Nothing: no library is open here.
+    #[cfg(not(any(unix, windows)))]
+    pub unsafe fn sym(_handle: *mut c_void, _name: &str) -> *mut c_void {
+        std::ptr::null_mut()
     }
 }
 
