@@ -21,13 +21,15 @@
 # 6 CPU machines at once, 4 of a pool. Only this repository's own runs are served: a fork's pull request is never given a machine (and its jobs never ask
 # for one: the workflows send them to GitHub's runners).
 #
-# The spend cap. The ledger (repository variable AWS_CI_LEDGER) counts every running machine of the account in the region, of any project, at its
-# on-demand price (spot costs less: the ledger errs high) plus 2 cents an hour for its disk and address, and the rest of the account's spend at the
-# hourly rate Cost Explorer last gave for it; Cost Explorer itself (asked every 6 hours: each request costs a cent) gives each past day, which it has in
-# full a day or so later. A day counts at the higher of the two. AWS_CI says what the workflows may use:
-#   on        the pools (each pool also needs its variable: LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER)
-#   capped    the month is within $20 of AWS_CAP_MONTH (600) or the day within $3 of AWS_CAP_DAY (25): new jobs go to GitHub's runners; jobs already
-#             queued for a pool still get a machine until one more hour of it would pass a cap
+# The spend caps (the owner's: $600 a month for ALL of the account's AWS use; of it $350 for CI, the machines tagged Project=glyd-ci, GPU runners included;
+# and $25 a day for CI). The ledger (repository variable AWS_CI_LEDGER) counts every running machine of the account in the region, by its Project tag, at
+# its on-demand price (spot costs less: the ledger errs high) plus 2 cents an hour for its disk and address, and the rest of the account's spend at the
+# hourly rate Cost Explorer last gave for it; Cost Explorer itself (asked every 6 hours: each request costs a cent) gives each past day of the whole
+# account, which it has in full a day or so later: a day of the whole account counts at the higher of the two. (CI's own share is the ledger's: Cost
+# Explorer does not split by tag.) AWS_CI says what the workflows may use:
+#   on        the pools (each pool also needs its variable: LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER; the PC's overflow CI_POOL_RUNNER)
+#   capped    within $20 of AWS_CAP_MONTH (600, the account), $15 of AWS_CAP_CI_MONTH (350, CI) or $3 of AWS_CAP_DAY (25, CI today): new jobs go to
+#             GitHub's runners (the PC's to the PC); jobs already queued for a pool still get a machine until one more hour of it would pass a cap
 #   fallback  no machine could be started (capacity, quota, an AWS error) for 10 minutes: GitHub's runners for 30 minutes, then the pools again
 # A job left queued for a pool that gets no machine (a cap reached, no capacity) is cancelled with its run and the run's failed jobs run again, on
 # GitHub's runners: CI does not stop for the cap.
@@ -36,6 +38,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=${GITHUB_REPOSITORY:-surya-koritala/Glyd}
 export AWS_DEFAULT_REGION=${AWS_REGION:-us-east-1}
 CAP_MONTH=${AWS_CAP_MONTH:-600}
+CAP_CI=${AWS_CAP_CI_MONTH:-350}
 CAP_DAY=${AWS_CAP_DAY:-25}
 MAX_CPU=6
 MAX_POOL=4
@@ -89,10 +92,10 @@ price() { # type os
 # Every machine of the account in the region that is not ended: id, type, windows or not, state, start, pool
 instances() {
   aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,shutting-down,stopped \
-    --query 'Reservations[].Instances[].{id:InstanceId,type:InstanceType,os:Platform,state:State.Name,launch:LaunchTime,pool:Tags[?Key==`Pool`]|[0].Value,runner:Tags[?Key==`Runner`]|[0].Value}' \
+    --query 'Reservations[].Instances[].{id:InstanceId,type:InstanceType,os:Platform,state:State.Name,launch:LaunchTime,pool:Tags[?Key==`Pool`]|[0].Value,runner:Tags[?Key==`Runner`]|[0].Value,project:Tags[?Key==`Project`]|[0].Value}' \
     --output json | jq --argjson p "$PRICES" '[.[] | .launch = (.launch | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601)
       | .os = (if .os == "windows" then "windows" else "linux" end)
-      | .rate = (($p[.type + (if .os == "windows" then "/windows" else "" end)] // 4) + 0.02)]'
+      | .rate = (($p[.type + (if .os == "windows" then "/windows" else "" end)] // 4) + 0.02) | .project = (.project // "none")]'
 }
 
 # Cost Explorer, every 6 hours: each day of the month (every charge but credits and refunds: what credits pay counts too, and the support plan's monthly
@@ -123,27 +126,40 @@ cost_explorer() { # ledger file -> ledger file
 ledger_update() { # ledger file, instances file -> ledger file
   jq --argjson now "$NOW" --slurpfile inst "$2" '
     def day(t): t | strftime("%Y-%m-%d");
-    def add(d; usd): .days[d] = ((.days[d] // 0) + usd);
-    def charge(a; b; r): if b <= a then . else ((a - (a % 86400)) + 86400) as $next
-      | if b <= $next then add(day(a); (b - a) / 3600 * r) else add(day(a); ($next - a) / 3600 * r) | charge($next; b; r) end end;
+    def add(d; tag; usd): .days[d] = ((.days[d] // 0) + usd) | .tags[d][tag] = ((.tags[d][tag] // 0) + usd);
+    def charge(a; b; r; tag): if b <= a then . else ((a - (a % 86400)) + 86400) as $next
+      | if b <= $next then add(day(a); tag; (b - a) / 3600 * r) else add(day(a); tag; ($next - a) / 3600 * r) | charge($next; b; r; tag) end end;
     (.tick // $now) as $last
     | ([$inst[0][] | select(.state == "pending" or .state == "running")]) as $up
-    | reduce $up[] as $i (.; charge([$i.launch, $last] | max; $now; $i.rate))
-    | reduce ((.seen // {}) | to_entries[] | select(.key as $k | [$up[].id] | index($k) | not)) as $g (.; charge($last; $now; $g.value))
-    | charge($last; $now; (.ce.other_h // 0.05))
-    | .seen = ($up | map({(.id): .rate}) | add // {})
+    | reduce $up[] as $i (.; charge([$i.launch, $last] | max; $now; $i.rate; $i.project))
+    | reduce ((.seen // {}) | to_entries[] | select(.key as $k | [$up[].id] | index($k) | not)) as $g
+        (.; charge($last; $now; ($g.value.rate // $g.value); ($g.value.project // "none")))
+    | charge($last; $now; (.ce.other_h // 0.05); "other")
+    | .seen = ($up | map({(.id): {rate, project}}) | add // {})
     | .tick = $now
-    | .days = (.days // {} | with_entries(select(.key >= ($now - 40 * 86400 | strftime("%Y-%m-%d")))))' "$1" > "$1.new" && mv "$1.new" "$1"
+    | ($now - 40 * 86400 | strftime("%Y-%m-%d")) as $old
+    | .days = (.days // {} | with_entries(select(.key >= $old)))
+    | .tags = (.tags // {} | with_entries(select(.key >= $old)))' "$1" > "$1.new" && mv "$1.new" "$1"
 }
 
-# Month and day so far: each day the higher of Cost Explorer and the ledger
-spend() { # ledger file -> "month day"
+# So far: "<account this month> <CI this month> <CI today>". The account: each day the higher of Cost Explorer and the ledger; CI: the ledger's glyd-ci.
+spend() { # ledger file
   jq -r --argjson now "$NOW" '
     ($now | strftime("%Y-%m")) as $m | ($now | strftime("%Y-%m-%d")) as $d
-    | (.days // {}) as $l | (.ce.days // {}) as $c
-    | [([$l + $c | keys[] | select(startswith($m)) | [$l[.] // 0, $c[.] // 0] | max] | add // 0), ([$l[$d] // 0, $c[$d] // 0] | max)]
-    | map(. * 100 | round / 100) | "\(.[0]) \(.[1])"' "$1"
+    | (.days // {}) as $l | (.ce.days // {}) as $c | (.tags // {}) as $t
+    | [([$l + $c | keys[] | select(startswith($m)) | [$l[.] // 0, $c[.] // 0] | max] | add // 0),
+       ([$t | to_entries[] | select(.key | startswith($m)) | .value["glyd-ci"] // 0] | add // 0),
+       ($t[$d]["glyd-ci"] // 0)]
+    | map(. * 100 | round / 100) | "\(.[0]) \(.[1]) \(.[2])"' "$1"
 }
+# Exit 0 when the spend ($1: spend's line) is within $2 dollars (a margin, or an hour of a machine) of no cap
+within() {
+  local a ci cid
+  read -r a ci cid <<< "$1"
+  jq -ne --argjson a "$a" --argjson ci "$ci" --argjson d "$cid" --argjson x "$2" --argjson ca "$CAP_MONTH" --argjson cc "$CAP_CI" --argjson cd "$CAP_DAY" \
+    '$a + $x <= $ca and $ci + $x <= $cc and $d + $x <= $cd' > /dev/null
+}
+caps_text() { local a ci cid; read -r a ci cid <<< "$1"; echo "\$$a this month of \$$CAP_MONTH (all), CI \$$ci of \$$CAP_CI, CI today \$$cid of \$$CAP_DAY"; }
 
 # Jobs queued for a pool, in the runs in progress of the workflows that have pool jobs and of this repository's own code (never a fork's pull request:
 # a second guard beside the workflows' own): run id, pool label, seconds queued
@@ -156,9 +172,13 @@ own_runs() { # runs JSON on stdin -> the ids of the watched workflows' runs of t
 }
 queued_jobs() {
   local s run
+  # (GitHub answers 502 now and then: three tries, and a pass that still cannot list the runs starts and cancels nothing)
   for s in queued in_progress; do
-    gh api "repos/$REPO/actions/runs?status=$s&per_page=100"
-  done | own_runs | sort -u > "$work/runs"
+    gh api "repos/$REPO/actions/runs?status=$s&per_page=100" > "$work/runs-$s.json" 2> /dev/null \
+      || { sleep 5; gh api "repos/$REPO/actions/runs?status=$s&per_page=100" > "$work/runs-$s.json" 2> /dev/null; } \
+      || { sleep 15; gh api "repos/$REPO/actions/runs?status=$s&per_page=100" > "$work/runs-$s.json"; } || return 1
+  done
+  cat "$work/runs-queued.json" "$work/runs-in_progress.json" | own_runs | sort -u > "$work/runs"
   # (eight runs at a time)
   echo '.jobs[] | select(.status == "queued") | .run_id as $r | (.created_at | fromdateiso8601) as $c
     | .labels[] | select(startswith("aws-") or . == "ci-cpu") | "\($r) \(.) \($now - $c)"' > "$work/queued.jq"
@@ -204,6 +224,10 @@ launch() { # pool -> instance id on stdout; 1 when no subnet would take it
           --user-data "file://$ud" --query 'Instances[0].InstanceId' --output text 2> "$work/run.err"); then
         say "$pool: started $id ($type, $market, $subnet) for runner $name"
         echo "$name" >> "$work/launched"
+        # (a by-hand run with AWS_LEDGER_TSV set also adds the machine to that file: id, type, tag, start, stop, price, cost; tab-separated)
+        if [ -n "${AWS_LEDGER_TSV:-}" ]; then
+          printf '%s\t%s\t%s\t%s\t\t%s\t\n' "$id" "$type" "glyd-ci/$pool" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(price "$type" "$os")" >> "$AWS_LEDGER_TSV"
+        fi
         rm -f "$ud"; echo "$id"; return 0
       fi
       say "$pool: $market in $subnet: $(grep -o 'An error occurred.*' "$work/run.err" | cut -c1-160)"
@@ -217,7 +241,7 @@ launch() { # pool -> instance id on stdout; 1 when no subnet would take it
 }
 
 tick() {
-  local L="$work/ledger.json" I="$work/inst.json" month day state why
+  local L="$work/ledger.json" I="$work/inst.json" sp a ci cid state why
   if [ ! -s "$L" ]; then
     gha variable get AWS_CI_LEDGER -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
     jq -e 'type == "object"' "$L" > /dev/null 2>&1 || echo '{}' > "$L"
@@ -234,18 +258,20 @@ tick() {
   fi
   cost_explorer "$L"
   ledger_update "$L" "$I"
-  read -r month day <<< "$(spend "$L")"
+  sp=$(spend "$L")
 
-  # the state the workflows read
+  # the state the workflows read (the margins: $20 of the account's month, $15 of CI's, $3 of CI's day)
   state=on; why=""
-  if jq -ne --argjson m "$month" --argjson d "$day" --argjson cm "$CAP_MONTH" --argjson cd "$CAP_DAY" '$m >= $cm - 20 or $d >= $cd - 3' > /dev/null; then
-    state=capped; why="spend: \$$month this month, \$$day today (caps \$$CAP_MONTH, \$$CAP_DAY)"
+  read -r a ci cid <<< "$sp"
+  if ! jq -ne --argjson a "$a" --argjson ci "$ci" --argjson d "$cid" --argjson ca "$CAP_MONTH" --argjson cc "$CAP_CI" --argjson cd "$CAP_DAY" \
+      '$a < $ca - 20 and $ci < $cc - 15 and $d < $cd - 3' > /dev/null; then
+    state=capped; why="spend: $(caps_text "$sp")"
   elif [ "$(jq -r '.state // ""' "$L")" = fallback ] && [ $((NOW - $(jq -r '.since // 0' "$L"))) -lt 1800 ]; then
     state=fallback; why=$(jq -r '.why // ""' "$L")
   fi
 
   # demand and supply
-  queued_jobs
+  if ! queued_jobs; then say "GitHub did not list the runs: nothing started or cancelled this pass"; : > "$work/queued"; echo 1 > "$work/active"; fi
   gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.name) \(.status) \(.busy)"' > "$work/runners" || : > "$work/runners"
   local pool type rate q idle booting alive total need n name fails=""
   total=$(jq '[.[] | select(.pool != null and (.state == "pending" or .state == "running"))] | length' "$I")
@@ -262,8 +288,8 @@ tick() {
     type=$(pool_type "$pool"); rate=$(price "$type" "$(pool_os "$pool")")
     say "$pool: $q queued, $idle idle, $booting starting, $alive up ($type, \$$rate/h)"
     [ "$need" -gt 0 ] || continue
-    if jq -ne --argjson m "$month" --argjson d "$day" --argjson r "$rate" --argjson cm "$CAP_MONTH" --argjson cd "$CAP_DAY" '$m + $r > $cm or $d + $r > $cd' > /dev/null; then
-      say "$pool: cap: another hour would pass it (\$$month this month, \$$day today); nothing started"
+    if ! within "$sp" "$rate"; then
+      say "$pool: cap: another hour would pass it ($(caps_text "$sp")); nothing started"
       fails="$fails $pool"; continue
     fi
     n=$need
@@ -325,13 +351,13 @@ tick() {
     fi
   done < "$work/old"
 
-  jq --arg s "$state" --arg why "$why" --argjson m "$month" --argjson d "$day" '.state = $s | .why = $why | .month = $m | .day = $d
+  jq --arg s "$state" --arg why "$why" --argjson a "$a" --argjson ci "$ci" --argjson d "$cid" '.state = $s | .why = $why | .month = $a | .ci_month = $ci | .ci_day = $d
     | if $s != "fallback" then del(.since) else . end' "$L" > "$L.new" && mv "$L.new" "$L"
   if [ "$CUR" != "$state" ]; then
     setvar AWS_CI "$state"; say "AWS_CI: ${CUR:-unset} -> $state${why:+ ($why)}"; CUR=$state; WROTE=0
   fi
   if [ "${FINAL:-1}" = 1 ] || [ $((NOW - WROTE)) -ge 300 ]; then setvar AWS_CI_LEDGER "$(jq -c . "$L")"; WROTE=$NOW; fi
-  say "spend: \$$month this month, \$$day today (caps \$$CAP_MONTH, \$$CAP_DAY); AWS_CI=$state; $(cat "$work/active") runs active"
+  say "spend: $(caps_text "$sp"); AWS_CI=$state; $(cat "$work/active") runs active"
 }
 
 case "${1:-tick}" in
@@ -352,10 +378,8 @@ case "${1:-tick}" in
     L="$work/ledger.json"
     gha variable get AWS_CI_LEDGER -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
     rate=$(price "$(pool_type "$pool")" "$(pool_os "$pool")")
-    read -r month day <<< "$(spend "$L")"
-    if jq -ne --argjson m "$month" --argjson d "$day" --argjson r "$rate" --argjson cm "$CAP_MONTH" --argjson cd "$CAP_DAY" '$m + $r > $cm or $d + $r > $cd' > /dev/null; then
-      say "refused: another hour of $pool (\$$rate) would pass a cap (\$$month this month of \$$CAP_MONTH, \$$day today of \$$CAP_DAY)"; exit 3
-    fi
+    sp=$(spend "$L")
+    if ! within "$sp" "$rate"; then say "refused: another hour of $pool (\$$rate) would pass a cap ($(caps_text "$sp"))"; exit 3; fi
     launch "$pool" ;;
   selftest)
     # (no AWS, no GitHub: the fork filter and the cap, on made-up runs and ledgers; ci.yml's workflow-lint job runs it)
@@ -368,17 +392,18 @@ case "${1:-tick}" in
       {id: 5, path: ".github/workflows/gpu.yml", event: "push", head_repository: {full_name: "owner/repo", fork: false}}]}' | own_runs | tr '\n' ' ')
     [ "$got" = "1 3 " ] || { say "selftest: the run filter kept '$got', not '1 3 '"; exit 1; }
     d=$(jq -nr --argjson t "$NOW" '$t | strftime("%Y-%m-%d")')
-    echo "{\"days\":{\"$d\":$((CAP_DAY - 1)).8},\"ce\":{\"days\":{\"$d\":3}}}" > "$work/l.json"
-    read -r month day <<< "$(spend "$work/l.json")"
-    [ "$day" = "$((CAP_DAY - 1)).8" ] || { say "selftest: day $day"; exit 1; }
-    if ! jq -ne --argjson m "$month" --argjson d "$day" --argjson r "$(price c7i.2xlarge linux)" --argjson cm "$CAP_MONTH" --argjson cd "$CAP_DAY" '$m + $r > $cm or $d + $r > $cd' > /dev/null; then
-      say "selftest: a ledger \$0.20 under the day's cap did not refuse a launch"; exit 1
-    fi
-    say "selftest: a fork's pull request is not served; a launch \$0.20 under the day's cap is refused" ;;
+    # (CI $0.20 under its day's cap: refused; the account's month at $580 with CI well under its caps: refused too)
+    echo "{\"days\":{\"$d\":30},\"tags\":{\"$d\":{\"glyd-ci\":$((CAP_DAY - 1)).8,\"glyd-dev\":5}},\"ce\":{\"days\":{\"$d\":3}}}" > "$work/l.json"
+    sp=$(spend "$work/l.json")
+    [ "$sp" = "30 $((CAP_DAY - 1)).8 $((CAP_DAY - 1)).8" ] || { say "selftest: spend '$sp'"; exit 1; }
+    if within "$sp" "$(price c7i.2xlarge linux)"; then say "selftest: CI \$0.20 under its day's cap did not refuse a launch"; exit 1; fi
+    echo "{\"days\":{\"$d\":10},\"tags\":{\"$d\":{\"glyd-ci\":1}},\"ce\":{\"days\":{\"$d\":$((CAP_MONTH - 20))}}}" > "$work/l.json"
+    if within "$(spend "$work/l.json")" 25; then say "selftest: the account \$20 under its month's cap did not refuse"; exit 1; fi
+    say "selftest: a fork's pull request is not served; a launch is refused \$0.20 under CI's day cap and near the account's month cap" ;;
   status)
     L="$work/ledger.json"
     gha variable get AWS_CI_LEDGER -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
-    echo "AWS_CI=$(gha variable get AWS_CI -R "$REPO" 2> /dev/null || echo unset)  spend (month day): $(spend "$L")  caps: $CAP_MONTH $CAP_DAY"
+    echo "AWS_CI=$(gha variable get AWS_CI -R "$REPO" 2> /dev/null || echo unset)  spend: $(caps_text "$(spend "$L")")"
     jq -r '"ledger: last pass \(.tick // 0 | todate), state \(.state // "-") \(.why // "")"' "$L"
     aws ec2 describe-instances --filters Name=tag:Project,Values=glyd-ci Name=instance-state-name,Values=pending,running,stopping,shutting-down \
       --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,LaunchTime,Tags[?Key==`Pool`]|[0].Value,Tags[?Key==`Market`]|[0].Value]' --output text

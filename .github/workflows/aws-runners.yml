@@ -4,9 +4,9 @@ name: AWS runners
 # aws-windows-x64) and ends itself when idle; the spend of the whole AWS account is counted, and near the cap AWS_CI turns to `capped`, which sends new jobs to
 # GitHub's runners. Every 5 minutes, when a CI, Tree or DCO run is requested, and by hand; a pass a minute while runs are in progress, for up to 9 minutes.
 # Off until the repository variable AWS_SCALER is `on`. Configuration (repository variables): AWS_ROLE_ARN (assumed through GitHub's OIDC, from main only),
-# AWS_REGION, AWS_SUBNET_IDS, AWS_SG_ID, AWS_LINUX_X64_AMI, AWS_LINUX_ARM64_AMI, AWS_WINDOWS_AMI, AWS_CAP_MONTH (600), AWS_CAP_DAY (25), SCALER_RUNNER (a
-# label list; GitHub's ubuntu-latest when unset); secret GH_RUNNER_TOKEN (Administration and Variables, read and write, on this repository: it registers
-# and removes the runners and writes AWS_CI and AWS_CI_LEDGER).
+# AWS_REGION, AWS_SUBNET_IDS, AWS_SG_ID, AWS_LINUX_X64_AMI, AWS_LINUX_ARM64_AMI, AWS_WINDOWS_AMI, AWS_CAP_MONTH (600, the account), AWS_CAP_CI_MONTH (350, CI's
+# share), AWS_CAP_DAY (25, CI's day), SCALER_RUNNER (a label list; GitHub's ubuntu-latest when unset); secret GH_RUNNER_TOKEN (Administration and
+# Variables, read and write, on this repository: it registers and removes the runners and writes AWS_CI and AWS_CI_LEDGER).
 on:
   schedule:
     - cron: '*/5 * * * *'
@@ -57,6 +57,7 @@ jobs:
           AWS_LINUX_ARM64_AMI: ${{ vars.AWS_LINUX_ARM64_AMI }}
           AWS_WINDOWS_AMI: ${{ vars.AWS_WINDOWS_AMI }}
           AWS_CAP_MONTH: ${{ vars.AWS_CAP_MONTH }}
+          AWS_CAP_CI_MONTH: ${{ vars.AWS_CAP_CI_MONTH }}
           AWS_CAP_DAY: ${{ vars.AWS_CAP_DAY }}
           DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
         run: bash .github/scripts/aws/runners.sh loop 540

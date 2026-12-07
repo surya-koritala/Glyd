@@ -14,9 +14,11 @@ job, or 6 hours after it starts; spot first, on-demand where there is no spot. P
 `aws-windows-x64` (Windows Server 2022 with Visual Studio's C++ build tools, Git, LLVM and rustup). A job goes to a pool when the pool's repository
 variable names it (`LINUX_X64_RUNNER`, `LINUX_ARM64_RUNNER`, `WINDOWS_RUNNER`, a label list such as `["self-hosted","aws-linux-x64"]`), `AWS_CI` is `on`
 and the run is not a fork's pull request; otherwise it runs on GitHub's runner as before. Deleting a pool's variable sends its jobs back to GitHub's
-runners at the next run. The scaler counts what the AWS account spends (`AWS_CI_LEDGER`) and sets `AWS_CI` to `capped` near the monthly and daily caps
-(`AWS_CAP_MONTH`, `AWS_CAP_DAY`): new jobs then go to GitHub's runners, and a job already waiting for a pool that will get no machine is cancelled and run
-again there. A spot machine taken back by AWS fails the job it was running: run that job again.
+runners at the next run. The scaler counts what the AWS account spends (`AWS_CI_LEDGER`) and sets `AWS_CI` to `capped` near the caps (`AWS_CAP_MONTH` for the whole
+account, `AWS_CAP_CI_MONTH` and `AWS_CAP_DAY` for CI's machines): new jobs then go to GitHub's runners, and a job already waiting for a pool that will get no machine is cancelled and run
+again there. Where `CI_POOL_RUNNER` names the label the PC's CPU runners and the AWS x86_64 runners share (`["self-hosted","ci-cpu"]`), the PC's jobs go to
+whichever is free, and an AWS machine is started for one only after it has waited 2 minutes. A spot machine taken back by AWS fails the job it was
+running: run that job again.
 
 ## Merging
 
