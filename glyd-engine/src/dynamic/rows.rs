@@ -2606,7 +2606,7 @@ impl Dyn {
     /// The head's first `n` rows (each one's logits, token and largest logit: `logits_pass`'s) moved to rows `at` .. `at` + n, `at` at least n (a pass of fewer rows run before
     /// the rows below it: `decode_rows`). Every sum, candidate and log-probability of a row is then of its own (a row's largest left behind gave rows past the first another
     /// row's largest: their served log-probabilities were not their own).
-    fn move_head_rows(&self, at: usize, n: usize) -> Result<()> {
+    pub(super) fn move_head_rows(&self, at: usize, n: usize) -> Result<()> {
         let w = self.big.d.vocab * 2;
         // SAFETY: the head's logits, tokens and largest hold head_room rows, at + n of them at most (the step's rows); the rows moved do not reach their place.
         unsafe {

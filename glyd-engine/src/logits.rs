@@ -9313,7 +9313,9 @@ fn planned_for(case: &str, level: &str, users: usize) -> Result<(crate::plan::Lo
 /// tables read by rows on the GPU (src/dynamic/tables.rs `force`), the other with them where its description holds them (on the host: refused where none
 /// is), on one GPU unless `--split` cuts it: the rows copied up are the GPU's rows. `--decoded` (a case whose tables are at 4 bits: `CASE+q4`, `qwen4x-rel`):
 /// the one-GPU run on the same model with those tables as the bf16 rows they decode to (`tables_decoded`), on one GPU unless `--split` cuts the other: the
-/// rows decoded as they are gathered are the bf16 table's.
+/// rows decoded as they are gathered are the bf16 table's. The long prompt's chunks are queued through the stages (`Split::pass`, #197): a cut run holds more
+/// than one job in flight at once, unless a development build's GLYD_SPLIT_QUEUE=0 holds them one at a time. `--users N` (#614): N prompts of 5 to 208 tokens
+/// at once through the scheduler on the stages, each sequence's rows its own jobs, each greedy reply the one-GPU run's reply alone, token for token.
 pub fn split_check(a: &crate::args::Args) -> Result<()> {
     let case = a.need(1, "CASE")?;
     let level = a.flag("level").unwrap_or("penguin");
@@ -9418,6 +9420,36 @@ pub fn split_check(a: &crate::args::Args) -> Result<()> {
         }
         if lp_differ > 0 || lps == 0 {
             return err(format!("{case}: {lp_differ} of {lps} served tokens' log-probabilities differ between one GPU and the stages"));
+        }
+        // (the stages' queue: the long prompt's chunks in flight at once, more than one, where there are stages and the queue is not held to one)
+        let flight = crate::dynamic::split::IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed);
+        let held = crate::tune!("GLYD_SPLIT_QUEUE").as_deref() == Some("0");
+        println!("{case}: up to {flight} jobs in flight at once through the stages{}", if held { " (GLYD_SPLIT_QUEUE=0: one at a time)" } else { "" });
+        if !cuts.is_empty() && !held && flight < 2 {
+            return err(format!("{case}: the long prompt's chunks went through the stages one at a time (up to {flight} in flight)"));
+        }
+        let users: usize = a.num("users", 1usize)?;
+        if users > 1 {
+            let prompts: Vec<Vec<u32>> =
+                (0..users).map(|k| (0..5 + 29 * (k % 8)).map(|i| 3 + ((i * 7919 + k * 104_729) % (vocab.max(4) - 3)) as u32).collect()).collect();
+            let alone: Vec<Vec<u32>> = {
+                let mut e = split_open(case, mode, &dir, &o, &[], &devices[..1])?;
+                prompts.iter().map(|p| crate::dynamic::split::served(&mut e, p, tokens, None).map(|x| x.0)).collect::<Result<_>>()?
+            };
+            let mut e = split_open(case, mode, &dir, &o, &cuts, &devices)?;
+            let (held, together) = crate::dynamic::split::served_many(&mut e, &prompts, tokens, users)?;
+            let same = alone.iter().zip(&together).filter(|(x, y)| x == y).count();
+            println!(
+                "{} {case}: {users} prompts at once through the scheduler on the stages ({held} sequences held at once): {same} of {users} replies the one-GPU reply alone, token for token",
+                if same == users && held == users { "PASS" } else { "FAIL" }
+            );
+            if held != users {
+                return err(format!("{case}: the stages held {held} sequences, where {users} were asked for"));
+            }
+            if same < users {
+                let first = (0..users).find(|&i| alone[i] != together[i]).unwrap_or(0);
+                return err(format!("{case}: {} of {users} replies differ; prompt {first}: alone {:?}, at once {:?}", users - same, alone[first], together[first]));
+            }
         }
         Ok(())
     })();
