@@ -8478,7 +8478,7 @@ mod tests {
     /// 55.7 GB of bf16; the release's files hold 59.6 GB, its vision tower among them, which the description leaves): penguin 38.5 GB, kestrel 24.4, linnet
     /// 21.1, wren 17.8, its 52 layers on the dense engine, no experts, a ring a layer (its 13 layers over the whole context a token's 13,312 bytes, its 39
     /// windowed ones a sequence's). `fit` plans it where a level's weights have room: on an A100 of 80 GB lossless, on an RTX 4090 at linnet; an RTX 4080 SUPER
-    /// holds no level (wren takes about 18.8 GiB at 4,096 tokens).
+    /// holds no level whole (wren takes about 18.8 GiB at 4,096 tokens), and runs it at wren with its last layers' matrices in the computer's memory (#636).
     #[test]
     fn muse_glimmer_is_sized_and_planned_from_its_release() {
         use crate::weights::Layout;
@@ -8499,7 +8499,7 @@ mod tests {
             .collect();
         assert_eq!((released, sizes), (59_553_253_376, vec![38_526_346_912, 24_416_284_052, 21_111_819_668, 17_807_355_284]));
         let dir = model_dir("described", name, &text);
-        for (machine, want) in [("a100-80g", Some("penguin")), ("rtx4090", Some("linnet")), ("rtx4080s", None)] {
+        for (machine, want) in [("a100-80g", Some("penguin")), ("rtx4090", Some("linnet")), ("rtx4080s", Some("wren"))] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
             let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
@@ -8507,7 +8507,9 @@ mod tests {
         }
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().plan;
         let wren = plan.options.iter().find(|o| o.level == "wren").unwrap();
-        assert!(wren.why.as_deref().is_some_and(|w| w.contains("takes about 18.8 GiB of GPU memory")), "{wren:?}");
+        assert!(wren.why.is_none() && matches!(wren.placement, Some(Placement::DenseInRam { .. })), "{wren:?}");
+        let lp = wren.load.as_ref().unwrap();
+        assert!(lp.weights == 17_807_355_284 && lp.weights_on_gpu() < lp.weights && lp.gpu_total() <= lp.free, "{lp:?}");
     }
 
     /// Flint as released (#549), by its recorded header: a family of the described layers, sized from its description at each level (its 79.6 GB of bf16,
