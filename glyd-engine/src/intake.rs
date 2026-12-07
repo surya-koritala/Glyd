@@ -10,7 +10,10 @@
 //!   - where it does not: the builder's refusal, every config key it names as not understood, and, for a model type with no builder, every key of the text
 //!     config that says something of the model's shape and every group of tensors with its type and shape: what a builder is written from;
 //!   - signs of the layer kinds it needs (`SIGNS`: words in its config keys and tensor names), each with whether the engine has the kind. A sign is a name's
-//!     word, not a reading of the release's code: it says where to look.
+//!     word, not a reading of the release's code: it says where to look;
+//!   - for a model type no builder takes, what its files said read by structure (`runtime::generic`): recognised, with what the reading took that no
+//!     file says, or every thing that kept it from being recognised. Its second line says which (`Verdict:`): recognised by its own builder,
+//!     recognised generically, or refused, the words the daily check of new releases reads.
 //!
 //!   - where it describes, how much it reads (the tensors its description reads of the checkpoint's, by its names' convention, and the parts it leaves by
 //!     name) and the row of the support table that runs it, with each level `glyd fit` tries and the verdict `fit` and `run` give there, by their own
@@ -121,12 +124,45 @@ pub struct Report {
     /// Described models: the row of the support table that runs it and each level `fit` tries with the refusal `fit` and `run` give it there (None: it runs
     /// where a machine holds it), or the refusal of a model no row runs (`plan::release_levels`).
     pub runs: Option<std::result::Result<(String, Vec<(String, Option<String>)>), String>>,
+    /// A model type no builder takes, read from its files by structure (`runtime::generic`): recognised, with what the reading took that no file says; or
+    /// each thing that kept it from being recognised.
+    pub generic: Option<std::result::Result<Vec<String>, Vec<String>>>,
+}
+
+/// How a release is taken in, in one word a line of `render` and the daily check of new releases read (`Report::verdict`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// A description builder of its own family takes it.
+    Builder,
+    /// No builder takes it; its files are recognised (`runtime::generic`).
+    Recognised,
+    /// It does not describe: the reasons are the report's.
+    Refused,
+}
+
+impl Verdict {
+    pub fn word(self) -> &'static str {
+        match self {
+            Verdict::Builder => "recognised by its own builder",
+            Verdict::Recognised => "recognised generically",
+            Verdict::Refused => "refused",
+        }
+    }
 }
 
 impl Report {
     /// The model describes and its checkpoint is read whole but the parts its description leaves.
     pub fn ok(&self) -> bool {
         self.refusal.is_none() && self.not_read.is_empty() && self.missing.is_empty()
+    }
+
+    /// How it is taken in: by its own builder, from its files, or not.
+    pub fn verdict(&self) -> Verdict {
+        match (&self.refusal, &self.generic) {
+            (Some(_), _) => Verdict::Refused,
+            (None, Some(Ok(_))) => Verdict::Recognised,
+            (None, _) => Verdict::Builder,
+        }
     }
 
     /// The levels it runs at wherever a machine holds it, as `fit` and `run` say (described models).
@@ -221,7 +257,8 @@ fn signs_of(cfg: &serde_json::Value, groups: &[Group]) -> Vec<(String, String, S
 /// given, which their refusals say) against the engine's description builders, and at each level against the planner.
 pub fn inspect(name: &str, config: &str, table: &Table) -> Result<Report> {
     let cfg: serde_json::Value = serde_json::from_str(config).map_err(|e| Error(format!("config.json: {e}")))?;
-    let c = ModelConfig::from_value(&cfg)?;
+    // (a model type no builder takes: read from its files by structure, `runtime::generic`)
+    let c = ModelConfig::from_value(&cfg)?.with_files(&crate::runtime::generic::of_table(table));
     let have: BTreeSet<String> = table.rows.iter().map(|r| r.name.clone()).collect();
     let groups = table.compact();
     let mut r = Report {
@@ -231,9 +268,13 @@ pub fn inspect(name: &str, config: &str, table: &Table) -> Result<Report> {
         tensors: table.rows.len(),
         bytes: table.total_bytes(),
         signs: signs_of(&cfg, &groups),
+        generic: c.files.as_deref().map(|f| match f {
+            crate::runtime::generic::FromFiles::Recognised(r) => Ok(r.taken.clone()),
+            crate::runtime::generic::FromFiles::Refused(no) => Err(no.clone()),
+        }),
         ..Report::default()
     };
-    match describe::describe_held(&cfg, &have) {
+    match describe::describe_config_in(&c, Some(&have)) {
         Ok(d) => {
             let names = d.names();
             let left = |n: &str| d.unread.iter().any(|p| p.strip_prefix('*').map_or(n.starts_with(p.as_str()), |sfx| n.ends_with(sfx)));
@@ -295,6 +336,13 @@ pub fn render(name: &str, r: &Report) -> String {
         s.push_str(&format!(", {}", r.arch));
     }
     s.push_str(&format!("; {} tensors, {}\n", r.tensors, gib(r.bytes)));
+    s.push_str(&format!("Verdict: {}\n", r.verdict().word()));
+    if let Some(Ok(taken)) = &r.generic {
+        s.push_str(&format!("No builder takes this model type: {}. Taken as every reader of the class takes it:\n", crate::runtime::generic::LABEL));
+        for t in taken {
+            s.push_str(&format!("  {t}\n"));
+        }
+    }
     match &r.refusal {
         None => {
             let kinds: Vec<String> = r.kinds.iter().map(|(k, n)| format!("{n} {k}")).collect();
@@ -345,6 +393,12 @@ pub fn render(name: &str, r: &Report) -> String {
         }
         Some(why) => {
             s.push_str(&format!("Does not describe: {why}\n"));
+            if let Some(Err(no)) = &r.generic {
+                s.push_str(&format!("Not recognised from its files either ({}):\n", no.len()));
+                for l in no {
+                    s.push_str(&format!("  {l}\n"));
+                }
+            }
             if r.no_builder {
                 s.push_str(&format!(
                     "No builder takes this model type: a new family. Its text config's keys that say something of its shape ({}):\n",
@@ -654,6 +708,31 @@ mod tests {
             "{page}"
         );
         assert!(page.contains("    16 x  model.layers.{L}.mlp.experts.{E}.up.weight  BF16 [128, 64]"), "{page}");
+    }
+
+    /// A release no builder takes whose files are of the class the generic reading takes is recognised from them (`runtime::generic`): Mellum 2.1's recorded
+    /// header with its config's type names taken out describes, every tensor read, says so in the words it carries everywhere, says what it took that no
+    /// file says, and runs in the row of the described layers. Granite 4.2's, its type's names taken out too, is refused by the keys only its builder
+    /// reads (its multipliers), every one named; with its names it is its builder's.
+    #[test]
+    fn a_release_no_builder_takes_is_recognised_from_its_files_or_refused_by_what() {
+        let nameless = |config: &str| crate::runtime::generic::nameless(&serde_json::from_str(config).unwrap()).to_string();
+        let (config, table, repo) = recorded("Mellum2.1-12B-A2.5B-Instruct.json");
+        let r = inspect(&repo, &nameless(&config), &table).unwrap();
+        assert_eq!(r.verdict(), Verdict::Recognised, "{:?}", r.refusal);
+        assert!(r.ok() && r.read == table.rows.len(), "{:?} {:?}", r.not_read, r.missing);
+        assert!(matches!(&r.runs, Some(Ok((row, _))) if row == "described layers"), "{:?}", r.runs);
+        let page = render(&repo, &r);
+        assert!(page.contains("Verdict: recognised generically\n") && page.contains(crate::runtime::generic::LABEL) && page.contains("rotate_half"), "{page}");
+        let (config, table, repo) = recorded("granite-4.2-3b.json");
+        let r = inspect(&repo, &nameless(&config), &table).unwrap();
+        assert_eq!(r.verdict(), Verdict::Refused);
+        let page = render(&repo, &r);
+        assert!(page.contains("Verdict: refused\n") && page.contains("Not recognised from its files either"), "{page}");
+        assert!(page.contains("config keys attention_multiplier, embedding_multiplier, logits_scaling, residual_multiplier are not understood"), "{page}");
+        let r = inspect(&repo, &config, &table).unwrap();
+        assert_eq!((r.verdict(), r.generic.is_none()), (Verdict::Builder, true));
+        assert!(render(&repo, &r).contains("Verdict: recognised by its own builder\n"));
     }
 
     /// A sign is whole words of a name: the names that misled the first run on released configs do not match.

@@ -3471,8 +3471,10 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let margin_for = MarginFor::machine(&machine, a)?;
     let margin = host_margin();
     let name = crate::cli::short_name(model);
-    // (config.json parsed once, every plan below sized from that one parse)
-    let config = crate::support::parsed(&crate::cli::config_text(model)?, &name)?;
+    // (config.json parsed once, every plan below sized from that one parse; with its files' tensors where no builder takes it, `runtime::generic`)
+    let text = crate::cli::config_text(model)?;
+    let config = crate::support::parsed(&text, &name)?;
+    let config = crate::cli::with_files_found(&text, std::sync::Arc::new(config), model).as_ref().clone();
     // the family as run treats it: a level it does not run at is refused in run's words
     let fam = match level {
         Some(l) => crate::support::check_in(&config, model, &name, l)?,
@@ -3497,6 +3499,10 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let positions = crate::tune!("GLYD_FIT_POSITIONS").and_then(|v| v.parse().ok()).unwrap_or(0);
     let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions };
     let mut p = plan(&sh, &machine, ask);
+    // (a model no builder takes, recognised from its files: said first among the notes)
+    if config.recognised() {
+        p.notes.insert(0, format!("{name}: {}", crate::runtime::generic::LABEL));
+    }
     if let Some(most) = whole {
         // (why not further: its readers norm its indexer's keys at two epsilons past there)
         p.notes.push(format!(

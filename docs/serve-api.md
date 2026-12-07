@@ -474,7 +474,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 17 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`; 17: `tool_calls.result_marks` and `tool_calls.list_marks`). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 18 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`; 17: `tool_calls.result_marks` and `tool_calls.list_marks`; 18: `model.recognised_from_files` and `model.note`). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -486,6 +486,10 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the driver's, page-locked whatever the mode),
   `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
   raise the limit).
+- `model.recognised_from_files` (version 18): true for a model no description builder takes whose files were recognised by their structure (a pre-norm
+  decoder of the layer kinds the engine has, read from its config.json and its safetensors' headers); `model.note` then says so in words: recognised from its
+  files, this family has no entry in Glyd and has not been checked against a reference. Its `level.lossless` is false at every level: its weights are the
+  release's, and nothing more is claimed of what is computed with them. Both are false and null for every other model.
 - `system_fingerprint` (not in the record above, added after it) is the one every reply carries (The fingerprint, below).
 - `instance_id` (added after the record): a random UUID (version 4) made once a process, the same in every answer until the process ends (SGLang's server info
   has one): a client or a router that sees another knows the server started again rather than that it reconnected to the same one.

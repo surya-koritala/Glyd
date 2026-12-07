@@ -4237,7 +4237,9 @@ pub const API: &str = "glyd-serve/1";
 /// 16: the stored form of the quantized safetensors checkpoint the model was read from (`model.checkpoint_quantized`: AWQ, GPTQ, ModelOpt NVFP4
 /// or compressed-tensors' packed integers; null for another model), whose level is then not lossless either.
 /// 17: the marks the template writes around a tool's answer and around a tool of the list (`tool_calls.result_marks`, `tool_calls.list_marks`).
-pub const INFO_VERSION: usize = 17;
+/// 18: whether the model was recognised from its files, no builder taking its type (`model.recognised_from_files`, and the words in `model.note`), whose
+/// level is then not called lossless.
+pub const INFO_VERSION: usize = 18;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
