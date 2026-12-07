@@ -47,7 +47,8 @@ OVERFLOW_AFTER=${OVERFLOW_AFTER:-120}
 LEDGER_VAR=${AWS_LEDGER_VAR:-AWS_CI_LEDGER}  # (another name for a test: a made-up ledger beside the real one)
 HARD_MIN=${HARD_MIN:-360}
 DRY=${DRY_RUN:-0}
-POOLS=${AWS_POOLS:-"aws-linux-x64 aws-linux-arm64 aws-windows-x64"}
+# (Windows and arm first: the x86_64 pool also takes the PC's overflow, which the PC can run when a machine is short)
+POOLS=${AWS_POOLS:-"aws-windows-x64 aws-linux-arm64 aws-linux-x64"}
 SUBNETS=${AWS_SUBNET_IDS:-}
 SG=${AWS_SG_ID:-}
 NOW=$(date +%s)
