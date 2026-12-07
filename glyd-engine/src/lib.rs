@@ -71,6 +71,7 @@ pub mod doctor;
 #[cfg(feature = "dev")]
 pub mod dsv4_ref;
 pub mod dynamic;
+pub mod embed;
 pub mod engine_api;
 pub mod entry;
 pub mod f8;

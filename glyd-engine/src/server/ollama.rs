@@ -218,6 +218,10 @@ fn model_entry(sh: &Shared, extra: &str) -> String {
 
 /// What the model can do, as `/api/show` says (and the clients read to offer tools, thinking or images): from its template and what the server loaded.
 pub(super) fn capabilities(sh: &Shared) -> Vec<&'static str> {
+    // (an embedding model gives vectors alone)
+    if sh.rt.embedding.get().is_some() {
+        return vec!["embedding"];
+    }
     let mut c = vec!["completion"];
     if let Some(chat) = sh.chat.as_ref() {
         // (a template that takes tools and writes calls the server reads: by a row of the table, or one derived from it)
@@ -856,7 +860,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
         },
         ("POST", "/api/pull") => pull(sh, s, req),
         ("DELETE", "/api/delete") => delete(sh, s, req),
-        ("POST", "/api/embed" | "/api/embeddings") => fail(s, cors, 501, "embeddings are not served yet (F2b, issue 175): this API answers chat and generate"),
+        ("POST", "/api/embed") => super::embeddings::ollama(sh, tx, s, req, false),
+        ("POST", "/api/embeddings") => super::embeddings::ollama(sh, tx, s, req, true),
         ("POST", "/api/push") | ("HEAD", "/api/blobs") => fail(
             s,
             cors,
@@ -1222,8 +1227,9 @@ mod tests {
         assert!(st == 400 && at(&parse(&b), &["error"]).as_str().unwrap().contains("is being served"), "{b}");
         let (st, _, _) = http(addr, "DELETE", "/api/delete", "", r#"{"model":"other"}"#);
         assert_eq!(st, 404);
+        // (a model that writes text gives no vectors: refused in words, src/server/embeddings.rs)
         let (st, _, b) = post(addr, "/api/embed", r#"{"model":"fake","input":"x"}"#);
-        assert!(st == 501 && at(&parse(&b), &["error"]).as_str().is_some(), "{b}");
+        assert!(st == 400 && at(&parse(&b), &["error"]).as_str().is_some_and(|m| m.contains("not an embedding model")), "{b}");
         // (#565) /api/create and /api/copy write the model store: held as the service holds them, by the account's secret for this port, this path and
         // this body in X-Glyd-Auth, and never 501
         for (p, body) in [("/api/create", r#"{"model":"mine","from":"other/model"}"#), ("/api/copy", r#"{"source":"other/model","destination":"mine"}"#)] {

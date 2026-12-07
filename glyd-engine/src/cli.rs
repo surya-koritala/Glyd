@@ -1342,9 +1342,19 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     if pair.is_some_and(|p| p.first) {
         e.share_memory(0.5);
     }
-    // (the step's window: the context, or less where its paged memory holds less for one sequence alone)
-    let (several, step_window) = match e.as_step(users) {
-        Ok(s) => (s.as_ref().map(|(k, _)| *k), s.map(|(_, st)| st.window())),
+    // (the step's window: the context, or less where its paged memory holds less for one sequence alone; an embedding model's step gives its hidden states,
+    // both ways where the model reads so, or it is refused here)
+    let context = crate::runtime::context::Context::current();
+    let embedding = context.embedding.get();
+    let (several, step_window, chunk) = match e.as_step(users) {
+        Ok(s) => {
+            if let (Some(spec), Some((_, st))) = (embedding, s.as_ref()) {
+                if let Err(err) = st.embeds(spec.both_ways) {
+                    return fail(ui, &cannot(format!("{name}, an embedding model: {err}")));
+                }
+            }
+            (s.as_ref().map(|(k, _)| *k), s.as_ref().map(|(_, st)| st.window()), s.map(|(_, st)| st.chunk()))
+        }
         Err(err) => return fail(ui, &cannot(err)),
     };
     e.share_memory(1.0);
@@ -1352,6 +1362,17 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         p.tell(0);
     }
     let window = step_window.map_or(e.capacity(), |w| w.min(e.capacity()));
+    // (an embedding model's input: one pass where it reads both ways, else what the context holds)
+    if let Some(spec) = embedding {
+        spec.set_most(if spec.both_ways { chunk.unwrap_or(window).min(window) } else { window.saturating_sub(1) });
+        ui.borrow_mut().line(&format!(
+            "An embedding model: its vectors pooled by {}{}, its tokens read {}, up to {} tokens an input: POST /v1/embeddings, or Ollama's /api/embed.",
+            spec.pooling.name(),
+            if spec.normalize { " and normalised" } else { "" },
+            if spec.both_ways { "both ways" } else { "in order" },
+            spec.most()
+        ));
+    }
     // (`--page DIR`: a chat page given with the server, its chat.html and the files in its web/, in place of the page built in (Ibis's: ibis/tools); the
     // computer's live numbers are kept for it, and for a model served as a mode of its published packs (/v1/glyd/status: src/monitor.rs))
     let mode = crate::plan::sizing::mode_named().map(crate::qwen4x::PackMode::name);
@@ -1993,6 +2014,7 @@ fn load_lossy(
     crate::plan::first_use(&mut *e, vocab);
     let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
     let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
+    embedding_of(&model, &dir, served)?;
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
@@ -2015,6 +2037,26 @@ fn load_lossy(
         server::Info { about, gpu: Some(first), held, concurrency: 1, window: e.capacity(), refused: &[], started }
     });
     Ok((e, tok, chat, defaults, vocab, line, info))
+}
+
+/// An embedding model's pooling, as its release's files say it (src/embed.rs): kept in the model's context, where `serve` answers `/v1/embeddings` and
+/// Ollama's `/api/embed` with it and refuses a request for text; refused where nothing is served (`run`, which writes text). The release's own files are
+/// read (the directory `model` names, or its download), and the level's directory `dir` where neither is there: a packed directory holds the top files alone.
+fn embedding_of(model: &str, dir: &Path, served: &str) -> Done<()> {
+    let source = match Path::new(model).join("config.json").exists() {
+        true => PathBuf::from(model),
+        false => Source::find(model).map(|s| s.dir).unwrap_or_else(|_| dir.to_path_buf()),
+    };
+    let Some(spec) = crate::embed::Spec::read(&source).map_err(cannot)? else { return Ok(()) };
+    if served.is_empty() {
+        let name = short_name(model);
+        return Err(Refusal::new(
+            format!("{name} is an embedding model: it gives vectors and writes no text"),
+            format!("Serve it and ask for its vectors: glyd serve {model}, then POST /v1/embeddings"),
+        ));
+    }
+    let _ = crate::runtime::context::Context::current().embedding.set(spec);
+    Ok(())
 }
 
 /// The engine of a level's plan from the directory `dir`, on `gpu`, by the loader of its description's layer kinds (src/dynamic/split.rs `one_gpu`, chosen as the
@@ -2534,6 +2576,7 @@ fn load_dynamic(
         _ => None,
     };
     let chat = Chat::serving(&dir, own, template_file(a)).map_err(cannot)?;
+    embedding_of(model, &dir, served)?;
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();

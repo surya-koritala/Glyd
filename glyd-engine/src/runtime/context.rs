@@ -44,6 +44,9 @@ pub struct Context {
     /// GPU memory other programs took while the model is served, and what the scheduler did when a step found none (#247): the scheduler's thread writes it,
     /// `/v1/glyd/info` and `/v1/glyd/status` read it.
     pub pressure: Mutex<Pressure>,
+    /// What the model is as an embedding model (src/embed.rs: its pooling, as its release says), set where it loads; unset: a model that writes text. An
+    /// embedding model answers `/v1/embeddings` and Ollama's `/api/embed` and refuses a request for text; a model that writes text the reverse.
+    pub embedding: OnceLock<crate::embed::Spec>,
 }
 
 /// Less than this beyond what other programs held of the GPU when the model began serving is not said to be taken (the driver's and the libraries' own growth).
@@ -160,6 +163,7 @@ impl Context {
             admission: OnceLock::new(),
             responses: Default::default(),
             pressure: Mutex::new(Pressure::default()),
+            embedding: OnceLock::new(),
         })
     }
 

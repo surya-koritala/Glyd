@@ -237,7 +237,8 @@ def main():
         assert r.done and r.eval_count > 0
         m = oc.list().models[0]
         assert oc.show(m.model).details is not None and oc.ps().models[0].model == m.model
-        assert requests.post(base + "/api/embed", json={"model": "m", "input": "x"}).status_code == 501
+        r = requests.post(base + "/api/embed", json={"model": "m", "input": "x"})
+        assert r.status_code == 400 and "not an embedding model" in r.json()["error"], r.text
 
     @check
     def ollama_format_schema_is_valid():
