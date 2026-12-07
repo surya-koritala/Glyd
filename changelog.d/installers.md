@@ -1,0 +1,3 @@
+- Docker images: `ghcr.io/surya-koritala/glyd` (glyd with the engine, on NVIDIA's CUDA base image with cuBLAS) and `ghcr.io/surya-koritala/glyd:cpu` (the compression program), for amd64 and arm64, built from each release's signed tarballs and pushed when a release is published: `docker run --gpus all -p 8000:8000 -e GLYD_API_KEY=KEY ghcr.io/surya-koritala/glyd serve MODEL --host 0.0.0.0`.
+- `install.sh --uninstall` (`curl -LsSf https://getglyd.com/install.sh | sh -s -- --uninstall`) removes the program, its links and the background service, and keeps your models, cache and config.
+- winget: manifests for `Glyd.Glyd` are generated from each release (`scripts/winget_manifest.sh`); `winget install Glyd.Glyd` works once the package is accepted into winget's repository.

@@ -249,7 +249,13 @@ jobs:
           glyd --max a.txt -o a.glyd
           glyd -d a.glyd -o b.txt
           cmp a.txt b.txt
-          echo "brew: glyd $got, round trip ok"
+          # glyd doctor: Homebrew's glyd is the compression program alone, so doctor says where the engine is and how to get it (exit 127), as the wheel's does
+          rc=0; out=$(glyd doctor 2>&1) || rc=$?
+          echo "$out" | head -4
+          [ "$rc" = 127 ] || { echo "glyd doctor exited $rc, not 127"; exit 1; }
+          if [ "$(uname)" = Linux ]; then says='not installed here.*https://getglyd.com/install.sh'; else says='needs Linux or Windows with an NVIDIA GPU'; fi
+          echo "$out" | grep -qE "$says" || { echo "glyd doctor did not say how to get the engine"; exit 1; }
+          echo "brew: glyd $got, round trip ok, glyd doctor says where the engine is"
 
   release-assets:
     needs: version

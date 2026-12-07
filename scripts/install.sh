@@ -25,6 +25,8 @@
 #                     SSL_CERT_FILE. With no network at all: GLYD_RELEASE_URL=file:///DIR with the release's files in DIR, and GLYD_SKIP_VERIFY=1 once their
 #                     signatures were checked where there is a network (docs/guide/src/corporate-networks.md)
 #   GLYD_NO_SERVICE   1: leave out the background service that the engine install sets up (a user unit of this account, 127.0.0.1:11434; docs/service.md)
+#   GLYD_UNINSTALL    1, or the option --uninstall (curl -LsSf https://getglyd.com/install.sh | sh -s -- --uninstall): take out what this installer put in: the
+#                     background service, the program's folder and the links to it it made. Models, the cache and the config file stay (it says where they are).
 set -eu
 
 GLYD_VERSION="${GLYD_VERSION:-0.37.0}"
@@ -241,7 +243,36 @@ install_engine() {
   fi
 }
 
+# What install_cli and install_engine put in, taken out again; what the models need is kept: the Hub's downloads, Glyd's cache and the config file.
+uninstall() {
+  bin=${XDG_BIN_HOME:-$HOME/.local/bin}
+  cli=${XDG_DATA_HOME:-$HOME/.local/share}/glyd/cli
+  if [ -x "$cli/glyd" ] && "$cli/glyd" service --help >/dev/null 2>&1; then
+    # (where no service was set up this says so, and the uninstall goes on)
+    "$cli/glyd" service uninstall || warn "glyd service uninstall did not finish (above): the rest is removed; run it again if a service is left."
+  fi
+  gone=
+  for f in glyd glyd-store glyd-engine; do  # (a link of this installer's own only: a glyd that something else put there stays)
+    case $(readlink "$bin/$f" 2>/dev/null || true) in
+      "$cli"/*) rm -f "$bin/$f" && gone="$gone $bin/$f" ;;
+    esac
+  done
+  if [ -d "$cli" ]; then rm -rf "$cli" && gone="$gone $cli"; fi
+  if [ -n "$gone" ]; then say "Removed:$gone"; else say "Nothing of this installer's is in $cli or $bin: nothing to remove."; fi
+  cache=${GLYD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/glyd}
+  hub=${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}
+  say "Kept: the models and the cache ($hub, $cache) and the config file (${XDG_CONFIG_HOME:-$HOME/.config}/glyd). Delete those folders to free the space."
+  first=$(command -v glyd 2>/dev/null || true)
+  [ -z "$first" ] || say "Another glyd is still on your PATH: $first (Homebrew's, pip's or one of your own; this installer did not make it)."
+}
+
 main() {
+  for a in "$@"; do
+    case "$a" in
+      --uninstall) GLYD_UNINSTALL=1 ;;
+      *) die "unknown option: $a (the one option is --uninstall; the rest are environment variables: the top of this script lists them)" ;;
+    esac
+  done
   os=$(uname -s)
   arch=$(uname -m)
   case "$os" in
@@ -252,6 +283,7 @@ main() {
     /*) [ -d "$HOME" ] || die "HOME ($HOME) is not a folder: this installs under your home directory." ;;
     *) die "HOME is not set to your home directory: this installs under it." ;;
   esac
+  if [ "${GLYD_UNINSTALL:-}" = 1 ]; then uninstall; return 0; fi
   command -v curl >/dev/null 2>&1 || die "curl is needed (Ubuntu: sudo apt install curl)."
   trap finish EXIT
   trap 'exit 130' INT
