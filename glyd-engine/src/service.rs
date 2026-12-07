@@ -639,7 +639,9 @@ impl Launcher for Processes {
         }
         // (the worker never attaches to a service, or starts one)
         // (the worker downloads nothing: what a request may load is what `glyd pull` fetched)
+        // (and its log's place: a crash record of the worker holds the log's last lines, src/crash.rs)
         cmd.env("GLYD_SERVICE", "0")
+            .env("GLYD_WORKER_LOG", &log)
             .env("HF_HUB_OFFLINE", "1")
             .stdin(std::process::Stdio::null())
             .stdout(out.try_clone().map_err(|e| e.to_string())?)
