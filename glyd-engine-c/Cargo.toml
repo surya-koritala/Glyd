@@ -1,0 +1,25 @@
+[package]
+name = "glyd-engine-c"
+# (no version of its own: the library says the engine's, glyd_engine_version())
+edition = "2021"
+rust-version = "1.89"
+description = "Glyd's engine as a C library for programs that embed inference: open a model, generate with callbacks, tokenize (include/glyd_engine.h)"
+repository = "https://github.com/surya-koritala/Glyd"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+# libglydengine.so / .dylib, glydengine.dll, and libglydengine.a
+name = "glydengine"
+crate-type = ["cdylib", "staticlib"]
+
+# `dev` (the default) is the engine's development build, as glyd-engine's own default; `--no-default-features` is its release build.
+[features]
+default = ["dev"]
+dev = ["glyd-engine/dev"]
+
+[dependencies]
+glyd-engine = { path = "../glyd-engine", default-features = false }
+
+[lints]
+workspace = true

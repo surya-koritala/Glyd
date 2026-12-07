@@ -71,6 +71,8 @@ pub mod doctor;
 #[cfg(feature = "dev")]
 pub mod dsv4_ref;
 pub mod dynamic;
+/// The engine as a library (#249): open a model, generate with callbacks, tokenize; the C library's functions are over it.
+pub mod embed;
 pub mod engine_api;
 pub mod entry;
 pub mod f8;
@@ -120,6 +122,7 @@ pub mod kvcal;
 pub mod kvshapes;
 pub mod levels;
 pub mod load_mode;
+pub mod load_watch;
 #[cfg(feature = "dev")]
 pub mod logits;
 pub mod machine;
