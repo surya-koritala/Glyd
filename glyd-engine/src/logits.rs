@@ -5767,13 +5767,14 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
     }
     // (`--servable`: the files a server needs besides the weights, for a client to talk to it: a tokenizer, the chat template and the end token; the
     // family's chat template where one is made: Qwen's for the Qwen3.5 layout's and Qwen3.8-Flash-Next's cases (Qwen3.8-2.4T-A95B's own for its
-    // layout's), GLM-5.3's for its layout's and GLM-5.3-Flash's, Kimi-K3's own (src/chat.rs `KIMI_CHAT`) for its cases, DeepSeek-V4.1's release's own (tests/fixtures/chat_deepseek_v41.jinja, its
-    // chat_template.jinja) for its case)
+    // layout's), GLM-5.3-Flash's for its case and GLM-5.3's own for its layout's, Kimi-K3's own (src/chat.rs `KIMI_CHAT`) for its cases,
+    // DeepSeek-V4.1's release's own (tests/fixtures/chat_deepseek_v41.jinja, its chat_template.jinja) for its case)
     if a.has("servable") {
         let template = match base {
             "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen4x" | "qwen4x-s2" | "qwen4x-cb" | "qwen4x-rel" => include_str!("../tests/fixtures/chat_qwen38_tools.jinja"),
             "qwen38moe" => include_str!("../tests/fixtures/chat_qwen38_moe.jinja"),
-            "glm" | "glm-dsa" | "glm-dsa-f8" => include_str!("../tests/fixtures/chat_glm53_tools.jinja"),
+            "glm" => include_str!("../tests/fixtures/chat_glm53_tools.jinja"),
+            "glm-dsa" | "glm-dsa-f8" => include_str!("../tests/fixtures/chat_glm_moe_dsa.jinja"),
             "kimi" | "kimi-dsa" | "kimi-k31" => crate::chat::KIMI_CHAT,
             "deepseek-v41" => include_str!("../tests/fixtures/chat_deepseek_v41.jinja"),
             // (cases of the described layers' row, served for a completion through the run path at penguin: no template of the family's is made, each
