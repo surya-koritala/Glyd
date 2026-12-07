@@ -5365,7 +5365,14 @@ pub mod sizing {
                 r.what += &also;
                 r.fix = "Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory".into();
             }
-            r.what += &dense_why;
+            if !dense_why.is_empty() {
+                r.what += &dense_why;
+                // (a shorter context the GPU holds stays the fix where there is one; else the computer's memory is part of what to free)
+                if !r.fix.starts_with("Ask for less") {
+                    r.fix =
+                        "Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory".into();
+                }
+            }
             r
         })
     }
