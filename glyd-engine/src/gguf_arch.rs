@@ -2,8 +2,9 @@
 //! row of one table that turns the file's metadata into the config.json the family's release has, and the file's tensors into the release's tensors under
 //! their Hugging Face names, so that the one description builder (src/runtime/describe.rs) makes of the file the description it makes of the release. A row is
 //! data, not code: the config keys and the metadata each is read from (`Get`), the stored tensors one tensor of the converter's holds (`ROWS[..].splits`), and
-//! each stored name with the release's name it is and what the converter did to its rows or values (`Op`), which is undone. A family the converter changes
-//! past undoing, or whose GGUF form the table does not map, is refused by name with the reason (`REFUSED`).
+//! each stored name with the release's name it is and what the converter did to its rows or values (`Op`), which is undone (a release's tensor the
+//! converter stores as two is joined back: `Op::Join`). A family the converter changes past undoing, or whose GGUF form the table does not map, is
+//! refused by name with the reason (`REFUSED`).
 //!
 //! Every count and size taken from the file is checked before it is used: a tensor's rows are computed one at a time when its bytes are written (`Out::row`),
 //! never listed from a number the file gives, and a key whose value does not fit is refused in words.
@@ -94,6 +95,18 @@ pub enum Get {
     Fill(&'static str),
     /// Per layer, the number `b` where the list of booleans `a` is true, else 0 (the rotary's base at the layers that turn positions).
     Bases(&'static str, &'static str),
+    /// true where the file says true; false where it says false or nothing (a flag the converter writes only where it is set: DeepSeek's
+    /// `expert_weights_norm`).
+    Flag(&'static str),
+    /// The period of the layers with attention, from a list of one count a layer (`k`, 0 at a layer with none): the first such layer's number + 1, where
+    /// a layer has attention if its number + 1 is a multiple of it or it is past the last whole period, and no other has (Ling's `layer_group_size`,
+    /// which llama.cpp writes as each layer's KV heads). A list of another pattern is refused.
+    Period(&'static str),
+    /// A list of numbers, one a layer, as the file gives it (a limit a layer).
+    Floats(&'static str),
+    /// A letter a layer, as many as the layers: the first of `letters` where the list of counts `a` is not 0, else the second where the list of counts
+    /// `b` is not 0, else the third (Nemotron-H's `hybrid_override_pattern` from each layer's KV heads and feed-forward width: attention, experts, Mamba-2).
+    Letters(&'static str, &'static str, &'static str),
 }
 
 /// What the converter did to a stored tensor's rows or values, undone.
@@ -115,6 +128,17 @@ pub enum Op {
     /// and key's (`2 · linear_num_key_heads · linear_key_head_dim`); `head`: a value head's width (`linear_value_head_dim`), else 1; `cols`: the columns, not
     /// the rows (the output product).
     VHeads { qk: bool, head: bool, cols: bool },
+    /// One of the stored tensors a release's tensor of heads is cut into (the latent attention's kv_b product, which the converter stores as k_b and v_b):
+    /// stored [heads, rows, cols], or `turned` [heads, cols, rows] (each head's turned), its rows a head the config key `rows`'s. The release's tensor is
+    /// each head's rows of every part in turn, the parts in the order the row lists them, each under the one release name.
+    Join { rows: &'static str, turned: bool },
+    /// The name applies at the layers that have the stored tensor `blk.N.<suffix>`, and a later entry of the stored name at the others (one stored name
+    /// that is two of the release's by the layer's kind: Ling's attention output, `dense` at its latent attention's layers and `o_proj` at the others).
+    With(&'static str),
+    /// Values stored as exp(x) (in f32): their logarithm, the release's within an ulp (as `LogNeg`'s).
+    Log,
+    /// A causal convolution the converter stores [1, C, 1, K]: the release's [C, 1, K].
+    Conv,
 }
 
 /// A family's GGUF form.
@@ -1109,6 +1133,366 @@ pub const ROWS: &[Row] = &[
         ]],
         refuse: &[],
     },
+    // GLM-5.3 (`glm-dsa`): DeepSeek's latent attention with an indexer (its own a layer, or the picks of the layer before), the leading dense layers, the
+    // experts (stacked; sigmoid-routed with a choice bias; a shared expert), and the draft layer, which the description reads as a draft head of the
+    // model's own. The converter stores the latent attention's kv_b product as two tensors, each head's key rows turned (k_b) and its value rows (v_b),
+    // joined back here; it writes a KV head count of 1 (the latent's: the release's are the heads), the rotary's channels as the key's less the latent's,
+    // and the experts' renormalization only where it is set.
+    Row {
+        archs: &["glm-dsa"],
+        when: None,
+        family: "GLM-5.3",
+        architecture: "GlmMoeDsaForCausalLM",
+        model_type: "glm_moe_dsa",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_nextn_predict_layers", Get::Uo("nextn_predict_layers")),
+            ("num_hidden_layers", Get::Less("block_count", "nextn_predict_layers")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count")),
+            ("q_lora_rank", Get::Uo("attention.q_lora_rank")),
+            ("kv_lora_rank", Get::U("attention.kv_lora_rank")),
+            ("qk_rope_head_dim", Get::U("rope.dimension_count")),
+            ("qk_nope_head_dim", Get::Less("attention.key_length_mla", "rope.dimension_count")),
+            ("v_head_dim", Get::U("attention.value_length_mla")),
+            ("rope_parameters.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.rope_theta", Get::F("rope.freq_base")),
+            ("rope_parameters", Get::Scaling),
+            ("index_n_heads", Get::U("attention.indexer.head_count")),
+            ("index_head_dim", Get::U("attention.indexer.key_length")),
+            ("index_topk", Get::U("attention.indexer.top_k")),
+            ("indexer_types", Get::Kinds("attention.indexer.types", "full", "shared")),
+            ("first_k_dense_replace", Get::U("leading_dense_block_count")),
+            ("intermediate_size", Get::U("feed_forward_length")),
+            ("moe_intermediate_size", Get::U("expert_feed_forward_length")),
+            ("n_routed_experts", Get::U("expert_count")),
+            ("num_experts_per_tok", Get::U("expert_used_count")),
+            ("n_shared_experts", Get::U("expert_shared_count")),
+            ("n_group", Get::Uo("expert_group_count")),
+            ("topk_group", Get::Uo("expert_group_used_count")),
+            ("norm_topk_prob", Get::Flag("expert_weights_norm")),
+            ("routed_scaling_factor", Get::Fo("expert_weights_scale")),
+            ("scoring_func", Get::Named("expert_gating_func", GATING)),
+            ("hidden_act", Get::Lit("\"silu\"")),
+            ("attention_bias", Get::Lit("false")),
+        ]],
+        splits: &[],
+        tensors: &[
+            LLAMA_LAYER,
+            DENSE_NORMS,
+            &[
+                ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[]),
+                ("blk.{L}.attn_q_a.weight", "model.layers.{L}.self_attn.q_a_proj.weight", &[]),
+                ("blk.{L}.attn_q_a_norm.weight", "model.layers.{L}.self_attn.q_a_layernorm.weight", &[]),
+                ("blk.{L}.attn_q_b.weight", "model.layers.{L}.self_attn.q_b_proj.weight", &[]),
+                ("blk.{L}.attn_kv_a_mqa.weight", "model.layers.{L}.self_attn.kv_a_proj_with_mqa.weight", &[]),
+                ("blk.{L}.attn_kv_a_norm.weight", "model.layers.{L}.self_attn.kv_a_layernorm.weight", &[]),
+                ("blk.{L}.attn_k_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: "qk_nope_head_dim", turned: true }]),
+                ("blk.{L}.attn_v_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: "v_head_dim", turned: false }]),
+                ("blk.{L}.indexer.attn_q_b.weight", "model.layers.{L}.self_attn.indexer.wq_b.weight", &[]),
+                ("blk.{L}.indexer.attn_k.weight", "model.layers.{L}.self_attn.indexer.wk.weight", &[]),
+                ("blk.{L}.indexer.k_norm.weight", "model.layers.{L}.self_attn.indexer.k_norm.weight", &[]),
+                ("blk.{L}.indexer.k_norm.bias", "model.layers.{L}.self_attn.indexer.k_norm.bias", &[]),
+                ("blk.{L}.indexer.proj.weight", "model.layers.{L}.self_attn.indexer.weights_proj.weight", &[]),
+                ("blk.{L}.ffn_gate_inp.weight", "model.layers.{L}.mlp.gate.weight", &[]),
+                ("blk.{L}.exp_probs_b.bias", "model.layers.{L}.mlp.gate.e_score_correction_bias", &[]),
+                ("blk.{L}.ffn_gate_shexp.weight", "model.layers.{L}.mlp.shared_experts.gate_proj.weight", &[]),
+                ("blk.{L}.ffn_up_shexp.weight", "model.layers.{L}.mlp.shared_experts.up_proj.weight", &[]),
+                ("blk.{L}.ffn_down_shexp.weight", "model.layers.{L}.mlp.shared_experts.down_proj.weight", &[]),
+                ("blk.{L}.nextn.eh_proj.weight", "model.layers.{L}.eh_proj.weight", &[]),
+                ("blk.{L}.nextn.enorm.weight", "model.layers.{L}.enorm.weight", &[]),
+                ("blk.{L}.nextn.hnorm.weight", "model.layers.{L}.hnorm.weight", &[]),
+                ("blk.{L}.nextn.shared_head_norm.weight", "model.layers.{L}.shared_head.norm.weight", &[]),
+            ],
+            EXPERTS,
+        ],
+        refuse: &[],
+    },
+    // GLM-5.3-Flash (`glm5-next`): the text model of the release's wrapper on residual streams (their mixes a block, sigmoid-free hyper-connections), its
+    // layers the Kimi delta attention or a latent attention with no rotary and an indexer over pools of keys, the leading dense layers and the experts
+    // (stacked, as GLM-5.3's). The converter writes the layers' kinds as their KV heads (0 at the delta attention's), stores the latent attention's kv_b
+    // as GLM-5.3's (joined back), the convolutions [1, C, 1, K] and A_log as -exp(A_log); its draft layer, which the description leaves, is left.
+    Row {
+        archs: &["glm5-next"],
+        when: None,
+        family: "GLM-5.3-Flash",
+        architecture: "Glm5NextForConditionalGeneration",
+        model_type: "glm5_next",
+        keys: &[&[
+            ("tie_word_embeddings", Get::Tied),
+            ("text_config.model_type", Get::Lit("\"glm5_next_text\"")),
+            ("text_config.hidden_size", Get::U("embedding_length")),
+            ("text_config.num_nextn_predict_layers", Get::Uo("nextn_predict_layers")),
+            ("text_config.num_hidden_layers", Get::Less("block_count", "nextn_predict_layers")),
+            ("text_config.vocab_size", Get::Vocab),
+            ("text_config.rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("text_config.max_position_embeddings", Get::U("context_length")),
+            ("text_config.num_attention_heads", Get::U("attention.head_count")),
+            ("text_config.num_key_value_heads", Get::U("attention.head_count")),
+            ("text_config.layer_types", Get::Kinds("attention.head_count_kv", "deepseek_sparse_attention", "linear_attention")),
+            ("text_config.linear_attn_config.num_heads", Get::U("attention.head_count")),
+            ("text_config.linear_attn_config.head_dim", Get::U("kda.head_dim")),
+            ("text_config.linear_attn_config.short_conv_kernel_size", Get::U("ssm.conv_kernel")),
+            ("text_config.linear_attn_config.gate_lower_bound", Get::Fo("kda.gate_lower_bound")),
+            ("text_config.mla_use_nope", Get::Lit("true")),
+            ("text_config.q_lora_rank", Get::Uo("attention.q_lora_rank")),
+            ("text_config.kv_lora_rank", Get::U("attention.kv_lora_rank")),
+            ("text_config.qk_rope_head_dim", Get::U("rope.dimension_count")),
+            ("text_config.qk_nope_head_dim", Get::Less("attention.key_length_mla", "rope.dimension_count")),
+            ("text_config.v_head_dim", Get::U("attention.value_length_mla")),
+            ("text_config.index_n_heads", Get::U("attention.indexer.head_count")),
+            ("text_config.index_head_dim", Get::U("attention.indexer.key_length")),
+            ("text_config.index_topk", Get::U("attention.indexer.top_k")),
+            ("text_config.index_kpool", Get::U("attention.indexer.kpool")),
+            ("text_config.index_kpool_always_select_tail", Get::Bo("attention.indexer.kpool_select_tail")),
+            ("text_config.indexer_types", Get::Kinds("attention.indexer.types", "full", "shared")),
+            ("text_config.mhc", Get::Lit("true")),
+            ("text_config.hc_mult", Get::U("hyper_connection.count")),
+            ("text_config.hc_sinkhorn_iters", Get::U("hyper_connection.sinkhorn_iterations")),
+            ("text_config.hc_eps", Get::F("hyper_connection.epsilon")),
+            ("text_config.first_k_dense_replace", Get::U("leading_dense_block_count")),
+            ("text_config.intermediate_size", Get::U("feed_forward_length")),
+            ("text_config.moe_intermediate_size", Get::U("expert_feed_forward_length")),
+            ("text_config.n_routed_experts", Get::U("expert_count")),
+            ("text_config.num_experts_per_tok", Get::U("expert_used_count")),
+            ("text_config.n_shared_experts", Get::U("expert_shared_count")),
+            ("text_config.n_group", Get::Uo("expert_group_count")),
+            ("text_config.topk_group", Get::Uo("expert_group_used_count")),
+            ("text_config.norm_topk_prob", Get::Bo("expert_weights_norm")),
+            ("text_config.routed_scaling_factor", Get::F("expert_weights_scale")),
+            ("text_config.scoring_func", Get::Named("expert_gating_func", GATING)),
+            ("text_config.swiglu_limit", Get::FirstF("swiglu_clamp_exp")),
+            ("text_config.hidden_act", Get::Lit("\"silu\"")),
+            ("text_config.attention_bias", Get::Lit("false")),
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("token_embd.weight", "model.language_model.embed_tokens.weight", &[]),
+            ("output.weight", "lm_head.weight", &[]),
+            ("output_norm.weight", "model.language_model.norm.weight", &[]),
+            ("blk.{L}.attn_norm.weight", "model.language_model.layers.{L}.input_layernorm.weight", &[]),
+            ("blk.{L}.ffn_norm.weight", "model.language_model.layers.{L}.post_attention_layernorm.weight", &[]),
+            ("blk.{L}.hc_attn_fn.weight", "model.language_model.layers.{L}.hc_attn_fn", &[]),
+            ("blk.{L}.hc_attn_base.weight", "model.language_model.layers.{L}.hc_attn_base", &[]),
+            ("blk.{L}.hc_attn_scale.weight", "model.language_model.layers.{L}.hc_attn_scale", &[]),
+            ("blk.{L}.hc_ffn_fn.weight", "model.language_model.layers.{L}.hc_ffn_fn", &[]),
+            ("blk.{L}.hc_ffn_base.weight", "model.language_model.layers.{L}.hc_ffn_base", &[]),
+            ("blk.{L}.hc_ffn_scale.weight", "model.language_model.layers.{L}.hc_ffn_scale", &[]),
+            ("blk.{L}.attn_q.weight", "model.language_model.layers.{L}.self_attn.q_proj.weight", &[]),
+            ("blk.{L}.attn_k.weight", "model.language_model.layers.{L}.self_attn.k_proj.weight", &[]),
+            ("blk.{L}.attn_v.weight", "model.language_model.layers.{L}.self_attn.v_proj.weight", &[]),
+            ("blk.{L}.attn_output.weight", "model.language_model.layers.{L}.self_attn.o_proj.weight", &[]),
+            ("blk.{L}.ssm_conv1d_q.weight", "model.language_model.layers.{L}.self_attn.q_conv1d.weight", &[Op::Conv]),
+            ("blk.{L}.ssm_conv1d_k.weight", "model.language_model.layers.{L}.self_attn.k_conv1d.weight", &[Op::Conv]),
+            ("blk.{L}.ssm_conv1d_v.weight", "model.language_model.layers.{L}.self_attn.v_conv1d.weight", &[Op::Conv]),
+            ("blk.{L}.ssm_f_a.weight", "model.language_model.layers.{L}.self_attn.f_a_proj.weight", &[]),
+            ("blk.{L}.ssm_f_b.weight", "model.language_model.layers.{L}.self_attn.f_b_proj.weight", &[]),
+            ("blk.{L}.ssm_g_a.weight", "model.language_model.layers.{L}.self_attn.g_a_proj.weight", &[]),
+            ("blk.{L}.ssm_g_b.weight", "model.language_model.layers.{L}.self_attn.g_b_proj.weight", &[]),
+            ("blk.{L}.ssm_beta.weight", "model.language_model.layers.{L}.self_attn.b_proj.weight", &[]),
+            ("blk.{L}.ssm_a", "model.language_model.layers.{L}.self_attn.A_log", &[Op::LogNeg]),
+            ("blk.{L}.ssm_dt.bias", "model.language_model.layers.{L}.self_attn.dt_bias", &[]),
+            ("blk.{L}.ssm_norm.weight", "model.language_model.layers.{L}.self_attn.o_norm.weight", &[]),
+            ("blk.{L}.attn_q_a.weight", "model.language_model.layers.{L}.self_attn.q_a_proj.weight", &[]),
+            ("blk.{L}.attn_q_a_norm.weight", "model.language_model.layers.{L}.self_attn.q_a_layernorm.weight", &[]),
+            ("blk.{L}.attn_q_b.weight", "model.language_model.layers.{L}.self_attn.q_b_proj.weight", &[]),
+            ("blk.{L}.attn_kv_a_mqa.weight", "model.language_model.layers.{L}.self_attn.kv_a_proj_with_mqa.weight", &[]),
+            ("blk.{L}.attn_kv_a_norm.weight", "model.language_model.layers.{L}.self_attn.kv_a_layernorm.weight", &[]),
+            ("blk.{L}.attn_k_b.weight", "model.language_model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: "qk_nope_head_dim", turned: true }]),
+            ("blk.{L}.attn_v_b.weight", "model.language_model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: "v_head_dim", turned: false }]),
+            ("blk.{L}.indexer.attn_q_b.weight", "model.language_model.layers.{L}.self_attn.indexer.wq_b.weight", &[]),
+            ("blk.{L}.indexer.attn_k.weight", "model.language_model.layers.{L}.self_attn.indexer.wk.weight", &[]),
+            ("blk.{L}.indexer.k_norm.weight", "model.language_model.layers.{L}.self_attn.indexer.k_norm.weight", &[]),
+            ("blk.{L}.indexer.k_norm.bias", "model.language_model.layers.{L}.self_attn.indexer.k_norm.bias", &[]),
+            ("blk.{L}.indexer.proj.weight", "model.language_model.layers.{L}.self_attn.indexer.weights_proj.weight", &[]),
+            ("blk.{L}.indexer_compressor_gate.weight", "model.language_model.layers.{L}.self_attn.indexer.index_kpool_compress_gate", &[]),
+            ("blk.{L}.indexer_compressor_ape.weight", "model.language_model.layers.{L}.self_attn.indexer.index_kpool_compress_ape", &[]),
+            ("blk.{L}.ffn_gate.weight", "model.language_model.layers.{L}.mlp.gate_proj.weight", &[]),
+            ("blk.{L}.ffn_up.weight", "model.language_model.layers.{L}.mlp.up_proj.weight", &[]),
+            ("blk.{L}.ffn_down.weight", "model.language_model.layers.{L}.mlp.down_proj.weight", &[]),
+            ("blk.{L}.ffn_gate_inp.weight", "model.language_model.layers.{L}.mlp.gate.weight", &[]),
+            ("blk.{L}.exp_probs_b.bias", "model.language_model.layers.{L}.mlp.gate.e_score_correction_bias", &[]),
+            ("blk.{L}.ffn_gate_exps.weight", "model.language_model.layers.{L}.mlp.experts.{E}.gate_proj.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_up_exps.weight", "model.language_model.layers.{L}.mlp.experts.{E}.up_proj.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_down_exps.weight", "model.language_model.layers.{L}.mlp.experts.{E}.down_proj.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_gate_shexp.weight", "model.language_model.layers.{L}.mlp.shared_experts.gate_proj.weight", &[]),
+            ("blk.{L}.ffn_up_shexp.weight", "model.language_model.layers.{L}.mlp.shared_experts.up_proj.weight", &[]),
+            ("blk.{L}.ffn_down_shexp.weight", "model.language_model.layers.{L}.mlp.shared_experts.down_proj.weight", &[]),
+        ]],
+        refuse: &[],
+    },
+    // Ling (`bailingmoe3`): the text model alone (`bailing_hybrid`), groups of layers of the Kimi delta attention each closed by a latent attention with
+    // a head-wise output gate, the leading dense layers and the experts (stacked; sigmoid-routed in groups with a choice bias; a shared MLP; a limit a
+    // layer), and the draft layer, which the description reads as a draft head of the model's own. The converter writes the group's size as each layer's
+    // KV heads (1 at a latent attention's), stores kv_b as GLM-5.3's (joined back), A_log as exp(A_log), the convolutions [1, C, 1, K], and the
+    // attention output under one name, `dense` at the latent attention's layers and `o_proj` at the others. It refuses the forms the description refuses
+    // (low-rank gates, the unbounded decay, element-wise output gates).
+    Row {
+        archs: &["bailingmoe3"],
+        when: None,
+        family: "Ling",
+        architecture: "BailingHybridForCausalLM",
+        model_type: "bailing_hybrid",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_nextn_predict_layers", Get::Uo("nextn_predict_layers")),
+            ("num_hidden_layers", Get::Less("block_count", "nextn_predict_layers")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count")),
+            ("layer_group_size", Get::Period("attention.head_count_kv")),
+            ("head_dim", Get::U("kda.head_dim")),
+            ("short_conv_kernel_size", Get::U("ssm.conv_kernel")),
+            ("no_kda_lora", Get::Lit("true")),
+            ("kda_safe_gate", Get::Bo("kda.safe_gate")),
+            ("kda_lower_bound", Get::Fo("kda.gate_lower_bound")),
+            ("q_lora_rank", Get::Uo("attention.q_lora_rank")),
+            ("kv_lora_rank", Get::U("attention.kv_lora_rank")),
+            ("qk_rope_head_dim", Get::U("rope.dimension_count")),
+            ("qk_nope_head_dim", Get::Less("attention.key_length_mla", "rope.dimension_count")),
+            ("v_head_dim", Get::U("attention.value_length_mla")),
+            ("rope_theta", Get::F("rope.freq_base")),
+            ("mrope_section", Get::Three("rope.dimension_sections")),
+            ("use_mla_nope", Get::Lit("false")),
+            ("gated_attention_proj_granularity_type", Get::Lit("\"head_wise\"")),
+            ("intermediate_size", Get::U("feed_forward_length")),
+            ("first_k_dense_replace", Get::U("leading_dense_block_count")),
+            ("num_experts", Get::U("expert_count")),
+            ("num_experts_per_tok", Get::U("expert_used_count")),
+            ("moe_intermediate_size", Get::U("expert_feed_forward_length")),
+            ("moe_shared_expert_intermediate_size", Get::U("expert_shared_feed_forward_length")),
+            ("num_shared_experts", Get::Uo("expert_shared_count")),
+            ("n_group", Get::Uo("expert_group_count")),
+            ("topk_group", Get::Uo("expert_group_used_count")),
+            ("routed_scaling_factor", Get::F("expert_weights_scale")),
+            ("norm_topk_prob", Get::Bo("expert_weights_norm")),
+            ("score_function", Get::Named("expert_gating_func", GATING)),
+            ("expert_swiglu_limit_list", Get::Floats("swiglu_clamp_exp")),
+            ("share_expert_swiglu_limit_list", Get::Floats("swiglu_clamp_shexp")),
+            ("hidden_act", Get::Lit("\"silu\"")),
+        ]],
+        splits: &[],
+        tensors: &[
+            DENSE_NORMS,
+            &[
+                ("token_embd.weight", "model.word_embeddings.weight", &[]),
+                ("output.weight", "lm_head.weight", &[]),
+                ("blk.{L}.attn_q.weight", "model.layers.{L}.attention.q_proj.weight", &[]),
+                ("blk.{L}.attn_k.weight", "model.layers.{L}.attention.k_proj.weight", &[]),
+                ("blk.{L}.attn_v.weight", "model.layers.{L}.attention.v_proj.weight", &[]),
+                ("blk.{L}.attn_output.weight", "model.layers.{L}.attention.dense.weight", &[Op::With("attn_kv_a_mqa.weight")]),
+                ("blk.{L}.attn_output.weight", "model.layers.{L}.attention.o_proj.weight", &[]),
+                ("blk.{L}.ssm_conv1d_q.weight", "model.layers.{L}.attention.q_conv1d.weight", &[Op::Conv]),
+                ("blk.{L}.ssm_conv1d_k.weight", "model.layers.{L}.attention.k_conv1d.weight", &[Op::Conv]),
+                ("blk.{L}.ssm_conv1d_v.weight", "model.layers.{L}.attention.v_conv1d.weight", &[Op::Conv]),
+                ("blk.{L}.ssm_f_a.weight", "model.layers.{L}.attention.f_proj.weight", &[]),
+                ("blk.{L}.attn_gate.weight", "model.layers.{L}.attention.g_proj.weight", &[Op::With("attn_kv_a_mqa.weight")]),
+                ("blk.{L}.ssm_g_a.weight", "model.layers.{L}.attention.g_proj.weight", &[]),
+                ("blk.{L}.ssm_beta.weight", "model.layers.{L}.attention.b_proj.weight", &[]),
+                ("blk.{L}.ssm_a", "model.layers.{L}.attention.A_log", &[Op::Log]),
+                ("blk.{L}.ssm_dt.bias", "model.layers.{L}.attention.dt_bias", &[]),
+                ("blk.{L}.ssm_norm.weight", "model.layers.{L}.attention.o_norm.weight", &[]),
+                ("blk.{L}.attn_q_a.weight", "model.layers.{L}.attention.q_a_proj.weight", &[]),
+                ("blk.{L}.attn_q_a_norm.weight", "model.layers.{L}.attention.q_a_layernorm.weight", &[]),
+                ("blk.{L}.attn_q_b.weight", "model.layers.{L}.attention.q_b_proj.weight", &[]),
+                ("blk.{L}.attn_kv_a_mqa.weight", "model.layers.{L}.attention.kv_a_proj_with_mqa.weight", &[]),
+                ("blk.{L}.attn_kv_a_norm.weight", "model.layers.{L}.attention.kv_a_layernorm.weight", &[]),
+                ("blk.{L}.attn_k_b.weight", "model.layers.{L}.attention.kv_b_proj.weight", &[Op::Join { rows: "qk_nope_head_dim", turned: true }]),
+                ("blk.{L}.attn_v_b.weight", "model.layers.{L}.attention.kv_b_proj.weight", &[Op::Join { rows: "v_head_dim", turned: false }]),
+                ("blk.{L}.ffn_gate.weight", "model.layers.{L}.mlp.gate_proj.weight", &[]),
+                ("blk.{L}.ffn_up.weight", "model.layers.{L}.mlp.up_proj.weight", &[]),
+                ("blk.{L}.ffn_down.weight", "model.layers.{L}.mlp.down_proj.weight", &[]),
+                ("blk.{L}.ffn_gate_inp.weight", "model.layers.{L}.mlp.gate.weight", &[]),
+                ("blk.{L}.exp_probs_b.bias", "model.layers.{L}.mlp.gate.expert_bias", &[]),
+                ("blk.{L}.ffn_gate_shexp.weight", "model.layers.{L}.mlp.shared_experts.gate_proj.weight", &[]),
+                ("blk.{L}.ffn_up_shexp.weight", "model.layers.{L}.mlp.shared_experts.up_proj.weight", &[]),
+                ("blk.{L}.ffn_down_shexp.weight", "model.layers.{L}.mlp.shared_experts.down_proj.weight", &[]),
+                ("blk.{L}.nextn.eh_proj.weight", "model.layers.{L}.eh_proj.weight", &[]),
+                ("blk.{L}.nextn.enorm.weight", "model.layers.{L}.enorm.weight", &[]),
+                ("blk.{L}.nextn.hnorm.weight", "model.layers.{L}.hnorm.weight", &[]),
+                ("blk.{L}.layer_output_norm.weight", "model.layers.{L}.final_layernorm.weight", &[]),
+            ],
+            EXPERTS,
+        ],
+        refuse: &[],
+    },
+    // Nemotron 3 (`nemotron_h_moe`): layers of Mamba-2, of attention with no positions, and of experts (relu2, not gated; sigmoid-routed with a choice
+    // bias; a shared expert; a latent projection around them where the release has one). The converter writes the layers' kinds as their KV heads and
+    // feed-forward widths, the Mamba-2 heads as the time step's rank, A as -exp(A_log) [heads, 1], D [heads, 1], the gated norm [groups, inner / groups]
+    // and the convolution squeezed [C, K], and turns the attention's queries' and keys' rows as Llama's (though it has no rotary). Its draft layer, which
+    // the description leaves, is left.
+    Row {
+        archs: &["nemotron_h_moe"],
+        when: None,
+        family: "Nemotron 3",
+        architecture: "NemotronHForCausalLM",
+        model_type: "nemotron_h",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_nextn_predict_layers", Get::Uo("nextn_predict_layers")),
+            ("num_hidden_layers", Get::Less("block_count", "nextn_predict_layers")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("layer_norm_epsilon", Get::Fo("attention.layer_norm_epsilon")),
+            ("norm_eps", Get::Fo("attention.layer_norm_rms_epsilon")),
+            ("hybrid_override_pattern", Get::Letters("attention.head_count_kv", "feed_forward_length", "*EM")),
+            ("mamba_num_heads", Get::U("ssm.time_step_rank")),
+            ("mamba_head_dim", Get::Div("ssm.inner_size", "ssm.time_step_rank")),
+            ("n_groups", Get::U("ssm.group_count")),
+            ("ssm_state_size", Get::U("ssm.state_size")),
+            ("conv_kernel", Get::U("ssm.conv_kernel")),
+            ("use_conv_bias", Get::Has("ssm_conv1d.bias")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::Max("attention.head_count_kv")),
+            ("head_dim", Get::U("attention.key_length")),
+            ("n_routed_experts", Get::U("expert_count")),
+            ("num_experts_per_tok", Get::U("expert_used_count")),
+            ("moe_intermediate_size", Get::U("expert_feed_forward_length")),
+            ("moe_shared_expert_intermediate_size", Get::U("expert_shared_feed_forward_length")),
+            ("moe_latent_size", Get::Uo("moe_latent_size")),
+            ("n_shared_experts", Get::U("expert_shared_count")),
+            ("n_group", Get::Uo("expert_group_count")),
+            ("topk_group", Get::Uo("expert_group_used_count")),
+            ("norm_topk_prob", Get::Bo("expert_weights_norm")),
+            ("routed_scaling_factor", Get::F("expert_weights_scale")),
+            ("mlp_hidden_act", Get::Lit("\"relu2\"")),
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("token_embd.weight", "backbone.embeddings.weight", &[]),
+            ("output.weight", "lm_head.weight", &[]),
+            ("output_norm.weight", "backbone.norm_f.weight", &[]),
+            ("blk.{L}.attn_norm.weight", "backbone.layers.{L}.norm.weight", &[]),
+            ("blk.{L}.ssm_in.weight", "backbone.layers.{L}.mixer.in_proj.weight", &[]),
+            ("blk.{L}.ssm_conv1d.weight", "backbone.layers.{L}.mixer.conv1d.weight", &[]),
+            ("blk.{L}.ssm_conv1d.bias", "backbone.layers.{L}.mixer.conv1d.bias", &[]),
+            ("blk.{L}.ssm_dt.bias", "backbone.layers.{L}.mixer.dt_bias", &[]),
+            ("blk.{L}.ssm_a", "backbone.layers.{L}.mixer.A_log", &[Op::LogNeg]),
+            ("blk.{L}.ssm_d", "backbone.layers.{L}.mixer.D", &[]),
+            ("blk.{L}.ssm_norm.weight", "backbone.layers.{L}.mixer.norm.weight", &[]),
+            ("blk.{L}.ssm_out.weight", "backbone.layers.{L}.mixer.out_proj.weight", &[]),
+            ("blk.{L}.attn_q.weight", "backbone.layers.{L}.mixer.q_proj.weight", &[Op::Rope("num_attention_heads")]),
+            ("blk.{L}.attn_k.weight", "backbone.layers.{L}.mixer.k_proj.weight", &[Op::Rope("num_key_value_heads")]),
+            ("blk.{L}.attn_v.weight", "backbone.layers.{L}.mixer.v_proj.weight", &[]),
+            ("blk.{L}.attn_output.weight", "backbone.layers.{L}.mixer.o_proj.weight", &[]),
+            ("blk.{L}.ffn_gate_inp.weight", "backbone.layers.{L}.mixer.gate.weight", &[]),
+            ("blk.{L}.exp_probs_b.bias", "backbone.layers.{L}.mixer.gate.e_score_correction_bias", &[]),
+            ("blk.{L}.ffn_up_exps.weight", "backbone.layers.{L}.mixer.experts.{E}.up_proj.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_down_exps.weight", "backbone.layers.{L}.mixer.experts.{E}.down_proj.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_latent_down.weight", "backbone.layers.{L}.mixer.fc1_latent_proj.weight", &[]),
+            ("blk.{L}.ffn_latent_up.weight", "backbone.layers.{L}.mixer.fc2_latent_proj.weight", &[]),
+            ("blk.{L}.ffn_up_shexp.weight", "backbone.layers.{L}.mixer.shared_experts.up_proj.weight", &[]),
+            ("blk.{L}.ffn_down_shexp.weight", "backbone.layers.{L}.mixer.shared_experts.down_proj.weight", &[]),
+        ]],
+        refuse: &[],
+    },
 ];
 
 /// The families of the engine whose GGUF form the engine does not read, by the architecture names llama.cpp writes: the family and why.
@@ -1130,8 +1514,8 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
         "Mistral Large",
         "the converter reads Mistral's own checkpoint layout, not the release's Hugging Face one, and stores the rotary's lerope alpha as exp(-alpha)",
     ),
-    // (families whose GGUF form the converter defines and the table does not make a release of: a row turns one stored tensor into one or more of the
-    // release's, and these need the other way)
+    // (a family whose GGUF form the converter defines and the table does not make a release of yet: the n-gram embedding's shards, one stored table, and
+    // its hash constants, int64 tensors of the release, which the reading does not make of the metadata)
     (
         &["qwen4exp"],
         "Qwen3.8 Flash-Next",
@@ -1139,23 +1523,10 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
          tensors of the release, into the metadata",
     ),
     (
-        &["glm5-next"],
-        "GLM-5.3-Flash",
-        "the converter stores the latent attention's kv_b product as two tensors (k_b, turned, and v_b), and the engine does not join two stored tensors \
-         into one of the release yet",
-    ),
-    (
-        &["glm-dsa"],
-        "GLM-5.3",
-        "the converter stores the latent attention's kv_b product as two tensors (k_b, turned, and v_b), and the engine does not join two stored tensors \
-         into one of the release yet",
-    ),
-    (&["nemotron_h", "nemotron_h_moe"], "Nemotron 3", "its Mamba-2 layers are not mapped from GGUF yet"),
-    (
-        &["bailingmoe3"],
-        "Ling",
-        "the converter stores the latent attention's kv_b product as two tensors (k_b, turned, and v_b), and the engine does not join two stored tensors \
-         into one of the release yet",
+        &["nemotron_h"],
+        "Nemotron-H",
+        "the converter writes this architecture for Nemotron-H's dense form, whose MLP layers are not a layer the engine runs (it runs Nemotron 3's \
+         mixture of experts, `nemotron_h_moe`)",
     ),
     (
         &["dots3note"],
@@ -1449,6 +1820,55 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     names.iter().find(|(x, _)| *x == n).ok_or_else(|| Refusal::unsupported(format!("{arch}.{k} {n}: not a value the engine reads"), ""))?.1,
                 )),
             },
+            Get::Flag(k) => Some(Value::Bool(key(k).and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n != 0))).unwrap_or(false))),
+            Get::Period(k) => match key(k).and_then(counts) {
+                None => None,
+                Some(list) => {
+                    let n = listed()? as usize;
+                    if list.len() < n {
+                        return Err(Refusal::new(format!("{arch}.{k}: {} layers' values, for {n} layers", list.len()), ""));
+                    }
+                    let with: Vec<bool> = list[..n].iter().map(|&x| x != 0).collect();
+                    let first = with.iter().position(|&x| x).ok_or_else(|| Refusal::unsupported(format!("{arch}.{k}: no layer with attention"), ""))?;
+                    let g = first + 1;
+                    if (0..n).any(|l| with[l] != ((l + 1) % g == 0 || l >= n / g * g)) {
+                        return Err(Refusal::unsupported(format!("{arch}.{k}: the layers with attention are not every {g}th, and each past the last {g}"), ""));
+                    }
+                    Some(Value::from(g))
+                }
+            },
+            Get::Letters(a, b, letters) => match (key(a).and_then(counts), key(b).and_then(counts)) {
+                (Some(x), Some(y)) => {
+                    let n = listed()? as usize;
+                    let c: Vec<char> = letters.chars().collect();
+                    if x.len() < n || y.len() < n || c.len() != 3 {
+                        return Err(Refusal::new(format!("{arch}.{a} and {arch}.{b}: fewer than the {n} layers"), ""));
+                    }
+                    Some(Value::from(
+                        (0..n)
+                            .map(|l| {
+                                if x[l] != 0 {
+                                    c[0]
+                                } else if y[l] != 0 {
+                                    c[1]
+                                } else {
+                                    c[2]
+                                }
+                            })
+                            .collect::<String>(),
+                    ))
+                }
+                _ => None,
+            },
+            Get::Floats(k) => match key(k) {
+                Some(M::Array(a)) => Some(Value::Array(
+                    a.iter()
+                        .map(|x| x.as_f64().ok_or_else(|| Refusal::new(format!("{arch}.{k}: not a list of numbers"), "")).and_then(number))
+                        .collect::<Done<_>>()?,
+                )),
+                Some(_) => return Err(Refusal::new(format!("{arch}.{k}: not a list"), "")),
+                None => None,
+            },
             Get::Scaling => {
                 let ty = key("rope.scaling.type").and_then(M::as_str);
                 match ty {
@@ -1478,6 +1898,13 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                         }
                         if key("rope.scaling.yarn_ext_factor").and_then(M::as_f64).is_some_and(|x| x != 1.0) {
                             return Err(Refusal::unsupported("YaRN with an extrapolation factor (rope.scaling.yarn_ext_factor): not supported", ""));
+                        }
+                        // (DeepSeek's converter writes mscale_all_dim as 0.1 times it, a value whose release decimal the f32 does not keep)
+                        if key("rope.scaling.yarn_log_multiplier").is_some() {
+                            return Err(Refusal::unsupported(
+                                "YaRN with mscale_all_dim (rope.scaling.yarn_log_multiplier): not read from GGUF yet",
+                                "Run the model's Hugging Face checkpoint (safetensors) instead",
+                            ));
                         }
                         Some(Value::Object(m))
                     }
@@ -1557,12 +1984,22 @@ impl Step {
     }
 }
 
-/// What a value is: as stored, or a stored value undone (`Op::LessOne`, `Op::LogNeg`).
+/// What a value is: as stored, or a stored value undone (`Op::LessOne`, `Op::LogNeg`, `Op::Log`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Values {
     Stored,
     LessOne,
     LogNeg,
+    Log,
+}
+
+/// A stored tensor that is a part of a release's tensor of heads (`Op::Join`): its index in the file's table, its rows a head, and whether each head of
+/// it is stored turned ([cols, rows]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub src: usize,
+    pub rows: u64,
+    pub turned: bool,
 }
 
 /// One tensor of the release, as the file holds it: rows of a stored tensor (seen as rows of its first dimension's elements, a vector's elements each a
@@ -1581,6 +2018,8 @@ pub struct Out {
     /// The columns' order where they are tiled (`Step::Tile` on the columns).
     col_step: Option<Step>,
     pub values: Values,
+    /// Where the file stores it as parts of its heads (`Op::Join`): the parts, in order (`src` is the first's); empty for one stored tensor's rows.
+    pub join: Vec<Piece>,
 }
 
 impl Out {
@@ -1602,7 +2041,25 @@ impl Out {
     /// Where its rows are the stored tensor's rows `a..a + rows` in order, and its columns as stored: `a` (its bytes are a run of the stored tensor's).
     pub fn contiguous(&self) -> Option<u64> {
         let a = self.row(0);
-        (self.col_step.is_none() && (0..self.rows).all(|i| self.row(i) == a + i)).then_some(a)
+        (self.join.is_empty() && self.col_step.is_none() && (0..self.rows).all(|i| self.row(i) == a + i)).then_some(a)
+    }
+
+    /// Of a tensor joined from parts (`join`): row `i`'s part, and where its values are in the part's values (as stored, row by row): the first value's
+    /// index and the step from a value to the next of the row (1, or the part's rows a head where the part is stored turned).
+    pub fn joined(&self, i: u64) -> Option<(usize, u64, u64)> {
+        let per: u64 = self.join.iter().map(|p| p.rows).sum();
+        if per == 0 || i >= self.rows {
+            return None;
+        }
+        let (h, mut x) = (i / per, i % per);
+        for (k, p) in self.join.iter().enumerate() {
+            if x < p.rows {
+                // (a head of a part is [rows, cols] as stored, or [cols, rows] turned: row x of head h)
+                return Some(if p.turned { (k, h * p.rows * self.cols + x, p.rows) } else { (k, (h * p.rows + x) * self.cols, 1) });
+            }
+            x -= p.rows;
+        }
+        None
     }
 }
 
@@ -1663,14 +2120,24 @@ fn view_rows(shape: &[u64]) -> u64 {
     }
 }
 
-/// The release's tensors that the file's tensors are, by `row`'s names, for the config made of the file (`config`); the draft layers' (past the config's
-/// `num_hidden_layers`) are left, as the description leaves them. A stored tensor the row has no name for, or one that means a form the engine does not
-/// run, is refused by name.
-pub fn plan(g: &Gguf, row: &Row, cfg: &Value) -> Done<Vec<Out>> {
+/// The release's tensors that the file's tensors are, by `row`'s names, for the config made of the file (`config`); of the draft layers (past the
+/// config's `num_hidden_layers`), those the description reads (`read`: a draft head of the model's own), the others left as the description leaves them.
+/// A stored tensor the row has no name for, or one that means a form the engine does not run, is refused by name.
+pub fn plan(g: &Gguf, row: &Row, cfg: &Value, read: &std::collections::BTreeSet<String>) -> Done<Vec<Out>> {
     let layers = cfg_u(cfg, "num_hidden_layers")?;
     // (the draft layers the converter counts after the layers: their tensors are left; a tensor of a layer past those is refused)
     let arch = g.str("general.architecture").unwrap_or_default();
     let draft = g.u64(&format!("{arch}.nextn_predict_layers")).unwrap_or(0);
+    let names: Vec<(&str, &str, &[Op])> = row.tensors.iter().flat_map(|g| g.iter().copied()).collect();
+    // (a name with a condition applies where it holds: `Op::With`)
+    let applies = |ops: &[Op], layer: Option<u64>| {
+        ops.iter().all(|op| match *op {
+            Op::With(suffix) => layer.is_some_and(|l| g.tensor(&format!("blk.{l}.{suffix}")).is_some()),
+            _ => true,
+        })
+    };
+    // (the parts of a release's tensor of heads, by its name: each part's place in the row's table, the part, its heads and its columns)
+    let mut joins: std::collections::BTreeMap<String, (&str, Vec<(usize, Piece, u64, u64)>)> = std::collections::BTreeMap::new();
     let mut out = Vec::new();
     for (src, t) in g.tensors.iter().enumerate() {
         if let Some((_, why)) = row.refuse.iter().find(|(p, _)| matches(p, &t.name).is_some()) {
@@ -1711,13 +2178,15 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value) -> Done<Vec<Out>> {
             None => views.push(View { name: t.name.clone(), layer: layer_of(&t.name).map(|(l, _)| l), src, shape, steps: Vec::new() }),
         }
         for v in views {
-            if let Some(l) = v.layer.filter(|&l| l >= layers) {
-                if l - layers < draft {
-                    continue;
-                }
+            let in_draft = v.layer.is_some_and(|l| l >= layers);
+            if let Some(l) = v.layer.filter(|&l| l >= layers && l - layers >= draft) {
                 return Err(Refusal::new(format!("{}: a tensor of layer {l}, where the GGUF has {layers} layers and {draft} draft layers", v.name), ""));
             }
-            let Some((hf, ops)) = row.tensors.iter().flat_map(|g| g.iter()).find_map(|(p, hf, ops)| matches(p, &v.name).map(|_| (*hf, *ops))) else {
+            let found = names.iter().enumerate().find_map(|(at, (p, hf, ops))| matches(p, &v.name).filter(|_| applies(ops, v.layer)).map(|_| (at, *hf, *ops)));
+            let Some((at, hf, ops)) = found else {
+                if in_draft {
+                    continue;
+                }
                 return Err(Refusal::unsupported(
                     format!("{}: a tensor of the GGUF that the engine's reading of {} has no name for", v.name, row.family),
                     "Run the model's Hugging Face checkpoint (safetensors) instead",
@@ -1727,16 +2196,36 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value) -> Done<Vec<Out>> {
                 continue;
             }
             let name = v.layer.map_or(hf.to_string(), |l| hf.replace("{L}", &l.to_string()));
+            // (a draft layer's tensor that the description does not read is left)
+            if in_draft && !read.contains(&name.replace("{E}", "0")) {
+                continue;
+            }
             let cols = if v.shape.len() >= 2 { *v.shape.last().unwrap_or(&1) } else { 1 };
             let mut values = Values::Stored;
             let mut col_step = None;
             let mut steps = v.steps;
             let mut experts: Option<u64> = None;
+            let mut conv = false;
             for op in ops {
                 let rows = view_rows(&v.shape);
                 match *op {
                     Op::LessOne => values = Values::LessOne,
                     Op::LogNeg => values = Values::LogNeg,
+                    Op::Log => values = Values::Log,
+                    Op::With(_) => {}
+                    Op::Conv => conv = true,
+                    Op::Join { rows: key, turned } => {
+                        let [h, a, b] = v.shape[..] else {
+                            return Err(Refusal::new(format!("{}: {:?}, where a part of a tensor of heads is [heads, rows, columns]", v.name, v.shape), ""));
+                        };
+                        let (r, c) = if turned { (b, a) } else { (a, b) };
+                        let want = cfg_u(cfg, key)?;
+                        if r != want {
+                            return Err(Refusal::new(format!("{}: {:?}, a head's rows not {key} {want}", v.name, v.shape), ""));
+                        }
+                        let e = joins.entry(name.clone()).or_insert((hf, Vec::new()));
+                        e.1.push((at, Piece { src: v.src, rows: r, turned }, h, c));
+                    }
                     Op::Experts => {
                         experts = Some(
                             *v.shape
@@ -1770,10 +2259,14 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value) -> Done<Vec<Out>> {
                     }
                 }
             }
+            if ops.iter().any(|op| matches!(op, Op::Join { .. })) {
+                continue;
+            }
             match experts {
                 None => {
                     let rows = view_rows(&v.shape);
-                    out.push(Out { name, shape: v.shape.clone(), src: v.src, rows, cols, steps, col_step, values });
+                    let shape = if conv { vec![rows, 1, cols] } else { v.shape.clone() };
+                    out.push(Out { name, shape, src: v.src, rows, cols, steps, col_step, values, join: Vec::new() });
                 }
                 Some(e) => {
                     if !name.contains("{E}") {
@@ -1784,11 +2277,29 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value) -> Done<Vec<Out>> {
                     for x in 0..e {
                         let mut s = steps.clone();
                         s.push(Step::Expert { rows, e: x });
-                        out.push(Out { name: name.replace("{E}", &x.to_string()), shape: shape.clone(), src: v.src, rows, cols, steps: s, col_step, values });
+                        let name = name.replace("{E}", &x.to_string());
+                        out.push(Out { name, shape: shape.clone(), src: v.src, rows, cols, steps: s, col_step, values, join: Vec::new() });
                     }
                 }
             }
         }
+    }
+    // the release's tensors of heads the file stores in parts: every part there, of the same heads and columns, in the row's order
+    for (name, (hf, mut parts)) in joins {
+        let want = names.iter().filter(|(_, x, ops)| *x == hf && ops.iter().any(|op| matches!(op, Op::Join { .. }))).count();
+        parts.sort_by_key(|p| p.0);
+        let (heads, cols) = (parts[0].2, parts[0].3);
+        if parts.len() != want || parts.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Refusal::new(format!("{name}: {} of its {want} parts in the GGUF", parts.len()), ""));
+        }
+        if let Some(p) = parts.iter().find(|p| p.2 != heads || p.3 != cols) {
+            let t = &g.tensors[p.1.src].name;
+            return Err(Refusal::new(format!("{t}: {} heads of {} columns, where the other parts of {name} have {heads} of {cols}", p.2, p.3), ""));
+        }
+        let per = parts.iter().try_fold(0u64, |a, p| a.checked_add(p.1.rows));
+        let rows = per.and_then(|p| p.checked_mul(heads)).ok_or_else(|| Refusal::new(format!("{name}: its rows overflow"), ""))?;
+        let join: Vec<Piece> = parts.iter().map(|p| p.1).collect();
+        out.push(Out { name, shape: vec![rows, cols], src: join[0].src, rows, cols, steps: Vec::new(), col_step: None, values: Values::Stored, join });
     }
     Ok(out)
 }
@@ -1980,14 +2491,16 @@ mod tests {
         cfg_u(cfg, k).unwrap_or_else(|_| panic!("no {k}")) as usize
     }
 
-    /// The type the converter stores a tensor in at `--outtype bf16`: f32 for a vector, a norm, a name not ending in `.weight`, a router and a convolution.
+    /// The type the converter stores a tensor in at `--outtype bf16`: f32 for a vector, a norm, a name not ending in `.weight`, a router, a convolution, an
+    /// indexer's and the hyper-connections' (which some converters keep exact).
     fn stored_type(name: &str, shape: &[u64]) -> u32 {
         let wide = shape.len() <= 1
             || name.ends_with("_norm.weight")
             || !name.ends_with(".weight")
             || name.contains("ffn_gate_inp")
             || name.contains("ssm_conv1d")
-            || name.contains(".indexer.");
+            || name.contains(".indexer.")
+            || name.contains(".hc_");
         if wide {
             F32
         } else {
@@ -2061,6 +2574,34 @@ mod tests {
                     (Get::Each(text), 0) => {
                         let want: Value = serde_json::from_str(text).unwrap();
                         assert!(v.and_then(Value::as_array).is_none_or(|a| a.iter().all(|x| *x == want)), "{path}: not {want} at every layer");
+                    }
+                    (Get::Flag(k), 0) => {
+                        // (the converter writes the flag where it is set, and nothing where it is not)
+                        if v.and_then(Value::as_bool) == Some(true) {
+                            m.insert(k.into(), Meta::Bool(true));
+                        }
+                    }
+                    (Get::Floats(k), 0) => {
+                        if let Some(a) = v.and_then(Value::as_array) {
+                            m.insert(k.into(), Meta::F32s(a.iter().map(|x| x.as_f64().unwrap() as f32).collect()));
+                        }
+                    }
+                    (Get::Period(k), 0) => {
+                        // (a KV head at each layer with attention, the draft layers' too: they have it)
+                        if let Some(g) = v.and_then(Value::as_u64) {
+                            let (g, drafts) = (g as usize, cfg_u(cfg, "num_nextn_predict_layers").unwrap_or(0) as usize);
+                            let with = |l: usize| l >= layers || (l + 1) % g == 0 || l >= layers / g * g;
+                            m.insert(k.into(), Meta::Ints((0..layers + drafts).map(|l| i32::from(with(l))).collect()));
+                        }
+                    }
+                    (Get::Letters(a, b, letters), 0) => {
+                        // (the KV heads at the attention's layers, the experts' width at theirs)
+                        if let Some(p) = v.and_then(Value::as_str) {
+                            let c: Vec<char> = letters.chars().collect();
+                            let (kv, ff) = (cu(cfg, "num_key_value_heads") as i32, cu(cfg, "moe_intermediate_size") as i32);
+                            m.insert(a.into(), Meta::Ints(p.chars().map(|x| if x == c[0] { kv } else { 0 }).collect()));
+                            m.insert(b.into(), Meta::Ints(p.chars().map(|x| if x == c[1] { ff } else { 0 }).collect()));
+                        }
                     }
                     (Get::Named(k, names), 0) => {
                         if let Some(x) = v.and_then(Value::as_str) {
@@ -2214,14 +2755,55 @@ mod tests {
         let names: Vec<(&str, &str, &[Op])> = row.tensors.iter().flat_map(|g| g.iter().copied()).collect();
         let mut out: BTreeMap<String, (Vec<u64>, Vec<f32>)> = BTreeMap::new();
         let hf_of = |hf: &str, l: usize, e: Option<usize>| hf.replace("{L}", &l.to_string()).replace("{E}", &e.map_or(String::new(), |e| e.to_string()));
+        // (the layers the release has tensors of: its layers, and the draft layers its description reads)
+        let span = ts.keys().filter_map(|n| n.split_once("layers.")?.1.split('.').next()?.parse::<usize>().ok()).max().map_or(layers, |l| layers.max(l + 1));
+        // (a name with a condition (`Op::With`) is written at the layers where the release has the tensor the condition's stored name is; a release tensor
+        // written under one stored name is not written under a later one: the converter names it by the layer's kind)
+        let holds = |ops: &[Op], l: usize| {
+            ops.iter().all(|op| match *op {
+                Op::With(suffix) => names.iter().any(|(p, x, _)| *p == format!("blk.{{L}}.{suffix}") && ts.contains_key(&hf_of(x, l, None))),
+                _ => true,
+            })
+        };
+        let mut taken: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for (gp, hf, ops) in &names {
             if hf.is_empty() {
                 continue;
             }
             let per_layer = gp.contains("{L}");
-            for l in 0..if per_layer { layers } else { 1 } {
+            // a part of a tensor of heads: its rows of each head, after the parts the row lists before it ([heads, rows, cols], or each head turned)
+            if let Some(&Op::Join { rows: key, turned }) = ops.iter().find(|o| matches!(o, Op::Join { .. })) {
+                let joined: Vec<(&str, &str)> = names
+                    .iter()
+                    .filter(|(_, x, _)| x == hf)
+                    .filter_map(|(p, _, o)| o.iter().find_map(|op| if let Op::Join { rows, .. } = op { Some((*p, *rows)) } else { None }))
+                    .collect();
+                let parts: Vec<&str> = joined.iter().map(|(_, k)| *k).collect();
+                let mine = joined.iter().position(|(p, _)| p == gp).unwrap();
+                let (off, r, per) = (parts[..mine].iter().map(|k| cu(cfg, k)).sum::<usize>(), cu(cfg, key), parts.iter().map(|k| cu(cfg, k)).sum::<usize>());
+                for l in 0..if per_layer { span } else { 1 } {
+                    let Some(t) = ts.get(&hf_of(hf, l, None)) else { continue };
+                    let (heads, cols) = (t.shape[0] as usize / per, t.shape[1] as usize);
+                    let mut v = vec![0.0; heads * r * cols];
+                    for h in 0..heads {
+                        for x in 0..r {
+                            for c in 0..cols {
+                                let at = if turned { (h * cols + c) * r + x } else { (h * r + x) * cols + c };
+                                v[at] = t.v[(h * per + off + x) * cols + c];
+                            }
+                        }
+                    }
+                    let shape = if turned { vec![heads as u64, cols as u64, r as u64] } else { vec![heads as u64, r as u64, cols as u64] };
+                    out.insert(gp.replace("{L}", &l.to_string()), (shape, v));
+                }
+                continue;
+            }
+            for l in 0..if per_layer { span } else { 1 } {
                 let gname = gp.replace("{L}", &l.to_string());
-                let (shape, mut v) = if ops.iter().any(|o| matches!(o, Op::Experts)) {
+                if !holds(ops, l) || !taken.insert(hf_of(hf, l, None)) {
+                    continue;
+                }
+                let (mut shape, mut v) = if ops.iter().any(|o| matches!(o, Op::Experts)) {
                     let mut stack: Vec<&T> = Vec::new();
                     while let Some(t) = ts.get(&hf_of(hf, l, Some(stack.len()))) {
                         stack.push(t);
@@ -2242,7 +2824,9 @@ mod tests {
                     match *op {
                         Op::LessOne => v.iter_mut().for_each(|x| *x += 1.0),
                         Op::LogNeg => v.iter_mut().for_each(|x| *x = -(x.exp())),
-                        Op::Experts => {}
+                        Op::Log => v.iter_mut().for_each(|x| *x = x.exp()),
+                        Op::Conv => shape = vec![1, shape[0], 1, *shape.last().unwrap()],
+                        Op::Experts | Op::With(_) | Op::Join { .. } => {}
                         Op::Rope(k) => v = rope_forward(&v, rows, cols, cu(cfg, k)),
                         Op::VHeads { qk, head, cols: on_cols } => {
                             let (k, nv) = (cu(cfg, "linear_num_key_heads"), cu(cfg, "linear_num_value_heads"));
@@ -2322,6 +2906,11 @@ mod tests {
     /// A random release of `cfg`: every tensor its description reads, at the description's shape, bf16 values (the names in `wide` f32 values that are no
     /// bf16 values, as a release keeps some vectors).
     fn release(cfg: &Value, wide: &[&str], seed: u64) -> BTreeMap<String, T> {
+        release_with(cfg, wide, seed, &|_| None)
+    }
+
+    /// `release`, with the shapes `more` gives of the tensors whose shape the description does not give.
+    fn release_with(cfg: &Value, wide: &[&str], seed: u64, more: &dyn Fn(&str) -> Option<Vec<u64>>) -> BTreeMap<String, T> {
         let d = crate::runtime::describe::describe(cfg).unwrap_or_else(|e| panic!("{}", e.msg));
         let mut r = seed;
         let mut next = move || {
@@ -2332,7 +2921,12 @@ mod tests {
         };
         let mut out = BTreeMap::new();
         for n in d.names() {
-            let shape: Vec<u64> = d.shapes.get(&n).unwrap_or_else(|| panic!("{n}: the description gives no shape")).iter().map(|&x| x as u64).collect();
+            let shape: Vec<u64> = d
+                .shapes
+                .get(&n)
+                .map(|s| s.iter().map(|&x| x as u64).collect())
+                .or_else(|| more(&n))
+                .unwrap_or_else(|| panic!("{n}: the description gives no shape"));
             let count = shape.iter().product::<u64>() as usize;
             let is_wide = wide.iter().any(|w| n.ends_with(w));
             let v: Vec<f32> = (0..count)
@@ -2415,10 +3009,15 @@ mod tests {
     /// release's does (the same layer kinds, draft layers, weight map and shapes); every tensor is the release's, its dtype and its bytes (a decay stored
     /// as -exp(A_log) within an ulp); and the reference backend's logits of the two are the same (bit for bit where every tensor is).
     fn round_trip(arch: &str, cfg: Value, wide: &[&str], fuse: &[&str], draft: bool) {
+        round_trip_with(arch, cfg, wide, fuse, draft, &|_| None)
+    }
+
+    /// `round_trip`, its release's tensors whose shape the description does not give at the shapes `more` gives.
+    fn round_trip_with(arch: &str, cfg: Value, wide: &[&str], fuse: &[&str], draft: bool, more: &dyn Fn(&str) -> Option<Vec<u64>>) {
         let mt = cfg["model_type"].as_str().unwrap_or_default().to_string();
         let row = ROWS.iter().find(|r| r.archs.contains(&arch) && r.model_type == mt).unwrap_or_else(|| panic!("no row of {arch} for {mt}"));
         let dir = temp(arch);
-        let ts = release(&cfg, wide, 0x5eed_0000 + arch.len() as u64);
+        let ts = release_with(&cfg, wide, 0x5eed_0000 + arch.len() as u64, more);
         write_release(&dir.join("release"), &cfg, &ts);
         let (meta, tensors) = convert(row, &cfg, &ts, fuse, draft);
         let file = dir.join(format!("{arch}-BF16.gguf"));
@@ -2774,13 +3373,18 @@ mod tests {
     #[test]
     fn a_quantized_gguf_of_a_new_row_is_read() {
         let cfg = manifest("cohere2_moe");
-        let dir = temp("cohere2moe-q8");
-        let ts = release(&cfg, &[], 0x5eed_0008);
-        let (meta, mut tensors) = convert(row("cohere2moe").unwrap(), &cfg, &ts, &[], false);
+        assert!(quantized_round_trip("cohere2moe", &cfg) > 3 * cu(&cfg, "num_experts"));
+    }
+
+    /// The release `cfg` of `arch` with its matrices stored as Q8_0, read back (`a_quantized_gguf_of_a_new_row_is_read`): how many matrices were decoded.
+    fn quantized_round_trip(arch: &str, cfg: &Value) -> usize {
+        let dir = temp(&format!("{arch}-q8"));
+        let ts = release(cfg, &[], 0x5eed_0008);
+        let (meta, mut tensors) = convert(row(arch).unwrap(), cfg, &ts, &[], false);
         for t in tensors.iter_mut().filter(|t| t.2 == BF16) {
             t.2 = crate::gguf_quant::Q8_0;
         }
-        let file = dir.join("cohere2moe-Q8_0.gguf");
+        let file = dir.join(format!("{arch}-Q8_0.gguf"));
         std::fs::write(&file, gguf_bytes(&meta, &tensors)).unwrap();
         let out = crate::gguf::materialize(&file, &dir.join("cache"), &|_| {}).unwrap_or_else(|e| panic!("{e}"));
         assert!(crate::gguf::quantized_of(&out.to_string_lossy()).is_some_and(|q| q.starts_with("Q8_0 (")));
@@ -2791,15 +3395,15 @@ mod tests {
             let (_, info) = ck.get(n).unwrap();
             assert_eq!(info.shape, t.shape, "{n}");
             let (_, got) = crate::formats::tensor(&ck, n).unwrap();
-            if t.shape.len() >= 2 && !n.ends_with("mlp.gate.weight") {
+            if t.shape.len() >= 2 && !n.ends_with("mlp.gate.weight") && !n.contains(".indexer.") {
                 decoded += 1;
                 assert!(got.iter().zip(&t.v).all(|(g, x)| *g == f32::from(q8(*x)) / 256.0), "{n}: not the values its blocks decode to");
             } else {
                 assert!(got == t.v, "{n}: not the file's values");
             }
         }
-        assert!(decoded > 3 * cu(&cfg, "num_experts"));
         let _ = std::fs::remove_dir_all(&dir);
+        decoded
     }
 
     #[test]
@@ -2812,6 +3416,117 @@ mod tests {
     #[test]
     fn a_muse_glimmer_gguf_is_its_release() {
         round_trip("muse-glimmer", manifest("glimmer"), &[], &[], false);
+    }
+
+    /// A config of tests/fixtures.
+    fn fixture(name: &str) -> Value {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+        serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap()
+    }
+
+    /// GLM-5.3's GGUF: its latent attention's kv_b, which the file holds as each head's key rows turned and its value rows, joined back into the release's
+    /// one product, to the bit; with its draft layer, which the description reads; and quantized (the parts decoded, then joined).
+    #[test]
+    fn a_glm53_gguf_is_its_release() {
+        let cfg = fixture("glm_moe_dsa_toy_config.json");
+        // (its choice biases f32 as released)
+        round_trip("glm-dsa", cfg.clone(), &["e_score_correction_bias"], &[], false);
+        // (a draft layer; the experts' scores not renormalized, which the converter says by writing nothing)
+        let mut drafted = cfg.clone();
+        drafted["num_nextn_predict_layers"] = 1.into();
+        drafted["norm_topk_prob"] = false.into();
+        round_trip("glm-dsa", drafted, &["e_score_correction_bias"], &[], false);
+        assert!(quantized_round_trip("glm-dsa", &cfg) > 0);
+    }
+
+    /// A tensor of heads the file stores in parts is read only whole: a part missing, a part whose heads' rows are not the config's, and parts of
+    /// different heads are refused by name, not read as some of the release's tensor.
+    #[test]
+    fn a_joined_tensor_is_read_whole_or_refused() {
+        let cfg = fixture("glm_moe_dsa_toy_config.json");
+        let r = row("glm-dsa").unwrap();
+        let ts = release(&cfg, &[], 11);
+        let (meta, tensors) = convert(r, &cfg, &ts, &[], false);
+        let read = |t: &[(String, Vec<u64>, u32, Vec<f32>)]| {
+            let g = Gguf::parse(&gguf_bytes(&meta, t)).unwrap();
+            crate::gguf::read(&g, &|t| Some(vec![0.0; t.elements() as usize])).map(|_| ()).err().map(|e| e.what)
+        };
+        assert_eq!(read(&tensors), None);
+        let mut v = tensors.clone();
+        v.retain(|t| t.0 != "blk.1.attn_v_b.weight");
+        assert!(read(&v).unwrap().contains("model.layers.1.self_attn.kv_b_proj.weight: 1 of its 2 parts in the GGUF"), "{:?}", read(&v));
+        // (a head's key rows of another width than qk_nope_head_dim)
+        let mut v = tensors.clone();
+        let k = v.iter_mut().find(|t| t.0 == "blk.0.attn_k_b.weight").unwrap();
+        k.1 = vec![k.1[0] * 2, k.1[1], k.1[2] / 2];
+        assert!(read(&v).unwrap().contains("blk.0.attn_k_b.weight"), "{:?}", read(&v));
+        // (the value part of half the heads)
+        let mut v = tensors;
+        let p = v.iter_mut().find(|t| t.0 == "blk.0.attn_v_b.weight").unwrap();
+        let (h, rows, cols) = (p.1[0], p.1[1], p.1[2]);
+        p.1 = vec![h / 2, rows, cols];
+        p.3.truncate((h / 2 * rows * cols) as usize);
+        assert!(read(&v).unwrap().contains("heads of"), "{:?}", read(&v));
+    }
+
+    /// The shapes of GLM-5.3-Flash's delta attention, which its description does not give: the release's (tests/fixtures/glm5_next_tensors.json).
+    fn flash_kda_shapes(cfg: &Value) -> impl Fn(&str) -> Option<Vec<u64>> {
+        let t = &cfg["text_config"];
+        let n = |v: &Value| v.as_u64().unwrap();
+        let (d, h, hd, k) = (
+            n(&t["hidden_size"]),
+            n(&t["linear_attn_config"]["num_heads"]),
+            n(&t["linear_attn_config"]["head_dim"]),
+            n(&t["linear_attn_config"]["short_conv_kernel_size"]),
+        );
+        move |name: &str| {
+            Some(match name.rsplit_once("self_attn.")?.1 {
+                "q_proj.weight" | "k_proj.weight" | "v_proj.weight" => vec![h * hd, d],
+                "o_proj.weight" => vec![d, h * hd],
+                "f_a_proj.weight" | "g_a_proj.weight" => vec![hd, d],
+                "f_b_proj.weight" | "g_b_proj.weight" => vec![h * hd, hd],
+                "b_proj.weight" => vec![h, d],
+                "q_conv1d.weight" | "k_conv1d.weight" | "v_conv1d.weight" => vec![h * hd, 1, k],
+                "A_log" => vec![h],
+                "dt_bias" => vec![h * hd],
+                "o_norm.weight" => vec![hd],
+                _ => return None,
+            })
+        }
+    }
+
+    /// GLM-5.3-Flash's GGUF, its 16-bit form (the release's FP8 matrices dequantized, as the converter writes them): the latent attention's kv_b joined,
+    /// the layers' kinds from their KV heads, the convolutions at the release's shape, A_log within an ulp; its draft layer, which the description
+    /// leaves, left.
+    #[test]
+    fn a_glm53_flash_gguf_is_its_release() {
+        let mut cfg = fixture("glm5_next_tiny_config.json");
+        cfg.as_object_mut().unwrap().remove("quantization_config");
+        let wide = ["A_log", "dt_bias", "e_score_correction_bias", "hc_attn_base", "hc_attn_scale", "hc_ffn_base", "hc_ffn_scale"];
+        round_trip_with("glm5-next", cfg.clone(), &wide, &[], true, &flash_kda_shapes(&cfg));
+    }
+
+    /// Ling's GGUF: the group of its layers from their KV heads, the attention output under one stored name read as `dense` or `o_proj` by the layer's kind,
+    /// kv_b joined, A_log (stored as exp(A_log)) within an ulp; with its draft layer, which the description reads.
+    #[test]
+    fn a_ling_gguf_is_its_release() {
+        round_trip("bailingmoe3", manifest("ling"), &["A_log"], &[], false);
+        let mut cfg = manifest("ling");
+        cfg["num_nextn_predict_layers"] = 1.into();
+        round_trip("bailingmoe3", cfg, &["A_log"], &[], false);
+    }
+
+    /// Nemotron 3's GGUF: its layers' kinds from their KV heads and feed-forward widths, the Mamba-2 heads from the time step's rank, A_log (stored as
+    /// -exp(A_log)) within an ulp, the convolution, D and the gated norm at the release's shapes, the attention's queries and keys turned back, the
+    /// experts' latent projections; with a draft layer, which the description leaves.
+    #[test]
+    fn a_nemotron3_gguf_is_its_release() {
+        let cfg = fixture("nemotron_h_moetoy_config.json");
+        round_trip("nemotron_h_moe", cfg.clone(), &["A_log"], &[], false);
+        let mut drafted = cfg;
+        drafted["num_nextn_predict_layers"] = 1.into();
+        drafted.as_object_mut().unwrap().remove("moe_latent_size");
+        round_trip("nemotron_h_moe", drafted, &["A_log"], &[], true);
     }
 
     #[test]
@@ -2844,7 +3559,17 @@ mod tests {
         }
         // a part of rows of each of three experts, then one expert of the part
         let s = [Step::Part { rows: 10, from: 4, to: 10 }, Step::Expert { rows: 6, e: 2 }];
-        let o = Out { name: String::new(), shape: vec![6, 1], src: 0, rows: 6, cols: 1, steps: s.to_vec(), col_step: None, values: Values::Stored };
+        let o = Out {
+            name: String::new(),
+            shape: vec![6, 1],
+            src: 0,
+            rows: 6,
+            cols: 1,
+            steps: s.to_vec(),
+            col_step: None,
+            values: Values::Stored,
+            join: Vec::new(),
+        };
         assert_eq!((0..6).map(|i| o.row(i)).collect::<Vec<_>>(), vec![24, 25, 26, 27, 28, 29]);
         assert_eq!(o.contiguous(), Some(24));
     }
