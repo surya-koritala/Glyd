@@ -273,17 +273,21 @@ tick() {
 
   # demand and supply
   if ! queued_jobs; then say "GitHub did not list the runs: nothing started or cancelled this pass"; : > "$work/queued"; echo 1 > "$work/active"; fi
-  gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.name) \(.status) \(.busy)"' > "$work/runners" || : > "$work/runners"
+  # (without the list of runners nothing is started or ended this pass: an empty list would read as every machine done)
+  if ! gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.name) \(.status) \(.busy)"' > "$work/runners"; then
+    say "GitHub did not list the runners: nothing started or ended this pass"; return 1
+  fi
+  cut -d' ' -f1 "$work/runners" | sed 's/$/ /' > "$work/runner-ids-all"
   local pool type rate q idle booting alive total need n name fails=""
   total=$(jq '[.[] | select(.pool != null and (.state == "pending" or .state == "running"))] | length' "$I")
   for pool in $POOLS; do
     q=$(awk -v p="$pool" -v o="$OVERFLOW_AFTER" '$2 == p || (p == "aws-linux-x64" && $2 == "ci-cpu" && $3 >= o)' "$work/queued" | wc -l | tr -d ' ')
     idle=$(awk -v p="$pool-" 'index($1, p) == 1 && $2 == "online" && $3 == "false"' "$work/runners" | wc -l | tr -d ' ')
     alive=$(jq --arg p "$pool" '[.[] | select(.pool == $p and (.state == "pending" or .state == "running"))] | length' "$I")
-    # (started in the last 15 minutes and its runner not online yet)
+    # (started in the last 15 minutes and its runner registered but not online yet: a runner that is gone has had its job)
     booting=0
     for name in $(jq -r --arg p "$pool" --argjson now "$NOW" '.[] | select(.pool == $p and (.state == "pending" or .state == "running") and ($now - .launch) < 900) | .runner // "none"' "$I"); do
-      grep -q "^$name online" "$work/runners" || booting=$((booting + 1))
+      if ! grep -q "^$name online" "$work/runners" && grep -q "^$name " "$work/runner-ids-all" 2> /dev/null; then booting=$((booting + 1)); fi
     done
     need=$((q - idle - booting))
     type=$(pool_type "$pool"); rate=$(price "$type" "$(pool_os "$pool")")
@@ -332,24 +336,26 @@ tick() {
     fi
   done
 
-  # tidying: a pool's runner whose machine is gone is removed; a pool's machine past 20 minutes whose runner is not online (it never came, or its job is
-  # over and it is on its way out) or past its hard stop ends. (The machines as they are now, those this process started among them: a runner still
+  # tidying: a pool's runner whose machine is gone is removed; a pool's machine ends when its runner is gone (its one job is done) 2 minutes after it
+  # started, when its runner is still not online after 20 minutes, or past its hard stop. (The machines as they are now, those this process started among them: a runner still
   # booting is offline, and must not be taken for one whose machine is gone.)
   instances > "$I" || return 1
-  gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.id) \(.name) \(.status)"' > "$work/runner-ids" || : > "$work/runner-ids"
+  gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.id) \(.name) \(.status)"' > "$work/runner-ids" || return 1
   while read -r rid name status; do
     if [ "$status" = offline ] && ! grep -qx "$name" "$work/launched" 2> /dev/null \
         && ! jq -e --arg n "$name" '.[] | select(.runner == $n and (.state == "pending" or .state == "running"))' "$I" > /dev/null; then
       if [ "$DRY" = 1 ]; then say "(dry run) would remove runner $name"; else gha api -X DELETE "repos/$REPO/actions/runners/$rid" > /dev/null && say "removed runner $name"; fi
     fi
   done < "$work/runner-ids"
-  jq -r --argjson now "$NOW" --argjson hard "$HARD_MIN" '.[] | select(.pool != null and (.state == "pending" or .state == "running") and (($now - .launch) > 1200))
-      | "\(.id) \(.runner // "none") \($now - .launch > $hard * 60 + 900)"' "$I" > "$work/old"
-  while read -r iid name late; do
-    if [ "$late" = true ] || ! grep -q "^$name online" "$work/runners"; then
-      if [ "$DRY" = 1 ]; then say "(dry run) would end $iid (runner $name not online after 20 minutes, or past its hard stop)"; else
-        aws ec2 terminate-instances --instance-ids "$iid" > /dev/null && say "ended $iid (runner $name not online after 20 minutes, or past its hard stop)"; fi
-    fi
+  jq -r --argjson now "$NOW" --argjson hard "$HARD_MIN" '.[] | select(.pool != null and (.state == "pending" or .state == "running") and (($now - .launch) > 120))
+      | "\(.id) \(.runner // "none") \($now - .launch) \($now - .launch > $hard * 60 + 900)"' "$I" > "$work/old"
+  while read -r iid name age late; do
+    why=""
+    if [ "$late" = true ]; then why="past its hard stop"
+    elif ! grep -q "^$name " "$work/runner-ids-all"; then why="its runner is gone: its job is done"
+    elif [ "$age" -gt 1200 ] && ! grep -q "^$name online" "$work/runners"; then why="its runner not online after 20 minutes"; fi
+    [ -n "$why" ] || continue
+    if [ "$DRY" = 1 ]; then say "(dry run) would end $iid ($why)"; else aws ec2 terminate-instances --instance-ids "$iid" > /dev/null && say "ended $iid ($why)"; fi
   done < "$work/old"
 
   jq --arg s "$state" --arg why "$why" --argjson a "$a" --argjson ci "$ci" --argjson d "$cid" '.state = $s | .why = $why | .month = $a | .ci_month = $ci | .ci_day = $d

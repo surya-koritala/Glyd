@@ -48,20 +48,26 @@ try {
   $pw = $null; $cfg = $null
   Start-ScheduledTask -TaskName glyd-job
 
-  # The watch, every minute as SYSTEM: the runner gone after a job, or no job in __IDLE_MIN__ minutes: the machine ends.
+  # The watch, every minute as SYSTEM: the runner gone (its one job done: a just-in-time runner's listener exits after it), or no job in __IDLE_MIN__
+  # minutes: the machine ends. (Stop-Computer: shutdown.exe refuses while the hard stop's shutdown is scheduled.)
+  Set-Content -Path C:\glyd\end.ps1 -Value @'
+param([string]$why)
+& C:\glyd\say.ps1 "$why: the machine ends"
+try { Stop-Computer -Force -ErrorAction Stop } catch { shutdown.exe /a; shutdown.exe /s /f /t 0 }
+'@
   Set-Content -Path C:\glyd\watch.ps1 -Value @'
+$listener = Get-Process -Name Runner.Listener -ErrorAction SilentlyContinue
+if ($listener) { if (-not (Test-Path C:\glyd\listener)) { New-Item C:\glyd\listener | Out-Null } }
+elseif (Test-Path C:\glyd\listener) { & C:\glyd\end.ps1 'runner exited'; exit 0 }
 if (Get-Process -Name Runner.Worker -ErrorAction SilentlyContinue) {
   if (-not (Test-Path C:\glyd\had-job)) { New-Item C:\glyd\had-job | Out-Null; & C:\glyd\say.ps1 'job started' }
   exit 0
 }
-if (Test-Path C:\glyd\had-job) {
-  if (-not (Get-Process -Name Runner.Listener -ErrorAction SilentlyContinue)) { & C:\glyd\say.ps1 'runner exited: the machine ends'; shutdown.exe /s /f /t 0 }
-  exit 0
-}
+if (Test-Path C:\glyd\had-job) { exit 0 }
 $n = 1 + [int](Get-Content C:\glyd\idle.txt -ErrorAction SilentlyContinue | Select-Object -First 1)
 Set-Content C:\glyd\idle.txt $n
 & C:\glyd\say.ps1 "no job yet: $n of __IDLE_MIN__ minutes"
-if ($n -ge __IDLE_MIN__) { Stop-ScheduledTask -TaskName glyd-job; & C:\glyd\say.ps1 'idle stop: the machine ends'; shutdown.exe /s /f /t 0 }
+if ($n -ge __IDLE_MIN__) { Stop-ScheduledTask -TaskName glyd-job; & C:\glyd\end.ps1 'idle stop' }
 '@
   $wa = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\glyd\watch.ps1'
   $wt = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
@@ -69,6 +75,6 @@ if ($n -ge __IDLE_MIN__) { Stop-ScheduledTask -TaskName glyd-job; & C:\glyd\say.
   Say 'ready: __NAME__'
 } catch {
   Say "setup FAILED: $($_.Exception.Message); the machine ends now"
-  shutdown.exe /s /f /t 0
+  try { Stop-Computer -Force -ErrorAction Stop } catch { shutdown.exe /a; shutdown.exe /s /f /t 0 }
 }
 </powershell>
