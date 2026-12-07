@@ -1212,7 +1212,7 @@ pub const ROWS: &[Row] = &[
         ],
         refuse: &[],
     },
-    // GLM-5.3-Flash (`glm5-next`): the text model of the release's wrapper on residual streams (their mixes a block, sigmoid-free hyper-connections), its
+    // GLM-5.3-Flash (`glm5-next`): the text model of the release's wrapper on residual streams (hyper-connections, their mixes a block), its
     // layers the Kimi delta attention or a latent attention with no rotary and an indexer over pools of keys, the leading dense layers and the experts
     // (stacked, as GLM-5.3's). The converter writes the layers' kinds as their KV heads (0 at the delta attention's), stores the latent attention's kv_b
     // as GLM-5.3's (joined back), the convolutions [1, C, 1, K] and A_log as -exp(A_log); its draft layer, which the description leaves, is left.
@@ -1329,8 +1329,8 @@ pub const ROWS: &[Row] = &[
     // a head-wise output gate, the leading dense layers and the experts (stacked; sigmoid-routed in groups with a choice bias; a shared MLP; a limit a
     // layer), and the draft layer, which the description reads as a draft head of the model's own. The converter writes the group's size as each layer's
     // KV heads (1 at a latent attention's), stores kv_b as GLM-5.3's (joined back), A_log as exp(A_log), the convolutions [1, C, 1, K], and the
-    // attention output under one name, `dense` at the latent attention's layers and `o_proj` at the others. It refuses the forms the description refuses
-    // (low-rank gates, the unbounded decay, element-wise output gates).
+    // attention output under one name, `dense` at the latent attention's layers and `o_proj` at the others. It refuses low-rank gates, the unbounded
+    // decay and element-wise output gates, so those keys have the one value every file it writes has.
     Row {
         archs: &["bailingmoe3"],
         when: None,
