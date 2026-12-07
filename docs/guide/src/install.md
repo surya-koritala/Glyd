@@ -47,6 +47,41 @@ the program, CUDA 13's and CUDA 12's, and the driver's version picks; where a zi
 `glyd doctor`. No administrator rights. `$env:GLYD_RELEASE_URL` (a mirror or a folder), `$env:GLYD_VERSION`, `$env:GLYD_HOME` and `$env:GLYD_NO_PATH = '1'`
 change where it reads from and writes to.
 
+winget: a manifest of each release's zip is in the repository (`winget/manifests/g/Glyd/Glyd/`). Once the package is in winget's own
+repository, `winget install Glyd.Glyd` installs the same zip; until then, the script above.
+
+## Docker
+
+```bash
+docker run --gpus all -p 8000:8000 -e GLYD_API_KEY=KEY -v glyd-cache:/home/glyd/.cache ghcr.io/surya-koritala/glyd serve MODEL --host 0.0.0.0
+```
+
+`ghcr.io/surya-koritala/glyd` (tags `X.Y.Z` and `latest`) is `glyd` with the engine, for Linux x86_64 and aarch64, on NVIDIA's CUDA base image
+with cuBLAS. The host needs the NVIDIA driver (535 or newer) and the NVIDIA Container Toolkit, which `--gpus all` uses. `ghcr.io/surya-koritala/glyd:cpu`
+(`X.Y.Z-cpu`) is the compression program alone, on Debian. Both are made from the release's own files, not from source: the build checks the
+Sigstore signature of the release's `SHA256SUMS` and `SHA256SUMS-engine` and each tarball's sha256 against them, as the release script does
+(`docker/Dockerfile`).
+
+- `glyd serve` listens on 127.0.0.1 unless told, which inside a container is the container's own: `--host 0.0.0.0` lets the published port reach it,
+  and a server on an open address needs an API key (`GLYD_API_KEY`), or `--insecure-no-auth` where an open server is what you mean (then publish the
+  port on this computer only: `-p 127.0.0.1:8000:8000`).
+- Models and the packed copies are kept under `/home/glyd/.cache` in the container: the volume (`-v glyd-cache:/home/glyd/.cache`) keeps them
+  between runs. `-e HF_TOKEN=...` for a gated model.
+- `docker run --rm --gpus all ghcr.io/surya-koritala/glyd doctor` checks the machine as the container sees it; `--ulimit memlock=-1:-1` lifts the
+  locked-memory limit doctor names.
+- The images are pushed when a release is published; the first is the release after v0.37.0.
+
+## Uninstalling
+
+```bash
+curl -LsSf https://getglyd.com/install.sh | sh -s -- --uninstall
+```
+
+Takes out what the release script put in: the background service, `~/.local/share/glyd/cli` and the links to it in `~/.local/bin`.
+The models and the cache (`~/.cache/huggingface/hub`, `~/.cache/glyd`) and the config file (`~/.config/glyd`) stay, and it says where they
+are; delete those folders to free the space. `GLYD_UNINSTALL=1` in front of `sh` does the same. A `glyd` from Homebrew, pip or uv is removed by
+that tool (`brew uninstall glyd`, `pip uninstall glyd`, `uv tool uninstall glyd`).
+
 ## Updating: `glyd update`
 
 ```bash
