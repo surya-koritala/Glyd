@@ -2921,11 +2921,18 @@ impl Dyn {
     fn see_with(&mut self, dir: &Path, m: &ModelConfig) -> Result<()> {
         match images::Images::open(dir, m, &self.big.d, self.chunk.max(VERIFY_ROWS), &self.dev, self.stage.first) {
             Ok(Some(v)) => {
-                match &v.prep.tiles {
-                    Some((t, _)) => {
+                match (&v.prep.tiles, &v.prep.slices) {
+                    (Some((t, _)), _) => {
                         eprintln!("images: as tiles of {} x {} pixels, up to {} tokens each", t.side, t.side, v.prep.most_tokens())
                     }
-                    None => eprintln!("images: up to {} pixels each ({} tokens)", v.prep.max_pixels, v.prep.most_tokens()),
+                    (_, Some((s, _))) => eprintln!(
+                        "images: as a thumbnail and up to {} slices of about {} x {} pixels each, up to {} tokens an image",
+                        s.most,
+                        s.scale,
+                        s.scale,
+                        v.prep.most_tokens()
+                    ),
+                    (None, None) => eprintln!("images: up to {} pixels each ({} tokens)", v.prep.max_pixels, v.prep.most_tokens()),
                 }
                 let _ = crate::vision::PREP.set(v.prep.clone());
                 self.vis = Some(v);

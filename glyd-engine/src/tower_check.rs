@@ -5,7 +5,9 @@
 //! its grid (D/NAME.json) and its rows (D/NAME.rows.bf16, [tokens, the text's width]) are written, to set the patches beside another reader's
 //! (--patches=1: those two files of the preprocessing alone, on no GPU). A tower of tiles with window projectors (Granite Vision's): each projector
 //! is a stage, held on the engine's own rows of the layer it reads at a layer's bound; the whole tower is every projector's rows before they are
-//! packed for the text; the patches written are every tile's, the base tile first.
+//! packed for the text; the patches written are every tile's, the base tile first. A tower of slices (MiniCPM-V 4.7's): each crop's patches through
+//! the stages one crop after another, the window merge a layer of its own; the patches written are every crop's, the thumbnail first, and the
+//! grid's file names the crops and the image's tokens in the text.
 
 use crate::args::Args;
 use crate::dev::Dev;
@@ -34,7 +36,12 @@ const LAYER_BOUND: f32 = 2e-2;
 /// An image's grid as the files beside its patches say it: its patches' grid and its tokens, and its tiles where it is read as tiles.
 fn grid_json(img: &crate::vision::Image) -> String {
     let tiles = img.tiles.map_or(String::new(), |g| format!(",\"tiles\":[{},{}],\"rows_a_tile\":{},\"keep\":{:?}", g.rows, g.cols, g.per, g.keep));
-    format!("{{\"grid_thw\":[1,{},{}],\"tokens\":{}{tiles}}}\n", img.gh, img.gw, img.tokens())
+    // (an image of slices: its crops' patches, its grid of slices and its place in the text as the first image of its prompt)
+    let slices = img.slices.as_ref().map_or(String::new(), |g| {
+        let crops: Vec<[usize; 2]> = g.crops.iter().map(|&(r, c)| [r, c]).collect();
+        format!(",\"crops\":{crops:?},\"slices\":[{},{}],\"ids\":{:?}", g.grid.0, g.grid.1, g.ids(0))
+    });
+    format!("{{\"grid_thw\":[1,{},{}],\"tokens\":{}{tiles}{slices}}}\n", img.gh, img.gw, img.tokens())
 }
 
 pub fn run(a: &Args) -> Result<()> {
@@ -75,6 +82,7 @@ pub fn run(a: &Args) -> Result<()> {
             TowerMixer::Attention { .. } => "attention",
             TowerMixer::GatedConv { .. } => "convolution",
             TowerMixer::Plain { .. } => "plain",
+            TowerMixer::WindowMerge { .. } => "window merge",
         })
         .collect();
     // (the layers the tower runs: all of them, or those up to the last one a window projector reads)
@@ -116,8 +124,18 @@ pub fn run(a: &Args) -> Result<()> {
         let rows = if taps.is_empty() { rows } else { windows.concat() };
         let px = f32s(&img.patches);
         let t1 = std::time::Instant::now();
-        let once = reference.run(&px, img.gh, img.gw, Rounding::Once)?;
-        let f = reference.run(&px, img.gh, img.gw, Rounding::F32)?;
+        // (an image of slices: its crops through the tower one after another, each layer of them)
+        let crops = img.slices.as_ref().map(|g| g.crops.clone());
+        let whole = |r: Rounding| match &crops {
+            Some(c) => reference.run_crops(&px, c, r),
+            None => reference.run(&px, img.gh, img.gw, r),
+        };
+        let layer = |l: usize, x: &[f32]| match &crops {
+            Some(c) => reference.layer_at_crops(l, x, c, Rounding::Once),
+            None => reference.layer_at(l, x, img.gh, img.gw, Rounding::Once),
+        };
+        let once = whole(Rounding::Once)?;
+        let f = whole(Rounding::F32)?;
         let ref_ms = t1.elapsed().as_secs_f64() * 1e3;
         // each stage on the engine's own input
         let mut worst = (0f32, String::new());
@@ -133,7 +151,7 @@ pub fn run(a: &Args) -> Result<()> {
         };
         judge("the patch stage".into(), far(&stages[0], &once.embedded), PRODUCT_BOUND);
         for l in 0..ran {
-            let want = reference.layer_at(l, &f32s(&stages[l]), img.gh, img.gw, Rounding::Once)?;
+            let want = layer(l, &f32s(&stages[l]))?;
             judge(format!("layer {l} ({})", kinds[l]), far(&stages[l + 1], &want), LAYER_BOUND);
         }
         if taps.is_empty() {

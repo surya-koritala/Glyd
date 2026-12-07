@@ -1217,6 +1217,43 @@ pub mod part {
     pub const WINDOW_MEAN_AT: &str = "model.layerwise_projectors";
     pub const WINDOW_CORNER_AT: &str = "model.spatial_projectors";
 
+    // ---- MiniCPM-V 4.7's SigLIP tower of slices (`kinds::TowerDesc` with `Slices`), under `model.vision_tower` (its patch stage as `TILE_TOWER`, its
+    // plain layers as `TILE_LAYER` under `encoder.layers.{l}`), its window merge (`kinds::TowerMixer::WindowMerge`) and its merger into the text's width
+    /// The window merge, under `model.vision_tower.vit_merger`.
+    pub const WINDOW_MERGE: Roles = &[
+        ("norm_in", "layer_norm1.weight"),
+        ("norm_in_bias", "layer_norm1.bias"),
+        ("q", "self_attn.q_proj.weight"),
+        ("q_bias", "self_attn.q_proj.bias"),
+        ("k", "self_attn.k_proj.weight"),
+        ("k_bias", "self_attn.k_proj.bias"),
+        ("v", "self_attn.v_proj.weight"),
+        ("v_bias", "self_attn.v_proj.bias"),
+        ("o", "self_attn.out_proj.weight"),
+        ("o_bias", "self_attn.out_proj.bias"),
+        ("norm_ffn", "pre_norm.weight"),
+        ("norm_ffn_bias", "pre_norm.bias"),
+        ("up", "linear_1.weight"),
+        ("up_bias", "linear_1.bias"),
+        ("down", "linear_2.weight"),
+        ("down_bias", "linear_2.bias"),
+    ];
+    /// The merger's (`kinds::Projector` with its merged row's norm), under `model.merger.mlp.0`; the tower's last norm (its `proj_norm`) is the
+    /// tower's own `post_layernorm`.
+    pub const SLICE_MERGER: Roles = &[
+        ("proj_merged_norm", "pre_norm.weight"),
+        ("proj_merged_norm_bias", "pre_norm.bias"),
+        ("proj_up", "linear_1.weight"),
+        ("proj_up_bias", "linear_1.bias"),
+        ("proj_down", "linear_2.weight"),
+        ("proj_down_bias", "linear_2.bias"),
+    ];
+    pub const SLICE_TOWER_NORM: Roles = &[("proj_norm", "post_layernorm.weight"), ("proj_norm_bias", "post_layernorm.bias")];
+    /// Where the tower's tensors are, its window merge's and its merger's.
+    pub const SLICE_TOWER_AT: &str = "model.vision_tower";
+    pub const SLICE_WINDOW_AT: &str = "model.vision_tower.vit_merger";
+    pub const SLICE_MERGER_AT: &str = "model.merger.mlp.0";
+
     // ---- Gemma 4: sandwich norms and the layer's scalar
     pub const GEMMA_ATTN_OUT: Roles = &[("norm_out", "post_attention_layernorm.weight")];
     /// A layer's per-layer input branch (Gemma 4's E2B, E4B), and the model's tables of the inputs.
