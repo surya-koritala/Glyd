@@ -335,6 +335,8 @@ const ATTENTION_QK_NORMS: &[Child] =
 const QKV: &[&str] = &["q_proj", "k_proj", "v_proj"];
 const MLP: &[Child] = &[Linear("gate_proj"), Linear("up_proj"), Linear("down_proj")];
 const GATE_UP: &[&str] = &["gate_proj", "up_proj"];
+/// The same two projections where a family names them w1 (the gate) and w3 (the up projection), with w2 the down projection: LFM3's feed-forward.
+const W1_W3: &[&str] = &["w1", "w3"];
 /// A gated delta rule layer's input projections the engine's level plans merge (the queries, keys and values with the output gate z; b with a): a
 /// save of those plans holds them as one pack under the first's name.
 const IN_PROJ: &[&[&str]] = &[&["in_proj_qkv", "in_proj_z"], &["in_proj_b", "in_proj_a"]];
@@ -2095,12 +2097,12 @@ pub fn verify(dir: &Path, threads: usize, decoder: &Decoder) -> io::Result<Verif
         let ts: Vec<&str> =
             e.get("tensors").and_then(Value::as_array).unwrap_or(&[]).iter().map(|t| t.get("name").and_then(Value::as_str).unwrap_or("")).collect();
         // its own: an experts' weight's name, its module's .weight, a merged group's (q, k, v; gate, up; a gated delta
-        // rule's qkv, z and b, a: every name the key's; q, k alone where a layer's values are its keys, Gemma 4's global layers)
+        // rule's qkv, z and b, a; w1, w3: every name the key's; q, k alone where a layer's values are its keys, Gemma 4's global layers)
         let (parent, first) = name.rsplit_once('.').unwrap_or(("", name));
         let own: Vec<String> = match (e.get("experts"), ts.len()) {
             (Some(_), _) => vec![name.clone()],
             (None, 1) => vec![format!("{name}.weight")],
-            _ => [QKV, GATE_UP]
+            _ => [QKV, GATE_UP, W1_W3]
                 .iter()
                 .chain(IN_PROJ)
                 .filter(|g| g[0] == first && g.len() >= ts.len())
@@ -3043,6 +3045,34 @@ mod tests {
         std::fs::write(out.join("glyd.json"), text).unwrap();
         let e = verify(&out, 2, &Decoder::Cpu).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("in_proj_qkv's tensors are not its own"), "{e:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A feed-forward whose gate and up projections are named w1 and w3 (LFM3's), saved as the engine's level plans merge them (one pack under w1's name), is the
+    /// save's own to verify; a member renamed in glyd.json (w3 as w4) is refused.
+    #[test]
+    fn a_feed_forwards_merged_w1_and_w3_verify() {
+        let dir = std::env::temp_dir().join(format!("glyd-gpu-w1w3-{}", std::process::id()));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("config.json"), r#"{"architectures": ["Tiny"]}"#).unwrap();
+        let m = "model.layers.0.feed_forward";
+        let t = |name: &str, rows: u64, cols: u64| {
+            let w: Vec<u16> = (0..rows * cols).map(|i| ((i as u16).wrapping_mul(40503) & 0x807F) | (120 << 7)).collect();
+            Saved { name: format!("{m}.{name}"), dtype: "BF16", shape: vec![rows, cols], bytes: u16_bytes(&w), sha256: None }
+        };
+        let mut ts = vec![t("w1.weight", 128, 64), t("w3.weight", 128, 64), t("w2.weight", 64, 128)];
+        write_safetensors(&src.join("model.safetensors"), &mut ts).unwrap();
+        let source = Source::find(src.to_str().unwrap()).unwrap();
+        let plan = format!(r#"{{"puts": [{{"linear": ["{m}.w1", "{m}.w3"]}}, {{"linear": ["{m}.w2"]}}]}}"#);
+        let out = dir.join("i6");
+        save_planned(&source, &out, 2, 1 << 30, Layout::Int6, &plan).unwrap();
+        let v = verify(&out, 2, &Decoder::Cpu).unwrap();
+        assert_eq!((v.packed, v.hashed, v.unchecked), (3, 0, 0));
+        let text = std::fs::read_to_string(out.join("glyd.json")).unwrap().replacen(&format!("\"{m}.w3.weight\""), &format!("\"{m}.w4.weight\""), 1);
+        std::fs::write(out.join("glyd.json"), text).unwrap();
+        let e = verify(&out, 2, &Decoder::Cpu).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("feed_forward.w1's tensors are not its own"), "{e:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
