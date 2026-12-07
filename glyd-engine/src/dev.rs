@@ -151,6 +151,8 @@ impl Dev {
         }
         // (a GPU under WDDM pages what does not fit into system memory without an error: the plans keep more of it free)
         crate::plan::set_wddm(all.iter().any(|g| Dev::wddm(g.ordinal)));
+        // (what a crash record says of the GPUs: read here, so that a crash asks the driver nothing)
+        crate::crash::note_gpus(&all);
         Ok(all)
     }
 
