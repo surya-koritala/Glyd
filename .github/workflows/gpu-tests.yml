@@ -15,11 +15,11 @@ on:
         default: "89"
       model:
         type: string
-        default: google/gemma-4-12B-it:wren
+        default: ibm-granite/granite-4.2-3b:wren
       client_model:
         description: the model served for the client checks (a lossy level of a model released in the last six months)
         type: string
-        default: google/gemma-4-12B-it:kestrel
+        default: ibm-granite/granite-4.2-3b:kestrel
 
 permissions:
   contents: read
@@ -84,7 +84,9 @@ jobs:
           "$E" kcheck35
           # (the attention kind's kernels, every family's head width and arithmetic, against an fp64 attention: prompt rows on the tensor cores and a warp a head, decode rows in parts)
           "$E" attncheck
-          # (each layer kind of the recent families' random models on this GPU against its CPU f32 reference, kind by kind: runtime/reference/mod.rs's table)
+          # (each layer kind of the recent families' random models on this GPU against its CPU f32 reference, kind by kind: runtime/reference/mod.rs's table;
+          # among them dense-generic and mellum-generic, two builders' cases with their configs' type names taken out, whose descriptions are read from
+          # their files by structure, runtime/generic.rs, as a release no builder takes is)
           "$E" kindcheck
           # (relative-position logits across page edges: Inkling's and Inkling 2's random models through the scheduler, their blocks given out highest first so that
           # every page edge a sequence crosses is a jump back in memory (GLYD_ENGINE_PAGES_DOWN=1), four prompts of 16 to 64 tokens and 5 tokens more each, every row

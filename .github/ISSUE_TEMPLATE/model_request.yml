@@ -10,7 +10,7 @@ body:
     id: model
     attributes:
       label: The model
-      description: A Hugging Face link, e.g. https://huggingface.co/Qwen/Qwen3.5-9B
+      description: A Hugging Face link, e.g. https://huggingface.co/ibm-granite/granite-4.2-3b
     validations:
       required: true
   - type: input

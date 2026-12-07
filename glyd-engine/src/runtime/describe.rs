@@ -505,36 +505,36 @@ fn inert(k: &str) -> bool {
 }
 
 /// A config's keys, each read at most through these getters; `finish` names a key nobody read.
-struct Keys<'a> {
+pub(crate) struct Keys<'a> {
     m: &'a Map<String, Value>,
     used: RefCell<BTreeSet<String>>,
     what: String,
 }
 
 impl<'a> Keys<'a> {
-    fn new(m: &'a Map<String, Value>, what: &str) -> Keys<'a> {
+    pub(crate) fn new(m: &'a Map<String, Value>, what: &str) -> Keys<'a> {
         Keys { m, used: RefCell::new(BTreeSet::new()), what: what.to_string() }
     }
-    fn raw(&self, k: &str) -> Option<&'a Value> {
+    pub(crate) fn raw(&self, k: &str) -> Option<&'a Value> {
         self.used.borrow_mut().insert(k.to_string());
         self.m.get(k).filter(|v| !v.is_null())
     }
-    fn usize(&self, k: &str) -> Result<usize> {
+    pub(crate) fn usize(&self, k: &str) -> Result<usize> {
         self.opt_usize(k)?.ok_or_else(|| Error(format!("{}: no {k}", self.what)))
     }
-    fn opt_usize(&self, k: &str) -> Result<Option<usize>> {
+    pub(crate) fn opt_usize(&self, k: &str) -> Result<Option<usize>> {
         self.raw(k).map(|v| v.as_u64().map(|n| n as usize).ok_or_else(|| Error(format!("{}: {k} is not a count", self.what)))).transpose()
     }
-    fn f64(&self, k: &str) -> Result<f64> {
+    pub(crate) fn f64(&self, k: &str) -> Result<f64> {
         self.opt_f64(k)?.ok_or_else(|| Error(format!("{}: no {k}", self.what)))
     }
-    fn opt_f64(&self, k: &str) -> Result<Option<f64>> {
+    pub(crate) fn opt_f64(&self, k: &str) -> Result<Option<f64>> {
         self.raw(k).map(|v| v.as_f64().ok_or_else(|| Error(format!("{}: {k} is not a number", self.what)))).transpose()
     }
-    fn bool(&self, k: &str, default: bool) -> Result<bool> {
+    pub(crate) fn bool(&self, k: &str, default: bool) -> Result<bool> {
         self.raw(k).map_or(Ok(default), |v| v.as_bool().ok_or_else(|| Error(format!("{}: {k} is not true or false", self.what))))
     }
-    fn str(&self, k: &str) -> Result<Option<&'a str>> {
+    pub(crate) fn str(&self, k: &str) -> Result<Option<&'a str>> {
         self.raw(k).map(|v| v.as_str().ok_or_else(|| Error(format!("{}: {k} is not a string", self.what)))).transpose()
     }
     /// The key must be absent, null, or `want` (a setting the builder does not support otherwise).
@@ -544,7 +544,7 @@ impl<'a> Keys<'a> {
             _ => Ok(()),
         }
     }
-    fn finish(&self) -> Result<()> {
+    pub(crate) fn finish(&self) -> Result<()> {
         let used = self.used.borrow();
         not_understood(&self.what, self.m.keys().filter(|k| !used.contains(*k) && !inert(k)))
     }
@@ -574,7 +574,7 @@ pub fn is_inert(k: &str) -> bool {
     inert(k)
 }
 
-fn act(name: &str) -> Result<Act> {
+pub(crate) fn act(name: &str) -> Result<Act> {
     Ok(match name {
         "silu" | "swish" => Act::Silu,
         "gelu_pytorch_tanh" | "gelu_tanh" => Act::GeluTanh,
@@ -586,7 +586,7 @@ fn act(name: &str) -> Result<Act> {
 }
 
 /// A rope from transformers' `rope_parameters` (or the older `rope_theta` + `rope_scaling`) for heads of `head_dim`.
-fn rope(p: &Map<String, Value>, head_dim: usize, max_pos: Option<usize>, what: &str) -> Result<Rope> {
+pub(crate) fn rope(p: &Map<String, Value>, head_dim: usize, max_pos: Option<usize>, what: &str) -> Result<Rope> {
     let k = Keys::new(p, what);
     let theta = k.f64("rope_theta")?;
     let partial = k.opt_f64("partial_rotary_factor")?.unwrap_or(1.0);
@@ -973,9 +973,19 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         "" if c.nested && c.model_type == "minimax_m3_vl" => minimax_m3(c, have),
         // (LongCat-Flash's configs name no model type: its architecture tells the family apart)
         "" if LONGCAT.contains(&c.arch.as_str()) => longcat_flash(c),
-        "" if c.nested && !c.model_type.is_empty() => err(format!("model_type {} has no description builder yet", c.model_type)),
+        "" if c.nested && !c.model_type.is_empty() => from_files(c, format!("model_type {} has no description builder yet", c.model_type)),
         "" => err("config.json names no model_type"),
-        m => err(format!("model_type {m} has no description builder yet")),
+        m => from_files(c, format!("model_type {m} has no description builder yet")),
+    }
+}
+
+/// A config no builder takes (`why`): its description from its files where they were read and recognised (`generic`), else the refusal with what kept
+/// them from being recognised.
+fn from_files(c: &ModelConfig, why: String) -> Result<Described> {
+    match c.files.as_deref() {
+        Some(super::generic::FromFiles::Recognised(r)) => Ok(r.described.clone()),
+        Some(super::generic::FromFiles::Refused(no)) => err(format!("{why}, and its files are not recognised without one: {}", no.join("; "))),
+        None => err(why),
     }
 }
 

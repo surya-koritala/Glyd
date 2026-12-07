@@ -1676,7 +1676,7 @@ fn pull_plan(
         e => (502, format!("cannot read {repo}'s config.json from the Hugging Face Hub ({e})")),
     })?;
     let name = crate::levels::short_name(repo);
-    let c = crate::cli::model_config_of(&config, &name).map_err(said)?;
+    let c = crate::cli::with_files_found(&config, crate::cli::model_config_of(&config, &name).map_err(said)?, repo);
     // (a family of the dynamic route runs its release as it is; any other is held to what the engine runs, and to bf16 weights, before anything is downloaded)
     if crate::dynamic::split::family_in(&c).is_none() {
         crate::cli::supported_in(&name, &c).map_err(said)?;

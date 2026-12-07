@@ -494,7 +494,7 @@ fn prepare(a: &Args, ui: &RefCell<Ui>) -> Done<PathBuf> {
     let (dir, packed, layout) = level_dir(&a, &model, layout_for(&model, layout), &gpu, &gpus, ui)?;
     // (the plan of the directory as it now is, the one the load makes: a refusal of it is said here, not at the run)
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
-    let c = model_config_of(&read("config.json").ok_or_else(|| cannot(format!("{}: no config.json", dir.display())))?, &name)?;
+    let c = dir_config(&dir, &name)?;
     plan_level(&a, &model, layout, &c, read("generation_config.json").as_deref(), &gpu, &gpus, packed.as_deref())?;
     Ok(dir)
 }
@@ -702,6 +702,9 @@ fn about(
         ])
     });
     let made_by = manifest.as_ref().and_then(|m| m.get("glyd")).and_then(Value::as_str).map(|v| format!("glyd {v}"));
+    // (a model no builder takes, recognised from its files (`runtime::generic`): said so, and no level of it is called lossless)
+    let recognised = ModelConfig::load(dir).is_ok_and(|c| c.recognised());
+    let lossless = lossless && !recognised;
     vec![
         (
             "model",
@@ -713,6 +716,8 @@ fn about(
                 ("made_by", opt(made_by)),
                 ("gguf_quantized", opt(of_kind("GGUF file"))),
                 ("checkpoint_quantized", opt(of_kind("checkpoint"))),
+                ("recognised_from_files", Value::Bool(recognised)),
+                ("note", if recognised { s(crate::runtime::generic::LABEL) } else { Value::Null }),
                 ("files", Value::Array(files.collect())),
             ]),
         ),
@@ -1997,8 +2002,8 @@ fn load_lossy(
     // (the directory made ready, as `glyd prepare` makes it: downloaded, packed once)
     let (dir, packed, layout) = level_dir(a, &model, layout_for(&model, layout), &gpu, &gpus, ui)?;
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
-    // (the directory's config.json parsed once: the plan's, and the report's after the load)
-    let c = model_config_of(&read("config.json").ok_or_else(|| cannot(format!("{}: no config.json", dir.display())))?, &name)?;
+    // (the directory's config.json parsed once: the plan's, and the report's after the load; with its files' tensors where no builder takes it)
+    let c = dir_config(&dir, &name)?;
     let plan = plan_level(a, &model, layout, &c, read("generation_config.json").as_deref(), &gpu, &gpus, packed.as_deref())?;
     // (the GPUs the plan's stages are on, where its layers are cut: `open_lossy` opens them)
     let used: Vec<&Gpu> = match &plan.spread {
@@ -2016,6 +2021,8 @@ fn load_lossy(
     });
     let exact = match layout {
         Layout::Tiered if lossy.is_some() => lossy.as_deref().unwrap_or_default(),
+        // (a model recognised from its files: its weights are the release's, and nothing more is claimed of what is computed with them)
+        Layout::Tiered if c.recognised() => RECOGNISED_WEIGHTS,
         Layout::Tiered => "lossless: every weight is the original's",
         Layout::Int4H => "the QAT checkpoint's weights bit for bit",
         _ => "not lossless",
@@ -2026,6 +2033,9 @@ fn load_lossy(
         level_name(layout),
         gib(plan.bf16)
     ));
+    if c.recognised() {
+        ui.borrow_mut().note(&format!("{name}: {}.", crate::runtime::generic::LABEL));
+    }
     if let Some(c) = plan.experts {
         let held = if c.ram < c.host_bytes() {
             format!("{} of experts in the computer's memory, {} read from the disk as needed", gib(c.ram), gib(c.disk_bytes()))
@@ -2082,7 +2092,7 @@ fn load_lossy(
     );
     // (what /v1/glyd/info says of it, where it is served)
     let info = (!served.is_empty()).then(|| {
-        let (held, lossless) = (e.held(), matches!(layout, Layout::Tiered | Layout::Int4H));
+        let (held, lossless) = (e.held(), matches!(layout, Layout::Tiered | Layout::Int4H) && !c.recognised());
         let weights = format!("{} level: about {bits:.1} bits per weight, {exact}", level_name(layout));
         let mut about = about(served, &dir, requested(served, a.has("lossy")), level_name(layout), lossless, &weights, held.as_ref(), &gpu);
         let first = used.first().map_or(gpu.ordinal, |g| g.ordinal);
@@ -2755,21 +2765,29 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
 }
 
 /// MODEL's config.json (`config_text`) parsed once a process: every step of a command that reads it (its family, its level, its plan, its refusals) shares the one
-/// parse (`model_config_of`). The refusal `run` gives where it cannot be had, or a key is of another type than the engine reads it as.
+/// parse (`model_config_of`), with its files' tensors where no builder takes it (`with_files_found`). The refusal `run` gives where it cannot be had, or a key is
+/// of another type than the engine reads it as.
 pub(crate) fn model_config(model: &str) -> Done<Arc<ModelConfig>> {
-    model_config_of(&config_text(model)?, &short_name(model))
+    let text = config_text(model)?;
+    let c = model_config_of(&text, &short_name(model))?;
+    Ok(with_files_found(&text, c, model))
 }
 
-/// The config.json of the model directory `dir` (`model_config_of`; `name`: the model's short name, for the words).
+/// The config.json of the model directory `dir` (`model_config_of`; `name`: the model's short name, for the words), with the tensors of its safetensors' headers
+/// where no builder takes it (`ModelConfig::with_files_in`).
 fn dir_config(dir: &Path, name: &str) -> Done<Arc<ModelConfig>> {
     let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| cannot(format!("{}: {e}", dir.display())))?;
-    model_config_of(&text, name)
+    let c = model_config_of(&text, name)?;
+    Ok(files_kept(&text, c, |c| c.with_files_in(dir)))
 }
 
+/// The parses of config.json texts this process has made (`model_config_of`), each with its files where a step read them (`files_kept`).
+static PARSED: std::sync::Mutex<Vec<(String, Arc<ModelConfig>)>> = std::sync::Mutex::new(Vec::new());
+
 /// A config.json's `text` parsed once a process (`support::parsed`): the same text again is the same parse, whichever step of the command reads it (`name`: the
-/// model's short name, for the words of a refusal).
+/// model's short name, for the words of a refusal). Where a step has read the files of a model no builder takes (`model_config`, `dir_config`), the parse is
+/// the one with them.
 pub(crate) fn model_config_of(text: &str, name: &str) -> Done<Arc<ModelConfig>> {
-    static PARSED: std::sync::Mutex<Vec<(String, Arc<ModelConfig>)>> = std::sync::Mutex::new(Vec::new());
     if let Some(c) = PARSED.lock().ok().and_then(|m| m.iter().find(|(t, _)| t == text).map(|(_, c)| c.clone())) {
         return Ok(c);
     }
@@ -2779,6 +2797,34 @@ pub(crate) fn model_config_of(text: &str, name: &str) -> Done<Arc<ModelConfig>> 
     }
     Ok(c)
 }
+
+/// `c`, the parse of `text`, with what MODEL's checkpoint's tensors say (`sizes::Table::find`: a directory's headers, or the Hub's by ranges, no weights) where
+/// no builder takes it (`runtime::generic`); as it is elsewhere.
+pub(crate) fn with_files_found(text: &str, c: Arc<ModelConfig>, model: &str) -> Arc<ModelConfig> {
+    files_kept(text, c, |c| match crate::sizes::Table::find(model) {
+        Some(t) => c.with_files(&crate::runtime::generic::of_table(&t)),
+        None => c,
+    })
+}
+
+/// `c` (the parse of `text`) read with its files by `read` where no builder takes it and they were not read yet, kept as the text's parse for the steps after.
+fn files_kept(text: &str, c: Arc<ModelConfig>, read: impl FnOnce(ModelConfig) -> ModelConfig) -> Arc<ModelConfig> {
+    if c.files.is_some() || !crate::runtime::generic::no_builder(&c) {
+        return c;
+    }
+    let read = Arc::new(read((*c).clone()));
+    if read.files.is_some() {
+        if let Ok(mut m) = PARSED.lock() {
+            for e in m.iter_mut().filter(|(t, _)| t == text) {
+                e.1 = read.clone();
+            }
+        }
+    }
+    read
+}
+
+/// The words `run` and `serve` say of the weights at penguin of a model recognised from its files: the release's, and no more is claimed.
+const RECOGNISED_WEIGHTS: &str = "the release's weights as stored; the arithmetic around them recognised from its files, not checked against a reference";
 
 /// Whether the engine runs MODEL: exit 0 where it does, 3 (with the reason on stderr) where it does not, 1 where that cannot be told. The kind of model, and its level where one is asked (`MODEL:LEVEL`, or
 /// `--lossy`), against the table `fit` and `run` read (src/support.rs): no GPU is looked at (`preflight` looks at the computer).
