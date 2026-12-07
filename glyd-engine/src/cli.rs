@@ -444,6 +444,13 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         ui.borrow_mut().line(&as_stored(&name));
         return Ok((dir, None, layout));
     }
+    // (a lossy level of a row the packer saves no level of and whose loader packs each matrix at the level as it loads (Qwen4's, whose n-gram table is
+    // read by rows from the release's files): the release's own files, read as stored; nothing is written to the cache)
+    let row = crate::support::row(crate::support::family_in(&*model_config(model)?, &name)?);
+    if row.saves.is_none() && row.lossy.is_some() && layout != Layout::Hummingbird {
+        ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
+        return Ok((dir, None, layout));
+    }
     if layout == Layout::Hummingbird {
         return Err(Refusal::unsupported(
             format!("{name} at the hummingbird level comes as a finished download or directory only: its experts' codes are made apart"),
@@ -1855,6 +1862,14 @@ fn no_pre_packed(name: &str, level: &str) -> String {
 /// The line of a release whose penguin is its own files (`pack::tiered_unsaved`): nothing is packed and the cache gets no copy, at this start or a later one.
 fn as_stored(name: &str) -> String {
     format!("{name} at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.")
+}
+
+/// What `run` says of a lossy level read from the release as stored (`level_dir`: a row the packer saves no level of).
+fn packed_as_it_loads(name: &str, layout: Layout) -> String {
+    format!(
+        "{name} at the {} level is read from the release's own files, each matrix packed as it loads: nothing is written to the cache, and every start packs them.",
+        level_name(layout)
+    )
 }
 
 /// The status while a level's engine loads NAME: from a glyd-v7 directory (`packed`), else from a release read as stored (`level_dir` gives no other).
