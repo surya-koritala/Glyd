@@ -19,6 +19,10 @@ pub struct Tok {
     breakers: std::sync::Mutex<Vec<(Vec<String>, std::sync::Arc<Vec<u32>>)>>,
     /// The special tokens (`special_tokens`), made at the first ask.
     specials: std::sync::OnceLock<Vec<(String, u32)>>,
+    /// Whether a chat prompt's segments are tokenized each on its own, its data with no special token read in it (`segmented`): Qwen4's tokenizer's.
+    segmented: bool,
+    /// The tokenizer with no added tokens (`encode_text`), made at the first ask.
+    plain: std::sync::OnceLock<Option<Tokenizer>>,
 }
 
 impl Tok {
@@ -64,7 +68,40 @@ impl Tok {
         });
         let own_end = name.and_then(|n| t.token_to_id(&n));
         ends.extend(own_end.filter(|e| !ends.contains(e)));
-        Ok(Tok { t, ends, own_end, grammars: std::sync::OnceLock::new(), breakers: Default::default(), specials: std::sync::OnceLock::new() })
+        // (a tokenizer whose release tokenizes a chat by its segments: Qwen4's, by its class's name, `qwen4_chat`)
+        let class = std::fs::read_to_string(dir.join("tokenizer_config.json"))
+            .ok()
+            .and_then(|t| glyd_gpu::json::parse(&t).ok())
+            .and_then(|c| c.get("tokenizer_class").and_then(glyd_gpu::json::Value::as_str).map(str::to_string));
+        let segmented = class.as_deref() == Some(SEGMENTED_CLASS);
+        Ok(Tok {
+            t,
+            ends,
+            own_end,
+            grammars: std::sync::OnceLock::new(),
+            breakers: Default::default(),
+            specials: std::sync::OnceLock::new(),
+            segmented,
+            plain: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Whether this tokenizer's release tokenizes a chat prompt by its segments, each on its own, the protocol's with their special tokens and the data
+    /// with none (Qwen4's: src/qwen4_chat.rs).
+    pub fn segmented(&self) -> bool {
+        self.segmented
+    }
+
+    /// `text`'s ids as text alone: a special token's name in it is its characters, not the token (Qwen4's data segments: tiktoken's encoding of a text
+    /// that allows no special token).
+    pub fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
+        let plain = self.plain.get_or_init(|| {
+            let mut v: serde_json::Value = serde_json::from_str(&self.t.to_string(false).ok()?).ok()?;
+            v["added_tokens"] = serde_json::Value::Array(Vec::new());
+            parse(v.to_string().as_bytes()).ok()
+        });
+        let t = plain.as_ref().ok_or_else(|| Error("the tokenizer with no added tokens could not be made".into()))?;
+        Ok(t.encode(text, false).map_err(|e| Error(e.to_string()))?.get_ids().to_vec())
     }
 
     /// The tokens a reply ends at besides the engine's own end tokens (its config's): the tokenizer's own end token (`own_end`), and the token the
@@ -474,6 +511,9 @@ fn ends_of(dir: &Path, config: Option<&ModelConfig>) -> Vec<u32> {
     ends.into_iter().filter_map(|e| u32::try_from(e).ok()).collect()
 }
 
+/// The tokenizer class whose release tokenizes a chat prompt by its segments (`Tok::segmented`): Qwen4's (its tokenizer_config.json's `tokenizer_class`).
+const SEGMENTED_CLASS: &str = "Qwen4Tokenizer";
+
 /// Kimi-K3's split of a text before its byte pairs are merged (tokenization_kimi.py's `pat_str`: runs of Han; words, their case and a contraction; up to three digits;
 /// punctuation with its new lines; whitespace).
 const KIMI_PATTERN: &str = concat!(
@@ -529,7 +569,9 @@ fn base64(s: &str) -> Option<Vec<u8>> {
 
 /// A tiktoken model (tiktoken.model: each line a token's bytes in base64 and its rank) as a tokenizers definition: a byte-level BPE whose vocabulary is the ranks and
 /// whose merges are, for each token, its splits into two tokens that make it, in the order of the tokens' ranks (a word that is a token taken whole, as tiktoken does);
-/// the split before it Kimi-K3's; the special tokens tokenizer_config.json's `added_tokens_decoder`, the 256 ids after the ranks the rest reserved.
+/// the split before it the one tokenizer_config.json gives (`pretokenize_regex`: Qwen4's), else Kimi-K3's; the special tokens tokenizer_config.json's
+/// `added_tokens_decoder`, the ids after the ranks up to the model's vocabulary (config.json's `vocab_size`: Qwen4's 276), at least 256 (Kimi-K3's), the rest
+/// reserved.
 fn tiktoken_json(dir: &Path) -> Result<String> {
     let p = dir.join("tiktoken.model");
     let text = std::fs::read_to_string(&p).map_err(|e| Error(format!("{}: {e}", p.display())))?;
@@ -558,10 +600,15 @@ fn tiktoken_json(dir: &Path) -> Result<String> {
     merges.sort_unstable();
     let vocab: Vec<String> = ranks.iter().enumerate().map(|(i, b)| format!("{}:{i}", crate::server::jstr(&word(b)))).collect();
     let merges: Vec<String> = merges.iter().map(|&(r, _, _, i)| crate::server::jstr(&format!("{} {}", word(&ranks[r][..i]), word(&ranks[r][i..])))).collect();
+    let cfg = std::fs::read_to_string(dir.join("tokenizer_config.json")).ok().and_then(|t| glyd_gpu::json::parse(&t).ok());
+    // (the split its tokenizer's config gives, where it gives one: Qwen4's; else Kimi-K3's, whose config gives none)
+    let pattern = cfg.as_ref().and_then(|v| v.get("pretokenize_regex")).and_then(glyd_gpu::json::Value::as_str).unwrap_or(KIMI_PATTERN).to_string();
+    // (the ids after the ranks: to the model's vocabulary where its config says it, at least 256)
+    let rows = ModelConfig::load(dir).ok().and_then(|c| c.num("vocab_size"));
+    let after = rows.map_or(256, |v| v.saturating_sub(ranks.len())).max(256);
     // (each one's name and whether it is special as the config has them: Kimi-K3's <|open|>, <|close|> and <|sep|> are not, so they stay in a reply's text)
-    let named: std::collections::HashMap<usize, (String, bool)> = std::fs::read_to_string(dir.join("tokenizer_config.json"))
-        .ok()
-        .and_then(|t| glyd_gpu::json::parse(&t).ok())
+    let named: std::collections::HashMap<usize, (String, bool)> = cfg
+        .as_ref()
         .and_then(|v| {
             v.get("added_tokens_decoder").and_then(|d| {
                 d.as_object().map(|o| {
@@ -574,7 +621,7 @@ fn tiktoken_json(dir: &Path) -> Result<String> {
             })
         })
         .unwrap_or_default();
-    let added: Vec<String> = (ranks.len()..ranks.len() + 256)
+    let added: Vec<String> = (ranks.len()..ranks.len() + after)
         .map(|i| {
             let (name, special) = named.get(&i).cloned().unwrap_or_else(|| (format!("<|reserved_token_{i}|>"), true));
             format!(
@@ -586,7 +633,7 @@ fn tiktoken_json(dir: &Path) -> Result<String> {
     Ok(format!(
         r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{}],"normalizer":null,"pre_tokenizer":{{"type":"Sequence","pretokenizers":[{{"type":"Split","pattern":{{"Regex":{}}},"behavior":"Isolated","invert":false}},{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}}]}},"post_processor":null,"decoder":{{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true}},"model":{{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":true,"vocab":{{{}}},"merges":[{}]}}}}"#,
         added.join(","),
-        crate::server::jstr(KIMI_PATTERN),
+        crate::server::jstr(&pattern),
         vocab.join(","),
         merges.join(",")
     ))

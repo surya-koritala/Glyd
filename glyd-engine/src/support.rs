@@ -83,6 +83,11 @@ pub enum Family {
     /// precise, best and fast packs' format: src/moe_cb.rs), every expert in the computer's memory and places of them on the GPU (`ExpertCache::Codes`).
     /// `qwenserve CKPT PACK --port` serves a pack from anywhere, on one GPU or `--gpus 0,1`.
     FlashNext,
+    /// Qwen4 (`qwen4_moe`, its text model `qwen4_moe_text`): the preview's layers and tower under the release's class (`runtime::describe` `qwen4x`),
+    /// the same loader (src/dynamic/qwen4x.rs). Penguin on the dynamic route, every expert on the GPUs (one, or its layers cut over several); the lossy
+    /// levels on one GPU, from the release, the experts in the computer's memory at the level's block layout and places of them on the GPU where the
+    /// GPU does not hold them (src/dynamic/split.rs `one_gpu`, `dynamic::qwen4x::stage_held`). No codes pack is published for it: no hummingbird level.
+    Qwen4,
     /// The families whose description is the whole of them: layers of one attention and one feed-forward (a gated MLP or a mixture of experts) that the dense
     /// lowering takes as described (`dynamic::lower::dense`), with no reader, loader or sizing of their own. Domyn Edge, Granite Swash and Mellum 2 are the
     /// first (`runtime::describe::LAYERS`); a family joins by its description builder and its model type in that list. One GPU, at every block level: sized
@@ -258,6 +263,11 @@ fn nemotron_reads(c: &ModelConfig, generation: Option<&str>) -> crate::ffi::Resu
     crate::nemotron::ConfigNemotronH::of(c, "config.json", generation).map(drop)
 }
 
+/// Qwen4's reader, its loader's (src/qwen4x.rs `ConfigQx::of`: one n-gram embedding at most, the gate's activation, the rotary).
+fn qwen4_reads(c: &ModelConfig, generation: Option<&str>) -> crate::ffi::Result<()> {
+    crate::qwen4x::ConfigQx::of(c, "config.json", generation).map(drop)
+}
+
 /// Gemma 4's reader (src/gemma4.rs `ConfigG4::of`: the heads it runs, the kinds it does not yet).
 fn gemma4_reads(c: &ModelConfig, generation: Option<&str>) -> crate::ffi::Result<()> {
     crate::gemma4::ConfigG4::of(c, generation, false).map(drop)
@@ -378,7 +388,7 @@ const HB: &[&str] = &["hummingbird"];
 /// else as released (src/dynamic/experts.rs `pack_into_host`).
 const FP4_PACKS: &[u32] = &[glyd_gpu::pack::FP4R_TAG, glyd_gpu::pack::FP4_TAG];
 
-pub static TABLE: [Support; 17] = [
+pub static TABLE: [Support; 18] = [
     Support {
         family: Family::Qwen3,
         name: "plain dense",
@@ -587,6 +597,22 @@ pub static TABLE: [Support; 17] = [
         route: Route { sizing: Sizing::Dynamic, expert_cache: ExpertCache::Codes, ..ONE_GPU },
         saves: None,
         lossy: None,
+    },
+    Support {
+        family: Family::Qwen4,
+        name: "Qwen4",
+        levels: PENGUIN_LOSSY,
+        hummingbird_packed_only: false,
+        default_ctx: Some(DEFAULT_CTX),
+        max_ctx: None,
+        // (penguin's layers cut over the GPUs as the dynamic route cuts them: src/dynamic/qwen4x.rs `stage`, every expert on the GPUs)
+        split_levels: PENGUIN,
+        // (a lossy level on one GPU that does not hold its experts: the one-GPU route's expert cache, src/dynamic/qwen4x.rs `stage_held`)
+        experts_in_ram_levels: &["kestrel", "linnet", "wren"],
+        drafts: false,
+        route: ONE_GPU,
+        saves: None,
+        lossy: Some(Lossy { kind: Kind::Qwen35, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: qwen4_reads, lossless_experts: false }),
     },
     Support {
         family: Family::Layers,
@@ -965,6 +991,20 @@ mod tests {
         assert!(fx.split_levels == ["penguin"] && fx.route.sizing == Sizing::Dynamic && fx.route.expert_cache == ExpertCache::Codes);
         assert!(fx.experts_in_ram_levels == ["hummingbird"] && fx.hummingbird_packed_only);
         assert_eq!(crate::dynamic::split::family(&x), Some("Qwen3.8-Flash-Next"), "opened by the dynamic route from its release's directory");
+        // (Qwen4, the release of the preview's layers: a row of its own, penguin on the dynamic route and the lossy levels on one GPU, its experts in the
+        // computer's memory there where the GPU does not hold them; no hummingbird (no codes pack of it is published))
+        let h: Value = json::parse(&fixture("headers/Qwen4-35B-A3B.json")).unwrap();
+        let q4 = h.get("config").and_then(Value::as_str).unwrap();
+        assert_eq!(family(q4, "Qwen4-35B-A3B").unwrap(), Family::Qwen4);
+        for l in ["penguin", "kestrel", "linnet", "wren"] {
+            assert!(check(q4, "Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B", l).is_ok(), "{l}");
+        }
+        let r = check(q4, "Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B", "hummingbird").unwrap_err();
+        assert_eq!(r.what, "Qwen4-35B-A3B (Qwen4) runs at the penguin, kestrel, linnet and wren levels in this engine, not hummingbird", "{r:?}");
+        let q = row(Family::Qwen4);
+        assert!(q.split_levels == ["penguin"] && q.route.sizing == Sizing::OneGpu && q.experts_in_ram_levels == ["kestrel", "linnet", "wren"]);
+        assert!(q.lossy.is_some_and(|l| l.kind == Kind::Qwen35 && !l.lossless_experts) && q.saves.is_none() && !q.drafts);
+        assert_eq!(crate::dynamic::split::family(q4), Some("Qwen4"), "its penguin opened by the dynamic route from its release's directory");
         let g = fixture("gemma4_12b_config.json");
         assert!(check(&g, "google/gemma-4-12B-it", "gemma-4-12B-it", "wren").is_ok(), "a QAT checkpoint's wren runs in every build");
         assert!(check(&g, "google/gemma-4-12B-it", "gemma-4-12B-it", "hummingbird").is_err());
@@ -1160,9 +1200,9 @@ mod tests {
         assert!(crate::dynamic::split::loader(&d).is_ok());
         assert!(["vit.", "model.dfly_layers."].iter().all(|p| d.unread.iter().any(|u| u == p)) && d.desc.mtp.is_empty(), "{:?}", d.unread);
         assert_eq!(d.desc.blocks.iter().filter(|b| matches!(b.body, crate::runtime::kinds::Body::Ngram(_))).count(), 4);
-        // (the packer's plan of a save refuses it: the n-gram memory's four blocks are no layer's two, and their kind is no save's either)
+        // (the packer's plan of a save refuses it: the n-gram memory's four blocks are each their layer's, before its mixer, and their kind is no save's)
         let e = crate::pack::walk(&d, 42, &|n| d.shapes.get(n).cloned(), false, &|_, _| false).map(|_| ()).unwrap_err().msg;
-        assert_eq!(e, "88 blocks (88 with roles) over 42 layers");
+        assert!(e.ends_with("a kind no save of this packer holds") && e.contains("Ngram"), "{e}");
         assert!(d.desc.blocks.iter().filter(|b| matches!(b.body, crate::runtime::kinds::Body::Ngram(_))).all(|b| b.body.products().is_none()));
     }
 

@@ -355,6 +355,9 @@ pub const QWEN4X: Convention = Convention {
     ..HF
 };
 
+/// Qwen4's (`qwen4_moe`): the preview's names, under the release's name.
+pub const QWEN4: Convention = Convention { name: "Qwen4", ..QWEN4X };
+
 /// Nemotron-H's (`backbone.`).
 pub const NEMOTRON: Convention = Convention {
     name: "Nemotron-H",

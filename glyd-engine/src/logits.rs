@@ -1674,6 +1674,49 @@ pub fn qwen4x_s2_random(out: &Path) -> Result<()> {
     manifest_random(&qwen4x_s2_manifest()?, out, 0x2026_1125_0000_0002, false, "Qwen3.8-Flash-Next family of 2 streams, index heads of 64 over pools of 2")
 }
 
+/// The small Qwen4 (`qwen4_moe`, the release of Qwen3.8-Flash-Next's layers): the preview's tiny model under the release's class, at the release's ratios
+/// and options (`qwen4_manifest`), its tensors drawn by the same rules from a seed of its own.
+pub fn qwen4_random(out: &Path) -> Result<()> {
+    manifest_random(&qwen4_manifest()?, out, QWEN4_SEED, false, "Qwen4 of the tiny shape")
+}
+
+/// The small Qwen4's seed.
+const QWEN4_SEED: u64 = 0x2026_1207_0000_0004;
+
+/// `qwen4_random`'s manifest: the preview's tiny model's (tests/fixtures/qwen4x_tiny_manifest.json) under the release's model types and architecture, with
+/// what the release has otherwise turned on: two value heads a key head of the Gated DeltaNet (32 over 16), eight query heads a key-value head (16 over 2),
+/// the n-gram table padded to 512 rows, the layers' types as the release writes them (`full_attention`), and no count of conv states (the release's config
+/// has none). The same tensors by name, each at the shape the release's description says (`runtime::describe`), the int64 tables of the n-gram hashes as
+/// the preview's (the same vocabulary and seed).
+pub fn qwen4_manifest() -> Result<String> {
+    let mut m: Value = serde_json::from_str(include_str!("../tests/fixtures/qwen4x_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
+    let mut c: Value = serde_json::from_str(m["config"].as_str().unwrap_or("{}")).map_err(|e| Error(e.to_string()))?;
+    c["architectures"] = json!(["Qwen4MoeForConditionalGeneration"]);
+    c["model_type"] = "qwen4_moe".into();
+    let t = c["text_config"].as_object_mut().ok_or_else(|| Error("the tiny manifest has no text_config".into()))?;
+    t.insert("model_type".into(), "qwen4_moe_text".into());
+    t.insert("num_attention_heads".into(), 16.into());
+    t.insert("linear_num_value_heads".into(), 4.into());
+    t.insert("make_ngram_vocab_size_divisible_by".into(), 512.into());
+    t.remove("number_of_conv_states");
+    let types: Vec<Value> = t["layer_types"].as_array().cloned().unwrap_or_default();
+    let types: Vec<Value> = types.into_iter().map(|x| if x == "indexed_attention" { "full_attention".into() } else { x }).collect();
+    t.insert("layer_types".into(), Value::Array(types));
+    let d = crate::runtime::describe::describe(&c)?;
+    let mut tensors = Vec::new();
+    for mut x in m["tensors"].as_array().cloned().unwrap_or_default() {
+        let name = x[0].as_str().unwrap_or("").to_string();
+        let shape = d.shapes.get(&name).ok_or_else(|| Error(format!("the release's description says no shape of {name}")))?;
+        x[2] = json!(shape);
+        tensors.push(x);
+    }
+    m["tensors"] = Value::Array(tensors);
+    m["config"] = Value::String(c.to_string());
+    // (its Gated DeltaNet's dt_bias about N(-4.6, 1), as the family initializes it (`qwen4x_s2_manifest`): well conditioned for the kind's bound)
+    m["dt_bias"] = (-4.6).into();
+    Ok(m.to_string())
+}
+
 /// The places a layer the expert cache's random case keeps of its 8 experts: fewer than a token takes (4), so every call has misses the host computes.
 const QWEN4X_CB_PLACES: usize = 3;
 
@@ -4851,6 +4894,16 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "qwen4",
+            family: "Qwen4 (the preview's layers under the release's class: two value heads a key head, eight query heads a key-value head, an n-gram table padded to 512 rows)",
+            weights: Weights::Random(qwen4_random),
+            engine: qwen4x_engine,
+            cpu: Some(described_cpu),
+            vocab: 2048,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
             id: "qwen4x-cb",
             family:
                 "Qwen3.8-Flash-Next family through the expert cache (hidden 2,560, two-bit codebook experts of 640 neurons from a pack, 3 places of 8 a layer)",
@@ -5631,6 +5684,7 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
         Some(F::DeepSeekV41) => "deepseek-v41",
         Some(F::Muse) => "muse",
         Some(F::FlashNext) => "qwen4x",
+        Some(F::Qwen4) => "qwen4",
         Some(F::Ernie) => "ernie",
         Some(F::Hunyuan) => "hunyuan",
         // (the latent attention's loader, GLM-5.3's, a layer its five blocks: `glm::load_plain`)
@@ -5823,6 +5877,7 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
     if a.has("servable") {
         let template = match base {
             "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen4x" | "qwen4x-s2" | "qwen4x-cb" | "qwen4x-rel" => include_str!("../tests/fixtures/chat_qwen38_tools.jinja"),
+            "qwen4" => include_str!("../tests/fixtures/chat_qwen4.jinja"),
             "qwen38moe" => include_str!("../tests/fixtures/chat_qwen38_moe.jinja"),
             "glm" => include_str!("../tests/fixtures/chat_glm53_tools.jinja"),
             "glm-dsa" | "glm-dsa-f8" => include_str!("../tests/fixtures/chat_glm_moe_dsa.jinja"),
@@ -9088,7 +9143,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         "nemotron" | "nemotron-puzzle" => crate::dynamic::nemotron::load(dir, o, level_layout(level)?.unwrap_or(Layout::Tiered))?,
         // (DeepSeek-V4 and V4.1: one loader of the compressed attention's lowering)
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load(dir, o)?,
-        "qwen4x" | "qwen4x-s2" => crate::dynamic::qwen4x::load(dir, o)?,
+        "qwen4x" | "qwen4x-s2" | "qwen4" => crate::dynamic::qwen4x::load(dir, o)?,
         "qwen4x-cb" | "qwen4x-rel" => qwen4x_cb_load(dir, o)?,
         "ernie" => crate::dynamic::ernie::load(dir, o)?,
         // (a family a description is the whole of, by its model's config: the dense loader runs every one, so a new case of one needs no line here)
@@ -9097,7 +9152,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         other => {
             return err(format!(
-                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, nemotron-puzzle, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or a family of described layers"
+                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, nemotron-puzzle, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, qwen4, ernie or a family of described layers"
             ))
         }
     })
