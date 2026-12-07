@@ -1,0 +1,47 @@
+[
+{
+"file": "empty.safetensors",
+"bytes": 10,
+"sha256": "411a485216e432ece6b9af94fa32154cf79a2a56d4f81266baa50063f45092bd"
+},
+{
+"file": "model-00001-of-00002.safetensors",
+"bytes": 186,
+"sha256": "1a34fa736e4f4252b4f04a82397a4d16b0d53b6fc47a3cd84593301470e23128"
+},
+{
+"file": "model-00002-of-00002.safetensors",
+"bytes": 2621669,
+"sha256": "0e9b5dea8efb3e84a07921673d4950bcfbaaa62a9b3d8a02d5593d97b5cef285"
+},
+{
+"file": "Config.json",
+"bytes": 2,
+"sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+},
+{
+"file": "glyd.json",
+"bytes": 94,
+"sha256": "82039c87fbcb8f3dd3c5d77db54cfa401cacaa4140f18411f3b77fb28fda4c8d"
+},
+{
+"file": "model.safetensors.index.json",
+"bytes": 38,
+"sha256": "e212a63db896b56d780d762c3cfb3eae36630f26bd73c572d0729bf8e86f3471"
+},
+{
+"file": "tokenizer.model",
+"bytes": 70000,
+"sha256": "5f83331adf22076b91ad2ea9d5246fe56a2472f3b0a97192b2d88fa57c1b176d"
+},
+{
+"file": "zero",
+"bytes": 0,
+"sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+},
+{
+"file": "\u00e9.txt",
+"bytes": 6,
+"sha256": "7b49b9e063bd91a4f9252b413261f5557b9c570aa61516989499f64a62dbcdd6"
+}
+]

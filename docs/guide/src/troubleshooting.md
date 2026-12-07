@@ -13,6 +13,11 @@ For a public place, `glyd doctor --report` prints a shorter report instead: the 
 backends, the sample plan), the verdict, and the models you name after it (`glyd doctor --report ORG/NAME`). It has no folder, no token, no
 environment, no logs and no model you did not name, and it is sent nowhere: you post it or not.
 
+When `glyd run`, `glyd serve` or `glyd service` ends by a panic or by an engine error it cannot go on after, a short record of it is written in
+glyd's state folder (`~/.local/state/glyd/crashes/`, or under `$XDG_STATE_HOME`): the version, the flags (a value only where it is a number or a time), the GPU and driver,
+the panic's message and place, and the last lines of the engine's log where it has one. The last 5 are kept, nothing is sent, and `glyd doctor --report` ends with the
+latest one (without the log). `GLYD_NO_CRASH_RECORD=1` turns it off.
+
 ## Exit codes
 
 | Code | Meaning |

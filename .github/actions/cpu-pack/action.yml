@@ -75,11 +75,11 @@ runs:
       run: |
         set -euo pipefail
         E=target/release/glyd-engine G=target/release/glyd-gpu  # (workspace members: the root's target)
-        peak() { python -c 'import resource, subprocess, sys, time; t = time.time(); r = subprocess.run(sys.argv[1:]); print(f"peak resident {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1e6:.2f} GB, {time.time() - t:.0f} s", file=sys.stderr); sys.exit(r.returncode)' "$@"; }
+        peak() { cargo run --quiet --package xtask -- peak "$@"; }  # (the command's own status, and its peak memory and time said on the standard error)
         if [ -n "$PREBUILT" ]; then
           # (a pod's pack: its files, and its glyd.json for this model, revision and level, or it would be published as another's)
           gh release download "$PREBUILT" --repo "$GITHUB_REPOSITORY" --dir packed
-          python -c 'import json, os, sys; m = json.load(open("packed/glyd.json")); got = (m["source"]["repo"], m["source"]["revision"], m.get("level", "penguin")); want = (os.environ["MODEL"], os.environ["REVISION"], os.environ["LAYOUT"]); sys.exit(0 if got == want else f"the prebuilt directory is {got}, where this publish is {want}")'
+          cargo run --quiet --package xtask -- pack-check packed/glyd.json "$MODEL" "$REVISION" "$LAYOUT"
         else
           hf download "$MODEL" --revision "$REVISION" --include "*.safetensors" --include "*.json" --include "*.txt" --include "*.model" --include "*.jinja" > /dev/null
           C=${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}
@@ -95,22 +95,5 @@ runs:
         peak $G verify packed --device cpu | tee out/verify.txt
         cp packed/glyd.json out/
         [ -f packed/model.safetensors.index.json ] && cp packed/model.safetensors.index.json out/
-        python - <<'PY'
-        import hashlib, json
-        from pathlib import Path
-        rows = []
-        for f in sorted(Path("packed").glob("*.safetensors")):
-            data = f.read_bytes()
-            n = int.from_bytes(data[:8], "little")
-            head = json.loads(data[8:8 + n])
-            for k, v in head.items():
-                if k == "__metadata__":
-                    continue
-                a, b = v["data_offsets"]
-                rows.append({"file": f.name, "name": k, "dtype": v["dtype"], "shape": v["shape"], "sha256": hashlib.sha256(data[8 + n + a:8 + n + b]).hexdigest()})
-        Path("out/tensors.json").write_text(json.dumps(rows, indent=0) + "\n")
-        files = [{"file": f.name, "bytes": f.stat().st_size, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()} for f in sorted(Path("packed").glob("*.safetensors"))]
-        files += [{"file": f.name, "bytes": f.stat().st_size, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()} for f in sorted(Path("packed").iterdir()) if f.suffix != ".safetensors"]
-        Path("out/files.json").write_text(json.dumps(files, indent=0) + "\n")
-        print(len(rows), "tensors in", len({r["file"] for r in rows}), "shards")
-        PY
+        # (the sha256 of every tensor and of every file of the pack, into out/: cargo xtask pack-listing, in release for its hashing's speed)
+        cargo run --quiet --release --package xtask -- pack-listing packed out
