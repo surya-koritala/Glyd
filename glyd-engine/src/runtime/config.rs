@@ -250,6 +250,8 @@ impl ModelConfig {
         match (self.nested, self.top.contains_key("text_config")) {
             (true, false) => "vlm.model.language_model.",
             (true, true) => "model.language_model.",
+            // (a dense model saved as its base model alone, its architecture `...Model` with no head: an embedding release's, whose names have no prefix)
+            (false, _) if self.is_dense() && self.arch.ends_with("Model") => "",
             (false, _) => "model.",
         }
     }

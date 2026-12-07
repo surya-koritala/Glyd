@@ -358,7 +358,10 @@ pub(crate) fn supported_in(name: &str, c: &crate::runtime::config::ModelConfig) 
     let d = crate::runtime::describe::describe_config(c).map_err(|e| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix()))?;
     let max_pos = c.shared.max_position_embeddings.unwrap_or(crate::support::DEFAULT_CTX);
     // (what the plain dense row's sizes do not take is refused where the lowering would take it: a scaled rotary is a described family's, src/support.rs)
-    let said = match (crate::dynamic::lower::dense(&d, Vec::new(), max_pos), dense_lacks(&d)) {
+    // (Ministral 3's yarn rotary, which its description reads for its embedding releases alone (`describe::MINISTRAL3_TEXT_NOT_READ`): one table scaled
+    // the same at every length, which the lowering makes, at a factor its release fixes)
+    let lacks = dense_lacks(&d).filter(|w| !(*w == "rope scaling" && c.text_type == "ministral3"));
+    let said = match (crate::dynamic::lower::dense(&d, Vec::new(), max_pos), lacks) {
         (Ok(_), None) => return Ok(()),
         (_, Some(what)) => format!("{name} has {what}, which this engine does not run yet"),
         (Err(e), None) => format!("{name}: {}", e.msg),
@@ -1356,9 +1359,19 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     if pair.is_some_and(|p| p.first) {
         e.share_memory(0.5);
     }
-    // (the step's window: the context, or less where its paged memory holds less for one sequence alone)
-    let (several, step_window) = match e.as_step(users) {
-        Ok(s) => (s.as_ref().map(|(k, _)| *k), s.map(|(_, st)| st.window())),
+    // (the step's window: the context, or less where its paged memory holds less for one sequence alone; an embedding model's step gives its hidden states,
+    // both ways where the model reads so, or it is refused here)
+    let context = crate::runtime::context::Context::current();
+    let embedding = context.embedding.get();
+    let (several, step_window, chunk) = match e.as_step(users) {
+        Ok(s) => {
+            if let (Some(spec), Some((_, st))) = (embedding, s.as_ref()) {
+                if let Err(err) = st.embeds(spec.both_ways) {
+                    return fail(ui, &cannot(format!("{name}, an embedding model: {err}")));
+                }
+            }
+            (s.as_ref().map(|(k, _)| *k), s.as_ref().map(|(_, st)| st.window()), s.map(|(_, st)| st.chunk()))
+        }
         Err(err) => return fail(ui, &cannot(err)),
     };
     e.share_memory(1.0);
@@ -1366,6 +1379,17 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         p.tell(0);
     }
     let window = step_window.map_or(e.capacity(), |w| w.min(e.capacity()));
+    // (an embedding model's input: one pass where it reads both ways, else what the context holds)
+    if let Some(spec) = embedding {
+        spec.set_most(if spec.both_ways { chunk.unwrap_or(window).min(window) } else { window.saturating_sub(1) });
+        ui.borrow_mut().line(&format!(
+            "An embedding model: its vectors pooled by {}{}, its tokens read {}, up to {} tokens an input: POST /v1/embeddings, or Ollama's /api/embed.",
+            spec.pooling.name(),
+            if spec.normalize { " and normalised" } else { "" },
+            if spec.both_ways { "both ways" } else { "in order" },
+            spec.most()
+        ));
+    }
     // (`--page DIR`: a chat page given with the server, its chat.html and the files in its web/, in place of the page built in (Ibis's: ibis/tools); the
     // computer's live numbers are kept for it, and for a model served as a mode of its published packs (/v1/glyd/status: src/monitor.rs))
     let mode = crate::plan::sizing::mode_named().map(crate::qwen4x::PackMode::name);
@@ -2017,6 +2041,7 @@ fn load_lossy(
     crate::plan::first_use(&mut *e, vocab);
     let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
     let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
+    embedding_of(&model, &dir, served)?;
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
@@ -2124,6 +2149,13 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
             }
         }
     };
+    // (an embedding model's vectors are the GPU's path alone: src/embed.rs)
+    if crate::embed::Spec::read(&dir).map_err(cannot)?.is_some() {
+        return Err(Refusal::unsupported(
+            format!("{name} is an embedding model: the CPU backend writes text and gives no vectors yet"),
+            "Serve it on an NVIDIA GPU and ask for its vectors: glyd serve MODEL, then POST /v1/embeddings",
+        ));
+    }
     let cd = dir_config(&dir, &name)?;
     ui.borrow_mut().status(&loading_status(&name, false));
     let e = crate::runtime::cpu::CpuModel::load(&dir, &cd, fit.context)
@@ -2151,6 +2183,26 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
 
 /// What a refusal of a model on the CPU backend says to do instead.
 const ANOTHER_ON_CPU: &str = "Run another model on the CPU, or this one on an NVIDIA GPU";
+
+/// An embedding model's pooling, as its release's files say it (src/embed.rs): kept in the model's context, where `serve` answers `/v1/embeddings` and
+/// Ollama's `/api/embed` with it and refuses a request for text; refused where nothing is served (`run`, which writes text). The release's own files are
+/// read (the directory `model` names, or its download), and the level's directory `dir` where neither is there: a packed directory holds the top files alone.
+fn embedding_of(model: &str, dir: &Path, served: &str) -> Done<()> {
+    let source = match Path::new(model).join("config.json").exists() {
+        true => PathBuf::from(model),
+        false => Source::find(model).map(|s| s.dir).unwrap_or_else(|_| dir.to_path_buf()),
+    };
+    let Some(spec) = crate::embed::Spec::read(&source).map_err(cannot)? else { return Ok(()) };
+    if served.is_empty() {
+        let name = short_name(model);
+        return Err(Refusal::new(
+            format!("{name} is an embedding model: it gives vectors and writes no text"),
+            format!("Serve it and ask for its vectors: glyd serve {model}, then POST /v1/embeddings"),
+        ));
+    }
+    let _ = crate::runtime::context::Context::current().embedding.set(spec);
+    Ok(())
+}
 
 /// The engine of a level's plan from the directory `dir`, on `gpu`, by the loader of its description's layer kinds (src/dynamic/split.rs `one_gpu`, chosen as the
 /// dynamic route's loader is): everything it holds is the plan's (its context, its prompt chunk, its layout, its draft model where its loader takes one, its experts
@@ -2674,6 +2726,7 @@ fn load_dynamic(
         _ => None,
     };
     let chat = Chat::serving(&dir, own, template_file(a)).map_err(cannot)?;
+    embedding_of(model, &dir, served)?;
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();
@@ -3711,6 +3764,14 @@ mod tests {
         let scaled = DENSE.replace(r#""rope_scaling": null"#, r#""rope_scaling": {"rope_type": "linear", "factor": 2.0}"#);
         let r = supported("m", &scaled).unwrap_err();
         assert!(r.code == CANNOT && r.what == "m has rope scaling, which this engine does not run yet", "{r}");
+        // (Ministral 3's yarn rotary, read for its embedding releases alone: Nemotron 3 Embed's config runs)
+        let ministral3 = r#"{"architectures": ["Ministral3Model"], "head_dim": 128, "hidden_act": "silu", "hidden_size": 2048, "intermediate_size": 6144,
+            "is_causal": false, "llama_4_scaling": {"beta": 0.1, "original_max_position_embeddings": 16384}, "max_position_embeddings": 262144,
+            "model_type": "ministral3", "num_attention_heads": 24, "num_hidden_layers": 16, "num_key_value_heads": 8, "pooling": "avg", "rms_norm_eps": 1e-05,
+            "rope_parameters": {"apply_yarn_scaling": false, "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "llama_4_scaling_beta": 0.1, "mscale": 1.0,
+            "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384, "rope_theta": 1000000.0, "rope_type": "yarn", "type": "yarn"},
+            "rope_theta": 1000000.0, "sliding_window": null, "tie_word_embeddings": true, "vocab_size": 131072}"#;
+        supported("nemotron-3-embed", ministral3).unwrap_or_else(|r| panic!("{r}"));
         // (a window is a parameter of the attention kind: the lowering takes it)
         let windowed = DENSE
             .replace(r#""model_type": "qwen3""#, r#""model_type": "mistral""#)
