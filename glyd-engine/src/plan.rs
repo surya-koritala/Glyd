@@ -384,6 +384,20 @@ impl Machine {
         crate::dev::keeping_context(Machine::probe_now)
     }
 
+    /// This computer as the CPU backend plans for it (`--device cpu`): its memory and cores, and no GPU, none of which is looked at (a look makes a
+    /// context on each, which holds some of its memory).
+    pub fn cpu_only() -> Machine {
+        Machine {
+            name: "this computer".into(),
+            devices: Vec::new(),
+            ram_free: crate::offload::host_memory().unwrap_or(8 << 30),
+            ram_total: crate::offload::host_total().unwrap_or(8 << 30),
+            ram_bandwidth: 50.0,
+            cores: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            arch: std::env::consts::ARCH.into(),
+        }
+    }
+
     fn probe_now() -> Machine {
         let vendor = if cfg!(glyd_hip) { Vendor::Amd } else { Vendor::Nvidia };
         let root = crate::store::cache_root();
@@ -3613,6 +3627,8 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let level = (tagged || packed.is_some()).then(|| layout.map_or("penguin", levels::name_of));
     let described = given_release(None).and_then(|g| g.machine.clone());
     let machine = match a.flag("machine") {
+        // (the CPU backend asked for: this computer's memory and cores, no GPU looked at)
+        None if device_asked(a)? == Some(RunsOn::Cpu) => Machine::cpu_only(),
         None => Machine::probe(),
         Some(n) if described.is_some() => Machine::from_json(described.as_deref().unwrap_or_default()).map_err(|e| Refusal::new(format!("{n}: {e}"), ""))?,
         Some(n) => match Machine::preset(n) {

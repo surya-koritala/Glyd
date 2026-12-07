@@ -12,9 +12,11 @@ On a Mac or a machine with no GPU the same commands run on the CPU backend ([Ins
 slow, the release's weights as stored. Take a small model there, of 1B or 2B parameters:
 
 ```bash
-glyd fit LiquidAI/LFM2.5-1.2B-Instruct           # the CPU backend's plan: weights, keys and values, the margin for the system
-glyd run LiquidAI/LFM2.5-1.2B-Instruct --prompt "Say hello" --max-tokens 32
+glyd fit LiquidAI/LFM3-1.7B-GGUF:Q4_K_M          # the CPU backend's plan: weights, keys and values, the margin for the system
+glyd run LiquidAI/LFM3-1.7B-GGUF:Q4_K_M --prompt "What is the capital of France?" --max-tokens 64
 ```
+
+On an Apple M1 Max that model (its Q4_K_M file, decoded and held as bf16: 3.2 GiB) loads in 3 seconds and writes about 8 tokens a second.
 
 ## Names
 
