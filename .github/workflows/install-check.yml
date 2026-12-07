@@ -172,7 +172,7 @@ jobs:
       V: ${{ needs.version.outputs.version }}
       HF_HOME: /cache/hf
       GLYD_NO_SERVICE: "1"
-      MODEL: google/gemma-4-12B-it:kestrel
+      MODEL: ibm-granite/granite-4.2-3b:kestrel
     steps:
       - name: Tools (a clean Ubuntu has curl; this image has not)
         run: |
