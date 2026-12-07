@@ -511,7 +511,16 @@ impl RefKimi {
 /// `dense`: the layers before which are dense MLPs (1 as released; 8: no experts); `mla`: the latent attention layers (false: every layer delta attention; with fewer
 /// than 8 layers, the last one), to check the parts alone; `real`: Some(experts) for the release's widths instead (`random_real`).
 pub fn random(out: &Path, dense: usize, mla: bool, layers: usize) -> Result<()> {
-    random_with(out, dense, mla, layers, None, false, RANDOM_SEED)
+    random_with(out, dense, mla, layers, None, Sparse::No, RANDOM_SEED)
+}
+
+/// The sparse attention of a random model's config: none (Kimi-K3's), the form of vLLM's config keys (`random_dsa`: keys RMS-normed, index heads of 64) or
+/// Kimi-K3.1-Pro's as released (`random_k31`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sparse {
+    No,
+    Rms,
+    Released,
 }
 
 /// The seed of the random models' draws.
@@ -519,13 +528,26 @@ pub const RANDOM_SEED: u64 = 0x2026_1021_0000_0001;
 
 /// The case's shape (`random` of 8 layers, or `random_dsa`'s where `dsa`) drawn from `seed` (not 0): its noise floor's other draws.
 pub fn random_seeded(out: &Path, dsa: bool, seed: u64) -> Result<()> {
-    random_with(out, 1, true, 8, None, dsa, seed)
+    random_with(out, 1, true, 8, None, if dsa { Sparse::Rms } else { Sparse::No }, seed)
+}
+
+/// `random_k31`'s shape drawn from `seed` (not 0): its noise floor's other draws.
+pub fn random_k31_seeded(out: &Path, seed: u64) -> Result<()> {
+    random_with(out, 1, true, 8, None, Sparse::Released, seed)
 }
 
 /// `random` of 8 layers with the newer config's sparse attention (`dsa_config`): on its two latent attention layers an indexer of a key a token (4 heads of 64,
 /// the keys RMS-normed, the best 16 tokens attended to), its tensors as the release names them. The family's second shape.
 pub fn random_dsa(out: &Path) -> Result<()> {
-    random_with(out, 1, true, 8, None, true, RANDOM_SEED)
+    random_with(out, 1, true, 8, None, Sparse::Rms, RANDOM_SEED)
+}
+
+/// `random` of 8 layers as Kimi-K3.1-Pro is released (the kimi-k31 case): the wrapper `kimi_k31` over the same text model, its `dsa_config` the release's keys
+/// (no `indexer_use_fp8`; the latent attention layers it names, 1-based), its indexer's keys LayerNorm-ed with a bias (`index_k_norm_type` layernorm) and index
+/// heads of 128 (4 of them, the release's 32; the best 16 tokens, the release's 2,048), the routers and the experts' latent projections left out of the
+/// quantization as its `ignore` list says (bf16, as every random model of the family holds them).
+pub fn random_k31(out: &Path) -> Result<()> {
+    random_with(out, 1, true, 8, None, Sparse::Released, RANDOM_SEED)
 }
 
 /// `random` at the release's widths (a width of 7,168, 96 delta heads of 128, experts of 3,072 neurons on a latent of 3,584, 16 of `experts` a token, 2 shared), every layer
@@ -535,10 +557,10 @@ pub fn random_dsa(out: &Path) -> Result<()> {
 /// conditioned draw's (`random_with`), the mix and the head narrower by the root of the width, its router the small model's decisive one: so that a cut of three layers (the
 /// dense MLP, then two blocks of experts) holds a path whose experts' sums are added in another order at a tenth of the kind's bound (`storecheck --floor`).
 pub fn random_real(out: &Path, layers: usize, experts: usize, mla: bool) -> Result<()> {
-    random_with(out, 1, mla, layers.min(8), Some(experts), false, RANDOM_SEED)
+    random_with(out, 1, mla, layers.min(8), Some(experts), Sparse::No, RANDOM_SEED)
 }
 
-fn random_with(out: &Path, dense: usize, mla: bool, layers: usize, real: Option<usize>, dsa: bool, seed: u64) -> Result<()> {
+fn random_with(out: &Path, dense: usize, mla: bool, layers: usize, real: Option<usize>, sparse: Sparse, seed: u64) -> Result<()> {
     let text = r#"{"architectures": ["KimiK3ForConditionalGeneration"], "model_type": "kimi_k3", "bos_token_id": 1, "eos_token_id": 2,
         "text_config": {"model_type": "kimi_linear", "hidden_act": "situ", "activation_situ_beta": 4.0, "activation_situ_linear_beta": 25.0, "attn_res_block_size": 3, "bos_token_id": 1,
         "eos_token_id": 2, "first_k_dense_replace": 1, "hidden_size": 256, "intermediate_size": 512, "kv_lora_rank": 128, "latent_moe_use_norm": true,
@@ -582,19 +604,33 @@ fn random_with(out: &Path, dense: usize, mla: bool, layers: usize, real: Option<
             .replace(r#""num_shared_experts": 1"#, r#""num_shared_experts": 2"#),
         None => text,
     };
-    let text = if dsa {
-        text.replace(
+    let text = match sparse {
+        Sparse::No => text,
+        Sparse::Rms => text.replace(
             r#""vocab_size": 4096}}"#,
             r#""vocab_size": 4096, "dsa_config": {"dsa_layers": [4, 8], "index_head_dim": 64, "index_k_norm_type": "rmsnorm", "index_num_heads": 4,
         "index_rope_dim": 0, "index_skip_topk_offset": 1, "index_topk": 16, "index_topk_freq": 1, "indexer_use_fp8": false}}}"#,
-        )
-    } else {
-        text
+        ),
+        // (Kimi-K3.1-Pro's config: its wrapper's type and architecture, its quantization's ignore list, its dsa_config's keys in its order)
+        Sparse::Released => text
+            .replace(
+                r#""architectures": ["KimiK3ForConditionalGeneration"], "model_type": "kimi_k3""#,
+                r#""architectures": ["KimiK31ForConditionalGeneration"], "model_type": "kimi_k31""#,
+            )
+            .replace(
+                r#""re:.*mlp\\.(gate|up|gate_up|down)_proj.*", "#,
+                r#""re:.*mlp\\.(gate|up|gate_up|down)_proj.*", "re:.*block_sparse_moe\\.gate$", "re:.*block_sparse_moe\\.routed_expert_(up|down)_proj.*", "#,
+            )
+            .replace(
+                r#""vocab_size": 4096}}"#,
+                r#""vocab_size": 4096, "dsa_config": {"dsa_layers": [4, 8], "index_topk": 16, "index_head_dim": 128, "index_num_heads": 4,
+        "index_rope_dim": 0, "index_k_norm_type": "layernorm", "index_topk_freq": 1, "index_skip_topk_offset": 1}}}"#,
+            ),
     };
     let text = text.as_str();
     let c = ConfigKimi::parse(text, "random", None)?;
-    if dsa != c.dsa.is_some() {
-        return err("the random model's sparse attention is not in its config");
+    if (sparse != Sparse::No) != c.dsa.is_some() || (sparse == Sparse::Released) != (text.contains("kimi_k31") && text.contains("block_sparse_moe\\\\.gate$")) {
+        return err("the random model's sparse attention, or the release's form of its config, is not in its config");
     }
     let mut r = seed;
     let mut uni = move |a: f32, b: f32| {
