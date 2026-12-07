@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+# CI runner pools on AWS (us-east-1): a runner is started for each job queued for a pool, and ends itself when it has had no job for 10 minutes or 6 hours
+# after it starts. Run by .github/workflows/aws-runners.yml; by hand too (it then uses the AWS profile and gh login of the shell).
+#
+#   runners.sh tick             one pass: count the spend, set AWS_CI, start runners for queued jobs, tidy up
+#   runners.sh loop [SECONDS]   a pass a minute while a run is in progress, for at most SECONDS (default 540); one pass when nothing runs
+#   runners.sh launch POOL      start one runner of POOL now (the spend cap still applies)
+#   runners.sh status           the pools, their runners and machines, and the spend
+#   DRY_RUN=1 ...               decide and print, change nothing (no machine started or ended, no variable written)
+#
+# Pools (the label a job asks for: runs-on ["self-hosted","<label>"]):
+#   aws-linux-x64    c7i.2xlarge  Ubuntu 24.04          runner-linux.sh
+#   aws-linux-arm64  c7g.2xlarge  Ubuntu 24.04 (arm64)  runner-linux.sh
+#   aws-windows-x64  c7i.2xlarge  windows-image.ps1's   runner-windows.ps1
+# Spot first in every subnet, then on-demand. Each machine: no inbound port, no instance role, IMDSv2 only, its disk deleted with it, terminated at its own
+# shutdown, tagged Project=glyd-ci and Pool=<label>. At most 6 CPU machines at once, 4 of a pool.
+#
+# The spend cap. The ledger (repository variable AWS_CI_LEDGER) counts every running machine of the account in the region, of any project, at its
+# on-demand price (spot costs less: the ledger errs high) plus 2 cents an hour for its disk and address, and the rest of the account's spend at the
+# hourly rate Cost Explorer last gave for it; Cost Explorer itself (asked every 6 hours: each request costs a cent) gives each past day, which it has in
+# full a day or so later. A day counts at the higher of the two. AWS_CI says what the workflows may use:
+#   on        the pools (each pool also needs its variable: LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER)
+#   capped    the month is within $20 of AWS_CAP_MONTH (600) or the day within $3 of AWS_CAP_DAY (25): new jobs go to GitHub's runners; jobs already
+#             queued for a pool still get a machine until one more hour of it would pass a cap
+#   fallback  no machine could be started (capacity, quota, an AWS error) for 10 minutes: GitHub's runners for 30 minutes, then the pools again
+# A job left queued for a pool that gets no machine (a cap reached, no capacity) is cancelled with its run and the run's failed jobs run again, on
+# GitHub's runners: CI does not stop for the cap.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=${GITHUB_REPOSITORY:-surya-koritala/Glyd}
+export AWS_DEFAULT_REGION=${AWS_REGION:-us-east-1}
+CAP_MONTH=${AWS_CAP_MONTH:-600}
+CAP_DAY=${AWS_CAP_DAY:-25}
+MAX_CPU=6
+MAX_POOL=4
+IDLE_MIN=${IDLE_MIN:-10}
+HARD_MIN=${HARD_MIN:-360}
+DRY=${DRY_RUN:-0}
+POOLS="aws-linux-x64 aws-linux-arm64 aws-windows-x64"
+SUBNETS=${AWS_SUBNET_IDS:-}
+SG=${AWS_SG_ID:-}
+NOW=$(date +%s)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+say() { echo "aws-runners: $*" >&2; }
+# gh as the token that may register runners and write variables (GH_ADMIN_TOKEN in the workflow; the shell's own login by hand)
+gha() { if [ -n "${GH_ADMIN_TOKEN:-}" ]; then GH_TOKEN=$GH_ADMIN_TOKEN gh "$@"; else gh "$@"; fi; }
+setvar() { # name value
+  if [ "$DRY" = 1 ]; then say "(dry run) would set $1=$(echo "$2" | cut -c1-160)"; return 0; fi
+  gha variable set "$1" -R "$REPO" --body "$2" > /dev/null
+}
+
+pool_type() {
+  case $1 in
+    aws-linux-x64) echo "${AWS_LINUX_X64_TYPE:-c7i.2xlarge}" ;;
+    aws-linux-arm64) echo "${AWS_LINUX_ARM64_TYPE:-c7g.2xlarge}" ;;
+    aws-windows-x64) echo "${AWS_WINDOWS_X64_TYPE:-c7i.2xlarge}" ;;
+  esac
+}
+pool_ami() {
+  case $1 in
+    aws-linux-x64) echo "${AWS_LINUX_X64_AMI:-}" ;;
+    aws-linux-arm64) echo "${AWS_LINUX_ARM64_AMI:-}" ;;
+    aws-windows-x64) echo "${AWS_WINDOWS_AMI:-}" ;;
+  esac
+}
+pool_os() { case $1 in aws-windows-*) echo windows ;; *) echo linux ;; esac; }
+
+# On-demand prices, us-east-1, dollars an hour (Windows with its licence). A type not listed counts as $4 an hour.
+PRICES='{"c7i.large":0.08925,"c7i.xlarge":0.1785,"c7i.2xlarge":0.357,"c7i.4xlarge":0.714,"c7i.8xlarge":1.428,"c7i.16xlarge":2.856,
+"c7g.xlarge":0.1445,"c7g.2xlarge":0.289,"c7g.4xlarge":0.578,"m7i.2xlarge":0.4032,"m7g.2xlarge":0.3264,"c7a.2xlarge":0.41056,
+"t3.micro":0.0104,"t3.small":0.0208,"t3.medium":0.0416,"t3.large":0.0832,"t3.xlarge":0.1664,
+"g6.xlarge":0.8048,"g6.2xlarge":0.9776,"g6.4xlarge":1.3232,"g6.12xlarge":4.6016,"g6e.xlarge":1.861,"g6e.2xlarge":2.24208,"g5.xlarge":1.006,"g4dn.xlarge":0.526,
+"c7i.xlarge/windows":0.3625,"c7i.2xlarge/windows":0.725,"c7i.4xlarge/windows":1.45,"m7i.2xlarge/windows":0.7712}'
+price() { # type os
+  local k=$1
+  if [ "$2" = windows ]; then k="$1/windows"; fi
+  jq -nr --argjson p "$PRICES" --arg k "$k" '($p[$k] // 4) + 0.02'
+}
+
+# Every machine of the account in the region that is not ended: id, type, windows or not, state, start, pool
+instances() {
+  aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,shutting-down,stopped \
+    --query 'Reservations[].Instances[].{id:InstanceId,type:InstanceType,os:Platform,state:State.Name,launch:LaunchTime,pool:Tags[?Key==`Pool`]|[0].Value,name:Tags[?Key==`Name`]|[0].Value}' \
+    --output json | jq --argjson p "$PRICES" '[.[] | .launch = (.launch | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601)
+      | .os = (if .os == "windows" then "windows" else "linux" end)
+      | .rate = (($p[.type + (if .os == "windows" then "/windows" else "" end)] // 4) + 0.02)]'
+}
+
+# Cost Explorer, every 6 hours: each day of the month (all services, usage only: what credits pay counts too) and the hourly rate of what is not
+# EC2 compute (disks of stopped machines, snapshots, addresses), from the days before yesterday.
+cost_explorer() { # ledger file -> ledger file
+  local at start end
+  at=$(jq -r '.ce.at // 0' "$1")
+  if [ $((NOW - at)) -lt 21600 ]; then return 0; fi
+  start=$(jq -nr --argjson t "$NOW" '$t | strftime("%Y-%m-01")')
+  end=$(jq -nr --argjson t "$NOW" '$t + 86400 | strftime("%Y-%m-%d")')
+  if ! aws ce get-cost-and-usage --time-period "Start=$start,End=$end" --granularity DAILY --metrics UnblendedCost \
+      --filter '{"Dimensions":{"Key":"RECORD_TYPE","Values":["Usage"]}}' --group-by Type=DIMENSION,Key=SERVICE --output json > "$work/ce.json" 2> "$work/ce.err"; then
+    say "Cost Explorer: $(tail -1 "$work/ce.err")"; return 0
+  fi
+  jq --argjson now "$NOW" --slurpfile ce "$work/ce.json" '
+    ($ce[0].ResultsByTime | map({d: .TimePeriod.Start,
+       total: ([.Groups[].Metrics.UnblendedCost.Amount | tonumber] | add // 0),
+       compute: ([.Groups[] | select(.Keys[0] == "Amazon Elastic Compute Cloud - Compute") | .Metrics.UnblendedCost.Amount | tonumber] | add // 0)})) as $days
+    | ($now - 2 * 86400 | strftime("%Y-%m-%d")) as $cut
+    | ([$days[] | select(.d < $cut)]) as $full
+    | .ce = {at: $now, days: ($days | map({(.d): .total}) | add // {}),
+             other_h: (if ($full | length) > 0 then (([$full[] | .total - .compute] | add) / (24 * ($full | length))) else 0.05 end)}' \
+    "$1" > "$1.new" && mv "$1.new" "$1"
+}
+
+# The ledger: what ran since the last pass, by UTC day. A machine gone since then counts to now (it ended in between: the ledger errs high).
+ledger_update() { # ledger file, instances file -> ledger file
+  jq --argjson now "$NOW" --slurpfile inst "$2" '
+    def day(t): t | strftime("%Y-%m-%d");
+    def add(d; usd): .days[d] = ((.days[d] // 0) + usd);
+    def charge(a; b; r): if b <= a then . else ((a - (a % 86400)) + 86400) as $next
+      | if b <= $next then add(day(a); (b - a) / 3600 * r) else add(day(a); ($next - a) / 3600 * r) | charge($next; b; r) end end;
+    (.tick // $now) as $last
+    | ([$inst[0][] | select(.state == "pending" or .state == "running")]) as $up
+    | reduce $up[] as $i (.; charge([$i.launch, $last] | max; $now; $i.rate))
+    | reduce ((.seen // {}) | to_entries[] | select(.key as $k | [$up[].id] | index($k) | not)) as $g (.; charge($last; $now; $g.value))
+    | charge($last; $now; (.ce.other_h // 0.05))
+    | .seen = ($up | map({(.id): .rate}) | add // {})
+    | .tick = $now
+    | .days = (.days // {} | with_entries(select(.key >= ($now - 40 * 86400 | strftime("%Y-%m-%d")))))' "$1" > "$1.new" && mv "$1.new" "$1"
+}
+
+# Month and day so far: each day the higher of Cost Explorer and the ledger
+spend() { # ledger file -> "month day"
+  jq -r --argjson now "$NOW" '
+    ($now | strftime("%Y-%m")) as $m | ($now | strftime("%Y-%m-%d")) as $d
+    | (.days // {}) as $l | (.ce.days // {}) as $c
+    | [([$l + $c | keys[] | select(startswith($m)) | [$l[.] // 0, $c[.] // 0] | max] | add // 0), ([$l[$d] // 0, $c[$d] // 0] | max)]
+    | map(. * 100 | round / 100) | "\(.[0]) \(.[1])"' "$1"
+}
+
+# Jobs queued for a pool, in the runs in progress of the workflows that have pool jobs: run id, pool label, seconds queued
+WATCH=${AWS_WATCH:-".github/workflows/ci.yml .github/workflows/tree.yml .github/workflows/dco.yml"}
+queued_jobs() {
+  local s run
+  for s in queued in_progress; do
+    gh api "repos/$REPO/actions/runs?status=$s&per_page=100"
+  done | jq -r --arg w " $WATCH " '.workflow_runs[] | select(. as $r | $w | contains(" " + $r.path + " ")) | .id' | sort -u > "$work/runs"
+  : > "$work/queued"
+  while read -r run; do
+    gh api "repos/$REPO/actions/runs/$run/jobs?filter=latest&per_page=100" | jq -r --argjson now "$NOW" \
+      '.jobs[] | select(.status == "queued") | .run_id as $r | (.created_at | fromdateiso8601) as $c
+        | .labels[] | select(startswith("aws-")) | "\($r) \(.) \($now - $c)"' >> "$work/queued" || true
+  done < "$work/runs"
+  wc -l < "$work/runs" | tr -d ' ' > "$work/active"
+}
+
+registration_token() { gha api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token; }
+
+launch() { # pool -> instance id on stdout; 1 when no subnet would take it
+  local pool=$1 type ami os ud tok market subnet id disk
+  type=$(pool_type "$pool"); ami=$(pool_ami "$pool"); os=$(pool_os "$pool")
+  if [ -z "$ami" ] || [ -z "$SUBNETS" ] || [ -z "$SG" ]; then say "$pool: no image, subnets or security group configured"; return 1; fi
+  if [ "$DRY" = 1 ]; then say "(dry run) would start $type for $pool"; echo dry-run; return 0; fi
+  tok=$(registration_token)
+  ud="$work/ud-$pool"
+  if [ "$os" = windows ]; then src="$here/runner-windows.ps1"; disk=100; else src="$here/runner-linux.sh"; disk=80; fi
+  sed -e "s|__TOKEN__|$tok|g" -e "s|__REPO__|$REPO|g" -e "s|__POOL__|$pool|g" -e "s|__IDLE_MIN__|$IDLE_MIN|g" -e "s|__HARD_MIN__|$HARD_MIN|g" "$src" > "$ud"
+  for market in spot on-demand; do
+    local opts=()
+    [ "$market" = spot ] && opts=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
+    for subnet in $SUBNETS; do
+      if id=$(aws ec2 run-instances --image-id "$ami" --instance-type "$type" --subnet-id "$subnet" --security-group-ids "$SG" \
+          ${opts[@]+"${opts[@]}"} --instance-initiated-shutdown-behavior terminate \
+          --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=$disk,VolumeType=gp3,DeleteOnTermination=true}" \
+          --metadata-options 'HttpTokens=required,HttpPutResponseHopLimit=1,HttpEndpoint=enabled' \
+          --tag-specifications "ResourceType=instance,Tags=[{Key=Project,Value=glyd-ci},{Key=Pool,Value=$pool},{Key=Name,Value=glyd-ci-$pool},{Key=Market,Value=$market}]" \
+              'ResourceType=volume,Tags=[{Key=Project,Value=glyd-ci}]' \
+          --user-data "file://$ud" --query 'Instances[0].InstanceId' --output text 2> "$work/run.err"); then
+        say "$pool: started $id ($type, $market, $subnet)"
+        rm -f "$ud"; echo "$id"; return 0
+      fi
+      say "$pool: $market in $subnet: $(grep -o 'An error occurred.*' "$work/run.err" | cut -c1-160)"
+    done
+  done
+  rm -f "$ud"
+  return 1
+}
+
+# (the variables are read at the first pass of a process and written when AWS_CI changes, every 5 minutes, and at the last pass)
+CUR=""; WROTE=0
+tick() {
+  local L="$work/ledger.json" I="$work/inst.json" month day state why
+  if [ ! -s "$L" ]; then
+    gha variable get AWS_CI_LEDGER -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
+    jq -e 'type == "object"' "$L" > /dev/null 2>&1 || echo '{}' > "$L"
+    CUR=$(gha variable get AWS_CI -R "$REPO" 2> /dev/null || echo "")
+    WROTE=$NOW
+  fi
+
+  if ! instances > "$I" 2> "$work/aws.err"; then
+    say "AWS: $(tail -1 "$work/aws.err")"
+    jq --argjson now "$NOW" '.state = "fallback" | .why = "AWS refused the scaler" | .since = $now' "$L" > "$L.new" && mv "$L.new" "$L"
+    [ "$CUR" = fallback ] || { setvar AWS_CI fallback; CUR=fallback; }
+    setvar AWS_CI_LEDGER "$(jq -c . "$L")"
+    return 1
+  fi
+  cost_explorer "$L"
+  ledger_update "$L" "$I"
+  read -r month day <<< "$(spend "$L")"
+
+  # the state the workflows read
+  state=on; why=""
+  if jq -ne --argjson m "$month" --argjson d "$day" --argjson cm "$CAP_MONTH" --argjson cd "$CAP_DAY" '$m >= $cm - 20 or $d >= $cd - 3' > /dev/null; then
+    state=capped; why="spend: \$$month this month, \$$day today (caps \$$CAP_MONTH, \$$CAP_DAY)"
+  elif [ "$(jq -r '.state // ""' "$L")" = fallback ] && [ $((NOW - $(jq -r '.since // 0' "$L"))) -lt 1800 ]; then
+    state=fallback; why=$(jq -r '.why // ""' "$L")
+  fi
+
+  # demand and supply
+  queued_jobs
+  gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.name) \(.status) \(.busy)"' > "$work/runners" || : > "$work/runners"
+  local pool type rate q idle booting alive total need n id fails=""
+  total=$(jq '[.[] | select(.pool != null and (.state == "pending" or .state == "running"))] | length' "$I")
+  for pool in $POOLS; do
+    q=$(awk -v p="$pool" '$2 == p' "$work/queued" | wc -l | tr -d ' ')
+    idle=$(awk -v p="$pool-" 'index($1, p) == 1 && $2 == "online" && $3 == "false"' "$work/runners" | wc -l | tr -d ' ')
+    alive=$(jq --arg p "$pool" '[.[] | select(.pool == $p and (.state == "pending" or .state == "running"))] | length' "$I")
+    # (started in the last 15 minutes and its runner not online yet)
+    booting=0
+    for id in $(jq -r --arg p "$pool" --argjson now "$NOW" '.[] | select(.pool == $p and (.state == "pending" or .state == "running") and ($now - .launch) < 900) | .id' "$I"); do
+      grep -q "^$pool-$id online" "$work/runners" || booting=$((booting + 1))
+    done
+    need=$((q - idle - booting))
+    type=$(pool_type "$pool"); rate=$(price "$type" "$(pool_os "$pool")")
+    say "$pool: $q queued, $idle idle, $booting starting, $alive up ($type, \$$rate/h)"
+    [ "$need" -gt 0 ] || continue
+    if jq -ne --argjson m "$month" --argjson d "$day" --argjson r "$rate" --argjson cm "$CAP_MONTH" --argjson cd "$CAP_DAY" '$m + $r > $cm or $d + $r > $cd' > /dev/null; then
+      say "$pool: cap: another hour would pass it (\$$month this month, \$$day today); nothing started"
+      fails="$fails $pool"; continue
+    fi
+    n=$need
+    [ $((MAX_POOL - alive)) -lt "$n" ] && n=$((MAX_POOL - alive))
+    [ $((MAX_CPU - total)) -lt "$n" ] && n=$((MAX_CPU - total))
+    while [ "$n" -gt 0 ]; do
+      if launch "$pool" > /dev/null; then
+        total=$((total + 1))
+        jq --arg p "$pool" 'del(.fail[$p])' "$L" > "$L.new" && mv "$L.new" "$L"
+      else
+        jq --arg p "$pool" --argjson now "$NOW" '.fail[$p] = (.fail[$p] // $now)' "$L" > "$L.new" && mv "$L.new" "$L"
+        fails="$fails $pool"; break
+      fi
+      n=$((n - 1))
+    done
+  done
+
+  # no machine for 10 minutes (capacity, quota): GitHub's runners for 30 minutes
+  if [ "$state" = on ] && jq -e --argjson now "$NOW" '[.fail // {} | .[] | select($now - . >= 600)] | length > 0' "$L" > /dev/null; then
+    state=fallback; why="no machine could be started for 10 minutes:$(jq -r '.fail | keys | join(" ")' "$L")"
+    jq --argjson now "$NOW" --arg why "$why" '.since = $now | .why = $why | .fail = {}' "$L" > "$L.new" && mv "$L.new" "$L"
+  fi
+  # jobs that wait for a pool that will not get a machine: their runs are cancelled, and their failed jobs run again (on GitHub's runners) next pass
+  if [ "$state" != on ]; then
+    for pool in $fails; do
+      awk -v p="$pool" '$2 == p && $3 >= 600 {print $1}' "$work/queued"
+    done | sort -u > "$work/stuck"
+    while read -r run; do
+      if [ "$DRY" = 1 ]; then say "(dry run) would cancel run $run and run its failed jobs again"; continue; fi
+      say "run $run: cancelled, to run again on GitHub's runners"
+      gh api -X POST "repos/$REPO/actions/runs/$run/cancel" > /dev/null || true
+      jq --argjson r "$run" '.rerun = ((.rerun // []) + [$r] | unique)' "$L" > "$L.new" && mv "$L.new" "$L"
+    done < "$work/stuck"
+  fi
+  for run in $(jq -r '.rerun // [] | .[]' "$L"); do
+    if [ "$(gh api "repos/$REPO/actions/runs/$run" --jq .status 2> /dev/null)" = completed ]; then
+      [ "$DRY" = 1 ] || gh api -X POST "repos/$REPO/actions/runs/$run/rerun-failed-jobs" > /dev/null || true
+      jq --argjson r "$run" '.rerun -= [$r]' "$L" > "$L.new" && mv "$L.new" "$L"
+    fi
+  done
+
+  # tidying: a pool's runner whose machine is gone is removed; a pool's machine whose runner never came (20 minutes) or past its hard stop ends
+  while read -r name status _; do
+    id=${name##*-i-}; id="i-$id"
+    if [ "$status" = offline ] && ! jq -e --arg id "$id" '.[] | select(.id == $id and (.state == "pending" or .state == "running"))' "$I" > /dev/null; then
+      rid=$(gha api "repos/$REPO/actions/runners?per_page=100" --jq ".runners[] | select(.name == \"$name\") | .id")
+      if [ -n "$rid" ]; then
+        if [ "$DRY" = 1 ]; then say "(dry run) would remove runner $name"; else gha api -X DELETE "repos/$REPO/actions/runners/$rid" > /dev/null && say "removed runner $name"; fi
+      fi
+    fi
+  done < "$work/runners"
+  for id in $(jq -r --argjson now "$NOW" --argjson hard "$HARD_MIN" '.[] | select(.pool != null and (.state == "pending" or .state == "running") and (($now - .launch) > 1200)) | "\(.id) \(.pool) \($now - .launch > $hard * 60 + 900)"' "$I" | awk '{print $1":"$2":"$3}'); do
+    IFS=: read -r iid pool late <<< "$id"
+    if [ "$late" = true ] || ! grep -q "^$pool-$iid " "$work/runners"; then
+      if [ "$DRY" = 1 ]; then say "(dry run) would end $iid ($pool: no runner after 20 minutes, or past its hard stop)"; else
+        aws ec2 terminate-instances --instance-ids "$iid" > /dev/null && say "ended $iid ($pool: no runner after 20 minutes, or past its hard stop)"; fi
+    fi
+  done
+
+  jq --arg s "$state" --arg why "$why" --argjson m "$month" --argjson d "$day" '.state = $s | .why = $why | .month = $m | .day = $d
+    | if $s != "fallback" then del(.since) else . end' "$L" > "$L.new" && mv "$L.new" "$L"
+  if [ "$CUR" != "$state" ]; then
+    setvar AWS_CI "$state"; say "AWS_CI: ${CUR:-unset} -> $state${why:+ ($why)}"; CUR=$state; WROTE=0
+  fi
+  if [ "${FINAL:-1}" = 1 ] || [ $((NOW - WROTE)) -ge 300 ]; then setvar AWS_CI_LEDGER "$(jq -c . "$L")"; WROTE=$NOW; fi
+  say "spend: \$$month this month, \$$day today (caps \$$CAP_MONTH, \$$CAP_DAY); AWS_CI=$state; $(cat "$work/active") runs active"
+}
+
+case "${1:-tick}" in
+  tick) tick ;;
+  loop)
+    end=$((NOW + ${2:-540}))
+    while :; do
+      FINAL=0 tick || true
+      [ "$(cat "$work/active" 2> /dev/null || echo 0)" -gt 0 ] || break
+      [ $(($(date +%s) + 60)) -lt "$end" ] || break
+      sleep 60
+      NOW=$(date +%s)
+    done
+    [ ! -s "$work/ledger.json" ] || setvar AWS_CI_LEDGER "$(jq -c . "$work/ledger.json")" ;;
+  launch)
+    pool=${2:?pool}
+    case " $POOLS " in *" $pool "*) ;; *) say "pool is one of: $POOLS"; exit 2 ;; esac
+    L="$work/ledger.json"
+    gha variable get AWS_CI_LEDGER -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
+    rate=$(price "$(pool_type "$pool")" "$(pool_os "$pool")")
+    read -r month day <<< "$(spend "$L")"
+    if jq -ne --argjson m "$month" --argjson d "$day" --argjson r "$rate" --argjson cm "$CAP_MONTH" --argjson cd "$CAP_DAY" '$m + $r > $cm or $d + $r > $cd' > /dev/null; then
+      say "refused: another hour of $pool (\$$rate) would pass a cap (\$$month this month of \$$CAP_MONTH, \$$day today of \$$CAP_DAY)"; exit 3
+    fi
+    launch "$pool" ;;
+  status)
+    L="$work/ledger.json"
+    gha variable get AWS_CI_LEDGER -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
+    echo "AWS_CI=$(gha variable get AWS_CI -R "$REPO" 2> /dev/null || echo unset)  spend (month day): $(spend "$L")  caps: $CAP_MONTH $CAP_DAY"
+    jq -r '"ledger: last pass \(.tick // 0 | todate), state \(.state // "-") \(.why // "")"' "$L"
+    aws ec2 describe-instances --filters Name=tag:Project,Values=glyd-ci Name=instance-state-name,Values=pending,running,stopping,shutting-down \
+      --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,LaunchTime,Tags[?Key==`Pool`]|[0].Value,Tags[?Key==`Market`]|[0].Value]' --output text
+    gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.name) \(.status) busy=\(.busy)"' ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
+esac

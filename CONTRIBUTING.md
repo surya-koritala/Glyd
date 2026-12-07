@@ -40,11 +40,13 @@ On every pull request and push to main (`.github/workflows/`):
   `cargo clippy -D warnings` over the workspace and the engine's release feature set, cargo-deny), Versions agree, the `glyd-gpu`
   crate's tests, and the engine's host tests as a development build and as the release build, with no nvcc and no GPU. When Rust
   code changes: a Minimum Rust version job (`rust-version` 1.89), the workspace compiled and unit-tested on Windows x86_64, Linux aarch64 and macOS arm64
-  (six jobs: the codec, store and CLI, and the engine, on each) where the pull request carries the `platforms` label, changes a manifest, a build script, the checkout rules or `ci.yml`, or
+  (two jobs on each: the codec, store and CLI, and the engine; macOS's on main, nightly and by hand only, never on a pull request) where the pull request carries the `platforms` label, changes a manifest, a build script, the checkout rules or `ci.yml`, or
   changes Rust lines near code for one system (`cfg` on windows, unix or target_os; the engine's release build on the three systems runs on main, the nightly and by hand only), and, when the kernels or the
   engine's sources change, `HIP kernels compile (AMD)` (ROCm's compiler, no GPU). The tests build with `--profile ci`
   (`Cargo.toml`: release code, no fat LTO) and keep their build in a cache saved from main.
   **`CI result` is the one check to require** on main: it waits for all of them and passes when each succeeded or was skipped.
+  The Linux and Windows jobs run on self-hosted runners (the owner's PC, and the project's own machines on AWS, started for each queued job), on GitHub's
+  runners when those are off or for a fork's pull request; macOS runs on GitHub's runners, on main and nightly (`docs/ci-runners.md`).
   Main is protected: `CI result`, `Tree size` and `signoff` must pass, and the rules apply to admins too (no `--admin` bypass). Merge with
   `gh pr merge <N> --merge --auto`: it lands when the required checks pass, with no need to bring the branch up to date first. If main breaks after a merge,
   fixing it comes first. (`ci.yml`, `tree.yml` and `dco.yml` also run for a GitHub merge queue, `merge_group`, which main would use if the repository moved to an
