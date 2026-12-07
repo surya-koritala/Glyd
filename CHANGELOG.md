@@ -6,6 +6,115 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.37.0 — 2026-12-07
+
+- Quantized safetensors checkpoints load and answer (#178). `glyd run`, `serve` and `fit` take a Hugging Face repo or directory whose
+  config.json names one of these stored forms; before, each was refused as "already quantized".
+  - AWQ at 4 bits in the GEMM layout (AutoAWQ, GPTQModel), GPTQ at 2, 4 or 8 bits (AutoGPTQ and GPTQModel, the `gptq` and `gptq_v2`
+    formats, with or without `g_idx`), ModelOpt NVFP4, and compressed-tensors' `pack-quantized` integer weights at 2, 4 or 8 bits (with
+    or without zero points and `weight_g_idx`). Each matrix is decoded to the values the format's readers compute from its codes, scales
+    and zero points and held as bf16, rounded to the nearest; the model then loads as a 16-bit one does.
+  - Refused by name: AWQ at other bits, in the GEMV layout or without zero points; GPTQ at 3 bits or in the Marlin layout;
+    compressed-tensors' other integer forms, quantized activations, sparsity and transforms.
+  - The weights are the checkpoint's quantized ones: the model is as lossy as the checkpoint, and no command calls it lossless. The
+    commands say so when they read it; `fit`'s quality line and `/v1/glyd/info` (`model.checkpoint_quantized`, `level.lossless` false;
+    `info_version` 15) say it again.
+  - Memory and speed are a 16-bit model's: nothing runs from the packed integers on the GPU yet. The first run decodes the checkpoint
+    into the cache (`$GLYD_CACHE/quantized/`, 2 bytes a weight).
+  - On an RTX 4080 SUPER, against vLLM 0.30.0 on the same repo (same prompt ids, greedy): MiniCPM5-2B's AWQ INT4 release, the likeliest token
+    the same at 255 of 257 places, and a Granite 4.2 3B compressed-tensors INT4 release at 304 of 306, every miss a near tie; log-probabilities
+    0.078 and 0.082 nat apart on average (benchmarks/gpu/rtx4080s-quantized-safetensors-2026-12-07).
+  - A dense Llama-layout config saved by transformers 5 (the rotary base in `rope_parameters`) is read; before, it was refused for no
+    `rope_theta`.
+- `glyd update` moves an install made by `install.sh` or `install.ps1` to the latest release, or to the one named (`glyd update 0.36.1`, to go back):
+  the release's files for this computer, each checked against the release's `SHA256SUMS` and its Sigstore signature (cosign, as `install.sh` checks
+  it), laid out beside the install, started once, and put in place in one step. `--check` says what is installed and what is newest and changes
+  nothing. A `glyd` that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. Offline it refuses in words;
+  models and the config file are not touched.
+- An unmodified Ollama client can pull and delete models through `glyd service`: start it with `--allow-pull --allow-unsigned-local`, then
+  `OLLAMA_HOST=127.0.0.1:PORT ollama pull NAME` shows its progress bars and `ollama rm NAME` removes the model from Glyd's store. The
+  flag lets only Ollama's own routes go without the account's secret, and only from this computer; from another computer the secret is
+  still needed. It is off by default.
+- A pull through the service first says what `glyd fit` says of the model on this computer: the level that will load, or why nothing
+  does. The pull goes on either way.
+- `ollama stop` and `ollama rm` unload the model on `glyd serve` and `glyd service` instead of running an empty generation.
+- A dense model larger than the GPU's memory runs: where no level of a Qwen3.5-layout dense model (Qwen3.5, Qwen3.6, Qwen3.8) fits
+  the card, Glyd keeps the matrices of its last layers in the computer's memory and copies each layer to the GPU before it runs. The
+  answers are the same as with the whole model on the GPU, bit for bit; every token is slower. `glyd fit` shows the step with its
+  layers, their size and the expected cost; `glyd run` asks before it takes it, and `glyd serve` takes it with `--yes`. With no
+  level named it runs at the level that keeps the fewest bytes there; a level you name is held. Where the computer's memory does
+  not hold the layers beside the margin kept for the system, the refusal says how much is missing. Qwen3.8-27B, which `fit` refused
+  on a 16 GB card, runs there at wren: `run` with 10 of its 64 layers in the computer's memory at about 9.6 tokens/s, `serve` for 4
+  users with 20 at about 5.4. One GPU, the kestrel, linnet and wren levels; penguin and the other dense families do not have the
+  step yet.
+- When another program takes GPU memory while a model is served, generation goes on: what serving uses is made at load, and a step that still
+  finds no memory sends its requests back to wait and run again (slower, never a crash, no request dropped). A request held back for 30 seconds
+  gets 503 with `Retry-After: 5`. `glyd ps`, `/v1/glyd/info` (`memory.pressure`) and `/v1/glyd/status` say how much memory was taken and since when.
+- Ibis's model runs through `glyd` like any other: `glyd run qwen3.8-flash-next`, `glyd serve qwen3.8-flash-next` and
+  `glyd pull qwen3.8-flash-next` download its published packs (the weights outside the experts and one pack of experts) and load them at
+  the hummingbird level. Its three modes are tags on the name: `:precise` (the one a name with no tag takes), `:best` and `:fast`;
+  `:penguin` is still the release itself. A model and one of its sizes can be written as one word (`qwen3.8-flash-next` for
+  `qwen3.8:flash-next`). An install made by Ibis's earlier scripts keeps its download: it is in the Hugging Face cache already.
+- `glyd serve MODEL --page DIR` serves the chat page in `DIR` in place of the built-in one, with the computer's live numbers at
+  `/v1/glyd/status`. Ibis's page (`--page ibis/tools`) renders tables, code and diagrams and runs the model's HTML in a sandboxed frame.
+- `ibis/setup.sh`, `ibis/setup.ps1` and the scripts in `ibis/tools` call `glyd` (`glyd pull`, `glyd serve`, `glyd bench`) and install Glyd
+  with its own installer. `GLYD_CTX`, `GLYD_USERS`, `GLYD_GPUS` and `GLYD_QWEN` still work and print what each is now.
+  `tools/bench.sh` writes `bench-report.json` (it wrote `bench-report.md`). Two cards (`GLYD_GPUS=0,1`) and the MCP server still use the
+  model's earlier programs inside `glyd-engine` (`qwenserve`, `qwenmcp`), which are superseded and stay until those two have moved.
+- GGUF files of three more families load (#557): Cohere's mixture of experts (`cohere2moe`), MiniMax M3 (`minimax-m3`) and Muse Glimmer
+  (`muse-glimmer`). `glyd run`, `serve` and `fit` take a 16-bit or a quantized file of them as they take the release; before, each was refused
+  as not mapped yet.
+  - Muse Glimmer's file holds the scale of its normed queries and keys as a tensor's values, so a plan of a file that is not downloaded
+    (`glyd fit` on a Hub repo) asks for the download.
+  - Still refused, each now with what stands in the way: GLM-5.3, GLM-5.3-Flash and Ling (llama.cpp's converter stores one product of the
+    latent attention as two tensors, which the engine does not join yet), Qwen3.8 Flash-Next (the converter joins the n-gram embedding's
+    shards and moves its hash constants into the metadata) and Nemotron 3 (its Mamba-2 layers are not mapped yet).
+  - Not proven on a real file: every check is the family's small random model written as a GGUF in the tests and read back.
+- A context longer than 40,960 tokens: the plain dense family (Llama, Mistral and Qwen layouts) was held to 40,960 tokens
+  whatever the model's own limit, and now takes `--context N` up to the model's limit like every other family, its keys and
+  values counted in the plan (`glyd fit MODEL --context N` says what it takes, or that it does not fit). A context past the
+  model's own limit is still refused, with the limit in the message. Seen on an RTX 4080 SUPER (16 GB): LFM3-1.7B served at
+  `--context 131072` found a fact planted at the start of a 102,789-token prompt and of a 127,534-token one (first token after
+  9.5 s and 13.3 s), in 4.5 GiB of the card for one user (#181; `benchmarks/gpu/rtx4080s-long-context-2026-12-07`).
+- Quantized GGUF files load and answer (#177). `glyd run`, `serve` and `fit` take a Q4_K_M, Q5_K_M, Q6_K, Q8_0 or Q4_0 file (or a directory or a
+  Hub repo of them) of every family read from GGUF; before, every quantized file was refused.
+  - Each tensor is read by its own type (a Q4_K_M file mixes Q4_K and Q6_K and keeps its vectors in F32; an embedding or a head of another type
+    than the rest is read as it is): Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K are decoded to the values llama.cpp computes
+    from the same blocks, and held as bf16, rounded to the nearest. A file with another type (the IQ and ternary types, MXFP4, NVFP4) is
+    refused, naming the types it holds.
+  - The weights are then the file's quantized ones: the model is as lossy as the file, and no command calls it lossless. The commands say so
+    when they read the file; `fit`'s quality line of penguin, `/v1/glyd/info` (`model.gguf_quantized`, `level.lossless` false; `info_version`
+    14) and the Ollama list's name (`lfm3-1.7b:q4_k_m`) say what the file is, and `glyd ls` lists a repo of GGUF files as `gguf` with its
+    files' quantizations.
+  - Memory and speed are a 16-bit model's at the level it runs at, not the file's: nothing runs from the quantized blocks on the GPU yet. A
+    Q4_K_M file of a 1.7B model (1.0 GiB) plans 2.2 GiB of weights on the GPU at penguin. The first run decodes the file into the cache
+    (2 bytes a weight); where the release itself is on the Hub, its own weights take the same memory and are lossless.
+  - Of several files the BF16 one is taken, else F32, F16, then the quantized one nearest the release (Q8_0, Q6_K, Q5_K_M, Q4_K_M ...);
+    `MODEL:Q4_K_M` names one of a directory's or a repo's files by its quantization, as llama.cpp and Ollama do.
+  - On an RTX 4080 SUPER, LFM3-1.7B's Q4_K_M and Q8_0 files against llama.cpp on the same file (same prompt ids, greedy, repetition penalty
+    off): the likeliest token the same at 293 of 297 and 376 of 378 places, every miss a near tie, log-probabilities 0.087 and 0.090 nat apart
+    on average and 0.78 and 0.83 at most. llama.cpp computes a quantized tensor on 8-bit activations; against llama.cpp computing the same
+    decoded weights in floats it is 384 of 386 and 373 of 375, 0.060 and 0.069 on average, and llama.cpp's quantized run is as far from that
+    run of itself. Blocks cut from the files decode to llama.cpp's own values bit for bit. The first start of a file took 9 to 13 s
+    (benchmarks/gpu/rtx4080s-gguf-quantized-2026-12-06).
+- `glyd doctor --report [MODEL ...]` prints a short report that is safe to post in public: the lines about the computer (system, CPU,
+  GPU, driver, memory, the backends, the sample plan), the verdict, and the models named after the flag. It holds no folder, no path
+  under the home folder, no token, no environment, no logs and no model's name that was not given. It is made only when asked for
+  and sent nowhere.
+- `glyd doctor` prints two more lines, first: `system` (the operating system, the kernel's release, the architecture) and `CPU` (the
+  processor's model and the threads the process may run on). What the system does not say is `unknown`; neither line is ever a
+  failure. `doctor --json` has them as `kernel`, `cpu` and `threads`. docs/doctor.md explains every line `doctor` can print: what it
+  shows, when it counts as a thing to fix, and the fix.
+- The warning of `--load-mode lock` under a lock limit that is too low, and `glyd doctor`'s `locked memory` line, say on Linux each
+  thing to run to raise the limit: `ulimit -l unlimited` in the shell that starts glyd, the line `* - memlock unlimited` in
+  /etc/security/limits.conf where the hard limit is lower, `--ulimit memlock=-1:-1` for a container, and `LimitMEMLOCK=infinity`
+  under `[Service]` in the service's unit with the two `systemctl --user` commands that apply it. The server still warns and serves.
+- `glyd serve` answers `POST /api/create` and `POST /api/copy`, which were 501: a variant over the model it runs is kept in the
+  model store, as `glyd create` and `glyd cp` keep one and as `glyd service` answers the same requests. The two write the store, so
+  they are held as the service's are: from this computer's own address, with the account's secret in `X-Glyd-Auth` (403 without
+  it; the API key does not stand in for it). A variant over another model is 404 with what makes it. The server goes on serving
+  what it was started with; `glyd serve NAME` or the service runs the variant.
+
 ## v0.36.2 — 2026-12-06
 
 - `glyd fit` says a level's speeds are "measured" only where this model has run at that level on this GPU (`measured: N replies of this model at
