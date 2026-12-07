@@ -102,7 +102,7 @@ glyd pull gemma4:12b:wren
 ```
 
 A mirror inside the network usually belongs in `NO_PROXY` too. The short model names (`gemma4:12b`) are in the program; the daily look for newer ones asks
-GitHub, and `GLYD_NO_REFRESH=1` turns it off.
+GitHub, and `GLYD_NO_REFRESH=1` turns it off. The daily look of `glyd run` and `glyd serve` for a newer release of Glyd asks GitHub too, and `GLYD_NO_UPDATE_CHECK=1` turns it off ([Updating](install.md)).
 
 ## A computer with no network
 

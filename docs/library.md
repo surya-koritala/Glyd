@@ -1,11 +1,11 @@
-# Embedding the engine: the Rust API and the C library
+# The engine as a library: the Rust API and the C library
 
 A program can run models inside its own process: open a model, generate from a text or a conversation with a callback for each token, turn text
-into token ids and back, and close it. The Rust API is the module `glyd_engine::embed`; the C library over it is `glyd-engine-c`, with the header
+into token ids and back, and close it. The Rust API is the module `glyd_engine::library`; the C library over it is `glyd-engine-c`, with the header
 [`include/glyd_engine.h`](../include/glyd_engine.h). Both load a model as `glyd serve MODEL --users 1` does (its level named or chosen for the machine, downloaded and
 packed where it must be, planned for the GPU) and make its replies with the scheduler `glyd serve` runs.
 
-Two programs do every step below and exit 0 where it all held: [`glyd-engine/examples/embed.rs`](../glyd-engine/examples/embed.rs) (Rust) and
+Two programs do every step below and exit 0 where it all held: [`glyd-engine/examples/library.rs`](../glyd-engine/examples/library.rs) (Rust) and
 [`glyd-engine-c/examples/generate.c`](../glyd-engine-c/examples/generate.c) (C).
 
 ## Building
@@ -25,7 +25,7 @@ cargo build --release -p glyd-engine-c --no-default-features
 `libglydengine.so` (Linux), `glydengine.dll` with `glydengine.dll.lib` (Windows), `libglydengine.dylib` (macOS, which has no CUDA: it builds, and
 opens no model), and the static `libglydengine.a` (`glydengine.lib` on Windows).
 
-From Rust, depend on the engine and use `glyd_engine::embed`:
+From Rust, depend on the engine and use `glyd_engine::library`:
 
 ```toml
 [dependencies]
@@ -33,7 +33,7 @@ glyd-engine = { git = "https://github.com/surya-koritala/Glyd", default-features
 ```
 
 ```sh
-cargo run --release -p glyd-engine --example embed -- MODEL [LEVEL]
+cargo run --release -p glyd-engine --example library -- MODEL [LEVEL]
 ```
 
 ## Linking
@@ -49,7 +49,7 @@ native-static-libs` prints them (on Linux, `-lgcc_s -lutil -lrt -lpthread -lm -l
 
 ## The API
 
-| Rust (`glyd_engine::embed`) | C (`glyd_engine.h`) | |
+| Rust (`glyd_engine::library`) | C (`glyd_engine.h`) | |
 |---|---|---|
 | `version()`, `ABI_VERSION` | `glyd_engine_version()`, `glyd_engine_abi_version()`, `GLYD_ENGINE_ABI_VERSION` | the engine's version; the C interface's number |
 | `Model::open(model, &OpenOptions, on_progress)` | `glyd_engine_open(model, &options, on_load, user, &out)` | open a model, told the load's stages; the callback can stop it |
@@ -100,7 +100,7 @@ process.
 
 ## Errors
 
-A Rust call returns `Result<_, embed::Error>`: its `kind` (`Cancelled`, `InvalidArgument`, `Failed`) and its `message` in words. A C call returns a
+A Rust call returns `Result<_, library::Error>`: its `kind` (`Cancelled`, `InvalidArgument`, `Failed`) and its `message` in words. A C call returns a
 status, and `glyd_engine_last_error()` says why in words on the thread that made the call, until that thread's next call:
 
 | status | |
@@ -120,5 +120,5 @@ error until the thread's next call, an event's text for the length of the callba
 
 `glyd_engine_abi_version()` is the number of the library's interface, and `GLYD_ENGINE_ABI_VERSION` the header's: a program compares them before
 anything else. The number changes with any change to the header that a program built against an earlier one could not use. A test
-(`embed::tests::the_header_is_the_c_interface`) holds the header to the library: every function it exports, every struct with its fields in order,
+(`library::tests::the_header_is_the_c_interface`) holds the header to the library: every function it exports, every struct with its fields in order,
 every callback and every constant, with their types.

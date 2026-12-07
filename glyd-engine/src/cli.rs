@@ -358,7 +358,10 @@ pub(crate) fn supported_in(name: &str, c: &crate::runtime::config::ModelConfig) 
     let d = crate::runtime::describe::describe_config(c).map_err(|e| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix()))?;
     let max_pos = c.shared.max_position_embeddings.unwrap_or(crate::support::DEFAULT_CTX);
     // (what the plain dense row's sizes do not take is refused where the lowering would take it: a scaled rotary is a described family's, src/support.rs)
-    let said = match (crate::dynamic::lower::dense(&d, Vec::new(), max_pos), dense_lacks(&d)) {
+    // (Ministral 3's yarn rotary, which its description reads for its embedding releases alone (`describe::MINISTRAL3_TEXT_NOT_READ`): one table scaled
+    // the same at every length, which the lowering makes, at a factor its release fixes)
+    let lacks = dense_lacks(&d).filter(|w| !(*w == "rope scaling" && c.text_type == "ministral3"));
+    let said = match (crate::dynamic::lower::dense(&d, Vec::new(), max_pos), lacks) {
         (Ok(_), None) => return Ok(()),
         (_, Some(what)) => format!("{name} has {what}, which this engine does not run yet"),
         (Err(e), None) => format!("{name}: {}", e.msg),
@@ -1342,9 +1345,19 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     if pair.is_some_and(|p| p.first) {
         e.share_memory(0.5);
     }
-    // (the step's window: the context, or less where its paged memory holds less for one sequence alone)
-    let (several, step_window) = match e.as_step(users) {
-        Ok(s) => (s.as_ref().map(|(k, _)| *k), s.map(|(_, st)| st.window())),
+    // (the step's window: the context, or less where its paged memory holds less for one sequence alone; an embedding model's step gives its hidden states,
+    // both ways where the model reads so, or it is refused here)
+    let context = crate::runtime::context::Context::current();
+    let embedding = context.embedding.get();
+    let (several, step_window, chunk) = match e.as_step(users) {
+        Ok(s) => {
+            if let (Some(spec), Some((_, st))) = (embedding, s.as_ref()) {
+                if let Err(err) = st.embeds(spec.both_ways) {
+                    return fail(ui, &cannot(format!("{name}, an embedding model: {err}")));
+                }
+            }
+            (s.as_ref().map(|(k, _)| *k), s.as_ref().map(|(_, st)| st.window()), s.map(|(_, st)| st.chunk()))
+        }
         Err(err) => return fail(ui, &cannot(err)),
     };
     e.share_memory(1.0);
@@ -1352,6 +1365,17 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         p.tell(0);
     }
     let window = step_window.map_or(e.capacity(), |w| w.min(e.capacity()));
+    // (an embedding model's input: one pass where it reads both ways, else what the context holds)
+    if let Some(spec) = embedding {
+        spec.set_most(if spec.both_ways { chunk.unwrap_or(window).min(window) } else { window.saturating_sub(1) });
+        ui.borrow_mut().line(&format!(
+            "An embedding model: its vectors pooled by {}{}, its tokens read {}, up to {} tokens an input: POST /v1/embeddings, or Ollama's /api/embed.",
+            spec.pooling.name(),
+            if spec.normalize { " and normalised" } else { "" },
+            if spec.both_ways { "both ways" } else { "in order" },
+            spec.most()
+        ));
+    }
     // (`--page DIR`: a chat page given with the server, its chat.html and the files in its web/, in place of the page built in (Ibis's: ibis/tools); the
     // computer's live numbers are kept for it, and for a model served as a mode of its published packs (/v1/glyd/status: src/monitor.rs))
     let mode = crate::plan::sizing::mode_named().map(crate::qwen4x::PackMode::name);
@@ -1451,10 +1475,10 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     0
 }
 
-/// What a program that embeds the engine loads (src/embed.rs, whose arguments are `serve`'s: its plan is a server's, of the sequences `--users` says):
+/// What a program that embeds the engine loads (src/library.rs, whose arguments are `serve`'s: its plan is a server's, of the sequences `--users` says):
 /// MODEL loaded as `serve` loads it, its level and its degrade steps as `serve` takes them (a step that needs a word is refused: no one is asked), said
 /// to `ui`. The engine, its tokenizer, its chat template, its sampling defaults and its vocabulary's size.
-pub(crate) fn load_embedded(a: &Args, ui: &RefCell<Ui>) -> Done<(Box<dyn Gen>, Tok, Option<Chat>, Params, usize)> {
+pub(crate) fn load_for_library(a: &Args, ui: &RefCell<Ui>) -> Done<(Box<dyn Gen>, Tok, Option<Chat>, Params, usize)> {
     let (a, layout) = served(a, ui)?;
     let Some(layout) = layout else { return Err(unrun(a.pos.get(1).map_or("", String::as_str))) };
     let (e, tok, chat, defaults, vocab, ..) = load_lossy(&a, layout, "", ui)?;
@@ -1490,6 +1514,12 @@ fn stdin_is_empty() -> bool {
 fn stdin_is_empty() -> bool {
     use std::os::windows::io::AsHandle;
     std::io::stdin().as_handle().try_clone_to_owned().is_ok_and(|h| is_empty_input(&std::fs::File::from(h)))
+}
+
+/// (WebAssembly, the guide's calculator: it reads no input)
+#[cfg(not(any(unix, windows)))]
+fn stdin_is_empty() -> bool {
+    false
 }
 
 pub fn run(a: &Args) -> i32 {
@@ -2005,6 +2035,7 @@ fn load_lossy(
     crate::plan::first_use(&mut *e, vocab);
     let tok = Tok::load_with(&dir, &c).map_err(cannot)?;
     let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
+    embedding_of(&model, &dir, served)?;
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     // (served, the users it holds are said once its step is made: `serve_lossy`)
@@ -2029,6 +2060,26 @@ fn load_lossy(
     Ok((e, tok, chat, defaults, vocab, line, info))
 }
 
+/// An embedding model's pooling, as its release's files say it (src/embed.rs): kept in the model's context, where `serve` answers `/v1/embeddings` and
+/// Ollama's `/api/embed` with it and refuses a request for text; refused where nothing is served (`run`, which writes text). The release's own files are
+/// read (the directory `model` names, or its download), and the level's directory `dir` where neither is there: a packed directory holds the top files alone.
+fn embedding_of(model: &str, dir: &Path, served: &str) -> Done<()> {
+    let source = match Path::new(model).join("config.json").exists() {
+        true => PathBuf::from(model),
+        false => Source::find(model).map(|s| s.dir).unwrap_or_else(|_| dir.to_path_buf()),
+    };
+    let Some(spec) = crate::embed::Spec::read(&source).map_err(cannot)? else { return Ok(()) };
+    if served.is_empty() {
+        let name = short_name(model);
+        return Err(Refusal::new(
+            format!("{name} is an embedding model: it gives vectors and writes no text"),
+            format!("Serve it and ask for its vectors: glyd serve {model}, then POST /v1/embeddings"),
+        ));
+    }
+    let _ = crate::runtime::context::Context::current().embedding.set(spec);
+    Ok(())
+}
+
 /// The engine of a level's plan from the directory `dir`, on `gpu`, by the loader of its description's layer kinds (src/dynamic/split.rs `one_gpu`, chosen as the
 /// dynamic route's loader is): everything it holds is the plan's (its context, its prompt chunk, its layout, its draft model where its loader takes one, its experts
 /// the GPU does not hold in the form its loader keeps them, its sequences and their keys, values and states); nothing is sized here. The
@@ -2047,7 +2098,13 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
             cannot(e.msg)
         }
     };
-    if plan.spread.is_some() {
+    // (the loader of the description's layer kinds, as the dynamic route's is chosen: src/dynamic/split.rs `one_gpu`)
+    let d = crate::runtime::describe::describe_config(m).map_err(cannot)?;
+    let one = crate::dynamic::split::one_gpu(&d).map_err(cannot)?;
+    // (a dense model larger than its GPU, its last layers' matrices in the computer's memory (#636): one GPU's plan, which that loader loads where it keeps
+    // the experts it is given in the expert cache's caching, the form that says those layers (`HbCaching::dense_only`))
+    let dense_only = plan.spread.as_ref().filter(|s| s.dense_only() && one.kept == KeptIn::Cache).map(|s| s.dense);
+    if plan.spread.is_some() && dense_only.is_none() {
         let offload = crate::offload::offload_args(a).map_err(|e| Refusal::new(e.msg, "--cpu-threads takes a number of threads: --cpu-threads 8"))?;
         let e = crate::dynamic::split::open_plan(dir, m, plan, offload).map_err(|e| {
             if e.out_of_memory() {
@@ -2062,9 +2119,6 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         let vocab = crate::runtime::config::ModelConfig::load(dir).map_err(cannot)?.num("vocab_size").unwrap_or(0);
         return Ok((Box::new(e), plan.weights_on_gpu() as usize, vocab));
     }
-    // (the loader of the description's layer kinds, as the dynamic route's is chosen: src/dynamic/split.rs `one_gpu`)
-    let d = crate::runtime::describe::describe_config(m).map_err(cannot)?;
-    let one = crate::dynamic::split::one_gpu(&d).map_err(cannot)?;
     // (drafted where its loader takes a draft model and one is found: the big model checks every draft token, so the tokens are its own; greedy replies draft,
     // sampled ones step)
     let draft =
@@ -2076,12 +2130,14 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     let experts = match one.kept {
         KeptIn::Gpu => None,
         // (the experts the GPU does not hold whole in the expert cache of the plan's places, every one in the computer's memory at the level: src/tiering.rs)
-        KeptIn::Cache => match plan.experts {
-            Some(c) => {
+        KeptIn::Cache => match (plan.experts, dense_only) {
+            (Some(c), _) => {
                 let offload = crate::offload::offload_args(a).map_err(|e| Refusal::new(e.msg, "--cpu-threads takes a number of threads: --cpu-threads 8"))?;
                 Some(Kept::Cache(crate::hbg_store::HbCaching { places: c.slots, ram: None, offload, dense: 0 }))
             }
-            None => None,
+            // (no experts, the last layers' matrices in the computer's memory: src/dense_ram.rs)
+            (None, Some(dense)) => Some(Kept::Cache(crate::hbg_store::HbCaching { places: 0, ram: None, offload: Default::default(), dense })),
+            (None, None) => None,
         },
         KeptIn::Store => {
             // (the experts the computer's memory does not hold stay in the packed directory: src/offload.rs `Tier`)
@@ -2547,6 +2603,7 @@ fn load_dynamic(
         _ => None,
     };
     let chat = Chat::serving(&dir, own, template_file(a)).map_err(cannot)?;
+    embedding_of(model, &dir, served)?;
     let mut defaults = sampler::generation_defaults(&dir);
     sampling_defaults(a, &mut defaults)?;
     let distinct = devices.iter().collect::<std::collections::BTreeSet<_>>().len();
@@ -2636,6 +2693,10 @@ fn run_lossy(
 
 /// The model's config.json as text: from the directory it is, or its snapshot in the cache, else from the Hub (that one file: nothing is downloaded).
 pub(crate) fn config_text(model: &str) -> Done<String> {
+    // (a release given by its files: the guide's calculator, `plan::Given`)
+    if let Some(g) = crate::plan::given_release(Some(model)) {
+        return Ok(g.config.clone());
+    }
     let read = |p: PathBuf| std::fs::read_to_string(&p).map_err(|e| Refusal::new(format!("{}: {e}", p.display()), ""));
     if Path::new(model).join("config.json").exists() {
         return read(Path::new(model).join("config.json"));
@@ -3580,6 +3641,14 @@ mod tests {
         let scaled = DENSE.replace(r#""rope_scaling": null"#, r#""rope_scaling": {"rope_type": "linear", "factor": 2.0}"#);
         let r = supported("m", &scaled).unwrap_err();
         assert!(r.code == CANNOT && r.what == "m has rope scaling, which this engine does not run yet", "{r}");
+        // (Ministral 3's yarn rotary, read for its embedding releases alone: Nemotron 3 Embed's config runs)
+        let ministral3 = r#"{"architectures": ["Ministral3Model"], "head_dim": 128, "hidden_act": "silu", "hidden_size": 2048, "intermediate_size": 6144,
+            "is_causal": false, "llama_4_scaling": {"beta": 0.1, "original_max_position_embeddings": 16384}, "max_position_embeddings": 262144,
+            "model_type": "ministral3", "num_attention_heads": 24, "num_hidden_layers": 16, "num_key_value_heads": 8, "pooling": "avg", "rms_norm_eps": 1e-05,
+            "rope_parameters": {"apply_yarn_scaling": false, "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "llama_4_scaling_beta": 0.1, "mscale": 1.0,
+            "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384, "rope_theta": 1000000.0, "rope_type": "yarn", "type": "yarn"},
+            "rope_theta": 1000000.0, "sliding_window": null, "tie_word_embeddings": true, "vocab_size": 131072}"#;
+        supported("nemotron-3-embed", ministral3).unwrap_or_else(|r| panic!("{r}"));
         // (a window is a parameter of the attention kind: the lowering takes it)
         let windowed = DENSE
             .replace(r#""model_type": "qwen3""#, r#""model_type": "mistral""#)
@@ -4659,11 +4728,14 @@ mod tests {
         let l4 = gpu("NVIDIA L4", (8, 9), 22);
         let (layout, _, fit) = qwen3_plan(&args(&["run", "org/dense-36l"]), &cfg, "dense-36l", &l4, None, 1).unwrap();
         assert!(fit.context == 8192 && layout == Layout::Tiered && shape_checks("dense-36l", &cfg).is_ok());
-        // a card with too little room: the vLLM way, with the numbers
-        let small = qwen3_plan(&args(&["run", "org/dense-36l"]), &cfg, "dense-36l", &gpu("NVIDIA L4", (8, 9), 8), None, 1).unwrap_err();
-        assert!(small.code == CANNOT && small.what.contains("takes about") && small.what.contains("has 8.0 GiB free"), "{small}");
-        // a context that does not fit
-        let big = qwen3_plan(&args(&["run", "org/dense-36l", "--context", "40960"]), &cfg, "dense-36l", &gpu("NVIDIA L4", (8, 9), 13), None, 1).unwrap_err();
+        // a card with too little room, even with every layer's matrices in the computer's memory (#636: on 8 GiB it loads so, where this computer has the
+        // memory): the vLLM way, with the numbers
+        let small = qwen3_plan(&args(&["run", "org/dense-36l"]), &cfg, "dense-36l", &gpu("NVIDIA L4", (8, 9), 2), None, 1).unwrap_err();
+        assert!(small.code == CANNOT && small.what.contains("takes about") && small.what.contains("has 2.0 GiB free"), "{small}");
+        assert!(small.what.contains("with every layer's matrices in the computer's memory it needs about"), "{small}");
+        // a context that does not fit, on a computer with no memory to spare for the last layers' matrices (where it has, they go there: #636)
+        let none = Target { host: Some(0), ..target(&gpu("NVIDIA L4", (8, 9), 13)) };
+        let big = crate::plan::sizing::dense_plan_on(&args(&["run", "org/dense-36l", "--context", "40960"]), &cfg, "dense-36l", &none, None, 1).unwrap_err();
         assert!(big.code == CANNOT && big.fix.contains("--context"), "{big}");
         // a context past 40,960 on a model whose own window is longer: planned, its keys and values counted (#181); past the window, refused by the window
         let long = Config { max_pos: 262_144, ..cfg.clone() };

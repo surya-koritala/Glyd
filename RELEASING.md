@@ -8,6 +8,8 @@ versions, no separate model versions.
 | GitHub, surya-koritala/Glyd | tag `vX.Y.Z` and a release page (notes below, binaries attached) |
 | PyPI | `glyd` X.Y.Z (a wheel of the glyd program for each platform) |
 | Homebrew | surya-koritala/homebrew-glyd formula X.Y.Z |
+| GitHub Container Registry | `ghcr.io/surya-koritala/glyd:X.Y.Z` (the engine) and `:X.Y.Z-cpu`, amd64 and arm64 (`.github/workflows/docker.yml`, after the engine's release workflow) |
+| winget | `Glyd.Glyd` X.Y.Z, a pull request to microsoft/winget-pkgs (step 7) |
 | Hugging Face | nothing, as a rule: a release makes no `glyd/*` model repository (below). Only where a release deliberately includes a packed model: that repo gets tag `vX.Y.Z` (the Glyd that packed it) and its card says "Glyd X.Y.Z or newer" |
 | Site | version badge, the models table, install.sh from the tag byte for byte |
 
@@ -59,7 +61,11 @@ hummingbird. The steps marked "packed model" below are for such a release only.
    the repository, so `curl -LsSf https://getglyd.com/install.sh | sh` installs the last version uploaded. Then check both:
    `curl -fsSL https://getglyd.com/install.sh | cmp - <(git show vX.Y.Z:scripts/install.sh)`, and the same for `install.ps1`.
 6. Hugging Face: nothing, unless this release deliberately includes a packed model; then flip that repo to public and tag it `vX.Y.Z`.
-7. Homebrew formula PR + tap commit.
+7. Homebrew formula PR + tap commit. winget: `sh scripts/winget_manifest.sh X.Y.Z` writes `winget/manifests/g/Glyd/Glyd/X.Y.Z/` from the release's
+   `SHA256SUMS-engine` (its signature checked where cosign is on the PATH); commit it here, then the owner opens a pull request to microsoft/winget-pkgs
+   that adds that folder as it is (`wingetcreate submit winget/manifests/g/Glyd/Glyd/X.Y.Z`, or a fork and a PR by hand). `winget.yml` regenerates the manifests of the
+   release when it is published and weekly (and of the version in Cargo.toml on a pull request that touches `winget/`), runs `scripts/check_winget.sh` on them, and fails where the folder committed here is not the regenerated one. The Docker images need
+   nothing: `docker.yml` builds and pushes them when the engine's release workflow finishes; check `docker run --rm ghcr.io/surya-koritala/glyd:X.Y.Z --version`.
 8. Site PR (owner approves).
 9. Post (r/LocalLLaMA etc.) only after 1-8 are live and a clean install works.
 

@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-/// `embed::ABI_VERSION`, as the header has it.
+/// `library::ABI_VERSION`, as the header has it.
 pub const GLYD_ENGINE_ABI_VERSION: u32 = 1;
 
 pub const GLYD_ENGINE_OK: c_int = 0;

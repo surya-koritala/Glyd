@@ -86,6 +86,27 @@ jobs:
           "$E" attncheck
           # (each layer kind of the recent families' random models on this GPU against its CPU f32 reference, kind by kind: runtime/reference/mod.rs's table)
           "$E" kindcheck
+          # (relative-position logits across page edges: Inkling's and Inkling 2's random models through the scheduler, their blocks given out highest first so that
+          # every page edge a sequence crosses is a jump back in memory (GLYD_ENGINE_PAGES_DOWN=1), four prompts of 16 to 64 tokens and 5 tokens more each, every row
+          # held to the CPU f32 reference; usercheck --ref)
+          for c in inkling inkling2; do
+            "$E" logitsmodel "$c" "$RUNNER_TEMP/rel-$c"
+            GLYD_ENGINE_PAGES_DOWN=1 "$E" usercheck "$c" --ref --dir "$RUNNER_TEMP/rel-$c" --users 4 --prompt-tokens 64
+            rm -rf "$RUNNER_TEMP/rel-$c"
+          done
+          # (looped depth, through the scheduler: the made-up looped models of the GLM layout and of Ling's (a pass's own keys and values, and its own delta attention
+          # states), prompts one a pass, with pools too small for eight at once: sequences sent back for room swapped to the host and back, every pass's pages and states,
+          # each reply the reply alone; then as `serve` plans them for 4 users, the GPU memory the load and the sequences take held to the plan's)
+          for c in glm-looped ling-looped; do
+            GLYD_ENGINE_BATCH_PREFILL=0 GLYD_ENGINE_PAGES=24 "$E" usercheck "$c" --users 8 --level penguin
+            "$E" usercheck "$c" --ctx plan --users 4
+          done
+          # (a sliding latent attention's latents in a ring of pages its window keeps: dots3.note's random model, prompts of 100 to 400 tokens past its window of 9 and a
+          # chunk, its blocks given out highest first, every row held to the CPU f32 reference; then as `serve` plans it for 4 users, the GPU memory held to the plan's)
+          "$E" logitsmodel dots3 "$RUNNER_TEMP/win-dots3"
+          GLYD_ENGINE_PAGES_DOWN=1 "$E" usercheck dots3 --ref --dir "$RUNNER_TEMP/win-dots3" --users 4 --prompt-tokens 400
+          rm -rf "$RUNNER_TEMP/win-dots3"
+          "$E" usercheck dots3 --ctx plan --users 4
           # (a random Gemma 4 in 12-bit KV pages: the prompt's tokens read back the plain bf16 cache's values bit for bit, the same first token)
           "$E" kv12check --case gemma4
           # (the scheduler on 12-bit pages, then with pools made too small for four at once: void pages taken back and run again, every reply the one alone)
@@ -181,10 +202,10 @@ jobs:
         run: |
           "$E" doctor --bundle /tmp/doctor-bundle.json
           cargo xtask ci-doctor-check /tmp/doctor-bundle.json
-      - name: The clients against a random model made here (Qwen3.8's layout, a character-level tokenizer, its chat template; tests/clients/tiny_check.py), whatever its weights write
+      - name: The clients against a random model made here (Qwen3.8's layout, a character-level tokenizer, its chat template; the SDKs, LangChain and the agent frameworks, a forced call to its end; tests/clients/tiny_check.py), whatever its weights write
         run: |
           [ -x /tmp/clients/bin/python ] || python3 -m venv /tmp/clients
-          /tmp/clients/bin/pip install -q openai anthropic ollama requests jsonschema langchain-openai langchain-anthropic langchain-ollama
+          /tmp/clients/bin/pip install -q openai anthropic ollama requests jsonschema langchain-openai langchain-anthropic langchain-ollama openai-agents llama-index-llms-openai-like
           "$E" logitsmodel qwen35 /tmp/tiny-qwen --servable
           # (untagged: penguin, the Qwen3.5 layout on the dynamic route, lossless)
           "$E" serve /tmp/tiny-qwen --port 8351 --ctx 4096 > /tmp/tiny-serve.log 2>&1 &
@@ -200,6 +221,11 @@ jobs:
           wait "$server" 2> /dev/null || true
           [ "$status" = 0 ] || tail -40 /tmp/tiny-serve.log
           exit "$status"
+      - name: Embeddings on a small random model made here (the plain dense kind with sentence-transformers' files; OpenAI's and Ollama's clients, the first token's row read in order and both ways; scripts/ci_serve_embed.sh, tests/clients/embed_check.py)
+        run: |
+          [ -x /tmp/clients/bin/python ] || python3 -m venv /tmp/clients
+          /tmp/clients/bin/pip install -q openai ollama
+          bash scripts/ci_serve_embed.sh "$E" /tmp/clients/bin/python
       - name: Penguin through serve of small random models of the described layers' row (the run path, which the checks that load a directory themselves do not take; two starts and a completion each; scripts/ci_serve_small.sh)
         run: bash scripts/ci_serve_small.sh "$E"
       - name: Images on small random models made here (LFM3-VL's vision tower and Granite Vision's, each stage against its CPU reference; then through serve an image's tokens in the prompt, the same reply twice, two images, an image in a later turn, the Anthropic and Ollama forms; an image refused by a model of text alone; scripts/ci_serve_images.sh, tests/clients/image_check.py)
@@ -313,7 +339,7 @@ jobs:
           "$E" nhtoy "$d/puzzle" "$d/io"
           "$E" nhoffload "$d/puzzle" "$d/io" --slots 3,8,14
           rm -rf "$d"
-      - name: The expert cache against every expert on the GPU (R12 and hummingbird; random DeepSeek-V4, GLM-5.3-Flash, Muse Spark, Kimi-K3, Qwen3.5-with-experts and GLM-5.3 models; tiering.rs tiercheck)
+      - name: The expert cache against every expert on the GPU (R12 and hummingbird; random DeepSeek-V4, GLM-5.3-Flash, Muse Spark, Kimi-K3, Qwen3.5-with-experts, GLM-5.3 and the described layers' models with experts; tiering.rs tiercheck)
         run: |
           # (copy mode: the products over the cache's places are the resident layer's. The same bits where the cache's calls are the resident pass's; where they are not, the differences are printed with --report: tiering.rs says which and why)
           # (DeepSeek-V4's FP4 experts: 4 choices a token over 2 places, so every call is waves, a decode step's too)
@@ -350,6 +376,20 @@ jobs:
           "$E" logitsmodel qwen35 /tmp/q35d-tier
           "$E" tiercheck /tmp/q35d-tier --places 0 --dense 2
           "$E" tiercheck /tmp/q35d-tier --places 0 --dense 2 --layout i4
+          # (the families of the described layers with experts, at penguin (#648): the dense loader's lossless experts in the expert cache, each stack's tiered pack cut
+          # per expert, copied to a place as the router asks (no host computes them); 4 places hold a step's choices, 2 make every call waves; the same bits either way)
+          for c in mellum cohere2-moe granite-moe mimo minimax flint; do
+            "$E" logitsmodel "$c" "/tmp/$c-tier"
+            "$E" tiercheck "/tmp/$c-tier" --places 4 --tokens 6
+            "$E" tiercheck "/tmp/$c-tier" --places 2
+            rm -rf "/tmp/$c-tier"
+          done
+          # (the plain dense kind and a family of the described layers, Granite's: the same step on the dense loader, #636; the same bits, lossless and at wren's layout)
+          for c in dense granite; do
+            "$E" logitsmodel "$c" "/tmp/$c-tier"
+            "$E" tiercheck "/tmp/$c-tier" --places 0 --dense 2
+            "$E" tiercheck "/tmp/$c-tier" --places 0 --dense 2 --layout i4
+          done
           # (GLM-5.3 as released in FP8: each expert packed on its own in places, as GLM-5.3-Flash's)
           "$E" logitsmodel glm-dsa-f8 /tmp/glm-dsa-f8-tier
           "$E" tiercheck /tmp/glm-dsa-f8-tier --places 6 --tokens 6

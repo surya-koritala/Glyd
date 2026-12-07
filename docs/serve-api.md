@@ -177,7 +177,8 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET`, `DELETE /v1/responses/ID` | yes | a kept response as it was answered, or let go (`{"id", "object": "response", "deleted": true}`); 404 where it is not kept for the request's key (see /v1/responses) |
 | `GET /v1/responses/ID/input_items` | yes | its own input items, OpenAI's list (`limit`, `order`, `after`) |
 | `POST /v1/responses/ID/cancel` | yes | 400 `Cannot cancel a synchronous response.` for a kept one (vLLM's answer: none runs in the background here); a running one is cancelled at `/v1/glyd/requests/ID/cancel` |
-| `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/create` and `/api/copy` make a variant over the model served, with the account's secret (below); `/api/embed` and `/api/push` answer 501 |
+| `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/create` and `/api/copy` make a variant over the model served, with the account's secret (below); `/api/push` answers 501 |
+| `POST /v1/embeddings`, `/api/embed`, `/api/embeddings` | yes | an embedding model's vectors: OpenAI's and Ollama's forms (see Embeddings); a model that writes text refuses them, 400 in words |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
 | `POST /v1/glyd/tokenize`, `/tokenize` | yes | a request's prompt counted and, where asked for, its token ids listed, nothing run (see Counting a prompt) |
 | `POST /apply-template` | yes | a chat's rendered prompt with its ids: the same answer, for a body with `messages` |
@@ -192,7 +193,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
 | `GET /v2` | no | KServe's server metadata: `{"name": "glyd", "version", "extensions": []}` (none of the protocol's extensions) |
 | `GET`, `POST /ping` | no | SageMaker's health check (vLLM's, SGLang's and TGI's route): what `/health` answers |
-| `POST /invocations` | yes | SageMaker's one route, by the body's keys as vLLM and SGLang read them: a body with `messages` is answered as `/v1/chat/completions` (streamed or not), one with `prompt` as `/v1/completions`; one with `input` (an embedding) is 501, one with none of them 400 |
+| `POST /invocations` | yes | SageMaker's one route, by the body's keys as vLLM and SGLang read them: a body with `messages` is answered as `/v1/chat/completions` (streamed or not), one with `prompt` as `/v1/completions`, one with `input` as `/v1/embeddings`; one with none of them 400 |
 | `GET /load` | yes | vLLM's count of the requests being answered: `{"server_load": N}`, what `glyd_requests_in_flight` says |
 | `GET /health_generate` | yes | SGLang's check that runs the model: one token from a prompt of token 0, greedily. 200 `{"status":"ok"}` once it comes, or once the engine has stepped while it waited (a busy engine is alive); 503 where the engine has failed, or it did neither in 20 s, or the model is loading or the server drains. Its sequence counts in the metrics as any does |
 | `GET /tokenizer_info` | yes | vLLM's description of the tokenizer: the special tokens tokenizer_config.json sets (`bos_token`, `eos_token`, `pad_token`, `unk_token`), the context as `model_max_length`, the tokens added to the vocabulary by id (`added_tokens_decoder`: `content`, `special`) and the chat template's text (`chat_template`). It has no `tokenizer_class`: Glyd's tokenizer is no Python class |
@@ -204,8 +205,8 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 A method an API path does not take is 405 (the health, readiness, metrics, stats and events paths answer 404 to it), a path there is not 404.
 
 A route another server has and Glyd will not is 501, behind the key as the API is, with one sentence of why and what to use instead (`NOT_HERE` in
-`glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): embeddings, classification, scores and reranking
-(`/v1/embeddings`, `/v2/embed`, `/pooling`, `/encode`, `/classify`, `/score`, `/rerank` and their `/v1` and `/v2` forms, `/generative_scoring`,
+`glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): raw pooling, classification, scores and reranking
+(`/embeddings`, `/v2/embed`, `/pooling`, `/encode`, `/classify`, `/score`, `/rerank` and their `/v1` and `/v2` forms, `/generative_scoring`,
 `/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters,
 weight updates, sleep and memory release (vLLM's and SGLang's `load_lora_adapter` and `unload_lora_adapter`, `/update_weights...`, `/sleep`, `/wake_up`,
 `/is_sleeping`, `/release_memory...`, `/resume_memory...`, `/checkpoint/...`); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
@@ -258,7 +259,7 @@ A container on Linux reaches a server on this computer's own address only from t
 Docker Desktop (macOS, Windows) and Podman reach it as `host.docker.internal` and `host.containers.internal`; the Host check answers those two names (it still refuses every other name and every other site's Origin), and
 the address stays this computer's own. A server on another interface (`--host 0.0.0.0`) needs a key (or `--insecure-no-auth`), answers any Host (or those of `--allowed-hosts`) and still refuses another page's Origin. On Linux, Docker's `host.docker.internal:host-gateway` reaches the Docker bridge, not 127.0.0.1: use `--host 172.17.0.1` (with a key) or `--network=host`. WSL reaches a server on Windows' 127.0.0.1 as `localhost` (mirrored networking or localhost forwarding); another name goes in `--allowed-hosts`.
 
-The GPU job runs the clients against a random model made there (`glyd-engine logitsmodel qwen35 DIR --servable`: Qwen3.8's layout, a character-level tokenizer and Qwen3.8's chat template; `tests/clients/tiny_check.py`): the weights write random characters, so it checks what a client can rely on whatever they write (the shape of every reply, stream and count, and, where a grammar holds the reply, a JSON schema's document and a forced tool call's arguments being valid) through the OpenAI SDK (chat and Responses), the Anthropic SDK, the `ollama` library and LangChain. Open WebUI and Continue against a real model are run in the testing phase.
+The GPU job runs the clients against a random model made there (`glyd-engine logitsmodel qwen35 DIR --servable`: Qwen3.8's layout, a character-level tokenizer and Qwen3.8's chat template; `tests/clients/tiny_check.py`): the weights write random characters, so it checks what a client can rely on whatever they write (the shape of every reply, stream and count, and, where a grammar holds the reply, a JSON schema's document and a forced tool call's arguments being valid) through the OpenAI SDK (chat and Responses), the Anthropic SDK, the `ollama` library and LangChain, and through two agent frameworks that each take a forced call to its end (the call, the tool run with its arguments, the result sent back, the model's reply): the OpenAI Agents SDK (on chat completions and on Responses) and LlamaIndex's FunctionAgent (streamed and not). The tool each is given is the schema the check holds the call to, which it reads off the request the framework sent. Open WebUI and Continue against a real model are run in the testing phase.
 
 It sends images too, to small random models that read them (`logitsmodel lfm3-vl DIR --servable` and `granite-vision`: each family's own chat template and a small vision tower of its kind; `scripts/ci_serve_images.sh`, `tests/clients/image_check.py`): an image's place in the prompt is as many tokens as its size and the model's settings make it, worked out by the check apart from the engine; the same request twice is the same reply; two images, an image in a later turn and a stream are answered; an Anthropic `image` block and Ollama's `images` reach the same prompt as the `image_url` part; `--exact-replies` is refused at the start; and a model that reads text alone refuses an image in words. The pictures are made by the check and sent as data: URLs.
 
@@ -343,6 +344,31 @@ over the one model it runs (`from`, or `source`, names that model or a variant o
 was started with: `glyd serve NAME` or the service runs the variant. `glyd serve NAME` of a
 variant serves its base with its settings, its defaults written into each request that does not set them, and `/api/show` says its Modelfile.
 
+## Embeddings
+
+`glyd serve` of an embedding model answers `POST /v1/embeddings` (OpenAI's form) and Ollama's `POST /api/embed` and `POST /api/embeddings`. A release is an
+embedding model where its files say how its token rows become one vector: sentence-transformers' layout (`modules.json` with a Pooling module, whose
+folder's `config.json` gives the mode, and a Normalize module after it, as `1_Pooling/config.json` and `config_sentence_transformers.json` hold them), or a
+`pooling` key in its `config.json`. The modes are sentence-transformers' (`cls`, `mean`, `max`, `mean_sqrt_len_tokens`, `weightedmean`, `lasttoken`); a
+`default_prompt_name` puts its prompt before every input. A model whose config says `is_causal: false` reads every token of an input from every other, after
+it too: such an input runs in one pass of at most the prompt chunk's tokens. The engine gives each token's final normed hidden state; the pooling, the
+normalisation and a cut are made on the host in f32. Releases read: the plain dense kind (Llama, Mistral, Qwen layouts, and Ministral 3 alone as Nemotron 3
+Embed has it). Not read yet: a Dense or other module after the pooling, several modes side by side, encoders (BERT-style models) and rerankers.
+
+- `/v1/embeddings`: `input` a string, a list of strings, a list of token ids or a list of such lists; `encoding_format` `float` (the default) or `base64`
+  (each vector's little-endian f32 bytes); `dimensions` where the release says its vector may be cut (`matryoshka_dimensions` or `is_matryoshka` in
+  config.json, as vLLM reads them; the first dimensions, normalised again), refused in vLLM's words otherwise; `add_special_tokens` (vLLM's, true unless
+  set). The answer is OpenAI's (`object` `list`, `data` with each `embedding` and its `index`, `model`, `usage` with `prompt_tokens` and `total_tokens`).
+  An input past what the model takes is 400 with the count.
+- `/api/embed`: `input` a string or a list; `truncate` (true unless set: an input past what the model takes is cut to it, else 400); `dimensions`. Every vector
+  is normalised, as Ollama's are. The answer has `model`, `embeddings`, `total_duration`, `load_duration` and `prompt_eval_count`.
+- `/api/embeddings` (Ollama's older route): `prompt`, one vector, the model's own, as `{"embedding": [...]}`.
+- `/invocations` with `input` is `/v1/embeddings`. `/api/show` says the model's `capabilities` are `embedding`.
+
+An embedding model writes no text: a chat, a completion, a Messages or Responses request and Ollama's chat and generate are 400 in words, in each API's
+form. A model that writes text refuses the embedding routes the same way: its hidden states are not pooled for it. The start says the pooling, the
+direction and the most tokens an input may have.
+
 ## Tool calls and thinking by family
 
 The server reads each family's tool calls and reasoning from the markup its chat template shows the model, and gives them as OpenAI's `tool_calls` and `reasoning_content` and Anthropic's `tool_use` and `thinking` blocks, whole
@@ -378,7 +404,11 @@ tokenizer that makes no grammar), the model's own arguments are not held to the 
 ### Calls held to their schemas: the strict level
 
 A grammar made from the family's row holds a call's arguments to the tool's JSON schema: the function is one of the request's tools (several tools make one grammar
-that is the choice among them), a text value is text up to its closing mark, any other value is JSON of the property's schema. A forced call's grammar goes on from
+that is the choice among them), a text value is text up to its closing mark, any other value is JSON of the property's schema. The parameters are held as the JSON
+grammar holds an object of the schema (`response_format`): in the order the schema lists them, each key its `required` names there and none twice; a value's own
+object holds its `required` and `additionalProperties`. A call in a markup of parameters (XML, GLM's keys and values, DSML, ATEM, Kimi-K3's tags) has no key the
+schema does not list (a required key it does not list is text); a JSON call takes other keys where the schema's `additionalProperties` lets it, as `response_format`
+does. A forced call's grammar goes on from
 the opening the prompt ends with. A call the model makes of its own accord is held from its opening mark: the reply's free text has no mask, the grammar starts at the
 call's opening mark (whatever token writes it; a mark that is a special token, its token alone), and lets go of the reply at the call's closing mark, so the model may
 write more text or call again (each call held anew); a mark inside the thinking starts nothing. A mark that is a special token of the model's is written by the grammar as
@@ -470,7 +500,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 16 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 17 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`; 17: `tool_calls.result_marks` and `tool_calls.list_marks`). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -532,7 +562,8 @@ How the model is served, so that a client does not have to guess it (`info_versi
  "modalities":{"input":["text"],"output":["text"]},
  "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,"samplers":["top_n_sigma","top_k","temperature","typical_p","top_p","min_p","xtc"],
              "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{},"reasoning_budget":null},
- "tool_calls":{"reader":"hermes","forced":"grammar","row":"written","refused":null,"strict":"forced","by_id":[]},
+ "tool_calls":{"reader":"hermes","forced":"grammar","row":"written","refused":null,"strict":"forced","by_id":[],
+               "result_marks":{"open":"<tool_response>","close":"</tool_response>"},"list_marks":{"open":"<tools>","close":"</tools>"}},
  "reply_forms":["json_object","json_schema","regex","choice","grammar","gbnf"]}
 ```
 
@@ -560,6 +591,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
   are not held to the schema: every family at the strict level `off`, and Kimi-K3 and Gemma 4 where the tokenizer makes no grammar). `by_id` (`info_version` 8) lists the marks of the calls and the thinking that
   are special tokens of the model's tokenizer, which the reader, the sampler and the grammar find by their ids (Tool calls and thinking by family, above); `[]` where
   none is.
+  `result_marks` and `list_marks` (`info_version` 17) are what the template writes around a tool's answer in a conversation and around a tool in the list of tools,
+  found by rendering the template with and without one (`{"open": ..., "close": ...}`; a tool's name in a mark is `{name}`). They are said and not used:
+  the reader, the sampler and the grammar do not read them, and a request is answered as it was. Null where the template takes no tools or writes no such marks.
 - `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, vLLM's `regex`, `choice` and `grammar`, and llama.cpp's
   `gbnf`, since `info_version` 4).
 

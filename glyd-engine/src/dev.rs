@@ -19,6 +19,10 @@ static FATBIN12: &[u8] = &[];
 
 /// Whether this build carries the kernels for a driver of CUDA 12 beside its own (a release's, built with NVCC12), which a driver of CUDA 12 runs.
 pub fn has_kernels12() -> bool {
+    // (WebAssembly, the guide's calculator, carries no kernels: it says what the release's build says, whose cfg `kernels12` it is built with)
+    if cfg!(target_arch = "wasm32") {
+        return cfg!(kernels12);
+    }
     !FATBIN12.is_empty()
 }
 
@@ -147,6 +151,8 @@ impl Dev {
         }
         // (a GPU under WDDM pages what does not fit into system memory without an error: the plans keep more of it free)
         crate::plan::set_wddm(all.iter().any(|g| Dev::wddm(g.ordinal)));
+        // (what a crash record says of the GPUs: read here, so that a crash asks the driver nothing)
+        crate::crash::note_gpus(&all);
         Ok(all)
     }
 

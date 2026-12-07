@@ -378,7 +378,7 @@ fn rust_params(p: &str) -> String {
     p.split(',').filter(|x| !x.trim().is_empty()).map(|x| c_type(x.split_once(':').map_or(x, |y| y.1))).collect::<Vec<_>>().join(",")
 }
 
-/// The C interface's declarations (src/embed/c.rs), one line each: its constants, structs, callbacks and functions (each function `#[no_mangle]`).
+/// The C interface's declarations (src/library/c.rs), one line each: its constants, structs, callbacks and functions (each function `#[no_mangle]`).
 fn rust_declarations(src: &str) -> Vec<String> {
     let mut out = Vec::new();
     for l in src.lines().map(str::trim) {
@@ -511,7 +511,7 @@ fn header_declarations(h: &str) -> Vec<String> {
 fn header_differences(header: &str, rust: &str) -> Vec<String> {
     let (h, r) = (header_declarations(header), rust_declarations(rust));
     let mut d: Vec<String> = h.iter().filter(|x| !r.contains(x)).map(|x| format!("the header: {x}")).collect();
-    d.extend(r.iter().filter(|x| !h.contains(x)).map(|x| format!("src/embed/c.rs: {x}")));
+    d.extend(r.iter().filter(|x| !h.contains(x)).map(|x| format!("src/library/c.rs: {x}")));
     d
 }
 

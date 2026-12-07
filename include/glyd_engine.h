@@ -1,8 +1,8 @@
 /*
  * Glyd engine C API: open a model, generate with a callback for each token, tokenize, close.
  *
- * The library is glyd-engine-c (libglydengine.so, libglydengine.dylib, glydengine.dll, and libglydengine.a): docs/embedding.md says how to
- * build and link it. Its functions are the Rust API's, glyd_engine::embed, and this header is held to them by a test.
+ * The library is glyd-engine-c (libglydengine.so, libglydengine.dylib, glydengine.dll, and libglydengine.a): docs/library.md says how to
+ * build and link it. Its functions are the Rust API's, glyd_engine::library, and this header is held to them by a test.
  *
  * Strings: every string given to the library is UTF-8, NUL-terminated unless a length is given beside it. Every string the library gives is
  * UTF-8 and NUL-terminated, and is the library's own: glyd_engine_version()'s for as long as the library is loaded, glyd_engine_last_error()'s

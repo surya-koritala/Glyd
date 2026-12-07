@@ -1,4 +1,4 @@
-//! What a model's load says while it runs, to whoever watches it on the loading thread (the library's progress callback, src/embed.rs): the bytes of a
+//! What a model's load says while it runs, to whoever watches it on the loading thread (the library's progress callback, src/library.rs): the bytes of a
 //! download or a packing (`ui::Bar`), then the GPU memory taken (`dev::Buf::new`) of what the plan holds (`expect_gpu`). A watcher that says stop fails the
 //! next allocation and every one after it: the loader's error comes back through its `?`s, and what it had allocated is freed as it unwinds. A watcher may
 //! also name the one GPU the load is to use (`device`). Nothing is watched on a thread that did not ask (`watching`): `glyd run`'s and `serve`'s loads are

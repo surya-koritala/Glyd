@@ -1,15 +1,15 @@
-//! The engine from Rust (`glyd_engine::embed`): a load stopped midway (the GPU's memory back where it was), a model opened, a reply of 16 tokens told
+//! The engine from Rust (`glyd_engine::library`): a load stopped midway (the GPU's memory back where it was), a model opened, a reply of 16 tokens told
 //! token by token, a second reply stopped from its callback, tokens and text, the model closed (the GPU's memory back where it was before it). It exits
 //! 0 where all of it held; glyd-engine-c/examples/generate.c does the same through the C library.
 //!
-//!     cargo run --release -p glyd-engine --example embed -- MODEL [LEVEL]
+//!     cargo run --release -p glyd-engine --example library -- MODEL [LEVEL]
 
-use glyd_engine::embed::{gpu_bytes, ChatMessage, ErrorKind, Event, Finish, GenerateOptions, LoadProgress, LoadStage, Model, OpenOptions, Prompt};
+use glyd_engine::library::{gpu_bytes, ChatMessage, ErrorKind, Event, Finish, GenerateOptions, LoadProgress, LoadStage, Model, OpenOptions, Prompt};
 use std::io::Write;
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("embed: {e}");
+        eprintln!("library: {e}");
         std::process::exit(1);
     }
 }
@@ -19,7 +19,7 @@ fn told(p: &LoadProgress) {
 }
 
 /// A reply's tokens printed as they come; the callback says stop after `stop_after` of them (0: never). The tokens told.
-fn reply(m: &Model, prompt: Prompt<'_>, o: &GenerateOptions, stop_after: usize) -> Result<(glyd_engine::embed::Generation, usize), String> {
+fn reply(m: &Model, prompt: Prompt<'_>, o: &GenerateOptions, stop_after: usize) -> Result<(glyd_engine::library::Generation, usize), String> {
     let mut tokens = 0;
     let g = m
         .generate(prompt, o, |e| match e {
@@ -38,9 +38,9 @@ fn reply(m: &Model, prompt: Prompt<'_>, o: &GenerateOptions, stop_after: usize) 
 
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let model = args.next().ok_or("usage: embed MODEL [LEVEL]")?;
+    let model = args.next().ok_or("usage: library MODEL [LEVEL]")?;
     let options = OpenOptions { level: args.next(), ..OpenOptions::default() };
-    println!("glyd engine {}", glyd_engine::embed::version());
+    println!("glyd engine {}", glyd_engine::library::version());
 
     // A load stopped once half of the weights are on the GPU: cancelled, and the GPU's memory as it was.
     let before = gpu_bytes();

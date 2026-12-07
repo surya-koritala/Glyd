@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """The clients against `glyd serve` on a random model (`glyd-engine logitsmodel qwen35 DIR --servable`: Qwen3.8's layout, a character-level tokenizer, Qwen3.8's chat template). Its words are random characters, so
 what is checked is what a client can rely on whatever the weights write: the shape of every reply and stream, the counts, the usage, and what a grammar holds: a JSON schema's document and a forced tool call's arguments
-are valid (checked against the schema), through the OpenAI SDK (chat, Responses), the Anthropic SDK, the `ollama` library and LangChain's three chat models.
+are valid (checked against the schema, its required keys too), through the OpenAI SDK (chat, Responses), the Anthropic SDK, the `ollama` library, LangChain's three chat models, and two agent frameworks: the OpenAI Agents SDK
+(on chat completions and on Responses) and LlamaIndex's FunctionAgent (a forced call, its result, and the model's reply).
 
-    pip install openai anthropic ollama requests jsonschema langchain-openai langchain-anthropic langchain-ollama
-    python3 tests/clients/tiny_check.py http://127.0.0.1:8238
+    pip install openai anthropic ollama requests jsonschema langchain-openai langchain-anthropic langchain-ollama openai-agents llama-index-llms-openai-like
+    python3 tests/clients/tiny_check.py http://127.0.0.1:8238 [--seed N] [--only NAME]
 
 Every check prints PASS or FAIL; the exit status is the number of failures.
 """
@@ -15,6 +16,7 @@ import sys
 import traceback
 
 import anthropic
+import httpx
 import jsonschema
 import ollama
 import openai
@@ -34,14 +36,23 @@ SCHEMA = {
     "required": ["city", "days", "sunny", "tags"],
     "additionalProperties": False,
 }
-TOOL_SCHEMA = {"type": "object", "properties": {"city": {"enum": ["Paris", "Rome"]}, "days": {"type": "integer", "minimum": 1, "maximum": 9}}, "required": ["city", "days"]}
+TOOL_SCHEMA = {"type": "object", "properties": {"city": {"type": "string", "enum": ["Paris", "Rome"]}, "days": {"type": "integer", "minimum": 1, "maximum": 9}}, "required": ["city", "days"]}
 TOOL = {"type": "function", "function": {"name": "get_weather", "description": "Get the weather", "parameters": TOOL_SCHEMA}}
 OTHER = {"type": "function", "function": {"name": "get_time", "description": "Get the time", "parameters": {"type": "object", "properties": {"zone": {"enum": ["UTC", "CET"]}}, "required": ["zone"]}}}
 NOTHINK = {"chat_template_kwargs": {"enable_thinking": False}}
+# (every forced call is sampled with one seed, so the same request writes the same call; `--seed N` picks another. Every call carries the tool's required keys whatever the
+# seed, as the grammar holds them.
+# A call's token budget is far past what a call takes, as a call is as long as the weights make it: 1,200 forced calls at random seeds took 14 to 349 tokens, and a budget of 300 once
+# ended one as `length`, half-written. The prompt of a tool's request is some 1,400 tokens of this model's characters, and the context is 4,096.)
+SEED = 17
+CALL_TOKENS = 1500
+only = []
 failures = []
 
 
 def check(fn):
+    if only and not any(o in fn.__name__ for o in only):
+        return fn
     try:
         fn()
         print(f"PASS {fn.__name__}")
@@ -57,14 +68,85 @@ def valid(doc, schema=SCHEMA):
 
 
 def valid_call(args, schema):
-    """A forced call's arguments: each one written is of its schema (a call's parameters are the tool's, in any order and any number: `required` is not held)."""
-    jsonschema.validate(args, {k: v for k, v in schema.items() if k != "required"})
+    """A forced call's arguments are valid against the tool's schema, its `required` keys there: a call of `{}` to a tool that requires keys is not."""
+    for k in schema.get("required", []):
+        assert k in args, f"the required key {k!r} is not in the call's arguments {args}"
+    jsonschema.validate(args, schema)
+
+
+def bare(schema):
+    """A schema without what a framework adds to the one it derives from a function or a model: titles and descriptions, and `additionalProperties: false` (LlamaIndex puts it on every tool). A call
+    that is of the tool's parameters alone is valid with and without it, so what is left is what the values may be."""
+    if isinstance(schema, list):
+        return [bare(x) for x in schema]
+    if not isinstance(schema, dict):
+        return schema
+    return {k: ({n: bare(v) for n, v in x.items()} if k == "properties" else bare(x)) for k, x in schema.items() if k not in ("title", "description", "additionalProperties")}
+
+
+class Wire:
+    """The requests a client sent, read off its HTTP client (an httpx event hook), so that the tool a check holds a call to is the tool that went over the wire: a framework that derives its tool's schema
+    from a function or a model can make it looser than the one the check validates against, and then random weights write calls that fail the check, which is no fault of the server's."""
+
+    def __init__(self):
+        self.bodies = []
+
+    def _take(self, request):
+        if request.content:
+            self.bodies.append(json.loads(request.content))
+
+    async def _take_async(self, request):
+        self._take(request)
+
+    def sync_client(self):
+        return httpx.Client(event_hooks={"request": [self._take]}, timeout=300)
+
+    def async_client(self):
+        return httpx.AsyncClient(event_hooks={"request": [self._take_async]}, timeout=300)
+
+    def parameters(self, name):
+        """The parameters every request sent for the tool `name` (a chat tool's `function.parameters`, a Responses tool's `parameters`)."""
+        out = []
+        for body in self.bodies:
+            for t in body.get("tools") or []:
+                f = t.get("function", t)
+                if f.get("name") == name:
+                    out.append(f["parameters"])
+        return out
+
+    def held_to(self, name, schema):
+        sent = self.parameters(name)
+        assert sent, f"{name} was never sent: {self.bodies}"
+        for p in sent:
+            assert bare(p) == bare(schema), f"{name} went over the wire as {p}, not as the schema the call is checked against: {schema}"
+
+    def round_trips(self):
+        """(name, arguments, output) of each call whose result the last request carried back: a chat assistant message's `tool_calls` with the `tool` message of the same id, a Responses `function_call` item with
+        its `function_call_output`. What the framework sent is the record: the call as the server wrote it, and the result as the framework's tool made it."""
+        calls, outputs = {}, {}
+        for body in self.bodies:
+            for m in body.get("messages") or []:
+                for t in m.get("tool_calls") or []:
+                    calls[t["id"]] = (t["function"]["name"], t["function"]["arguments"])
+                if m.get("role") == "tool":
+                    outputs[m["tool_call_id"]] = m["content"] if isinstance(m["content"], str) else "".join(p.get("text", "") for p in m["content"])
+            for i in body["input"] if isinstance(body.get("input"), list) else []:
+                if i.get("type") == "function_call":
+                    calls[i["call_id"]] = (i["name"], i["arguments"])
+                if i.get("type") == "function_call_output":
+                    outputs[i["call_id"]] = i["output"]
+        return [(*calls[k], outputs[k]) for k in outputs if k in calls]
 
 
 def main():
+    global SEED
     ap = argparse.ArgumentParser()
     ap.add_argument("base")
+    ap.add_argument("--seed", type=int, default=SEED, help="the seed of every forced call")
+    ap.add_argument("--only", action="append", default=[], help="run only the checks whose name holds this (again for more)")
     a = ap.parse_args()
+    SEED = a.seed
+    only.extend(a.only)
     base = a.base.rstrip("/")
     c = OpenAI(base_url=base + "/v1", api_key="none", max_retries=0, timeout=300)
     model = c.models.list().data[0].id
@@ -134,12 +216,12 @@ def main():
     @check
     def openai_forced_tool_calls_are_valid():
         for choice, names in (({"type": "function", "function": {"name": "get_weather"}}, ["get_weather"]), ("required", ["get_weather", "get_time"])):
-            r = c.chat.completions.create(model=model, messages=ask, tools=[TOOL, OTHER], tool_choice=choice, max_tokens=300, temperature=1.0, extra_body=NOTHINK)
+            r = c.chat.completions.create(model=model, messages=ask, tools=[TOOL, OTHER], tool_choice=choice, max_tokens=CALL_TOKENS, temperature=1.0, seed=SEED, extra_body=NOTHINK)
             call = r.choices[0].message.tool_calls[0]
-            assert r.choices[0].finish_reason in ("tool_calls", "stop") and call.function.name in names, r
+            assert r.choices[0].finish_reason in ("tool_calls", "stop") and call.function.name in names, r  # (not "length": the call was written whole)
             args = json.loads(call.function.arguments)
             valid_call(args, TOOL_SCHEMA if call.function.name == "get_weather" else OTHER["function"]["parameters"])
-        s = c.chat.completions.create(model=model, messages=ask, tools=[TOOL], tool_choice={"type": "function", "function": {"name": "get_weather"}}, max_tokens=300, temperature=1.0, stream=True, extra_body=NOTHINK)
+        s = c.chat.completions.create(model=model, messages=ask, tools=[TOOL], tool_choice={"type": "function", "function": {"name": "get_weather"}}, max_tokens=CALL_TOKENS, temperature=1.0, seed=SEED, stream=True, extra_body=NOTHINK)
         name, args = None, ""
         for x in s:
             for t in (x.choices[0].delta.tool_calls or []) if x.choices else []:
@@ -160,7 +242,7 @@ def main():
     def responses_shapes_and_forced_call():
         r = c.responses.create(model=model, input="Hi", max_output_tokens=16, reasoning={"effort": "none"})
         assert r.object == "response" and r.status in ("completed", "incomplete") and r.output and r.usage.total_tokens == r.usage.input_tokens + r.usage.output_tokens
-        r = c.responses.create(model=model, input="Weather?", max_output_tokens=300, reasoning={"effort": "none"}, tool_choice={"type": "function", "name": "get_weather"},
+        r = c.responses.create(model=model, input="Weather?", max_output_tokens=CALL_TOKENS, temperature=1.0, extra_body={"seed": SEED}, reasoning={"effort": "none"}, tool_choice={"type": "function", "name": "get_weather"},
                                tools=[{"type": "function", "name": "get_weather", "description": "w", "parameters": TOOL_SCHEMA}])
         call = next(i for i in r.output if i.type == "function_call")
         assert call.name == "get_weather"
@@ -198,11 +280,12 @@ def main():
 
     @check
     def anthropic_forced_tool_use_is_valid():
-        r = ac.messages.create(model="claude-sonnet-5-5", max_tokens=300, messages=ask, tools=[ATOOL], tool_choice={"type": "tool", "name": "get_weather"})
+        # (the Messages API has no seed: greedy decoding writes the same call every time)
+        r = ac.messages.create(model="claude-sonnet-5-5", max_tokens=CALL_TOKENS, messages=ask, tools=[ATOOL], tool_choice={"type": "tool", "name": "get_weather"}, extra_body={"temperature": 0})
         tu = next(b for b in r.content if b.type == "tool_use")
         assert tu.name == "get_weather" and tu.id.startswith("toolu_") and r.stop_reason == "tool_use", r
         valid_call(tu.input, TOOL_SCHEMA)
-        with ac.messages.stream(model="claude-sonnet-5-5", max_tokens=300, messages=ask, tools=[ATOOL], tool_choice={"type": "any"}) as s:
+        with ac.messages.stream(model="claude-sonnet-5-5", max_tokens=CALL_TOKENS, messages=ask, tools=[ATOOL], tool_choice={"type": "any"}, extra_body={"temperature": 0}) as s:
             kinds = [getattr(getattr(e, "delta", None), "type", e.type) for e in s]
             final = s.get_final_message()
         assert "input_json_delta" in kinds, kinds
@@ -237,7 +320,8 @@ def main():
         assert r.done and r.eval_count > 0
         m = oc.list().models[0]
         assert oc.show(m.model).details is not None and oc.ps().models[0].model == m.model
-        assert requests.post(base + "/api/embed", json={"model": "m", "input": "x"}).status_code == 501
+        r = requests.post(base + "/api/embed", json={"model": "m", "input": "x"})
+        assert r.status_code == 400 and "not an embedding model" in r.json()["error"], r.text
 
     @check
     def ollama_format_schema_is_valid():
@@ -261,10 +345,12 @@ def main():
             r = m.invoke("Hi")
             assert isinstance(r.content, (str, list)), (m, r)
         # (the tool the call is held to is the one bound: TOOL, whose schema the check reads. A tool made of a Python function is `city: str,
-        # days: int`, which any string and any whole number satisfy, so random weights that write a city fail a check against TOOL_SCHEMA)
+        # days: int`, which any string and any whole number satisfy, so random weights that write a city fail a check against TOOL_SCHEMA.
+        # The budget and the seed are a forced call's, as above)
         forced = [
-            models[0].bind_tools([TOOL], tool_choice="get_weather"),
-            models[1].bind_tools([TOOL], tool_choice={"type": "tool", "name": "get_weather"}),
+            ChatOpenAI(base_url=base + "/v1", api_key="none", model="m", max_tokens=CALL_TOKENS, temperature=1.0, seed=SEED, max_retries=0, extra_body=NOTHINK).bind_tools([TOOL], tool_choice="get_weather"),
+            # (ChatAnthropic refuses a `temperature` for a model name like this one, so it goes in the request's own body)
+            ChatAnthropic(base_url=base, api_key="none", model="claude-sonnet-5-5", max_tokens=CALL_TOKENS, max_retries=0).bind_tools([TOOL], tool_choice={"type": "tool", "name": "get_weather"}, extra_body={"temperature": 0}),
         ]
         for m in forced:
             call = m.invoke("What is the weather in Paris?").tool_calls[0]
@@ -272,6 +358,104 @@ def main():
             valid_call(call["args"], TOOL_SCHEMA)
         out = models[0].with_structured_output({"title": "weather", **SCHEMA}, method="json_schema", strict=True).invoke("Weather in Paris?")
         valid(out)
+
+    # ---- Agent frameworks ----
+    # (each takes a forced call to its end: the call the grammar holds to the tool's schema, the tool run with its arguments, the result sent back, and the model's reply, which is whatever the weights write, empty
+    # included. The tool is TOOL_SCHEMA itself, or a model of it that the check reads off the wire: `Wire.held_to`. Every request is seeded and has the budget of a forced call)
+    def round_trip(wire, calls):
+        trips = wire.round_trips()
+        assert trips and trips[0][0] == "get_weather", (trips, wire.bodies)
+        args = json.loads(trips[0][1])
+        print(f"     the call: {trips[0][0]}({args})")
+        valid_call(args, TOOL_SCHEMA)
+        assert trips[0][2] == "18 C", (trips, wire.bodies)
+        assert calls and calls[0] == args, (calls, args)
+        wire.held_to("get_weather", TOOL_SCHEMA)
+
+    def agents_sdk(api):
+        from agents import Agent, FunctionTool, ModelSettings, OpenAIChatCompletionsModel, OpenAIResponsesModel, RunConfig, Runner
+        from agents.exceptions import ModelBehaviorError
+        from openai import AsyncOpenAI
+        from openai.types.shared import Reasoning
+
+        wire, calls = Wire(), []
+
+        async def get_weather(ctx, arguments):
+            calls.append(json.loads(arguments))
+            return "18 C"
+
+        # (a tool of its schema as it is, not the one the SDK makes strict: `strict_json_schema` adds every property to `required` and `additionalProperties: false` to the schema)
+        tool = FunctionTool(name="get_weather", description="Get the weather", params_json_schema=TOOL_SCHEMA, on_invoke_tool=get_weather, strict_json_schema=False)
+        client = AsyncOpenAI(base_url=base + "/v1", api_key="none", max_retries=0, timeout=300, http_client=wire.async_client())
+        if api == "chat":
+            model_ = OpenAIChatCompletionsModel(model="m", openai_client=client)
+            extra = {"extra_body": {**NOTHINK, "seed": SEED}}
+        else:
+            model_ = OpenAIResponsesModel(model="m", openai_client=client)
+            extra = {"extra_body": {"seed": SEED}, "reasoning": Reasoning(effort="none")}
+        agent = Agent(name="weather", instructions="Answer from the tool.", model=model_, tools=[tool],
+                      model_settings=ModelSettings(tool_choice="get_weather", temperature=1.0, max_tokens=CALL_TOKENS, **extra))
+        try:
+            # (no tracing: the SDK sends its traces to OpenAI's servers)
+            result = Runner.run_sync(agent, "What is the weather in Paris?", max_turns=4, run_config=RunConfig(tracing_disabled=True))
+            assert isinstance(result.final_output, str), result
+        except ModelBehaviorError as e:
+            # (the reply that follows the tool's result is random characters that rarely end by themselves, and a Responses reply that fills its budget is `incomplete`, which the SDK raises for. The call, the
+            # tool and the request that carried its result are what is held to, and they are read below off the wire)
+            assert api == "responses" and "max_output_tokens" in str(e), e
+        round_trip(wire, calls)
+
+    @check
+    def agents_sdk_chat_completions_forced_call_round_trip():
+        agents_sdk("chat")
+
+    @check
+    def agents_sdk_responses_forced_call_round_trip():
+        agents_sdk("responses")
+
+    def llamaindex(streaming):
+        import asyncio
+        from typing import Literal
+
+        from llama_index.core import set_global_tokenizer
+        from llama_index.core.agent.workflow import FunctionAgent
+        from llama_index.core.tools import FunctionTool
+        from llama_index.llms.openai_like import OpenAILike
+        from pydantic import BaseModel, Field
+
+        # (the default counts a chat's tokens with tiktoken, which fetches its table from the Internet)
+        set_global_tokenizer(lambda text: text.split())
+        wire, calls = Wire(), []
+
+        # (the schema the framework derives from this model is TOOL_SCHEMA with titles: `held_to` reads that off the wire)
+        class Weather(BaseModel):
+            city: Literal["Paris", "Rome"]
+            days: int = Field(ge=1, le=9)
+
+        # (a forced call holds the tool's schema, its required keys too: the tool takes both)
+        def get_weather(city: str, days: int) -> str:
+            calls.append({"city": city, "days": days})
+            return "18 C"
+
+        tool = FunctionTool.from_defaults(fn=get_weather, name="get_weather", description="Get the weather", fn_schema=Weather)
+        llm = OpenAILike(model="m", api_base=base + "/v1", api_key="none", is_chat_model=True, is_function_calling_model=True, temperature=1.0, max_tokens=CALL_TOKENS, max_retries=0, timeout=300,
+                         additional_kwargs={"seed": SEED, "extra_body": NOTHINK}, http_client=wire.sync_client(), async_http_client=wire.async_client())
+        agent = FunctionAgent(tools=[tool], llm=llm, initial_tool_choice="get_weather", streaming=streaming)
+
+        async def run():
+            return await agent.run(user_msg="What is the weather in Paris?", max_iterations=4)
+
+        result = asyncio.run(run())
+        assert isinstance(str(result), str)
+        round_trip(wire, calls)
+
+    @check
+    def llamaindex_function_agent_forced_call_round_trip():
+        llamaindex(False)
+
+    @check
+    def llamaindex_function_agent_streamed_forced_call_round_trip():
+        llamaindex(True)
 
     print(f"{len(failures)} failed" if failures else "all passed")
     sys.exit(len(failures))

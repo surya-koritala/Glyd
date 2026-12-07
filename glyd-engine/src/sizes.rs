@@ -194,6 +194,10 @@ impl Table {
     /// offline, where the Hub does not answer or has no such model).
     pub fn find(model: &str) -> Option<Table> {
         let name = crate::levels::split_tag(model).0;
+        // (a release given by its files: its tensors where they are given, `plan::Given`)
+        if let Some(g) = crate::plan::given_release(Some(name)) {
+            return g.table.clone();
+        }
         if Path::new(name).join("config.json").exists() {
             return Table::from_dir(Path::new(name)).ok();
         }

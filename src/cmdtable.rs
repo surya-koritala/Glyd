@@ -115,6 +115,13 @@ pub const MODEL_KEYS: &[ModelKey] = &[
     },
 ];
 
+/// The keys of `[global]` besides the flags whose scope allows one: no flag takes them, and what reads each says so in its own words.
+pub const GLOBAL_KEYS: &[ModelKey] = &[ModelKey {
+    name: "update_check",
+    kind: Kind::Switch,
+    text: "false stops glyd run and glyd serve from looking for a newer release when they start (at most once a day, one line where one is out; GLYD_NO_UPDATE_CHECK=1 stops it too, and it is never made offline or where CI is set)",
+}];
+
 /// One command.
 pub struct Cmd {
     pub name: &'static str,
@@ -637,7 +644,7 @@ pub const CMDS: &[Cmd] = &[
         name: "doctor",
         args: "[--bundle [FILE]] [--no-logs] [--report [MODEL ...]]",
         summary: "what this computer has for running models, each check with the line that fixes it",
-        detail: "--bundle writes the same as one file to attach to an issue. --report prints a short report to share in public: the computer's lines and the models named, with no folder, token or other model's name; it is sent nowhere.",
+        detail: "--bundle writes the same as one file to attach to an issue. --report prints a short report to share in public: the computer's lines, the models named and the latest crash record (glyd run, serve or service ended by a panic or an engine error: written in the state folder, the last 5 kept, GLYD_NO_CRASH_RECORD=1 turns it off), with no folder, token, prompt or other model's name; it is sent nowhere.",
         flags: &["machine", "json"],
     },
     Cmd {
@@ -654,7 +661,9 @@ pub const CMDS: &[Cmd] = &[
         detail: "For a glyd that install.sh or install.ps1 installed: the release's files for this system, each checked against the release's SHA256SUMS and its \
                  Sigstore signature (cosign, as install.sh checks it), put in place in one step; models and the config file are not touched. A glyd that Homebrew, \
                  pip, uv or cargo installed is not replaced: the command that updates it is said. --check says what is installed and what is newest and changes \
-                 nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files.",
+                 nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve \
+                 look for a newer release when they start, at most once a day, and say in one line where one is out; GLYD_NO_UPDATE_CHECK=1 or update_check = false \
+                 in the config file stops that, and it is never made offline, where CI is set, or for more than two seconds.",
         flags: &[],
     },
     Cmd { name: "login", args: "", summary: "save a Hugging Face token (for a gated model)", detail: "The token is kept in the Hub client's own file.", flags: &[] },
@@ -956,11 +965,8 @@ pub fn config_schema() -> String {
                 format!("{pad}{}: {{{}, \"description\": {}}}", json_str(&f.key()), schema_type(f.kind()), json_str(&d))
             })
             .collect();
-        if model {
-            rows.extend(
-                MODEL_KEYS.iter().map(|k| format!("{pad}{}: {{{}, \"description\": {}}}", json_str(k.name), schema_type(k.kind), json_str(&capital(k.text)))),
-            );
-        }
+        let keys = if model { MODEL_KEYS } else { GLOBAL_KEYS };
+        rows.extend(keys.iter().map(|k| format!("{pad}{}: {{{}, \"description\": {}}}", json_str(k.name), schema_type(k.kind), json_str(&capital(k.text)))));
         rows.join(",\n")
     };
     let mut s = String::from("{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n");
@@ -982,7 +988,7 @@ pub fn config_schema() -> String {
 pub fn config_page() -> String {
     let mut s = String::from("<!-- Generated from the table of flags (src/cmdtable.rs) by `glyd config page`: edit the table, then run  cargo run -p glyd --bin glyd -- config page > docs/config.md -->\n\n");
     s.push_str(CONFIG_INTRO);
-    s.push_str("\n## The keys of `[global]`\n\nEach is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`. A command reads the keys of the flags it takes and leaves the rest.\n\n");
+    s.push_str("\n## The keys of `[global]`\n\nEach is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`, but those with none in the Flag column. A command reads the keys of the flags it takes and leaves the rest.\n\n");
     s.push_str("| Key | Flag | Environment | Holds | Where nothing sets it | What |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n");
     let cell = |t: &str| t.replace('|', "\\|");
     for f in file_flags(false) {
@@ -995,6 +1001,9 @@ pub fn config_page() -> String {
             cell(f.default),
             cell(&capital(f.text))
         ));
+    }
+    for k in GLOBAL_KEYS {
+        s.push_str(&format!("| `{}` | none | none | {} | true | {} |\n", k.name, kind_words(k.kind), cell(&capital(k.text))));
     }
     s.push_str("\n## The keys of a model's section\n\n`[model.\"NAME\"]` takes these, each over `[global]`'s for that model; the others are the server's own and stay in `[global]`.\n\n");
     s.push_str("| Key | Holds | What |\n| :--- | :--- | :--- |\n");
@@ -1137,6 +1146,8 @@ pub fn man() -> String {
         s.push_str(&format!(".TP\n.B {c}\n{}\n", roff(t)));
     }
     s.push_str(".SH ENVIRONMENT\n.TP\n.B GLYD_API_KEY\nThe API key that guards /v1 of glyd serve and the service.\n.TP\n.B GLYD_CACHE\nWhere packed models are kept.\n.TP\n.B HF_TOKEN\nA Hugging Face token.\n.TP\n.B GLYD_SERVICE_PORT\nThe service's port, for glyd ps, stop and run.\n");
+    s.push_str(".TP\n.B GLYD_NO_UPDATE_CHECK\n1 stops glyd run and glyd serve from looking for a newer release when they start (update_check = false in the config file does too).\n");
+    s.push_str(".TP\n.B GLYD_NO_CRASH_RECORD\n1 stops glyd run, serve and service from writing a record of a crash (a panic, or an engine error nothing can go on after) in the state folder. A record is sent nowhere; glyd doctor \\-\\-report includes the latest.\n");
     s.push_str(".TP\n.B GLYD_FLAG_NAME\nEvery flag of glyd serve and glyd service: GLYD_ and the flag's name in capitals, _ for \\- (GLYD_KEEP_ALIVE is \\-\\-keep\\-alive). A flag goes over it, and it goes over the config file.\n");
     s.push_str(".SH FILES\n.TP\n.B glyd/config.toml\nThe config file of glyd serve and glyd service, in $XDG_CONFIG_HOME, else ~/.config (on Windows, %APPDATA%); \\-\\-config FILE names another. docs/config.md.\n");
     s.push_str(".SH SEE ALSO\nhttps://github.com/surya-koritala/Glyd\n");
