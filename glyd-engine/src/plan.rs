@@ -11621,8 +11621,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
-    /// A plan never holds silently less than asked: `fit --users 4` of DeepSeek-V4.1 on eight H100s (its layers in stages over GPUs) plans one sequence, and
-    /// says so in words; a plan that holds the users asked says nothing.
+    /// A plan never holds silently less than asked: `fit --users 4` of DeepSeek-V4.1 on eight H100s (its layers in stages over GPUs, which hold one sequence
+    /// here) plans one sequence, and says so in words; a plan that holds the users asked says nothing.
     #[test]
     fn a_staged_plan_says_it_holds_one_sequence() {
         let (text, table) = recorded_release("DeepSeek-V4.1-Flash-1017");
@@ -11633,7 +11633,10 @@ mod tests {
         assert!(lp.users == 1 && !lp.spread.as_ref().unwrap().cuts.is_empty(), "{lp:?}");
         assert_eq!(
             super::users_note(4, &lp).as_deref(),
-            Some("the plan holds 1 of the 4 users asked for at once: its layers in stages over GPUs run one sequence at a time")
+            Some(
+                "the plan holds 1 of the 4 users asked for at once: its layers in stages over GPUs hold one sequence here (every user's does not fit beside \
+                 them, or its stages run one sequence at a time)"
+            )
         );
         assert_eq!(super::users_note(1, &lp), None);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
