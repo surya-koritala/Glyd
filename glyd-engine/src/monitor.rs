@@ -142,7 +142,8 @@ pub fn json(name: &str) -> String {
         let hist: Vec<String> =
             KEYS.iter().zip(&m.hist).map(|(k, h)| format!("\"{k}\":[{}]", h.iter().map(|v| num(*v)).collect::<Vec<_>>().join(","))).collect();
         format!(
-            "{{\"model\":{},\"mode\":{},\"ctx\":{},\"engine\":{{\"state\":\"{}\",\"seconds\":{secs},\"progress\":{progress:.3},\"prompt_tokens\":{},\"made\":{}}},\"waiting\":0,\"stats\":{},\"places\":{},\"machine\":{{{fixed}{}}},\"history\":{{{}}},\"requests\":[{}],\"live_tok_s\":{}}}",
+            "{{\"gpu_pressure\":{},\"model\":{},\"mode\":{},\"ctx\":{},\"engine\":{{\"state\":\"{}\",\"seconds\":{secs},\"progress\":{progress:.3},\"prompt_tokens\":{},\"made\":{}}},\"waiting\":0,\"stats\":{},\"places\":{},\"machine\":{{{fixed}{}}},\"history\":{{{}}},\"requests\":[{}],\"live_tok_s\":{}}}",
+            crate::runtime::context::Context::current().pressure().json(),
             jstr(name),
             jstr(&m.mode),
             m.ctx,

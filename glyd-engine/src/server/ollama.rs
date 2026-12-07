@@ -20,7 +20,7 @@ fn parse_body(req: &Req) -> std::result::Result<Value, String> {
 
 /// `{"error": "..."}`, as Ollama says what went wrong.
 fn fail(s: &mut dyn Conn, cors: &str, code: u16, msg: &str) {
-    respond_with(s, code, "application/json; charset=utf-8", cors, format!("{{\"error\":{}}}", jstr(msg)).as_bytes());
+    respond_with(s, code, "application/json; charset=utf-8", &super::retry_headers(cors, code, msg), format!("{{\"error\":{}}}", jstr(msg)).as_bytes());
 }
 
 fn ok(s: &mut dyn Conn, cors: &str, body: &str) {
