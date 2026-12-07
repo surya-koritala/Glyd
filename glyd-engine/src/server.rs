@@ -8503,6 +8503,22 @@ pub(crate) mod tests {
             let p = prepare(&sh, &chat(&format!("{tool}{choice}"))).unwrap();
             assert!(p.pr.text.contains("<tool_call>") && p.r.params.constraint.is_some(), "{choice}: {}", p.pr.text);
         }
+        // (the named call's grammar, in the served tokenizer's tokens: the call with both required keys is taken, one that closes with none or with one is not)
+        let p = prepare(&sh, &chat(&format!(r#"{tool},"tool_choice":{{"type":"function","function":{{"name":"get_weather"}}}}"#))).unwrap();
+        let c = p.r.params.constraint.clone().unwrap();
+        let takes = |text: &str| {
+            let mut g = c.start();
+            for t in sh.tok.encode_with(text, false).unwrap() {
+                if !g.allowed()[t as usize] {
+                    return false;
+                }
+                g.consume(t);
+            }
+            g.accepting()
+        };
+        let (city, days, close) = ("<parameter=city>\nParis\n</parameter>\n", "<parameter=days>\n3\n</parameter>\n", "</function>\n</tool_call>");
+        assert!(takes(&format!("{city}{days}{close}")));
+        assert!(!takes(close) && !takes(&format!("{city}{close}")) && !takes(&format!("{days}{close}")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
