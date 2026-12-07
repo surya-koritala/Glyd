@@ -9306,7 +9306,8 @@ fn planned_for(case: &str, level: &str, users: usize) -> Result<(crate::plan::Lo
 /// `splitcheck CASE [--dir DIR] [--split CUT,..] [--devices GPU,..] [--level L | --layout mma12] [--tokens T] [--mode M] [--tables] [--decoded]` (development): the case's random model
 /// (`--dir`: the model `logitsmodel` made in DIR, kept)
 /// on the dynamic route as `run` opens it (`split::open`: its family's loader, any family of that route; the expert cache's case, `qwen4x-cb`, its pack in an
-/// expert cache a stage, its misses as `--mode` says: `split_open`), once on one GPU and once with its layers cut into stages (by default before its middle layer,
+/// expert cache a stage, its misses as `--mode` says: `split_open`), once on one GPU and once with its layers cut into stages (by default before the layer a stage
+/// may begin at nearest its middle,
 /// both stages on GPU 0 or on the two `--devices` names: the hand-over through host memory checked on a machine with one GPU). A prompt of 24 tokens and one
 /// past two chunks (150), each then T greedy steps fed the one-GPU run's tokens: every pass's logits the same bits both ways; and each prompt's greedy reply
 /// through the scheduler with the log-probabilities a server sends (the token's and its 5 likeliest): every one the same bits both ways. `--tables`: the one-GPU run with its
@@ -9355,7 +9356,12 @@ pub fn split_check(a: &crate::args::Args) -> Result<()> {
         // (no cut asked: before the middle layer, on the two GPUs `--devices` names, else both on GPU 0; with --tables or --decoded, none)
         let (cuts, devices) = match crate::dynamic::split::split_args(a)? {
             (c, d) if c.is_empty() && (tables || decoded) => (c, d[..1].to_vec()),
-            (c, d) if c.is_empty() => (vec![nl / 2], if d.len() == 2 { d } else { vec![0, 0] }),
+            // (the layer a stage may begin at nearest the middle: `stage_starts`, a layer that takes the picks or a part of one before it is none)
+            (c, d) if c.is_empty() => {
+                let starts = crate::plan::sizing::stage_starts(&crate::runtime::config::ModelConfig::parse(&text)?, nl);
+                let cut = (1..nl).filter(|&l| starts.get(l).copied().unwrap_or(true)).min_by_key(|&l| l.abs_diff(nl / 2)).unwrap_or(nl / 2);
+                (vec![cut], if d.len() == 2 { d } else { vec![0, 0] })
+            }
             x => x,
         };
         // (penguin's packs in the smallest layout, or the 12-bit one with --layout mma12, as an HBM GPU's plan holds them)
