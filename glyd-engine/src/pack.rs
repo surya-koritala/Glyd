@@ -828,6 +828,11 @@ fn run_by(
             );
         }
     }
+    // (a model recognised from its files, `runtime::generic`: its release's tensors beside the save, which its description is read from again where the save is
+    // loaded; the save's own are its packs')
+    if config.is_some_and(ModelConfig::recognised) {
+        crate::sizes::Table::from_dir(&source.dir).map_err(Error)?.write(&out.join(crate::runtime::generic::SOURCE_TENSORS));
+    }
     if matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4 | Layout::Int4H | Layout::Int3) || saved_penguin {
         return Ok(()); // (a glyd-v7 save holds the embedding packed: nothing of the engine's sidecar)
     }

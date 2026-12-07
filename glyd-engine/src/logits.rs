@@ -896,11 +896,20 @@ fn ref_model(d: &Path) -> Result<crate::runtime::reference::model::RefModel> {
     ref_model_with(d, |_| {})
 }
 
+/// The description of the model of `cfg` in `dir`: from its config, or where no builder takes it from its files as well (`runtime::generic`: the cases read
+/// that way, `dense-generic` and `mellum-generic`).
+pub(crate) fn described_from(cfg: &Value, dir: &Path) -> Result<crate::runtime::describe::Described> {
+    match crate::runtime::describe::describe(cfg) {
+        Err(e) if e.msg.contains("has no description builder yet") => Ok(crate::runtime::describe::describe_dir(dir)?.0),
+        other => other,
+    }
+}
+
 /// `ref_model` of the description `edit` changes (a test's: another rounding point, say).
 fn ref_model_with(d: &Path, edit: fn(&mut crate::runtime::describe::Described)) -> Result<crate::runtime::reference::model::RefModel> {
     use crate::runtime::reference::model::{described_source, RefModel};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(d.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-    let mut desc = crate::runtime::describe::describe(&cfg)?;
+    let mut desc = described_from(&cfg, d)?;
     edit(&mut desc);
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(d))?;
     let mut m = RefModel::load(&desc, &described_source(&ck, &desc))?;
@@ -2159,7 +2168,7 @@ pub fn ref_head(dir: &Path, rows: &[HeadRow], edit: fn(&mut crate::runtime::desc
     use crate::runtime::kinds::{Body, Ffn, Mixer, MtpInput};
     use crate::runtime::reference::{mla::LatentCache, model::described_source, mtp::RefMtp, SeqState};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-    let mut desc = crate::runtime::describe::describe(&cfg)?;
+    let mut desc = described_from(&cfg, dir)?;
     edit(&mut desc);
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
     let src = described_source(&ck, &desc);
@@ -2212,7 +2221,7 @@ pub fn ref_head(dir: &Path, rows: &[HeadRow], edit: fn(&mut crate::runtime::desc
 pub fn ref_dspark(dir: &Path) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::reference::mtp::RefDSpark)> {
     use crate::runtime::reference::{model::described_source, mtp::RefDSpark};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-    let desc = crate::runtime::describe::describe(&cfg)?;
+    let desc = described_from(&cfg, dir)?;
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
     let src = described_source(&ck, &desc);
     let t = |n: &str| src(n).map(|x| x.1).ok_or_else(|| Error(format!("the checkpoint has no tensor {n}")));
@@ -2338,6 +2347,28 @@ pub const GRANITE_VISION_SEED: u64 = 0x2026_1201_0000_0727;
 /// MLP; 4 query and 2 key-value heads of 128, a head of its own, a vocabulary of 4096): the family's case, no release's.
 pub fn mellum_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/mellum_tiny_manifest.json"), out, 0x2026_1127_0000_0043, true, "Mellum model")
+}
+
+/// The plain dense kind's small model (`dense_random`, its weights to the bit) with its config's type names taken out (`runtime::generic::nameless`): no
+/// builder takes it, and its description is read from its files, which describe as the `llama` builder's does (`generic`'s
+/// `the_generic_reading_against_every_written_builder`).
+pub fn dense_generic_random(out: &Path) -> Result<()> {
+    dense_random(out)?;
+    nameless_in(out)
+}
+
+/// Mellum 2's small model (`mellum_random`, its weights to the bit) with its config's type names taken out: read from its files, as `dense_generic_random`.
+pub fn mellum_generic_random(out: &Path) -> Result<()> {
+    mellum_random(out)?;
+    nameless_in(out)
+}
+
+/// The config.json in `dir` with its type's names taken out (`runtime::generic::nameless`).
+fn nameless_in(dir: &Path) -> Result<()> {
+    let p = dir.join("config.json");
+    let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(&p))?).map_err(|e| Error(format!("{}: {e}", p.display())))?;
+    let text = serde_json::to_string_pretty(&crate::runtime::generic::nameless(&cfg)).map_err(|e| Error(e.to_string()))?;
+    io(std::fs::write(&p, text))
 }
 
 /// LFM's small model (six layers, each a mixer then the gated MLP between two norms: four of the gated short convolution of 7 taps, one of attention over
@@ -4186,6 +4217,26 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "dense-generic",
+            family: "the plain dense kind's case with its config's type names taken out: no builder takes it, its description read from its files (runtime/generic.rs), on the executor",
+            weights: Weights::Random(dense_generic_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "mellum-generic",
+            family: "Mellum 2's case with its config's type names taken out: no builder takes it, its description read from its files (runtime/generic.rs), on the executor",
+            weights: Weights::Random(mellum_generic_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
             id: "lfm3",
             family: "LFM (the gated short convolution and attention gated a head, each between two norms, on the executor)",
             weights: Weights::Random(lfm3_random),
@@ -5447,7 +5498,7 @@ fn carry_lines(dir: &Path, fx: &Fixture, own: &RefRun, d: &Apart) -> Result<()> 
 fn cpu_layers(dir: &Path, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
     use crate::runtime::reference::model::{described_source, RefModel};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-    let desc = crate::runtime::describe::describe(&cfg)?;
+    let desc = described_from(&cfg, dir)?;
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
     let mut m = RefModel::load(&desc, &described_source(&ck, &desc))?;
     m.record = Some(Vec::new());
@@ -6038,6 +6089,25 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
+    /// The two cases read from their files (`dense-generic`, `mellum-generic`: their configs' type names taken out, no builder taking them) are their
+    /// builders' cases to the bit on the CPU reference of the layer kinds: the same weights, described by structure (`runtime::generic`), make the same
+    /// logits as the `llama` builder's and Mellum's descriptions of them, on a prompt and steps.
+    #[test]
+    fn the_cases_read_from_their_files_are_their_builders_cases_to_the_bit() {
+        let tokens = token_list(12, 4096, 0);
+        for (case, read) in [("dense", "dense-generic"), ("mellum", "mellum-generic")] {
+            let logits = |id: &str| -> Vec<Vec<u32>> {
+                let dir = std::env::temp_dir().join(format!("glyd-generic-bits-{id}-{}", std::process::id()));
+                random_model(id, &dir).unwrap();
+                let mut m = ref_model(&dir).unwrap();
+                let rows = tokens.iter().enumerate().map(|(p, &t)| m.forward(&[t], p as u32).unwrap().pop().unwrap()).collect::<Vec<_>>();
+                let _ = std::fs::remove_dir_all(&dir);
+                rows.into_iter().map(|r| r.iter().map(|x| x.to_bits()).collect()).collect()
+            };
+            assert_eq!(logits(case), logits(read), "{read}");
+        }
+    }
+
     /// A fixture's provenance is its CPU reference's own words, not a list of case ids: every case on the description's reference says so (the two Gemma 4
     /// cases too, which such a list had left out, so that gemma4-kv's fixture named a src/gemma4kv_ref.rs that never was), and a hand-written reference
     /// names its file, which is in the tree. (The references load on the first reset: nothing is read here.)
@@ -6122,7 +6192,7 @@ mod tests {
     /// where the reference computes with the unrounded product of an FP8 code and its fp32 scale. A code times a power of two is a bf16 already.
     fn ref_model_held(d: &Path, edit: fn(&mut crate::runtime::describe::Described)) -> Result<crate::runtime::reference::model::RefModel> {
         let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(d.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-        let mut desc = crate::runtime::describe::describe(&cfg)?;
+        let mut desc = described_from(&cfg, d)?;
         edit(&mut desc);
         let ck = io(glyd_gpu::safetensors::Checkpoint::open(d))?;
         let st = desc.stored();
@@ -9104,6 +9174,8 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "granite-speech" => granite_speech_random(dir),
         "granite-docling" => granite_docling_random(dir),
         "mellum" => mellum_random(dir),
+        "dense-generic" => dense_generic_random(dir),
+        "mellum-generic" => mellum_generic_random(dir),
         "lfm3" => lfm3_random(dir),
         "muse-glimmer" => muse_glimmer_random(dir),
         "flint" => flint_random(dir),

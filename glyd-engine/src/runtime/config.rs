@@ -165,6 +165,9 @@ pub struct ModelConfig {
     pub model_type: String,
     pub text_type: String,
     pub shared: Shared,
+    /// For a config no description builder takes: what its checkpoint's tensors said, read by structure (`generic::recognise`), where a caller read them
+    /// (`with_files`). The family and the description then follow it (`family`, `describe::describe_config`).
+    pub files: Option<std::sync::Arc<super::generic::FromFiles>>,
 }
 
 /// `T` from the object `m`; an error names the key whose value is not of its type.
@@ -190,7 +193,7 @@ impl ModelConfig {
     pub fn load_or_name(dir: &Path) -> std::result::Result<ModelConfig, (Error, Option<Family>)> {
         let p = dir.join("config.json");
         let text = std::fs::read_to_string(&p).map_err(|e| (Error(format!("{}: {e}", p.display())), None))?;
-        ModelConfig::parse(&text).map_err(|e| (e.context(p.display()), family_of(&text)))
+        ModelConfig::parse(&text).map(|c| c.with_files_in(dir)).map_err(|e| (e.context(p.display()), family_of(&text)))
     }
 
     /// A config.json's text.
@@ -241,7 +244,7 @@ impl ModelConfig {
             }
         }
         let shared = typed(&merged, "config.json")?;
-        Ok(ModelConfig { arch, model_type: s(&top, "model_type"), text_type: s(&text, "model_type"), shared, top, text, nested })
+        Ok(ModelConfig { arch, model_type: s(&top, "model_type"), text_type: s(&text, "model_type"), shared, top, text, nested, files: None })
     }
 
     /// The text model's tensor names' prefix as transformers saves the model: `model.language_model.` under a `text_config`, `vlm.model.language_model.`
@@ -256,9 +259,40 @@ impl ModelConfig {
         }
     }
 
-    /// The family the engine tells this model apart as (`support::TABLE`), None where it is none of them.
+    /// The family the engine tells this model apart as (`support::TABLE`), None where it is none of them. A model no builder takes whose files were
+    /// recognised (`with_files`) is a family of described layers (`Family::Layers`): its description is the whole of it.
     pub fn family(&self) -> Option<Family> {
-        family_by(&self.arch, &self.model_type, self.nested.then_some(self.text_type.as_str()))
+        family_by(&self.arch, &self.model_type, self.nested.then_some(self.text_type.as_str())).or_else(|| self.recognised().then_some(Family::Layers))
+    }
+
+    /// Whether the model was recognised from its files (`generic::LABEL`): no builder takes it, and its checkpoint's tensors are of the class the generic
+    /// reading takes.
+    pub fn recognised(&self) -> bool {
+        self.files.as_deref().is_some_and(|f| f.described().is_some())
+    }
+
+    /// The config with what the checkpoint's tensors `t` say, where no builder takes it (`generic::when_no_builder`); as it is elsewhere.
+    pub fn with_files(mut self, t: &super::generic::Tensors) -> ModelConfig {
+        if self.files.is_none() {
+            self.files = super::generic::when_no_builder(&self, t).map(std::sync::Arc::new);
+        }
+        self
+    }
+
+    /// `with_files` of the safetensors in `dir` (their headers: no weights are read), where no builder takes the config: a checkpoint in the Hub's form,
+    /// or a save (glyd.json) of a model recognised from its files, whose release's tensors it keeps (`generic::SOURCE_TENSORS`); as it is elsewhere.
+    pub fn with_files_in(self, dir: &Path) -> ModelConfig {
+        if self.files.is_some() || !super::generic::no_builder(&self) {
+            return self;
+        }
+        let table = match dir.join("glyd.json").exists() {
+            true => crate::sizes::Table::read(&dir.join(super::generic::SOURCE_TENSORS)),
+            false => crate::sizes::Table::from_dir(dir).ok(),
+        };
+        match table {
+            Some(t) => self.with_files(&super::generic::of_table(&t)),
+            None => self,
+        }
     }
 
     /// Whether the text model is one of the types the description builder's `llama` reading takes: the plain dense kind.
