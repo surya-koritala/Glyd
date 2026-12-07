@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
-# CI runner pools on AWS (us-east-1): a runner is started for each job queued for a pool, and ends itself when it has had no job for 10 minutes or 6 hours
-# after it starts. Run by .github/workflows/aws-runners.yml; by hand too (it then uses the AWS profile and gh login of the shell).
+# CI runner pools on AWS (us-east-1): a machine is started for each job queued for a pool; it runs that one job and ends, or ends after 10 minutes with no job,
+# or 6 hours after it starts. Run by .github/workflows/aws-runners.yml; by hand too (it then uses the AWS profile and gh login of the shell).
 #
 #   runners.sh tick             one pass: count the spend, set AWS_CI, start runners for queued jobs, tidy up
 #   runners.sh loop [SECONDS]   a pass a minute while a run is in progress, for at most SECONDS (default 540); one pass when nothing runs
 #   runners.sh launch POOL      start one runner of POOL now (the spend cap still applies)
 #   runners.sh status           the pools, their runners and machines, and the spend
+#   runners.sh selftest         the fork filter and the cap on made-up data (no AWS, no GitHub)
 #   DRY_RUN=1 ...               decide and print, change nothing (no machine started or ended, no variable written)
 #
 # Pools (the label a job asks for: runs-on ["self-hosted","<label>"]):
 #   aws-linux-x64    c7i.2xlarge  Ubuntu 24.04          runner-linux.sh
 #   aws-linux-arm64  c7g.2xlarge  Ubuntu 24.04 (arm64)  runner-linux.sh
 #   aws-windows-x64  c7i.2xlarge  windows-image.ps1's   runner-windows.ps1
-# Spot first in every subnet, then on-demand. Each machine: no inbound port, no instance role, IMDSv2 only, its disk deleted with it, terminated at its own
-# shutdown, tagged Project=glyd-ci and Pool=<label>. At most 6 CPU machines at once, 4 of a pool.
+# Spot first in every subnet, then on-demand. Each machine runs ONE job: its runner is registered just in time (generate-jitconfig: a one-use configuration,
+# no registration token on the machine), the job runs as an unprivileged user that cannot reach the instance metadata service, and the machine ends after
+# the job. No inbound port, no instance role, IMDSv2 only, its disk deleted with it, tagged Project=glyd-ci, Pool=<label> and Runner=<runner name>. At most
+# 6 CPU machines at once, 4 of a pool. Only this repository's own runs are served: a fork's pull request is never given a machine (and its jobs never ask
+# for one: the workflows send them to GitHub's runners).
 #
 # The spend cap. The ledger (repository variable AWS_CI_LEDGER) counts every running machine of the account in the region, of any project, at its
 # on-demand price (spot costs less: the ledger errs high) plus 2 cents an hour for its disk and address, and the rest of the account's spend at the
@@ -82,14 +86,14 @@ price() { # type os
 # Every machine of the account in the region that is not ended: id, type, windows or not, state, start, pool
 instances() {
   aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,shutting-down,stopped \
-    --query 'Reservations[].Instances[].{id:InstanceId,type:InstanceType,os:Platform,state:State.Name,launch:LaunchTime,pool:Tags[?Key==`Pool`]|[0].Value,name:Tags[?Key==`Name`]|[0].Value}' \
+    --query 'Reservations[].Instances[].{id:InstanceId,type:InstanceType,os:Platform,state:State.Name,launch:LaunchTime,pool:Tags[?Key==`Pool`]|[0].Value,runner:Tags[?Key==`Runner`]|[0].Value}' \
     --output json | jq --argjson p "$PRICES" '[.[] | .launch = (.launch | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601)
       | .os = (if .os == "windows" then "windows" else "linux" end)
       | .rate = (($p[.type + (if .os == "windows" then "/windows" else "" end)] // 4) + 0.02)]'
 }
 
-# Cost Explorer, every 6 hours: each day of the month (all services, usage only: what credits pay counts too) and the hourly rate of what is not
-# EC2 compute (disks of stopped machines, snapshots, addresses), from the days before yesterday.
+# Cost Explorer, every 6 hours: each day of the month (every charge but credits and refunds: what credits pay counts too, and the support plan's monthly
+# fee) and the hourly rate of what is neither EC2 compute nor a fixed fee (disks of stopped machines, snapshots, addresses), from the days before yesterday.
 cost_explorer() { # ledger file -> ledger file
   local at start end
   at=$(jq -r '.ce.at // 0' "$1")
@@ -97,17 +101,18 @@ cost_explorer() { # ledger file -> ledger file
   start=$(jq -nr --argjson t "$NOW" '$t | strftime("%Y-%m-01")')
   end=$(jq -nr --argjson t "$NOW" '$t + 86400 | strftime("%Y-%m-%d")')
   if ! aws ce get-cost-and-usage --time-period "Start=$start,End=$end" --granularity DAILY --metrics UnblendedCost \
-      --filter '{"Dimensions":{"Key":"RECORD_TYPE","Values":["Usage"]}}' --group-by Type=DIMENSION,Key=SERVICE --output json > "$work/ce.json" 2> "$work/ce.err"; then
+      --filter '{"Not":{"Dimensions":{"Key":"RECORD_TYPE","Values":["Credit","Refund"]}}}' --group-by Type=DIMENSION,Key=SERVICE --output json > "$work/ce.json" 2> "$work/ce.err"; then
     say "Cost Explorer: $(tail -1 "$work/ce.err")"; return 0
   fi
   jq --argjson now "$NOW" --slurpfile ce "$work/ce.json" '
     ($ce[0].ResultsByTime | map({d: .TimePeriod.Start,
        total: ([.Groups[].Metrics.UnblendedCost.Amount | tonumber] | add // 0),
-       compute: ([.Groups[] | select(.Keys[0] == "Amazon Elastic Compute Cloud - Compute") | .Metrics.UnblendedCost.Amount | tonumber] | add // 0)})) as $days
+       compute: ([.Groups[] | select(.Keys[0] == "Amazon Elastic Compute Cloud - Compute") | .Metrics.UnblendedCost.Amount | tonumber] | add // 0),
+       fixed: ([.Groups[] | select(.Keys[0] | test("Support|Tax")) | .Metrics.UnblendedCost.Amount | tonumber] | add // 0)})) as $days
     | ($now - 2 * 86400 | strftime("%Y-%m-%d")) as $cut
     | ([$days[] | select(.d < $cut)]) as $full
     | .ce = {at: $now, days: ($days | map({(.d): .total}) | add // {}),
-             other_h: (if ($full | length) > 0 then (([$full[] | .total - .compute] | add) / (24 * ($full | length))) else 0.05 end)}' \
+             other_h: (if ($full | length) > 0 then (([$full[] | .total - .compute - .fixed] | add) / (24 * ($full | length))) else 0.05 end)}' \
     "$1" > "$1.new" && mv "$1.new" "$1"
 }
 
@@ -137,13 +142,20 @@ spend() { # ledger file -> "month day"
     | map(. * 100 | round / 100) | "\(.[0]) \(.[1])"' "$1"
 }
 
-# Jobs queued for a pool, in the runs in progress of the workflows that have pool jobs: run id, pool label, seconds queued
+# Jobs queued for a pool, in the runs in progress of the workflows that have pool jobs and of this repository's own code (never a fork's pull request:
+# a second guard beside the workflows' own): run id, pool label, seconds queued
 WATCH=${AWS_WATCH:-".github/workflows/ci.yml .github/workflows/tree.yml .github/workflows/dco.yml"}
+own_runs() { # runs JSON on stdin -> the ids of the watched workflows' runs of this repository's own code
+  jq -r --arg w " $WATCH " --arg repo "$REPO" '.workflow_runs[]
+    | select(. as $r | $w | contains(" " + $r.path + " "))
+    | select(.head_repository.full_name == $repo and (.event != "pull_request" or .head_repository.fork == false))
+    | .id'
+}
 queued_jobs() {
   local s run
   for s in queued in_progress; do
     gh api "repos/$REPO/actions/runs?status=$s&per_page=100"
-  done | jq -r --arg w " $WATCH " '.workflow_runs[] | select(. as $r | $w | contains(" " + $r.path + " ")) | .id' | sort -u > "$work/runs"
+  done | own_runs | sort -u > "$work/runs"
   : > "$work/queued"
   while read -r run; do
     gh api "repos/$REPO/actions/runs/$run/jobs?filter=latest&per_page=100" | jq -r --argjson now "$NOW" \
@@ -153,17 +165,27 @@ queued_jobs() {
   wc -l < "$work/runs" | tr -d ' ' > "$work/active"
 }
 
-registration_token() { gha api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token; }
+# One runner, registered just in time for one job: its name and one-use configuration (and its id, to remove it if no machine starts)
+jit_config() { # pool name -> JSON
+  local wf=_work
+  [ "$(pool_os "$1")" = windows ] && wf=w
+  gha api -X POST "repos/$REPO/actions/runners/generate-jitconfig" -f name="$2" -F runner_group_id=1 -f "labels[]=$1" -f work_folder="$wf"
+}
 
 launch() { # pool -> instance id on stdout; 1 when no subnet would take it
-  local pool=$1 type ami os ud tok market subnet id disk
+  local pool=$1 type ami os ud src name rid market subnet id disk
   type=$(pool_type "$pool"); ami=$(pool_ami "$pool"); os=$(pool_os "$pool")
   if [ -z "$ami" ] || [ -z "$SUBNETS" ] || [ -z "$SG" ]; then say "$pool: no image, subnets or security group configured"; return 1; fi
   if [ "$DRY" = 1 ]; then say "(dry run) would start $type for $pool"; echo dry-run; return 0; fi
-  tok=$(registration_token)
+  name="$pool-$(openssl rand -hex 4)"
+  jit_config "$pool" "$name" > "$work/jit.json"
+  rid=$(jq -r .runner.id "$work/jit.json")
   ud="$work/ud-$pool"
   if [ "$os" = windows ]; then src="$here/runner-windows.ps1"; disk=100; else src="$here/runner-linux.sh"; disk=80; fi
-  sed -e "s|__TOKEN__|$tok|g" -e "s|__REPO__|$REPO|g" -e "s|__POOL__|$pool|g" -e "s|__IDLE_MIN__|$IDLE_MIN|g" -e "s|__HARD_MIN__|$HARD_MIN|g" "$src" > "$ud"
+  ( umask 077; jq -r .encoded_jit_config "$work/jit.json" > "$work/jit.txt" )
+  awk -v jitfile="$work/jit.txt" 'BEGIN { getline jit < jitfile } { gsub(/__JIT__/, jit); print }' "$src" \
+    | sed -e "s|__NAME__|$name|g" -e "s|__IDLE_MIN__|$IDLE_MIN|g" -e "s|__HARD_MIN__|$HARD_MIN|g" > "$ud"
+  rm -f "$work/jit.json" "$work/jit.txt"
   for market in spot on-demand; do
     local opts=()
     [ "$market" = spot ] && opts=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
@@ -172,21 +194,20 @@ launch() { # pool -> instance id on stdout; 1 when no subnet would take it
           ${opts[@]+"${opts[@]}"} --instance-initiated-shutdown-behavior terminate \
           --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=$disk,VolumeType=gp3,DeleteOnTermination=true}" \
           --metadata-options 'HttpTokens=required,HttpPutResponseHopLimit=1,HttpEndpoint=enabled' \
-          --tag-specifications "ResourceType=instance,Tags=[{Key=Project,Value=glyd-ci},{Key=Pool,Value=$pool},{Key=Name,Value=glyd-ci-$pool},{Key=Market,Value=$market}]" \
+          --tag-specifications "ResourceType=instance,Tags=[{Key=Project,Value=glyd-ci},{Key=Pool,Value=$pool},{Key=Runner,Value=$name},{Key=Name,Value=glyd-ci-$pool},{Key=Market,Value=$market}]" \
               'ResourceType=volume,Tags=[{Key=Project,Value=glyd-ci}]' \
           --user-data "file://$ud" --query 'Instances[0].InstanceId' --output text 2> "$work/run.err"); then
-        say "$pool: started $id ($type, $market, $subnet)"
+        say "$pool: started $id ($type, $market, $subnet) for runner $name"
         rm -f "$ud"; echo "$id"; return 0
       fi
       say "$pool: $market in $subnet: $(grep -o 'An error occurred.*' "$work/run.err" | cut -c1-160)"
     done
   done
   rm -f "$ud"
+  gha api -X DELETE "repos/$REPO/actions/runners/$rid" > /dev/null || true
   return 1
 }
 
-# (the variables are read at the first pass of a process and written when AWS_CI changes, every 5 minutes, and at the last pass)
-CUR=""; WROTE=0
 tick() {
   local L="$work/ledger.json" I="$work/inst.json" month day state why
   if [ ! -s "$L" ]; then
@@ -218,7 +239,7 @@ tick() {
   # demand and supply
   queued_jobs
   gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.name) \(.status) \(.busy)"' > "$work/runners" || : > "$work/runners"
-  local pool type rate q idle booting alive total need n id fails=""
+  local pool type rate q idle booting alive total need n name fails=""
   total=$(jq '[.[] | select(.pool != null and (.state == "pending" or .state == "running"))] | length' "$I")
   for pool in $POOLS; do
     q=$(awk -v p="$pool" '$2 == p' "$work/queued" | wc -l | tr -d ' ')
@@ -226,8 +247,8 @@ tick() {
     alive=$(jq --arg p "$pool" '[.[] | select(.pool == $p and (.state == "pending" or .state == "running"))] | length' "$I")
     # (started in the last 15 minutes and its runner not online yet)
     booting=0
-    for id in $(jq -r --arg p "$pool" --argjson now "$NOW" '.[] | select(.pool == $p and (.state == "pending" or .state == "running") and ($now - .launch) < 900) | .id' "$I"); do
-      grep -q "^$pool-$id online" "$work/runners" || booting=$((booting + 1))
+    for name in $(jq -r --arg p "$pool" --argjson now "$NOW" '.[] | select(.pool == $p and (.state == "pending" or .state == "running") and ($now - .launch) < 900) | .runner // "none"' "$I"); do
+      grep -q "^$name online" "$work/runners" || booting=$((booting + 1))
     done
     need=$((q - idle - booting))
     type=$(pool_type "$pool"); rate=$(price "$type" "$(pool_os "$pool")")
@@ -276,23 +297,22 @@ tick() {
     fi
   done
 
-  # tidying: a pool's runner whose machine is gone is removed; a pool's machine whose runner never came (20 minutes) or past its hard stop ends
-  while read -r name status _; do
-    id=${name##*-i-}; id="i-$id"
-    if [ "$status" = offline ] && ! jq -e --arg id "$id" '.[] | select(.id == $id and (.state == "pending" or .state == "running"))' "$I" > /dev/null; then
-      rid=$(gha api "repos/$REPO/actions/runners?per_page=100" --jq ".runners[] | select(.name == \"$name\") | .id")
-      if [ -n "$rid" ]; then
-        if [ "$DRY" = 1 ]; then say "(dry run) would remove runner $name"; else gha api -X DELETE "repos/$REPO/actions/runners/$rid" > /dev/null && say "removed runner $name"; fi
-      fi
+  # tidying: a pool's runner whose machine is gone is removed; a pool's machine past 20 minutes whose runner is not online (it never came, or its job is
+  # over and it is on its way out) or past its hard stop ends
+  gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.id) \(.name) \(.status)"' > "$work/runner-ids" || : > "$work/runner-ids"
+  while read -r rid name status; do
+    if [ "$status" = offline ] && ! jq -e --arg n "$name" '.[] | select(.runner == $n and (.state == "pending" or .state == "running"))' "$I" > /dev/null; then
+      if [ "$DRY" = 1 ]; then say "(dry run) would remove runner $name"; else gha api -X DELETE "repos/$REPO/actions/runners/$rid" > /dev/null && say "removed runner $name"; fi
     fi
-  done < "$work/runners"
-  for id in $(jq -r --argjson now "$NOW" --argjson hard "$HARD_MIN" '.[] | select(.pool != null and (.state == "pending" or .state == "running") and (($now - .launch) > 1200)) | "\(.id) \(.pool) \($now - .launch > $hard * 60 + 900)"' "$I" | awk '{print $1":"$2":"$3}'); do
-    IFS=: read -r iid pool late <<< "$id"
-    if [ "$late" = true ] || ! grep -q "^$pool-$iid " "$work/runners"; then
-      if [ "$DRY" = 1 ]; then say "(dry run) would end $iid ($pool: no runner after 20 minutes, or past its hard stop)"; else
-        aws ec2 terminate-instances --instance-ids "$iid" > /dev/null && say "ended $iid ($pool: no runner after 20 minutes, or past its hard stop)"; fi
+  done < "$work/runner-ids"
+  jq -r --argjson now "$NOW" --argjson hard "$HARD_MIN" '.[] | select(.pool != null and (.state == "pending" or .state == "running") and (($now - .launch) > 1200))
+      | "\(.id) \(.runner // "none") \($now - .launch > $hard * 60 + 900)"' "$I" > "$work/old"
+  while read -r iid name late; do
+    if [ "$late" = true ] || ! grep -q "^$name online" "$work/runners"; then
+      if [ "$DRY" = 1 ]; then say "(dry run) would end $iid (runner $name not online after 20 minutes, or past its hard stop)"; else
+        aws ec2 terminate-instances --instance-ids "$iid" > /dev/null && say "ended $iid (runner $name not online after 20 minutes, or past its hard stop)"; fi
     fi
-  done
+  done < "$work/old"
 
   jq --arg s "$state" --arg why "$why" --argjson m "$month" --argjson d "$day" '.state = $s | .why = $why | .month = $m | .day = $d
     | if $s != "fallback" then del(.since) else . end' "$L" > "$L.new" && mv "$L.new" "$L"
@@ -326,6 +346,24 @@ case "${1:-tick}" in
       say "refused: another hour of $pool (\$$rate) would pass a cap (\$$month this month of \$$CAP_MONTH, \$$day today of \$$CAP_DAY)"; exit 3
     fi
     launch "$pool" ;;
+  selftest)
+    # (no AWS, no GitHub: the fork filter and the cap, on made-up runs and ledgers; ci.yml's workflow-lint job runs it)
+    REPO=owner/repo
+    got=$(jq -n '{workflow_runs: [
+      {id: 1, path: ".github/workflows/ci.yml", event: "pull_request", head_repository: {full_name: "owner/repo", fork: false}},
+      {id: 2, path: ".github/workflows/ci.yml", event: "pull_request", head_repository: {full_name: "someone/repo", fork: true}},
+      {id: 3, path: ".github/workflows/ci.yml", event: "push", head_repository: {full_name: "owner/repo", fork: false}},
+      {id: 4, path: ".github/workflows/tree.yml", event: "pull_request", head_repository: {full_name: "owner/repo", fork: true}},
+      {id: 5, path: ".github/workflows/gpu.yml", event: "push", head_repository: {full_name: "owner/repo", fork: false}}]}' | own_runs | tr '\n' ' ')
+    [ "$got" = "1 3 " ] || { say "selftest: the run filter kept '$got', not '1 3 '"; exit 1; }
+    d=$(jq -nr --argjson t "$NOW" '$t | strftime("%Y-%m-%d")')
+    echo "{\"days\":{\"$d\":$((CAP_DAY - 1)).8},\"ce\":{\"days\":{\"$d\":3}}}" > "$work/l.json"
+    read -r month day <<< "$(spend "$work/l.json")"
+    [ "$day" = "$((CAP_DAY - 1)).8" ] || { say "selftest: day $day"; exit 1; }
+    if ! jq -ne --argjson m "$month" --argjson d "$day" --argjson r "$(price c7i.2xlarge linux)" --argjson cm "$CAP_MONTH" --argjson cd "$CAP_DAY" '$m + $r > $cm or $d + $r > $cd' > /dev/null; then
+      say "selftest: a ledger \$0.20 under the day's cap did not refuse a launch"; exit 1
+    fi
+    say "selftest: a fork's pull request is not served; a launch \$0.20 under the day's cap is refused" ;;
   status)
     L="$work/ledger.json"
     gha variable get AWS_CI_LEDGER -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
