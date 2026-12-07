@@ -690,7 +690,7 @@ pub fn read(g: &Gguf, data: gguf_arch::Data) -> Done<(&'static gguf_arch::Row, s
     }
     let cfg = gguf_arch::config(g, row, data)?;
     // (no more layers than the file has tensors: a description is not built over a count the file gives and does not hold)
-    let layers = cfg.get("num_hidden_layers").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let layers = gguf_arch::cfg_u(&cfg, "num_hidden_layers").unwrap_or(0);
     if layers > g.tensors.len() as u64 {
         return Err(Refusal::new(format!("{layers} layers in the GGUF's metadata, and {} tensors in the file", g.tensors.len()), ""));
     }
