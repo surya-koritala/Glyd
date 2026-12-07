@@ -19,8 +19,9 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   for the model, or a model that does not fit, is refused with the reason (exit 3, on stderr and in the status file).
   The model and the level are the ones asked for, or the start does not go on without your word: where the level does not load as asked, the first lines say
   which steps would take it there and what each costs, and the start is refused (exit 3) unless `--yes` (or `GLYD_DEGRADE=yes`) takes them; a lower level, or a step that
-  costs more than 30% of the speed, is such a step (`glyd run` at a terminal asks instead). Two steps are taken and said in those lines, with no word asked: a shorter
-  context than the one asked for, and the experts or the dense layers of a large model kept in the computer's memory where that costs no more than 30%.
+  costs more than 30% of the speed, is such a step (`glyd run` at a terminal asks instead), and so is a dense model's last layers kept in the computer's memory because
+  no level of it fits the GPU. Two steps are taken and said in those lines, with no word asked: a shorter
+  context than the one asked for, and a mixture's experts, with the dense layers beside them, kept in the computer's memory where that costs no more than 30%.
 - `glyd serve` is the engine's on every computer (and `glyd-engine serve`, the same program under that name). The vLLM path of the releases
   before v0.36.0 was removed in v0.36.0 ([the guide's install page](guide/src/install.md)).
 - A Hub name with a level reads the base model's config.json (the cache, else the Hub) and loads glyd/NAME-LEVEL from the

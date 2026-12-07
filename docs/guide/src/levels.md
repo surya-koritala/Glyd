@@ -2,7 +2,8 @@
 
 A level is how a model's weights are stored on the GPU. You pick one with a tag: `glyd run Qwen/Qwen3.8-27B:linnet`.
 `fit` lists every level and picks the first that fits: lossless if it fits, then the highest lossy level that does, then
-experts in RAM for a mixture of experts. `--lossy` is the same as `:kestrel`.
+experts in RAM for a mixture of experts, then the last layers in RAM for a dense model
+([below](#a-dense-model-larger-than-the-gpu)). `--lossy` is the same as `:kestrel`.
 
 With no tag, `run`, `serve` and `prepare` take the level `fit` picks, without asking: penguin where it loads on this computer,
 else the first lossy level that does. Where that is a lossy level, one of the first lines says so, and why:
@@ -24,6 +25,27 @@ A level you name is that level or a refusal, never another: `MODEL:penguin` runs
 | hummingbird | 2 to 4 on the experts | no | A mixture of experts' experts at 2 to 4 bits by use. Pre-packed. |
 
 Which families run at which level is on the [Models](models.md) page. A level a family does not run is refused.
+
+## A dense model larger than the GPU
+
+A mixture of experts larger than the GPU's memory keeps its experts in the computer's memory. A dense model has no experts, so where
+no level of it fits the GPU, Glyd keeps the matrices of its last layers in the computer's memory and copies each layer to the GPU
+before it runs, for every token. The answers are the same as with the whole model on the GPU, bit for bit; the speed is not, since
+every token reads those layers over the link.
+
+- With no level named, it runs at the level that keeps the fewest bytes there (the lowest one, wren, as a rule). A level you name is
+  held, with more layers in the computer's memory.
+- `fit` shows the step with the layers, their size and what the planner expects it to cost. `run` asks before it takes the step;
+  `serve` and a `run` with no terminal take it only with `--yes` (or `GLYD_DEGRADE=yes`).
+- The computer's memory must hold those layers, about 1 GiB more for the server and the margin kept for the system
+  (`--host-margin GIB`); if it does not, the refusal says how much is missing.
+- It is for the Qwen3.5 layout's dense models (Qwen3.5, Qwen3.6, Qwen3.8) at kestrel, linnet and wren, on one GPU. Penguin and the
+  other dense families do not have it yet.
+
+- A server keeps more layers there than a run of one prompt: its users' states share the GPU with the model.
+
+Qwen3.8-27B on an RTX 4080 SUPER (16 GB): `glyd run` at wren with the last 10 of 64 layers (2.0 GiB) in the computer's memory
+made about 9.6 tokens/s; `glyd serve` for 4 users kept 20 layers (4.0 GiB) there and made about 5.4 tokens/s for one user.
 
 ## How to choose
 
