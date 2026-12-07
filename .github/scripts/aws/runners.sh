@@ -340,13 +340,16 @@ tick() {
       if [ "$DRY" = 1 ]; then say "(dry run) would cancel run $run and run its failed jobs again"; continue; fi
       say "run $run: cancelled, to run again on GitHub's runners"
       gh api -X POST "repos/$REPO/actions/runs/$run/cancel" > /dev/null || true
-      jq --argjson r "$run" '.rerun = ((.rerun // []) + [$r] | unique)' "$L" > "$L.new" && mv "$L.new" "$L"
+      jq --argjson r "$run" --argjson now "$NOW" '.rerun = ((.rerun // []) + [$r] | unique) | .cancelled[($r | tostring)] = $now' "$L" > "$L.new" && mv "$L.new" "$L"
     done < "$work/stuck"
   fi
+  # (a job queued for a label no runner has does not always take a plain cancel: force-cancel it after 2 minutes)
   for run in $(jq -r '.rerun // [] | .[]' "$L"); do
     if [ "$(gh api "repos/$REPO/actions/runs/$run" --jq .status 2> /dev/null)" = completed ]; then
       [ "$DRY" = 1 ] || gh api -X POST "repos/$REPO/actions/runs/$run/rerun-failed-jobs" > /dev/null || true
-      jq --argjson r "$run" '.rerun -= [$r]' "$L" > "$L.new" && mv "$L.new" "$L"
+      jq --argjson r "$run" '.rerun -= [$r] | del(.cancelled[($r | tostring)])' "$L" > "$L.new" && mv "$L.new" "$L"
+    elif [ $((NOW - $(jq -r --arg r "$run" '.cancelled[$r] // 0' "$L"))) -ge 120 ] && [ "$DRY" != 1 ]; then
+      gh api -X POST "repos/$REPO/actions/runs/$run/force-cancel" > /dev/null || true
     fi
   done
 
