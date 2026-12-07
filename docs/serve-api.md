@@ -360,9 +360,9 @@ a sentence that says why, and `/v1/glyd/info` says it in `tool_calls.refused`.
 | GLM-5.3 | `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>` | `<think>` | grammar, or the prompt opens the call |
 | DeepSeek-V4 | DSML `<｜DSML｜tool_calls>` blocks | `<think>` | grammar, or the prompt opens the call |
 | Kimi-K3 | its tags (`xtml::Xtml`) | the think channel | grammar of its tags; the prompt opens the call |
-| Gemma 4 | `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>` (`reader::Gemma`) | `<|channel>thought\n...<channel|>` | grammar of its call syntax; the prompt opens the call |
-| Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`reader::Muse`), typed by the schema | a message to `self` | grammar of the block; the prompt opens the message and the block |
-| Inkling, Inkling 2 | a block `NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>` under `<|message_model|>` (`reader::Inkling`) | a `<|content_thinking|>` block | refused in words for now (a call's name comes before its block); `auto` is served |
+| Gemma 4 | `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>` (its row of the turn markups, `tools::Turns::gemma`) | `<|channel>thought\n...<channel|>` | grammar of its call syntax; the prompt opens the call |
+| Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`tools::Turns::muse`), typed by the schema | a message to `self` | grammar of the block; the prompt opens the message and the block |
+| Inkling, Inkling 2 | a block `NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>` under `<|message_model|>` (`tools::Turns::inkling`) | a `<|content_thinking|>` block | refused in words for now (a call's name comes before its block); `auto` is served |
 
 A mark that is a special token of the model's tokenizer (a family whose tokenizer has `<tool_call>`, `<arg_key>` or `</think>` as one) is read by its id, as vLLM's
 token-id terminals are: the mark is the token the model writes, not the same characters written as text (a reply that writes `<tool_call>` in its answer is that
