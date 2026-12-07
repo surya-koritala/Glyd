@@ -719,6 +719,9 @@ pub struct CachePlan {
     /// Where the layers' experts are not all alike (each its own count and an expert's bytes: a puzzle Nemotron-H's): every expert's bytes and the bytes the places take on the GPU, each counted a layer. `experts` is then
     /// the most a layer has and `expert_bytes` the largest layer's. None: every layer `experts` of `expert_bytes`.
     pub own: Option<(u64, u64)>,
+    /// Whether every expert the GPU does not hold is copied to it as it is read, whatever the computer's memory holds: the lossless level's experts, each a
+    /// tiered pack that no host computes (src/tiering.rs `cached_tiered`). Such a plan takes no host's half.
+    pub copied: bool,
 }
 
 impl CachePlan {
@@ -739,7 +742,7 @@ impl CachePlan {
 
     /// The host memory (not pinned) the host's half takes besides: the first matrices again, in the row layout (an expert's two matrices are the same bytes in either layout, so half the experts'); none where the host computes from the host tier in place.
     pub fn host_half_bytes(&self) -> u64 {
-        if self.in_place {
+        if self.in_place || self.copied {
             0
         } else {
             self.host_bytes() / 2
@@ -756,7 +759,7 @@ impl CachePlan {
     /// the computer's memory (`host` bytes to give) holds the experts and not the host's half besides, with the planner's margin. The one decision: the
     /// server takes it at the load, and `fit` and the ladder say the same of the machine they plan for.
     pub fn copies(&self, host: Option<u64>) -> bool {
-        !self.host_half_fits(host, crate::plan::host_keep(self.ram))
+        self.copied || !self.host_half_fits(host, crate::plan::host_keep(self.ram))
     }
 }
 
@@ -4381,17 +4384,21 @@ mod tests {
         assert_eq!(places_for(3 * gib, 40, one, 512, 44), None, "21 places are fewer than a step's choices and as many again");
         assert_eq!(places_for(3 * gib, 40, one, 512, 22), None, "and fewer than a step's 22 choices");
         assert_eq!(places_for(4 * gib, 40, one, 512, 22), Some(28));
-        let p = CachePlan { layers: 40, experts: 512, slots: 106, expert_bytes: one, in_place: false, ram: 40 * 512 * one, own: None };
+        let p = CachePlan { layers: 40, experts: 512, slots: 106, expert_bytes: one, in_place: false, ram: 40 * 512 * one, own: None, copied: false };
         assert_eq!((p.gpu_bytes(), p.host_bytes()), (40 * 106 * one, 40 * 512 * one));
         // the host's half is the first matrices again: half the experts' bytes, so the computer needs 1.5 times the experts' and a margin (wren: 59.1 GiB of experts, 29.5 of the half)
         assert_eq!(p.host_half_bytes(), p.host_bytes() / 2);
-        let wren = CachePlan { layers: 40, experts: 512, slots: 52, expert_bytes: 3_096_576, in_place: false, ram: 40 * 512 * 3_096_576, own: None };
+        let wren =
+            CachePlan { layers: 40, experts: 512, slots: 52, expert_bytes: 3_096_576, in_place: false, ram: 40 * 512 * 3_096_576, own: None, copied: false };
         let margin = 6 * gib;
         assert!((wren.host_half_bytes() as f64 / gib as f64 - 29.53).abs() < 0.01);
         assert!(!wren.host_half_fits(Some(88 * gib), margin) && wren.host_half_fits(Some(95 * gib), margin) && wren.host_half_fits(None, margin));
         // the Hummingbird level's host half takes nothing besides the experts: it fits whatever the memory free is when asked again
         let hb = CachePlan { in_place: true, ram: 26 * gib, ..wren };
         assert!(hb.host_half_bytes() == 0 && hb.host_half_fits(Some(20 * gib), margin) && hb.host_half_fits(None, margin));
+        // the lossless level's experts take no host's half and are copied in whatever the memory holds: no host computes a tiered pack
+        let lossless = CachePlan { copied: true, ..wren };
+        assert!(lossless.host_half_bytes() == 0 && lossless.copies(None) && lossless.copies(Some(1 << 50)) && !wren.copies(None));
         assert!(places_for(1 << 40, 40, 0, 512, 1).is_none(), "an expert of no bytes is no plan");
     }
 
