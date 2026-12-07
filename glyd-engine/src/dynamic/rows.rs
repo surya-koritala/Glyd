@@ -986,7 +986,7 @@ fn by_sequence(op: &Op) -> bool {
 /// The first operation of a description that keeps something of a sequence outside the rings and states each sequence holds (`Dyn::add_seqs`, `Dyn::select`
 /// swaps those): neither one that acts row by row (it keeps nothing) nor one that takes a sequence's cache or states. None: an engine of the description
 /// holds as many sequences as it has room for. A draft model's input (`Op::DraftIn`, the big model's last hidden state) is the one such today.
-pub(super) fn one_sequence_op(d: &super::ModelDesc) -> Option<&Op> {
+pub(crate) fn one_sequence_op(d: &super::ModelDesc) -> Option<&Op> {
     std::iter::once(&d.first).chain(d.layers.iter().flatten()).find(|op| !row_wise(op) && !by_sequence(op))
 }
 

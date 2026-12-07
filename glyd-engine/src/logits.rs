@@ -9448,7 +9448,12 @@ pub fn split_check(a: &crate::args::Args) -> Result<()> {
             }
             if same < users {
                 let first = (0..users).find(|&i| alone[i] != together[i]).unwrap_or(0);
-                return err(format!("{case}: {} of {users} replies differ; prompt {first}: alone {:?}, at once {:?}", users - same, alone[first], together[first]));
+                return err(format!(
+                    "{case}: {} of {users} replies differ; prompt {first}: alone {:?}, at once {:?}",
+                    users - same,
+                    alone[first],
+                    together[first]
+                ));
             }
         }
         Ok(())

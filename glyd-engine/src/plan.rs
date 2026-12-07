@@ -3732,11 +3732,14 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
 }
 
 /// What `fit` says where the plan `lp` holds fewer sequences at once than the `asked` users (a plan never holds silently less than asked): a model in stages
-/// over GPUs, or with every layer across them, runs one sequence at a time.
+/// over GPUs where every user's sequence does not fit beside them (or its stages run one at a time), or with every layer across them, runs one sequence at a
+/// time.
 fn users_note(asked: usize, lp: &LoadPlan) -> Option<String> {
     let why = match &lp.spread {
         Some(s) if s.across => ": every layer across GPUs runs one sequence at a time",
-        Some(s) if !s.cuts.is_empty() => ": its layers in stages over GPUs run one sequence at a time",
+        Some(s) if !s.cuts.is_empty() => {
+            ": its layers in stages over GPUs hold one sequence here (every user's does not fit beside them, or its stages run one sequence at a time)"
+        }
         _ => "",
     };
     (lp.users < asked).then(|| format!("the plan holds {} of the {asked} users asked for at once{why}", lp.users))
@@ -7032,10 +7035,22 @@ pub mod sizing {
         let mut served = serving;
         let mut kv_layers = with(seq.as_ref().filter(|_| serving).map_or(0, |s| s.least_bytes(users).saturating_sub(one_seq)));
         let mut fitted = place(&kv_layers);
+        // (where no one GPU holds them, the layers cut into stages that hold every user's sequence, each stage each user's keys, values and states of its
+        // layers at the context (`Dyn::add_seqs`, #614): where they fit so, and the stages can hold several (no operation that keeps a sequence's data
+        // outside its rings and states, no draft of the model's own); else one sequence, as a run's)
+        let mut staged_users = false;
         if served && !matches!(&fitted.1, Some((c, d)) if c.is_empty() && d.len() == 1) {
             served = false;
-            kv_layers = with(0);
-            fitted = place(&kv_layers);
+            let many = users > 1 && !row.drafts && crate::dynamic::one_sequence_op(low).is_none();
+            let each: Vec<u64> = with(0).iter().map(|b| b * users as u64).collect();
+            let staged = if many { Some(place(&each)) } else { None };
+            match staged.filter(|f| matches!(&f.1, Some((c, d)) if !c.is_empty() && d.len() > 1)) {
+                Some(f) => (staged_users, kv_layers, fitted) = (true, each, f),
+                None => {
+                    kv_layers = with(0);
+                    fitted = place(&kv_layers);
+                }
+            }
         }
         let ((per, base), cut, coded, mut twelve) = fitted;
         let chosen = a.flag("split").is_some() || a.flag("devices").is_some();
@@ -7245,7 +7260,11 @@ pub mod sizing {
                 "Its plan in bf16",
             ));
         }
-        let (users, kv) = if let Some(seq) = seq.as_ref().filter(|_| whole && served) {
+        // (stages that hold every user's sequence: what their cut was given, `staged_users`, where it is the plan's cut)
+        let staged_users = staged_users && cache.is_none() && !across && !chosen && !whole;
+        let (users, kv) = if staged_users {
+            (users, kv_layers.iter().sum::<u64>())
+        } else if let Some(seq) = seq.as_ref().filter(|_| whole && served) {
             let gpu = devs.iter().find(|t| t.ordinal == devices[0]);
             let left = gpu.map_or(0, |t| crate::plan::dynamic_room_of(t.free)).saturating_sub(total);
             seq.plan(users, left).ok_or_else(|| {
