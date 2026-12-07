@@ -573,17 +573,17 @@ impl Chat {
         self.mentions("<|open|>message")
     }
 
-    /// Whether the template writes Gemma 4's markup (its replies are read through `reader::Gemma`): the thought channel and the tool call's own marks.
+    /// Whether the template writes Gemma 4's markup (its replies are read through the turn reader of `tools::Turns::gemma`): the thought channel and the tool call's own marks.
     pub fn is_gemma(&self) -> bool {
         self.mentions("<|tool_call>call:") && self.mentions("<|channel>")
     }
 
-    /// Whether the template writes Muse's ATEM protocol (its replies are read through `reader::Muse`): messages to a recipient, tool calls as `<atem:function_calls>` blocks.
+    /// Whether the template writes Muse's ATEM protocol (its replies are read through the turn reader of `tools::Turns::muse`): messages to a recipient, tool calls as `<atem:function_calls>` blocks.
     pub fn is_muse(&self) -> bool {
         self.mentions("<atem:function_calls>") && self.mentions("<|message|>")
     }
 
-    /// Whether the template writes Inkling's blocks (its replies are read through `reader::Inkling`): the model's turns under `<|message_model|>`, each
+    /// Whether the template writes Inkling's blocks (its replies are read through the turn reader of `tools::Turns::inkling`): the model's turns under `<|message_model|>`, each
     /// block a content mark and `<|end_message|>`, its calls `<|content_invoke_tool_json|>` blocks.
     pub fn is_inkling(&self) -> bool {
         self.mentions("<|message_model|>") && self.mentions("<|content_invoke_tool_json|>") && self.mentions("<|end_message|>")

@@ -3,8 +3,8 @@
 //! back is what went in. A change to a template or a parser that breaks a family breaks its test here.
 
 use crate::chat::{Chat, Options};
-use crate::reader::{Gemma, Muse, Reader};
-use crate::tools::{self, Call, Row, ToolEv, ToolStream};
+use crate::reader::{Reader, Turned};
+use crate::tools::{self, Call, Row, ToolEv, ToolStream, Turns};
 use glyd_gpu::json::{self, Value};
 
 const QWEN38: &str = include_str!("../tests/fixtures/chat_qwen38_tools.jinja");
@@ -212,7 +212,7 @@ fn gemma_4() {
     let row = chat.row();
     let call = cut(&t, "<|tool_call>", "<tool_call|>");
     for n in [1, 3, 8, 1000] {
-        let mut g = Gemma::new(false);
+        let mut g = Turned::new(Turns::gemma(), false, false);
         let chars: Vec<char> = call.chars().collect();
         let mut read: String = chars.chunks(n).map(|c| g.feed(&c.iter().collect::<String>())).collect();
         read.push_str(&g.finish());
@@ -225,7 +225,7 @@ fn gemma_4() {
         assert_eq!(calls.len(), 1);
         same_json(&calls[0].arguments, ARGS);
     }
-    reasoning(cut(&t, "<|channel>thought\n", "<channel|>"), Some(|| Box::new(Gemma::new(false))), false);
+    reasoning(cut(&t, "<|channel>thought\n", "<channel|>"), Some(|| Box::new(Turned::new(Turns::gemma(), false, false))), false);
 }
 
 /// Muse (ATEM): `<|start|>assistant to=self<|message|>REASONING<|eom|>`, then `to=NAME<|message|><atem:function_calls>...</atem:function_calls>`, the answer to `user`; through its reader.
@@ -238,7 +238,7 @@ fn muse() {
     // the call, as the model writes the message (header and block), read through the reader and parsed as ATEM
     let msg = cut(&t, "<|start|>assistant to=plan_trip<|message|>", "</atem:function_calls>");
     for n in [1, 3, 8, 1000] {
-        let mut m = Muse::new();
+        let mut m = Turned::new(Turns::muse(), false, false);
         let chars: Vec<char> = msg.chars().collect();
         let mut read: String = chars.chunks(n).map(|c| m.feed(&c.iter().collect::<String>())).collect();
         read.push_str(&m.finish());
@@ -247,10 +247,10 @@ fn muse() {
     }
     // the reasoning, then the call: the thinking, the markup gone
     let both = format!("{}{}", cut(&t, "<|start|>assistant to=self<|message|>", "<|eom|>"), msg);
-    let mut m = Muse::new();
+    let mut m = Turned::new(Turns::muse(), false, false);
     let read = m.feed(both.trim_start_matches("<|start|>assistant")) + &m.finish();
     assert!(read.starts_with("<think>") && read.contains(&format!("{THOUGHT}</think><atem:function_calls>")), "{read}");
-    reasoning(cut(&t, "<|start|>assistant to=self<|message|>", "<|eom|>"), Some(|| Box::<Muse>::default()), false);
+    reasoning(cut(&t, "<|start|>assistant to=self<|message|>", "<|eom|>"), Some(|| Box::new(Turned::new(Turns::muse(), false, false))), false);
 }
 
 /// Inkling and Inkling 2 (the releases' templates): a turn is blocks under `<|message_model|>`, each closed by `<|end_message|>`: the thinking after
@@ -260,7 +260,7 @@ fn muse() {
 /// one call and its arguments. So are a turn of thinking and an answer, two calls in a turn, and text under no mark, which is the answer.
 #[test]
 fn inkling() {
-    use crate::reader::{Inkling, ReaderKind, INK_END, INK_HEADER, INK_TEXT, INK_THINK};
+    use crate::reader::{ReaderKind, INK_END, INK_HEADER, INK_TEXT, INK_THINK};
     for (family, src) in [("Inkling", INKLING), ("Inkling 2", INKLING2)] {
         let t = rendered(src, vec![]);
         let chat = Chat::from_template(src).unwrap();
@@ -287,13 +287,13 @@ fn inkling() {
                 same_json(&s.calls[0].1.concat(), ARGS);
             }
             // (whole: the reader's text through the reasoning split and the tool parser)
-            let mut r = Inkling::new();
+            let mut r = Turned::new(Turns::inkling(), false, false);
             let read = r.feed(reply) + &r.finish();
             let (think, rest) = crate::conv::Splitter::split(&read, false);
             assert_eq!(think.trim(), THOUGHT, "{family}: {read}");
             round_trip(&rest, &row);
         }
-        reasoning(&format!("{INK_HEADER}{INK_THINK}{THOUGHT}{INK_END}"), Some(|| Box::<Inkling>::default()), false);
+        reasoning(&format!("{INK_HEADER}{INK_THINK}{THOUGHT}{INK_END}"), Some(|| Box::new(Turned::new(Turns::inkling(), false, false))), false);
         // (thinking, then an answer; the answer alone; an answer the prompt opened, `inkling_answer`; text under no mark)
         let answer = "Three days in Zürich.";
         let thought = format!("{INK_THINK}{THOUGHT}{INK_END}{INK_HEADER}{INK_TEXT}{answer}{INK_END}<|content_model_end_sampling|>");
@@ -353,9 +353,15 @@ fn the_answer_after_the_reasoning() {
         crate::conv::Splitter::split(&read, false)
     };
     let want = (THOUGHT.to_string(), "Three days in Zürich.".to_string());
-    assert_eq!(split(&format!("<|channel>thought\n{THOUGHT}<channel|>Three days in Zürich.<turn|>"), Box::new(Gemma::new(false))), want);
     assert_eq!(
-        split(&format!(" to=self<|message|>{THOUGHT}<|eom|><|start|>assistant to=user<|message|>Three days in Zürich.<|eot|>"), Box::<Muse>::default()),
+        split(&format!("<|channel>thought\n{THOUGHT}<channel|>Three days in Zürich.<turn|>"), Box::new(Turned::new(Turns::gemma(), false, false))),
+        want
+    );
+    assert_eq!(
+        split(
+            &format!(" to=self<|message|>{THOUGHT}<|eom|><|start|>assistant to=user<|message|>Three days in Zürich.<|eot|>"),
+            Box::new(Turned::new(Turns::muse(), false, false))
+        ),
         want
     );
 }

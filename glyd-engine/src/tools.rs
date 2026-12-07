@@ -27,25 +27,170 @@ pub struct Row {
     pub sep: String,
     /// The text between the reply's text and a block of calls, part of neither (DeepSeek-V4's two new lines).
     pub gap: String,
-    /// A family whose replies are turns of a markup of its own (channels, messages, tags), read first by its reader (`reader::Reader`), which writes the thinking as
-    /// `<think>` ... `</think>` and passes its calls on in `call`'s shape.
+    /// A family whose replies are turns of a markup of its own (channels, messages, tags), read first by its reader (`reader::Reader`: the one turn reader of its
+    /// row of the turn markups, `Turn::markup`, or Kimi-K3's tag parser), which writes the thinking as `<think>` ... `</think>` and passes its calls on in `call`'s shape.
     pub turn: Option<Turn>,
     /// The markup of the calls as the model writes it, where the family's reader passes them on in another shape (`call`): the row its grammar is made from (Kimi-K3's
     /// tags, Gemma 4's function-call syntax).
     pub raw: Option<Box<Row>>,
 }
 
-/// The families whose turns have a markup of their own, each read by its reader (`reader::ReaderKind`).
+/// The families whose turns have a markup of their own (`reader::ReaderKind`): Gemma 4's, Muse's and Inkling's are rows of the turn markups (`Turns`), read by the
+/// one turn reader (`reader::Turned`); Kimi-K3's is a tag language read by code of its own (`xtml::Xtml`, see `Turn::markup`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Turn {
     /// Kimi-K3's tags (`xtml::Xtml`).
     Kimi,
-    /// Gemma 4's thought channel and calls (`reader::Gemma`).
+    /// Gemma 4's thought channel and calls (`Turns::gemma`).
     Gemma,
-    /// Muse's messages to a recipient (`reader::Muse`).
+    /// Muse's messages to a recipient (`Turns::muse`).
     Muse,
-    /// Inkling's and Inkling 2's blocks (`reader::Inkling`).
+    /// Inkling's and Inkling 2's blocks (`Turns::inkling`).
     Inkling,
+}
+
+impl Turn {
+    /// The family's row of the turn markups, None for Kimi-K3: its replies are a tag language, any tag `<|open|>NAME KEY="VALUE" ...<|sep|>` nested in
+    /// another, a value escaped as XML's (`&quot;`), a call's index and an argument's type in attributes whose values change from call to call, and a
+    /// call's arguments either typed tags or one tag of raw JSON; a part of the turn markups opens and closes at fixed marks, so its reader stays a tag
+    /// parser of its own.
+    pub fn markup(self) -> Option<Turns> {
+        match self {
+            Turn::Kimi => None,
+            Turn::Gemma => Some(Turns::gemma()),
+            Turn::Muse => Some(Turns::muse()),
+            Turn::Inkling => Some(Turns::inkling()),
+        }
+    }
+}
+
+/// A row of the turn markups: how a family whose replies are parts of a markup of its own (channels, messages, blocks) sets its parts apart, read by the one
+/// turn reader (`reader::Turned`), which writes the thinking as `<think>` ... `</think>`, the answer as text, and each call in the shape the family's row of
+/// the table reads, and drops the rest of the markup. A new family whose turns are parts between fixed marks is a new row here, not a new reader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Turns {
+    /// What stands between a reply's parts.
+    pub between: Between,
+    /// The marks that open a part, each with what the part holds.
+    pub opens: Vec<(String, Part)>,
+    /// The marks that close a part: the thinking's where text stands between the parts; any part's where a header does.
+    pub closes: Vec<String>,
+    /// Marks that carry nothing, dropped where they stand (where text stands between the parts).
+    pub dropped: Vec<String>,
+    /// The word a thinking part begins with that is the format's, dropped with the new line after it (Gemma 4's `thought`); empty where there is none.
+    pub think_word: String,
+    /// Where a part is named by its header (`Part::Named`): the key whose value names it, the value that names the thinking, and those that name the answer
+    /// (a header without the key names the answer); any other value names a tool, and the part is a call.
+    pub named: Option<(String, String, Vec<String>)>,
+    /// What a header may begin with that is dropped (Muse's `<|start|>assistant`), the first that fits.
+    pub header_leads: Vec<String>,
+    /// A closing mark and the word after it that is dropped with it (Muse's `<|start|>` and `assistant`).
+    pub close_word: Option<(String, String)>,
+    /// The mark that ends the turn between parts, dropped (Inkling's end of sampling).
+    pub stop: Option<String>,
+    /// The mark every header begins with (Inkling's `<|message_model|>`): a call's name is the header's text after the last one, and text that no part holds
+    /// at the reply's end, the mark dropped, is the answer. None: a header is all name, and text that no part holds is dropped.
+    pub header: Option<String>,
+    /// How a call's part is passed on.
+    pub body: Body,
+}
+
+/// What stands between a reply's parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Between {
+    /// The answer's text (Gemma 4's, whose answer is outside its channels).
+    Text,
+    /// A part's header, not shown: up to the mark that opens the part (Muse's messages, Inkling's blocks).
+    Header,
+}
+
+/// What a part of a turn holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Think,
+    Text,
+    Call,
+    /// Named by its header (`Turns::named`).
+    Named,
+}
+
+/// How a call's part is passed on to the table's parser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    /// As it is, as it comes (Muse's ATEM block, which the family's row reads).
+    AsIs,
+    /// A JSON object of the name (key `name`) and the arguments (key `args`), written as a hermes call when its part closes, its arguments the text the model
+    /// wrote, its name the header's where the object has none (Inkling's).
+    Json { name: String, args: String },
+    /// A function in the syntax of a `Shape::Func` row (`lead` before its name, `quote` around a text), its arguments ended by their closing brace, written as
+    /// a hermes call as they come (Gemma 4's).
+    Func { lead: String, quote: String },
+}
+
+impl Turns {
+    /// Gemma 4's: its answer is text, its thinking the thought channel `<|channel>thought\n` ... `<channel|>`, a call the syntax of its `Shape::Func` row
+    /// (`Row::gemma_calls`), and the marks of a turn's end and a tool's answer dropped.
+    pub fn gemma() -> Turns {
+        let calls = Row::gemma_calls();
+        let Shape::Func { open, close, lead, quote } = calls.call else { unreachable!("Gemma 4's calls are a function syntax") };
+        Turns {
+            between: Between::Text,
+            opens: vec![(s("<|channel>"), Part::Think), (open, Part::Call)],
+            closes: vec![s("<channel|>")],
+            dropped: vec![s("<|tool_response>"), s("<tool_response|>"), s("<turn|>"), s("<|turn>"), close],
+            think_word: s("thought"),
+            named: None,
+            header_leads: Vec::new(),
+            close_word: None,
+            stop: None,
+            header: None,
+            body: Body::Func { lead, quote },
+        }
+    }
+
+    /// Muse's ATEM: messages `[<|start|>assistant] to=RECIPIENT<|message|>BODY` ended by `<|eom|>`, `<|eot|>` or the next `<|start|>`; to `self` the thinking,
+    /// to `user` the answer, to a tool a call, its `<atem:function_calls>` block passed on as it is (`Row::atem`).
+    pub fn muse() -> Turns {
+        Turns {
+            between: Between::Header,
+            opens: vec![(s("<|message|>"), Part::Named)],
+            closes: vec![s("<|eom|>"), s("<|eot|>"), s("<|start|>")],
+            dropped: Vec::new(),
+            think_word: String::new(),
+            named: Some((s("to="), s("self"), vec![String::new(), s("user")])),
+            header_leads: vec![s("<|start|>assistant"), s("<|start|>")],
+            close_word: Some((s("<|start|>"), s("assistant"))),
+            stop: None,
+            header: None,
+            body: Body::AsIs,
+        }
+    }
+
+    /// Inkling's and Inkling 2's blocks, each `<|message_model|>` and a content mark, its body, `<|end_message|>`: the thinking, the answer's text (and the two
+    /// content marks the release's response template reads as text), and a call `NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}`; the turn ends at
+    /// `<|content_model_end_sampling|>`.
+    pub fn inkling() -> Turns {
+        use crate::reader::{INK_CALL, INK_END, INK_HEADER, INK_STOP, INK_TEXT, INK_THINK};
+        Turns {
+            between: Between::Header,
+            opens: vec![
+                (s(INK_THINK), Part::Think),
+                (s(INK_TEXT), Part::Text),
+                (s(INK_CALL), Part::Call),
+                (s("<|content_tool_error|>"), Part::Text),
+                (s("<|content_invoke_tool_text|>"), Part::Text),
+            ],
+            closes: vec![s(INK_END), s(INK_STOP)],
+            dropped: Vec::new(),
+            think_word: String::new(),
+            named: None,
+            header_leads: Vec::new(),
+            close_word: None,
+            stop: Some(s(INK_STOP)),
+            header: Some(s(INK_HEADER)),
+            body: Body::Json { name: s("name"), args: s("args") },
+        }
+    }
 }
 
 /// The shape of a call, with its marks.
@@ -60,7 +205,7 @@ pub enum Shape {
     Pairs { open: String, close: String, key: String, key_end: String, value: String, value_end: String },
     /// Each block one call, a function with its arguments in a syntax of the family's own: `OPEN LEAD NAME{key:value,...} CLOSE`, a string between `QUOTE` marks with nothing
     /// escaped, a key bare, a number, `true`, `false` and `null` bare, an object in braces and a list in brackets (Gemma 4's). The family's reader reads it and passes it on as
-    /// a JSON call (`reader::Gemma`), so a row of this shape is only the markup as the model writes it (`Row::raw`): what the call's grammar is made from
+    /// a JSON call (`Body::Func`), so a row of this shape is only the markup as the model writes it (`Row::raw`): what the call's grammar is made from
     /// (constrain/func.rs, which writes a tool's schema in the syntax) and what a forced call's opening is written in.
     Func { open: String, close: String, lead: String, quote: String },
 }
