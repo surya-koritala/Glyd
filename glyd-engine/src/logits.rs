@@ -9342,8 +9342,8 @@ pub fn split_check(a: &crate::args::Args) -> Result<()> {
             }
         }
         let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(e.to_string()))?;
-        if crate::dynamic::split::family(&text).is_none() {
-            return err(format!("{case}: its family is not on the dynamic route (`run` cuts no layers of it)"));
+        if crate::dynamic::split::family(&text).is_none() && !crate::dynamic::split::dense_layers(&crate::runtime::config::ModelConfig::parse(&text)?) {
+            return err(format!("{case}: its family is not on the dynamic route, nor of the dense lowering's layers (`run` cuts no layers of it)"));
         }
         let config = |k: &str| crate::dynamic::split::config_num(&text, k).unwrap_or(0);
         let (nl, vocab) = (config("num_hidden_layers"), config("vocab_size"));

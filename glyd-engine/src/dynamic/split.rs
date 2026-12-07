@@ -1813,6 +1813,12 @@ pub fn loader(d: &crate::runtime::describe::Described) -> Result<Loader> {
     })
 }
 
+/// Whether the model of config `c` is of the dense lowering's layers (`one_gpu_own`: the plain dense kind's and the described layers'), whose loader loads them
+/// in stages too (`dense::load_part`), though their rows do not cut them over GPUs (`splitcheck` holds the stages to one GPU's run).
+pub fn dense_layers(c: &ModelConfig) -> bool {
+    crate::runtime::describe::describe_config(c).ok().is_some_and(|d| one_gpu_own(&d) == Some(OneGpuOwn::Dense))
+}
+
 /// The layer kinds whose loader is the one-GPU route's alone, as a description tells them apart (`one_gpu_own`), beside the dynamic route's (`Lowering`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OneGpuOwn {
