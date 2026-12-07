@@ -41,7 +41,7 @@ jobs:
     name: Build & Test
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as below)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (fromJSON('["self-hosted","ci-cpu"]') || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as below)
     timeout-minutes: 45
     env:
       # the codec's release builds target x86-64-v3 (AVX2), as its benchmarks do
@@ -437,7 +437,7 @@ jobs:
     name: Lint
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as below)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (fromJSON('["self-hosted","ci-cpu"]') || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as below)
     timeout-minutes: 30
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
@@ -478,7 +478,7 @@ jobs:
     name: Versions agree
     needs: changes
     if: needs.changes.outputs.versions == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (fromJSON('["self-hosted","ci-cpu"]') || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -499,7 +499,7 @@ jobs:
     name: The Rust glyd-gpu crate
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (fromJSON('["self-hosted","ci-cpu"]') || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -525,7 +525,7 @@ jobs:
     name: The Rust engine (tests, the Rust glyd's routing)
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (fromJSON('["self-hosted","ci-cpu"]') || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -566,7 +566,7 @@ jobs:
     name: The Rust engine, release build (tests)
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as above)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (fromJSON('["self-hosted","ci-cpu"]') || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as above)
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
