@@ -25,6 +25,62 @@ Desktop and Podman reach it as `host.docker.internal` and `host.containers.inter
 two names and no others. A server started with `--host 0.0.0.0` is open to the network (the Origin check stays on, and any Host the computer has is let in): give it a key.
 `glyd connect open-webui` prints the whole `docker run` line.
 
+## Agent frameworks
+
+An agent framework is an OpenAI or Anthropic client that sends its tools with every request, so it is given what the table above
+gives those clients: the server's base URL and a key (any, or `GLYD_API_KEY`). Claude Code, LangChain and aider are in the table;
+`glyd connect` prints their lines. What the two frameworks below need besides:
+
+**OpenAI Agents SDK** (`pip install openai-agents`). Give the agent a model made with a client that has the server's address:
+
+```python
+from openai import AsyncOpenAI
+from agents import Agent, OpenAIChatCompletionsModel, Runner, function_tool, set_tracing_disabled
+
+set_tracing_disabled(True)  # without this the SDK sends its traces to OpenAI's servers
+client = AsyncOpenAI(base_url="http://127.0.0.1:8000/v1", api_key="none")
+
+@function_tool
+def get_weather(city: str) -> str:
+    """The weather in a city."""
+    return "sunny"
+
+agent = Agent(name="Assistant", tools=[get_weather], model=OpenAIChatCompletionsModel(model="glyd", openai_client=client))
+print(Runner.run_sync(agent, "What is the weather in Paris?").final_output)
+```
+
+`OpenAIResponsesModel(model="glyd", openai_client=client)` in its place uses the Responses API, which the server speaks too (it is the SDK's own default).
+With `ModelSettings(tool_choice="get_weather")` the agent's first call is forced.
+
+**LlamaIndex** (`pip install llama-index-llms-openai-like`). Its `OpenAILike` model takes the base URL as `api_base`, and a `FunctionAgent` refuses a model
+that is not told it calls functions (`LLM must be a FunctionCallingLLM`):
+
+```python
+import asyncio
+from llama_index.core.agent.workflow import FunctionAgent
+from llama_index.llms.openai_like import OpenAILike
+
+def get_weather(city: str) -> str:
+    """The weather in a city."""
+    return "sunny"
+
+llm = OpenAILike(model="glyd", api_base="http://127.0.0.1:8000/v1", api_key="none", is_chat_model=True, is_function_calling_model=True)
+agent = FunctionAgent(tools=[get_weather], llm=llm)
+
+async def main():
+    print(await agent.run(user_msg="What is the weather in Paris?"))
+
+asyncio.run(main())
+```
+
+`FunctionAgent(..., initial_tool_choice="get_weather")` forces its first call. LlamaIndex counts the tokens of a chat with tiktoken, which fetches its table from the Internet
+the first time: on a computer with no network, call `set_global_tokenizer(lambda text: text.split())` (from `llama_index.core`) before the agent runs.
+
+With `--tool-strict forced`, the default, a call the framework forces (`tool_choice` naming a function, or `required`) is held to the tool's schema by a grammar: its
+arguments are of the schema's types, enums and bounds. A call the model makes of its own accord is read from the model's markup and held to the schema only where the
+tool says `"strict": true` (both in the [API reference](api.md), Calls held to their schemas). An agent sends every tool's schema with each request, and a long
+task grows the chat: start the server with a context to fit it (`--context N`, above).
+
 ## What is checked
 
 The clients are checked in [tests/clients/](https://github.com/surya-koritala/Glyd/tree/main/tests/clients): `run.sh URL [KEY]`
@@ -32,6 +88,11 @@ runs the OpenAI, Anthropic, Ollama, LangChain and Open Responses checks, each wi
 running server, and `openwebui_check.py` checks an Open WebUI container. Claude Code and Open WebUI were run against the
 server; the [API reference](api.md), Connecting tools, says on what. Continue's settings are printed by `glyd connect`; a session with Continue
 is not recorded.
+
+`tiny_check.py` is what the GPU job runs against a small random model made there. Its words are random characters, so it checks what a client can rely on whatever the
+weights write: the OpenAI, Anthropic, Ollama and LangChain clients, and the two agent frameworks above, each through a forced tool call, the tool run with its arguments,
+the result sent back and the model's reply. The tool each is given is the schema its call is checked against, which the check reads off the request the framework sent, so a
+framework that loosens a tool's schema is found. Every forced call has a seed (greedy decoding where the API has none) and a token budget past what a call takes.
 
 If you try another tool, say how it went in an [issue](https://github.com/surya-koritala/Glyd/issues).
 
