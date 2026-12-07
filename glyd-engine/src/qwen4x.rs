@@ -460,6 +460,20 @@ impl PackMode {
         }
     }
 
+    /// The mode a word names (`precise`, `best`, `fast`: the manifest's modes of the model's published packs, `glyd run qwen3.8-flash-next:fast`).
+    pub fn by_name(name: &str) -> Option<PackMode> {
+        [PackMode::Precise, PackMode::Best, PackMode::Fast].into_iter().find(|m| m.name() == name)
+    }
+
+    /// The folders of the published packs (glyd/Qwen3.8-Flash-Next-hummingbird) that hold the mode's experts, the newest first.
+    pub fn folders(self) -> [&'static str; 2] {
+        match self {
+            PackMode::Precise => ["precise-v2", "precise"],
+            PackMode::Best => ["best-v2", "best"],
+            PackMode::Fast => ["fast", "pack"],
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             PackMode::Precise => "precise",
@@ -504,6 +518,8 @@ mod tests {
         assert_eq!(PackMode::Best.side(&best), Some(best.join("hot")));
         assert_eq!(PackMode::Fast.side(&root), None);
         assert_eq!([PackMode::Precise, PackMode::Best, PackMode::Fast].map(PackMode::skip_rank), [1, 0, 3]);
+        assert_eq!(["precise", "best", "fast", "quick"].map(PackMode::by_name), [Some(PackMode::Precise), Some(PackMode::Best), Some(PackMode::Fast), None]);
+        assert_eq!(PackMode::Precise.folders()[0], "precise-v2");
         let _ = std::fs::remove_dir_all(&root);
     }
 
