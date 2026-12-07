@@ -1,17 +1,17 @@
 # Roadmap
 
-Milestones in execution order; each ships as one release. Tracks within a milestone run in parallel. Each milestone ends on a gate measured on real hardware, with the result committed under `benchmarks/`. GPU checks run on one 16 GB card (an RTX 4080 SUPER); a model larger than that card rests on code parity with the reference engines and on small random models of its layout in the GPU job. Model families are the ones with a release in the last six months. Design: [docs/architecture.md](docs/architecture.md) · Runtime RFC: [docs/design/runtime.md](docs/design/runtime.md) · Hardware budget: [docs/hardware-plan.md](docs/hardware-plan.md). Every item is a GitHub issue with tasks, acceptance criteria, test hardware and dependencies, under its milestone's epic; the epics are tracked in [#118](https://github.com/surya-koritala/Glyd/issues/118). Checkboxes match the GitHub issues' state on 2026-12-06; the table counts the issues listed here, with the open ones in brackets.
+Milestones in execution order. A milestone is not a version: releases are numbered as they ship (v0.36.x, v0.37.0 and on), and a milestone is done when its issues are. 1.0.0 is a long way off and no milestone promises it. Tracks within a milestone run in parallel. Each milestone ends on a gate measured on real hardware, with the result committed under `benchmarks/`. GPU checks run on one 16 GB card (an RTX 4080 SUPER); a model larger than that card rests on code parity with the reference engines and on small random models of its layout in the GPU job. Model families are the ones with a release in the last six months. Design: [docs/architecture.md](docs/architecture.md) · Runtime RFC: [docs/design/runtime.md](docs/design/runtime.md) · Hardware budget: [docs/hardware-plan.md](docs/hardware-plan.md). Every item is a GitHub issue with tasks, acceptance criteria, test hardware and dependencies, under its milestone's epic; the epics are tracked in [#118](https://github.com/surya-koritala/Glyd/issues/118). Checkboxes match the GitHub issues' state on 2026-12-06; the table counts the issues listed here, with the open ones in brackets.
 
-| Release | Milestone | Epic | Issues (open) | Focus |
+| Shipped in | Milestone | Epic | Issues (open) | Focus |
 | :--- | :--- | :--- | ---: | :--- |
 | v0.33.0 | [M0 Open-source baseline](https://github.com/surya-koritala/Glyd/milestone/1) | [#119](https://github.com/surya-koritala/Glyd/issues/119) | 14 (0) | Apache-2.0 monorepo, no-Python release, CI & GPU CI |
 | v0.34.0 | [M1 Front door](https://github.com/surya-koritala/Glyd/milestone/2) | [#120](https://github.com/surya-koritala/Glyd/issues/120) | 27 (0) | Single binary, Linux+Windows, OpenAI/Anthropic/Ollama APIs, `fit == run`, `R7`/`R8` gates |
 | v0.35.0 | [M2 One runtime](https://github.com/surya-koritala/Glyd/milestone/3) | [#121](https://github.com/surya-koritala/Glyd/issues/121) | 15 (0) | Config-driven runtime, 64-user batching, paged and 12-bit KV, the CUDA device seam |
-| v0.36.0 | [M3 Core models, formats and desktop](https://github.com/surya-koritala/Glyd/milestone/4) | [#122](https://github.com/surya-koritala/Glyd/issues/122) | 74 (45) | **Consumer launch:** the families of the last six months, GGUF, FP8/FP4 releases as stored, long context, Ibis in `glyd run`, installers, coding-agent kit |
-| v0.37.0 | [M4 Many GPUs, many machines](https://github.com/surya-koritala/Glyd/milestone/6) | [#124](https://github.com/surya-koritala/Glyd/issues/124) | 20 (20) | **Datacenter proof (NVIDIA):** NCCL/TP/EP/PP, SLO-aware Planner v2, `glyd cluster`, 8× H100 server, compressed streaming load, sleep-to-RAM |
-| v0.38.0 | [M5a Apple Silicon, CPU and desktop extras](https://github.com/surya-koritala/Glyd/milestone/5) | [#123](https://github.com/surya-koritala/Glyd/issues/123) | 13 (13) | macOS/`mlx-c`/Metal kernels, whole-model CPU, Vision, Embeddings, Batched LoRA, general Spec Decode |
-| v0.39.0 | [M5b AMD ROCm and older NVIDIA](https://github.com/surya-koritala/Glyd/milestone/9) | [#445](https://github.com/surya-koritala/Glyd/issues/445) | 7 (7) | HIP device layer (`R1b`), warp/fragment portability (`V0`), RDNA 3/4, Strix Halo, MI300X, AMD libs (`V8b`), Turing (`V5`), dynamic backend bundles |
-| v1.0.0 | [M6 Stable and operable](https://github.com/surya-koritala/Glyd/milestone/7) | [#125](https://github.com/surya-koritala/Glyd/issues/125) | 19 (19) | Stable CLI/API/packs, Helm/LWS, `llm-d`/GAIE/Dynamo/SMG, deterministic mode, SBOM, published vLLM/SGLang comparison |
+| in progress (v0.36.0 to v0.36.2 so far) | [M3 Core models, formats and desktop](https://github.com/surya-koritala/Glyd/milestone/4) | [#122](https://github.com/surya-koritala/Glyd/issues/122) | 74 (45) | **Consumer launch:** the families of the last six months, GGUF, FP8/FP4 releases as stored, long context, Ibis in `glyd run`, installers, coding-agent kit |
+| not started | [M4 Many GPUs, many machines](https://github.com/surya-koritala/Glyd/milestone/6) | [#124](https://github.com/surya-koritala/Glyd/issues/124) | 20 (20) | **Datacenter proof (NVIDIA):** NCCL/TP/EP/PP, SLO-aware Planner v2, `glyd cluster`, 8× H100 server, compressed streaming load, sleep-to-RAM |
+| not started | [M5a Apple Silicon, CPU and desktop extras](https://github.com/surya-koritala/Glyd/milestone/5) | [#123](https://github.com/surya-koritala/Glyd/issues/123) | 13 (13) | macOS/`mlx-c`/Metal kernels, whole-model CPU, Vision, Embeddings, Batched LoRA, general Spec Decode |
+| not started | [M5b AMD ROCm and older NVIDIA](https://github.com/surya-koritala/Glyd/milestone/9) | [#445](https://github.com/surya-koritala/Glyd/issues/445) | 7 (7) | HIP device layer (`R1b`), warp/fragment portability (`V0`), RDNA 3/4, Strix Halo, MI300X, AMD libs (`V8b`), Turing (`V5`), dynamic backend bundles |
+| not started | [M6 Stable and operable](https://github.com/surya-koritala/Glyd/milestone/7) | [#125](https://github.com/surya-koritala/Glyd/issues/125) | 19 (19) | Stable CLI/API/packs, Helm/LWS, `llm-d`/GAIE/Dynamo/SMG, deterministic mode, SBOM, published vLLM/SGLang comparison |
 | after 1.0 | [Later: datacenter scale](https://github.com/surya-koritala/Glyd/milestone/8) | [#210](https://github.com/surya-koritala/Glyd/issues/210) | 14 (14) | P/D disaggregation, NIXL RDMA, wide EP/NVL72, custom compressed `tcgen05`, RL weight updates, Vulkan, MCP |
 | not set | [Optimization: performance across families](https://github.com/surya-koritala/Glyd/milestone/10) | none | 16 (16) | Speed and memory tuning once the families run: kernels, CUDA graphs, kernel libraries, measured rates, published benchmarks |
 
@@ -177,7 +177,7 @@ Gate: A pinned per-GPU list (the smallest checkpoint of each family that the pla
 
 ---
 
-## M3 Core models, formats and desktop · v0.36.0
+## M3 Core models, formats and desktop
 
 [Milestone](https://github.com/surya-koritala/Glyd/milestone/4) · [Epic #122](https://github.com/surya-koritala/Glyd/issues/122)
 
@@ -266,7 +266,7 @@ Gate: Every family of the README's table runs from its description, and the real
 
 ---
 
-## M4 Many GPUs, many machines · v0.37.0
+## M4 Many GPUs, many machines
 
 [Milestone](https://github.com/surya-koritala/Glyd/milestone/6) · [Epic #124](https://github.com/surya-koritala/Glyd/issues/124)
 
@@ -299,7 +299,7 @@ Gate: Two consumer machines run a model neither holds alone at the speed `glyd f
 
 ---
 
-## M5a Apple Silicon, CPU and desktop extras · v0.38.0
+## M5a Apple Silicon, CPU and desktop extras
 
 [Milestone](https://github.com/surya-koritala/Glyd/milestone/5) · [Epic #123](https://github.com/surya-koritala/Glyd/issues/123)
 
@@ -325,7 +325,7 @@ Gate: Apple M1 and M4 (unified memory) and CPU x86_64/arm64 pass KL thresholds a
 
 ---
 
-## M5b AMD ROCm and older NVIDIA · v0.39.0
+## M5b AMD ROCm and older NVIDIA
 
 [Milestone](https://github.com/surya-koritala/Glyd/milestone/9) · [Epic #445](https://github.com/surya-koritala/Glyd/issues/445)
 
@@ -345,7 +345,7 @@ Gate: Per device (NVIDIA T4; AMD RX 7900 XTX, RX 9070 XT, Strix Halo, MI300X), t
 
 ---
 
-## M6 Stable and operable · v1.0.0
+## M6 Stable and operable
 
 [Milestone](https://github.com/surya-koritala/Glyd/milestone/7) · [Epic #125](https://github.com/surya-koritala/Glyd/issues/125)
 
