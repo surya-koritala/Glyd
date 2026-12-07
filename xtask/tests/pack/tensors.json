@@ -1,0 +1,46 @@
+[
+{
+"file": "model-00001-of-00002.safetensors",
+"name": "layers.0.weight",
+"dtype": "U8",
+"shape": [
+2,
+3
+],
+"sha256": "e03ed6d56ba16090263d615e7c4ad507bb861604061d4539f6d0926484508b39"
+},
+{
+"file": "model-00001-of-00002.safetensors",
+"name": "layers.0.scales",
+"dtype": "F16",
+"shape": [
+2
+],
+"sha256": "028f8b4c1f9ac3018a92430d7daa147e24a735097c6a49f8a888bb91753f201e"
+},
+{
+"file": "model-00002-of-00002.safetensors",
+"name": "big.codes",
+"dtype": "U8",
+"shape": [
+2621447
+],
+"sha256": "40c56b5e941aecb5809b4e2261014032a766f646a0f83d738ba87b9443935039"
+},
+{
+"file": "model-00002-of-00002.safetensors",
+"name": "none",
+"dtype": "F32",
+"shape": [
+0
+],
+"sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+},
+{
+"file": "model-00002-of-00002.safetensors",
+"name": "scalar",
+"dtype": "F32",
+"shape": [],
+"sha256": "cf905932462f9b7d7e315ab0681d7627b5fb97ac45a956b37e10cf2ad26bff07"
+}
+]

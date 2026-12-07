@@ -95,22 +95,5 @@ runs:
         peak $G verify packed --device cpu | tee out/verify.txt
         cp packed/glyd.json out/
         [ -f packed/model.safetensors.index.json ] && cp packed/model.safetensors.index.json out/
-        python - <<'PY'
-        import hashlib, json
-        from pathlib import Path
-        rows = []
-        for f in sorted(Path("packed").glob("*.safetensors")):
-            data = f.read_bytes()
-            n = int.from_bytes(data[:8], "little")
-            head = json.loads(data[8:8 + n])
-            for k, v in head.items():
-                if k == "__metadata__":
-                    continue
-                a, b = v["data_offsets"]
-                rows.append({"file": f.name, "name": k, "dtype": v["dtype"], "shape": v["shape"], "sha256": hashlib.sha256(data[8 + n + a:8 + n + b]).hexdigest()})
-        Path("out/tensors.json").write_text(json.dumps(rows, indent=0) + "\n")
-        files = [{"file": f.name, "bytes": f.stat().st_size, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()} for f in sorted(Path("packed").glob("*.safetensors"))]
-        files += [{"file": f.name, "bytes": f.stat().st_size, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()} for f in sorted(Path("packed").iterdir()) if f.suffix != ".safetensors"]
-        Path("out/files.json").write_text(json.dumps(files, indent=0) + "\n")
-        print(len(rows), "tensors in", len({r["file"] for r in rows}), "shards")
-        PY
+        # (the sha256 of every tensor and of every file of the pack, into out/: cargo xtask pack-listing, in release for its hashing's speed)
+        cargo run --quiet --release --package xtask -- pack-listing packed out

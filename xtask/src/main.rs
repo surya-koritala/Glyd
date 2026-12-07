@@ -9,6 +9,7 @@
 //!     cargo xtask site-release RELEASE.json v0.26.0        # the site's data/release.json names the release (site_release.rs)
 //!     cargo xtask wheel --bin target/release/glyd --version 0.36.0 --platform TAG --out DIR   # the PyPI package: the glyd program as a binary wheel (wheel.rs)
 //!     cargo xtask wheel-check WHEEL --version 0.36.0       # the wheel holds the program as its one script and the metadata, and nothing else (wheel_check.rs)
+//!     cargo xtask pack-listing PACKED_DIR OUT_DIR          # the sha256 of every tensor and file of a pack (cpu_pack.rs; the CPU pack action's listing)
 //!     cargo xtask gate-docs                                # every step of the milestone gates is on its guide page (gate_docs.rs)
 //!     cargo xtask gen-models [OUT.md]                      # the guide's models page from the engine's table (gen_models.rs)
 //!     cargo xtask gen-fit-models OUT.json                  # the releases the guide's fit calculator offers (gen_fit_models.rs)
@@ -28,6 +29,7 @@ mod ci_doctor_check;
 mod ci_plan_check;
 mod ci_restore_mtimes;
 mod corrupt;
+mod cpu_pack;
 mod fuzz_seed;
 mod gate_docs;
 mod gen_fit_models;
@@ -81,6 +83,7 @@ const TASKS: &str = "tasks:
   site-release RELEASE.json TAG
   wheel --bin PATH --version V --platform TAG --out DIR [--license FILE]
   wheel-check WHEEL --version V
+  pack-listing PACKED_DIR OUT_DIR
   gate-docs
   gen-models [OUT.md]
   gen-fit-models OUT.json
@@ -104,6 +107,7 @@ fn main() {
         Some("site-release") => site_release::main(&args[1..]),
         Some("wheel") => wheel::main(&repo(), &args[1..], &mut out),
         Some("wheel-check") => wheel_check::main(&args[1..], &mut out),
+        Some("pack-listing") => cpu_pack::listing_main(&args[1..], &mut out),
         Some("gate-docs") => gate_docs::main(&repo(), &args[1..], &mut out),
         Some("gen-models") => gen_models::main(&repo(), &args[1..], &mut out),
         Some("gen-fit-models") => gen_fit_models::main(&repo(), &args[1..], &mut out),
