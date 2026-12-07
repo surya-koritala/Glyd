@@ -1261,6 +1261,47 @@ mod tests {
         assert!(Stages::bytes(t, 3 * 16) > 2 * weight_elems(t));
     }
 
+    /// A tower of slices lowers to its patch stage, each plain layer (a norm, the attention, a norm, the MLP, the place a check reads), the window
+    /// merge where it is (and the place a check reads after it) and the projector with its blocks' norm: MiniCPM-V 4.7's small model's, three plain
+    /// layers with the window merge after the second. The buffers hold what the steps write: the patch padded to the products' step, the window
+    /// merge's MLP a row a window.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_tower_of_slices_lowers_to_its_steps() {
+        let dir = std::env::temp_dir().join(format!("glyd-tower-slices-{}", std::process::id()));
+        crate::logits::random_model("minicpm-v", &dir).unwrap();
+        let (d, _) = crate::runtime::describe::describe_dir(&dir).unwrap_or_else(|e| panic!("{}", e.msg));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (t, roles) = (d.tower.as_ref().expect("its tower"), d.vision.as_ref().expect("its roles"));
+        takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+        let steps = lower(t, roles).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(steps.len(), 1 + 3 * 5 + 2 + 1);
+        assert!(matches!(&steps[0], Step::EmbedBuckets { side: 70, pos, .. } if pos == "model.vision_tower.embeddings.position_embedding.weight"));
+        assert!(matches!(&steps[4], Step::PlainMlp { inter: 256, act: Act::GeluTanh, .. }) && steps[5] == Step::Seen { after: 1 });
+        let Step::WindowMerge { names, heads: 2, window: 2, inter: 1024, .. } = &steps[11] else { panic!("{:?}", steps[11]) };
+        assert_eq!(
+            (names.up[0].as_str(), names.norm_ffn[1].as_str()),
+            ("model.vision_tower.vit_merger.linear_1.weight", "model.vision_tower.vit_merger.pre_norm.bias")
+        );
+        assert_eq!(steps[12], Step::Seen { after: 3 });
+        let Step::ProjectMerged { merged, hidden: 512, act: Act::Gelu, .. } = &steps[18] else { panic!("{:?}", steps[18]) };
+        assert_eq!(merged[0], "model.merger.mlp.0.pre_norm.weight");
+        assert_eq!(wide(t), 640);
+        assert!(Stages::bytes(t, 3 * 1024) > 2 * weight_elems(t));
+        // (what the kernels do not take, in words)
+        let mut two = t.clone();
+        two.layers.push(two.layers[2]);
+        two.layers.swap(3, 2);
+        assert!(takes(&two).unwrap_err().msg.contains("one merge"));
+        let refused = |t: TowerDesc, word: &str| {
+            let e = takes(&t).unwrap_err().msg;
+            assert!(e.contains(word), "{e}");
+        };
+        refused(TowerDesc { hidden: 96, ..t.clone() }, "multiples of 128");
+        let Some(&proj) = t.projector.mlp() else { unreachable!() };
+        refused(TowerDesc { projector: TowerOut::Mlp(crate::runtime::kinds::Projector { merged_norm: None, ..proj }), ..t.clone() }, "blocks' norm");
+    }
+
     /// What the kernels do not take is refused in words: a product whose width is no multiple of 128, a head wider than 80, an even kernel, a projector
     /// with no bias.
     #[test]
