@@ -134,7 +134,7 @@ ledger_update() { # ledger file, instances file -> ledger file
     | ([$inst[0][] | select(.state == "pending" or .state == "running")]) as $up
     | reduce $up[] as $i (.; charge([$i.launch, $last] | max; $now; $i.rate; $i.project))
     | reduce ((.seen // {}) | to_entries[] | select(.key as $k | [$up[].id] | index($k) | not)) as $g
-        (.; charge($last; $now; ($g.value.rate // $g.value); ($g.value.project // "none")))
+        (.; if ($g.value | type) == "object" then charge($last; $now; $g.value.rate; $g.value.project) else charge($last; $now; $g.value; "none") end)
     | charge($last; $now; (.ce.other_h // 0.05); "other")
     | .seen = ($up | map({(.id): {rate, project}}) | add // {})
     | .tick = $now
