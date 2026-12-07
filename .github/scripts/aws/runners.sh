@@ -13,6 +13,8 @@
 #   aws-linux-x64    c7i.2xlarge  Ubuntu 24.04          runner-linux.sh
 #   aws-linux-arm64  c7g.2xlarge  Ubuntu 24.04 (arm64)  runner-linux.sh
 #   aws-windows-x64  c7i.2xlarge  windows-image.ps1's   runner-windows.ps1
+# The x86_64 runners also carry `ci-cpu`, the label the PC's CPU runners carry too: a job sent there (CI_POOL_RUNNER) goes to whichever is free, and a
+# machine is started for it only when it has waited OVERFLOW_AFTER seconds (120), so the PC, which costs nothing, takes it first when it can.
 # Spot first in every subnet, then on-demand. Each machine runs ONE job: its runner is registered just in time (generate-jitconfig: a one-use configuration,
 # no registration token on the machine), the job runs as an unprivileged user that cannot reach the instance metadata service, and the machine ends after
 # the job. No inbound port, no instance role, IMDSv2 only, its disk deleted with it, tagged Project=glyd-ci, Pool=<label> and Runner=<runner name>. At most
@@ -38,9 +40,10 @@ CAP_DAY=${AWS_CAP_DAY:-25}
 MAX_CPU=6
 MAX_POOL=4
 IDLE_MIN=${IDLE_MIN:-10}
+OVERFLOW_AFTER=${OVERFLOW_AFTER:-120}
 HARD_MIN=${HARD_MIN:-360}
 DRY=${DRY_RUN:-0}
-POOLS="aws-linux-x64 aws-linux-arm64 aws-windows-x64"
+POOLS=${AWS_POOLS:-"aws-linux-x64 aws-linux-arm64 aws-windows-x64"}
 SUBNETS=${AWS_SUBNET_IDS:-}
 SG=${AWS_SG_ID:-}
 NOW=$(date +%s)
@@ -156,12 +159,11 @@ queued_jobs() {
   for s in queued in_progress; do
     gh api "repos/$REPO/actions/runs?status=$s&per_page=100"
   done | own_runs | sort -u > "$work/runs"
-  : > "$work/queued"
-  while read -r run; do
-    gh api "repos/$REPO/actions/runs/$run/jobs?filter=latest&per_page=100" | jq -r --argjson now "$NOW" \
-      '.jobs[] | select(.status == "queued") | .run_id as $r | (.created_at | fromdateiso8601) as $c
-        | .labels[] | select(startswith("aws-")) | "\($r) \(.) \($now - $c)"' >> "$work/queued" || true
-  done < "$work/runs"
+  # (eight runs at a time)
+  echo '.jobs[] | select(.status == "queued") | .run_id as $r | (.created_at | fromdateiso8601) as $c
+    | .labels[] | select(startswith("aws-") or . == "ci-cpu") | "\($r) \(.) \($now - $c)"' > "$work/queued.jq"
+  xargs -P 8 -I RUN sh -c 'gh api "repos/$1/actions/runs/RUN/jobs?filter=latest&per_page=100" | jq -r --argjson now "$2" -f "$3" || true' _ "$REPO" "$NOW" "$work/queued.jq" \
+    < "$work/runs" > "$work/queued"
   wc -l < "$work/runs" | tr -d ' ' > "$work/active"
 }
 
@@ -170,7 +172,9 @@ jit_config() { # pool name -> JSON
   local wf=_work
   [ "$(pool_os "$1")" = windows ] && wf=w
   # (a just-in-time runner has only the labels given here: `self-hosted` too, as the workflows ask for it)
-  gha api -X POST "repos/$REPO/actions/runners/generate-jitconfig" -f name="$2" -F runner_group_id=1 -f "labels[]=self-hosted" -f "labels[]=$1" -f work_folder="$wf"
+  local extra=()
+  [ "$1" = aws-linux-x64 ] && extra=(-f "labels[]=ci-cpu")
+  gha api -X POST "repos/$REPO/actions/runners/generate-jitconfig" -f name="$2" -F runner_group_id=1 -f "labels[]=self-hosted" -f "labels[]=$1" ${extra[@]+"${extra[@]}"} -f work_folder="$wf"
 }
 
 launch() { # pool -> instance id on stdout; 1 when no subnet would take it
@@ -199,9 +203,12 @@ launch() { # pool -> instance id on stdout; 1 when no subnet would take it
               'ResourceType=volume,Tags=[{Key=Project,Value=glyd-ci}]' \
           --user-data "file://$ud" --query 'Instances[0].InstanceId' --output text 2> "$work/run.err"); then
         say "$pool: started $id ($type, $market, $subnet) for runner $name"
+        echo "$name" >> "$work/launched"
         rm -f "$ud"; echo "$id"; return 0
       fi
       say "$pool: $market in $subnet: $(grep -o 'An error occurred.*' "$work/run.err" | cut -c1-160)"
+      # (the account's spot quota is full: no other subnet has room either)
+      if grep -q MaxSpotInstanceCountExceeded "$work/run.err"; then break; fi
     done
   done
   rm -f "$ud"
@@ -243,7 +250,7 @@ tick() {
   local pool type rate q idle booting alive total need n name fails=""
   total=$(jq '[.[] | select(.pool != null and (.state == "pending" or .state == "running"))] | length' "$I")
   for pool in $POOLS; do
-    q=$(awk -v p="$pool" '$2 == p' "$work/queued" | wc -l | tr -d ' ')
+    q=$(awk -v p="$pool" -v o="$OVERFLOW_AFTER" '$2 == p || (p == "aws-linux-x64" && $2 == "ci-cpu" && $3 >= o)' "$work/queued" | wc -l | tr -d ' ')
     idle=$(awk -v p="$pool-" 'index($1, p) == 1 && $2 == "online" && $3 == "false"' "$work/runners" | wc -l | tr -d ' ')
     alive=$(jq --arg p "$pool" '[.[] | select(.pool == $p and (.state == "pending" or .state == "running"))] | length' "$I")
     # (started in the last 15 minutes and its runner not online yet)
@@ -299,10 +306,13 @@ tick() {
   done
 
   # tidying: a pool's runner whose machine is gone is removed; a pool's machine past 20 minutes whose runner is not online (it never came, or its job is
-  # over and it is on its way out) or past its hard stop ends
+  # over and it is on its way out) or past its hard stop ends. (The machines as they are now, those this process started among them: a runner still
+  # booting is offline, and must not be taken for one whose machine is gone.)
+  instances > "$I" || return 1
   gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.id) \(.name) \(.status)"' > "$work/runner-ids" || : > "$work/runner-ids"
   while read -r rid name status; do
-    if [ "$status" = offline ] && ! jq -e --arg n "$name" '.[] | select(.runner == $n and (.state == "pending" or .state == "running"))' "$I" > /dev/null; then
+    if [ "$status" = offline ] && ! grep -qx "$name" "$work/launched" 2> /dev/null \
+        && ! jq -e --arg n "$name" '.[] | select(.runner == $n and (.state == "pending" or .state == "running"))' "$I" > /dev/null; then
       if [ "$DRY" = 1 ]; then say "(dry run) would remove runner $name"; else gha api -X DELETE "repos/$REPO/actions/runners/$rid" > /dev/null && say "removed runner $name"; fi
     fi
   done < "$work/runner-ids"

@@ -7,8 +7,9 @@ name: CI
 # release's builds, the PyPI wheel among them, and their publishing are release.yml's and release-gpu.yml's. A newer push to a pull request stops its older run.
 # The Rust jobs build with `--profile ci` (Cargo.toml: the release build's code without fat LTO). On GitHub's machines they keep their build in Swatinem/rust-cache, saved from
 # main's runs; on the PC (CI_RUNNER) in a build directory of the runner's own (.github/actions/pc-job), so GitHub's 10 GB cache holds the Windows, macOS and arm builds.
-# The jobs that are not the PC's run on the project's own runners on AWS where a pool's variable names them (LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER: a
-# label list) and AWS_CI is `on` (.github/workflows/aws-runners.yml starts a machine for each queued job and sets AWS_CI to `capped` near its spending cap); on GitHub's
+# The PC's jobs go, where CI_POOL_RUNNER names a label the PC's CPU runners and the AWS x86_64 runners share, to whichever is free: the scaler starts an AWS
+# machine for one only when it has waited 2 minutes, so the PC (free) stays first. The jobs that are not the PC's run on the project's own runners on AWS
+# where a pool's variable names them (LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER: a label list) and AWS_CI is `on` (.github/workflows/aws-runners.yml starts a machine for each queued job and sets AWS_CI to `capped` near its spending cap); on GitHub's
 # runners otherwise, and always for a fork's pull request. macOS runs on main, nightly and by hand, not on a pull request.
 # A run on main or by hand always runs to the end, each in its own group: release.yml needs CI's success on a release's exact commit.
 # The check to require on main is `CI result` (the last job): it passes when every job above succeeded or was skipped, which is what a pull request that changes only docs gets.
@@ -40,7 +41,7 @@ jobs:
     name: Build & Test
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}  # (as below)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as below)
     timeout-minutes: 45
     env:
       # the codec's release builds target x86-64-v3 (AVX2), as its benchmarks do
@@ -56,8 +57,8 @@ jobs:
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines only: on the PC target/ is kept by pc-job)
-        if: runner.environment == 'github-hosted'
+        # (GitHub's machines and the AWS runners: on the PC target/ is kept by pc-job)
+        if: runner.environment == 'github-hosted' || startsWith(runner.name, 'aws-')
         with:
           shared-key: codec
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -436,7 +437,7 @@ jobs:
     name: Lint
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}  # (as below)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as below)
     timeout-minutes: 30
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
@@ -454,8 +455,8 @@ jobs:
           # (the guide's fit calculator: the engine built for WebAssembly, checked below)
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines only: on the PC target/ is kept by pc-job)
-        if: runner.environment == 'github-hosted'
+        # (GitHub's machines and the AWS runners: on the PC target/ is kept by pc-job)
+        if: runner.environment == 'github-hosted' || startsWith(runner.name, 'aws-')
         with:
           shared-key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -477,7 +478,7 @@ jobs:
     name: Versions agree
     needs: changes
     if: needs.changes.outputs.versions == 'true'
-    runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -498,7 +499,7 @@ jobs:
     name: The Rust glyd-gpu crate
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -511,8 +512,8 @@ jobs:
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines only: on the PC target/ is kept by pc-job)
-        if: runner.environment == 'github-hosted'
+        # (GitHub's machines and the AWS runners: on the PC target/ is kept by pc-job)
+        if: runner.environment == 'github-hosted' || startsWith(runner.name, 'aws-')
         with:
           shared-key: gpu
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -524,7 +525,7 @@ jobs:
     name: The Rust engine (tests, the Rust glyd's routing)
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -537,8 +538,8 @@ jobs:
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines only: on the PC target/ is kept by pc-job)
-        if: runner.environment == 'github-hosted'
+        # (GitHub's machines and the AWS runners: on the PC target/ is kept by pc-job)
+        if: runner.environment == 'github-hosted' || startsWith(runner.name, 'aws-')
         with:
           shared-key: engine
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -565,7 +566,7 @@ jobs:
     name: The Rust engine, release build (tests)
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}  # (as above)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as above)
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -578,8 +579,8 @@ jobs:
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines only: on the PC target/ is kept by pc-job)
-        if: runner.environment == 'github-hosted'
+        # (GitHub's machines and the AWS runners: on the PC target/ is kept by pc-job)
+        if: runner.environment == 'github-hosted' || startsWith(runner.name, 'aws-')
         with:
           shared-key: engine-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -700,7 +701,7 @@ jobs:
           if ls /root 2>/dev/null; then echo "::error::root's home readable"; exit 1; fi
           echo "no sudo, no metadata service, no user data"
       - if: runner.os == 'Windows'
-        shell: pwsh
+        shell: powershell
         run: |
           whoami; [Environment]::ProcessorCount
           $admins = (net localgroup administrators) -join ' '
