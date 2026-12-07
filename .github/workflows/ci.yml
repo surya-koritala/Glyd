@@ -127,7 +127,7 @@ jobs:
           while IFS= read -r f; do
             case "$f" in
               .github/workflows/ci.yml) code=true ;;
-              *.md | docs/* | benchmarks/* | research/* | ibis/* | starlings/* | cards/* | tools/* | .github/workflows/*) ;;
+              *.md | docs/* | benchmarks/* | research/* | ibis/* | starlings/* | cards/* | tools/* | docker/* | winget/* | .github/workflows/*) ;;
               *) code=true ;;
             esac
           done < "$RUNNER_TEMP/changed"
