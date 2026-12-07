@@ -17,9 +17,10 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
   its codes packs (hummingbird) run on one GPU through `glyd run` and over several through Ibis's `qwenserve --gpus 0,1`.
 - `--split CUTS --devices GPUS` is the layer cuts and the GPUs they go to. `fit MODEL` shows the placement the planner
   would choose. If the GPUs do not hold the model, `run` says how much it needs and stops (exit 3).
+- A model one GPU holds stays on one GPU; more GPUs are used only where one does not hold it.
 - With layers split, one GPU works at a time. On datacenter GPUs that reach each other directly (A100, H100, B200), Kimi-K3
-  and DeepSeek-V4 put every layer across all of them, so every GPU works on every token. The start checks two gathers of known
-  values and refuses where the GPUs' writes to each other arrive wrong.
+  and DeepSeek-V4 put every layer across all of them where no one GPU holds the model, so every GPU works on every token. The
+  start checks two gathers of known values and refuses where the GPUs' writes to each other arrive wrong.
 - GPUs that do not reach each other directly (many GeForce cards) can still put every layer across them: the slices are
   gathered through pinned memory of the computer that every GPU maps, with the same kernels. The planner does not choose
   that yet (it cuts such a machine's model into stages); a development build's `GLYD_TP=1` asks for it.
@@ -28,9 +29,38 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
   devices (two places of the group on GPU 0, each its own thread), every logit the one-GPU run's to the bit. Muse Spark's
   decode steps are too, its prompt's passes are not (the last bits differ). It has never run on several GPUs here, and
   nothing about its speed is measured.
+
+### The placement `fit` prints
+
+On a machine of several GPUs, `fit` prints one placement: what each GPU holds and its bytes (weights and its share of the
+cache), how the parts meet, and what the computer's memory holds. Qwen3.5-9B at penguin on two 16 GB GeForce cards:
+
+```text
+Placement on 2 of the 2 GPUs (they do not reach each other directly):
+  GPU 0 (NVIDIA GeForce RTX 4080 SUPER, 15.2 GiB free): layers 0-15, the embedding: 6.5 GiB of weights and cache
+  GPU 1 (NVIDIA GeForce RTX 4080 SUPER, 15.2 GiB free): layers 16-31, the head: 6.5 GiB of weights and cache
+  a stage hands its rows to the next through the computer's memory, one stage at work at a time
+```
+
+On one 24 GB card the same model is whole, and `fit` says the other card holds nothing.
+
+`fit --json` has the same as `placement_gpus`. To plan for a machine you do not have, describe it in a file and give it to
+`--machine`; `"peer"` says whether its GPUs reach each other directly (peer access). Where the file does not say, datacenter
+GPUs (A100, H100, B200) do and every other card (GeForce, L4, workstation cards) does not: such a machine's model is cut into
+stages and never put across the GPUs.
+
+```json
+{"name": "two 4090s", "ram_free_gib": 120, "peer": false,
+ "gpus": [{"name": "NVIDIA GeForce RTX 4090", "cc": [8, 9], "total_gib": 24},
+          {"name": "NVIDIA GeForce RTX 4090", "cc": [8, 9], "total_gib": 24}]}
+```
 - To see a split before you rent the machines: `glyd fit zai-org/GLM-5.3-Flash --machine 8xh100` plans GLM-5.3-Flash at
   penguin over the eight GPUs of the preset. Measurements of the split are in
   [research/tp-8xa100-2026-10-22](https://github.com/surya-koritala/Glyd/tree/main/research/tp-8xa100-2026-10-22).
+- The largest releases of these families (GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro, DeepSeek-V4.1-Flash and DeepSeek-V4's
+  DSpark releases) are described from their configs and file headers, planned by `glyd fit` on the `h100` and `8xh100` presets,
+  and held on small random models of their layer kinds against the engine's CPU reference on one GPU. None of these releases
+  has been loaded: no machine of the size they need has run them, so their first `glyd run` on such a machine is untested.
 
 ## Starlings, one model across machines
 

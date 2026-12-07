@@ -14,7 +14,7 @@ on:
     inputs:
       model:
         type: string
-        default: google/gemma-4-12B-it:wren
+        default: ibm-granite/granite-4.2-3b:wren
 
 permissions:
   contents: read
@@ -50,8 +50,8 @@ jobs:
       NVCC: /usr/local/cuda/bin/nvcc
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-      BENCH_MODEL: ${{ inputs.model || 'google/gemma-4-12B-it:wren' }}
-      BENCH_WEIGHTS_GIB: "6.3"                     # (Gemma 4 12B at the wren level as the engine holds it: the ceiling's bytes)
+      BENCH_MODEL: ${{ inputs.model || 'ibm-granite/granite-4.2-3b:wren' }}
+      BENCH_WEIGHTS_GIB: "1.93"                    # (Granite 4.2 3B at the wren level as the engine holds it, 2,072,623,678 bytes: the ceiling's bytes)
     steps:
       - name: Tools
         run: |
@@ -97,13 +97,16 @@ jobs:
         if: github.event_name != 'push'
         run: |
           base="/cache/bench/main-$GPU.json"
+          # (a new GPU, or a new model on this one, has no history to be held to: the gate passes and says so, as it must for a pull request that changes the model. The
+          # next merge to main records the first result, which is the baseline from then: held to it with the runs' own spread until three results of the model are in
+          # history-GPU, and to their median with the sessions' spread from the third. docs/bench.md, "Where the noise band is")
           if [ ! -f "$base" ]; then
-            echo "no result of main on $GPU yet (the next merge to main makes one): nothing to hold this to"
+            echo "no history yet for this GPU ($GPU): the next merge to main records the first results, and this change is held to nothing"
             exit 0
           fi
           # (the same model: its id in both results; a result without one is another model's)
           if ! { a=$(jq -er '.model.id' "$base") && b=$(jq -er '.model.id' result.json) && [ "$a" = "$b" ]; }; then
-            echo "main's last result on $GPU is of another model: this change changes the bench's model, and the next merge to main makes its result the baseline"
+            echo "no history yet for this model ($(jq -r '.model.id' result.json)) on $GPU: the next merge to main records the first results, and this change is held to nothing (main's last result here is of $(jq -r '.model.id // "no model"' "$base"))"
             exit 0
           fi
           "$E" bench --compare "$base" result.json --history "/cache/bench/history-$GPU"
@@ -123,6 +126,10 @@ jobs:
         run: |
           mkdir -p "/cache/bench/history-$GPU"
           if [ "$(jq -r '.contention.busy_before' result.json)" = false ]; then
+            # (a first result of this model on this GPU, where main's last was of another or there is none: the gate has nothing to hold the next change to until this is recorded)
+            if ! { a=$(jq -er '.model.id' "/cache/bench/main-$GPU.json" 2> /dev/null) && [ "$a" = "$(jq -r '.model.id' result.json)" ]; }; then
+              echo "no history yet for this model ($(jq -r '.model.id' result.json)) on $GPU: recording the first results"
+            fi
             cp result.json "/cache/bench/main-$GPU.json"
             cp result.json "/cache/bench/history-$GPU/$(date +%Y%m%d-%H%M%S)-${GITHUB_SHA::10}.json"
             ls -t "/cache/bench/history-$GPU"/*.json | tail -n +21 | xargs -r rm -f
