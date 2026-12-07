@@ -1196,7 +1196,7 @@ fn case(
     dy.reset()?;
     let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(e.to_string()))?)
         .map_err(|e| Error(format!("config.json: {e}")))?;
-    let d = crate::runtime::describe::describe(&cfg)?;
+    let d = crate::logits::described_from(&cfg, dir)?;
     let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
     let mut m = RefModel::load(&d, &described_source(&ck, &d))?;
     // (Engram's compressed vocabulary, which the directory holds beside the weights)
@@ -1358,6 +1358,7 @@ pub const CASES: &[&str] = &[
     "qwen35",
     "qwen35-wide",
     "qwen35moe",
+    "qwen38moe",
     "intern",
     "minicpm",
     "dense",
@@ -1374,6 +1375,8 @@ pub const CASES: &[&str] = &[
     "step5-released",
     "step5-sparse",
     "mellum",
+    "dense-generic",
+    "mellum-generic",
     "lfm3",
     "lfm3-vl",
     "muse-glimmer",
@@ -1401,6 +1404,7 @@ pub const CASES: &[&str] = &[
     "muse",
     "kimi",
     "kimi-dsa",
+    "kimi-k31",
     "glm",
     "glm-dsa",
     "glm-dsa-f8",

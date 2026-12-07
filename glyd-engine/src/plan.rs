@@ -68,6 +68,17 @@ pub struct Machine {
     pub cores: usize,
     /// The CPU architecture (`std::env::consts::ARCH`'s words: x86_64, aarch64).
     pub arch: String,
+    /// Whether its GPUs reach each other directly (peer access: each writes the others' memory over NVLink or PCIe). This computer's is the driver's word for
+    /// every pair; a preset's or a described machine's its own (`"peer"` in its JSON), else its class's (`peer_by_class`): GeForce cards are taken to have none,
+    /// as many of their drivers give none. Without it the planner cuts a model's layers into stages, which hand their rows over through the computer's memory,
+    /// and never puts every layer across the GPUs.
+    pub peer: bool,
+}
+
+/// Whether GPUs of these compute capabilities reach each other directly where nothing says so: the datacenter ones (A100, H100, B200: 8.0, 9.0, 10.0) do over
+/// NVLink; the planner takes every other (GeForce, workstation and L-series cards) to have no peer access.
+pub fn peer_by_class(devices: &[Device]) -> bool {
+    devices.iter().all(|d| d.cc.1 == 0 && (8..=10).contains(&d.cc.0))
 }
 
 /// Memory bandwidth (GB/s) of the GPUs the planner knows, by the words their names hold (most specific first).
@@ -296,7 +307,8 @@ impl Machine {
         };
         let arch = if name == "dgx-spark" { "aarch64" } else { "x86_64" }.into();
         let ram_free = (ram_gib * GIB) as u64;
-        Some(Machine { name: name.into(), devices, ram_free, ram_total: total_of_free(ram_free), ram_bandwidth: ram_bw, cores, arch })
+        let peer = peer_by_class(&devices);
+        Some(Machine { name: name.into(), devices, ram_free, ram_total: total_of_free(ram_free), ram_bandwidth: ram_bw, cores, arch, peer })
     }
 
     pub const PRESETS: [&'static str; 13] = [
@@ -315,8 +327,9 @@ impl Machine {
         "strix-halo-128g",
     ];
 
-    /// A machine described in JSON: {"name", "ram_free_gib", "ram_bandwidth", "cores", "gpus": [{"name", "vendor", "cc": [8, 9], "total_gib", "free_gib", "bandwidth", "driver", "unified",
-    /// "cublas"}]} ("cublas": whether it has NVIDIA's cuBLAS, false where it does not say).
+    /// A machine described in JSON: {"name", "ram_free_gib", "ram_bandwidth", "cores", "peer", "gpus": [{"name", "vendor", "cc": [8, 9], "total_gib", "free_gib", "bandwidth", "driver",
+    /// "unified", "cublas"}]} ("cublas": whether it has NVIDIA's cuBLAS, false where it does not say; "peer": whether its GPUs reach each other directly, its
+    /// GPUs' class's word where it does not say, `peer_by_class`).
     pub fn from_json(text: &str) -> Result<Machine, String> {
         let v = json::parse(text)?;
         let gpus = v.get("gpus").and_then(Value::as_array).ok_or("no \"gpus\" array")?;
@@ -348,6 +361,7 @@ impl Machine {
         }
         Ok(Machine {
             name: v.get("name").and_then(Value::as_str).unwrap_or("machine").into(),
+            peer: v.get("peer").and_then(Value::as_bool).unwrap_or_else(|| peer_by_class(&devices)),
             devices,
             ram_free: (num(&v, "ram_free_gib").unwrap_or(16.0) * GIB) as u64,
             // ("ram_total_gib": the memory in all; where it is not said, what a described machine's free memory is seven eighths of)
@@ -363,7 +377,7 @@ impl Machine {
     pub fn json(&self) -> serde_json::Value {
         let gib = |b: u64| b as f64 / GIB;
         let mut v = serde_json::json!({
-            "name": self.name, "ram_free_gib": gib(self.ram_free), "ram_bandwidth": self.ram_bandwidth, "cores": self.cores, "arch": self.arch,
+            "name": self.name, "ram_free_gib": gib(self.ram_free), "ram_bandwidth": self.ram_bandwidth, "cores": self.cores, "arch": self.arch, "peer": self.peer,
             "gpus": self.devices.iter().map(|d| serde_json::json!({
                 "name": d.name,
                 "vendor": match d.vendor { Vendor::Nvidia => "nvidia", Vendor::Amd => "amd", Vendor::Apple => "apple" },
@@ -388,7 +402,7 @@ impl Machine {
         let vendor = if cfg!(glyd_hip) { Vendor::Amd } else { Vendor::Nvidia };
         let root = crate::store::cache_root();
         let mut ram_bandwidth = None;
-        let devices = crate::dev::Dev::probe_all()
+        let devices: Vec<Device> = crate::dev::Dev::probe_all()
             .map(|gs| {
                 gs.into_iter()
                     .map(|g| {
@@ -413,8 +427,11 @@ impl Machine {
             })
             .unwrap_or_default();
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // (the driver's word for every pair of its GPUs: one GPU, or none, reaches all the others it has)
+        let ordinals: Vec<i32> = (0..devices.len() as i32).collect();
         Machine {
             name: "this computer".into(),
+            peer: ordinals.len() < 2 || crate::dynamic::tp::reach(&ordinals),
             devices,
             ram_free: crate::offload::host_memory().unwrap_or(8 << 30),
             ram_total: crate::offload::host_total().unwrap_or(8 << 30),
@@ -2092,6 +2109,21 @@ pub struct Spread {
     /// The tables read by rows its description holds on the host (src/dynamic/tables.rs: the embedding's, the n-gram tables'): the checkpoint's files mapped,
     /// the rows a pass reads in the page cache; no GPU holds them.
     pub tables: u64,
+    /// Each of `devices`' bytes of the plan: its stage's weights, its share of the sequences' keys, values and states and its places of the experts (where
+    /// `across`, each GPU's share: an estimate); empty where the plan does not count them a GPU. What `fit` prints a GPU (`placement_text`).
+    pub stage_bytes: Vec<u64>,
+}
+
+/// Each stage's bytes on its GPU: its layers' (`per`: each layer's, with its share of the sequences' bytes), the rest (`base`: the embedding, the head) half
+/// with the first stage and half with the last, as `sizing::plan_cuts` counts them; a stage of the layers between the cuts, `stages` of them (one: all).
+pub fn stage_bytes_of(per: &[u64], base: u64, cuts: &[usize], stages: usize) -> Vec<u64> {
+    let bounds: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain(std::iter::once(per.len())).collect();
+    (0..stages)
+        .map(|k| {
+            let (a, b) = (bounds.get(k).copied().unwrap_or(per.len()), bounds.get(k + 1).copied().unwrap_or(per.len()));
+            per[a.min(b)..b].iter().sum::<u64>() + if k == 0 { base / 2 } else { 0 } + if k + 1 == stages { base - base / 2 } else { 0 }
+        })
+        .collect()
 }
 
 impl Spread {
@@ -3227,14 +3259,14 @@ pub fn fit_cmd(a: &crate::args::Args) -> i32 {
 }
 
 /// What the loaders' sizing is given of a machine: its main GPU's number, that GPU as a target, the GPUs the dynamic route uses (Ampere or newer) and whether they reach
-/// each other directly (the driver's word for this computer, else a datacenter machine's NVLink).
+/// each other directly (the driver's word for this computer's GPUs asked, else the machine's own: `Machine::peer`).
 #[allow(clippy::type_complexity)]
 pub(crate) fn sizing_inputs(machine: &Machine, probed: bool) -> Option<(usize, Target, Vec<Target>, Box<dyn Fn(&[i32]) -> bool>)> {
     let main = (0..machine.devices.len()).min_by_key(|&i| (std::cmp::Reverse(machine.devices[i].free), i))?;
     let target = Target::of(&machine.devices[main], main as i32, Some(machine.ram_free));
     let devs: Vec<Target> =
         machine.devices.iter().enumerate().filter(|(_, d)| d.cc.0 >= 8).map(|(i, d)| Target::of(d, i as i32, Some(machine.ram_free))).collect();
-    let linked = machine.devices.iter().all(|d| d.cc.1 == 0 && (8..=10).contains(&d.cc.0));
+    let linked = machine.peer;
     Some((main, target, devs, Box::new(move |g: &[i32]| if probed { crate::dynamic::tp::reach(g) } else { linked })))
 }
 
@@ -3369,6 +3401,8 @@ pub struct Planned {
     pub packed: Option<&'static str>,
     /// The computer's memory the plans keep for the system (`margin_of` the machine's memory in all, or `--host-margin`).
     pub margin: u64,
+    /// The model was recognised from its files, no builder taking its type (`runtime::generic`): no level of it is called lossless.
+    pub recognised: bool,
 }
 
 // ---- a release given by its files ------------------------------------------------------------------------------------------------------------------------------------------
@@ -3472,8 +3506,10 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let margin_for = MarginFor::machine(&machine, a)?;
     let margin = host_margin();
     let name = crate::cli::short_name(model);
-    // (config.json parsed once, every plan below sized from that one parse)
-    let config = crate::support::parsed(&crate::cli::config_text(model)?, &name)?;
+    // (config.json parsed once, every plan below sized from that one parse; with its files' tensors where no builder takes it, `runtime::generic`)
+    let text = crate::cli::config_text(model)?;
+    let config = crate::support::parsed(&text, &name)?;
+    let config = crate::cli::with_files_found(&text, std::sync::Arc::new(config), model).as_ref().clone();
     // the family as run treats it: a level it does not run at is refused in run's words
     let fam = match level {
         Some(l) => crate::support::check_in(&config, model, &name, l)?,
@@ -3498,6 +3534,10 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let positions = crate::tune!("GLYD_FIT_POSITIONS").and_then(|v| v.parse().ok()).unwrap_or(0);
     let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions };
     let mut p = plan(&sh, &machine, ask);
+    // (a model no builder takes, recognised from its files: said first among the notes)
+    if config.recognised() {
+        p.notes.insert(0, format!("{name}: {}", crate::runtime::generic::LABEL));
+    }
     if let Some(most) = whole {
         // (why not further: its readers norm its indexer's keys at two epsilons past there)
         p.notes.push(format!(
@@ -3568,7 +3608,21 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         p.notes.insert(0, format!("{model} {PACK_NOTE} {l} level: this is the plan of that level alone, the one `glyd run {model}` loads"));
     }
     drop(margin_for);
-    Ok(Planned { model: model.to_string(), name, family: fam, shape: sh, machine, plan: p, refusal, ladder, positions: ask.positions(), packed, margin })
+    let recognised = config.recognised();
+    Ok(Planned {
+        model: model.to_string(),
+        name,
+        family: fam,
+        shape: sh,
+        machine,
+        plan: p,
+        refusal,
+        ladder,
+        positions: ask.positions(),
+        packed,
+        margin,
+        recognised,
+    })
 }
 
 /// The levels of `p` that `model` has run at on the GPU `gpu`, by the replies kept in `root`: each one's speed and band are what those replies reached,
@@ -3629,6 +3683,134 @@ pub fn host_text(p: &Plan, m: &Machine, margin: u64) -> String {
     )
 }
 
+/// What one GPU of a machine holds of a plan (`placement_of`): nothing, the whole model, a slice of every layer (every layer across the GPUs), or stages of
+/// layers (each `[first, end)`), with the embedding where it holds the first stage and the head where it holds the last; and its bytes of the plan (its
+/// weights and its share of the sequences' bytes) where the plan counts them a GPU.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuPart {
+    pub gpu: usize,
+    pub holds: Holds,
+    pub bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Holds {
+    Nothing,
+    Whole,
+    /// A slice of the rows of every large matrix: one of `n`.
+    Slice {
+        n: usize,
+    },
+    /// Stages: each one's layers `[first, end)`, whether it holds the embedding (the first stage) and the head (the last).
+    Stages {
+        layers: Vec<(usize, usize)>,
+        embedding: bool,
+        head: bool,
+    },
+}
+
+/// Where the plan `lp` puts the model on the GPUs of `m` (#194: one placement over the GPUs and the computer's memory), each GPU's part in the machine's order:
+/// a spread's stages or slices (`Spread`), else the whole model on the GPU the planner sized it for (`sized_for`), the others nothing. A machine's GPU is its
+/// index, as a plan's devices name them.
+pub fn placement_of(lp: &LoadPlan, sized_for: Option<&Placement>, m: &Machine, nl: usize) -> Vec<GpuPart> {
+    let n = m.devices.len();
+    let mut parts: Vec<GpuPart> = (0..n).map(|gpu| GpuPart { gpu, holds: Holds::Nothing, bytes: None }).collect();
+    let Some(sp) = &lp.spread else {
+        if let Some(p) = parts.get_mut(lp.first_gpu(sized_for) as usize) {
+            (p.holds, p.bytes) = (Holds::Whole, Some(lp.weights_on_gpu() + lp.kv));
+        }
+        return parts;
+    };
+    // (stage k's layers: from its cut to the next, the last to the model's `nl`)
+    let layers_of = |k: usize| -> (usize, usize) { (if k == 0 { 0 } else { sp.cuts[k - 1] }, sp.cuts.get(k).copied().unwrap_or(nl)) };
+    for (k, &d) in sp.devices.iter().enumerate() {
+        let Some(p) = parts.get_mut(d as usize) else { continue };
+        let bytes = sp.stage_bytes.get(k).copied();
+        p.bytes = match (p.bytes, bytes) {
+            (Some(a), Some(b)) => Some(a + b),
+            (_, b) => b,
+        };
+        let last = k + 1 == sp.devices.len();
+        p.holds = match std::mem::replace(&mut p.holds, Holds::Nothing) {
+            _ if sp.across => Holds::Slice { n: sp.devices.len() },
+            _ if sp.devices.len() == 1 => Holds::Whole,
+            // (a GPU named for two stages holds both)
+            Holds::Stages { mut layers, embedding, head } => {
+                layers.push(layers_of(k));
+                Holds::Stages { layers, embedding: embedding || k == 0, head: head || last }
+            }
+            _ => Holds::Stages { layers: vec![layers_of(k)], embedding: k == 0, head: last },
+        };
+    }
+    parts
+}
+
+/// `fit`'s lines for where the chosen plan puts the model on a machine of several GPUs (`placement_of`): each GPU's part and bytes, how its stages or slices
+/// meet (over the GPUs' direct links, or through the computer's memory), and what the computer's memory holds of the model. Empty on a machine of one GPU (the
+/// plan's own line says it) or where no plan of the loader's was chosen.
+pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
+    let Some((c, lp)) = c.and_then(|c| c.load.as_ref().map(|l| (c, l))).filter(|_| m.devices.len() > 1) else { return String::new() };
+    let parts = placement_of(lp, c.placement.as_ref(), m, nl);
+    let used = parts.iter().filter(|p| p.holds != Holds::Nothing).count();
+    let mut s = format!(
+        "Placement on {used} of the {} GPUs ({}):\n",
+        m.devices.len(),
+        if m.peer { "they reach each other directly" } else { "they do not reach each other directly" }
+    );
+    for p in &parts {
+        let d = &m.devices[p.gpu];
+        let what = match &p.holds {
+            Holds::Nothing => "nothing".to_string(),
+            Holds::Whole => "the whole model".to_string(),
+            Holds::Slice { n } => format!("a slice of every layer (1/{n} of the rows of each large matrix, the rest whole)"),
+            Holds::Stages { layers, embedding, head } => {
+                let ls: Vec<String> = layers.iter().map(|&(a, b)| format!("{a}-{}", b.max(a + 1) - 1)).collect();
+                format!("layers {}{}{}", ls.join(" and "), if *embedding { ", the embedding" } else { "" }, if *head { ", the head" } else { "" })
+            }
+        };
+        let bytes = p.bytes.map_or(String::new(), |b| format!(": {} of weights and cache", gb(b)));
+        s += &format!("  GPU {} ({}, {} free): {what}{bytes}\n", p.gpu, d.name, gb(d.free));
+    }
+    if let Some(sp) = lp.spread.as_ref().filter(|sp| sp.devices.len() > 1) {
+        s += &if sp.across {
+            format!("  each product's slices gathered on every GPU {}\n", if m.peer { "over their direct links" } else { "through the computer's memory" })
+        } else {
+            "  a stage hands its rows to the next through the computer's memory, one stage at work at a time\n".to_string()
+        };
+    }
+    let (dense, tables) = lp.spread.as_ref().map_or((0, 0), |sp| (sp.dense_bytes, sp.tables));
+    let ram: Vec<String> = [(lp.ram_bytes(), "experts"), (dense, "the last layers' dense matrices"), (tables, "tables read by rows")]
+        .into_iter()
+        .filter(|(b, _)| *b > 0)
+        .map(|(b, w)| format!("{} of {w}", gb(b)))
+        .collect();
+    if !ram.is_empty() {
+        s += &format!("  the computer's memory: {}\n", ram.join(", "));
+    }
+    s
+}
+
+/// `placement_text` as `fit --json` has it: each GPU's part (`devices`), and whether the GPUs reach each other directly; None where the text is empty.
+pub fn placement_json(c: Option<&Candidate>, m: &Machine, nl: usize) -> Option<serde_json::Value> {
+    let (c, lp) = c.and_then(|c| c.load.as_ref().map(|l| (c, l))).filter(|_| m.devices.len() > 1)?;
+    let parts: Vec<serde_json::Value> = placement_of(lp, c.placement.as_ref(), m, nl)
+        .into_iter()
+        .map(|p| {
+            let (holds, layers, embedding, head) = match p.holds {
+                Holds::Nothing => ("nothing", Vec::new(), false, false),
+                Holds::Whole => ("whole", Vec::new(), true, true),
+                Holds::Slice { .. } => ("slice", Vec::new(), true, true),
+                Holds::Stages { layers, embedding, head } => ("stages", layers, embedding, head),
+            };
+            serde_json::json!({
+                "gpu": p.gpu, "name": m.devices[p.gpu].name, "free_bytes": m.devices[p.gpu].free, "holds": holds,
+                "layers": layers.iter().map(|&(a, b)| serde_json::json!([a, b])).collect::<Vec<_>>(), "embedding": embedding, "head": head, "bytes": p.bytes,
+            })
+        })
+        .collect();
+    Some(serde_json::json!({"peer": m.peer, "devices": parts}))
+}
+
 /// What `fit` says of a plan: its JSON (`--json`), its text, and the refusal `run` would give, which `fit` says after either (and exits 3 by).
 pub struct FitReport {
     pub json: serde_json::Value,
@@ -3656,7 +3838,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     let (model, p) = (f.model.as_str(), &f.plan);
     // each level's quality against the lossless level, as its card says (R14: src/quality.rs)
     let shown: Vec<&str> = p.options.iter().map(|o| o.level).collect();
-    let (quality_text, quality_json) = crate::quality::fit_block(model, &shown);
+    let (quality_text, quality_json) = crate::quality::fit_block_of(model, &shown, f.recognised);
     // (what the load leaves in the computer's memory by the load mode, #577: locked, pinned, in the page cache)
     let load = p.chosen.as_ref().and_then(|c| c.load.as_ref()).map(|lp| lp.host_load(crate::load_mode::choose(mode, lp.host_tier())));
     // (and where `--kv-host-memory` asks for the host tier of KV pages, #569: what `serve` gives it after the plan's weights there, and the memory then held in all)
@@ -3681,7 +3863,12 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     if let Some((asked, (tier, all))) = kv_host {
         v["kv_host"] = serde_json::json!({"asked_bytes": asked, "bytes": tier, "host_bytes": all, "ram_free_bytes": f.machine.ram_free});
     }
+    // (#194: each GPU's part of the plan, on a machine of several)
+    if let Some(pl) = placement_json(p.chosen.as_ref(), &f.machine, f.shape.layers) {
+        v["placement_gpus"] = pl;
+    }
     let mut s = text(model, &f.shape, &f.machine, p);
+    s += &placement_text(p.chosen.as_ref(), &f.machine, f.shape.layers);
     s += &host_text(p, &f.machine, f.margin);
     if let Some(l) = &load {
         s += &format!("Load mode {}: {}.\n", mode.name(), l.text());
@@ -5613,6 +5800,7 @@ pub mod sizing {
             dense: k,
             dense_bytes: all,
             tables: 0,
+            stage_bytes: vec![on_gpu(k) + p.kv],
         });
         Ok(p)
     }
@@ -5782,6 +5970,23 @@ pub mod sizing {
             }
             None => (lv.weights, None, Vec::new(), 0, 0),
         };
+        // (each stage's bytes: its layers' at the level with their share of the sequence, the rest half with the first and half with the last; where the
+        // experts are in the computer's memory, its layers' weights besides them and its places of them)
+        let stage_bytes = match &cached {
+            Some((src, k)) => {
+                let dense: Vec<u64> = src.dense.iter().zip(kv).map(|(d, s)| d + s).collect();
+                let mut b = crate::plan::stage_bytes_of(&dense, src.base, &cuts, devices.len());
+                let bounds: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain(std::iter::once(dense.len())).collect();
+                for (s, w) in bounds.windows(2).enumerate().take(b.len()) {
+                    b[s] += src.places_bytes(w[0]..w[1], k.places.get(s).copied().unwrap_or(0));
+                }
+                b
+            }
+            None => {
+                let per: Vec<u64> = cut.whole.iter().zip(kv).map(|(w, s)| w + s).collect();
+                crate::plan::stage_bytes_of(&per, lv.weights.saturating_sub(cut.whole.iter().sum()), &cuts, devices.len())
+            }
+        };
         LoadPlan {
             kind: lv.kind,
             family: lv.row.name,
@@ -5815,6 +6020,7 @@ pub mod sizing {
                 dense: 0,
                 dense_bytes: 0,
                 tables: 0,
+                stage_bytes,
             }),
         }
     }
@@ -6684,6 +6890,7 @@ pub mod sizing {
                 dense: 0,
                 dense_bytes: 0,
                 tables,
+                stage_bytes: Vec::new(),
             }),
         })
     }
@@ -7055,8 +7262,10 @@ pub mod sizing {
         }
         let ((per, base), cut, coded, mut twelve) = fitted;
         let chosen = a.flag("split").is_some() || a.flag("devices").is_some();
-        // (every layer across the GPUs, src/dynamic/tp.rs: by default on datacenter GPUs that reach each other directly, where no split is asked for; a
-        // development build's GLYD_TP=1 or 0 says so itself, GLYD_TP_GPUS which GPUs)
+        // (one GPU where one holds the model: more only where it does not, #194)
+        let on_one = matches!(&cut, Some((c, d)) if c.is_empty() && d.len() == 1);
+        // (every layer across the GPUs, src/dynamic/tp.rs: by default on datacenter GPUs that reach each other directly, where no split is asked for and no
+        // one GPU holds the model; a development build's GLYD_TP=1 or 0 says so itself, GLYD_TP_GPUS which GPUs)
         let tp_room: Vec<(i32, u64)> = match crate::tune!("GLYD_TP_GPUS") {
             Some(v) => room.iter().copied().filter(|r| v.split(',').any(|x| x.trim().parse::<i32>().ok() == Some(r.0))).collect(),
             None => room.clone(),
@@ -7068,7 +7277,7 @@ pub mod sizing {
             && match crate::tune!("GLYD_TP").as_deref() {
                 Some("1") => true,
                 Some(_) => false,
-                None => route.across == Across::Default && hbm && reach(&tp_devs),
+                None => route.across == Across::Default && hbm && reach(&tp_devs) && !on_one,
             };
         // the expert cache where the GPUs do not hold the model whole, its experts read by one rule whatever their source (`expert_cache`): a hummingbird directory's
         // for any family, its layers cut over the GPUs, never every layer across them; a release's as released (src/tiering.rs, `ExpertCache::Release`: FP4 experts,
@@ -7310,6 +7519,26 @@ pub mod sizing {
             if across { &[] } else { &cuts },
             host_bytes,
         );
+        // (each GPU's bytes: across, its share of the weights and its sequence's bytes whole; one GPU, all of them; stages, each its layers' (with their
+        // places of the experts, where the expert cache holds them) and its share of the sequence, as the cut counted them)
+        let stage_bytes = if across {
+            vec![total / devices.len().max(1) as u64 + one_seq; devices.len()]
+        } else if devices.len() == 1 {
+            vec![total + held]
+        } else {
+            match (&cache, &source) {
+                (Some(k), Some(src)) => {
+                    let dense: Vec<u64> = src.dense.iter().zip(&kv_layers).map(|(d, s)| d + s).collect();
+                    let mut b = crate::plan::stage_bytes_of(&dense, src.base, &k.cuts, k.devices.len());
+                    let bounds: Vec<usize> = std::iter::once(0).chain(k.cuts.iter().copied()).chain(std::iter::once(nl)).collect();
+                    for (s, w) in bounds.windows(2).enumerate().take(b.len()) {
+                        b[s] += src.places_bytes(w[0]..w[1], k.places.get(s).copied().unwrap_or(0));
+                    }
+                    b
+                }
+                _ => crate::plan::stage_bytes_of(&per, base, &cuts, devices.len()),
+            }
+        };
         Ok(LoadPlan {
             kind: Kind::Dynamic,
             family,
@@ -7342,6 +7571,7 @@ pub mod sizing {
                 dense: dense_ram.0,
                 dense_bytes: dense_ram.1,
                 tables,
+                stage_bytes,
             }),
         })
     }
@@ -9938,6 +10168,7 @@ mod tests {
             dense: 2,
             dense_bytes: 4 << 30,
             tables: 6 << 30,
+            stage_bytes: Vec::new(),
         });
         assert_eq!(p.host_tier(), 70 << 30);
         // (#569: where --kv-host-memory asks for the host tier of KV pages, `fit` counts it after these 70 GiB: 8 GiB of 128 free, the 70 and the tier held in all;
@@ -10462,8 +10693,16 @@ mod tests {
         assert!(chosen(&p).level == "penguin" && matches!(chosen(&p).placement, Some(Placement::Gpu(_) | Placement::Split(_))));
         // the context is the most that fits, to 32,768 (or what is asked); a machine with no GPU has no plan yet
         assert_eq!(chosen(&plan(&q9, &Machine::preset("rtx4090").unwrap(), Ask::default())).context, TARGET_CTX);
-        let none =
-            Machine { name: "cpu".into(), devices: vec![], ram_free: 64 << 30, ram_total: 64 << 30, ram_bandwidth: 80.0, cores: 16, arch: "x86_64".into() };
+        let none = Machine {
+            name: "cpu".into(),
+            devices: vec![],
+            ram_free: 64 << 30,
+            ram_total: 64 << 30,
+            ram_bandwidth: 80.0,
+            cores: 16,
+            arch: "x86_64".into(),
+            peer: true,
+        };
         assert!(plan(&q9, &none, Ask::default()).chosen.is_none());
     }
 
@@ -13231,6 +13470,7 @@ mod tests {
             dense,
             dense_bytes,
             tables: 0,
+            stage_bytes: Vec::new(),
         };
         let without = go("linnet", base.context, vec![("linnet", Ok(Some(LoadPlan { spread: Some(spread(0, 0)), ..base.clone() })))]);
         assert_eq!(without.steps.iter().map(|s| s.kind).collect::<Vec<_>>(), vec![StepKind::ExpertsInRam]);
@@ -13868,7 +14108,8 @@ mod tests {
     /// layers) and one dense architecture the engine does not run, Qwen3.5 at 0.8B and 9B, Qwen3.8-27B, gemma-4-12B, GLM-5.3-Flash and Qwen3.8-Flash-Next;
     /// and (2026-11-26) the releases larger than one machine, from their recorded headers: GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro and DeepSeek-V4.1-Flash;
     /// and (2026-12-02) two whose releases stack their experts a layer, whose lossy levels are saves of them a pack an expert: granite-swash-3b-a600m and
-    /// Intern-S2-Mobius (its banks), from their recorded headers (Intern-S2-Mobius's table of tensors too, its penguin the dynamic route's).
+    /// Intern-S2-Mobius (its banks), from their recorded headers (Intern-S2-Mobius's table of tensors too, its penguin the dynamic route's); and (2026-12-07)
+    /// DeepSeek-V4's DSpark releases, DeepSeek-V4-Flash-DSpark and DeepSeek-V4-Pro-DSpark, the model with its drafter, from their recorded headers.
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {
@@ -13890,6 +14131,8 @@ mod tests {
             ("DeepSeek-V4.1-Flash-1017", recorded_release("DeepSeek-V4.1-Flash-1017").0),
             ("granite-swash-3b-a600m", recorded_release("granite-swash-3b-a600m").0),
             ("Intern-S2-Mobius", recorded_release("Intern-S2-Mobius").0),
+            ("DeepSeek-V4-Flash-DSpark", recorded_release("DeepSeek-V4-Flash-DSpark").0),
+            ("DeepSeek-V4-Pro-DSpark", recorded_release("DeepSeek-V4-Pro-DSpark").0),
         ];
         let mut got = serde_json::Map::new();
         for (name, text) in &configs {
@@ -13905,13 +14148,16 @@ mod tests {
             if let Some(t) = qwen35_tensors(name) {
                 header_only_checkpoint(&dir, &t);
             }
-            // (the releases larger than any one machine's disk, GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro and DeepSeek-V4.1-Flash: their tensors from their
-            // headers in a planning directory's table of its own (`sizes::GGUF_TENSORS`), no file of their bytes)
+            // (the releases larger than any one machine's disk, GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro, DeepSeek-V4.1-Flash and the DSpark releases: their
+            // tensors from their headers in a planning directory's table of its own (`sizes::GGUF_TENSORS`), no file of their bytes)
             match *name {
                 "GLM-5.3" => glm53_table().write(&dir.join(crate::sizes::GGUF_TENSORS)),
-                "Qwen3.8-2.4T-A95B" | "Kimi-K3.1-Pro" | "DeepSeek-V4.1-Flash-1017" | "Intern-S2-Mobius" => {
-                    recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS))
-                }
+                "Qwen3.8-2.4T-A95B"
+                | "Kimi-K3.1-Pro"
+                | "DeepSeek-V4.1-Flash-1017"
+                | "Intern-S2-Mobius"
+                | "DeepSeek-V4-Flash-DSpark"
+                | "DeepSeek-V4-Pro-DSpark" => recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS)),
                 _ => {}
             }
             let model = dir.to_str().unwrap();
@@ -13919,7 +14165,10 @@ mod tests {
             let variants: Vec<Vec<&str>> = vec![vec![], vec!["--users", "4"], vec!["--context", "8192"], vec!["--context", "131072"]];
             // (a release larger than one machine on the machines that bound it, alone and served to 4: its table of hundreds of thousands of tensors is read at
             // every plan)
-            let big = matches!(*name, "GLM-5.3" | "Qwen3.8-2.4T-A95B" | "Kimi-K3.1-Pro" | "DeepSeek-V4.1-Flash-1017");
+            let big = matches!(
+                *name,
+                "GLM-5.3" | "Qwen3.8-2.4T-A95B" | "Kimi-K3.1-Pro" | "DeepSeek-V4.1-Flash-1017" | "DeepSeek-V4-Flash-DSpark" | "DeepSeek-V4-Pro-DSpark"
+            );
             let variants: Vec<Vec<&str>> = if big { variants.into_iter().take(2).collect() } else { variants };
             for preset in Machine::PRESETS.into_iter().filter(|p| !big || ["rtx4080s", "l4", "h100", "8xh100"].contains(p)) {
                 let nvidia = Machine::preset(preset).unwrap().devices.iter().all(|d| d.vendor == Vendor::Nvidia);
@@ -13983,6 +14232,145 @@ mod tests {
             assert_eq!(got.get(k), Some(w), "{k}");
         }
         assert!(crate::machine::KERNELS12 || planned_here == 0, "{planned_here} cases of drivers this build refuses were not compared");
+    }
+
+    /// #194: one placement over a machine of several GPUs and its memory. Made-up machines (two 16 GB GeForce cards, two of 24 GB, four L4s, all three with no
+    /// peer access as their class has none; eight H100s, the preset; two H100s whose file says they have no peer access) and releases of the dense kinds and of
+    /// experts, from their recorded headers: a model one GPU holds is on one GPU, the others holding nothing; a larger one is cut into stages by the GPUs'
+    /// memory, each stage within its GPU's room, the stages' bytes the plan's; every layer across the GPUs only where they reach each other directly and no one
+    /// GPU holds the model; the experts the GPUs do not hold in the computer's memory. `fit` prints each GPU's part, and its JSON has them.
+    #[test]
+    fn a_machine_of_several_gpus_is_one_placement() {
+        let dir = std::env::temp_dir().join(format!("glyd-plan-placement-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let machine = |name: &str, gpu: &str, cc: [u32; 2], gib: u32, n: usize, ram: u32, peer: Option<bool>| -> String {
+            let gpus: Vec<serde_json::Value> = (0..n).map(|_| serde_json::json!({"name": gpu, "cc": cc, "total_gib": gib})).collect();
+            let mut v = serde_json::json!({"name": name, "ram_free_gib": ram, "ram_bandwidth": 60, "cores": 16, "gpus": gpus});
+            if let Some(p) = peer {
+                v["peer"] = p.into();
+            }
+            let f = dir.join(format!("{name}.json"));
+            std::fs::write(&f, v.to_string()).unwrap();
+            f.to_str().unwrap().to_string()
+        };
+        let geforce16 = machine("2x4080s", "NVIDIA GeForce RTX 4080 SUPER", [8, 9], 16, 2, 192, None);
+        let geforce24 = machine("2x4090", "NVIDIA GeForce RTX 4090", [8, 9], 24, 2, 120, None);
+        let l4 = machine("4xl4", "NVIDIA L4", [8, 9], 24, 4, 180, None);
+        let h100_apart = machine("2xh100-apart", "NVIDIA H100 80GB HBM3", [9, 0], 80, 2, 400, Some(false));
+        // (the class's word where a file does not say, the file's where it does; a machine read back as it is written; the presets by their class)
+        for f in [&geforce16, &geforce24, &l4, &h100_apart] {
+            let m = Machine::from_json(&std::fs::read_to_string(f).unwrap()).unwrap();
+            assert!(!m.peer && !Machine::from_json(&m.json().to_string()).unwrap().peer, "{f}");
+        }
+        assert!(Machine::preset("8xh100").unwrap().peer && !Machine::preset("2x3090").unwrap().peer);
+        // (the releases: the Qwen3.5 layout's dense 9B and 27B by their tensors, GLM-5.3-Flash's experts by theirs, DeepSeek-V4-Flash's and Kimi-K3.1-Pro's
+        // experts by their recorded headers)
+        let q35 = json::parse(&fixture("qwen35_configs.json")).unwrap();
+        let model = |name: &str| -> String {
+            let text = match name {
+                "Qwen3.5-9B" | "Qwen3.8-27B" => json::to_compact(q35.get(&format!("Qwen/{name}")).unwrap()),
+                "GLM-5.3-Flash" => fixture("glm5_next_config.json"),
+                _ => recorded_release(name).0,
+            };
+            let d = model_dir("placement", name, &text);
+            match name {
+                "Qwen3.5-9B" | "Qwen3.8-27B" => header_only_checkpoint(&d, &qwen35_tensors(name).unwrap()),
+                "GLM-5.3-Flash" => header_only_checkpoint(&d, &released_tensors(name).unwrap()),
+                _ => recorded_release(name).1.write(&d.join(crate::sizes::GGUF_TENSORS)),
+            }
+            d.to_str().unwrap().to_string()
+        };
+        let plan = |model: &str, machine: &str| -> (LoadPlan, Vec<GpuPart>, String, Machine) {
+            let f = planned(&args(&["fit", &format!("{model}:penguin"), "--machine", machine])).unwrap();
+            let c = f.plan.chosen.clone().unwrap_or_else(|| panic!("{model} on {machine}: {:?}", f.refusal));
+            let lp = c.load.clone().expect("the loader's plan");
+            let parts = placement_of(&lp, c.placement.as_ref(), &f.machine, f.shape.layers);
+            let text = placement_text(Some(&c), &f.machine, f.shape.layers);
+            println!("{} on {}:\n{}{text}", crate::cli::short_name(model), f.machine.name, lp.text());
+            (lp, parts, text, f.machine)
+        };
+        let whole_on_one = |parts: &[GpuPart]| {
+            parts.iter().filter(|p| p.holds == Holds::Whole).count() == 1 && parts.iter().all(|p| matches!(p.holds, Holds::Whole | Holds::Nothing))
+        };
+        // (each stage within its GPU's room, and the stages' bytes the plan's: its GPUs' weights and the sequence's bytes)
+        let stages_fit = |lp: &LoadPlan, m: &Machine| {
+            let sp = lp.spread.as_ref().unwrap();
+            assert_eq!(sp.stage_bytes.len(), sp.devices.len());
+            for (k, &d) in sp.devices.iter().enumerate() {
+                assert!(sp.stage_bytes[k] <= dynamic_room_of(m.devices[d as usize].free), "stage {k} on GPU {d}: {} bytes", sp.stage_bytes[k]);
+            }
+            assert_eq!(sp.stage_bytes.iter().sum::<u64>(), sp.gpu_bytes + lp.kv);
+        };
+        let q9 = model("Qwen3.5-9B");
+        // (12 GiB of weights at penguin and the engine's work beside them: one 24 GB card holds it, the other nothing; on two 16 GB cards it is cut, both stages
+        // within their room, handed over through the computer's memory, the embedding with the first stage and the head with the last)
+        let (_, parts, text, _) = plan(&q9, &geforce24);
+        assert!(whole_on_one(&parts) && text.contains(": nothing\n") && text.contains("they do not reach each other directly"), "{text}");
+        let (lp, parts, text, m) = plan(&q9, &geforce16);
+        let sp = lp.spread.clone().unwrap();
+        assert!(!sp.across && sp.cuts.len() == 1 && sp.devices == vec![0, 1], "{sp:?}");
+        stages_fit(&lp, &m);
+        assert!(
+            matches!(&parts[0].holds, Holds::Stages { embedding: true, head: false, .. })
+                && matches!(&parts[1].holds, Holds::Stages { embedding: false, head: true, .. })
+        );
+        let cut = sp.cuts[0];
+        assert!(
+            text.contains("  GPU 0 (NVIDIA GeForce RTX 4080 SUPER, ")
+                && text.contains(&format!("layers 0-{}, the embedding: ", cut - 1))
+                && text.contains(&format!(": layers {cut}-"))
+                && text.contains(", the head: ")
+                && text.contains("through the computer's memory"),
+            "{text}"
+        );
+        let q27 = model("Qwen3.8-27B");
+        // (about 54 GB: four L4s cut it into stages by their memory; eight H100s hold it on one)
+        let (lp, parts, _, m) = plan(&q27, &l4);
+        let sp = lp.spread.clone().unwrap();
+        assert!(
+            !sp.across
+                && sp.devices.len() >= 3
+                && sp.devices.windows(2).all(|w| w[0] < w[1])
+                && parts.iter().filter(|p| matches!(p.holds, Holds::Stages { .. })).count() == sp.devices.len(),
+            "{sp:?}"
+        );
+        stages_fit(&lp, &m);
+        let (_, parts, _, _) = plan(&q27, "8xh100");
+        assert!(whole_on_one(&parts) && parts.iter().filter(|p| p.holds == Holds::Nothing).count() == 7);
+        // (GLM-5.3-Flash's experts, about 12 GB: on one 24 GB card)
+        let (_, parts, _, _) = plan(&model("GLM-5.3-Flash"), &geforce24);
+        assert!(whole_on_one(&parts));
+        // (DeepSeek-V4-Flash, no one H100 holds it: every layer across the eight, which reach each other; across two that do not, never across; on two
+        // 16 GB GeForce cards (192 GiB of memory beside them) its experts in the computer's memory)
+        let v4 = model("DeepSeek-V4-Flash-0731");
+        let (lp, parts, text, _) = plan(&v4, "8xh100");
+        assert!(lp.spread.as_ref().unwrap().across && parts.iter().all(|p| p.holds == Holds::Slice { n: 8 }), "{text}");
+        assert!(text.contains("a slice of every layer (1/8 of the rows") && text.contains("over their direct links"), "{text}");
+        let (lp, _, text, _) = plan(&v4, &h100_apart);
+        assert!(!lp.spread.as_ref().unwrap().across, "{text}");
+        let (lp, _, text, _) = plan(&v4, &geforce16);
+        assert!(
+            !lp.spread.as_ref().unwrap().across && lp.ram_bytes() > 0 && text.contains("  the computer's memory: ") && text.contains(" of experts"),
+            "{text}"
+        );
+        // (Kimi-K3.1-Pro on eight H100s: every layer across them, its experts in the computer's memory; `fit` prints the parts once, its JSON each GPU's, with
+        // the computer's memory and the margin kept for the system)
+        let kimi = model("Kimi-K3.1-Pro");
+        let (lp, _, _, _) = plan(&kimi, "8xh100");
+        assert!(lp.spread.as_ref().unwrap().across && lp.ram_bytes() > 0);
+        let r = fit_report(&args(&["fit", &format!("{kimi}:penguin"), "--machine", "8xh100"])).unwrap();
+        assert!(
+            r.text.matches("Placement on 8 of the 8 GPUs (they reach each other directly):\n").count() == 1 && r.text.contains("kept for the system"),
+            "{}",
+            r.text
+        );
+        let gpus = r.json["placement_gpus"]["devices"].as_array().unwrap();
+        assert!(r.json["placement_gpus"]["peer"] == true && gpus.len() == 8 && gpus.iter().all(|g| g["holds"] == "slice" && g["bytes"].as_u64().is_some()));
+        // (and nothing of it on a machine of one GPU)
+        let r = fit_report(&args(&["fit", &format!("{q9}:penguin"), "--machine", "rtx4090"])).unwrap();
+        assert!(!r.text.contains("Placement on") && r.json.get("placement_gpus").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(model_dir("placement", "x", "{}").parent().unwrap());
     }
 
     /// A machine one does not have says itself whether it has cuBLAS, so its plan never turns on the computer that plans it: every preset says it has none (the
@@ -14155,7 +14543,16 @@ mod tests {
         let any = {
             let mut d = gpu("NVIDIA H100 80GB HBM3", Vendor::Nvidia, (9, 0), 80.0, 79.0, 13000);
             (d.total, d.free) = (1 << 52, 1 << 52);
-            Machine { name: "any release".into(), devices: vec![d], ram_free: 1 << 52, ram_total: 0, ram_bandwidth: 300.0, cores: 64, arch: "x86_64".into() }
+            Machine {
+                name: "any release".into(),
+                devices: vec![d],
+                ram_free: 1 << 52,
+                ram_total: 0,
+                ram_bandwidth: 300.0,
+                cores: 64,
+                arch: "x86_64".into(),
+                peer: true,
+            }
         };
         let h100 = Machine::preset("h100").unwrap();
         let mut refused = Vec::new();

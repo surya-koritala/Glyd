@@ -38,7 +38,7 @@ GLYD_ENGINE=target/release/glyd-engine GGUF_DIR=~/gguf bash scripts/consumer_ben
 H100, the engine's decode is measured at 1, 8, 32 and 64 at once and its share of the ceiling kept, and held to the previous check:
 
 ```bash
-glyd-engine bench google/gemma-4-12B-it:wren --suite occupancy --users 64 --runs 3 --no-draft --out h100-$(date +%F).json
+glyd-engine bench ibm-granite/granite-4.2-3b:wren --suite occupancy --users 64 --runs 3 --no-draft --out h100-$(date +%F).json
 glyd-engine bench --compare benchmarks/consumer/occupancy/LAST.json h100-$(date +%F).json --history benchmarks/consumer/occupancy
 ```
 

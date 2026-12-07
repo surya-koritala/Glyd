@@ -579,6 +579,12 @@ pub fn measured(model: &str, level: &str) -> Option<(String, Value)> {
 /// `fit`'s lines of quality, one a level, and the same as JSON: the lossless level is the release's weights; a lossy one shows its card's figures, its earlier
 /// figures, or that none were measured.
 pub fn fit_block(model: &str, levels_shown: &[&str]) -> (String, Value) {
+    fit_block_of(model, levels_shown, false)
+}
+
+/// `fit_block`, of a model recognised from its files where `recognised` (`runtime::generic`): its lossless level is the release's weights, and is not called
+/// lossless (what is computed with them has not been checked against a reference).
+pub fn fit_block_of(model: &str, levels_shown: &[&str], recognised: bool) -> (String, Value) {
     let mut s = String::from("Quality against the lossless level (src/quality.rs; docs/quality.md):\n");
     let mut j = serde_json::Map::new();
     // (a directory made of a quantized GGUF file or a quantized checkpoint, `quantized::lossy_source`: its lossless level keeps the file's quantized
@@ -592,6 +598,11 @@ pub fn fit_block(model: &str, levels_shown: &[&str]) -> (String, Value) {
             );
             let key = if *kind == "GGUF file" { "gguf_quantized" } else { "checkpoint_quantized" };
             j.insert(l.into(), json!({"lossless": false, key: q}));
+            continue;
+        }
+        if recognised && levels::by_name(l).is_some_and(|x| x.lossless) {
+            s += &format!("  {l:<12} every weight is the release's; recognised from its files, not checked against a reference\n");
+            j.insert(l.into(), json!({"lossless": false, "recognised_from_files": true}));
             continue;
         }
         if levels::by_name(l).is_some_and(|x| x.lossless) {
