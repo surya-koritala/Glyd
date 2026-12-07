@@ -36,7 +36,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: new-releases
-      - name: Build the engine's development commands (no GPU kernels: intake reads files alone)
+      - name: "Build the engine's development commands (no GPU kernels: intake reads files alone)"
         run: cargo build --locked -p glyd-engine --bin glyd-engine
       - name: Take in what was released
         env:
@@ -44,7 +44,7 @@ jobs:
         run: |
           bash scripts/new_releases.sh target/debug/glyd-engine "$DAYS" "$RUNNER_TEMP/releases.md"
           cat "$RUNNER_TEMP/releases.md" >> "$GITHUB_STEP_SUMMARY"
-      - name: The issue "New releases: what loads", written anew
+      - name: 'The issue "New releases: what loads", written anew'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
