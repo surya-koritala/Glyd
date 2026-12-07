@@ -12,6 +12,7 @@ pub mod cuda;
 pub mod describe;
 #[cfg(test)]
 pub(crate) mod describe_tests;
+pub mod generic;
 pub mod kinds;
 #[cfg(all(target_os = "macos", feature = "mlx"))]
 pub mod mlx;

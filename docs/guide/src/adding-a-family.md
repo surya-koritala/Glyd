@@ -50,6 +50,35 @@ the builder's work; a level refused is the work of the part its words name.
 A model that describes but that no row runs says so: a family a description is the whole of joins by its model type in
 `runtime::describe::LAYERS` (the "described layers" row, loaded by the dense loader).
 
+## When no builder is needed: a model recognised from its files
+
+A model type no builder takes is read from its files before it is refused (`glyd-engine/src/runtime/generic.rs`): its `config.json` and its
+safetensors' headers, by structure, never by the type's name. The class it takes is the large regular one: a pre-norm decoder (a norm before
+each part, or before and after it), every norm an RMS norm with a weight; an attention of `q_proj`, `k_proj`, `v_proj` and `o_proj` (their biases,
+queries and keys normed a head, a sink a head where the checkpoint has them), heads and widths held to the products' rows, the rotary from
+`rope_parameters` (one, or one a layer type) or `rope_theta` and `rope_scaling`, windows from `layer_types` and `sliding_window`; a gated MLP, an
+MLP of no gate, or a router with experts (a tensor an expert's matrix, or the layer's experts stacked) and a shared expert with its gate.
+
+Every tensor must be accounted for by a kind the engine has, every config key must be one the reading understands, and every option must be
+settled by the config and the shapes. Otherwise the model is refused, with everything that kept it from being recognised in one list: the keys
+not understood (a family's own multipliers, a looped depth, a soft-cap), the options not settled (an activation not named, the rotary's base, a
+router's renormalization, which layers are windowed), the numbers a shape disagrees with, and each group of tensors no kind accounts for
+(`unrecognised: model.layers.N.foo.weight [64, 128] x40`). What no file can say and every reader of the class takes alike is taken, and
+`intake` lists it: the rotary's pairs (i, i + d/2), the RMS norm times its weight (not one plus it), scores scaled by 1 / sqrt(head width), no
+factor on the embedding, the residuals or the logits.
+
+`intake` says which it is on its `Verdict:` line: `recognised by its own builder`, `recognised generically`, or `refused`. A model recognised from
+its files runs in the row of the described layers, and says so wherever it runs (`glyd fit`'s notes, `glyd run` and `glyd serve`, and
+`/v1/glyd/info`'s `model.recognised_from_files` and `model.note`): recognised from its files; this family has no entry in Glyd and has not been
+checked against a reference. No more than the release's weights is claimed of it, and it gets no row in the README: a family has a row when a
+builder of its own, held to its reference, runs it.
+
+The test `the_generic_reading_against_every_written_builder` (in that file) runs the reading on every fixture the tests hold, with the type's
+names taken out of its config, and compares its description with the written builder's, part by part: each fixture's outcome (equal, the part
+that differs and why, or the first reason it is refused) is in a table there. Two cases of the logits checks, `dense-generic` and
+`mellum-generic`, are written builders' cases with their type names taken out: the GPU job's kindcheck holds them to the CPU reference, and
+their CPU reference is their builders' cases' to the bit.
+
 ## 2. The builder, plain kinds first
 
 The builders are in `glyd-engine/src/runtime/describe.rs`; `describe_config_in` chooses one by the model type (a wrapper's first, then its
