@@ -1,0 +1,35 @@
+load         metric                     base  candidate    change      band  
+short x1     decode_tps_per_user     244.605    197.230    -19.4%      1.2%  REGRESSION
+short x1     agg_tps                 244.605    197.230    -19.4%      1.2%  REGRESSION
+short x1     prefill_tps            3828.302   3194.355    -16.6%     12.6%  REGRESSION
+short x1     ttft_s                    0.009      0.011    -19.9%      8.1%  REGRESSION
+short x8     decode_tps_per_user     221.669    178.140    -19.6%      1.2%  REGRESSION
+short x8     agg_tps                1714.384   1394.288    -18.7%      1.7%  REGRESSION
+short x8     prefill_tps            7455.620   5442.812    -27.0%     19.4%  REGRESSION
+short x8     ttft_s                    0.036      0.040    -11.5%     24.6%  
+1k x1        decode_tps_per_user     231.795    186.773    -19.4%      0.5%  REGRESSION
+1k x1        agg_tps                 231.795    186.773    -19.4%      0.5%  REGRESSION
+1k x1        prefill_tps           11235.350   9013.788    -19.8%      2.8%  REGRESSION
+1k x1        ttft_s                    0.089      0.111    -24.5%      2.8%  REGRESSION
+4k x1        decode_tps_per_user     208.172    168.209    -19.2%      1.3%  REGRESSION
+4k x1        agg_tps                 208.172    168.209    -19.2%      1.3%  REGRESSION
+4k x1        prefill_tps           11224.992   9008.827    -19.7%      1.7%  REGRESSION
+4k x1        ttft_s                    0.359      0.445    -23.9%      1.1%  REGRESSION
+0 earlier results of this GPU and model in the history
+
+REGRESSION:
+  short x1: decode_tps_per_user 197.2298 against 244.6051: 19.4% worse, the band is 1.2% (the runs' spread)
+  short x1: agg_tps 197.2298 against 244.6051: 19.4% worse, the band is 1.2% (the runs' spread)
+  short x1: prefill_tps 3194.3552 against 3828.3023: 16.6% worse, the band is 12.6% (the runs' spread)
+  short x1: ttft_s 0.0113 against 0.0094: 19.9% worse, the band is 8.1% (the runs' spread)
+  short x8: decode_tps_per_user 178.1400 against 221.6693: 19.6% worse, the band is 1.2% (the runs' spread)
+  short x8: agg_tps 1394.2878 against 1714.3841: 18.7% worse, the band is 1.7% (the runs' spread)
+  short x8: prefill_tps 5442.8124 against 7455.6198: 27.0% worse, the band is 19.4% (the runs' spread)
+  1k x1: decode_tps_per_user 186.7735 against 231.7948: 19.4% worse, the band is 0.5% (the runs' spread)
+  1k x1: agg_tps 186.7735 against 231.7948: 19.4% worse, the band is 0.5% (the runs' spread)
+  1k x1: prefill_tps 9013.7885 against 11235.3500: 19.8% worse, the band is 2.8% (the runs' spread)
+  1k x1: ttft_s 0.1107 against 0.0889: 24.5% worse, the band is 2.8% (the runs' spread)
+  4k x1: decode_tps_per_user 168.2093 against 208.1720: 19.2% worse, the band is 1.3% (the runs' spread)
+  4k x1: agg_tps 168.2093 against 208.1720: 19.2% worse, the band is 1.3% (the runs' spread)
+  4k x1: prefill_tps 9008.8266 against 11224.9917: 19.7% worse, the band is 1.7% (the runs' spread)
+  4k x1: ttft_s 0.4454 against 0.3594: 23.9% worse, the band is 1.1% (the runs' spread)
