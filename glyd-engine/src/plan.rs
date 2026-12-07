@@ -7907,7 +7907,8 @@ mod tests {
     /// text model from its description, a token's keys and values its layers' (bf16, and the 12-bit pages' where they take heads of 128), no state. Granite
     /// 4.2 3B (7.32 GB of bf16: penguin 4.94 GB, wren 2.07) is planned at penguin on every preset GPU, over 13,088 tokens on a laptop's RTX 4060; 8B (17.6
     /// GB) at penguin on the 24 GB cards, an L4 and an H100, over 14,065 tokens on an RTX 4080 SUPER, and at wren on the laptop; 30B (58.6 GB) at penguin
-    /// on an H100, linnet on an RTX 4090 (8,813 tokens), wren on an L4 (18,677), and on no 16 GB card (wren takes about 18.4 GiB). Granite Speech 5.0 2B:
+    /// on an H100, linnet on an RTX 4090 (8,813 tokens), wren on an L4 (18,677), and on a 16 GB card and the laptop at wren with its last layers' matrices in
+    /// the computer's memory (wren whole takes about 18.4 GiB; #636). Granite Speech 5.0 2B:
     /// 5.04 GB of files, 3.67 GB of them its text model (the speech encoder, its projector and the encoder's projection onto the vocabulary held at no
     /// level), penguin over its 16,384 positions on every preset GPU. Granite Docling v2 500M and 2B: 1.15 and 5.37 GB of files, 0.77 and 3.47 GB their text
     /// models (the vision encoder, the router, the draft layers and the 2B's copy of its tied head held at no level), penguin over 32,768 tokens everywhere.
@@ -7971,8 +7972,9 @@ mod tests {
                 64,
                 [262_144, 200_640],
                 [
-                    Err("granite-4.2-30b at the wren level takes about 18.4 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4060 Laptop GPU has 7.6 GiB free".into()),
-                    Err("granite-4.2-30b at the wren level takes about 18.4 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.2 GiB free".into()),
+                    // (wren with its last layers' matrices in the computer's memory, #636: 48 of 64 on the laptop, 15 on the 16 GB card)
+                    Ok(("wren", 4_831, 16_578_728_572)),
+                    Ok(("wren", 4_269, 16_578_728_572)),
                     Ok(("linnet", 8_813, 20_238_258_812)),
                     Ok(("wren", 18_677, 16_578_728_572)),
                     Ok(("penguin", 32_768, 39_523_983_206)),
@@ -8800,8 +8802,9 @@ mod tests {
     /// its description as that bf16 model: penguin 87.5 GB, kestrel 52.9, linnet 44.8, wren 36.7 (its attention's gate matrix is packed with the queries
     /// and keys it is one product with); its 80 layers on the dense engine, a ring a layer: its 16 layers over the whole context a token's 65,536 bytes
     /// (8 key heads of 128, keys and values, bf16), its 64 windowed ones a sequence's 1,024 positions each. `fit` plans it where a level's weights have
-    /// room on one GPU: on an A100 of 80 GB and an H100 at kestrel over 32,768 tokens (penguin's weights are past their 79.0 GiB); an RTX 4090, an RTX
-    /// 4080 SUPER, an L4 and a laptop's RTX 4060 none, wren's weights past each.
+    /// room on one GPU: on an A100 of 80 GB and an H100 at kestrel over 32,768 tokens (penguin's weights are past their 79.0 GiB); wren's weights are past
+    /// an RTX 4090's, an RTX 4080 SUPER's, an L4's and a laptop's RTX 4060's, and the first two run it at wren with its last layers' matrices in the
+    /// computer's memory (#636), which the L4's 14 GiB and the laptop's 24 do not hold.
     #[test]
     fn ripple_is_sized_and_planned_from_its_release() {
         use crate::weights::Layout;
@@ -8822,9 +8825,7 @@ mod tests {
             .collect();
         assert_eq!((released, sizes), (129_565_378_720, vec![87_457_712_448, 52_880_840_076, 44_783_211_916, 36_685_583_756]));
         let dir = model_dir("described", name, &text);
-        for (machine, want) in
-            [("a100-80g", Some("kestrel")), ("h100", Some("kestrel")), ("rtx4090", None), ("rtx4080s", None), ("l4", None), ("rtx4060-laptop", None)]
-        {
+        for (machine, want) in [("a100-80g", Some("kestrel")), ("h100", Some("kestrel")), ("l4", None), ("rtx4060-laptop", None)] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
@@ -8835,8 +8836,23 @@ mod tests {
             );
             if want.is_none() {
                 assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+                let wren = plan.options.iter().find(|o| o.level == "wren").and_then(|o| o.why.as_deref()).unwrap_or_default();
+                assert!(wren.contains("layers' matrices in the computer's memory it needs"), "{machine}: {wren}");
             }
         }
+        // (the 24 and 16 GB cards: wren, its last layers' matrices in the computer's memory)
+        let held: Vec<(&str, usize, u64)> = ["rtx4090", "rtx4080s"]
+            .into_iter()
+            .map(|machine| {
+                let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+                let c = plan.chosen.as_ref().unwrap_or_else(|| panic!("{machine}: {plan:?}"));
+                match (c.level, &c.placement) {
+                    ("wren", Some(Placement::DenseInRam { layers, bytes, .. })) => (machine, *layers, *bytes),
+                    _ => panic!("{machine}: {c:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(held, vec![("rtx4090", 35, 15_793_913_800), ("rtx4080s", 54, 24_367_752_720)]);
     }
 
     /// Apertus 1.5's 8B layout (#555), by the config its release publishes beside its processor (its weights are gated, so no header of them is recorded): a
