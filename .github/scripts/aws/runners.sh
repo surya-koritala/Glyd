@@ -14,7 +14,8 @@
 #   aws-linux-arm64  c7g.2xlarge  Ubuntu 24.04 (arm64)  runner-linux.sh
 #   aws-windows-x64  c7i.2xlarge  windows-image.ps1's   runner-windows.ps1
 # The x86_64 runners also carry `ci-cpu`, the label the PC's CPU runners carry too: a job sent there (CI_POOL_RUNNER) goes to whichever is free, and a
-# machine is started for it only when it has waited OVERFLOW_AFTER seconds (120), so the PC, which costs nothing, takes it first when it can.
+# machine is started for it only when it has waited AWS_OVERFLOW_AFTER seconds (120), so the PC, which costs nothing, takes it first when it can. (An
+# overflow job builds from rust-cache, not the PC's kept build: the engine's took 27 minutes there against 13 on the PC; a longer wait suits long jobs.)
 # Spot first in every subnet, then on-demand. Each machine runs ONE job: its runner is registered just in time (generate-jitconfig: a one-use configuration,
 # no registration token on the machine), the job runs as an unprivileged user that cannot reach the instance metadata service, and the machine ends after
 # the job. No inbound port, no instance role, IMDSv2 only, its disk deleted with it, tagged Project=glyd-ci, Pool=<label> and Runner=<runner name>. At most
@@ -43,7 +44,7 @@ CAP_DAY=${AWS_CAP_DAY:-25}
 MAX_CPU=6
 MAX_POOL=4
 IDLE_MIN=${IDLE_MIN:-10}
-OVERFLOW_AFTER=${OVERFLOW_AFTER:-120}
+OVERFLOW_AFTER=${AWS_OVERFLOW_AFTER:-120}
 LEDGER_VAR=${AWS_LEDGER_VAR:-AWS_CI_LEDGER}  # (another name for a test: a made-up ledger beside the real one)
 HARD_MIN=${HARD_MIN:-360}
 DRY=${DRY_RUN:-0}
