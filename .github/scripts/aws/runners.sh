@@ -339,8 +339,8 @@ tick() {
   done
 
   # tidying: a pool's runner whose machine is gone is removed; a pool's machine ends when its runner is gone (its one job is done) 2 minutes after it
-  # started, when its runner is still not online after 20 minutes, or past its hard stop. (The machines as they are now, those this process started among them: a runner still
-  # booting is offline, and must not be taken for one whose machine is gone.)
+  # started, when its runner is still not online after 20 minutes, or past its hard stop. (The machines as they are now, those this process started
+  # among them: a runner still booting is offline, and must not be taken for one whose machine is gone.)
   instances > "$I" || return 1
   gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.id) \(.name) \(.status)"' > "$work/runner-ids" || return 1
   while read -r rid name status; do
@@ -351,13 +351,14 @@ tick() {
   done < "$work/runner-ids"
   jq -r --argjson now "$NOW" --argjson hard "$HARD_MIN" '.[] | select(.pool != null and (.state == "pending" or .state == "running") and (($now - .launch) > 120))
       | "\(.id) \(.runner // "none") \($now - .launch) \($now - .launch > $hard * 60 + 900)"' "$I" > "$work/old"
+  local end
   while read -r iid name age late; do
-    why=""
-    if [ "$late" = true ]; then why="past its hard stop"
-    elif ! grep -q "^$name " "$work/runner-ids-all"; then why="its runner is gone: its job is done"
-    elif [ "$age" -gt 1200 ] && ! grep -q "^$name online" "$work/runners"; then why="its runner not online after 20 minutes"; fi
-    [ -n "$why" ] || continue
-    if [ "$DRY" = 1 ]; then say "(dry run) would end $iid ($why)"; else aws ec2 terminate-instances --instance-ids "$iid" > /dev/null && say "ended $iid ($why)"; fi
+    end=""
+    if [ "$late" = true ]; then end="past its hard stop"
+    elif ! grep -q "^$name " "$work/runner-ids-all"; then end="its runner is gone: its job is done"
+    elif [ "$age" -gt 1200 ] && ! grep -q "^$name online" "$work/runners"; then end="its runner not online after 20 minutes"; fi
+    [ -n "$end" ] || continue
+    if [ "$DRY" = 1 ]; then say "(dry run) would end $iid ($end)"; else aws ec2 terminate-instances --instance-ids "$iid" > /dev/null && say "ended $iid ($end)"; fi
   done < "$work/old"
 
   jq --arg s "$state" --arg why "$why" --argjson a "$a" --argjson ci "$ci" --argjson d "$cid" '.state = $s | .why = $why | .month = $a | .ci_month = $ci | .ci_day = $d
