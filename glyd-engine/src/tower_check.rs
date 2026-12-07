@@ -2,7 +2,8 @@
 //! DIR on the executor (src/tower.rs), held to its CPU reference (src/runtime/reference/tower.rs) on each image: every stage on the engine's own input
 //! at its kinds' bound (the patch stage, each layer, the projector), and the whole tower against the reference's, beside the reference's own noise
 //! floor (its rounding points against f32). With --out, the image's patches (D/NAME.patches.bf16, [patches, a patch's pixels], in the blocks' order),
-//! its grid (D/NAME.json) and its rows (D/NAME.rows.bf16, [tokens, the text's width]) are written, to set the patches beside another reader's
+//! its grid (D/NAME.json), its rows (D/NAME.rows.bf16, [tokens, the text's width]) and each stage's rows (D/NAME.stageI.bf16: the patch stage's,
+//! then each layer's) are written, to set the patches beside another reader's
 //! (--patches=1: those two files of the preprocessing alone, on no GPU). A tower of tiles with window projectors (Granite Vision's): each projector
 //! is a stage, held on the engine's own rows of the layer it reads at a layer's bound; the whole tower is every projector's rows before they are
 //! packed for the text; the patches written are every tile's, the base tile first. A tower of slices (MiniCPM-V 4.7's): each crop's patches through
@@ -185,6 +186,10 @@ pub fn run(a: &Args) -> Result<()> {
             io(std::fs::create_dir_all(out))?;
             io(std::fs::write(out.join(format!("{name}.patches.bf16")), bytes_of(&img.patches)))?;
             io(std::fs::write(out.join(format!("{name}.rows.bf16")), bytes_of(&rows)))?;
+            // (each stage's rows as the engine left them: the patch stage's, then each layer's)
+            for (i, st) in stages.iter().enumerate() {
+                io(std::fs::write(out.join(format!("{name}.stage{i}.bf16")), bytes_of(st)))?;
+            }
             io(std::fs::write(out.join(format!("{name}.json")), grid_json(&img)))?;
         }
     }
