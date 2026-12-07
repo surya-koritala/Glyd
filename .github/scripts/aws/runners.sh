@@ -45,6 +45,7 @@ MAX_CPU=6
 MAX_POOL=4
 IDLE_MIN=${IDLE_MIN:-10}
 OVERFLOW_AFTER=${AWS_OVERFLOW_AFTER:-120}
+MARKETS=${AWS_MARKETS:-spot on-demand}  # ("on-demand" alone: no spot machine, which AWS may take back mid-job)
 LEDGER_VAR=${AWS_LEDGER_VAR:-AWS_CI_LEDGER}  # (another name for a test: a made-up ledger beside the real one)
 HARD_MIN=${HARD_MIN:-360}
 DRY=${DRY_RUN:-0}
@@ -218,7 +219,7 @@ launch() { # pool -> instance id on stdout; 1 when no subnet would take it
   awk -v jitfile="$work/jit.txt" 'BEGIN { getline jit < jitfile } { gsub(/__JIT__/, jit); print }' "$src" \
     | sed -e "s|__NAME__|$name|g" -e "s|__IDLE_MIN__|$IDLE_MIN|g" -e "s|__HARD_MIN__|$HARD_MIN|g" > "$ud"
   rm -f "$work/jit.json" "$work/jit.txt"
-  for market in spot on-demand; do
+  for market in $MARKETS; do
     local opts=()
     [ "$market" = spot ] && opts=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
     for subnet in $SUBNETS; do
