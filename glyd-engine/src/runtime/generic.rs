@@ -35,7 +35,7 @@ pub type Tensors = BTreeMap<String, (String, Vec<usize>)>;
 pub const LABEL: &str = "recognised from its files; this family has no entry in Glyd and has not been checked against a reference";
 
 /// The naming convention of a description read this way (`Described::convention`): the checkpoint's own names.
-pub const CONVENTION: &str = "the checkpoint's own (recognised from its files)";
+pub const CONVENTION: &str = "checkpoint's own";
 
 /// The file of a save of a model recognised from its files (`pack`) that holds its release's tensors (`sizes::Table::write`): a save's own tensors are its
 /// packs, and its description is read again from the release's (`ModelConfig::with_files_in`).

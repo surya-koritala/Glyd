@@ -3368,6 +3368,8 @@ pub struct Planned {
     pub packed: Option<&'static str>,
     /// The computer's memory the plans keep for the system (`margin_of` the machine's memory in all, or `--host-margin`).
     pub margin: u64,
+    /// The model was recognised from its files, no builder taking its type (`runtime::generic`): no level of it is called lossless.
+    pub recognised: bool,
 }
 
 // ---- a release given by its files ------------------------------------------------------------------------------------------------------------------------------------------
@@ -3573,7 +3575,21 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         p.notes.insert(0, format!("{model} {PACK_NOTE} {l} level: this is the plan of that level alone, the one `glyd run {model}` loads"));
     }
     drop(margin_for);
-    Ok(Planned { model: model.to_string(), name, family: fam, shape: sh, machine, plan: p, refusal, ladder, positions: ask.positions(), packed, margin })
+    let recognised = config.recognised();
+    Ok(Planned {
+        model: model.to_string(),
+        name,
+        family: fam,
+        shape: sh,
+        machine,
+        plan: p,
+        refusal,
+        ladder,
+        positions: ask.positions(),
+        packed,
+        margin,
+        recognised,
+    })
 }
 
 /// The levels of `p` that `model` has run at on the GPU `gpu`, by the replies kept in `root`: each one's speed and band are what those replies reached,
@@ -3661,7 +3677,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     let (model, p) = (f.model.as_str(), &f.plan);
     // each level's quality against the lossless level, as its card says (R14: src/quality.rs)
     let shown: Vec<&str> = p.options.iter().map(|o| o.level).collect();
-    let (quality_text, quality_json) = crate::quality::fit_block(model, &shown);
+    let (quality_text, quality_json) = crate::quality::fit_block_of(model, &shown, f.recognised);
     // (what the load leaves in the computer's memory by the load mode, #577: locked, pinned, in the page cache)
     let load = p.chosen.as_ref().and_then(|c| c.load.as_ref()).map(|lp| lp.host_load(crate::load_mode::choose(mode, lp.host_tier())));
     // (and where `--kv-host-memory` asks for the host tier of KV pages, #569: what `serve` gives it after the plan's weights there, and the memory then held in all)
