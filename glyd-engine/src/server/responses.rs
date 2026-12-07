@@ -10,7 +10,7 @@ use super::*;
 use tools::obj;
 
 fn fail(s: &mut dyn Conn, cors: &str, code: u16, msg: &str) {
-    respond_with(s, code, "application/json", cors, error_body(msg, code).as_bytes());
+    respond_with(s, code, "application/json", &super::retry_headers(cors, code, msg), error_body(msg, code).as_bytes());
 }
 
 /// One message of the chat request as it is made: calls of the assistant join the message before them.

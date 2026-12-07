@@ -501,6 +501,11 @@ pub trait ModelStep {
     fn make_current(&mut self) -> Result<()> {
         Ok(())
     }
+    /// What other programs (and the driver's own context) hold of the step's GPU now, in bytes: its total less what is free and what the engine's buffers hold.
+    /// None where the step cannot say (no GPU, several of them). The scheduler reads it once a second for the status (`Context::pressure`).
+    fn others_hold(&self) -> Option<u64> {
+        None
+    }
     /// A check's: the routers' choices of the rows run from now on kept by sequence and place (`on`, what was kept before forgotten), or no longer (`row_choices`). A
     /// step with no view of them keeps none.
     fn trace_choices(&mut self, _on: bool) {}
@@ -835,6 +840,9 @@ impl ModelStep for &mut dyn ModelStep {
     fn make_current(&mut self) -> Result<()> {
         (**self).make_current()
     }
+    fn others_hold(&self) -> Option<u64> {
+        (**self).others_hold()
+    }
     fn trace_choices(&mut self, on: bool) {
         (**self).trace_choices(on)
     }
@@ -963,6 +971,8 @@ struct Seq {
     replay: VecDeque<u32>,
     /// The tokens from its first whose blocks may be named and whose start a request may share: all of them, or with exact replies its prompt's (`prompt`).
     nameable: usize,
+    /// When a step first found no GPU memory while it ran (`Sched::squeeze`): it waits for memory until MEMORY_PATIENCE after it.
+    short: Option<std::time::Instant>,
 }
 
 /// Whether a sequence's next sample is read for log-probabilities (its reply's, or its prompt's while it is read a token a step).
@@ -1230,6 +1240,37 @@ impl Together {
 
 /// The most tokens a prompt pass has for the round's decode step to wait on the prompts that are coming in, and the most rounds in a row it does.
 const SHORT_PASS: usize = 256;
+
+/// How long nothing is let in after a step found no GPU memory (`Sched::squeeze`), at first: doubled at each such step while the squeeze lasts, up to MEMORY_WAIT_MOST.
+const MEMORY_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+const MEMORY_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(4);
+/// A squeeze is over once the steps have had their memory this long: as many sequences run together as before it.
+const MEMORY_CLEAR: std::time::Duration = std::time::Duration::from_secs(10);
+/// The longest a sequence is sent back to wait for GPU memory: one that memory still holds back this long after it first did ends with MEMORY_TAKEN.
+pub const MEMORY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+/// The words a sequence ends with when GPU memory held it back past MEMORY_PATIENCE: answered 503 with `Retry-After`, as a server that is busy.
+pub const MEMORY_TAKEN: &str = "another program has taken the GPU memory this request needs: it waited 30 seconds for the memory to be free; try again later";
+/// How often the scheduler reads what other programs hold of the GPU (`ModelStep::others_hold`).
+const MEMORY_READ: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// GPU memory another program took (`Sched::squeeze`): when the squeeze began and when a step last found no memory, nothing let in until `until`, the wait before
+/// the next try, and the sequences that may run together until it is over.
+#[derive(Clone, Copy, Debug)]
+struct Short {
+    last: std::time::Instant,
+    until: std::time::Instant,
+    wait: std::time::Duration,
+    cap: usize,
+}
+
+/// The scheduler's side of GPU memory other programs take: the squeeze now (None: the steps have their memory), its bounds (the tests' are short), and the last reading.
+struct Memory {
+    short: Option<Short>,
+    wait: std::time::Duration,
+    patience: std::time::Duration,
+    read_every: std::time::Duration,
+    read_at: Option<std::time::Instant>,
+}
 const MAX_SKIPS: u32 = 4;
 const MAX_LONG_SKIPS: u32 = 2;
 
@@ -1289,6 +1330,8 @@ pub struct Sched<B: ModelStep> {
     /// The operator's settings (`knobs`), and the rounds that ran a step (`Knobs::prefill_interval` counts them).
     knobs: Knobs,
     rounds: u64,
+    /// GPU memory other programs take while it serves (`squeeze`, `read_memory`).
+    memory: Memory,
 }
 
 /// The scheduler's host tier of KV pages: the store, the bytes a block takes there, and the rates of the copies the scheduler makes itself (shared pages'
@@ -1369,6 +1412,7 @@ impl<B: ModelStep> Sched<B> {
             host: None,
             knobs: Knobs::default(),
             rounds: 0,
+            memory: Memory { short: None, wait: MEMORY_WAIT, patience: MEMORY_PATIENCE, read_every: MEMORY_READ, read_at: None },
         }
     }
 
@@ -1766,6 +1810,7 @@ impl<B: ModelStep> Sched<B> {
             last_token: None,
             ran: None,
             trace: crate::otel::Clock::new(prompt_len).under(caller),
+            short: None,
         };
         // (served by priority, under the operator's bound of the queue (SGLang's `--max-queued-requests` with priority scheduling): a queue that is full has its least
         // preferred waiting sequence (the last in its order: the highest number, the newest among equals) end for one that comes more preferred, else the one that comes
@@ -1872,13 +1917,14 @@ impl<B: ModelStep> Sched<B> {
         }
     }
 
-    /// One round: the sequences that are asked to end end, waiting ones are taken in while there is room, one prompt chunk, one decode step. On an error nothing is sure of the pages: the caller ends every sequence (`fail`).
+    /// One round: the sequences that are asked to end end, waiting ones are taken in while there is room, one prompt chunk, one decode step. On an error nothing is sure of the pages: the caller sends every sequence back where the GPU had no memory for the step (`squeeze`), else ends them all (`fail`).
     pub fn tick(&mut self) -> Result<()> {
         self.rounds += 1;
         let t = std::time::Instant::now();
         let ta = std::time::Instant::now();
         // (the step's GPU current on this thread, whatever looked at another GPU since the last round)
         self.be.make_current()?;
+        self.read_memory();
         self.reap()?;
         self.join_loaded(false)?;
         let came = self.stats.prompt;
@@ -1954,6 +2000,13 @@ impl<B: ModelStep> Sched<B> {
             self.rt.figures.finished("error", s.began, &s.trace, s.generated);
             self.pending.push((s.out.clone(), Ev::End(Err(err.clone()))));
         }
+        self.empty_all();
+        self.flush();
+        self.gauges();
+    }
+
+    /// Every slot emptied, or every page cleared and free (nothing is sure of them after a step that failed), kept sequences and cached pages with them.
+    fn empty_all(&mut self) {
         let _ = self.be.lost();
         if let Some(k) = self.be.slots() {
             // (every slot emptied)
@@ -1961,16 +2014,102 @@ impl<B: ModelStep> Sched<B> {
             let _ = self.be.release(&all);
             self.kept.clear();
             self.free = Some(all.into_iter().rev().collect());
-            self.flush();
-            self.gauges();
             return;
         }
         self.pager = Pager::new(self.be.pages());
         // (nothing is sure of the pages: every one is cleared, so that the extra memory they hold goes back)
         let all: Vec<i32> = (0..self.be.pages() as i32).collect();
         let _ = self.be.release(&all);
+    }
+
+    /// A step found no GPU memory (`err`, `Error::out_of_memory`: another program took what was free since the load). Unlike `fail`, nothing ends for it but a
+    /// sequence memory has held back for longer than MEMORY_PATIENCE: the step in flight is given up, every sequence that ran (or was being copied back) is sent back
+    /// to wait, first in its place, and runs again from its tokens (its stream goes on whole, as one sent back for room does), nothing is let in for a while (MEMORY_WAIT,
+    /// doubled at each such step up to MEMORY_WAIT_MOST), and half as many run together as did until the steps have had their memory for MEMORY_CLEAR. One held back past
+    /// MEMORY_PATIENCE ends with MEMORY_TAKEN (answered 503 with `Retry-After`). The server goes on serving; `Context::pressure` says what happened.
+    pub fn squeeze(&mut self, err: &crate::ffi::Error) {
+        let _ = self.be.make_current();
+        if self.flight.take().is_some() {
+            self.be.abandon();
+        }
+        let back: Vec<Seq> = self.active.drain(..).chain(self.loading.drain(..)).collect();
+        self.empty_all();
+        let now = std::time::Instant::now();
+        let wait = self.memory.short.map_or(self.memory.wait, |s| (s.wait * 2).min(MEMORY_WAIT_MOST));
+        let cap = self.memory.short.map_or(usize::MAX, |s| s.cap).min(back.len().div_ceil(2)).max(1);
+        let short = Short { last: now, until: now + wait, wait, cap };
+        self.memory.short = Some(short);
+        let (mut sent, mut ended) = (0u64, 0u64);
+        for mut s in back {
+            if let Some(t) = s.swapped.take() {
+                self.be.swap_drop(t);
+            }
+            let first = *s.short.get_or_insert(now);
+            if now.duration_since(first) >= self.memory.patience {
+                ended += 1;
+                self.rt.figures.refused_for(503, "gpu_memory");
+                self.rt.figures.finished("error", s.began, &s.trace, s.generated);
+                self.pending.push((s.out.clone(), Ev::End(Err(Error::of(Kind::Busy, MEMORY_TAKEN)))));
+                continue;
+            }
+            s.pages.clear();
+            s.done = 0;
+            s.published = 0;
+            s.chain = block_root(s.salt);
+            s.head_names = None;
+            s.prefilling = true;
+            self.replays(&mut s);
+            s.resumed.fetch_add(1, Relaxed);
+            self.stats.preempted += 1;
+            sent += 1;
+            let at = self.place(&s, true);
+            self.waiting.insert(at, s);
+        }
+        eprintln!(
+            "glyd: a step found no GPU memory ({err}): another program may have taken it. {sent} requests sent back to wait, {ended} ended; at most {} run together until it is free",
+            short.cap
+        );
+        let t = crate::monitor::clock();
+        self.rt.press(|p| {
+            p.shorts += 1;
+            p.short_at = Some(t);
+            p.short_error = Some(err.msg.clone());
+            p.sent_back += sent;
+            p.ended += ended;
+            p.holding = true;
+        });
         self.flush();
         self.gauges();
+    }
+
+    /// Once a second: what other programs hold of the GPU read for the status (`Context::pressure`), and a squeeze whose steps have had their memory for MEMORY_CLEAR over.
+    fn read_memory(&mut self) {
+        let now = std::time::Instant::now();
+        if self.memory.short.is_some_and(|s| now.duration_since(s.last) >= MEMORY_CLEAR) {
+            self.memory.short = None;
+            // (a later squeeze is a new one: a sequence waits MEMORY_PATIENCE from its first step without memory in it)
+            self.active.iter_mut().chain(self.waiting.iter_mut()).chain(self.loading.iter_mut()).for_each(|s| s.short = None);
+            self.rt.press(|p| p.holding = false);
+            eprintln!("glyd: the GPU's steps have had their memory for {} seconds: as many requests run together as before", MEMORY_CLEAR.as_secs());
+        }
+        if self.memory.read_at.is_some_and(|t| now.duration_since(t) < self.memory.read_every) {
+            return;
+        }
+        self.memory.read_at = Some(now);
+        if let Some(others) = self.be.others_hold() {
+            let t = crate::monitor::clock();
+            let mut said = None;
+            self.rt.press(|p| {
+                let was = p.since.is_some();
+                p.read(others, t);
+                if p.since.is_some() != was {
+                    said = p.words();
+                }
+            });
+            if let Some(w) = said {
+                eprintln!("glyd: {w}");
+            }
+        }
     }
 
     fn reap(&mut self) -> Result<()> {
@@ -2113,7 +2252,14 @@ impl<B: ModelStep> Sched<B> {
     /// Waiting sequences taken in, the oldest first (those that are not held back), while there are places and pages for the whole prompt and a page for each running sequence to grow into.
     /// The places are `users`, or the operator's fewer (`Knobs::max_active`); true where the sequences that have not run were held for the batch wait (`Knobs::batch_wait`).
     fn admit(&mut self) -> Result<bool> {
-        let cap = self.knobs.max_active.map_or(self.users, |m| m.clamp(1, self.users));
+        let mut cap = self.knobs.max_active.map_or(self.users, |m| m.clamp(1, self.users));
+        if let Some(short) = self.memory.short {
+            // (GPU memory another program took: nothing is let in for a while after a step found none, and fewer run together until the squeeze is over)
+            if std::time::Instant::now() < short.until {
+                return Ok(!self.waiting.is_empty());
+            }
+            cap = cap.min(short.cap);
+        }
         // (TensorRT-LLM's batch wait: sequences that have not run are let in once as many wait as there are places, or once the first of them has waited the bound)
         let held = self.knobs.batch_wait.is_some_and(|w| {
             let places = cap.saturating_sub(self.active.len() + self.loading.len());
@@ -3535,6 +3681,10 @@ pub(crate) mod tests {
         pub stepped: Vec<(usize, usize)>,
         /// The decode step that fails as a call of the driver does, and with what status (700: an illegal address, after which the context is lost; 1: an invalid value, after which it is not).
         pub fault: Option<(usize, i32)>,
+        /// The decode steps that find no GPU memory, as a step does whose buffer another program's memory left no room for (status 2: the context lives).
+        pub no_memory: std::ops::Range<usize>,
+        /// What other programs hold of the GPU (`ModelStep::others_hold`), shared so that a test changes it while the scheduler runs.
+        pub others: Option<Arc<std::sync::atomic::AtomicU64>>,
     }
 
     /// A row of logits (2,048 tokens) in which `token` is the largest and the one after it the second.
@@ -3596,6 +3746,8 @@ pub(crate) mod tests {
                 beside: None,
                 stepped: Vec::new(),
                 fault: None,
+                no_memory: 0..0,
+                others: None,
             }
         }
         /// The token after `toks` (`n` of them): the hash, or the script's word for this place.
@@ -3731,6 +3883,12 @@ pub(crate) mod tests {
                     format!("cuLaunchKernel: the made-up model's step {} failed ({status})", self.steps),
                 ));
             }
+            if self.no_memory.contains(&self.steps) {
+                return Err(crate::ffi::Error::of(
+                    crate::ffi::Kind::OutOfMemory,
+                    "cuMemAlloc of 64 MiB (12 MiB of the GPU's 16376 MiB free): out of memory (2)",
+                ));
+            }
             if self.overflow_at == Some(self.steps) {
                 self.pending.overflow = true;
             }
@@ -3799,6 +3957,9 @@ pub(crate) mod tests {
         }
         fn lost(&mut self) -> Lost {
             std::mem::take(&mut self.pending)
+        }
+        fn others_hold(&self) -> Option<u64> {
+            self.others.as_ref().map(|o| o.load(Relaxed))
         }
         // (the host tier: a page's tokens are its keys and values, copied as their bytes; a void page has nothing to copy)
         fn host_block_bytes(&self) -> Option<usize> {
@@ -4573,6 +4734,98 @@ pub(crate) mod tests {
             assert_eq!(f, Finish::Length);
         }
         assert_eq!(s.available(), 6);
+    }
+
+    /// The scheduler's loop as the server's thread runs it (`server::work_with`): a step that finds no GPU memory sends its sequences back (`squeeze`), any other error ends them all.
+    fn run_squeezed<B: ModelStep>(s: &mut Sched<B>) {
+        let mut guard = 0;
+        while !s.idle() {
+            if let Err(e) = s.tick() {
+                assert!(e.out_of_memory(), "{e}");
+                s.squeeze(&e);
+            }
+            guard += 1;
+            assert!(guard < 1_000_000, "the scheduler does not finish");
+        }
+    }
+
+    /// #247: another program takes the GPU's memory while four requests run, and two decode steps find none. Nothing ends and nothing is lost: the sequences that
+    /// ran are sent back, run again from their tokens, and every reply is whole, the one each gives alone; fewer run together meanwhile, and the status says so.
+    /// After the squeeze, as many run together again. Shared pages and slots alike.
+    #[test]
+    fn a_step_that_finds_no_gpu_memory_sends_its_sequences_back_and_every_reply_is_whole() {
+        use crate::runtime::context::Context;
+        for slots in [false, true] {
+            let rt = Context::new();
+            let prompts: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 40, 20)).collect();
+            let replies = |s: &mut dyn FnMut(Vec<u32>) -> Receiver<Ev>| prompts.iter().map(|p| s(p.clone())).collect::<Vec<_>>();
+            let (rxs, preempted, cap) = if slots {
+                let mut f = SlotFake::new(4, 512, 16);
+                f.no_memory = 5..7;
+                let mut s = Sched::new(f, 4).in_context(rt.clone());
+                s.memory.wait = std::time::Duration::from_millis(1);
+                let rxs = replies(&mut |p| add(&mut s, p, 30).0);
+                run_squeezed(&mut s);
+                (rxs, s.stats.preempted, s.memory.short.map(|m| m.cap))
+            } else {
+                let mut f = Fake::new(64, 16);
+                f.no_memory = 5..7;
+                let mut s = Sched::new(f, 4).in_context(rt.clone());
+                s.memory.wait = std::time::Duration::from_millis(1);
+                let rxs = replies(&mut |p| add(&mut s, p, 30).0);
+                run_squeezed(&mut s);
+                assert_eq!(s.available(), 64, "every page free again");
+                (rxs, s.stats.preempted, s.memory.short.map(|m| m.cap))
+            };
+            for (p, rx) in prompts.iter().zip(&rxs) {
+                assert_eq!(collect(rx), (reference(p, 30), Finish::Length), "slots {slots}: no gap and no repeat");
+            }
+            assert!(preempted >= 4, "slots {slots}: the four that ran were sent back ({preempted})");
+            assert_eq!(cap, Some(1), "slots {slots}: half of four, then half of two, run together until the squeeze is over");
+            let p = rt.pressure();
+            assert_eq!((p.shorts, p.ended, p.holding), (2, 0, true), "slots {slots}: {p:?}");
+            assert!(p.sent_back >= 4 && p.short_error.as_deref().is_some_and(|e| e.contains("out of memory")), "slots {slots}: {p:?}");
+            assert!(p.words().unwrap().contains("2 steps found no GPU memory"), "{:?}", p.words());
+        }
+    }
+
+    /// #247: memory another program holds for longer than a sequence waits for it (`MEMORY_PATIENCE`; none here) ends that sequence alone, with MEMORY_TAKEN (a
+    /// 503, `Kind::Busy`), never the scheduler; once the memory is free again, the next requests run and the squeeze is over. What other programs hold is read
+    /// for the status meanwhile.
+    #[test]
+    fn memory_taken_for_too_long_ends_the_sequence_with_a_busy_error_and_serving_goes_on() {
+        use crate::runtime::context::Context;
+        let rt = Context::new();
+        let others = Arc::new(std::sync::atomic::AtomicU64::new(700 << 20));
+        let mut f = Fake::new(64, 16);
+        (f.no_memory, f.others) = (1..usize::MAX, Some(others.clone()));
+        let mut s = Sched::new(f, 4).in_context(rt.clone());
+        (s.memory.wait, s.memory.patience, s.memory.read_every) = (std::time::Duration::from_millis(1), std::time::Duration::ZERO, std::time::Duration::ZERO);
+        s.tick().unwrap();
+        others.store((700 << 20) + (6 << 30), Relaxed);
+        let rxs: Vec<_> = (0..3).map(|k| add(&mut s, prompt(k + 60, 20), 10).0).collect();
+        run_squeezed(&mut s);
+        for rx in &rxs {
+            // (at most the prompt pass's first token, sent before the first decode step found no memory)
+            let (got, end) = outcome(rx);
+            assert!(got.len() <= 1 && end == Err(MEMORY_TAKEN.to_string()), "{got:?} {end:?}");
+        }
+        let p = rt.pressure();
+        assert_eq!((p.ended, p.taken >> 20), (3, 6 << 10), "{p:?}");
+        assert!(p.words().unwrap().starts_with("GPU memory taken by another process: 6144 MiB since"), "{:?}", p.words());
+        // the memory is free again: the next request is served, and once the steps have had their memory for MEMORY_CLEAR the squeeze is over
+        s.be.no_memory = 0..0;
+        others.store(700 << 20, Relaxed);
+        let p1 = prompt(70, 20);
+        let rx = add(&mut s, p1.clone(), 10).0;
+        run_squeezed(&mut s);
+        assert_eq!(collect(&rx), (reference(&p1, 10), Finish::Length));
+        assert!(rt.pressure().since.is_none() && rt.pressure().words().unwrap().contains("given back"), "{:?}", rt.pressure());
+        if let Some(m) = &mut s.memory.short {
+            m.last -= MEMORY_CLEAR;
+        }
+        s.tick().unwrap();
+        assert!(s.memory.short.is_none() && !rt.pressure().holding);
     }
 
     #[test]
@@ -5578,6 +5831,8 @@ pub(crate) mod tests {
         pub rates: Option<crate::kv_host::Rates>,
         pub price: Option<(usize, usize)>,
         pub host_gone: Vec<u128>,
+        /// The decode steps (counted from 1) that find no GPU memory, failing before they write anything.
+        pub no_memory: std::ops::Range<usize>,
         /// The copies back refused for room (`adopt_host` with a `budget` the other slots hold).
         pub no_room: usize,
         /// Swapping (`swap_out`, `swap_in`): the host's copies by ticket (a room and its mark), the tokens the host's area holds at most (0: the step cannot swap), the bytes a token takes and the
@@ -5671,6 +5926,7 @@ pub(crate) mod tests {
                 rates: None,
                 price: None,
                 host_gone: Vec::new(),
+                no_memory: 0..0,
                 no_room: 0,
                 back: 0,
                 host: Default::default(),
@@ -5890,6 +6146,13 @@ pub(crate) mod tests {
             Ok((decoded, prompted))
         }
         fn decode(&mut self, rows: &[Row]) -> Result<Vec<Sample>> {
+            if self.no_memory.contains(&(self.steps.len() + 1)) {
+                self.steps.push(0);
+                return Err(crate::ffi::Error::of(
+                    crate::ffi::Kind::OutOfMemory,
+                    "cuMemAlloc of 64 MiB (12 MiB of the GPU's 16376 MiB free): out of memory (2)",
+                ));
+            }
             let mut seen: Vec<i32> = rows.iter().map(|r| r.pages[0]).collect();
             seen.sort_unstable();
             seen.dedup();
