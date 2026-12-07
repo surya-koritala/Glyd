@@ -12,7 +12,7 @@ unless the row says where they come from. The tables count a pass of each gate o
 | :--- | :--- | :--- |
 | glyd-pc | RTX 4080 SUPER 16 GB (sm_89), 60 GB RAM, Ubuntu, driver reporting CUDA 13.2 ([record](../benchmarks/gpu/rtx4080s-qwen3-8b-engine-2026-11-20/README.md)). The self-hosted runner `vars.GPU_RUNNER` names (`tools/ci/setup-gpu-runner.sh`) | `gpu.yml`; the 16 GB consumer tier |
 | The owner's Mac | MacBook Pro, Apple M1 Max | Metal and macOS checks, by hand; covers the M1 row of M5a |
-| Lambda | Account with credits. 8x A100, 8x H100 and 1x H100 runs were made through its API (`scripts/gpu_lambda.sh`, `research/*/launch.sh`, `go.sh`) | Datacenter GPUs, 8-GPU nodes |
+| Lambda | Account with credits. 8x A100, 8x H100 and 1x H100 runs were made through its API (`research/*/launch.sh`, `go.sh`; the account is closed) | Datacenter GPUs, 8-GPU nodes |
 | Vast.ai | Account with credits. Consumer cards, rented by offer | RTX 3000, 4000 and 5000 series; Windows VM offers were not checked |
 | AWS | Account with credits. `gpu-cloud.yml` starts a GPU runner, but its role and variables are not set up ([#128](https://github.com/surya-koritala/Glyd/issues/128)) | L4, A10G, L40S, T4; Windows GPU instances |
 | GitHub-hosted runners | Free for standard runners in a public repository ([GitHub docs](https://docs.github.com/en/billing/concepts/product-billing/github-actions)) | Everything without a GPU: Windows, macOS, arm64 Linux, installers |
@@ -236,10 +236,8 @@ Already in the repository:
 
 - `gpu-cloud.yml`: the instance runs `shutdown -h +180` at start (a three-hour cap), a `stop` job runs `always()` after the tests,
   and every instance carries the tags `Project=glyd-ci` and `Run=<run id>`. The tests have a 90-minute timeout (`gpu-tests.yml`).
-- `scripts/gpu_lambda.sh` terminates its instance when it exits and after `MAX_MIN` (75), then lists the account's instances.
-  The `research/*/launch.sh` and `go.sh` scripts terminate at their cap (60 minutes; 2 h 25 min for the 8x A100 Kimi run) and start
+- The `research/*/launch.sh` and `go.sh` scripts terminate at their cap (60 minutes; 2 h 25 min for the 8x A100 Kimi run) and start
   a second terminator that outlives the script (`go.sh`).
-- `scripts/gpu_aws.sh` tags everything it creates `glyd-bench` and deletes it on exit.
 - `tools/runpod/rp_guard.sh` and `rp_budget.sh` (Runpod: a per-pod age cap and a $100 daily cap that deletes `glyd-*` pods). Runpod
   is not one of the four providers here; the scripts are the model for the others.
 

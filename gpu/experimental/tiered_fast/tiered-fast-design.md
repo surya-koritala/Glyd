@@ -498,7 +498,7 @@ library kernels, and the ncu tables that G0 needs.
 
 ### 9.3 A100 and H100 library job (phase 2 week 5; at most 30 min each)
 
-The library built with T2 and the new step kernel (compiled `libglyd_gpu` for sm_80 / sm_90a as gpu_lambda.sh does) and `e2e.py --format
+The library built with T2 and the new step kernel (compiled `libglyd_gpu` for sm_80 / sm_90a) and `e2e.py --format
 auto/mma/mma12 --merge --profile 1 8 16 64` on Qwen3-8B (and 14B on the A100), the per-layer step table (`gemm.py` style: the 7 matrices,
 1/8/16/32/64 tokens, mma vs mma12 vs cuBLAS bf16), prompts 129-4096 tokens one pass, the engine's batch-1 decode benchmark
 (`bench-mma-lib`, `bench-mma12-lib`), `check_capi` and the self-test on each GPU, and the harness job's ncu step again.
