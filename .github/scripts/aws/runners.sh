@@ -22,15 +22,16 @@
 # 6 CPU machines at once, 4 of a pool. Only this repository's own runs are served: a fork's pull request is never given a machine (and its jobs never ask
 # for one: the workflows send them to GitHub's runners).
 #
-# The spend caps (the owner's: $600 a month for ALL of the account's AWS use; of it $350 for CI, the machines tagged Project=glyd-ci, GPU runners included;
-# and $25 a day for CI). The ledger (repository variable AWS_CI_LEDGER) counts every running machine of the account in the region, by its Project tag, at
+# The spend caps (the owner's: $600 a month for ALL of Glyd's AWS use, untagged spend included (Starlings, in the same account, has a budget of
+# its own: its machines, named or tagged starlings-*, are counted apart and not in the cap); of it $350 for CI, the machines tagged Project=glyd-ci, GPU
+# runners included; and $25 a day for CI). The ledger (repository variable AWS_CI_LEDGER) counts every running machine of the account in the region, by its Project tag, at
 # its on-demand price (spot costs less: the ledger errs high) plus 2 cents an hour for its disk and address, and the rest of the account's spend at the
 # hourly rate Cost Explorer last gave for it; Cost Explorer itself (asked every 6 hours: each request costs a cent) gives each past day of the whole
 # account, which it has in full a day or so later: a day of the whole account counts at the higher of the two. (CI's own share is the ledger's: Cost
 # Explorer does not split by tag.) The ledger's `state` is the one truth; AWS_CI, which the workflows read, follows it (at once on a change, and
 # again with every write of the ledger, every 5 minutes):
 #   on        the pools (each pool also needs its variable: LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER; the PC's overflow CI_POOL_RUNNER)
-#   capped    within $20 of AWS_CAP_MONTH (600, the account), $15 of AWS_CAP_CI_MONTH (350, CI) or $3 of AWS_CAP_DAY (25, CI today): new jobs go to
+#   capped    within $20 of AWS_CAP_MONTH (600, Glyd), $15 of AWS_CAP_CI_MONTH (350, CI) or $3 of AWS_CAP_DAY (25, CI today): new jobs go to
 #             GitHub's runners (the PC's to the PC); jobs already queued for a pool still get a machine until one more hour of it would pass a cap
 #   fallback  no machine could be started (capacity, quota, an AWS error) for 10 minutes: GitHub's runners for 30 minutes, then the pools again
 # A job left queued for a pool that gets no machine (a cap reached, no capacity) is cancelled with its run and the run's failed jobs run again, on
@@ -99,10 +100,11 @@ price() { # type os
 # Every machine of the account in the region that is not ended: id, type, windows or not, state, start, pool
 instances() {
   aws ec2 describe-instances --filters Name=instance-state-name,Values=pending,running,stopping,shutting-down,stopped \
-    --query 'Reservations[].Instances[].{id:InstanceId,type:InstanceType,os:Platform,state:State.Name,launch:LaunchTime,pool:Tags[?Key==`Pool`]|[0].Value,runner:Tags[?Key==`Runner`]|[0].Value,project:Tags[?Key==`Project`]|[0].Value}' \
+    --query 'Reservations[].Instances[].{id:InstanceId,type:InstanceType,os:Platform,state:State.Name,launch:LaunchTime,pool:Tags[?Key==`Pool`]|[0].Value,runner:Tags[?Key==`Runner`]|[0].Value,project:Tags[?Key==`Project`]|[0].Value,name:Tags[?Key==`Name`]|[0].Value}' \
     --output json | jq --argjson p "$PRICES" '[.[] | .launch = (.launch | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601)
       | .os = (if .os == "windows" then "windows" else "linux" end)
-      | .rate = (($p[.type + (if .os == "windows" then "/windows" else "" end)] // 4) + 0.02) | .project = (.project // "none")]'
+      | .rate = (($p[.type + (if .os == "windows" then "/windows" else "" end)] // 4) + 0.02)
+      | .project = (if ((.name // "") | startswith("starlings")) or ((.project // "") | startswith("starlings")) then "starlings" else (.project // "untagged") end)]'
 }
 
 # Cost Explorer, every 6 hours: each day of the month (every charge but credits and refunds: what credits pay counts too, and the support plan's monthly
@@ -114,17 +116,23 @@ cost_explorer() { # ledger file -> ledger file
   start=$(jq -nr --argjson t "$NOW" '$t | strftime("%Y-%m-01")')
   end=$(jq -nr --argjson t "$NOW" '$t + 86400 | strftime("%Y-%m-%d")')
   if ! aws ce get-cost-and-usage --time-period "Start=$start,End=$end" --granularity DAILY --metrics UnblendedCost \
-      --filter '{"Not":{"Dimensions":{"Key":"RECORD_TYPE","Values":["Credit","Refund"]}}}' --group-by Type=DIMENSION,Key=SERVICE --output json > "$work/ce.json" 2> "$work/ce.err"; then
+      --filter '{"Not":{"Dimensions":{"Key":"RECORD_TYPE","Values":["Credit","Refund"]}}}' --group-by Type=DIMENSION,Key=SERVICE Type=TAG,Key=Project \
+      --output json > "$work/ce.json" 2> "$work/ce.err"; then
     say "Cost Explorer: $(tail -1 "$work/ce.err")"; return 0
   fi
+  # (Cost Explorer has the whole account; Glyd's day is the account's less Starlings', the higher of what Cost Explorer tags as Starlings and what the
+  # ledger counted for Starlings' machines (.tags) or was found for them before the ledger (.starlings_days); untagged spend stays Glyd's)
   jq --argjson now "$NOW" --slurpfile ce "$work/ce.json" '
-    ($ce[0].ResultsByTime | map({d: .TimePeriod.Start,
+    . as $L
+    | ($ce[0].ResultsByTime | map({d: .TimePeriod.Start,
        total: ([.Groups[].Metrics.UnblendedCost.Amount | tonumber] | add // 0),
+       starl: ([.Groups[] | select(.Keys[1] | test("^Project\\$starlings")) | .Metrics.UnblendedCost.Amount | tonumber] | add // 0),
        compute: ([.Groups[] | select(.Keys[0] == "Amazon Elastic Compute Cloud - Compute") | .Metrics.UnblendedCost.Amount | tonumber] | add // 0),
        fixed: ([.Groups[] | select(.Keys[0] | test("Support|Tax")) | .Metrics.UnblendedCost.Amount | tonumber] | add // 0)})) as $days
     | ($now - 2 * 86400 | strftime("%Y-%m-%d")) as $cut
     | ([$days[] | select(.d < $cut)]) as $full
-    | .ce = {at: $now, days: ($days | map({(.d): .total}) | add // {}),
+    | .ce = {at: $now, account: ($days | map({(.d): .total}) | add // {}),
+             days: ($days | map(. as $x | {(.d): ([$x.total - ([$x.starl, ($L.tags[$x.d].starlings // 0), ($L.starlings_days[$x.d] // 0)] | max), 0] | max)}) | add // {}),
              other_h: (if ($full | length) > 0 then (([$full[] | .total - .compute - .fixed] | add) / (24 * ($full | length))) else 0.05 end)}' \
     "$1" > "$1.new" && mv "$1.new" "$1"
 }
@@ -133,7 +141,8 @@ cost_explorer() { # ledger file -> ledger file
 ledger_update() { # ledger file, instances file -> ledger file
   jq --argjson now "$NOW" --slurpfile inst "$2" '
     def day(t): t | strftime("%Y-%m-%d");
-    def add(d; tag; usd): .days[d] = ((.days[d] // 0) + usd) | .tags[d][tag] = ((.tags[d][tag] // 0) + usd);
+    # (.days: Glyd, in the cap; Starlings is a budget of its own: in .tags only)
+    def add(d; tag; usd): (if tag == "starlings" then . else .days[d] = ((.days[d] // 0) + usd) end) | .tags[d][tag] = ((.tags[d][tag] // 0) + usd);
     def charge(a; b; r; tag): if b <= a then . else ((a - (a % 86400)) + 86400) as $next
       | if b <= $next then add(day(a); tag; (b - a) / 3600 * r) else add(day(a); tag; ($next - a) / 3600 * r) | charge($next; b; r; tag) end end;
     (.tick // $now) as $last
@@ -149,7 +158,7 @@ ledger_update() { # ledger file, instances file -> ledger file
     | .tags = (.tags // {} | with_entries(select(.key >= $old)))' "$1" > "$1.new" && mv "$1.new" "$1"
 }
 
-# So far: "<account this month> <CI this month> <CI today>". The account: each day the higher of Cost Explorer and the ledger; CI: the ledger's glyd-ci.
+# So far: "<Glyd this month> <CI this month> <CI today>". Glyd: each day the higher of Cost Explorer (less Starlings) and the ledger; CI: the ledger's glyd-ci.
 spend() { # ledger file
   jq -r --argjson now "$NOW" '
     ($now | strftime("%Y-%m")) as $m | ($now | strftime("%Y-%m-%d")) as $d
@@ -166,7 +175,7 @@ within() {
   jq -ne --argjson a "$a" --argjson ci "$ci" --argjson d "$cid" --argjson x "$2" --argjson ca "$CAP_MONTH" --argjson cc "$CAP_CI" --argjson cd "$CAP_DAY" \
     '$a + $x <= $ca and $ci + $x <= $cc and $d + $x <= $cd' > /dev/null
 }
-caps_text() { local a ci cid; read -r a ci cid <<< "$1"; echo "\$$a this month of \$$CAP_MONTH (all), CI \$$ci of \$$CAP_CI, CI today \$$cid of \$$CAP_DAY"; }
+caps_text() { local a ci cid; read -r a ci cid <<< "$1"; echo "\$$a this month of \$$CAP_MONTH (Glyd), CI \$$ci of \$$CAP_CI, CI today \$$cid of \$$CAP_DAY"; }
 
 # Jobs queued for a pool, in the runs in progress of the workflows that have pool jobs and of this repository's own code (never a fork's pull request:
 # a second guard beside the workflows' own): run id, pool label, seconds queued
@@ -376,7 +385,7 @@ tick() {
     if [ "$DRY" = 1 ]; then say "(dry run) would end $iid ($end)"; else aws ec2 terminate-instances --instance-ids "$iid" > /dev/null && say "ended $iid ($end)"; fi
   done < "$work/old"
 
-  # (fields others read, kept stable: state, why, month and day (the account's), ci_month, ci_day, days, tags, ce, tick)
+  # (fields others read, kept stable: state, why, month and day (Glyd's, Starlings not in them), ci_month, ci_day, days, tags, ce, tick)
   jq --arg s "$state" --arg why "$why" --argjson a "$a" --argjson ci "$ci" --argjson d "$cid" --argjson now "$NOW" '
     ($now | strftime("%Y-%m-%d")) as $t
     | .state = $s | .why = $why | .month = $a | .ci_month = $ci | .ci_day = $d
@@ -436,7 +445,10 @@ case "${1:-tick}" in
     if within "$sp" "$(price c7i.2xlarge linux)"; then say "selftest: CI \$0.20 under its day's cap did not refuse a launch"; exit 1; fi
     echo "{\"days\":{\"$d\":10},\"tags\":{\"$d\":{\"glyd-ci\":1}},\"ce\":{\"days\":{\"$d\":$((CAP_MONTH - 20))}}}" > "$work/l.json"
     if within "$(spend "$work/l.json")" 25; then say "selftest: the account \$20 under its month's cap did not refuse"; exit 1; fi
-    say "selftest: a fork's pull request is not served; a launch is refused \$0.20 under CI's day cap and near the account's month cap" ;;
+    # (Starlings, a budget of its own, is not in Glyd's cap however much it spends)
+    jq -n --arg d "$d" '{days: {($d): 10}, tags: {($d): {"glyd-ci": 2, starlings: 900}}, ce: {days: {($d): 10}, account: {($d): 910}}}' > "$work/l.json"
+    within "$(spend "$work/l.json")" 1 || { say "selftest: Starlings' spend counted in Glyd's cap"; exit 1; }
+    say "selftest: a fork's pull request is not served; a launch is refused \$0.20 under CI's day cap and near Glyd's month cap; Starlings is not counted" ;;
   status)
     L="$work/ledger.json"
     gha variable get "$LEDGER_VAR" -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
