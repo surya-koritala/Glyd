@@ -2185,6 +2185,8 @@ impl Server {
             ("GET", "/v1/glyd/service") => respond(&mut s, 200, "application/json", &self.pool.status_json(self.port)),
             ("GET", "/v1/glyd/events") => self.watch(&mut s),
             ("GET" | "HEAD", "/api/tags") => respond(&mut s, 200, "application/json", &self.ollama_tags()),
+            // (the server's version, as glyd serve answers it: Ollama's clients ask it to tell an Ollama server, `ollama --version` and Open WebUI among them)
+            ("GET" | "HEAD", "/api/version") => respond(&mut s, 200, "application/json", &crate::server::ollama_version_json()),
             ("POST", "/api/create") => self.create(&mut s, &req),
             ("POST", "/api/copy") => self.copy(&mut s, &req),
             ("POST", "/api/pull" | "/v1/glyd/pull") => self.pull(&mut s, &req, path == "/api/pull"),
@@ -4618,6 +4620,10 @@ pub(crate) mod tests {
         // without --allow-unsigned-local: the server is up (HEAD /), and the pull and the delete are refused in Ollama's error shape, saying how to allow them
         let (addr, sv) = start(false, made_up_fit);
         assert_eq!(as_ollama_cli(addr, "HEAD", "/", None, "application/json").0, 200);
+        // (`ollama --version` and Open WebUI ask the server's version first: the service answers it itself, as glyd serve does, with no model loaded)
+        let (c, _, b) = as_ollama_cli(addr, "GET", "/api/version", None, "application/json");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap_or_default();
+        assert!(c == 200 && v["version"].is_string() && v["glyd_version"] == env!("CARGO_PKG_VERSION"), "{c} {b}");
         for (m, p, b, acc) in [("POST", "/api/pull", pull, nd), ("DELETE", "/api/delete", rm, "application/json")] {
             let (c, _, b) = as_ollama_cli(addr, m, p, Some(b), acc);
             let e: serde_json::Value = serde_json::from_str(&b).unwrap();

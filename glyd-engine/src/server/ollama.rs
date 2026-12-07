@@ -831,6 +831,11 @@ fn show_served(text: String) -> String {
 /// The Ollama version the API follows (what the clients check against): its own, and Glyd's in `glyd_version`.
 pub const VERSION: &str = "0.12.6";
 
+/// `GET /api/version`'s answer, glyd serve's and the service's: the Ollama version it answers as, and Glyd's.
+pub fn version_json() -> String {
+    format!("{{\"version\":\"{VERSION}\",\"glyd_version\":\"{}\"}}", env!("CARGO_PKG_VERSION"))
+}
+
 /// One request of Ollama's API on `s` (`POST /api/chat`, `/api/generate`, `/api/show`, `/api/pull`; `GET /api/tags`, `/api/ps`, `/api/version`; `DELETE /api/delete`).
 pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     let cors = req.cors.as_str();
@@ -850,7 +855,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
                 ),
             )
         }
-        ("GET" | "HEAD", "/api/version") => ok(s, cors, &format!("{{\"version\":\"{VERSION}\",\"glyd_version\":\"{}\"}}", env!("CARGO_PKG_VERSION"))),
+        ("GET" | "HEAD", "/api/version") => ok(s, cors, &version_json()),
         ("POST", "/api/show") => match parse_body(req) {
             Ok(v) => match v.get("model").or_else(|| v.get("name")).and_then(Value::as_str) {
                 Some(m) if !m.is_empty() && !is_served(m, &sh.name) => fail(s, cors, 404, &format!("model '{m}' not found")),
