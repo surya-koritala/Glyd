@@ -169,7 +169,8 @@ queued_jobs() {
 jit_config() { # pool name -> JSON
   local wf=_work
   [ "$(pool_os "$1")" = windows ] && wf=w
-  gha api -X POST "repos/$REPO/actions/runners/generate-jitconfig" -f name="$2" -F runner_group_id=1 -f "labels[]=$1" -f work_folder="$wf"
+  # (a just-in-time runner has only the labels given here: `self-hosted` too, as the workflows ask for it)
+  gha api -X POST "repos/$REPO/actions/runners/generate-jitconfig" -f name="$2" -F runner_group_id=1 -f "labels[]=self-hosted" -f "labels[]=$1" -f work_folder="$wf"
 }
 
 launch() { # pool -> instance id on stdout; 1 when no subnet would take it
