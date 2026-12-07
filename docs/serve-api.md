@@ -609,7 +609,8 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   `short_error`: the steps that found no memory, the last one's time and the driver's words; `sent_back`, `ended`: the requests sent back to
   wait for it and those it ended; `holding`: whether fewer requests run together for it now; `words`: all of it as a line (null where
   nothing was ever taken), what `glyd ps` prints under its table, e.g. `GPU memory taken by another process: 6144 MiB since
-  2026-12-06T21:04:10Z`. `/v1/glyd/status` has the same object as `gpu_pressure`, and `glyd ps --json` as each model's `gpu_pressure`.
+  2026-12-06T21:04:10Z`. `/v1/glyd/status`, which a server with `--page` (or a mode of Ibis's packs) answers, has the same object as `gpu_pressure` (a plain `glyd serve`
+  answers it 404: its `/v1/glyd/info` has `memory.pressure`), and `glyd ps --json` as each model's `gpu_pressure`.
 
 ## Requests
 

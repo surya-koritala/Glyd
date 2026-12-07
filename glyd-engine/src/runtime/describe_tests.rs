@@ -314,6 +314,21 @@ fn released_gemma4_config() {
     assert!(d.head.is_none());
 }
 
+/// A config key no builder reads is refused unless its value is null, which sets nothing: gemma-4-31B-it's config (Hub revision 842da37) carries
+/// `expert_intermediate_size: null` beside its dense layers, and was refused for that key alone ("config key expert_intermediate_size is not
+/// understood by the description builder").
+#[test]
+fn a_null_key_no_builder_reads_sets_nothing() {
+    let release = fixture("gemma4_12b_config.json");
+    let mut c = release.clone();
+    c["text_config"]["expert_intermediate_size"] = serde_json::Value::Null;
+    let (a, b) = (describe(&release).unwrap(), describe(&c).unwrap_or_else(|e| panic!("{}", e.msg)));
+    assert_eq!(format!("{:?}", a.desc), format!("{:?}", b.desc));
+    c["text_config"]["expert_intermediate_size"] = 4096.into();
+    let e = describe(&c).map(|_| ()).unwrap_err().msg;
+    assert!(e.contains("config key expert_intermediate_size is not understood by the description builder"), "{e}");
+}
+
 /// Gemma 4's config as transformers' class reads it, in the description and in the family's reader (`gemma4::ConfigG4`) alike: a config a newer
 /// transformers saved again, with `per_layer_config` in place of `global_head_dim` and `num_global_key_value_heads`, is the release's; with neither the
 /// global head is the class's 512; and a `layer_types` that does not end in a full attention, which the class overrides, is refused in words.

@@ -107,7 +107,15 @@ fn gpu_command(args: &[String]) -> ! {
 /// What `glyd CMD` says where the engine is not here (this program was built without it, as the PyPI package's glyd is, and there is no glyd-engine
 /// beside it or on PATH): how to get it on this computer's system, or that the engine does not run on it.
 fn no_engine(cmd: &str) -> String {
-    let why = if cfg!(target_os = "linux") {
+    no_engine_in(cmd, env::var("GLYD_IMAGE").ok().as_deref())
+}
+
+/// `no_engine`, given the image this program runs in (`GLYD_IMAGE`, which docker/Dockerfile's cpu image sets to `cpu`): in that image the way to
+/// the engine is the engine's image, not the release script.
+fn no_engine_in(cmd: &str, image: Option<&str>) -> String {
+    let why = if cfg!(target_os = "linux") && image == Some("cpu") {
+        "Glyd's engine is not installed here: this is the image of the compression program alone (ghcr.io/surya-koritala/glyd:cpu). The engine is in the image ghcr.io/surya-koritala/glyd: docker run --rm --gpus all ghcr.io/surya-koritala/glyd doctor"
+    } else if cfg!(target_os = "linux") {
         "Glyd's engine is not installed here: this glyd has the compression commands alone (as the PyPI package's has), and there is no glyd-engine beside it or on PATH. On Linux with an NVIDIA GPU: curl -LsSf https://getglyd.com/install.sh | sh"
     } else if cfg!(windows) {
         "Glyd's engine is not installed here: this glyd has the compression commands alone, and there is no glyd-engine beside it or on PATH. On Windows with an NVIDIA GPU, in PowerShell: irm https://getglyd.com/install.ps1 | iex"
@@ -846,7 +854,7 @@ fn run_benchmark(path_str: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_engine_command, no_engine, route, Facts, Route};
+    use super::{is_engine_command, no_engine, no_engine_in, route, Facts, Route};
     use std::path::PathBuf;
 
     /// A computer with nothing installed, which a test adds to.
@@ -916,6 +924,18 @@ mod tests {
             assert!(said.contains("needs Linux or Windows with an NVIDIA GPU"), "{said}");
         }
         assert!(!said.contains("vLLM") && !said.contains("Python") && !said.contains("pip"), "{said}");
+    }
+
+    /// In the compression program's image (docker/Dockerfile sets GLYD_IMAGE=cpu) the answer names the engine's image, not the release script.
+    #[test]
+    fn in_the_cpu_image_the_answer_names_the_engine_image() {
+        let said = no_engine_in("doctor", Some("cpu"));
+        assert!(said.starts_with("glyd doctor: "), "{said}");
+        if cfg!(target_os = "linux") {
+            assert!(said.contains("not installed here") && said.contains("docker run --rm --gpus all ghcr.io/surya-koritala/glyd doctor"), "{said}");
+            assert!(!said.contains("install.sh"), "{said}");
+        }
+        assert_eq!(no_engine_in("run", None), no_engine_in("run", Some("other")));
     }
 
     #[test]

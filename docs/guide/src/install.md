@@ -69,9 +69,19 @@ Sigstore signature of the release's `SHA256SUMS` and `SHA256SUMS-engine` and eac
   between runs. `-e HF_TOKEN=...` for a gated model.
 - `docker run --rm --gpus all ghcr.io/surya-koritala/glyd doctor` checks the machine as the container sees it; `--ulimit memlock=-1:-1` lifts the
   locked-memory limit doctor names.
-- The images are pushed when a release is published; the first is the release after v0.37.0.
+- The images are pushed when a release is published, from v0.37.0 on (`0.37.0` and `0.37.0-cpu`).
 
 ## Uninstalling
+
+The scripts' uninstall comes with the release after v0.37.0. The scripts at getglyd.com are v0.37.0's until that release: they take no
+`--uninstall` (nor `-Uninstall`), ignore it and install again, the background service too. With v0.37.0, take it out by hand:
+
+```bash
+glyd service uninstall
+rm -f ~/.local/bin/glyd ~/.local/bin/glyd-engine ~/.local/bin/glyd-store && rm -rf ~/.local/share/glyd/cli
+```
+
+From the release after v0.37.0:
 
 ```bash
 curl -LsSf https://getglyd.com/install.sh | sh -s -- --uninstall
@@ -82,7 +92,8 @@ The models and the cache (`~/.cache/huggingface/hub`, `~/.cache/glyd`) and the c
 are; delete those folders to free the space. `GLYD_UNINSTALL=1` in front of `sh` does the same. A `glyd` from Homebrew, pip or uv is removed by
 that tool (`brew uninstall glyd`, `pip uninstall glyd`, `uv tool uninstall glyd`).
 
-On Windows, in PowerShell:
+On Windows, in PowerShell (also from the release after v0.37.0; with v0.37.0, delete `%LOCALAPPDATA%\Glyd` and take its entry out of your
+user PATH):
 
 ```powershell
 & ([scriptblock]::Create((irm https://getglyd.com/install.ps1))) -Uninstall
