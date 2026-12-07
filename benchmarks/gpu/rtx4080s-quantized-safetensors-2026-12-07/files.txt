@@ -1,0 +1,2 @@
+06c98429608d7fd4530abbe02671b2bd5139cff6e4ea77b3085bb1b13641ff85  models--amir79esmaeili--granite-4.2-3b-AWQ/snapshots/057a4819238baa6be4502fdedd69e0ab372a0b83/model.safetensors
+b5d5133349bb95be18868890d8064a9bfb145e720f64e7e0ff16b905c376bed4  models--openbmb--MiniCPM5-2B-GPTQ/snapshots/bd06c6f6b766beca852b6b08ef2b0718f5a1349c/model.safetensors

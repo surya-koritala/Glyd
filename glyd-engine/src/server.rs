@@ -4206,8 +4206,10 @@ pub const API: &str = "glyd-serve/1";
 /// 11: the order the requests are served in (`limits.scheduling_policy`: `fcfs` or `priority`). 12: the bounds of the Responses API's store of finished
 /// responses (`limits.stored_responses`, `stored_response_bytes`, `stored_response_idle_seconds`). 13: whether replies are exact (`defaults.exact_replies`:
 /// `--exact-replies`). 14: the quantized types of the GGUF file the model was read from (`model.gguf_quantized`; null for another model), whose level is
-/// then not lossless (`level.lossless` false at penguin too).
-pub const INFO_VERSION: usize = 14;
+/// then not lossless (`level.lossless` false at penguin too). 15: the stored form of the quantized safetensors checkpoint the model was read from
+/// (`model.checkpoint_quantized`: AWQ, GPTQ, ModelOpt NVFP4 or compressed-tensors' packed integers; null for another model), whose level is then not
+/// lossless either.
+pub const INFO_VERSION: usize = 15;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];

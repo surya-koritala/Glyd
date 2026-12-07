@@ -70,6 +70,14 @@ impl Config {
             None => return err(format!("{label}: no intermediate_size")),
         };
         let get = |k: &str| c.top.get(k).ok_or_else(|| Error(format!("{label}: no {k}")));
+        // (transformers 5 writes the base inside `rope_parameters`; of those, only the plain rotary is read here, as a top-level `rope_theta` is)
+        let theta = match c.top.get("rope_parameters").filter(|r| !r.is_null()) {
+            Some(r) if c.top.get("rope_theta").is_none() => match r.get("rope_type").and_then(|t| t.as_str()).unwrap_or("default") {
+                "default" => r.get("rope_theta").ok_or_else(|| Error(format!("{label}: rope_parameters without its rope_theta")))?,
+                t => return err(format!("{label}: rope_parameters of type {t}: not supported yet")),
+            },
+            _ => get("rope_theta")?,
+        };
         Ok(Config {
             hidden,
             layers,
@@ -79,7 +87,7 @@ impl Config {
             inter,
             vocab: need(s.vocab_size, "vocab_size")?,
             eps: num(get("rms_norm_eps")?, "rms_norm_eps")? as f32,
-            rope_theta: num(get("rope_theta")?, "rope_theta")?,
+            rope_theta: num(theta, "rope_theta")?,
             max_pos: need(s.max_position_embeddings, "max_position_embeddings")?,
             tie: s.tie_word_embeddings.unwrap_or(false),
             eos: eos_ids(&c.top, generation),
@@ -1109,6 +1117,16 @@ mod tests {
         let c = Config::load(&dir).unwrap();
         assert_eq!((c.hidden, c.layers, c.heads, c.kv_heads, c.head_dim, c.inter, c.vocab), (1024, 28, 16, 8, 128, 3072, 151936));
         assert!(c.tie && c.eps == 1e-6 && c.rope_theta == 1e6 && c.eos == vec![151645, 151643]);
+        // (transformers 5's form: the base in rope_parameters, read where its rotary is the plain one)
+        let t5 = |rope: &str| {
+            let text = std::fs::read_to_string(dir.join("config.json")).unwrap().replace(r#""rope_theta":1000000.0"#, &format!(r#""rope_parameters":{rope}"#));
+            std::fs::write(dir.join("config.json"), &text).unwrap();
+            let got = Config::load(&dir);
+            std::fs::write(dir.join("config.json"), text.replace(&format!(r#""rope_parameters":{rope}"#), r#""rope_theta":1000000.0"#)).unwrap();
+            got
+        };
+        assert_eq!(t5(r#"{"rope_type":"default","rope_theta":5000000}"#).unwrap().rope_theta, 5e6);
+        assert!(t5(r#"{"rope_type":"yarn","rope_theta":5000000,"factor":4}"#).unwrap_err().to_string().contains("rope_parameters of type yarn"));
         // (the kind is the model type's, as the description builder reads it: an architecture's name alone is not it)
         std::fs::write(dir.join("config.json"), r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"other"}"#).unwrap();
         assert!(Config::load(&dir).unwrap_err().to_string().contains("not a plain dense decoder"));

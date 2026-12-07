@@ -1,0 +1,20 @@
+$ glyd-engine fit openbmb/MiniCPM5-2B-GPTQ
+glyd: openbmb/MiniCPM5-2B-GPTQ holds quantized weights: AWQ INT4 (294 matrices). Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not the release's weights, and takes a 16-bit model's memory at the level it runs at
+/w/home/.cache/glyd/quantized-plan/models--openbmb--MiniCPM5-2B-GPTQ/61b3c18b4ee8: LlamaForCausalLM (dense, 2.5B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (685 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (11.0 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8192 tokens of context · ~171 tokens/s (153-188) · prompts ~15911 tokens/s
+  penguin level, 8192 tokens of context: 3.2 GiB of weights on the GPU, 0.3 GiB of cache (keys and values in bf16), 0.9 GiB for the engine's work, 0.8 GiB kept free; 5.2 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free
+  speeds: predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error -10% to +10%)
+  penguin        3.2 GiB     8192 ctx  ~ 171 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        2.0 GiB     8192 ctx  ~ 241 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         1.7 GiB     8192 ctx  ~ 266 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           1.4 GiB     8192 ctx  ~ 296 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 3.2 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      every weight is the quantized checkpoint's (AWQ INT4 (294 matrices)), decoded and held as bf16: as lossy as the checkpoint, not the release's weights
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0

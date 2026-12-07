@@ -1,0 +1,20 @@
+$ glyd-engine fit amir79esmaeili/granite-4.2-3b-AWQ
+glyd: amir79esmaeili/granite-4.2-3b-AWQ holds quantized weights: compressed-tensors pack-quantized INT4 (280 matrices). Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not the release's weights, and takes a 16-bit model's memory at the level it runs at
+/w/home/.cache/glyd/quantized-plan/models--amir79esmaeili--granite-4.2-3b-AWQ/41fd60ea552e: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.5 GiB free of 15.6 GiB · 736 GB/s (685 measured here)
+RAM: 8.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~124 tokens/s (112-137) · prompts ~12649 tokens/s
+  penguin level, 32768 tokens of context: 4.6 GiB of weights on the GPU, 2.5 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 9.1 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.5 GiB free
+  speeds: predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error -10% to +10%)
+  penguin        4.6 GiB    32768 ctx  ~ 124 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        2.8 GiB    32768 ctx  ~ 184 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         2.4 GiB    32768 ctx  ~ 206 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           1.9 GiB    32768 ctx  ~ 234 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 4.6 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      every weight is the quantized checkpoint's (compressed-tensors pack-quantized INT4 (280 matrices)), decoded and held as bf16: as lossy as the checkpoint, not the release's weights
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+exit 0

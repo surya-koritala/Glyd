@@ -114,6 +114,11 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     if let Some(code) = crate::gguf::resolve_args(&mut a) {
         std::process::exit(code);
     }
+    // a model given as a quantized safetensors checkpoint (AWQ, GPTQ, ModelOpt NVFP4, compressed-tensors' packed integers) is read as a 16-bit Hugging
+    // Face directory, its matrices decoded (src/quantized.rs)
+    if let Some(code) = crate::quantized::resolve_args(&mut a) {
+        std::process::exit(code);
+    }
     // a Hugging Face token given as a flag is the Hub client's before the environment's and the saved login's (glyd run and glyd serve move it to HF_TOKEN before they start this program)
     if let Some(t) = a.flag("hf-token").filter(|t| !t.is_empty()) {
         crate::hub::set_token(t);

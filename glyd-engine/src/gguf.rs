@@ -1001,7 +1001,7 @@ fn kept_wide(name: &str, dims: usize) -> bool {
 }
 
 /// The bf16 value nearest `v`, ties to the even one (a bf16 value is itself; a finite value past the largest bf16 is the largest).
-fn bf16_nearest(v: f32) -> u16 {
+pub(crate) fn bf16_nearest(v: f32) -> u16 {
     let b = v.to_bits();
     let r = b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16;
     if v.is_nan() || (v.is_finite() && r & 0x7fff == 0x7f80) {
@@ -1262,7 +1262,7 @@ fn ggufs_in(dir: &Path) -> Vec<String> {
 }
 
 /// `model:level`'s model and its `:level` (an ASCII-lowercase word after the last colon), apart.
-fn split_level(model: &str) -> (&str, &str) {
+pub(crate) fn split_level(model: &str) -> (&str, &str) {
     match model.rfind(':') {
         Some(i) if !model[i + 1..].is_empty() && model[i + 1..].bytes().all(|c| c.is_ascii_lowercase()) && !model[..i].ends_with(':') => {
             (&model[..i], &model[i..])
