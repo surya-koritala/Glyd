@@ -2649,7 +2649,8 @@ pub enum Between {
 /// What a pass of a looped run holds of a sequence's past (`Looped::cache`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PassCache {
-    /// Keys and values of its own, a pass: pass p of a layer attends over what pass p of that layer wrote at the positions before.
+    /// Keys and values of its own, a pass: pass p of a layer attends over what pass p of that layer wrote at the positions before; and a recurrent
+    /// layer's state of its own, a pass, carried from token to token by that pass alone.
     Own,
     /// The last pass's alone: the earlier passes attend over the last pass's past and their own tokens and write nothing (Dory's
     /// `recurrent_kv_cache_mode` "last_loop"). Named so that a builder can say it; not run yet (`Looped::unbuilt`).

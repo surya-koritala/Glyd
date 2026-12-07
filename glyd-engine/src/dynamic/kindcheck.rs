@@ -1406,6 +1406,7 @@ pub const CASES: &[&str] = &[
     "glm-dsa-f8",
     "glm-looped",
     "ling",
+    "ling-looped",
     "ling-released",
     "mistral",
     "mistral-released",
