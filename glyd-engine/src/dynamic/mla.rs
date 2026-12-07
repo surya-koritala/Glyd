@@ -303,7 +303,9 @@ pub struct MlaOp {
     /// the queries' scale by position.
     pub sinks: Option<usize>,
     /// A window with no indexer (`kinds::Mla::window`, Hunyuan's sliding layers): a row attends to its last `window` positions alone, its own the last of
-    /// them. The ring holds every position all the same: the window is what the attention reads of it.
+    /// them. Paged, its ring keeps the blocks of the window and a chunk, as a sliding layer's keys and values do (`rings`; a ring another layer also reads
+    /// keeps every position's: `windowed_rings`); not paged, it holds every position all the same (`Ring::by_position`), and the window is what the
+    /// attention reads of it.
     pub window: Option<usize>,
     /// The parts of ERNIE's latent layers (`MlaOp::with_parts`); none of them elsewhere.
     pub parts: MlaParts,
@@ -748,9 +750,10 @@ impl MlaOp {
         MlaOp { input, q_b, o, q_norm: s0, kv_norm, kv_b: s0 + base - 1, ring: own, indexer, head_gate, pos_scale, sinks, parts, k_rope_norm, ..self.clone() }
     }
 
-    /// Its caches as rings of the description: the latents' (none where they are another layer's), and an indexer's [key | gate score] a token; keys alone.
+    /// Its caches as rings of the description: the latents' (none where they are another layer's: `Ring::latents`, of its window where it has one of its
+    /// own), and an indexer's [key | gate score] a token; keys alone.
     pub fn rings(&self) -> Vec<super::Ring> {
-        let latents = (!self.borrowed()).then(|| super::Ring::keys(self.kv_rank + self.rope, 1, 0));
+        let latents = (!self.borrowed()).then(|| super::Ring::latents(self.kv_rank + self.rope, self.window.unwrap_or(0)));
         latents.into_iter().chain(self.indexer.as_ref().map(|x| super::Ring::keys(2 * x.dim, 1, 0))).collect()
     }
 
@@ -1733,6 +1736,17 @@ impl Dyn {
     }
 }
 
+/// The latents' rings of `layers` as their windows keep them (`MlaOp::rings`: a ring of a layer with a window of its own, the window's blocks where paged),
+/// each made whole where another latent attention reads it too with another window or none (a layer that attends to another's latents, `MlaIn::Borrowed`):
+/// a ring is a window's only where every operation that reads it reads that window alone.
+pub(super) fn windowed_rings(layers: &[Vec<Op>], rings: &mut [super::Ring]) {
+    for a in layers.iter().flatten().filter_map(|op| if let Op::Mla(a) = op { Some(a) } else { None }) {
+        if let Some(r) = rings.get_mut(a.ring).filter(|r| r.by_position && r.window > 0 && a.window != Some(r.window)) {
+            r.window = 0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2101,13 +2115,30 @@ mod tests {
     }
 
     /// Sinks and a window with no indexer land where the kernels read them: the sinks a small tensor after the latent's three, an indexer's and a gate
-    /// a head's (fp32, `read_f32`), where a placed operation keeps them; the window the attention's own (no ring of its own: the latents' ring holds every
-    /// position). A window beside an indexer's picks, and one of no positions, are refused.
+    /// a head's (fp32, `read_f32`), where a placed operation keeps them; the window the attention's own, and its latents' ring the window's (paged, the
+    /// window's blocks and a chunk's; not paged, every position's, as the kernels read a position's row at the position: `Ring::by_position`), unless a
+    /// layer that reads those latents too reads them by another window or none (`windowed_rings`). A window beside an indexer's picks, and one of no
+    /// positions, are refused.
     #[test]
     fn sinks_and_a_window_land_where_the_kernels_read_them() {
         let k = kinds::Mla { sinks: true, window: Some(16), ..kind(64, true, false) };
         let a = MlaOp::of(&k, MlaIn::Fused { w: 5 }, 6, 7, 10, 2, false, None).unwrap();
         assert_eq!((a.sinks, a.window, a.small_count(), a.rings().len()), (Some(13), Some(16), 4, 1));
+        let r = &a.rings()[0];
+        assert_eq!((r.d, r.nk, r.window, r.values, r.by_position, r.rows(4096, 256)), (128 + 64, 1, 16, false, true, 4096));
+        assert_eq!(MlaOp::of(&kind(64, true, false), MlaIn::Fused { w: 5 }, 6, 7, 10, 2, false, None).unwrap().rings()[0].window, 0);
+        // (another layer reading ring 2 too: by the same window the ring stays the window's; by none, or another, it is every position's)
+        let own = |w: Option<usize>| Op::Mla(MlaOp { ring: 2, window: w, ..a.clone() });
+        let rings = || vec![super::super::Ring::keys(8, 1, 0), super::super::Ring::keys(8, 1, 0), super::super::Ring::latents(192, 16)];
+        for (beside, kept) in [(Some(16), 16), (None, 0), (Some(32), 0)] {
+            let mut r = rings();
+            windowed_rings(&[vec![own(Some(16))], vec![own(beside)]], &mut r);
+            assert_eq!(r[2].window, kept, "{beside:?}");
+        }
+        // (a plain ring of a window is no latent's: left as it is)
+        let mut plain = vec![super::super::Ring::kv(8, 1, 16)];
+        windowed_rings(&[vec![Op::Mla(MlaOp { ring: 0, window: None, ..a.clone() })]], &mut plain);
+        assert_eq!(plain[0].window, 16);
         let moved = a.placed(40, 50, 9);
         assert_eq!((moved.sinks, moved.window), (Some(53), Some(16)));
         let x = MlaOp::of(&kinds::Mla { sinks: true, ..kind(0, false, true) }, MlaIn::Apart { q_a: 1, kv_a: 2 }, 3, 4, 20, 6, true, None).unwrap();

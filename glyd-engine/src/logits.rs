@@ -2896,6 +2896,22 @@ pub fn ling_random(out: &Path) -> Result<()> {
 /// The seed of `ling_random`'s draw.
 pub const LING_SEED: u64 = 0x2026_1128_0000_0061;
 
+/// Ling's layout with a looped run (the ling-looped case; a made-up model, no release's): Ling's small model (`ling_random`'s) with its layers 1 to 3 (a
+/// delta attention, the latent attention that closes the first group, the next group's first delta attention) run twice over the same weights, keys and
+/// values a pass and each delta attention's states a pass, the same experts, the final norm between the passes (`kinds::Looped`), as its manifest says by
+/// a key of Glyd's own (tests/fixtures/ling_looped_tiny_manifest.json, `describe::TEST_LOOPED_KEY`, which a development build alone reads). Its tensors
+/// are Ling's small model's (tests/fixtures/ling_tiny_manifest.json), each once, drawn by its rules on a seed of its own (`LING_LOOPED_SEED`).
+pub fn ling_looped_random(out: &Path) -> Result<()> {
+    let mut m: Value = serde_json::from_str(include_str!("../tests/fixtures/ling_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
+    let looped: Value = serde_json::from_str(include_str!("../tests/fixtures/ling_looped_tiny_manifest.json"))
+        .map_err(|e| Error(format!("ling_looped_tiny_manifest.json: {e}")))?;
+    m["config"] = looped.get("config").cloned().ok_or_else(|| Error("ling_looped_tiny_manifest.json: no config".into()))?;
+    manifest_random(&m.to_string(), out, LING_LOOPED_SEED, true, "Ling model with a looped run")
+}
+
+/// The seed of `ling_looped_random`'s draw.
+pub const LING_LOOPED_SEED: u64 = 0x2026_1207_0000_0552;
+
 /// `ling_random` drawn from `seed` (not 0).
 pub fn ling_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/ling_tiny_manifest.json"), out, seed, true, "Ling model")
@@ -4410,6 +4426,16 @@ pub fn cases() -> Vec<Case> {
             id: "ling",
             family: "Ling (groups of the Kimi delta attention closed by a latent attention gated a head, on plain residuals; grouped experts with limits on the activated gate)",
             weights: Weights::Random(ling_random),
+            engine: glm_dsa_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "ling-looped",
+            family: "Ling's layout with a looped run (Ling's small layout, its layers 1 to 3 run twice over the same weights: keys, values and the delta attention's states a pass, the same experts, the final norm between the passes; a made-up model)",
+            weights: Weights::Random(ling_looped_random),
             engine: glm_dsa_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -8941,7 +8967,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
         "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
-        "glm-dsa" | "glm-dsa-f8" | "glm-looped" | "ling" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "longcat-lite" | "dots3" => {
+        "glm-dsa" | "glm-dsa-f8" | "glm-looped" | "ling" | "ling-looped" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "longcat-lite" | "dots3" => {
             crate::dynamic::glm::load_plain(dir, o)?
         }
         "alice" => crate::dynamic::alice::load(dir, o)?,
