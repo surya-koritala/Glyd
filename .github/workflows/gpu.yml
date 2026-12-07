@@ -13,7 +13,7 @@ on:
     inputs:
       model:
         type: string
-        default: google/gemma-4-12B-it:wren
+        default: ibm-granite/granite-4.2-3b:wren
 
 permissions:
   contents: read
@@ -36,4 +36,4 @@ jobs:
       # benchmarks stay on GPU_RUNNER's machine, whose results they are held to)
       runner: ${{ vars.GPU_TEST_RUNNER || vars.GPU_RUNNER }}
       archs: ${{ vars.GPU_RUNNER_ARCHS || '89' }}
-      model: ${{ inputs.model || 'google/gemma-4-12B-it:wren' }}
+      model: ${{ inputs.model || 'ibm-granite/granite-4.2-3b:wren' }}
