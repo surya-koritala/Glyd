@@ -44,6 +44,7 @@ MAX_CPU=6
 MAX_POOL=4
 IDLE_MIN=${IDLE_MIN:-10}
 OVERFLOW_AFTER=${OVERFLOW_AFTER:-120}
+LEDGER_VAR=${AWS_LEDGER_VAR:-AWS_CI_LEDGER}  # (another name for a test: a made-up ledger beside the real one)
 HARD_MIN=${HARD_MIN:-360}
 DRY=${DRY_RUN:-0}
 POOLS=${AWS_POOLS:-"aws-linux-x64 aws-linux-arm64 aws-windows-x64"}
@@ -243,7 +244,7 @@ launch() { # pool -> instance id on stdout; 1 when no subnet would take it
 tick() {
   local L="$work/ledger.json" I="$work/inst.json" sp a ci cid state why
   if [ ! -s "$L" ]; then
-    gha variable get AWS_CI_LEDGER -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
+    gha variable get "$LEDGER_VAR" -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
     jq -e 'type == "object"' "$L" > /dev/null 2>&1 || echo '{}' > "$L"
     CUR=$(gha variable get AWS_CI -R "$REPO" 2> /dev/null || echo "")
     WROTE=$NOW
@@ -253,7 +254,7 @@ tick() {
     say "AWS: $(tail -1 "$work/aws.err")"
     jq --argjson now "$NOW" '.state = "fallback" | .why = "AWS refused the scaler" | .since = $now' "$L" > "$L.new" && mv "$L.new" "$L"
     [ "$CUR" = fallback ] || { setvar AWS_CI fallback; CUR=fallback; }
-    setvar AWS_CI_LEDGER "$(jq -c . "$L")"
+    setvar "$LEDGER_VAR" "$(jq -c . "$L")"
     return 1
   fi
   cost_explorer "$L"
@@ -356,7 +357,7 @@ tick() {
   if [ "$CUR" != "$state" ]; then
     setvar AWS_CI "$state"; say "AWS_CI: ${CUR:-unset} -> $state${why:+ ($why)}"; CUR=$state; WROTE=0
   fi
-  if [ "${FINAL:-1}" = 1 ] || [ $((NOW - WROTE)) -ge 300 ]; then setvar AWS_CI_LEDGER "$(jq -c . "$L")"; WROTE=$NOW; fi
+  if [ "${FINAL:-1}" = 1 ] || [ $((NOW - WROTE)) -ge 300 ]; then setvar "$LEDGER_VAR" "$(jq -c . "$L")"; WROTE=$NOW; fi
   say "spend: $(caps_text "$sp"); AWS_CI=$state; $(cat "$work/active") runs active"
 }
 
@@ -371,12 +372,12 @@ case "${1:-tick}" in
       sleep 60
       NOW=$(date +%s)
     done
-    [ ! -s "$work/ledger.json" ] || setvar AWS_CI_LEDGER "$(jq -c . "$work/ledger.json")" ;;
+    [ ! -s "$work/ledger.json" ] || setvar "$LEDGER_VAR" "$(jq -c . "$work/ledger.json")" ;;
   launch)
     pool=${2:?pool}
     case " $POOLS " in *" $pool "*) ;; *) say "pool is one of: $POOLS"; exit 2 ;; esac
     L="$work/ledger.json"
-    gha variable get AWS_CI_LEDGER -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
+    gha variable get "$LEDGER_VAR" -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
     rate=$(price "$(pool_type "$pool")" "$(pool_os "$pool")")
     sp=$(spend "$L")
     if ! within "$sp" "$rate"; then say "refused: another hour of $pool (\$$rate) would pass a cap ($(caps_text "$sp"))"; exit 3; fi
@@ -402,7 +403,7 @@ case "${1:-tick}" in
     say "selftest: a fork's pull request is not served; a launch is refused \$0.20 under CI's day cap and near the account's month cap" ;;
   status)
     L="$work/ledger.json"
-    gha variable get AWS_CI_LEDGER -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
+    gha variable get "$LEDGER_VAR" -R "$REPO" > "$L" 2> /dev/null || echo '{}' > "$L"
     echo "AWS_CI=$(gha variable get AWS_CI -R "$REPO" 2> /dev/null || echo unset)  spend: $(caps_text "$(spend "$L")")"
     jq -r '"ledger: last pass \(.tick // 0 | todate), state \(.state // "-") \(.why // "")"' "$L"
     aws ec2 describe-instances --filters Name=tag:Project,Values=glyd-ci Name=instance-state-name,Values=pending,running,stopping,shutting-down \
