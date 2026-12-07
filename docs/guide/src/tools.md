@@ -77,7 +77,7 @@ asyncio.run(main())
 the first time: on a computer with no network, call `set_global_tokenizer(lambda text: text.split())` (from `llama_index.core`) before the agent runs.
 
 With `--tool-strict forced`, the default, a call the framework forces (`tool_choice` naming a function, or `required`) is held to the tool's schema by a grammar: its
-arguments are of the schema's types, enums and bounds. A call the model makes of its own accord is read from the model's markup and held to the schema only where the
+arguments are of the schema's types, enums and bounds, and every key the schema's `required` names is there. A call the model makes of its own accord is read from the model's markup and held to the schema only where the
 tool says `"strict": true` (both in the [API reference](api.md), Calls held to their schemas). An agent sends every tool's schema with each request, and a long
 task grows the chat: start the server with a context to fit it (`--context N`, above).
 
