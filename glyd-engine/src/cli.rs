@@ -3966,7 +3966,8 @@ mod tests {
         let ratio = four.weights as f64 / five.weights as f64;
         assert!(ratio > bits(Layout::Int4) / bits(Layout::Int5) && ratio < 0.9, "{ratio}");
         for (layout, level) in [(Layout::Int6, "kestrel"), (Layout::Int5, "linnet"), (Layout::Int4, "wren")] {
-            let r = plan(layout, 8).err().unwrap();
+            // (2 GiB: too little for it even with every layer's matrices in the computer's memory, #636)
+            let r = plan(layout, 2).err().unwrap();
             assert!(r.code == CANNOT && r.what.starts_with(&format!("Qwen3.8-27B at the {level} level takes about ")), "{r}");
             let r = lossy_plan(&a, "org/dense-36l", layout, &mc(DENSE), None, 80 << 30, "NVIDIA A100", None).err().unwrap();
             // (the plain dense kind's lossy levels are its own sizer's, `dense_fit`: this path takes the rows sized on one GPU, by the table)
