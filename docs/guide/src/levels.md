@@ -39,13 +39,19 @@ every token reads those layers over the link.
   `serve` and a `run` with no terminal take it only with `--yes` (or `GLYD_DEGRADE=yes`).
 - The computer's memory must hold those layers, about 1 GiB more for the server and the margin kept for the system
   (`--host-margin GIB`); if it does not, the refusal says how much is missing.
-- It is for the Qwen3.5 layout's dense models (Qwen3.5, Qwen3.6, Qwen3.8) at kestrel, linnet and wren, on one GPU. Penguin and the
-  other dense families do not have it yet.
+- It is for the dense models of the plain dense kind (Llama's, Mistral's and Qwen's dense decoders) and of the families of the
+  described layers (Granite, Domyn Edge, Ricursive, Muse Glimmer and the others the engine reads from their description alone)
+  at every level, penguin too (its lossless packs are copied as they are), and for the Qwen3.5 layout's dense models (Qwen3.5,
+  Qwen3.6, Qwen3.8) at kestrel, linnet and wren; on one GPU. A model of looped depth (Nanbeige, Dory) keeps every layer on the
+  GPU, since each pass runs the same matrices again; so does penguin of a model released in FP8, whose matrices it holds as
+  released (its lossy levels have the step). Gemma 4, the Qwen3.5 layout at penguin and several GPUs do not have it yet.
 
 - A server keeps more layers there than a run of one prompt: its users' states share the GPU with the model.
 
 Qwen3.8-27B on an RTX 4080 SUPER (16 GB): `glyd run` at wren with the last 10 of 64 layers (2.0 GiB) in the computer's memory
 made about 9.6 tokens/s; `glyd serve` for 4 users kept 20 layers (4.0 GiB) there and made about 5.4 tokens/s for one user.
+Granite 4.2 30B (16.6 GB at wren) on the same card: `glyd run` with no level named takes wren with the last 17 of 64 layers (4.0
+GiB) in the computer's memory and answers; `fit` lists penguin, kestrel and linnet too, with 46, 32 and 25 layers there.
 
 ## How to choose
 
