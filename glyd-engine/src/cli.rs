@@ -4195,9 +4195,9 @@ mod tests {
         assert!(table_check(qp, l).is_ok() && table_check(qp, None).is_ok());
         assert_eq!(run_level(qp, None).unwrap(), Some(Layout::Tiered), "penguin where nothing is asked, as the dynamic route's families");
         assert_eq!(l, planner_level(&onq("rtx4090"), qp));
-        // on a 16 GB card nothing fits: fit's refusal (run's own sizing, in its words), before anything is downloaded
-        let e = load_level(&onq("rtx4080s"), qp, None).unwrap_err();
-        assert!(e.what.contains("does not fit") || e.what.contains("GiB of GPU memory"), "{e:?}");
+        // on a 16 GB card no level fits whole: wren loads with its last layers' matrices in the computer's memory (#636), the levels above keeping more there
+        let (l16, _) = load_level(&onq("rtx4080s"), qp, None).unwrap();
+        assert_eq!(l16, Some(Layout::Int4));
         // a machine the planner refuses for itself (this preset's driver is CUDA 12.7) is left to the run's own checks, which say it in their words
         if crate::support::machine(&crate::plan::Machine::preset("rtx4060-laptop").unwrap()).is_some() {
             assert!(load_level(&onq("rtx4060-laptop"), qp, None).is_ok());

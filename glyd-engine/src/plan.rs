@@ -5342,12 +5342,14 @@ pub mod sizing {
                 Err(why) => also = format!("; {why}{also}"),
             }
         }
+        let mut dense_why = String::new();
         // (a dense model its one GPU does not hold at this level, down to the shortest context: its last layers' matrices in the computer's memory, where
         // its loader loads a stage of its layers at the level; #636)
         if let (Err(_), Some(cut), None, [t]) = (&fitted, stages, lv.experts.as_ref(), devs) {
             match dense_in_ram(&n, pages.as_ref(), cut, free, asked, gpu, t.ordinal, host, served(a)) {
                 Ok(p) => return Ok(p),
-                Err(why) => also = format!("; {why}{also}"),
+                // (said after the one-GPU rule's refusal, whose fix stands: a shorter context the GPU holds is still the first thing to ask for)
+                Err(why) => dense_why = format!("; {why}"),
             }
         }
         fitted.map_err(|s| {
@@ -5363,6 +5365,7 @@ pub mod sizing {
                 r.what += &also;
                 r.fix = "Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory".into();
             }
+            r.what += &dense_why;
             r
         })
     }
@@ -7237,10 +7240,12 @@ pub mod sizing {
             let text = serde_json::Value::Object(q35.top["Qwen/Qwen3.8-27B"].as_object().unwrap().clone()).to_string();
             let a = |ctx: &str| crate::args::Args::from(["run", "Qwen/Qwen3.8-27B", "--context", ctx].iter().map(|s| s.to_string()));
             let free = 23u64 << 30;
-            let r = lossy_plan_with(&a("131072"), "Qwen/Qwen3.8-27B", Layout::Int4, &mc(&text), None, free, "NVIDIA GeForce RTX 4090", None, None).unwrap_err();
+            // (a computer with no memory to spare: the one-GPU rule alone, not the step that keeps a dense model's last layers there, #636)
+            let r =
+                lossy_plan_with(&a("131072"), "Qwen/Qwen3.8-27B", Layout::Int4, &mc(&text), None, free, "NVIDIA GeForce RTX 4090", None, Some(0)).unwrap_err();
             let most = r.fix.strip_prefix("Ask for less: --context ").unwrap_or_else(|| panic!("{r}")).to_string();
             assert!(r.what.contains("at 131072 tokens of context"), "{r}");
-            let p = lossy_plan_with(&a(&most), "Qwen/Qwen3.8-27B", Layout::Int4, &mc(&text), None, free, "NVIDIA GeForce RTX 4090", None, None).unwrap();
+            let p = lossy_plan_with(&a(&most), "Qwen/Qwen3.8-27B", Layout::Int4, &mc(&text), None, free, "NVIDIA GeForce RTX 4090", None, Some(0)).unwrap();
             assert!(p.context.to_string() == most && p.gpu_total() <= free, "{p:?}");
             // the rule itself: grain and page, and one sequence's room where `fewer`
             let n = |users: usize, fewer: bool, grain: usize, page: usize| Needs {
