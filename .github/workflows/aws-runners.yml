@@ -43,6 +43,13 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts/aws
+      # (reads only: the token lists the runners (Administration) and reads a variable (Variables); without both the scaler cannot work, so it stops here)
+      - name: The runner token can read the runners and the variables
+        env:
+          GH_TOKEN: ${{ secrets.GH_RUNNER_TOKEN }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runners?per_page=1" --jq '"runners: \(.total_count)"' || { echo "::error::GH_RUNNER_TOKEN cannot list the runners (Administration: read and write)"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/variables/AWS_REGION" --jq '"variables: read"' || { echo "::error::GH_RUNNER_TOKEN cannot read variables (Variables: read and write)"; exit 1; }
       - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
