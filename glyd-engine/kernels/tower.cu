@@ -106,6 +106,25 @@ extern "C" __global__ void tw_pick(const bf16* src, const int* idx, int k, const
     }
 }
 
+// x [n, C] = bf16(bf16(e + b) + bf16(table[idx])): a tower of slices' patch stage, the patch product's sums e [n, C] in f32 as the f32 product leaves
+// them, its bias (b [C]) and the learned row of each patch's bucketed place (table [., C], idx [n]): a bf16 reader's product with its bias rounded once,
+// then the sum. Block a row.
+extern "C" __global__ void tw_embed32(const float* e, const bf16* b, const bf16* table, const int* idx, bf16* x, int C) {
+    const int t = blockIdx.x;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        const size_t i = (size_t)t * C + c;
+        x[i] = f2b(b2f(f2b(e[i] + b2f(b[c]))) + b2f(table[(size_t)idx[t] * C + c]));
+    }
+}
+
+// y [rows, C] = bf16(act(bf16(y32 + b))) (act 0 none, 1 GELU tanh, 2 GELU erf: vision.cu's): a product's f32 sums with its bias rounded once, as a bf16
+// reader's product with a bias, then its activation. total = rows C.
+extern "C" __global__ void tw_bias32(const float* y32, const bf16* b, bf16* y, int C, int act, long long total) {
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
+        y[i] = f2b(vis_act(b2f(f2b(y32[i] + b2f(b[i % C]))), act));
+    }
+}
+
 #define TWK 256  // the most keys a window's attention takes
 
 // Attention within windows: query row i (q, rows qs values apart: its H heads of D) over the nk key rows of its window i / nq (k and v, rows ks values apart), no mask;

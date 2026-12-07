@@ -403,6 +403,9 @@ struct Kerns {
     pad: crate::kt::vis_pad,
     pick: crate::kt::tw_pick,
     wattn: crate::kt::tw_wattn,
+    // (a tower of slices': the patch stage and a product with its bias from the f32 product's sums)
+    embed32: crate::kt::tw_embed32,
+    bias32: crate::kt::tw_bias32,
 }
 
 /// A lowered tower on the GPU: its steps, its tensors (by name: the file mapped, the offset, the bytes), its kernels.
@@ -513,6 +516,8 @@ impl Stages {
             pad: dev.typed()?,
             pick: dev.typed()?,
             wattn: dev.typed()?,
+            embed32: dev.typed()?,
+            bias32: dev.typed()?,
         };
         let newline = if t.tiles.is_some() { roles.tensor(None, "newline")?.to_string() } else { String::new() };
         Ok(Stages { t: t.clone(), steps, src, newline, k })
@@ -529,7 +534,7 @@ impl Stages {
             let plain = t.layers.iter().filter_map(|l| if let TowerMixer::Plain { heads, .. } = l.mixer { Some(heads) } else { None }).max().unwrap_or(0);
             return 2 * weight_elems(t)
                 + (256 << 10)
-                + patches * (2 * (2 * h + h.max(t.patches.dim()) + wide(t)) + 48)
+                + patches * (2 * (2 * h + h.max(t.patches.dim()) + wide(t)) + 4 * h + 16)
                 + 3 * plain * patches * MAX_HEAD * 2
                 + (1 << 20);
         }
@@ -821,18 +826,19 @@ impl Stages {
         // (H holds the patches as read, before they are padded)
         let (x, h, mid) = (Buf::new(n * hid * 2)?, Buf::new(n * hid.max(pd) * 2)?, Buf::new(n * hid * 2)?);
         let big = Buf::new(n * wide(t) * 2)?;
+        // (the f32 sums of the patch product and of the projector's two: a patch's row at most)
+        let sums = Buf::new(n * hid * 4)?;
         let qkv: Vec<Buf> = (0..3).map(|_| Buf::new(heads_most * crop_most * MAX_HEAD * 2)).collect::<Result<_>>()?;
-        // each patch's row of the learned table (its bucketed place in its crop: one tap of the four the kernel reads), and no rotary: every angle 0
+        // each patch's row of the learned table (its bucketed place in its crop), and no rotary: every angle 0
         let idx: Vec<i32> = g
             .crops
             .iter()
             .flat_map(|&(gh, gw)| {
                 crate::vision::slice_places(gh, gw)
                     .into_iter()
-                    .flat_map(move |(r, c)| [(crate::runtime::kinds::bucket(r, gh, side) * side + crate::runtime::kinds::bucket(c, gw, side)) as i32; 4])
+                    .flat_map(move |(r, c)| [(crate::runtime::kinds::bucket(r, gh, side) * side + crate::runtime::kinds::bucket(c, gw, side)) as i32])
             })
             .collect();
-        let wt: Vec<f32> = (0..n).flat_map(|_| [1.0f32, 0.0, 0.0, 0.0]).collect();
         let pos = vec![0i32; 2 * crop_most];
         let rot: Vec<f32> = (0..MAX_HEAD / 4).flat_map(|_| [1.0f32, 0.0]).collect();
         // (a window's rows: four consecutive ones)
@@ -843,12 +849,14 @@ impl Stages {
             Ok(b)
         };
         let (idx_b, pos_b, quads_b) = (ints(&idx)?, ints(&pos)?, ints(&quads)?);
-        let (wt_b, rot_b) = (Buf::new(wt.len() * 4)?, Buf::new(rot.len() * 4)?);
-        wt_b.write(0, &wt)?;
+        let rot_b = Buf::new(rot.len() * 4)?;
         rot_b.write(0, &rot)?;
         let grid_of = |total: usize| [(total as u64).div_ceil(256).min(8192) as u32, 1, 1];
         let code = |a: Act| if a == Act::GeluTanh { 1i32 } else { 2i32 };
         let ci = hid as i32;
+        if proj.out.div_ceil(16).max(proj.hidden.div_ceil(16)) > hid {
+            return err("a tower of slices whose projector's rows are wider than 16 of the tower's: not this engine's");
+        }
         let cur = std::cell::Cell::new(0usize);
         let room = |elems: usize| -> Result<u64> {
             let p = cur.get();
@@ -922,8 +930,8 @@ impl Stages {
                         // (the patches as read into H, padded to the product's step into the wide buffer)
                         copy_h2d_async(h.ptr, img.patches.as_ptr() as *const _, img.patches.len() * 2, s)?;
                         launch!(self.k.pad, grid_of(n * pdp), [256, 1, 1], s; h.ptr, big.ptr, pd as i32, pdp as i32, (n * pdp) as i64)?;
-                        kern.gemm_fill(s, big.ptr, pw, h.ptr, n as i32, ci, pdp as i32)?;
-                        launch!(self.k.embed, [n as u32, 1, 1], [256, 1, 1], s; h.ptr, pb, table, idx_b.ptr, wt_b.ptr, x.ptr, ci)?;
+                        kern.gemm_f32(s, big.ptr, pw, sums.ptr, n as i32, ci, pdp as i32)?;
+                        launch!(self.k.embed32, [n as u32, 1, 1], [256, 1, 1], s; sums.ptr, pb, table, idx_b.ptr, x.ptr, ci)?;
                         look(&mut seen, 0, rows)?;
                     }
                     Step::Ln { norm, eps } => {
@@ -995,11 +1003,12 @@ impl Stages {
                         launch!(self.k.ln, [rows as u32, 1, 1], [256, 1, 1], s; x.ptr, a, b, h.ptr, ci, *eps)?;
                         let (a, b) = (put(&merged[0])?, put(&merged[1])?);
                         launch!(self.k.ln, [m as u32, 1, 1], [256, 1, 1], s; h.ptr, a, b, x.ptr, wide_row as i32, *merged_eps)?;
+                        // (each product's f32 sums with its bias rounded once: the rows for the text at the reference's rounding points)
                         let (uw, ub, dw, db) = (put(&up[0])?, put(&up[1])?, put(&down[0])?, put(&down[1])?);
-                        kern.gemm_fill(s, x.ptr, uw, big.ptr, m as i32, *hidden as i32, wide_row as i32)?;
-                        launch!(self.k.bias, grid_of(m * hidden), [256, 1, 1], s; big.ptr, ub, 0u64, *hidden as i32, code(*act), (m * hidden) as i64)?;
-                        kern.gemm_fill(s, big.ptr, dw, h.ptr, m as i32, out as i32, *hidden as i32)?;
-                        launch!(self.k.bias, grid_of(m * out), [256, 1, 1], s; h.ptr, db, 0u64, out as i32, 0i32, (m * out) as i64)?;
+                        kern.gemm_f32(s, x.ptr, uw, sums.ptr, m as i32, *hidden as i32, wide_row as i32)?;
+                        launch!(self.k.bias32, grid_of(m * hidden), [256, 1, 1], s; sums.ptr, ub, big.ptr, *hidden as i32, code(*act), (m * hidden) as i64)?;
+                        kern.gemm_f32(s, big.ptr, dw, sums.ptr, m as i32, out as i32, *hidden as i32)?;
+                        launch!(self.k.bias32, grid_of(m * out), [256, 1, 1], s; sums.ptr, db, h.ptr, out as i32, 0i32, (m * out) as i64)?;
                         rows = m;
                     }
                     other => return err(format!("a tower of slices has no step {other:?}")),

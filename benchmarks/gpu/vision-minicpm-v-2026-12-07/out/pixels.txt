@@ -1,0 +1,30 @@
+img/shapes.png: 1008 x 1 patches, 63 tokens
+img/large.png: 5040 x 1 patches, 315 tokens
+img/shapes-photo.jpg: 10080 x 1 patches, 630 tokens
+img/tall.png: 4192 x 1 patches, 262 tokens
+img/wide.png: 4848 x 1 patches, 303 tokens
+img/photo.jpg: 5600 x 1 patches, 350 tokens
+transformers 5.18.0 MiniCPMV4_7Processor / MiniCPMV4_6ImageProcessor: image 500 x 375 (PNG), pixel_values [1, 3, 14, 14112], crops [[28, 36]]; the engine: crops [[28, 36]], slices [0, 0], 63 tokens, 592704 values
+values the same as the processor's rounded to bf16: 592704 of 592704 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+the image's place in the text: 68 tokens (63 image tokens) from the processor, 68 from the engine; the same ids: True
+rc=0
+transformers 5.18.0 MiniCPMV4_7Processor / MiniCPMV4_6ImageProcessor: image 800 x 600 (PNG), pixel_values [1, 3, 14, 70560], crops [[28, 36], [28, 36], [28, 36], [28, 36], [28, 36]]; the engine: crops [[28, 36], [28, 36], [28, 36], [28, 36], [28, 36]], slices [2, 2], 315 tokens, 2963520 values
+values the same as the processor's rounded to bf16: 2963520 of 2963520 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+the image's place in the text: 329 tokens (315 image tokens) from the processor, 329 from the engine; the same ids: True
+rc=0
+transformers 5.18.0 MiniCPMV4_7Processor / MiniCPMV4_6ImageProcessor: image 1500 x 1125 (JPEG), pixel_values [1, 3, 14, 141120], crops [[28, 36], [28, 36], [28, 36], [28, 36], [28, 36], [28, 36], [28, 36], [28, 36], [28, 36], [28, 36]]; the engine: crops [[28, 36], [28, 36], [28, 36], [28, 36], [28, 36], [28, 36], [28, 36], [28, 36], [28, 36], [28, 36]], slices [3, 3], 630 tokens, 5927040 values
+values the same as the processor's rounded to bf16: 5927040 of 5927040 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+the image's place in the text: 655 tokens (630 image tokens) from the processor, 655 from the engine; the same ids: True
+rc=0
+transformers 5.18.0 MiniCPMV4_7Processor / MiniCPMV4_6ImageProcessor: image 300 x 900 (PNG), pixel_values [1, 3, 14, 58688], crops [[56, 20], [32, 32], [32, 32], [32, 32]]; the engine: crops [[56, 20], [32, 32], [32, 32], [32, 32]], slices [3, 1], 262 tokens, 2464896 values
+values the same as the processor's rounded to bf16: 2464896 of 2464896 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+the image's place in the text: 275 tokens (262 image tokens) from the processor, 275 from the engine; the same ids: True
+rc=0
+transformers 5.18.0 MiniCPMV4_7Processor / MiniCPMV4_6ImageProcessor: image 2000 x 300 (PNG), pixel_values [1, 3, 14, 67872], crops [[12, 84], [24, 40], [24, 40], [24, 40], [24, 40]]; the engine: crops [[12, 84], [24, 40], [24, 40], [24, 40], [24, 40]], slices [1, 4], 303 tokens, 2850624 values
+values the same as the processor's rounded to bf16: 2850624 of 2850624 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+the image's place in the text: 316 tokens (303 image tokens) from the processor, 316 from the engine; the same ids: True
+rc=0
+transformers 5.18.0 MiniCPMV4_7Processor / MiniCPMV4_6ImageProcessor: image 1024 x 683 (JPEG), pixel_values [1, 3, 14, 78400], crops [[28, 40], [28, 40], [28, 40], [28, 40], [28, 40]]; the engine: crops [[28, 40], [28, 40], [28, 40], [28, 40], [28, 40]], slices [2, 2], 350 tokens, 3292800 values
+values the same as the processor's rounded to bf16: 3292800 of 3292800 (100.0000%); largest difference from its f32 values 0.001930 (a pixel level is 0.007843); the processor's f32 values against (level - 127.5) / 127.5 in f32: 0.000e+00 at most
+the image's place in the text: 364 tokens (350 image tokens) from the processor, 364 from the engine; the same ids: True
+rc=0
