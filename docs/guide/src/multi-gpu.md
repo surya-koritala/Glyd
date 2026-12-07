@@ -25,14 +25,16 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
 ### The placement `fit` prints
 
 On a machine of several GPUs, `fit` prints one placement: what each GPU holds and its bytes (weights and its share of the
-cache), how the parts meet, and what the computer's memory holds. For two 16 GB GeForce cards and a 19 GB model:
+cache), how the parts meet, and what the computer's memory holds. Qwen3.5-9B at penguin on two 16 GB GeForce cards:
 
 ```text
 Placement on 2 of the 2 GPUs (they do not reach each other directly):
-  GPU 0 (NVIDIA GeForce RTX 4080 SUPER, 15.2 GB free): layers 0-15, the embedding: 10.1 GB of weights and cache
-  GPU 1 (NVIDIA GeForce RTX 4080 SUPER, 15.2 GB free): layers 16-31, the head: 10.3 GB of weights and cache
+  GPU 0 (NVIDIA GeForce RTX 4080 SUPER, 15.2 GiB free): layers 0-15, the embedding: 6.5 GiB of weights and cache
+  GPU 1 (NVIDIA GeForce RTX 4080 SUPER, 15.2 GiB free): layers 16-31, the head: 6.5 GiB of weights and cache
   a stage hands its rows to the next through the computer's memory, one stage at work at a time
 ```
+
+On one 24 GB card the same model is whole, and `fit` says the other card holds nothing.
 
 `fit --json` has the same as `placement_gpus`. To plan for a machine you do not have, describe it in a file and give it to
 `--machine`; `"peer"` says whether its GPUs reach each other directly (peer access). Where the file does not say, datacenter

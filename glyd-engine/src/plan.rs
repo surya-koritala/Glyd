@@ -14181,7 +14181,7 @@ mod tests {
             std::fs::write(&f, v.to_string()).unwrap();
             f.to_str().unwrap().to_string()
         };
-        let geforce16 = machine("2x4080s", "NVIDIA GeForce RTX 4080 SUPER", [8, 9], 16, 2, 56, None);
+        let geforce16 = machine("2x4080s", "NVIDIA GeForce RTX 4080 SUPER", [8, 9], 16, 2, 192, None);
         let geforce24 = machine("2x4090", "NVIDIA GeForce RTX 4090", [8, 9], 24, 2, 120, None);
         let l4 = machine("4xl4", "NVIDIA L4", [8, 9], 24, 4, 180, None);
         let h100_apart = machine("2xh100-apart", "NVIDIA H100 80GB HBM3", [9, 0], 80, 2, 400, Some(false));
@@ -14230,8 +14230,8 @@ mod tests {
             assert_eq!(sp.stage_bytes.iter().sum::<u64>(), sp.gpu_bytes + lp.kv);
         };
         let q9 = model("Qwen3.5-9B");
-        // (about 19 GB at penguin: one 24 GB card holds it, the other nothing; on two 16 GB cards it is cut, both stages within their room, handed over through the
-        // computer's memory, the embedding with the first stage and the head with the last)
+        // (12 GiB of weights at penguin and the engine's work beside them: one 24 GB card holds it, the other nothing; on two 16 GB cards it is cut, both stages
+        // within their room, handed over through the computer's memory, the embedding with the first stage and the head with the last)
         let (_, parts, text, _) = plan(&q9, &geforce24);
         assert!(whole_on_one(&parts) && text.contains(": nothing\n") && text.contains("they do not reach each other directly"), "{text}");
         let (lp, parts, text, m) = plan(&q9, &geforce16);
@@ -14269,7 +14269,7 @@ mod tests {
         let (_, parts, _, _) = plan(&model("GLM-5.3-Flash"), &geforce24);
         assert!(whole_on_one(&parts));
         // (DeepSeek-V4-Flash, no one H100 holds it: every layer across the eight, which reach each other; across two that do not, never across; on two
-        // 16 GB GeForce cards its experts in the computer's memory)
+        // 16 GB GeForce cards (192 GiB of memory beside them) its experts in the computer's memory)
         let v4 = model("DeepSeek-V4-Flash-0731");
         let (lp, parts, text, _) = plan(&v4, "8xh100");
         assert!(lp.spread.as_ref().unwrap().across && parts.iter().all(|p| p.holds == Holds::Slice { n: 8 }), "{text}");
