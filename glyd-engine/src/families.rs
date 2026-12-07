@@ -826,7 +826,8 @@ enum Derived {
 /// - Inkling: the derivation takes the header and the function's name it rendered for the call's opening; the family's turns are read by its row of the turn markups.
 /// - Gemma 4, Inkling 2, Muse and Kimi-K3: their calls are inside a markup of their own (a function syntax, blocks, messages to a recipient, tags), which no
 ///   call block of the text is derived from: their turn rows (`tools::Turns`) and Kimi-K3's tag parser read them.
-/// - A tool's answer between marks of no one name is given by the nearest marks (Ergo's, Nemotron 3's, Inkling's, Kimi-K3's); a list of tools with no marks of
+/// - A tool's answer between marks of no one name is given by the nearest marks (Ergo's, Nemotron 3's, Inkling's, Kimi-K3's; Qwen4's, a turn of the tool's own
+///   with no `<tool_response>` in it); a list of tools with no marks of
 ///   one name around a tool has none (DeepSeek-V4's and V4.1's, in the system prompt's text; Muse's, a list of recipients; Inkling's, a block of JSON).
 #[test]
 fn every_template_is_derived_or_its_difference_listed() {
@@ -841,6 +842,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         ("Qwen3", "chat_qwen3.json", qwen3, Same, tr, tools),
         ("Qwen3.5", "chat_qwen35_tools.jinja", file("chat_qwen35_tools.jinja"), Same, tr, tools),
         ("Qwen3.8", "chat_qwen38_tools.jinja", QWEN38.to_string(), Same, tr, tools),
+        ("Qwen4", "chat_qwen4.jinja", file("chat_qwen4.jinja"), Same, Some(("<|im_start|>", "<|im_end|>")), tools),
         (
             "Nemotron 3",
             "chat_nemotron3_tools.jinja",

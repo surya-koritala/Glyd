@@ -177,6 +177,8 @@ impl Model {
         let groups = crate::pack::described_groups(&d, &low)?;
         let nl = groups.len().saturating_sub(1);
         let per = d.desc.blocks.len() / nl.max(1);
+        // (each layer's blocks, as a save holds them: an n-gram embedding's block with its layer's, Qwen4's)
+        let spans = crate::pack::layer_blocks(&d, nl)?;
         // (a save of transformers' causal LM: the text model's tensors under `model.`, where the description names them under the release's own path)
         let text = d.embed.strip_suffix("embed_tokens.weight").filter(|p| saved_causal && *p != "model.").map(str::to_string);
         let named = |n: &str| match &text {
@@ -265,7 +267,7 @@ impl Model {
         };
         let mut layers: Vec<LayerCost> = (0..nl)
             .map(|l| {
-                let blocks = &d.desc.blocks[l * per..((l + 1) * per).min(d.desc.blocks.len())];
+                let blocks = &d.desc.blocks[spans[l].clone()];
                 let mixer = blocks.iter().find_map(|b| match &b.body {
                     // (a window that keeps the prompt holds every key, as an attention over the whole context)
                     Body::Mixer(Mixer::Attention(a)) if a.window.is_some() && !a.prompt_kept => Some(LayerKind::SlidingAttention),
@@ -1696,7 +1698,7 @@ mod tests {
             (model.family, model.layers.len(), model.layers[0].kind, model.layers[0].kv_per_token),
             ("plain dense", 2, Some(LayerKind::FullAttention), 512)
         );
-        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["Gemma 4", "Nemotron-H", "Qwen3.5", "described layers"]);
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["Gemma 4", "Nemotron-H", "Qwen3.5", "Qwen4", "described layers"]);
         let h: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Kimi-K3.json")).unwrap())
                 .unwrap();

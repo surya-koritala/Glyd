@@ -128,11 +128,7 @@ pub(crate) fn walk(
     f32: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Vec<Group>> {
     use crate::runtime::kinds::{Act, Body, Ffn};
-    let nb = d.desc.blocks.len();
-    if layers == 0 || !nb.is_multiple_of(layers) || d.blocks.len() != nb {
-        return err(format!("{nb} blocks ({} with roles) over {layers} layers", d.blocks.len()));
-    }
-    let per = nb / layers;
+    let spans = layer_blocks(d, layers)?;
     let dims = |n: &str| shape(n).ok_or_else(|| Error(format!("the description has no shape for {n}")));
     // (a matrix's rows and columns; one stored transposed (`weights::turned_member`, Ergo's shared expert) the stored matrix's turned; an expert's rows of
     // a stack of them all, as stored, turned or interleaved, those rows: `weights::member_shape`)
@@ -154,9 +150,9 @@ pub(crate) fn walk(
         Ok(Tensor35 { name: n.to_string(), dtype: if f32(n, role) { "F32" } else { "BF16" }, shape: dims(n)?.iter().map(|&x| x as u64).collect() })
     };
     let (mut groups, mut moes) = (Vec::with_capacity(layers + 1), 0);
-    for l in 0..layers {
+    for span in spans {
         let (mut packs, mut norms, mut streams, mut own, mut parts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for b in l * per..(l + 1) * per {
+        for b in span {
             let (blk, roles) = (&d.desc.blocks[b], &d.blocks[b]);
             let products = blk.body.products().ok_or_else(|| Error(format!("block {b}: {:?}, a kind no save of this packer holds", blk.body)))?;
             let moe = match &blk.body {
@@ -274,6 +270,35 @@ pub(crate) fn walk(
     }
     groups.push(Group { packs, kept });
     Ok(groups)
+}
+
+/// The blocks of each of the `layers` layers of the model `d`, in order: as many a layer where they divide evenly; else each layer its mixer, the blocks of
+/// no mixer before it that read the layer's input (an n-gram embedding before its layer, Qwen4's: `Body::Ngram`, `Body::PerLayer`), and the feed-forwards
+/// after it. Refused in words where the blocks are not so many layers.
+pub(crate) fn layer_blocks(d: &Described, layers: usize) -> Result<Vec<std::ops::Range<usize>>> {
+    use crate::runtime::kinds::Body;
+    let nb = d.desc.blocks.len();
+    let refused = || err(format!("{nb} blocks ({} with roles) over {layers} layers", d.blocks.len()));
+    if layers == 0 || d.blocks.len() != nb {
+        return refused();
+    }
+    if nb.is_multiple_of(layers) {
+        let per = nb / layers;
+        return Ok((0..layers).map(|l| l * per..(l + 1) * per).collect());
+    }
+    // (a layer begins at a block before its mixer (an n-gram embedding's), or at its mixer where none is before it)
+    let before = |b: usize| matches!(d.desc.blocks[b].body, Body::Ngram(_) | Body::PerLayer(_));
+    let starts: Vec<usize> = (0..nb)
+        .filter(|&b| match d.desc.blocks[b].body {
+            Body::Mixer(_) => b == 0 || !before(b - 1),
+            Body::Ngram(_) | Body::PerLayer(_) => true,
+            Body::Ffn(_) => false,
+        })
+        .collect();
+    if starts.len() != layers || starts.first() != Some(&0) {
+        return refused();
+    }
+    Ok(starts.iter().zip(starts.iter().skip(1).copied().chain([nb])).map(|(&a, b)| a..b).collect())
 }
 
 /// The refusal of a lossless save in a layout no level's plan covers (`plain_plan`) of a model whose experts the checkpoint stacks in one tensor a layer

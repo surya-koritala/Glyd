@@ -1630,8 +1630,8 @@ pub struct OneGpu {
 /// The loader of the one-GPU route's lossy levels of the model whose description is `d`, by the layer kinds it holds, as the dynamic route's is (`loader`) and
 /// in the order its plan's lowering takes them (`lowered_described`): attention whose layers end in a scalar after their add (`gemma4::load_of`, its draft
 /// model beside it); the dense lowering's layers (`dense::load_cached`); Mamba-2 with plain residuals (`nemotron::load_whole_of`, its experts in the lossy
-/// route's store); the gated delta rule with plain residuals (`qwen35::stage`, the whole model). A description of other kinds is refused in words: its
-/// loader is the dynamic route's alone.
+/// route's store); the gated residuals' streams (`qwen4x::stage_held`, the whole model, Qwen4's); the gated delta rule with plain residuals
+/// (`qwen35::stage`, the whole model). A description of other kinds is refused in words: its loader is the dynamic route's alone.
 pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
     Ok(match one_gpu_own(d) {
         Some(OneGpuOwn::ScaledAdd) => {
@@ -1648,6 +1648,10 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                     kept: KeptIn::Store,
                     need_words: false,
                 },
+                // (the gated residuals' streams, Qwen4's: the whole model, its experts in the expert cache the plan gives where its GPU does not hold them)
+                Lowering::GatedStreams => {
+                    OneGpu { load: |dir, m, l| super::qwen4x::stage_held(dir, m, &l.o, l.caching()), drafts: false, kept: KeptIn::Cache, need_words: false }
+                }
                 Lowering::GatedDelta => OneGpu {
                     load: |dir, m, l| super::qwen35::stage(dir, m, &l.o, Stage::whole(super::qwen35::ends(dir, m)?.0), l.caching()),
                     drafts: false,
@@ -1656,7 +1660,8 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                 },
                 _ => return err(
                     "no loader of the one-GPU route's lossy levels lowers its layer kinds (attention whose layers end in a scalar after their add; the dense \
-                     lowering's layers; Mamba-2 with plain residuals; the gated delta rule with plain residuals): the dynamic route's loader alone does",
+                     lowering's layers; Mamba-2 with plain residuals; the gated residuals' streams; the gated delta rule with plain residuals): the dynamic \
+                     route's loader alone does",
                 ),
             }
         }
@@ -2194,6 +2199,8 @@ mod tests {
                 Kind::Gemma4 => ((Some(OneGpuOwn::ScaledAdd), None), (true, KeptIn::Gpu, false)),
                 Kind::Qwen3 => ((Some(OneGpuOwn::Dense), None), (false, KeptIn::Cache, true)),
                 Kind::NemotronH => ((None, Some(Lowering::Mamba2)), (false, KeptIn::Store, false)),
+                // (Qwen4's row: the gated residuals' streams, whose plans its own loader loads on the one-GPU route as the Qwen3.5 layout's does)
+                Kind::Qwen35 if row.family == crate::support::Family::Qwen4 => ((None, Some(Lowering::GatedStreams)), (false, KeptIn::Cache, false)),
                 Kind::Qwen35 => ((None, Some(Lowering::GatedDelta)), (false, KeptIn::Cache, false)),
                 Kind::Dynamic => panic!("{name}: a row of the one-GPU route whose plans the dynamic route loads"),
             };
@@ -2371,6 +2378,7 @@ mod tests {
             "Nemotron-H",
             "Qwen3.5",
             "Qwen3.8-Flash-Next",
+            "Qwen4",
             "a delta and gated attention model on the depth mix",
             "a delta and latent attention model",
             "a latent attention model",

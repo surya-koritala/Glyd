@@ -900,7 +900,13 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
         t if LLAMA.contains(&t) => llama(tc, prefix, mt, tied_top),
         // (Intern-S2-Mobius's text model: the same layout, its routed experts in banks beside the layers)
         "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" | "interns2_mobius_text" => qwen35(tc, prefix, mt, tied_top, have),
-        "qwen4_exp_text" => qwen4x(tc, prefix, mt, tied_top).and_then(|d| with_tower(d, c)),
+        "qwen4_exp_text" => qwen4x(tc, prefix, mt, tied_top, QxClass::Preview).and_then(|d| with_tower(d, c)),
+        // (Qwen4, the release of the preview's layers: its own class's defaults and names, the same kinds and tower)
+        "qwen4_moe_text" => match c.top.get("quantization_config").or(tc.get("quantization_config")) {
+            // (its FP8 release: refused by the part no reader takes)
+            Some(q) if !q.is_null() => err(format!("{mt}: {QWEN4_FP8_NOT_READ}")),
+            _ => qwen4x(tc, prefix, mt, tied_top, QxClass::Release).and_then(|d| with_tower(d, c)),
+        },
         "alice_ai" => alice_ai(tc, prefix, mt, tied_top),
         "gemma4_text" | "gemma4_unified_text" => gemma4(tc, prefix, mt, tied_top),
         "domynedge" => domyn_edge(tc, prefix, mt, tied_top),
@@ -7936,6 +7942,25 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
     Ok(out)
 }
 
+/// The class a Qwen 4 text config is read by: the preview's (`qwen4_exp_text`, Qwen3.8-Flash-Next: transformers' `Qwen4ExpTextConfig`) or the
+/// release's (`qwen4_moe_text`, Qwen4: `Qwen4MoeTextConfig`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QxClass {
+    Preview,
+    Release,
+}
+
+/// Why Qwen4's FP8 release (`quantization_config` fp8, blocks of 128 x 128) is not described: its routed experts are a tensor an expert in FP8 with a
+/// scale a block, a form the FP8 readers take, but its n-gram table is FP8 with one scale for the whole table (`ngram_embedding.weight_scale`), which no
+/// reader of a table read by rows takes (they take bf16 rows, 4-bit rows, or FP8 rows with a scale a block: `dynamic::tables::HostTable`).
+pub const QWEN4_FP8_NOT_READ: &str = "an FP8 release whose n-gram table is FP8 with one scale for the whole table (ngram_embedding.weight_scale), which no \
+     reader of a table read by rows takes (bf16 rows, 4-bit rows, or FP8 rows with a scale a block); its experts' FP8 form is one the FP8 readers take. \
+     The bf16 release runs";
+
+/// The release's class's indexer where a config leaves its keys out, in the order of the builder's `IX`: heads, key heads, a head's width, the tokens
+/// kept, the tokens a pool (`Qwen4MoeTextConfig`).
+const QX_RELEASE_INDEXER: [usize; 5] = [4, 1, 256, 2048, 4];
+
 /// Qwen3.8-Flash-Next (`qwen4_exp_text`, Ibis's model): the Qwen3.5 hybrid's Gated DeltaNet and gated attention, the attention's Qwen Sparse
 /// Attention indexer (`IndexForm::Mean`), the softmax-routed experts with the gated shared expert, every block inside gated residuals over
 /// `hc_count` streams (`Residual::GatedStreams`), the final mixer (`Collapse::GatedMix`), and the hashed n-gram embedding (`Body::Ngram`)
@@ -7943,8 +7968,15 @@ fn alice_ai(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
 /// (`MtpInput::Streams`: each an indexed attention and its experts in gated residuals, as the model's layers, its front's norms and products
 /// and its own final mixer, `names::part::QX_MTP`). The vision tower is the multimodal config's (`with_tower`). The defaults of a key a config leaves
 /// out are transformers' (`Qwen4ExpTextConfig`). Each tensor's shape is said.
-fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
+/// Qwen4 (`qwen4_moe_text`, `class` the release's) is these layers under its own class, `Qwen4MoeTextConfig`, which is the preview's with the indexer on
+/// where a config leaves its keys out (four heads of 256 keeping 2,048 tokens in pools of four) and the draft head's own keys (`num_mtp_layers`,
+/// `mtp_layer_types`) before the preview's; its names are the preview's (`names::QWEN4`).
+fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>, class: QxClass) -> Result<Described> {
     let k = Keys::new(tc, mt);
+    let cv = match class {
+        QxClass::Preview => &names::QWEN4X,
+        QxClass::Release => &names::QWEN4,
+    };
     let (d, layers, vocab, eps, tied) = common(&k, tied_top)?;
     let (heads, kv, hd) = (k.usize("num_attention_heads")?, k.usize("num_key_value_heads")?, k.opt_usize("head_dim")?.unwrap_or(QWEN35_HEAD));
     let max_pos = k.opt_usize("max_position_embeddings")?;
@@ -7983,6 +8015,11 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
     // the indexer: all five keys or none
     const IX: [&str; 5] = ["indexer_n_heads", "indexer_kv_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio"];
     let ix: Vec<Option<usize>> = IX.iter().map(|x| k.opt_usize(x)).collect::<Result<_>>()?;
+    // (the release's class has each of them where a config leaves it out: transformers' `Qwen4MoeTextConfig`; the preview's has none)
+    let ix: Vec<Option<usize>> = match class {
+        QxClass::Release => ix.iter().zip(QX_RELEASE_INDEXER).map(|(v, d)| Some(v.unwrap_or(d))).collect(),
+        QxClass::Preview => ix,
+    };
     let indexer = match ix[..] {
         [Some(ih), Some(ikv), Some(idim), Some(budget), Some(ratio)] => {
             if ikv != 1 {
@@ -8121,7 +8158,19 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         Some(v) => return err(format!("{mt}: mtp {v}")),
         None => None,
     };
-    let mtp_layers = k.opt_usize("mtp_num_hidden_layers")?.or(mtp.map(|n| n as usize)).unwrap_or(0);
+    // (the release's class: the draft head's layers by `num_mtp_layers` before the preview's keys, their types by `mtp_layer_types`, each an indexed attention)
+    let (own_layers, own_types) = match class {
+        QxClass::Release => (k.opt_usize("num_mtp_layers")?, k.raw("mtp_layer_types")),
+        QxClass::Preview => (None, None),
+    };
+    let mtp_layers = own_layers.or(k.opt_usize("mtp_num_hidden_layers")?).or(mtp.map(|n| n as usize)).unwrap_or(0);
+    match own_types {
+        None => {}
+        Some(Value::Array(a)) if a.len() == mtp_layers && a.iter().all(|t| matches!(t.as_str(), Some("full_attention" | "indexed_attention"))) => {}
+        Some(v) => {
+            return err(format!("{mt}: mtp_layer_types {v} for {mtp_layers} MTP layers: the draft head's layers are indexed attentions, one type a layer"))
+        }
+    }
     k.bool("mtp_use_dedicated_embeddings", false)?;
     let (mut blocks, mut roles) = (Vec::new(), Vec::new());
     let mut shapes = std::collections::BTreeMap::new();
@@ -8198,7 +8247,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         (Block { norm_in: pn, body: Body::Ffn(Ffn::Moe(moe.clone())), norm_out: None, residual: gr.clone() }, f)
     };
     for (l, ty) in types.iter().enumerate() {
-        let p = names::QWEN4X.layer(prefix, l);
+        let p = cv.layer(prefix, l);
         if let Some(index) = ple.iter().position(|&x| x == l + 1) {
             let n = ngram(index)?;
             let rows = super::reference::ngram::rows(&n, pad);
@@ -8306,7 +8355,7 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
         vision: None,
         rope: Some(rp),
     };
-    let mut out = finish(&k, desc, &names::QWEN4X, prefix, roles, mtp_layers)?;
+    let mut out = finish(&k, desc, cv, prefix, roles, mtp_layers)?;
     for n in [Some(&out.embed), out.head.as_ref()].into_iter().flatten() {
         shapes.insert(n.clone(), vec![vocab, d]);
     }

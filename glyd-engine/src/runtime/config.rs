@@ -342,6 +342,8 @@ fn family_by(arch: &str, model_type: &str, nested: Option<&str>) -> Option<Famil
         // (Hy4's first release beside it, alone or under its wrapper: the same layers with an indexer of a key a token whose trailing channels turn)
         _ if m == "hy_v4_flash" || m == "hy_v4" || m == "hy_v4_vl" => Family::Hunyuan,
         _ if m == "qwen4_exp" => Family::FlashNext,
+        // (Qwen4, the release of the preview's layers, by its wrapper's type or its text model's alone: a row of its own)
+        _ if m == "qwen4_moe" || nested.unwrap_or(m) == "qwen4_moe_text" => Family::Qwen4,
         _ if m.starts_with("gemma4") || nested.is_some_and(|t| t.starts_with("gemma4")) => Family::Gemma4,
         // (the plain dense kind: every model type the description builder's `llama` reading takes, whatever the release calls its architecture)
         _ if super::describe::LLAMA.contains(&nested.unwrap_or(m)) => Family::Qwen3,

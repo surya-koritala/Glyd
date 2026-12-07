@@ -1930,8 +1930,11 @@ struct Prompt {
 /// The prompts of a request: a chat's one, or a plain completion's `prompt` as a string, a list of strings, a list of token ids or a list of those (each a prompt of its own, as vLLM takes them).
 fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Result<Vec<Prompt>> {
     if chat {
-        let (text, in_thinking, prefix, urls) = chat_text_of(sh, v, api, r)?;
-        let mut ids = sh.tok.encode_with(&text, api.add_special.unwrap_or(false))?;
+        let (text, in_thinking, prefix, urls, segmented) = chat_text_of(sh, v, api, r)?;
+        let mut ids = match segmented {
+            Some(ids) => ids,
+            None => sh.tok.encode_with(&text, api.add_special.unwrap_or(false))?,
+        };
         // (the images read here, on the request's thread: each one's place made as long as its tokens)
         let mut images = Vec::new();
         if let (Some(prep), false) = (crate::vision::PREP.get(), urls.is_empty()) {
@@ -2067,9 +2070,11 @@ fn messages_for_place(
     Ok(messages)
 }
 
-/// The text of a chat prompt (the template's, with the tools, and a forced call's opening at its end), whether it ends inside the thinking, and that opening; and its images' URLs in order
-/// where the model reads images (`vision::PREP`).
-fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(String, bool, String, Vec<String>)> {
+/// The text of a chat prompt (the template's, with the tools, and a forced call's opening at its end), whether it ends inside the thinking, and that opening; its images' URLs in order
+/// where the model reads images (`vision::PREP`); and its ids where the model's tokenizer makes them of the conversation's segments and not of the text whole (Qwen4's:
+/// `qwen4_chat::ids`), else None.
+#[allow(clippy::type_complexity)]
+fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(String, bool, String, Vec<String>, Option<Vec<u32>>)> {
     let mut urls = Vec::new();
     let mut messages =
         messages_for(sh.chat.as_ref(), v, crate::vision::PREP.get().map(|_| &mut urls), json_rule(v).is_some(), api.continuing).map_err(Error)?;
@@ -2088,7 +2093,7 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
         if !api.continuing {
             t.push_str("\nassistant:");
         }
-        return Ok((t, false, String::new(), urls));
+        return Ok((t, false, String::new(), urls, None));
     };
     // (the conversation as the template writes it, its last message left open where the request asks: `Chat::render_continuing`)
     let render = |m: &Value, o: &crate::chat::Options| if api.continuing { c.render_continuing(m, o) } else { c.render_json(m, o) };
@@ -2173,6 +2178,9 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
         close_thinking(&mut o);
     }
     let kept = wait.then(|| messages.clone());
+    // (the conversation and the options the text is rendered from, where the tokenizer makes its ids of its segments: Qwen4's)
+    let segmented = sh.tok.segmented() && !api.continuing;
+    let mut rendered = segmented.then(|| (Value::Array(messages.clone()), o.clone()));
     let mut text = render(&Value::Array(messages), &o)?;
     // (the row's marks of the thinking: `<think>`, or what a row derived from the template found)
     let (think_open, think_close) = c.row().split_marks();
@@ -2193,6 +2201,9 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
                 in_thinking = c.row().turn.is_none();
             } else {
                 close_thinking(&mut o);
+                if segmented {
+                    rendered = Some((Value::Array(messages.clone()), o.clone()));
+                }
                 text = render(&Value::Array(messages), &o)?;
                 in_thinking = text.trim_end().ends_with(think_open.as_str());
                 wait = false;
@@ -2224,7 +2235,8 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
         prefix = crate::xtml::forced(in_think, name.as_deref());
     }
     text.push_str(&prefix);
-    Ok((text, in_thinking, prefix, urls))
+    let ids = rendered.and_then(|(m, o)| crate::qwen4_chat::ids(&sh.tok, &text, &m, &o));
+    Ok((text, in_thinking, prefix, urls, ids))
 }
 
 /// The tokens of the marks that open and close the model's thinking (`tools::Row::reasoning`), made once and kept: None for a model with no chat template or no
@@ -7460,7 +7472,7 @@ pub(crate) mod tests {
             let mut r = request_of(&v, 4096, &Params::default());
             r.params.constraint = constraint.then(|| c.clone());
             let api = api_of(&v, true, 2048).unwrap();
-            chat_text_of(&shared, &v, &api, &r).map(|(t, i, p, _)| (t, i, p)).unwrap()
+            chat_text_of(&shared, &v, &api, &r).map(|(t, i, p, _, _)| (t, i, p)).unwrap()
         };
         let body = format!("{{{msgs},\"guided_regex\":\"[0-9]+\",\"chat_template_kwargs\":{{\"enable_thinking\":true}}}}");
         let (t, thinking, prefix) = text(&body, true);
@@ -7598,7 +7610,7 @@ pub(crate) mod tests {
             let v = json::parse(body).unwrap();
             let r = request_of(&v, 4096, &Params::default());
             let api = api_of(&v, true, 2048).unwrap();
-            chat_text_of(&shared, &v, &api, &r).map(|(t, i, p, _)| (t, i, p)).unwrap()
+            chat_text_of(&shared, &v, &api, &r).map(|(t, i, p, _, _)| (t, i, p)).unwrap()
         };
         let head = "<|im_start|>system\nBe brief.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n";
         let msgs = r#""messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Weather in Paris?"}]"#;
@@ -7650,7 +7662,7 @@ pub(crate) mod tests {
             let v = json::parse(body).unwrap();
             let r = request_of(&v, 4096, &Params::default());
             let api = api_of(&v, true, 2048).unwrap();
-            chat_text_of(&shared, &v, &api, &r).map(|(t, _, p, _)| (t, p)).unwrap()
+            chat_text_of(&shared, &v, &api, &r).map(|(t, _, p, _, _)| (t, p)).unwrap()
         };
         let msgs = r#""messages":[{"role":"user","content":"Weather in Paris?"}]"#;
         let (t, p) = text(&format!("{{{msgs},\"tools\":[{WEATHER}]}}"));
@@ -7681,7 +7693,7 @@ pub(crate) mod tests {
             let v = json::parse(body).unwrap();
             let r = request_of(&v, 4096, &Params::default());
             let api = api_of(&v, true, 2048).unwrap();
-            chat_text_of(&shared, &v, &api, &r).map(|(t, i, p, _)| (t, i, p)).unwrap()
+            chat_text_of(&shared, &v, &api, &r).map(|(t, i, p, _, _)| (t, i, p)).unwrap()
         };
         let msgs = r#""messages":[{"role":"user","content":"Weather in Paris?"}]"#;
         let (t, thinking, _) = text(&format!("{{{msgs},\"tools\":[{WEATHER}]}}"));
@@ -8237,17 +8249,17 @@ pub(crate) mod tests {
             let r = request_of(&v, 4096, &Params::default());
             chat_text_of(&shared, &v, &api, &r).unwrap()
         };
-        let (t, thinking, p, _) = prompt("");
+        let (t, thinking, p, _, _) = prompt("");
         assert!(
             t.contains("<|tool>declaration:get_weather{description:<|\"|>Get the weather<|\"|>") && t.ends_with("<|turn>model\n<|channel>thought\n<channel|>"),
             "{t}"
         );
         assert!(!thinking && p.is_empty());
         // a function asked for: the call opened in the prompt, to the arguments' brace; a call: to `call:`
-        let (t, _, p, _) = prompt(r#","tool_choice":{"type":"function","function":{"name":"get_weather"}}"#);
+        let (t, _, p, _, _) = prompt(r#","tool_choice":{"type":"function","function":{"name":"get_weather"}}"#);
         assert_eq!(p, "<|tool_call>call:get_weather{");
         assert!(t.ends_with(&format!("<|channel>thought\n<channel|>{p}")), "{t}");
-        let (_, _, p, _) = prompt(r#","tool_choice":"required""#);
+        let (_, _, p, _, _) = prompt(r#","tool_choice":"required""#);
         assert_eq!(p, "<|tool_call>call:");
         // (a call and its answer in the history: the arguments an object, the answer after it)
         let v = json::parse(r#"{"messages":[{"role":"user","content":"Weather?"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},{"role":"tool","tool_call_id":"c1","content":"18 C"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]}"#).unwrap();
@@ -8353,13 +8365,13 @@ pub(crate) mod tests {
             let r = request_of(&v, 4096, &Params::default());
             chat_text_of(&shared, &v, &api, &r).unwrap()
         };
-        let (t, thinking, p, _) = prompt("");
+        let (t, thinking, p, _, _) = prompt("");
         assert!(t.contains("<atem:function_calls>") && t.contains("\"name\": \"get_weather\"") && t.ends_with("<|start|>assistant"), "{t}");
         assert!(!thinking && p.is_empty());
-        let (t, _, p, _) = prompt(r#","tool_choice":{"type":"function","function":{"name":"get_weather"}}"#);
+        let (t, _, p, _, _) = prompt(r#","tool_choice":{"type":"function","function":{"name":"get_weather"}}"#);
         assert_eq!(p, " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n");
         assert!(t.ends_with(&format!("<|start|>assistant{p}")), "{t}");
-        let (_, _, p, _) = prompt(r#","tool_choice":"required""#);
+        let (_, _, p, _, _) = prompt(r#","tool_choice":"required""#);
         assert_eq!(p, " to=");
 
         let addr = serve_script_with(MUSE_CALL, muse_template());
@@ -8578,7 +8590,7 @@ pub(crate) mod tests {
             let v = json::parse(body).unwrap();
             let r = request_of(&v, 4096, &Params::default());
             let api = api_of(&v, true, 2048).unwrap();
-            chat_text_of(&shared, &v, &api, &r).map(|(t, i, p, _)| (t, i, p)).unwrap()
+            chat_text_of(&shared, &v, &api, &r).map(|(t, i, p, _, _)| (t, i, p)).unwrap()
         };
         let head = "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n";
         let msgs = r#""messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Weather in Paris?"}]"#;

@@ -496,6 +496,7 @@ mod tests {
             "Ripple-65B-Preview.json",
             "A.X-K2.json",
             "Beam-1.0-501B-A23B.json",
+            "Qwen4-35B-A3B.json",
         ] {
             let (config, table, repo) = recorded(name);
             let r = inspect(&repo, &config, &table).unwrap();

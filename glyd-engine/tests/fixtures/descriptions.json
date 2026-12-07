@@ -559,6 +559,14 @@
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
   },
+  "headers/Qwen4-35B-A3B.json": {
+    "blocks": 81,
+    "tensors": 1466,
+    "kinds": "d7455fb1e67fce66",
+    "weights": "845527b934d2a48e",
+    "plan": "d7ac46c0eea68f9e",
+    "family": "Qwen4"
+  },
   "headers/Ripple-65B-Preview.json": {
     "blocks": 160,
     "tensors": 1203,

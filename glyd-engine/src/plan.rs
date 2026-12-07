@@ -5284,7 +5284,11 @@ pub mod sizing {
             (Some(_), Some(v)) => v.own.iter().chain(v.blocks.iter().flatten()).flat_map(|(_, s)| s.names()).collect(),
             _ => Default::default(),
         };
-        let kept: Vec<_> = kept.into_iter().filter(|t| !tower.contains(&t.name)).collect();
+        // (the tables its description reads by rows on the host take none of the GPU's memory: the checkpoint's files mapped, the page cache's, as the dynamic
+        // route holds them (`tables::off_gpu`): Qwen4's n-gram table and its embedding)
+        let host: std::collections::HashSet<String> = crate::dynamic::tables::host_names(c).into_iter().collect();
+        let kept: Vec<_> = kept.into_iter().filter(|t| !tower.contains(&t.name) && !host.contains(&t.name)).collect();
+        let packs: Vec<_> = packs.into_iter().filter(|p| !p.parts.iter().all(|(n, _)| host.contains(n))).collect();
         let typed = a.pos.get(1).map_or(name, |m| level(m, false).map_or(m.as_str(), |(m, _)| m));
         // (the smaller download a penguin refusal names, its weights at its layout)
         let smaller = match qat_wren(typed).filter(|_| layout == Layout::Tiered) {
@@ -10809,6 +10813,34 @@ mod tests {
     }
 
     /// The released tensors of a fixture model of the dynamic route's families whose penguin is planned from its files' headers (GLM-5.3-Flash's, Qwen3.8-Flash-Next's).
+    /// Qwen4's release (its recorded headers, 105.8 GiB of files) as `glyd fit` plans it on the presets. Its n-gram table (128 shards, 39 GiB) and its
+    /// embedding are read by rows from the checkpoint's files on every route, on no GPU (`tables::host_names`). The 16 GB card (rtx4080s, 64 GB of RAM):
+    /// kestrel, the first of its levels that loads, its experts in the computer's memory at the level's block layout and a cache of them on the GPU; a
+    /// 24 GB card: wren on the GPU, every expert on it; an H100: penguin on the dynamic route, every expert on it.
+    #[test]
+    fn qwen4_on_the_presets() {
+        let (config, table) = recorded_release("Qwen4-35B-A3B");
+        let dir = model_dir("qwen4", "Qwen4-35B-A3B", &config);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let fit = |m: &str| {
+            let words = ["fit", dir.to_str().unwrap(), "--machine", m].map(String::from);
+            fit_report(&crate::args::Args::from(words)).unwrap_or_else(|r| panic!("{m}: {}", r.what))
+        };
+        let f = fit("rtx4080s");
+        let j = &f.json;
+        assert_eq!((j["family"].as_str(), j["level"].as_str()), (Some("Qwen4"), Some("kestrel")), "{}", f.text);
+        let host = j["experts"]["host_bytes"].as_u64().or(j["experts"]["ram_bytes"].as_u64()).unwrap_or(0);
+        assert!(!j["experts"].is_null() && host > 20 << 30 && j["gpu_total_bytes"].as_u64().unwrap() <= 16 << 30, "{}", f.text);
+        assert!(f.text.contains("penguin        0.0 GiB  does not fit"), "{}", f.text);
+        let f = fit("rtx4090");
+        assert_eq!(f.json["level"].as_str(), Some("wren"), "{}", f.text);
+        assert!(f.json["experts"].is_null(), "{}", f.text);
+        let f = fit("h100");
+        assert_eq!(f.json["level"].as_str(), Some("penguin"), "{}", f.text);
+        assert!(f.text.contains("its tables read by rows"), "{}", f.text);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// A release's config.json and its tensors as its recorded headers give them (tests/fixtures/headers: the Hub's safetensors headers, read by ranges, no weights).
     fn recorded_release(name: &str) -> (String, crate::sizes::Table) {
         let v: serde_json::Value = serde_json::from_str(&fixture(&format!("headers/{name}.json"))).unwrap();
