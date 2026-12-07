@@ -788,7 +788,7 @@ fn redact_keyed(s: &str) -> String {
 }
 
 /// The tokens and keys this machine holds, by value: the bundle takes each out wherever it turns up.
-fn secrets() -> Vec<String> {
+pub(crate) fn secrets() -> Vec<String> {
     let mut v: Vec<String> = ["GLYD_API_KEY", "VLLM_API_KEY", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"].iter().filter_map(|k| std::env::var(k).ok()).collect();
     v.extend(hub::token());
     v
@@ -936,7 +936,7 @@ const REPORT_LINES: &[&str] = &[
 
 /// `text` with every path under the home folder taken out whole, `~` and what follows it up to the next blank or quote (after `redact`, which writes the home
 /// folder as `~`): a report to share says nothing of what is where under it.
-fn no_home_paths(text: &str) -> String {
+pub(crate) fn no_home_paths(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("~/").or_else(|| rest.find("~\\")) {
@@ -949,10 +949,10 @@ fn no_home_paths(text: &str) -> String {
 }
 
 /// `glyd doctor --report [MODEL ...]` (#253): a short report a user may post in a public place. It is made only where it is asked for and sent nowhere. It holds
-/// the version, the lines about the computer (`REPORT_LINES`), the verdict and the models the user named on the command line, and nothing else: no prompt (doctor
-/// reads none), no model's name the user did not give (the sample plan's model is said as the built-in sample; the caches are not listed), no path under the
-/// home folder, no token, no environment, no logs.
-pub fn report(cs: &[Check], named: &[String], home: &str, secrets: &[String]) -> String {
+/// the version, the lines about the computer (`REPORT_LINES`), the models the user named on the command line, the latest crash record where there is one (`crash`, its
+/// text: `crash::for_report` leaves its log's lines out) and the verdict, and nothing else: no prompt (doctor reads none, and a record holds none), no model's name the
+/// user did not give (the sample plan's model is said as the built-in sample; the caches are not listed), no path under the home folder, no token, no environment, no logs.
+pub fn report(cs: &[Check], named: &[String], home: &str, secrets: &[String], crash: Option<&str>) -> String {
     let mut s = format!("glyd report ({REPORT}), made by `glyd doctor --report`; nothing was sent anywhere\nglyd engine {VERSION}\n");
     for c in cs.iter().filter(|c| REPORT_LINES.contains(&c.id)) {
         s += &format!("  {:<14}{}\n", c.label, c.found.replace(SAMPLE_MODEL, "the built-in sample model"));
@@ -960,13 +960,20 @@ pub fn report(cs: &[Check], named: &[String], home: &str, secrets: &[String]) ->
     for m in named {
         s += &format!("  {:<14}{m} (named by the user; this report did not run it)\n", "model");
     }
+    if let Some(record) = crash {
+        s += &format!(
+            "The latest crash record ({}) of this computer, written when glyd ended by a panic or an engine error:\n{}",
+            crate::crash::RECORD,
+            crate::crash::for_report(record)
+        );
+    }
     let bad = cs.iter().filter(|c| c.status == Status::Fail).count();
     s += &if bad == 0 { "Everything glyd run needs is here.\n".to_string() } else { format!("{bad} thing(s) to fix.\n") };
     no_home_paths(&redact_with(&s, home, secrets))
 }
 
 /// `glyd doctor [--json] [--bundle [FILE]] [--report [MODEL ...]]`: the checks on the terminal; with `--json` the bundle on standard output instead; with `--bundle` the bundle in a
-/// file (`glyd-bundle-UNIXTIME.json` here where none is named) and where it is; with `--report` the short report to share (`report`) in the checks' place. Exit 0 where everything a run needs is here, else 1.
+/// file (`glyd-bundle-UNIXTIME.json` here where none is named) and where it is; with `--report` the short report to share (`report`, with the latest crash record where there is one) in the checks' place. Exit 0 where everything a run needs is here, else 1.
 pub fn run(a: &Args) -> i32 {
     let f = Facts::probe();
     let cs = checks(&f);
@@ -974,7 +981,8 @@ pub fn run(a: &Args) -> i32 {
     let want_file = a.flag("bundle").is_some() || a.has("bundle");
     let home = crate::os::home().to_string_lossy().into_owned();
     if a.has("report") {
-        print!("{}", report(&cs, a.pos.get(1..).unwrap_or_default(), &home, &secrets()));
+        let record = crate::crash::latest().map(|(_, text)| text);
+        print!("{}", report(&cs, a.pos.get(1..).unwrap_or_default(), &home, &secrets(), record.as_deref()));
         return code;
     }
     if a.has("json") || want_file {
@@ -1378,7 +1386,7 @@ mod tests {
         f.gpus = Err("no CUDA driver found (/home/u/.local/lib/libcuda.so.1: cannot open shared object file), key live-key-0123456789".into());
         let cs = checks(&f);
         let named = vec!["Qwen/Qwen3.5-0.8B".to_string(), "/home/u/models/mine".to_string()];
-        let r = report(&cs, &named, home, &["live-key-0123456789".to_string()]);
+        let r = report(&cs, &named, home, &["live-key-0123456789".to_string()], None);
         assert!(r.starts_with("glyd report (glyd-report/1)") && r.contains("  system        linux, kernel 6.8.0-49-generic, x86_64\n"), "{r}");
         assert!(r.contains("  CPU           ") && r.contains("  RAM           ") && r.contains("  GPU           none usable: no CUDA driver found"), "{r}");
         assert!(r.contains("Qwen/Qwen3.5-0.8B (named by the user") && r.ends_with("thing(s) to fix.\n"), "{r}");
@@ -1404,10 +1412,42 @@ mod tests {
             assert!(!r.contains(out), "the report holds `{out}`:\n{r}");
         }
         // (a healthy machine's: the sample plan with no model's name, and every line one of the report's own)
-        let ok = report(&checks(&healthy()), &[], home, &[]);
+        let ok = report(&checks(&healthy()), &[], home, &[], None);
         assert!(ok.contains("  sample plan   the built-in sample model: kestrel level") && ok.ends_with("Everything glyd run needs is here.\n"), "{ok}");
         assert!(!ok.contains("gemma") && !ok.contains("/home/") && !ok.contains("(named by the user"), "{ok}");
         assert_eq!(ok.lines().count(), 3 + checks(&healthy()).iter().filter(|c| REPORT_LINES.contains(&c.id)).count());
+        // (the latest crash record, #253: its fields before the verdict, passed through the same taking-out again, and not its log's lines)
+        let crash = crate::crash::Crash {
+            when: 1_796_600_000,
+            command: "serve".into(),
+            model: None,
+            flags: "--context 4096".into(),
+            gpus: vec![],
+            ended: crate::crash::Ended::Panic {
+                thread: "main".into(),
+                at: "glyd-engine/src/x.rs:1:2".into(),
+                message: "boom /home/u/secret-dir hf_SECRETSECRETSECRET1234".into(),
+            },
+            log: vec!["a line of the log in /home/u/log".into()],
+        };
+        let record = crate::crash::render(&crash, home, &[]);
+        let with = report(&checks(&healthy()), &[], home, &[], Some(&record));
+        assert!(
+            with.contains("The latest crash record (glyd-crash/1) of this computer")
+                && with.contains("  command       serve\n")
+                && with.contains("  message       boom <a path under the home folder> hf_<redacted>\n"),
+            "{with}"
+        );
+        assert!(
+            !with.contains("a line of the log")
+                && !with.contains("/home/")
+                && !with.contains("SECRETSECRET")
+                && with.ends_with("Everything glyd run needs is here.\n"),
+            "{with}"
+        );
+        let edited = record.replace("boom", "live-key-0123456789 /home/u/x");
+        let again = report(&checks(&healthy()), &[], home, &["live-key-0123456789".to_string()], Some(&edited));
+        assert!(!again.contains("live-key") && !again.contains("/home/u"), "{again}");
         assert!(REPORT_LINES.iter().all(|id| LINES.contains(id)));
         assert_eq!(no_home_paths("at ~/a/b c, and '~\\x y' end ~"), "at <a path under the home folder> c, and '<a path under the home folder> y' end ~");
         // (off by default: without the flag doctor's own lines are printed, the folders among them)
