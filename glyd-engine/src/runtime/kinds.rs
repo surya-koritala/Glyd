@@ -2681,6 +2681,11 @@ impl Looped {
     /// pass in one step, which the cache's places and its guesses of a layer's next experts were not made for. Every expert on the GPU runs it.
     pub const CACHED_NOT_RUN: &'static str = "looped depth with its experts in the expert cache (a block's experts read again by each pass in one step), \
                                               which is not run yet: every expert on the GPU runs it";
+    /// The refusal of a looped model with its last layers' matrices in the computer's memory (src/dense_ram.rs): a layer there is copied into one slot
+    /// before it runs, and the same matrices run again in each pass as another layer of the run, which that slot was not made for. The whole model on
+    /// the GPU runs it.
+    pub const RAM_NOT_RUN: &'static str = "looped depth with its last layers' matrices in the computer's memory (the same matrices run again in each \
+                                           pass as another layer), which is not run yet: the whole model on the GPU runs it";
     /// The refusal of a looped run whose first latent attention takes another's picks (a `shared` indexer): in a later pass the layer before it is the
     /// run's last, of the pass before, and which picks the release's code hands it there is not known. A shared indexer whose lender is in the run
     /// takes that pass's picks.

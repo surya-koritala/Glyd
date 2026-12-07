@@ -3741,6 +3741,12 @@ pub mod sizing {
         (cfg.matrix_bytes() as f64 * bits(layout) / 16.0) as u64 + (cfg.layers * cfg.hidden * 4 * 2) as u64 + (cfg.max_pos * cfg.head_dim * 4) as u64
     }
 
+    /// Each layer's packed matrices in `layout`, as `weights` counts them: what the dense loader keeps in the computer's memory of a layer there
+    /// (src/dense_ram.rs; the norms stay on the GPU).
+    pub fn dense_layer_ram(cfg: &Config, layout: Layout) -> Vec<u64> {
+        vec![(cfg.layer_matrix_bytes() as f64 * bits(layout) / 16.0) as u64; cfg.layers]
+    }
+
     /// A token's keys and values in the executor's cache, all layers: bf16, or in its 12-bit lossless pages (`twelve`) where they take the layers' heads
     /// (`kv12_token_bytes`; what they spend once is `Once`).
     pub fn kv_per_token(cfg: &Config, twelve: bool) -> u64 {
@@ -4712,7 +4718,10 @@ pub mod sizing {
         dense_plan(a, cfg, dense_row(), name, t, packed, users)
     }
 
-    /// The layout and the plan of a dense model of the family `row` on the GPU `t` (`dense_fit`), with the flags of `a`.
+    /// The layout and the plan of a dense model of the family `row` on the GPU `t` (`dense_fit`), with the flags of `a`. Where the GPU does not hold it at
+    /// the level, down to the shortest context, and its row's loader keeps a dense model's last layers' matrices in the computer's memory
+    /// (`Route::dense_in_ram`; #636): as few of them there as let the GPU hold the rest (`dense_in_ram`, each layer's matrices `dense_layer_ram`), at
+    /// penguin's lossless packs as at a lossy level's; else the refusal, with why that step does not load it either.
     pub(crate) fn dense_plan(
         a: &Args,
         cfg: &Config,
@@ -4730,8 +4739,17 @@ pub mod sizing {
         };
         // (what the last load of this model here took beyond its plan is planned as already taken: `calibrated`)
         let extra = calibration(name, levels::name_of(layout), &t.name);
-        let mut fit =
-            dense_fit(cfg, row, name, &t.name, t.free.saturating_sub(extra), layout, asked, users, dense_product(t.cc, t.cublas), twelve_pages(a), served(a))?;
+        let (free, cublas, twelve, served) = (t.free.saturating_sub(extra), dense_product(t.cc, t.cublas), twelve_pages(a), served(a));
+        let mut fit = match dense_fit(cfg, row, name, &t.name, free, layout, asked, users, cublas, twelve, served) {
+            Ok(p) => p,
+            Err(r) if row.route.dense_in_ram => {
+                let n = dense_needs(cfg, row.name, layout, users, cublas, false, served);
+                let pages = twelve.then(|| dense_needs(cfg, row.name, layout, users, cublas, true, served));
+                dense_in_ram(&n, pages.as_ref(), &dense_layer_ram(cfg, layout), free, asked, &t.name, t.ordinal, t.host, served)
+                    .map_err(|why| dense_refused(r, &why, true))?
+            }
+            Err(r) => return Err(r),
+        };
         calibrated(&mut fit, t.free, extra);
         Ok((layout, why, fit))
     }
@@ -5014,8 +5032,18 @@ pub mod sizing {
         /// Each layer's packed matrices besides its routed experts: what the executor's loader keeps in the computer's memory of a layer there
         /// (src/dense_ram.rs: the packs, not the small tensors held as saved).
         pub ram: Vec<u64>,
+        /// Why no layer's matrices are kept in the computer's memory at this level, where none may be: looped depth, whose passes run the same matrices
+        /// again (`Looped::RAM_NOT_RUN`); a lossless level of matrices released in FP8, which the GPU holds as released and a layer there would hold
+        /// packed from the bf16 they dequantise to (src/dense_ram.rs `refuse_released_f8`).
+        pub ram_refused: Option<&'static str>,
         pub low: crate::dynamic::ModelDesc,
     }
+
+    /// Why a lossless level keeps no layer's matrices in the computer's memory where the release's are FP8 (`LayerBytes::ram_refused`).
+    pub(crate) const RAM_F8_LOSSLESS: &str =
+        "its layers' matrices are released in FP8, which the lossless level holds as released on the GPU: in the computer's \
+         memory each would be packed from the bf16 it dequantises to, another product than the one on the GPU, so they stay there (a lossy level keeps them \
+         in the computer's memory)";
 
     impl LevelOf {
         /// The one-GPU rule's needs (`one_gpu`) of this level for `users` sequences, served (`served`: the scheduler's pools) or not, its keys and values in 12-bit
@@ -5188,6 +5216,16 @@ pub mod sizing {
         let as_stored = stored_f8_stacks(&d, &packs);
         // (the matrices the packer packs, which come first in the items: a layer in the computer's memory keeps those there)
         let packable: Vec<bool> = packs.iter().map(Pack35::packable).collect();
+        // (none there at a lossless level of a layer's matrices released in FP8, read from the release: the loader refuses them, src/dense_ram.rs
+        // `refuse_released_f8`)
+        let f8_layer = |p: &Pack35| p.packable() && p.parts.iter().any(|(n, _)| d.scales.contains_key(n) && crate::sizes::layer_of(n).is_some());
+        let lossless = matches!(layout, Layout::Tiered | Layout::Twelve);
+        let ram_refused = if d.looped.is_some() {
+            // (nor of looped depth, whose passes run the same matrices again as other layers: src/dynamic/mod.rs `load_part`)
+            Some(crate::runtime::kinds::Looped::RAM_NOT_RUN)
+        } else {
+            (lossless && packed.is_none() && d.fp8_block.is_some() && packs.iter().any(f8_layer)).then_some(RAM_F8_LOSSLESS)
+        };
         let mut items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(layout, |f| f(layout, k)))?;
         for x in items.iter_mut() {
             if let Some(&w) = as_stored.get(&x.0) {
@@ -5227,7 +5265,7 @@ pub mod sizing {
             draft,
             smaller,
             experts,
-            layers: Some(LayerBytes { whole, dense, ram, low }),
+            layers: Some(LayerBytes { whole, dense, ram, ram_refused, low }),
         })
     }
 
@@ -5342,14 +5380,21 @@ pub mod sizing {
                 Err(why) => also = format!("; {why}{also}"),
             }
         }
-        let mut dense_why = String::new();
+        let mut dense_why = None;
         // (a dense model its one GPU does not hold at this level, down to the shortest context: its last layers' matrices in the computer's memory, where
-        // its loader loads a stage of its layers at the level; #636)
-        if let (Err(_), Some(cut), None, [t]) = (&fitted, stages, lv.experts.as_ref(), devs) {
-            match dense_in_ram(&n, pages.as_ref(), cut, free, asked, gpu, t.ordinal, host, served(a)) {
-                Ok(p) => return Ok(p),
-                // (said after the one-GPU rule's refusal, whose fix stands: a shorter context the GPU holds is still the first thing to ask for)
-                Err(why) => dense_why = format!("; {why}"),
+        // its row's loader keeps them there (`Route::dense_in_ram`; #636), on the GPU the one-GPU rule plans on, the freest: of a machine of one GPU, or of
+        // several where its row does not cut its layers over them at this level (stages over several GPUs, each with layers there, are not planned))
+        let main = devs.iter().min_by_key(|t| std::cmp::Reverse(t.free));
+        let one_gpu = devs.len() == 1 || stages.is_none();
+        let ram = lv.layers.as_ref().filter(|_| lv.row.route.dense_in_ram && one_gpu);
+        if let (Err(_), Some(cut), None, Some(t)) = (&fitted, ram, lv.experts.as_ref(), main) {
+            match cut.ram_refused {
+                // (none may be there at this level (looped depth; a lossless level of matrices released in FP8): the computer's memory is not what it lacks)
+                Some(why) => dense_why = Some((why.to_string(), false)),
+                None => match dense_in_ram(&n, pages.as_ref(), &cut.ram, free, asked, gpu, t.ordinal, host, served(a)) {
+                    Ok(p) => return Ok(p),
+                    Err(why) => dense_why = Some((why, true)),
+                },
             }
         }
         fitted.map_err(|s| {
@@ -5365,16 +5410,22 @@ pub mod sizing {
                 r.what += &also;
                 r.fix = "Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory".into();
             }
-            if !dense_why.is_empty() {
-                r.what += &dense_why;
-                // (a shorter context the GPU holds stays the fix where there is one; else the computer's memory is part of what to free)
-                if !r.fix.starts_with("Ask for less") {
-                    r.fix =
-                        "Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory".into();
-                }
+            match &dense_why {
+                Some((why, memory)) => dense_refused(r, why, *memory),
+                None => r,
             }
-            r
         })
+    }
+
+    /// A one-GPU refusal `r` of a dense model, with why its last layers' matrices in the computer's memory (`dense_in_ram`) do not load it either, said after
+    /// the GPU's: a shorter context the GPU holds stays the fix where there is one; else, where it was the room for those layers that was short
+    /// (`memory`), the computer's memory is part of what to free.
+    fn dense_refused(mut r: Refusal, why: &str, memory: bool) -> Refusal {
+        r.what += &format!("; {why}");
+        if memory && !r.fix.starts_with("Ask for less") {
+            r.fix = "Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory".into();
+        }
+        r
     }
 
     /// What a server's plan of a dense model with its last layers in the computer's memory (`dense_in_ram`) keeps free beside the reserve. Its plan is the
@@ -5383,11 +5434,12 @@ pub mod sizing {
     /// first sequence's states, and its pools were refused 97 MB short.
     const DENSE_SERVED_KEEP: u64 = 512 << 20;
 
-    /// A dense model larger than its one GPU's memory at a lossy level (#636): the last layers' packed matrices in the computer's memory (`LayerBytes::ram`),
-    /// each copied into one slot on the GPU before it runs (src/dense_ram.rs: the mechanism the dynamic route has for the layers beside a mixture's
-    /// experts, bit for bit the model on the GPU), as few layers as let the one-GPU rule (`one_gpu_pages`) plan the rest: the level's needs `n` (`pages`:
-    /// with its keys and values in 12-bit pages, where they are asked for) with the weights the GPU then holds, the other layers' and the slot (the
-    /// largest such layer's bytes), and no draft model. So the context, the users and their keys, values and states are that rule's, as any one-GPU
+    /// A dense model larger than its one GPU's memory at a level (#636): the last layers' packed matrices in the computer's memory (`ram`: each layer's
+    /// bytes that can be there, `LayerBytes::ram` of a lossy route's level, `dense_layer_ram` of the plain dense kind's), each copied into one slot on the
+    /// GPU before it runs (src/dense_ram.rs: the mechanism the dynamic route has for the layers beside a mixture's experts, bit for bit the model on the
+    /// GPU, at penguin's lossless packs as at a lossy level's), as few layers as let the one-GPU rule (`one_gpu_pages`) plan the rest: the level's needs `n`
+    /// (`pages`: with its keys and values in 12-bit pages, where they are asked for) with the weights the GPU then holds, the other layers' and the slot
+    /// (the largest such layer's bytes), and no draft model. So the context, the users and their keys, values and states are that rule's, as any one-GPU
     /// plan's: the context asked, else what the room holds once the fewest layers are there, not below the rule's least. The computer's memory is held
     /// to the experts' rule (`host_keep`: the layers there, the server's own besides them and the margin kept for the system; `host` None: it does not
     /// say, and is taken to have enough). A server's plan keeps `DENSE_SERVED_KEEP` more of the GPU free. The plan, or why not in words with the figures.
@@ -5395,7 +5447,7 @@ pub mod sizing {
     fn dense_in_ram(
         n: &Needs,
         pages: Option<&Needs>,
-        cut: &LayerBytes,
+        ram: &[u64],
         free: u64,
         asked: Option<usize>,
         gpu: &str,
@@ -5403,11 +5455,11 @@ pub mod sizing {
         host: Option<u64>,
         served: bool,
     ) -> Result<LoadPlan, String> {
-        let nl = cut.ram.len();
+        let nl = ram.len();
         let keep = if served { DENSE_SERVED_KEEP } else { 0 };
         // (the last `k` layers there: their bytes off the GPU, one slot of the largest of them on it)
         let moved = |k: usize| {
-            let m = &cut.ram[nl - k..];
+            let m = &ram[nl - k..];
             (m.iter().sum::<u64>(), m.iter().copied().max().unwrap_or(0))
         };
         let on_gpu = |k: usize| {
@@ -7855,7 +7907,8 @@ mod tests {
     /// text model from its description, a token's keys and values its layers' (bf16, and the 12-bit pages' where they take heads of 128), no state. Granite
     /// 4.2 3B (7.32 GB of bf16: penguin 4.94 GB, wren 2.07) is planned at penguin on every preset GPU, over 13,088 tokens on a laptop's RTX 4060; 8B (17.6
     /// GB) at penguin on the 24 GB cards, an L4 and an H100, over 14,065 tokens on an RTX 4080 SUPER, and at wren on the laptop; 30B (58.6 GB) at penguin
-    /// on an H100, linnet on an RTX 4090 (8,813 tokens), wren on an L4 (18,677), and on no 16 GB card (wren takes about 18.4 GiB). Granite Speech 5.0 2B:
+    /// on an H100, linnet on an RTX 4090 (8,813 tokens), wren on an L4 (18,677), and on a 16 GB card and the laptop at wren with its last layers' matrices in
+    /// the computer's memory (wren whole takes about 18.4 GiB; #636). Granite Speech 5.0 2B:
     /// 5.04 GB of files, 3.67 GB of them its text model (the speech encoder, its projector and the encoder's projection onto the vocabulary held at no
     /// level), penguin over its 16,384 positions on every preset GPU. Granite Docling v2 500M and 2B: 1.15 and 5.37 GB of files, 0.77 and 3.47 GB their text
     /// models (the vision encoder, the router, the draft layers and the 2B's copy of its tied head held at no level), penguin over 32,768 tokens everywhere.
@@ -7919,8 +7972,9 @@ mod tests {
                 64,
                 [262_144, 200_640],
                 [
-                    Err("granite-4.2-30b at the wren level takes about 18.4 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4060 Laptop GPU has 7.6 GiB free".into()),
-                    Err("granite-4.2-30b at the wren level takes about 18.4 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.2 GiB free".into()),
+                    // (wren with its last layers' matrices in the computer's memory, #636: 48 of 64 on the laptop, 15 on the 16 GB card)
+                    Ok(("wren", 4_831, 16_578_728_572)),
+                    Ok(("wren", 4_269, 16_578_728_572)),
                     Ok(("linnet", 8_813, 20_238_258_812)),
                     Ok(("wren", 18_677, 16_578_728_572)),
                     Ok(("penguin", 32_768, 39_523_983_206)),
@@ -8159,7 +8213,8 @@ mod tests {
     /// penguin, kestrel, linnet and wren 2.65, 1.60, 1.36 and 1.11 GB, no state, a token's keys and values 28 layers of 8 heads of 128 (114,688 bytes in bf16,
     /// 87,780 in the 12-bit pages); `fit` plans it at penguin over 32,768 tokens on the 16 and 24 GB cards, an L4 and an H100, over 29,320 on a laptop's RTX
     /// 4060. Super: 71.6 GB of files (4.83 GB the action expert), 65.6 GB of bf16; penguin over 32,768 tokens on an H100, wren on an RTX 4090 (over 15,158
-    /// tokens) and an L4 (11,062); an RTX 4080 SUPER and a laptop's RTX 4060 hold no level of it (wren takes about 20.3 GiB).
+    /// tokens) and an L4 (11,062); an RTX 4080 SUPER and a laptop's RTX 4060 hold no level of it whole (wren takes about 20.3 GiB), and run it at wren with
+    /// its last layers' matrices in the computer's memory (#636).
     #[test]
     fn alpamayo2_is_planned_as_its_text_model() {
         use crate::weights::Layout;
@@ -8206,7 +8261,12 @@ mod tests {
         assert_eq!((files, read, expert), (71_627_868_644, 65_602_889_728, 4_834_445_316));
         let got: Vec<_> = ["h100", "rtx4090", "l4", "rtx4080s", "rtx4060-laptop"].iter().map(|m| fit("Alpamayo2-Super", &text, m)).collect();
         assert_eq!(got[..3], [Ok(("penguin", 32_768, 44_282_390_528)), Ok(("wren", 15_158, 18_574_788_582)), Ok(("wren", 11_062, 18_574_788_582))]);
-        assert!(got[3..].iter().all(|r| r.as_ref().is_err_and(|w| w.contains("at the wren level takes about 20.3 GiB"))), "{got:?}");
+        assert!(got[3..].iter().all(|r| matches!(r, Ok(("wren", _, 18_574_788_582)))), "{got:?}");
+        let dir = model_dir("described", "Alpamayo2-Super", &text);
+        let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().plan;
+        assert!(p.chosen.as_ref().is_some_and(|c| matches!(c.placement, Some(Placement::DenseInRam { .. }))), "{:?}", p.chosen);
+        let wren = p.options.iter().find(|o| o.level == "wren").and_then(|o| o.load.as_ref()).expect("wren loads");
+        assert!(wren.weights_on_gpu() < wren.weights && wren.gpu_total() <= wren.free, "{wren:?}");
     }
 
     #[test]
@@ -8420,7 +8480,7 @@ mod tests {
     /// 55.7 GB of bf16; the release's files hold 59.6 GB, its vision tower among them, which the description leaves): penguin 38.5 GB, kestrel 24.4, linnet
     /// 21.1, wren 17.8, its 52 layers on the dense engine, no experts, a ring a layer (its 13 layers over the whole context a token's 13,312 bytes, its 39
     /// windowed ones a sequence's). `fit` plans it where a level's weights have room: on an A100 of 80 GB lossless, on an RTX 4090 at linnet; an RTX 4080 SUPER
-    /// holds no level (wren takes about 18.8 GiB at 4,096 tokens).
+    /// holds no level whole (wren takes about 18.8 GiB at 4,096 tokens), and runs it at wren with its last layers' matrices in the computer's memory (#636).
     #[test]
     fn muse_glimmer_is_sized_and_planned_from_its_release() {
         use crate::weights::Layout;
@@ -8441,7 +8501,7 @@ mod tests {
             .collect();
         assert_eq!((released, sizes), (59_553_253_376, vec![38_526_346_912, 24_416_284_052, 21_111_819_668, 17_807_355_284]));
         let dir = model_dir("described", name, &text);
-        for (machine, want) in [("a100-80g", Some("penguin")), ("rtx4090", Some("linnet")), ("rtx4080s", None)] {
+        for (machine, want) in [("a100-80g", Some("penguin")), ("rtx4090", Some("linnet")), ("rtx4080s", Some("wren"))] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
             let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
@@ -8449,7 +8509,9 @@ mod tests {
         }
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().plan;
         let wren = plan.options.iter().find(|o| o.level == "wren").unwrap();
-        assert!(wren.why.as_deref().is_some_and(|w| w.contains("takes about 18.8 GiB of GPU memory")), "{wren:?}");
+        assert!(wren.why.is_none() && matches!(wren.placement, Some(Placement::DenseInRam { .. })), "{wren:?}");
+        let lp = wren.load.as_ref().unwrap();
+        assert!(lp.weights == 17_807_355_284 && lp.weights_on_gpu() < lp.weights && lp.gpu_total() <= lp.free, "{lp:?}");
     }
 
     /// Flint as released (#549), by its recorded header: a family of the described layers, sized from its description at each level (its 79.6 GB of bf16,
@@ -8740,8 +8802,9 @@ mod tests {
     /// its description as that bf16 model: penguin 87.5 GB, kestrel 52.9, linnet 44.8, wren 36.7 (its attention's gate matrix is packed with the queries
     /// and keys it is one product with); its 80 layers on the dense engine, a ring a layer: its 16 layers over the whole context a token's 65,536 bytes
     /// (8 key heads of 128, keys and values, bf16), its 64 windowed ones a sequence's 1,024 positions each. `fit` plans it where a level's weights have
-    /// room on one GPU: on an A100 of 80 GB and an H100 at kestrel over 32,768 tokens (penguin's weights are past their 79.0 GiB); an RTX 4090, an RTX
-    /// 4080 SUPER, an L4 and a laptop's RTX 4060 none, wren's weights past each.
+    /// room on one GPU: on an A100 of 80 GB and an H100 at kestrel over 32,768 tokens (penguin's weights are past their 79.0 GiB); wren's weights are past
+    /// an RTX 4090's, an RTX 4080 SUPER's, an L4's and a laptop's RTX 4060's, and the first two run it at wren with its last layers' matrices in the
+    /// computer's memory (#636), which the L4's 14 GiB and the laptop's 24 do not hold.
     #[test]
     fn ripple_is_sized_and_planned_from_its_release() {
         use crate::weights::Layout;
@@ -8762,9 +8825,7 @@ mod tests {
             .collect();
         assert_eq!((released, sizes), (129_565_378_720, vec![87_457_712_448, 52_880_840_076, 44_783_211_916, 36_685_583_756]));
         let dir = model_dir("described", name, &text);
-        for (machine, want) in
-            [("a100-80g", Some("kestrel")), ("h100", Some("kestrel")), ("rtx4090", None), ("rtx4080s", None), ("l4", None), ("rtx4060-laptop", None)]
-        {
+        for (machine, want) in [("a100-80g", Some("kestrel")), ("h100", Some("kestrel")), ("l4", None), ("rtx4060-laptop", None)] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
@@ -8775,8 +8836,23 @@ mod tests {
             );
             if want.is_none() {
                 assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+                let wren = plan.options.iter().find(|o| o.level == "wren").and_then(|o| o.why.as_deref()).unwrap_or_default();
+                assert!(wren.contains("layers' matrices in the computer's memory it needs"), "{machine}: {wren}");
             }
         }
+        // (the 24 and 16 GB cards: wren, its last layers' matrices in the computer's memory)
+        let held: Vec<(&str, usize, u64)> = ["rtx4090", "rtx4080s"]
+            .into_iter()
+            .map(|machine| {
+                let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
+                let c = plan.chosen.as_ref().unwrap_or_else(|| panic!("{machine}: {plan:?}"));
+                match (c.level, &c.placement) {
+                    ("wren", Some(Placement::DenseInRam { layers, bytes, .. })) => (machine, *layers, *bytes),
+                    _ => panic!("{machine}: {c:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(held, vec![("rtx4090", 35, 15_793_913_800), ("rtx4080s", 54, 24_367_752_720)]);
     }
 
     /// Apertus 1.5's 8B layout (#555), by the config its release publishes beside its processor (its weights are gated, so no header of them is recorded): a
@@ -10464,9 +10540,9 @@ mod tests {
                         crate::support::Family::Qwen3 => {
                             let cfg = crate::weights::Config::parse(text, "config.json", None).unwrap();
                             let layout = crate::levels::layout_of(level).filter(|l| *l != crate::weights::Layout::Tiered);
-                            // (run's plan on the preset's GPU with the preset's word on cuBLAS, as run on that machine plans it; on Windows the name of a path
-                            // is the whole path)
-                            let t = Target { cublas: d.cublas, ..sizing::target(&gpu) };
+                            // (run's plan on the preset's GPU with the preset's word on cuBLAS and its memory, as run on that machine plans it; on Windows the
+                            // name of a path is the whole path)
+                            let t = Target { cublas: d.cublas, host: Some(m.ram_free), ..sizing::target(&gpu) };
                             sizing::dense_plan_on(&args(&["run", model]), &cfg, &crate::cli::short_name(model), &t, layout, 1).map(|p| p.2)
                         }
                         _ => {
@@ -12233,6 +12309,102 @@ mod tests {
              server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets), and this computer has 7.0 GiB free"
         );
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Granite 4.2 30B's config as released (ibm-granite/granite-4.2-30b, 2026-08-07): a dense model of the described layers, 64 layers of 4,096, 29.3B
+    /// weights, about 16.6 GB at wren.
+    const GRANITE_42_30B: &str = r#"{"architectures": ["GraniteForCausalLM"], "attention_bias": false, "attention_multiplier": 0.0078125, "bos_token_id": 100283,
+        "embedding_multiplier": 1.0, "eos_token_id": 100257, "hidden_act": "silu", "hidden_size": 4096, "intermediate_size": 32768, "logits_scaling": 1.0,
+        "max_position_embeddings": 131072, "mlp_bias": false, "model_type": "granite", "num_attention_heads": 32, "num_hidden_layers": 64,
+        "num_key_value_heads": 8, "pad_token_id": 100257, "residual_multiplier": 1.0, "rms_norm_eps": 1e-05, "rope_parameters": {"rope_theta": 50000000,
+        "rope_type": "default"}, "rope_scaling": null, "rope_theta": 50000000, "tie_word_embeddings": false, "vocab_size": 100352, "torch_dtype": "bfloat16"}"#;
+
+    /// A machine of one 12 GB card (an RTX 4070's), described: the presets have none.
+    fn twelve_gb(dir: &std::path::Path, ram_free_gib: u32) -> String {
+        let file = dir.join(format!("rtx4070-{ram_free_gib}.json"));
+        let gpu = r#"{"name": "NVIDIA GeForce RTX 4070", "cc": [8, 9], "total_gib": 12, "free_gib": 11.4}"#;
+        std::fs::write(&file, format!(r#"{{"name": "rtx4070", "gpus": [{gpu}], "ram_free_gib": {ram_free_gib}, "ram_total_gib": 32}}"#)).unwrap();
+        file.to_str().unwrap().to_string()
+    }
+
+    /// The step that keeps a dense model's last layers' matrices in the computer's memory (#636), for the dense families besides the Qwen3.5 layout: the
+    /// plain dense kind (`dense_plan`, each layer's matrices `dense_layer_ram`) and the described layers (`lossy_plan_inner`, `LayerBytes::ram`), on the 8,
+    /// 12 and 16 GB cards. Where no level loads whole, the level that keeps the fewest bytes there is taken (wren), the placement says so, the ladder's step
+    /// asks first, a named level is held with more layers there (penguin's lossless packs too), and a card that holds a level whole is as before. A computer
+    /// whose memory does not hold the layers is refused with the figures.
+    #[test]
+    fn the_dense_families_keep_their_last_layers_in_the_computers_memory_on_8_12_and_16_gb() {
+        let base = std::env::temp_dir().join(format!("glyd-plan-dense-all-{}", std::process::id()));
+        let (plain, granite) = (model_dir("dense-all", "dense-64l", &with_rope(DENSE_64L)), model_dir("dense-all", "granite-4.2-30b", GRANITE_42_30B));
+        let (plain, granite) = (plain.to_str().unwrap(), granite.to_str().unwrap());
+        let fit = |model: &str, machine: &str| planned(&args(&["fit", model, "--machine", machine])).unwrap();
+        let held = |c: &Candidate| match c.placement {
+            Some(Placement::DenseInRam { layers, bytes, .. }) => Some((layers, bytes)),
+            _ => None,
+        };
+        let twelve = twelve_gb(&base, 28);
+        // (each model on each card where no level loads whole: wren, its last layers in the computer's memory, the fewest bytes there of any level's)
+        let mut seen = Vec::new();
+        for (model, family) in [(plain, "plain dense"), (granite, "described layers")] {
+            for machine in ["rtx4060-laptop", twelve.as_str(), "rtx4080s"] {
+                let f = fit(model, machine);
+                let c = f.plan.chosen.as_ref().unwrap_or_else(|| panic!("{model} on {machine}: {:?}", f.refusal));
+                let (layers, bytes) = held(c).unwrap_or_else(|| panic!("{model} on {machine}: {:?}", c.placement));
+                let lp = c.load.as_ref().unwrap();
+                let sp = lp.spread.as_ref().unwrap();
+                assert_eq!((lp.level, lp.kind, lp.family, lp.users, lp.experts.is_none()), ("wren", Kind::Qwen3, family, 1, true), "{model} on {machine}");
+                assert!(sp.dense_only() && (sp.dense, sp.dense_bytes) == (layers, bytes) && sp.devices == [0], "{model} on {machine}: {sp:?}");
+                assert!(lp.gpu_total() <= lp.free && lp.weights_on_gpu() < lp.weights && lp.host_tier() == bytes, "{model} on {machine}: {lp:?}");
+                assert!(f.plan.options.iter().filter_map(held).all(|(_, b)| b >= bytes), "{model} on {machine}: {:?}", f.plan.options);
+                let lad = f.ladder.as_ref().expect("a ladder");
+                assert!(lad.steps.iter().any(|s| s.kind == StepKind::DenseInRam && s.confirm) && lad.needs_confirmation(), "{model} on {machine}: {lad:?}");
+                seen.push((layers, bytes, lp.context));
+            }
+        }
+        // (the 32B plain dense model, 18.6 GB at wren, then Granite 4.2 30B, 16.6 GB: the fewer layers there the larger the card, each card's context what
+        // its room holds once they are)
+        let want = [
+            (51, 14_080_927_314, 4608),
+            (36, 9_939_478_104, 4608),
+            (21, 5_798_028_894, 4352),
+            (48, 12_084_125_232, 4831),
+            (32, 8_056_083_488, 5030),
+            (15, 3_776_289_135, 4269),
+        ];
+        assert_eq!(seen, want, "the layers there, their bytes and the context on 8, 12 and 16 GB");
+        // a named level is held, more of it there: penguin's lossless packs on a 16 GB card
+        for model in [plain, granite] {
+            let p = fit(&format!("{model}:penguin"), "rtx4080s");
+            let c = p.plan.chosen.as_ref().unwrap_or_else(|| panic!("{model}:penguin {:?}", p.refusal));
+            let lp = c.load.as_ref().unwrap();
+            assert!(lp.level == "penguin" && held(c).is_some_and(|(l, _)| l > seen[2].0), "{model}:penguin {:?}", c.placement);
+        }
+        // a card that holds a level whole: as before, nothing in the computer's memory
+        for model in [plain, granite] {
+            let g = fit(model, "rtx4090");
+            let gc = g.plan.chosen.as_ref().unwrap();
+            assert!(matches!(gc.placement, Some(Placement::Gpu(0))) && gc.load.as_ref().is_some_and(|p| p.spread.is_none()), "{model}: {:?}", gc.placement);
+        }
+        // a computer whose memory does not hold the layers: refused, with the figures
+        let small = twelve_gb(&base, 8);
+        let r = fit(&format!("{granite}:wren"), &small).refusal.expect("refused");
+        assert!(r.what.contains("layers' matrices in the computer's memory it needs") && r.what.ends_with("and this computer has 8.0 GiB free"), "{r}");
+        // looped depth (Nanbeige4.2's layers run twice over the same matrices) keeps every layer on the GPU: refused, and says why
+        let (text, _) = recorded_release("Nanbeige4.2-3B");
+        let r = sizing::lossy_plan_with(
+            &args(&["run", "m"]),
+            "m",
+            crate::weights::Layout::Tiered,
+            &mc(&text),
+            None,
+            4 << 30,
+            "NVIDIA GeForce RTX 4060",
+            None,
+            Some(64 << 30),
+        )
+        .unwrap_err();
+        assert!(r.what.starts_with("m at the penguin level takes about ") && r.what.ends_with(crate::runtime::kinds::Looped::RAM_NOT_RUN), "{r}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The GPU a plan names is the GPU its model loads on and is measured on, whichever it is: on two RTX A6000s, a Qwen3.5-layout model one of them holds is
