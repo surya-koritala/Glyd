@@ -167,7 +167,7 @@ struct Pool {
     keep: Option<usize>,
     /// Tokens a block covers: BLOCK, or BLOCK compressed entries' (DeepSeek-V4's: BLOCK `ratio`).
     covers: usize,
-    /// Blocks not held, the lowest last (so the first given out are the lowest).
+    /// Blocks not held, the lowest last (so the first given out are the lowest; with `pages_down` the highest last).
     free: Vec<u32>,
     blocks: u32,
     /// The sequences that hold each block (their table entries that name it).
@@ -195,13 +195,22 @@ struct Pool {
     sent: Vec<bool>,
 }
 
+/// Whether the pools give out their highest free block first (a development build's GLYD_ENGINE_PAGES_DOWN=1), where they give the lowest: a sequence's
+/// blocks then run down the pool, so that every page edge it crosses is a jump from one block to the one before it in memory, never to the next. A check
+/// that a kernel reads a position through the table, and a relative distance by the positions and not by the rows they are in (`usercheck --ref` of
+/// Inkling's relative logits, gpu-tests.yml).
+fn pages_down() -> bool {
+    crate::tune!("GLYD_ENGINE_PAGES_DOWN").is_some_and(|v| v != "0")
+}
+
 impl Pool {
-    fn new(blocks: u32, keep: Option<usize>, covers: usize) -> Pool {
+    /// A pool of `blocks` (block 0 never given out), the first given out the lowest, or with `down` the highest.
+    fn new(blocks: u32, keep: Option<usize>, covers: usize, down: bool) -> Pool {
         let n = blocks.max(1);
         Pool {
             keep,
             covers,
-            free: (1..n).rev().collect(),
+            free: if down { (1..n).collect() } else { (1..n).rev().collect() },
             blocks: n,
             refs: vec![0; n as usize],
             name: vec![0; n as usize],
@@ -327,8 +336,13 @@ impl Pages {
 
     /// `new` with group g's blocks covering `covers[g]` tokens each (a multiple of BLOCK; more than BLOCK only for a full group: compressed entries').
     pub fn covering(blocks: &[u32], keep: &[Option<usize>], covers: &[usize], slots: usize, ctx: usize) -> Pages {
+        Pages::ordered(blocks, keep, covers, slots, ctx, pages_down())
+    }
+
+    /// `covering`, each pool giving out its highest free block first where `down` (`pages_down`).
+    fn ordered(blocks: &[u32], keep: &[Option<usize>], covers: &[usize], slots: usize, ctx: usize, down: bool) -> Pages {
         debug_assert!(covers.iter().zip(keep).all(|(&c, k)| c % BLOCK == 0 && c > 0 && (c == BLOCK || k.is_none())));
-        let pools = blocks.iter().zip(keep).zip(covers).map(|((&b, &k), &c)| Pool::new(b, k, c)).collect::<Vec<_>>();
+        let pools = blocks.iter().zip(keep).zip(covers).map(|((&b, &k), &c)| Pool::new(b, k, c, down)).collect::<Vec<_>>();
         let tabs = (0..slots).map(|_| pools.iter().map(|p| vec![0u32; ctx.div_ceil(p.covers)]).collect()).collect();
         let dirty = (0..slots).map(|_| vec![None; pools.len()]).collect();
         let floor = vec![vec![0; pools.len()]; slots];
@@ -979,6 +993,21 @@ impl Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pool gives out its lowest free block first, and with `pages_down` its highest: two sequences that grow in turn then hold blocks that run down
+    /// the pool, each block of a sequence before the one it held last in memory, so that every page edge crossed is a jump back past the other's.
+    #[test]
+    fn the_blocks_run_up_the_pool_or_down_it() {
+        let grown = |down: bool| {
+            let mut p = Pages::ordered(&[9], &[None], &[BLOCK], 2, 1024, down);
+            for upto in [16, 32, 48] {
+                assert!(p.grow(0, upto) && p.grow(1, upto));
+            }
+            (p.table(0, 0)[..3].to_vec(), p.table(1, 0)[..3].to_vec())
+        };
+        assert_eq!(grown(false), (vec![1, 3, 5], vec![2, 4, 6]));
+        assert_eq!(grown(true), (vec![8, 6, 4], vec![7, 5, 3]));
+    }
 
     /// #569: with the host tier on, a named block taken for another use or dropped for room is told as leaving once, with its block in every group that holds the
     /// name then (each group once); a group's block told so is not told again when it goes, and nothing is told while the tier is off. A name no group holds a
