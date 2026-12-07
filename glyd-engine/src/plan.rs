@@ -7253,7 +7253,7 @@ mod tests {
     #[test]
     fn the_planner_and_the_command_line_name_no_family() {
         // (a line that stays, by a part of it, and why)
-        let allowed: [(&str, &str, &str); 6] = [
+        let allowed: [(&str, &str, &str); 19] = [
             ("plan.rs", "use crate::qwen35::Pack35;", "the save's pack: every description's matrices (`pack::described`), the type named where it began"),
             ("plan.rs", "kept: Vec<crate::qwen35::Tensor35>,", "the save's kept tensor: every description's, as above"),
             ("plan.rs", "kind: Kind::Qwen3,", "`dense_fit`, the one sizer of the rows sized `Sizing::Dense`: its plans' engine is the plain dense kind's"),
@@ -7264,6 +7264,71 @@ mod tests {
             ),
             ("plan.rs", "pub mode: crate::qwen4x::PackMode,", "as above"),
             ("plan.rs", "sides: crate::qwen4x::PackMode::of(pack, false).side(pack)", "as above: the sidecars the pack's mode names"),
+            (
+                "plan.rs",
+                "let form = mode_asked(a).map(|m| crate::dynamic::qwen4x::Form::of_mode(m, pack));",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "None => crate::qwen4x::PackMode::of(pack, false).side(pack).into_iter().collect(),",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "if let Some((_, pack)) = crate::qwen4x::PackMode::by_name(mode).and_then(|m| published_pack(model, m)) {",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "pub fn mode_asked(a: &Args) -> Option<crate::qwen4x::PackMode> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "crate::qwen4x::PackMode::by_name(word)",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "static MODE: std::sync::OnceLock<crate::qwen4x::PackMode> = std::sync::OnceLock::new();",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "pub fn mode_named() -> Option<crate::qwen4x::PackMode> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "pub fn published_pack(model: &str, mode: crate::qwen4x::PackMode) -> Option<(PathBuf, PathBuf)> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "let mode = crate::plan::sizing::mode_named().map(crate::qwen4x::PackMode::name);",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "pub(crate) fn fetch_published(model: &str, mode: crate::qwen4x::PackMode, ui: &RefCell<Ui>) -> Done<()> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "let mode = crate::plan::sizing::mode_named().unwrap_or(crate::qwen4x::PackMode::Precise);",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "let form = crate::dynamic::qwen4x::Form::of_mode(mode, &pack);",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "if let Ok((gb, per_layer)) = crate::dynamic::qwen4x::monitor_places(&sp, &c, &pack, &form) {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
         ];
         let families = ["gemma", "nemotron", "qwen", "glm", "kimi", "deepseek", "muse"];
         let named = |code: &str| -> bool {
