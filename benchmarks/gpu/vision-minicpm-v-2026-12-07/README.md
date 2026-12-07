@@ -127,4 +127,4 @@ would be lost.
 ## Files
 
 `scripts/` (the prompts, the servers and their askers, the comparison, the processor's pixels and prompt ids, the release class's rows, the ground
-truth of the unit tests), `out/` (every log and table named above).
+truth of the unit tests), `out/` (every log and table named above; `*.gen.jsonl` the tokens made and the likeliest tokens at each place, their log-probabilities to five decimals).
