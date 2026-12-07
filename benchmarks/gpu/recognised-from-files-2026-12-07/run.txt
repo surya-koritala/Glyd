@@ -1,0 +1,18 @@
+There is no pre-packed download of alea-r4-3B-A0.7B-Base at the penguin level.
+Downloading alea-r4-3B-A0.7B-Base: 10% (682 MB of 6.6 GB)
+Downloading alea-r4-3B-A0.7B-Base: 20% (1.4 GB of 6.6 GB)
+Downloading alea-r4-3B-A0.7B-Base: 30% (2.0 GB of 6.6 GB)
+Downloading alea-r4-3B-A0.7B-Base: 40% (2.7 GB of 6.6 GB)
+Downloading alea-r4-3B-A0.7B-Base: 50% (3.3 GB of 6.6 GB)
+Downloading alea-r4-3B-A0.7B-Base: 60% (4.0 GB of 6.6 GB)
+Downloading alea-r4-3B-A0.7B-Base: 70% (4.6 GB of 6.6 GB)
+Downloading alea-r4-3B-A0.7B-Base: 80% (5.3 GB of 6.6 GB)
+Downloading alea-r4-3B-A0.7B-Base: 90% (6.0 GB of 6.6 GB)
+Downloading alea-r4-3B-A0.7B-Base: 100% (6.6 GB of 6.6 GB)
+Downloaded alea-r4-3B-A0.7B-Base (6.6 GB).
+alea-r4-3B-A0.7B-Base at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.
+alea-r4-3B-A0.7B-Base: about 4.2 GiB on the GPU at the penguin level (about 10.8 bits per weight, the release's weights as stored; the arithmetic around them recognised from its files, not checked against a reference), in place of 6.2 GiB of bf16.
+Note: alea-r4-3B-A0.7B-Base: recognised from its files; this family has no entry in Glyd and has not been checked against a reference.
+Plan: penguin level, 4096 tokens of context: 4.2 GiB of weights on the GPU, 0.5 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 6.7 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.3 GiB free.
+Ready in 1m09s: alea-r4-3B-A0.7B-Base on the NVIDIA GeForce RTX 4080 SUPER, 4.2 GiB of weights, 4096 tokens of context, one user at a time.
+French Parliament

@@ -1,0 +1,19 @@
+Reading the file headers of alea-institute/alea-r4-3B-A0.7B-Base by ranges (nothing of the weights is downloaded)...
+alea-institute/alea-r4-3B-A0.7B-Base: Qwen3MoeForCausalLM (MoE, 3.3B parameters, 0.7B active; up to 4096 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.3 GiB free of 15.6 GiB · 736 GB/s (678 measured here)
+RAM: 38.5 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 4096 tokens of context · ~306 tokens/s (272-337) · prompts ~20762 tokens/s
+  penguin level, 4096 tokens of context: 4.2 GiB of weights on the GPU, 0.5 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 6.7 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.3 GiB free
+  speeds: class prior: sm89's 6 records (error of one predicted from the others: -9% to +11%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  penguin        4.2 GiB     4096 ctx  ~ 306 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+  kestrel        2.5 GiB     4096 ctx  ~ 364 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  linnet         2.1 GiB     4096 ctx  ~ 381 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+  wren           1.8 GiB     4096 ctx  ~ 399 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+note: alea-r4-3B-A0.7B-Base: recognised from its files; this family has no entry in Glyd and has not been checked against a reference
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 4.2 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      every weight is the release's; recognised from its files, not checked against a reference
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
