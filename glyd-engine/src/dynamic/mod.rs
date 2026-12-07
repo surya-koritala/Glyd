@@ -1876,12 +1876,18 @@ fn load_part(
     let slice = |k: usize| sl.filter(|t| k != d.embed && t.slices(d.mats[k].rows, d.mats[k].cols));
     // (the layer whose operations multiply by each matrix: a layer in the computer's memory keeps its packed matrices there, src/dense_ram.rs)
     let mut layer_of: Vec<Option<usize>> = vec![None; d.mats.len()];
+    // (a matrix two layers multiply by (looped depth: the same weights a pass) is not one layer's to copy into the slot: refused where either is there)
+    let mut shared = false;
     for (l, ops) in d.layers.iter().enumerate() {
         for k in ops.iter().flat_map(Op::mats) {
             if let Some(x) = layer_of.get_mut(k) {
+                shared |= x.is_some_and(|p| p != l && (placing.ram.in_ram(p) || placing.ram.in_ram(l)));
                 *x = Some(l);
             }
         }
+    }
+    if shared {
+        return err(format!("{}: {}", d.family, crate::runtime::kinds::Looped::RAM_NOT_RUN));
     }
     let in_ram = |k: usize| layer_of[k].filter(|&l| placing.ram.in_ram(l));
     let one = |k: usize| -> Result<crate::weights::Packed> {
