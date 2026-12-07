@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.36.1"
+  version "0.36.2"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.1/glyd-v0.36.1-macos-arm64.tar.gz"
-      sha256 "642939d0086e8ab583f9f8bc49fac53e98c146c71b2cc08f3fb1288612522f8d"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.2/glyd-v0.36.2-macos-arm64.tar.gz"
+      sha256 "68e3ecc06d83b7ba4856fa4e3f2feb791e77b220ae6259f132c44cc5a144113e"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.36.1.tar.gz"
-      sha256 "f4f49a18bd53f9bb90db4bacfc4dc32bbd0f53b8c44461518a08bc744b41a4fe"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.36.2.tar.gz"
+      sha256 "b70e98422a22f7aed663bb6f96dccc467bc361c3a92ae00e4023ea6ce57b49c4"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.1/glyd-v0.36.1-linux-x86_64.tar.gz"
-      sha256 "fbfc6ea4aa9f75479b49df6445b17fcf7e2f44dd58e9946455033e99c0b6e63c"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.2/glyd-v0.36.2-linux-x86_64.tar.gz"
+      sha256 "6e3c5be4a6e8a2e86116bda764e2fa55f390eff7181f60581dd2f3aed8341a43"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.1/glyd-v0.36.1-linux-aarch64.tar.gz"
-      sha256 "c6335c5ef2f8c3975d65103ab87205ca9da318e9c2830ebf7351383cfb126da0"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.2/glyd-v0.36.2-linux-aarch64.tar.gz"
+      sha256 "46be87c4449c3aed8181af5d546e1cd707b55ea886e9da83dd64d951820ce302"
     end
   end
 
