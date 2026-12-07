@@ -217,19 +217,8 @@ jobs:
           PY: ${{ matrix.python }}
         run: |
           set -e
-          # what it holds: the program as its one script, executable, and the metadata; nothing of Python. And what PyPI refuses at upload (twine check --strict)
-          "$PY" -m zipfile -l wheels/*.whl
-          "$PY" - wheels/*.whl <<'EOF'
-          import os, sys, zipfile
-          v = os.environ["VERSION"]
-          z = zipfile.ZipFile(sys.argv[1])
-          want = [f"glyd-{v}.data/scripts/glyd"] + [f"glyd-{v}.dist-info/{n}" for n in ("METADATA", "WHEEL", "licenses/LICENSE", "RECORD")]
-          assert z.namelist() == want, z.namelist()
-          assert (z.getinfo(want[0]).external_attr >> 16) & 0o111, "the program is not executable in the wheel"
-          meta = z.read(want[1]).decode()
-          assert "Requires-Dist" not in meta and "Provides-Extra" not in meta, "the wheel names other packages"
-          print("the wheel holds", want)
-          EOF
+          # what it holds: the program as its one script, executable, and the metadata; nothing of Python (cargo xtask wheel-check). And what PyPI refuses at upload (twine check --strict)
+          cargo xtask wheel-check wheels/*.whl --version "$VERSION"
           "$PY" -m pip install --quiet "twine==7.0.0"
           "$PY" -m twine check --strict wheels/*.whl
           # installed as a user installs it, in a fresh environment: its glyd is the release's program
