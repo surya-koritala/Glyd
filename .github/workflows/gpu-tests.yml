@@ -346,6 +346,10 @@ jobs:
           "$E" tiercheck /tmp/q35m-tier --places 4
           "$E" tiercheck /tmp/q35m-tier --places 4 --layout i6
           "$E" tiercheck /tmp/q35m-tier --places 12 --dense 2 --tokens 6
+          # (the dense Qwen3.5 layout, no experts: a dense model larger than its GPU keeps its last layers' matrices in the computer's memory, #636; the same bits, lossless and at wren's layout)
+          "$E" logitsmodel qwen35 /tmp/q35d-tier
+          "$E" tiercheck /tmp/q35d-tier --places 0 --dense 2
+          "$E" tiercheck /tmp/q35d-tier --places 0 --dense 2 --layout i4
           # (GLM-5.3 as released in FP8: each expert packed on its own in places, as GLM-5.3-Flash's)
           "$E" logitsmodel glm-dsa-f8 /tmp/glm-dsa-f8-tier
           "$E" tiercheck /tmp/glm-dsa-f8-tier --places 6 --tokens 6

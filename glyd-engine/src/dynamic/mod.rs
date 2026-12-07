@@ -5333,6 +5333,12 @@ impl Dyn {
         self.host_out()
     }
 
+    /// The layers whose matrices are in the computer's memory (src/dense_ram.rs), with the slot's bytes on the GPU and the layers' bytes there; None
+    /// where every layer is on the GPU.
+    pub fn dense_in_ram(&self) -> Option<(Vec<usize>, usize, usize)> {
+        self.big.ram.as_ref().map(|r| (r.layers(), r.bytes().0, r.bytes().1))
+    }
+
     /// The expert caches' stores the engine's layers have experts in (src/offload.rs `ExpertStore`), each once.
     pub fn stores(&self) -> Vec<std::rc::Rc<crate::offload::ExpertStore>> {
         let mut out: Vec<std::rc::Rc<crate::offload::ExpertStore>> = Vec::new();
