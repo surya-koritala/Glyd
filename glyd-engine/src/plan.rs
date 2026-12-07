@@ -3045,7 +3045,8 @@ fn first_reply(e: &mut dyn crate::conv::Gen, vocab: usize) -> Option<(usize, f64
     }
     // (token ids past the first thousand, which hold the special ones; the reply's tokens are not looked at)
     let prompt: Vec<u32> = (0..n).map(|i| (1000 + (i * 7919) % (vocab - 1100)) as u32).collect();
-    let o = crate::sched::Reply { params: Default::default(), max_new: 33, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false };
+    let o =
+        crate::sched::Reply { params: Default::default(), max_new: 33, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
     let t0 = std::time::Instant::now();
     let (mut first, mut last, mut made) = (None, t0, 0usize);
     e.reply(&prompt, &o, &mut |_| {

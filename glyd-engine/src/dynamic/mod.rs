@@ -2,6 +2,7 @@
 //! rotary tables, its key/value rings and its layers as lists of operations), and one executor (`Dyn`) runs any description on the shared kernels.
 //! A family adds a description (`gemma4.rs`), not an engine; an operation is added once, when a family needs one no other has.
 
+pub mod adapters;
 pub mod alice;
 pub mod attn;
 mod comp;
@@ -1185,7 +1186,7 @@ impl Stage {
 
 impl Op {
     /// The matrix the operation multiplies by, the ring it reads or writes, the state it carries.
-    fn mats(&self) -> Vec<usize> {
+    pub(crate) fn mats(&self) -> Vec<usize> {
         match *self {
             Op::Linear { w, .. } | Op::LinearAt { w, .. } | Op::GateUpSilu { w, .. } => vec![w],
             // (a matrix a group, one after another)
@@ -2363,6 +2364,8 @@ pub struct Dyn {
     owed: usize,
     /// The images of a description with a vision tower (src/dynamic/images.rs): the tower, each sequence's images and positions, the pass's rows' positions.
     vis: Option<images::Images>,
+    /// LoRA adapters (src/lora.rs, `adapt`): each adapted product's update added at its output, a row's sequence's adapter each; None: none served.
+    pub(crate) lora: Option<crate::lora::Lora>,
 }
 
 /// A sequence's own buffers and place, while another is selected (`Dyn::select`): its keys and values, its states, its position, the verify pass it can go back
@@ -3430,6 +3433,7 @@ impl Dyn {
             qroom: None,
             owed: 0,
             vis: None,
+            lora: None,
         };
         // (a group of GPUs: every one's engine made before any one's first pass, src/dynamic/tp.rs)
         if let Some(c) = tp::comm() {
@@ -3720,6 +3724,8 @@ impl Dyn {
 
     /// The tokens' raw embedding rows into the big model's X.
     unsafe fn embed(&self, tokens: &[u32]) -> Result<()> {
+        // (the pass's rows' adapters, where the engine serves adapters: every adapted product of the pass reads them)
+        self.lora_rows(tokens.len())?;
         // (a profile's first event: the embedding is timed by the pass's own first, `forward`'s; and a served step's first work, `Gaps`)
         self.mark("start")?;
         self.gap_begin()?;
@@ -3823,6 +3829,7 @@ impl Dyn {
             }
             Op::Linear { w, x, y, name } => {
                 self.lin(&p.mats[w], p.slot(x), n, p.slot(y))?;
+                self.lora_add(p, (l, i), &p.mats[w], p.slot(x), n, p.slot(y))?;
                 self.mark(name)
             }
             Op::F8Lin { w, x, y, name } => {
@@ -3950,9 +3957,11 @@ impl Dyn {
                 self.mark("linear attention: gated norm")
             }
             Op::GateUpSilu { w, inter } => {
-                // (our own dense product fuses the SiLU where the matrix is decoded first, as Qwen3.5's engine)
+                // (our own dense product fuses the SiLU where the matrix is decoded first, as Qwen3.5's engine; not where an adapter adds to the
+                // product's output before its SiLU)
                 if let Mat::Packed(pk) = &p.mats[w] {
                     if pk.tp_rows == 0
+                        && !self.adapted(p, (l, i))
                         && self.blas.is_none()
                         && self.own
                         && self.decoded_way(pk, n)?
@@ -3966,6 +3975,7 @@ impl Dyn {
                     }
                 }
                 self.lin(&p.mats[w], p.slot(Slot::H), n, p.slot(Slot::Gu))?;
+                self.lora_add(p, (l, i), &p.mats[w], p.slot(Slot::H), n, p.slot(Slot::Gu))?;
                 self.kern.silu_mul(s, p.slot(Slot::Gu), p.slot(Slot::M), nu, inter as i32)?;
                 self.mark("MLP: gate and up product, SiLU")
             }
@@ -4149,6 +4159,7 @@ impl Dyn {
             }
             Op::LinearAt { w, x, y, name } => {
                 self.lin(&p.mats[w], p.view(x, n), n, p.slot(y))?;
+                self.lora_add(p, (l, i), &p.mats[w], p.view(x, n), n, p.slot(y))?;
                 self.mark(name)
             }
             Op::Parts { row, parts } => {
@@ -5547,6 +5558,10 @@ impl crate::conv::Gen for Dyn {
 
     fn share_memory(&mut self, part: f64) {
         self.share = part.clamp(0.0, 1.0);
+    }
+
+    fn adapt(&mut self, dir: &Path, m: &ModelConfig, set: &[crate::lora::Adapter]) -> Result<()> {
+        Dyn::adapt(self, dir, m, set)
     }
 
     fn take_plan(&mut self, users: usize, kv: u64) {

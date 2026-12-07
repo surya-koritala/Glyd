@@ -2265,6 +2265,48 @@ fn thinking_of(sh: &Shared, chat: bool, pr: &Prompt, r: &Request, held_in_reason
     Some(Thinking { open: open.clone(), close: close.clone(), inside, budget: r.thinking_budget, count: Arc::default(), message, after })
 }
 
+/// The LoRA adapter a request runs with (`sched::Reply::adapter`): the served adapter its `model` names (src/lora.rs `Set::select`: vLLM's way, an
+/// adapter is a model's name), else the server's default (a variant served by its own name runs with its adapter, Ollama's way; else the base model).
+fn adapter_of(sh: &Shared, v: &Value) -> u32 {
+    sh.rt.adapters.get().map_or(0, |set| set.select(v.get("model").and_then(Value::as_str)))
+}
+
+/// `o`, an OpenAI-shaped request another API's request `v` was turned into (Anthropic's, Ollama's, the Responses API's), with `v`'s `model` where `o` has none:
+/// the adapter a request names is selected by it on every API (`adapter_of`).
+pub(crate) fn with_model(mut o: Value, v: &Value) -> Value {
+    if let (Value::Object(m), Some(name)) = (&mut o, v.get("model").filter(|x| x.as_str().is_some())) {
+        if !m.iter().any(|(k, _)| k == "model") {
+            m.push(("model".to_string(), name.clone()));
+        }
+    }
+    o
+}
+
+/// The served adapters as `/v1/models` lists them beside the model: each one a model whose `parent` is the model served and whose `root` is its
+/// directory (vLLM's cards of its `--lora-modules`), in the OpenAI and Anthropic shapes `model_json` has. A variant's adapter served under the variant's
+/// own name (`glyd serve VARIANT`) is the model listed, not another.
+fn adapter_cards(rt: &crate::runtime::context::Context, base: &str) -> Vec<String> {
+    let created = now();
+    rt.adapters
+        .get()
+        .map(|set| {
+            set.list
+                .iter()
+                .filter(|a| a.name != base)
+                .map(|a| {
+                    format!(
+                        "{{\"id\":{0},\"object\":\"model\",\"created\":{created},\"owned_by\":\"glyd\",\"root\":{1},\"parent\":{2},\"type\":\"model\",\"display_name\":{0},\"created_at\":\"{3}\"}}",
+                        jstr(&a.name),
+                        jstr(&a.dir),
+                        jstr(base),
+                        rfc3339(created)
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// A request's cache scope: the digest of its `cache_salt` (vLLM's field: a string a caller, or the gateway before the callers, gives; the same string, the same scope), 0
 /// where it has none. Never 0 for a salt, so no salt is the scope of the requests that have none.
 fn salt_of(v: &Value) -> u64 {
@@ -2657,6 +2699,7 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         logprobs: None,
         stop_ids: r.stop_ids.clone(),
         progress: api.progress,
+        adapter: adapter_of(sh, o),
     };
     let salt = salt_of(o);
     // (a reply that may go on past the context's end: not one held to a grammar, whose place in it is not read again, nor one with images)
@@ -2813,7 +2856,9 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let mut failure: Option<String> = None;
     // (the status that says whose doing the failure is: `failure_status`)
     let mut fault = 400;
-    let (name, tok) = (sh.name.as_str(), &sh.tok);
+    // (the reply names the adapter it ran with as its model, as vLLM's does; else the model served)
+    let adapter = adapter_of(sh, &v);
+    let (name, tok) = (sh.rt.adapters.get().and_then(|a| a.name(adapter)).unwrap_or(sh.name.as_str()), &sh.tok);
     // the whole of a reply, where it is not streamed: each choice's log-probabilities, and how it ended with its thinking and its text
     let mut acc: Vec<Whole> = (0..api.total).map(|_| Whole::default()).collect();
     let (kind, stream_kind) = if chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
@@ -2881,6 +2926,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                     logprobs: api.logprobs,
                     stop_ids: r.stop_ids.clone(),
                     progress: api.progress && i == 0,
+                    adapter,
                 };
                 reply.params.seed = r.params.seed.wrapping_add(i as u64);
                 // (each choice's thinking followed, and counted, on its own)
@@ -3310,8 +3356,15 @@ fn health_generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     }
     let steps = || sh.rt.sched[3].load(Ordering::Relaxed) + sh.rt.sched[27].load(Ordering::Relaxed);
     let before = steps();
-    let one =
-        Reply { params: Params { temperature: 0.0, ..Params::default() }, max_new: 1, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false };
+    let one = Reply {
+        params: Params { temperature: 0.0, ..Params::default() },
+        max_new: 1,
+        ignore_eos: true,
+        logprobs: None,
+        stop_ids: Vec::new(),
+        progress: false,
+        adapter: 0,
+    };
     let h = match (Remote { tx: tx.clone(), window: sh.window }).start(&[0], &one) {
         Ok(h) => h,
         Err(e) => return unhealthy(s, &e.to_string()),
@@ -3730,7 +3783,7 @@ fn guarded(path: &str) -> bool {
 const POOLING: &str = "Glyd runs generative models: it serves no embeddings, classification, scores or reranking.";
 const AUDIO: &str = "Glyd serves text and images in: it has no audio, transcription or realtime API.";
 const PICTURES: &str = "Glyd writes text: it makes no images or videos.";
-const ADAPTERS: &str = "Glyd serves the model it was started with: it loads no LoRA adapters; glyd create makes a variant (a system prompt, defaults) instead.";
+const ADAPTERS: &str = "Glyd loads LoRA adapters as it starts (glyd serve MODEL --lora NAME=PATH, or a variant's ADAPTER), not while it runs: start the server again with the adapter.";
 const WEIGHTS: &str = "Glyd's weights are the model's it was started with: start the server again for others (glyd service loads and unloads models by name).";
 const MEMORY: &str = "Glyd does not sleep or give its memory back while it runs: stop the server (glyd service unloads an idle model) to free the GPU.";
 const CACHE: &str = "Glyd's prefix cache lets go of what is not used as room is needed: it has no route that empties it.";
@@ -4123,8 +4176,11 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             }
         },
         ("GET", "/v1/models") => {
-            let body =
-                format!("{{\"object\":\"list\",\"data\":[{}],\"has_more\":false,\"first_id\":{1},\"last_id\":{1}}}", model_json(name, window), jstr(name));
+            // (the model, then its LoRA adapters, each with the model as its `parent`: vLLM's list)
+            let cards = adapter_cards(&ctx.rt, name);
+            let last = ctx.rt.adapters.get().and_then(|a| a.list.iter().rfind(|x| x.name != name)).map_or(name, |a| a.name.as_str());
+            let data = std::iter::once(model_json(name, window)).chain(cards).collect::<Vec<_>>().join(",");
+            let body = format!("{{\"object\":\"list\",\"data\":[{data}],\"has_more\":false,\"first_id\":{},\"last_id\":{}}}", jstr(name), jstr(last));
             respond_with(&mut *s, 200, "application/json", &cors, body.as_bytes());
         }
         ("POST", p) if matches!(p, "/v1/chat/completions" | "/v1/completions") || counts(p) || decodes(p) => {
@@ -4136,8 +4192,12 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         ("GET", p) if p.starts_with("/v1/models/") => {
             // (one model, as the OpenAI SDKs' `models.retrieve` asks: the model's name may hold slashes)
             let asked = p["/v1/models/".len()..].replace("%2F", "/").replace("%2f", "/").replace("%3A", ":").replace("%3a", ":");
+            let card =
+                adapter_cards(&ctx.rt, name).into_iter().find(|c| json::parse(c).is_ok_and(|v| v.get("id").and_then(Value::as_str) == Some(asked.as_str())));
             if asked == name {
                 respond_with(&mut *s, 200, "application/json", &cors, model_json(name, window).as_bytes());
+            } else if let Some(card) = card {
+                respond_with(&mut *s, 200, "application/json", &cors, card.as_bytes());
             } else {
                 respond_with(&mut *s, 404, "application/json", &cors, error_body(&format!("The model `{asked}` does not exist"), 404).as_bytes());
             }
@@ -4237,7 +4297,8 @@ pub const API: &str = "glyd-serve/1";
 /// 16: the stored form of the quantized safetensors checkpoint the model was read from (`model.checkpoint_quantized`: AWQ, GPTQ, ModelOpt NVFP4
 /// or compressed-tensors' packed integers; null for another model), whose level is then not lossless either.
 /// 17: the marks the template writes around a tool's answer and around a tool of the list (`tool_calls.result_marks`, `tool_calls.list_marks`).
-pub const INFO_VERSION: usize = 17;
+/// 18: the LoRA adapters served with the model (`adapters`: each one's name, source, rank, alpha, scale, modules and bytes, and which is the default).
+pub const INFO_VERSION: usize = 18;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -4568,6 +4629,35 @@ fn names<'a>(l: impl Iterator<Item = &'a str>) -> Value {
     Value::Array(l.map(Value::from).collect())
 }
 
+/// `/v1/glyd/info`'s `adapters`: each served LoRA adapter's name (a request's `model` selects it), where it came from and the directory read, its rank,
+/// alpha and scale (rsLoRA's or plain), its modules and the target modules its config names, its bytes on the GPU, and whether it is the default (a
+/// request that names no adapter runs with it: a variant served by its name). Empty where none is served.
+fn adapters_info(rt: &crate::runtime::context::Context) -> Value {
+    use tools::obj;
+    let Some(set) = rt.adapters.get() else { return Value::Array(Vec::new()) };
+    Value::Array(
+        set.list
+            .iter()
+            .enumerate()
+            .map(|(k, a)| {
+                obj(vec![
+                    ("name", Value::from(a.name.as_str())),
+                    ("source", Value::from(a.source.as_str())),
+                    ("root", Value::from(a.dir.as_str())),
+                    ("rank", Value::from(a.rank as u64)),
+                    ("alpha", Value::Number(a.alpha.to_string())),
+                    ("rslora", Value::Bool(a.rslora)),
+                    ("scale", Value::Number(a.scale.to_string())),
+                    ("modules", Value::from(a.modules as u64)),
+                    ("target_modules", names(a.targets.iter().map(String::as_str))),
+                    ("bytes", Value::from(a.bytes as u64)),
+                    ("default", Value::Bool(set.default == k as u32 + 1)),
+                ])
+            })
+            .collect(),
+    )
+}
+
 /// The process's instance id (SGLang's server info's `instance_id`): a random UUID (version 4) made at the first ask and the same for the rest of the process, so
 /// that a client or a router tells a server that started again from one it reconnected to.
 pub(crate) fn instance_id() -> &'static str {
@@ -4612,6 +4702,8 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
     // (the replies' `system_fingerprint`, once a request or the engine's thread has made it)
     o.push(("system_fingerprint", rt.fingerprint.get().and_then(|f| f.as_deref()).map_or(Value::Null, Value::from)));
     o.extend(i.about.iter().cloned());
+    // (the LoRA adapters served with the model, and the one a request that names none runs with: src/lora.rs)
+    o.push(("adapters", adapters_info(rt)));
     o.push((
         "limits",
         obj(vec![
@@ -5143,6 +5235,42 @@ pub(crate) mod tests {
     #[test]
     fn json_strings() {
         assert_eq!(jstr("a\"b\\c\nd\u{1}é"), "\"a\\\"b\\\\c\\nd\\u0001é\"");
+    }
+
+    /// The LoRA adapters a server serves (src/lora.rs): each listed after the model as vLLM lists its adapters (`parent` the model, `root` its directory),
+    /// and named in /v1/glyd/info with its rank, scale and whether a request that names none runs with it; with none served, none listed.
+    #[test]
+    fn adapters_are_listed_as_vllm_lists_them() {
+        let rt = crate::runtime::context::Context::new();
+        assert!(adapter_cards(&rt, "m").is_empty());
+        assert_eq!(adapters_info(&rt), Value::Array(Vec::new()));
+        let served = |name: &str| crate::lora::Served {
+            name: name.into(),
+            source: format!("org/{name}"),
+            dir: format!("/cache/{name}"),
+            rank: 16,
+            alpha: 32.0,
+            rslora: false,
+            scale: 2.0,
+            modules: 7,
+            targets: vec!["q_proj".into(), "v_proj".into()],
+            bytes: 1024,
+        };
+        let _ = rt.adapters.set(crate::lora::Set { list: vec![served("sql"), served("fr")], default: 2 });
+        // (a variant served by its name: its adapter is the model listed, not a second card)
+        assert_eq!(adapter_cards(&rt, "fr").len(), 1);
+        let cards: Vec<Value> = adapter_cards(&rt, "m").iter().map(|c| json::parse(c).unwrap()).collect();
+        assert_eq!(cards.len(), 2);
+        let card = |i: usize, k: &str| at(&cards[i], &[k]).as_str().map(str::to_string);
+        assert_eq!(
+            (card(0, "id"), card(0, "parent"), card(0, "root"), card(0, "object"), card(1, "id")),
+            (Some("sql".into()), Some("m".into()), Some("/cache/sql".into()), Some("model".into()), Some("fr".into()))
+        );
+        let info = adapters_info(&rt);
+        assert_eq!((at(&info, &["0", "name"]).as_str(), at(&info, &["0", "source"]).as_str()), (Some("sql"), Some("org/sql")));
+        assert_eq!((at(&info, &["0", "default"]), at(&info, &["1", "default"])), (&Value::Bool(false), &Value::Bool(true)));
+        assert_eq!(json::to_compact(at(&info, &["1", "target_modules"])), r#"["q_proj","v_proj"]"#);
+        assert_eq!((f64_of(at(&info, &["0", "rank"])), f64_of(at(&info, &["0", "scale"]))), (16.0, 2.0));
     }
 
     fn get(addr: std::net::SocketAddr, path: &str, auth: Option<&str>) -> String {

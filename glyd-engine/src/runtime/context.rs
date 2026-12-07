@@ -44,6 +44,9 @@ pub struct Context {
     /// GPU memory other programs took while the model is served, and what the scheduler did when a step found none (#247): the scheduler's thread writes it,
     /// `/v1/glyd/info` and `/v1/glyd/status` read it.
     pub pressure: Mutex<Pressure>,
+    /// The LoRA adapters the model is served with (src/lora.rs: `serve --lora`, a variant's `ADAPTER`), set once where its server starts: what a request's
+    /// `model` selects (`lora::Set::select`), what `/v1/models` lists beside the model and `/v1/glyd/info` names. Unset: none.
+    pub adapters: OnceLock<crate::lora::Set>,
 }
 
 /// Less than this beyond what other programs held of the GPU when the model began serving is not said to be taken (the driver's and the libraries' own growth).
@@ -160,6 +163,7 @@ impl Context {
             admission: OnceLock::new(),
             responses: Default::default(),
             pressure: Mutex::new(Pressure::default()),
+            adapters: OnceLock::new(),
         })
     }
 

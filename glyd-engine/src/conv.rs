@@ -418,6 +418,15 @@ pub trait Gen {
     fn own_speed(&self) -> bool {
         true
     }
+    /// LoRA adapters served on the model (src/lora.rs), which it loaded from `dir` (config `m`): placed on its products before it is served. An engine that
+    /// cannot serve them refuses in words.
+    fn adapt(&mut self, _dir: &std::path::Path, _m: &crate::runtime::config::ModelConfig, set: &[crate::lora::Adapter]) -> Result<()> {
+        if set.is_empty() {
+            Ok(())
+        } else {
+            err("--lora: adapters are served on a model whole on one GPU, not one whose layers are cut over GPUs or split across a group of them")
+        }
+    }
 }
 
 /// The ids a chat reply starts from, and whether the prompt ends inside the thinking (a template that opens `<think>` itself): the template's text read as ids, or, where the model has no template, `role: text` lines.
@@ -524,6 +533,7 @@ impl Talk<'_> {
             logprobs: None,
             stop_ids: Vec::new(),
             progress: false,
+            adapter: 0,
         };
         let tok = self.tok;
         let think = std::cell::RefCell::new(think.as_ref().map(crate::sched::Think::new));

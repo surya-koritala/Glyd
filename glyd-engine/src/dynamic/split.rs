@@ -656,6 +656,16 @@ impl crate::conv::Gen for Run {
             e.take_plan(users, kv);
         }
     }
+    /// One GPU: the engine's adapters (src/dynamic/adapters.rs); stages and layers across GPUs serve none.
+    fn adapt(&mut self, dir: &std::path::Path, m: &crate::runtime::config::ModelConfig, set: &[crate::lora::Adapter]) -> Result<()> {
+        match self {
+            Run::One(e) => e.adapt(dir, m, set),
+            Run::Split(_) | Run::Tp(_) if set.is_empty() => Ok(()),
+            Run::Split(_) | Run::Tp(_) => {
+                err("--lora: adapters are served on a model whole on one GPU, not one whose layers are cut over GPUs or split across a group of them")
+            }
+        }
+    }
     /// The engine's own images (src/dynamic/images.rs), on one GPU or cut into stages (the next reply's: `Split::reply` tells every stage); every layer across
     /// GPUs reads none yet.
     fn see(&mut self, images: Vec<std::sync::Arc<crate::vision::Image>>) -> Result<()> {
@@ -849,6 +859,7 @@ pub fn sched_reply(e: &mut Run, prompt: &[u32], tokens: usize) -> Result<(Vec<u3
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let (alone, _) = e.reply(prompt, &reply, &mut |_| true)?;
     Ok((alone, served(e, prompt, tokens, None)?.0))
@@ -867,6 +878,7 @@ pub fn served(e: &mut Run, prompt: &[u32], tokens: usize, k: Option<usize>) -> R
         logprobs: k,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let Some((n, step)) = e.as_step(1)? else { return err("no scheduler's step") };
     let mut s = Sched::new(step, n);
