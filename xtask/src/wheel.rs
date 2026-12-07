@@ -31,10 +31,10 @@ Documentation: https://getglyd.com/docs/. Source: https://github.com/surya-korit
 ";
 
 /// One file of the wheel: its name in the zip, its bytes, and whether it is a program (its mode then 755, else 644).
-struct Entry {
-    name: String,
-    data: Vec<u8>,
-    exec: bool,
+pub(crate) struct Entry {
+    pub(crate) name: String,
+    pub(crate) data: Vec<u8>,
+    pub(crate) exec: bool,
 }
 
 pub fn main(repo: &Path, args: &[String], out: &mut String) -> Res<()> {
@@ -166,7 +166,7 @@ pub fn crc32(data: &[u8]) -> u32 {
 }
 
 /// The zip of `entries`, stored, each at 1980-01-01 00:00 (the format's first day), made on Unix (its modes kept).
-fn zip(entries: &[Entry]) -> Res<Vec<u8>> {
+pub(crate) fn zip(entries: &[Entry]) -> Res<Vec<u8>> {
     const DATE: u16 = 0x21; // (1980-01-01: the year from 1980, the month, the day)
     let mut out = Vec::new();
     let mut central = Vec::new();

@@ -373,7 +373,8 @@ fn alpamayo2_super_tokens(t: &mut Tokenizer, c: &ModelConfig) -> Result<()> {
 /// A tokenizer.json read: its error in words, where the `tokenizers` crate gives one, and where it panics instead (its decoders' deserializer `expect`s the JSON to be well formed, so a syntax error inside a
 /// `decoder` is a panic) the same: a repository's file must not stop the process that loads it.
 fn parse(bytes: &[u8]) -> std::result::Result<Tokenizer, String> {
-    match std::panic::catch_unwind(|| Tokenizer::from_bytes(bytes)) {
+    // (a panic here is an error in words, not a crash of the program: it is not written down)
+    match std::panic::catch_unwind(|| crate::crash::expected(|| Tokenizer::from_bytes(bytes))) {
         Ok(r) => r.map_err(|e| e.to_string()),
         Err(p) => Err(format!(
             "not a tokenizer.json ({})",

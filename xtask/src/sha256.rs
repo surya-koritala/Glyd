@@ -15,38 +15,91 @@ pub fn hex(data: &[u8]) -> String {
 
 /// The digest of data, its 32 bytes.
 pub fn digest(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    padded.resize(padded.len() + (120 - padded.len() % 64) % 64, 0); // (to 56 bytes into a block: the length takes the last eight)
-    padded.extend((data.len() as u64 * 8).to_be_bytes());
-    for block in padded.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let t1 = hh.wrapping_add(s1).wrapping_add((e & f) ^ (!e & g)).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
-            (hh, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *x = x.wrapping_add(y);
-        }
+    let mut s = Sha256::new();
+    s.update(data);
+    s.finish()
+}
+
+/// A digest made of data as it comes (a file read in pieces): `update` with each piece, then `finish`.
+pub struct Sha256 {
+    h: [u32; 8],
+    /// The bytes of the block not yet whole.
+    block: [u8; 64],
+    used: usize,
+    /// The bytes taken in so far.
+    len: u64,
+}
+
+impl Sha256 {
+    pub fn new() -> Sha256 {
+        Sha256 { h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19], block: [0; 64], used: 0, len: 0 }
     }
-    let mut out = [0u8; 32];
-    for (o, x) in out.chunks_exact_mut(4).zip(h) {
-        o.copy_from_slice(&x.to_be_bytes());
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.len += data.len() as u64;
+        if self.used > 0 {
+            let take = (64 - self.used).min(data.len());
+            self.block[self.used..self.used + take].copy_from_slice(&data[..take]);
+            self.used += take;
+            data = &data[take..];
+            if self.used < 64 {
+                return;
+            }
+            compress(&mut self.h, &self.block);
+            self.used = 0;
+        }
+        let mut whole = data.chunks_exact(64);
+        for block in &mut whole {
+            compress(&mut self.h, block);
+        }
+        let rest = whole.remainder();
+        self.block[..rest.len()].copy_from_slice(rest);
+        self.used = rest.len();
     }
-    out
+
+    pub fn finish(mut self) -> [u8; 32] {
+        let bits = self.len * 8;
+        // (a one, then zeros to 56 bytes into a block: the length in bits takes the last eight)
+        let pad = if self.used < 56 { 56 - self.used } else { 120 - self.used };
+        let mut tail = vec![0u8; pad + 8];
+        tail[0] = 0x80;
+        tail[pad..].copy_from_slice(&bits.to_be_bytes());
+        self.update(&tail);
+        let mut out = [0u8; 32];
+        for (o, x) in out.chunks_exact_mut(4).zip(self.h) {
+            o.copy_from_slice(&x.to_be_bytes());
+        }
+        out
+    }
+}
+
+impl Default for Sha256 {
+    fn default() -> Sha256 {
+        Sha256::new()
+    }
+}
+
+fn compress(h: &mut [u32; 8], block: &[u8]) {
+    let mut w = [0u32; 64];
+    for (i, word) in block.chunks_exact(4).enumerate() {
+        w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let t1 = hh.wrapping_add(s1).wrapping_add((e & f) ^ (!e & g)).wrapping_add(K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+        (hh, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+    }
+    for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        *x = x.wrapping_add(y);
+    }
 }
 
 #[cfg(test)]
@@ -67,5 +120,20 @@ mod tests {
         ] {
             assert_eq!(super::hex(&vec![b'a'; n]), want, "{n} bytes");
         }
+    }
+
+    /// Data given in pieces of any size, across a block's end or not, has the digest of the whole.
+    #[test]
+    fn pieces_give_the_digest_of_the_whole() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let want = super::digest(&data);
+        for piece in [1, 3, 55, 56, 63, 64, 65, 200, 999, 1000] {
+            let mut s = super::Sha256::new();
+            for c in data.chunks(piece) {
+                s.update(c);
+            }
+            assert_eq!(s.finish(), want, "{piece}");
+        }
+        assert_eq!(super::Sha256::new().finish(), super::digest(b""));
     }
 }

@@ -103,7 +103,7 @@ Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-machine NAME|FILE, \-\-
 .B glyd doctor [\-\-bundle [FILE]] [\-\-no\-logs] [\-\-report [MODEL ...]]
 What this computer has for running models, each check with the line that fixes it.
 .br
-\-\-bundle writes the same as one file to attach to an issue. \-\-report prints a short report to share in public: the computer's lines and the models named, with no folder, token or other model's name; it is sent nowhere.
+\-\-bundle writes the same as one file to attach to an issue. \-\-report prints a short report to share in public: the computer's lines, the models named and the latest crash record (glyd run, serve or service ended by a panic or an engine error: written in the state folder, the last 5 kept, GLYD_NO_CRASH_RECORD=1 turns it off), with no folder, token, prompt or other model's name; it is sent nowhere.
 .br
 Flags: \-\-machine NAME|FILE, \-\-json
 .TP
@@ -439,6 +439,9 @@ The service's port, for glyd ps, stop and run.
 .TP
 .B GLYD_NO_UPDATE_CHECK
 1 stops glyd run and glyd serve from looking for a newer release when they start (update_check = false in the config file does too).
+.TP
+.B GLYD_NO_CRASH_RECORD
+1 stops glyd run, serve and service from writing a record of a crash (a panic, or an engine error nothing can go on after) in the state folder. A record is sent nowhere; glyd doctor \-\-report includes the latest.
 .TP
 .B GLYD_FLAG_NAME
 Every flag of glyd serve and glyd service: GLYD_ and the flag's name in capitals, _ for \- (GLYD_KEEP_ALIVE is \-\-keep\-alive). A flag goes over it, and it goes over the config file.

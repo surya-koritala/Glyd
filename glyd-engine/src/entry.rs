@@ -78,6 +78,8 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
             return err(u.refusal(prog, c));
         }
     }
+    // a panic or an engine error that ends `run`, `serve` or `service` is written down in the state folder, for `glyd doctor --report` (src/crash.rs; off with GLYD_NO_CRASH_RECORD=1)
+    crate::crash::install(&a);
     // a variant (src/variant.rs): `glyd serve NAME` serves its base with its settings, and `glyd rm NAME` takes it out of the store, before a name is looked up
     // among the models
     match (a.pos.first().map(String::as_str), a.pos.get(1)) {
