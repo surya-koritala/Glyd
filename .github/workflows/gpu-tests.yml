@@ -284,7 +284,7 @@ jobs:
           # (a model of the dynamic route with its layers cut into stages, as `run` cuts them over GPUs: both stages on this GPU, each its own thread, every pass's logits the
           # one-GPU run's bits, the long prompt's chunks queued through the stages; then 4 prompts at once through the scheduler on the stages, each sequence's rows its own
           # jobs, each reply the one-GPU reply alone, #614 #197. Held on one GPU; never run on several here)
-          for c in SPLIT_CASES; do "$E" splitcheck "$c" --users 4; done
+          for c in qwen35 qwen35-wide qwen35moe dense granite kimi glm glm-dsa muse alice hunyuan inkling2; do "$E" splitcheck "$c" --users 4; done
           # (two models in one process, R16: each with its scheduler in a runtime context of its own, a round of one between two rounds of the other; every reply the reply alone, each context's figures its own)
           "$E" twomodels gemma4 qwen35
           "$E" twomodels muse kimi

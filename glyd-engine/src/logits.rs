@@ -9437,6 +9437,11 @@ pub fn split_check(a: &crate::args::Args) -> Result<()> {
                 prompts.iter().map(|p| crate::dynamic::split::served(&mut e, p, tokens, None).map(|x| x.0)).collect::<Result<_>>()?
             };
             let mut e = split_open(case, mode, &dir, &o, &cuts, &devices)?;
+            // (stages whose last drafts with a head of the model run one sequence at a time: its rounds are one sequence's)
+            if matches!(&e, crate::dynamic::split::Run::Split(s) if s.drafting()) {
+                println!("{case}: its last stage drafts with a head of the model, so its stages hold one sequence; --users {users} is not checked");
+                return Ok(());
+            }
             let (held, together) = crate::dynamic::split::served_many(&mut e, &prompts, tokens, users)?;
             let same = alone.iter().zip(&together).filter(|(x, y)| x == y).count();
             println!(
