@@ -27,7 +27,8 @@
 # its on-demand price (spot costs less: the ledger errs high) plus 2 cents an hour for its disk and address, and the rest of the account's spend at the
 # hourly rate Cost Explorer last gave for it; Cost Explorer itself (asked every 6 hours: each request costs a cent) gives each past day of the whole
 # account, which it has in full a day or so later: a day of the whole account counts at the higher of the two. (CI's own share is the ledger's: Cost
-# Explorer does not split by tag.) AWS_CI says what the workflows may use:
+# Explorer does not split by tag.) The ledger's `state` is the one truth; AWS_CI, which the workflows read, follows it (at once on a change, and
+# again with every write of the ledger, every 5 minutes):
 #   on        the pools (each pool also needs its variable: LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER; the PC's overflow CI_POOL_RUNNER)
 #   capped    within $20 of AWS_CAP_MONTH (600, the account), $15 of AWS_CAP_CI_MONTH (350, CI) or $3 of AWS_CAP_DAY (25, CI today): new jobs go to
 #             GitHub's runners (the PC's to the PC); jobs already queued for a pool still get a machine until one more hour of it would pass a cap
@@ -46,6 +47,8 @@ MAX_POOL=4
 IDLE_MIN=${IDLE_MIN:-10}
 OVERFLOW_AFTER=${AWS_OVERFLOW_AFTER:-120}
 MARKETS=${AWS_MARKETS:-spot on-demand}  # ("on-demand" alone: no spot machine, which AWS may take back mid-job)
+# (the account's spot quota for these types is 32 vCPU, shared with the project's other machines: CI holds at most AWS_SPOT_MAX spot machines, 3 = 24 vCPU)
+SPOT_MAX=${AWS_SPOT_MAX:-3}
 LEDGER_VAR=${AWS_LEDGER_VAR:-AWS_CI_LEDGER}  # (another name for a test: a made-up ledger beside the real one)
 HARD_MIN=${HARD_MIN:-360}
 DRY=${DRY_RUN:-0}
@@ -221,7 +224,11 @@ launch() { # pool -> instance id on stdout; 1 when no subnet would take it
   rm -f "$work/jit.json" "$work/jit.txt"
   for market in $MARKETS; do
     local opts=()
-    [ "$market" = spot ] && opts=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
+    if [ "$market" = spot ]; then
+      if [ "$(aws ec2 describe-instances --filters Name=tag:Project,Values=glyd-ci Name=tag-key,Values=Pool Name=tag:Market,Values=spot Name=instance-state-name,Values=pending,running \
+          --query 'length(Reservations[].Instances[])' --output text)" -ge "$SPOT_MAX" ]; then say "$pool: CI holds $SPOT_MAX spot machines: on-demand"; continue; fi
+      opts=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
+    fi
     for subnet in $SUBNETS; do
       if id=$(aws ec2 run-instances --image-id "$ami" --instance-type "$type" --subnet-id "$subnet" --security-group-ids "$SG" \
           ${opts[@]+"${opts[@]}"} --instance-initiated-shutdown-behavior terminate \
@@ -366,12 +373,21 @@ tick() {
     if [ "$DRY" = 1 ]; then say "(dry run) would end $iid ($end)"; else aws ec2 terminate-instances --instance-ids "$iid" > /dev/null && say "ended $iid ($end)"; fi
   done < "$work/old"
 
-  jq --arg s "$state" --arg why "$why" --argjson a "$a" --argjson ci "$ci" --argjson d "$cid" '.state = $s | .why = $why | .month = $a | .ci_month = $ci | .ci_day = $d
+  # (fields others read, kept stable: state, why, month and day (the account's), ci_month, ci_day, days, tags, ce, tick)
+  jq --arg s "$state" --arg why "$why" --argjson a "$a" --argjson ci "$ci" --argjson d "$cid" --argjson now "$NOW" '
+    ($now | strftime("%Y-%m-%d")) as $t
+    | .state = $s | .why = $why | .month = $a | .ci_month = $ci | .ci_day = $d
+    | .day = ([(.days[$t] // 0), (.ce.days[$t] // 0)] | max | . * 100 | round / 100)
     | if $s != "fallback" then del(.since) else . end' "$L" > "$L.new" && mv "$L.new" "$L"
+  # (the ledger's state is the one truth; AWS_CI follows it: at once when the state changes, and again with every write of the ledger, so a
+  # hand-set AWS_CI lasts at most 5 minutes; to keep the pools off, unset their variables or AWS_SCALER)
   if [ "$CUR" != "$state" ]; then
     setvar AWS_CI "$state"; say "AWS_CI: ${CUR:-unset} -> $state${why:+ ($why)}"; CUR=$state; WROTE=0
   fi
-  if [ "${FINAL:-1}" = 1 ] || [ $((NOW - WROTE)) -ge 300 ]; then setvar "$LEDGER_VAR" "$(jq -c . "$L")"; WROTE=$NOW; fi
+  if [ "${FINAL:-1}" = 1 ] || [ $((NOW - WROTE)) -ge 300 ]; then
+    setvar "$LEDGER_VAR" "$(jq -c . "$L")"; WROTE=$NOW
+    [ "$LEDGER_VAR" != AWS_CI_LEDGER ] || setvar AWS_CI "$state"
+  fi
   say "spend: $(caps_text "$sp"); AWS_CI=$state; $(cat "$work/active") runs active"
 }
 
@@ -386,7 +402,10 @@ case "${1:-tick}" in
       sleep 60
       NOW=$(date +%s)
     done
-    [ ! -s "$work/ledger.json" ] || setvar "$LEDGER_VAR" "$(jq -c . "$work/ledger.json")" ;;
+    if [ -s "$work/ledger.json" ]; then
+      setvar "$LEDGER_VAR" "$(jq -c . "$work/ledger.json")"
+      [ "$LEDGER_VAR" != AWS_CI_LEDGER ] || setvar AWS_CI "$(jq -r '.state // "on"' "$work/ledger.json")"
+    fi ;;
   launch)
     pool=${2:?pool}
     case " $POOLS " in *" $pool "*) ;; *) say "pool is one of: $POOLS"; exit 2 ;; esac
