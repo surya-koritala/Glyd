@@ -4731,7 +4731,7 @@ pub mod sizing {
                 let cfg = Config::of(c, "config.json", None).map_err(cannot)?;
                 // (penguin at the layout the GPU is fastest in, a lossy level at its own)
                 let (_, _, p) = dense_plan(a, &cfg, row, &name, t, levels::layout_of(level).filter(|l| *l != Layout::Tiered), users)?;
-                shape_checks(&name, &cfg, &p)?;
+                shape_checks(&name, &cfg)?;
                 Ok(Some(p))
             }
             Sizing::OneGpu => {
@@ -6104,14 +6104,19 @@ pub mod sizing {
         let asked = a.has("context") || a.has("ctx");
         let ctx = a.either("context", "ctx", crate::support::default_context(row, model_max)).map_err(|e| Refusal::new(e.msg, "--context 8192"))?;
         crate::support::context_check(name, row, model_max, asked.then_some(ctx))?;
+        // (a mode of the published packs named: the form it is served in, `Form::of_mode`, which the loader takes too: src/dynamic/qwen4x.rs `stage`)
+        let form = mode_asked(a).map(|m| crate::dynamic::qwen4x::Form::of_mode(m, pack));
         let ask = CodesAsk {
             ctx,
             users: users_asked(a)?,
             served: served(a),
             chunk: DYN_CHUNK,
-            layout: Layout::Tiered,
-            hi: None,
-            sides: crate::qwen4x::PackMode::of(pack, false).side(pack).into_iter().collect(),
+            layout: form.as_ref().map_or(Layout::Tiered, |f| f.layout),
+            hi: form.as_ref().and_then(|f| f.hi),
+            sides: match form {
+                Some(f) => f.sides,
+                None => crate::qwen4x::PackMode::of(pack, false).side(pack).into_iter().collect(),
+            },
             cut: false,
             split: None,
             places: None,
@@ -6419,11 +6424,15 @@ pub mod sizing {
         if let Some(d) = local_dir(model) {
             return codes_beside(&d);
         }
+        let mode = given.unwrap_or("precise");
+        // (the published download where the Hub's cache holds it: the pack `run` loads)
+        if let Some((_, pack)) = crate::qwen4x::PackMode::by_name(mode).and_then(|m| published_pack(model, m)) {
+            return Some(pack);
+        }
         if crate::hub::offline() || model.matches('/').count() != 1 {
             return None;
         }
         let repo = format!("glyd/{}-hummingbird", short_name(model));
-        let mode = given.unwrap_or("precise");
         let hub = crate::hub::Hub::from_env();
         for folder in [format!("{mode}-v2"), mode.to_string()] {
             let at = store::cache_root().join("codes").join(&repo).join(&folder);
@@ -6455,7 +6464,7 @@ pub mod sizing {
             format!(
                 "{name} ({family}) at the hummingbird level runs from a codes pack of its experts beside its weights (DIR/pack) or named by --pack, and {model} has none here"
             ),
-            "Name its pack (the release's: ibis/tools/download.sh): run DIR:hummingbird --pack PACK, or put it in DIR/pack, or serve it with qwenserve CKPT PACK",
+            "Run it by its name, which downloads its published packs (glyd run qwen3.8-flash-next), or name a pack: run DIR:hummingbird --pack PACK, or put it in DIR/pack",
         )
     }
 
@@ -6474,11 +6483,44 @@ pub mod sizing {
     /// release's download keeps its packs beside `model/` (ibis/tools/download.sh: `DIR/model`, `DIR/precise-v2`).
     static PACK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-    /// `--pack DIR` of `a` as this process's codes pack (`codes_of`), where it names one.
+    /// The mode of the model's published packs `--pack` names (`--pack precise | best | fast`: a word, where it is no pack's directory here), which a short
+    /// name's tag is too (`qwen3.8-flash-next:fast`: src/models.rs).
+    pub fn mode_asked(a: &Args) -> Option<crate::qwen4x::PackMode> {
+        let word = a.flag("pack").filter(|p| !p.is_empty() && codes_at(Path::new(p)).is_none())?;
+        crate::qwen4x::PackMode::by_name(word)
+    }
+
+    /// The mode this process serves its codes pack as (`mode_asked` of its command line: `name_pack`).
+    static MODE: std::sync::OnceLock<crate::qwen4x::PackMode> = std::sync::OnceLock::new();
+
+    /// `MODE`, where the command line named one.
+    pub fn mode_named() -> Option<crate::qwen4x::PackMode> {
+        MODE.get().copied()
+    }
+
+    /// `--pack DIR` of `a` as this process's codes pack (`codes_of`), where it names one; `--pack MODE` as the mode it serves its pack as (`mode_named`),
+    /// the pack the published one of that mode (`published_pack`, which `run` downloads: src/cli.rs).
     pub fn name_pack(a: &Args) {
-        if let Some(p) = a.flag("pack").filter(|p| !p.is_empty()) {
+        if let Some(m) = mode_asked(a) {
+            let _ = MODE.set(m);
+        } else if let Some(p) = a.flag("pack").filter(|p| !p.is_empty()) {
             let _ = PACK.set(PathBuf::from(p));
         }
+    }
+
+    /// `pack` as this process's codes pack (`codes_of`): the published one `run` found or downloaded for the mode named.
+    pub fn set_pack(pack: &Path) {
+        let _ = PACK.set(pack.to_path_buf());
+    }
+
+    /// The published download of the model `model` at the hummingbird level where the Hub's cache holds it (`glyd/NAME-hummingbird`: `model/`, the weights
+    /// outside the experts with the tokenizer and the configs, and a folder of experts a mode): its `model/` directory and the pack of `mode`, the newest of
+    /// the mode's folders that is there whole enough to open (its `meta.json`).
+    pub fn published_pack(model: &str, mode: crate::qwen4x::PackMode) -> Option<(PathBuf, PathBuf)> {
+        let snap = Source::find(&crate::levels::packed_repo(model, "hummingbird")).ok()?.dir;
+        let dir = snap.join("model");
+        let pack = mode.folders().iter().find_map(|f| codes_at(&snap.join(f)))?;
+        dir.join("config.json").exists().then_some((dir, pack))
     }
 
     /// The codes pack the experts of the model in `dir` are read from at the hummingbird level: the one `--pack` named (`name_pack`), else the one beside its
@@ -7211,7 +7253,7 @@ mod tests {
     #[test]
     fn the_planner_and_the_command_line_name_no_family() {
         // (a line that stays, by a part of it, and why)
-        let allowed: [(&str, &str, &str); 6] = [
+        let allowed: [(&str, &str, &str); 19] = [
             ("plan.rs", "use crate::qwen35::Pack35;", "the save's pack: every description's matrices (`pack::described`), the type named where it began"),
             ("plan.rs", "kept: Vec<crate::qwen35::Tensor35>,", "the save's kept tensor: every description's, as above"),
             ("plan.rs", "kind: Kind::Qwen3,", "`dense_fit`, the one sizer of the rows sized `Sizing::Dense`: its plans' engine is the plain dense kind's"),
@@ -7222,6 +7264,71 @@ mod tests {
             ),
             ("plan.rs", "pub mode: crate::qwen4x::PackMode,", "as above"),
             ("plan.rs", "sides: crate::qwen4x::PackMode::of(pack, false).side(pack)", "as above: the sidecars the pack's mode names"),
+            (
+                "plan.rs",
+                "let form = mode_asked(a).map(|m| crate::dynamic::qwen4x::Form::of_mode(m, pack));",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "None => crate::qwen4x::PackMode::of(pack, false).side(pack).into_iter().collect(),",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "if let Some((_, pack)) = crate::qwen4x::PackMode::by_name(mode).and_then(|m| published_pack(model, m)) {",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "pub fn mode_asked(a: &Args) -> Option<crate::qwen4x::PackMode> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "crate::qwen4x::PackMode::by_name(word)",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "static MODE: std::sync::OnceLock<crate::qwen4x::PackMode> = std::sync::OnceLock::new();",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "pub fn mode_named() -> Option<crate::qwen4x::PackMode> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "pub fn published_pack(model: &str, mode: crate::qwen4x::PackMode) -> Option<(PathBuf, PathBuf)> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "let mode = crate::plan::sizing::mode_named().map(crate::qwen4x::PackMode::name);",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "pub(crate) fn fetch_published(model: &str, mode: crate::qwen4x::PackMode, ui: &RefCell<Ui>) -> Done<()> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "let mode = crate::plan::sizing::mode_named().unwrap_or(crate::qwen4x::PackMode::Precise);",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "let form = crate::dynamic::qwen4x::Form::of_mode(mode, &pack);",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "if let Ok((gb, per_layer)) = crate::dynamic::qwen4x::monitor_places(&sp, &c, &pack, &form) {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
         ];
         let families = ["gemma", "nemotron", "qwen", "glm", "kimi", "deepseek", "muse"];
         let named = |code: &str| -> bool {
@@ -12246,10 +12353,9 @@ mod tests {
             (r.what.as_str(), r.fix.as_str()),
             ("dense-36l takes at most 40960 tokens of context here, and 100000 were asked for", "Ask for less: --context 40960")
         );
-        assert!(
-            crate::support::context_check("m", row, 262_144, Some(100_000)).unwrap_err().what.contains("at most 40960"),
-            "the tables' reach, not the window"
-        );
+        // (no limit but the model's own: a longer window takes a longer context, #181)
+        assert!(crate::support::context_check("m", row, 262_144, Some(100_000)).is_ok() && row.max_ctx.is_none());
+        assert!(crate::support::context_check("m", row, 262_144, Some(300_000)).unwrap_err().what.contains("at most 262144"), "the window");
         assert!(crate::support::context_check("m", row, 8192, None).is_ok() && crate::support::context_check("m", row, 8192, Some(8192)).is_ok());
         assert_eq!(crate::support::default_context(row, 40960), sizing::CTX_WANT);
         assert_eq!(crate::support::default_context(crate::support::row(crate::support::Family::Gemma4), 262_144), LOSSY_CTX);

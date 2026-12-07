@@ -81,6 +81,19 @@ pub enum Get {
     /// The rope scaling the file's `rope.scaling.*` keys say, as the keys of `rope_parameters` (merged into the object at the path): linear and YaRN;
     /// another kind is refused by name.
     Scaling,
+    /// A name for a number where the file gives it (the experts' gating function, which llama.cpp writes as a number); a number with no name here is
+    /// refused.
+    Named(&'static str, &'static [(u64, &'static str)]),
+    /// Per layer, 0 before the count (the leading dense layers), 1 from it.
+    From(&'static str),
+    /// A list of booleans, one a layer, as 1 and 0.
+    Ones(&'static str),
+    /// Per layer, the value every release of the family has (JSON text).
+    Each(&'static str),
+    /// The one value a stored tensor the converter makes is filled with (a scale it writes as a norm's weight): needs the tensor's values.
+    Fill(&'static str),
+    /// Per layer, the number `b` where the list of booleans `a` is true, else 0 (the rotary's base at the layers that turn positions).
+    Bases(&'static str, &'static str),
 }
 
 /// What the converter did to a stored tensor's rows or values, undone.
@@ -285,6 +298,9 @@ const EXPERTS: Names = &[
     ("blk.{L}.ffn_up_exps.weight", "model.layers.{L}.mlp.experts.{E}.up_proj.weight", &[Op::Experts]),
     ("blk.{L}.ffn_down_exps.weight", "model.layers.{L}.mlp.experts.{E}.down_proj.weight", &[Op::Experts]),
 ];
+
+/// The experts' gating functions by llama.cpp's numbers of them.
+const GATING: &[(u64, &str)] = &[(1, "softmax"), (2, "sigmoid")];
 
 /// The families whose GGUF form the engine reads.
 pub const ROWS: &[Row] = &[
@@ -901,6 +917,198 @@ pub const ROWS: &[Row] = &[
         ]],
         refuse: &[],
     },
+    // Cohere's mixture of experts (`cohere2moe`: North Mini Code): a parallel block, sliding and full layers, a dense prefix of its own width, then the
+    // experts (stacked) with the shared ones where the file has them. The converter writes the prefix's width as the feed-forward's and the experts' as
+    // the experts'; it refuses shared experts that are not averaged, and llama.cpp turns the positions of every layer of the dense prefix (the class's
+    // prefix pattern of 1). Its draft layers, which the converter counts with the layers, are left.
+    Row {
+        archs: &["cohere2moe"],
+        when: None,
+        family: "Cohere",
+        architecture: "Cohere2MoeForCausalLM",
+        model_type: "cohere2_moe",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_hidden_layers", Get::Less("block_count", "nextn_predict_layers")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("rms_norm_eps", Get::Fo("attention.layer_norm_rms_epsilon")),
+            ("layer_norm_eps", Get::Fo("attention.layer_norm_epsilon")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("head_dim", Get::U("attention.key_length")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("rope_theta", Get::F("rope.freq_base")),
+            ("logit_scale", Get::F("logit_scale")),
+            ("sliding_window", Get::U("attention.sliding_window")),
+            ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+            ("prefix_dense_sliding_window_pattern", Get::Lit("1")),
+            ("first_k_dense_replace", Get::U("leading_dense_block_count")),
+            ("prefix_dense_intermediate_size", Get::U("feed_forward_length")),
+            ("intermediate_size", Get::U("expert_feed_forward_length")),
+            ("num_experts", Get::U("expert_count")),
+            ("num_experts_per_tok", Get::U("expert_used_count")),
+            ("expert_selection_fn", Get::Named("expert_gating_func", GATING)),
+            ("norm_topk_prob", Get::Bo("expert_weights_norm")),
+            ("num_shared_experts", Get::Uo("expert_shared_count")),
+            ("shared_expert_combination_strategy", Get::Lit("\"average\"")),
+            ("hidden_act", Get::Lit("\"silu\"")),
+            ("attention_bias", Get::Lit("false")),
+            ("use_parallel_block", Get::Lit("true")),
+            ("use_gated_activation", Get::Lit("true")),
+            ("use_qk_norm", Get::Lit("false")),
+        ]],
+        splits: &[("blk.{L}.ffn_gate_up_exps.weight", &[("blk.{L}.ffn_gate_exps.weight", &["intermediate_size"]), ("blk.{L}.ffn_up_exps.weight", &[])])],
+        tensors: &[
+            LLAMA_LAYER,
+            &[
+                ("output_norm.weight", "model.norm.weight", &[]),
+                ("blk.{L}.attn_norm.weight", "model.layers.{L}.input_layernorm.weight", &[]),
+                ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[]),
+                ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[]),
+                ("blk.{L}.ffn_gate_inp.weight", "model.layers.{L}.mlp.gate.weight", &[]),
+                ("blk.{L}.ffn_gate_shexp.weight", "model.layers.{L}.mlp.shared_experts.gate_proj.weight", &[]),
+                ("blk.{L}.ffn_up_shexp.weight", "model.layers.{L}.mlp.shared_experts.up_proj.weight", &[]),
+                ("blk.{L}.ffn_down_shexp.weight", "model.layers.{L}.mlp.shared_experts.down_proj.weight", &[]),
+            ],
+            EXPERTS,
+        ],
+        refuse: &[],
+    },
+    // MiniMax M3 (`minimax-m3`): the text model of the release's wrapper, its norms stored as 1 + w, per-head norms of the queries and keys, its leading
+    // dense layers and its experts (stacked, with a choice bias and a shared expert), and the indexer of its sparse layers, which chooses blocks and adds
+    // no values of its own. The file does not say the activation's gain and limit (llama.cpp computes with the releases' 1.702 and 7).
+    Row {
+        archs: &["minimax-m3"],
+        when: None,
+        family: "MiniMax",
+        architecture: "MiniMaxM3SparseForConditionalGeneration",
+        model_type: "minimax_m3_vl",
+        keys: &[&[
+            ("tie_word_embeddings", Get::Tied),
+            ("text_config.hidden_size", Get::U("embedding_length")),
+            ("text_config.num_hidden_layers", Get::U("block_count")),
+            ("text_config.vocab_size", Get::Vocab),
+            ("text_config.rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("text_config.use_gemma_norm", Get::Lit("true")),
+            ("text_config.num_attention_heads", Get::U("attention.head_count")),
+            ("text_config.num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("text_config.head_dim", Get::U("attention.key_length")),
+            ("text_config.use_qk_norm", Get::Lit("true")),
+            ("text_config.qk_norm_type", Get::Lit("\"per_head\"")),
+            ("text_config.attention_output_gate", Get::Lit("false")),
+            ("text_config.rope_theta", Get::F("rope.freq_base")),
+            ("text_config.rotary_dim", Get::U("rope.dimension_count")),
+            ("text_config.max_position_embeddings", Get::U("context_length")),
+            ("text_config.hidden_act", Get::Lit("\"swigluoai\"")),
+            ("text_config.swiglu_alpha", Get::Lit("1.702")),
+            ("text_config.swiglu_limit", Get::Lit("7.0")),
+            ("text_config.dense_intermediate_size", Get::U("feed_forward_length")),
+            ("text_config.intermediate_size", Get::U("expert_feed_forward_length")),
+            ("text_config.num_local_experts", Get::U("expert_count")),
+            ("text_config.num_experts_per_tok", Get::U("expert_used_count")),
+            ("text_config.n_shared_experts", Get::U("expert_shared_count")),
+            ("text_config.scoring_func", Get::Named("expert_gating_func", GATING)),
+            ("text_config.routed_scaling_factor", Get::F("expert_weights_scale")),
+            ("text_config.use_routing_bias", Get::Has("exp_probs_b.bias")),
+            ("text_config.moe_layer_freq", Get::From("leading_dense_block_count")),
+            ("text_config.sparse_attention_config.use_sparse_attention", Get::Lit("true")),
+            ("text_config.sparse_attention_config.sparse_num_index_heads", Get::U("attention.indexer.head_count")),
+            ("text_config.sparse_attention_config.sparse_index_dim", Get::U("attention.indexer.key_length")),
+            ("text_config.sparse_attention_config.sparse_topk_blocks", Get::U("attention.indexer.top_k")),
+            ("text_config.sparse_attention_config.sparse_block_size", Get::U("attention.indexer.block_size")),
+            ("text_config.sparse_attention_config.sparse_local_block", Get::U("attention.indexer.local_blocks")),
+            ("text_config.sparse_attention_config.sparse_attention_freq", Get::Ones("attention.indexer.types")),
+            ("text_config.sparse_attention_config.sparse_disable_index_value", Get::Each("1")),
+        ]],
+        splits: &[("blk.{L}.ffn_gate_up_exps.weight", &[("blk.{L}.ffn_gate_exps.weight", &["intermediate_size"]), ("blk.{L}.ffn_up_exps.weight", &[])])],
+        tensors: &[&[
+            ("token_embd.weight", "language_model.model.embed_tokens.weight", &[]),
+            ("output.weight", "language_model.lm_head.weight", &[]),
+            ("output_norm.weight", "language_model.model.norm.weight", &[Op::LessOne]),
+            ("blk.{L}.attn_norm.weight", "language_model.model.layers.{L}.input_layernorm.weight", &[Op::LessOne]),
+            ("blk.{L}.ffn_norm.weight", "language_model.model.layers.{L}.post_attention_layernorm.weight", &[Op::LessOne]),
+            ("blk.{L}.attn_q.weight", "language_model.model.layers.{L}.self_attn.q_proj.weight", &[]),
+            ("blk.{L}.attn_k.weight", "language_model.model.layers.{L}.self_attn.k_proj.weight", &[]),
+            ("blk.{L}.attn_v.weight", "language_model.model.layers.{L}.self_attn.v_proj.weight", &[]),
+            ("blk.{L}.attn_output.weight", "language_model.model.layers.{L}.self_attn.o_proj.weight", &[]),
+            ("blk.{L}.attn_q_norm.weight", "language_model.model.layers.{L}.self_attn.q_norm.weight", &[Op::LessOne]),
+            ("blk.{L}.attn_k_norm.weight", "language_model.model.layers.{L}.self_attn.k_norm.weight", &[Op::LessOne]),
+            ("blk.{L}.indexer.q_proj.weight", "language_model.model.layers.{L}.self_attn.index_q_proj.weight", &[]),
+            ("blk.{L}.indexer.k_proj.weight", "language_model.model.layers.{L}.self_attn.index_k_proj.weight", &[]),
+            ("blk.{L}.indexer.q_norm.weight", "language_model.model.layers.{L}.self_attn.index_q_norm.weight", &[Op::LessOne]),
+            ("blk.{L}.indexer.k_norm.weight", "language_model.model.layers.{L}.self_attn.index_k_norm.weight", &[Op::LessOne]),
+            ("blk.{L}.ffn_gate.weight", "language_model.model.layers.{L}.mlp.gate_proj.weight", &[]),
+            ("blk.{L}.ffn_up.weight", "language_model.model.layers.{L}.mlp.up_proj.weight", &[]),
+            ("blk.{L}.ffn_down.weight", "language_model.model.layers.{L}.mlp.down_proj.weight", &[]),
+            ("blk.{L}.ffn_gate_inp.weight", "language_model.model.layers.{L}.block_sparse_moe.gate.weight", &[]),
+            ("blk.{L}.exp_probs_b.bias", "language_model.model.layers.{L}.block_sparse_moe.e_score_correction_bias", &[]),
+            ("blk.{L}.ffn_gate_exps.weight", "language_model.model.layers.{L}.block_sparse_moe.experts.{E}.w1.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_up_exps.weight", "language_model.model.layers.{L}.block_sparse_moe.experts.{E}.w3.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_down_exps.weight", "language_model.model.layers.{L}.block_sparse_moe.experts.{E}.w2.weight", &[Op::Experts]),
+            ("blk.{L}.ffn_gate_shexp.weight", "language_model.model.layers.{L}.block_sparse_moe.shared_experts.gate_proj.weight", &[]),
+            ("blk.{L}.ffn_up_shexp.weight", "language_model.model.layers.{L}.block_sparse_moe.shared_experts.up_proj.weight", &[]),
+            ("blk.{L}.ffn_down_shexp.weight", "language_model.model.layers.{L}.block_sparse_moe.shared_experts.down_proj.weight", &[]),
+        ]],
+        refuse: &[],
+    },
+    // Muse Glimmer (`muse-glimmer`): the text model of the release's wrapper. A norm before and after each part, the four stored as 1 + w; sliding layers,
+    // which turn positions, and full ones, which have none (llama.cpp turns the sliding layers and no others, by the one base the file gives); the
+    // queries' and keys' rows turned as Llama's; the attention's output gate. The converter writes the scale of the normed queries and keys as a weight
+    // of the queries' norm, one value throughout, which is read back from the first layer's (the tensor's values must be at hand: a plan of a file not
+    // downloaded says so). The file does not say the epsilon of the norms after each part (llama.cpp computes with the release's 1e-8).
+    Row {
+        archs: &["muse-glimmer"],
+        when: None,
+        family: "Muse Glimmer",
+        architecture: "MuseGlimmerForConditionalGeneration",
+        model_type: "muse_glimmer",
+        keys: &[&[
+            ("text_config.model_type", Get::Lit("\"muse_glimmer_text\"")),
+            ("text_config.hidden_size", Get::U("embedding_length")),
+            ("text_config.num_hidden_layers", Get::U("block_count")),
+            ("text_config.vocab_size", Get::Vocab),
+            ("text_config.tie_word_embeddings", Get::Tied),
+            ("text_config.rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("text_config.post_norm_eps", Get::Lit("1e-08")),
+            ("text_config.num_attention_heads", Get::U("attention.head_count")),
+            ("text_config.num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("text_config.head_dim", Get::U("attention.key_length")),
+            ("text_config.intermediate_size", Get::U("feed_forward_length")),
+            ("text_config.max_position_embeddings", Get::U("context_length")),
+            ("text_config.attention_bias", Get::Lit("false")),
+            ("text_config.hidden_activation", Get::Lit("\"silu\"")),
+            ("text_config.sliding_window", Get::U("attention.sliding_window")),
+            ("text_config.layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+            ("text_config.rope_parameters.rope_type", Get::Lit("\"default\"")),
+            ("text_config.rope_parameters.rope_theta", Get::F("rope.freq_base")),
+            ("text_config.layer_rope_theta", Get::Bases("attention.sliding_window_pattern", "rope.freq_base")),
+            ("text_config.qk_scale_factor", Get::Fill("blk.0.attn_q_norm.weight")),
+            ("text_config.output_multiplier", Get::F("logit_scale")),
+            ("text_config.final_logit_softcapping", Get::F("final_logit_softcapping")),
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("token_embd.weight", "model.language_model.embed_tokens.weight", &[]),
+            ("output.weight", "lm_head.weight", &[]),
+            ("output_norm.weight", "model.language_model.norm.weight", &[]),
+            ("blk.{L}.attn_norm.weight", "model.language_model.layers.{L}.input_layernorm.weight", &[Op::LessOne]),
+            ("blk.{L}.post_attention_norm.weight", "model.language_model.layers.{L}.post_attention_layernorm.weight", &[Op::LessOne]),
+            ("blk.{L}.ffn_norm.weight", "model.language_model.layers.{L}.pre_feedforward_layernorm.weight", &[Op::LessOne]),
+            ("blk.{L}.post_ffw_norm.weight", "model.language_model.layers.{L}.post_feedforward_layernorm.weight", &[Op::LessOne]),
+            ("blk.{L}.attn_q.weight", "model.language_model.layers.{L}.self_attn.q_proj.weight", &[Op::Rope("num_attention_heads")]),
+            ("blk.{L}.attn_k.weight", "model.language_model.layers.{L}.self_attn.k_proj.weight", &[Op::Rope("num_key_value_heads")]),
+            ("blk.{L}.attn_v.weight", "model.language_model.layers.{L}.self_attn.v_proj.weight", &[]),
+            ("blk.{L}.attn_output.weight", "model.language_model.layers.{L}.self_attn.o_proj.weight", &[]),
+            ("blk.{L}.attn_gate.weight", "model.language_model.layers.{L}.self_attn.gate_proj.weight", &[]),
+            ("blk.{L}.attn_q_norm.weight", "", &[]),
+            ("blk.{L}.attn_k_norm.weight", "", &[]),
+            ("blk.{L}.ffn_gate.weight", "model.language_model.layers.{L}.mlp.gate_proj.weight", &[]),
+            ("blk.{L}.ffn_up.weight", "model.language_model.layers.{L}.mlp.up_proj.weight", &[]),
+            ("blk.{L}.ffn_down.weight", "model.language_model.layers.{L}.mlp.down_proj.weight", &[]),
+        ]],
+        refuse: &[],
+    },
 ];
 
 /// The families of the engine whose GGUF form the engine does not read, by the architecture names llama.cpp writes: the family and why.
@@ -922,18 +1130,33 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
         "Mistral Large",
         "the converter reads Mistral's own checkpoint layout, not the release's Hugging Face one, and stores the rotary's lerope alpha as exp(-alpha)",
     ),
-    // (families whose GGUF form the converter defines and the table does not map yet)
-    (&["qwen4exp"], "Qwen3.8 Flash-Next", "its hyper-connections, per-layer embedding and indexer are not mapped from GGUF yet"),
-    (&["glm5-next"], "GLM-5.3-Flash", "its delta attention, latent attention and hyper-connections are not mapped from GGUF yet"),
-    (&["glm-dsa"], "GLM-5.3", "its latent attention (kv_b stored as k_b and v_b) and indexer are not mapped from GGUF yet"),
-    (&["nemotron_h", "nemotron_h_moe"], "Nemotron 3", "its Mamba-2 layers are not mapped from GGUF yet"),
-    (&["bailingmoe3"], "Ling", "its delta attention and latent attention are not mapped from GGUF yet"),
+    // (families whose GGUF form the converter defines and the table does not make a release of: a row turns one stored tensor into one or more of the
+    // release's, and these need the other way)
     (
-        &["muse-glimmer"],
-        "Muse Glimmer",
-        "its GGUF form is not mapped yet: the converter writes neither its post-norm epsilon nor which of its layers have no rotary (layer_rope_theta)",
+        &["qwen4exp"],
+        "Qwen3.8 Flash-Next",
+        "the converter joins the shards of the n-gram embedding into one table with its scale multiplied in, and moves the hash constants, which are \
+         tensors of the release, into the metadata",
     ),
-    (&["cohere2moe"], "Cohere", "its GGUF form is not mapped yet"),
+    (
+        &["glm5-next"],
+        "GLM-5.3-Flash",
+        "the converter stores the latent attention's kv_b product as two tensors (k_b, turned, and v_b), and the engine does not join two stored tensors \
+         into one of the release yet",
+    ),
+    (
+        &["glm-dsa"],
+        "GLM-5.3",
+        "the converter stores the latent attention's kv_b product as two tensors (k_b, turned, and v_b), and the engine does not join two stored tensors \
+         into one of the release yet",
+    ),
+    (&["nemotron_h", "nemotron_h_moe"], "Nemotron 3", "its Mamba-2 layers are not mapped from GGUF yet"),
+    (
+        &["bailingmoe3"],
+        "Ling",
+        "the converter stores the latent attention's kv_b product as two tensors (k_b, turned, and v_b), and the engine does not join two stored tensors \
+         into one of the release yet",
+    ),
     (
         &["dots3note"],
         "dots",
@@ -945,7 +1168,6 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
         "MiMo",
         "the converter writes neither the routed experts' scaling factor nor whether their weights are renormalized, which its description reads",
     ),
-    (&["minimax-m3"], "MiniMax", "its GGUF form is not mapped yet"),
 ];
 
 /// The row of the file `g`: its architecture's, the first whose stored name it has where a row asks one; else the refusal (`row`).
@@ -972,7 +1194,14 @@ pub fn row(arch: &str) -> Done<&'static Row> {
 
 /// The stored tensors whose values a row's config is read from (`Get::Rotated`'s tables): what a recorded header keeps of the data.
 pub fn values_read(row: &Row) -> Vec<&'static str> {
-    row.keys.iter().flat_map(|g| g.iter()).filter_map(|(_, get)| if let Get::Rotated(t, _) = get { Some(*t) } else { None }).collect()
+    row.keys
+        .iter()
+        .flat_map(|g| g.iter())
+        .filter_map(|(_, get)| match get {
+            Get::Rotated(t, _) | Get::Fill(t) => Some(*t),
+            _ => None,
+        })
+        .collect()
 }
 
 // ---- the config ----------------------------------------------------------------------------------------------------------------------------------
@@ -1025,7 +1254,13 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
     cfg.insert("model_type".into(), Value::from(row.model_type));
     cfg.insert("torch_dtype".into(), Value::from("bfloat16"));
     for (path, get) in row.keys.iter().flat_map(|g| g.iter()) {
-        let layers = cfg.get("num_hidden_layers").and_then(Value::as_u64);
+        let layers = cfg.get("num_hidden_layers").or_else(|| cfg.get("text_config")?.get("num_hidden_layers")).and_then(Value::as_u64);
+        // (no more layers than the file has tensors: a list is not made as long as a number the file gives)
+        let listed = || match layers {
+            Some(n) if n <= g.tensors.len() as u64 => Ok(n),
+            Some(n) => Err(Refusal::new(format!("{path}: {n} layers, more than the file's tensors"), "")),
+            None => Err(Refusal::new(format!("{path}: no layers"), "")),
+        };
         let v: Option<Value> = match *get {
             Get::U(k) => Some(Value::from(need(k)?)),
             Get::Uo(k) => u(k)?.map(Value::from),
@@ -1174,6 +1409,45 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     ))
                 }
                 _ => None,
+            },
+            Get::Fill(t) => match g.tensor(t) {
+                None => return Err(Refusal::new(format!("{path}: the GGUF has no {t}, which holds it"), "")),
+                Some(made) => {
+                    let values = data(made)
+                        .ok_or_else(|| Refusal::new(format!("{t}: its values are not at hand ({path} is read from them)"), "Download the GGUF file"))?;
+                    match values.first() {
+                        Some(x) if values.iter().all(|y| y == x) => Some(number(f64::from(*x))?),
+                        _ => return Err(Refusal::new(format!("{t}: not one value throughout, where the converter writes {path} so"), "")),
+                    }
+                }
+            },
+            Get::Bases(a, b) => match key(a).and_then(bools) {
+                None => None,
+                Some(mut pattern) => {
+                    if let Some(n) = layers {
+                        pattern.truncate(n as usize);
+                    }
+                    let base = number(key(b).and_then(M::as_f64).ok_or_else(|| no(arch, b))?)?;
+                    Some(Value::Array(pattern.iter().map(|&turns| if turns { base.clone() } else { Value::from(0) }).collect()))
+                }
+            },
+            Get::From(k) => {
+                let (n, lead) = (listed()?, u(k)?.unwrap_or(0));
+                Some(Value::Array((0..n).map(|l| Value::from(u64::from(l >= lead))).collect()))
+            }
+            Get::Ones(k) => key(k).and_then(bools).map(|b| {
+                let n = layers.map_or(b.len(), |n| (n as usize).min(b.len()));
+                Value::Array(b[..n].iter().map(|x| Value::from(u64::from(*x))).collect())
+            }),
+            Get::Each(text) => {
+                let x: Value = serde_json::from_str(text).map_err(|e| Refusal::new(format!("{path}: {e}"), ""))?;
+                Some(Value::Array(vec![x; listed()? as usize]))
+            }
+            Get::Named(k, names) => match u(k)? {
+                None => None,
+                Some(n) => Some(Value::from(
+                    names.iter().find(|(x, _)| *x == n).ok_or_else(|| Refusal::unsupported(format!("{arch}.{k} {n}: not a value the engine reads"), ""))?.1,
+                )),
             },
             Get::Scaling => {
                 let ty = key("rope.scaling.type").and_then(M::as_str);
@@ -1353,8 +1627,12 @@ fn matches(pattern: &str, name: &str) -> Option<Option<u64>> {
     }
 }
 
-fn cfg_u(cfg: &Value, k: &str) -> Done<u64> {
-    cfg.get(k).and_then(Value::as_u64).ok_or_else(|| Refusal::new(format!("the config made of the GGUF has no {k}"), ""))
+/// A count of the config made of the file: its own, or its text model's (a family whose release nests one).
+pub fn cfg_u(cfg: &Value, k: &str) -> Done<u64> {
+    cfg.get(k)
+        .or_else(|| cfg.get("text_config")?.get(k))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Refusal::new(format!("the config made of the GGUF has no {k}"), ""))
 }
 
 /// Rows as a part's: a product of config keys and numbers, sums of products by `+`.
@@ -1612,6 +1890,14 @@ mod tests {
             b.extend((data.len() as u64).to_le_bytes());
             match *ty {
                 F32 => data.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+                // (blocks of a half-float scale, here 1/256, and 32 signed bytes)
+                crate::gguf_quant::Q8_0 => {
+                    assert!(v.len() % 32 == 0, "{name}: {} values are not blocks of 32", v.len());
+                    for block in v.chunks(32) {
+                        data.extend(0x1c00u16.to_le_bytes());
+                        data.extend(block.iter().map(|x| q8(*x) as u8));
+                    }
+                }
                 _ => data.extend(v.iter().flat_map(|x| bf16(*x).to_le_bytes())),
             }
         }
@@ -1620,6 +1906,11 @@ mod tests {
         }
         b.extend(data);
         b
+    }
+
+    /// A value as a Q8_0 block of scale 1/256 holds it.
+    fn q8(x: f32) -> i8 {
+        (x * 256.0).round().clamp(-128.0, 127.0) as i8
     }
 
     /// An f32 rounded to bf16, to nearest, ties to even (the converter's rounding).
@@ -1686,13 +1977,17 @@ mod tests {
     }
 
     fn cu(cfg: &Value, k: &str) -> usize {
-        cfg[k].as_u64().unwrap_or_else(|| panic!("no {k}")) as usize
+        cfg_u(cfg, k).unwrap_or_else(|_| panic!("no {k}")) as usize
     }
 
     /// The type the converter stores a tensor in at `--outtype bf16`: f32 for a vector, a norm, a name not ending in `.weight`, a router and a convolution.
     fn stored_type(name: &str, shape: &[u64]) -> u32 {
-        let wide =
-            shape.len() <= 1 || name.ends_with("_norm.weight") || !name.ends_with(".weight") || name.contains("ffn_gate_inp") || name.contains("ssm_conv1d");
+        let wide = shape.len() <= 1
+            || name.ends_with("_norm.weight")
+            || !name.ends_with(".weight")
+            || name.contains("ffn_gate_inp")
+            || name.contains("ssm_conv1d")
+            || name.contains(".indexer.");
         if wide {
             F32
         } else {
@@ -1739,6 +2034,37 @@ mod tests {
                     (Get::Bo(k), 0) => {
                         if let Some(x) = v.and_then(Value::as_bool) {
                             m.insert(k.into(), Meta::Bool(x));
+                        }
+                    }
+                    (Get::Bases(a, b), 1) => {
+                        if let Some(list) = v.and_then(Value::as_array) {
+                            let base = match m.get(b) {
+                                Some(Meta::F32(x)) => *x as f64,
+                                _ => panic!("{path}: no {b}"),
+                            };
+                            for (l, turns) in kinds(&m, a).iter().enumerate() {
+                                assert_eq!(list[l].as_f64().map(|x| x as f32 as f64), Some(if *turns { base } else { 0.0 }), "{path}: layer {l}");
+                            }
+                        }
+                    }
+                    (Get::From(k), 0) => {
+                        let a: Vec<bool> = v.and_then(Value::as_array).unwrap().iter().map(|x| x.as_u64() != Some(0)).collect();
+                        let lead = a.iter().position(|x| *x).unwrap_or(a.len());
+                        assert!(a[lead..].iter().all(|x| *x), "{path}: a dense layer after one with experts");
+                        m.insert(k.into(), Meta::U32(lead as u32));
+                    }
+                    (Get::Ones(k), 0) => {
+                        if let Some(a) = v.and_then(Value::as_array) {
+                            m.insert(k.into(), Meta::Bools(a.iter().map(|x| x.as_u64() != Some(0)).collect()));
+                        }
+                    }
+                    (Get::Each(text), 0) => {
+                        let want: Value = serde_json::from_str(text).unwrap();
+                        assert!(v.and_then(Value::as_array).is_none_or(|a| a.iter().all(|x| *x == want)), "{path}: not {want} at every layer");
+                    }
+                    (Get::Named(k, names), 0) => {
+                        if let Some(x) = v.and_then(Value::as_str) {
+                            m.insert(k.into(), Meta::U32(names.iter().find(|(_, n)| *n == x).unwrap_or_else(|| panic!("{path}: {x}")).0 as u32));
                         }
                     }
                     (Get::FirstF(k), 0) => {
@@ -1939,6 +2265,17 @@ mod tests {
                 out.insert(t.to_string(), (vec![head as u64 / 2], (0..head / 2).map(|i| if i < rot { 1.0 } else { 1e30 }).collect()));
             }
         }
+        // the tensors the converter makes: a scale as a norm's weight, a layer (the queries' filled with it, the keys' with ones)
+        for (path, get) in &keys {
+            if let Get::Fill(t) = get {
+                let (scale, head) = (at(cfg, path).and_then(Value::as_f64).unwrap() as f32, cu(cfg, "head_dim"));
+                for l in 0..layers {
+                    let q = t.replace("blk.0.", &format!("blk.{l}."));
+                    out.insert(q.replace("attn_q_norm", "attn_k_norm"), (vec![head as u64], vec![1.0; head]));
+                    out.insert(q, (vec![head as u64], vec![scale; head]));
+                }
+            }
+        }
         // the merges asked for, of the parts there
         for (merged, parts) in row.splits {
             if !fuse.contains(merged) {
@@ -2093,7 +2430,9 @@ mod tests {
         let g = Gguf::parse(&bytes).unwrap();
         let head = |t: &Tensor| -> Option<Vec<f32>> {
             let (start, n) = ((g.data_offset + t.offset) as usize, t.bytes? as usize);
-            (t.name == "rope_freqs.weight").then(|| bytes[start..start + n].chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect())
+            values_read(row)
+                .contains(&t.name.as_str())
+                .then(|| bytes[start..start + n].chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect())
         };
         let plan = crate::gguf::plan_dir(&g, &format!("{arch}.gguf"), &dir.join("plan"), &head).unwrap_or_else(|e| panic!("{arch}: {e}"));
         assert_eq!(std::fs::read(plan.join("config.json")).unwrap(), std::fs::read(out.join("config.json")).unwrap(), "{arch}: the plan's config");
@@ -2416,6 +2755,63 @@ mod tests {
     #[test]
     fn an_lfm3_gguf_is_its_release() {
         round_trip("lfm3", manifest("lfm3"), &[], &[], false);
+    }
+
+    #[test]
+    fn a_cohere_gguf_is_its_release() {
+        round_trip("cohere2moe", manifest("cohere2_moe"), &[], &[], false);
+        // (sigmoid-routed with no shared experts, as the release is; the experts' gate and up products as one; a draft layer)
+        let mut cfg = manifest("cohere2_moe");
+        cfg["expert_selection_fn"] = "sigmoid".into();
+        cfg["norm_topk_prob"] = false.into();
+        cfg["num_shared_experts"] = 0.into();
+        round_trip("cohere2moe", cfg, &[], &["blk.{L}.ffn_gate_up_exps.weight"], true);
+    }
+
+    /// A row gives its family the quantized files as well (#177): Cohere's tiny model with its matrices stored as Q8_0 is read by the row to the
+    /// release's tensors at their shapes, each matrix the values its blocks decode to, the vectors the file's own, and the directory says what the file
+    /// holds.
+    #[test]
+    fn a_quantized_gguf_of_a_new_row_is_read() {
+        let cfg = manifest("cohere2_moe");
+        let dir = temp("cohere2moe-q8");
+        let ts = release(&cfg, &[], 0x5eed_0008);
+        let (meta, mut tensors) = convert(row("cohere2moe").unwrap(), &cfg, &ts, &[], false);
+        for t in tensors.iter_mut().filter(|t| t.2 == BF16) {
+            t.2 = crate::gguf_quant::Q8_0;
+        }
+        let file = dir.join("cohere2moe-Q8_0.gguf");
+        std::fs::write(&file, gguf_bytes(&meta, &tensors)).unwrap();
+        let out = crate::gguf::materialize(&file, &dir.join("cache"), &|_| {}).unwrap_or_else(|e| panic!("{e}"));
+        assert!(crate::gguf::quantized_of(&out.to_string_lossy()).is_some_and(|q| q.starts_with("Q8_0 (")));
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&out).unwrap();
+        assert_eq!(ck.names().collect::<std::collections::BTreeSet<_>>(), ts.keys().map(String::as_str).collect());
+        let mut decoded = 0;
+        for (n, t) in &ts {
+            let (_, info) = ck.get(n).unwrap();
+            assert_eq!(info.shape, t.shape, "{n}");
+            let (_, got) = crate::formats::tensor(&ck, n).unwrap();
+            if t.shape.len() >= 2 && !n.ends_with("mlp.gate.weight") {
+                decoded += 1;
+                assert!(got.iter().zip(&t.v).all(|(g, x)| *g == f32::from(q8(*x)) / 256.0), "{n}: not the values its blocks decode to");
+            } else {
+                assert!(got == t.v, "{n}: not the file's values");
+            }
+        }
+        assert!(decoded > 3 * cu(&cfg, "num_experts"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_minimax_gguf_is_its_release() {
+        // (its choice biases f32 as released; then the experts' gate and up products as one)
+        round_trip("minimax-m3", manifest("minimax"), &["e_score_correction_bias"], &[], false);
+        round_trip("minimax-m3", manifest("minimax"), &["e_score_correction_bias"], &["blk.{L}.ffn_gate_up_exps.weight"], false);
+    }
+
+    #[test]
+    fn a_muse_glimmer_gguf_is_its_release() {
+        round_trip("muse-glimmer", manifest("glimmer"), &[], &[], false);
     }
 
     #[test]

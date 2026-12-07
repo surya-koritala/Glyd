@@ -663,7 +663,7 @@ pub(crate) fn retry_headers(cors: &str, code: u16, msg: &str) -> String {
     format!("{cors}Retry-After: 5\r\n")
 }
 
-/// The server runs alone (qwenserve): `tool_choice: "none"` keeps the tools out of the prompt (the model would write calls that are not read), and a call
+/// The server runs alone (qwenserve, and `glyd serve` of a mode of the same model's published packs): `tool_choice: "none"` keeps the tools out of the prompt (the model would write calls that are not read), and a call
 /// required of one tool is a call of that tool.
 pub static STANDALONE: AtomicBool = AtomicBool::new(false);
 

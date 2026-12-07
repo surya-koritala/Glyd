@@ -78,9 +78,6 @@ pub const ARCHS: &[&str] = &["x86_64", "aarch64"];
 /// refusal by `ARCHS` of another architecture says is proven where.
 pub const ARCHS_BUILT: &[&str] = &["x86_64", "aarch64"];
 
-/// The most positions the KV cache's tables cover.
-pub const MAX_CONTEXT: usize = crate::kvcal::TIERS[crate::kvcal::TIERS.len() - 1];
-
 /// The most query heads that share a KV head, which the engine's attention takes.
 pub const MAX_GROUP: usize = 8;
 
@@ -188,16 +185,6 @@ pub fn config_refusal(name: &str, c: &Config) -> Option<Refusal> {
         ));
     }
     None
-}
-
-/// Why `ctx` tokens of context are more than the KV cache's tables cover, or None.
-pub fn context_refusal(name: &str, ctx: usize) -> Option<Refusal> {
-    (ctx > MAX_CONTEXT).then(|| {
-        cannot(
-            format!("{name} with {ctx} tokens of context: the lossless KV cache's tables cover up to {MAX_CONTEXT}"),
-            format!("Ask for up to {MAX_CONTEXT}: --context {MAX_CONTEXT}"),
-        )
-    })
 }
 
 /// Why the disks cannot take what a first run writes, or None. `download`: the bytes of the model still to be fetched into the models' folder; `pack`: the bytes of the packed copy the engine's
@@ -336,14 +323,6 @@ mod tests {
     }
 
     #[test]
-    fn the_context_the_tables_cover() {
-        assert_eq!(MAX_CONTEXT, 40960);
-        assert!(context_refusal("m", 40960).is_none() && context_refusal("m", 8192).is_none());
-        let r = context_refusal("Qwen3-4B-Instruct-2507", 100_000).unwrap();
-        assert!(r.code == 3 && r.what.contains("100000") && r.what.contains("40960") && r.fix.contains("--context 40960"), "{r}");
-    }
-
-    #[test]
     fn the_disks_for_a_first_run() {
         let gb = |n: u64| n * 1_000_000_000;
         // Qwen3-8B: 16.4 GB to download, 12.4 GB packed
@@ -370,7 +349,7 @@ mod tests {
         assert!(disk_refusal("m", Some(gb(10)), None, true, gb(10) - (1 << 30) + 1, 0).is_some());
     }
 
-    /// No refusal names another runner (there is none since v0.36.0): each says what can be done with this engine, which is another model, less context, the driver's update or
+    /// No refusal names another runner (there is none since v0.36.0): each says what can be done with this engine, which is another model, the driver's update or
     /// another computer.
     #[test]
     #[cfg(not(kernels12))] // (a driver of CUDA 12.x is below this build's minimum only where it carries CUDA 13's kernels alone)
@@ -379,14 +358,13 @@ mod tests {
             gpu_refusal(&gpu("NVIDIA L4", (8, 9), 22, 13000), "riscv64").unwrap(),
             gpu_refusal(&gpu("NVIDIA L4", (8, 9), 22, 12080), "x86_64").unwrap(),
             config_refusal("x", &Config { heads: 72, ..qwen3_8b() }).unwrap(),
-            context_refusal("m", 100_000).unwrap(),
         ];
         for r in &rs {
             for word in ["vLLM", "vllm", "Python", "pip ", "GLYD_WITH_VLLM", "GLYD_ENGINE="] {
                 assert!(!r.fix.contains(word) && !r.what.contains(word), "{word}: {r:?}");
             }
         }
-        assert!(rs[0].fix.contains("x86_64 and aarch64") && rs[2].fix.contains("glyd supports MODEL") && rs[3].fix.contains("--context 40960"), "{rs:?}");
+        assert!(rs[0].fix.contains("x86_64 and aarch64") && rs[2].fix.contains("glyd supports MODEL"), "{rs:?}");
         // the driver's update is exact: what it has, what the engine needs, and the command
         let fix = &rs[1].fix;
         assert!(fix.contains("runs CUDA 12.8") && fix.contains("CUDA 13.0") && fix.contains("580") && fix.contains("nvidia-driver-580"), "{fix}");

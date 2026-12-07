@@ -356,9 +356,10 @@ pub(crate) fn supported_in(name: &str, c: &crate::runtime::config::ModelConfig) 
     Err(Refusal::unsupported(said, unrun_fix()))
 }
 
-/// The model's shape against what the engine's KV cache takes, and its context against what the tables cover: refused before anything is downloaded.
-pub(crate) fn shape_checks(name: &str, cfg: &Config, fit: &LoadPlan) -> Done<()> {
-    match machine::config_refusal(name, cfg).or_else(|| machine::context_refusal(name, fit.context)) {
+/// The model's shape against what the engine's KV cache takes: refused before anything is downloaded. (Its context is held to the model's own window by the
+/// family table, `support::context_check`.)
+pub(crate) fn shape_checks(name: &str, cfg: &Config) -> Done<()> {
+    match machine::config_refusal(name, cfg) {
         Some(r) => Err(r),
         None => Ok(()),
     }
@@ -1339,6 +1340,24 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         p.tell(0);
     }
     let window = step_window.map_or(e.capacity(), |w| w.min(e.capacity()));
+    // (`--page DIR`: a chat page given with the server, its chat.html and the files in its web/, in place of the page built in (Ibis's: ibis/tools); the
+    // computer's live numbers are kept for it, and for a model served as a mode of its published packs (/v1/glyd/status: src/monitor.rs))
+    let mode = crate::plan::sizing::mode_named().map(crate::qwen4x::PackMode::name);
+    if let Some(d) = a.flag("page") {
+        if !Path::new(d).join("chat.html").exists() {
+            return fail(ui, &Refusal::new(format!("--page {d}: no chat.html there"), "Give the directory that holds the page: --page ibis/tools"));
+        }
+        let _ = server::PAGE_DIR.set(d.into());
+    }
+    if mode.is_some() || a.flag("page").is_some() {
+        crate::monitor::start(mode.unwrap_or(level_name(layout)), e.capacity());
+        crate::monitor::ready();
+    }
+    // (a mode of the published packs keeps its own server's reading of a request's tools: `tool_choice: "none"` keeps them out of the prompt, and a call
+    // required of one tool is a call of that tool, `server::STANDALONE`; ibis/tests/test_agents.py holds both)
+    if mode.is_some() {
+        server::STANDALONE.store(true, Ordering::Relaxed);
+    }
     if let Some(k) = several {
         // (one where more were asked for: the GPU's memory holds one, or the model runs one sequence at a time, across GPUs or with a draft model)
         ui.borrow_mut().line(&match k {
@@ -1855,7 +1874,7 @@ fn plan_level(a: &Args, model: &str, layout: Layout, c: &ModelConfig, gen: Optio
     let cfg = Config::of(c, "config.json", gen).map_err(cannot)?;
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
     let (_, _, p) = qwen3_plan(a, &cfg, &name, gpu, Some(layout).filter(|l| *l != Layout::Tiered), users)?;
-    shape_checks(&name, &cfg, &p)?;
+    shape_checks(&name, &cfg)?;
     Ok(p)
 }
 
@@ -2109,13 +2128,57 @@ fn penguin_only(name: &str, family: &str, model: &str) -> Refusal {
     Refusal::new(format!("{name} ({family}) runs at the penguin level only: the release's weights exactly"), format!("glyd run {base}"))
 }
 
+/// The published download of the model `model` at the hummingbird level (`glyd/NAME-hummingbird`), into the Hub's cache: its `model/` folder (the weights
+/// outside the experts, the tokenizer and the configs) and the experts of `mode`, the newest of the mode's folders the repo has; nothing else of the repo, and
+/// nothing that is here already. Ok where the Hub has no such repo or folder (the caller's refusal says what is missing).
+pub(crate) fn fetch_published(model: &str, mode: crate::qwen4x::PackMode, ui: &RefCell<Ui>) -> Done<()> {
+    let repo = packed_repo(model, "hummingbird");
+    if hub::offline() {
+        return Ok(());
+    }
+    ui.borrow_mut().status("Looking for its published packs...");
+    let hub = Hub::from_env();
+    let remote = match hub.list(&repo, "main") {
+        Ok(r) => r,
+        Err(hub::HubError::Denied(_)) => return Ok(()),
+        Err(e) => return Err(Refusal::new(format!("cannot read {repo} from the Hugging Face Hub ({e})"), "Check the network connection and run this again")),
+    };
+    let under = |folder: &str| remote.files.iter().filter(|f| f.path.starts_with(&format!("{folder}/"))).cloned().collect::<Vec<_>>();
+    let Some(experts) = mode.folders().iter().map(|f| under(f)).find(|v| !v.is_empty()) else { return Ok(()) };
+    let mut wanted = under("model");
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    wanted.extend(experts);
+    ui.borrow_mut().line(&format!("{repo}: its {} pack.", mode.name()));
+    store::download(&hub, &remote, &wanted, &repo, ui)
+}
+
 /// The hummingbird directory of a model on the dynamic route (src/hb_pack.rs): MODEL itself where it is one, else its pre-packed repo
 /// (`glyd/NAME-hummingbird`) where it is here, else downloaded where `ui` is given and the Hub has it; or the refusal that says how to pack it.
 fn hb_dir_for(model: &str, name: &str, family: &str, ui: Option<&RefCell<Ui>>) -> Done<PathBuf> {
     // (a family whose experts come from a codes pack at the hummingbird level: the model's own directory, its pack beside its weights)
     if codes_row(family) {
         let dir = if Path::new(model).join("config.json").exists() { Some(PathBuf::from(model)) } else { Source::find(model).ok().map(|s| s.dir) };
-        return dir.filter(|d| crate::plan::sizing::codes_of(d).is_some()).ok_or_else(|| crate::plan::sizing::no_codes_pack(name, family, model));
+        if let Some(d) = dir.filter(|d| crate::plan::sizing::codes_of(d).is_some()) {
+            return Ok(d);
+        }
+        // (a model of the Hub with no pack here: its published download, `glyd/NAME-hummingbird`, the weights outside the experts and the pack of the mode
+        // named, precise where none is: found in the Hub's cache, else downloaded where `ui` is given)
+        let published = store::looks_like_repo(model) && !Path::new(model).exists();
+        let mode = crate::plan::sizing::mode_named().unwrap_or(crate::qwen4x::PackMode::Precise);
+        let found = || crate::plan::sizing::published_pack(model, mode);
+        let got = match (found(), ui) {
+            (Some(x), _) => Some(x),
+            (None, Some(ui)) if published => {
+                fetch_published(model, mode, ui)?;
+                found()
+            }
+            _ => None,
+        };
+        let (d, pack) = got.ok_or_else(|| crate::plan::sizing::no_codes_pack(name, family, model))?;
+        crate::plan::sizing::set_pack(&pack);
+        return Ok(d);
     }
     let is_hb = |d: &Path| matches!(crate::hb_pack::HbDir::open(d), Ok(Some(_)));
     if Path::new(model).join("glyd.json").exists() && is_hb(Path::new(model)) {
@@ -2370,6 +2433,21 @@ fn load_dynamic(
         stages.join(", ")
     ));
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
+    // (a mode of the published packs: said, with the form it is served in, and its places told to the server's live numbers)
+    if let (true, Some(mode), Some(pack)) = (hb, crate::plan::sizing::mode_named(), crate::plan::sizing::codes_of(&dir)) {
+        let form = crate::dynamic::qwen4x::Form::of_mode(mode, &pack);
+        let sides: Vec<String> = form.sides.iter().map(|p| p.display().to_string()).collect();
+        ui.borrow_mut().line(&format!(
+            "Mode: {}; the experts' sidecars: {}; the matrices at {:?}{}.",
+            mode.name(),
+            if sides.is_empty() { "none".to_string() } else { sides.join(", ") },
+            form.layout,
+            form.hi.map_or(String::new(), |h| format!(", the attention's and the LM head at {h:?}"))
+        ));
+        if let Ok((gb, per_layer)) = crate::dynamic::qwen4x::monitor_places(&sp, &c, &pack, &form) {
+            crate::monitor::places(gb, per_layer);
+        }
+    }
     if let Some(n) = machine::cuda12_note(first.driver, crate::dev::has_kernels12()) {
         ui.borrow_mut().line(&format!("Note: {n}"));
     }
@@ -2526,6 +2604,13 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
     }
     if let Ok(s) = Source::find(model) {
         return read(s.dir.join("config.json"));
+    }
+    // (a model whose published packs are here and whose release is not: the config.json beside the packs' weights, the release's own)
+    if store::looks_like_repo(model) {
+        let packed = Source::find(&packed_repo(levels::split_tag(model).0, "hummingbird")).ok().map(|s| s.dir.join("model").join("config.json"));
+        if let Some(p) = packed.filter(|p| p.exists()) {
+            return read(p);
+        }
     }
     if store::looks_like_repo(model) && !hub::offline() {
         return Hub::from_env().text(model, "main", "config.json").map_err(|e| match e {
@@ -4534,21 +4619,26 @@ mod tests {
         let cfg = Config::parse(DENSE, "config.json", None).unwrap();
         let l4 = gpu("NVIDIA L4", (8, 9), 22);
         let (layout, _, fit) = qwen3_plan(&args(&["run", "org/dense-36l"]), &cfg, "dense-36l", &l4, None, 1).unwrap();
-        assert!(fit.context == 8192 && layout == Layout::Tiered && shape_checks("dense-36l", &cfg, &fit).is_ok());
+        assert!(fit.context == 8192 && layout == Layout::Tiered && shape_checks("dense-36l", &cfg).is_ok());
         // a card with too little room: the vLLM way, with the numbers
         let small = qwen3_plan(&args(&["run", "org/dense-36l"]), &cfg, "dense-36l", &gpu("NVIDIA L4", (8, 9), 8), None, 1).unwrap_err();
         assert!(small.code == CANNOT && small.what.contains("takes about") && small.what.contains("has 8.0 GiB free"), "{small}");
         // a context that does not fit
         let big = qwen3_plan(&args(&["run", "org/dense-36l", "--context", "40960"]), &cfg, "dense-36l", &gpu("NVIDIA L4", (8, 9), 13), None, 1).unwrap_err();
         assert!(big.code == CANNOT && big.fix.contains("--context"), "{big}");
-        // a context past the tables' reach on a model whose own window is longer
+        // a context past 40,960 on a model whose own window is longer: planned, its keys and values counted (#181); past the window, refused by the window
         let long = Config { max_pos: 262_144, ..cfg.clone() };
+        let a100 = gpu("NVIDIA A100-SXM4-80GB", (8, 0), 70);
+        let (_, _, far) = qwen3_plan(&args(&["run", "m", "--context", "100000"]), &long, "m", &a100, None, 1).unwrap();
+        assert!(far.context == 100_000 && shape_checks("m", &long).is_ok(), "{far:?}");
+        // (every layer's keys and values of every token of it, bf16)
+        assert!(far.kv >= (100_000 * long.layers * 2 * long.kv_heads * long.head_dim * 2) as u64, "{far:?}");
         // (the table's limit, which `fit` and `preflight` give in the same words)
-        let r = qwen3_plan(&args(&["run", "m", "--context", "100000"]), &long, "m", &gpu("NVIDIA A100-SXM4-80GB", (8, 0), 70), None, 1).unwrap_err();
-        assert!(r.code == CANNOT && r.what.contains("100000") && r.what.contains("40960"), "{r}");
+        let r = qwen3_plan(&args(&["run", "m", "--context", "300000"]), &long, "m", &a100, None, 1).unwrap_err();
+        assert!(r.code == CANNOT && r.what.contains("300000") && r.what.contains("262144"), "{r}");
         let (_, _, fit) = qwen3_plan(&args(&["run", "m"]), &long, "m", &l4, None, 1).unwrap();
         assert_eq!(fit.context, 8192); // (the default context is the engine's, whatever the window)
-        assert!(shape_checks("m", &long, &fit).is_ok());
+        assert!(shape_checks("m", &long).is_ok());
         // what the user typed is the user's to fix: status 1
         assert_eq!(qwen3_plan(&args(&["run", "m", "--layout", "tiny"]), &cfg, "m", &l4, None, 1).unwrap_err().code, 1);
         assert_eq!(qwen3_plan(&args(&["run", "m", "--context", "abc"]), &cfg, "m", &l4, None, 1).unwrap_err().code, 1);
