@@ -974,8 +974,10 @@ impl Run for CpuBackend {
     }
 }
 
-/// The CPU backend's rows of a case's random model in `dir` against one of its fixtures (`fx`, at penguin): a fixture the layer kinds' reference recorded
-/// every row to the bit (`KINDS_REF`: the backend is that reference), any other within its own bound. Whether it holds, and its line.
+/// The CPU backend's rows of a case's random model in `dir` against one of its fixtures (`fx`, at penguin). The backend is the layer kinds' reference: a
+/// fixture that reference recorded (`KINDS_REF`) is held every row to the bit; any other (transformers', a family's hand-written reference's) holds the
+/// backend to that reference run a token at a time on the same model, to the bit, and says how far the fixture is, within its bound or not (the distance
+/// of the layer kinds' reference from another implementation: the fixture's own case holds that, not this check). Whether it holds, and its line.
 pub fn cpu_backend_held(id: &str, dir: &Path, fx: &Fixture, chunk: usize) -> Result<(bool, String)> {
     let Some(lb) = fx.bounds.iter().find(|b| fx.gpu.is_none() && b.level == "penguin") else {
         return Ok((true, format!("SKIP {id:12} no reference fixture at penguin")));
@@ -985,16 +987,33 @@ pub fn cpu_backend_held(id: &str, dir: &Path, fx: &Fixture, chunk: usize) -> Res
     let got = drive(&mut run, &fx.prompt, &fx.decode, &fx.long)?;
     let own = fx.provenance.get("source").is_some_and(|s| s.starts_with(KINDS_REF));
     let v = compare(fx, if own { &Bound::Bits } else { &lb.bound }, &got);
+    let (ok, against) = if own {
+        (v.ok, "the layer kinds' reference's own rows: every one to the bit".to_string())
+    } else {
+        let want = drive(described_cpu(dir)?.as_mut(), &fx.prompt, &fx.decode, &fx.long)?;
+        let rows = want.iter().map(|r| Row::from_logits(r)).collect::<Result<Vec<_>>>()?;
+        let bits = compare_rows(&rows, &Bound::Bits, &got);
+        (
+            bits.ok,
+            format!(
+                "the layer kinds' reference a token at a time: {} of {} rows to the bit; the fixture's ({}) {} its bound, {}",
+                bits.identical,
+                bits.rows,
+                fx.provenance.get("source").map_or("another reference", |s| s.split([',', '(']).next().unwrap_or(s).trim()),
+                if v.ok { "within" } else { "PAST" },
+                bound_words(&lb.bound)
+            ),
+        )
+    };
     Ok((
-        v.ok,
+        ok,
         format!(
-            "{} {id:12} {} rows: bits-equal {}, KL mean {:.2e} max {:.2e} [{}] ({:.1} s)",
-            if v.ok { "PASS" } else { "FAIL" },
+            "{} {id:12} {} rows: against the fixture bits-equal {}, KL mean {:.2e} max {:.2e} [{against}] ({:.1} s)",
+            if ok { "PASS" } else { "FAIL" },
             v.rows,
             v.identical,
             v.mean_kl,
             v.max_kl,
-            if own { "the layer kinds' reference's own rows: every one to the bit".to_string() } else { bound_words(&lb.bound) },
             t0.elapsed().as_secs_f64()
         ),
     ))
@@ -8539,7 +8558,8 @@ mod tests {
     /// The CPU backend (src/runtime/cpu.rs) is the layer kinds' reference, through the step the scheduler drives: on five cases' random models (the plain
     /// dense kind, LFM's short convolutions, the Qwen3.5 layout's Gated DeltaNet, Gemma 4's windows and soft-capped head, Mellum's experts), the prompt in
     /// one pass, each decode token a row, and after the slot is given back a prompt of 150 in chunks of 64 give every row of a fixture the reference recorded
-    /// to the bit, and the dense kind's transformers rows within their bound. `every_case_holds_its_fixture_on_the_cpu_backend` runs every case.
+    /// to the bit, and the dense kind's rows the reference's a token at a time to the bit, its transformers fixture within its bound.
+    /// `every_case_holds_its_fixture_on_the_cpu_backend` runs every case.
     #[test]
     fn the_cpu_backend_is_the_reference_to_the_bit() {
         let lines = cpu_backend_lines(&["dense", "lfm3", "qwen35", "gemma4", "mellum"], 64);
@@ -8548,6 +8568,8 @@ mod tests {
         assert!(bad.is_empty(), "{bad:#?}");
         // (the reference's own fixtures to the bit: 1 + 12 + 1 rows each)
         assert_eq!(lines.iter().filter(|(_, l)| l.contains("bits-equal 14") && l.contains("every one to the bit")).count(), 4, "{lines:#?}");
+        // (the dense kind's fixture is transformers': the backend is held to the kinds' reference run beside it, every row to the bit)
+        assert!(lines.iter().any(|(_, l)| l.contains("dense") && l.contains("14 of 14 rows to the bit") && l.contains("within its bound")), "{lines:#?}");
     }
 
     /// Every case with a random model on the CPU backend through its step, against its reference fixture: the layer kinds' reference's own rows to the bit, a
