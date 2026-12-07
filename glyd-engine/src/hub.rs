@@ -1003,10 +1003,19 @@ pub fn wanted_reading(remote: &Remote, folders: &[&Entry]) -> Vec<Entry> {
             let draft = e.path.starts_with("draft/") && !e.path[6..].contains('/');
             // (the Jinja template a release whose chat format is code keeps for other engines: Qwen4's, which the engine reads it by)
             let compat = e.path == crate::chat::COMPAT_TEMPLATE;
-            weight || small || draft || compat
+            // (an embedding release's sentence-transformers module configs, `1_Pooling/config.json` and the like: how its rows are pooled, src/embed.rs)
+            let module = e.path.split_once('/').is_some_and(|(d, f)| f == "config.json" && st_module(d));
+            weight || small || draft || compat || module
         })
         .cloned()
         .collect()
+}
+
+/// Whether `folder` is a sentence-transformers module's folder: its index, `_`, its name (`1_Pooling`, `2_Normalize`).
+fn st_module(folder: &str) -> bool {
+    folder
+        .split_once('_')
+        .is_some_and(|(n, name)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) && !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric()))
 }
 
 /// `work` (a worker: it takes pieces until none are left) on `start` threads, and more while they make the download faster: every 3 s, 8 more where the last
@@ -1374,6 +1383,10 @@ pub(crate) mod tests {
         assert_eq!(read, ["model-00001-of-000001.safetensors"]);
         let want: Vec<String> = wanted(&twice).into_iter().map(|e| e.path).collect();
         assert_eq!(want, ["config.json", "model-00001-of-000001.safetensors", "model.safetensors.index.json"]);
+        // (an embedding release: its sentence-transformers module configs are read, not the modules' weights or another folder's files)
+        let st = remote(&["config.json", "modules.json", "1_Pooling/config.json", "2_Dense/config.json", "2_Dense/model.safetensors", "onnx/config.json"]);
+        let want: Vec<String> = wanted(&st).into_iter().map(|e| e.path).collect();
+        assert_eq!(want, ["config.json", "modules.json", "1_Pooling/config.json", "2_Dense/config.json"]);
         for files in [
             &["config.json", "model.safetensors"][..],
             &["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json"],

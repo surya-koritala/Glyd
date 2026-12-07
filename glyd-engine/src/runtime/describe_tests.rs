@@ -10273,3 +10273,47 @@ fn a_key_no_reader_defaults_alike_is_refused_where_it_is_left_out() {
         .collect();
     assert!(windows.iter().flatten().all(|&w| w == 4097 || w == 4096), "{windows:?}");
 }
+
+/// Nemotron 3 Embed's config (`ministral3`, Ministral3Model, its released keys, 2 layers here): the plain dense kind read alone, its tensors at the base
+/// model's names with no prefix, its head the embedding; the yarn rotary with `apply_yarn_scaling` and the queries' scale by position read; a Ministral 3
+/// that writes text, a scale said twice apart, and Ministral 3 inside its vision-language wrapper are refused by name.
+#[test]
+fn nemotron_3_embed_is_the_dense_kind_read_both_ways_and_alone() {
+    let config = || {
+        serde_json::json!({
+            "architectures": ["Ministral3Model"], "attention_dropout": 0.0, "bos_token_id": 1, "dtype": "bfloat16", "eos_token_id": 2, "head_dim": 128,
+            "hidden_act": "silu", "hidden_size": 2048, "initializer_range": 0.02, "intermediate_size": 6144, "is_causal": false,
+            "llama_4_scaling": {"beta": 0.1, "original_max_position_embeddings": 16384}, "max_position_embeddings": 262144, "model_type": "ministral3",
+            "nemo_version": "0.3.0rc0", "num_attention_heads": 24, "num_hidden_layers": 2, "num_key_value_heads": 8, "pad_token_id": 11, "pooling": "avg",
+            "rms_norm_eps": 1e-05,
+            "rope_parameters": {"apply_yarn_scaling": false, "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "llama_4_scaling_beta": 0.1, "mscale": 1.0,
+                "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384, "rope_theta": 1000000.0, "rope_type": "yarn", "type": "yarn"},
+            "rope_theta": 1000000.0, "sliding_window": null, "tie_word_embeddings": true, "transformers_version": "5.5.0", "use_cache": true, "vocab_size": 131072
+        })
+    };
+    let c = config();
+    assert_eq!(super::config::family_of(&c.to_string()), Some(crate::support::Family::Qwen3));
+    let d = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    let names = d.names();
+    assert!(names.contains("embed_tokens.weight") && names.contains("norm.weight") && names.contains("layers.1.self_attn.q_proj.weight"), "{names:?}");
+    assert!(d.head.is_none() && !names.iter().any(|n| n.starts_with("model.")), "{names:?}");
+    let Some(super::kinds::Rope { scaling: super::kinds::RopeScaling::Yarn { factor, original_max, .. }, .. }) = &d.desc.rope else {
+        panic!("{:?}", d.desc.rope)
+    };
+    assert_eq!((*factor, *original_max), (16.0, 16384));
+    let refused = |c: serde_json::Value, said: &str| {
+        let e = describe(&c).err().unwrap_or_else(|| panic!("{said}: described"));
+        assert!(e.msg.contains(said), "{said}: {}", e.msg);
+    };
+    let mut writes = config();
+    writes["is_causal"] = serde_json::json!(true);
+    refused(writes, "as a model that writes text is not read yet");
+    let mut apart = config();
+    apart["llama_4_scaling"]["beta"] = serde_json::json!(0.2);
+    refused(apart, "llama_4_scaling");
+    let mut mscale = config();
+    mscale["rope_parameters"]["mscale"] = serde_json::json!(0.707);
+    refused(mscale, "apply_yarn_scaling false");
+    let wrapped = serde_json::json!({"architectures": ["Mistral3Model"], "model_type": "mistral3", "text_config": config(), "vision_config": {}});
+    refused(wrapped, "inside its vision-language wrapper");
+}

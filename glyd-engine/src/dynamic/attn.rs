@@ -1373,7 +1373,11 @@ impl Dyn {
         // (exact replies: the kernel by what the rows are, a prompt's the prompt kernel's whatever the chunk's length and a row that decodes the decode kernel's, so
         // that a prompt's last token run again from the cache, or a chunk cut elsewhere, is the same sums)
         let short = if super::rows::exact() && std::ptr::eq(p, &self.big) { self.decodes_here() } else { n <= self.split_rows };
-        let decode = short || self.verifying.get();
+        // (a pass whose rows read every key of their input, those after them too (`Dyn::both`: an embedding model whose attention is not causal, each row's
+        // last key the input's last): the warp kernels below, which bound a row's keys by that alone; the library's prompt and decode attention bound them by
+        // the rows' positions)
+        let both = self.both.get();
+        let (short, decode) = (short && !both, (short || self.verifying.get()) && !both);
         // (a ring of 12-bit pages: decode rows read the pages, then the gate; a prompt chunk's are unpacked to a bf16 ring the kernels below read, with no table)
         let twelve = self.pages12(p, a.ring).is_some();
         if twelve {
@@ -1384,7 +1388,7 @@ impl Dyn {
             self.ka.gate(s, &x)?;
             return self.mark(if a.window > 0 { "attention (sliding, 12-bit pages)" } else { "attention (global, 12-bit pages)" });
         }
-        if twelve && !decode && self.ka.fa && !KernAttn::own_prompt(a.d) {
+        if twelve && !decode && !both && self.ka.fa && !KernAttn::own_prompt(a.d) {
             // (a prompt chunk of heads of 256 or 512 over 12-bit pages: the library's prompt attention reads them where they are, and the chunk's own keys and values
             // from the staging rows the preparation wrote; the same kernel and sums as over a bf16 cache, so the same bits)
             self.kv12_prefill(a, n, x.qo, x.out)?;
@@ -1415,6 +1419,8 @@ impl Dyn {
             };
             self.dcalls.set(self.dcalls.get() + 1);
             self.ka.decode(s, &x)?;
+        } else if both {
+            self.ka.rows(s, &x)?;
         } else {
             self.ka.prompt(&self.lib, s, &x, self.start.get())?;
         }

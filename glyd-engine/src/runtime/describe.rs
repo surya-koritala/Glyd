@@ -720,8 +720,39 @@ fn shape_roles(shapes: &mut std::collections::BTreeMap<String, Vec<usize>>, r: &
     }
 }
 
-/// The model types the `llama` builder reads: the pre-norm dense decoders of one attention and one gated MLP a layer.
-pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3"];
+/// The model types the `llama` builder reads: the pre-norm dense decoders of one attention and one gated MLP a layer. Ministral 3's (`ministral3`) is read
+/// alone, as its embedding releases have it (Nemotron 3 Embed's Ministral3Model): `ministral3_rope`.
+pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "ministral3"];
+
+/// Why a Ministral 3 that writes text is not read (`ministral3` with `is_causal` true or unsaid).
+pub const MINISTRAL3_TEXT_NOT_READ: &str = "Ministral 3 as a model that writes text is not read yet: its queries are scaled by 1 + beta ln(1 + \
+     floor(position / original_max_position_embeddings)) (`llama_4_scaling`), which no attention kind makes past that position; its embedding releases \
+     (is_causal false), whose input is one pass of fewer tokens, are read";
+
+/// Ministral 3's rotary parameters (`rope_parameters`, a text config of `ministral3`) as the rotary reader takes them, read as transformers reads them:
+/// `llama_4_scaling_beta` is the queries' scale by position (1 below `original_max_position_embeddings`, past which no input of an embedding release
+/// reaches: src/embed.rs holds an input to it), with the config's own `llama_4_scaling`, which says the same, read beside it; `apply_yarn_scaling`, which
+/// SGLang reads as the yarn attention factor on or off, where that factor is 1 either way (`mscale` equal to `mscale_all_dim`), and refused where it is not;
+/// the config's `rope_theta` beside the parameters' own, where they agree; `nemo_version`, the converter's.
+fn ministral3_rope(k: &Keys, o: &Map<String, Value>) -> Result<Map<String, Value>> {
+    let mut o = o.clone();
+    let beta = o.remove("llama_4_scaling_beta").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if let Some(l4) = k.raw("llama_4_scaling") {
+        if l4.get("beta").and_then(Value::as_f64).is_some_and(|b| b != beta) {
+            return err(format!("ministral3: llama_4_scaling {l4} beside rope_parameters' llama_4_scaling_beta {beta}"));
+        }
+    }
+    if o.remove("apply_yarn_scaling").and_then(|v| v.as_bool()) == Some(false) && o.get("mscale") != o.get("mscale_all_dim") {
+        return err("ministral3: apply_yarn_scaling false with mscale and mscale_all_dim apart: the readers differ on the yarn attention factor");
+    }
+    if let (Some(t), Some(p)) = (k.opt_f64("rope_theta")?, o.get("rope_theta").and_then(Value::as_f64)) {
+        if t != p {
+            return err(format!("ministral3: rope_theta {t} beside rope_parameters' {p}"));
+        }
+    }
+    k.raw("nemo_version");
+    Ok(o)
+}
 
 /// The model types of the families whose description is the whole of them (`support::Family::Layers`): each has a builder here whose blocks the dense
 /// lowering takes, and nothing else of its own in the engine. A new family of that kind adds its builder and its model type to this list (a wrapper's
@@ -851,6 +882,14 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
     // (Mistral Large by its text model's type, in the vision-language wrapper `mistral_large4` or alone)
     if c.text_type == "mistral_large4_text" {
         return mistral_large4(c);
+    }
+    // (Ministral 3 is read alone, as its embedding releases have it, and not inside Mistral 3's vision-language wrapper)
+    if c.nested && c.text_type == "ministral3" {
+        return err(format!(
+            "{}: Ministral 3 inside its vision-language wrapper is not read yet (its vision tower and projector, and a text model that writes text): \
+             it is read alone, as an embedding release has it (Ministral3Model)",
+            c.model_type
+        ));
     }
     match c.model_type.as_str() {
         "muse_spark" => return muse(c),
@@ -1012,9 +1051,18 @@ fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
     };
     let max_pos = k.opt_usize("max_position_embeddings")?;
     let rp = match k.raw("rope_parameters") {
+        Some(Value::Object(o)) if mt == "ministral3" => rope(&ministral3_rope(&k, o)?, hd, max_pos, &format!("{mt} rope_parameters"))?,
         Some(Value::Object(o)) => rope(o, hd, max_pos, &format!("{mt} rope_parameters"))?,
         _ => legacy_rope_or(&k, hd, max_pos, if qwen3_vl { 500_000.0 } else { 10_000.0 })?,
     };
+    // (`is_causal: false`, an embedding release's whose every token reads the tokens after it too, as transformers' masks read the config: the layers
+    // are the same, and the embedding path runs them so (src/embed.rs `Spec::both_ways`); a model that writes text reads its tokens in order)
+    let causal = k.bool("is_causal", true)?;
+    if mt == "ministral3" && causal {
+        return err(format!("{mt}: {MINISTRAL3_TEXT_NOT_READ}"));
+    }
+    // (an embedding release's pooling, which its embedding path reads: src/embed.rs)
+    k.raw("pooling");
     let bias = k.bool("attention_bias", mt == "qwen2")?;
     // (Qwen2's attention has a bias on q, k and v and none on o. In Llama's, Mistral's and Qwen3's classes `attention_bias` puts one on the output
     // product too, `o_proj.bias`: the role `o_bias`, named below beside the output product, so that a checkpoint's is read and not left)
