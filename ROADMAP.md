@@ -66,7 +66,7 @@ Released, on main and not there yet are listed apart.
 Linux and Windows, the three APIs); v0.33.0 (2026-11-20, the first release built only from this repository, Apache-2.0). v0.32.1
 (2026-10-17, BUSL-1.1) went through vLLM and Python.
 
-**Not there yet**: quantized GGUF files run from their own blocks on the GPU (#177: they are decoded to 16-bit weights at load); AWQ, GPTQ and NVFP4 safetensors (#178); context past 40,960 tokens (#181); a dense model
+**Not there yet**: quantized GGUF files run from their own blocks on the GPU (#177: they are decoded to 16-bit weights at load); AWQ, GPTQ and NVFP4 safetensors (#178); a set of long-context tasks beside the needle test, and prompt times at 32K and 128K in `glyd bench` (#181: a context past 40,960 tokens runs, up to the model's own limit); a dense model
 larger than the card (#636); adapting to VRAM pressure (#247); Ibis's scripts through `glyd` (#163); images for the other families with a
 tower (#174); embeddings and rerankers (#175); LoRA adapters (#179); code-signing certificates for Windows and macOS (#223); Apple
 Silicon; CPU-only whole models; AMD releases; multi-GPU collectives.

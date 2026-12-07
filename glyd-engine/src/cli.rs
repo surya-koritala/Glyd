@@ -356,9 +356,10 @@ pub(crate) fn supported_in(name: &str, c: &crate::runtime::config::ModelConfig) 
     Err(Refusal::unsupported(said, unrun_fix()))
 }
 
-/// The model's shape against what the engine's KV cache takes, and its context against what the tables cover: refused before anything is downloaded.
-pub(crate) fn shape_checks(name: &str, cfg: &Config, fit: &LoadPlan) -> Done<()> {
-    match machine::config_refusal(name, cfg).or_else(|| machine::context_refusal(name, fit.context)) {
+/// The model's shape against what the engine's KV cache takes: refused before anything is downloaded. (Its context is held to the model's own window by the
+/// family table, `support::context_check`.)
+pub(crate) fn shape_checks(name: &str, cfg: &Config) -> Done<()> {
+    match machine::config_refusal(name, cfg) {
         Some(r) => Err(r),
         None => Ok(()),
     }
@@ -1855,7 +1856,7 @@ fn plan_level(a: &Args, model: &str, layout: Layout, c: &ModelConfig, gen: Optio
     let cfg = Config::of(c, "config.json", gen).map_err(cannot)?;
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
     let (_, _, p) = qwen3_plan(a, &cfg, &name, gpu, Some(layout).filter(|l| *l != Layout::Tiered), users)?;
-    shape_checks(&name, &cfg, &p)?;
+    shape_checks(&name, &cfg)?;
     Ok(p)
 }
 
@@ -4534,21 +4535,26 @@ mod tests {
         let cfg = Config::parse(DENSE, "config.json", None).unwrap();
         let l4 = gpu("NVIDIA L4", (8, 9), 22);
         let (layout, _, fit) = qwen3_plan(&args(&["run", "org/dense-36l"]), &cfg, "dense-36l", &l4, None, 1).unwrap();
-        assert!(fit.context == 8192 && layout == Layout::Tiered && shape_checks("dense-36l", &cfg, &fit).is_ok());
+        assert!(fit.context == 8192 && layout == Layout::Tiered && shape_checks("dense-36l", &cfg).is_ok());
         // a card with too little room: the vLLM way, with the numbers
         let small = qwen3_plan(&args(&["run", "org/dense-36l"]), &cfg, "dense-36l", &gpu("NVIDIA L4", (8, 9), 8), None, 1).unwrap_err();
         assert!(small.code == CANNOT && small.what.contains("takes about") && small.what.contains("has 8.0 GiB free"), "{small}");
         // a context that does not fit
         let big = qwen3_plan(&args(&["run", "org/dense-36l", "--context", "40960"]), &cfg, "dense-36l", &gpu("NVIDIA L4", (8, 9), 13), None, 1).unwrap_err();
         assert!(big.code == CANNOT && big.fix.contains("--context"), "{big}");
-        // a context past the tables' reach on a model whose own window is longer
+        // a context past 40,960 on a model whose own window is longer: planned, its keys and values counted (#181); past the window, refused by the window
         let long = Config { max_pos: 262_144, ..cfg.clone() };
+        let a100 = gpu("NVIDIA A100-SXM4-80GB", (8, 0), 70);
+        let (_, _, far) = qwen3_plan(&args(&["run", "m", "--context", "100000"]), &long, "m", &a100, None, 1).unwrap();
+        assert!(far.context == 100_000 && shape_checks("m", &long).is_ok(), "{far:?}");
+        // (every layer's keys and values of every token of it, bf16)
+        assert!(far.kv >= (100_000 * long.layers * 2 * long.kv_heads * long.head_dim * 2) as u64, "{far:?}");
         // (the table's limit, which `fit` and `preflight` give in the same words)
-        let r = qwen3_plan(&args(&["run", "m", "--context", "100000"]), &long, "m", &gpu("NVIDIA A100-SXM4-80GB", (8, 0), 70), None, 1).unwrap_err();
-        assert!(r.code == CANNOT && r.what.contains("100000") && r.what.contains("40960"), "{r}");
+        let r = qwen3_plan(&args(&["run", "m", "--context", "300000"]), &long, "m", &a100, None, 1).unwrap_err();
+        assert!(r.code == CANNOT && r.what.contains("300000") && r.what.contains("262144"), "{r}");
         let (_, _, fit) = qwen3_plan(&args(&["run", "m"]), &long, "m", &l4, None, 1).unwrap();
         assert_eq!(fit.context, 8192); // (the default context is the engine's, whatever the window)
-        assert!(shape_checks("m", &long, &fit).is_ok());
+        assert!(shape_checks("m", &long).is_ok());
         // what the user typed is the user's to fix: status 1
         assert_eq!(qwen3_plan(&args(&["run", "m", "--layout", "tiny"]), &cfg, "m", &l4, None, 1).unwrap_err().code, 1);
         assert_eq!(qwen3_plan(&args(&["run", "m", "--context", "abc"]), &cfg, "m", &l4, None, 1).unwrap_err().code, 1);
