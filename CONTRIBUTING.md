@@ -38,7 +38,7 @@ On every pull request and push to main (`.github/workflows/`):
   Starlings job (tests, lint, dependency policy) where it changes `starlings/`, actionlint where it changes a workflow or an action, and Versions agree (which also runs the route tables' check) where it changes the route tables' record, `benchmarks/gpu/autotune-2026-10-06/`.
   The jobs: Build & Test (the codec and store tests, regression floors, C ABI, a CLI round trip), Lint (`cargo fmt --check`,
   `cargo clippy -D warnings` over the workspace and the engine's release feature set, cargo-deny), Versions agree, the `glyd-gpu`
-  crate's tests, and the engine's host tests as a development build and as the release build, with no nvcc and no GPU. When Rust
+  crate's tests, and the engine's host tests as a development build (three jobs side by side: the one test of minutes alone, the other tests, the ignored tests that hold a rule) and as the release build, with no nvcc and no GPU. When Rust
   code changes: a Minimum Rust version job (`rust-version` 1.89), the workspace compiled and unit-tested on Windows x86_64, Linux aarch64 and macOS arm64
   (six jobs: the codec, store and CLI, and the engine, on each) where the pull request carries the `platforms` label, changes a manifest, a build script, the checkout rules or `ci.yml`, or
   changes Rust lines near code for one system (`cfg` on windows, unix or target_os; the engine's release build on the three systems runs on main, the nightly and by hand only), and, when the kernels or the
@@ -50,7 +50,7 @@ On every pull request and push to main (`.github/workflows/`):
   fixing it comes first. (`ci.yml`, `tree.yml` and `dco.yml` also run for a GitHub merge queue, `merge_group`, which main would use if the repository moved to an
   organization; a queue needs one.)
 - Only when their paths change: `kernels.yml` (the engine's kernels
-  compile with nvcc 13 for sm_80 to sm_120, no GPU), `starlings-ci.yml` (the full matrix, macOS and Windows included: nightly, by hand, and on a pull request labeled `full-ci`; the Linux run of a pull request or push is a job of `ci.yml`), `ibis-ci.yml`, `cpu-pack.yml`.
+  compile with nvcc 13 for sm_80 to sm_120, no GPU), `starlings-ci.yml` (the full matrix, macOS and Windows included: nightly, by hand, and on a pull request labeled `full-ci`; the Linux run of a pull request or push is a job of `ci.yml`), `ibis-ci.yml`, `cpu-pack.yml`, `fuzz.yml` (a minute of each fuzz target that reads a parser the pull request changes, which `.github/scripts/fuzz-targets.sh` says; every target runs every night, and a night that fails opens or updates the one issue "Nightly fuzz: failures"; not a required check).
 - Always: `tree.yml` (no large data files, `scripts/check_tree.sh`) and `dco.yml` (sign-off on every commit).
 
 GPU tests (`gpu.yml`) run on one self-hosted machine, the one `vars.GPU_RUNNER` names (`tools/ci/setup-gpu-runner.sh` registers

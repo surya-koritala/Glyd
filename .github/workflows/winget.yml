@@ -31,7 +31,8 @@ permissions:
 
 concurrency:
   group: winget-${{ github.event_name }}-${{ github.event.release.tag_name || github.event.inputs.version || github.ref }}
-  cancel-in-progress: false
+  # (a pull request's older run is cancelled by its newer push; a release's, a by-hand run's and the weekly one are never cancelled)
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
