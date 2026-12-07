@@ -2126,12 +2126,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     crate::support::context_check(&name, fam, sh.max_ctx, asked)?;
     let most = sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX));
     let free = crate::offload::host_memory().unwrap_or(8 << 30);
-    let fit = crate::plan::cpu_fit(&sh, free, asked, most).map_err(|why| {
-        Refusal::unsupported(
-            format!("{name} does not fit this computer's memory: {why}"),
-            "A smaller model, more memory, or less context: --context 2048 (--host-margin GIB keeps less for the system)",
-        )
-    })?;
+    let fit = crate::plan::cpu_fit(&sh, free, asked, most).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
     let why = if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) { "--device cpu" } else { "no GPU was found" };
     ui.borrow_mut().line(&format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS));
     ui.borrow_mut().line(&format!("Plan: penguin (lossless) on the CPU: {}.", fit.text()));

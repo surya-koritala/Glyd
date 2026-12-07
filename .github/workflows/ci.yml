@@ -257,8 +257,11 @@ jobs:
           set -e
           target/ci/glyd-engine logitscheck dense lfm3 qwen35 --cpu-backend
           target/ci/glyd-engine logitsmodel qwen35 "$RUNNER_TEMP/tiny" --servable
-          target/ci/glyd-engine run "$RUNNER_TEMP/tiny" --prompt "Say hi" --max-tokens 8 2> "$RUNNER_TEMP/run.err" || { cat "$RUNNER_TEMP/run.err"; exit 1; }
+          # (--host-margin 1: a hosted Mac has a few GiB free, under the 6 GiB a plan keeps for the system by default. A random model's reply is random
+          # characters and may be none, its end token first: exit 1 with "The model sent no answer"; a refusal (3) or a crash is not that)
+          rc=0; target/ci/glyd-engine run "$RUNNER_TEMP/tiny" --host-margin 1 --no-think --prompt "Say hi" --max-tokens 8 2> "$RUNNER_TEMP/run.err" || rc=$?
           cat "$RUNNER_TEMP/run.err"
+          [ "$rc" = 0 ] || { [ "$rc" = 1 ] && grep -q "The model sent no answer" "$RUNNER_TEMP/run.err"; } || { echo "run exited $rc"; exit 1; }
           grep -q "on the CPU" "$RUNNER_TEMP/run.err" || { echo "run did not say it runs on the CPU backend"; exit 1; }
 
   # The Rust workspace on its minimum Rust (rust-version in every manifest): what compiles on 1.89 and no newer.

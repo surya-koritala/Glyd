@@ -8543,9 +8543,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             out.unwrap_or_else(|e| vec![(false, format!("FAIL {:12} {}", c.id, e.msg))])
         };
-        // (a few cases at once, as `every_reference_holds_its_fixture` runs them)
+        // (four cases at once: the gate runs this beside `every_reference_holds_its_fixture`, sixteen at once, on a runner whose memory is shared)
         let all: Vec<Case> = cases().into_iter().filter(|c| ids.is_empty() || ids.contains(&c.id)).collect();
-        all.chunks(16)
+        all.chunks(4)
             .flat_map(|part| {
                 std::thread::scope(|s| {
                     let jobs: Vec<_> = part.iter().map(|c| s.spawn(move || one(c))).collect();

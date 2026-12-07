@@ -1792,6 +1792,14 @@ pub fn cpu_fit(sh: &Shape, free: u64, asked: Option<usize>, most: usize) -> Resu
     Err(format!("on the CPU it needs {} of the computer's memory ({}); {} are free", crate::ui::gib(f.need()), f.text(), crate::ui::gib(free)))
 }
 
+/// The refusal of `name` whose CPU plan does not fit (`cpu_fit`'s `why`): `run`'s and `fit`'s words.
+pub fn cpu_refusal(name: &str, why: &str) -> crate::ui::Refusal {
+    crate::ui::Refusal::unsupported(
+        format!("{name} does not fit this computer's memory: {why}"),
+        "A smaller model, more memory, or less context: --context 2048 (--host-margin GIB keeps less for the system)",
+    )
+}
+
 /// The plan for `sh` on a machine with no GPU (`plan`'s): the CPU backend (src/runtime/cpu.rs) at the lossless level alone, every weight in the computer's
 /// memory, sized by `cpu_fit`; each other level the family runs is listed with why the CPU does not run it. No speed is predicted (`CPU_UNMODELLED`).
 fn cpu_plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
@@ -3714,10 +3722,15 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     // (the machine's refusal first: `run` checks the GPU before it sizes anything)
     let refusal = crate::support::machine(&machine).or(refusal).or_else(|| {
         p.chosen.is_none().then(|| {
-            Refusal::unsupported(
-                format!("{name} does not fit this machine at any level {} runs", fam.name),
-                "A smaller model, more memory, or less context: --context 4096",
-            )
+            // (the CPU backend's one level: why it does not fit, in the words `run` gives, `cli::load_cpu`)
+            let cpu = machine.devices.is_empty().then(|| p.options.iter().find(|o| o.level == CPU_LEVEL).and_then(|o| o.why.clone())).flatten();
+            match cpu {
+                Some(why) => cpu_refusal(&name, &why),
+                None => Refusal::unsupported(
+                    format!("{name} does not fit this machine at any level {} runs", fam.name),
+                    "A smaller model, more memory, or less context: --context 4096",
+                ),
+            }
         })
     });
     // the ladder from the level asked for, as `run` takes it: the steps printed with their costs, and the plan it loads (what `fit` shows first of all)
