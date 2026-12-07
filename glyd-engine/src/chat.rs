@@ -115,6 +115,12 @@ impl Civil {
         Civil::from_unix(unix, crate::os::win::utc_offset())
     }
 
+    /// (WebAssembly, the guide's calculator: no clock is read there, and no chat is made)
+    #[cfg(not(any(unix, windows)))]
+    pub fn now() -> Civil {
+        Civil::from_unix(0, 0)
+    }
+
     #[cfg(unix)]
     pub fn now() -> Civil {
         #[repr(C)]

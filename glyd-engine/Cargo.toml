@@ -21,15 +21,10 @@ glyd-gpu = { path = "../glyd-gpu" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 minijinja = { version = "3.1.0", features = ["builtins", "fuel", "json", "loop_controls", "multi_template", "preserve_order"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
-tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 sha2 = "0.11"
 # the CPU reference's exp, log, tanh, powf, sin and cos (src/runtime/reference): musl's, in Rust, the same bits on every computer, where each system's libm rounds some values otherwise
 libm = "0.2.16"
-# every outbound request (src/net.rs, which is glyd-net/src/net.rs taken by its path: the engine is outside the dependency policy, deny.toml, and an edge to
-# the glyd-net crate would take that crate out of the policy's sight). `socks-proxy` for an ALL_PROXY that names a SOCKS proxy (the feature has no crates of
-# its own); the operating system's certificate store read as certificates, and the built-in roots as certificates too
-ureq = { version = "3", features = ["socks-proxy"] }
-rustls-native-certs = "0.8"
+# the built-in roots as certificates, for every outbound request (src/net.rs, below)
 webpki-root-certs = "1"
 llguidance = { version = "1.9.1", default-features = false, features = ["lark", "referencing", "ahash"] }
 toktrie = "1.9.1"
@@ -37,8 +32,24 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # the config file of `glyd serve` and `glyd service` (src/config.rs): TOML, its tables in the order they are written
 toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde", "preserve_order"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+# every outbound request (src/net.rs, which is glyd-net/src/net.rs taken by its path: the engine is outside the dependency policy, deny.toml, and an edge to
+# the glyd-net crate would take that crate out of the policy's sight). `socks-proxy` for an ALL_PROXY that names a SOCKS proxy (the feature has no crates of
+# its own); the operating system's certificate store read as certificates
+ureq = { version = "3", features = ["socks-proxy"] }
+rustls-native-certs = "0.8"
 # the front end of the server (src/frontend.rs): the connections, their keep-alive and their timeouts are tasks; the handlers of the answers stay on threads of their own
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+
+# WebAssembly: the library as the user guide's fit calculator (src/calculator.rs, scripts/build_fitcalc.sh), which reads no file, asks no network and
+# serves nothing. What builds there: the tokenizer's regular expressions in Rust (onig's are C), ureq's types without its TLS (ring's C; no request is
+# made there), no system certificate store, and tokio without sockets.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+ureq = { version = "3", default-features = false, features = ["_tls", "gzip"] }
+tokio = { version = "1", default-features = false, features = ["rt", "io-util", "sync", "time", "macros"] }
 
 [dev-dependencies]
 # tests/corporate_network.rs: a certificate authority made in the test and a TLS server that answers with a certificate it signed

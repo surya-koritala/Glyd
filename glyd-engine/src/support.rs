@@ -298,6 +298,10 @@ pub struct Route {
     pub across: Across,
     pub expert_cache: ExpertCache,
     pub ram_linears: RamLinears,
+    /// Its loader of a model on one GPU keeps a dense model's last layers' matrices in the computer's memory, each copied to the GPU before it runs
+    /// (src/dense_ram.rs: a caching of those layers alone, `HbCaching::dense_only`), at every level it loads on one GPU: the ladder's step for a dense
+    /// model its GPU does not hold (`plan::sizing::dense_in_ram`).
+    pub dense_in_ram: bool,
 }
 
 /// Which sizing `plan::sizing::size` gives a family.
@@ -348,7 +352,14 @@ pub enum RamLinears {
 }
 
 /// A family on one GPU with nothing kept off it: what the other rows differ from.
-const ONE_GPU: Route = Route { sizing: Sizing::OneGpu, bf16_twelve: false, across: Across::No, expert_cache: ExpertCache::None, ram_linears: RamLinears::None };
+const ONE_GPU: Route = Route {
+    sizing: Sizing::OneGpu,
+    bf16_twelve: false,
+    across: Across::No,
+    expert_cache: ExpertCache::None,
+    ram_linears: RamLinears::None,
+    dense_in_ram: false,
+};
 
 /// The most context the lossy paths take where none is asked (one constant: the planner's, src/plan.rs).
 pub use crate::plan::LOSSY_CTX;
@@ -377,7 +388,8 @@ pub static TABLE: [Support; 17] = [
         split_levels: NONE,
         experts_in_ram_levels: NONE,
         drafts: false,
-        route: Route { sizing: Sizing::Dense, ..ONE_GPU },
+        // (its loader keeps the last layers' matrices in the computer's memory where the GPU does not hold the model: src/dynamic/dense.rs `load_cached`)
+        route: Route { sizing: Sizing::Dense, dense_in_ram: true, ..ONE_GPU },
         saves: Some(Saves { penguin: true, plain: true, ..SAVED }),
         lossy: None,
     },
@@ -393,7 +405,8 @@ pub static TABLE: [Support; 17] = [
         // (the layout with experts: at penguin, where its GPUs do not hold them)
         experts_in_ram_levels: PENGUIN,
         drafts: false,
-        route: Route { bf16_twelve: true, expert_cache: ExpertCache::Release, ..ONE_GPU },
+        // (the dense layout's loader keeps its last layers' matrices in the computer's memory: src/dynamic/qwen35.rs `stage`)
+        route: Route { bf16_twelve: true, expert_cache: ExpertCache::Release, dense_in_ram: true, ..ONE_GPU },
         saves: Some(SAVED),
         lossy: Some(Lossy { kind: Kind::Qwen35, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: described, lossless_experts: false }),
     },
@@ -457,6 +470,7 @@ pub static TABLE: [Support; 17] = [
             across: Across::Default,
             expert_cache: ExpertCache::Packed(FP4_PACKS),
             ram_linears: RamLinears::Products,
+            dense_in_ram: false,
         },
         saves: None,
         lossy: None,
@@ -583,7 +597,8 @@ pub static TABLE: [Support; 17] = [
         split_levels: NONE,
         experts_in_ram_levels: NONE,
         drafts: false,
-        route: ONE_GPU,
+        // (the dense loader's, which keeps a dense model's last layers' matrices in the computer's memory: src/dynamic/dense.rs `load_cached`)
+        route: Route { dense_in_ram: true, ..ONE_GPU },
         saves: Some(Saves { plain: true, ..SAVED }),
         // (nothing of its own: the description and the dense lowering are the whole reading, the dense loader the engine)
         lossy: Some(Lossy { kind: Kind::Qwen3, chunk: LOSSY_CHUNK, page: 1, draft: 0, pack: None, reads: described, lossless_experts: true }),

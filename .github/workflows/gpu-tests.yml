@@ -350,6 +350,12 @@ jobs:
           "$E" logitsmodel qwen35 /tmp/q35d-tier
           "$E" tiercheck /tmp/q35d-tier --places 0 --dense 2
           "$E" tiercheck /tmp/q35d-tier --places 0 --dense 2 --layout i4
+          # (the plain dense kind and a family of the described layers, Granite's: the same step on the dense loader, #636; the same bits, lossless and at wren's layout)
+          for c in dense granite; do
+            "$E" logitsmodel "$c" "/tmp/$c-tier"
+            "$E" tiercheck "/tmp/$c-tier" --places 0 --dense 2
+            "$E" tiercheck "/tmp/$c-tier" --places 0 --dense 2 --layout i4
+          done
           # (GLM-5.3 as released in FP8: each expert packed on its own in places, as GLM-5.3-Flash's)
           "$E" logitsmodel glm-dsa-f8 /tmp/glm-dsa-f8-tier
           "$E" tiercheck /tmp/glm-dsa-f8-tier --places 6 --tokens 6
