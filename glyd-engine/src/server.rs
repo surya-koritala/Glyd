@@ -5124,6 +5124,8 @@ static LOST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 /// the model again when it is next asked for, and `glyd serve` alone ends with the error said.
 fn device_lost(err: &crate::ffi::Error) {
     eprintln!("glyd: the GPU cannot be used after this error; the server is stopping ({})", err.msg);
+    // (written down as a crash, where the command started a record: src/crash.rs)
+    crate::crash::fatal(&format!("the GPU's context was lost: {}", err.msg));
     #[cfg(test)]
     LOST.lock().unwrap_or_else(|e| e.into_inner()).push(err.msg.clone());
     #[cfg(not(test))]

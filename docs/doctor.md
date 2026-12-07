@@ -215,3 +215,27 @@ for it, and nothing is sent anywhere: it is printed, and you post it or not. It 
 computer (system, CPU, GPU, driver, memory, the backends, the sample plan) and the verdict. It leaves out what the bundle has:
 the folders, the names of the models in the caches, the environment, the service's configuration and its logs. So it holds no
 prompt, no model you did not name, no path under your home folder and no token. Read it before you post it.
+
+Where a crash record exists (the next section), the report ends with the latest one, before the verdict.
+
+## The crash record
+
+When `glyd run`, `glyd serve` or `glyd service` ends by a panic, or by an engine error nothing can go on after (the GPU's context
+is lost), glyd writes a small text file about it in its state folder: `crashes/` beside the service's `logs/`, in
+`$XDG_STATE_HOME/glyd`, else `~/.local/state/glyd` (on Windows too). It is for you: nothing is sent anywhere. The file is
+`glyd-crash-UNIXTIME-PID.txt`, readable by your account alone, and the last 5 are kept.
+
+It holds the version, the time, the command (`run`, `serve` or `service`), its flags, the GPU and the driver it read, how the
+process ended (a panic's thread, its place in the source and its message), and the last 20 lines of the engine's own log where
+it has one (the log of a model's worker of `glyd service`). `glyd doctor --report` includes the latest record, without the log's
+lines.
+
+It leaves out what a report leaves out: no path under your home folder, no token or key. And no prompt: of the flags it keeps
+the names, and the values only where they are a number, a time or a layout or load mode (`--context 4096`, `--keep-alive 5m`);
+any other value (`--prompt`, a file, a key, an address) is written as `<set>`. A panic's message is cut where it quotes text
+(a slice that fails on a character's edge quotes the whole string it sliced), after its first line, and at 240 characters. A
+message the program makes up from a word you gave it (a model's name in a request, for one) still holds that word: read the
+file before you post it.
+
+`GLYD_NO_CRASH_RECORD=1` turns it off. Delete the files at any time. A panic that the engine catches and turns into an error in
+words (a `tokenizer.json` that does not parse) is not a crash and leaves no record.

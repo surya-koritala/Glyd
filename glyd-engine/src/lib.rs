@@ -59,6 +59,7 @@ pub mod cpu_fp4;
 pub mod cpu_hb;
 pub mod cpu_hbg;
 mod cpu_simd;
+pub mod crash;
 pub mod deepseek_v4;
 pub mod dense_ram;
 pub mod dev;

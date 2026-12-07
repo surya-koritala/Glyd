@@ -644,7 +644,7 @@ pub const CMDS: &[Cmd] = &[
         name: "doctor",
         args: "[--bundle [FILE]] [--no-logs] [--report [MODEL ...]]",
         summary: "what this computer has for running models, each check with the line that fixes it",
-        detail: "--bundle writes the same as one file to attach to an issue. --report prints a short report to share in public: the computer's lines and the models named, with no folder, token or other model's name; it is sent nowhere.",
+        detail: "--bundle writes the same as one file to attach to an issue. --report prints a short report to share in public: the computer's lines, the models named and the latest crash record (glyd run, serve or service ended by a panic or an engine error: written in the state folder, the last 5 kept, GLYD_NO_CRASH_RECORD=1 turns it off), with no folder, token, prompt or other model's name; it is sent nowhere.",
         flags: &["machine", "json"],
     },
     Cmd {
@@ -1147,6 +1147,7 @@ pub fn man() -> String {
     }
     s.push_str(".SH ENVIRONMENT\n.TP\n.B GLYD_API_KEY\nThe API key that guards /v1 of glyd serve and the service.\n.TP\n.B GLYD_CACHE\nWhere packed models are kept.\n.TP\n.B HF_TOKEN\nA Hugging Face token.\n.TP\n.B GLYD_SERVICE_PORT\nThe service's port, for glyd ps, stop and run.\n");
     s.push_str(".TP\n.B GLYD_NO_UPDATE_CHECK\n1 stops glyd run and glyd serve from looking for a newer release when they start (update_check = false in the config file does too).\n");
+    s.push_str(".TP\n.B GLYD_NO_CRASH_RECORD\n1 stops glyd run, serve and service from writing a record of a crash (a panic, or an engine error nothing can go on after) in the state folder. A record is sent nowhere; glyd doctor \\-\\-report includes the latest.\n");
     s.push_str(".TP\n.B GLYD_FLAG_NAME\nEvery flag of glyd serve and glyd service: GLYD_ and the flag's name in capitals, _ for \\- (GLYD_KEEP_ALIVE is \\-\\-keep\\-alive). A flag goes over it, and it goes over the config file.\n");
     s.push_str(".SH FILES\n.TP\n.B glyd/config.toml\nThe config file of glyd serve and glyd service, in $XDG_CONFIG_HOME, else ~/.config (on Windows, %APPDATA%); \\-\\-config FILE names another. docs/config.md.\n");
     s.push_str(".SH SEE ALSO\nhttps://github.com/surya-koritala/Glyd\n");
