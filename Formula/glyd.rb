@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.36.2"
+  version "0.37.0"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.2/glyd-v0.36.2-macos-arm64.tar.gz"
-      sha256 "68e3ecc06d83b7ba4856fa4e3f2feb791e77b220ae6259f132c44cc5a144113e"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.37.0/glyd-v0.37.0-macos-arm64.tar.gz"
+      sha256 "ad559c7d7ed4b3cc75fd2b3fb5185313ecd5f7ed908a0a2a90887198d3bbd085"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.36.2.tar.gz"
-      sha256 "b70e98422a22f7aed663bb6f96dccc467bc361c3a92ae00e4023ea6ce57b49c4"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.37.0.tar.gz"
+      sha256 "90b6545a9c4c5e8dfbd0f5e04e6b6fcf9f8d01f8eab41589317049b293d8e01c"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.2/glyd-v0.36.2-linux-x86_64.tar.gz"
-      sha256 "6e3c5be4a6e8a2e86116bda764e2fa55f390eff7181f60581dd2f3aed8341a43"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.37.0/glyd-v0.37.0-linux-x86_64.tar.gz"
+      sha256 "26346ae7eb0cd85766a5883c5cb8fc98f8820bab6a85119037a23181e3cf0181"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.36.2/glyd-v0.36.2-linux-aarch64.tar.gz"
-      sha256 "46be87c4449c3aed8181af5d546e1cd707b55ea886e9da83dd64d951820ce302"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.37.0/glyd-v0.37.0-linux-aarch64.tar.gz"
+      sha256 "87f4a33da521e6122f4c81040e9236c78b02d3c0b3d9fe1d97c3e1785283c165"
     end
   end
 
