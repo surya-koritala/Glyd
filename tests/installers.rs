@@ -155,12 +155,13 @@ fn install_ps1_uninstall_takes_out_what_the_installer_put_in_and_never_the_model
 /// package and version, the schema they name, the release's zip and its sha256 as the list has it. Run here against a made-up release in a folder
 /// (GLYD_RELEASE_URL=file:///DIR), with a `cosign` that says yes or no standing in for the real one, and against the manifests this repository keeps (the structure,
 /// with their own hash as the list: the job in .github/workflows/winget.yml checks those hashes against the real release).
-#[cfg(unix)]
 #[test]
 fn the_winget_manifests_are_made_from_a_releases_list_and_the_check_holds_them_to_it() {
     use std::process::{Command, Output};
-    if Command::new("curl").arg("--version").output().is_err() {
-        eprintln!("no curl on this computer: the winget scripts' test is not run");
+    // (the scripts are POSIX shell: a computer with no sh, curl and chmod, or a Windows one with its own paths, does not run this)
+    let has = |tool: &str, args: &[&str]| Command::new(tool).args(args).output().is_ok();
+    if std::env::consts::OS == "windows" || !has("sh", &["-c", "exit 0"]) || !has("curl", &["--version"]) || !has("chmod", &[]) {
+        eprintln!("no POSIX shell, curl and chmod on this computer: the winget scripts' test is not run");
         return;
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -184,10 +185,9 @@ fn the_winget_manifests_are_made_from_a_releases_list_and_the_check_holds_them_t
     std::fs::write(release.join("SHA256SUMS-engine.sigstore.json"), "{}").unwrap();
     // (a cosign that is on the PATH ahead of any real one: the script checks the list's signature where it finds one)
     let cosign = |ok: bool| {
-        use std::os::unix::fs::PermissionsExt;
         let p = bin.join("cosign");
         std::fs::write(&p, format!("#!/bin/sh\nexit {}\n", if ok { 0 } else { 1 })).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Command::new("chmod").arg("755").arg(&p).status().unwrap().success());
     };
     let sh = |script: &str, args: &[&str], url: &Path| -> Output {
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
