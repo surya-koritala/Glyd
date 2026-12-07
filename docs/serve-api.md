@@ -126,7 +126,7 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | metric | kind | what |
 |---|---|---|
 | `glyd_requests_total{api}` | counter | requests taken for `chat_completions`, `completions`, `messages`, `responses`, `ollama` |
-| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests, or `--max-in-flight`), `connections` (50,000), `bodies` (the bodies' 1 GiB), `threads` (no thread to answer on), `queue_full` (`--max-queued-requests`), `queued_tokens` (`--max-queued-tokens`); `concurrency` (429: `--max-concurrent-requests`); and the sequences an operator's bound ended, 503: `waiting_timeout`, `running_timeout` (a request of `n` choices counts each) |
+| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests, or `--max-in-flight`), `connections` (50,000), `bodies` (the bodies' 1 GiB), `threads` (no thread to answer on), `queue_full` (`--max-queued-requests`), `queued_tokens` (`--max-queued-tokens`); `concurrency` (429: `--max-concurrent-requests`); and the sequences an operator's bound ended, 503: `waiting_timeout`, `running_timeout` (a request of `n` choices counts each); and those GPU memory another program took ended, 503: `gpu_memory` (The scheduler) |
 | `glyd_requests_in_flight` | gauge | requests taken and not yet answered to their end |
 | `glyd_prompt_tokens_total`, `glyd_prefix_cache_hit_tokens_total`, `glyd_generated_tokens_total` | counter | prompt tokens run or found in the prefix cache, those found, tokens written |
 | `glyd_sequences_finished_total{reason}` | counter | `stop`, `length`, `stopped` (the client left or cancelled), `error` |
@@ -465,7 +465,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 14 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 15 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -584,7 +584,16 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 - `not_counted`: in nvidia-smi's number for this process but not in `engine_bytes`. The record: 7,002 MiB in nvidia-smi
   against 6,663.8 MiB of buffers, 338 MiB of context, code and rounding.
 - Nothing is allocated for a request: it uses the KV and state made at load (what a finished request leaves there is kept for the
-  conversation's next turn while there is room). The counters are the process's.
+  conversation's next turn while there is room), and the rooms its draws, sums and queries take are made as the model is made ready to
+  serve. The counters are the process's.
+- `pressure` (`info_version` 15): GPU memory other programs took while the model is served, and what the scheduler did when a step found
+  none (GPU memory another program takes, under The scheduler). `taken_bytes`: what other programs (and the driver's context) hold now beyond
+  the least they held since serving began (`base_bytes`), read once a second (`measured_at`); `since`: when that passed 256 MiB (null:
+  it is under that now), `most_bytes` the most since then, `last_seen` the last reading that found it; `short_steps`, `short_at`,
+  `short_error`: the steps that found no memory, the last one's time and the driver's words; `sent_back`, `ended`: the requests sent back to
+  wait for it and those it ended; `holding`: whether fewer requests run together for it now; `words`: all of it as a line (null where
+  nothing was ever taken), what `glyd ps` prints under its table, e.g. `GPU memory taken by another process: 6144 MiB since
+  2026-12-06T21:04:10Z`. `/v1/glyd/status` has the same object as `gpu_pressure`, and `glyd ps --json` as each model's `gpu_pressure`.
 
 ## Requests
 
@@ -1003,6 +1012,7 @@ Errors before a reply:
 404 {"error":{"message":"no request has this id (the last 64 that ended are kept)","type":"invalid_request_error","param":null,"code":null}}
 421, 403: {"error":{"message":"...","type":"Forbidden","code":421}}     431: a header block past 64 KiB or 256 headers     503: past 50,000 open connections or 8,192 requests in flight
 429 {"error":{"message":"Model is overloaded","type":"rate_limit_error","param":null,"code":null}}     (past --max-concurrent-requests; 503s past the queue's bounds: Limits)
+503 {"error":{"message":"another program has taken the GPU memory this request needs: ...","type":"server_error","param":null,"code":null}}     (with Retry-After: 5: The scheduler)
 ```
 
 ## The fingerprint
@@ -1278,6 +1288,24 @@ The order the waiting sequences are let in, and which running one gives its room
   waits too long, 503, in either order.
 - The Anthropic and Ollama APIs have no `priority` (vLLM's Anthropic API has none either): their requests are served at 0. vLLM's `X-Vllm-Priority`
   header is not read.
+
+### GPU memory another program takes
+
+Another program (a game, a second engine) may take GPU memory while the model is served. What serving uses is made at load (the weights, the KV pages
+and states, the workspaces, the rooms the draws take), so memory taken after that slows nothing and fails nothing: the steps go on, and
+`memory.pressure` in `/v1/glyd/info` (and `glyd ps`) says how much is taken and since when. Where a step still asks the driver for memory and finds none
+(`cuMemAlloc ... out of memory`), the server does not fail and no request is dropped:
+
+- the step is given up, and every request that ran in it is sent back to wait, first in its place, and runs again from its tokens: its stream goes on
+  where it was, with no gap and no repeat, as one sent back for room does;
+- nothing is let in for 250 ms (doubled at each such step, up to 4 s), and half as many requests run together as did, until the steps have had their memory
+  for 10 seconds: slower while the memory is taken, as many as before after;
+- a request the memory has held back for 30 seconds since it was first sent back ends with 503 and `Retry-After: 5`, `another program has taken the GPU
+  memory this request needs: it waited 30 seconds for the memory to be free; try again later` (counted in `glyd_requests_refused_total` as `gpu_memory`;
+  a stream that has begun ends with that error as its last event). A request whose own work finds no memory (an image's tower) ends the same way, 503 with
+  `Retry-After: 5`, and the others go on.
+
+The server's `state` stays `ready` throughout: a step without memory is not a failure of the engine (a lost GPU context still is).
 
 ## Limits
 

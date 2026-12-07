@@ -193,7 +193,7 @@ pub(super) fn anthropic_body(code: u16, msg: &str) -> String {
 }
 
 fn fail(s: &mut dyn Conn, cors: &str, code: u16, msg: &str) {
-    respond_with(s, code, "application/json", cors, anthropic_body(code, msg).as_bytes());
+    respond_with(s, code, "application/json", &super::retry_headers(cors, code, msg), anthropic_body(code, msg).as_bytes());
 }
 
 /// An event of a streamed Messages reply, as one chunk of the chunked body.
