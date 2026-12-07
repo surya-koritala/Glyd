@@ -358,7 +358,10 @@ pub(crate) fn supported_in(name: &str, c: &crate::runtime::config::ModelConfig) 
     let d = crate::runtime::describe::describe_config(c).map_err(|e| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix()))?;
     let max_pos = c.shared.max_position_embeddings.unwrap_or(crate::support::DEFAULT_CTX);
     // (what the plain dense row's sizes do not take is refused where the lowering would take it: a scaled rotary is a described family's, src/support.rs)
-    let said = match (crate::dynamic::lower::dense(&d, Vec::new(), max_pos), dense_lacks(&d)) {
+    // (Ministral 3's yarn rotary, which its description reads for its embedding releases alone (`describe::MINISTRAL3_TEXT_NOT_READ`): one table scaled
+    // the same at every length, which the lowering makes, at a factor its release fixes)
+    let lacks = dense_lacks(&d).filter(|w| !(*w == "rope scaling" && c.text_type == "ministral3"));
+    let said = match (crate::dynamic::lower::dense(&d, Vec::new(), max_pos), lacks) {
         (Ok(_), None) => return Ok(()),
         (_, Some(what)) => format!("{name} has {what}, which this engine does not run yet"),
         (Err(e), None) => format!("{name}: {}", e.msg),
@@ -3610,6 +3613,14 @@ mod tests {
         let scaled = DENSE.replace(r#""rope_scaling": null"#, r#""rope_scaling": {"rope_type": "linear", "factor": 2.0}"#);
         let r = supported("m", &scaled).unwrap_err();
         assert!(r.code == CANNOT && r.what == "m has rope scaling, which this engine does not run yet", "{r}");
+        // (Ministral 3's yarn rotary, read for its embedding releases alone: Nemotron 3 Embed's config runs)
+        let ministral3 = r#"{"architectures": ["Ministral3Model"], "head_dim": 128, "hidden_act": "silu", "hidden_size": 2048, "intermediate_size": 6144,
+            "is_causal": false, "llama_4_scaling": {"beta": 0.1, "original_max_position_embeddings": 16384}, "max_position_embeddings": 262144,
+            "model_type": "ministral3", "num_attention_heads": 24, "num_hidden_layers": 16, "num_key_value_heads": 8, "pooling": "avg", "rms_norm_eps": 1e-05,
+            "rope_parameters": {"apply_yarn_scaling": false, "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "llama_4_scaling_beta": 0.1, "mscale": 1.0,
+            "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384, "rope_theta": 1000000.0, "rope_type": "yarn", "type": "yarn"},
+            "rope_theta": 1000000.0, "sliding_window": null, "tie_word_embeddings": true, "vocab_size": 131072}"#;
+        supported("nemotron-3-embed", ministral3).unwrap_or_else(|r| panic!("{r}"));
         // (a window is a parameter of the attention kind: the lowering takes it)
         let windowed = DENSE
             .replace(r#""model_type": "qwen3""#, r#""model_type": "mistral""#)
