@@ -639,7 +639,9 @@ impl Launcher for Processes {
         }
         // (the worker never attaches to a service, or starts one)
         // (the worker downloads nothing: what a request may load is what `glyd pull` fetched)
+        // (and its log's place: a crash record of the worker holds the log's last lines, src/crash.rs)
         cmd.env("GLYD_SERVICE", "0")
+            .env("GLYD_WORKER_LOG", &log)
             .env("HF_HUB_OFFLINE", "1")
             .stdin(std::process::Stdio::null())
             .stdout(out.try_clone().map_err(|e| e.to_string())?)
@@ -4359,8 +4361,8 @@ pub(crate) mod tests {
         assert_eq!((http(addr, "GET", "/v2/health/live", &[], "").0, http(addr, "GET", "/v2/health/ready", &[], "").0), (200, 200));
         assert!(http(addr, "GET", "/v2", &[], "").1.starts_with("{\"name\":\"glyd\""));
         // (another server's route that Glyd has not: 501, and no model loaded for it)
-        let (c, b) = http(addr, "POST", "/v1/embeddings", &[key], "{\"model\":\"a/x\",\"input\":\"hi\"}");
-        assert!(c == 501 && b.contains("embeddings") && f.starts.load(Ordering::SeqCst) == 0, "{c} {b}");
+        let (c, b) = http(addr, "POST", "/v1/rerank", &[key], "{\"model\":\"a/x\",\"query\":\"hi\",\"documents\":[\"a\"]}");
+        assert!(c == 501 && b.contains("rerank") && f.starts.load(Ordering::SeqCst) == 0, "{c} {b}");
         assert_eq!(http(addr, "GET", "/load", &[], "").0, 401);
         assert_eq!(http(addr, "GET", "/load", &[key], ""), (200, "{\"server_load\":0}".to_string()));
         // (the model list says which are loaded: none yet)

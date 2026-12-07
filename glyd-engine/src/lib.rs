@@ -59,6 +59,7 @@ pub mod cpu_fp4;
 pub mod cpu_hb;
 pub mod cpu_hbg;
 mod cpu_simd;
+pub mod crash;
 pub mod deepseek_v4;
 pub mod dense_ram;
 pub mod dev;
@@ -77,6 +78,7 @@ pub mod doctor;
 #[cfg(feature = "dev")]
 pub mod dsv4_ref;
 pub mod dynamic;
+pub mod embed;
 pub mod engine_api;
 pub mod entry;
 pub mod f8;
