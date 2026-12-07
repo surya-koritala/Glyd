@@ -1266,13 +1266,14 @@ pub fn keep_of(body: &[u8]) -> Result<Keep, String> {
     }
 }
 
-/// Whether an Ollama request has no prompt (`/api/chat` with no messages, `/api/generate` with no prompt and no suffix): it loads its model, or with `keep_alive: 0`
+/// Whether an Ollama request has no prompt (`/api/chat` with no messages, `/api/generate` with no prompt and no suffix, or empty ones): it loads its model, or with `keep_alive: 0`
 /// unloads it, and runs nothing.
 fn no_prompt(path: &str, body: &[u8]) -> bool {
     let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     match path {
         "/api/chat" => v.get("messages").and_then(|m| m.as_array()).is_some_and(|m| m.is_empty()),
-        "/api/generate" => v.get("prompt").and_then(|p| p.as_str()).is_none_or(str::is_empty) && v.get("suffix").is_none(),
+        // (an empty suffix is none: the Ollama CLI's `ollama stop` and `ollama rm` send `"suffix": ""` with the keep-alive of 0)
+        "/api/generate" => ["prompt", "suffix"].into_iter().all(|k| v.get(k).and_then(|p| p.as_str()).is_none_or(str::is_empty)),
         _ => false,
     }
 }
@@ -1441,10 +1442,12 @@ pub struct Store {
     pub packed: PathBuf,
     /// The Hub a pull asks (the environment's, whose cache is `cache`; a test's made-up one). Err: why there is none (HF_HUB_OFFLINE).
     pub hub: Box<dyn Fn() -> Result<crate::hub::Hub, String> + Send + Sync>,
+    /// What `glyd fit` says of a model (`MODEL[:LEVEL]`) on this computer, said before a pull fetches it (`fit_here`; a test's made-up one).
+    pub fit: Box<dyn Fn(&str) -> Fit + Send + Sync>,
 }
 
 impl Store {
-    /// The store of this account: the Hub's cache, the engine's packed copies, the Hub the environment names.
+    /// The store of this account: the Hub's cache, the engine's packed copies, the Hub the environment names, `glyd fit` of this computer.
     pub fn of_env() -> Store {
         Store {
             cache: crate::hub::hub_cache(),
@@ -1456,7 +1459,47 @@ impl Store {
                     Ok(crate::hub::Hub::from_env())
                 }
             }),
+            fit: Box::new(fit_here),
         }
+    }
+}
+
+/// What `glyd fit` says of a model on this computer, before a pull fetches it: the level `glyd run` would load and its context, or why nothing loads, or
+/// why it could not be told (`fits` None). A pull goes on whatever it says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fit {
+    pub fits: Option<bool>,
+    pub level: Option<String>,
+    pub context: Option<usize>,
+    /// The line a pull says first: `glyd fit`'s verdict in words.
+    pub said: String,
+}
+
+impl Fit {
+    /// The first line of a pull's progress: Ollama's clients show `status`; `glyd.fit` has the verdict's fields.
+    fn line(&self) -> serde_json::Value {
+        serde_json::json!({"status": self.said, "glyd": {"fit": {"fits": self.fits, "level": self.level, "context": self.context}}})
+    }
+}
+
+/// `glyd fit MODEL` on this computer (`plan::planned`, the plan `glyd run` loads): the level chosen, or the refusal `run` would give. The pull of the model
+/// is not refused for it.
+pub fn fit_here(model: &str) -> Fit {
+    let a = Args::from(["fit".to_string(), model.to_string()]);
+    match crate::plan::planned(&a) {
+        Ok(p) => match (&p.refusal, &p.plan.chosen) {
+            (None, Some(c)) => Fit {
+                fits: Some(true),
+                level: Some(c.level.to_string()),
+                context: Some(c.context),
+                said: format!("glyd fit: {} loads on this machine at {}, {} tokens of context", p.name, c.level, c.context),
+            },
+            (r, _) => {
+                let why = r.as_ref().map_or_else(|| "nothing fits this machine".to_string(), |r| r.what.clone());
+                Fit { fits: Some(false), level: None, context: None, said: format!("glyd fit: {} does not load on this machine: {why}", p.name) }
+            }
+        },
+        Err(r) => Fit { fits: None, level: None, context: None, said: format!("glyd fit: could not tell for {model}: {}", r.what) },
     }
 }
 
@@ -1466,6 +1509,20 @@ pub struct Admin {
     pub store: Store,
     pub allow_pull: bool,
     pub remote: bool,
+    /// `--allow-unsigned-local`: Ollama's own management routes (`/api/pull`, `DELETE /api/delete`, `/api/create`, `/api/copy`) are taken without the
+    /// account's secret from this computer's own address, as Ollama takes them (its clients cannot sign). From another address the secret is needed still.
+    pub unsigned_local: bool,
+}
+
+/// Ollama's own routes that manage the models: the ones an unmodified Ollama client sends (`ollama pull`, `rm`, `create`, `cp`).
+fn ollama_manage_route(method: &str, path: &str) -> bool {
+    matches!((method, path), ("POST", "/api/pull" | "/api/create" | "/api/copy") | ("DELETE", "/api/delete"))
+}
+
+/// Whether a request that manages the models may go without the account's secret: `--allow-unsigned-local` given, one of Ollama's own routes, from this
+/// computer's own address (`peer`), and no `X-Glyd-Auth` sent (a signature that is sent is checked).
+fn unsigned_ok(unsigned_local: bool, method: &str, path: &str, peer: Option<std::net::IpAddr>, signed: bool) -> bool {
+    unsigned_local && !signed && ollama_manage_route(method, path) && peer.is_some_and(|ip| ip.to_canonical().is_loopback())
 }
 
 /// What the proxy knows about itself.
@@ -1633,6 +1690,11 @@ fn name_of(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(body).ok()?.get("name")?.as_str().filter(|n| !n.is_empty()).map(str::to_string)
 }
 
+/// The model a pull, a delete or a create names: its `model`, else its `name` (the Ollama CLI sends `{"model": "", "name": NAME}`); empty where neither.
+fn asked_name(body: &[u8]) -> String {
+    model_of(body).filter(|m| !m.is_empty()).or_else(|| name_of(body)).unwrap_or_default()
+}
+
 impl Server {
     /// The service's metrics: its own state (what is loaded, draining, the requests in flight and refused); a model's tokens and latencies are on that model's own server.
     fn metrics(&self) -> String {
@@ -1710,7 +1772,7 @@ impl Server {
     fn create(&self, s: &mut TcpStream, req: &Request) {
         let Some(dir) = self.models.variants.clone() else { return ollama_error(s, 501, "this service keeps no variants") };
         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-        let name = v.get("model").or_else(|| v.get("name")).and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let name = asked_name(&req.body);
         let made = crate::variant::from_create(&v).map_err(|e| (400, e)).and_then(|mut x| {
             x.name = name.clone();
             // (over a model that is here, as Ollama's create is: a request for the variant then loads it)
@@ -1833,12 +1895,15 @@ impl Server {
     fn pull(&self, s: &mut TcpStream, req: &Request, ollama: bool) {
         let fail = |s: &mut TcpStream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-        let name = v.get("model").or_else(|| v.get("name")).and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let name = asked_name(&req.body);
         let stream = v.get("stream").and_then(|x| x.as_bool()) != Some(false);
         let (repo, level) = match hub_model(&name, &self.manifest) {
             Ok(x) => x,
             Err((code, why)) => return fail(s, code, &why),
         };
+        // (what `glyd fit` says of it here, said first and not a refusal: the level that will load, or that nothing does; asked before anything is held, a
+        // streamed pull's alone)
+        let fit = stream.then(|| (self.admin.store.fit)(&level.as_ref().map_or_else(|| repo.clone(), |l| format!("{repo}:{l}"))));
         // (no delete of any copy of the model while it is pulled, nor a second pull of it)
         let claimed = models::repos_of(&repo, None).unwrap_or_else(|_| vec![repo.clone()]);
         if !self.claim(&claimed) {
@@ -1853,6 +1918,9 @@ impl Server {
                 alive = s.write_all(format!("{line}\n").as_bytes()).and_then(|_| s.flush()).is_ok();
             }
         };
+        if let Some(f) = &fit {
+            say(s, f.line());
+        }
         let result = self.fetch(&name, &repo, level.as_deref(), &mut |line| say(s, line));
         self.unclaim(&claimed);
         match result {
@@ -1947,8 +2015,7 @@ impl Server {
     /// unloaded first; one that is in use, being loaded, pulled or deleted is not removed (409), and none of its copies is loaded while its files go.
     fn delete(&self, s: &mut TcpStream, req: &Request, ollama: bool) {
         let fail = |s: &mut TcpStream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
-        let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
-        let name = v.get("model").or_else(|| v.get("name")).and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let name = asked_name(&req.body);
         // (a variant holds no weights: its file goes, and its base stays; a server of its own that is idle goes with it)
         if let Some(dir) = &self.models.variants {
             if let Some(x) = crate::variant::load_in(dir, &name, &self.manifest) {
@@ -2051,11 +2118,16 @@ impl Server {
                     "pulling a model over HTTP is off: start the service with --allow-pull (GLYD_ALLOW_PULL=1, or allow_pull = true in the config file's [global]); a pull then carries the account's secret, as glyd stop does (docs/service.md). Or run glyd pull NAME on this computer",
                 );
             }
-            if !self.control_ok(&req, &path) {
-                return say(
-                    &mut s,
-                    "this is for the account that runs the service: glyd stop and glyd service stop carry its secret, and a request that manages the models carries it in X-Glyd-Auth (docs/service.md)",
-                );
+            // (an Ollama client cannot sign: with --allow-unsigned-local its own routes are taken unsigned from this computer's own address, as Ollama takes
+            // them; never from another address)
+            let signed = req.header("x-glyd-auth").is_some();
+            if !unsigned_ok(self.admin.unsigned_local, &req.method, &path, peer, signed) && !self.control_ok(&req, &path) {
+                let why = if ollama_manage_route(&req.method, &path) && !signed {
+                    "this is for the account that runs the service: a request that manages the models carries the account's secret in X-Glyd-Auth, as glyd stop does (docs/service.md). For an Ollama client (ollama pull, ollama rm) on this computer, which cannot send it, start the service with --allow-unsigned-local (GLYD_ALLOW_UNSIGNED_LOCAL=1, or allow_unsigned_local = true in the config file's [global])"
+                } else {
+                    "this is for the account that runs the service: glyd stop and glyd service stop carry its secret, and a request that manages the models carries it in X-Glyd-Auth (docs/service.md)"
+                };
+                return say(&mut s, why);
             }
         }
         match (req.method.as_str(), path.as_str()) {
@@ -2074,6 +2146,8 @@ impl Server {
             ("GET", "/load") => respond(&mut s, 200, "application/json", &format!("{{\"server_load\":{}}}", self.life.inflight())),
             ("POST", "/abort_request") => self.abort(&mut s, &req, abort_all),
             ("GET", "/") => respond(&mut s, 200, "text/html; charset=utf-8", PAGE),
+            // (Ollama's clients ask HEAD / first, whether a server is up: `ollama pull` and `ollama rm` stop on anything but a 200)
+            ("HEAD", "/") => respond(&mut s, 200, "text/html; charset=utf-8", ""),
             // (the build's version, with no key: the service's own, which is the build of every model it starts)
             ("GET", "/version") => respond(&mut s, 200, "application/json", &crate::server::version_json()),
             // (ready: the service takes requests, it loads a model when one asks; not while it drains)
@@ -2462,8 +2536,9 @@ pub fn run(a: &Args) -> i32 {
     let manifest = Manifest::load();
     let scan_with = manifest.clone();
     let local = Box::new(move || models::scan(&crate::hub::hub_cache(), &scan_with));
-    let admin = Admin { store: Store::of_env(), allow_pull: a.has("allow-pull"), remote: a.has("allow-remote-manage") };
-    let (allow_pull, remote) = (admin.allow_pull, admin.remote);
+    let admin =
+        Admin { store: Store::of_env(), allow_pull: a.has("allow-pull"), remote: a.has("allow-remote-manage"), unsigned_local: a.has("allow-unsigned-local") };
+    let (allow_pull, remote, unsigned_local) = (admin.allow_pull, admin.remote, admin.unsigned_local);
     let (bound, stop, sv) = match serve(&format!("{host}:{port}"), pool, manifest, local, key.clone(), secret, local_only, models, admin) {
         Ok(x) => x,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -2489,13 +2564,23 @@ pub fn run(a: &Args) -> i32 {
     );
     if allow_pull || remote {
         eprintln!(
-            "glyd service: {}{} (each such request carries this account's secret)",
+            "glyd service: {}{} ({})",
             if allow_pull { "a request may pull a model from the Hub" } else { "" },
             match (allow_pull, remote) {
                 (true, true) => ", and requests that manage the models are taken from other computers",
                 (false, true) => "requests that manage the models are taken from other computers",
                 _ => "",
+            },
+            if unsigned_local {
+                "Ollama's own routes from this computer need no secret, every other such request carries it"
+            } else {
+                "each such request carries this account's secret"
             }
+        );
+    }
+    if unsigned_local {
+        eprintln!(
+            "glyd service: Ollama's clients on this computer may pull, delete, create and copy models without the account's secret (--allow-unsigned-local): any program or user of this computer that reaches the port can; from another computer the secret is still needed"
         );
     }
     // SIGTERM: no new requests, the ones in flight finish (up to --drain-timeout seconds), the models are unloaded, the process ends
@@ -2876,7 +2961,7 @@ fn service_flags(a: &Args) -> Vec<String> {
             v.push(x.to_string());
         }
     }
-    for f in ["allow-pull", "allow-remote-manage"] {
+    for f in ["allow-pull", "allow-remote-manage", "allow-unsigned-local"] {
         if a.has(f) {
             v.push(format!("--{f}"));
         }
@@ -3983,8 +4068,13 @@ pub(crate) mod tests {
     /// `live_service` with what it serves its models with (`models`: the config file's sections, the variants).
     fn live_with(f: &Arc<Fakes>, keep: Option<Duration>, key: Option<&str>, local_only: bool, models: Models) -> (SocketAddr, Arc<Server>) {
         let have = || ["a/x", "a/y", "a/z"].iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None }).collect();
-        let none = Store { cache: PathBuf::from("no-cache"), packed: PathBuf::from("no-packed"), hub: Box::new(|| Err("no Hub in this test".to_string())) };
-        let admin = Admin { store: none, allow_pull: false, remote: false };
+        let none = Store {
+            cache: PathBuf::from("no-cache"),
+            packed: PathBuf::from("no-packed"),
+            hub: Box::new(|| Err("no Hub in this test".to_string())),
+            fit: Box::new(made_up_fit),
+        };
+        let admin = Admin { store: none, allow_pull: false, remote: false, unsigned_local: false };
         let (addr, _stop, sv) =
             serve("127.0.0.1:0", pool(f, keep, 2), Manifest::load(), Box::new(have), key.map(str::to_string), SECRET.to_string(), local_only, models, admin)
                 .unwrap();
@@ -4291,8 +4381,12 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&cache);
         let packed = cache.with_extension("packed");
         let (endpoint, at) = (hub.endpoint().to_string(), cache.clone());
-        let store =
-            Store { cache: cache.clone(), packed: packed.clone(), hub: Box::new(move || Ok(crate::hub::Hub::new(&endpoint, None, at.clone(), 1024, 2))) };
+        let store = Store {
+            cache: cache.clone(),
+            packed: packed.clone(),
+            hub: Box::new(move || Ok(crate::hub::Hub::new(&endpoint, None, at.clone(), 1024, 2))),
+            fit: Box::new(made_up_fit),
+        };
         let f = Fakes::new();
         let scan_at = cache.clone();
         let (addr, _stop, sv) = serve(
@@ -4304,7 +4398,7 @@ pub(crate) mod tests {
             SECRET.to_string(),
             true,
             Models::default(),
-            Admin { store, allow_pull: true, remote: false },
+            Admin { store, allow_pull: true, remote: false, unsigned_local: false },
         )
         .unwrap();
         let send = |method: &str, path: &str, body: &str| {
@@ -4322,8 +4416,10 @@ pub(crate) mod tests {
         let (c, b) = send("POST", "/api/pull", pull);
         assert_eq!(c, 200, "{b}");
         let lines: Vec<serde_json::Value> = b.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!((lines[0]["status"].as_str(), lines.last().unwrap()["status"].as_str()), (Some("pulling manifest"), Some("success")), "{b}");
-        let size = &lines[1];
+        // (first what glyd fit says of it here, then the manifest)
+        assert!(lines[0]["status"].as_str().is_some_and(|t| t.starts_with("glyd fit: org/model loads")) && lines[0]["glyd"]["fit"]["fits"] == true, "{b}");
+        assert_eq!((lines[1]["status"].as_str(), lines.last().unwrap()["status"].as_str()), (Some("pulling manifest"), Some("success")), "{b}");
+        let size = &lines[2];
         assert!(
             size["status"].as_str().is_some_and(|t| t.starts_with("org/model: ") && t.contains("2 files"))
                 && size["glyd"]["total"] == tiny.len() + 2000
@@ -4372,6 +4468,147 @@ pub(crate) mod tests {
         assert!(c == 403 && b.contains("--allow-pull") && b.contains("allow_pull = true"), "{b}");
         sv.pool.shutdown();
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// What `glyd fit` says in the tests: org/model loads at penguin, a model named `big` loads nowhere.
+    fn made_up_fit(model: &str) -> Fit {
+        if model.contains("big") {
+            Fit { fits: Some(false), level: None, context: None, said: format!("glyd fit: {model} does not load on this machine: nothing fits this machine") }
+        } else {
+            Fit {
+                fits: Some(true),
+                level: Some("penguin".into()),
+                context: Some(4096),
+                said: format!("glyd fit: {model} loads on this machine at penguin, 4096 tokens of context"),
+            }
+        }
+    }
+
+    /// One request as the Ollama CLI's Go client writes it (api/client.go: `do` and `stream`): its headers, no `Connection: close` (Go keeps the connection),
+    /// no `X-Glyd-Auth`; the answer read until the service closes it. (status, head, body)
+    fn as_ollama_cli(addr: SocketAddr, method: &str, path: &str, body: Option<&str>, accept: &str) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: ollama/0.13.1 (arm64 darwin) Go/go1.24.1\r\n");
+        if let Some(b) = body {
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str(&format!("Accept: {accept}\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n{}", body.unwrap_or("")));
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+        (head.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0), head.to_string(), body.to_string())
+    }
+
+    /// #563: `ollama pull` and `ollama rm` as an unmodified Ollama client makes them (`OLLAMA_HOST` at the service), replayed byte for byte from the CLI's source
+    /// (cmd/cmd.go PullHandler, DeleteHandler; api/client.go): HEAD / first, then the pull's body with the name in its deprecated `name` and `model` empty, its
+    /// progress read line by line as `ProgressResponse` (an `error` field ends it), and for rm a show, a generate with `keep_alive` "0s" (the unload) and the
+    /// delete. With `--allow-unsigned-local` they go unsigned from this computer's own address; the first line of the pull is what `glyd fit` says, and a
+    /// model that fits nowhere is pulled all the same. Without the flag the refusal says how to allow it; Glyd's own routes need the secret either way.
+    #[test]
+    fn an_unmodified_ollama_client_pulls_and_deletes_through_the_service_from_here() {
+        let tiny = r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 128, "intermediate_size": 128, "num_hidden_layers": 1,
+"num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64, "vocab_size": 128, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "max_position_embeddings": 4096,
+"tie_word_embeddings": true, "hidden_act": "silu"}"#;
+        let weights: Vec<u8> = (0..2000u32).map(|i| (i * 3 % 251) as u8).collect();
+        let files = vec![("config.json".to_string(), tiny.as_bytes().to_vec()), ("model.safetensors".to_string(), weights.clone())];
+        let (_mock, hub, cache) = crate::hub::tests::mock_with(files);
+        let _ = std::fs::remove_dir_all(&cache);
+        let start = |unsigned_local: bool, fit: fn(&str) -> Fit| {
+            let (endpoint, at, scan_at) = (hub.endpoint().to_string(), cache.clone(), cache.clone());
+            let store = Store {
+                cache: cache.clone(),
+                packed: cache.with_extension("packed"),
+                hub: Box::new(move || Ok(crate::hub::Hub::new(&endpoint, None, at.clone(), 1024, 2))),
+                fit: Box::new(fit),
+            };
+            let (addr, _stop, sv) = serve(
+                "127.0.0.1:0",
+                pool(&Fakes::new(), None, 2),
+                Manifest::load(),
+                Box::new(move || models::scan(&scan_at, &Manifest::load())),
+                None,
+                SECRET.to_string(),
+                true,
+                Models::default(),
+                Admin { store, allow_pull: true, remote: false, unsigned_local },
+            )
+            .unwrap();
+            (addr, sv)
+        };
+        let (pull, rm) = (r#"{"model":"","username":"","password":"","name":"org/model"}"#, r#"{"model":"","name":"org/model"}"#);
+        let nd = "application/x-ndjson";
+        // without --allow-unsigned-local: the server is up (HEAD /), and the pull and the delete are refused in Ollama's error shape, saying how to allow them
+        let (addr, sv) = start(false, made_up_fit);
+        assert_eq!(as_ollama_cli(addr, "HEAD", "/", None, "application/json").0, 200);
+        for (m, p, b, acc) in [("POST", "/api/pull", pull, nd), ("DELETE", "/api/delete", rm, "application/json")] {
+            let (c, _, b) = as_ollama_cli(addr, m, p, Some(b), acc);
+            let e: serde_json::Value = serde_json::from_str(&b).unwrap();
+            assert!(c == 403 && e["error"].as_str().is_some_and(|t| t.contains("--allow-unsigned-local")), "{p}: {c} {b}");
+        }
+        assert!(!cache.join("models--org--model").exists());
+        sv.pool.shutdown();
+        // with it: `ollama pull org/model`, the model fitting nowhere here (the pull is not refused for it)
+        let (addr, sv) = start(true, |m| made_up_fit(&format!("{m} big")));
+        let (c, head, _) = as_ollama_cli(addr, "HEAD", "/", None, "application/json");
+        assert!(c == 200 && head.contains("Content-Length: 0"), "{head}");
+        let (c, head, b) = as_ollama_cli(addr, "POST", "/api/pull", Some(pull), nd);
+        assert!(c == 200 && head.contains("application/x-ndjson"), "{head}");
+        let lines: Vec<serde_json::Value> = b.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(lines[0]["status"].as_str().is_some_and(|t| t.contains("does not load on this machine")) && lines[0]["glyd"]["fit"]["fits"] == false, "{b}");
+        assert_eq!(lines[1]["status"], "pulling manifest");
+        for l in &lines {
+            // (the Go client stops at a line with an `error`; a line with a digest is a bar, its total and completed whole numbers)
+            assert!(l.get("error").is_none() && l["status"].is_string(), "{l}");
+            if l.get("digest").is_some() {
+                assert!(l["total"].is_u64() && l["completed"].as_u64().unwrap_or(0) <= l["total"].as_u64().unwrap(), "{l}");
+            }
+        }
+        let last_bar = lines.iter().rev().find(|l| l["status"] == "pulling model.safetensors").unwrap();
+        assert!(last_bar["total"] == 2000 && last_bar["completed"] == 2000, "{last_bar}");
+        assert_eq!(lines.last().unwrap()["status"], "success");
+        let snap = cache.join("models--org--model").join("snapshots").join("c".repeat(40));
+        assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), weights);
+        // `ollama rm org/model`: HEAD /, the show, the generate that unloads it, the delete; it prints deleted 'org/model' on a 200
+        assert_eq!(as_ollama_cli(addr, "HEAD", "/", None, "application/json").0, 200);
+        let show = r#"{"model":"org/model","system":"","template":"","verbose":false,"options":null,"name":""}"#;
+        assert_eq!(as_ollama_cli(addr, "POST", "/api/show", Some(show), "application/json").0, 200);
+        let unload = r#"{"model":"org/model","prompt":"","suffix":"","system":"","template":"","keep_alive":"0s","options":null}"#;
+        let (c, _, b) = as_ollama_cli(addr, "POST", "/api/generate", Some(unload), nd);
+        assert!(c == 200 && b.contains("\"done\":true") && b.contains("\"done_reason\":\"unload\""), "{c} {b}");
+        let (c, _, b) = as_ollama_cli(addr, "DELETE", "/api/delete", Some(rm), "application/json");
+        assert_eq!((c, b.as_str()), (200, "{}"));
+        assert!(!cache.join("models--org--model").exists() && sv.pool.loaded().is_empty());
+        let (c, _, b) = as_ollama_cli(addr, "DELETE", "/api/delete", Some(rm), "application/json");
+        assert!(c == 404 && b.starts_with("{\"error\":"), "{b}");
+        // a signature that is sent is checked; Glyd's own routes, and an unload or a stop, carry the secret still
+        let (c, _, _) = {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let r = format!("DELETE /api/delete HTTP/1.1\r\nHost: {addr}\r\nX-Glyd-Auth: 1.00\r\nContent-Length: {}\r\n\r\n{rm}", rm.len());
+            s.write_all(r.as_bytes()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            (out.split(' ').nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0), (), ())
+        };
+        assert_eq!(c, 403, "a wrong signature");
+        for (p, b) in [
+            ("/v1/glyd/pull", r#"{"model":"org/model"}"#),
+            ("/v1/glyd/delete", r#"{"model":"org/model"}"#),
+            ("/v1/glyd/unload", r#"{"all":true}"#),
+            ("/v1/glyd/shutdown", "{}"),
+        ] {
+            assert_eq!(http(addr, "POST", p, &[], b).0, 403, "{p}");
+        }
+        sv.pool.shutdown();
+        let _ = std::fs::remove_dir_all(&cache);
+        // (unsigned is for Ollama's routes, from this computer's own address, with the flag, and no signature sent)
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        assert!(unsigned_ok(true, "POST", "/api/pull", ip("::ffff:127.0.0.1"), false) && unsigned_ok(true, "DELETE", "/api/delete", ip("::1"), false));
+        assert!(!unsigned_ok(true, "POST", "/api/pull", ip("192.168.1.5"), false), "another computer's address");
+        assert!(!unsigned_ok(true, "POST", "/api/pull", None, false) && !unsigned_ok(false, "POST", "/api/pull", ip("127.0.0.1"), false));
+        assert!(!unsigned_ok(true, "POST", "/api/pull", ip("127.0.0.1"), true), "a signature sent is checked");
+        assert!(!unsigned_ok(true, "POST", "/v1/glyd/unload", ip("127.0.0.1"), false) && !unsigned_ok(true, "GET", "/api/delete", ip("127.0.0.1"), false));
     }
 
     #[test]

@@ -547,7 +547,8 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
     let empty = if chat {
         v.get("messages").and_then(Value::as_array).is_some_and(<[Value]>::is_empty)
     } else {
-        v.get("prompt").and_then(Value::as_str).is_none_or(str::is_empty) && v.get("suffix").is_none()
+        // (an empty suffix is none: `ollama stop` and `ollama rm` send `"suffix": ""`)
+        ["prompt", "suffix"].into_iter().all(|k| v.get(k).and_then(Value::as_str).is_none_or(str::is_empty))
     };
     if empty {
         let unload = v.get("keep_alive").is_some_and(|k| k.as_i64() == Some(0) || k.as_str().is_some_and(|k| k == "0" || k == "0s"));
@@ -1161,6 +1162,10 @@ mod tests {
         assert_eq!((at(&d, &["done"]).as_bool(), at(&d, &["done_reason"]).as_str(), at(&d, &["response"]).as_str()), (Some(true), Some("load"), Some("")));
         let (_, _, body) = post(addr, "/api/chat", r#"{"model":"m","messages":[],"keep_alive":0}"#);
         assert_eq!(at(&parse(body.trim()), &["done_reason"]).as_str(), Some("unload"));
+        // (`ollama stop` and `ollama rm` as the Ollama CLI sends them: every string field there and empty, the keep-alive "0s")
+        let stop = r#"{"model":"m","prompt":"","suffix":"","system":"","template":"","keep_alive":"0s","options":null}"#;
+        let (_, _, body) = post(addr, "/api/generate", stop);
+        assert_eq!(at(&parse(body.trim()), &["done_reason"]).as_str(), Some("unload"), "{body}");
         // refused: in Ollama's `{"error": "..."}`
         let (st, _, body) = post(addr, "/api/generate", r#"{"prompt":"hi","format":"xml"}"#);
         assert_eq!(st, 400);
