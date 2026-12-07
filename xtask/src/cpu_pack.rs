@@ -2,6 +2,7 @@
 //!
 //!     cargo xtask pack-listing PACKED_DIR OUT_DIR        # OUT_DIR/tensors.json and files.json: the sha256 of every tensor and of every file of the pack
 //!     cargo xtask pack-check GLYD_JSON MODEL REVISION LEVEL   # a pack a pod made is of this model, revision and level, or it would be published as another's
+//!     cargo xtask peak COMMAND [ARGS...]                 # the command run as it is, then its peak resident memory and its time said on the standard error
 //!
 //! `pack-listing` is the Python script that stood in the action's pack step, in Rust: it wrote the same two files, byte for byte, and said the same line. The
 //! tensors are those of the `*.safetensors` files of the directory, in the order of their names and of their headers (each with its file, name, dtype, shape and the
@@ -29,6 +30,71 @@ pub fn listing_main(args: &[String], out: &mut String) -> Res<()> {
         }
         _ => Err(usage(LISTING)),
     }
+}
+
+const PEAK: &str = "usage: cargo xtask peak COMMAND [ARGS...]";
+
+/// `peak COMMAND [ARGS...]`: the command runs with this process's standard streams, and when it ends the standard error says `peak resident X.XX GB, N s` (the most
+/// resident memory of the processes it started that were waited for, and the seconds it took), and the task ends with the command's status (a command ended by signal N
+/// ends it with 256-N, as Python's `sys.exit(-N)` did). It was `python -c` in the action: `resource.getrusage(RUSAGE_CHILDREN).ru_maxrss / 1e6` and the clock.
+pub fn peak_main(args: &[String], out: &mut String) -> Res<()> {
+    match args {
+        [h] if h == "-h" || h == "--help" => {
+            *out += &format!("{PEAK}\n");
+            Ok(())
+        }
+        [] => Err(usage(PEAK)),
+        [command, rest @ ..] => {
+            let (code, line) = peak(command, rest)?;
+            eprintln!("{line}");
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(crate::Exit { code, msg: String::new() })
+            }
+        }
+    }
+}
+
+/// The command run and waited for: its exit status for this task, and the line that says its peak memory and its time.
+fn peak(command: &str, args: &[String]) -> Res<(i32, String)> {
+    let started = std::time::Instant::now();
+    let status = std::process::Command::new(command).args(args).status().map_err(|e| fail(format!("peak: {command}: {e}")))?;
+    let secs = started.elapsed().as_secs_f64();
+    let memory = children_peak_gb().map_or("unknown".to_string(), |gb| format!("{gb:.2} GB"));
+    #[cfg(unix)]
+    let code = status.code().unwrap_or_else(|| -std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or(0) & 0xff);
+    #[cfg(not(unix))]
+    let code = status.code().unwrap_or(1);
+    Ok((code, format!("peak resident {memory}, {secs:.0} s")))
+}
+
+/// The largest resident set of the processes this one started and waited for, in GB as Python's line said it: `ru_maxrss` is kilobytes on Linux (divided by 1e6) and
+/// bytes on macOS (by 1e9). None where the system has no `getrusage`.
+#[cfg(all(unix, target_pointer_width = "64"))]
+fn children_peak_gb() -> Option<f64> {
+    /// `struct rusage` of 64-bit Linux and macOS: two `timeval`s of 16 bytes, then fourteen longs, `ru_maxrss` the first.
+    #[repr(C)]
+    struct Rusage {
+        times: [i64; 4],
+        maxrss: i64,
+        counters: [i64; 13],
+    }
+    extern "C" {
+        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+    }
+    const RUSAGE_CHILDREN: i32 = -1;
+    let mut u = Rusage { times: [0; 4], maxrss: 0, counters: [0; 13] };
+    // SAFETY: getrusage writes a `struct rusage`, which `Rusage` is the layout of on these systems, into the memory it is given.
+    if unsafe { getrusage(RUSAGE_CHILDREN, &mut u) } != 0 {
+        return None;
+    }
+    Some(u.maxrss as f64 / if cfg!(target_os = "macos") { 1e9 } else { 1e6 })
+}
+
+#[cfg(not(all(unix, target_pointer_width = "64")))]
+fn children_peak_gb() -> Option<f64> {
+    None
 }
 
 const CHECK: &str = "usage: cargo xtask pack-check GLYD_JSON MODEL REVISION LEVEL";
@@ -280,6 +346,27 @@ mod tests {
         std::fs::write(&f, format!("{{{src}}}")).unwrap();
         assert!(check_main(&[f.display().to_string(), ok.into(), "abc".into(), "penguin".into()], &mut s).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The command's status is the task's, a command ended by a signal gives 256 less the signal (what `sys.exit(-9)` gave), and the line has the form the Python line printed
+    /// (`peak resident 0.00 GB, 0 s`: the number is the system's `ru_maxrss` of the child it waited for, a shell here).
+    #[cfg(unix)]
+    #[test]
+    fn the_command_runs_and_its_status_is_the_tasks() {
+        let sh = |script: &str| peak("sh", &["-c".to_string(), script.to_string()]).unwrap();
+        for (script, code) in [("exit 0", 0), ("exit 3", 3), ("exit 255", 255), ("kill -9 $$", 247), ("kill -15 $$", 241)] {
+            let (got, line) = sh(script);
+            assert_eq!(got, code, "{script}");
+            let (memory, secs) = line.strip_prefix("peak resident ").and_then(|l| l.split_once(" GB, ")).expect(&line);
+            assert!(memory.split_once('.').is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.len() == 2 && b.parse::<u32>().is_ok()), "{line}");
+            assert!(secs.strip_suffix(" s").is_some_and(|n| n.parse::<u32>().is_ok()), "{line}");
+        }
+        // (a command that is not there, and a command line with none)
+        assert_eq!(peak("/nonexistent/program", &[]).unwrap_err().code, 1);
+        let mut s = String::new();
+        assert_eq!(peak_main(&[], &mut s).unwrap_err().code, 2);
+        assert_eq!(peak_main(&["sh".into(), "-c".into(), "exit 4".into()], &mut s).unwrap_err().code, 4);
+        assert!(peak_main(&["true".into()], &mut s).is_ok());
     }
 
     #[test]
