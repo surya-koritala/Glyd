@@ -84,7 +84,7 @@ jobs:
   # A skipped job counts as passed for a required check, which a path filter on the whole workflow would not. A push to main and a manual run always build.
   changes:
     name: Rust code changed
-    runs-on: ${{ vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","aws-linux-x64"]') || 'ubuntu-latest' }}  # (as msrv)
+    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (as msrv)
     timeout-minutes: 5
     outputs:
       code: ${{ steps.diff.outputs.code }}
@@ -182,7 +182,7 @@ jobs:
     name: ${{ matrix.name }}
     needs: changes
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.platforms == 'true'
-    runs-on: ${{ matrix.pool && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(matrix.pool == 'WINDOWS_RUNNER' && '["self-hosted","aws-windows-x64"]' || '["self-hosted","aws-linux-arm64"]') || matrix.os }}
+    runs-on: ${{ matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -215,7 +215,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: platform-${{ matrix.os }}-${{ matrix.part }}
-          save-if: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the CLI and the store
         if: matrix.part == 'codec'
         shell: bash
@@ -307,7 +307,7 @@ jobs:
     name: ${{ matrix.name }}
     needs: changes
     if: github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' && needs.changes.outputs.platforms == 'true'
-    runs-on: ${{ matrix.pool && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(matrix.pool == 'WINDOWS_RUNNER' && '["self-hosted","aws-windows-x64"]' || '["self-hosted","aws-linux-arm64"]') || matrix.os }}  # (as platform)
+    runs-on: ${{ matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # (as platform)
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -331,7 +331,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: platform-${{ matrix.os }}-engine-release
-          save-if: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # (20 minutes held until the suite passed 1,600 tests: a hosted Windows machine now takes about that long, and the step timed out on four of fourteen merges)
       - name: The engine's tests (the release build)
         timeout-minutes: 45
@@ -347,7 +347,7 @@ jobs:
     name: Minimum Rust version
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","aws-linux-x64"]') || 'ubuntu-latest' }}  # (LINUX_X64_RUNNER: the AWS pool while AWS_CI is `on`, never for a fork; GitHub's otherwise)
+    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (LINUX_X64_RUNNER: the AWS pool while AWS_CI is `on`, never for a fork; GitHub's otherwise)
     timeout-minutes: 20
     env:
       # (rust-toolchain.toml pins the toolchain of the other jobs; this one asks for the minimum)
@@ -663,7 +663,7 @@ jobs:
     name: Workflow files (actionlint)
     needs: changes
     if: needs.changes.outputs.workflows == 'true'
-    runs-on: ${{ vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","aws-linux-x64"]') || 'ubuntu-latest' }}  # (as msrv)
+    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (as msrv)
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -681,44 +681,13 @@ jobs:
           # (the syntax and the expressions; the shell and Python style checks of the scripts inside are off)
           "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes= -color
 
-  # (proof only) what a job on each pool can and cannot do
-  proof-probe:
-    name: Probe (${{ matrix.pool }})
-    runs-on: ${{ vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(format('["self-hosted","{0}"]', matrix.pool)) || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        pool: [aws-linux-x64, aws-linux-arm64, aws-windows-x64]
-    steps:
-      - if: runner.os == 'Linux'
-        run: |
-          set -x
-          id; uname -m; nproc; free -g | head -2
-          if sudo -n true 2>/dev/null; then echo "::error::sudo works"; exit 1; fi
-          if curl -s -m 5 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60'; then echo "::error::metadata service reachable"; exit 1; fi
-          if cat /var/lib/cloud/instance/user-data.txt 2>/dev/null; then echo "::error::user data readable"; exit 1; fi
-          if ls /root 2>/dev/null; then echo "::error::root's home readable"; exit 1; fi
-          echo "no sudo, no metadata service, no user data"
-      - if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          whoami; [Environment]::ProcessorCount
-          $admins = (net localgroup administrators) -join ' '
-          if ($admins -match "\brunner\b") { Write-Error 'runner is an administrator'; exit 1 }
-          $ok = $true
-          try { Invoke-RestMethod -Method Put -Uri http://169.254.169.254/latest/api/token -Headers @{'X-aws-ec2-metadata-token-ttl-seconds'='60'} -TimeoutSec 5; $ok = $false } catch { "metadata service: $($_.Exception.Message)" }
-          if (-not $ok) { Write-Error 'metadata service reachable'; exit 1 }
-          if (Test-Path C:\glyd\runner.log) { try { Get-Content C:\glyd\runner.log -ErrorAction Stop; Write-Error 'C:\glyd readable'; exit 1 } catch { 'C:\glyd: denied' } }
-          'not an administrator, no metadata service'
-
   # The one check to require on main: it waits for every job above, and passes when each succeeded or was skipped (a pull request that changes only docs skips the
   # heavy ones, so it reports in seconds), and fails when one failed or was cancelled.
   result:
     name: CI result
     if: always()
     needs: [changes, codec, lint, versions, rust, engine, engine-release, platform, platform-macos, platform-release, msrv, hip, starlings, workflows]
-    runs-on: ${{ vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","aws-linux-x64"]') || 'ubuntu-latest' }}  # (as msrv)
+    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (as msrv)
     timeout-minutes: 5
     steps:
       - env:
