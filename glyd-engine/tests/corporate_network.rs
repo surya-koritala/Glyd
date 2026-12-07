@@ -281,6 +281,7 @@ fn glyd(d: &Path, args: &[&str], env: &[(&str, String)]) -> (bool, String) {
         .env("HF_HUB_CACHE", d.join("hub"))
         .env("GLYD_CACHE", d.join("cache"))
         .env("GLYD_NO_REFRESH", "1")
+        .env("GLYD_NO_UPDATE_CHECK", "1")
         .env("GLYD_NO_PROBE", "1")
         .env("GLYD_IPV4", "1");
     for (k, v) in env {

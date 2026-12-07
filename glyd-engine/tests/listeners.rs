@@ -13,6 +13,7 @@ fn engine(home: &std::path::Path, args: &[&str]) -> Command {
         .env("HOME", home)
         .env("XDG_STATE_HOME", home.join("state"))
         .env("HF_HOME", home.join("hf"))
+        .env("GLYD_NO_UPDATE_CHECK", "1")
         .env_remove("GLYD_API_KEY")
         .env_remove("VLLM_API_KEY")
         .stdin(Stdio::null())

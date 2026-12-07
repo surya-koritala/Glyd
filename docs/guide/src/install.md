@@ -72,6 +72,12 @@ A `glyd` that Homebrew, pip, uv or `cargo install` installed is not replaced: `g
 (`SSL_CERT_FILE`) by the same rules as every other command ([Proxies, company certificates and no network](corporate-networks.md)).
 `GLYD_UPDATE_DIR=FOLDER` updates the install in that folder in place of the one the running `glyd` is in.
 
+`glyd run` and `glyd serve` also look for a newer release when they start, at most once a day, and say in one line on the standard error where one is
+out (`glyd 0.38.0 is out (this is 0.37.0): glyd update moves to it.`). The look asks one thing, where the repository's `releases/latest` sends, and
+downloads nothing; it holds a start up for two seconds at the most, and nothing that goes wrong with it is said. `GLYD_NO_UPDATE_CHECK=1`, or
+`update_check = false` in `[global]` of [the config file](config.md), turns it off. It is not made with `--offline`, `GLYD_OFFLINE` or `HF_HUB_OFFLINE`, nor
+where `CI` is set. The day's stamp is the file `update.checked` in the cache folder (`GLYD_CACHE`).
+
 ## Behind a proxy, or with no network
 
 The scripts work through a proxy (`HTTPS_PROXY`) and with a company's certificate authority (`CURL_CA_BUNDLE`), and install from a folder of downloaded files
