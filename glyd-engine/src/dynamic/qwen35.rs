@@ -91,7 +91,7 @@ pub fn load_stage(dir: &Path, o: &Opts, st: Stage) -> Result<Dyn> {
 /// computer's memory, each copied to the GPU before it runs (src/dense_ram.rs; 0: every layer on the GPU).
 fn load_dense(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, in_ram: usize) -> Result<Dyn> {
     let c = crate::qwen35::Config35::load_of(dir, m)?;
-    let placing = Placing { across: false, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, in_ram), hi: None };
+    let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, in_ram), hi: None };
     Dyn::new_placed(dir, m, lowered_of(dir, m, &c, &st)?, None, st, o, &|_, _| Ok(Vec::new()), &placing)
 }
 
@@ -128,7 +128,7 @@ fn load_experts(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, kinds: &Descri
             })
             .collect()
     };
-    let placing = Placing { across: false, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
+    let placing = Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
     Dyn::new_placed(dir, m, d, None, st, o, &experts, &placing)
 }
 

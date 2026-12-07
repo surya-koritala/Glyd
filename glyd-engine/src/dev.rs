@@ -934,6 +934,14 @@ impl Pinned {
         Ok(Pinned::counted(D::host_alloc(bytes, HostMem::Portable)?, bytes))
     }
 
+    /// Pinned host memory every context takes as pinned and maps (CU_MEMHOSTALLOC_PORTABLE | DEVICEMAP), zeroed: what every GPU's kernels write and read
+    /// through the same pointer (unified addressing), whether or not the GPUs reach each other directly.
+    pub fn shared(bytes: usize) -> Result<Pinned> {
+        let mut p = Pinned::counted(D::host_alloc(bytes, HostMem::Shared)?, bytes);
+        p.as_slice_mut::<u8>().fill(0);
+        Ok(p)
+    }
+
     pub fn as_slice_mut<T: Plain>(&mut self) -> &mut [T] {
         assert!((self.ptr as usize).is_multiple_of(std::mem::align_of::<T>()), "pinned memory not aligned for the type");
         // SAFETY: the allocation holds bytes / size_of::<T>() elements, aligned (checked; the driver's are page-aligned), and T takes any bytes.
