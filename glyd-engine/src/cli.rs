@@ -187,7 +187,17 @@ fn load_level(a: &Args, model: &str, asked: Option<Layout>) -> Done<(Option<Layo
                     let planned = l.layout.unwrap_or(Layout::Tiered);
                     if layout.is_some() || planned != Layout::Tiered {
                         // (each level above the one chosen and why it does not load here, as `fit` lists them)
-                        let above = p.plan.options.iter().take_while(|o| o.level != l.name).filter_map(|o| Some(format!("{}: {}", o.level, o.why.as_ref()?)));
+                        // (and a level of a dense model that loads only with more of its layers in the computer's memory than the one chosen keeps there)
+                        let above = p.plan.options.iter().take_while(|o| o.level != l.name).filter_map(|o| match (&o.why, &o.placement) {
+                            (Some(why), _) => Some(format!("{}: {why}", o.level)),
+                            (None, Some(crate::plan::Placement::DenseInRam { layers, bytes, .. })) => Some(format!(
+                                "{}: it loads only with its last {layers} layers' matrices ({}) in the computer's memory, more than {} keeps there",
+                                o.level,
+                                gib(*bytes),
+                                l.name
+                            )),
+                            _ => None,
+                        });
                         return Ok((Some(planned), Asked::Chosen(above.collect())));
                     }
                 }
@@ -1945,11 +1955,21 @@ fn load_lossy(
         };
         ui.borrow_mut().line(&format!("{} experts of {} a layer are on the GPU, chosen as the router asks for them; {held}.", c.slots, c.experts));
     }
-    if let Some(sp) = &plan.spread {
-        let nl = c.layers().unwrap_or(0);
-        let b: Vec<usize> = std::iter::once(0).chain(sp.cuts.iter().copied()).chain(std::iter::once(nl)).collect();
-        let stages: Vec<String> = sp.devices.iter().zip(b.windows(2)).map(|(d, w)| format!("layers {}..{} on GPU {d}", w[0], w[1])).collect();
-        ui.borrow_mut().line(&format!("Its layers in stages, one sequence at a time: {}.", stages.join(", ")));
+    match plan.spread.as_ref() {
+        // (a dense model larger than the GPU's memory, #636: every token reads these layers whole over the link)
+        Some(sp) if sp.dense_only() => ui.borrow_mut().line(&format!(
+            "The last {} layers' matrices ({}) are in the computer's memory, each copied to the GPU before it runs, for every token: slower than the \
+             model whole on the GPU.",
+            sp.dense,
+            gib(sp.dense_bytes)
+        )),
+        Some(sp) => {
+            let nl = c.layers().unwrap_or(0);
+            let b: Vec<usize> = std::iter::once(0).chain(sp.cuts.iter().copied()).chain(std::iter::once(nl)).collect();
+            let stages: Vec<String> = sp.devices.iter().zip(b.windows(2)).map(|(d, w)| format!("layers {}..{} on GPU {d}", w[0], w[1])).collect();
+            ui.borrow_mut().line(&format!("Its layers in stages, one sequence at a time: {}.", stages.join(", ")));
+        }
+        None => {}
     }
     ui.borrow_mut().line(&format!("Plan: {}.", plan.text()));
     if let Some(n) = machine::cuda12_note(gpu.driver, crate::dev::has_kernels12()) {
@@ -4260,9 +4280,9 @@ mod tests {
         assert!(table_check(qp, l).is_ok() && table_check(qp, None).is_ok());
         assert_eq!(run_level(qp, None).unwrap(), Some(Layout::Tiered), "penguin where nothing is asked, as the dynamic route's families");
         assert_eq!(l, planner_level(&onq("rtx4090"), qp));
-        // on a 16 GB card nothing fits: fit's refusal (run's own sizing, in its words), before anything is downloaded
-        let e = load_level(&onq("rtx4080s"), qp, None).unwrap_err();
-        assert!(e.what.contains("does not fit") || e.what.contains("GiB of GPU memory"), "{e:?}");
+        // on a 16 GB card no level fits whole: wren loads with its last layers' matrices in the computer's memory (#636), the levels above keeping more there
+        let (l16, _) = load_level(&onq("rtx4080s"), qp, None).unwrap();
+        assert_eq!(l16, Some(Layout::Int4));
         // a machine the planner refuses for itself (this preset's driver is CUDA 12.7) is left to the run's own checks, which say it in their words
         if crate::support::machine(&crate::plan::Machine::preset("rtx4060-laptop").unwrap()).is_some() {
             assert!(load_level(&onq("rtx4060-laptop"), qp, None).is_ok());

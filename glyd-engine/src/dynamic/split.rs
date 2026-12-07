@@ -928,7 +928,11 @@ pub fn open_plan(dir: &Path, m: &ModelConfig, plan: &crate::plan::LoadPlan, offl
     let o = plan_opts(plan)?;
     let ram = plan.experts.filter(|c| c.ram < c.host_bytes()).map(|c| crate::offload::HostMemory { bytes: c.ram, total: c.host_bytes() });
     let (cuts, devices) = (&sp.cuts, &sp.devices);
-    let mut run = if sp.host_bytes == 0 {
+    let mut run = if sp.host_bytes == 0 && sp.dense > 0 {
+        // (a dense model larger than its GPU's memory: no experts, its last layers' matrices in the computer's memory, src/dense_ram.rs)
+        let dense = crate::hbg_store::HbCaching { places: 0, ram: None, offload, dense: sp.dense };
+        open_cached_of(dir, m, &o, cuts, devices, vec![dense])?
+    } else if sp.host_bytes == 0 {
         if sp.across {
             open_tp_of(dir, m, &o, devices)?
         } else {

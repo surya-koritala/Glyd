@@ -28,6 +28,14 @@ pub struct HbCaching {
     pub dense: usize,
 }
 
+impl HbCaching {
+    /// A dense model's caching: no places of experts, the stage's last `dense` layers' matrices in the computer's memory (src/dense_ram.rs). What a loader of
+    /// a description with no experts takes, where it refuses every other caching.
+    pub fn dense_only(&self) -> bool {
+        self.places == 0 && self.dense > 0
+    }
+}
+
 /// A store for a stage's layers, as `c` says.
 pub fn store_for(c: &HbCaching) -> Rc<ExpertStore> {
     let store = ExpertStore::new();
