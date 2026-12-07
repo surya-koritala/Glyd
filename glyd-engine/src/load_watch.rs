@@ -68,14 +68,18 @@ pub fn files(done: u64, total: u64) {
     with(|w| tell(w, Step::Files, done, total));
 }
 
-/// The GPU memory the load's plan holds (its weights and its cache), said before the load (src/cli.rs): what the allocations after it are counted against.
+/// The GPU memory the load's plan holds (its weights and its cache), said before the load (src/cli.rs): what the allocations after it are counted against,
+/// from 0. The allocations before it (a look at the GPU's bandwidth, the planner's) are not the load's: they are not told.
 pub fn expect_gpu(total: u64) {
-    with(|w| w.gpu_total = total);
+    with(|w| (w.gpu_total, w.gpu_done) = (total, 0));
 }
 
 /// `bytes` of GPU memory about to be allocated (`dev::Buf::new`): an error where the watcher said stop, now or before.
 pub fn gpu_alloc(bytes: u64) -> crate::ffi::Result<()> {
     let go = with(|w| {
+        if w.gpu_total == 0 {
+            return !w.stopped;
+        }
         w.gpu_done += bytes;
         let (done, total) = (w.gpu_done, w.gpu_total);
         // (the working memory may take the count past the plan's: said as the plan's whole until the load ends)
@@ -128,7 +132,7 @@ mod tests {
         );
         assert_eq!(*heard.lock().unwrap(), vec![(Step::Files, 5, 10), (Step::Gpu, 100, 400), (Step::Gpu, 200, 400), (Step::Gpu, 300, 400)]);
         assert!(gpu_alloc(1 << 40).is_ok() && device().is_none() && !stopped());
-        // (past the plan's bytes the count is the plan's; with no plan said, the bytes as they are)
+        // (an allocation before the plan is said is not the load's: not told; the count starts at the plan, and past the plan's bytes it is the plan's)
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = seen.clone();
         watching(
@@ -138,12 +142,18 @@ mod tests {
                 true
             }),
             || {
-                gpu_alloc(7).unwrap();
+                gpu_alloc(256).unwrap();
                 expect_gpu(10);
+                gpu_alloc(7).unwrap();
                 gpu_alloc(7).unwrap();
             },
         );
-        assert_eq!(*seen.lock().unwrap(), vec![(7, 0), (10, 10)]);
+        assert_eq!(*seen.lock().unwrap(), vec![(7, 10), (10, 10)]);
+        // (and a stop said before the plan fails the first allocation all the same)
+        watching(None, Box::new(|_, _, _| false), || {
+            files(1, 2);
+            assert_eq!(gpu_alloc(1).unwrap_err().msg, STOPPED);
+        });
         std::thread::spawn(|| assert!(gpu_alloc(1).is_ok() && device().is_none())).join().unwrap();
     }
 }

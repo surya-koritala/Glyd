@@ -68,13 +68,13 @@ extern "C" {
 /* A model open. Opaque: made by glyd_engine_open, freed by glyd_engine_close. */
 typedef struct glyd_engine_model glyd_engine_model;
 
-/* What a model is opened with: glyd_engine_open_options_default() is what `glyd run MODEL` does. */
+/* What a model is opened with: glyd_engine_open_options_default() is what `glyd serve MODEL --users 1` does. */
 typedef struct glyd_engine_open_options {
-    /* The level ("penguin", "wren", ...: `glyd levels` lists them); NULL: the level glyd run chooses for this machine. */
+    /* The level ("penguin", "wren", ...: `glyd levels` lists them); NULL: the level glyd serve chooses for this machine. */
     const char *level;
     /* The tokens of context; 0: the plan's. */
     uint32_t context;
-    /* The GPU, by the driver's number for it; negative: the one glyd run chooses (the most free memory). */
+    /* The GPU, by the driver's number for it; negative: the one glyd serve chooses (the most free memory). */
     int32_t device;
 } glyd_engine_open_options;
 
@@ -155,7 +155,7 @@ glyd_engine_open_options glyd_engine_open_options_default(void);
 glyd_engine_generate_options glyd_engine_generate_options_default(void);
 
 /* Opens `model` (a directory in the Hugging Face layout, a Hub name ORG/NAME, a short name `glyd names` lists, a GGUF file; a level after a colon,
- * or in options): loads it as `glyd run` does, downloading and packing where it must. `options` NULL: the defaults. `on_load` (may be NULL) is told
+ * or in options): loads it as `glyd serve --users 1` does, downloading and packing where it must. `options` NULL: the defaults. `on_load` (may be NULL) is told
  * each stage and its bytes, with `user`; 0 from it stops the load (GLYD_ENGINE_CANCELLED). Blocks until the model is loaded, or the load fails or is
  * stopped. On GLYD_ENGINE_OK *out is the model; else NULL. */
 int glyd_engine_open(const char *model, const glyd_engine_open_options *options, glyd_engine_load_callback on_load, void *user, glyd_engine_model **out);

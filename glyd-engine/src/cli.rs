@@ -1451,8 +1451,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     0
 }
 
-/// What a program that embeds the engine loads (src/embed.rs): MODEL as `run` loads it, its level and its degrade steps as `serve` takes them (a step that
-/// needs a word is refused: no one is asked), said to `ui`. The engine, its tokenizer, its chat template, its sampling defaults and its vocabulary's size.
+/// What a program that embeds the engine loads (src/embed.rs, whose arguments are `serve`'s: its plan is a server's, of the sequences `--users` says):
+/// MODEL loaded as `serve` loads it, its level and its degrade steps as `serve` takes them (a step that needs a word is refused: no one is asked), said
+/// to `ui`. The engine, its tokenizer, its chat template, its sampling defaults and its vocabulary's size.
 pub(crate) fn load_embedded(a: &Args, ui: &RefCell<Ui>) -> Done<(Box<dyn Gen>, Tok, Option<Chat>, Params, usize)> {
     let (a, layout) = served(a, ui)?;
     let Some(layout) = layout else { return Err(unrun(a.pos.get(1).map_or("", String::as_str))) };

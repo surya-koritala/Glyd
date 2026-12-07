@@ -3,9 +3,9 @@
 //! token ids and back; and closes it (drops the `Model`). The C library over it is glyd-engine-c, its header include/glyd_engine.h, its functions `c`'s;
 //! docs/embedding.md says how to build and link both. `glyd-engine/examples/embed.rs` is a whole program.
 //!
-//! A model is loaded as `glyd run` loads it (its level named or chosen for the machine, downloaded and packed where it must be, planned for the GPU), and
-//! its replies are made by the scheduler `glyd serve` runs, one at a time, on a thread of the model's own: a reply is a request of the request-level
-//! interface (`engine_api`), and its events are the scheduler's.
+//! A model is loaded as `glyd serve MODEL --users 1` loads it (its level named or chosen for the machine, downloaded and packed where it must be,
+//! planned for the GPU as a server of one sequence), and its replies are made by the scheduler `glyd serve` runs, one at a time, on a thread of the
+//! model's own: a reply is a request of the request-level interface (`engine_api`), and its events are the scheduler's.
 //!
 //! # Threads
 //!
@@ -61,14 +61,14 @@ pub fn gpu_bytes() -> u64 {
     crate::dev::held_now().0
 }
 
-/// What a model is opened with. The default is what `glyd run MODEL` does.
+/// What a model is opened with. The default is what `glyd serve MODEL --users 1` does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenOptions {
-    /// The level to load at (`penguin`, `wren`, ...: `glyd levels` lists them); None: the level `glyd run` chooses for this machine.
+    /// The level to load at (`penguin`, `wren`, ...: `glyd levels` lists them); None: the level `glyd serve` chooses for this machine.
     pub level: Option<String>,
     /// The tokens of context; None: the plan's.
     pub context: Option<usize>,
-    /// The GPU to load on, by the driver's number for it; None: the one `glyd run` chooses (the most free memory).
+    /// The GPU to load on, by the driver's number for it; None: the one `glyd serve` chooses (the most free memory).
     pub device: Option<i32>,
 }
 
@@ -463,7 +463,7 @@ pub(crate) fn panic_words(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic".to_string())
 }
 
-/// The command line `run` would be given for MODEL and `options` (its level as its tag, `--context`), checked before a thread is started.
+/// The command line `serve --users 1` would be given for MODEL and `options` (its level as its tag, `--context`), checked before a thread is started.
 fn open_args(model: &str, o: &OpenOptions) -> Result<crate::args::Args, Error> {
     let mut name = model.trim().to_string();
     if name.is_empty() {
@@ -478,7 +478,9 @@ fn open_args(model: &str, o: &OpenOptions) -> Result<crate::args::Args, Error> {
         }
         name = format!("{name}:{level}");
     }
-    let mut a = crate::args::Args { pos: vec!["run".to_string(), name], flags: Vec::new() };
+    // (a server's plan, of one sequence: its keys and values in the scheduler's pools, as `serve --users 1` plans them; `run`'s plan is of an engine that
+    // answers by itself)
+    let mut a = crate::args::Args { pos: vec!["serve".to_string(), name], flags: vec![("users".to_string(), Some("1".to_string()))] };
     match o.context {
         Some(0) => return Err(Error::invalid("a context of 0 tokens")),
         Some(n) => a.flags.push(("context".to_string(), Some(n.to_string()))),
@@ -490,7 +492,7 @@ fn open_args(model: &str, o: &OpenOptions) -> Result<crate::args::Args, Error> {
     Ok(a)
 }
 
-/// The model's thread: MODEL's name made a directory (a short name, a GGUF file, a quantized checkpoint, as the command line makes it), loaded as `run`
+/// The model's thread: MODEL's name made a directory (a short name, a GGUF file, a quantized checkpoint, as the command line makes it), loaded as `serve`
 /// loads it, then its scheduler until the model is closed. The load is watched (src/load_watch.rs): its stages and bytes are told to the opening thread,
 /// and it stops where that thread says (`cancel`).
 fn load_and_serve(mut args: crate::args::Args, device: Option<i32>, cancel: Arc<AtomicBool>, tell: Sender<Heard>) {

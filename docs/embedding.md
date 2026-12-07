@@ -2,7 +2,7 @@
 
 A program can run models inside its own process: open a model, generate from a text or a conversation with a callback for each token, turn text
 into token ids and back, and close it. The Rust API is the module `glyd_engine::embed`; the C library over it is `glyd-engine-c`, with the header
-[`include/glyd_engine.h`](../include/glyd_engine.h). Both load a model as `glyd run` does (its level named or chosen for the machine, downloaded and
+[`include/glyd_engine.h`](../include/glyd_engine.h). Both load a model as `glyd serve MODEL --users 1` does (its level named or chosen for the machine, downloaded and
 packed where it must be, planned for the GPU) and make its replies with the scheduler `glyd serve` runs.
 
 Two programs do every step below and exit 0 where it all held: [`glyd-engine/examples/embed.rs`](../glyd-engine/examples/embed.rs) (Rust) and
@@ -63,9 +63,9 @@ native-static-libs` prints them (on Linux, `-lgcc_s -lutil -lrt -lpthread -lm -l
 | `gpu_bytes()` | `glyd_engine_gpu_bytes()` | the GPU memory the engine's buffers hold now |
 | `Error { kind, message }` | the status returned, `glyd_engine_last_error()` | why a call failed |
 
-`model` is a directory in the Hugging Face layout, a Hub name `ORG/NAME`, a short name `glyd names` lists, or a GGUF file, as `glyd run` takes it;
+`model` is a directory in the Hugging Face layout, a Hub name `ORG/NAME`, a short name `glyd names` lists, or a GGUF file, as `glyd run` and `glyd serve` take it;
 a level is given after a colon (`ORG/NAME:wren`) or in the options. The open options are the level, the context in tokens and the GPU (by the
-driver's number); left out, each is what `glyd run MODEL` does. A level whose plan needs a step that `glyd run` would ask about (a shorter context,
+driver's number); left out, each is what `glyd serve MODEL --users 1` does. A level whose plan needs a step that `glyd run` would ask about (a shorter context,
 experts in the computer's memory) is refused, as `glyd serve` refuses it, unless `GLYD_DEGRADE=yes` is set.
 
 The generation options are the most tokens (2,048 by default), the temperature, top-p, top-k, min-p, the seed and, for a conversation, the chat
