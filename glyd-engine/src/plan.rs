@@ -920,13 +920,16 @@ pub enum Placement {
     /// (`offload::CachePlan::copies`, the decision the server takes at the load: the computer's memory holds the experts and not the CPU's copies
     /// besides).
     ExpertsInRam { gpu: usize, cache: u64, hit: f64, disk: u64, copied: bool },
+    /// A dense model larger than its GPU's memory: the last `layers` layers' matrices (`bytes`) in the computer's memory, each copied to the GPU
+    /// before it runs, every token (src/dense_ram.rs); the rest of the model on the GPU.
+    DenseInRam { gpu: usize, layers: usize, bytes: u64 },
 }
 
 impl Placement {
     /// The GPU the model's first layers load on (its index in the machine's list: a probed machine's ordinals), where `run` and `serve` load the plan.
     pub fn first_gpu(&self) -> usize {
         match self {
-            Placement::Gpu(g) | Placement::ExpertsInRam { gpu: g, .. } => *g,
+            Placement::Gpu(g) | Placement::ExpertsInRam { gpu: g, .. } | Placement::DenseInRam { gpu: g, .. } => *g,
             Placement::Split(v) => v.first().copied().unwrap_or(0),
         }
     }
@@ -1026,6 +1029,9 @@ impl Candidate {
             Some(Placement::Split(g)) => serde_json::json!({"kind": "split", "gpus": g}),
             Some(Placement::ExpertsInRam { gpu, cache, hit, disk, copied }) => {
                 serde_json::json!({"kind": "experts_in_ram", "gpus": [gpu], "cache_bytes": cache, "hit_rate": hit, "disk_bytes": disk, "misses": if *copied { "copied" } else { "computed" }})
+            }
+            Some(Placement::DenseInRam { gpu, layers, bytes }) => {
+                serde_json::json!({"kind": "dense_in_ram", "gpus": [gpu], "layers": layers, "ram_bytes": bytes})
             }
             None => serde_json::Value::Null,
         };
@@ -2069,6 +2075,13 @@ pub struct Spread {
     pub tables: u64,
 }
 
+impl Spread {
+    /// A dense model larger than its GPU's memory: no experts in the computer's memory, its last layers' matrices there (`sizing::dense_in_ram`).
+    pub fn dense_only(&self) -> bool {
+        self.dense > 0 && self.host_bytes == 0
+    }
+}
+
 /// The one plan: what `fit` prints before anything is downloaded and what `run`, `serve` and `preflight` load. Every field is bytes
 /// or a count the loader uses; the engine reports what it allocated and the tests compare the two (`Loaded`).
 #[derive(Clone, Debug, PartialEq)]
@@ -2178,6 +2191,12 @@ impl LoadPlan {
                 // (the tables read by rows on the host, where a description holds any there: the other plans read as they did before the field)
                 if s.tables > 0 {
                     v["tables_bytes"] = s.tables.into();
+                }
+                // (a dense model's last layers in the computer's memory, `Spread::dense_only`: as above, the other plans read as they did)
+                if s.dense_only() {
+                    v["dense_layers"] = s.dense.into();
+                    v["dense_bytes"] = s.dense_bytes.into();
+                    v["host_own_bytes"] = host_own(s.dense_bytes).into();
                 }
                 v
             }),
@@ -2441,8 +2460,8 @@ fn ideal_speed(sh: &Shape, m: &Machine, main: usize, level: &str, fam: &crate::s
 pub const CONFIRM_COST_PCT: f64 = 30.0;
 
 /// What the ladder takes, in the order it takes them (ROADMAP P2d): the KV cache's type (this engine's cache has one, lossless), a shorter context down to the floor,
-/// experts in the computer's memory, dense layers in it (src/dense_ram.rs: one GPU's last layers, where a token's experts do not fit beside them), then a lower level,
-/// then a refusal.
+/// experts in the computer's memory, dense layers in it (src/dense_ram.rs: one GPU's last layers, where a token's experts do not fit beside them; and a dense
+/// model's, where its GPU does not hold it at the level, `sizing::dense_in_ram`), then a lower level, then a refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StepKind {
     ShorterContext,
@@ -2460,7 +2479,8 @@ pub struct Step {
     /// The cost is not known: experts copied to the GPU as they are read (`COPIED_UNMODELLED`); `cost_pct` is then the computing host's and is not said.
     pub unpriced: bool,
     /// Asked about: a cost over `CONFIRM_COST_PCT` of the speed; experts in the computer's memory that are copied to the GPU as they are read (the
-    /// planner's cost is the computing host's); or any lower level (a step only where no level was named).
+    /// planner's cost is the computing host's); a dense model's layers in the computer's memory; or any lower level (a step only where no level
+    /// was named).
     pub confirm: bool,
 }
 
@@ -2679,7 +2699,8 @@ pub fn ladder(
                         ),
                         cost_pct: cost,
                         unpriced: false,
-                        confirm: cost > CONFIRM_COST_PCT,
+                        // (a dense model's layers there are the step that loads it at all, read whole every token: asked about whatever the model says it costs)
+                        confirm: cost > CONFIRM_COST_PCT || lp.spread.as_ref().is_some_and(Spread::dense_only),
                     });
                 }
                 if level != asked && !m.devices.is_empty() {
@@ -2714,6 +2735,10 @@ fn candidate_of(lp: LoadPlan, sh: &Shape, m: &Machine, main: usize, positions: f
             copied: false,
         },
         (Some(sp), _) if sp.devices.len() > 1 => Placement::Split(sp.devices.iter().map(|&d| d as usize).collect()),
+        // (a dense model's last layers in the computer's memory: not a model in GPU memory alone, `choose`)
+        (Some(sp), _) if sp.dense > 0 => {
+            Placement::DenseInRam { gpu: sp.devices.first().map_or(main, |&d| d as usize), layers: sp.dense, bytes: sp.dense_bytes }
+        }
         (Some(sp), _) => Placement::Gpu(sp.devices.first().map_or(main, |&d| d as usize)),
         (None, None) => Placement::Gpu(main),
         (None, Some(c)) => Placement::ExpertsInRam {
@@ -2745,14 +2770,22 @@ fn candidate_of(lp: LoadPlan, sh: &Shape, m: &Machine, main: usize, positions: f
 }
 
 /// The option the ladder takes: in the levels' order, the first in GPU memory alone with at least `PREFERRED_CTX` of context, else the first with
-/// experts in RAM at that context; only then a shorter context (a model held in 4,096 tokens is a poorer run than one level down at 32,768).
+/// experts in RAM at that context; only then a shorter context (a model held in 4,096 tokens is a poorer run than one level down at 32,768). A dense
+/// model with layers in the computer's memory (`Placement::DenseInRam`) comes after all of those, where no level loads without them: the level that
+/// keeps the fewest bytes there, since every token reads them all over the link (the lowest level, as a rule; a level that is named is held).
 pub(crate) fn choose(options: &[Candidate], max_ctx: usize) -> Option<Candidate> {
     let in_vram = |o: &&Candidate| matches!(o.placement, Some(Placement::Gpu(_) | Placement::Split(_)));
-    let roomy = |o: &&Candidate| o.placement.is_some() && o.context >= PREFERRED_CTX.min(max_ctx);
+    let held = |o: &Candidate| match o.placement {
+        Some(Placement::DenseInRam { bytes, .. }) => Some(bytes),
+        _ => None,
+    };
+    let loads = |o: &&Candidate| o.placement.is_some() && held(o).is_none();
+    let roomy = |o: &&Candidate| loads(o) && o.context >= PREFERRED_CTX.min(max_ctx);
     (options.iter().find(|o| in_vram(o) && roomy(o)))
         .or_else(|| options.iter().find(roomy))
         .or_else(|| options.iter().find(in_vram))
-        .or_else(|| options.iter().find(|o| o.placement.is_some()))
+        .or_else(|| options.iter().find(loads))
+        .or_else(|| options.iter().filter(|o| held(o).is_some()).min_by_key(|o| held(o)))
         .cloned()
 }
 
@@ -3064,6 +3097,9 @@ fn where_(p: &Placement, m: &Machine) -> String {
     match p {
         Placement::Gpu(i) => format!("GPU {i} ({})", m.devices[*i].name),
         Placement::Split(g) => format!("split over GPUs {}", g.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")),
+        Placement::DenseInRam { gpu, layers, bytes } => {
+            format!("GPU {gpu} ({}), the last {layers} layers' matrices ({}) in RAM, each copied to the GPU before it runs", m.devices[*gpu].name, gb(*bytes))
+        }
         // (copied in, not computed: the share as the two records of a release's reads measured it, `HIT_MEASURED`)
         Placement::ExpertsInRam { cache, hit, copied: true, .. } => {
             let (lo, hi) = (hit.powf(HIT_MEASURED.0 / HIT_EXPONENT), hit.powf(HIT_MEASURED.1 / HIT_EXPONENT));
@@ -3491,7 +3527,9 @@ fn measured_here(root: &std::path::Path, model: &str, gpu: &str, p: &mut Plan) -
 /// it keeps those), the server's own besides (`host_own`), and what is then left of the machine's free memory. None for a level that keeps nothing
 /// there, or does not load.
 pub fn host_left(o: &Candidate, m: &Machine, _margin: u64) -> Option<(u64, u64, u64)> {
-    let held = o.load.as_ref().filter(|_| o.why.is_none())?.ram_bytes();
+    let load = o.load.as_ref().filter(|_| o.why.is_none())?;
+    // (the experts there; a dense model's layers there, `Spread::dense_only`)
+    let held = load.ram_bytes() + load.spread.as_ref().filter(|s| s.dense_only()).map_or(0, |s| s.dense_bytes);
     (held > 0).then(|| (held, host_own(held), m.ram_free.saturating_sub(held + host_own(held))))
 }
 
@@ -3504,9 +3542,10 @@ pub fn host_text(p: &Plan, m: &Machine, margin: u64) -> String {
         .filter_map(|o| {
             let (held, own, left) = host_left(o, m, margin)?;
             Some(format!(
-                "  {:<12} {} of experts and {} the server's own: {} left of {} free, {} over the margin\n",
+                "  {:<12} {} of {} and {} the server's own: {} left of {} free, {} over the margin\n",
                 o.level,
                 gb(held),
+                if matches!(o.placement, Some(Placement::DenseInRam { .. })) { "dense layers" } else { "experts" },
                 gb(own),
                 gb(left),
                 gb(m.ram_free),
@@ -4350,6 +4389,7 @@ pub mod sizing {
 
     /// What a model takes of one GPU at a level, read from its description: every path that holds a model on one GPU is sized from this by `one_gpu`, one rule for all
     /// of them (the weights, a draft model and the engine's work fixed; each sequence's states or rings and its context's keys and values; the reserve).
+    #[derive(Clone)]
     pub(crate) struct Needs {
         pub kind: Kind,
         pub family: &'static str,
@@ -4731,7 +4771,7 @@ pub mod sizing {
                 let cfg = Config::of(c, "config.json", None).map_err(cannot)?;
                 // (penguin at the layout the GPU is fastest in, a lossy level at its own)
                 let (_, _, p) = dense_plan(a, &cfg, row, &name, t, levels::layout_of(level).filter(|l| *l != Layout::Tiered), users)?;
-                shape_checks(&name, &cfg, &p)?;
+                shape_checks(&name, &cfg)?;
                 Ok(Some(p))
             }
             Sizing::OneGpu => {
@@ -4920,7 +4960,8 @@ pub mod sizing {
         // (what the last load of this model here took beyond its plan is planned as already taken: `calibrated`; one GPU's, not a cut's)
         let extra = calibration(&short_name(model), level_name(layout), gpu);
         let mut p = lossy_plan_inner(a, model, layout, c, gen, free.saturating_sub(extra), gpu, packed, host, devs)?;
-        if p.spread.is_none() {
+        // (and a dense model's with its last layers in the computer's memory, which is one GPU's plan)
+        if p.spread.as_ref().is_none_or(crate::plan::Spread::dense_only) {
             calibrated(&mut p, free, extra);
         }
         Ok(p)
@@ -4970,6 +5011,9 @@ pub mod sizing {
     pub(crate) struct LayerBytes {
         pub whole: Vec<u64>,
         pub dense: Vec<u64>,
+        /// Each layer's packed matrices besides its routed experts: what the executor's loader keeps in the computer's memory of a layer there
+        /// (src/dense_ram.rs: the packs, not the small tensors held as saved).
+        pub ram: Vec<u64>,
         pub low: crate::dynamic::ModelDesc,
     }
 
@@ -5142,6 +5186,8 @@ pub mod sizing {
         // (experts stacked a layer in FP8 with an fp32 scale a block of each expert's matrix, which penguin holds as released (`dynamic::experts::F8`):
         // each expert's matrix the FP8 format's share of its bytes as stored, a byte a weight, and its scales, an fp32 a block; not a bf16 matrix's)
         let as_stored = stored_f8_stacks(&d, &packs);
+        // (the matrices the packer packs, which come first in the items: a layer in the computer's memory keeps those there)
+        let packable: Vec<bool> = packs.iter().map(Pack35::packable).collect();
         let mut items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(layout, |f| f(layout, k)))?;
         for x in items.iter_mut() {
             if let Some(&w) = as_stored.get(&x.0) {
@@ -5150,6 +5196,8 @@ pub mod sizing {
         }
         let (weights, bf16) = items.iter().fold((0, 0), |(w, b), x| (w + x.1, b + x.2));
         let (whole, dense) = layer_items(&items, low.layers.len(), &d.bank_tensors(low.layers.len()));
+        let packs_alone: Vec<(String, u64, u64)> = items.iter().zip(&packable).filter(|(_, p)| **p).map(|(x, _)| x.clone()).collect();
+        let ram = layer_items(&packs_alone, low.layers.len(), &Default::default()).1;
         // (a model not on this computer yet comes as its pre-packed repo, which holds its draft model: planned with it, the larger of the two plans)
         let draft_to_come = packed.is_none() && !a.has("no-draft") && levels::draft_repo(typed).is_some(); // (the one rule that says which downloads bring a draft model: src/levels.rs)
         let draft = (lossy.draft > 0 && (draft_dir(a, packed).is_some() || draft_to_come)).then_some(lossy.draft);
@@ -5179,7 +5227,7 @@ pub mod sizing {
             draft,
             smaller,
             experts,
-            layers: Some(LayerBytes { whole, dense, low }),
+            layers: Some(LayerBytes { whole, dense, ram, low }),
         })
     }
 
@@ -5294,6 +5342,16 @@ pub mod sizing {
                 Err(why) => also = format!("; {why}{also}"),
             }
         }
+        let mut dense_why = String::new();
+        // (a dense model its one GPU does not hold at this level, down to the shortest context: its last layers' matrices in the computer's memory, where
+        // its loader loads a stage of its layers at the level; #636)
+        if let (Err(_), Some(cut), None, [t]) = (&fitted, stages, lv.experts.as_ref(), devs) {
+            match dense_in_ram(&n, pages.as_ref(), cut, free, asked, gpu, t.ordinal, host, served(a)) {
+                Ok(p) => return Ok(p),
+                // (said after the one-GPU rule's refusal, whose fix stands: a shorter context the GPU holds is still the first thing to ask for)
+                Err(why) => dense_why = format!("; {why}"),
+            }
+        }
         fitted.map_err(|s| {
             // (a level that does not fit, of a model with a smaller download that does: that one first, with its draft model, at the shortest context a plan takes)
             let alt = lv.smaller.as_ref().and_then(|d| {
@@ -5307,8 +5365,108 @@ pub mod sizing {
                 r.what += &also;
                 r.fix = "Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory".into();
             }
+            if !dense_why.is_empty() {
+                r.what += &dense_why;
+                // (a shorter context the GPU holds stays the fix where there is one; else the computer's memory is part of what to free)
+                if !r.fix.starts_with("Ask for less") {
+                    r.fix =
+                        "Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory".into();
+                }
+            }
             r
         })
+    }
+
+    /// What a server's plan of a dense model with its last layers in the computer's memory (`dense_in_ram`) keeps free beside the reserve. Its plan is the
+    /// tightest the GPU holds (the fewest layers there), and the executor's pools keep 512 MiB of the GPU free beside what the plan gives them
+    /// (src/dynamic/rows.rs `page`): on the RTX 4080 SUPER, Qwen3.8-27B at wren for 4 users took 0.36 GiB at its load beyond its weights, its work and its
+    /// first sequence's states, and its pools were refused 97 MB short.
+    const DENSE_SERVED_KEEP: u64 = 512 << 20;
+
+    /// A dense model larger than its one GPU's memory at a lossy level (#636): the last layers' packed matrices in the computer's memory (`LayerBytes::ram`),
+    /// each copied into one slot on the GPU before it runs (src/dense_ram.rs: the mechanism the dynamic route has for the layers beside a mixture's
+    /// experts, bit for bit the model on the GPU), as few layers as let the one-GPU rule (`one_gpu_pages`) plan the rest: the level's needs `n` (`pages`:
+    /// with its keys and values in 12-bit pages, where they are asked for) with the weights the GPU then holds, the other layers' and the slot (the
+    /// largest such layer's bytes), and no draft model. So the context, the users and their keys, values and states are that rule's, as any one-GPU
+    /// plan's: the context asked, else what the room holds once the fewest layers are there, not below the rule's least. The computer's memory is held
+    /// to the experts' rule (`host_keep`: the layers there, the server's own besides them and the margin kept for the system; `host` None: it does not
+    /// say, and is taken to have enough). A server's plan keeps `DENSE_SERVED_KEEP` more of the GPU free. The plan, or why not in words with the figures.
+    #[allow(clippy::too_many_arguments)]
+    fn dense_in_ram(
+        n: &Needs,
+        pages: Option<&Needs>,
+        cut: &LayerBytes,
+        free: u64,
+        asked: Option<usize>,
+        gpu: &str,
+        ordinal: i32,
+        host: Option<u64>,
+        served: bool,
+    ) -> Result<LoadPlan, String> {
+        let nl = cut.ram.len();
+        let keep = if served { DENSE_SERVED_KEEP } else { 0 };
+        // (the last `k` layers there: their bytes off the GPU, one slot of the largest of them on it)
+        let moved = |k: usize| {
+            let m = &cut.ram[nl - k..];
+            (m.iter().sum::<u64>(), m.iter().copied().max().unwrap_or(0))
+        };
+        let on_gpu = |k: usize| {
+            let (all, slot) = moved(k);
+            n.weights.saturating_sub(all) + slot
+        };
+        // (a server's pools hold every user's states and one user's context at the least (src/dynamic/rows.rs `page`), where the one-GPU rule takes one
+        // user's where the room holds no more: as few layers there as leave the room for that. On the RTX 4080 SUPER, Qwen3.8-27B served to 4 at wren with
+        // the fewest layers the rule took was refused at its pools, 0 MiB of them beside the states)
+        let at = |k: usize| {
+            let with = |x: &Needs| Needs { weights: on_gpu(k), draft: 0, ..x.clone() };
+            one_gpu_pages(&with(n), pages.map(with).as_ref(), free.saturating_sub(keep), asked, gpu).and_then(|p| {
+                let x = if p.kv12 { pages.unwrap_or(n) } else { n };
+                let least = x.kv(1, p.context) + (x.users.max(1) as u64 - 1) * x.per_seq;
+                match p.kv >= least {
+                    true => Ok(p),
+                    false => Err(Short { need: p.gpu_total() - p.kv + least, at: p.context, most: 0 }),
+                }
+            })
+        };
+        let Some((k, mut p)) = (1..=nl).filter(|&k| moved(k).1 > 0).find_map(|k| at(k).ok().map(|p| (k, p))) else {
+            // (what it needs where the GPU holds the least of it)
+            return Err(match (1..=nl).min_by_key(|&k| on_gpu(k)).map(at) {
+                Some(Err(s)) => {
+                    format!("with every layer's matrices in the computer's memory it needs about {} of GPU memory at {} tokens of context", gib(s.need), s.at)
+                }
+                _ => "its layers have no packed matrices to keep in the computer's memory".to_string(),
+            });
+        };
+        let (all, _) = moved(k);
+        if let Some(h) = host.filter(|&h| all + super::host_keep(all) > h) {
+            return Err(format!(
+                "with its last {k} layers' matrices in the computer's memory it needs {} of the computer's memory ({} of them, {} the server's own besides \
+                 them and {} kept for the system, which --host-margin GIB sets), and this computer has {} free",
+                gib(all + super::host_keep(all)),
+                gib(all),
+                gib(super::host_own(all)),
+                gib(super::host_margin()),
+                gib(h)
+            ));
+        }
+        p.weights = n.weights;
+        calibrated(&mut p, free, keep);
+        p.spread = Some(crate::plan::Spread {
+            cuts: Vec::new(),
+            devices: vec![ordinal],
+            across: false,
+            coded: false,
+            twelve: false,
+            places: Vec::new(),
+            experts_per_layer: 0,
+            host_bytes: 0,
+            host_per_stage: vec![0],
+            gpu_bytes: on_gpu(k),
+            dense: k,
+            dense_bytes: all,
+            tables: 0,
+        });
+        Ok(p)
     }
 
     /// A lossy level's layers cut into stages over the GPUs `devs` by the dynamic route's rule (`size_dynamic_held`'s): each GPU's room its free memory less the
@@ -6104,14 +6262,19 @@ pub mod sizing {
         let asked = a.has("context") || a.has("ctx");
         let ctx = a.either("context", "ctx", crate::support::default_context(row, model_max)).map_err(|e| Refusal::new(e.msg, "--context 8192"))?;
         crate::support::context_check(name, row, model_max, asked.then_some(ctx))?;
+        // (a mode of the published packs named: the form it is served in, `Form::of_mode`, which the loader takes too: src/dynamic/qwen4x.rs `stage`)
+        let form = mode_asked(a).map(|m| crate::dynamic::qwen4x::Form::of_mode(m, pack));
         let ask = CodesAsk {
             ctx,
             users: users_asked(a)?,
             served: served(a),
             chunk: DYN_CHUNK,
-            layout: Layout::Tiered,
-            hi: None,
-            sides: crate::qwen4x::PackMode::of(pack, false).side(pack).into_iter().collect(),
+            layout: form.as_ref().map_or(Layout::Tiered, |f| f.layout),
+            hi: form.as_ref().and_then(|f| f.hi),
+            sides: match form {
+                Some(f) => f.sides,
+                None => crate::qwen4x::PackMode::of(pack, false).side(pack).into_iter().collect(),
+            },
             cut: false,
             split: None,
             places: None,
@@ -6419,11 +6582,15 @@ pub mod sizing {
         if let Some(d) = local_dir(model) {
             return codes_beside(&d);
         }
+        let mode = given.unwrap_or("precise");
+        // (the published download where the Hub's cache holds it: the pack `run` loads)
+        if let Some((_, pack)) = crate::qwen4x::PackMode::by_name(mode).and_then(|m| published_pack(model, m)) {
+            return Some(pack);
+        }
         if crate::hub::offline() || model.matches('/').count() != 1 {
             return None;
         }
         let repo = format!("glyd/{}-hummingbird", short_name(model));
-        let mode = given.unwrap_or("precise");
         let hub = crate::hub::Hub::from_env();
         for folder in [format!("{mode}-v2"), mode.to_string()] {
             let at = store::cache_root().join("codes").join(&repo).join(&folder);
@@ -6455,7 +6622,7 @@ pub mod sizing {
             format!(
                 "{name} ({family}) at the hummingbird level runs from a codes pack of its experts beside its weights (DIR/pack) or named by --pack, and {model} has none here"
             ),
-            "Name its pack (the release's: ibis/tools/download.sh): run DIR:hummingbird --pack PACK, or put it in DIR/pack, or serve it with qwenserve CKPT PACK",
+            "Run it by its name, which downloads its published packs (glyd run qwen3.8-flash-next), or name a pack: run DIR:hummingbird --pack PACK, or put it in DIR/pack",
         )
     }
 
@@ -6474,11 +6641,44 @@ pub mod sizing {
     /// release's download keeps its packs beside `model/` (ibis/tools/download.sh: `DIR/model`, `DIR/precise-v2`).
     static PACK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-    /// `--pack DIR` of `a` as this process's codes pack (`codes_of`), where it names one.
+    /// The mode of the model's published packs `--pack` names (`--pack precise | best | fast`: a word, where it is no pack's directory here), which a short
+    /// name's tag is too (`qwen3.8-flash-next:fast`: src/models.rs).
+    pub fn mode_asked(a: &Args) -> Option<crate::qwen4x::PackMode> {
+        let word = a.flag("pack").filter(|p| !p.is_empty() && codes_at(Path::new(p)).is_none())?;
+        crate::qwen4x::PackMode::by_name(word)
+    }
+
+    /// The mode this process serves its codes pack as (`mode_asked` of its command line: `name_pack`).
+    static MODE: std::sync::OnceLock<crate::qwen4x::PackMode> = std::sync::OnceLock::new();
+
+    /// `MODE`, where the command line named one.
+    pub fn mode_named() -> Option<crate::qwen4x::PackMode> {
+        MODE.get().copied()
+    }
+
+    /// `--pack DIR` of `a` as this process's codes pack (`codes_of`), where it names one; `--pack MODE` as the mode it serves its pack as (`mode_named`),
+    /// the pack the published one of that mode (`published_pack`, which `run` downloads: src/cli.rs).
     pub fn name_pack(a: &Args) {
-        if let Some(p) = a.flag("pack").filter(|p| !p.is_empty()) {
+        if let Some(m) = mode_asked(a) {
+            let _ = MODE.set(m);
+        } else if let Some(p) = a.flag("pack").filter(|p| !p.is_empty()) {
             let _ = PACK.set(PathBuf::from(p));
         }
+    }
+
+    /// `pack` as this process's codes pack (`codes_of`): the published one `run` found or downloaded for the mode named.
+    pub fn set_pack(pack: &Path) {
+        let _ = PACK.set(pack.to_path_buf());
+    }
+
+    /// The published download of the model `model` at the hummingbird level where the Hub's cache holds it (`glyd/NAME-hummingbird`: `model/`, the weights
+    /// outside the experts with the tokenizer and the configs, and a folder of experts a mode): its `model/` directory and the pack of `mode`, the newest of
+    /// the mode's folders that is there whole enough to open (its `meta.json`).
+    pub fn published_pack(model: &str, mode: crate::qwen4x::PackMode) -> Option<(PathBuf, PathBuf)> {
+        let snap = Source::find(&crate::levels::packed_repo(model, "hummingbird")).ok()?.dir;
+        let dir = snap.join("model");
+        let pack = mode.folders().iter().find_map(|f| codes_at(&snap.join(f)))?;
+        dir.join("config.json").exists().then_some((dir, pack))
     }
 
     /// The codes pack the experts of the model in `dir` are read from at the hummingbird level: the one `--pack` named (`name_pack`), else the one beside its
@@ -7089,10 +7289,12 @@ pub mod sizing {
             let text = serde_json::Value::Object(q35.top["Qwen/Qwen3.8-27B"].as_object().unwrap().clone()).to_string();
             let a = |ctx: &str| crate::args::Args::from(["run", "Qwen/Qwen3.8-27B", "--context", ctx].iter().map(|s| s.to_string()));
             let free = 23u64 << 30;
-            let r = lossy_plan_with(&a("131072"), "Qwen/Qwen3.8-27B", Layout::Int4, &mc(&text), None, free, "NVIDIA GeForce RTX 4090", None, None).unwrap_err();
+            // (a computer with no memory to spare: the one-GPU rule alone, not the step that keeps a dense model's last layers there, #636)
+            let r =
+                lossy_plan_with(&a("131072"), "Qwen/Qwen3.8-27B", Layout::Int4, &mc(&text), None, free, "NVIDIA GeForce RTX 4090", None, Some(0)).unwrap_err();
             let most = r.fix.strip_prefix("Ask for less: --context ").unwrap_or_else(|| panic!("{r}")).to_string();
             assert!(r.what.contains("at 131072 tokens of context"), "{r}");
-            let p = lossy_plan_with(&a(&most), "Qwen/Qwen3.8-27B", Layout::Int4, &mc(&text), None, free, "NVIDIA GeForce RTX 4090", None, None).unwrap();
+            let p = lossy_plan_with(&a(&most), "Qwen/Qwen3.8-27B", Layout::Int4, &mc(&text), None, free, "NVIDIA GeForce RTX 4090", None, Some(0)).unwrap();
             assert!(p.context.to_string() == most && p.gpu_total() <= free, "{p:?}");
             // the rule itself: grain and page, and one sequence's room where `fewer`
             let n = |users: usize, fewer: bool, grain: usize, page: usize| Needs {
@@ -7211,7 +7413,7 @@ mod tests {
     #[test]
     fn the_planner_and_the_command_line_name_no_family() {
         // (a line that stays, by a part of it, and why)
-        let allowed: [(&str, &str, &str); 6] = [
+        let allowed: [(&str, &str, &str); 19] = [
             ("plan.rs", "use crate::qwen35::Pack35;", "the save's pack: every description's matrices (`pack::described`), the type named where it began"),
             ("plan.rs", "kept: Vec<crate::qwen35::Tensor35>,", "the save's kept tensor: every description's, as above"),
             ("plan.rs", "kind: Kind::Qwen3,", "`dense_fit`, the one sizer of the rows sized `Sizing::Dense`: its plans' engine is the plain dense kind's"),
@@ -7222,6 +7424,71 @@ mod tests {
             ),
             ("plan.rs", "pub mode: crate::qwen4x::PackMode,", "as above"),
             ("plan.rs", "sides: crate::qwen4x::PackMode::of(pack, false).side(pack)", "as above: the sidecars the pack's mode names"),
+            (
+                "plan.rs",
+                "let form = mode_asked(a).map(|m| crate::dynamic::qwen4x::Form::of_mode(m, pack));",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "None => crate::qwen4x::PackMode::of(pack, false).side(pack).into_iter().collect(),",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "if let Some((_, pack)) = crate::qwen4x::PackMode::by_name(mode).and_then(|m| published_pack(model, m)) {",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "pub fn mode_asked(a: &Args) -> Option<crate::qwen4x::PackMode> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "crate::qwen4x::PackMode::by_name(word)",
+                "a codes pack's mode named as a tag (`MODEL:fast`): the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "static MODE: std::sync::OnceLock<crate::qwen4x::PackMode> = std::sync::OnceLock::new();",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "pub fn mode_named() -> Option<crate::qwen4x::PackMode> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "plan.rs",
+                "pub fn published_pack(model: &str, mode: crate::qwen4x::PackMode) -> Option<(PathBuf, PathBuf)> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "let mode = crate::plan::sizing::mode_named().map(crate::qwen4x::PackMode::name);",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "pub(crate) fn fetch_published(model: &str, mode: crate::qwen4x::PackMode, ui: &RefCell<Ui>) -> Done<()> {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "let mode = crate::plan::sizing::mode_named().unwrap_or(crate::qwen4x::PackMode::Precise);",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "let form = crate::dynamic::qwen4x::Form::of_mode(mode, &pack);",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
+            (
+                "cli.rs",
+                "if let Ok((gb, per_layer)) = crate::dynamic::qwen4x::monitor_places(&sp, &c, &pack, &form) {",
+                "a codes pack's mode named as a tag (`MODEL:fast`), and the published pack it names: the pack's modes, its format's, as above",
+            ),
         ];
         let families = ["gemma", "nemotron", "qwen", "glm", "kimi", "deepseek", "muse"];
         let named = |code: &str| -> bool {
@@ -8847,7 +9114,8 @@ mod tests {
         }
         // (the Qwen3.5 layout's, as before: the same words of one user's figure, and the flags refused)
         let q = mc(&json::to_compact(json::parse(&fixture("qwen35_configs.json")).unwrap().get("Qwen/Qwen3.8-27B").unwrap()));
-        let qp = |w: &[&str]| sizing::lossy_plan_with(&args(w), "q", crate::weights::Layout::Int4, &q, None, 8 << 30, "NVIDIA L4", None, Some(64 << 30));
+        // (on 2 GiB free: on 8 GiB it loads now, its last layers' matrices in the computer's memory, #636)
+        let qp = |w: &[&str]| sizing::lossy_plan_with(&args(w), "q", crate::weights::Layout::Int4, &q, None, 2 << 30, "NVIDIA L4", None, Some(64 << 30));
         assert_eq!(qp(&["serve", "q", "--users", "4"]).unwrap_err().what, qp(&["serve", "q", "--users", "1"]).unwrap_err().what);
         assert_eq!(qp(&["serve", "q", "--expert-cache", "8"]).unwrap_err().code, 1);
     }
@@ -11889,6 +12157,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
+    /// A dense model larger than its GPU's memory (#636): Qwen3.8-27B, from its released tensors' headers. On a 16 GB card no level loads whole, and it
+    /// runs at wren with its last layers' matrices in the computer's memory (the level that keeps the fewest bytes there), the rest on the GPU: the
+    /// placement says so, the plan counts the layers' bytes and the server's own in the computer's memory, the ladder's step asks first. A level that
+    /// is named is held, with more layers there. On a 24 GB card, which holds a level whole, nothing changes; a computer with too little memory for
+    /// the layers is refused in words with the figures.
+    #[test]
+    fn a_dense_model_larger_than_the_gpu_keeps_its_last_layers_in_the_computers_memory() {
+        let q35 = json::parse(&fixture("qwen35_configs.json")).unwrap();
+        let dir = model_dir("dense-in-ram", "Qwen3.8-27B", &json::to_compact(q35.get("Qwen/Qwen3.8-27B").unwrap()));
+        header_only_checkpoint(&dir, &qwen35_tensors("Qwen3.8-27B").unwrap());
+        let model = dir.to_str().unwrap();
+        let fit = |model: &str, machine: &str| planned(&args(&["fit", model, "--machine", machine])).unwrap();
+        // no level named, a 16 GB card: wren, its last layers in the computer's memory
+        let f = fit(model, "rtx4080s");
+        assert!(f.refusal.is_none(), "{:?}", f.refusal);
+        let c = f.plan.chosen.as_ref().expect("it loads");
+        let Some(Placement::DenseInRam { gpu: 0, layers, bytes }) = c.placement else { panic!("{:?}", c.placement) };
+        let lp = c.load.as_ref().unwrap();
+        let sp = lp.spread.as_ref().unwrap();
+        assert_eq!((lp.level, lp.users, lp.experts.is_none(), lp.kind), ("wren", 1, true, Kind::Qwen35));
+        // (the one-GPU rule's context for what the GPU then holds: what its room gives, not below the least)
+        assert_eq!((lp.context, lp.kv, lp.gpu_total()), (7139, 621_805_568, 16_320_829_211));
+        assert_eq!((sp.dense, sp.dense_bytes, sp.host_bytes, sp.cuts.len(), sp.devices.clone()), (layers, bytes, 0, 0, vec![0]));
+        assert!(sp.dense_only() && lp.gpu_total() <= lp.free && lp.weights_on_gpu() < lp.weights, "{lp:?}");
+        // (the split it chooses and the bytes it counts: the last 9 of 64 layers; the GPU holds the rest and a slot of the largest of them)
+        assert_eq!((layers, bytes, lp.weights_on_gpu(), lp.weights), (9, 1_932_676_281, 13_551_539_995, 15_267_495_280));
+        assert_eq!(lp.host_tier(), bytes);
+        assert_eq!(host_left(c, &f.machine, f.margin), Some((bytes, host_own(bytes), f.machine.ram_free - bytes - host_own(bytes))));
+        assert!(host_text(&f.plan, &f.machine, f.margin).contains("of dense layers and"), "{}", host_text(&f.plan, &f.machine, f.margin));
+        let v: serde_json::Value = serde_json::from_str(&lp.json("Qwen3.8-27B")).unwrap();
+        assert_eq!((v["spread"]["dense_layers"].as_u64(), v["spread"]["dense_bytes"].as_u64()), (Some(layers as u64), Some(bytes)));
+        // (every level above it would load the same way with more bytes there: the fewest are taken)
+        let held = |o: &Candidate| match o.placement {
+            Some(Placement::DenseInRam { bytes, .. }) => Some(bytes),
+            _ => None,
+        };
+        assert!(f.plan.options.iter().filter_map(held).all(|b| b >= bytes) && f.plan.options.iter().filter_map(held).count() >= 2, "{:?}", f.plan.options);
+        // the ladder: a shorter context, then the layers in the computer's memory, which asks first
+        let lad = f.ladder.as_ref().expect("a ladder");
+        assert_eq!(lad.steps.iter().map(|s| (s.kind, s.confirm)).collect::<Vec<_>>(), vec![(StepKind::ShorterContext, false), (StepKind::DenseInRam, true)]);
+        assert!(lad.needs_confirmation() && lad.plan.as_ref() == Some(lp), "{lad:?}");
+        let said = lad.report();
+        assert!(
+            said.contains(&format!("dense layers in the computer's memory: the last {layers} layers' matrices"))
+                && said.contains("asks first (--yes takes it)"),
+            "{said}"
+        );
+        // a level that is named is held: kestrel, more of it in the computer's memory
+        let k = fit(&format!("{model}:kestrel"), "rtx4080s");
+        let kc = k.plan.chosen.as_ref().expect("kestrel loads");
+        assert_eq!((kc.level, kc.placement.clone()), ("kestrel", Some(Placement::DenseInRam { gpu: 0, layers: 28, bytes: 8_687_386_561 })));
+        // a server's: its pools hold every user's states beside one user's context, and it keeps `DENSE_SERVED_KEEP` more free, so more layers there than
+        // for a run's one sequence
+        let s = planned(&args(&["fit", model, "--machine", "rtx4080s", "--users", "4"])).unwrap();
+        let sl = s.plan.chosen.as_ref().and_then(|c| c.load.as_ref()).expect("served, it loads");
+        let ss = sl.spread.as_ref().unwrap();
+        assert!(sl.users == 4 && ss.dense_only() && ss.dense > layers && sl.gpu_total() <= sl.free, "{sl:?}");
+        assert_eq!((ss.dense, ss.dense_bytes, sl.context, sl.kv), (18, 3_871_290_123, 4096, 2_023_595_011));
+        assert!(sl.reserve >= reserve_of(sl.free) + (512 << 20), "{sl:?}");
+        // a card that holds a level whole: as before, nothing in the computer's memory
+        let g = fit(model, "rtx4090");
+        let gc = g.plan.chosen.as_ref().unwrap();
+        assert!(matches!(gc.placement, Some(Placement::Gpu(0))) && gc.load.as_ref().is_some_and(|p| p.spread.is_none()), "{:?}", gc.placement);
+        assert!(g.ladder.as_ref().is_some_and(|l| !l.steps.iter().any(|s| s.kind == StepKind::DenseInRam)));
+        // a computer whose memory does not hold the layers beside the server's own and the margin: refused, with the figures
+        let small = dir.parent().unwrap().join("small.json");
+        let gpu = r#"{"name": "NVIDIA GeForce RTX 4080 SUPER", "cc": [8, 9], "total_gib": 16, "free_gib": 15.2}"#;
+        std::fs::write(&small, format!(r#"{{"name": "small", "gpus": [{gpu}], "ram_free_gib": 7, "ram_total_gib": 8}}"#)).unwrap();
+        let r = fit(&format!("{model}:wren"), small.to_str().unwrap()).refusal.expect("refused");
+        assert_eq!(
+            r.what,
+            "Qwen3.8-27B at the wren level takes about 16.6 GiB of GPU memory at 4096 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 15.2 GiB \
+             free; with its last 9 layers' matrices in the computer's memory it needs 8.9 GiB of the computer's memory (1.8 GiB of them, 1.1 GiB the \
+             server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets), and this computer has 7.0 GiB free"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// The GPU a plan names is the GPU its model loads on and is measured on, whichever it is: on two RTX A6000s, a Qwen3.5-layout model one of them holds is
     /// planned on the one with more memory free, at penguin (the dynamic route: `Spread::devices`) and at kestrel (one GPU: the ladder's `Placement`); the dynamic
     /// route's opener loads it there (`split::plan_opts`) and `usercheck --ctx plan` loads and measures it there (`LoadPlan::first_gpu`), not on GPU 0 for being
@@ -12246,10 +12592,9 @@ mod tests {
             (r.what.as_str(), r.fix.as_str()),
             ("dense-36l takes at most 40960 tokens of context here, and 100000 were asked for", "Ask for less: --context 40960")
         );
-        assert!(
-            crate::support::context_check("m", row, 262_144, Some(100_000)).unwrap_err().what.contains("at most 40960"),
-            "the tables' reach, not the window"
-        );
+        // (no limit but the model's own: a longer window takes a longer context, #181)
+        assert!(crate::support::context_check("m", row, 262_144, Some(100_000)).is_ok() && row.max_ctx.is_none());
+        assert!(crate::support::context_check("m", row, 262_144, Some(300_000)).unwrap_err().what.contains("at most 262144"), "the window");
         assert!(crate::support::context_check("m", row, 8192, None).is_ok() && crate::support::context_check("m", row, 8192, Some(8192)).is_ok());
         assert_eq!(crate::support::default_context(row, 40960), sizing::CTX_WANT);
         assert_eq!(crate::support::default_context(crate::support::row(crate::support::Family::Gemma4), 262_144), LOSSY_CTX);

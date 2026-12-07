@@ -358,6 +358,12 @@ pub const FLAGS: &[Flag] = &[
         "the service takes a request that pulls, deletes, loads or unloads a model, or stops it, from an address that is not this computer's own (it still carries the account's secret)",
     )
     .global("off"),
+    Flag::new(
+        "allow-unsigned-local",
+        "",
+        "the service takes Ollama's own requests that pull, delete, create or copy a model (an unmodified Ollama client's) from this computer's own address without the account's secret, as Ollama does; from another address they carry it still",
+    )
+    .global("off"),
     Flag::new("api-key", "KEY", "the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)"),
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none"),
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30"),
@@ -533,7 +539,8 @@ pub const CMDS: &[Cmd] = &[
         detail: "With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. \
                  The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go \
                  again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's \
-                 secret pulls (with --allow-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change.",
+                 secret pulls (with --allow-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change; with --allow-unsigned-local an \
+                 Ollama client on this computer (ollama pull, ollama rm) needs no secret.",
         flags: &[
             "port",
             "host",
@@ -598,6 +605,7 @@ pub const CMDS: &[Cmd] = &[
             "insecure-no-auth",
             "allow-pull",
             "allow-remote-manage",
+            "allow-unsigned-local",
             "drain-timeout",
             "json",
         ],
@@ -638,6 +646,16 @@ pub const CMDS: &[Cmd] = &[
         summary: "the model names (gemma4, qwen3.8:27b, ...) and their Hub repos; update fetches the latest release's",
         detail: "A name that is not known is looked up once a day in the latest release's manifest (GLYD_NO_REFRESH=1 stops that); the fetched file is checked against the sha256 the release lists.",
         flags: &["json"],
+    },
+    Cmd {
+        name: "update",
+        args: "[VERSION] [--check]",
+        summary: "move this glyd to the latest release, or to the one named (to go back)",
+        detail: "For a glyd that install.sh or install.ps1 installed: the release's files for this system, each checked against the release's SHA256SUMS and its \
+                 Sigstore signature (cosign, as install.sh checks it), put in place in one step; models and the config file are not touched. A glyd that Homebrew, \
+                 pip, uv or cargo installed is not replaced: the command that updates it is said. --check says what is installed and what is newest and changes \
+                 nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files.",
+        flags: &[],
     },
     Cmd { name: "login", args: "", summary: "save a Hugging Face token (for a gated model)", detail: "The token is kept in the Hub client's own file.", flags: &[] },
     Cmd {

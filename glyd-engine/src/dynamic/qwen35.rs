@@ -68,12 +68,14 @@ fn experts_config(dir: &Path, cfg: &ModelConfig) -> Result<(Vec<i64>, usize)> {
 }
 
 /// The dynamic route's stage (src/dynamic/split.rs `StageLoad`): `load_stage`, the layout with experts' experts in the expert cache where `caching` is given
-/// (`load_experts`); the dense layout has none to keep there, and refuses a caching.
+/// (`load_experts`); the dense layout has none to keep there, and refuses a caching but one of its last layers' matrices alone
+/// (`HbCaching::dense_only`: src/dense_ram.rs, a dense model larger than the GPU's memory).
 pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
     match (with_experts(dir, m), caching) {
         (Some((kinds, label)), _) => load_experts(dir, m, o, st, &kinds, caching).map_err(|e| e.context(&label)),
+        (None, Some(c)) if c.dense_only() => load_dense(dir, m, o, st, c.dense),
         (None, Some(_)) => crate::ffi::err(format!("{}: the dense Qwen3.5 layout has no experts to keep in the expert cache", dir.display())),
-        (None, None) => load_dense(dir, m, o, st),
+        (None, None) => load_dense(dir, m, o, st, 0),
     }
 }
 
@@ -85,10 +87,12 @@ pub fn load_stage(dir: &Path, o: &Opts, st: Stage) -> Result<Dyn> {
     stage(dir, &ModelConfig::load(dir)?, o, st, None)
 }
 
-/// The dense layout's stage `st`, as `load_stage` loads it, from a config.json parsed once.
-fn load_dense(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage) -> Result<Dyn> {
+/// The dense layout's stage `st`, as `load_stage` loads it, from a config.json parsed once; the stage's last `in_ram` layers' packed matrices in the
+/// computer's memory, each copied to the GPU before it runs (src/dense_ram.rs; 0: every layer on the GPU).
+fn load_dense(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, in_ram: usize) -> Result<Dyn> {
     let c = crate::qwen35::Config35::load_of(dir, m)?;
-    Dyn::new_stage(dir, m, lowered_of(dir, m, &c, &st)?, None, st, o)
+    let placing = Placing { across: false, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, in_ram), hi: None };
+    Dyn::new_placed(dir, m, lowered_of(dir, m, &c, &st)?, None, st, o, &|_, _| Ok(Vec::new()), &placing)
 }
 
 /// The layout with experts: its kinds lowered (`lower::qwen35`), each layer's experts the Moe kind's block (`experts::block`: the softmax router, the experts

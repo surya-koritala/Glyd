@@ -1734,6 +1734,7 @@ impl Dyn {
             // (a drafted model: its one sequence, each decode step a drafting round, `ModelStep::draft`)
             self.reset()?;
             self.make_lanes()?;
+            self.reserve_draw_rooms()?;
             return Ok(Some(1));
         }
         // (a stage of a model across GPUs: the run of the stages is the step, src/dynamic/split.rs)
@@ -1744,6 +1745,7 @@ impl Dyn {
             // (an operation that keeps a sequence's data outside the rings and states each sequence holds: one sequence, the scheduler's step of one slot)
             self.reset()?;
             self.make_lanes()?;
+            self.reserve_draw_rooms()?;
             return Ok(Some(1));
         }
         if self.seqs.len() > 1 {
@@ -1772,6 +1774,7 @@ impl Dyn {
             // (the host's swap area for the sequences sent back for room: as the plan sizes it, from what the computer has free now that the experts' host tier is in it)
             self.swap_room(crate::plan::swap_area(self.swap_backs() as u64, crate::offload::host_memory()) as usize)?;
             self.make_lanes()?;
+            self.reserve_draw_rooms()?;
             self.capture_rows()?;
             self.capture_pieces()?;
             return Ok(Some(users));
@@ -1798,6 +1801,7 @@ impl Dyn {
         }
         self.add_seqs(more)?;
         self.make_lanes()?;
+        self.reserve_draw_rooms()?;
         self.capture_pieces()?;
         Ok(Some(more + 1))
     }
@@ -2331,10 +2335,7 @@ impl Dyn {
     fn queue_cands(&mut self, n: usize) -> Result<()> {
         use crate::kern::TOPK;
         let v = self.big.d.vocab;
-        let cap = self.head_room().max(n);
-        if self.cands.bufs.as_ref().is_none_or(|b| b.3 < cap) {
-            self.cands.bufs = Some((Buf::new(4 * TOPK * cap)?, Buf::new(4 * TOPK * cap)?, crate::dev::Pinned::new(8 * TOPK * cap)?, cap));
-        }
+        self.cands_room(self.head_room().max(n))?;
         let (tok, val, host, cap) = self.cands.bufs.as_ref().map(|b| (b.0.ptr, b.1.ptr, b.2.ptr as *mut u8, b.3)).expect("made above");
         let s = self.dev.stream;
         // (what the step's sampled rows' draws put on their rows, given before it: the rows they see made on the GPU, each its grammar's mask waited for (made beside the step),
@@ -2409,6 +2410,29 @@ impl Dyn {
     /// Whether head row `row` of the last step may be queried on the GPU (`row_total`, `row_bins`, `row_tokens`): a row the step wrote, its candidates made, no later step over it.
     fn row_queryable(&mut self, row: usize) -> bool {
         !self.lanes.as_ref().is_some_and(|l| l.stale) && ModelStep::top(self, row).is_some()
+    }
+
+    /// The candidates' room for `cap` rows (their tokens and logits on the GPU, and the host's pinned room they are copied to), made where it holds fewer.
+    fn cands_room(&mut self, cap: usize) -> Result<()> {
+        use crate::kern::TOPK;
+        if self.cands.bufs.as_ref().is_none_or(|b| b.3 < cap) {
+            self.cands.bufs = Some((Buf::new(4 * TOPK * cap)?, Buf::new(4 * TOPK * cap)?, crate::dev::Pinned::new(8 * TOPK * cap)?, cap));
+        }
+        Ok(())
+    }
+
+    /// The rooms a step's draws, sums and queries take, made as the step is made ready to serve and not at the first request that asks for them: GPU memory another
+    /// program takes after the load cannot fail them then (#247).
+    fn reserve_draw_rooms(&mut self) -> Result<()> {
+        let (v, head) = (self.big.d.vocab, self.head_room());
+        if !self.host_sampling && v.is_multiple_of(8) && v >= crate::kern::TOPK {
+            self.cands_room(head)?;
+            if self.sums.as_ref().is_none_or(|b| b.bytes < 8 * head) {
+                self.sums = Some(Buf::zeroed(8 * head)?);
+            }
+        }
+        self.query_room()?;
+        Ok(())
     }
 
     /// A small device room for a query's answer (`DRAW_BINS_BYTES`, or a count and SELECT_CAP + 1 tokens and logits), made once.
@@ -2819,6 +2843,12 @@ impl ModelStep for Dyn {
     }
     fn make_current(&mut self) -> Result<()> {
         self.dev.make_current()
+    }
+    fn others_hold(&self) -> Option<u64> {
+        // (the engine's buffers on this GPU's context: a model across GPUs is not a step of this kind)
+        let (free, total) = self.dev.mem_info().ok()?;
+        let ours = crate::dev::held_by_context().into_iter().filter(|h| h.gpu == self.dev.ordinal).map(|h| h.live).sum::<u64>();
+        Some((total as u64).saturating_sub(free as u64).saturating_sub(ours))
     }
     fn trace_choices(&mut self, on: bool) {
         self.trace_row_routes(on);

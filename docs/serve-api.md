@@ -19,8 +19,9 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   for the model, or a model that does not fit, is refused with the reason (exit 3, on stderr and in the status file).
   The model and the level are the ones asked for, or the start does not go on without your word: where the level does not load as asked, the first lines say
   which steps would take it there and what each costs, and the start is refused (exit 3) unless `--yes` (or `GLYD_DEGRADE=yes`) takes them; a lower level, or a step that
-  costs more than 30% of the speed, is such a step (`glyd run` at a terminal asks instead). Two steps are taken and said in those lines, with no word asked: a shorter
-  context than the one asked for, and the experts or the dense layers of a large model kept in the computer's memory where that costs no more than 30%.
+  costs more than 30% of the speed, is such a step (`glyd run` at a terminal asks instead), and so is a dense model's last layers kept in the computer's memory because
+  no level of it fits the GPU. Two steps are taken and said in those lines, with no word asked: a shorter
+  context than the one asked for, and a mixture's experts, with the dense layers beside them, kept in the computer's memory where that costs no more than 30%.
 - `glyd serve` is the engine's on every computer (and `glyd-engine serve`, the same program under that name). The vLLM path of the releases
   before v0.36.0 was removed in v0.36.0 ([the guide's install page](guide/src/install.md)).
 - A Hub name with a level reads the base model's config.json (the cache, else the Hub) and loads glyd/NAME-LEVEL from the
@@ -49,7 +50,12 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   numbers: [research/tp-8xa100-2026-10-22](../research/tp-8xa100-2026-10-22/README.md). The Qwen3.5 layout is cut over the GPUs at every level (the lossy levels in stages, one sequence at a time) and Nemotron-H at penguin.
   Qwen3.8-Flash-Next (penguin, `glyd run`, `serve` and `fit`) is cut over the GPUs too, the same way: one GPU where one holds it, its layers split where
   not (`--split CUTS --devices GPUS` chooses); Ibis's `qwenserve CKPT PACK --gpus 0,1` cuts the layers over those cards with each part's experts in a cache
-  of its own (one request at a time across GPUs, as the release did).
+  of its own (one request at a time across GPUs, as the release did). On one GPU its published packs are `glyd serve`'s own:
+  `glyd serve qwen3.8-flash-next` (or `:best`, `:fast`: the modes are tags on the name) downloads the weights outside the experts and that
+  mode's pack and serves them at the hummingbird level, as `qwenserve` did.
+- `--page DIR` serves the chat page in `DIR` (its `chat.html`, and the files in its `web/` under `/web/`) in place of the page built in, and
+  keeps the computer's live numbers for it at `GET /v1/glyd/status` (the GPU's load, memory and temperature, the CPU, the RAM). Ibis's
+  page is one: `--page ibis/tools`.
 - The chat template is the model's own unless `--chat-template FILE` (`--chat-template-file`, llama.cpp's name, is the same) gives a Jinja file in its place, which
   also gives a model that ships none its template. The file is parsed and rendered once, for a conversation of one user message, before the model loads: one that
   does not parse or render is refused with the file and the line (exit 1). `--chat-template-kwargs JSON` (`--default-chat-template-kwargs`, vLLM's name) sets default
@@ -121,7 +127,7 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | metric | kind | what |
 |---|---|---|
 | `glyd_requests_total{api}` | counter | requests taken for `chat_completions`, `completions`, `messages`, `responses`, `ollama` |
-| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests, or `--max-in-flight`), `connections` (50,000), `bodies` (the bodies' 1 GiB), `threads` (no thread to answer on), `queue_full` (`--max-queued-requests`), `queued_tokens` (`--max-queued-tokens`); `concurrency` (429: `--max-concurrent-requests`); and the sequences an operator's bound ended, 503: `waiting_timeout`, `running_timeout` (a request of `n` choices counts each) |
+| `glyd_requests_refused_total{code,reason}` | counter | requests refused before any work, by status and why: `key` (401), `origin` (403), `secret` (403: a management request without the account's secret), `host` (421), `timeout` (408), `body_size` (413), `header_size` (431), `malformed` (400), and the 503s by their limit: `draining`, `in_flight` (8,192 requests, or `--max-in-flight`), `connections` (50,000), `bodies` (the bodies' 1 GiB), `threads` (no thread to answer on), `queue_full` (`--max-queued-requests`), `queued_tokens` (`--max-queued-tokens`); `concurrency` (429: `--max-concurrent-requests`); and the sequences an operator's bound ended, 503: `waiting_timeout`, `running_timeout` (a request of `n` choices counts each); and those GPU memory another program took ended, 503: `gpu_memory` (The scheduler) |
 | `glyd_requests_in_flight` | gauge | requests taken and not yet answered to their end |
 | `glyd_prompt_tokens_total`, `glyd_prefix_cache_hit_tokens_total`, `glyd_generated_tokens_total` | counter | prompt tokens run or found in the prefix cache, those found, tokens written |
 | `glyd_sequences_finished_total{reason}` | counter | `stop`, `length`, `stopped` (the client left or cancelled), `error` |
@@ -324,8 +330,12 @@ model's own). 0, or none, is the server's context; below 4 is 4, as Ollama holds
 `keep_alive` and `model` are read and ignored by `glyd serve`: it holds one model and every request is answered by it (`glyd service` honours `keep_alive` for each model it holds, and an empty prompt loads or unloads a model there: [the service's page](service.md)); `/api/tags` and `/api/ps` list it by its short name in the model manifest, as Ollama writes one (`qwen3:8b`; the names `glyd pull` takes), or as `REPO:latest` where the manifest has none, (a GGUF served as a checkpoint is named by its file and its quantization, `qwen3:8b-bf16`, `my-model:f16` or `my-model:q4_k_m`, and answers to the same names without the tag) and `/api/pull`, `/api/show` and `/api/delete` take those names and `/api/show` says its `capabilities`
 (`completion`, `tools`, `thinking`, `vision`, `insert`: the list `/v1/glyd/info` has), its `context_length`, the server's defaults as `parameters` (`num_ctx`, `temperature`, `top_p`, `repeat_penalty`, and `top_k` and `min_p` where set, a line each) and the chat template's own text in `model_info` under `tokenizer.chat_template`, where a GGUF's metadata has it (`template` stays `{{ .Prompt }}`: the server has no Go template, a prompt is written by the model's own). `/api/pull` of that model says `success`, of another is 404 with what to run; `/api/delete` of the served model is refused.
 Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`. `glyd service` pulls a model with its progress and deletes one through `/api/pull` and `/api/delete`
-(with the account's secret, and a pull where the operator turned pulls on), and loads one and follows every change of state over `/v1/glyd/load` and
-`/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. A variant (a name over a model with a system prompt, sampling defaults and a
+(with the account's secret, and a pull where the operator turned pulls on; the pull's first line is what `glyd fit` says of the model on this computer), and
+loads one and follows every change of state over `/v1/glyd/load` and `/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. An
+unmodified Ollama client (`OLLAMA_HOST=127.0.0.1:PORT ollama pull NAME`, `ollama rm NAME`), which cannot sign, pulls and deletes there when the service is started
+with `--allow-unsigned-local`: Ollama's own routes alone, from this computer's own address alone (the service's page, An Ollama client). `HEAD /` answers 200 on
+both servers (Ollama's clients ask it first), and on both a `/api/generate` whose prompt and suffix are empty strings, with `keep_alive` 0 (`ollama stop`,
+`ollama rm`), unloads and runs nothing. A variant (a name over a model with a system prompt, sampling defaults and a
 template: the service's page, Variants) is made with `glyd create` or `glyd cp`, or over HTTP with `POST /api/create` and `POST /api/copy`. Those two
 write the model store, so `glyd serve` holds them as `glyd service` does: the request comes from this computer's own address and carries the account's secret
 in `X-Glyd-Auth` (the service's page, Managing the models over HTTP), which the API key does not stand in for; without it the answer is 403. `glyd serve` keeps a variant
@@ -460,7 +470,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 15 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `model.checkpoint_quantized`). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 16 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -490,7 +500,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `gguf_quantized` (version 14) is null but for a model read from a quantized GGUF file: then it lists the file's quantized types
   (`Q4_K (133 tensors), Q6_K (17 tensors)`), `level.lossless` is false at every level and `precision.weights` says the weights are the
   file's, decoded and held as bf16: as lossy as the file, not the release's.
-  `checkpoint_quantized` (version 15) is the same for a model read from a quantized safetensors checkpoint: its stored form and how many
+  `checkpoint_quantized` (version 16) is the same for a model read from a quantized safetensors checkpoint: its stored form and how many
   matrices it holds so (`AWQ INT4 (294 matrices)`), with `level.lossless` false and `precision.weights` saying the weights are the
   checkpoint's, decoded and held as bf16.
   glyd.json holds each tensor's SHA-256 too. A file's `sha256` is the cache's blob name where the file is a link to one
@@ -582,7 +592,16 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
 - `not_counted`: in nvidia-smi's number for this process but not in `engine_bytes`. The record: 7,002 MiB in nvidia-smi
   against 6,663.8 MiB of buffers, 338 MiB of context, code and rounding.
 - Nothing is allocated for a request: it uses the KV and state made at load (what a finished request leaves there is kept for the
-  conversation's next turn while there is room). The counters are the process's.
+  conversation's next turn while there is room), and the rooms its draws, sums and queries take are made as the model is made ready to
+  serve. The counters are the process's.
+- `pressure` (`info_version` 15): GPU memory other programs took while the model is served, and what the scheduler did when a step found
+  none (GPU memory another program takes, under The scheduler). `taken_bytes`: what other programs (and the driver's context) hold now beyond
+  the least they held since serving began (`base_bytes`), read once a second (`measured_at`); `since`: when that passed 256 MiB (null:
+  it is under that now), `most_bytes` the most since then, `last_seen` the last reading that found it; `short_steps`, `short_at`,
+  `short_error`: the steps that found no memory, the last one's time and the driver's words; `sent_back`, `ended`: the requests sent back to
+  wait for it and those it ended; `holding`: whether fewer requests run together for it now; `words`: all of it as a line (null where
+  nothing was ever taken), what `glyd ps` prints under its table, e.g. `GPU memory taken by another process: 6144 MiB since
+  2026-12-06T21:04:10Z`. `/v1/glyd/status` has the same object as `gpu_pressure`, and `glyd ps --json` as each model's `gpu_pressure`.
 
 ## Requests
 
@@ -1001,6 +1020,7 @@ Errors before a reply:
 404 {"error":{"message":"no request has this id (the last 64 that ended are kept)","type":"invalid_request_error","param":null,"code":null}}
 421, 403: {"error":{"message":"...","type":"Forbidden","code":421}}     431: a header block past 64 KiB or 256 headers     503: past 50,000 open connections or 8,192 requests in flight
 429 {"error":{"message":"Model is overloaded","type":"rate_limit_error","param":null,"code":null}}     (past --max-concurrent-requests; 503s past the queue's bounds: Limits)
+503 {"error":{"message":"another program has taken the GPU memory this request needs: ...","type":"server_error","param":null,"code":null}}     (with Retry-After: 5: The scheduler)
 ```
 
 ## The fingerprint
@@ -1276,6 +1296,24 @@ The order the waiting sequences are let in, and which running one gives its room
   waits too long, 503, in either order.
 - The Anthropic and Ollama APIs have no `priority` (vLLM's Anthropic API has none either): their requests are served at 0. vLLM's `X-Vllm-Priority`
   header is not read.
+
+### GPU memory another program takes
+
+Another program (a game, a second engine) may take GPU memory while the model is served. What serving uses is made at load (the weights, the KV pages
+and states, the workspaces, the rooms the draws take), so memory taken after that slows nothing and fails nothing: the steps go on, and
+`memory.pressure` in `/v1/glyd/info` (and `glyd ps`) says how much is taken and since when. Where a step still asks the driver for memory and finds none
+(`cuMemAlloc ... out of memory`), the server does not fail and no request is dropped:
+
+- the step is given up, and every request that ran in it is sent back to wait, first in its place, and runs again from its tokens: its stream goes on
+  where it was, with no gap and no repeat, as one sent back for room does;
+- nothing is let in for 250 ms (doubled at each such step, up to 4 s), and half as many requests run together as did, until the steps have had their memory
+  for 10 seconds: slower while the memory is taken, as many as before after;
+- a request the memory has held back for 30 seconds since it was first sent back ends with 503 and `Retry-After: 5`, `another program has taken the GPU
+  memory this request needs: it waited 30 seconds for the memory to be free; try again later` (counted in `glyd_requests_refused_total` as `gpu_memory`;
+  a stream that has begun ends with that error as its last event). A request whose own work finds no memory (an image's tower) ends the same way, 503 with
+  `Retry-After: 5`, and the others go on.
+
+The server's `state` stays `ready` throughout: a step without memory is not a failure of the engine (a lost GPU context still is).
 
 ## Limits
 

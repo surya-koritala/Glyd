@@ -41,6 +41,101 @@ pub struct Context {
     /// The Responses API's finished responses, kept for `previous_response_id` and `GET /v1/responses/ID` (`server::stored`): each model's own, bounded
     /// by what the operator set where its server starts (`--responses-store` ...), the defaults where it is not.
     pub responses: crate::server::stored::Responses,
+    /// GPU memory other programs took while the model is served, and what the scheduler did when a step found none (#247): the scheduler's thread writes it,
+    /// `/v1/glyd/info` and `/v1/glyd/status` read it.
+    pub pressure: Mutex<Pressure>,
+}
+
+/// Less than this beyond what other programs held of the GPU when the model began serving is not said to be taken (the driver's and the libraries' own growth).
+pub const PRESSURE_FLOOR: u64 = 256 << 20;
+
+/// GPU memory other programs took while the model is served (`Context::pressure`). Every serving-time buffer is made at the load, so memory taken later slows
+/// nothing; where a step still finds none, its sequences are sent back to wait and run again (`sched::Sched::squeeze`), and these say so.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pressure {
+    /// The least other programs (and the driver's own context) have held of the GPU since the model began serving, in bytes: what is taken is measured from it.
+    pub base: Option<u64>,
+    /// What they hold beyond it at the last reading, and when that was (seconds since 1970).
+    pub taken: u64,
+    pub measured_at: Option<f64>,
+    /// Since when they have held at least `PRESSURE_FLOOR` beyond it (None: they do not now), the most they took then, and the last reading that found it taken.
+    pub since: Option<f64>,
+    pub most: u64,
+    pub last_seen: Option<f64>,
+    /// The steps that found no memory, the last one's time and words, the sequences sent back to wait for it and those ended after waiting too long
+    /// (`sched::MEMORY_TAKEN`), and whether new sequences are held back now.
+    pub shorts: u64,
+    pub short_at: Option<f64>,
+    pub short_error: Option<String>,
+    pub sent_back: u64,
+    pub ended: u64,
+    pub holding: bool,
+}
+
+impl Pressure {
+    /// A reading at `now`: other programs hold `others` bytes of the GPU.
+    pub fn read(&mut self, others: u64, now: f64) {
+        let base = self.base.map_or(others, |b| b.min(others));
+        self.base = Some(base);
+        self.taken = others - base;
+        self.measured_at = Some(now);
+        if self.taken >= PRESSURE_FLOOR {
+            if self.since.is_none() {
+                (self.since, self.most) = (Some(now), 0);
+            }
+            self.most = self.most.max(self.taken);
+            self.last_seen = Some(now);
+        } else {
+            self.since = None;
+        }
+    }
+
+    /// As `/v1/glyd/info` (`memory.pressure`), `/v1/glyd/status` (`gpu_pressure`) and the service's `glyd ps` say it: the bytes, the times (seconds since 1970), the
+    /// counts and the words.
+    pub fn json(&self) -> String {
+        let t = |t: Option<f64>| t.map_or("null".to_string(), |t| format!("{t:.3}"));
+        let words = |w: Option<String>| w.map_or("null".to_string(), |w| crate::server::jstr(&w));
+        format!(
+            "{{\"taken_bytes\":{},\"base_bytes\":{},\"measured_at\":{},\"since\":{},\"most_bytes\":{},\"last_seen\":{},\"short_steps\":{},\"short_at\":{},\"short_error\":{},\"sent_back\":{},\"ended\":{},\"holding\":{},\"words\":{}}}",
+            self.taken,
+            self.base.map_or("null".to_string(), |b| b.to_string()),
+            t(self.measured_at),
+            t(self.since),
+            self.most,
+            t(self.last_seen),
+            self.shorts,
+            t(self.short_at),
+            words(self.short_error.clone()),
+            self.sent_back,
+            self.ended,
+            self.holding,
+            words(self.words())
+        )
+    }
+
+    /// What the status says of it in words: None where nothing was ever taken and no step went short.
+    pub fn words(&self) -> Option<String> {
+        let mib = |b: u64| b >> 20;
+        let at = |t: f64| crate::server::rfc3339(t as u64);
+        let mut out = match (self.since, self.last_seen) {
+            (Some(since), _) => format!("GPU memory taken by another process: {} MiB since {}", mib(self.taken), at(since)),
+            (None, Some(last)) => format!("GPU memory was taken by another process (up to {} MiB), given back by {}", mib(self.most), at(last)),
+            (None, None) if self.shorts == 0 => return None,
+            (None, None) => String::new(),
+        };
+        if let Some(t) = self.short_at {
+            let sep = if out.is_empty() { "" } else { "; " };
+            out += &format!(
+                "{sep}{} steps found no GPU memory, the last at {}: {} requests sent back to wait, {} ended{}",
+                self.shorts,
+                at(t),
+                self.sent_back,
+                self.ended,
+                if self.holding { " (new requests are held back for now)" } else { "" }
+            );
+        }
+        Some(out)
+    }
 }
 
 thread_local! {
@@ -64,6 +159,7 @@ impl Context {
             tracks: Mutex::new(std::collections::VecDeque::new()),
             admission: OnceLock::new(),
             responses: Default::default(),
+            pressure: Mutex::new(Pressure::default()),
         })
     }
 
@@ -96,6 +192,16 @@ impl Context {
         HERE.with(|h| *h.borrow_mut() = Some(c));
     }
 
+    /// The memory other programs took and what the scheduler did for it (`pressure`), as it is now.
+    pub fn pressure(&self) -> Pressure {
+        self.pressure.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// `pressure` changed by `f`.
+    pub fn press(&self, f: impl FnOnce(&mut Pressure)) {
+        f(&mut self.pressure.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
     /// The engine failed (`what`): kept if it is the first.
     pub fn fail(&self, what: &str) {
         let mut f = self.failed.lock().unwrap_or_else(|e| e.into_inner());
@@ -124,5 +230,29 @@ mod tests {
         let other = std::thread::spawn(|| Arc::ptr_eq(&Context::current(), Context::process())).join().unwrap();
         assert!(other, "a thread given none serves in the process's");
         assert!(!Arc::ptr_eq(&own, Context::process()));
+    }
+
+    /// What other programs took is measured from the least they held since serving began, said once it passes the floor, and said as given back after.
+    #[test]
+    fn memory_taken_by_others_is_measured_from_the_least_they_held() {
+        let mut p = Pressure::default();
+        assert_eq!(p.words(), None);
+        p.read(900 << 20, 10.0);
+        p.read(800 << 20, 11.0);
+        assert_eq!((p.base, p.taken, p.since), (Some(800 << 20), 0, None));
+        p.read((800 << 20) + (100 << 20), 12.0);
+        assert_eq!((p.taken, p.since), (100 << 20, None), "under the floor");
+        p.read((800 << 20) + (3 << 30), 13.0);
+        assert_eq!((p.taken, p.since, p.most), (3 << 30, Some(13.0), 3 << 30));
+        assert!(p.words().unwrap().starts_with("GPU memory taken by another process: 3072 MiB since "), "{:?}", p.words());
+        p.read(800 << 20, 20.0);
+        assert_eq!((p.taken, p.since, p.last_seen), (0, None, Some(13.0)));
+        assert!(p.words().unwrap().contains("given back"), "{:?}", p.words());
+        (p.shorts, p.short_at, p.sent_back, p.ended) = (2, Some(14.0), 5, 1);
+        assert!(
+            p.words().unwrap().contains("2 steps found no GPU memory") && p.words().unwrap().contains("5 requests sent back to wait, 1 ended"),
+            "{:?}",
+            p.words()
+        );
     }
 }

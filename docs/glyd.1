@@ -77,9 +77,9 @@ Flags: \-\-all, \-\-port N
 .B glyd service [install | uninstall | status | stop | pin MODEL | unpin MODEL]
 The background service: models load on request and unload when idle.
 .br
-With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's secret pulls (with \-\-allow\-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change.
+With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's secret pulls (with \-\-allow\-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change; with \-\-allow\-unsigned\-local an Ollama client on this computer (ollama pull, ollama rm) needs no secret.
 .br
-Flags: \-\-port N, \-\-host ADDRESS, \-\-keep\-alive TIME, \-\-max\-loaded N, \-\-models\-memory\-margin N, \-\-stop\-timeout SECS, \-\-no\-models\-autoload, \-\-max\-queue N, \-\-busy\-timeout SECS, \-\-context N, \-\-users N, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-exact\-replies, \-\-kv\-host\-memory GIB, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-scheduling\-policy POLICY, \-\-responses\-store N, \-\-responses\-store\-bytes N, \-\-responses\-store\-ttl TIME, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-allow\-pull, \-\-allow\-remote\-manage, \-\-drain\-timeout SECS, \-\-json
+Flags: \-\-port N, \-\-host ADDRESS, \-\-keep\-alive TIME, \-\-max\-loaded N, \-\-models\-memory\-margin N, \-\-stop\-timeout SECS, \-\-no\-models\-autoload, \-\-max\-queue N, \-\-busy\-timeout SECS, \-\-context N, \-\-users N, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-exact\-replies, \-\-kv\-host\-memory GIB, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-scheduling\-policy POLICY, \-\-responses\-store N, \-\-responses\-store\-bytes N, \-\-responses\-store\-ttl TIME, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-allow\-pull, \-\-allow\-remote\-manage, \-\-allow\-unsigned\-local, \-\-drain\-timeout SECS, \-\-json
 .TP
 .B glyd config show | path | schema | page
 The settings glyd serve and glyd service would start with, and where each comes from.
@@ -113,6 +113,11 @@ The model names (gemma4, qwen3.8:27b, ...) and their Hub repos; update fetches t
 A name that is not known is looked up once a day in the latest release's manifest (GLYD_NO_REFRESH=1 stops that); the fetched file is checked against the sha256 the release lists.
 .br
 Flags: \-\-json
+.TP
+.B glyd update [VERSION] [\-\-check]
+Move this glyd to the latest release, or to the one named (to go back).
+.br
+For a glyd that install.sh or install.ps1 installed: the release's files for this system, each checked against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), put in place in one step; models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed and what is newest and changes nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files.
 .TP
 .B glyd login
 Save a Hugging Face token (for a gated model).
@@ -369,6 +374,9 @@ the service fetches a model from the Hub when a request that carries the account
 .TP
 .B \-\-allow\-remote\-manage
 the service takes a request that pulls, deletes, loads or unloads a model, or stops it, from an address that is not this computer's own (it still carries the account's secret)
+.TP
+.B \-\-allow\-unsigned\-local
+the service takes Ollama's own requests that pull, delete, create or copy a model (an unmodified Ollama client's) from this computer's own address without the account's secret, as Ollama does; from another address they carry it still
 .TP
 .B \-\-api\-key KEY
 the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)

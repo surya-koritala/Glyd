@@ -34,7 +34,7 @@ The model can be the file, any part of a split file, a directory of GGUF files o
 else F32, F16, then the quantized one nearest the release (Q8_0, Q6_K, Q5_K_M, Q4_K_M ...); `MODEL:Q4_K_M` names one by its quantization, as
 llama.cpp and Ollama do. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
 layout, dense and with experts), Llama and Mistral's dense decoders, Gemma 4, Granite, Domyn Edge, Mellum, Nanbeige, Ricursive, Beam, Flint,
-Kolibri and LFM. The file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's
+Kolibri, LFM, Cohere (its mixture of experts), MiniMax and Muse Glimmer. The file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's
 converter changed undone, so the engine describes and runs the file as it does the release. Where the converter stored a decay as -exp(A_log)
 (the Qwen3.5 layout), that tensor is read back within an ulp of the release's, and the run says so. The file's tokenizer must be one the engine
 reads from GGUF: byte-level BPE with a pre-tokenizer it knows, or SentencePiece. Another kind (Gemma 4's own) is refused, naming it.
@@ -113,7 +113,7 @@ it gives what the run measured. `--machine NAME` plans for another computer (`rt
 you can see the plan before you buy or rent. `--context N` and `--users N` change what it plans for.
 `glyd preflight MODEL` says whether the engine will certainly run the model here (exit 0 yes, 3 no with the reason).
 
-When a model does not load at the level asked for, `fit` prints the degrade ladder: a shorter context, experts in the computer's memory, the last layers' dense matrices there too, then a lower level, each with its cost in speed. `run` says the same steps in its first lines and asks before one that costs over 30% of the speed or lowers the level (`--yes`, or `GLYD_DEGRADE=yes`, takes them; `GLYD_DEGRADE=no` refuses); `serve`, the service and a `run` with no terminal never stop to ask and refuse without `--yes`.
+When a model does not load at the level asked for, `fit` prints the degrade ladder: a shorter context, experts in the computer's memory, the last layers' dense matrices there too, then a lower level, each with its cost in speed. `run` says the same steps in its first lines and asks before one that costs over 30% of the speed, lowers the level, or keeps a dense model's last layers in the computer's memory ([Choosing a level](levels.md#a-dense-model-larger-than-the-gpu)) (`--yes`, or `GLYD_DEGRADE=yes`, takes them; `GLYD_DEGRADE=no` refuses); `serve`, the service and a `run` with no terminal never stop to ask and refuse without `--yes`.
 
 With no level named, nothing was asked for that a lower level would break: `run`, `serve` and `prepare` take the level `fit` shows, the first that loads on this computer, and do not ask, with a terminal or without. Where that level is lossy, one of the first lines says so: `No level was named: NAME runs at the kestrel level, which is lossy (about 6.5 bits a weight, not the release's weights bit for bit): the first of its levels that loads on this machine (penguin: ...). Name a level to hold it: MODEL:kestrel`. The ladder then starts at that level. A level you name (`MODEL:penguin`) is that level or a refusal that says which level loads; it is never changed for another.
 

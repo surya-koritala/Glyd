@@ -1021,7 +1021,11 @@ dependencies = [
  "lz4_flex",
  "lzav",
  "rayon",
+ "rustls-native-certs",
+ "sha2",
  "snap",
+ "ureq",
+ "webpki-root-certs",
  "zstd",
 ]
 

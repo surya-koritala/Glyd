@@ -73,8 +73,12 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
             dir.display()
         ))
     })?;
-    // (the pack's experts exact: none of a call's pairs skipped unless `caching.offload` says so)
-    let k = Caching { places: Some(c.places), offload: c.offload, ..Caching::new(&pack, PackMode::of(&pack, false), 1) };
+    // (a mode named (`glyd run qwen3.8-flash-next:fast`, `--pack fast`): the pack served as that mode, its sidecars, second layout and skipping, as Ibis's
+    // server serves it (`Form::of_mode`); else the pack's experts exact: none of a call's pairs skipped unless `caching.offload` says so)
+    let k = match crate::plan::sizing::mode_named() {
+        Some(mode) => Caching { places: Some(c.places), ..Caching::of_form(&pack, &Form::of_mode(mode, &pack), 1) },
+        None => Caching { places: Some(c.places), offload: c.offload, ..Caching::new(&pack, PackMode::of(&pack, false), 1) },
+    };
     load_cached_stage(dir, m, o, &k, st)
 }
 
@@ -218,6 +222,19 @@ pub struct Form {
     pub sides: Vec<std::path::PathBuf>,
     pub layout: Layout,
     pub hi: Option<Layout>,
+}
+
+impl Form {
+    /// The form a mode of the published packs is served in, the one tools/serve.sh's flags selected for it: precise and best keep the always-on matrices at
+    /// six bits (their calibrated experts were packed for that), best with no sidecar over its experts; fast at four bits with the attention blocks' own
+    /// matrices and the LM head at five. `glyd run` and `glyd serve` of the model by its name load it so (`plan::sizing::codes_plan`, `stage`).
+    pub fn of_mode(mode: PackMode, pack: &Path) -> Form {
+        let sides = if mode == PackMode::Best { Vec::new() } else { mode.side(pack).into_iter().collect() };
+        match mode {
+            PackMode::Fast => Form { mode, sides, layout: Layout::Int4, hi: Some(Layout::Int5) },
+            _ => Form { mode, sides, layout: Layout::Int6, hi: None },
+        }
+    }
 }
 
 /// The flags `qwenserve` reads (`http`, `serve_plan`, `form_of`, `users_of`, `gpus`, `plan::sizing::host_flag`), and `--hf-token`, which every command takes.
@@ -982,6 +999,38 @@ fn held_as_saved(d: &ModelDesc, st: &Stage) -> Vec<usize> {
 mod tests {
     use super::super::{HeadMix, IdxKeys, Op, Slot, StreamsMix};
     use crate::runtime::describe::describe;
+
+    /// A mode named to `glyd run` and `glyd serve` (`qwen3.8-flash-next:fast`, `--pack fast`) is served in the form tools/serve.sh's flags gave `qwenserve`
+    /// for it, sidecars and all; `--pack` is a mode where it is the word, a pack where it is a directory of one.
+    #[test]
+    fn a_mode_named_is_the_form_the_scripts_flags_selected() {
+        use super::{form_of, Form, PackMode};
+        let args = |v: &[&str]| crate::args::Args::from(v.iter().map(|s| s.to_string()));
+        let root = std::env::temp_dir().join(format!("glyd-form-of-mode-{}", std::process::id()));
+        for (folder, mode, flags) in [
+            ("precise-v2", PackMode::Precise, &["--precise", "--layout", "i6", "--hi", "i6"][..]),
+            ("best-v2", PackMode::Best, &["--no-side", "--layout", "i6", "--hi", "i6"][..]),
+            ("fast", PackMode::Fast, &[][..]),
+        ] {
+            let pack = root.join(folder);
+            for side in ["hot", "fast"] {
+                std::fs::create_dir_all(pack.join(side)).unwrap();
+                std::fs::write(pack.join(side).join("meta.json"), "{}").unwrap();
+            }
+            let served = form_of(&args(&[&["qwenserve", "m", "p"], flags].concat()), &pack).unwrap();
+            assert_eq!(Form::of_mode(mode, &pack), served, "{folder}");
+        }
+        let pack = root.join("fast");
+        std::fs::write(pack.join("meta.json"), "{\"format\":\"glyd-x/1\"}").unwrap();
+        let asked = |p: &str| crate::plan::sizing::mode_asked(&args(&["run", "m", "--pack", p]));
+        assert_eq!(
+            [asked("fast"), asked("precise"), asked("best"), asked("quick")],
+            [Some(PackMode::Fast), Some(PackMode::Precise), Some(PackMode::Best), None]
+        );
+        assert_eq!(asked(&pack.to_string_lossy()), None);
+        assert_eq!(crate::plan::sizing::mode_asked(&args(&["run", "m"])), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// `servecheck` waits for its server to answer, and stops at once where the server has ended before it did (a cut the planner refuses ends it at its start:
     /// the check slept its whole 600 s then), with what the server said; a server that is ready is waited for, and one that never is is given up at the limit.

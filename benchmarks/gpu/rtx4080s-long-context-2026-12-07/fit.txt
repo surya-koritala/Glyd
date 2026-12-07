@@ -1,0 +1,36 @@
+=== fit LiquidAI/LFM3-1.7B 
+LiquidAI/LFM3-1.7B: Lfm3ForCausalLM (dense, 1.7B parameters; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (682 measured here)
+RAM: 24.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 32768 tokens of context · ~228 tokens/s (205-251) · prompts ~20902 tokens/s
+  penguin level, 32768 tokens of context: 2.2 GiB of weights on the GPU, 0.4 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 4.6 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free
+  speeds: measured: 1 replies of this model at this level on this GPU
+rc=0
+=== fit LiquidAI/LFM3-1.7B --context 262144
+LiquidAI/LFM3-1.7B: Lfm3ForCausalLM (dense, 1.7B parameters; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (682 measured here)
+RAM: 24.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 262144 tokens of context · ~228 tokens/s (205-251) · prompts ~20902 tokens/s
+  penguin level, 262144 tokens of context: 2.2 GiB of weights on the GPU, 3.0 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 7.2 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free
+  speeds: measured: 1 replies of this model at this level on this GPU
+rc=0
+=== fit LiquidAI/LFM3-1.7B --context 300000
+glyd: LFM3-1.7B takes at most 262144 tokens of context here, and 300000 were asked for.
+  Ask for less: --context 262144
+rc=3
+=== fit LiquidAI/LFM3-1.7B --context 262144 --users 4
+LiquidAI/LFM3-1.7B: Lfm3ForCausalLM (dense, 1.7B parameters; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (682 measured here)
+RAM: 24.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 262144 tokens of context · ~228 tokens/s (205-251) · prompts ~20902 tokens/s
+  penguin level, 262144 tokens of context for each of 4 users: 2.2 GiB of weights on the GPU, 10.6 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free
+  speeds: measured: 1 replies of this model at this level on this GPU
+rc=0
+=== fit LiquidAI/LFM3-1.7B --context 131072 --users 4
+LiquidAI/LFM3-1.7B: Lfm3ForCausalLM (dense, 1.7B parameters; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (682 measured here)
+RAM: 24.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 131072 tokens of context · ~228 tokens/s (205-251) · prompts ~20902 tokens/s
+  penguin level, 131072 tokens of context for each of 4 users: 2.2 GiB of weights on the GPU, 6.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 10.3 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free
+  speeds: measured: 1 replies of this model at this level on this GPU
+rc=0

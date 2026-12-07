@@ -37,6 +37,7 @@ kept KV cache) and leaves the GPU by its program ending, which frees all of its 
 | `--host H` | An address of your choice. One that is not this computer's own needs `GLYD_API_KEY` or `--insecure-no-auth` (else the service does not start), and gives the warning `glyd serve` gives. `--allowed-origins` and `--allowed-hosts` as for `glyd serve`. |
 | `--allow-pull` | A request that carries the account's secret may pull a model from the Hub (below). Off by default. |
 | `--allow-remote-manage` | A request that pulls, deletes, loads or unloads a model, pins one or stops the service may come from another computer (it still carries the secret). Off by default. |
+| `--allow-unsigned-local` | An unmodified Ollama client on this computer (`ollama pull`, `ollama rm`, `ollama create`, `ollama cp`) may manage the models without the secret (below). Off by default. |
 
 ## The config file
 
@@ -107,7 +108,9 @@ progress, deletes one, loads and unloads one, and follows every change.
 | `POST /v1/glyd/unload` | `{"model": NAME}` or `{"all": true}`: what `glyd stop` sends. |
 | `GET /v1/glyd/events` | Server-sent events, one JSON object each: first `status` (what `/v1/glyd/service` says), then each change as it happens (below). Behind the API key, as `/v1` is; it needs no secret. |
 
-A pull streams JSON lines as Ollama's clients read them: `{"status": "pulling manifest"}`; then one line that says the size before a byte is fetched (`"ORG/NAME: 16.4 GB in 9
+A pull streams JSON lines as Ollama's clients read them. The first says what `glyd fit` says of the model on this computer before anything is fetched:
+`{"status": "glyd fit: ORG/NAME loads on this machine at LEVEL, N tokens of context"}`, or `does not load on this machine:` and why (no GPU, too little memory),
+with `glyd.fit` holding `fits`, `level` and `context` (`fits` is null where it could not be told). The pull goes on either way. Then `{"status": "pulling manifest"}`; then one line that says the size before a byte is fetched (`"ORG/NAME: 16.4 GB in 9
 files, 16.4 GB to download, 120 GB free on the disk"`, with the numbers in `glyd`: `total`, `missing`, `disk_free`, the `repo` and whether it is a level's
 `pre_packed` repo); then for each file `{"status": "pulling FILE", "digest": ..., "total": BYTES, "completed": BYTES}` as it comes in; then `verifying sha256 digest`,
 `writing manifest` and `success`, or `{"error": ...}`. With `"stream": false` the answer is one object at the end. The model is checked before anything is
@@ -132,8 +135,32 @@ What each of these requests needs (all but the events change what is loaded or s
   the shutdown too.
 - **For a pull, the operator's word**: `--allow-pull` (`GLYD_ALLOW_PULL=1`, `allow_pull = true`). Without it a pull is refused (403) with how to turn it on.
 
-So an Ollama client that has no secret cannot pull or delete through the service; a tray app of your account reads the secret file and signs its requests. A
-request for a model still loads it (and Ollama's `keep_alive: 0` with no prompt still unloads it) with the API key alone, as before.
+A tray app of your account reads the secret file and signs its requests. A request for a model still loads it (and Ollama's `keep_alive: 0` with no prompt still
+unloads it) with the API key alone, as before.
+
+### An Ollama client
+
+An unmodified Ollama client cannot send `X-Glyd-Auth`. Ollama itself takes every request from this computer unsigned, and so does the service when the operator
+starts it with `--allow-unsigned-local` (`GLYD_ALLOW_UNSIGNED_LOCAL=1`, `allow_unsigned_local = true` in `[global]`):
+
+```
+glyd service --allow-pull --allow-unsigned-local
+OLLAMA_HOST=127.0.0.1:PORT ollama pull ORG/NAME     # the progress bars, the fit first
+OLLAMA_HOST=127.0.0.1:PORT ollama rm ORG/NAME
+```
+
+What it opens, and what it does not:
+
+- Only Ollama's own routes: `POST /api/pull`, `DELETE /api/delete`, `POST /api/create`, `POST /api/copy`. Glyd's (`/v1/glyd/pull`, `delete`, `load`, `unload`,
+  `pin`, `shutdown`) and an abort of every request carry the secret still.
+- Only from this computer's own address (127.0.0.1, ::1). From another address the secret is needed whatever the flags; `--allow-remote-manage` does not change
+  that. A name that DNS points here and another web page's script are refused before, as for every request.
+- A request that sends `X-Glyd-Auth` has it checked: a wrong one is refused.
+- A pull still needs `--allow-pull`, and the API key guards `/api` as before (an Ollama client sends none, so with `GLYD_API_KEY` set it is refused, 401).
+- Any program or user of this computer that reaches the port can then pull and delete models, as with Ollama. Leave it off on a computer you share.
+
+Without the flag an unsigned pull or delete is refused (403), and the answer says which flag allows it. `ollama rm` asks `/api/show` first, which loads the model
+where it is not loaded, then unloads it (`keep_alive` "0s") before the delete.
 
 ## Variants
 

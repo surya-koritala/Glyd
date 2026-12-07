@@ -245,6 +245,18 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         } else {
             crate::dynamic::split::open(dir, &o, &[], &[0])?
         };
+        // (`--dense N`: the layers there said, and a run with none there is no check of them)
+        if cached && dense > 0 {
+            match &e {
+                crate::dynamic::split::Run::One(d) => match d.dense_in_ram() {
+                    Some((layers, slot, host)) => {
+                        println!("  dense layers in the computer's memory: layers {layers:?}, {host} bytes there, a slot of {slot} bytes on the GPU")
+                    }
+                    None => return err(format!("--dense {dense}: no layer's matrices are in the computer's memory")),
+                },
+                _ => println!("  dense layers in the computer's memory: {dense} of each stage's last layers"),
+            }
+        }
         if cached {
             graphed.set(matches!(&e, crate::dynamic::split::Run::One(d) if d.has_graph()));
             if let crate::dynamic::split::Run::One(d) = &e {
