@@ -647,6 +647,16 @@ pub const CMDS: &[Cmd] = &[
         detail: "A name that is not known is looked up once a day in the latest release's manifest (GLYD_NO_REFRESH=1 stops that); the fetched file is checked against the sha256 the release lists.",
         flags: &["json"],
     },
+    Cmd {
+        name: "update",
+        args: "[VERSION] [--check]",
+        summary: "move this glyd to the latest release, or to the one named (to go back)",
+        detail: "For a glyd that install.sh or install.ps1 installed: the release's files for this system, each checked against the release's SHA256SUMS and its \
+                 Sigstore signature (cosign, as install.sh checks it), put in place in one step; models and the config file are not touched. A glyd that Homebrew, \
+                 pip, uv or cargo installed is not replaced: the command that updates it is said. --check says what is installed and what is newest and changes \
+                 nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files.",
+        flags: &[],
+    },
     Cmd { name: "login", args: "", summary: "save a Hugging Face token (for a gated model)", detail: "The token is kept in the Hub client's own file.", flags: &[] },
     Cmd {
         name: "supports",

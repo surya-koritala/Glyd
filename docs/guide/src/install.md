@@ -47,6 +47,31 @@ the program, CUDA 13's and CUDA 12's, and the driver's version picks; where a zi
 `glyd doctor`. No administrator rights. `$env:GLYD_RELEASE_URL` (a mirror or a folder), `$env:GLYD_VERSION`, `$env:GLYD_HOME` and `$env:GLYD_NO_PATH = '1'`
 change where it reads from and writes to.
 
+## Updating: `glyd update`
+
+```bash
+glyd update            # the latest release
+glyd update 0.36.1     # a named release, to go back
+glyd update --check    # what is installed and what is newest; nothing is changed
+```
+
+For a `glyd` that `install.sh` or `install.ps1` installed, `glyd update` downloads the same files the installer would for this computer (the
+compression program's tarball; on Linux with the engine, the engine's bundle beside it; on Windows the zip), checks each against the release's
+`SHA256SUMS` (`SHA256SUMS-engine` for the engine's), fetched over TLS, and checks its Sigstore signature with cosign as `install.sh` does: the cosign
+on your PATH, else the release of cosign the installer pins, downloaded and checked against its sha256. The file must be signed by the release
+workflow that built it, at the release's tag; `GLYD_SKIP_VERIFY=1` leaves the signature out (the sha256 is still checked). On Windows, with no cosign
+on the PATH, the signature is not checked (as `install.ps1` does not check it) and `glyd update` says so. The new build is laid out beside the install
+and started once, then put in place in one step (on Windows `glyd.exe` is renamed aside and replaced, since a running program cannot be
+overwritten); a failed download or check changes nothing. On Linux the background service is restarted where it is running. Models, the cache and
+the config file are not touched. It moves to releases from 0.34.0 on; a release older than the one that brought `glyd update` has no `glyd update`
+of its own, so going forward from it again is `install.sh`'s.
+
+A `glyd` that Homebrew, pip, uv or `cargo install` installed is not replaced: `glyd update` says the command that updates it (`brew upgrade glyd`,
+`uv tool upgrade glyd`, `python3 -m pip install --upgrade glyd`, ...). Offline (`GLYD_OFFLINE=1` or `HF_HUB_OFFLINE=1`) it refuses, unless
+`GLYD_RELEASE_URL=file:///DIR` holds the named release's files. It goes through `HTTPS_PROXY` and trusts a company's certificate authority
+(`SSL_CERT_FILE`) by the same rules as every other command ([Proxies, company certificates and no network](corporate-networks.md)).
+`GLYD_UPDATE_DIR=FOLDER` updates the install in that folder in place of the one the running `glyd` is in.
+
 ## Behind a proxy, or with no network
 
 The scripts work through a proxy (`HTTPS_PROXY`) and with a company's certificate authority (`CURL_CA_BUNDLE`), and install from a folder of downloaded files

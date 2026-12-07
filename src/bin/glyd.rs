@@ -3,6 +3,14 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+// the repository's one set of network rules (a copy of glyd-net/src/net.rs), which `glyd update` asks through
+#[cfg(feature = "update")]
+#[allow(dead_code)]
+#[path = "glyd/net.rs"]
+mod net;
+#[path = "glyd/update.rs"]
+mod update;
+
 fn print_usage() {
     eprintln!(
         r#"Glyd: LLM weights and KV cache compressed without loss, the engine that runs them, and compression for files
@@ -360,6 +368,15 @@ fn main() -> io::Result<()> {
             }
         }
         return Ok(());
+    }
+    // `glyd update [VERSION] [--check]`: this program moves itself to another release, as install.sh would install it (src/bin/glyd/update.rs); a file named
+    // update is ./update
+    if args[1] == "update" && !Path::new(&args[1]).exists() {
+        if args[2..].iter().any(|a| a == "-h" || a == "--help") {
+            print!("{}", glyd::cmdtable::help("update").unwrap_or_default());
+            return Ok(());
+        }
+        std::process::exit(update::main(&args[2..]));
     }
     if args[1] == "config" && !Path::new(&args[1]).exists() && matches!(args.get(2).map(String::as_str), Some("schema" | "page")) {
         print!("{}", if args[2] == "schema" { glyd::cmdtable::config_schema() } else { glyd::cmdtable::config_page() });

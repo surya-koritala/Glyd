@@ -39,7 +39,7 @@ uuid = { version = "1", default-features = false }
 time = { version = "0.3", features = ["parsing"] }
 
 [features]
-default = ["deflate", "jpeg"]
+default = ["deflate", "jpeg", "update"]
 # Reading what earlier releases wrote: v0.12-v0.13.3 containers
 # (preflate's reconstruction) and v0.13.0-v0.13.4 JPEG streams
 # (Lepton's). Everything written today is Glyd's own (src/reflate,
@@ -52,11 +52,19 @@ jpg-stats = []
 # this program's own, and a `glyd-engine` link to it (or a copy named so) is the engine's old command line. Off by default: the codec's builds carry none of the engine,
 # and the engine's kernels need no nvcc to compile but a release one has them (release-gpu.yml builds the bundle's glyd with it).
 engine = ["dep:glyd-engine"]
+# `glyd update`: the program moves itself to another release of Glyd (src/bin/glyd/update.rs), asking through the repository's one set of network rules
+# (src/bin/glyd/net.rs, a copy of glyd-net/src/net.rs: this crate may be published and glyd-net is not). The library uses none of it.
+update = ["dep:ureq", "dep:rustls-native-certs", "dep:webpki-root-certs", "dep:sha2"]
 
 [dependencies]
 preflate-rs = { package = "glyd-preflate", path = "third_party/preflate-rs", version = "0.7.6", optional = true }
 lepton_jpeg = { version = "=0.5.8", optional = true }
 glyd-engine = { path = "glyd-engine", version = "0.36.2", optional = true, default-features = false }
+# `glyd update` (the `update` feature): the release's files over the one client's rules, and their sha256 (`socks-proxy` for an ALL_PROXY that names a SOCKS proxy)
+ureq = { version = "3", features = ["socks-proxy"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+webpki-root-certs = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
 
 # The reference codecs are linked by the benchmark examples and tests
 # only; the library and the CLI carry none of them.
