@@ -7687,6 +7687,11 @@ pub(crate) mod tests {
                 words.push(w.clone());
                 words.len() - 1
             });
+        serve_script_named(reply, template, mark, "fake")
+    }
+
+    /// `serve_script_marked` for the model of the name `name` (a Hub id, `ORG/NAME`, where a test makes a variant over it).
+    pub(crate) fn serve_script_named(reply: &str, template: &str, mark: &str, name: &str) -> std::net::SocketAddr {
             script.push(id as u32 + 1);
         }
         let mut f = Fake::new(64, 32);
@@ -7696,7 +7701,7 @@ pub(crate) mod tests {
         let shared = Arc::new(Shared {
             tok: crate::tok::tests::toy_with(&refs, &[mark]),
             chat: Some(Chat::from_template(template).unwrap()),
-            name: "fake".into(),
+            name: name.into(),
             defaults: Params { temperature: 0.0, ..Params::default() },
             window,
             vocab: 2048,
@@ -7705,7 +7710,7 @@ pub(crate) mod tests {
             rt: crate::runtime::context::Context::process().clone(),
         });
         let (tx, rx) = std::sync::mpsc::channel();
-        let addr = listen("127.0.0.1:0", "fake", window, None, false, tx.clone()).unwrap();
+        let addr = listen("127.0.0.1:0", name, window, None, false, tx.clone()).unwrap();
         std::thread::spawn(move || work_with(&mut Sched::new(f, 4), shared, &rx, &tx));
         addr
     }
