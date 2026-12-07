@@ -4059,7 +4059,7 @@ mod tests {
                 r.code == CANNOT
                     && r.what
                         == format!(
-                            "dense-36l: the {level} level on this path takes the Qwen3.5, Nemotron-H, Gemma 4, described layers rows, not the plain dense one"
+                            "dense-36l: the {level} level on this path takes the Qwen3.5, Nemotron-H, Gemma 4, Qwen4, described layers rows, not the plain dense one"
                         )
                     && r.fix == "Run it lossless: glyd run org/dense-36l",
                 "{r}"
