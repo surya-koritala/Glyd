@@ -11,9 +11,10 @@ run them.
 | File | What it does | Needs | Workflows |
 | :--- | :--- | :--- | :--- |
 | `install.sh` | The installer for Linux and macOS (`curl ... \| sh`): the release's tarballs, each checked against its sha256 and its signature, the background service, then `glyd doctor`. | Network | `release.yml`, `release-gpu.yml`, `install-check.yml` |
-| `install.ps1` | The installer for Windows x86_64: the release's zip, checked against its sha256, under `%LOCALAPPDATA%\Glyd`, then `glyd doctor`. | Network, Windows | `release.yml`, `release-gpu.yml` |
+| `install.ps1` | The installer for Windows x86_64: the release's zip, checked against its sha256, under `%LOCALAPPDATA%\Glyd`, then `glyd doctor`. `-Uninstall` (or `GLYD_UNINSTALL=1`) takes out the files it wrote, by name, and its PATH entry, and keeps the models, the cache and the config file. | Network, Windows | `release.yml`, `release-gpu.yml` |
 | `check_install_verify.sh` | Tests `install.sh`'s signature check on a release folder made on the spot: unsigned, signed, refused and skipped cases. | No GPU, no network | `ci.yml` |
-| `winget_manifest.sh` | Writes the winget manifests (version, installer, en-US locale) of a release's Windows zip into `winget/manifests/g/Glyd/Glyd/VERSION/`, from the release's `SHA256SUMS-engine`. | Network (cosign, optional: the list's signature) | |
+| `winget_manifest.sh` | Writes the winget manifests (version, installer, en-US locale) of a release's Windows zip into `winget/manifests/g/Glyd/Glyd/VERSION/`, from the release's `SHA256SUMS-engine`. | Network (cosign, optional: the list's signature) | `winget.yml` |
+| `check_winget.sh` | Checks the three winget manifests of a release (the files, the package and version, the schema each names, the zip's address and its sha256 against the release's `SHA256SUMS-engine`). | Network | `winget.yml` |
 | `../docker/fetch.sh`, `../docker/check.sh` | The Docker images' download of a release's tarballs (the signature of `SHA256SUMS` and `SHA256SUMS-engine`, each tarball's sha256), and the build and check of an image. | Network, Docker | `docker.yml` |
 | `release.sh` | One command for a release, from the version commit to the fresh-install check; each step prints what it runs and the check that proves it. `--dry-run` runs nothing. | git, cargo, curl, `gh` signed in | |
 | `release_ready.sh` | Says whether a commit is ready to be tagged: CI's result on it, the version files, the tag, and whether the version is on PyPI. | git, cargo, curl, `gh` signed in | `release.yml`, `release-gpu.yml` |
