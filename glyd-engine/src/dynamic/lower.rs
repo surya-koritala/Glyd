@@ -5077,7 +5077,9 @@ mod tests {
     /// Looped depth over the Kimi delta attention (`looped_passes`): the ling-looped case's config (Ling's small layout, its layers 1 to 3 run twice: a
     /// delta attention, the latent attention that closes the first group, the next group's first delta attention). The later pass's delta attentions carry
     /// states of their own, two a layer (the convolutions' last inputs and the rule's), of the first pass's sizes, and its latent attention a ring of its
-    /// own; the first pass's and the other layers' states are the model's with no loop, and the weights are the same, named once.
+    /// own; the first pass's and the other layers' states are the model's with no loop, and the weights are the same, named once. (A development build's:
+    /// its loop is said by the key of Glyd's own that a release build refuses.)
+    #[cfg(feature = "dev")]
     #[test]
     fn a_looped_run_gives_each_pass_its_own_delta_states() {
         use super::super::Stage;
