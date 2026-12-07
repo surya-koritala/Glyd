@@ -180,7 +180,8 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET`, `DELETE /v1/responses/ID` | yes | a kept response as it was answered, or let go (`{"id", "object": "response", "deleted": true}`); 404 where it is not kept for the request's key (see /v1/responses) |
 | `GET /v1/responses/ID/input_items` | yes | its own input items, OpenAI's list (`limit`, `order`, `after`) |
 | `POST /v1/responses/ID/cancel` | yes | 400 `Cannot cancel a synchronous response.` for a kept one (vLLM's answer: none runs in the background here); a running one is cancelled at `/v1/glyd/requests/ID/cancel` |
-| `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/create` and `/api/copy` make a variant over the model served, with the account's secret (below); `/api/embed` and `/api/push` answer 501 |
+| `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/create` and `/api/copy` make a variant over the model served, with the account's secret (below); `/api/push` answers 501 |
+| `POST /v1/embeddings`, `/api/embed`, `/api/embeddings` | yes | an embedding model's vectors: OpenAI's and Ollama's forms (see Embeddings); a model that writes text refuses them, 400 in words |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
 | `POST /v1/glyd/tokenize`, `/tokenize` | yes | a request's prompt counted and, where asked for, its token ids listed, nothing run (see Counting a prompt) |
 | `POST /apply-template` | yes | a chat's rendered prompt with its ids: the same answer, for a body with `messages` |
@@ -195,7 +196,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
 | `GET /v2` | no | KServe's server metadata: `{"name": "glyd", "version", "extensions": []}` (none of the protocol's extensions) |
 | `GET`, `POST /ping` | no | SageMaker's health check (vLLM's, SGLang's and TGI's route): what `/health` answers |
-| `POST /invocations` | yes | SageMaker's one route, by the body's keys as vLLM and SGLang read them: a body with `messages` is answered as `/v1/chat/completions` (streamed or not), one with `prompt` as `/v1/completions`; one with `input` (an embedding) is 501, one with none of them 400 |
+| `POST /invocations` | yes | SageMaker's one route, by the body's keys as vLLM and SGLang read them: a body with `messages` is answered as `/v1/chat/completions` (streamed or not), one with `prompt` as `/v1/completions`, one with `input` as `/v1/embeddings`; one with none of them 400 |
 | `GET /load` | yes | vLLM's count of the requests being answered: `{"server_load": N}`, what `glyd_requests_in_flight` says |
 | `GET /health_generate` | yes | SGLang's check that runs the model: one token from a prompt of token 0, greedily. 200 `{"status":"ok"}` once it comes, or once the engine has stepped while it waited (a busy engine is alive); 503 where the engine has failed, or it did neither in 20 s, or the model is loading or the server drains. Its sequence counts in the metrics as any does |
 | `GET /tokenizer_info` | yes | vLLM's description of the tokenizer: the special tokens tokenizer_config.json sets (`bos_token`, `eos_token`, `pad_token`, `unk_token`), the context as `model_max_length`, the tokens added to the vocabulary by id (`added_tokens_decoder`: `content`, `special`) and the chat template's text (`chat_template`). It has no `tokenizer_class`: Glyd's tokenizer is no Python class |
@@ -207,8 +208,8 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 A method an API path does not take is 405 (the health, readiness, metrics, stats and events paths answer 404 to it), a path there is not 404.
 
 A route another server has and Glyd will not is 501, behind the key as the API is, with one sentence of why and what to use instead (`NOT_HERE` in
-`glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): embeddings, classification, scores and reranking
-(`/v1/embeddings`, `/v2/embed`, `/pooling`, `/encode`, `/classify`, `/score`, `/rerank` and their `/v1` and `/v2` forms, `/generative_scoring`,
+`glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): raw pooling, classification, scores and reranking
+(`/embeddings`, `/v2/embed`, `/pooling`, `/encode`, `/classify`, `/score`, `/rerank` and their `/v1` and `/v2` forms, `/generative_scoring`,
 `/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters,
 weight updates, sleep and memory release (vLLM's and SGLang's `load_lora_adapter` and `unload_lora_adapter`, `/update_weights...`, `/sleep`, `/wake_up`,
 `/is_sleeping`, `/release_memory...`, `/resume_memory...`, `/checkpoint/...`); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
@@ -345,6 +346,31 @@ in `X-Glyd-Auth` (the service's page, Managing the models over HTTP), which the 
 over the one model it runs (`from`, or `source`, names that model or a variant over it; another model's is 404 with what makes it) and goes on serving what it
 was started with: `glyd serve NAME` or the service runs the variant. `glyd serve NAME` of a
 variant serves its base with its settings, its defaults written into each request that does not set them, and `/api/show` says its Modelfile.
+
+## Embeddings
+
+`glyd serve` of an embedding model answers `POST /v1/embeddings` (OpenAI's form) and Ollama's `POST /api/embed` and `POST /api/embeddings`. A release is an
+embedding model where its files say how its token rows become one vector: sentence-transformers' layout (`modules.json` with a Pooling module, whose
+folder's `config.json` gives the mode, and a Normalize module after it, as `1_Pooling/config.json` and `config_sentence_transformers.json` hold them), or a
+`pooling` key in its `config.json`. The modes are sentence-transformers' (`cls`, `mean`, `max`, `mean_sqrt_len_tokens`, `weightedmean`, `lasttoken`); a
+`default_prompt_name` puts its prompt before every input. A model whose config says `is_causal: false` reads every token of an input from every other, after
+it too: such an input runs in one pass of at most the prompt chunk's tokens. The engine gives each token's final normed hidden state; the pooling, the
+normalisation and a cut are made on the host in f32. Releases read: the plain dense kind (Llama, Mistral, Qwen layouts, and Ministral 3 alone as Nemotron 3
+Embed has it). Not read yet: a Dense or other module after the pooling, several modes side by side, encoders (BERT-style models) and rerankers.
+
+- `/v1/embeddings`: `input` a string, a list of strings, a list of token ids or a list of such lists; `encoding_format` `float` (the default) or `base64`
+  (each vector's little-endian f32 bytes); `dimensions` where the release says its vector may be cut (`matryoshka_dimensions` or `is_matryoshka` in
+  config.json, as vLLM reads them; the first dimensions, normalised again), refused in vLLM's words otherwise; `add_special_tokens` (vLLM's, true unless
+  set). The answer is OpenAI's (`object` `list`, `data` with each `embedding` and its `index`, `model`, `usage` with `prompt_tokens` and `total_tokens`).
+  An input past what the model takes is 400 with the count.
+- `/api/embed`: `input` a string or a list; `truncate` (true unless set: an input past what the model takes is cut to it, else 400); `dimensions`. Every vector
+  is normalised, as Ollama's are. The answer has `model`, `embeddings`, `total_duration`, `load_duration` and `prompt_eval_count`.
+- `/api/embeddings` (Ollama's older route): `prompt`, one vector, the model's own, as `{"embedding": [...]}`.
+- `/invocations` with `input` is `/v1/embeddings`. `/api/show` says the model's `capabilities` are `embedding`.
+
+An embedding model writes no text: a chat, a completion, a Messages or Responses request and Ollama's chat and generate are 400 in words, in each API's
+form. A model that writes text refuses the embedding routes the same way: its hidden states are not pooled for it. The start says the pooling, the
+direction and the most tokens an input may have.
 
 ## Tool calls and thinking by family
 

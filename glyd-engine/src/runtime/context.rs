@@ -47,6 +47,9 @@ pub struct Context {
     /// The rate this model's prompts ran at on this GPU in tokens a second, as its plan's kept runs measured it (#150: `plan::recorded_prefill`), set where
     /// its server starts: what a first-token target (`ops::Admission::first_token_target`) is read at until the server's own passes have run enough.
     pub recorded_prefill: OnceLock<f64>,
+    /// What the model is as an embedding model (src/embed.rs: its pooling, as its release says), set where it loads; unset: a model that writes text. An
+    /// embedding model answers `/v1/embeddings` and Ollama's `/api/embed` and refuses a request for text; a model that writes text the reverse.
+    pub embedding: OnceLock<crate::embed::Spec>,
 }
 
 /// The prompt tokens the server's own passes must have read before their rate is the one a first-token target is read at (`Context::prefill_rate`).
@@ -167,6 +170,7 @@ impl Context {
             responses: Default::default(),
             pressure: Mutex::new(Pressure::default()),
             recorded_prefill: OnceLock::new(),
+            embedding: OnceLock::new(),
         })
     }
 

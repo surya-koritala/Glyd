@@ -3136,7 +3136,7 @@ fn where_(p: &Placement, m: &Machine) -> String {
         Placement::ExpertsInRam { cache, hit, copied: true, .. } => {
             let (lo, hi) = (hit.powf(HIT_MEASURED.0 / HIT_EXPONENT), hit.powf(HIT_MEASURED.1 / HIT_EXPONENT));
             format!(
-                "experts in RAM, a {} cache on the GPU (about {:.0}% to {:.0}% of expert reads), the rest copied to the GPU as they are read (the computer's memory holds the experts and not the copies the CPU would compute them from)",
+                "experts in RAM, a {} cache on the GPU (about {:.0}% to {:.0}% of expert reads), the rest copied to the GPU as they are read (the CPU computes none of them here)",
                 gb(*cache),
                 lo * 100.0,
                 hi * 100.0
@@ -5279,7 +5279,7 @@ pub mod sizing {
         let low = crate::dynamic::split::lowered_described(&d, c.layers().unwrap_or(0), max_pos).map_err(refuse)?;
         // (its experts at this level, refused where they are not held at it)
         let mut moe = MoeShape::of(&d, c);
-        // (the dense engine holds a described family's experts lossless, every one on the GPU: penguin is a level of theirs where the GPU holds the model)
+        // (the dense engine holds a described family's experts lossless: penguin is a level of theirs, every expert on the GPU or in the expert cache)
         if let Some(x) = moe.as_mut() {
             x.lossless = lossy.lossless_experts;
         }
@@ -5346,6 +5346,10 @@ pub mod sizing {
             (_, true) => Err(crate::runtime::kinds::Moe::BANK_HELD_NOT_RUN.to_string()),
             _ => x.cache_of(c, layout, weights, &dense).map_err(|e| e.msg),
         });
+        // (lossless, a place is the tiered layout's bound (`MoeShape::place`) where the level's items count the experts at its mean bits: the rest is what the
+        // layers leave of the weights, the embedding, the head and the final norm, not the weights less the places' bytes of every expert)
+        let rest = weights.saturating_sub(whole.iter().sum());
+        let experts = experts.map(|x| x.map(|k| if lossless { CacheOf { base: rest, ..k } } else { k }));
         Ok(LevelOf {
             kind: lossy.kind,
             row,
@@ -5460,14 +5464,21 @@ pub mod sizing {
                 Err(why) => also = format!("; in stages over its {} GPUs {why}", devs.len()),
             }
         }
-        // (not at penguin with the dense engine: the expert cache holds experts at a block level, and lossless they are all on the GPU or the level is refused)
-        let lossless_whole = layout == Layout::Tiered && lv.row.lossy.is_some_and(|l| l.lossless_experts);
-        if let Some(src) = lv.experts.as_ref().filter(|_| (fitted.is_err() || cache.is_some()) && !lossless_whole) {
+        // (at penguin too, where the dense engine holds the experts lossless: the expert cache holds them as it holds the release's on the dynamic route, each
+        // stack's tiered pack cut per expert, every one in the computer's memory and copied to a place as the router asks: src/dynamic/experts.rs `held`)
+        if let Some(src) = lv.experts.as_ref().filter(|_| fitted.is_err() || cache.is_some()) {
             // (its context the one asked, else LOSSY_CTX, every one of its users holding it)
             let ctx = asked.unwrap_or(LOSSY_CTX).min(lv.max_pos.max(LOSSY_MIN_CTX));
-            match src.as_ref().map_err(String::clone).and_then(|src| experts_in_ram(src, n.kv(n.users as u64, ctx), layout, free, host, cache, host_asked, gpu))
+            match src
+                .as_ref()
+                .map_err(String::clone)
+                .and_then(|src| experts_in_ram(src, n.kv(n.users as u64, ctx), layout, free, host, cache, host_asked, gpu).map(|plan| (plan, src)))
             {
-                Ok(plan) => return Ok(LoadPlan { experts: Some(plan), ..n.plan_at(ctx, n.chunks[0], free, gpu) }),
+                Ok((plan, src)) => {
+                    let p = LoadPlan { experts: Some(plan), ..n.plan_at(ctx, n.chunks[0], free, gpu) };
+                    // (lossless, its weights are the experts as the cache holds them, each a place's bytes, and the rest: the GPU's are the rest and the places)
+                    return Ok(if plan.copied { LoadPlan { weights: src.base + src.dense.iter().sum::<u64>() + src.all, ..p } } else { p });
+                }
                 Err(why) if cache.is_some() => {
                     return Err(Refusal::unsupported(
                         format!("{name} at the {tag} level with --expert-cache: {why}"),
@@ -5824,7 +5835,8 @@ pub mod sizing {
     /// (`expert_cache_with`): its users' keys, values and states `kv` first, the engine's work and the reserve next, the places what is left (or `cache` bytes of
     /// the GPU's, `--expert-cache`), at least a step's choices and as many again a layer (a step's choices for an asked cache); every expert in the computer's
     /// memory (`host` free; None: it does not say, and is taken to have enough), or at the hummingbird level what it holds (`asked_host`: `--host-memory`), the
-    /// packed directory the rest, at least a step's choices in each width of each layer. The cache's plan, or why not in words.
+    /// packed directory the rest, at least a step's choices in each width of each layer. At the lossless level (penguin, the dense engine's experts) the
+    /// misses are copied in, never computed by the host (`CachePlan::copied`). The cache's plan, or why not in words.
     #[allow(clippy::too_many_arguments)]
     fn experts_in_ram(
         src: &CacheOf,
@@ -5855,8 +5867,10 @@ pub mod sizing {
         let ask = CacheAsk { least: Some(least), ram_least: Some(2 * k), host_memory: asked_host };
         let mut kvs = vec![0; src.dense.len().max(1)];
         kvs[0] = kv;
+        // (a lossless level's experts, each a tiered pack, are copied to a place as they are read: no host computes them, src/tiering.rs `cached_tiered`)
+        let copied = matches!(layout, Layout::Tiered | Layout::Twelve);
         match expert_cache_with(src, ask, &[(0, room)], &kvs, host) {
-            Ok(c) => Ok(src.plan(c.places.first().copied().unwrap_or(0), layout == Layout::Hummingbird, c.ram)),
+            Ok(c) => Ok(CachePlan { copied, ..src.plan(c.places.first().copied().unwrap_or(0), layout == Layout::Hummingbird, c.ram) }),
             Err(CacheShort::Gpu) => Err(format!(
                 "with its experts in the computer's memory it needs at least {} of GPU memory (and {} of the computer's)",
                 gib(need),
@@ -5892,8 +5906,8 @@ pub mod sizing {
         gated: bool,
         latent: usize,
         scaled: bool,
-        /// Whether its loader holds every expert lossless on the GPU at penguin (the dense engine's, `dynamic::dense`: the described layers'), so a place
-        /// has bytes at that level too; set by the level's sizing (`level_of`).
+        /// Whether its loader holds its experts lossless at penguin (the dense engine's, `dynamic::dense`: the described layers'), on the GPU or in the
+        /// expert cache's places, so a place has bytes at that level too; set by the level's sizing (`level_of`).
         lossless: bool,
         /// Each layer's own count of experts, their width inside and the width they read, where the layers of experts are not all alike (a puzzle
         /// Nemotron-H's `block_configs`: Nemotron 3.5 Bolt's); empty where they are, and `experts`, `inter` and `width` are every layer's. Where they
@@ -6125,7 +6139,7 @@ pub mod sizing {
         /// differ, with every expert's bytes and the places' counted a layer.
         pub(crate) fn plan(&self, slots: usize, in_place: bool, ram: u64) -> CachePlan {
             let own = (!self.own.is_empty()).then(|| (self.all, self.places_bytes(0..self.moe.len(), slots)));
-            CachePlan { layers: self.layers(), experts: self.experts, slots, expert_bytes: self.place, in_place, ram, own }
+            CachePlan { layers: self.layers(), experts: self.experts, slots, expert_bytes: self.place, in_place, ram, own, copied: false }
         }
 
         /// The layers of experts.
@@ -6666,6 +6680,7 @@ pub mod sizing {
                 in_place: true,
                 ram: cache.ram,
                 own: None,
+                copied: false,
             }),
             spread: Some(crate::plan::Spread {
                 cuts: cache.cuts,
@@ -7294,6 +7309,7 @@ pub mod sizing {
                 in_place: true,
                 ram: k.ram,
                 own: None,
+                copied: false,
             }
         });
         // (each stage's layers' experts: a hummingbird directory's files, else the table's expert tensors)
@@ -8510,13 +8526,13 @@ mod tests {
             before = lv.weights;
         }
         // (MiMo as released: `fit` plans it where a level's weights have room, its experts in the computer's memory with places on the GPU. On an A100 of
-        // 80 GB with 200 GB of memory, linnet (kestrel's experts are 235 GiB); on a machine of H100s with more memory, kestrel, on one of them: the row
-        // cuts no layers over GPUs. Penguin, 391 GiB with every expert on the GPU, fits none; an RTX 4080 SUPER and an RTX 4090 hold no level)
+        // 80 GB with 200 GB of memory, linnet (kestrel's experts are 235 GiB); on a machine of H100s with more memory, penguin (#648), on one of them: the
+        // row cuts no layers over GPUs. Penguin, 391 GiB with every expert on the GPU, fits no GPU whole; an RTX 4080 SUPER and an RTX 4090 hold no level)
         let (text, _) = recorded_release("MiMo-V2.6-Flash-RL");
         let dir = model_dir("described", "MiMo-V2.6-Flash-RL", &text);
         // (an A100 with 200 GiB of memory free held its linnet's experts there with 6 GiB kept; with the server's own counted and a tenth of the
         // machine's memory kept for the system, wren's)
-        for (machine, want) in [("a100-80g", Some("wren")), ("8xh100", Some("kestrel")), ("rtx4080s", None), ("rtx4090", None)] {
+        for (machine, want) in [("a100-80g", Some("wren")), ("8xh100", Some("penguin")), ("rtx4080s", None), ("rtx4090", None)] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
             let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
@@ -8529,7 +8545,10 @@ mod tests {
                 );
             }
             let penguin = plan.options.iter().find(|o| o.level == "penguin").unwrap();
-            assert!(penguin.load.is_none() && penguin.why.as_deref().is_some_and(|w| w.contains("takes about 390.9 GiB of GPU memory")), "{penguin:?}");
+            assert!(
+                want == Some("penguin") || penguin.load.is_none() && penguin.why.as_deref().is_some_and(|w| w.contains("takes about 390.9 GiB of GPU memory")),
+                "{penguin:?}"
+            );
             assert!(plan.options.iter().all(|o| o.why.as_deref().is_none_or(|w| !w.contains("stored"))), "{machine}: {plan:?}");
         }
         // (MiniMax M3 as released, by its recorded header: its products FP8 with a byte's scale a run of 32, its routed experts NVFP4 and its routers
@@ -8551,21 +8570,25 @@ mod tests {
             .collect();
         assert_eq!((released, sizes), (250_103_411_200, vec![575_534_603_442, 348_207_897_317, 294_969_793_253, 241_731_689_189]));
         // (and `fit` plans it where a level's weights have room with its experts in the computer's memory: on a machine of H100s with 1,800 GiB of it,
-        // kestrel on one H100, its 57 layers of experts there (312.6 GiB) with 24 places a layer on the GPU. An A100 or an H100 of 80 GB with 200 GiB of
-        // memory holds no level: wren's experts alone are 222.4 GiB; nor do an RTX 4080 SUPER and an RTX 4090. Penguin, every expert on the GPU, fits none)
+        // penguin on one H100 (#648; kestrel before it, 24 places a layer and 312.6 GiB of experts), its 57 layers of experts there (554.0 GiB, lossless)
+        // with 12 places a layer on the GPU. An A100 or an H100 of 80 GB with 200 GiB of memory holds no level: wren's experts alone are 222.4 GiB; nor do
+        // an RTX 4080 SUPER and an RTX 4090. Penguin with every expert on the GPU fits none)
         let (text, _) = recorded_release("MiniMax-M3.1-Flash");
         let dir = model_dir("described", "MiniMax-M3.1-Flash", &text);
-        for (machine, want) in [("8xh100", Some("kestrel")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None)] {
+        for (machine, want) in [("8xh100", Some("penguin")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None)] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
             let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
             assert_eq!(chosen.map(|p| p.level), want, "{machine}: {chosen:?}");
             if let Some(p) = chosen {
                 let x = p.experts.as_ref().unwrap_or_else(|| panic!("{machine}: its experts in the computer's memory: {p:?}"));
-                assert_eq!((p.kind, p.spread.is_none(), x.layers, x.experts, x.slots, x.ram), (Kind::Qwen3, true, 57, 128, 24, 335_661_760_512), "{machine}");
+                assert_eq!((p.kind, p.spread.is_none(), x.layers, x.experts, x.slots, x.ram), (Kind::Qwen3, true, 57, 128, 12, 594_895_914_624), "{machine}");
             }
             let penguin = plan.options.iter().find(|o| o.level == "penguin").unwrap();
-            assert!(penguin.load.is_none() && penguin.why.as_deref().is_some_and(|w| w.contains("takes about 538.6 GiB of GPU memory")), "{penguin:?}");
+            assert!(
+                want == Some("penguin") || penguin.load.is_none() && penguin.why.as_deref().is_some_and(|w| w.contains("takes about 538.6 GiB of GPU memory")),
+                "{penguin:?}"
+            );
             assert!(plan.options.iter().all(|o| o.why.as_deref().is_none_or(|w| !w.contains("stored") && !w.contains("F32"))), "{machine}: {plan:?}");
         }
         // (and Mellum lossless where the GPU holds it whole: an A100 of 80 GB, every expert on it, none in the computer's memory)
@@ -8573,6 +8596,22 @@ mod tests {
         let dir = model_dir("described", "Mellum2.1-12B-A2.5B-Instruct", &text);
         let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "a100-80g"])).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan on an A100");
         assert!(p.level == "penguin" && p.kind == Kind::Qwen3 && p.experts.is_none(), "{p:?}");
+        // (#648: and lossless where its GPU does not hold every expert: on an RTX 4080 SUPER penguin keeps its experts in the computer's memory, each the
+        // place's bytes the planner gives it on the GPU (`MoeShape::place`), with places of them on the GPU, the misses copied in as they are read: the
+        // ladder's step to it is asked about first and its speed not said until it has run here. With no level named, kestrel, whole on the GPU, is the
+        // planner's choice, as before)
+        let f = planned(&args(&["fit", &format!("{}:penguin", dir.to_str().unwrap()), "--machine", "rtx4080s"])).unwrap();
+        let o = f.plan.chosen.as_ref().expect("penguin on an RTX 4080 SUPER");
+        let p = o.load.as_ref().expect("its plan");
+        let x = p.experts.expect("its experts in the computer's memory");
+        assert!(p.level == "penguin" && p.kind == Kind::Qwen3 && p.spread.is_none() && p.layout == Layout::Tiered, "{p:?}");
+        assert!((x.layers, x.experts, x.expert_bytes, x.host_bytes()) == (28, 64, cache.place, cache.all) && x.copied, "{x:?}");
+        assert!(x.slots >= 16 && x.slots < 64 && x.ram == x.host_bytes() && p.gpu_total() <= p.free, "{p:?}");
+        assert!(matches!(o.placement, Some(Placement::ExpertsInRam { copied: true, .. })) && o.unmodelled == Some(COPIED_UNMODELLED), "{o:?}");
+        let steps = &f.ladder.as_ref().expect("its ladder").steps;
+        assert!(steps.iter().any(|s| s.kind == StepKind::ExpertsInRam && s.confirm && s.unpriced), "{steps:?}");
+        let p = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan");
+        assert!(p.level == "kestrel" && p.experts.is_none(), "{p:?}");
     }
 
     /// Muse Glimmer as released (#549), by its recorded header: a family of the described layers, sized from its description at each level (its text model's
@@ -8776,7 +8815,7 @@ mod tests {
     /// each level (its 61.0 GB of bf16): penguin 41.2 GB, kestrel 24.9, linnet 21.1, wren 17.3, its 49 layers parallel blocks on the dense engine, 48 of them 128
     /// experts of which a token takes 8, a ring a layer (its 13 full layers a token's 4 x 128 keys and values, its 36 windowed ones a sequence's). `fit` plans it
     /// where a level's weights have room, every expert on the GPU: penguin on an A100 of 80 GB and an H100, linnet on an RTX 4090, wren on an L4; and on an RTX
-    /// 4080 SUPER kestrel, its experts in the computer's memory with places of them on the GPU.
+    /// 4080 SUPER penguin (#648), its experts in the computer's memory with places of them on the GPU.
     #[test]
     fn cohere2_moe_is_sized_and_planned_from_its_release() {
         use crate::weights::Layout;
@@ -8800,7 +8839,7 @@ mod tests {
         assert_eq!((released, sizes), (60_968_607_744, vec![41_162_048_267, 24_897_824_804, 21_088_872_484, 17_279_920_164]));
         let dir = model_dir("described", name, &text);
         for (machine, want, in_ram) in
-            [("a100-80g", "penguin", false), ("h100", "penguin", false), ("rtx4090", "linnet", false), ("rtx4080s", "kestrel", true), ("l4", "wren", false)]
+            [("a100-80g", "penguin", false), ("h100", "penguin", false), ("rtx4090", "linnet", false), ("rtx4080s", "penguin", true), ("l4", "wren", false)]
         {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
@@ -9153,7 +9192,7 @@ mod tests {
     /// Beam as released (#553, #554, #555), by its recorded header: a family of the described layers, bf16 but its routers, 1,002.7 GB of files. Sized from
     /// its description as the bf16 model it is, 1,002.5 GB: penguin 677.8 GB, kestrel 411.2, linnet 348.7, wren 286.3; its 52 layers on the dense engine,
     /// 49 of them 256 experts of which a token takes 8, a ring a layer (its 9 layers over the whole context a token's 36,864 bytes, its 43 windowed ones a
-    /// sequence's). `fit` plans it where a level's weights have room: on a machine of H100s with 1,800 GiB of memory at kestrel, on one GPU with its
+    /// sequence's). `fit` plans it where a level's weights have room: on a machine of H100s with 1,800 GiB of memory lossless (#648), on one GPU with its
     /// experts in the computer's memory and places of them on the GPU; one A100 or H100 of 80 GB with 200 GiB of memory, an RTX 4090, an RTX 4080 SUPER,
     /// an L4 and a laptop's RTX 4060 none.
     #[test]
@@ -9179,7 +9218,7 @@ mod tests {
         assert_eq!((released, sizes), (1_002_663_700_352, vec![677_817_018_240, 411_173_393_422, 348_727_579_662, 286_281_765_902]));
         let dir = model_dir("described", name, &text);
         for (machine, want) in
-            [("8xh100", Some("kestrel")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None), ("l4", None), ("rtx4060-laptop", None)]
+            [("8xh100", Some("penguin")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None), ("l4", None), ("rtx4060-laptop", None)]
         {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
@@ -13134,6 +13173,7 @@ mod tests {
             in_place: false,
             ram: 40 * 512 * (3 << 20),
             own: None,
+            copied: false,
         };
         let tight = LoadPlan { experts: Some(cache(26)), ..base.clone() };
         let roomy = LoadPlan { experts: Some(cache(500)), ..base.clone() };
