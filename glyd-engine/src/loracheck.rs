@@ -9,10 +9,11 @@
 //!    copy of the model (W + s B A folded into its weights, rounded to bf16, the rest of the checkpoint as it is). The base model served with all eight
 //!    adapters runs 64 requests in one batch, request j with adapter j mod 9 (0: none), greedy, through the scheduler; every merged model, and the base
 //!    model alone, runs the same 64 prompts in the same batch (so every product sees the rows it saw), and each request is held to its own reference row
-//!    by row (each token's whole row of logits) up to the first token the two choose apart: an adapter's rows to its merged model's as kindcheck holds
-//!    a pass to its head (the largest logit difference over the reference's largest logit, within the residual kind's bound) with the best token's share
-//!    of the case's logits bound (tests/logits; the KL figures are said beside the case's KL bound, not judged), a base request's rows to the base
-//!    model's to the bit. The adapters' effect is held to be visible: the merged models' rows are far from the base's.
+//!    by row (each token's whole row of logits) up to the first token the two choose apart: an adapter's rows to its merged model's within four times
+//!    the case's logits bound (tests/logits: KL mean and max of the engine against its f32 reference; two runs that each round otherwise than the truth,
+//!    the merged weights to bf16 and the unmerged update's output once more, are within twice its square root of each other) and with the best token's
+//!    share of the case's bound, a base request's rows to the base model's to the bit. The adapters' effect is held to be visible: the merged models'
+//!    rows are far from the base's.
 //!
 //! At a lossy level (`--level wren` ...) the merged models are packed from merged weights, which the level rounds otherwise than it rounds the base: the
 //! adapters' figures are printed, not judged, and the base requests are held to the bit. Exit status 1 where one is not kept.
@@ -428,24 +429,25 @@ fn case_check(case: &str, level: &str, tokens: usize, dir: &Path, fixtures: &Pat
     let effect_mean = effect.iter().sum::<f64>() / effect.len().max(1) as f64;
     let top1 = tops.0 as f64 / tops.1.max(1) as f64;
     let (bound_mean, bound_max, bound_top) = case_bound(case, fixtures);
-    // (the rows are held as kindcheck holds a pass to its head: the largest logit difference over the reference's largest logit, within the residual
-    // kind's bound, the loosest of the kinds a layer's rows go through here; and the best token's share to the case's logits bound. The KL figures are
-    // said beside the case's bound of the engine against its f32 reference, not judged: the merged model rounds W + s B A to bf16 and the unmerged
-    // update rounds each adapted product's output once more, two roundings the f32 reference has neither of)
-    let kind = crate::dynamic::kindcheck::bound(crate::dynamic::kindcheck::Class::Residual);
+    // (two runs on the GPU, each rounding otherwise than the f32 truth: the merged model rounds W + s B A to bf16, the unmerged update rounds each adapted
+    // product's output once more. Each is within the case's bound of the truth where the engine is (tests/logits: the engine against its f32 reference),
+    // and where KL is this small it acts as a squared distance, so the two are within twice its square root of each other: each row's KL is held to four
+    // times the case's bound, the best token's share to the case's own. The largest logit difference is said beside it)
     let judged = level == "penguin";
-    let kept = rel <= kind && top1 >= bound_top;
+    let kept = mean <= 4.0 * bound_mean && max <= 4.0 * bound_max && top1 >= bound_top;
     let visible = effect_mean > 100.0 * mean;
     let ok = base_moved == 0 && (!judged || (kept && visible));
     println!(
         "{} {case} at {level}: {REQUESTS} requests in one batch over {ADAPTERS} adapters and the base ({} modules of the model adapted, ranks 4 to 32): \
-         the adapters' rows against their merged models' largest logit difference {rel:.2e} of the largest logit ({}the residual kind's bound \
-         {kind:.0e}), best token {top1:.3} (the case's {bound_top}), KL mean {mean:.2e} max {max:.2e} (the case's bound of the engine against its f32 \
-         reference {bound_mean:.0e} / {bound_max:.1e}, said, not judged); the merged models' first rows from the base's KL mean {effect_mean:.2e} (the \
-         adapters' effect); the base requests' {base_rows} rows {}; {apart} requests chose a token apart from their reference within {tokens}",
+         the adapters' rows against their merged models' KL mean {mean:.2e} max {max:.2e}, best token {top1:.3} ({}four times the case's bound of the \
+         engine against its f32 reference: {:.1e} / {:.1e}, and its best token's {bound_top}), largest logit difference {rel:.2e} of the largest logit; the \
+         merged models' first rows from the base's KL mean {effect_mean:.2e} (the adapters' effect); the base requests' {base_rows} rows {}; {apart} requests \
+         chose a token apart from their reference within {tokens}",
         if ok { "PASS" } else { "FAIL" },
         mods.len(),
         if judged { "" } else { "not judged at a lossy level; " },
+        4.0 * bound_mean,
+        4.0 * bound_max,
         if base_moved == 0 { "the base model's to the bit".to_string() } else { format!("{base_moved} not the base model's bits") }
     );
     Ok(ok)
