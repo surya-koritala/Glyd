@@ -221,6 +221,11 @@ jobs:
           wait "$server" 2> /dev/null || true
           [ "$status" = 0 ] || tail -40 /tmp/tiny-serve.log
           exit "$status"
+      - name: Embeddings on a small random model made here (the plain dense kind with sentence-transformers' files; OpenAI's and Ollama's clients, the first token's row read in order and both ways; scripts/ci_serve_embed.sh, tests/clients/embed_check.py)
+        run: |
+          [ -x /tmp/clients/bin/python ] || python3 -m venv /tmp/clients
+          /tmp/clients/bin/pip install -q openai ollama
+          bash scripts/ci_serve_embed.sh "$E" /tmp/clients/bin/python
       - name: Penguin through serve of small random models of the described layers' row (the run path, which the checks that load a directory themselves do not take; two starts and a completion each; scripts/ci_serve_small.sh)
         run: bash scripts/ci_serve_small.sh "$E"
       - name: Images on small random models made here (LFM3-VL's vision tower and Granite Vision's, each stage against its CPU reference; then through serve an image's tokens in the prompt, the same reply twice, two images, an image in a later turn, the Anthropic and Ollama forms; an image refused by a model of text alone; scripts/ci_serve_images.sh, tests/clients/image_check.py)
