@@ -16,11 +16,11 @@ on:
       model:
         description: "A Hugging Face repo id"
         type: string
-        default: "Qwen/Qwen3.5-9B"
+        default: "LiquidAI/LFM3-1.7B"
       revision:
         description: "Its commit"
         type: string
-        default: "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+        default: "f382538cba9c99c6706a608e91c567c7b530b751"
       mode:
         description: "plan: the check of the checkpoint against the description only (no weights downloaded); pack: download, pack and verify"
         type: choice
@@ -46,8 +46,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/cpu-pack
         with:
-          model: ${{ inputs.model || 'Qwen/Qwen3.5-9B' }}
-          revision: ${{ inputs.revision || 'c202236235762e1c871ad0ccb60c8ee5ba337b9a' }}
+          model: ${{ inputs.model || 'LiquidAI/LFM3-1.7B' }}
+          revision: ${{ inputs.revision || 'f382538cba9c99c6706a608e91c567c7b530b751' }}
           mode: ${{ inputs.mode || 'plan' }}
           layout: ${{ inputs.layout || 'kestrel' }}
       - uses: actions/upload-artifact@v7
