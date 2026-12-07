@@ -52,7 +52,7 @@ try {
   # minutes: the machine ends. (Stop-Computer: shutdown.exe refuses while the hard stop's shutdown is scheduled.)
   Set-Content -Path C:\glyd\end.ps1 -Value @'
 param([string]$why)
-& C:\glyd\say.ps1 "$why: the machine ends"
+& C:\glyd\say.ps1 "${why}: the machine ends"
 try { Stop-Computer -Force -ErrorAction Stop } catch { shutdown.exe /a; shutdown.exe /s /f /t 0 }
 '@
   Set-Content -Path C:\glyd\watch.ps1 -Value @'
