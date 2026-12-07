@@ -1,6 +1,6 @@
 <powershell>
 # The image of the Windows x86_64 CI runners (.github/scripts/aws/runners.sh): Windows Server 2022 with what the Windows jobs of ci.yml use on
-# GitHub's windows-latest: Visual Studio's C++ build tools and the Windows SDK, Git for Windows (its bash runs the `shell: bash` steps), LLVM (libclang
+# GitHub's windows-latest: Visual Studio's C++ build tools and the Windows SDK, Git for Windows (its bash runs the `shell: bash` steps; its gzip), Python 3, LLVM (libclang
 # for bindgen), zstd (actions/cache), rustup with the pinned toolchain, and the Actions runner, unconfigured. Run as the user data of a fresh instance
 # whose own shutdown stops it; it stops the machine when done (and two hours after a failure), and the image is made from the stopped instance. Progress goes to the serial console
 # (aws ec2 get-console-output) as lines that start with "glyd-image:".
@@ -55,8 +55,19 @@ try {
   Expand-Archive -Path "$dl\zstd.zip" -DestinationPath "$dl\zstd" -Force
   Copy-Item (Get-ChildItem -Path "$dl\zstd" -Recurse -Filter zstd.exe | Select-Object -First 1).FullName C:\tools\bin\zstd.exe
 
+  # (the codec's tests run python3 and gzip, as on GitHub's image: gzip is Git's; Python from python.org, the newest 3.13, with python3.exe beside python.exe)
+  Say 'Python'
+  $vs = (Invoke-WebRequest -UseBasicParsing -Uri 'https://www.python.org/ftp/python/').Links.href | Where-Object { $_ -match '^3\.13\.\d+/$' } |
+    ForEach-Object { [version]$_.TrimEnd('/') } | Sort-Object -Descending
+  $py = $null
+  foreach ($v in $vs) { $u = "https://www.python.org/ftp/python/$v/python-$v-amd64.exe"; try { Invoke-WebRequest -UseBasicParsing -Method Head -Uri $u | Out-Null; $py = $u; break } catch { } }
+  if (-not $py) { throw 'no Python 3.13 installer' }
+  Fetch $py "$dl\python.exe"
+  Run "$dl\python.exe" @('/quiet', 'InstallAllUsers=1', 'PrependPath=0', 'Include_test=0', 'Include_launcher=0', 'TargetDir=C:\Python')
+  Copy-Item C:\Python\python.exe C:\Python\python3.exe
+
   Say 'PATH and the Rust homes'
-  $add = @('C:\rust\cargo\bin', 'C:\Program Files\Git\bin', 'C:\Program Files\LLVM\bin', 'C:\tools\bin')
+  $add = @('C:\rust\cargo\bin', 'C:\Program Files\Git\bin', 'C:\Program Files\LLVM\bin', 'C:\tools\bin', 'C:\Python', 'C:\Python\Scripts')
   $path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
   [Environment]::SetEnvironmentVariable('Path', (($add + @($path)) -join ';'), 'Machine')
   [Environment]::SetEnvironmentVariable('CARGO_HOME', 'C:\rust\cargo', 'Machine')
@@ -78,6 +89,7 @@ try {
   & 'C:\Program Files\Git\bin\git.exe' --version | ForEach-Object { Say $_ }
   & 'C:\Program Files\LLVM\bin\clang.exe' --version | Select-Object -First 1 | ForEach-Object { Say $_ }
   & C:\tools\bin\zstd.exe --version | ForEach-Object { Say $_ }
+  & C:\Python\python3.exe --version | ForEach-Object { Say $_ }
   Say "runner $url"
 
   Remove-Item -Recurse -Force $dl
