@@ -1472,7 +1472,8 @@ pub(crate) struct Cut {
 
 /// config.json's text model cut to the layers of `r`: `num_hidden_layers` where it is said, and each list of a layer each (as long as the `layers` the
 /// release has) cut to the range, at the top level and in the text model's own object (`text_config`, `llm_config`); a list of layers by their one-based
-/// numbers (`ple_layer_ids`: Qwen4's n-gram embedding's) the range's of them, numbered in the cut. Whether a list was cut.
+/// numbers (`ple_layer_ids`: Qwen4's n-gram embedding's) the range's of them, numbered in the cut; a draft head under `mtp.` none (its count 0). Whether a
+/// list was cut.
 fn cut_config(v: &mut serde_json::Value, r: &[usize], layers: usize) -> bool {
     let mut listed = false;
     let mut one = |o: &mut serde_json::Map<String, serde_json::Value>| {
@@ -1483,6 +1484,8 @@ fn cut_config(v: &mut serde_json::Value, r: &[usize], layers: usize) -> bool {
                     let had: Vec<u64> = ids.iter().filter_map(serde_json::Value::as_u64).collect();
                     *ids = r.iter().enumerate().filter(|(_, &l)| had.contains(&(l as u64 + 1))).map(|(i, _)| (i + 1).into()).collect();
                 }
+                // (a draft head kept apart from the text model's tensors (`mtp.`, Qwen4's and the Qwen3.5 layout's) is no layer of the range: the cut has none)
+                serde_json::Value::Number(_) if k == "mtp_num_hidden_layers" || k == "num_mtp_layers" => *x = 0.into(),
                 serde_json::Value::Array(xs) if xs.len() == layers => {
                     *xs = r.iter().map(|&l| xs[l].clone()).collect();
                     listed = true;
@@ -1809,13 +1812,14 @@ mod tests {
     }
 
     /// A list of layers by their one-based numbers (Qwen4's `ple_layer_ids`) is cut to the range's of them, numbered in the cut: the n-gram embedding's layer
-    /// where the range holds it, none where it does not.
+    /// where the range holds it, none where it does not; the draft head kept under `mtp.` none.
     #[test]
     fn a_cut_keeps_the_ngram_layer_where_the_range_holds_it() {
-        let cfg = serde_json::json!({"text_config": {"num_hidden_layers": 8, "ple_layer_ids": [2], "layer_types": ["a", "b", "c", "d", "e", "f", "g", "h"]}});
+        let cfg = serde_json::json!({"text_config": {"num_hidden_layers": 8, "ple_layer_ids": [2], "mtp_num_hidden_layers": 1, "layer_types": ["a", "b", "c", "d", "e", "f", "g", "h"]}});
         let cut = |r: &[usize]| {
             let mut v = cfg.clone();
             assert!(super::cut_config(&mut v, r, 8));
+            assert_eq!(v["text_config"]["mtp_num_hidden_layers"], 0, "the draft head, whose tensors are no layer's, left out");
             (v["text_config"]["ple_layer_ids"].clone(), v["text_config"]["layer_types"].clone())
         };
         assert_eq!(cut(&[0, 1, 2, 3]), (serde_json::json!([2]), serde_json::json!(["a", "b", "c", "d"])));
