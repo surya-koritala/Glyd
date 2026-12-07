@@ -140,14 +140,18 @@ fn main() {
         hip(&out);
         return;
     }
-    let Some(nvcc) = find_nvcc() else {
+    // (WebAssembly, the guide's fit calculator: no GPU runs there, so no kernel is built for it, nvcc or none)
+    let wasm = env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
+    let Some(nvcc) = find_nvcc().filter(|_| !wasm) else {
         if release {
             panic!("GLYD_ENGINE_RELEASE=1: no nvcc found (set NVCC or CUDA_HOME): a release build has its CUDA kernels");
         }
         std::fs::write(&out, b"").unwrap();
         println!("cargo:rustc-env=GLYD_ENGINE_SASS=");
         println!("cargo:rustc-cfg=no_kernels");
-        println!("cargo:warning=glyd-engine: no nvcc found (set NVCC or CUDA_HOME): built without its CUDA kernels");
+        if !wasm {
+            println!("cargo:warning=glyd-engine: no nvcc found (set NVCC or CUDA_HOME): built without its CUDA kernels");
+        }
         return;
     };
     // the architectures this nvcc has (nvcc --list-gpu-arch: compute_80 ...): a release build takes Blackwell's too, and refuses an nvcc without them

@@ -358,6 +358,25 @@ impl Machine {
         })
     }
 
+    /// The machine as `from_json` reads it (`--machine FILE`), which reads it back as it is: a preset written out to be changed and planned for (the guide's
+    /// calculator, src/calculator.rs). Its memory in all is said only where it is not what its free memory gives (`total_of_free`).
+    pub fn json(&self) -> serde_json::Value {
+        let gib = |b: u64| b as f64 / GIB;
+        let mut v = serde_json::json!({
+            "name": self.name, "ram_free_gib": gib(self.ram_free), "ram_bandwidth": self.ram_bandwidth, "cores": self.cores, "arch": self.arch,
+            "gpus": self.devices.iter().map(|d| serde_json::json!({
+                "name": d.name,
+                "vendor": match d.vendor { Vendor::Nvidia => "nvidia", Vendor::Amd => "amd", Vendor::Apple => "apple" },
+                "cc": [d.cc.0, d.cc.1], "total_gib": gib(d.total), "free_gib": gib(d.free), "bandwidth": d.bandwidth, "tflops": d.tflops,
+                "driver": d.driver, "unified": d.unified, "cublas": d.cublas.unwrap_or(false),
+            })).collect::<Vec<_>>(),
+        });
+        if self.ram_total != total_of_free(self.ram_free) {
+            v["ram_total_gib"] = gib(self.ram_total).into();
+        }
+        v
+    }
+
     /// This computer: its GPUs as the driver reports them, its free memory, the rates a GPU's first use here measured (`rates_in`, kept in the cache; not where
     /// `GLYD_NO_PROBE` is set), and what the runs here reached against their predictions (`observed_on`). The thread's current context is as it was after
     /// (`dev::keeping_context`): a model loaded on one GPU of several runs on after a look at all of them.
@@ -3351,10 +3370,52 @@ pub struct Planned {
     pub margin: u64,
 }
 
+// ---- a release given by its files ------------------------------------------------------------------------------------------------------------------------------------------
+
+/// A release given to the planner by its files rather than looked for on this computer or the Hub: its name as `fit` takes it (ORG/NAME), its config.json,
+/// and its tensors where they are had (its files' headers, `sizes::Table`; else the plan is the config's estimate), with a machine described in JSON for
+/// `--machine` (`Machine::from_json`; else the flag's preset or file). The guide's calculator plans so (src/calculator.rs), in WebAssembly, where nothing
+/// can be read: while one is given on a thread (`GivenFor`), every plan made there reads these, takes the release as not on this computer, and asks
+/// nothing of the network.
+#[derive(Clone, Debug, Default)]
+pub struct Given {
+    pub model: String,
+    pub config: String,
+    pub table: Option<crate::sizes::Table>,
+    pub machine: Option<String>,
+}
+
+std::thread_local! {
+    static GIVEN: std::cell::RefCell<Option<std::rc::Rc<Given>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The release given on this thread, until this is dropped (the one before it then).
+pub struct GivenFor(Option<std::rc::Rc<Given>>);
+
+impl GivenFor {
+    pub fn new(g: Given) -> GivenFor {
+        GivenFor(GIVEN.with(|c| c.replace(Some(std::rc::Rc::new(g)))))
+    }
+}
+
+impl Drop for GivenFor {
+    fn drop(&mut self) {
+        GIVEN.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
+/// The release given on this thread (`GivenFor`): where `model` names it (its level's tag aside), else with None whichever it is.
+pub(crate) fn given_release(model: Option<&str>) -> Option<std::rc::Rc<Given>> {
+    GIVEN.with(|c| c.borrow().clone()).filter(|g| model.is_none_or(|m| levels::split_tag(m).0 == g.model))
+}
+
 /// The layout of the pack MODEL is, where it is one given by its own name: a glyd-v7 directory (its glyd.json's level), a lossless glyd-v4 one, a
 /// repository whose snapshot in the cache is either, or a `glyd/NAME-LEVEL` repository by its name where it is not here yet (`levels::repo_level`).
 /// None for a release. `run` takes a pack at its own level (`cli::level_dir`); `fit` planned every level of one as if it were a release.
 pub(crate) fn pack_level(model: &str) -> Option<crate::weights::Layout> {
+    if given_release(Some(model)).is_some() {
+        return levels::repo_level(model);
+    }
     let given = std::path::Path::new(model);
     let dir = if given.join("config.json").exists() { Some(given.to_path_buf()) } else { glyd_gpu::save::Source::find(model).ok().map(|s| s.dir) };
     dir.and_then(|d| match crate::weights::v7_manifest(&d) {
@@ -3394,8 +3455,10 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         None => layout,
     };
     let level = (tagged || packed.is_some()).then(|| layout.map_or("penguin", levels::name_of));
+    let described = given_release(None).and_then(|g| g.machine.clone());
     let machine = match a.flag("machine") {
         None => Machine::probe(),
+        Some(n) if described.is_some() => Machine::from_json(described.as_deref().unwrap_or_default()).map_err(|e| Refusal::new(format!("{n}: {e}"), ""))?,
         Some(n) => match Machine::preset(n) {
             Some(m) => m,
             None => Machine::from_json(&std::fs::read_to_string(n).map_err(|e| {
@@ -3565,7 +3628,28 @@ pub fn host_text(p: &Plan, m: &Machine, margin: u64) -> String {
     )
 }
 
+/// What `fit` says of a plan: its JSON (`--json`), its text, and the refusal `run` would give, which `fit` says after either (and exits 3 by).
+pub struct FitReport {
+    pub json: serde_json::Value,
+    pub text: String,
+    pub refusal: Option<crate::ui::Refusal>,
+}
+
 fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
+    let r = fit_report(a)?;
+    if a.has("json") {
+        println!("{}", r.json);
+    } else {
+        print!("{}", r.text);
+    }
+    match r.refusal {
+        Some(r) => Err(r),
+        None => Ok(()),
+    }
+}
+
+/// `fit`'s words for its arguments, both forms (the guide's calculator shows both: src/calculator.rs).
+pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal> {
     let mode = crate::load_mode::of(a)?;
     let f = planned(a)?;
     let (model, p) = (f.model.as_str(), &f.plan);
@@ -3576,82 +3660,75 @@ fn fit(a: &crate::args::Args) -> Result<(), crate::ui::Refusal> {
     let load = p.chosen.as_ref().and_then(|c| c.load.as_ref()).map(|lp| lp.host_load(crate::load_mode::choose(mode, lp.host_tier())));
     // (and where `--kv-host-memory` asks for the host tier of KV pages, #569: what `serve` gives it after the plan's weights there, and the memory then held in all)
     let kv_host = crate::kv_host::asked(a)?.map(|asked| (asked, kv_host_of(asked, f.machine.ram_free, p.chosen.as_ref().and_then(|c| c.load.as_ref()))));
-    if a.has("json") {
-        let mut v: serde_json::Value = match &p.chosen {
-            Some(c) => serde_json::from_str(&c.json(model, &f.machine)).unwrap_or_default(),
-            None => serde_json::json!({"schema": SCHEMA, "model": model, "plan": null, "notes": p.notes}),
-        };
-        v["degrade"] = f.ladder.as_ref().map_or(serde_json::Value::Null, Ladder::json);
-        v["positions"] = serde_json::json!(f.positions);
-        v["pack_level"] = serde_json::json!(f.packed);
-        v["host"] = serde_json::json!({
-            "ram_free_bytes": f.machine.ram_free, "ram_total_bytes": f.machine.ram_total, "margin_bytes": f.margin,
-            "levels": p.options.iter().filter_map(|o| host_left(o, &f.machine, f.margin).map(|(experts, own, left)| serde_json::json!({
-                "level": o.level, "experts_bytes": experts, "own_bytes": own, "left_bytes": left, "over_margin_bytes": left.saturating_sub(f.margin),
-            }))).collect::<Vec<_>>(),
-        });
-        v["quality"] = quality_json;
-        // (this computer's limit of locked memory; none for another machine's plan)
-        let limit = (!a.has("machine")).then(crate::os::lock_limit);
-        v["load"] = load.map_or(serde_json::Value::Null, |l| l.json(limit.as_ref()));
-        if let Some((asked, (tier, all))) = kv_host {
-            v["kv_host"] = serde_json::json!({"asked_bytes": asked, "bytes": tier, "host_bytes": all, "ram_free_bytes": f.machine.ram_free});
-        }
-        println!("{v}");
-    } else {
-        print!("{}", text(model, &f.shape, &f.machine, p));
-        print!("{}", host_text(p, &f.machine, f.margin));
-        if let Some(l) = &load {
-            println!("Load mode {}: {}.", mode.name(), l.text());
-        }
-        if let Some((asked, (tier, all))) = kv_host {
-            println!("{}", kv_host_text(asked, tier, all, f.machine.ram_free));
-        }
-        if let Some(l) = &f.ladder {
-            print!("{}", l.report());
-            // (no level named and a lossy one chosen: the line `run` says of it, which takes the level without asking)
-            if let Some(c) = p.chosen.as_ref().filter(|_| !l.named) {
-                let above: Vec<String> =
-                    p.options.iter().take_while(|o| o.level != c.level).filter_map(|o| Some(format!("{}: {}", o.level, o.why.as_ref()?))).collect();
-                if let Some(words) = unnamed_words(&f.name, model, c.level, &above) {
-                    println!("{words}");
-                }
-            }
-        }
-        if !shown.is_empty() {
-            print!("{quality_text}");
-        }
-        if let Some(n) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| users_note(a.num("users", 1usize).unwrap_or(1), lp)) {
-            println!("note: {n}");
-        }
-        if let Some(n) = p.chosen.as_ref().and_then(|c| remembered(&crate::store::cache_root(), model, c)) {
-            println!("note: {n}");
-        }
-        if let Some(n) = f.machine.devices.iter().find_map(|d| crate::machine::cuda12_note(d.driver, crate::dev::has_kernels12())) {
-            println!("note: {n}");
-        }
-        if f.family.hummingbird_packed_only && p.chosen.as_ref().is_some_and(|c| c.level == "hummingbird") {
-            // (by the row's route: the one-GPU route's hummingbird level is a pre-packed download alone; the dynamic route's comes from the experts' codes
-            // pack, or is packed here from the experts' usage)
-            if f.family.hummingbird_one_gpu() {
-                println!("note: the hummingbird level comes as a pre-packed download: glyd/{}-hummingbird", f.name);
-            } else if f.family.route.expert_cache == crate::support::ExpertCache::Codes {
-                println!(
-                    "note: the hummingbird level is a codes pack of the experts beside the weights (DIR/pack): the pre-packed glyd/{}-hummingbird's (ibis/tools/download.sh); --pack precise, best or fast plans each",
-                    f.name
-                );
-            } else {
-                println!(
-                    "note: the hummingbird level is packed ahead: the pre-packed glyd/{}-hummingbird, or glyd-engine calibrate-experts MODEL usage.json, then glyd-engine pack MODEL DIR --layout hummingbird --usage usage.json",
-                    f.name
-                );
+    let mut v: serde_json::Value = match &p.chosen {
+        Some(c) => serde_json::from_str(&c.json(model, &f.machine)).unwrap_or_default(),
+        None => serde_json::json!({"schema": SCHEMA, "model": model, "plan": null, "notes": p.notes}),
+    };
+    v["degrade"] = f.ladder.as_ref().map_or(serde_json::Value::Null, Ladder::json);
+    v["positions"] = serde_json::json!(f.positions);
+    v["pack_level"] = serde_json::json!(f.packed);
+    v["host"] = serde_json::json!({
+        "ram_free_bytes": f.machine.ram_free, "ram_total_bytes": f.machine.ram_total, "margin_bytes": f.margin,
+        "levels": p.options.iter().filter_map(|o| host_left(o, &f.machine, f.margin).map(|(experts, own, left)| serde_json::json!({
+            "level": o.level, "experts_bytes": experts, "own_bytes": own, "left_bytes": left, "over_margin_bytes": left.saturating_sub(f.margin),
+        }))).collect::<Vec<_>>(),
+    });
+    v["quality"] = quality_json;
+    // (this computer's limit of locked memory; none for another machine's plan)
+    let limit = (!a.has("machine")).then(crate::os::lock_limit);
+    v["load"] = load.as_ref().map_or(serde_json::Value::Null, |l| l.json(limit.as_ref()));
+    if let Some((asked, (tier, all))) = kv_host {
+        v["kv_host"] = serde_json::json!({"asked_bytes": asked, "bytes": tier, "host_bytes": all, "ram_free_bytes": f.machine.ram_free});
+    }
+    let mut s = text(model, &f.shape, &f.machine, p);
+    s += &host_text(p, &f.machine, f.margin);
+    if let Some(l) = &load {
+        s += &format!("Load mode {}: {}.\n", mode.name(), l.text());
+    }
+    if let Some((asked, (tier, all))) = kv_host {
+        s += &format!("{}\n", kv_host_text(asked, tier, all, f.machine.ram_free));
+    }
+    if let Some(l) = &f.ladder {
+        s += &l.report();
+        // (no level named and a lossy one chosen: the line `run` says of it, which takes the level without asking)
+        if let Some(c) = p.chosen.as_ref().filter(|_| !l.named) {
+            let above: Vec<String> =
+                p.options.iter().take_while(|o| o.level != c.level).filter_map(|o| Some(format!("{}: {}", o.level, o.why.as_ref()?))).collect();
+            if let Some(words) = unnamed_words(&f.name, model, c.level, &above) {
+                s += &format!("{words}\n");
             }
         }
     }
-    match f.refusal {
-        Some(r) => Err(r),
-        None => Ok(()),
+    if !shown.is_empty() {
+        s += &quality_text;
     }
+    if let Some(n) = p.chosen.as_ref().and_then(|c| c.load.as_ref()).and_then(|lp| users_note(a.num("users", 1usize).unwrap_or(1), lp)) {
+        s += &format!("note: {n}\n");
+    }
+    if let Some(n) = p.chosen.as_ref().and_then(|c| remembered(&crate::store::cache_root(), model, c)) {
+        s += &format!("note: {n}\n");
+    }
+    if let Some(n) = f.machine.devices.iter().find_map(|d| crate::machine::cuda12_note(d.driver, crate::dev::has_kernels12())) {
+        s += &format!("note: {n}\n");
+    }
+    if f.family.hummingbird_packed_only && p.chosen.as_ref().is_some_and(|c| c.level == "hummingbird") {
+        // (by the row's route: the one-GPU route's hummingbird level is a pre-packed download alone; the dynamic route's comes from the experts' codes
+        // pack, or is packed here from the experts' usage)
+        if f.family.hummingbird_one_gpu() {
+            s += &format!("note: the hummingbird level comes as a pre-packed download: glyd/{}-hummingbird\n", f.name);
+        } else if f.family.route.expert_cache == crate::support::ExpertCache::Codes {
+            s += &format!(
+                "note: the hummingbird level is a codes pack of the experts beside the weights (DIR/pack): the pre-packed glyd/{}-hummingbird's (ibis/tools/download.sh); --pack precise, best or fast plans each\n",
+                f.name
+            );
+        } else {
+            s += &format!(
+                "note: the hummingbird level is packed ahead: the pre-packed glyd/{}-hummingbird, or glyd-engine calibrate-experts MODEL usage.json, then glyd-engine pack MODEL DIR --layout hummingbird --usage usage.json\n",
+                f.name
+            );
+        }
+    }
+    Ok(FitReport { json: v, text: s, refusal: f.refusal })
 }
 
 /// What `fit` says where the plan `lp` holds fewer sequences at once than the `asked` users (a plan never holds silently less than asked): a model in stages
@@ -3670,6 +3747,9 @@ fn users_note(asked: usize, lp: &LoadPlan) -> Option<String> {
 /// pack its glyd.json lists (its `shape`), and the bytes of the tensors kept beside the packs as they are. None where the directory is not here, is no
 /// glyd-v7 one, or lists no pack.
 fn pack_total(model: &str) -> Option<f64> {
+    if given_release(Some(model)).is_some() {
+        return None;
+    }
     let given = std::path::Path::new(model);
     let dir = if given.join("config.json").exists() { given.to_path_buf() } else { glyd_gpu::save::Source::find(model).ok()?.dir };
     let (_, manifest) = crate::weights::v7_manifest(&dir).ok().flatten()?;
@@ -3681,6 +3761,10 @@ fn pack_total(model: &str) -> Option<f64> {
 }
 
 fn index_total(model: &str) -> Option<f64> {
+    // (a given release's index is not given: its tensors are, or the config's estimate stands)
+    if given_release(Some(model)).is_some() {
+        return None;
+    }
     let file = "model.safetensors.index.json";
     let text = std::fs::read_to_string(std::path::Path::new(model).join(file))
         .ok()
@@ -6660,7 +6744,9 @@ pub mod sizing {
 
     /// The directory of MODEL where it is here: itself where it holds a config.json, else the Hub cache's copy.
     fn local_dir(model: &str) -> Option<PathBuf> {
-        if Path::new(model).join("config.json").exists() {
+        if super::given_release(Some(model)).is_some() {
+            None
+        } else if Path::new(model).join("config.json").exists() {
             Some(PathBuf::from(model))
         } else {
             Source::find(model).ok().map(|s| s.dir)
@@ -13911,6 +13997,103 @@ mod tests {
         // (a model that loads as asked has nothing to say)
         let ok = planned(&args(&["fit", &format!("{}:kestrel", dir.to_str().unwrap()), "--machine", "rtx4090"])).unwrap();
         assert!(ok.ladder.as_ref().is_some_and(Ladder::is_as_asked) && ok.ladder.unwrap().report().is_empty());
+    }
+
+    /// The guide's calculator says what `fit` says (src/calculator.rs: `fit`'s functions, built for WebAssembly there). For recorded releases of the families
+    /// the catalog lists, on presets from a laptop's GPU to eight H100s, Apple's and AMD's, and on a preset changed, alone, served to 4 users, at a long
+    /// context and at a level named, its answer (the release given by its files, `Given`) is `fit --json`'s and `fit`'s text and refusal of the release's
+    /// planning directory (its config.json and its tensors' table: what `the_plans_are_the_recorded_ones` plans), the model's name aside.
+    /// `GLYD_FITCALC_WRITE=FILE` writes the requests and the answers, with the answers of a wider set (every preset, alone, served to 4, at a long context and
+    /// at each level, for the dense releases; every preset for a mixture of experts), which scripts/fitcalc_check.mjs asks of the WebAssembly build and
+    /// compares.
+    #[test]
+    fn the_calculator_says_what_fit_says() {
+        let changed = serde_json::json!({"preset": "rtx4080s", "gpus": 2, "gpu_gib": 24, "ram_free_gib": 100});
+        let cases: Vec<(&str, serde_json::Value, serde_json::Value)> = vec![
+            ("gemma-4-12B-it", "rtx4060-laptop".into(), serde_json::json!({})),
+            ("gemma-4-12B-it", "rtx4080s".into(), serde_json::json!({})),
+            ("gemma-4-12B-it", "rtx4080s".into(), serde_json::json!({"level": "penguin"})),
+            ("gemma-4-12B-it", "rtx4090".into(), serde_json::json!({"users": 4})),
+            ("gemma-4-12B-it", "rtx4090".into(), serde_json::json!({"context": 131072})),
+            ("gemma-4-12B-it", "m4max-64g".into(), serde_json::json!({})),
+            ("gemma-4-12B-it", "rx7900xtx".into(), serde_json::json!({})),
+            ("gemma-4-12B-it", changed.clone(), serde_json::json!({})),
+            ("Qwen3.8-27B", "rtx4080s".into(), serde_json::json!({})),
+            ("Qwen3.8-27B", "2x3090".into(), serde_json::json!({})),
+            ("Qwen3.8-27B", "h100".into(), serde_json::json!({"users": 4})),
+            ("DeepSeek-V4-Flash-0731", "rtx4090".into(), serde_json::json!({})),
+            ("DeepSeek-V4-Flash-0731", changed, serde_json::json!({})),
+            ("DeepSeek-V4-Flash-0731", "h100".into(), serde_json::json!({})),
+            ("Kimi-K3", "dgx-spark".into(), serde_json::json!({})),
+        ];
+        let mut written = Vec::new();
+        for (name, machine, extra) in cases {
+            let record: serde_json::Value = serde_json::from_str(&fixture(&format!("headers/{name}.json"))).unwrap();
+            let repo = record["repo"].as_str().unwrap().to_string();
+            let mut request = serde_json::json!({"model": repo, "record": record, "machine": machine});
+            for (k, v) in extra.as_object().unwrap() {
+                request[k] = v.clone();
+            }
+            let answer: serde_json::Value = serde_json::from_str(&crate::calculator::answer(&request.to_string())).unwrap();
+            // (the same release as a planning directory: its config.json and its tensors' table, and a changed machine as the file the answer gives)
+            let dir = model_dir("fitcalc", name, record["config"].as_str().unwrap());
+            recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS));
+            let machine = match request["machine"].as_str() {
+                Some(preset) => preset.to_string(),
+                None => {
+                    let file = dir.parent().unwrap().join(format!("machine-{name}.json"));
+                    std::fs::write(&file, answer["machine_file"].to_string()).unwrap();
+                    file.to_str().unwrap().to_string()
+                }
+            };
+            let model = match extra["level"].as_str() {
+                Some(l) => format!("{}:{l}", dir.to_str().unwrap()),
+                None => dir.to_str().unwrap().to_string(),
+            };
+            let mut words = vec!["fit".to_string(), model, "--machine".to_string(), machine];
+            for k in ["context", "users"] {
+                if let Some(n) = extra[k].as_u64() {
+                    words.extend([format!("--{k}"), n.to_string()]);
+                }
+            }
+            let case = format!("{name} {} {extra}", request["machine"]);
+            let here = dir.to_str().unwrap();
+            let named = |t: &str| t.replace(&serde_json::to_string(here).unwrap().trim_matches('"').to_string(), &repo).replace(here, &repo);
+            match fit_report(&crate::args::Args::from(words)) {
+                Ok(f) => {
+                    let json: serde_json::Value = serde_json::from_str(&named(&f.json.to_string())).unwrap();
+                    assert_eq!(answer["json"], json, "{case}: the JSON");
+                    assert_eq!(answer["text"].as_str(), Some(named(&f.text).as_str()), "{case}: the text");
+                    let code = f.refusal.as_ref().map_or(0, |r| r.code);
+                    let refusal = f.refusal.map(|r| serde_json::json!({"what": named(&r.what), "fix": named(&r.fix)}));
+                    assert_eq!((answer["code"].as_i64(), &answer["refusal"]), (Some(code as i64), &refusal.unwrap_or_default()), "{case}: the refusal");
+                }
+                Err(r) => {
+                    assert_eq!((answer["code"].as_i64(), answer["refusal"]["what"].as_str()), (Some(r.code as i64), Some(named(&r.what).as_str())), "{case}")
+                }
+            }
+            assert!(answer["json"]["schema"] == SCHEMA || answer["code"] != 0, "{case}: {answer}");
+            written.push(serde_json::json!({"request": request, "answer": answer}));
+        }
+        if let Some(file) = std::env::var_os("GLYD_FITCALC_WRITE") {
+            let mut variants = vec![serde_json::json!({}), serde_json::json!({"users": 4}), serde_json::json!({"context": 131072})];
+            variants.extend(crate::levels::names_now().into_iter().map(|l| serde_json::json!({"level": l})));
+            for (name, variants) in [("gemma-4-12B-it", &variants[..]), ("Qwen3.8-27B", &variants[..]), ("DeepSeek-V4-Flash-0731", &variants[..2])] {
+                let record: serde_json::Value = serde_json::from_str(&fixture(&format!("headers/{name}.json"))).unwrap();
+                for preset in Machine::PRESETS {
+                    for v in variants {
+                        let mut request = serde_json::json!({"model": record["repo"], "record": record, "machine": preset});
+                        for (k, x) in v.as_object().unwrap() {
+                            request[k] = x.clone();
+                        }
+                        let answer: serde_json::Value = serde_json::from_str(&crate::calculator::answer(&request.to_string())).unwrap();
+                        written.push(serde_json::json!({"request": request, "answer": answer}));
+                    }
+                }
+            }
+            std::fs::write(file, serde_json::Value::Array(written).to_string()).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(model_dir("fitcalc", "x", "{}").parent().unwrap());
     }
 
     /// `glyd-engine intake` says what `fit` says of a release at each level (`release_levels`, `fit`'s own functions: src/intake.rs prints it), and never

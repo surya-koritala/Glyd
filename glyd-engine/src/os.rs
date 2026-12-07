@@ -6,7 +6,7 @@
 #[cfg(unix)]
 pub use std::os::unix::fs::FileExt;
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 pub trait FileExt {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize>;
     fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<usize>;
@@ -49,6 +49,17 @@ impl FileExt for std::fs::File {
     }
     fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<usize> {
         std::os::windows::fs::FileExt::seek_write(self, buf, offset)
+    }
+}
+
+/// (WebAssembly, the guide's calculator: no file is opened there, and none is read or written at an offset)
+#[cfg(not(any(unix, windows)))]
+impl FileExt for std::fs::File {
+    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -187,6 +198,11 @@ pub unsafe fn lock_memory(ptr: *const u8, len: usize) -> std::io::Result<()> {
         // SAFETY: the caller's range, mapped.
         unsafe { win::lock(ptr, len) }
     }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = ptr;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// The lock of `lock_memory` taken off the same range (munlock; VirtualUnlock): the pages may be paged out again.
@@ -208,6 +224,8 @@ pub unsafe fn unlock_memory(ptr: *const u8, len: usize) {
     unsafe {
         win::unlock(ptr, len)
     };
+    #[cfg(not(any(unix, windows)))]
+    let _ = ptr;
 }
 
 /// The pages of `len` bytes of `f` from `offset` dropped from the page cache, where the system takes the advice (Linux's posix_fadvise DONTNEED: clean pages

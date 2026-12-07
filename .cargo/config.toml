@@ -12,6 +12,11 @@ rustflags = ["-C", "target-feature=+sse4.1,+crt-static"]
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "target-feature=+sse4.1"]
 
+# WebAssembly (the user guide's fit calculator: the engine's planner, scripts/build_fitcalc.sh): getrandom, which the tokenizer's and the grammar
+# library's hash maps link, has no source of random numbers there and fails if asked; the planner asks it nothing.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", 'getrandom_backend="unsupported"']
+
 # The regex library's C (onig_sys) built as a static library on Windows: without ONIG_STATIC its MSVC build marks every function dllexport, and the program
 # exported ~150 of them (cc reads the target's CFLAGS; other targets do not read this one)
 [env]
