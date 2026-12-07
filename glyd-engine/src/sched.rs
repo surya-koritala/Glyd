@@ -2086,12 +2086,17 @@ impl<B: ModelStep> Sched<B> {
         ]) {
             a.store(v, Relaxed);
         }
-        // (the waiting sequences by their request's class: its priority and its key, bounded labels)
+        // (the waiting sequences by their request's class: its priority and its key, bounded labels; counted by the two first, labelled once a class)
         let a = self.rt.admission();
+        let mut raw: std::collections::BTreeMap<(i32, u64), u64> = Default::default();
+        for s in &self.waiting {
+            let key = if a.keys.is_some() { s.key } else { s.key.min(1) };
+            *raw.entry((if a.priority { s.priority } else { 0 }, key)).or_insert(0) += 1;
+        }
         let mut by: std::collections::BTreeMap<(String, String), u64> = Default::default();
         let mut seen = self.labels.clone();
-        for s in &self.waiting {
-            *by.entry(a.label_of(s.priority, s.key, &mut seen)).or_insert(0) += 1;
+        for ((p, k), n) in raw {
+            *by.entry(a.label_of(p, k, &mut seen)).or_insert(0) += n;
         }
         self.rt.figures.waiting_by(&by);
     }
@@ -2526,6 +2531,8 @@ impl<B: ModelStep> Sched<B> {
             if first {
                 self.let_in(&s, s.tokens.len() - s.done);
             }
+            // (the names its start was looked for by while it waited: not needed while it runs)
+            s.head_names = None;
             self.active.push(s);
             self.tell(self.active.len() - 1);
         }
