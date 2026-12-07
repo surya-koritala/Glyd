@@ -13827,7 +13827,8 @@ mod tests {
     /// layers) and one dense architecture the engine does not run, Qwen3.5 at 0.8B and 9B, Qwen3.8-27B, gemma-4-12B, GLM-5.3-Flash and Qwen3.8-Flash-Next;
     /// and (2026-11-26) the releases larger than one machine, from their recorded headers: GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro and DeepSeek-V4.1-Flash;
     /// and (2026-12-02) two whose releases stack their experts a layer, whose lossy levels are saves of them a pack an expert: granite-swash-3b-a600m and
-    /// Intern-S2-Mobius (its banks), from their recorded headers (Intern-S2-Mobius's table of tensors too, its penguin the dynamic route's).
+    /// Intern-S2-Mobius (its banks), from their recorded headers (Intern-S2-Mobius's table of tensors too, its penguin the dynamic route's); and (2026-12-07)
+    /// DeepSeek-V4's DSpark releases, DeepSeek-V4-Flash-DSpark and DeepSeek-V4-Pro-DSpark, the model with its drafter, from their recorded headers.
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {
@@ -13849,6 +13850,8 @@ mod tests {
             ("DeepSeek-V4.1-Flash-1017", recorded_release("DeepSeek-V4.1-Flash-1017").0),
             ("granite-swash-3b-a600m", recorded_release("granite-swash-3b-a600m").0),
             ("Intern-S2-Mobius", recorded_release("Intern-S2-Mobius").0),
+            ("DeepSeek-V4-Flash-DSpark", recorded_release("DeepSeek-V4-Flash-DSpark").0),
+            ("DeepSeek-V4-Pro-DSpark", recorded_release("DeepSeek-V4-Pro-DSpark").0),
         ];
         let mut got = serde_json::Map::new();
         for (name, text) in &configs {
@@ -13864,13 +13867,16 @@ mod tests {
             if let Some(t) = qwen35_tensors(name) {
                 header_only_checkpoint(&dir, &t);
             }
-            // (the releases larger than any one machine's disk, GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro and DeepSeek-V4.1-Flash: their tensors from their
-            // headers in a planning directory's table of its own (`sizes::GGUF_TENSORS`), no file of their bytes)
+            // (the releases larger than any one machine's disk, GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro, DeepSeek-V4.1-Flash and the DSpark releases: their
+            // tensors from their headers in a planning directory's table of its own (`sizes::GGUF_TENSORS`), no file of their bytes)
             match *name {
                 "GLM-5.3" => glm53_table().write(&dir.join(crate::sizes::GGUF_TENSORS)),
-                "Qwen3.8-2.4T-A95B" | "Kimi-K3.1-Pro" | "DeepSeek-V4.1-Flash-1017" | "Intern-S2-Mobius" => {
-                    recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS))
-                }
+                "Qwen3.8-2.4T-A95B"
+                | "Kimi-K3.1-Pro"
+                | "DeepSeek-V4.1-Flash-1017"
+                | "Intern-S2-Mobius"
+                | "DeepSeek-V4-Flash-DSpark"
+                | "DeepSeek-V4-Pro-DSpark" => recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS)),
                 _ => {}
             }
             let model = dir.to_str().unwrap();
@@ -13878,7 +13884,10 @@ mod tests {
             let variants: Vec<Vec<&str>> = vec![vec![], vec!["--users", "4"], vec!["--context", "8192"], vec!["--context", "131072"]];
             // (a release larger than one machine on the machines that bound it, alone and served to 4: its table of hundreds of thousands of tensors is read at
             // every plan)
-            let big = matches!(*name, "GLM-5.3" | "Qwen3.8-2.4T-A95B" | "Kimi-K3.1-Pro" | "DeepSeek-V4.1-Flash-1017");
+            let big = matches!(
+                *name,
+                "GLM-5.3" | "Qwen3.8-2.4T-A95B" | "Kimi-K3.1-Pro" | "DeepSeek-V4.1-Flash-1017" | "DeepSeek-V4-Flash-DSpark" | "DeepSeek-V4-Pro-DSpark"
+            );
             let variants: Vec<Vec<&str>> = if big { variants.into_iter().take(2).collect() } else { variants };
             for preset in Machine::PRESETS.into_iter().filter(|p| !big || ["rtx4080s", "l4", "h100", "8xh100"].contains(p)) {
                 let nvidia = Machine::preset(preset).unwrap().devices.iter().all(|d| d.vendor == Vendor::Nvidia);
