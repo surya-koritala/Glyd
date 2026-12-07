@@ -358,6 +358,12 @@ pub const FLAGS: &[Flag] = &[
         "the service takes a request that pulls, deletes, loads or unloads a model, or stops it, from an address that is not this computer's own (it still carries the account's secret)",
     )
     .global("off"),
+    Flag::new(
+        "allow-unsigned-local",
+        "",
+        "the service takes Ollama's own requests that pull, delete, create or copy a model (an unmodified Ollama client's) from this computer's own address without the account's secret, as Ollama does; from another address they carry it still",
+    )
+    .global("off"),
     Flag::new("api-key", "KEY", "the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)"),
     Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none"),
     Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30"),
@@ -533,7 +539,8 @@ pub const CMDS: &[Cmd] = &[
         detail: "With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. \
                  The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go \
                  again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's \
-                 secret pulls (with --allow-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change.",
+                 secret pulls (with --allow-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change; with --allow-unsigned-local an \
+                 Ollama client on this computer (ollama pull, ollama rm) needs no secret.",
         flags: &[
             "port",
             "host",
@@ -598,6 +605,7 @@ pub const CMDS: &[Cmd] = &[
             "insecure-no-auth",
             "allow-pull",
             "allow-remote-manage",
+            "allow-unsigned-local",
             "drain-timeout",
             "json",
         ],
