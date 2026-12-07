@@ -1,0 +1,8 @@
+serve-glyd-ct.log:glyd: amir79esmaeili/granite-4.2-3b-AWQ is a quantized checkpoint: downloading it (2.7 GB)
+serve-glyd-ct.log:glyd: amir79esmaeili/granite-4.2-3b-AWQ: 0.6 of 2.7 GB
+serve-glyd-ct.log:glyd: amir79esmaeili/granite-4.2-3b-AWQ: 1.7 of 2.7 GB
+serve-glyd-ct.log:glyd: amir79esmaeili/granite-4.2-3b-AWQ: 2.5 of 2.7 GB
+serve-glyd-ct.log:glyd: amir79esmaeili/granite-4.2-3b-AWQ holds quantized weights: compressed-tensors pack-quantized INT4 (280 matrices). Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not the release's weights, and takes a 16-bit model's memory at the level it runs at
+serve-glyd-ct.log:glyd: decoding amir79esmaeili/granite-4.2-3b-AWQ as a 16-bit checkpoint (7.3 GB of bf16 weights) in /w/home/.cache/glyd/quantized/models--amir79esmaeili--granite-4.2-3b-AWQ/fec0d08e4cb9
+serve-glyd-awq.log:glyd: openbmb/MiniCPM5-2B-GPTQ is a quantized checkpoint: downloading it (2.1 GB)
+serve-glyd-awq.log:glyd: openbmb/MiniCPM5-2B-GPTQ holds quantized weights: AWQ INT4 (294 matrices). Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not the release's weights, and takes a 16-bit model's memory at the level it runs at

@@ -58,6 +58,30 @@ llama.cpp computes from the same blocks, and held as bf16, rounded to the neares
 - A file with a type that is not decoded (the IQ types, the ternary ones, MXFP4, NVFP4) is refused, naming the types it holds.
 - Where the release is on the Hub, its own weights are the better choice: the same memory, and lossless.
 
+### Quantized safetensors checkpoints
+
+A Hugging Face checkpoint whose `config.json` has a `quantization_config` of one of these stored forms runs too, given by its repo or its
+directory:
+
+| Stored form | `quant_method` | What is read |
+| :--- | :--- | :--- |
+| AWQ, 4 bits, GEMM layout (AutoAWQ, GPTQModel) | `awq` | `qweight`, `qzeros`, `scales` |
+| GPTQ, 2, 4 or 8 bits (AutoGPTQ, GPTQModel; `gptq` and `gptq_v2`) | `gptq` | `qweight`, `qzeros`, `scales`, `g_idx` where there is one |
+| ModelOpt NVFP4 | `modelopt` (`quant_algo` NVFP4) | `weight` (codes), `weight_scale`, `weight_scale_2` |
+| compressed-tensors integer weights, `pack-quantized`, 2, 4 or 8 bits | `compressed-tensors` | `weight_packed`, `weight_scale`, `weight_zero_point`, `weight_g_idx` |
+
+Each matrix is decoded to the values the format's own readers compute from its codes, scales and zero points (in the order of `g_idx`
+where the checkpoint has one) and held as bf16, rounded to the nearest; the model then loads as a 16-bit one does. As with a GGUF file:
+
+- The weights are the checkpoint's quantized ones: the model is as lossy as the checkpoint is, and no command calls it lossless. `run`,
+  `serve` and `fit` say so when they read it; `fit`'s quality lines and `/v1/glyd/info` (`model.checkpoint_quantized`, `level.lossless`)
+  say it again.
+- Memory and speed are a 16-bit model's at the level it runs at: nothing runs from the packed integers on the GPU yet. The first run
+  decodes the checkpoint into a directory of the cache (`$GLYD_CACHE/quantized/`, 2 bytes a weight).
+- Refused, by name: AWQ at other than 4 bits, in another layout than GEMM, or without zero points; GPTQ at 3 bits or in the Marlin
+  layout; compressed-tensors' other integer forms, quantized activations, sparsity and transforms. Float forms other than ModelOpt NVFP4
+  (FP8, MXFP4, compressed-tensors' NVFP4) are the engine's other readers' to load or refuse.
+
 ## doctor
 
 `doctor` prints one line for each thing the engine needs and ends with "Everything glyd run needs is here." (exit 0) or

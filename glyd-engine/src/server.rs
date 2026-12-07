@@ -4219,7 +4219,9 @@ pub const API: &str = "glyd-serve/1";
 /// `--exact-replies`). 14: the quantized types of the GGUF file the model was read from (`model.gguf_quantized`; null for another model), whose level is
 /// then not lossless (`level.lossless` false at penguin too). 15: GPU memory other programs took while the model is served, and the steps that found none
 /// (`memory.pressure`).
-pub const INFO_VERSION: usize = 15;
+/// 16: the stored form of the quantized safetensors checkpoint the model was read from (`model.checkpoint_quantized`: AWQ, GPTQ, ModelOpt NVFP4
+/// or compressed-tensors' packed integers; null for another model), whose level is then not lossless either.
+pub const INFO_VERSION: usize = 16;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];

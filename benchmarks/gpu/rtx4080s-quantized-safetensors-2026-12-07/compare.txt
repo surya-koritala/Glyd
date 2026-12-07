@@ -1,0 +1,29 @@
+== vLLM 0.30.0 | Glyd (awq)
+a | b | prompts with the same prompt ids | prompts made alike | same likeliest token | log-probabilities compared | mean | median | p99 | max
+vllm-awq | glyd-awq | 8/8 | 6/8 | 255/257 | 1262 | 0.07828022184276513 | 0.05305832533293753 | 0.37500000312692805 | 0.7471003301922856
+
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+c-short	6	yes	64	64	none	64	64/64	0.24997807864834698	41	-	-	-	-
+c-code	15	yes	64	64	none	64	64/64	0.500000003126928	40	-	-	-	-
+c-list	16	yes	64	64	41	42	41/42	0.4999997087431538	16	0	0.125	-0.7126845717430115	-0.7759151146001493
+c-long	1670	yes	64	64	6	7	6/7	0.1396032145986119	0	0.125	0	-1.782044768333435	-1.6796617908263585
+chat-short	27	yes	2	2	none	2	2/2	0.3749987253801592	1	-	-	-	-
+chat-system	35	yes	12	12	none	12	12/12	0.37040024089560575	9	-	-	-	-
+chat-turns	46	yes	2	2	none	2	2/2	0.6134670199433749	0	-	-	-	-
+chat-long	1696	yes	64	64	none	64	64/64	0.7471003301922856	33	-	-	-	-
+
+== vLLM 0.30.0 | Glyd (ct)
+a | b | prompts with the same prompt ids | prompts made alike | same likeliest token | log-probabilities compared | mean | median | p99 | max
+vllm-ct | glyd-ct | 8/8 | 6/8 | 304/306 | 1506 | 0.08163837265976284 | 0.05625390333317526 | 0.49885800680355175 | 0.7499999326596836
+vllm-ct | glyd-ct-again | 8/8 | 6/8 | 304/306 | 1506 | 0.08163837265976284 | 0.05625390333317526 | 0.49885800680355175 | 0.7499999326596836
+
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+c-short	5	yes	64	64	9	10	9/10	0.3133593319560788	8	0.25	0.25	-1.384856104850769	-1.3360135079297493
+c-code	17	yes	64	64	none	64	64/64	0.7499717031859667	38	-	-	-	-
+c-list	15	yes	64	64	none	64	64/64	0.7499406725231168	19	-	-	-	-
+c-long	1742	yes	64	64	54	55	54/55	0.7406812455248435	0	0.25	0	-1.4453907012939453	-1.3105558589670565
+chat-short	29	yes	2	2	none	2	2/2	0.5000002106137416	0	-	-	-	-
+chat-system	32	yes	36	36	none	36	36/36	0.7499999326596836	27	-	-	-	-
+chat-turns	46	yes	11	11	none	11	11/11	0.2500005381958701	6	-	-	-	-
+chat-long	1749	yes	64	64	none	64	64/64	0.5942205381916708	44	-	-	-	-
+

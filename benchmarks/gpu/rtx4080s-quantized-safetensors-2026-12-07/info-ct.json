@@ -1,0 +1,27 @@
+{
+  "info_version": 15,
+  "model": {
+    "id": "/w/home/.cache/glyd/quantized/models--amir79esmaeili--granite-4.2-3b-AWQ/fec0d08e4cb9:penguin",
+    "repo": null,
+    "revision": null,
+    "source": {
+      "repo": "/w/home/.cache/glyd/quantized/models--amir79esmaeili--granite-4.2-3b-AWQ/fec0d08e4cb9",
+      "revision": null
+    },
+    "made_by": "glyd 0.36.2",
+    "gguf_quantized": null,
+    "checkpoint_quantized": "compressed-tensors pack-quantized INT4 (280 matrices)"
+  },
+  "level": {
+    "requested": "penguin",
+    "effective": "penguin",
+    "lossless": false
+  },
+  "precision": {
+    "weights": "penguin level: the weights of a quantized checkpoint (compressed-tensors pack-quantized INT4 (280 matrices)), each matrix decoded to the values its format's readers compute and held as bf16: as lossy as the checkpoint, not the release's weights",
+    "activations": "bf16",
+    "sums": "fp32",
+    "kv": "bf16",
+    "state": "none"
+  }
+}

@@ -45,7 +45,8 @@ Released, on main and not there yet are listed apart.
   from a description of layer kinds (`glyd-engine/src/runtime/`, `glyd-engine/src/dynamic/`). A family joins the table when the engine runs
   it, and Glyd follows the families released in the last six months. The list the commands share is `glyd-engine/src/support.rs`.
 - Levels: penguin (lossless; an FP8 or FP4 release is kept as released), kestrel, linnet, wren, and hummingbird on mixture-of-experts layers.
-  Models load from the Hub or from GGUF files; a quantized GGUF file (Q4_K_M, Q8_0 ...) is decoded and held as 16-bit weights, as lossy as the file (#177).
+  Models load from the Hub or from GGUF files; a quantized GGUF file (Q4_K_M, Q8_0 ...) is decoded and held as 16-bit weights, as lossy as the file (#177),
+  and so is an AWQ, GPTQ, ModelOpt NVFP4 or compressed-tensors checkpoint (#178).
 - `glyd fit` plans before a download, and `run` and `serve` load the plan it prints. Experts on the GPU, in RAM and on NVMe; layers split
   over the GPUs of one machine; one model over several machines with Starlings (beta).
 - Serving: OpenAI (Chat Completions, Responses), Anthropic Messages and Ollama APIs; JSON schema and forced tool calls held on the GPU; one
@@ -66,7 +67,7 @@ Released, on main and not there yet are listed apart.
 Linux and Windows, the three APIs); v0.33.0 (2026-11-20, the first release built only from this repository, Apache-2.0). v0.32.1
 (2026-10-17, BUSL-1.1) went through vLLM and Python.
 
-**Not there yet**: quantized GGUF files run from their own blocks on the GPU (#177: they are decoded to 16-bit weights at load); AWQ, GPTQ and NVFP4 safetensors (#178); a set of long-context tasks beside the needle test, and prompt times at 32K and 128K in `glyd bench` (#181: a context past 40,960 tokens runs, up to the model's own limit); a dense model
+**Not there yet**: quantized GGUF files run from their own blocks on the GPU (#177: they are decoded to 16-bit weights at load); AWQ, GPTQ, NVFP4 and compressed-tensors checkpoints run from their packed codes on the GPU (#178: they are decoded to 16-bit weights at load); context past 40,960 tokens (#181); a dense model
 larger than the card (#636); adapting to VRAM pressure (#247); Ibis's scripts through `glyd` (#163); images for the other families with a
 tower (#174); embeddings and rerankers (#175); LoRA adapters (#179); code-signing certificates for Windows and macOS (#223); Apple
 Silicon; CPU-only whole models; AMD releases; multi-GPU collectives.

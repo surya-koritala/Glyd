@@ -470,7 +470,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 15 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 16 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -500,6 +500,9 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `gguf_quantized` (version 14) is null but for a model read from a quantized GGUF file: then it lists the file's quantized types
   (`Q4_K (133 tensors), Q6_K (17 tensors)`), `level.lossless` is false at every level and `precision.weights` says the weights are the
   file's, decoded and held as bf16: as lossy as the file, not the release's.
+  `checkpoint_quantized` (version 16) is the same for a model read from a quantized safetensors checkpoint: its stored form and how many
+  matrices it holds so (`AWQ INT4 (294 matrices)`), with `level.lossless` false and `precision.weights` saying the weights are the
+  checkpoint's, decoded and held as bf16.
   glyd.json holds each tensor's SHA-256 too. A file's `sha256` is the cache's blob name where the file is a link to one
   (the download checked it), else the file read at the start where it is 64 MiB or smaller, else null.
 - `level.requested` is the tag, `--lossy` (kestrel), or a glyd/NAME-LEVEL name; null where nothing asked for one (a
