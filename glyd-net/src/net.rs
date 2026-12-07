@@ -306,9 +306,16 @@ pub fn roots_with(env: Env, system: &dyn Fn() -> (Vec<Vec<u8>>, Vec<String>)) ->
 
 /// The operating system's store: Windows' and macOS's own, a Linux distribution's bundle. (This reader takes SSL_CERT_FILE and SSL_CERT_DIR in the store's
 /// place where they are set, so `roots_with` does not ask it then.)
+#[cfg(not(target_arch = "wasm32"))]
 fn system_store() -> (Vec<Vec<u8>>, Vec<String>) {
     let r = rustls_native_certs::load_native_certs();
     (r.certs.iter().map(|c| c.as_ref().to_vec()).collect(), r.errors.iter().map(|e| e.to_string()).collect())
+}
+
+/// (WebAssembly has no system store: the built-in roots and the files the environment names alone)
+#[cfg(target_arch = "wasm32")]
+fn system_store() -> (Vec<Vec<u8>>, Vec<String>) {
+    (Vec::new(), Vec::new())
 }
 
 /// The roots of this process, read once; what could not be used is said then, on the standard error.

@@ -1482,6 +1482,12 @@ fn stdin_is_empty() -> bool {
     std::io::stdin().as_handle().try_clone_to_owned().is_ok_and(|h| is_empty_input(&std::fs::File::from(h)))
 }
 
+/// (WebAssembly, the guide's calculator: it reads no input)
+#[cfg(not(any(unix, windows)))]
+fn stdin_is_empty() -> bool {
+    false
+}
+
 pub fn run(a: &Args) -> i32 {
     let ui = RefCell::new(Ui::new());
     status_file(a);
@@ -2623,6 +2629,10 @@ fn run_lossy(
 
 /// The model's config.json as text: from the directory it is, or its snapshot in the cache, else from the Hub (that one file: nothing is downloaded).
 pub(crate) fn config_text(model: &str) -> Done<String> {
+    // (a release given by its files: the guide's calculator, `plan::Given`)
+    if let Some(g) = crate::plan::given_release(Some(model)) {
+        return Ok(g.config.clone());
+    }
     let read = |p: PathBuf| std::fs::read_to_string(&p).map_err(|e| Refusal::new(format!("{}: {e}", p.display()), ""));
     if Path::new(model).join("config.json").exists() {
         return read(Path::new(model).join("config.json"));

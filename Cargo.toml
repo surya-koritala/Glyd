@@ -102,6 +102,15 @@ inherits = "release"
 lto = false
 codegen-units = 16
 
+# The user guide's fit calculator: the engine's planner built for WebAssembly (scripts/build_fitcalc.sh). Small over fast: the reader downloads it. Its
+# arithmetic is checked: WebAssembly's usize is 32 bits, and a product of sizes that wraps there stops the planner with its place (the page says so)
+# where a plan would be quietly wrong.
+[profile.fitcalc]
+inherits = "release"
+opt-level = "s"
+strip = true
+overflow-checks = true
+
 [[example]]
 name = "fuzz_repro"
 path = "examples/fuzz_repro.rs"

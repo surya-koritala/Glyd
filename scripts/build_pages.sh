@@ -17,13 +17,14 @@ touch "$out/.nojekyll"
 # the guide at main
 scripts/build_site.sh "$out/guide"
 
-# the guide at each release that has one
+# the guide at each release that has one (without the fit calculator's planner, which the guide at main has: GLYD_FITCALC=none, else each
+# release's would be built again on every build of the site)
 built=""
 for tag in $(git tag -l 'v*' --sort=-v:refname); do
   git cat-file -e "$tag:docs/guide/book.toml" 2>/dev/null || continue
   work=$(mktemp -d)
   git worktree add --detach "$work/src" "$tag" > /dev/null
-  (cd "$work/src" && sh scripts/build_site.sh "$out/guide/$tag")
+  (cd "$work/src" && GLYD_FITCALC=none sh scripts/build_site.sh "$out/guide/$tag")
   git worktree remove --force "$work/src"
   rm -rf "$work"
   built="$built $tag"

@@ -25,7 +25,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod anthropic;
+#[cfg(not(target_arch = "wasm32"))]
 mod frontend;
+/// (WebAssembly, the guide's calculator: no server listens there)
+#[cfg(target_arch = "wasm32")]
+mod frontend {
+    pub(crate) fn serve(_addr: &str, _make: impl FnOnce(u16) -> super::Ctx) -> std::io::Result<std::net::SocketAddr> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
 mod ollama;
 mod overflow;
 mod responses;
@@ -245,6 +253,13 @@ pub(crate) fn access_line(peer: Option<std::net::IpAddr>, method: &str, path: &s
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(120);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a connection that has had an answer may wait for its next request before it is closed (the front end's, `frontend`).
+pub const IDLE: Duration = Duration::from_secs(60);
+
+/// The most connections the front end holds open at once: far past what a load needs, and under what a process's files allow; the next is answered 503 and let go. (Not a cap in the
+/// sense of the 64 it had: a connection that sends nothing is closed by its time, so these are connections that are doing something.)
+pub const MAX_OPEN: usize = 50_000;
 
 /// A read of `s` that waits no longer than `until`: the stream's timeout is what is left of it, and past it the read fails as a timeout does (the background service's proxy reads its requests so).
 pub fn read_until_deadline(s: &mut std::net::TcpStream, until: std::time::Instant, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -3642,7 +3657,7 @@ pub fn listen_in(
     let _ = rt.figures.model.set(name.to_string());
     let key = Arc::new(key.map(|k| key_digest(&k)));
     let name = Arc::new(name.to_string());
-    // (the connections are the front end's: tasks of its own runtime, up to frontend::MAX_OPEN at once; what answers a request runs on threads, as before)
+    // (the connections are the front end's: tasks of its own runtime, up to MAX_OPEN at once; what answers a request runs on threads, as before)
     let bound = frontend::serve(addr, move |port| Ctx { name, window, key, local_only, port, tx, loading, life, times: Times::default(), rt })
         .map_err(|e| Error(format!("{addr}: {e}")))?;
     Ok(bound)
@@ -3681,7 +3696,7 @@ pub(crate) struct Times {
 
 impl Default for Times {
     fn default() -> Times {
-        Times { head: HEAD_TIMEOUT, body: BODY_TIMEOUT, idle: frontend::IDLE }
+        Times { head: HEAD_TIMEOUT, body: BODY_TIMEOUT, idle: IDLE }
     }
 }
 
@@ -4594,7 +4609,7 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("max_header_bytes", num(MAX_HEAD)),
             ("max_headers", num(MAX_HEADERS)),
             // (the front end's tasks, up to its cap)
-            ("max_connections", num(frontend::MAX_OPEN)),
+            ("max_connections", num(MAX_OPEN)),
             ("read_timeout_seconds", num(30)),
             // (the operator's bounds of the requests: null where there is none)
             ("max_in_flight", num(bounds.max_in_flight)),
@@ -6601,7 +6616,7 @@ pub(crate) mod tests {
         idle
     }
 
-    /// Connections are held far past the 64 of the server this replaces (`frontend::MAX_OPEN`): a thousand that send nothing are held (a task each, and no thread), the server answers a request from another meanwhile, and a connection that sends
+    /// Connections are held far past the 64 of the server this replaces (`MAX_OPEN`): a thousand that send nothing are held (a task each, and no thread), the server answers a request from another meanwhile, and a connection that sends
     /// nothing is let go by its time. The two are two servers, and neither stands on how fast the machine runs the test: the first gives its connections a time far above the test's steps
     /// (it ends them by dropping them), the second a short one, and the test ends only when each of its hundred has been let go.
     #[test]
