@@ -855,6 +855,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         ("DeepSeek-V4.1", "chat_deepseek_v41.jinja", file("chat_deepseek_v41.jinja"), Same, Some(("<tool_result>", "</tool_result>")), None),
         ("Ergo", "chat_ergo.jinja", ERGO.to_string(), Differs(&["reasoning"]), Some(("<ctrl0>", "<ctrl100>")), Some(("```json", "```"))),
         ("Granite Vision", "chat_granite_vision.jinja", file("chat_granite_vision.jinja"), Differs(&["gap"]), tr, tools),
+        ("MiniCPM-V", "chat_minicpm_v.jinja", file("chat_minicpm_v.jinja"), Same, tr, tools),
         ("Inkling", "chat_inkling.jinja", INKLING.to_string(), Differs(&["reasoning", "call", "sep"]), Some(("<|content_text|>", "<|end_message|>")), None),
         (
             "Inkling 2",

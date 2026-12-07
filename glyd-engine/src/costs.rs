@@ -215,6 +215,9 @@ impl Model {
                 Comp::Head
             } else if n == d.final_norm {
                 Comp::FinalNorm
+            } else if tower(n) {
+                // (a tower of stages' tensors a save keeps: read for each image, never on the GPU between images)
+                Comp::Excluded
             } else {
                 Comp::Other
             }
@@ -358,9 +361,18 @@ enum Comp {
     Excluded,
 }
 
+/// Whether a tensor is a vision tower's or its projector's, by its name: the Qwen-VL tower's (`visual.`) and a tower of stages' (LFM3-VL's, Granite
+/// Vision's, MiniCPM-V's: `vision_tower.`, their projectors and merger, Granite Vision's newline row). The engine reads a tower of stages from the files
+/// for each image and holds none of it on the GPU between images: a save keeps its tensors, and they are no part of the model's resident bytes.
+fn tower(name: &str) -> bool {
+    ["visual.", "vision_tower.", "multi_modal_projector.", "layerwise_projectors.", "spatial_projectors."].iter().any(|p| name.contains(p))
+        || name.starts_with("model.merger.")
+        || name == "model.image_newline"
+}
+
 /// A tensor's or pack's layer and class, from its name.
 fn classify(name: &str) -> (Option<usize>, Comp) {
-    if name.starts_with("mtp.") || name.contains("visual.") {
+    if name.starts_with("mtp.") || tower(name) {
         return (None, Comp::Excluded);
     }
     let Some(rest) = name.split("layers.").nth(1) else {
@@ -617,7 +629,10 @@ impl Profile {
                 // (a tensor the files do not have in a packed directory: a part of a pack saved fused, counted with it)
                 continue;
             }
-            p.bf16_bytes += n * 2;
+            // (a tower's tensors a save keeps: counted where the unread parts are, not as the model's weights)
+            if *comp != Comp::Excluded {
+                p.bf16_bytes += n * 2;
+            }
             p.add_at(*layer, *comp, &t.name, runtime);
         }
         // the files' tensors neither list names: a save's own (a rotation's signs), and what the engine does not load (counted under `excluded`)
