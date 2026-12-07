@@ -1,6 +1,7 @@
 //! The small tasks of the CPU pack action (.github/actions/cpu-pack): what it lists of the directory it packed, and what it asks of one a pod packed.
 //!
 //!     cargo xtask pack-listing PACKED_DIR OUT_DIR        # OUT_DIR/tensors.json and files.json: the sha256 of every tensor and of every file of the pack
+//!     cargo xtask pack-check GLYD_JSON MODEL REVISION LEVEL   # a pack a pod made is of this model, revision and level, or it would be published as another's
 //!
 //! `pack-listing` is the Python script that stood in the action's pack step, in Rust: it wrote the same two files, byte for byte, and said the same line. The
 //! tensors are those of the `*.safetensors` files of the directory, in the order of their names and of their headers (each with its file, name, dtype, shape and the
@@ -28,6 +29,39 @@ pub fn listing_main(args: &[String], out: &mut String) -> Res<()> {
         }
         _ => Err(usage(LISTING)),
     }
+}
+
+const CHECK: &str = "usage: cargo xtask pack-check GLYD_JSON MODEL REVISION LEVEL";
+
+/// `pack-check GLYD_JSON MODEL REVISION LEVEL`: the `glyd.json` of a directory a pod packed names this model, revision and level (a level it does not name is penguin), or
+/// the task fails with what it names and what is wanted. It was a line of Python in the action (`python -c`), whose message this is, with Python's repr of each value.
+pub fn check_main(args: &[String], out: &mut String) -> Res<()> {
+    match args {
+        [h] if h == "-h" || h == "--help" => {
+            *out += &format!("{CHECK}\n");
+            Ok(())
+        }
+        [file, model, revision, level] if !file.starts_with("--") => check(Path::new(file), model, revision, level),
+        _ => Err(usage(CHECK)),
+    }
+}
+
+fn check(file: &Path, model: &str, revision: &str, level: &str) -> Res<()> {
+    let text = std::fs::read_to_string(file).map_err(|e| fail(format!("pack-check: {}: {e}", file.display())))?;
+    let m = Json::parse(&text).map_err(|e| fail(format!("pack-check: {}: {}", file.display(), e.msg)))?;
+    let source = m.get("source").ok_or_else(|| fail(format!("pack-check: {}: no \"source\"", file.display())))?;
+    let key = |k: &str| source.get(k).ok_or_else(|| fail(format!("pack-check: {}: source has no \"{k}\"", file.display())));
+    let got = [key("repo")?.clone(), key("revision")?.clone(), m.get("level").cloned().unwrap_or_else(|| Json::Str("penguin".into()))];
+    let want = [model, revision, level];
+    if got.iter().zip(want).all(|(g, w)| g.str() == Some(w)) {
+        return Ok(());
+    }
+    let tuple = |v: Vec<String>| format!("({})", v.join(", "));
+    Err(fail(format!(
+        "the prebuilt directory is {}, where this publish is {}",
+        tuple(got.iter().map(Json::repr).collect()),
+        tuple(want.iter().map(|w| crate::py::repr(w)).collect())
+    )))
 }
 
 /// The entries of `dir` by name, as the files they are: (name, path, size). A name that is not text, or an entry that is not a file where its bytes are read, is a failure.
@@ -194,6 +228,57 @@ mod tests {
             let want = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pack").join(name)).unwrap();
             assert_eq!(std::fs::read_to_string(out.join(name)).unwrap(), want, "{name}");
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Each case is a `glyd.json` and what the action's Python line (`python -c`, through v0.37.0) did with it for this model, revision and level, recorded from it once
+    /// (Python 3.15.2): its message, or nothing where it passed. A file it fails on with a traceback (no source, no file, not JSON) fails here, with this task's own words.
+    #[test]
+    fn the_prebuilt_directory_is_checked_as_the_python_line_checked_it() {
+        let d = tmp("check");
+        let f = d.join("glyd.json");
+        let run = |json: &str, model: &str, revision: &str, level: &str| {
+            std::fs::write(&f, json).unwrap();
+            check(&f, model, revision, level).map_err(|e| (e.code, e.msg))
+        };
+        let (ok, src) = ("org/m", r#""source":{"repo":"org/m","revision":"abc"}"#);
+        assert_eq!(run(&format!(r#"{{{src},"level":"kestrel"}}"#), ok, "abc", "kestrel"), Ok(()));
+        assert_eq!(run(&format!("{{{src}}}"), ok, "abc", "penguin"), Ok(()));
+        let cases = [
+            (format!("{{{src}}}"), (ok, "abc", "kestrel"), "('org/m', 'abc', 'penguin'), where this publish is ('org/m', 'abc', 'kestrel')"),
+            (
+                r#"{"source":{"repo":"org/other","revision":"abc"},"level":"kestrel"}"#.into(),
+                (ok, "abc", "kestrel"),
+                "('org/other', 'abc', 'kestrel'), where this publish is ('org/m', 'abc', 'kestrel')",
+            ),
+            (
+                r#"{"source":{"repo":"org/m","revision":"abd"},"level":"kestrel"}"#.into(),
+                (ok, "abc", "kestrel"),
+                "('org/m', 'abd', 'kestrel'), where this publish is ('org/m', 'abc', 'kestrel')",
+            ),
+            (format!(r#"{{{src},"level":null}}"#), (ok, "abc", "kestrel"), "('org/m', 'abc', None), where this publish is ('org/m', 'abc', 'kestrel')"),
+            (
+                r#"{"source":{"repo":1,"revision":"abc"},"level":"kestrel"}"#.into(),
+                (ok, "abc", "kestrel"),
+                "(1, 'abc', 'kestrel'), where this publish is ('org/m', 'abc', 'kestrel')",
+            ),
+            (
+                r#"{"source":{"repo":"org/m'x","revision":"abc"},"level":"kestrel"}"#.into(),
+                ("org/m'x", "abd", "kestrel"),
+                "(\"org/m'x\", 'abc', 'kestrel'), where this publish is (\"org/m'x\", 'abd', 'kestrel')",
+            ),
+        ];
+        for (json, (m, r, l), say) in cases {
+            assert_eq!(run(&json, m, r, l), Err((1, format!("the prebuilt directory is {say}"))), "{json}");
+        }
+        for json in [r#"{"level":"kestrel"}"#, r#"{"source":{"repo":"org/m"}}"#, "x", ""] {
+            assert_eq!(run(json, ok, "abc", "kestrel").unwrap_err().0, 1, "{json:?}");
+        }
+        assert_eq!(check(&d.join("none"), ok, "abc", "kestrel").unwrap_err().code, 1);
+        let mut s = String::new();
+        assert_eq!(check_main(&["a".into(), "b".into()], &mut s).unwrap_err().code, 2);
+        std::fs::write(&f, format!("{{{src}}}")).unwrap();
+        assert!(check_main(&[f.display().to_string(), ok.into(), "abc".into(), "penguin".into()], &mut s).is_ok());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

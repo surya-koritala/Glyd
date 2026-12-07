@@ -79,7 +79,7 @@ runs:
         if [ -n "$PREBUILT" ]; then
           # (a pod's pack: its files, and its glyd.json for this model, revision and level, or it would be published as another's)
           gh release download "$PREBUILT" --repo "$GITHUB_REPOSITORY" --dir packed
-          python -c 'import json, os, sys; m = json.load(open("packed/glyd.json")); got = (m["source"]["repo"], m["source"]["revision"], m.get("level", "penguin")); want = (os.environ["MODEL"], os.environ["REVISION"], os.environ["LAYOUT"]); sys.exit(0 if got == want else f"the prebuilt directory is {got}, where this publish is {want}")'
+          cargo run --quiet --package xtask -- pack-check packed/glyd.json "$MODEL" "$REVISION" "$LAYOUT"
         else
           hf download "$MODEL" --revision "$REVISION" --include "*.safetensors" --include "*.json" --include "*.txt" --include "*.model" --include "*.jinja" > /dev/null
           C=${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}
