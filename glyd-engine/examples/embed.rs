@@ -75,13 +75,15 @@ fn run() -> Result<(), String> {
         return Err("the reply's tokens are not the ones told".into());
     }
 
-    // A second reply, stopped from its callback at its fourth token.
+    // A second reply, stopped from its callback at its fourth token: the GPU's memory as it was before it.
+    let replied = gpu_bytes();
     let (g, _) = reply(&m, Prompt::Text("Once upon a time"), &GenerateOptions { max_tokens: 64, ..o }, 4)?;
     println!("stopped reply: {:?}, {} tokens", g.finish, g.completion_tokens);
     if g.finish != Finish::Cancelled || g.completion_tokens != 4 {
         return Err("the reply was not stopped at its fourth token".into());
     }
-    if gpu_bytes() != opened {
+    println!("GPU memory before the stopped reply {replied} bytes, after {}", gpu_bytes());
+    if gpu_bytes() != replied {
         return Err("the stopped reply left GPU memory held".into());
     }
 

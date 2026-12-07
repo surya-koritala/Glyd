@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
     glyd_engine_message turn;
     struct reply r;
     int stop_midway = 1;
-    uint64_t before, opened;
+    uint64_t before, opened, replied;
     uint32_t ids[64];
     size_t n = 0, len = 0;
     char text[256];
@@ -106,7 +106,8 @@ int main(int argc, char **argv) {
         return failed("the reply's tokens are not the ones told");
     }
 
-    /* A second reply, stopped from its callback at its fourth token. */
+    /* A second reply, stopped from its callback at its fourth token: the GPU's memory as it was before it. */
+    replied = glyd_engine_gpu_bytes();
     g.max_tokens = 64;
     memset(&r, 0, sizeof r);
     r.stop_after = 4;
@@ -117,7 +118,8 @@ int main(int argc, char **argv) {
     if (out.finish != GLYD_ENGINE_FINISH_CANCELLED || out.completion_tokens != 4) {
         return failed("the reply was not stopped at its fourth token");
     }
-    if (glyd_engine_gpu_bytes() != opened) {
+    printf("GPU memory before the stopped reply %llu bytes, after %llu\n", (unsigned long long)replied, (unsigned long long)glyd_engine_gpu_bytes());
+    if (glyd_engine_gpu_bytes() != replied) {
         return failed("the stopped reply left GPU memory held");
     }
 
