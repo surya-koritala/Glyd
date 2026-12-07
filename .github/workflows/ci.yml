@@ -246,6 +246,20 @@ jobs:
         run: |
           exe=""; [ "$RUNNER_OS" = Windows ] && exe=.exe
           target/ci/glyd-engine$exe --version
+      # The CPU backend where there is no GPU (src/runtime/cpu.rs): three cases' random models through its step, each row to the bit of the layer kinds'
+      # reference's fixture (the plain dense kind's within transformers' bound), then a servable random model answering `run --prompt` as a user runs it
+      # on a Mac (no --device: no GPU is found). Seconds.
+      - name: The CPU backend runs a model (no GPU)
+        if: matrix.part == 'engine' && runner.os == 'macOS'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -e
+          target/ci/glyd-engine logitscheck dense lfm3 qwen35 --cpu-backend
+          target/ci/glyd-engine logitsmodel qwen35 "$RUNNER_TEMP/tiny" --servable
+          target/ci/glyd-engine run "$RUNNER_TEMP/tiny" --prompt "Say hi" --max-tokens 8 2> "$RUNNER_TEMP/run.err" || { cat "$RUNNER_TEMP/run.err"; exit 1; }
+          cat "$RUNNER_TEMP/run.err"
+          grep -q "on the CPU" "$RUNNER_TEMP/run.err" || { echo "run did not say it runs on the CPU backend"; exit 1; }
 
   # The Rust workspace on its minimum Rust (rust-version in every manifest): what compiles on 1.89 and no newer.
   # The engine's release build (--no-default-features) on Windows, aarch64 Linux and macOS: on main, nightly and by hand. A pull request does not run it (its development build

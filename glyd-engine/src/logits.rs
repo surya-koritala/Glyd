@@ -8,7 +8,8 @@
 //!   kl:   the KL divergence of the reference's softmax from the engine's, over the reference's 64 largest tokens and the tail as one bin, at most `max` and `mean` on average, and the engine's
 //!         best token the reference's at every position where the reference's lead over its second is past 0.1 (a lead within the roundings is a coin's toss), `top1` of them at least.
 //!
-//! `logitscheck [CASE...] [--fixtures DIR] [--cpu-ref]` runs the engine (or, with --cpu-ref, the CPU reference, to see the fixture is still what the reference makes), `logitsrecord CASE --from cpu|engine`
+//! `logitscheck [CASE...] [--fixtures DIR] [--cpu-ref | --cpu-backend]` runs the engine (or, with --cpu-ref, the CPU reference, to see the fixture is still what the reference makes;
+//! with --cpu-backend, the CPU backend of src/runtime/cpu.rs through its scheduler's step, to the bit of the layer kinds' reference's fixtures), `logitsrecord CASE --from cpu|engine`
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
 mod exact;
@@ -908,24 +909,95 @@ fn ref_model_with(d: &Path, edit: fn(&mut crate::runtime::describe::Described)) 
     Ok(m)
 }
 
-/// Engram's compressed vocabulary (the directory's map, else its tokenizer's: src/tok.rs `engram_map`) into the reference's Engram blocks (role `ngram_map`),
-/// where the model in `dir` has them.
-pub(crate) fn put_token_map(m: &mut crate::runtime::reference::model::RefModel, dir: &Path) -> Result<()> {
-    use crate::runtime::kinds::{Body, NgramForm};
-    let Some(g) = m.layers.iter().find_map(|l| match l.block.body {
-        Body::Ngram(g) if g.form == NgramForm::Engram => Some(g),
-        _ => None,
-    }) else {
-        return Ok(());
-    };
-    let vocab = crate::runtime::config::ModelConfig::load(dir)?.num("vocab_size").ok_or_else(|| Error(format!("{}: no vocab_size", dir.display())))?;
-    if let Some(map) = crate::tok::engram_map(dir, vocab, g.vocab, g.eos)? {
-        let map: Vec<f32> = map.into_iter().map(|x| x as f32).collect();
-        for l in m.layers.iter_mut().filter(|l| matches!(l.block.body, Body::Ngram(g) if g.form == NgramForm::Engram)) {
-            l.p.put("ngram_map", &[map.len()], map.clone());
-        }
+/// Engram's compressed vocabulary into the reference's Engram blocks (the CPU backend's loader's, which a release build has too).
+pub(crate) use crate::runtime::cpu::put_token_map;
+
+/// The words of a fixture the layer kinds' reference recorded (its provenance's source, as `logitsrecord --from cpu` writes it): the CPU reference and the
+/// CPU backend make its rows to the bit.
+pub const KINDS_REF: &str = "the model's description (src/runtime/describe.rs) on the CPU reference of the layer kinds (src/runtime/reference)";
+
+/// The CPU backend (src/runtime/cpu.rs) driven through its scheduler's step as `serve` drives it (`logitscheck --cpu-backend`): a prompt told and run in
+/// chunks of `chunk` tokens, each decode token a row of a step, a reset its slot given back (the model loaded once). Its context: 1,024 tokens.
+pub struct CpuBackend {
+    dir: PathBuf,
+    chunk: usize,
+    m: Option<crate::runtime::cpu::CpuModel>,
+    last: Vec<f32>,
+}
+
+impl CpuBackend {
+    pub fn new(dir: &Path, chunk: usize) -> CpuBackend {
+        CpuBackend { dir: dir.to_path_buf(), chunk, m: None, last: Vec::new() }
     }
-    Ok(())
+
+    fn model(&mut self) -> Result<&mut crate::runtime::cpu::CpuModel> {
+        if self.m.is_none() {
+            let c = crate::runtime::config::ModelConfig::load(&self.dir)?;
+            let mut m = crate::runtime::cpu::CpuModel::load(&self.dir, &c, 1024)?;
+            m.set_chunk(self.chunk);
+            self.m = Some(m);
+        }
+        self.m.as_mut().ok_or_else(|| Error("no model".into()))
+    }
+}
+
+impl Run for CpuBackend {
+    fn describe(&self) -> String {
+        "the CPU backend (src/runtime/cpu.rs) through its scheduler's step".into()
+    }
+    fn reset(&mut self) -> Result<()> {
+        use crate::sched::ModelStep;
+        self.model()?.release(&[0])
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
+        use crate::sched::ModelStep;
+        let m = self.model()?;
+        let (start, chunk) = (m.held_tokens(), m.chunk());
+        m.prompt_len(0, start + tokens.len())?;
+        for (i, part) in tokens.chunks(chunk).enumerate() {
+            let at = start + i * chunk;
+            m.prefill(&[0], at, part, at + part.len() == start + tokens.len())?;
+        }
+        self.last = m.logits(0)?;
+        Ok(())
+    }
+    fn step(&mut self, t: u32) -> Result<()> {
+        use crate::sched::ModelStep;
+        let m = self.model()?;
+        let pos = m.held_tokens();
+        m.decode(&[crate::sched::Row::new(t, pos, &[0])])?;
+        self.last = m.logits(0)?;
+        Ok(())
+    }
+    fn logits(&mut self) -> Result<Vec<f32>> {
+        Ok(self.last.clone())
+    }
+}
+
+/// The CPU backend's rows of a case's random model in `dir` against one of its fixtures (`fx`, at penguin): a fixture the layer kinds' reference recorded
+/// every row to the bit (`KINDS_REF`: the backend is that reference), any other within its own bound. Whether it holds, and its line.
+pub fn cpu_backend_held(id: &str, dir: &Path, fx: &Fixture, chunk: usize) -> Result<(bool, String)> {
+    let Some(lb) = fx.bounds.iter().find(|b| fx.gpu.is_none() && b.level == "penguin") else {
+        return Ok((true, format!("SKIP {id:12} no reference fixture at penguin")));
+    };
+    let t0 = std::time::Instant::now();
+    let mut run = CpuBackend::new(dir, chunk);
+    let got = drive(&mut run, &fx.prompt, &fx.decode, &fx.long)?;
+    let own = fx.provenance.get("source").is_some_and(|s| s.starts_with(KINDS_REF));
+    let v = compare(fx, if own { &Bound::Bits } else { &lb.bound }, &got);
+    Ok((
+        v.ok,
+        format!(
+            "{} {id:12} {} rows: bits-equal {}, KL mean {:.2e} max {:.2e} [{}] ({:.1} s)",
+            if v.ok { "PASS" } else { "FAIL" },
+            v.rows,
+            v.identical,
+            v.mean_kl,
+            v.max_kl,
+            if own { "the layer kinds' reference's own rows: every one to the bit".to_string() } else { bound_words(&lb.bound) },
+            t0.elapsed().as_secs_f64()
+        ),
+    ))
 }
 
 /// `ref_model` a token at a time: the reference of every case with no hand-written one.
@@ -4954,7 +5026,8 @@ fn fixtures_dir(a: &crate::args::Args) -> PathBuf {
     a.flag("fixtures").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits"))
 }
 
-/// `logitscheck [CASE...] [--fixtures DIR] [--scratch DIR] [--cpu-ref] [--level L]`: each case's engine (or CPU reference) against its fixture at each level the fixture bounds. Exit 1 where one is not within,
+/// `logitscheck [CASE...] [--fixtures DIR] [--scratch DIR] [--cpu-ref | --cpu-backend] [--level L]`: each case's engine (or CPU reference, or the CPU backend through its
+/// step: `cpu_backend_held`) against its fixture at each level the fixture bounds. Exit 1 where one is not within,
 /// and where a case had no fixture this GPU can be held to (every one of them another kernel set's bits, `pin_key`): a case with nothing compared is not one within its bounds.
 /// A line says what held it (`Held`): PASS a reference's bound kept, PIN the engine's own recorded bits unchanged. The last lines count them apart ("N held to a
 /// reference, M pinned, K not held") and name the cases pinned only (no reference of another implementation: GLM-5.3's case today) and not held.
@@ -4975,6 +5048,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         return Ok(());
     }
     let (cpu, only_level) = (a.has("cpu-ref"), a.flag("level"));
+    let backend = a.has("cpu-backend");
     let scratch = Scratch::new(a)?;
     let (mut failed, mut ran) = (Vec::new(), 0usize);
     let mut tally = Tally::default();
@@ -4986,8 +5060,18 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         let (refs_before, pins_before) = (tally.refs, tally.pins);
         for path in fixture_files(&fixtures, c.id)? {
             let fx = Fixture::read(&path)?;
-            if cpu && fx.gpu.is_some() {
+            if (cpu || backend) && fx.gpu.is_some() {
                 continue; // (an engine's own bits: not what a CPU reference makes)
+            }
+            // (--cpu-backend: the CPU backend through its step, a long prompt in chunks of 64, against the reference's fixture: its own rows to the bit)
+            if backend {
+                let (ok, line) = cpu_backend_held(c.id, &dir, &fx, 64)?;
+                (ran, tally.refs) = (ran + 1, tally.refs + 1);
+                println!("{line}");
+                if !ok {
+                    failed.push(format!("{} on the CPU backend", c.id));
+                }
+                continue;
             }
             if let (Some(want), Some(have)) = (&fx.gpu, &gpu) {
                 if want != have && !cpu {
@@ -8356,7 +8440,6 @@ mod tests {
     #[test]
     #[ignore]
     fn every_reference_holds_its_fixture() {
-        const KINDS_REF: &str = "the model's description (src/runtime/describe.rs) on the CPU reference of the layer kinds (src/runtime/reference)";
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
         let held: Vec<Case> = cases().into_iter().filter(|c| c.cpu.is_some()).collect();
         assert!(!held.is_empty(), "no case with a CPU reference");
@@ -8424,6 +8507,58 @@ mod tests {
             bad.is_empty(),
             "fixtures the CPU reference no longer makes (record them again: logitsrecord CASE --from cpu, the commit says which rows moved and why): {bad:#?}"
         );
+    }
+
+    /// The CPU backend's rows of `ids`' random models through its step against their reference fixtures (`cpu_backend_held`): a case at a time, its model
+    /// made in a directory of its own and removed after.
+    fn cpu_backend_lines(ids: &[&str], chunk: usize) -> Vec<(bool, String)> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
+        let one = |c: &Case| -> Vec<(bool, String)> {
+            let Weights::Random(make) = &c.weights else { return vec![(true, format!("SKIP {:12} a Hub model (no download in a test)", c.id))] };
+            let dir = std::env::temp_dir().join(format!("glyd-cpubackend-{}-{}", c.id, std::process::id()));
+            let out = (|| -> Result<Vec<(bool, String)>> {
+                make(&dir)?;
+                let fx = Fixture::read(&fixtures.join(fixture_name(c.id, None, "penguin")))?;
+                Ok(vec![cpu_backend_held(c.id, &dir, &fx, chunk)?])
+            })();
+            let _ = std::fs::remove_dir_all(&dir);
+            out.unwrap_or_else(|e| vec![(false, format!("FAIL {:12} {}", c.id, e.msg))])
+        };
+        // (a few cases at once, as `every_reference_holds_its_fixture` runs them)
+        let all: Vec<Case> = cases().into_iter().filter(|c| ids.is_empty() || ids.contains(&c.id)).collect();
+        all.chunks(16)
+            .flat_map(|part| {
+                std::thread::scope(|s| {
+                    let jobs: Vec<_> = part.iter().map(|c| s.spawn(move || one(c))).collect();
+                    jobs.into_iter().flat_map(|j| j.join().expect("a case's thread")).collect::<Vec<_>>()
+                })
+            })
+            .collect()
+    }
+
+    /// The CPU backend (src/runtime/cpu.rs) is the layer kinds' reference, through the step the scheduler drives: on five cases' random models (the plain
+    /// dense kind, LFM's short convolutions, the Qwen3.5 layout's Gated DeltaNet, Gemma 4's windows and soft-capped head, Mellum's experts), the prompt in
+    /// one pass, each decode token a row, and after the slot is given back a prompt of 150 in chunks of 64 give every row of a fixture the reference recorded
+    /// to the bit, and the dense kind's transformers rows within their bound. `every_case_holds_its_fixture_on_the_cpu_backend` runs every case.
+    #[test]
+    fn the_cpu_backend_is_the_reference_to_the_bit() {
+        let lines = cpu_backend_lines(&["dense", "lfm3", "qwen35", "gemma4", "mellum"], 64);
+        assert_eq!(lines.len(), 5, "{lines:#?}");
+        let bad: Vec<&String> = lines.iter().filter(|(ok, _)| !ok).map(|(_, l)| l).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+        // (the reference's own fixtures to the bit: 1 + 12 + 1 rows each)
+        assert_eq!(lines.iter().filter(|(_, l)| l.contains("bits-equal 14") && l.contains("every one to the bit")).count(), 4, "{lines:#?}");
+    }
+
+    /// Every case with a random model on the CPU backend through its step, against its reference fixture: the layer kinds' reference's own rows to the bit, a
+    /// hand-written reference's or transformers' within the fixture's bound. Seconds a case in a release build (`logitscheck --cpu-backend` prints the same).
+    #[test]
+    #[ignore]
+    fn every_case_holds_its_fixture_on_the_cpu_backend() {
+        let lines = cpu_backend_lines(&[], 64);
+        lines.iter().for_each(|(_, l)| println!("{l}"));
+        let bad: Vec<&String> = lines.iter().filter(|(ok, _)| !ok).map(|(_, l)| l).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     /// The draw's floor (`draw_floor`): rows the same bits measure nothing; rows apart within a tenth of the bound hold, past it they fail; a sequence's rows after

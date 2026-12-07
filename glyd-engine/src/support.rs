@@ -791,15 +791,10 @@ pub fn check_in(c: &ModelConfig, model: &str, name: &str, level: &str) -> Result
 }
 
 /// The refusal `run` gives on `m`'s GPU with the most free memory (the one a run uses), or None where it runs there:
-/// the same conditions as `machine::gpu_refusal`, and the vendors and the CPU-only machine
-/// this build has no backend for.
+/// the same conditions as `machine::gpu_refusal`, and the vendors this build has no backend for. A machine with no GPU is
+/// none: the CPU backend runs there (src/runtime/cpu.rs), and its plan says whether the model fits the computer's memory.
 pub fn machine(m: &Machine) -> Option<Refusal> {
-    let Some(d) = m.devices.iter().max_by_key(|d| (d.free, std::cmp::Reverse(d.name.len()))) else {
-        return Some(Refusal::unsupported(
-            "no GPU was found: the engine's CPU backend is not built yet",
-            "See ROADMAP V4; on this computer glyd compresses files: glyd --help",
-        ));
-    };
+    let d = m.devices.iter().max_by_key(|d| (d.free, std::cmp::Reverse(d.name.len())))?;
     match d.vendor {
         Vendor::Amd => {
             return Some(Refusal::unsupported(
