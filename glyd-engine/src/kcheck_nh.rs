@@ -1062,7 +1062,7 @@ mod tests {
         let total = crate::moe_hb::experts_bytes(&m, &layers).unwrap();
         let at = |bits| crate::moe_hb::HbPlace::new(bits, c.moe_alike().unwrap().inter, c.moe.latent).unwrap().bytes();
         assert_eq!(total, 3 * (6 * at(3) + 10 * at(2)));
-        let mut plan = CachePlan { layers: 3, experts: 16, slots: 4, expert_bytes: total / 48, in_place: true, ram: total, own: None };
+        let mut plan = CachePlan { layers: 3, experts: 16, slots: 4, expert_bytes: total / 48, in_place: true, ram: total, own: None, copied: false };
         let args = |extra: &[&str]| crate::args::Args::from(["generate".to_string(), "x".to_string()].into_iter().chain(extra.iter().map(|s| s.to_string())));
         host_budget(&args(&["--host-memory", "0.0003"]), &mut plan).unwrap();
         assert_eq!(plan.ram, (0.0003 * (1u64 << 30) as f64) as u64);

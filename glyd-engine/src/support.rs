@@ -242,8 +242,9 @@ pub struct Lossy {
     /// Its config read as its family's reader reads it before a plan is made: the reader's words where the engine does not run the model (Ok where the
     /// description and its lowering are the whole reading: `described`).
     pub reads: fn(&ModelConfig, Option<&str>) -> crate::ffi::Result<()>,
-    /// Whether its loader holds a model's experts lossless at penguin, every one on the GPU (the dense engine's, src/dynamic/dense.rs): the planner then sizes
-    /// them at that level and plans none in the computer's memory there. Elsewhere experts are held at the block levels on this route.
+    /// Whether its loader holds a model's experts lossless at penguin (the dense engine's, src/dynamic/dense.rs): every one on the GPU, or where the GPU does
+    /// not hold them all, in the expert cache, each stack's tiered pack cut per expert, every one in the computer's memory and copied to a place as it is read
+    /// (src/dynamic/experts.rs `held`); the planner then sizes them at that level. Elsewhere experts are held at the block levels on this route.
     pub lossless_experts: bool,
 }
 
@@ -595,7 +596,8 @@ pub static TABLE: [Support; 17] = [
         default_ctx: None,
         max_ctx: None,
         split_levels: NONE,
-        experts_in_ram_levels: NONE,
+        // (the dense loader's expert cache, where its GPU does not hold every expert: lossless at penguin, at the level's layout below it)
+        experts_in_ram_levels: PENGUIN_LOSSY,
         drafts: false,
         // (the dense loader's, which keeps a dense model's last layers' matrices in the computer's memory: src/dynamic/dense.rs `load_cached`)
         route: Route { dense_in_ram: true, ..ONE_GPU },
