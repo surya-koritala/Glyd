@@ -2168,7 +2168,7 @@ pub fn ref_head(dir: &Path, rows: &[HeadRow], edit: fn(&mut crate::runtime::desc
     use crate::runtime::kinds::{Body, Ffn, Mixer, MtpInput};
     use crate::runtime::reference::{mla::LatentCache, model::described_source, mtp::RefMtp, SeqState};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-    let mut desc = crate::runtime::describe::describe(&cfg)?;
+    let mut desc = described_from(&cfg, dir)?;
     edit(&mut desc);
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
     let src = described_source(&ck, &desc);
@@ -2221,7 +2221,7 @@ pub fn ref_head(dir: &Path, rows: &[HeadRow], edit: fn(&mut crate::runtime::desc
 pub fn ref_dspark(dir: &Path) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::reference::mtp::RefDSpark)> {
     use crate::runtime::reference::{model::described_source, mtp::RefDSpark};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-    let desc = crate::runtime::describe::describe(&cfg)?;
+    let desc = described_from(&cfg, dir)?;
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
     let src = described_source(&ck, &desc);
     let t = |n: &str| src(n).map(|x| x.1).ok_or_else(|| Error(format!("the checkpoint has no tensor {n}")));
@@ -5467,7 +5467,7 @@ fn carry_lines(dir: &Path, fx: &Fixture, own: &RefRun, d: &Apart) -> Result<()> 
 fn cpu_layers(dir: &Path, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
     use crate::runtime::reference::model::{described_source, RefModel};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-    let desc = crate::runtime::describe::describe(&cfg)?;
+    let desc = described_from(&cfg, dir)?;
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
     let mut m = RefModel::load(&desc, &described_source(&ck, &desc))?;
     m.record = Some(Vec::new());
@@ -6159,7 +6159,7 @@ mod tests {
     /// where the reference computes with the unrounded product of an FP8 code and its fp32 scale. A code times a power of two is a bf16 already.
     fn ref_model_held(d: &Path, edit: fn(&mut crate::runtime::describe::Described)) -> Result<crate::runtime::reference::model::RefModel> {
         let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(d.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-        let mut desc = crate::runtime::describe::describe(&cfg)?;
+        let mut desc = described_from(&cfg, d)?;
         edit(&mut desc);
         let ck = io(glyd_gpu::safetensors::Checkpoint::open(d))?;
         let st = desc.stored();
