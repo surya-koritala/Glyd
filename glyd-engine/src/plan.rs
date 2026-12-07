@@ -402,7 +402,7 @@ impl Machine {
         let vendor = if cfg!(glyd_hip) { Vendor::Amd } else { Vendor::Nvidia };
         let root = crate::store::cache_root();
         let mut ram_bandwidth = None;
-        let devices = crate::dev::Dev::probe_all()
+        let devices: Vec<Device> = crate::dev::Dev::probe_all()
             .map(|gs| {
                 gs.into_iter()
                     .map(|g| {

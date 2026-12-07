@@ -267,7 +267,7 @@ impl Facts {
     /// This computer as the planner sees it (what `Machine::probe` makes of the same facts).
     pub fn machine(&self) -> Machine {
         let vendor = if self.hip { plan::Vendor::Amd } else { plan::Vendor::Nvidia };
-        let devices = self
+        let devices: Vec<plan::Device> = self
             .gpus
             .as_ref()
             .map(|all| all.iter().map(|g| plan::Device::listed(g.name.clone(), vendor, g.cc, g.total, g.free, g.driver)).collect())
