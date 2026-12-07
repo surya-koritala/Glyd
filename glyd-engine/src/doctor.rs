@@ -267,11 +267,13 @@ impl Facts {
     /// This computer as the planner sees it (what `Machine::probe` makes of the same facts).
     pub fn machine(&self) -> Machine {
         let vendor = if self.hip { plan::Vendor::Amd } else { plan::Vendor::Nvidia };
-        let devices = self
+        let devices: Vec<plan::Device> = self
             .gpus
             .as_ref()
             .map(|all| all.iter().map(|g| plan::Device::listed(g.name.clone(), vendor, g.cc, g.total, g.free, g.driver)).collect())
             .unwrap_or_default();
+        // (the doctor's facts hold no pair's peer access: its GPUs' class's word, as a described machine's)
+        let peer = plan::peer_by_class(&devices);
         Machine {
             name: "this computer".into(),
             devices,
@@ -280,6 +282,7 @@ impl Facts {
             ram_bandwidth: 50.0,
             cores: self.threads.unwrap_or(4),
             arch: self.arch.clone(),
+            peer,
         }
     }
 }

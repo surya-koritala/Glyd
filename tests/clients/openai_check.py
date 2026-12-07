@@ -103,7 +103,7 @@ def main():
 
     @check
     def response_format_json_schema():
-        r = c.chat.completions.create(model=model, messages=[{"role": "user", "content": "Weather in Paris is 18 degrees. Give it as JSON."}], max_tokens=200, temperature=0,
+        r = c.chat.completions.create(model=model, messages=[{"role": "user", "content": "Weather in Paris is 18 degrees. Give it as JSON."}], max_tokens=200, temperature=0, extra_body=NOTHINK,
                                       response_format={"type": "json_schema", "json_schema": {"name": "weather", "schema": SCHEMA, "strict": True}})
         d = json.loads(r.choices[0].message.content)
         assert set(d) == {"city", "temp_c"} and isinstance(d["temp_c"], int), d
@@ -159,7 +159,7 @@ def main():
 
     @check
     def responses_json_schema():
-        r = c.responses.create(model=model, input="Weather in Paris is 18 degrees. Give it as JSON.", max_output_tokens=200, temperature=0,
+        r = c.responses.create(model=model, input="Weather in Paris is 18 degrees. Give it as JSON.", max_output_tokens=200, temperature=0, reasoning={"effort": "minimal"},
                                text={"format": {"type": "json_schema", "name": "weather", "schema": SCHEMA, "strict": True}})
         d = json.loads(r.output_text)
         assert set(d) == {"city", "temp_c"} and isinstance(d["temp_c"], int), d

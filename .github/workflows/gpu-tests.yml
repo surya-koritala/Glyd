@@ -15,11 +15,11 @@ on:
         default: "89"
       model:
         type: string
-        default: google/gemma-4-12B-it:wren
+        default: ibm-granite/granite-4.2-3b:wren
       client_model:
         description: the model served for the client checks (a lossy level of a model released in the last six months)
         type: string
-        default: google/gemma-4-12B-it:kestrel
+        default: ibm-granite/granite-4.2-3b:kestrel
 
 permissions:
   contents: read
