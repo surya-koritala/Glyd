@@ -1581,6 +1581,7 @@ mod tests {
         ("headers/Cosmos3-Nano.json", "refused: no attention of q, k, v and o products (q_proj) (layers 0-35)", "the attention under diffusers' names (to_q, to_k, to_v, to_out), which no attention of the class has"),
         ("headers/DeepSeek-V4-Flash-0731.json", "refused: config keys expert_dtype, hc_eps", "compressed attention and residual streams, kinds the class does not take"),
         ("headers/DeepSeek-V4-Flash-DSpark.json", "refused: config keys expert_dtype, hc_eps", "compressed attention and residual streams, kinds the class does not take"),
+        ("headers/DeepSeek-V4-Pro-DSpark.json", "refused: config keys expert_dtype, hc_eps", "compressed attention and residual streams, kinds the class does not take"),
         ("headers/DeepSeek-V4.1-Flash-1017.json", "refused: config keys dspark_num_experts_per_tok, qk_rope_head_dim", "compressed attention and residual streams, kinds the class does not take"),
         ("headers/Domyn-Edge-Base.json", "refused: config keys position_layers, window_sizes", "a head width, a rotary and a window a layer under the family's own keys"),
         ("headers/ERNIE-5.5-Flash-Preview-BF16.json", "refused: config keys activation_situ_beta, activation_situ_linear_beta", "compressed attention and residual streams, kinds the class does not take"),
