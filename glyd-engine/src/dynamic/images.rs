@@ -6,7 +6,9 @@
 //! mean-pooled indexer's queries and pools: `Dyn::rope3`): [rows, 6] i32, a row's (t, h, w) and its pool's first token's (the pool's key turns by it), each
 //! rotary angle taking its row of the plain table from the position its section turns by (`kinds::Rope::mrope_axis`): the release's engine's own rows
 //! (`vision::rope_rows`, which it wrote into per-sequence tables), bit for bit. A tower of stages (`kinds::TowerDesc`, src/tower.rs) whose rows take their
-//! places in the sequence (`kinds::ImagePositions::Sequence`, LFM3-VL's) is staged the same way and turns no row otherwise than the text's own.
+//! places in the sequence (`kinds::ImagePositions::Sequence`, LFM3-VL's) is staged the same way and turns no row otherwise than the text's own; one whose
+//! rows take canvas positions (`kinds::ImagePositions::Canvas`, MiniCPM-V 4.7's) turns its rows by them (`vision::canvas_positions`), each image's rows
+//! written over the runs of its crops' tokens in order, the marks between them the text's.
 
 use super::{Dyn, ModelDesc, Op, Part, Slot};
 use crate::dev::{copy_h2d_async, Buf};
@@ -59,7 +61,22 @@ pub(super) struct Deep {
 struct SeqImages {
     pos: Vec<[u32; 3]>,
     next: u32,
-    images: Vec<(usize, Arc<Image>, Option<Vec<u16>>)>,
+    images: Vec<Seen>,
+}
+
+/// An image of a sequence: the runs of the prompt its rows are written over (each its first row and its length; one run, or one a crop of an image of
+/// slices: its rows in order are the runs' in order), the image, and its rows once the tower has run (bf16 [tokens, out]).
+struct Seen {
+    runs: Vec<(usize, usize)>,
+    img: Arc<Image>,
+    rows: Option<Vec<u16>>,
+}
+
+impl Seen {
+    /// The row after its last run's last.
+    fn end(&self) -> usize {
+        self.runs.last().map_or(0, |&(at, len)| at + len)
+    }
 }
 
 /// A model's vision tower on the GPU: the Qwen-VL vision transformer (`kinds::VisionDesc`), or a tower of stages (`kinds::TowerDesc`).
@@ -82,6 +99,24 @@ impl AnyTower {
 /// set before a model is loaded.
 pub static MAX_PIXELS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
+/// The M-RoPE map of the text's rotary for the kernels (two bits an angle: the position its section turns by), for a model whose images' tokens
+/// take three positions: every attention's rotary the same M-RoPE of at most `MOST_ANGLES` angles, the executor's tables of as many; else refused
+/// in words.
+fn mrope_axes(k: &crate::runtime::describe::Described, d: &ModelDesc, label: &str) -> Result<u64> {
+    let ropes: Vec<&crate::runtime::kinds::Rope> = k
+        .desc
+        .blocks
+        .iter()
+        .filter_map(|b| if let crate::runtime::kinds::Body::Mixer(crate::runtime::kinds::Mixer::Attention(a)) = &b.body { a.rope.as_ref() } else { None })
+        .collect();
+    let rope = ropes.first().copied().ok_or_else(|| Error(format!("{label}: a vision tower and no attention whose rotary turns its tokens")))?;
+    let pairs = rope.freqs;
+    if ropes.iter().any(|r| *r != rope) || rope.mrope.is_none() || pairs > MOST_ANGLES || d.ropes.iter().any(|r| r.pairs != pairs) {
+        return err(format!("{label}: a vision tower with rotaries of {ropes:?}: the executor's images take one M-RoPE of at most {MOST_ANGLES} angles"));
+    }
+    Ok((0..pairs).map(|i| (rope.mrope_axis(i) as u64) << (2 * i)).sum())
+}
+
 impl Images {
     /// The images of the model in `dir` (`m`: its config.json, parsed once) whose executor's description is `d` (its rotary tables and operations), for passes of up
     /// to `rows` rows, its tower on `dev` where `tower` (the stage that stages the image rows): None where its description has no vision tower. A tower this engine
@@ -100,9 +135,13 @@ impl Images {
         }
         let (k, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
         let most = Some(MAX_PIXELS.get().copied().unwrap_or(1 << 20));
-        // (a tower of stages: its rows at their places in the sequence, no row turned otherwise than the text's)
+        // (a tower of stages: its rows at their places in the sequence, no row turned otherwise than the text's; or at canvas positions of the text's
+        // M-RoPE, MiniCPM-V 4.7's)
         if let (Some(t), Some(roles)) = (k.tower.as_ref(), k.vision.as_ref()) {
-            let crate::runtime::kinds::ImagePositions::Sequence = t.splice.positions;
+            let (mrope, axes) = match t.splice.positions {
+                crate::runtime::kinds::ImagePositions::Sequence => (false, 0),
+                crate::runtime::kinds::ImagePositions::Canvas => (true, mrope_axes(&k, d, &label)?),
+            };
             if t.projector.out() != d.hidden {
                 return err(format!("{label}: a vision tower whose rows are {} wide, where the text's are {}", t.projector.out(), d.hidden));
             }
@@ -126,15 +165,16 @@ impl Images {
             let tower =
                 if tower { Some(AnyTower::Stages(crate::tower::Stages::open(dir, t, roles, &k.shapes, dev).map_err(|e| e.context(&label))?)) } else { None };
             let reserve = if tower.is_some() { crate::tower::Stages::bytes(t, prep.max_pixels / (t.patches.patch * t.patches.patch)) } else { 0 };
+            let rows = if mrope { rows.max(1) } else { 1 };
             return Ok(Some(Images {
                 deep,
                 tower,
                 prep,
-                mrope: false,
-                axes: 0,
+                mrope,
+                axes,
                 block: 1,
-                rpos: Buf::zeroed(24)?,
-                rows: 1,
+                rpos: Buf::zeroed(rows * 24)?,
+                rows,
                 reserve,
                 seqs: HashMap::new(),
                 next: Vec::new(),
@@ -142,19 +182,7 @@ impl Images {
             }));
         }
         let (Some(v), Some(roles)) = (k.desc.vision.as_ref(), k.vision.as_ref()) else { return Ok(None) };
-        // (the text's rotary: every attention's the same M-RoPE, whose angles the kernels' map holds)
-        let ropes: Vec<&crate::runtime::kinds::Rope> = k
-            .desc
-            .blocks
-            .iter()
-            .filter_map(|b| if let crate::runtime::kinds::Body::Mixer(crate::runtime::kinds::Mixer::Attention(a)) = &b.body { a.rope.as_ref() } else { None })
-            .collect();
-        let rope = ropes.first().copied().ok_or_else(|| Error(format!("{label}: a vision tower and no attention whose rotary turns its tokens")))?;
-        let pairs = rope.freqs;
-        if ropes.iter().any(|r| *r != rope) || rope.mrope.is_none() || pairs > MOST_ANGLES || d.ropes.iter().any(|r| r.pairs != pairs) {
-            return err(format!("{label}: a vision tower with rotaries of {ropes:?}: the executor's images take one M-RoPE of at most {MOST_ANGLES} angles"));
-        }
-        let axes = (0..pairs).map(|i| (rope.mrope_axis(i) as u64) << (2 * i)).sum();
+        let axes = mrope_axes(&k, d, &label)?;
         let blocks: Vec<usize> = d.layers.iter().flatten().filter_map(|op| if let Op::IdxMean { block, .. } = op { Some(*block) } else { None }).collect();
         if blocks.windows(2).any(|w| w[0] != w[1]) {
             return err(format!("{label}: indexers of pools of {blocks:?} tokens"));
@@ -187,18 +215,29 @@ impl Images {
         }
         let t = self.prep.image_token;
         let grids: Vec<(usize, usize)> = images.iter().map(|i| i.grid()).collect();
-        let starts: Vec<usize> = (0..prompt.len()).filter(|&i| prompt[i] == t && (i == 0 || prompt[i - 1] != t)).collect();
-        let (pos, next) = if self.mrope {
-            crate::vision::positions(prompt, t, &grids)?
-        } else {
-            // (each image's place a run of its own, as long as its rows: the rows keep their places in the sequence)
-            let runs: Vec<usize> = starts.iter().map(|&at| prompt[at..].iter().take_while(|&&x| x == t).count()).collect();
-            if runs != images.iter().map(|i| i.tokens()).collect::<Vec<_>>() {
-                return err(format!("{} images of {grids:?} tokens a side and places of {runs:?} tokens for them in the prompt", images.len()));
+        // (each run of the image token: an image's place, or a crop's of an image of slices; each as long as its rows)
+        let found: Vec<(usize, usize)> = (0..prompt.len())
+            .filter(|&i| prompt[i] == t && (i == 0 || prompt[i - 1] != t))
+            .map(|at| (at, prompt[at..].iter().take_while(|&&x| x == t).count()))
+            .collect();
+        let wanted: Vec<usize> = images.iter().flat_map(|i| i.runs()).collect();
+        if found.iter().map(|r| r.1).collect::<Vec<_>>() != wanted {
+            return err(format!(
+                "{} images of {wanted:?} tokens and places of {:?} tokens for them in the prompt",
+                images.len(),
+                found.iter().map(|r| r.1).collect::<Vec<_>>()
+            ));
+        }
+        let (pos, next) = match (self.mrope, &self.prep.slices) {
+            (true, Some((s, _))) => {
+                let crops: Vec<(usize, usize)> = images.iter().flat_map(|i| i.slices.as_ref().map(|g| g.crops.clone()).unwrap_or_default()).collect();
+                crate::vision::canvas_positions(prompt, t, s, &crops)?
             }
-            (Vec::new(), 0)
+            (true, None) => crate::vision::positions(prompt, t, &grids)?,
+            (false, _) => (Vec::new(), 0),
         };
-        let images = starts.into_iter().zip(images).map(|(at, img)| (at, img.clone(), None)).collect();
+        let mut runs = found.into_iter();
+        let images = images.iter().map(|img| Seen { runs: runs.by_ref().take(img.runs().len()).collect(), img: img.clone(), rows: None }).collect();
         self.seqs.insert(slot, SeqImages { pos, next, images });
         Ok(())
     }
@@ -311,9 +350,9 @@ impl Dyn {
         let mut marks: Vec<i32> = Vec::new();
         for &(slot, row0, start, n) in spans {
             let Some(seq) = v.seqs.get_mut(&slot) else { continue };
-            for (at, img, rows) in seq.images.iter_mut() {
-                let (lo, hi) = (start.max(*at), (start + n).min(*at + img.tokens()));
-                if lo >= hi {
+            for seen in seq.images.iter_mut() {
+                let Seen { runs, img, rows } = seen;
+                if !runs.iter().any(|&(at, len)| start.max(at) < (start + n).min(at + len)) {
                     continue;
                 }
                 if rows.is_none() {
@@ -332,36 +371,46 @@ impl Dyn {
                     *rows = Some(r);
                 }
                 let r = rows.as_ref().expect("made above");
-                let (first, bytes) = (row0 + lo - start, (hi - lo) * hid * 2);
-                if let Some(dp) = v.deep.as_ref() {
-                    if first + (hi - lo) > dp.cap {
-                        return err(format!("a pass's rows to {}, where the images' rows hold {}", first + hi - lo, dp.cap));
+                // (each run of the image's place this pass reaches: its rows from the image's row `off`, the runs' rows in order)
+                let mut off = 0;
+                for &(at, len) in runs.iter() {
+                    let (lo, hi) = (start.max(at), (start + n).min(at + len));
+                    let from_row = off + lo.saturating_sub(at);
+                    off += len;
+                    if lo >= hi {
+                        continue;
                     }
-                    // SAFETY: X holds the pass's rows and the sets' room `cap` rows a set (checked above); the image's rows lo..hi of set k are its
-                    // rows lo - at..hi - at of that set; the pageable rows are copied before each call returns, ordered after the embedding's rows on
-                    // the stream and before the pass's work.
-                    unsafe {
-                        // (the image's tokens' embeddings are zero: every set is added to them)
-                        crate::dev::memset_async(x + (first * hid * 2) as u64, 0, bytes, s)?;
-                        for k in 0..sets {
-                            let from = r[(k * img.tokens() + lo - *at) * hid..].as_ptr();
-                            copy_h2d_async(dp.rows.ptr + ((k * dp.cap + first) * hid * 2) as u64, from as *const _, bytes, s)?;
+                    let (first, bytes) = (row0 + lo - start, (hi - lo) * hid * 2);
+                    if let Some(dp) = v.deep.as_ref() {
+                        if first + (hi - lo) > dp.cap {
+                            return err(format!("a pass's rows to {}, where the images' rows hold {}", first + hi - lo, dp.cap));
                         }
+                        // SAFETY: X holds the pass's rows and the sets' room `cap` rows a set (checked above); the image's rows lo..hi of set k are
+                        // its rows from_row.. of that set; the pageable rows are copied before each call returns, ordered after the embedding's rows
+                        // on the stream and before the pass's work.
+                        unsafe {
+                            // (the image's tokens' embeddings are zero: every set is added to them)
+                            crate::dev::memset_async(x + (first * hid * 2) as u64, 0, bytes, s)?;
+                            for k in 0..sets {
+                                let from = r[(k * img.tokens() + from_row) * hid..].as_ptr();
+                                copy_h2d_async(dp.rows.ptr + ((k * dp.cap + first) * hid * 2) as u64, from as *const _, bytes, s)?;
+                            }
+                        }
+                        if marks.len() < first + (hi - lo) {
+                            marks.resize(first + (hi - lo), 0);
+                        }
+                        marks[first..first + (hi - lo)].fill(1);
+                        continue;
                     }
-                    if marks.len() < first + (hi - lo) {
-                        marks.resize(first + (hi - lo), 0);
+                    // SAFETY: X holds the pass's rows (row0 + n at most, a chunk's); the image's rows lo..hi are its rows from_row..; the pageable
+                    // rows are copied before the call returns, ordered after the embedding's rows on the stream.
+                    unsafe {
+                        copy_h2d_async(x + (first * hid * 2) as u64, r[from_row * hid..].as_ptr() as *const _, bytes, s)?;
                     }
-                    marks[first..first + (hi - lo)].fill(1);
-                    continue;
-                }
-                // SAFETY: X holds the pass's rows (row0 + n at most, a chunk's); the image's rows lo..hi are its rows lo - at..hi - at; the pageable rows are copied
-                // before the call returns, ordered after the embedding's rows on the stream.
-                unsafe {
-                    copy_h2d_async(x + (first * hid * 2) as u64, r[(lo - *at) * hid..].as_ptr() as *const _, bytes, s)?;
                 }
             }
             // (an image whose last row this pass reads: its rows not wanted again)
-            seq.images.retain(|(at, img, _)| at + img.tokens() > start + n);
+            seq.images.retain(|seen| seen.end() > start + n);
         }
         if let (Some(dp), false) = (v.deep.as_ref(), marks.is_empty()) {
             // SAFETY: the marks are within the room's `cap` rows (checked as each was set); the pageable vector is copied before the call returns,

@@ -133,6 +133,9 @@ pub mod load_mode;
 pub mod load_watch;
 #[cfg(feature = "dev")]
 pub mod logits;
+pub mod lora;
+#[cfg(feature = "dev")]
+pub mod loracheck;
 pub mod machine;
 pub mod mapped;
 pub mod models;
@@ -168,6 +171,8 @@ pub mod quantized;
 pub mod qwen35;
 #[cfg(feature = "dev")]
 pub mod qwen35_ref;
+/// Qwen4's chat encoding: a conversation's segments, each tokenized on its own.
+pub mod qwen4_chat;
 pub mod qwen4x;
 pub mod qwen_tools;
 #[cfg(feature = "dev")]

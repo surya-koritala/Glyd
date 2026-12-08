@@ -82,6 +82,46 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
     load_cached_stage(dir, m, o, &k, st)
 }
 
+/// The one-GPU route's loader of the family (src/dynamic/split.rs `one_gpu`: Qwen4's lossy levels, from the release): the whole model with its matrices at
+/// the level `o.layout` names, each layer's experts the Moe kind's block of its roles (`experts::block`) at that level, every one on the GPU, or in the
+/// expert cache `caching` gives (src/tiering.rs: its places a layer on the GPU, every expert in the computer's memory at the level's block layout, the
+/// cache's layer a block's number among the model's blocks of experts), as the Qwen3.5 layout's loader holds its experts. A caching that asks for layers'
+/// matrices in the computer's memory is refused in words: the family's stay on the GPU.
+pub fn stage_held(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
+    let c = m.read_with(dir, crate::qwen4x::ConfigQx::of)?;
+    if let Some(k) = caching.filter(|k| k.dense > 0) {
+        return err(format!(
+            "{}: its layers' matrices stay on the GPU beside its expert cache ({} layers of them in the computer's memory are asked)",
+            c.family, k.dense
+        ));
+    }
+    let st = Stage::whole(c.layers);
+    let level = experts_at(o.layout);
+    let d = lowered_of(dir, m, o.ctx + o.chunk + 16)?.staged(&st);
+    let (kinds, _) = crate::runtime::describe::describe_dir_of(dir, m)?;
+    let store = caching.map(crate::hbg_store::store_for);
+    let held = super::experts::Held {
+        hb: None,
+        cache: caching.zip(store.as_ref()),
+        ordinal: o.device,
+        f8: None,
+        dense: None,
+        codebooks: None,
+        codes: None,
+        stored: None,
+    };
+    let hidden = kinds.desc.hidden;
+    let blocks = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
+        super::experts::of_ffn_layers(&kinds, st.layers)
+            .map(|(ix, m, roles)| {
+                crate::status::STATUS.beat(); // (a block of experts takes seconds to read)
+                super::experts::block(m, roles, hidden, ck, level, (ix, &held))
+            })
+            .collect()
+    };
+    Dyn::new_placed(dir, m, d, None, st, o, &blocks, &super::Placing::default())
+}
+
 /// The draft head of the model in `dir` (its MTP layers: `lower::draft_head` of the family's lowering) for sequences of up to `ctx` positions; None where its
 /// config has none.
 pub fn head_lowered(dir: &Path, ctx: usize) -> Result<Option<ModelDesc>> {
@@ -892,6 +932,7 @@ pub fn serve_check(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let mut ok = true;
     for (p, served) in prompts.iter().zip(&got) {
