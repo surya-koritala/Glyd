@@ -1,0 +1,43 @@
+{
+ "status": 200,
+ "seconds": 2.6,
+ "request": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 17 * 23? Give just the number at the end."
+   }
+  ],
+  "max_tokens": 2048,
+  "temperature": 0,
+  "seed": 1
+ },
+ "response": {
+  "id": "chatcmpl-8",
+  "object": "chat.completion",
+  "created": 1796689945,
+  "model": "Qwen/Qwen4-35B-A3B:kestrel",
+  "system_fingerprint": "glyd-0.37.0-13f6dd25",
+  "choices": [
+   {
+    "index": 0,
+    "message": {
+     "role": "assistant",
+     "content": "391",
+     "reasoning_content": "17 * 23 = 391.\n\nThe user asks: \"Give just the number at the end.\" So I should provide the number, presumably at the end of my response. I can give a brief explanation then the number, or just the number. \"Give just the number at the end\" — I'll give a short answer ending with the number.\n\nSimplest: \"391\" — but they said \"at the end\", implying maybe some text then the number. I'll just give the number, maybe with a tiny bit. I'll keep it minimal: \"17 × 23 = 391\" — ends with the number. Actually \"just the number\" suggests only the number. I'll answer \"391\".",
+     "reasoning": "17 * 23 = 391.\n\nThe user asks: \"Give just the number at the end.\" So I should provide the number, presumably at the end of my response. I can give a brief explanation then the number, or just the number. \"Give just the number at the end\" — I'll give a short answer ending with the number.\n\nSimplest: \"391\" — but they said \"at the end\", implying maybe some text then the number. I'll just give the number, maybe with a tiny bit. I'll keep it minimal: \"17 × 23 = 391\" — ends with the number. Actually \"just the number\" suggests only the number. I'll answer \"391\"."
+    },
+    "logprobs": null,
+    "finish_reason": "stop"
+   }
+  ],
+  "usage": {
+   "prompt_tokens": 40,
+   "completion_tokens": 165,
+   "total_tokens": 205,
+   "completion_tokens_details": {
+    "reasoning_tokens": 161
+   }
+  }
+ }
+}

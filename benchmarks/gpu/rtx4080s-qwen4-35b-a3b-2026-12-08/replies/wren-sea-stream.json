@@ -1,0 +1,33 @@
+{
+ "first_token_s": 0.044,
+ "completion_tokens": 82,
+ "decode_tokens_per_s": 111.41,
+ "chunks": 81,
+ "usage": {
+  "prompt_tokens": 30,
+  "completion_tokens": 82,
+  "total_tokens": 112,
+  "completion_tokens_details": {
+   "reasoning_tokens": 0
+  }
+ },
+ "text": "The sea stretches beyond the reach of the eye, its surface catching the last copper light of the afternoon. Beneath the hull, something vast and unhurried moves through the dark. Salt hangs in the air, and the wind carries the low, rhythmic percussion of waves against stone. Even when the water turns still, there is always the sense of a great, slow breath rising from the deep.",
+ "request": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write four sentences about the sea."
+   }
+  ],
+  "max_tokens": 160,
+  "temperature": 0,
+  "seed": 1,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  },
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  }
+ }
+}

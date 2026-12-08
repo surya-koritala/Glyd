@@ -1,0 +1,93 @@
+{
+ "status": 200,
+ "seconds": 0.0,
+ "request": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Repeat exactly: <think> is a tag."
+   }
+  ],
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  },
+  "return_tokens": true,
+  "return_token_strs": true
+ },
+ "response": {
+  "prompt_tokens": 33,
+  "count": 33,
+  "max_model_len": 8192,
+  "tokens": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   974,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   37436,
+   6681,
+   25,
+   361,
+   26003,
+   29,
+   369,
+   264,
+   4619,
+   13,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068,
+   248069
+  ],
+  "token_strs": [
+   "<|im_start|>",
+   "system",
+   "Ċ",
+   "Reason",
+   "ing",
+   "Ġeffort",
+   "Ġis",
+   "Ġset",
+   "Ġto",
+   "Ġoff",
+   ".",
+   "<|im_end|>",
+   "Ċ",
+   "<|im_start|>",
+   "user",
+   "Ċ",
+   "Repeat",
+   "Ġexactly",
+   ":",
+   "Ġ<",
+   "think",
+   ">",
+   "Ġis",
+   "Ġa",
+   "Ġtag",
+   ".",
+   "<|im_end|>",
+   "Ċ",
+   "<|im_start|>",
+   "assistant",
+   "Ċ",
+   "<think>",
+   "</think>"
+  ],
+  "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nRepeat exactly: <think> is a tag.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ }
+}
