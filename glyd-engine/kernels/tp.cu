@@ -1,6 +1,6 @@
 // A model's layers across the GPUs of one machine (src/dynamic/tp.rs; included by engine.cu last): each GPU holds a slice of the rows of every big matrix, and after
 // its product the slices are gathered, so that every GPU has the whole output and runs the small operations itself. The gather writes over the GPUs' links
-// (peer access), no host in between.
+// (peer access), no host in between; GPUs with no peer access write the staging in the computer's memory instead, which every GPU maps.
 //
 // tp_gather: src [rows, sl] (this GPU's slice of the output, 16-byte vectors: sl8 of them a row) into dst [rows, n sl] (rows ld8 vectors apart) at columns
 // rank sl, and to every other GPU's staging; then, once every other GPU's slice is in this GPU's staging, theirs into dst too. tab: the GPUs' staging bases [n],
@@ -10,6 +10,15 @@
 // so a block waits for the same block of the others alone; block b's parity alternates with its own count, so a sender writes a region two of that block's
 // gathers later, after the receiver has passed the one between (whose flags it waited for) and so read it.
 #define TP_BLOCKS 16
+
+// A staging read after the flags said it is written: a fresh fetch (ld.cv: a line of the computer's memory cached before is taken as stale), as the staging
+// of GPUs that do not reach each other is the computer's memory, which their writes reach past this GPU's cache (src/dynamic/tp.rs `Room::Host`); in a
+// GPU's own memory it is the cache-global load it was.
+#if defined(__HIP_PLATFORM_AMD__)
+#define TP_LD_STAGED(p) __ldcg(p)
+#else
+#define TP_LD_STAGED(p) __ldcv(p)
+#endif
 
 __device__ __forceinline__ unsigned long long tp_ns() {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -68,7 +77,7 @@ extern "C" __global__ void __launch_bounds__(256) tp_gather(const uint4* src, in
         if (q == rank) continue;
         for (long long v = lo + tid; v < hi; v += blockDim.x) {
             const long long r = v / sl8, c = v % sl8;
-            dst[r * ld8 + (long long)q * sl8 + c] = __ldcg(&stage[region(q) + v]);
+            dst[r * ld8 + (long long)q * sl8 + c] = TP_LD_STAGED(&stage[region(q) + v]);
         }
     }
 }

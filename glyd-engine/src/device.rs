@@ -36,6 +36,9 @@ pub enum HostMem {
     Portable = 1,
     /// Mapped into the device's address space (a kernel writes it through the same pointer).
     Mapped = 2,
+    /// Both: pinned for every context and mapped, so that every GPU's kernels write and read it through the same pointer (the gathers of GPUs that do not reach
+    /// each other directly: src/dynamic/tp.rs).
+    Shared = 3,
 }
 
 /// A GPU vendor's device layer. Handles are plain values the driver gives; what owns them (and frees them once) is `dev.rs`'s.
@@ -733,7 +736,7 @@ mod tests {
     fn the_numbers_are_the_drivers() {
         let attrs = [(Attr::WarpSize, 10), (Attr::Sms, 16), (Attr::Tcc, 35), (Attr::CcMajor, 75), (Attr::CcMinor, 76), (Attr::SmemOptin, 97)];
         assert!(attrs.iter().all(|&(a, n)| a as i32 == n));
-        assert_eq!([HostMem::Pinned as u32, HostMem::Portable as u32, HostMem::Mapped as u32], [0, 1, 2]);
+        assert_eq!([HostMem::Pinned as u32, HostMem::Portable as u32, HostMem::Mapped as u32, HostMem::Shared as u32], [0, 1, 2, 3]);
         // cuda.h's launch configuration and attribute: 56 and 72 bytes (the stream at 32, the attributes at 40)
         #[cfg(not(glyd_hip))]
         {

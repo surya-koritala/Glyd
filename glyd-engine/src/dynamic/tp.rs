@@ -6,6 +6,11 @@
 //!
 //! Each GPU has a thread of its own (`Tp`), its engine and its `Comm`, which the thread holds (`comm`): the products find it there, so no call between needs to
 //! carry it.
+//!
+//! GPUs that do not reach each other directly (many GeForce cards: no peer access, #198) gather through the computer's memory: each GPU's staging and flags
+//! are then pinned host memory every GPU maps (`Room::Host`), and the same kernels write and read it there over PCIe, a parity of a sender's room being
+//! written while the receiver reads the other (double-buffered). A development build's GLYD_TP_HOST=1 asks for it where the GPUs do reach each other, or
+//! are one GPU: what a check on a machine with one GPU runs (`tpcheck`).
 
 use super::{Opts, Stage};
 use crate::dev::{Buf, Dev};
@@ -35,6 +40,8 @@ const MIN_BYTES: usize = 16 << 20;
 /// What the GPUs' threads share while they set up: the GPUs, and each one's staging and flags to tell the others.
 pub struct Group {
     devices: Vec<i32>,
+    /// The staging and flags in the computer's memory (`Room::Host`): the GPUs do not all reach each other directly, or GLYD_TP_HOST=1 asks for it.
+    host: bool,
     posted: Mutex<Vec<Option<[[u64; 3]; CHANNELS]>>>,
     barrier: Meet,
     /// Two places of the group on one GPU (a check on a machine with one): each gather waits for every place's thread to come to it first, as a place's
@@ -47,8 +54,10 @@ pub struct Group {
 impl Group {
     pub fn new(devices: &[i32]) -> Arc<Group> {
         let shared = devices.iter().enumerate().any(|(i, d)| devices[..i].contains(d));
+        let host = !reach(devices) || crate::tune!("GLYD_TP_HOST").is_some_and(|v| v == "1");
         Arc::new(Group {
             devices: devices.to_vec(),
+            host,
             posted: Mutex::new(vec![None; devices.len()]),
             barrier: Meet::new(devices.len()),
             shared,
@@ -59,6 +68,33 @@ impl Group {
     /// A GPU's thread of the group has failed: every wait of the others' (now or later) fails too, instead of waiting for it.
     pub fn fail(&self) {
         self.barrier.fail();
+    }
+
+    /// Whether the GPUs gather through the computer's memory (`Room::Host`) rather than over their direct links.
+    pub fn through_host(&self) -> bool {
+        self.host
+    }
+}
+
+/// Where a GPU's staging and flags are: its own memory, which the others write over their direct links (peer access), or pinned host memory every GPU of
+/// the group maps, which they write over PCIe (the GPUs do not reach each other directly).
+enum Room {
+    Dev(Buf),
+    Host(crate::dev::Pinned),
+}
+
+impl Room {
+    /// `bytes` zeroed, where the group's staging is (`Group::host`).
+    fn new(host: bool, bytes: usize) -> Result<Room> {
+        Ok(if host { Room::Host(crate::dev::Pinned::shared(bytes)?) } else { Room::Dev(Buf::zeroed(bytes)?) })
+    }
+
+    /// The address every GPU of the group writes it at (the host memory's: unified addressing gives it one for every GPU).
+    fn ptr(&self) -> u64 {
+        match self {
+            Room::Dev(b) => b.ptr,
+            Room::Host(p) => p.ptr as u64,
+        }
     }
 }
 
@@ -108,9 +144,9 @@ impl Meet {
 /// A stream's gathers: the staging and flags the other GPUs write, the sequence of this GPU's, the table of every GPU's staging and flags, the room for this
 /// GPU's slice of a product.
 struct Chan {
-    _stage: Buf,
-    flags: Buf,
-    _ll: Buf,
+    _stage: Room,
+    flags: Room,
+    _ll: Room,
     ctr: Buf,
     tab: Buf,
     temp: RefCell<(Buf, Vec<Buf>)>,
@@ -153,22 +189,25 @@ impl Comm {
     /// memory), makes its staging and flags, and waits for the others' to make its table of them. Every GPU of the group calls it at once.
     pub fn join(g: &Arc<Group>, rank: usize, dev: &Dev) -> Result<Rc<Comm>> {
         let n = g.devices.len();
-        for &peer in g.devices.iter().filter(|&&p| p != dev.ordinal) {
-            dev.reach_peer(peer).map_err(|e| Error(format!("{}: the layers across GPUs need it", e.msg)))?;
+        // (GPUs that reach each other write each other's staging directly; others gather through the computer's memory, which needs no peer access)
+        if !g.host {
+            for &peer in g.devices.iter().filter(|&&p| p != dev.ordinal) {
+                dev.reach_peer(peer).map_err(|e| Error(format!("{}: the layers across GPUs need it", e.msg)))?;
+            }
         }
         dev.make_current()?;
         let mut ch = Vec::new();
         for _ in 0..CHANNELS {
             ch.push(Chan {
-                _stage: Buf::new(2 * n * CAP)?,
-                flags: Buf::zeroed(n * BLOCKS * 4)?,
-                _ll: Buf::zeroed(2 * n * BLOCKS * LL_SUB * 8)?,
+                _stage: Room::new(g.host, 2 * n * CAP)?,
+                flags: Room::new(g.host, n * BLOCKS * 4)?,
+                _ll: Room::new(g.host, 2 * n * BLOCKS * LL_SUB * 8)?,
                 ctr: Buf::zeroed(BLOCKS * 4)?,
                 tab: Buf::new(3 * n * 8)?,
                 temp: RefCell::new((Buf::new(16)?, Vec::new())),
             });
         }
-        let mine: [[u64; 3]; CHANNELS] = std::array::from_fn(|c| [ch[c]._stage.ptr, ch[c].flags.ptr, ch[c]._ll.ptr]);
+        let mine: [[u64; 3]; CHANNELS] = std::array::from_fn(|c| [ch[c]._stage.ptr(), ch[c].flags.ptr(), ch[c]._ll.ptr()]);
         g.posted.lock().map_err(|_| Error("the GPUs' group is poisoned".into()))?[rank] = Some(mine);
         g.barrier.wait()?;
         let all = g.posted.lock().map_err(|_| Error("the GPUs' group is poisoned".into()))?.clone();
@@ -226,8 +265,9 @@ impl Comm {
             if let Some(q) = (0..self.n).find(|&q| (0..sl).any(|i| got[q * sl + i] != word(q, i))) {
                 let d = self.group.devices.get(q).copied().unwrap_or(-1);
                 return err(format!(
-                    "GPU {} reads what GPU {d} wrote to it wrong: the GPUs' direct writes to each other do not arrive intact on this machine",
-                    dev.ordinal
+                    "GPU {} reads what GPU {d} wrote to it wrong: the GPUs' writes to each other ({}) do not arrive intact on this machine",
+                    dev.ordinal,
+                    if self.group.host { "through the computer's memory" } else { "direct" }
                 ));
             }
         }
@@ -323,7 +363,7 @@ impl Comm {
                 }
                 _ => {
                     let blocks = bytes.div_ceil(SUB).clamp(1, BLOCKS) as u32;
-                    launch!(self.gather, [blocks, 1, 1], [256, 1, 1], s; xs, rn as i32, (sl / 8) as i32, ys, (ld / 8) as i64, self.rank as i32, self.n as i32, c.tab.ptr, c.flags.ptr, c.ctr.ptr, (SUB / 16) as i64)?;
+                    launch!(self.gather, [blocks, 1, 1], [256, 1, 1], s; xs, rn as i32, (sl / 8) as i32, ys, (ld / 8) as i64, self.rank as i32, self.n as i32, c.tab.ptr, c.flags.ptr(), c.ctr.ptr, (SUB / 16) as i64)?;
                 }
             }
             r0 += rn;
@@ -394,6 +434,8 @@ pub struct Tp {
     n: usize,
     ctx: usize,
     eos: Vec<i64>,
+    /// The group gathers through the computer's memory (`Group::through_host`).
+    host: bool,
 }
 
 fn gone() -> Error {
@@ -465,7 +507,7 @@ impl Tp {
             let pick = errs.iter().position(|e| !e.msg.contains("another GPU's thread")).unwrap_or(0);
             return Err(errs.swap_remove(pick));
         }
-        Ok(Tp { w, n: 0, ctx: o.ctx.div_ceil(16) * 16, eos })
+        Ok(Tp { w, n: 0, ctx: o.ctx.div_ceil(16) * 16, eos, host: g.through_host() })
     }
 
     /// `c` to every GPU's thread (at once: their gathers wait for each other), the first one's answer, or the first error any gave.
@@ -544,7 +586,11 @@ impl Tp {
             Ok(Out::Text(t)) => t,
             _ => "gone".into(),
         };
-        format!("{} GPUs, every layer sliced across them; GPU 0: {first}", self.w.len())
+        format!(
+            "{} GPUs, every layer sliced across them, gathered {}; GPU 0: {first}",
+            self.w.len(),
+            if self.host { "through the computer's memory" } else { "over their direct links" }
+        )
     }
 
     pub fn capacity(&self) -> usize {
@@ -617,7 +663,9 @@ impl Drop for Tp {
 
 /// `tpcheck DIR [--tp 0,0] [--split CUT] [--tokens 24] [--chunk 64] [--ctx 1024]` (development): the model of `dir` on the first GPU of `--tp` alone and then with every
 /// layer across the GPUs of `--tp` (with `--split`: its layers cut at CUT into two stages on the first two GPUs of `--tp`, the slots a cut hands over between them),
-/// the same tokens through both (a decode step a token, then the whole list as a prompt in chunks): their logits compared value for value.
+/// the same tokens through both (a decode step a token, then the whole list as a prompt in chunks): their logits compared value for value. Across the GPUs, a run
+/// that gathered nothing fails (no matrix of the model was sliced: a small model's are where GLYD_TP_MIN_MB=0); GLYD_TP_HOST=1 gathers through the computer's
+/// memory, as GPUs with no peer access do.
 #[cfg(feature = "dev")]
 pub fn check(a: &crate::args::Args) -> Result<()> {
     use super::split::{config_num, open, open_tp, tp_args, Run};
@@ -648,12 +696,21 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         println!("one GPU: {}", one.describe());
         run(&mut one)?
     };
+    let split = a.flag("split").is_some();
     let mut tp = match a.flag("split") {
         Some(c) => open(dir, &o, &[c.parse().map_err(|_| Error(format!("--split {c}: a layer")))?], &[gpus[0], *gpus.get(1).unwrap_or(&gpus[0])])?,
         None => open_tp(dir, &o, &gpus)?,
     };
     println!("{}", tp.describe());
+    let g0 = GATHERS.load(std::sync::atomic::Ordering::Relaxed);
     let got = run(&mut tp)?;
+    let gathers = GATHERS.load(std::sync::atomic::Ordering::Relaxed) - g0;
+    if !split {
+        println!("{gathers} gathers in the passes not replayed as graphs");
+        if gathers == 0 {
+            return err("no matrix of the model was sliced across the GPUs, so nothing was gathered (GLYD_TP_MIN_MB=0 slices a small model's)");
+        }
+    }
     let mut same = 0;
     for (i, (w, g)) in want.iter().zip(&got).enumerate() {
         let diff = w.iter().zip(g).filter(|(x, y)| x.to_bits() != y.to_bits()).count();

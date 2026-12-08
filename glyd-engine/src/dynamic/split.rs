@@ -2049,17 +2049,17 @@ pub fn open_tp_cached_of(dir: &Path, m: &ModelConfig, o: &Opts, devices: &[i32],
 type CachedStage = std::sync::Arc<dyn Fn(Stage, &Opts, Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> + Send + Sync>;
 
 /// The layers, end tokens and stage loader (`CachedStage`) of the model of `dir` (`m`: its config.json, parsed once, which each stage's loader reads from), by its
-/// description's loader (`loader`). The dense lowering's layers, whose loader is the one-GPU route's (`one_gpu_own`: `dense::load_part`), load on one GPU or
-/// in stages over several (#614), their last layers' matrices in the computer's memory where a caching says so (a dense model larger than its GPU,
-/// src/dense_ram.rs); every layer across GPUs is refused in words.
+/// description's loader (`loader`). The dense lowering's layers, whose loader is the one-GPU route's (`one_gpu_own`: `dense::load_part`), load on one GPU,
+/// in stages over several (#614), or whole with every layer across a group of GPUs (src/dynamic/tp.rs), their last layers' matrices in the computer's memory
+/// where a caching says so (a dense model larger than its GPU, src/dense_ram.rs); a stage of them across a group is refused in words.
 fn cached_stage(dir: &Path, m: &ModelConfig) -> Result<(usize, Vec<i64>, CachedStage)> {
     let (d, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
     if one_gpu_own(&d) == Some(OneGpuOwn::Dense) {
         let low = super::dense::lowered_of(dir, m)?;
         let (owned, m) = (dir.to_path_buf(), std::sync::Arc::new(m.clone()));
         let stage: CachedStage = std::sync::Arc::new(move |st: Stage, o: &Opts, c: Option<&crate::hbg_store::HbCaching>| {
-            if super::tp::slicer().is_some() {
-                return err(format!("{label}: the dense lowering's layers load on one GPU or in stages, not across GPUs"));
+            if super::tp::slicer().is_some() && !(st.first && st.last) {
+                return err(format!("{label}: the dense lowering's layers load on one GPU, in stages, or whole across GPUs, not a stage across GPUs"));
             }
             super::dense::load_part(&owned, &m, o, c, Some(st))
         });
