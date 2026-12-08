@@ -246,7 +246,7 @@ fn gpu_pick() -> Done<Gpu> {
 /// `gpu_pick`'s GPU and every GPU of the Ampere generation or newer the driver shows, that one among them (a lossy level's layers cut into stages over them:
 /// `plan_level`); their contexts are made again by the stages that use them.
 fn gpus_pick() -> Done<(Gpu, Vec<Gpu>)> {
-    let gpus = Dev::probe_all().map_err(|e| {
+    let gpus = Dev::probe_asked().map_err(|e| {
         if e.kind == crate::ffi::Kind::NoDriver {
             Refusal::unsupported(
                 "no NVIDIA driver was found on this computer",
@@ -1546,6 +1546,16 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     0
 }
 
+/// What a program that embeds the engine loads (src/library.rs, whose arguments are `serve`'s: its plan is a server's, of the sequences `--users` says):
+/// MODEL loaded as `serve` loads it, its level and its degrade steps as `serve` takes them (a step that needs a word is refused: no one is asked), said
+/// to `ui`. The engine, its tokenizer, its chat template, its sampling defaults and its vocabulary's size.
+pub(crate) fn load_for_library(a: &Args, ui: &RefCell<Ui>) -> Done<(Box<dyn Gen>, Tok, Option<Chat>, Params, usize)> {
+    let (a, layout) = served(a, ui)?;
+    let Some(layout) = layout else { return Err(unrun(a.pos.get(1).map_or("", String::as_str))) };
+    let (e, tok, chat, defaults, vocab, ..) = load_lossy(&a, layout, "", ui)?;
+    Ok((e, tok, chat, defaults, vocab))
+}
+
 /// A prompt that is not there.
 fn no_prompt() -> Refusal {
     Refusal::new("no prompt: standard input is empty", "Give one with --prompt TEXT, or run glyd in a terminal to chat")
@@ -2105,6 +2115,8 @@ fn load_lossy(
         ui.borrow_mut().line(&l);
     }
     ui.borrow_mut().status(&loading_status(&name, packed.is_some()));
+    // (a load a program watches counts its allocations against the plan's: src/load_watch.rs)
+    crate::load_watch::expect_gpu(on_gpu + plan.kv);
     let opened = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui);
     crate::load_mode::finish(&dir);
     let (mut e, bytes, vocab) = opened?;
@@ -2453,7 +2465,7 @@ fn twelve_bit_pages(e: &mut crate::dynamic::Dyn, plan: &LoadPlan, dir: &Path, m:
 
 /// The GPUs the dynamic route uses (Ampere or newer, as the driver lists them) and the first, which the machine's checks are of.
 fn dynamic_gpus() -> Done<(Vec<Gpu>, Gpu)> {
-    let gpus: Vec<Gpu> = Dev::probe_all()
+    let gpus: Vec<Gpu> = Dev::probe_asked()
         .map_err(|e| Refusal::unsupported(format!("the GPU cannot be used: {}", e.msg), "Check that nvidia-smi shows it"))?
         .into_iter()
         .filter(|g| g.cc.0 >= 8)
@@ -2826,6 +2838,7 @@ fn load_dynamic(
         ui.borrow_mut().line(&l);
     }
     ui.borrow_mut().status(&format!("Reading {name} and loading it onto the GPU{}...", if devices.len() == 1 { "" } else { "s" }));
+    crate::load_watch::expect_gpu(total + plan.kv);
     let opened = open_dynamic(a, &plan, &dir, &c);
     crate::load_mode::finish(&dir);
     let mut e = opened?.map_err(|e| {

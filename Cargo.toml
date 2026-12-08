@@ -9,11 +9,13 @@ readme = "README.md"
 keywords = ["compression", "storage", "s3", "zstd", "deduplication"]
 categories = ["compression"]
 license = "Apache-2.0"
-exclude = ["corpus/", "benchmarks/", "docs/codec/benchmarks/", "bindings/", "contrib/", "Formula/", "scripts/", ".github/", "glyd-store/", "glyd-net/", "gpu/", "glyd-gpu/", "glyd-engine/", "ibis/", "starlings/", "fuzz/", "research/", "tools/", "cards/", "huggingface/", "ckpt/", "xtask/"]
+exclude = ["corpus/", "benchmarks/", "docs/codec/benchmarks/", "bindings/", "contrib/", "Formula/", "scripts/", ".github/", "glyd-store/", "glyd-net/", "gpu/", "glyd-gpu/", "glyd-engine/", "glyd-engine-c/", "ibis/", "starlings/", "fuzz/", "research/", "tools/", "cards/", "huggingface/", "ckpt/", "xtask/"]
 
 [workspace]
 members = [
     ".", "glyd-store", "glyd-gpu", "glyd-engine",
+    # the engine as a C library (include/glyd_engine.h): its functions are the engine's (glyd-engine/src/embed/c.rs)
+    "glyd-engine-c",
     # the one HTTP client of every program here: the proxy, the certificate authorities, the offline switch (glyd-engine, glyd-store and Starlings ask through it)
     "glyd-net",
     # the repository's own tasks (`cargo xtask`: .cargo/config.toml): the standard library only

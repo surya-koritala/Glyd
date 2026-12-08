@@ -127,7 +127,10 @@ pub mod kvcal;
 #[cfg(feature = "dev")]
 pub mod kvshapes;
 pub mod levels;
+/// The engine as a library (#249): open a model, generate with callbacks, tokenize; the C library's functions are over it.
+pub mod library;
 pub mod load_mode;
+pub mod load_watch;
 #[cfg(feature = "dev")]
 pub mod logits;
 pub mod lora;

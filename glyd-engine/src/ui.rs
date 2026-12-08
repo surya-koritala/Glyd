@@ -251,6 +251,8 @@ impl Bar {
     pub fn update(&mut self, ui: &mut Ui, done: u64, final_: bool) {
         let now = Instant::now();
         self.done = done.min(self.total).max(self.done);
+        // (a load a program watches is told the bytes: src/load_watch.rs)
+        crate::load_watch::files(self.done, self.total);
         self.ticks.retain(|t| now.duration_since(t.0).as_secs_f64() < 8.0);
         self.ticks.push((now, self.done));
         let first = self.ticks[0];
