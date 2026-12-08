@@ -6,12 +6,13 @@ experts in RAM for a mixture of experts, then the last layers in RAM for a dense
 ([below](#a-dense-model-larger-than-the-gpu)). `--lossy` is the same as `:kestrel`.
 
 With no tag, `run`, `serve` and `prepare` take the level `fit` picks, without asking: penguin where it loads on this computer,
-else the first lossy level that does. Where that is a lossy level, one of the first lines says so, and why:
+else the first lossy level that does. Where that is a lossy level, one of the first lines says so, and why each level above it did not
+load where the planner said. `glyd fit granite4.2:8b --machine rtx4060-laptop` (an 8 GB card) prints:
 
 ```text
-No level was named: gemma-4-12B-it runs at the kestrel level, which is lossy (about 6.5 bits a weight, not the release's
-weights bit for bit): the first of its levels that loads on this machine (penguin: ...). Name a level to hold it:
-google/gemma-4-12B-it:kestrel
+No level was named: granite-4.2-8b runs at the wren level, which is lossy (about 4.5 bits a weight, not the release's
+weights bit for bit): the first of its levels that loads on this machine. Name a level to hold it:
+ibm-granite/granite-4.2-8b:wren
 ```
 
 A level you name is that level or a refusal, never another: `MODEL:penguin` runs lossless or stops and says which level loads.

@@ -1,7 +1,7 @@
 # Serving and the APIs
 
 ```bash
-glyd serve google/gemma-4-12B-it
+glyd serve granite4.2:3b
 ```
 
 `serve` loads the model and answers on `http://127.0.0.1:8000`. The chat page is at `/`. `run` starts the same server.
@@ -10,11 +10,11 @@ After the release script, a background service is also running on `127.0.0.1:114
 and unloads it when idle, and holds two at a time by default:
 
 ```bash
-glyd pull gemma4:12b
+glyd pull granite4.2:3b
 curl localhost:11434/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"gemma4:12b","messages":[{"role":"user","content":"hi"}]}'
+  -d '{"model":"granite4.2:3b","messages":[{"role":"user","content":"hi"}]}'
 glyd ps                  # what is loaded, and when it is unloaded
-glyd stop gemma4:12b     # unload it now (glyd stop --all)
+glyd stop granite4.2:3b  # unload it now (glyd stop --all)
 glyd service install     # run it at every login; glyd service runs it in this terminal
 ```
 
@@ -51,7 +51,7 @@ config file that `glyd serve` and `glyd service` both read, with a section for e
 [global]
 context = 8192
 
-[model."gemma4:12b"]
+[model."granite4.2:3b"]
 level = "wren"
 temperature = 0.7
 chat_template_kwargs = { enable_thinking = false }
@@ -63,7 +63,7 @@ each came from. [The config file](config.md) has every key, the file's place and
 ## The key
 
 ```bash
-GLYD_API_KEY=secret glyd serve google/gemma-4-12B-it
+GLYD_API_KEY=secret glyd serve granite4.2:3b
 ```
 
 With a key, every path under `/v1` needs `Authorization: Bearer secret`, and so do `/tokenize`, `/detokenize`, `/apply-template` and `/props`. `/`, `/health`, `/version` and `/stats` stay open. Put the key in

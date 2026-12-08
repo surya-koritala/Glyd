@@ -12,18 +12,18 @@ keep_alive = "10m"
 max_loaded = 2
 context = 8192
 
-[model."gemma4:12b"]
-level = "wren"                      # glyd serve gemma4:12b, and a request for gemma4:12b, mean gemma4:12b:wren
+[model."granite4.2:3b"]
+level = "wren"                      # glyd serve granite4.2:3b, and a request for granite4.2:3b, mean granite4.2:3b:wren
 context = 16384
 users = 2
 keep_alive = "1h"
 pin = true
 temperature = 0.7
 top_p = 0.9
-chat_template = "templates/gemma.jinja"
+chat_template = "templates/granite.jinja"
 chat_template_kwargs = { enable_thinking = false }
 
-[model."gemma4:12b".reasoning_effort_map]
+[model."granite4.2:3b".reasoning_effort_map]
 xhigh = "high"
 low = { enable_thinking = false }
 ```
@@ -46,10 +46,10 @@ One order, for every setting: a flag, then the flag's environment variable, then
   Flags after the words are read as the command's own, so `glyd config show serve MODEL --context 4096` shows what that command line would start with.
 
 ```
-$ GLYD_USERS=2 glyd config show serve gemma4:12b
+$ GLYD_USERS=2 glyd config show serve granite4.2:3b
 config file: /home/me/.config/glyd/config.toml
-glyd serve gemma4:12b:wren
-  context               16384                   file [model."gemma4:12b"]
+glyd serve granite4.2:3b:wren
+  context               16384                   file [model."granite4.2:3b"]
   users                 2                       environment GLYD_USERS
   host                  127.0.0.1               file [global]
   top-k                 the model's generation_config.json, else 0 default
@@ -58,8 +58,8 @@ glyd serve gemma4:12b:wren
 
 ## A model's section
 
-`[model."NAME"]` is for the model a command or a request names NAME: a short name (`gemma4:12b`), a Hub id (`google/gemma-4-12B-it`), or either with a level
-(`gemma4:12b:wren`), which is then for that level alone. A short name and the Hub id it stands for are the same model: either finds the section. Where two
+`[model."NAME"]` is for the model a command or a request names NAME: a short name (`granite4.2:3b`), a Hub id (`ibm-granite/granite-4.2-3b`), or either with a level
+(`granite4.2:3b:wren`), which is then for that level alone. A short name and the Hub id it stands for are the same model: either finds the section. Where two
 sections fit, the one that names the level goes over the one that does not.
 
 - `glyd serve MODEL` reads MODEL's section over `[global]`.
