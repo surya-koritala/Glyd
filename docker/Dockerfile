@@ -22,9 +22,11 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-cert
 COPY fetch.sh /fetch.sh
 RUN GLYD_VERSION="$GLYD_VERSION" GLYD_RELEASE_URL="$GLYD_RELEASE_URL" sh /fetch.sh
 
-# The compression program alone (glyd FILE -o OUT, glyd-store). Its glyd run, serve and doctor say where the engine is: the gpu image.
+# The compression program alone (glyd FILE -o OUT, glyd-store). Its glyd run, serve and doctor say where the engine is: the gpu image (GLYD_IMAGE=cpu
+# tells it that it is in this image; v0.37.0 and earlier name the release script instead).
 FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS cpu
 ARG GLYD_VERSION
+ENV GLYD_IMAGE=cpu
 LABEL org.opencontainers.image.title="glyd (compression program)" \
       org.opencontainers.image.description="Glyd's compression program, from the release's signed tarball" \
       org.opencontainers.image.source="https://github.com/surya-koritala/Glyd" \

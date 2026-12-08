@@ -3619,6 +3619,21 @@ impl Drop for GivenFor {
     }
 }
 
+std::thread_local! {
+    static GIVEN_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Says that the model of this thread's command was given as `given` (a GGUF file or repo, `REPO:Q4_K_M`, or a quantized checkpoint) before
+/// `gguf::resolve_args` or `quantized::resolve_args` put a folder of the cache in its place: `fit` names the model by `given`, not by that folder.
+pub(crate) fn note_given_name(given: &str) {
+    GIVEN_NAME.with(|g| *g.borrow_mut() = Some(given.to_string()));
+}
+
+/// What `fit` calls MODEL: the name it was given where a folder of the cache stands for it (its level's tag aside), else MODEL.
+fn shown_name(model: &str) -> String {
+    GIVEN_NAME.with(|g| g.borrow().as_deref().map(|n| levels::split_tag(n).0.to_string())).unwrap_or_else(|| model.to_string())
+}
+
 /// The release given on this thread (`GivenFor`): where `model` names it (its level's tag aside), else with None whichever it is.
 pub(crate) fn given_release(model: Option<&str>) -> Option<std::rc::Rc<Given>> {
     GIVEN.with(|c| c.borrow().clone()).filter(|g| model.is_none_or(|m| levels::split_tag(m).0 == g.model))
@@ -4025,6 +4040,8 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     let mode = crate::load_mode::of(a)?;
     let f = planned(a)?;
     let (model, p) = (f.model.as_str(), &f.plan);
+    // (the name the model was given by, where a folder of the cache stands for it: a GGUF's or a quantized checkpoint's)
+    let given = shown_name(model);
     // each level's quality against the lossless level, as its card says (R14: src/quality.rs)
     let shown: Vec<&str> = p.options.iter().map(|o| o.level).collect();
     let (quality_text, quality_json) = crate::quality::fit_block_of(model, &shown, f.recognised);
@@ -4036,6 +4053,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         Some(c) => serde_json::from_str(&c.json(model, &f.machine)).unwrap_or_default(),
         None => serde_json::json!({"schema": SCHEMA, "model": model, "plan": null, "notes": p.notes}),
     };
+    v["model"] = serde_json::json!(given);
     v["degrade"] = f.ladder.as_ref().map_or(serde_json::Value::Null, Ladder::json);
     v["positions"] = serde_json::json!(f.positions);
     v["pack_level"] = serde_json::json!(f.packed);
@@ -4056,7 +4074,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     if let Some(pl) = placement_json(p.chosen.as_ref(), &f.machine, f.shape.layers) {
         v["placement_gpus"] = pl;
     }
-    let mut s = text(model, &f.shape, &f.machine, p);
+    let mut s = text(&given, &f.shape, &f.machine, p);
     s += &placement_text(p.chosen.as_ref(), &f.machine, f.shape.layers);
     s += &host_text(p, &f.machine, f.margin);
     if let Some(l) = &load {
@@ -4071,7 +4089,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         if let Some(c) = p.chosen.as_ref().filter(|_| !l.named) {
             let above: Vec<String> =
                 p.options.iter().take_while(|o| o.level != c.level).filter_map(|o| Some(format!("{}: {}", o.level, o.why.as_ref()?))).collect();
-            if let Some(words) = unnamed_words(&f.name, model, c.level, &above) {
+            if let Some(words) = unnamed_words(&f.name, &given, c.level, &above) {
                 s += &format!("{words}\n");
             }
         }
@@ -11054,6 +11072,23 @@ mod tests {
 
     fn gpu_of(d: &Device, ordinal: i32) -> crate::dev::Gpu {
         crate::dev::Gpu { name: d.name.clone(), cc: d.cc, sms: 0, total: d.total, free: d.free, driver: d.driver, count: 1, ordinal }
+    }
+
+    /// A GGUF repo's quantization tag or a quantized checkpoint is planned from a folder of the cache that stands for it (`gguf::resolve_args`,
+    /// `quantized::resolve_args`); `fit` names the model as it was given, in its first line and its JSON, and never by that folder, which is under the
+    /// home directory. Before, both said the folder.
+    #[test]
+    fn fit_names_a_model_as_it_was_given_not_by_the_cache_folder_for_it() {
+        let folder = "/home/someone/.cache/glyd/gguf-plan/org_m-GGUF_m-Q4_K_M-0123456789ab";
+        let _g = GivenFor::new(Given { model: folder.into(), config: DENSE_36L.into(), table: None, machine: None });
+        let words = || crate::args::Args::from(["fit", folder, "--machine", "rtx4080s"].map(String::from));
+        let plain = fit_report(&words()).unwrap();
+        assert!(plain.text.starts_with(&format!("{folder}: ")), "{}", plain.text);
+        note_given_name("org/m-GGUF:Q4_K_M:kestrel");
+        let f = fit_report(&words()).unwrap();
+        assert!(f.text.starts_with("org/m-GGUF:Q4_K_M: ") && !f.text.lines().next().unwrap_or_default().contains(".cache"), "{}", f.text);
+        assert_eq!(f.json["model"], "org/m-GGUF:Q4_K_M");
+        assert_eq!((&f.json["level"], &f.json["context"]), (&plain.json["level"], &plain.json["context"]), "the plan is the same");
     }
 
     /// Each stage's share of what the computer's memory holds goes by its layers' bytes there and adds up to all of it exactly, the rounding the last stage's; none

@@ -36,6 +36,8 @@ mod frontend {
     }
 }
 mod ollama;
+/// `GET /api/version`'s answer, which the service gives too (src/service.rs).
+pub(crate) use ollama::version_json as ollama_version_json;
 mod overflow;
 mod responses;
 pub(crate) mod stored;
