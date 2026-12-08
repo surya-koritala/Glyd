@@ -4251,13 +4251,14 @@ pub mod sizing {
         }
     }
 
-    /// The pools' block 0 of groups whose rings take `bytes` a token in bf16 (`rows::SeqRoom::block`: a block of 16 tokens; a 12-bit page's is smaller).
+    /// The pools' block 0 of groups whose rings take `bytes` a row in bf16 (`rows::SeqRoom::block`: a block of 16 rows, a token's each, a compressed ring's an
+    /// entry's; a 12-bit page's is smaller).
     pub(crate) fn block_zero(bytes: &[u64]) -> u64 {
         bytes.iter().map(|b| 16 * b).sum()
     }
 
     /// What a model's sequences take on the executor beside their tokens' keys and values (`rows::SeqRoom`), its states `state` bytes a sequence and its pools' groups
-    /// `groups` bytes a token each. A server's (`served`: the scheduler's sequences in pools of blocks): each sequence's states and, where the engine keeps them
+    /// `groups` bytes a row each. A server's (`served`: the scheduler's sequences in pools of blocks): each sequence's states and, where the engine keeps them
     /// (`marks_kept`), a copy at its mark; once, the pool of copies at block boundaries (`snaps::count`) and each group's block 0 (`block_zero`). A run's one
     /// sequence (`run` answers by itself, its rings made at the load): its states, nothing more. A sequence's bytes, and what is taken once.
     pub(crate) fn pools_of(state: u64, groups: &[u64], served: bool) -> (u64, u64) {
@@ -5459,7 +5460,7 @@ pub mod sizing {
     /// What a model's description says its plan at a lossy route's level takes (`lossy_plan_inner`'s one rule reads nothing else of it): its weights at the level
     /// and in bf16; a sequence's recurrent states (copied at its mark where the engine keeps them: `pools_of`) and its sliding layers' rings at the context; a token's
     /// keys and values in the other layers; each in bf16 and in the executor's 12-bit pages where they take its rings (`[bf16, 12-bit]`), with the rings they take
-    /// and its pools' groups' bytes a token in bf16 (each group's block 0); its longest context, the prompt chunk its engine runs, and the page its contexts are cut
+    /// and its pools' groups' bytes a row in bf16 (each group's block 0); its longest context, the prompt chunk its engine runs, and the page its contexts are cut
     /// to; the bytes of a draft model where one is found or comes with the download (the rule drafts only for one user: `serve_rows` holds one sequence then);
     /// a smaller download that a refusal names; and, where it has experts (every description with the Moe kind's blocks), their description as the one
     /// expert-cache rule takes it (`CacheOf`; the reason in words where it cannot be read): the computer's memory holds them and a cache of them is on the GPU.
@@ -5740,8 +5741,9 @@ pub mod sizing {
 
     /// The rings of the lowered description `l` at `ctx` tokens of context and prompt chunks of `chunk`, each in bf16 and at the 12-bit pages' bytes where they
     /// take it (`twelve_bit_rings`; `[bf16, 12-bit]`): a sequence's bytes of the rings of a sliding window (fixed: the window and a chunk each, or the context where
-    /// it is shorter, as the pools give them out: src/dynamic/rows.rs `page`), a token's keys and values in the others, and each pools' group's bf16 bytes a token
-    /// (the windowed rings', the others'; a group of none left out: `rows::ring_groups`).
+    /// it is shorter, as the pools give them out: src/dynamic/rows.rs `page`), a token's keys and values in the others, and each pools' group's bf16 bytes a row
+    /// (the windowed rings', the others'; a group of none left out: `rows::ring_groups`), whose block 0 is BLOCK of its rows (`rows::SeqRoom::block`): a row a
+    /// token's, a compressed ring's an entry's, `ratio` tokens' bytes.
     fn ring_bytes(l: &crate::dynamic::ModelDesc, chunk: usize, ctx: usize) -> ([u64; 2], [u64; 2], Vec<u64>) {
         let pages = crate::dynamic::twelve_bit_rings(l);
         let (mut rings, mut per, mut groups) = ([0u64; 2], [0u64; 2], [0u64; 2]);
@@ -5756,7 +5758,7 @@ pub mod sizing {
                     per[t] += at[t];
                 }
             }
-            groups[(x.window == 0) as usize] += bf16;
+            groups[(x.window == 0) as usize] += ((1 + x.values as usize) * x.nk * x.d * 2) as u64;
         }
         (rings, per, groups.into_iter().filter(|&g| g > 0).collect())
     }
@@ -11341,6 +11343,31 @@ mod tests {
         assert_eq!(f.json["level"].as_str(), Some("penguin"), "{}", f.text);
         assert!(f.text.contains("its tables read by rows"), "{}", f.text);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A served lossy level's pools hold the context its plan gives where a ring is compressed (Qwen4's indexer: an entry every 4 tokens). The executor's
+    /// rule (`Dyn::page`: the plan's bytes less the sequence's states and each group's block 0, then `rows::pool_blocks` over each group's bytes a token)
+    /// holds one sequence's whole context in every group from the plan's keys and values. A group's block 0 is 16 of its rows, a compressed ring's row an
+    /// entry: the plan had counted it at a token's bytes, 30,720 bytes short, and `serve` of the release stopped at its pools a block short of the context.
+    #[test]
+    fn a_served_lossy_levels_pools_hold_a_compressed_rings_context() {
+        let (config, _) = recorded_release("Qwen4-35B-A3B");
+        let c = mc(&config);
+        for (layout, ctx) in [(crate::weights::Layout::Int6, 8192usize), (crate::weights::Layout::Int4, 32768)] {
+            let at = ctx.to_string();
+            let a = args(&["serve", "Qwen/Qwen4-35B-A3B", "--context", &at, "--users", "1"]);
+            let lv = sizing::level_of(&a, "Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B", layout, &c, None, None, Some(ctx)).unwrap_or_else(|r| panic!("{}", r.what));
+            let kv = lv.needs(layout, 1, false, true, 0).kv(1, ctx);
+            // (the sequence's rings and states as the loader lowers the model for the context: `qwen4x::stage_held`)
+            let low = crate::dynamic::split::lowered_of(&c, ctx + lv.chunk + 16).unwrap();
+            assert!(low.rings.iter().any(|r| r.ratio > 1) && low.rings.iter().all(|r| r.window == 0), "{:?}", low.rings);
+            let sr = crate::dynamic::SeqRoom::of(&low, ctx, lv.chunk);
+            let keep = vec![None; sr.per.len()];
+            let blocks = crate::dynamic::pool_blocks(sr.pool_budget(1, kv, 0), &sr.per, &sr.covers, &keep, &sr.least, &sr.least);
+            for (g, &b) in blocks.iter().enumerate() {
+                assert!(b >= ctx.div_ceil(sr.covers[g]), "{layout:?} at {ctx}: group {g} ({} tokens a block) holds {b} blocks of {blocks:?}", sr.covers[g]);
+            }
+        }
     }
 
     /// A release's config.json and its tensors as its recorded headers give them (tests/fixtures/headers: the Hub's safetensors headers, read by ranges, no weights).
