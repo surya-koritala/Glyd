@@ -84,7 +84,7 @@ jobs:
   # A skipped job counts as passed for a required check, which a path filter on the whole workflow would not. A push to main and a manual run always build.
   changes:
     name: Rust code changed
-    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (as msrv)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (LIGHT_RUNNER: a kept small runner on the PC, so a seconds-long check waits for no machine; else the AWS pool; never for a fork)
     timeout-minutes: 5
     outputs:
       code: ${{ steps.diff.outputs.code }}
@@ -695,7 +695,7 @@ jobs:
     name: Workflow files (actionlint)
     needs: changes
     if: needs.changes.outputs.workflows == 'true'
-    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (as msrv)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (LIGHT_RUNNER: a kept small runner on the PC, so a seconds-long check waits for no machine; else the AWS pool; never for a fork)
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -719,7 +719,7 @@ jobs:
     name: CI result
     if: always()
     needs: [changes, codec, lint, versions, rust, engine, engine-release, platform, platform-macos, platform-release, msrv, hip, starlings, workflows]
-    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (as msrv)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (LIGHT_RUNNER: a kept small runner on the PC, so a seconds-long check waits for no machine; else the AWS pool; never for a fork)
     timeout-minutes: 5
     steps:
       - env:
