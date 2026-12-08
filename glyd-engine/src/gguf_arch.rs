@@ -107,6 +107,11 @@ pub enum Get {
     /// A letter a layer, as many as the layers: the first of `letters` where the list of counts `a` is not 0, else the second where the list of counts
     /// `b` is not 0, else the third (Nemotron-H's `hybrid_override_pattern` from each layer's KV heads and feed-forward width: attention, experts, Mamba-2).
     Letters(&'static str, &'static str, &'static str),
+    /// A text where the file gives it (a mode the family names in words: Dory's `recurrent_kv_cache_mode`).
+    S(&'static str),
+    /// Per layer, the name of the layer's character in a text of one character a layer, as many as the layers (Dory's `layer_pattern`: `S` a sliding
+    /// attention, `*` a full one, `-` an MLP). A character with no name here is refused.
+    Chars(&'static str, &'static [(char, &'static str)]),
 }
 
 /// What the converter did to a stored tensor's rows or values, undone.
@@ -286,6 +291,14 @@ const LLAMA_QK: Names = &[
     ("blk.{L}.attn_k.bias", "model.layers.{L}.self_attn.k_proj.bias", &[Op::Rope("num_key_value_heads")]),
 ];
 
+/// The queries' and keys' products of Qwen3's attention as released (the converter turns no rows: its rotary is the release's), and their norms a head.
+const QWEN3_QK: Names = &[
+    ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[]),
+    ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[]),
+    ("blk.{L}.attn_q_norm.weight", "model.layers.{L}.self_attn.q_norm.weight", &[]),
+    ("blk.{L}.attn_k_norm.weight", "model.layers.{L}.self_attn.k_norm.weight", &[]),
+];
+
 /// Granite Swash's keys, dense or with experts: Llama's and its window (the family's four scales are `GRANITE_SCALES`).
 const GRANITE_KEYS: Keys = &[
     ("hidden_size", Get::U("embedding_length")),
@@ -337,16 +350,7 @@ pub const ROWS: &[Row] = &[
         model_type: "qwen3",
         keys: &[DENSE_KEYS, &[("attention_bias", Get::Lit("false"))]],
         splits: &[],
-        tensors: &[
-            LLAMA_LAYER,
-            DENSE_NORMS,
-            &[
-                ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[]),
-                ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[]),
-                ("blk.{L}.attn_q_norm.weight", "model.layers.{L}.self_attn.q_norm.weight", &[]),
-                ("blk.{L}.attn_k_norm.weight", "model.layers.{L}.self_attn.k_norm.weight", &[]),
-            ],
-        ],
+        tensors: &[LLAMA_LAYER, DENSE_NORMS, QWEN3_QK],
         refuse: &[],
     },
     // Llama and Mistral's dense decoders (`llama`: llama.cpp writes both so): the queries' and keys' rows turned for its rotary, the rest as released. A
@@ -642,6 +646,99 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.ffn_gate_exps.weight", "model.layers.{L}.mlp.experts.{E}.gate_proj.weight", &[Op::Experts]),
             ("blk.{L}.ffn_up_exps.weight", "model.layers.{L}.mlp.experts.{E}.up_proj.weight", &[Op::Experts]),
             ("blk.{L}.ffn_down_exps.weight", "model.layers.{L}.mlp.experts.{E}.down_proj.weight", &[Op::Experts]),
+        ]],
+        refuse: &[],
+    },
+    // Aion: Qwen3's attention (the rows as released, q and k normed a head) and a gated MLP in every layer; sliding and full layers, YaRN on the full ones
+    // and the plain rotary on the sliding ones, each at its own base.
+    Row {
+        archs: &["aion"],
+        when: None,
+        family: "Aion",
+        architecture: "AionInstructForCausalLM",
+        model_type: "aion_instruct",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_hidden_layers", Get::U("block_count")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("head_dim", Get::HeadDim),
+            ("intermediate_size", Get::U("feed_forward_length")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("sliding_window", Get::Uo("attention.sliding_window")),
+            ("layer_types", Get::Kinds("attention.sliding_window_pattern", "sliding_attention", "full_attention")),
+            ("hidden_act", Get::Lit("\"silu\"")),
+            ("attention_bias", Get::Lit("false")),
+            ("rope_parameters.sliding_attention.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.sliding_attention.rope_theta", Get::F("rope.freq_base_swa")),
+            ("rope_parameters.full_attention.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.full_attention.rope_theta", Get::F("rope.freq_base")),
+            ("rope_parameters.full_attention", Get::Scaling),
+        ]],
+        splits: &[],
+        tensors: &[LLAMA_LAYER, DENSE_NORMS, QWEN3_QK],
+        refuse: &[],
+    },
+    // Dory: the release's tensors under GGUF names, nothing changed; a block is an attention or an MLP, numbered as the release numbers them, and the
+    // residual's rate a block, one stored name, is the attention's or the MLP's by the block's kind. The recurrent loops are the file's count, which the
+    // converter writes as its own default (the release's config says 2, its GGUF 4; llama.cpp runs a file's count unless told another).
+    Row {
+        archs: &["dory"],
+        when: None,
+        family: "Dory",
+        architecture: "DoryForCausalLM",
+        model_type: "dory",
+        keys: &[&[
+            ("hidden_size", Get::U("embedding_length")),
+            ("num_hidden_layers", Get::U("block_count")),
+            ("vocab_size", Get::Vocab),
+            ("tie_word_embeddings", Get::Tied),
+            ("intermediate_size", Get::U("feed_forward_length")),
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("head_dim", Get::U("attention.key_length")),
+            ("max_position_embeddings", Get::U("context_length")),
+            ("n_input_layers", Get::U("input_layer_count")),
+            ("n_recurrent_layers", Get::U("recurrent_layer_count")),
+            ("n_output_layers", Get::U("output_layer_count")),
+            ("n_recurrent_loops", Get::U("num_loops")),
+            ("recurrent_kv_cache_mode", Get::S("recurrent_kv_cache_mode")),
+            ("initializer_range", Get::F("init_std")),
+            ("ngpt_alpha_init", Get::Fo("alpha_init")),
+            ("sliding_window", Get::Uo("attention.sliding_window")),
+            ("layer_types", Get::Chars("layer_pattern", &[('S', "sliding_attention"), ('*', "full_attention"), ('-', "mlp")])),
+            ("hidden_act", Get::Lit("\"silu\"")),
+            ("attention_bias", Get::Lit("false")),
+            ("mlp_bias", Get::Lit("false")),
+            ("rope_parameters.sliding_attention.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.sliding_attention.rope_theta", Get::F("rope.freq_base_2")),
+            ("rope_parameters.sliding_attention.partial_rotary_factor", Get::Ratio("rope.dimension_count", "attention.key_length")),
+            ("rope_parameters.full_attention.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.full_attention.rope_theta", Get::F("rope.freq_base")),
+            ("rope_parameters.full_attention.partial_rotary_factor", Get::Ratio("rope.dimension_count", "attention.key_length")),
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("token_embd.weight", "backbone.embeddings.weight", &[]),
+            ("output.weight", "lm_head.weight", &[]),
+            ("output_scale.weight", "lm_head.logit_scale", &[]),
+            ("blk.{L}.attn_q.weight", "backbone.layers.{L}.mixer.q_proj.weight", &[]),
+            ("blk.{L}.attn_k.weight", "backbone.layers.{L}.mixer.k_proj.weight", &[]),
+            ("blk.{L}.attn_v.weight", "backbone.layers.{L}.mixer.v_proj.weight", &[]),
+            ("blk.{L}.attn_output.weight", "backbone.layers.{L}.mixer.o_proj.weight", &[]),
+            ("blk.{L}.attn_gate.weight", "backbone.layers.{L}.mixer.g_proj.weight", &[]),
+            ("blk.{L}.attn_gate_scale.weight", "backbone.layers.{L}.mixer.s_gate", &[]),
+            ("blk.{L}.attn_qk_scale.weight", "backbone.layers.{L}.mixer.sqk", &[]),
+            ("blk.{L}.residual_alpha.weight", "backbone.layers.{L}.attn_alpha", &[Op::With("attn_q.weight")]),
+            ("blk.{L}.residual_alpha.weight", "backbone.layers.{L}.mlp_alpha", &[]),
+            ("blk.{L}.ffn_gate.weight", "backbone.layers.{L}.mixer.gate_proj.weight", &[]),
+            ("blk.{L}.ffn_up.weight", "backbone.layers.{L}.mixer.up_proj.weight", &[]),
+            ("blk.{L}.ffn_down.weight", "backbone.layers.{L}.mixer.down_proj.weight", &[]),
+            ("blk.{L}.ffn_gate_scale.weight", "backbone.layers.{L}.mixer.suv_gate", &[]),
+            ("blk.{L}.ffn_up_scale.weight", "backbone.layers.{L}.mixer.suv_up", &[]),
         ]],
         refuse: &[],
     },
@@ -1518,9 +1615,9 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
     // its hash constants, int64 tensors of the release, which the reading does not make of the metadata)
     (
         &["qwen4exp"],
-        "Qwen3.8 Flash-Next",
-        "the converter joins the shards of the n-gram embedding into one table with its scale multiplied in, and moves the hash constants, which are \
-         tensors of the release, into the metadata",
+        "Qwen3.8 Flash-Next and Qwen4",
+        "the converter joins the shards of the n-gram embedding into one table with its scale multiplied in, moves the hash constants, which are \
+         tensors of the release, into the metadata, and splits the indexer's one product of queries and keys in two",
     ),
     (
         &["nemotron_h"],
@@ -1539,6 +1636,23 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
         "MiMo",
         "the converter writes neither the routed experts' scaling factor nor whether their weights are renormalized, which its description reads",
     ),
+    // (families the engine runs whose GGUF form the table does not map yet: each said by name, not as an architecture of no family)
+    (
+        &["inkling2", "inkling2_loop"],
+        "Inkling 2",
+        "its GGUF form is not mapped yet (the converter decodes the release's FP8 and FP4 experts, reorders their gate and up rows, flips the \
+         convolutions, and writes the relative attention and the attention residual under keys of its own)",
+    ),
+    (
+        &["hy_v4", "hyv4", "hy_v4_flash"],
+        "Hy4",
+        "its GGUF form is not mapped yet (the latent attention's kv_b stored as two products, the residual streams, the indexer, and Hy4 Flash's \
+         n-gram memory)",
+    ),
+    (&["ergo"], "Ergo", "its GGUF form is not mapped yet"),
+    (&["axk2"], "A.X-K2", "its GGUF form is not mapped yet"),
+    (&["ernie5_5"], "ERNIE 5.5", "its GGUF form is not mapped yet"),
+    (&["alice_ai"], "AliceAI", "its GGUF form is not mapped yet"),
 ];
 
 /// The row of the file `g`: its architecture's, the first whose stored name it has where a row asks one; else the refusal (`row`).
@@ -1859,6 +1973,30 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     ))
                 }
                 _ => None,
+            },
+            Get::S(k) => match key(k) {
+                None => None,
+                Some(v) => Some(Value::from(v.as_str().ok_or_else(|| Refusal::new(format!("{arch}.{k}: not a text"), ""))?)),
+            },
+            Get::Chars(k, names) => match key(k) {
+                None => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| Refusal::new(format!("{arch}.{k}: not a text"), ""))?;
+                    let n = listed()? as usize;
+                    // (counted before a list is made of it: no more names than the layers)
+                    if s.chars().take(n + 1).count() != n {
+                        return Err(Refusal::new(format!("{arch}.{k}: not one character for each of the {n} layers"), ""));
+                    }
+                    let list: Done<Vec<Value>> = s
+                        .chars()
+                        .map(|c| {
+                            names.iter().find(|(x, _)| *x == c).map(|(_, name)| Value::from(*name)).ok_or_else(|| {
+                                Refusal::unsupported(format!("{arch}.{k}: a layer '{c}', not a kind of layer the engine reads of {}", row.family), "")
+                            })
+                        })
+                        .collect();
+                    Some(Value::Array(list?))
+                }
             },
             Get::Floats(k) => match key(k) {
                 Some(M::Array(a)) => Some(Value::Array(
@@ -2603,6 +2741,17 @@ mod tests {
                             m.insert(b.into(), Meta::Ints(p.chars().map(|x| if x == c[1] { ff } else { 0 }).collect()));
                         }
                     }
+                    (Get::S(k), 0) => {
+                        if let Some(x) = v.and_then(Value::as_str) {
+                            m.insert(k.into(), Meta::Str(x.into()));
+                        }
+                    }
+                    (Get::Chars(k, names), 0) => {
+                        if let Some(a) = v.and_then(Value::as_array) {
+                            let of = |x: &Value| names.iter().find(|(_, n)| x.as_str() == Some(n)).unwrap_or_else(|| panic!("{path}: {x}")).0;
+                            m.insert(k.into(), Meta::Str(a.iter().map(of).collect()));
+                        }
+                    }
                     (Get::Named(k, names), 0) => {
                         if let Some(x) = v.and_then(Value::as_str) {
                             m.insert(k.into(), Meta::U32(names.iter().find(|(_, n)| *n == x).unwrap_or_else(|| panic!("{path}: {x}")).0 as u32));
@@ -3184,12 +3333,19 @@ mod tests {
     /// support table, and its tensors are the release's, name for name at their shapes. The round trips above write a file by this table's own idea of
     /// the converter; this is the converter's own file.
     fn a_recorded_gguf_is_its_release(gguf: &str, release: &str, family: &str) {
+        a_recorded_gguf_is_its_release_but(gguf, release, family, &|_| {});
+    }
+
+    /// `a_recorded_gguf_is_its_release`, the release's config first changed by `change` where the file says another value of a key (and the run follows
+    /// the file).
+    fn a_recorded_gguf_is_its_release_but(gguf: &str, release: &str, family: &str, change: &dyn Fn(&mut Value)) {
         let (g, record) = recorded_gguf_with(gguf);
         let (row, mine, outs) = crate::gguf::read(&g, &|t| Gguf::recorded_values(&record, &t.name)).unwrap_or_else(|e| panic!("{gguf}: {}", e.what));
         assert_eq!(row.family, family, "{gguf}");
         let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/headers/{release}.json"));
         let h: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        let cfg: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        let mut cfg: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        change(&mut cfg);
         let (a, b) =
             (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{gguf}: {}", e.msg)));
         assert!(text(&b) == text(&a), "{gguf}: the GGUF's description is not the release's:\n{mine:#}");
@@ -3211,6 +3367,22 @@ mod tests {
     #[test]
     fn the_released_lfm3_gguf_is_its_release() {
         a_recorded_gguf_is_its_release("LFM3-1.7B-BF16", "LFM3-1.7B", "LFM");
+    }
+
+    /// Aion 1.0 Instruct's GGUF in BF16, against the release's header.
+    #[test]
+    fn the_released_aion_gguf_is_its_release() {
+        a_recorded_gguf_is_its_release("Aion-1.0-Instruct-2.3B-BF16", "Aion-1.0-Instruct-2.3B", "Aion");
+    }
+
+    /// Dory 1.0's GGUF (its maker's Q5_K_M file), against the release's header: the same description and tensors but for the recurrent loops, which the
+    /// file counts 4 (its converter's own default; its card runs it with the release's 2 by overriding the key in llama.cpp).
+    #[test]
+    fn the_released_dory_gguf_is_its_release_with_its_own_loops() {
+        a_recorded_gguf_is_its_release_but("NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M", "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16", "Dory", &|c| {
+            assert_eq!(c["n_recurrent_loops"], 2);
+            c["n_recurrent_loops"] = 4.into();
+        });
     }
 
     /// A released file's sampling defaults are the model's, as a release's generation_config.json's are: LFM3's recorded header gives a temperature of
@@ -3354,6 +3526,34 @@ mod tests {
     #[test]
     fn an_lfm3_gguf_is_its_release() {
         round_trip("lfm3", manifest("lfm3"), &[], &[], false);
+    }
+
+    /// Aion's GGUF (`aion`): its layers as released, the sliding layers' plain rotary and the full layers' YaRN each at its own base.
+    #[test]
+    fn an_aion_gguf_is_its_release() {
+        let cfg = serde_json::json!({
+            "architectures": ["AionInstructForCausalLM"], "model_type": "aion_instruct", "vocab_size": 256, "hidden_size": 64, "intermediate_size": 128,
+            "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "hidden_act": "silu",
+            "max_position_embeddings": 4096, "rms_norm_eps": 1e-6, "tie_word_embeddings": true, "attention_bias": false,
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"], "sliding_window": 8,
+            "rope_parameters": {
+                "full_attention": {
+                    "beta_fast": 32.0, "beta_slow": 1.0, "factor": 16.0, "original_max_position_embeddings": 256, "rope_theta": 32000, "rope_type": "yarn"
+                },
+                "sliding_attention": {"rope_type": "default", "rope_theta": 10000}
+            }
+        });
+        round_trip("aion", cfg, &[], &[], false);
+    }
+
+    /// Dory's GGUF (`dory`): a block an attention or an MLP, the residual's rate a block under one stored name, the blocks' kinds from the file's text of
+    /// one character a block, the loops from its count.
+    #[test]
+    fn a_dory_gguf_is_its_release() {
+        round_trip("dory", manifest("dory"), &[], &[], false);
+        let mut cfg = manifest("dory");
+        cfg["n_recurrent_loops"] = 3.into();
+        round_trip("dory", cfg, &[], &[], false);
     }
 
     #[test]

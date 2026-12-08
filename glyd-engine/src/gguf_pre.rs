@@ -272,6 +272,14 @@ pub const PRE: &[(&[&str], &[&str], bool, bool)] = &[
     (&["starcoder"], &[r#"\p{N}"#, r#"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)"#], false, false),
     (&["superbpe"], &[r#"\p{N}+"#, r#"(?=(\d{3})+(?!\d))"#], false, false),
     (
+        &["tekken", "pixtral"],
+        &[
+            r#"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"#,
+        ],
+        true,
+        true,
+    ),
+    (
         &["tiny_aya", "cohere2moe"],
         &[
             r#"\d{1,3}(?=(?:\d{3})*\b)"#,
