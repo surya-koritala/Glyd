@@ -1,1 +1,0 @@
-- With `--long-prefill-token-threshold`, two of vLLM's settings: `--long-prefill-token-threshold-adaptive` gives long prompts read together an equal share of each step, and `--max-long-partial-prefills N` limits how many long prompts are read in one step so short prompts go beside them. A short prompt's first token no longer waits for a long prompt to finish reading.
