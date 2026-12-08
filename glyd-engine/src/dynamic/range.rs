@@ -1554,7 +1554,7 @@ fn served(r: &mut Run, prompt: &[u32], params: Params, new: usize) -> Result<((V
     let Some((k, step)) = r.as_step(1)? else { return err("the whole model is no scheduler's step") };
     let mut s = Sched::new(step, k).keeping(false).recording_rows(true);
     let (tx, rx) = mpsc::channel();
-    let reply = Reply { params, max_new: new, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false };
+    let reply = Reply { params, max_new: new, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
     s.submit(Submit {
         prompt: prompt.to_vec(),
         reply,

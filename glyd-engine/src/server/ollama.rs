@@ -566,7 +566,7 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
     }
     let (o, as_chat) = if chat { (chat_of(&v), true) } else { generate_of(&v).map(|(o, c)| (Ok(o), c)).unwrap_or_else(|e| (Err(e), true)) };
     let o = match o {
-        Ok(o) => o,
+        Ok(o) => super::with_model(o, &v),
         Err(m) => return fail(s, cors, 400, &m),
     };
     // (the stream the engine is asked for is the reply's, text as it comes: where there are tools it is the whole reply, read for its calls, and sent at once)

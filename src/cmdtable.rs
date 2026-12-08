@@ -138,6 +138,11 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory"),
     Flag::new("users", "N", "how many users the server holds at once").model("4"),
     Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").global("the GPU with the most free memory"),
+    Flag::new(
+        "device",
+        "WHERE",
+        "where the model runs: gpu, or cpu (the CPU backend: the release's weights as stored, correct and slow); not given, a GPU where one is found, else the CPU",
+    ),
     Flag::new("machine", "NAME|FILE", "plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on"),
     Flag::new("json", "", "the answer as JSON on the standard output, for a program to read"),
     Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service"),
@@ -449,6 +454,11 @@ pub const FLAGS: &[Flag] = &[
     )
     .model("off"),
     Flag::new(
+        "lora",
+        "NAME=PATH",
+        "a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)",
+    ),
+    Flag::new(
         "load-mode",
         "MODE",
         "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct",
@@ -478,7 +488,7 @@ pub const CMDS: &[Cmd] = &[
                  said in a line where it is a lossy one. \
                  --prompt TEXT answers once and exits: within 2,048 tokens (--max-tokens N), of which the thinking of a model that thinks takes at most half \
                  (--reasoning-budget N: that many, -1 no bound; --no-think: none). Where the service is running the chat goes through it.",
-        flags: &["context", "users", "devices", "port", "host", "load-mode", "host-margin", "exact-replies", "offline"],
+        flags: &["context", "users", "device", "devices", "port", "host", "load-mode", "host-margin", "exact-replies", "offline"],
     },
     Cmd {
         name: "serve",
@@ -489,6 +499,7 @@ pub const CMDS: &[Cmd] = &[
         flags: &[
             "context",
             "users",
+            "device",
             "devices",
             "port",
             "host",
@@ -555,6 +566,7 @@ pub const CMDS: &[Cmd] = &[
             "host-memory",
             "host-margin",
             "exact-replies",
+            "lora",
             "load-mode",
             "kv-host-memory",
             "yes",
@@ -580,10 +592,10 @@ pub const CMDS: &[Cmd] = &[
     Cmd {
         name: "create",
         args: "NAME -f MODELFILE",
-        summary: "make a variant: a base model with a system prompt, sampling defaults, a template, a context",
-        detail: "MODELFILE is Ollama's: FROM, PARAMETER, SYSTEM, MESSAGE, a Jinja TEMPLATE and LICENSE (a Go template, an ADAPTER and a parameter Glyd has no field for are refused, \
-                 named). A variant holds no weights; glyd serve NAME serves its base with its settings, and the service serves two variants of one base on one load. glyd rm NAME \
-                 takes it out.",
+        summary: "make a variant: a base model with a system prompt, sampling defaults, a template, a context, a LoRA adapter",
+        detail: "MODELFILE is Ollama's: FROM, PARAMETER, SYSTEM, MESSAGE, a Jinja TEMPLATE, LICENSE and ADAPTER (a PEFT LoRA adapter's directory or Hub id; a Go template, \
+                 a GGUF adapter and a parameter Glyd has no field for are refused, named). A variant holds no weights; glyd serve NAME serves its base with its settings \
+                 (its adapter under its name), and the service serves two variants of one base on one load. glyd rm NAME takes it out.",
         flags: &[],
     },
     Cmd { name: "cp", args: "SOURCE DEST", summary: "copy a variant, or give a model a second name, as a variant", detail: "", flags: &[] },
@@ -710,7 +722,7 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL[:LEVEL]",
         summary: "what a run would do on this computer, before anything is downloaded",
         detail: "The level, where the weights go, the context and the predicted tokens a second. --machine plans for another computer.",
-        flags: &["context", "users", "devices", "machine", "load-mode", "host-margin", "json"],
+        flags: &["context", "users", "device", "devices", "machine", "load-mode", "host-margin", "json"],
     },
     Cmd {
         name: "doctor",

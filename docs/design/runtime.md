@@ -56,7 +56,9 @@ heads of 128, 256 and 512 and the latent attention's rows (`kvshapes`, `kv12chec
    epilogue); there is no general operator graph. Glyd's formats need their own product kernels on every vendor anyway, so an
    operator graph would buy little and cost the fusions that make the fixed time.
 6. **The CPU f32 reference is a backend.** `Ref` implements every kind in plain f32 Rust and runs whole tiny models, so the same
-   description is checked kind by kind and end to end (R2, R7). The M5a CPU backend (V4) is a separate, fast backend.
+   description is checked kind by kind and end to end (R2, R7). The first CPU backend (V4, `runtime::cpu`) is this reference run whole as a
+   scheduler's step, one sequence at a time with its caches kept between steps: correct, slow. A fast CPU backend (SIMD products, threads by
+   layer, NUMA) is later work on the same seam.
 7. **Typed launches from one definition.** Each kernel takes one `#[repr(C)]` argument struct defined in Rust; the build writes the C
    header the `.cu` (and later Metal) sources include, so the types cannot drift (R15).
 8. **Memory is arenas, sized by the plan at load.** Weights, KV pages, state slots, the step workspace and pinned host staging are

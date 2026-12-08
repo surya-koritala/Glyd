@@ -1,6 +1,8 @@
 //! Qwen3.8-Flash-Next (`Qwen4ExpForConditionalGeneration`, model_type qwen4_exp, 2026) as the engine reads it: the config (12 times three Gated DeltaNet layers and one Qwen Sparse Attention layer, a mixture of 512
 //! experts in every layer, four residual streams joined by Gated Residuals, the n-gram embedding at layer 1, one MTP layer) and the tensors it loads. The reference: transformers 5.19.0's modeling_qwen4_exp.py;
-//! research/qwen38-flash-next.md has the numbers.
+//! research/qwen38-flash-next.md has the numbers. Qwen4 (`Qwen4MoeForConditionalGeneration`, model_type qwen4_moe, its release of December 2026) is the same
+//! layers with other counts (40 layers of 2,048, 256 experts, 8 a token), read by its own class: transformers' `Qwen4MoeTextConfig` is the preview's with
+//! the indexer on where a config leaves its keys out.
 
 use crate::ffi::{err, Error, Result};
 use crate::qwen35::Pack35;
@@ -66,6 +68,8 @@ pub struct ConfigQx {
     pub ple: Option<PleDims>,
     pub mtp_layers: usize,
     pub prefix: &'static str,
+    /// The family's name in words: the preview's (Qwen3.8-Flash-Next) or the release's (Qwen4).
+    pub family: &'static str,
 }
 
 /// Whether a config.json is a Qwen3.8-Flash-Next's.
@@ -86,9 +90,12 @@ impl ConfigQx {
     pub fn of(c: &ModelConfig, label: &str, generation: Option<&str>) -> Result<ConfigQx> {
         use serde_json::Value;
         let v = &c.top;
-        if v.get("model_type").and_then(Value::as_str) != Some("qwen4_exp") {
-            return err(format!("{label}: not a qwen4_exp model"));
-        }
+        // (the preview's wrapper, or the release's: the same layers, the release's class with the indexer on where a config leaves its keys out)
+        let release = match v.get("model_type").and_then(Value::as_str) {
+            Some("qwen4_exp") => false,
+            Some("qwen4_moe") => true,
+            _ => return err(format!("{label}: not a qwen4_exp or qwen4_moe model")),
+        };
         let t = v.get("text_config").and_then(Value::as_object).ok_or_else(|| Error(format!("{label}: no text_config")))?;
         let get = |k: &str| t.get(k).filter(|x| **x != Value::Null).ok_or_else(|| Error(format!("{label}: no {k}")));
         let u = |k: &str| -> Result<usize> { get(k)?.as_u64().map(|x| x as usize).ok_or_else(|| Error(format!("{label}: {k}: not an integer"))) };
@@ -173,6 +180,13 @@ impl ConfigQx {
             Some(Value::Null) | None => t.get("mtp").and_then(|m| m.get("num_hidden_layers")).and_then(Value::as_u64).unwrap_or(0) as usize,
             Some(x) => x.as_u64().unwrap_or(0) as usize,
         };
+        // (the release's class: its own count of the draft head's layers before the preview's keys)
+        let mtp_layers = match t.get("num_mtp_layers").filter(|_| release) {
+            Some(Value::Null) | None => mtp_layers,
+            Some(x) => x.as_u64().unwrap_or(0) as usize,
+        };
+        // (the indexer: the preview's class has it where the config has its keys; the release's has each where the config leaves it out)
+        let ix = |k: &str, d: usize| if release { u_or(k, d) } else { u(k) };
         let c = ConfigQx {
             hidden: u("hidden_size")?,
             layers,
@@ -191,10 +205,10 @@ impl ConfigQx {
             head_dim,
             rotary,
             theta,
-            ix_heads: u("indexer_n_heads")?,
-            ix_dim: u("indexer_head_dim")?,
-            ix_budget: u("indexer_budget")?,
-            ix_block: u("indexer_compress_ratio")?,
+            ix_heads: ix("indexer_n_heads", 4)?,
+            ix_dim: ix("indexer_head_dim", 256)?,
+            ix_budget: ix("indexer_budget", 2048)?,
+            ix_block: ix("indexer_compress_ratio", 4)?,
             hc: u_or("hc_count", 4)?,
             hc_rank: u_or("hc_lowrank", 320)?,
             experts: u("num_experts")?,
@@ -205,6 +219,7 @@ impl ConfigQx {
             ple,
             mtp_layers,
             prefix: "model.language_model.",
+            family: if release { "Qwen4" } else { "Qwen3.8-Flash-Next" },
         };
         // (what the kernels hold to: kernels/qwen4x.cu's and the delta rule's)
         if u_or("linear_key_head_dim", 128)? != 128 || u_or("linear_value_head_dim", 128)? != 128 || c.conv != 4 || c.nk == 0 || !c.nv.is_multiple_of(c.nk) {
@@ -242,17 +257,17 @@ impl ConfigQx {
             .map(|b| match b {
                 Body::Mixer(Mixer::Linear(_)) => Ok(QxKind::Gdn),
                 Body::Mixer(Mixer::Attention(_)) => Ok(QxKind::Attn),
-                b => err(format!("Qwen3.8-Flash-Next: a {b:?}, where a layer is Gated DeltaNet or attention")),
+                b => err(format!("{}: a {b:?}, where a layer is Gated DeltaNet or attention", own.family)),
             })
             .collect::<Result<_>>()?;
         let lin = mixers.iter().find_map(|b| if let Body::Mixer(Mixer::Linear(l)) = b { Some(l) } else { None });
         let attn = mixers.iter().find_map(|b| if let Body::Mixer(Mixer::Attention(a)) = b { Some(a) } else { None });
-        let (lin, attn) = lin.zip(attn).ok_or_else(|| Error("Qwen3.8-Flash-Next: no Gated DeltaNet layer or no attention layer".into()))?;
+        let (lin, attn) = lin.zip(attn).ok_or_else(|| Error(format!("{}: no Gated DeltaNet layer or no attention layer", own.family)))?;
         let (ix, rope) =
-            attn.indexer.as_ref().zip(attn.rope.as_ref()).ok_or_else(|| Error("Qwen3.8-Flash-Next: an attention without its indexer or rotary".into()))?;
+            attn.indexer.as_ref().zip(attn.rope.as_ref()).ok_or_else(|| Error(format!("{}: an attention without its indexer or rotary", own.family)))?;
         let moe = m.blocks.iter().find_map(|b| if let Body::Ffn(Ffn::Moe(e)) = &b.body { Some(e) } else { None });
         let gr = m.blocks.iter().find_map(|b| if let Residual::GatedStreams(g) = b.residual { Some(g) } else { None });
-        let (moe, gr) = moe.zip(gr).ok_or_else(|| Error("Qwen3.8-Flash-Next: no experts or no gated residuals".into()))?;
+        let (moe, gr) = moe.zip(gr).ok_or_else(|| Error(format!("{}: no experts or no gated residuals", own.family)))?;
         // (the experts' widths: the shapes said of the first layer's tensors of each role)
         let width = |role: &str, at: usize| -> Result<usize> {
             d.blocks
@@ -261,7 +276,7 @@ impl ConfigQx {
                 .find(|(r, _)| r == role)
                 .and_then(|(_, s)| if let Source::Tensor(n) = s { d.shapes.get(n) } else { None })
                 .and_then(|s| s.get(at).copied())
-                .ok_or_else(|| Error(format!("Qwen3.8-Flash-Next: no shape said of {role}")))
+                .ok_or_else(|| Error(format!("{}: no shape said of {role}", own.family)))
         };
         let mut layer = 0;
         let mut ple = None;
@@ -305,6 +320,7 @@ impl ConfigQx {
             ple,
             mtp_layers: d.mtp_layers,
             prefix: own.prefix,
+            family: own.family,
         })
     }
 
@@ -316,11 +332,7 @@ impl ConfigQx {
         }
         let at = a.bytes().zip(b.bytes()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
         let near = |s: &str| s.get(at.saturating_sub(40)..(at + 40).min(s.len())).unwrap_or("").to_string();
-        err(format!(
-            "Qwen3.8-Flash-Next: its description and this engine's reading of its config differ (at {:?}, where the engine has {:?})",
-            near(&b),
-            near(&a)
-        ))
+        err(format!("{}: its description and this engine's reading of its config differ (at {:?}, where the engine has {:?})", own.family, near(&b), near(&a)))
     }
 
     pub fn layers_of(&self, kind: QxKind) -> usize {

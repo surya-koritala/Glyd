@@ -371,6 +371,7 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     // (rows recorded without the routers' choices traced: the passes run as a server's do, graphs and all)
     let mut s = Sched::new(step, k).recording(true).recording_rows(true).tracing_choices(false);

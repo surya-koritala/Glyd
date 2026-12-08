@@ -78,11 +78,12 @@ one with a tag: `glyd run google/gemma-4-12B-it:wren`. The KV cache is bf16 page
 | NVIDIA | Linux&nbsp;aarch64 | GH200, GB200, DGX Spark, Jetson Thor | Built, not&nbsp;measured |
 | NVIDIA | Windows&nbsp;x86_64 | The same GPUs as Linux x86_64 | Preview |
 | AMD | Linux&nbsp;x86_64 | RDNA 3 and 4 | Development&nbsp;build |
-| Apple | macOS | M-series Macs | [Planned](ROADMAP.md) |
-| None (CPU&nbsp;only) | x86_64, arm64 | | [Planned](ROADMAP.md) |
+| Apple | macOS | M-series Macs | CPU&nbsp;backend (slow); Metal [planned](ROADMAP.md) |
+| None (CPU&nbsp;only) | x86_64, arm64 | | CPU&nbsp;backend (slow) |
 
-NVIDIA GPUs need driver R535 or newer (R570 for Blackwell). The AMD build is made from source with `GLYD_HIP=1`. `glyd doctor` checks a
-machine and says what to fix.
+NVIDIA GPUs need driver R535 or newer (R570 for Blackwell). The AMD build is made from source with `GLYD_HIP=1`. Where no GPU is found, or
+with `--device cpu`, a model runs on the CPU backend: the engine's reference arithmetic, correct and slow, at the lossless level
+([Install](docs/guide/src/install.md#no-gpu-the-cpu-backend)). `glyd doctor` checks a machine and says what to fix.
 
 | Setup | What runs | Status |
 | :--- | :--- | :--- |

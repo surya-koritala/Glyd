@@ -17,14 +17,14 @@ Chat with a model in the terminal and at one URL.
 .br
 MODEL is a short name (gemma4, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, said in a line where it is a lossy one. \-\-prompt TEXT answers once and exits: within 2,048 tokens (\-\-max\-tokens N), of which the thinking of a model that thinks takes at most half (\-\-reasoning\-budget N: that many, \-1 no bound; \-\-no\-think: none). Where the service is running the chat goes through it.
 .br
-Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-exact\-replies, \-\-offline
+Flags: \-\-context N, \-\-users N, \-\-device WHERE, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-exact\-replies, \-\-offline
 .TP
 .B glyd serve MODEL[:LEVEL]
 The OpenAI\-compatible API and the chat page.
 .br
 Also the Anthropic and Ollama request shapes (docs/serve\-api.md). GLYD_API_KEY, in the environment, guards /v1. Every flag below has an environment variable (GLYD_ and its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.
 .br
-Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-scheduling\-policy POLICY, \-\-first\-token\-target X, \-\-kv\-free\-floor X, \-\-wait\-cap SECS, \-\-priority\-scheduling\-preemption\-threshold N, \-\-admission\-order ORDER, \-\-admission\-aging SECS, \-\-key\-policy JSON, \-\-long\-prefill\-token\-threshold\-adaptive, \-\-max\-long\-partial\-prefills N, \-\-responses\-store N, \-\-responses\-store\-bytes N, \-\-responses\-store\-ttl TIME, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-api\-key KEY, \-\-ollama\-port N, \-\-drain\-timeout SECS, \-\-access\-log, \-\-status\-file FILE, \-\-host\-memory GIB, \-\-host\-margin GIB, \-\-exact\-replies, \-\-load\-mode MODE, \-\-kv\-host\-memory GIB, \-\-yes, \-\-offline
+Flags: \-\-context N, \-\-users N, \-\-device WHERE, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-scheduling\-policy POLICY, \-\-responses\-store N, \-\-responses\-store\-bytes N, \-\-responses\-store\-ttl TIME, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-api\-key KEY, \-\-ollama\-port N, \-\-drain\-timeout SECS, \-\-access\-log, \-\-status\-file FILE, \-\-host\-memory GIB, \-\-host\-margin GIB, \-\-exact\-replies, \-\-lora NAME=PATH, \-\-load\-mode MODE, \-\-kv\-host\-memory GIB, \-\-yes, \-\-offline
 .TP
 .B glyd pull MODEL[:LEVEL]
 Download a model by name or Hub id.
@@ -46,9 +46,9 @@ Take a model out of the cache, and its packed copies.
 A name with no level takes every level of the model. No other model's files are touched.
 .TP
 .B glyd create NAME \-f MODELFILE
-Make a variant: a base model with a system prompt, sampling defaults, a template, a context.
+Make a variant: a base model with a system prompt, sampling defaults, a template, a context, a LoRA adapter.
 .br
-MODELFILE is Ollama's: FROM, PARAMETER, SYSTEM, MESSAGE, a Jinja TEMPLATE and LICENSE (a Go template, an ADAPTER and a parameter Glyd has no field for are refused, named). A variant holds no weights; glyd serve NAME serves its base with its settings, and the service serves two variants of one base on one load. glyd rm NAME takes it out.
+MODELFILE is Ollama's: FROM, PARAMETER, SYSTEM, MESSAGE, a Jinja TEMPLATE, LICENSE and ADAPTER (a PEFT LoRA adapter's directory or Hub id; a Go template, a GGUF adapter and a parameter Glyd has no field for are refused, named). A variant holds no weights; glyd serve NAME serves its base with its settings (its adapter under its name), and the service serves two variants of one base on one load. glyd rm NAME takes it out.
 .TP
 .B glyd cp SOURCE DEST
 Copy a variant, or give a model a second name, as a variant.
@@ -79,7 +79,7 @@ The background service: models load on request and unload when idle.
 .br
 With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's secret pulls (with \-\-allow\-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change; with \-\-allow\-unsigned\-local an Ollama client on this computer (ollama pull, ollama rm) needs no secret.
 .br
-Flags: \-\-port N, \-\-host ADDRESS, \-\-keep\-alive TIME, \-\-max\-loaded N, \-\-models\-memory\-margin N, \-\-stop\-timeout SECS, \-\-no\-models\-autoload, \-\-max\-queue N, \-\-busy\-timeout SECS, \-\-context N, \-\-users N, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-exact\-replies, \-\-kv\-host\-memory GIB, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-scheduling\-policy POLICY, \-\-first\-token\-target X, \-\-kv\-free\-floor X, \-\-wait\-cap SECS, \-\-priority\-scheduling\-preemption\-threshold N, \-\-admission\-order ORDER, \-\-admission\-aging SECS, \-\-key\-policy JSON, \-\-long\-prefill\-token\-threshold\-adaptive, \-\-max\-long\-partial\-prefills N, \-\-responses\-store N, \-\-responses\-store\-bytes N, \-\-responses\-store\-ttl TIME, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-allow\-pull, \-\-allow\-remote\-manage, \-\-allow\-unsigned\-local, \-\-drain\-timeout SECS, \-\-json
+Flags: \-\-port N, \-\-host ADDRESS, \-\-keep\-alive TIME, \-\-max\-loaded N, \-\-models\-memory\-margin N, \-\-stop\-timeout SECS, \-\-no\-models\-autoload, \-\-max\-queue N, \-\-busy\-timeout SECS, \-\-context N, \-\-users N, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-exact\-replies, \-\-kv\-host\-memory GIB, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-scheduling\-policy POLICY, \-\-responses\-store N, \-\-responses\-store\-bytes N, \-\-responses\-store\-ttl TIME, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-allow\-pull, \-\-allow\-remote\-manage, \-\-allow\-unsigned\-local, \-\-drain\-timeout SECS, \-\-json
 .TP
 .B glyd config show | path | schema | page
 The settings glyd serve and glyd service would start with, and where each comes from.
@@ -98,7 +98,7 @@ What a run would do on this computer, before anything is downloaded.
 .br
 The level, where the weights go, the context and the predicted tokens a second. \-\-machine plans for another computer.
 .br
-Flags: \-\-context N, \-\-users N, \-\-devices LIST, \-\-machine NAME|FILE, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-json
+Flags: \-\-context N, \-\-users N, \-\-device WHERE, \-\-devices LIST, \-\-machine NAME|FILE, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-json
 .TP
 .B glyd doctor [\-\-bundle [FILE]] [\-\-no\-logs] [\-\-report [MODEL ...]]
 What this computer has for running models, each check with the line that fixes it.
@@ -194,6 +194,9 @@ how many users the server holds at once
 .TP
 .B \-\-devices LIST
 the GPUs to use, as the driver numbers them (0,1)
+.TP
+.B \-\-device WHERE
+where the model runs: gpu, or cpu (the CPU backend: the release's weights as stored, correct and slow); not given, a GPU where one is found, else the CPU
 .TP
 .B \-\-machine NAME|FILE
 plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on
@@ -348,33 +351,6 @@ new requests are let in to run once as many wait as there are places, or once th
 .B \-\-scheduling\-policy POLICY
 the order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first
 .TP
-.B \-\-first\-token\-target X
-a time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with \-\-max\-queued\-tokens the lower; past it 503
-.TP
-.B \-\-kv\-free\-floor X
-a share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry\-After
-.TP
-.B \-\-wait\-cap SECS
-a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT\-LLM's waiting_queue_max_wait_s)
-.TP
-.B \-\-priority\-scheduling\-preemption\-threshold N
-with \-\-scheduling\-policy priority, a request that finds no place has the least preferred running one sent back for it (to go on later, its stream whole) where its priority is lower by more than N (SGLang's flag)
-.TP
-.B \-\-admission\-order ORDER
-the order within a priority, over the first 64 waiting requests: fcfs, as they come; lpm, the most prompt tokens found in the KV cache first; shortest\-prefill\-first, the fewest prompt tokens not found there first (SGLang's policies)
-.TP
-.B \-\-admission\-aging SECS
-with an \-\-admission\-order other than fcfs, a request that has waited this long goes before the ones the order put ahead of it
-.TP
-.B \-\-key\-policy JSON
-rules of the API keys, each named by 16 or more hex digits of its SHA\-256 (printf %s KEY | sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin
-.TP
-.B \-\-long\-prefill\-token\-threshold\-adaptive
-with \-\-long\-prefill\-token\-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag)
-.TP
-.B \-\-max\-long\-partial\-prefills N
-the most prompts longer than \-\-long\-prefill\-token\-threshold read in one step: a shorter one goes beside them, the next long one waits (vLLM's flag)
-.TP
 .B \-\-responses\-store N
 the most finished responses the Responses API keeps in memory for previous_response_id and GET /v1/responses/ID, the one used longest ago going first; 0: none
 .TP
@@ -428,6 +404,9 @@ the computer's memory a plan keeps free for the system and other programs when i
 .TP
 .B \-\-exact\-replies
 a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve\-api.md)
+.TP
+.B \-\-lora NAME=PATH
+a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)
 .TP
 .B \-\-load\-mode MODE
 how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct

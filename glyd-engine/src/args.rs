@@ -14,6 +14,7 @@ const SWITCHES: &[&str] = &[
     "quality",
     "bar",
     "cpu-ref",
+    "cpu-backend",
     "sequence",
     "list-cases",
     "p2p",
@@ -168,6 +169,8 @@ const BY_COMMAND: &[(&str, &str, bool)] = &[
     ("usercheck", "floor", false),
     ("storecheck", "floor", false),
     ("floortrace", "sequence", true),
+    // (`kindcheck --lora` checks the adapters, where `serve --lora NAME=PATH` names one)
+    ("kindcheck", "lora", false),
 ];
 
 /// Every flag a command of the engine reads by name, the shared flags of the commands' table (src/cmdtable.rs) apart: a flag that is none of these, of that table's or of
@@ -211,6 +214,7 @@ pub const KNOWN: &[&str] = &[
     "copy",
     "copytest",
     "costs",
+    "cpu-backend",
     "cpu-dump",
     "cpu-pin",
     "cpu-ref",
@@ -222,7 +226,6 @@ pub const KNOWN: &[&str] = &[
     "decoded",
     "dense",
     "depth",
-    "device",
     "device-plan",
     "dir",
     "dirs",
