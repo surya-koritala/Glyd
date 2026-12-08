@@ -1,0 +1,8 @@
+== start Tue Dec  8 00:18:29 UTC 2026
+== fit
+rc=0
+== run Qwen/Qwen4-35B-A3B
+rc=0 in 76.7 s
+== run Qwen/Qwen4-35B-A3B:wren
+rc=0 in 86.6 s
+== end Tue Dec  8 00:21:13 UTC 2026

@@ -36,6 +36,8 @@ runs:
           echo "CARGO_BUILD_JOBS=8"
           echo "RUST_TEST_THREADS=8"
         } >> "$GITHUB_ENV"
+    # (not on an AWS runner, which ends after its job: there target/ is the image's build (below) or the checkout's own, never a link to a kept
+    # directory, which made cargo fail when a restored cache held it, "target: Not a directory")
     - if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'aws-') && inputs.keep-target != ''
       shell: bash
       env:

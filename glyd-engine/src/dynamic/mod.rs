@@ -32,7 +32,7 @@ pub(crate) use rows::batch_prefill;
 pub(crate) use rows::exact;
 #[cfg(feature = "dev")]
 pub(crate) use rows::exact_refused;
-#[cfg(all(test, feature = "dev"))]
+#[cfg(test)]
 pub(crate) use rows::pool_blocks;
 pub(crate) use rows::seq_blocks;
 pub use rows::set_exact;
