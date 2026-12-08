@@ -421,9 +421,11 @@ pub fn describe_dir_of(dir: &std::path::Path, c: &ModelConfig) -> Result<(Descri
     if let Some(have) = &have {
         d.check(have, false).map_err(|e| e.context(&label))?;
     }
-    // (a save of a model whose experts the release stacks a layer holds them a pack an expert: `Described::as_saved`)
+    // (a save of a model whose experts the release stacks a layer holds them a pack an expert: `Described::as_saved`; a hummingbird directory holds the
+    // release's tensors by the release's names but its routed experts, which are files of their own: src/hb_pack.rs)
     let interleaved = || d.blocks.iter().flatten().any(|(r, s)| r.starts_with("experts_") && matches!(s, Source::Deinterleaved(_)));
-    if dir.join("glyd.json").exists() && (d.experts_stacked() || interleaved()) {
+    let hummingbird = || matches!(crate::hb_pack::HbDir::open(dir), Ok(Some(_)));
+    if dir.join("glyd.json").exists() && (d.experts_stacked() || interleaved()) && !hummingbird() {
         d = d.as_saved().map_err(|e| e.context(&label))?;
     }
     Ok((d, label))

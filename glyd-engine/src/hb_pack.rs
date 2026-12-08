@@ -801,6 +801,10 @@ pub(crate) mod tests {
         }
         assert!(hb.of_layer(nl).is_none());
         assert_eq!(std::fs::read_to_string(out.join(crate::chat::COMPAT_TEMPLATE)).unwrap(), "{{ messages }}");
+        // (the directory is described by the release's names, its experts' among them, as its loader lowers it: not as a save of experts a pack each)
+        let (dd, _) = crate::runtime::describe::describe_dir(&out).unwrap();
+        assert_eq!((&dd.desc.blocks, &dd.blocks), (&d.desc.blocks, &d.blocks));
+        crate::dynamic::qwen4x::lowered(&out, 256).unwrap();
         // (the dynamic route's sizing: each decoder layer with its own experts)
         let per = crate::dynamic::split::hb_layer_bytes(&out, nl).unwrap();
         for r in &hb.layers {
