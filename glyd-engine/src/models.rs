@@ -17,9 +17,22 @@ use std::path::{Path, PathBuf};
 /// The manifest's version this program reads.
 pub const MANIFEST_VERSION: u64 = 1;
 
-/// Models we test and show are released within the last six months of this date (the owner's rule, 2026-11-20): the default of every family that is not `legacy` is no older.
-/// An older model still resolves by name; it is no family's default, and no example or listing offers it.
-pub const RECENT_CUTOFF: &str = "2026-05-20";
+/// Models we test and show were released within the last six months (the owner's rule, 2026-11-20): the cutoff as of `today` (YYYY-MM-DD) is the same day six
+/// months before (the month's last day where that month is shorter: 2026-08-31 gives 2026-02-28). It moves with the date: a family whose default was released
+/// before it is `legacy` from that day (`Manifest::aged`), whatever the manifest says. An older model still resolves by name; no listing offers it first.
+pub fn recent_cutoff(today: &str) -> String {
+    let num = |r: std::ops::Range<usize>| today.get(r).and_then(|t| t.parse::<i64>().ok()).unwrap_or(1);
+    let (y, m, d) = (num(0..4), num(5..7), num(8..10));
+    let (y, m) = if m > 6 { (y, m - 6) } else { (y - 1, m + 6) };
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let last = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    format!("{y:04}-{m:02}-{:02}", d.clamp(1, last))
+}
 
 /// The manifest as the repository holds it.
 const EMBEDDED: &str = include_str!("../models.json");
@@ -166,6 +179,22 @@ impl Manifest {
     /// The manifest this program has: the file `$GLYD_MODELS` names; else the later of the program's own and the one `glyd names update` fetched (`<cache>/models.json`), so a new release's
     /// manifest is not hidden by an old fetched one. A file that is not a manifest is said and left.
     pub fn load() -> Manifest {
+        Manifest::read().aged(&today())
+    }
+
+    /// The manifest as of `today`: each family whose default was released before `recent_cutoff(today)` is `legacy`, as are those the manifest marks so.
+    /// A default with no release date is left as the manifest has it.
+    pub fn aged(mut self, today: &str) -> Manifest {
+        let cut = recent_cutoff(today);
+        for f in &mut self.families {
+            let released = f.models.iter().find(|e| e.default).and_then(|e| e.released.as_deref());
+            f.legacy |= released.is_some_and(|r| r < cut.as_str());
+        }
+        self
+    }
+
+    /// `load` before the date is applied: the manifest's own marks.
+    fn read() -> Manifest {
         if let Some(p) = std::env::var_os("GLYD_MODELS").filter(|v| !v.is_empty()).map(PathBuf::from) {
             match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| Manifest::parse(&t)) {
                 Ok(m) => return m,
@@ -1237,17 +1266,77 @@ mod tests {
         assert!(Manifest::parse("{\"version\":1,\"families\":[{\"name\":\"x\",\"models\":[{\"size\":\"1b\",\"repo\":\"a/b\",\"default\":true,\"license\":\"mit\",\"gated\":\"manual\",\"measured\":null}]}]}").is_ok());
     }
 
+    /// The cutoff is the same day six months before (the month's last day where that month is shorter), and a family is legacy from the day its default's
+    /// release passes it: as of 2026-12-08 Gemma 4 12B (2026-05-23) is before the cutoff (2026-06-08). Before, the cutoff was a constant, 2026-05-20.
+    #[test]
+    fn the_cutoff_moves_with_the_date() {
+        assert_eq!(recent_cutoff("2026-12-08"), "2026-06-08");
+        assert_eq!(recent_cutoff("2026-08-31"), "2026-02-28");
+        assert_eq!(recent_cutoff("2028-08-31"), "2028-02-29");
+        assert_eq!(recent_cutoff("2027-03-31"), "2026-09-30");
+        assert_eq!(recent_cutoff("2027-01-15"), "2026-07-15");
+        for day in [manifest().updated, "2026-12-08".to_string(), "2027-03-01".to_string(), "2027-12-31".to_string()] {
+            let cut = recent_cutoff(&day);
+            for f in manifest().aged(&day).families {
+                let released = f.models.iter().find(|e| e.default).and_then(|e| e.released.clone()).unwrap();
+                assert_eq!(f.legacy, released < cut, "{} as of {day}: released {released}, the cutoff {cut}", f.name);
+            }
+        }
+        let legacy = |day: &str, name: &str| manifest().aged(day).families.iter().any(|f| f.name == name && f.legacy);
+        assert!(legacy("2026-12-08", "gemma4") && !legacy("2026-12-08", "granite4.2") && legacy("2027-02-08", "granite4.2"));
+        // (an older family's name still resolves)
+        assert_eq!(resolve("gemma4", &manifest().aged("2026-12-08")).unwrap().unwrap().repo, "google/gemma-4-12B-it");
+    }
+
+    /// The model a new install is sent to (the install scripts' next step, the first-run page's first commands, doctor's sample plan) is a release of the catalog
+    /// inside the window as of the catalog's date. Before, each was Gemma 4 12B (released 2026-05-23), older than six months from 2026-06-08 on.
+    #[test]
+    fn the_model_a_new_install_is_sent_to_is_a_recent_one() {
+        let m = manifest();
+        let cut = recent_cutoff(&m.updated);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut named: Vec<(String, String)> = vec![("doctor's sample plan".into(), crate::doctor::SAMPLE_MODEL.to_string())];
+        for file in ["scripts/install.sh", "scripts/install.ps1"] {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            let next = text.lines().find_map(|l| Some(l.split_once("Next: glyd run ")?.1.split_whitespace().next()?.to_string()));
+            named.push((file.into(), next.unwrap_or_else(|| panic!("{file}: no next step"))));
+        }
+        let first = std::fs::read_to_string(root.join("docs/guide/src/first-run.md")).unwrap();
+        for l in first.split("```").nth(1).unwrap().lines().filter_map(|l| l.strip_prefix("glyd run ").or_else(|| l.strip_prefix("glyd fit "))) {
+            named.push(("docs/guide/src/first-run.md".into(), l.split_whitespace().next().unwrap().to_string()));
+        }
+        assert!(named.len() >= 5, "{named:?}");
+        for (place, model) in named {
+            let base = levels::split_tag(&model).0;
+            let repo = match resolve(base, &m) {
+                Ok(Some(r)) => r.repo,
+                _ => base.to_string(),
+            };
+            let released = m.families.iter().flat_map(|f| &f.models).find(|e| e.repo.eq_ignore_ascii_case(&repo)).and_then(|e| e.released.clone());
+            let released = released.unwrap_or_else(|| panic!("{place}: {model} is not a release of the catalog (glyd-engine/models.json)"));
+            assert!(released >= cut, "{place}: {model} was released {released}, before {cut}");
+        }
+    }
+
     #[test]
     fn every_default_is_a_recent_model_and_the_older_ones_are_legacy() {
-        // the owner's rule (2026-11-20): what we test and show was released within six months of 2026-05-20
+        // the owner's rule (2026-11-20): what we test and show was released within the last six months; the manifest's own marks are the rule as of its date
         let m = manifest();
+        let cut = recent_cutoff(&m.updated);
         for f in &m.families {
             let d = f.models.iter().find(|e| e.default).unwrap();
             let released = d.released.as_deref().unwrap_or_else(|| panic!("{}:{} has no \"released\"", f.name, d.size));
-            assert_eq!(f.legacy, released < RECENT_CUTOFF, "{}:{} released {released}: legacy iff before {RECENT_CUTOFF}", f.name, d.size);
+            assert_eq!(
+                f.legacy,
+                released < cut.as_str(),
+                "{}:{} released {released}: legacy iff before {cut} (the manifest's date {})",
+                f.name,
+                d.size,
+                m.updated
+            );
         }
         let recent: Vec<&str> = m.families.iter().filter(|f| !f.legacy).map(|f| f.name.as_str()).collect();
-        for want in ["gemma4", "qwen3.8", "glm", "kimi", "muse"] {
+        for want in ["granite4.2", "qwen3.8", "glm", "kimi", "muse"] {
             assert!(recent.contains(&want), "{want}");
         }
         // the unversioned names point at the recent ones
@@ -1381,7 +1470,9 @@ mod tests {
         assert!(e.contains(":fast is not a level") && e.contains("penguin"), "{e}");
         let e = resolve("qwem3.5", &m).unwrap_err();
         assert!(
-            e.contains("Did you mean qwen3.5?") && e.contains("gemma4 (12b, 31b)") && e.contains("older ones also resolve: qwen3.6, qwen3.5, qwen3"),
+            e.contains("Did you mean qwen3.5?")
+                && e.contains("granite4.2 (3b, 8b, 30b)")
+                && e.contains("older ones also resolve: gemma4, qwen3.6, qwen3.5, qwen3"),
             "{e}"
         );
         let e = resolve("llama", &m).unwrap_err();
@@ -1636,7 +1727,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("glyd-names-refresh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let dest = dir.join("models.json");
-        let body = EMBEDDED.replace("\"updated\": \"2026-11-20\"", "\"updated\": \"2026-12-24\"");
+        let body = EMBEDDED.replace("\"updated\": \"2026-12-08\"", "\"updated\": \"2026-12-24\"");
         assert_ne!(body, EMBEDDED);
         let url = "https://example.test/models.json";
         let served = |body: String, sum: String| {
@@ -1657,7 +1748,7 @@ mod tests {
         let junk = "{\"version\":9}".to_string();
         assert!(refresh_with(&served(junk.clone(), sha(junk.as_bytes())), url, &dest, "").unwrap_err().contains("update glyd") && !dest.exists());
         // the same date as the one in use: up to date, nothing written
-        assert_eq!(refresh_with(&served(EMBEDDED.to_string(), sha(EMBEDDED.as_bytes())), url, &dest, "2026-11-20"), Ok(Refreshed::UpToDate));
+        assert_eq!(refresh_with(&served(EMBEDDED.to_string(), sha(EMBEDDED.as_bytes())), url, &dest, "2026-12-08"), Ok(Refreshed::UpToDate));
         assert!(!dest.exists());
         // later, and listed: kept
         assert_eq!(
@@ -1676,7 +1767,7 @@ mod tests {
     fn a_manifest_dated_in_the_future_is_not_kept() {
         let dir = std::env::temp_dir().join(format!("glyd-names-future-{}", std::process::id()));
         let dest = dir.join("models.json");
-        let body = EMBEDDED.replace("\"updated\": \"2026-11-20\"", "\"updated\": \"2099-01-01\"");
+        let body = EMBEDDED.replace("\"updated\": \"2026-12-08\"", "\"updated\": \"2099-01-01\"");
         let sum = sha(body.as_bytes());
         let fetch = |u: &str| -> Result<Vec<u8>, String> {
             Ok(if u.ends_with(".sha256") { format!("{sum}  models.json").into_bytes() } else { body.clone().into_bytes() })
@@ -1684,7 +1775,7 @@ mod tests {
         let e = refresh_on(&fetch, "https://x.test/models.json", &dest, "2026-11-20", "2026-12-01").unwrap_err();
         assert!(e.contains("which is after 2026-12-01") && !dest.exists(), "{e}");
         // tomorrow is allowed (a release made in another time zone)
-        let near = EMBEDDED.replace("\"updated\": \"2026-11-20\"", "\"updated\": \"2026-12-02\"");
+        let near = EMBEDDED.replace("\"updated\": \"2026-12-08\"", "\"updated\": \"2026-12-02\"");
         let sum2 = sha(near.as_bytes());
         let fetch2 = |u: &str| -> Result<Vec<u8>, String> { Ok(if u.ends_with(".sha256") { sum2.clone().into_bytes() } else { near.clone().into_bytes() }) };
         assert!(matches!(refresh_on(&fetch2, "https://x.test/models.json", &dest, "2026-11-20", "2026-12-01"), Ok(Refreshed::Updated { .. })));

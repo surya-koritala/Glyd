@@ -88,9 +88,11 @@ impl<W: Write> Show<W> {
         Show { out, styled, thinking: false, thought: false, answer: String::new() }
     }
 
+    /// Where the text cannot be written (a full disk, a file that refuses writes, a closed pipe) the command ends, said in a line (`crash::output_lost`).
     fn put(&mut self, s: &str) {
-        let _ = self.out.write_all(s.as_bytes());
-        let _ = self.out.flush();
+        if let Err(e) = self.out.write_all(s.as_bytes()).and_then(|()| self.out.flush()) {
+            crate::crash::output_lost(&e);
+        }
     }
 
     pub fn part(&mut self, part: Part, text: &str) {

@@ -594,8 +594,9 @@ pub(super) fn grammar(
             rules.push(format!("gstr: {q} GTEXT {q}"));
             rules.push(format!("GTEXT: /(?s:.*)/ & ~/(?s:.*){spelled}(?s:.*)/"));
         } else {
+            // (the closing mark a suffix that stays in the lexeme, not a hidden stop the engine would be asked to take back: constrain.rs's text values)
             rules.push(format!("gstr: {q} gtext"));
-            rules.push(format!("gtext[stop={q}]: /(?s:.*)/"));
+            rules.push(format!("gtext[suffix={q}]: /(?s:.*)/"));
         }
     }
     Ok(Some(rules.join("\n")))

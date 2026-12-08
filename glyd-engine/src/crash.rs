@@ -315,6 +315,53 @@ pub fn install(a: &Args) {
     }));
 }
 
+/// The program's name in the line `output_lost` says (`glyd`, or `glyd-engine` for the engine's own program).
+static PROG: OnceLock<String> = OnceLock::new();
+
+/// The reason in the standard library's words where `print!`, `println!` or `eprint!` could not write (`failed printing to stdout: No space left on device (os error
+/// 28)`): the part after the stream's name. None for any other panic.
+pub fn output_failure(message: &str) -> Option<&str> {
+    message.strip_prefix("failed printing to stdout: ").or_else(|| message.strip_prefix("failed printing to stderr: "))
+}
+
+/// Whether a reason is a closed pipe's (`glyd ls | head -1`): its reader has what it wanted and has gone.
+fn closed_pipe(why: &str) -> bool {
+    why.contains("Broken pipe") || why.ends_with("(os error 32)") || why.ends_with("(os error 232)") || why.ends_with("(os error 109)")
+}
+
+/// The command's output could not be written (a full disk, a file that refuses writes, a closed pipe): one line that says so and why on the standard error (none for a
+/// closed pipe), and the process ends with status 1. It is no crash: nothing is recorded.
+pub fn output_lost(e: &std::io::Error) -> ! {
+    lost(&e.to_string())
+}
+
+fn lost(why: &str) -> ! {
+    if !closed_pipe(why) {
+        use std::io::Write;
+        let prog = PROG.get().map_or("glyd", String::as_str);
+        let _ = writeln!(std::io::stderr(), "{prog}: the output could not be written: {why}");
+    }
+    std::process::exit(1)
+}
+
+/// From here on a `print!` that cannot write ends the process as `output_lost` does, in place of a panic (exit 101, and a crash record for `run` and `serve`).
+/// Installed once, after `install`: its hook is the one asked first, and passes every other panic on.
+pub fn on_lost_output(prog: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let _ = PROG.set(prog.to_string());
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = info.payload();
+            let message = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
+            if let Some(why) = message.and_then(output_failure) {
+                lost(why);
+            }
+            before(info)
+        }));
+    });
+}
+
 /// The line the user is told after a crash: where the record is, and that it goes nowhere.
 fn said(path: &Path) {
     eprintln!(

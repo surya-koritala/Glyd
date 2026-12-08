@@ -328,7 +328,7 @@ main() {
     driver_check
     say "Checking this machine (glyd doctor)"
     if "$bin/glyd" doctor; then
-      say "Next: glyd run gemma4:12b:wren (glyd pull MODEL:LEVEL downloads without running)"
+      say "Next: glyd run granite4.2:3b (glyd ls --all lists the models of the last six months; glyd pull MODEL downloads without running)"
     else
       say "Fix the lines marked NO above, then run: glyd doctor"
     fi

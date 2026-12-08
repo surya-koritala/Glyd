@@ -11,17 +11,8 @@ mod net;
 #[path = "glyd/update.rs"]
 mod update;
 
-fn print_usage() {
-    eprintln!(
-        r#"Glyd: LLM weights and KV cache compressed without loss, the engine that runs them, and compression for files
-Usage: glyd COMMAND [ARGS]   (glyd help COMMAND says more of one; glyd man prints the manual page)
-{commands}       glyd compress|decompress FILE [-o OUT]   compress or decompress a file: Glyd's file codec (docs/codec/README.md; the options below; `glyd [OPTIONS] FILE` is the same)
-       (the store, which compresses across objects, is the glyd-store command)
-       The engine is in this program where it was built with it (glyd --version says so), else the glyd-engine command beside it or on PATH.
-       A file named run is ./run
-Exit status: 0 done, 1 an error, 3 not supported (glyd supports MODEL: the engine does not run it)
-
-File compression options (the codec; `glyd compress` is -c, `glyd decompress` is -d):
+/// The file codec's options and examples: the end of the usage, and `glyd help compress` (or `decompress`).
+const CODEC_OPTIONS: &str = r#"File compression options (the codec; `glyd compress` is -c, `glyd decompress` is -d):
     -c, --compress         Compress input (default if output is .glyd)
     -1, --fast             Fast level: LZ4-class compression speed, ratio ~2.10
     -t, --turbo            Turbo level: fastest decode, ~6% less ratio
@@ -67,9 +58,30 @@ Examples:
     cat large.json | glyd -c > large.json.glyd
     cat large.json.glyd | glyd -d > large.json
     glyd -b dataset.bin
-"#,
-        commands = glyd::cmdtable::overview()
+"#;
+
+fn print_usage() {
+    eprintln!(
+        r#"Glyd: LLM weights and KV cache compressed without loss, the engine that runs them, and compression for files
+Usage: glyd COMMAND [ARGS]   (glyd help COMMAND says more of one; glyd man prints the manual page)
+{commands}       glyd compress|decompress FILE [-o OUT]   compress or decompress a file: Glyd's file codec (docs/codec/README.md; the options below; `glyd [OPTIONS] FILE` is the same)
+       (the store, which compresses across objects, is the glyd-store command)
+       The engine is in this program where it was built with it (glyd --version says so), else the glyd-engine command beside it or on PATH.
+       A file named run is ./run
+Exit status: 0 done, 1 an error, 3 not supported (glyd supports MODEL: the engine does not run it)
+
+{options}"#,
+        commands = glyd::cmdtable::overview(),
+        options = CODEC_OPTIONS
     );
+}
+
+/// `glyd help compress` and `glyd help decompress`: the codec's usage and its options, on the standard output as every command's help is.
+fn codec_help(word: &str) -> String {
+    format!(
+        "Usage: glyd {word} FILE [-o OUT]   (glyd -{} FILE is the same; `glyd [OPTIONS] FILE` takes the options below)\n\n{CODEC_OPTIONS}",
+        if word == "compress" { "c" } else { "d" }
+    )
 }
 
 fn print_version() {
@@ -94,14 +106,20 @@ fn gpu_command(args: &[String]) -> ! {
     match std::process::Command::new(&exe).args(args).status() {
         Ok(s) => std::process::exit(s.code().unwrap_or(1)),
         Err(e) => {
-            eprintln!(
-                "glyd {}: the glyd-gpu command ({}): {e}; it ships beside glyd (cargo install --git https://github.com/surya-koritala/Glyd glyd-gpu)",
-                args[0],
-                exe.display()
-            );
+            eprintln!("{}", no_gpu_tool(&args[0], &exe.display().to_string(), &e.to_string()));
             std::process::exit(1);
         }
     }
+}
+
+/// What `glyd pack` (or `glyd verify FILE`) says where the glyd-gpu program is neither beside this one nor on PATH: the release's install (install.sh, install.ps1)
+/// does not lay it beside glyd, so how to get it, and that the engine packs a model for this computer's GPU by itself.
+fn no_gpu_tool(cmd: &str, exe: &str, why: &str) -> String {
+    format!(
+        "glyd {cmd}: this command is the glyd-gpu program's ({exe}: {why}), which the release's install does not include. A model is packed for this computer's GPU \
+         by glyd itself (glyd prepare MODEL, or its first glyd run). glyd-gpu, which packs on the CPU into a folder of its own: cargo install --git \
+         https://github.com/surya-koritala/Glyd glyd-gpu (with a Rust toolchain)"
+    )
 }
 
 /// What `glyd CMD` says where the engine is not here (this program was built without it, as the PyPI package's glyd is, and there is no glyd-engine
@@ -335,7 +353,31 @@ fn run_linked_engine(_: Vec<String>) -> ! {
     unreachable!("a route to the linked engine is made only where it is linked")
 }
 
+/// The reason in the standard library's words where `print!` could not write (`failed printing to stdout: No space left on device (os error 28)`): the part after
+/// the stream's name. None for any other panic. (The engine's own is glyd-engine/src/crash.rs `output_failure`, for its commands.)
+fn output_failure(message: &str) -> Option<&str> {
+    message.strip_prefix("failed printing to stdout: ").or_else(|| message.strip_prefix("failed printing to stderr: "))
+}
+
+/// A `print!` of this program's own (the help, the manual page, a completion script) that cannot write (a full disk, a file that refuses writes) is one line on the
+/// standard error and status 1, not a panic; a closed pipe's reader has gone, and nothing is said.
+fn on_lost_output() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
+        if let Some(why) = message.and_then(output_failure) {
+            if !(why.contains("Broken pipe") || why.ends_with("(os error 32)") || why.ends_with("(os error 232)") || why.ends_with("(os error 109)")) {
+                let _ = writeln!(io::stderr(), "glyd: the output could not be written: {why}");
+            }
+            std::process::exit(1);
+        }
+        before(info)
+    }));
+}
+
 fn main() -> io::Result<()> {
+    on_lost_output();
     let mut args: Vec<String> = env::args().collect();
     // `glyd compress` and `glyd decompress` are the file codec's commands by name (`-c` and `-d`); a file of those names (./compress) is still taken as a file
     if args.len() > 1 && matches!(args[1].as_str(), "compress" | "decompress") && !Path::new(&args[1]).exists() {
@@ -358,6 +400,8 @@ fn main() -> io::Result<()> {
         }
         match args.get(2).map(String::as_str) {
             None => print_usage(),
+            // (the codec's words are no command of the table: their help is its options)
+            Some(c @ ("compress" | "decompress")) => print!("{}", codec_help(c)),
             Some(c) => match glyd::cmdtable::help(c) {
                 Some(h) => print!("{h}"),
                 None => {
@@ -888,6 +932,16 @@ mod tests {
         f.gpu_tool_beside = false;
         assert_eq!(route("verify", &f), Route::EngineProgram(PathBuf::from("/opt/glyd/glyd-engine")).or_linked());
         // (as install.sh lays it out: `verify MODEL` is the engine's)
+    }
+
+    /// `glyd pack` where glyd-gpu is not here (the release's install has no glyd-gpu) says so, how to get it, and that glyd packs a model for this GPU itself; before,
+    /// it said that glyd-gpu ships beside glyd, which no release install does.
+    #[test]
+    fn pack_without_glyd_gpu_says_what_is_true_of_a_release_install() {
+        let said = super::no_gpu_tool("pack", "glyd-gpu", "No such file or directory (os error 2)");
+        assert!(said.starts_with("glyd pack: this command is the glyd-gpu program's (glyd-gpu: No such file or directory (os error 2))"), "{said}");
+        assert!(said.contains("the release's install does not include") && said.contains("glyd prepare MODEL"), "{said}");
+        assert!(said.contains("cargo install --git https://github.com/surya-koritala/Glyd glyd-gpu") && !said.contains("ships beside"), "{said}");
     }
 
     impl Route {

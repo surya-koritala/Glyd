@@ -13,9 +13,15 @@ use std::path::{Path, PathBuf};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The bundle's schema, its `schema` member.
 pub const SCHEMA: &str = "glyd-doctor/1";
-/// The small model the sample plan is made for: Gemma 4 12B, whose config.json is in the binary, so the plan needs no network.
-const SAMPLE_MODEL: &str = "google/gemma-4-12B-it";
-const SAMPLE_CONFIG: &str = include_str!("../tests/fixtures/gemma4_12b_config.json");
+/// The small model the sample plan is made for: Granite 4.2 3B (released 2026-08-07, inside the six months of the catalog's date: a test in src/models.rs holds
+/// it there), whose config.json is in the binary, in its recorded header, so the plan needs no network.
+pub(crate) const SAMPLE_MODEL: &str = "ibm-granite/granite-4.2-3b";
+const SAMPLE_HEADER: &str = include_str!("../tests/fixtures/headers/granite-4.2-3b.json");
+
+/// The sample's config.json, as its recorded header holds it.
+fn sample_config() -> String {
+    serde_json::from_str::<serde_json::Value>(SAMPLE_HEADER).ok().and_then(|h| h["config"].as_str().map(str::to_string)).unwrap_or_default()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -298,7 +304,7 @@ pub const CPU_BACKEND: &str = "built: a model of a described family runs whole o
 
 /// The CPU backend's plan of the sample model on a machine with no GPU (`plan::cpu_fit`), or why it does not fit.
 pub fn sample_cpu(m: &Machine) -> Result<plan::CpuFit, String> {
-    let c = crate::support::parsed(SAMPLE_CONFIG, SAMPLE_MODEL).map_err(|r| r.what)?;
+    let c = crate::support::parsed(&sample_config(), SAMPLE_MODEL).map_err(|r| r.what)?;
     let sh = plan::Shape::from_model(&c)?;
     plan::cpu_fit(&sh, m.ram_free, None, sh.max_ctx)
 }
@@ -307,7 +313,7 @@ pub fn sample_cpu(m: &Machine) -> Result<plan::CpuFit, String> {
 pub fn sample_plan(m: &Machine) -> Result<LoadPlan, String> {
     let a = Args::from(["fit".to_string(), SAMPLE_MODEL.to_string()]);
     // (the sample's config.json parsed once)
-    let c = crate::support::parsed(SAMPLE_CONFIG, SAMPLE_MODEL).map_err(|r| r.what)?;
+    let c = crate::support::parsed(&sample_config(), SAMPLE_MODEL).map_err(|r| r.what)?;
     let row = crate::support::row(crate::support::family_in(&c, SAMPLE_MODEL).map_err(|r| r.what)?);
     let sh = plan::Shape::from_model(&c)?;
     match plan::exact_options(&a, SAMPLE_MODEL, &c, None, row, &sh, m, 1, true, plan::POSITIONS) {
@@ -1087,9 +1093,9 @@ mod tests {
         let (words, code) = text(&cs);
         assert_eq!(code, 0, "{words}");
         assert!(words.starts_with("glyd engine ") && words.ends_with("Everything glyd run needs is here.\n"), "{words}");
-        // (the sample plan: Gemma 4 12B loads on a 16 GB card at a lossy level, with its numbers)
+        // (the sample plan: Granite 4.2 3B loads on a 16 GB card, with its numbers)
         let plan = get(&cs, "plan")[0];
-        assert!(plan.status == Status::Ok && plan.found.contains("tokens of context") && plan.found.contains("gemma-4-12B-it"), "{plan:?}");
+        assert!(plan.status == Status::Ok && plan.found.contains("tokens of context") && plan.found.contains("granite-4.2-3b"), "{plan:?}");
         assert!(get(&cs, "backend-cuda")[0].found.contains("accepted"));
         assert!(get(&cs, "budget")[0].found.contains("for the weights and the cache"));
     }
@@ -1203,7 +1209,7 @@ mod tests {
             vec!["SSL_CERT_FILE names /etc/corp/ca.pem, which cannot be read (No such file or directory): it adds no certificate authority".into()];
         case("a certificate file that cannot be read", f, "certificates", Status::Fail);
         let mut f = healthy();
-        f.gpus = Ok(vec![gpu("NVIDIA GeForce RTX 4060 Laptop GPU", (8, 9), 8, 3, 13000)]);
+        f.gpus = Ok(vec![gpu("NVIDIA GeForce RTX 4060 Laptop GPU", (8, 9), 8, 1, 13000)]);
         case("a card too small for the sample", f, "plan", Status::Note);
         let mut f = healthy();
         f.listeners[0].held_by = Some("ollama (pid 812)".into());
@@ -1445,7 +1451,7 @@ mod tests {
         }
         // (a healthy machine's: the sample plan with no model's name, and every line one of the report's own)
         let ok = report(&checks(&healthy()), &[], home, &[], None);
-        assert!(ok.contains("  sample plan   the built-in sample model: kestrel level") && ok.ends_with("Everything glyd run needs is here.\n"), "{ok}");
+        assert!(ok.contains("  sample plan   the built-in sample model: penguin level") && ok.ends_with("Everything glyd run needs is here.\n"), "{ok}");
         assert!(!ok.contains("gemma") && !ok.contains("/home/") && !ok.contains("(named by the user"), "{ok}");
         assert_eq!(ok.lines().count(), 3 + checks(&healthy()).iter().filter(|c| REPORT_LINES.contains(&c.id)).count());
         // (the latest crash record, #253: its fields before the verdict, passed through the same taking-out again, and not its log's lines)

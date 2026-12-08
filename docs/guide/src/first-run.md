@@ -4,8 +4,8 @@ A few commands (with a source build, `target/release/glyd`):
 
 ```bash
 glyd doctor                       # what this computer has: GPU, driver, library, disk, Hub
-glyd fit gemma4:12b               # the plan for this GPU, before anything is downloaded
-glyd run gemma4:12b               # download, pack, then a chat in the terminal and at http://localhost:8000
+glyd fit granite4.2:3b            # the plan for this GPU, before anything is downloaded (Granite 4.2 3B, ibm-granite/granite-4.2-3b)
+glyd run granite4.2:3b            # download, pack, then a chat in the terminal and at http://localhost:8000
 ```
 
 On a Mac or a machine with no GPU the same commands run on the CPU backend ([Install](install.md#no-gpu-the-cpu-backend)): correct and
@@ -35,7 +35,8 @@ glyd pull gemma4:12b # download a model by name or Hub id
 glyd rm gemma4:12b   # take it out of the cache
 ```
 
-Short names offer models released in the last six months. An older model still works by its Hub id.
+Short names offer models released in the last six months: the window moves with the date, and `glyd ls --all` lists the names inside it.
+An older model (Gemma 4 12B, released 2026-05-23, is one from 2026-06-08 on) still works by its short name and its Hub id.
 
 ## GGUF files
 

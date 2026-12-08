@@ -16,7 +16,8 @@ is for a new family, a new level of a family, or a pre-packed repo.
 ## What we test and showcase
 
 Models released in the last six months. The guide's examples, new measured runs and new cards use them; the cutoff moves with
-the date (on 2026-11-20 it is 2026-05-20, `RECENT_CUTOFF` in `glyd-engine/src/models.rs`). Short names default to models inside it. An older model that already runs keeps running and keeps its entry. It gets no new
+the date: it is the same day six months before today (on 2026-12-08 it is 2026-06-08; `recent_cutoff` in `glyd-engine/src/models.rs`), and a family
+whose default model was released before it is listed as older from that day on, whatever the catalog's file marks. Short names default to models inside it. An older model that already runs keeps running and keeps its entry. It gets no new
 showcase.
 
 ## Who owns an entry

@@ -994,8 +994,10 @@ fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &cra
     rules.insert(0, format!("start: {}", alts.join(" | ")));
     // (white space as literals: a lexeme of it after a `text` that ends at its stop is not read as one)
     rules.push("ws: (\"\\n\" | \" \")*".to_string());
+    // (a text value ends with its closing text as a suffix, which stays in the lexeme: as a stop it would be hidden, and llguidance would ask for the tokens that
+    // wrote it to be taken back, which the engine does not do, and warn on the standard error at each call)
     for (i, stop) in stops.borrow().iter().enumerate() {
-        rules.push(format!("text{i}[stop={}]: /(?s:.*)/", lark_str(stop)));
+        rules.push(format!("text{i}[suffix={}]: /(?s:.*)/", lark_str(stop)));
     }
     if any_text.get() {
         rules.push("anytext: /(?s:.*)/".to_string());
@@ -2268,6 +2270,70 @@ mod tests {
         let body = text.strip_suffix("}\n</tool_call>").unwrap_or_else(|| panic!("{text}"));
         let v: serde_json::Value = serde_json::from_str(body).unwrap();
         assert!(v["city"].is_string(), "{text}");
+    }
+
+    /// A forced call whose text value ends in tokens that each hold part of its closing mark (`\n`, `</`, `parameter`, `>`, `\n`, as a model writes it) is taken whole,
+    /// with no word on the standard error: the value's end is a suffix of its lexeme, not a hidden stop that the engine would have to take back. Before, llguidance
+    /// said "can't backtrack over ...; this may confuse the model" at every such call (the reply's text was the model's own either way). The call runs in a child
+    /// process, whose standard error is read here.
+    #[test]
+    fn a_value_whose_closing_mark_is_in_several_tokens_is_taken_without_a_word() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "constrain::tests::child_takes_a_value_whose_closing_mark_is_in_several_tokens", "--nocapture", "--test-threads", "1"])
+            .env("GLYD_CONSTRAIN_CHILD", "1")
+            .output()
+            .unwrap();
+        let (said, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{err}");
+        assert!(!err.contains("backtrack") && !err.contains("Warning"), "{err}");
+    }
+
+    /// The child of `a_value_whose_closing_mark_is_in_several_tokens_is_taken_without_a_word` (nothing where it is not one).
+    #[test]
+    fn child_takes_a_value_whose_closing_mark_is_in_several_tokens() {
+        use crate::tools::{extract, Row, ToolChoice};
+        if std::env::var_os("GLYD_CONSTRAIN_CHILD").is_none() {
+            return;
+        }
+        let tools = glyd_gpu::json::parse(
+            r#"[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]"#,
+        )
+        .unwrap();
+        let tools = tools.as_array().unwrap();
+        let mut bytes: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        let words = ["</", "parameter", "Paris"];
+        bytes.extend(words.iter().map(|w| w.as_bytes().to_vec()));
+        bytes.push([&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat());
+        let end = bytes.len() as u32 - 1;
+        let word = |w: &str| 256 + words.iter().position(|x| *x == w).unwrap() as u32;
+        let g = Grammars::new(bytes, &[end], 300).unwrap();
+        let row = Row::xml();
+        let opening = row.forced(&ToolChoice::Named("get_weather".into())).unwrap();
+        let c = g.compile(&Spec::Grammar(forced_grammar(tools, Some("get_weather"), &row, &opening).unwrap())).unwrap();
+        // (the model's tokens, the longest word first as a tokenizer takes them: the value's closing mark is `\n`, `</`, `parameter`, `>`, `\n`)
+        let call = "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+        let mut toks = Vec::new();
+        let mut rest = call;
+        while let Some(b) = rest.bytes().next() {
+            let w = words.iter().filter(|w| rest.starts_with(**w)).max_by_key(|w| w.len());
+            toks.push(w.map_or(u32::from(b), |w| word(w)));
+            rest = &rest[w.map_or(1, |w| w.len())..];
+        }
+        assert_eq!(toks[toks.len() - 27..toks.len() - 22], [u32::from(b'\n'), word("</"), word("parameter"), u32::from(b'>'), u32::from(b'\n')], "{toks:?}");
+        let mut gram = c.start();
+        let mut text = String::new();
+        for t in toks {
+            assert!(gram.allowed()[t as usize], "token {t} is not allowed after {text:?}");
+            gram.consume(t);
+            text.push_str(&match t {
+                0..=255 => (t as u8 as char).to_string(),
+                _ => words[(t - 256) as usize].to_string(),
+            });
+        }
+        assert!(gram.accepting(), "{text:?}");
+        // (the arguments are the model's text, read back as written)
+        let e = extract(&format!("{opening}{text}"), &row, tools);
+        assert!(e.called && e.calls[0].arguments.contains("\"city\": \"Paris\""), "{e:?}");
     }
 
     /// A call is held to its schema's `required` in every call format, as the JSON grammar holds an object of the schema: a call that closes with a required key left

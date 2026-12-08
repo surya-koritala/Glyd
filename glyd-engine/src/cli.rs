@@ -64,10 +64,12 @@ mod sig {
     }
 }
 
+/// The answer's text on the standard output as it comes; where it cannot be written the command ends, said in a line (`crash::output_lost`).
 fn out(s: &str) {
     let mut o = std::io::stdout();
-    let _ = o.write_all(s.as_bytes());
-    let _ = o.flush();
+    if let Err(e) = o.write_all(s.as_bytes()).and_then(|()| o.flush()) {
+        crate::crash::output_lost(&e);
+    }
 }
 
 fn dim(s: &str, on: bool) -> String {

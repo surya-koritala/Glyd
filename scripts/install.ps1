@@ -107,7 +107,7 @@ else {
         }
         Say 'Checking this machine (glyd doctor)'
         & (Join-Path $Home_ 'glyd.exe') doctor
-        if ($LASTEXITCODE -eq 0) { Say 'Next: glyd run gemma4:12b:wren (glyd pull MODEL:LEVEL downloads without running)' }
+        if ($LASTEXITCODE -eq 0) { Say 'Next: glyd run granite4.2:3b (glyd ls --all lists the models of the last six months; glyd pull MODEL downloads without running)' }
         else { Say 'Fix the lines marked NO above, then run: glyd doctor' }
     }
     finally {

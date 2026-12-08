@@ -1,0 +1,1 @@
+- A forced tool call no longer prints llguidance's "can't backtrack ... this may confuse the model" on the server's standard error at each call: a text value's closing mark is now part of its value's lexeme, not a hidden stop the engine was asked to take back. The arguments were and are the model's own text.

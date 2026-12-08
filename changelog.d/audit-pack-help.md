@@ -1,0 +1,1 @@
+- `glyd pack` where glyd-gpu is not installed (every release install) says that the release does not include glyd-gpu, how to install it, and that `glyd prepare MODEL` packs a model for this GPU; it said glyd-gpu ships beside glyd. `glyd help compress` and `glyd help decompress` print the codec's options; they answered "is not a command of glyd".
