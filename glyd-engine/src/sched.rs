@@ -79,6 +79,9 @@ pub struct Submit {
     /// The request's priority (vLLM's `priority`: the lower number is served first; 0 where it names none). Read where the operator serves by priority
     /// (`ops::Admission::priority`): the waiting sequences in its order, then their arrival's, and the least preferred running sequence the one sent back for room.
     pub priority: i32,
+    /// The request's API key as the scheduler tells keys apart (`ops::key_id`; 0: none): where the operator gives rules of the keys (`ops::Admission::keys`),
+    /// each priority's turns are shared among the keys, and the metrics label its sequences by its key's rule.
+    pub key: u64,
     /// The prompt's images in order (their places in it their tokens), for an engine that reads images (src/vision.rs); none for the rest.
     pub images: Vec<Arc<crate::vision::Image>>,
 }
@@ -671,7 +674,7 @@ pub enum SwapMode {
 
 /// The scheduler's figures as the last round left them (one scheduler runs in a process), for the server's /stats.
 /// How many figures a scheduler leaves each round (`Sched::gauges`): the length of a context's `sched`.
-pub const FIGURES: usize = 34;
+pub const FIGURES: usize = 35;
 
 /// The figures as JSON: prompt tokens run or found in the cache, those found, sequences sent back to wait for pages, steps, rows in them, sequences running and waiting.
 pub fn stats_json() -> String {
@@ -694,13 +697,13 @@ pub fn stats_json_of(rt: &Context) -> String {
     // a development build's figures are all of them; a release build's are the counts a user reads
     if cfg!(feature = "dev") {
         format!(
-            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"preemptions\":{},\"swapped\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"decode_ms\":{},\"prefill_ms\":{},\"rounds_ms\":{},\"release_ms\":{},\"admit_ms\":{},\"after_ms\":{},\"before_ms\":{},\"lost_blocks\":{},\"heavy_blocks\":{},\"taken_back\":{},\"ended_for_loss\":{},\"steps_by_rows\":[{}],\"prefill_rounds\":{}{experts}}}",
-            v[0], v[2], v[29], v[3], v[4], v[5], v[6], v[7] / 1_000_000, v[8] / 1_000_000, v[9] / 1_000_000, v[10] / 1_000_000, v[11] / 1_000_000, v[12] / 1_000_000, v[13] / 1_000_000, v[14], v[15], v[16], v[17], v[18..27].iter().map(u64::to_string).collect::<Vec<_>>().join(","), v[27]
+            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"preemptions\":{},\"swapped\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{},\"decode_ms\":{},\"prefill_ms\":{},\"rounds_ms\":{},\"release_ms\":{},\"admit_ms\":{},\"after_ms\":{},\"before_ms\":{},\"lost_blocks\":{},\"heavy_blocks\":{},\"taken_back\":{},\"ended_for_loss\":{},\"steps_by_rows\":[{}],\"prefill_rounds\":{}{experts}}}",
+            v[0], v[2], v[29], v[3], v[4], v[5], v[6], v[34], v[7] / 1_000_000, v[8] / 1_000_000, v[9] / 1_000_000, v[10] / 1_000_000, v[11] / 1_000_000, v[12] / 1_000_000, v[13] / 1_000_000, v[14], v[15], v[16], v[17], v[18..27].iter().map(u64::to_string).collect::<Vec<_>>().join(","), v[27]
         )
     } else {
         format!(
-            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"preemptions\":{},\"swapped\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{}{experts}}}",
-            v[0], v[2], v[29], v[3], v[4], v[5], v[6]
+            "{{\"prompt_tokens\":{},\"prefix_hit_tokens\":{hit},\"prefix_hit_rate_percent\":{rate},\"preemptions\":{},\"swapped\":{},\"steps\":{},\"rows\":{},\"running\":{},\"waiting\":{},\"queue_uncached_prompt_tokens\":{}{experts}}}",
+            v[0], v[2], v[29], v[3], v[4], v[5], v[6], v[34]
         )
     }
 }
@@ -960,8 +963,12 @@ struct Seq {
     created: Arc<AtomicU32>,
     salt: u64,
     pin: u32,
-    /// `Submit::priority`.
+    /// `Submit::priority`, `Submit::key`.
     priority: i32,
+    key: u64,
+    /// Its prompt tokens not found in the cache as the scheduler last looked (`Sched::look`; None: not looked yet): the queue's uncached tokens, and what a
+    /// cache-aware order and the fairness among keys read.
+    uncached: Option<usize>,
     reply: Reply,
     greedy: bool,
     sampler: Sampler,
@@ -1254,13 +1261,17 @@ pub(crate) fn overlap_forced() -> bool {
 /// The operator's settings of the scheduler (`Sched::knobs`), each off where it is not set: vLLM's `--max-num-active-seqs` (the sequences let in to run, below
 /// `users`, which sizes the step), `--long-prefill-token-threshold` (the most tokens of one prompt in a pass where another sequence is there to wait on it) and
 /// `--prefill-schedule-interval` (prompts run in one round of every so many while a sequence decodes), and TensorRT-LLM's `--batch-wait-timeout-ms` (new sequences
-/// are let in once as many wait as there are places, or once the first has waited so long).
+/// are let in once as many wait as there are places, or once the first has waited so long). With the threshold, vLLM's `--long-prefill-token-threshold-adaptive`
+/// (`fair_share`: the bound is at least an equal share of the pass's prompt tokens among the sequences there, so that long prompts that read together move on
+/// together) and `--max-long-partial-prefills` (`max_long`: the most prompts longer than the threshold in one pass; a shorter one goes beside them).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Knobs {
     pub max_active: Option<usize>,
     pub long_prefill: Option<usize>,
     pub prefill_interval: Option<u64>,
     pub batch_wait: Option<std::time::Duration>,
+    pub fair_share: bool,
+    pub max_long: Option<usize>,
 }
 
 /// Which prompts' chunks share a pass (`Sched::prefill_step`, `Sched::plan`), the oldest first: chunks of at most `short` tokens each, as many as the pass holds
@@ -1377,6 +1388,88 @@ pub struct Sched<B: ModelStep> {
     rounds: u64,
     /// GPU memory other programs take while it serves (`squeeze`, `read_memory`).
     memory: Memory,
+    /// The fairness among keys (`ops::Admission::keys`), and the priorities the metrics have labels for (`ops::Admission::label_of`).
+    fair: Fair,
+    labels: Vec<i32>,
+}
+
+/// Deficit round robin among the API keys that wait (Dynamo's router's, `ops::KeyPolicy`): each key a flow with a deficit of tokens, in a ring the scheduler
+/// visits from its cursor (the front). A key whose deficit covers its head request's cost has it let in without more credit; else it is given a quantum
+/// (`ops::FAIR_QUANTUM` times its weight) and has it let in where that covers it; a ring that lets none in gives every key the rounds the first of them needs at
+/// once (no loop a round at a time). A request costs its prompt tokens not found in the cache when it is let in, and each token it makes as it is made (the
+/// deficit may go below 0: the key waits its rounds). A key with nothing waiting keeps no credit (a debt it keeps), and goes once nothing of it runs either.
+#[derive(Default)]
+struct Fair {
+    deficit: std::collections::HashMap<u64, i64>,
+    ring: VecDeque<u64>,
+    /// The key let in last: it keeps the cursor while its deficit covers its next request, else goes to the back without another quantum.
+    last: Option<u64>,
+}
+
+impl Fair {
+    /// The key whose head request is let in next, of `heads` (each key that has one waiting, its cost, its weight): a key not in the ring yet joins at the back.
+    fn choose(&mut self, heads: &[(u64, i64, i64)]) -> Option<u64> {
+        if heads.is_empty() {
+            return None;
+        }
+        for &(k, _, _) in heads {
+            if !self.ring.contains(&k) {
+                self.ring.push_back(k);
+            }
+        }
+        let head = |k: u64| heads.iter().find(|h| h.0 == k).copied();
+        // (the key let in last that cannot pay for its next: its turn is over)
+        if let Some(k) = self.last.take() {
+            if self.ring.front() == Some(&k) && head(k).is_some_and(|(_, cost, _)| self.deficit.get(&k).copied().unwrap_or(0) < cost) {
+                self.ring.rotate_left(1);
+            }
+        }
+        for _ in 0..2 {
+            for i in 0..self.ring.len() {
+                let k = self.ring[i];
+                let Some((_, cost, w)) = head(k) else { continue };
+                let d = self.deficit.entry(k).or_insert(0);
+                if *d < cost {
+                    *d += crate::ops::FAIR_QUANTUM * w;
+                }
+                if *d >= cost {
+                    self.ring.rotate_left(i);
+                    self.last = Some(k);
+                    return Some(k);
+                }
+            }
+            // (no key could pay: as many rounds at once as the first that can needs, each key's credit by its weight)
+            let rounds = heads
+                .iter()
+                .map(|&(k, cost, w)| {
+                    let (need, q) = ((cost - self.deficit.get(&k).copied().unwrap_or(0)).max(0), crate::ops::FAIR_QUANTUM * w);
+                    (need + q - 1) / q
+                })
+                .min()
+                .unwrap_or(0);
+            for &(k, _, w) in heads {
+                *self.deficit.entry(k).or_insert(0) += rounds * crate::ops::FAIR_QUANTUM * w;
+            }
+        }
+        // (not reached: the rounds given make the first key that needed fewest able to pay)
+        heads.first().map(|h| h.0)
+    }
+
+    /// `tokens` charged to the key `k`.
+    fn charge(&mut self, k: u64, tokens: i64) {
+        *self.deficit.entry(k).or_insert(0) -= tokens;
+    }
+
+    /// The keys with nothing waiting (`waiting` says which do) keep no credit, and those with nothing running either (`alive`) leave the ring and their deficit.
+    fn settle(&mut self, waiting: &[u64], alive: &[u64]) {
+        for (k, d) in self.deficit.iter_mut() {
+            if !waiting.contains(k) {
+                *d = (*d).min(0);
+            }
+        }
+        self.deficit.retain(|k, _| waiting.contains(k) || alive.contains(k));
+        self.ring.retain(|k| waiting.contains(k));
+    }
 }
 
 /// The scheduler's host tier of KV pages: the store, the bytes a block takes there, and the rates of the copies the scheduler makes itself (shared pages'
@@ -1458,6 +1551,8 @@ impl<B: ModelStep> Sched<B> {
             knobs: Knobs::default(),
             rounds: 0,
             memory: Memory { short: None, wait: MEMORY_WAIT, patience: MEMORY_PATIENCE, read_every: MEMORY_READ, read_at: None },
+            fair: Fair::default(),
+            labels: Vec::new(),
         }
     }
 
@@ -1472,12 +1567,20 @@ impl<B: ModelStep> Sched<B> {
         self.knobs.prefill_interval.is_some_and(|n| n > 1 && self.rounds % n != 0) && self.active.iter().any(|s| !s.prefilling)
     }
 
-    /// The most tokens of one prompt in a pass (`Knobs::long_prefill`, vLLM's): its bound where another sequence is there to wait on it, else none.
-    fn prompt_cap(&self) -> usize {
+    /// The most tokens of one prompt in a pass of `budget` prompt tokens (`Knobs::long_prefill`, vLLM's): its bound where another sequence is there to wait on
+    /// it, else none; with `Knobs::fair_share` (vLLM's adaptive form) at least an equal share of the budget among the sequences there, running and waiting.
+    fn prompt_cap(&self, budget: usize) -> usize {
+        let there = self.active.len() + self.waiting.len() + self.loading.len();
         match self.knobs.long_prefill {
-            Some(t) if self.active.len() + self.waiting.len() + self.loading.len() > 1 => t,
+            Some(t) if there > 1 && self.knobs.fair_share => t.max(budget / there),
+            Some(t) if there > 1 => t,
             _ => usize::MAX,
         }
+    }
+
+    /// Whether a prompt is a long one (`Knobs::max_long`, vLLM's): longer than the threshold of `Knobs::long_prefill`.
+    fn long(&self, s: &Seq) -> bool {
+        self.knobs.long_prefill.is_some_and(|t| s.tokens.len() > t)
     }
 
     /// The host tier of KV pages (src/kv_host.rs, #569), of `limit` bytes (0: off): the blocks of the cached pages taken for other uses kept in the computer's memory by
@@ -1842,6 +1945,8 @@ impl<B: ModelStep> Sched<B> {
             salt,
             pin: s.pin,
             priority: s.priority,
+            key: s.key,
+            uncached: None,
             think: s.reply.params.thinking.as_ref().filter(|t| !t.open.is_empty() && !t.close.is_empty()).map(Think::new),
             reply: s.reply,
             greedy,
@@ -1868,9 +1973,21 @@ impl<B: ModelStep> Sched<B> {
             trace: crate::otel::Clock::new(prompt_len).under(caller),
             short: None,
         };
+        // (the operator's bounds of the queue (#578), held here exactly: the queue has one owner, this thread, so no two requests pass for its last place as they
+        // may at the server's door (`server::over_bounds`, which refuses what it can before the prompt is made). Its requests, its prompt tokens once this prompt is
+        // counted (the bound the operator set, or the one a first-token target makes at the rate prompts run at here), and the cache's free pages while others
+        // wait: each refused at once, 503 with `Retry-After` (`server::retry_headers`).)
+        let over = self.rt.admission().over_queue(&self.queue(), seq.tokens.len() as u64, self.rt.prefill_rate());
+        if let Some((reason, words)) = over {
+            self.rt.figures.refused_for(503, reason);
+            self.pending.push((seq.out.clone(), Ev::End(Err(Error::of(Kind::Busy, words)))));
+            self.flush();
+            self.gauges();
+            return;
+        }
         // (served by priority, under the operator's bound of the queue (SGLang's `--max-queued-requests` with priority scheduling): a queue that is full has its least
         // preferred waiting sequence (the last in its order: the highest number, the newest among equals) end for one that comes more preferred, else the one that comes
-        // is refused, 503 in SGLang's words. Served in arrival order, the server refuses it before it comes here: `server::over_bounds`.)
+        // is refused, 503 in SGLang's words.)
         let (priority, full) = {
             let a = self.rt.admission();
             (a.priority, a.max_queued.is_some_and(|n| self.waiting.len() >= n))
@@ -1879,6 +1996,7 @@ impl<B: ModelStep> Sched<B> {
             if !self.waiting.back().is_some_and(|w| w.priority > seq.priority) {
                 self.rt.figures.refused_for(503, "queue_full");
                 self.pending.push((seq.out.clone(), Ev::End(Err(Error::of(Kind::Busy, crate::ops::QUEUE_FULL)))));
+                self.flush();
                 self.gauges();
                 return;
             }
@@ -1892,7 +2010,59 @@ impl<B: ModelStep> Sched<B> {
         }
         let at = self.place(&seq, false);
         self.waiting.insert(at, seq);
+        // (what the cache holds of its prompt as it comes: the queue's tokens not found there, which a router and the planner read)
+        self.look(at);
         self.gauges();
+    }
+
+    /// What the operator's bounds of the queue read of it now (`ops::Admission::over_queue`).
+    fn queue(&self) -> crate::ops::Queue {
+        let pages = self.be.slots().unwrap_or_else(|| self.pager.pages()) as u64;
+        crate::ops::Queue { waiting: self.waiting.len() as u64, prompt_tokens: self.queued_tokens(), pages, free_pages: self.available() as u64 }
+    }
+
+    /// The prompt tokens still to run before their first tokens: of the sequences waiting and of those whose prompt is being read (a start the cache holds
+    /// counted until it is found).
+    fn queued_tokens(&self) -> u64 {
+        self.waiting.iter().chain(self.active.iter().filter(|s| s.prefilling)).map(|s| s.tokens.len().saturating_sub(s.done) as u64).sum()
+    }
+
+    /// `queued_tokens` less what the cache holds of the waiting ones as it was last looked at (`look`).
+    fn queued_uncached(&self) -> u64 {
+        let waiting: u64 = self.waiting.iter().map(|s| s.uncached.unwrap_or(s.tokens.len()).min(s.tokens.len().saturating_sub(s.done)) as u64).sum();
+        waiting + self.active.iter().filter(|s| s.prefilling).map(|s| s.tokens.len().saturating_sub(s.done) as u64).sum::<u64>()
+    }
+
+    /// The tokens of a waiting sequence's prompt the cache holds now, without taking them (`Seq::uncached` is the rest): on shared pages the run of named pages
+    /// it begins with, on a slot step that finds blocks by name what it holds by them, else the start a kept sequence of its scope holds (at least KEEP_LEAST
+    /// tokens and half of what it keeps, as `take_slot` goes on in one). A sequence swapped to the host has its own cache to copy back: none of it is run again.
+    fn look(&mut self, k: usize) {
+        if (self.free.is_none() || self.names()) && self.waiting[k].head_names.is_none() && self.waiting[k].swapped.is_none() {
+            let s = &self.waiting[k];
+            let v = block_names(block_root(s.salt), &s.tokens[..s.tokens.len().saturating_sub(1)]);
+            self.waiting[k].head_names = Some(v);
+        }
+        let s = &self.waiting[k];
+        if s.swapped.is_some() {
+            self.waiting[k].uncached = Some(0);
+            return;
+        }
+        let head = s.tokens.len().saturating_sub(1);
+        let found = if self.free.is_none() {
+            self.pager.cached_by_names(s.head_names.as_deref().unwrap_or(&[])) * PAGE
+        } else if self.names() {
+            self.be.held_by_name(s.head_names.as_deref().unwrap_or(&[]))
+        } else {
+            self.kept
+                .iter()
+                .filter(|k| k.salt == s.salt)
+                .map(|k| (common(&k.tokens, &s.tokens[..head]), k.tokens.len()))
+                .filter(|&(n, kept)| n >= KEEP_LEAST && 2 * n >= kept)
+                .map(|x| x.0)
+                .max()
+                .unwrap_or(0)
+        };
+        self.waiting[k].uncached = Some(s.tokens.len().saturating_sub(found.min(head)));
     }
 
     /// Whether the waiting sequences are served by their requests' priority (vLLM's `--scheduling-policy priority`, `ops::Admission::priority`), else in arrival order.
@@ -1964,13 +2134,27 @@ impl<B: ModelStep> Sched<B> {
             // (what a router compares engines by: the prompt tokens still to run before their first tokens, of the sequences waiting and of those whose prompt is
             // being read (a start the prefix cache holds is counted until it is found), the tokens the running sequences hold in the cache, and the rate prompts
             // have run at, the queue's time from it)
-            self.waiting.iter().chain(self.active.iter().filter(|s| s.prefilling)).map(|s| s.tokens.len().saturating_sub(s.done) as u64).sum(),
+            self.queued_tokens(),
             self.active.iter().map(|s| s.done as u64).sum(),
             st.pass_tokens,
             st.pass_ns,
+            self.queued_uncached(),
         ]) {
             a.store(v, Relaxed);
         }
+        // (the waiting sequences by their request's class: its priority and its key, bounded labels; counted by the two first, labelled once a class)
+        let a = self.rt.admission();
+        let mut raw: std::collections::BTreeMap<(i32, u64), u64> = Default::default();
+        for s in &self.waiting {
+            let key = if a.keys.is_some() { s.key } else { s.key.min(1) };
+            *raw.entry((if a.priority { s.priority } else { 0 }, key)).or_insert(0) += 1;
+        }
+        let mut by: std::collections::BTreeMap<(String, String), u64> = Default::default();
+        let mut seen = self.labels.clone();
+        for ((p, k), n) in raw {
+            *by.entry(a.label_of(p, k, &mut seen)).or_insert(0) += n;
+        }
+        self.rt.figures.waiting_by(&by);
     }
 
     /// One round: the sequences that are asked to end end, waiting ones are taken in while there is room, one prompt chunk, one decode step. On an error nothing is sure of the pages: the caller sends every sequence back where the GPU had no memory for the step (`squeeze`), else ends them all (`fail`).
@@ -2322,7 +2506,13 @@ impl<B: ModelStep> Sched<B> {
             let fresh: Vec<&Seq> = self.waiting.iter().filter(|s| s.ran.is_none()).collect();
             !fresh.is_empty() && fresh.len() < places && fresh.iter().all(|s| s.began.elapsed() < w)
         });
-        while self.active.len() + self.loading.len() < cap {
+        // (SGLang's preemption on arrival, served by priority: a sequence that finds no place or no room may have a less preferred one sent back for it)
+        let preempts = self.by_priority() && self.rt.admission().preempt_over.is_some();
+        loop {
+            let full = self.active.len() + self.loading.len() >= cap;
+            if full && !preempts {
+                break;
+            }
             // a sequence that must run alone runs when nothing else does, and nothing else is let in while it waits or runs
             if self.active.iter().any(|s| s.solo) {
                 break;
@@ -2330,19 +2520,31 @@ impl<B: ModelStep> Sched<B> {
             let k = match self.waiting.iter().position(|s| s.solo) {
                 Some(k) if self.active.is_empty() => k,
                 Some(_) => break,
-                None => match (0..self.waiting.len()).find(|&k| !self.held(&self.waiting[k]) && !(held && self.waiting[k].ran.is_none())) {
+                None => match self.next_waiting(held) {
                     Some(k) => k,
                     None => break,
                 },
             };
+            if full {
+                if !self.preempt_for(k)? {
+                    break;
+                }
+                continue;
+            }
             if self.free.is_some() {
                 if !self.admit_slot(k)? {
+                    if self.preempt_for(k)? {
+                        continue;
+                    }
                     break;
                 }
                 continue;
             }
             let need = self.waiting[k].tokens.len().div_ceil(PAGE) + 1;
             if self.pager.available() < need + self.active.len() {
+                if !self.active.is_empty() && self.preempt_for(k)? {
+                    continue;
+                }
                 if self.active.is_empty() {
                     // nothing will free a page: this one never fits
                     let s = self.waiting.remove(k).expect("a waiting sequence");
@@ -2368,6 +2570,7 @@ impl<B: ModelStep> Sched<B> {
                 continue;
             }
             s.trace.admit();
+            let first = s.ran.is_none();
             s.ran.get_or_insert_with(std::time::Instant::now);
             // the pages of an earlier sequence with the same first tokens (at least the last token is run, for the logits)
             let root = block_root(s.salt);
@@ -2386,10 +2589,148 @@ impl<B: ModelStep> Sched<B> {
             s.after.clear();
             self.stats.prompt += s.tokens.len() as u64;
             self.stats.hit += s.done as u64;
+            if first {
+                self.let_in(&s, s.tokens.len() - s.done);
+            }
+            // (the names its start was looked for by while it waited: not needed while it runs)
+            s.head_names = None;
             self.active.push(s);
             self.tell(self.active.len() - 1);
         }
         Ok(held)
+    }
+
+    /// Sequence `s` let in to run for the first time, `uncached` of its prompt's tokens not found in the cache: counted by its class (`ops::Figures::admitted`),
+    /// and those tokens charged to its key where the operator shares the turns among keys (`Fair`).
+    fn let_in(&mut self, s: &Seq, uncached: usize) {
+        let rt = self.rt.clone();
+        let a = rt.admission();
+        let (p, k) = a.label_of(s.priority, s.key, &mut self.labels);
+        rt.figures.admitted(&p, &k);
+        if a.keys.is_some() {
+            self.fair.charge(s.key, uncached as i64);
+            rt.figures.charged(&k, uncached as u64);
+        }
+    }
+
+    /// A token made for a sequence of the key `key`, charged to it where the operator shares the turns among keys.
+    fn made(&mut self, priority: i32, key: u64) {
+        if self.rt.admission().keys.is_none() {
+            return;
+        }
+        let rt = self.rt.clone();
+        let a = rt.admission();
+        {
+            self.fair.charge(key, 1);
+            let (_, k) = a.label_of(priority, key, &mut self.labels);
+            rt.figures.charged(&k, 1);
+        }
+    }
+
+    /// The waiting sequence let in next (`admit`), of those not held back (`held`; with the batch wait, `batch`, of those that have run). With none of the
+    /// operator's orders (#579, #580) the first of them in the queue's order, as it always was. With them:
+    /// 1. TensorRT-LLM's wait cap (`ops::Admission::wait_cap`): of those that have waited past it, the one that came first, whatever its priority, key or order.
+    /// 2. The best priority of those that may go (the queue is in its order: the first's); within it, one sent back to wait (it has run) first, as it was.
+    /// 3. The key whose turn it is (`Fair`), where the operator gives rules of the keys (`ops::Admission::keys`) and more than one key waits.
+    /// 4. Within it, the order (`ops::Order`) over the first ORDER_WINDOW of the priority's queue, one that has waited past the aging bound first.
+    fn next_waiting(&mut self, batch: bool) -> Option<usize> {
+        let rt = self.rt.clone();
+        let a = rt.admission();
+        let may = |s: &Seq| !(batch && s.ran.is_none());
+        if a.wait_cap.is_none() && a.order == crate::ops::Order::Fcfs && a.keys.is_none() {
+            return (0..self.waiting.len()).find(|&k| may(&self.waiting[k]) && !self.held(&self.waiting[k]));
+        }
+        if a.keys.is_some() {
+            // (a key with nothing waiting keeps no credit, and one with nothing running either is forgotten)
+            let waiting: Vec<u64> = self.waiting.iter().map(|s| s.key).collect();
+            let alive: Vec<u64> = self.active.iter().chain(&self.loading).map(|s| s.key).collect();
+            self.fair.settle(&waiting, &alive);
+        }
+        let free: Vec<usize> = (0..self.waiting.len()).filter(|&k| may(&self.waiting[k]) && !self.held(&self.waiting[k])).collect();
+        let &first = free.first()?;
+        let now = std::time::Instant::now();
+        if let Some(cap) = a.wait_cap {
+            let over = free.iter().copied().filter(|&k| self.waiting[k].ran.is_none() && now.duration_since(self.waiting[k].began) >= cap);
+            if let Some(k) = over.min_by_key(|&k| self.waiting[k].id) {
+                return Some(k);
+            }
+        }
+        let band = |s: &Seq| if a.priority { s.priority } else { 0 };
+        let b = band(&self.waiting[first]);
+        let in_band: Vec<usize> = free.into_iter().filter(|&k| band(&self.waiting[k]) == b).collect();
+        if let Some(&k) = in_band.iter().find(|&&k| self.waiting[k].ran.is_some()) {
+            return Some(k);
+        }
+        // (the window an order looks at: the priority's first ORDER_WINDOW in arrival order; where the turns are shared among keys, each key's own first ones)
+        let mut band = in_band;
+        band.sort_by_key(|&k| self.waiting[k].id);
+        let mut windows: Vec<(u64, Vec<usize>)> = Vec::new();
+        for k in band {
+            let key = if a.keys.is_some() { self.waiting[k].key } else { 0 };
+            match windows.iter_mut().find(|w| w.0 == key) {
+                Some(w) if w.1.len() < crate::ops::ORDER_WINDOW => w.1.push(k),
+                Some(_) => {}
+                None => windows.push((key, vec![k])),
+            }
+        }
+        if a.order != crate::ops::Order::Fcfs {
+            for k in windows.iter().flat_map(|w| w.1.clone()).collect::<Vec<_>>() {
+                self.look(k);
+            }
+        }
+        let pick = |me: &Self, set: &[usize]| -> usize {
+            if a.order != crate::ops::Order::Fcfs {
+                // (aging: one that has waited past the bound goes before those the order put ahead of it, the first that came first)
+                if let Some(&k) = set.iter().find(|&&k| now.duration_since(me.waiting[k].began) >= a.aging) {
+                    return k;
+                }
+            }
+            let s = |k: usize| &me.waiting[k];
+            let uncached = |k: usize| s(k).uncached.unwrap_or(s(k).tokens.len());
+            match a.order {
+                crate::ops::Order::Fcfs => set[0],
+                crate::ops::Order::Lpm => {
+                    *set.iter().max_by_key(|&&k| (s(k).tokens.len() - uncached(k).min(s(k).tokens.len()), std::cmp::Reverse(s(k).id))).expect("one")
+                }
+                crate::ops::Order::ShortestPrefill => *set.iter().min_by_key(|&&k| (uncached(k), s(k).id)).expect("one"),
+            }
+        };
+        if let (Some(policy), true) = (&a.keys, windows.len() > 1) {
+            let mut heads: Vec<(u64, i64, i64, usize)> = windows
+                .iter()
+                .map(|(key, set)| {
+                    let k = pick(self, set);
+                    let s = &self.waiting[k];
+                    (*key, s.uncached.unwrap_or(s.tokens.len()).max(1) as i64, policy.rule(*key).weight as i64, k)
+                })
+                .collect();
+            heads.sort_unstable_by_key(|h| h.0);
+            let chosen = self.fair.choose(&heads.iter().map(|h| (h.0, h.1, h.2)).collect::<Vec<_>>())?;
+            return heads.iter().find(|h| h.0 == chosen).map(|h| h.3);
+        }
+        Some(pick(self, &windows[0].1))
+    }
+
+    /// SGLang's preemption on arrival (`ops::Admission::preempt_over`, served by priority): waiting sequence `k`, which finds no place or no room, has the least
+    /// preferred running sequence sent back for it (`preempt`: copied to the host or run again from its tokens, its stream going on whole once it is let in again)
+    /// where its priority is lower than that one's by more than the operator's threshold. False where none is sent back.
+    fn preempt_for(&mut self, k: usize) -> Result<bool> {
+        let Some(over) = self.rt.admission().preempt_over.filter(|_| self.by_priority()) else { return Ok(false) };
+        if self.active.is_empty() {
+            return Ok(false);
+        }
+        let v = self.victim();
+        if self.active[v].priority as i64 - self.waiting[k].priority as i64 <= over {
+            return Ok(false);
+        }
+        // (one with tokens in the step in flight: that step lands first, as for room, and the choice is made again)
+        if self.flying(self.active[v].id) {
+            let f = self.flight.take().expect("a step in flight");
+            self.land(f)?;
+            return Ok(true);
+        }
+        self.preempt(v, true)?;
+        Ok(true)
     }
 
     /// The block in the cached page `page`, which the GPU still holds and is about to be written again (`sp`: its name, the name before it, its tokens), kept in the
@@ -2626,6 +2967,7 @@ impl<B: ModelStep> Sched<B> {
             return Ok(true);
         }
         s.trace.admit();
+        let first = s.ran.is_none();
         s.ran.get_or_insert_with(std::time::Instant::now);
         s.pages = vec![slot];
         // (what it holds in full blocks has its names already: they are the names of these tokens)
@@ -2637,6 +2979,9 @@ impl<B: ModelStep> Sched<B> {
         s.after.clear();
         self.stats.prompt += s.tokens.len() as u64;
         self.stats.hit += held as u64;
+        if first {
+            self.let_in(&s, s.tokens.len().saturating_sub(held));
+        }
         self.active.push(s);
         self.tell(self.active.len() - 1);
         Ok(true)
@@ -3267,10 +3612,10 @@ impl<B: ModelStep> Sched<B> {
         if let Some(t) = s.think.as_mut() {
             t.saw(tok);
         }
-        if s.generated >= s.reply.max_new || s.tokens.len() > window {
-            return Some(Finish::Length);
-        }
-        None
+        let ends = s.generated >= s.reply.max_new || s.tokens.len() > window;
+        let (priority, key) = (s.priority, s.key);
+        self.made(priority, key);
+        ends.then_some(Finish::Length)
     }
 
     /// One chunk of the oldest sequence that is still on its prompt, and with it the prompts of the next ones that are still on theirs, as many as the backend runs in one pass and a chunk's tokens hold (each of those
@@ -3280,14 +3625,28 @@ impl<B: ModelStep> Sched<B> {
             return Ok(());
         }
         let at = |a: &Vec<Seq>, id: u64| a.iter().position(|s| s.id == id);
-        let cands: Vec<u64> = self.active.iter().filter(|s| s.prefilling).take(self.be.prefill_rows().max(1)).map(|s| s.id).collect();
+        // (with a bound of the long prompts in a pass, a long one past it is passed over for the ones after it: every prompt is a candidate, as many taken as a pass has)
+        let most = self.be.prefill_rows().max(1);
+        let looked = if self.knobs.max_long.is_some() { usize::MAX } else { most };
+        let cands: Vec<u64> = self.active.iter().filter(|s| s.prefilling).take(looked).map(|s| s.id).collect();
         let budget = self.be.chunk();
-        let cap = self.prompt_cap();
+        let cap = self.prompt_cap(budget);
         let together = Together::of(&self.be);
         let mut picks: Vec<(u64, usize)> = Vec::new();
         let mut used = 0;
+        // (vLLM's bound of the long prompts in a pass: one past it waits, and a shorter one after it goes)
+        let mut longs = 0;
         for id in cands {
+            if picks.len() >= most {
+                break;
+            }
             let Some(i) = at(&self.active, id) else { continue };
+            if self.long(&self.active[i]) {
+                if self.knobs.max_long.is_some_and(|m| longs >= m) {
+                    continue;
+                }
+                longs += 1;
+            }
             let left = self.active[i].tokens.len() - self.active[i].done;
             let n = self.snap_cut(self.active[i].done, if picks.is_empty() { left.min(budget) } else { left }.min(cap));
             if n == 0 || used + n > budget || !together.joins(&picks, used, n) {
@@ -3423,13 +3782,24 @@ impl<B: ModelStep> Sched<B> {
         let together = Together::of(&self.be);
         // (as many prompts as a pass of prompts takes: with the rows that are decoding they are no more than the sequences the scheduler runs at once, which the step's head holds)
         let most = self.be.prefill_rows().max(1);
+        let looked = if self.knobs.max_long.is_some() { usize::MAX } else { most };
         let cands: Vec<u64> =
-            if self.prompts_wait() { Vec::new() } else { self.active.iter().filter(|s| prompting(&self.flight, s)).take(most).map(|s| s.id).collect() };
-        let cap = self.prompt_cap();
+            if self.prompts_wait() { Vec::new() } else { self.active.iter().filter(|s| prompting(&self.flight, s)).take(looked).map(|s| s.id).collect() };
+        let cap = self.prompt_cap(budget);
         let mut picks: Vec<(u64, usize)> = Vec::new();
         let mut used = 0;
+        let mut longs = 0;
         for id in cands {
+            if picks.len() >= most {
+                break;
+            }
             let Some(i) = at(&self.active, id) else { continue };
+            if self.long(&self.active[i]) {
+                if self.knobs.max_long.is_some_and(|m| longs >= m) {
+                    continue;
+                }
+                longs += 1;
+            }
             let done = self.active[i].done + ahead(&self.flight, id).0;
             let left = self.active[i].tokens.len() - done;
             let n = self.snap_cut(done, if picks.is_empty() { left.min(budget) } else { left }.min(cap));
@@ -4109,6 +4479,7 @@ pub(crate) mod tests {
             salt: 0,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         (rx, abort)
@@ -4177,6 +4548,7 @@ pub(crate) mod tests {
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             run(&mut s);
@@ -4453,6 +4825,7 @@ pub(crate) mod tests {
             salt: 0,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         run(&mut s);
@@ -4487,6 +4860,7 @@ pub(crate) mod tests {
             salt: 0,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         rx
@@ -4988,6 +5362,7 @@ pub(crate) mod tests {
             salt: 0,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         run(&mut s);
@@ -5140,6 +5515,7 @@ pub(crate) mod tests {
             salt: 0,
             pin: 0,
             priority,
+            key: 0,
             images: Vec::new(),
         });
         (rx, resumed)
@@ -5211,6 +5587,308 @@ pub(crate) mod tests {
         let life = crate::ops::Life::default();
         let text = crate::ops::render_of(&s.rt, &crate::ops::State { model: "m", ready: true, life: &life, engine: true });
         assert!(text.contains("glyd_requests_refused_total{code=\"503\",reason=\"queue_full\"} 2\n"), "{text}");
+    }
+
+    /// A sequence submitted with `priority` and as the API key `key` (`Submit::key`), its resumed count kept.
+    fn add_as(s: &mut Sched<Fake>, prompt: Vec<u32>, max_new: usize, priority: i32, key: u64) -> (Receiver<Ev>, Arc<AtomicU32>) {
+        let (tx, rx) = channel();
+        let resumed = Arc::new(AtomicU32::new(0));
+        s.submit(Submit {
+            prompt,
+            reply: reply(max_new),
+            out: tx,
+            abort: Default::default(),
+            resumed: resumed.clone(),
+            cached: Default::default(),
+            created: Default::default(),
+            salt: 0,
+            pin: 0,
+            priority,
+            key,
+            images: Vec::new(),
+        });
+        (rx, resumed)
+    }
+
+    /// A scheduler on the made-up model in a context of its own whose operator set `bounds`.
+    fn bounded(f: Fake, users: usize, bounds: crate::ops::Admission) -> Sched<Fake> {
+        let rt = Context::new();
+        rt.admission.set(bounds).unwrap();
+        let mut s = Sched::new(f, users);
+        s.set_context(rt);
+        s
+    }
+
+    /// How a sequence that was refused or ended by a bound ended: (its kind, its words); None where it ended well.
+    fn ended_as(rx: &Receiver<Ev>) -> Option<(Kind, String)> {
+        loop {
+            if let Ev::End(e) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the sequence ends") {
+                return e.err().map(|e| (e.kind, e.msg));
+            }
+        }
+    }
+
+    /// #578: the queue's bounds held where the queue is owned (`Sched::submit`), however the requests come: it never holds more sequences or prompt tokens than
+    /// they allow (a prompt alone longer than the token bound is let in where nothing else is counted: it would never run), each refused one is ended at once (no
+    /// round of the scheduler between), 503 in the reference servers' words and counted by its reason, and the others' replies are whole. A sequence a timeout
+    /// ends gives its pages back.
+    #[test]
+    fn the_queue_never_passes_its_bounds_and_a_timed_out_sequence_frees_its_pages() {
+        let b = crate::ops::Admission { max_queued: Some(3), max_queued_tokens: Some(100), ..Default::default() };
+        let mut s = bounded(Fake::new(64, 16), 1, b);
+        let (mut kept, mut refused) = (Vec::new(), 0);
+        for k in 0..40u32 {
+            let len = 10 + (k as usize * 7) % 35;
+            let before = s.waiting.len();
+            let (rx, _) = add_at(&mut s, prompt(k + 1, len), 3, 0);
+            let counted = s.waiting.len() + s.active.iter().filter(|x| x.prefilling).count();
+            assert!(s.waiting.len() <= 3, "{} waiting", s.waiting.len());
+            assert!(s.queued_tokens() <= 100 || counted <= 1, "{} prompt tokens queued", s.queued_tokens());
+            if s.waiting.len() == before {
+                // (refused: its end is sent with no round of the scheduler)
+                let why = ended_as(&rx).expect("refused");
+                assert!(why == (Kind::Busy, crate::ops::QUEUE_FULL.into()) || why == (Kind::Busy, crate::ops::QUEUED_TOKENS.into()), "{why:?}");
+                refused += 1;
+            } else {
+                kept.push((rx, prompt(k + 1, len)));
+            }
+            if k % 3 == 0 {
+                s.tick().unwrap();
+            }
+        }
+        run(&mut s);
+        assert!(refused > 10 && kept.len() > 5, "{refused} refused, {} kept", kept.len());
+        for (rx, p) in &kept {
+            assert_eq!(collect(rx), (reference(p, 3), Finish::Length));
+        }
+        let life = crate::ops::Life::default();
+        let text = crate::ops::render_of(&s.rt, &crate::ops::State { model: "m", ready: true, life: &life, engine: true });
+        let count = |reason: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(&format!("glyd_requests_refused_total{{code=\"503\",reason=\"{reason}\"}} ")))
+                .map_or(0, |n| n.parse::<usize>().unwrap())
+        };
+        assert_eq!(count("queue_full") + count("queued_tokens"), refused, "{text}");
+        // a timed-out sequence, running with pages or waiting, frees them: every page can be had again
+        let b = crate::ops::Admission { running_timeout: Some(std::time::Duration::from_millis(5)), ..Default::default() };
+        let mut s = bounded(Fake::new(16, 16), 1, b);
+        let (long, _) = add_at(&mut s, prompt(1, 100), 1000, 0);
+        s.tick().unwrap();
+        assert!(s.available() < 16, "it holds pages");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        s.tick().unwrap();
+        assert_eq!(ended_as(&long), Some((Kind::Busy, crate::ops::RUNNING_TIMEOUT.into())));
+        assert!(s.idle() && s.available() == 16, "{} of 16 pages to be had", s.available());
+    }
+
+    /// #578: a first-token target bounds the queue's prompt tokens at the rate this model's prompts run at here: the rate its plan's runs measured
+    /// (`Context::recorded_prefill`) until the server's own passes have read enough, then theirs; with `--max-queued-tokens` the lower of the two. And the floor
+    /// of the cache's free pages: while requests wait and less than it is free, a new one is refused, 503.
+    #[test]
+    fn a_first_token_target_and_a_floor_of_free_pages_bound_the_queue() {
+        let b = crate::ops::Admission { first_token_target: Some(std::time::Duration::from_secs(1)), ..Default::default() };
+        let mut s = bounded(Fake::new(64, 16), 1, b);
+        assert_eq!(s.rt.prefill_rate(), None, "no rate yet: no bound");
+        s.rt.recorded_prefill.set(100.0).unwrap();
+        let (a, _) = add_at(&mut s, prompt(1, 40), 2, 0);
+        let (b2, _) = add_at(&mut s, prompt(2, 40), 2, 0);
+        let (c, _) = add_at(&mut s, prompt(3, 40), 2, 0);
+        assert_eq!(ended_as(&c), Some((Kind::Busy, crate::ops::QUEUED_TOKENS.into())), "40 + 40 + 40 tokens past the 100 a second runs");
+        run(&mut s);
+        assert!(ended_as(&a).is_none() && ended_as(&b2).is_none());
+        // (the server's own passes, once they have read enough: their rate, and the operator's token bound where it is lower)
+        let rt = s.rt.clone();
+        rt.sched[32].store(4000, Relaxed);
+        rt.sched[33].store(1_000_000_000, Relaxed);
+        assert_eq!(rt.prefill_rate(), Some(4000.0));
+        assert_eq!(rt.admission().queued_token_limit(rt.prefill_rate()), Some(4000));
+        let both = crate::ops::Admission { max_queued_tokens: Some(500), ..rt.admission().clone() };
+        assert_eq!(both.queued_token_limit(rt.prefill_rate()), Some(500));
+        // the floor: one running holds 7 of the 8 pages, one waits; the next is refused while less than a quarter is free, and taken once it is
+        let b = crate::ops::Admission { kv_free_floor: Some(0.25), ..Default::default() };
+        let mut s = bounded(Fake::new(8, 128), 1, b);
+        let (first, _) = add_at(&mut s, prompt(1, 100), 4, 0);
+        s.tick().unwrap();
+        let (second, _) = add_at(&mut s, prompt(2, 10), 4, 0);
+        let (third, _) = add_at(&mut s, prompt(3, 10), 4, 0);
+        assert_eq!(ended_as(&third), Some((Kind::Busy, crate::ops::KV_FLOOR.into())));
+        run(&mut s);
+        let (fourth, _) = add_at(&mut s, prompt(4, 10), 4, 0);
+        run(&mut s);
+        for (rx, k, n) in [(&first, 1, 100), (&second, 2, 10), (&fourth, 4, 10)] {
+            assert_eq!(collect(rx), (reference(&prompt(k, n), 4), Finish::Length));
+        }
+    }
+
+    /// #579: TensorRT-LLM's wait cap: served by priority, a request of the least preferred priority under a steady stream of more preferred ones is let in once it
+    /// has waited the cap (without it, not while they come); the replies are whole.
+    #[test]
+    fn a_wait_cap_lets_a_low_priority_request_in_under_a_stream_of_high_ones() {
+        let cap = std::time::Duration::from_millis(40);
+        let first_token = |with: Option<std::time::Duration>| -> Option<std::time::Duration> {
+            let b = crate::ops::Admission { priority: true, wait_cap: with, ..Default::default() };
+            let mut f = Fake::new(256, 16);
+            f.decode_delay = std::time::Duration::from_millis(1);
+            let mut s = bounded(f, 1, b);
+            let mut highs = vec![add_at(&mut s, prompt(1000, 20), 3, 0).0];
+            let t = std::time::Instant::now();
+            let (low, _) = add_at(&mut s, prompt(1, 20), 3, 9);
+            let mut k = 0;
+            while t.elapsed() < std::time::Duration::from_millis(400) {
+                if s.waiting.iter().filter(|w| w.priority == 0).count() < 2 {
+                    k += 1;
+                    highs.push(add_at(&mut s, prompt(2000 + k, 20), 3, 0).0);
+                }
+                s.tick().unwrap();
+                if s.active.iter().any(|a| a.priority == 9) {
+                    let waited = t.elapsed();
+                    run(&mut s);
+                    assert_eq!(collect(&low), (reference(&prompt(1, 20), 3), Finish::Length));
+                    return Some(waited);
+                }
+            }
+            run(&mut s);
+            None
+        };
+        let waited = first_token(Some(cap)).expect("let in under the cap");
+        assert!(waited >= cap && waited < cap * 5, "{waited:?}");
+        assert_eq!(first_token(None), None, "without the cap the more preferred ones keep coming first");
+    }
+
+    /// #579: deficit round robin among API keys within a priority: two keys of equal weight, one of them flooding, share the tokens let in (each request's prompt
+    /// tokens not found in the cache and its tokens made) within 10% of half while both wait; a key of twice the weight has about two thirds. The replies are whole.
+    #[test]
+    fn keys_of_equal_weight_share_the_admitted_tokens() {
+        let share = |weights: (u32, u32)| -> f64 {
+            let rule = |label: &str, weight: u32| crate::ops::KeyRule { label: label.into(), weight, priorities: None };
+            let keys = crate::ops::KeyPolicy { keys: vec![(1, rule("a", weights.0)), (2, rule("b", weights.1))], other: rule("other", 1) };
+            let mut s = bounded(Fake::new(256, 256), 1, crate::ops::Admission { keys: Some(keys), ..Default::default() });
+            // (key 1 floods: three times as many requests, all sent first)
+            let a: Vec<_> = (0..120u32).map(|k| (add_as(&mut s, prompt(k + 1, 200), 40, 0, 1).0, prompt(k + 1, 200))).collect();
+            let b: Vec<_> = (0..40u32).map(|k| (add_as(&mut s, prompt(500 + k, 200), 40, 0, 2).0, prompt(500 + k, 200))).collect();
+            let mut guard = 0;
+            while s.waiting.iter().any(|w| w.key == 2) {
+                s.tick().unwrap();
+                guard += 1;
+                assert!(guard < 100_000);
+            }
+            let life = crate::ops::Life::default();
+            let text = crate::ops::render_of(&s.rt, &crate::ops::State { model: "m", ready: true, life: &life, engine: true });
+            let tokens = |k: &str| {
+                text.lines().find_map(|l| l.strip_prefix(&format!("glyd_key_tokens_total{{key=\"{k}\"}} "))).map_or(0.0, |n| n.parse::<f64>().unwrap())
+            };
+            let (ta, tb) = (tokens("a"), tokens("b"));
+            run(&mut s);
+            for (rx, p) in a.iter().take(10).chain(b.iter().take(10)) {
+                assert_eq!(collect(rx), (reference(p, 40), Finish::Length));
+            }
+            tb / (ta + tb)
+        };
+        let even = share((1, 1));
+        assert!((even - 0.5).abs() <= 0.05, "the other key's share {even:.3}");
+        let twice = share((1, 2));
+        assert!((twice - 2.0 / 3.0).abs() <= 0.07, "the share of the key of twice the weight {twice:.3}");
+    }
+
+    /// #579: SGLang's preemption on arrival, served by priority: with every place taken by less preferred requests, a request more preferred by more than the
+    /// threshold has the least preferred running one sent back for it and runs at once; the one sent back goes on once there is room, its stream whole (no token
+    /// missing or sent twice: the made-up model's next token is a function of every token before it). Not past the threshold: it waits.
+    #[test]
+    fn a_more_preferred_request_has_a_running_one_sent_back_for_it() {
+        let b = crate::ops::Admission { priority: true, preempt_over: Some(3), ..Default::default() };
+        let mut s = bounded(Fake::new(64, 16), 2, b);
+        let (l1, r1) = add_at(&mut s, prompt(1, 20), 30, 5);
+        let (l2, r2) = add_at(&mut s, prompt(2, 20), 30, 5);
+        for _ in 0..6 {
+            s.tick().unwrap();
+        }
+        assert_eq!(s.active.len(), 2);
+        // (within the threshold: it waits its turn)
+        let (near, rn) = add_at(&mut s, prompt(3, 20), 5, 3);
+        s.tick().unwrap();
+        assert!(s.waiting.iter().any(|w| w.priority == 3) && r1.load(Relaxed) + r2.load(Relaxed) == 0);
+        let (high, rh) = add_at(&mut s, prompt(4, 20), 5, 0);
+        s.tick().unwrap();
+        assert!(s.active.iter().any(|a| a.priority == 0), "the more preferred one runs at once");
+        assert_eq!(r1.load(Relaxed) + r2.load(Relaxed), 1, "one less preferred one was sent back");
+        run(&mut s);
+        for (rx, k, n) in [(&l1, 1, 30), (&l2, 2, 30), (&near, 3, 5), (&high, 4, 5)] {
+            assert_eq!(collect(rx), (reference(&prompt(k, 20), n), Finish::Length), "request {k}");
+        }
+        assert_eq!(rn.load(Relaxed) + rh.load(Relaxed), 0);
+        assert!(s.stats.preempted >= 1);
+    }
+
+    /// #580: the order within a priority (`ops::Order`): by arrival; the most prompt tokens found in the cache first (`lpm`); the fewest not found there first
+    /// (`shortest-prefill-first`); and the aging bound: one that has waited past it goes before those the order put ahead of it. The replies are whole.
+    #[test]
+    fn each_admission_order_lets_in_in_its_order_and_the_aging_bound_holds() {
+        let shared = prompt(7, 64);
+        let warm: Vec<u32> = shared.iter().copied().chain(prompt(8, 16)).collect();
+        // three wait behind one that runs: a cold long prompt, a short one, and one whose 64 first tokens a finished request left in the cache
+        let order = |o: crate::ops::Order, aging: std::time::Duration| -> Vec<u64> {
+            let mut s = bounded(Fake::new(64, 128), 1, crate::ops::Admission { order: o, aging, ..Default::default() });
+            let (r0, _) = add_at(&mut s, shared.clone(), 2, 0);
+            run(&mut s);
+            collect(&r0);
+            let (r1, _) = add_at(&mut s, prompt(1, 30), 20, 0);
+            s.tick().unwrap();
+            let (cold, _) = add_at(&mut s, prompt(2, 96), 2, 0);
+            let (short, _) = add_at(&mut s, prompt(3, 12), 2, 0);
+            let (warm_rx, _) = add_at(&mut s, warm.clone(), 2, 0);
+            let ids: Vec<u64> = s.waiting.iter().map(|w| w.id).collect();
+            let mut admitted = Vec::new();
+            while !s.idle() {
+                s.tick().unwrap();
+                for a in &s.active {
+                    if ids.contains(&a.id) && !admitted.contains(&a.id) {
+                        admitted.push(a.id);
+                    }
+                }
+            }
+            collect(&r1);
+            for (rx, p) in [(&cold, prompt(2, 96)), (&short, prompt(3, 12)), (&warm_rx, warm.clone())] {
+                assert_eq!(collect(rx), (reference(&p, 2), Finish::Length));
+            }
+            admitted.iter().map(|id| id - ids[0]).collect()
+        };
+        let long = std::time::Duration::from_secs(600);
+        assert_eq!(order(crate::ops::Order::Fcfs, long), [0, 1, 2], "arrival");
+        assert_eq!(order(crate::ops::Order::Lpm, long), [2, 0, 1], "the warm one first, then by arrival");
+        assert_eq!(order(crate::ops::Order::ShortestPrefill, long), [1, 2, 0], "12 tokens, then the warm one's 16 not cached, then 96");
+        // aging: past the bound, the cold one that came first goes first
+        assert_eq!(order(crate::ops::Order::ShortestPrefill, std::time::Duration::ZERO), [0, 1, 2]);
+    }
+
+    /// #581: with a threshold of long prompts (vLLM's), a short prompt's first token does not wait for a long prompt to end: the long one's chunk is cut and the
+    /// short one runs beside it; without the threshold the long one takes the step's whole budget until it ends. vLLM's adaptive floor gives long prompts read
+    /// together an equal share of the step, and its bound of long prompts in a step lets a short one go beside the first long one while the next long one waits.
+    #[test]
+    fn a_short_prompts_first_token_does_not_wait_for_a_long_prompt() {
+        let three = |k: Knobs| -> Sched<Fake> {
+            let mut f = Fake::new(128, 32);
+            f.batch = 4;
+            let mut s = Sched::new(f, 4).knobs(k);
+            add(&mut s, prompt(1, 400), 3);
+            add(&mut s, prompt(2, 400), 3);
+            add(&mut s, prompt(3, 6), 3);
+            s
+        };
+        let state = |s: &Sched<Fake>| -> Vec<(usize, bool)> { s.active.iter().map(|a| (a.done, a.prefilling)).collect() };
+        // without the threshold: the first long prompt alone, its whole budget
+        let mut s = three(Knobs::default());
+        s.tick().unwrap();
+        assert_eq!(state(&s), [(32, true), (0, true), (0, true)]);
+        // the threshold, one long prompt in a step at most: the first long one's 8 tokens and the short one's whole prompt (its first token), the other long one waits
+        let mut s = three(Knobs { long_prefill: Some(8), max_long: Some(1), ..Knobs::default() });
+        s.tick().unwrap();
+        assert_eq!(state(&s), [(8, true), (0, true), (6, false)]);
+        assert!(s.active[2].generated >= 1, "the short prompt's first token");
+        // the adaptive floor: an equal share of the 32 tokens among the three
+        let mut s = three(Knobs { long_prefill: Some(1), fair_share: true, ..Knobs::default() });
+        s.tick().unwrap();
+        assert_eq!(state(&s), [(10, true), (10, true), (6, false)]);
+        run(&mut s);
     }
 
     /// The figures of /stats are one JSON object: a development build's name what the cache lost, a release build's are the counts a user reads and no more.
@@ -5499,6 +6177,7 @@ pub(crate) mod tests {
                     salt: 0,
                     pin: 0,
                     priority: 0,
+                    key: 0,
                     images: Vec::new(),
                 });
                 run(s);
@@ -5544,6 +6223,7 @@ pub(crate) mod tests {
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             run(s);
@@ -5603,6 +6283,7 @@ pub(crate) mod tests {
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             run(s);
@@ -5670,6 +6351,7 @@ pub(crate) mod tests {
                     salt: 0,
                     pin: 0,
                     priority: 0,
+                    key: 0,
                     images: Vec::new(),
                 });
                 run(&mut s);
@@ -5725,6 +6407,7 @@ pub(crate) mod tests {
             salt: 0,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         run(&mut s);
@@ -5756,6 +6439,7 @@ pub(crate) mod tests {
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             run(&mut s);
@@ -5845,6 +6529,7 @@ pub(crate) mod tests {
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             run(&mut s);
@@ -6835,6 +7520,7 @@ pub(crate) mod tests {
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             (rx, cached)
@@ -6897,6 +7583,7 @@ pub(crate) mod tests {
             salt: 5,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         run(&mut s);
@@ -6922,6 +7609,7 @@ pub(crate) mod tests {
                 salt: 0,
                 pin,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             run(s);
@@ -7150,6 +7838,7 @@ pub(crate) mod tests {
             salt,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         run(s);
@@ -7327,6 +8016,7 @@ pub(crate) mod tests {
             salt: 0,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         run(&mut s);
@@ -7348,6 +8038,7 @@ pub(crate) mod tests {
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             others.push((k, rx));
@@ -7499,6 +8190,7 @@ pub(crate) mod tests {
                 salt,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             run(s);
@@ -7606,6 +8298,7 @@ pub(crate) mod tests {
                 salt: 0,
                 pin,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             run(s);
@@ -7746,6 +8439,7 @@ pub(crate) mod tests {
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             subs.push((rx, resumed));
