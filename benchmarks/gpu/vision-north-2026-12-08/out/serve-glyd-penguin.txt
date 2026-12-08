@@ -1,10 +1,10 @@
-== glyd-penguin 2026-12-08T22:53:44Z: /w/bin/glyd-engine serve /w/model:penguin --port 8362 --users 1 --ctx 8192 --no-draft
+== glyd-penguin 2026-12-08T23:39:23Z: /w/bin/glyd-engine serve /w/model:penguin --port 8362 --users 1 --ctx 8192 --no-draft
 /w/Glyd/benchmarks/gpu/vision-north-2026-12-08/scripts/serve_ask.sh: line 8: docker: command not found
-gpu at the start: 0 MiB; load 6.33 23.40 21.47; containers:
-seconds to the first answer of /v1/models: 20; gpu with the model loaded: 3754 MiB
+gpu at the start: 0 MiB; load 4.14 4.05 4.20; containers:
+seconds to the first answer of /v1/models: 32; gpu with the model loaded: 3754 MiB
 served as: /w/model:penguin
 client rc=0
-gpu after the prompts: 3754 MiB; load 5.02 22.00 21.05
+gpu after the prompts: 3754 MiB; load 4.63 4.36 4.30
 /w/Glyd/benchmarks/gpu/vision-north-2026-12-08/scripts/serve_ask.sh: line 20: docker: command not found
 gpu at the end: 0 MiB; containers:
-== end 2026-12-08T22:54:08Z
+== end 2026-12-08T23:40:22Z

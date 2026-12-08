@@ -74,9 +74,10 @@ photograph.
 `glyd-engine serve MODEL:penguin --users 1 --ctx 8192 --no-draft`, then `POST /v1/chat/completions` with `image_url` parts (a `data:` URL of each
 picture of `benchmarks/gpu/vision-granite-2026-12-05`) and a text part, temperature 0, up to 96 new tokens, the five likeliest tokens'
 log-probabilities and the token ids (`scripts/serve_ask.sh`, `scripts/ask.sh`, the prompts made by `scripts/mkprompts.sh`). The release's
-`generation_config.json` sets no penalty. 3,754 MiB of the card in use with the model loaded; the tower 105 to 161 ms an image
-(`out/serve-glyd-penguin.txt`; the two `docker: command not found` lines are the script's listing of containers, which the image has no
-client for).
+`generation_config.json` sets no penalty. 3,754 MiB of the card in use with the model loaded; the tower 106 to 161 ms an image after the
+first, which took 22.4 s in the recorded run and 107 ms in an earlier run of the same prompts (`out/serve-glyd-penguin.txt`; the two
+`docker: command not found` lines are the script's listing of containers, which the image has no client for). The recorded run is of this
+change merged with main; the earlier run, before the merge, made the same tokens for all seven prompts.
 
 | prompt | images | prompt tokens | answer (`out/glyd-penguin.text.jsonl`) |
 | :--- | :--- | ---: | :--- |
@@ -97,7 +98,18 @@ circle, a blue square, and a green triangle."
 `scripts/ci_serve_images.sh` on this machine with the engine of this change (`out/ci-serve-images.txt`): `logitsmodel north DIR --servable`
 makes the family's small model (its text model of four parallel layers 512 wide, a tower of three blocks 128 wide, two deepstack mergers after
 the first two, the release's chat template). `towercheck` holds each stage to the CPU reference on two pictures: the nearest any stage comes to its
-bound is 0.59 and 0.62 of it. Then through `serve` every check of `tests/clients/image_check.py` passes (an image's tokens against the arithmetic
+bound is 0.59 and 0.62 of it (the first block, 1.0e-2 and 1.05e-2 of 2e-2; the deepstack mergers 5.7e-3 to 6.3e-3 of 1e-2). Then through `serve` every check of `tests/clients/image_check.py` passes (an image's tokens against the arithmetic
 of its size, the usage, the same request twice, a large image, two images, an image in a later turn, a stream, the Anthropic image block and
 Ollama's `images`, bytes that are no image refused in words), and `serve --exact-replies` is refused at the start. LFM3-VL's, Granite Vision's
 and MiniCPM-V 4.7's checks and the text-alone model's refusals pass in the same run.
+
+## What is not shown
+
+- An outside engine's tokens on the same prompts: VLLM_NOT_SHOWN llama.cpp has no class for the family.
+- Levels below penguin with images: a level's save keeps the tower's tensors in bf16 (the dense loader's save test holds it on the small model);
+  kestrel, linnet and wren were not run on the release.
+- The release's processor allows images of up to 16,777,216 pixels; the engine's default top stays 1,048,576 (`--image-pixels`), and section (a)
+  lowered the processor's to it.
+- Several users at once with images, a model split across GPUs (images are refused there, as Granite Vision's are), video (refused), the
+  Responses API.
+- An RTX 4080 SUPER: these runs are on an L4 (sm_89, the same kernels); the release took 3,754 MiB of the card at penguin.
