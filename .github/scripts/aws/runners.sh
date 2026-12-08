@@ -77,6 +77,8 @@ setvar() { # name value
 pool_type() {
   case $1 in
     aws-linux-x64) echo "${AWS_LINUX_X64_TYPE:-c7i.2xlarge}" ;;
+    # (AWS_CI_CPU_TYPE: c8a.2xlarge ran the engine's tests in 497 s and its plans test in 342 s, against 641-696 s and 490-541 s on c7i.2xlarge and
+    # 305 s and 364 s on the PC (2026-12-08); the CI role must allow the type)
     aws-ci-cpu) echo "${AWS_CI_CPU_TYPE:-c7i.2xlarge}" ;;
     aws-linux-arm64) echo "${AWS_LINUX_ARM64_TYPE:-c7g.2xlarge}" ;;
     aws-windows-x64) echo "${AWS_WINDOWS_X64_TYPE:-c7i.2xlarge}" ;;
@@ -94,6 +96,7 @@ pool_os() { case $1 in aws-windows-*) echo windows ;; *) echo linux ;; esac; }
 # On-demand prices, us-east-1, dollars an hour (Windows with its licence). A type not listed counts as $4 an hour.
 PRICES='{"c7i.large":0.08925,"c7i.xlarge":0.1785,"c7i.2xlarge":0.357,"c7i.4xlarge":0.714,"c7i.8xlarge":1.428,"c7i.16xlarge":2.856,
 "c7g.xlarge":0.1445,"c7g.2xlarge":0.289,"c7g.4xlarge":0.578,"m7i.2xlarge":0.4032,"m7g.2xlarge":0.3264,"c7a.2xlarge":0.41056,
+"c8a.2xlarge":0.43108,"c8a.4xlarge":0.86216,"c8i.2xlarge":0.37484,"c8i.4xlarge":0.74968,
 "t3.micro":0.0104,"t3.small":0.0208,"t3.medium":0.0416,"t3.large":0.0832,"t3.xlarge":0.1664,
 "g6.xlarge":0.8048,"g6.2xlarge":0.9776,"g6.4xlarge":1.3232,"g6.12xlarge":4.6016,"g6e.xlarge":1.861,"g6e.2xlarge":2.24208,"g5.xlarge":1.006,"g4dn.xlarge":0.526,
 "c7i.xlarge/windows":0.3625,"c7i.2xlarge/windows":0.725,"c7i.4xlarge/windows":1.45,"m7i.2xlarge/windows":0.7712}'
