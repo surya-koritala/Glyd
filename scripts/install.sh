@@ -32,7 +32,7 @@
 #                     background service, the program's folder and the links to it it made. Models, the cache and the config file stay (it says where they are).
 set -eu
 
-GLYD_VERSION="${GLYD_VERSION:-0.38.1}"
+GLYD_VERSION="${GLYD_VERSION:-0.38.2}"
 DRIVER_MIN=580  # the NVIDIA driver the engine's CUDA 13 kernels need (install_engine lowers it, ENGINE_DRIVER_MIN, where the release carries CUDA 12's too)
 REPO=https://github.com/surya-koritala/Glyd
 SIGNED_FROM=0.34.0  # the first release whose tarballs are signed (.github/workflows/release.yml, release-gpu.yml; docs/verify-releases.md)
