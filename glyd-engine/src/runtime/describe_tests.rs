@@ -1842,6 +1842,88 @@ fn ibis_tiny_config_describes_its_tensors() {
         .all(|b| matches!(b.residual, Residual::GatedStreams(GatedStreamsP { streams: 4, lowrank: 64 })) || matches!(b.body, Body::Ngram(_))));
 }
 
+/// Qwen4's release (tests/fixtures/headers/Qwen4-35B-A3B.json, `qwen4_moe`) is the preview's layers at the release's counts: 40 layers of 2,048, the
+/// n-gram embedding's block before the second; 16 query heads of 256 over 2; the Gated DeltaNet's 16 key heads and 32 value heads of 128; 256 experts, 8 a
+/// token, of 512 neurons beside a shared one of 512; four streams mixed at a rank of 256; an indexer of 4 heads of 128 keeping 2,048 tokens in pools of 4;
+/// the n-gram table's 16 tables of 128 values in 128 shards padded to 512 rows; a draft head of one layer; the preview's vision tower, its rows 2,048 wide.
+/// Every tensor of the checkpoint is read, each at its shape. Its class (`Qwen4MoeTextConfig`) turns the indexer on where a config leaves its keys out (4 heads
+/// of 256 keeping 2,048 tokens in pools of 4), reads the draft head's own count and types, and refuses a draft layer of another type; the preview's class
+/// knows neither key. The engine's own reading of the config (`ConfigQx`) is the description's.
+#[test]
+fn qwen4_release_is_the_previews_layers_at_its_counts() {
+    use super::kinds::*;
+    let h = fixture("headers/Qwen4-35B-A3B.json");
+    let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&cfg).unwrap_or_else(|e| panic!("{}", e.msg));
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let have: std::collections::BTreeMap<String, Vec<usize>> =
+        table.rows.iter().map(|r| (r.name.clone(), r.shape.iter().map(|&x| x as usize).collect())).collect();
+    assert_eq!(d.names(), have.keys().cloned().collect::<BTreeSet<_>>(), "every tensor of the checkpoint read, none it lacks");
+    for (n, s) in &d.shapes {
+        assert_eq!(have.get(n), Some(s), "the shape of {n}");
+    }
+    assert!(d.unread.is_empty() && d.convention == "Qwen4", "{:?} {}", d.unread, d.convention);
+    assert_eq!((d.desc.blocks.len(), d.mtp_layers, d.desc.hidden, d.desc.vocab, d.desc.embed.streams), (81, 1, 2048, 248320, 4));
+    let Body::Ngram(n) = &d.desc.blocks[2].body else { panic!("{:?}", d.desc.blocks[2].body) };
+    assert_eq!((n.order, n.heads, n.dim, n.base, n.index, n.eos, n.conv, n.dilation, n.table), (3, 8, 2048, 10_000_000, 0, 248044, 4, 3, TableAt::Host));
+    let rows: usize = d.shapes.iter().filter(|(n, _)| n.contains("ngram_embedding.shard_")).map(|(_, s)| s[0]).sum();
+    assert_eq!((rows, rows % 512), (128 * 1_250_028, 0));
+    let Body::Mixer(Mixer::Linear(l)) = &d.desc.blocks[0].body else { panic!("{:?}", d.desc.blocks[0].body) };
+    assert_eq!((l.k_heads, l.v_heads, l.k_dim, l.v_dim, l.conv, l.gate_act), (16, 32, 128, 128, 4, Act::Sigmoid));
+    let Body::Mixer(Mixer::Attention(a)) = &d.desc.blocks[7].body else { panic!("{:?}", d.desc.blocks[7].body) };
+    let ix = a.indexer.as_ref().unwrap();
+    assert_eq!((a.heads, a.kv_heads, a.head_dim, a.rope.as_ref().unwrap().dim), (16, 2, 256, 64));
+    assert_eq!((ix.heads, ix.head_dim, ix.top_k, ix.block), (4, 128, 2048, 4));
+    let Body::Ffn(Ffn::Moe(m)) = &d.desc.blocks[1].body else { panic!("{:?}", d.desc.blocks[1].body) };
+    assert_eq!(
+        (m.experts, m.router.top_k, m.shared_gate, d.shapes["model.language_model.layers.0.mlp.experts.down_proj"].clone()),
+        (256, 8, true, vec![256, 2048, 512])
+    );
+    assert!(d
+        .desc
+        .blocks
+        .iter()
+        .all(|b| matches!(b.residual, Residual::GatedStreams(GatedStreamsP { streams: 4, lowrank: 256 })) || matches!(b.body, Body::Ngram(_))));
+    let v = d.desc.vision.as_ref().expect("the release's vision tower");
+    assert_eq!((v.blocks, v.hidden, v.heads, v.inter, v.merge, v.out, v.table, v.image_token), (27, 1152, 16, 4304, 2, 2048, 48, 248056));
+    assert_eq!(d.desc.mtp[0].input, MtpInput::Streams);
+    let c = crate::qwen4x::ConfigQx::parse(&cfg.to_string(), "x", None).unwrap();
+    assert_eq!((c.family, c.layers, c.nv, c.experts, c.top_k, c.hc_rank, c.ix_dim), ("Qwen4", 40, 32, 256, 8, 256, 128));
+    crate::qwen4x::ConfigQx::agrees(c, &d).unwrap_or_else(|e| panic!("{}", e.msg));
+    // (the release's class: the indexer on where its keys are left out, the draft head's own keys)
+    let edited = |f: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+        let mut x = cfg.clone();
+        f(x["text_config"].as_object_mut().unwrap());
+        describe(&x)
+    };
+    let ixk = ["indexer_n_heads", "indexer_kv_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio"];
+    let d = edited(&|t| ixk.iter().for_each(|k| _ = t.remove(*k))).unwrap();
+    let Body::Mixer(Mixer::Attention(a)) = &d.desc.blocks[7].body else { panic!() };
+    let ix = a.indexer.as_ref().unwrap();
+    assert_eq!(
+        (ix.heads, ix.head_dim, ix.top_k, ix.block, d.shapes["model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"].clone()),
+        (4, 256, 2048, 4, vec![5 * 256, 2048])
+    );
+    assert_eq!(edited(&|t| _ = t.insert("num_mtp_layers".into(), 0.into())).unwrap().mtp_layers, 0);
+    let two = edited(&|t| {
+        t.insert("num_mtp_layers".into(), 2.into());
+        t.insert("mtp_layer_types".into(), serde_json::json!(["full_attention", "indexed_attention"]));
+    });
+    assert_eq!(two.unwrap().mtp_layers, 2);
+    let e = edited(&|t| _ = t.insert("mtp_layer_types".into(), serde_json::json!(["linear_attention"]))).unwrap_err().msg;
+    assert!(e.contains("mtp_layer_types") && e.contains("indexed attentions"), "{e}");
+    // (its FP8 release, Qwen/Qwen4-35B-A3B-FP8: the same config with its quantization_config (fp8, blocks of 128 x 128): refused by the part no reader
+    // takes, its n-gram table's one scale)
+    let mut fp8 = cfg.clone();
+    fp8["quantization_config"] = serde_json::json!({"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]});
+    let e = describe(&fp8).unwrap_err().msg;
+    assert!(e.contains(super::describe::QWEN4_FP8_NOT_READ) && e.contains("ngram_embedding.weight_scale"), "{e}");
+    // (the preview's class knows neither key)
+    let mut preview = fixture("qwen4x_config.json");
+    preview["text_config"]["num_mtp_layers"] = 1.into();
+    assert!(describe(&preview).unwrap_err().msg.contains("num_mtp_layers"));
+}
+
 /// The vision tower kind of a multimodal config (`describe::with_tower`): the language model alone (`language_model_only`) and a config with no tower describe
 /// none; a tower whose features go into the text's layers (deepstack), a text rotary whose M-RoPE sections are not interleaved, an image token outside the
 /// vocabulary, rows of another width than the text's, and a key the builder does not know are refused in words, each naming what it is.
@@ -3946,7 +4028,7 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
     assert_eq!(sorts, "ccacacacacacac");
     assert!(t.layers.iter().all(|l| l.inter == 2560 && l.eps == 1e-5));
     assert!(t.layers.iter().any(|l| l.mixer == TowerMixer::Attention { heads: 16, kv_heads: 8, theta: 1e6 }));
-    assert_eq!(t.projector, super::kinds::TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4096, act: Act::Gelu, out: 2048, bias: true }));
+    assert_eq!(t.projector, super::kinds::TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4096, act: Act::Gelu, out: 2048, bias: true, merged_norm: None }));
     assert!(t.tiles.is_none());
     assert_eq!(t.splice, Splice { image_token: 125_030, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence });
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
@@ -8692,15 +8774,16 @@ fn beam_reads_its_config_as_the_class_does() {
 /// reads it under `model.language_model.` (`names::MINICPM`): the 1B and OCR 24 layers of 1,024, three Gated DeltaNet layers then a gated full attention
 /// (8 query heads over 2 of 256, the rotary on a quarter of each head), each with a gated MLP of 3,584; the 35B-A3B 40 layers of 2,048, its feed-forwards
 /// 256 experts of 512, 8 a token, beside a gated shared expert of 512, stacked a layer as released. The 1B's head is its own, the OCR's the embedding. The
-/// checkpoint is read whole but the parts left by name: the vision tower (its window-attention merger inside it) and the merger into the text model's width,
-/// 459 tensors in each; the configs count a draft layer the releases do not hold. Its family is the Qwen3.5 layout's row.
+/// checkpoint is read whole: MiniCPM-V 4.7's with its vision tower (`minicpm_v_tower`), MiniCPM-OCR's but the parts left by name, the vision tower (its
+/// window-attention merger inside it) and the merger into the text model's width, 459 tensors; the configs count a draft layer the releases do not hold.
+/// Its family is the Qwen3.5 layout's row.
 #[test]
 fn minicpm_v_describes_its_text_model_and_leaves_its_tower() {
     use super::kinds::{Body, Ffn, Mixer};
     for (name, layers, hidden, tied, experts, read, total) in [
-        ("MiniCPM-V-4.7-1B", 24, 1024, false, 0, 321, 780),
+        ("MiniCPM-V-4.7-1B", 24, 1024, false, 0, 780, 780),
         ("MiniCPM-OCR-1.0", 24, 1024, true, 0, 320, 779),
-        ("MiniCPM-V-4.7-35B-A3B", 40, 2048, false, 256, 693, 1152),
+        ("MiniCPM-V-4.7-35B-A3B", 40, 2048, false, 256, 1152, 1152),
     ] {
         let h = fixture(&format!("headers/{name}.json"));
         let text = h["config"].as_str().unwrap();
@@ -8709,7 +8792,8 @@ fn minicpm_v_describes_its_text_model_and_leaves_its_tower() {
         let d = super::describe::describe_held(&cfg, &have).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
         assert_eq!((d.desc.blocks.len(), d.desc.hidden, d.desc.head.tied, d.convention), (2 * layers, hidden, tied, "MiniCPM-V"), "{name}");
         assert_eq!((d.embed.as_str(), d.head.as_deref()), ("model.language_model.embed_tokens.weight", (!tied).then_some("lm_head.weight")), "{name}");
-        assert!(d.desc.vision.is_none() && d.vision.is_none() && d.desc.mtp.is_empty(), "{name}");
+        let towered = name.starts_with("MiniCPM-V-4.7");
+        assert!(d.desc.vision.is_none() && d.vision.is_some() == towered && d.tower.is_some() == towered && d.desc.mtp.is_empty(), "{name}");
         let count = |f: &dyn Fn(&Body) -> bool| d.desc.blocks.iter().filter(|b| f(&b.body)).count();
         assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Attention(a)) if a.heads == 8 * hidden / 1024 && a.head_dim == 256)), layers / 4, "{name}");
         assert_eq!(count(&|b| matches!(b, Body::Mixer(Mixer::Linear(_)))), 3 * layers / 4, "{name}");
@@ -8722,7 +8806,8 @@ fn minicpm_v_describes_its_text_model_and_leaves_its_tower() {
         d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
         let names = d.names();
         let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
-        assert!(left.len() == 459 && left.iter().all(|n| n.starts_with("model.vision_tower.") || n.starts_with("model.merger.")), "{name}: {left:?}");
+        let parts = |n: &&String| n.starts_with("model.vision_tower.") || n.starts_with("model.merger.");
+        assert!(left.len() == if towered { 0 } else { 459 } && left.iter().all(parts), "{name}: {left:?}");
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Qwen35), "{name}");
     }
 }
@@ -8764,6 +8849,67 @@ fn minicpm_v_reads_its_wrapper_as_the_releases_code_does() {
     let mut other = minicpm_tiny(serde_json::json!({}));
     other["text_config"]["model_type"] = "qwen3".into();
     refused(other, "where its text_config is one of the Qwen3.5 layout");
+}
+
+/// MiniCPM-V 4.7's tower (its 1B release's recorded header): a tower of slices (crops of about 448 x 448 pixels in blocks of 56, up to 9 slices, the
+/// marks the config names), patches of 14 with a bias and a table of 70 x 70 bucketed places, 27 plain layers of 16 heads and 4,304 neurons with the
+/// window merge (16 heads, 17,216 neurons) after the seventh, the tower's last norm and the merger (blocks of 2 x 2, its own norm, 4,608 neurons, a
+/// GELU) into the text's 1,024; the image's tokens at canvas positions. Every tensor of it is the checkpoint's at its shape, and the kernels take it.
+/// Refused in words: the "4x" mode, two rounds of the merger, windows of 3, another positions mode, a mark past the vocabulary. A config that leaves
+/// out a mark is the text model alone, its tower left by name.
+#[test]
+fn minicpm_v_describes_its_tower_of_slices() {
+    use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Slices, Splice, TowerLayer, TowerMixer, TowerOut};
+    let h = fixture("headers/MiniCPM-V-4.7-1B.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!((t.hidden, t.patches, t.embed), (1152, Patches { channels: 3, patch: 14, frames: 1, merge: 2 }, PatchEmbed::BiasBuckets { side: 70 }));
+    let plain = TowerLayer { mixer: TowerMixer::Plain { heads: 16, act: Act::GeluTanh }, inter: 4304, eps: 1e-6 };
+    let mut layers = vec![plain; 28];
+    layers[7] = TowerLayer { mixer: TowerMixer::WindowMerge { heads: 16, window: 2, act: Act::GeluTanh }, inter: 17216, eps: 1e-6 };
+    assert_eq!(t.layers, layers);
+    assert_eq!(t.projector, TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4608, act: Act::Gelu, out: 1024, bias: true, merged_norm: Some(1e-6) }));
+    assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Canvas });
+    assert_eq!(t.slices, Some(Slices { scale: 448, most: 9, block: 56, image: [248_078, 248_079], slice: [248_088, 248_089], newline: 198 }));
+    assert_eq!((t.tiles.is_none(), t.shrunk_after(6), t.shrunk_after(7), t.shrunk_after(27)), (true, 1, 2, 2));
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    for (layer, role, name) in [
+        (None, "pos", "model.vision_tower.embeddings.position_embedding.weight"),
+        (None, "proj_norm", "model.vision_tower.post_layernorm.weight"),
+        (None, "proj_merged_norm", "model.merger.mlp.0.pre_norm.weight"),
+        (None, "proj_down", "model.merger.mlp.0.linear_2.weight"),
+        (Some(6), "up", "model.vision_tower.encoder.layers.6.mlp.fc1.weight"),
+        (Some(7), "up", "model.vision_tower.vit_merger.linear_1.weight"),
+        (Some(7), "norm_ffn", "model.vision_tower.vit_merger.pre_norm.weight"),
+        (Some(8), "q", "model.vision_tower.encoder.layers.7.self_attn.q_proj.weight"),
+        (Some(27), "down_bias", "model.vision_tower.encoder.layers.26.mlp.fc2.bias"),
+    ] {
+        assert_eq!(roles.tensor(layer, role).unwrap(), name, "{layer:?} {role}");
+    }
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let read = d.names();
+    for r in table.rows.iter().filter(|r| read.contains(&r.name)) {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    let with = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = base.clone();
+        f(&mut c);
+        describe(&c).map_err(|e| e.msg)
+    };
+    for (e, word) in [
+        (with(&|c| c["downsample_mode"] = "4x".into()), "only \"16x\""),
+        (with(&|c| c["merger_times"] = 2.into()), "one round"),
+        (with(&|c| c["vision_config"]["window_kernel_size"] = serde_json::json!([3, 3])), "windows of 2 x 2"),
+        (with(&|c| c["mrope_mode"] = "plain".into()), "only \"canvas\""),
+        (with(&|c| c["image_start_id"] = 300_000.into()), "one of the vocabulary's"),
+    ] {
+        assert!(e.as_ref().is_err_and(|e| e.contains(word)), "{word}: {:?}", e.map(|_| ()));
+    }
+    let d = with(&|c| c["slice_start_id"] = serde_json::Value::Null).unwrap_or_else(|e| panic!("{e}"));
+    assert!(d.tower.is_none() && d.vision.is_none() && d.unread.contains(&"model.vision_tower.".to_string()), "{:?}", d.unread);
 }
 
 /// Unlimited OCR's text model: baidu/Unlimited-OCR (its recorded header) describes as 12 layers of plain attention and a feed-forward under the

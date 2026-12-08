@@ -177,6 +177,8 @@ impl Model {
         let groups = crate::pack::described_groups(&d, &low)?;
         let nl = groups.len().saturating_sub(1);
         let per = d.desc.blocks.len() / nl.max(1);
+        // (each layer's blocks, as a save holds them: an n-gram embedding's block with its layer's, Qwen4's)
+        let spans = crate::pack::layer_blocks(&d, nl)?;
         // (a save of transformers' causal LM: the text model's tensors under `model.`, where the description names them under the release's own path)
         let text = d.embed.strip_suffix("embed_tokens.weight").filter(|p| saved_causal && *p != "model.").map(str::to_string);
         let named = |n: &str| match &text {
@@ -215,6 +217,9 @@ impl Model {
                 Comp::Head
             } else if n == d.final_norm {
                 Comp::FinalNorm
+            } else if tower(n) {
+                // (a tower of stages' tensors a save keeps: read for each image, never on the GPU between images)
+                Comp::Excluded
             } else {
                 Comp::Other
             }
@@ -265,7 +270,7 @@ impl Model {
         };
         let mut layers: Vec<LayerCost> = (0..nl)
             .map(|l| {
-                let blocks = &d.desc.blocks[l * per..((l + 1) * per).min(d.desc.blocks.len())];
+                let blocks = &d.desc.blocks[spans[l].clone()];
                 let mixer = blocks.iter().find_map(|b| match &b.body {
                     // (a window that keeps the prompt holds every key, as an attention over the whole context)
                     Body::Mixer(Mixer::Attention(a)) if a.window.is_some() && !a.prompt_kept => Some(LayerKind::SlidingAttention),
@@ -358,9 +363,18 @@ enum Comp {
     Excluded,
 }
 
+/// Whether a tensor is a vision tower's or its projector's, by its name: the Qwen-VL tower's (`visual.`) and a tower of stages' (LFM3-VL's, Granite
+/// Vision's, MiniCPM-V's: `vision_tower.`, their projectors and merger, Granite Vision's newline row). The engine reads a tower of stages from the files
+/// for each image and holds none of it on the GPU between images: a save keeps its tensors, and they are no part of the model's resident bytes.
+fn tower(name: &str) -> bool {
+    ["visual.", "vision_tower.", "multi_modal_projector.", "layerwise_projectors.", "spatial_projectors."].iter().any(|p| name.contains(p))
+        || name.starts_with("model.merger.")
+        || name == "model.image_newline"
+}
+
 /// A tensor's or pack's layer and class, from its name.
 fn classify(name: &str) -> (Option<usize>, Comp) {
-    if name.starts_with("mtp.") || name.contains("visual.") {
+    if name.starts_with("mtp.") || tower(name) {
         return (None, Comp::Excluded);
     }
     let Some(rest) = name.split("layers.").nth(1) else {
@@ -617,7 +631,10 @@ impl Profile {
                 // (a tensor the files do not have in a packed directory: a part of a pack saved fused, counted with it)
                 continue;
             }
-            p.bf16_bytes += n * 2;
+            // (a tower's tensors a save keeps: counted where the unread parts are, not as the model's weights)
+            if *comp != Comp::Excluded {
+                p.bf16_bytes += n * 2;
+            }
             p.add_at(*layer, *comp, &t.name, runtime);
         }
         // the files' tensors neither list names: a save's own (a rotation's signs), and what the engine does not load (counted under `excluded`)
@@ -1696,7 +1713,7 @@ mod tests {
             (model.family, model.layers.len(), model.layers[0].kind, model.layers[0].kv_per_token),
             ("plain dense", 2, Some(LayerKind::FullAttention), 512)
         );
-        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["Gemma 4", "Nemotron-H", "Qwen3.5", "described layers"]);
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["Gemma 4", "Nemotron-H", "Qwen3.5", "Qwen4", "described layers"]);
         let h: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Kimi-K3.json")).unwrap())
                 .unwrap();

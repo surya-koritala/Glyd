@@ -19,13 +19,16 @@ docker run --rm --entrypoint sh "$tag" -c 'printf "glyd image check %.0s" $(seq 
   || fail "a file does not go through the image's glyd and back"
 rc=0; out=$(docker run --rm "$tag" doctor 2>&1) || rc=$?
 echo "$out"
+# (grep -q and head quit before the writer has finished, and under pipefail a pipe that breaks fails the pipeline: "write /dev/stdout: broken pipe" failed the gpu check at random,
+# so each reads the text from a variable by a here-string, and no pipe has a reader that leaves early)
 if [ "$target" = gpu ]; then
-  docker run --rm "$tag" --version | grep -q '^engine: linked' || fail "the gpu image's glyd has no engine linked"
-  [ "$rc" = 1 ] && echo "$out" | grep -qE '^  GPU +none usable' || fail "glyd doctor (exit $rc) did not say there is no GPU here"
+  ver=$(docker run --rm "$tag" --version)
+  grep -q '^engine: linked' <<< "$ver" || fail "the gpu image's glyd has no engine linked"
+  [ "$rc" = 1 ] && grep -qE '^  GPU +none usable' <<< "$out" || fail "glyd doctor (exit $rc) did not say there is no GPU here"
   out=$(docker run --rm "$tag" serve Qwen/Qwen3.8-27B --host 0.0.0.0 2>&1 || true)
-  echo "$out" | head -n 2
-  echo "$out" | grep -q 'GLYD_API_KEY' || fail "glyd serve on 0.0.0.0 with no key did not ask for one"
+  head -n 2 <<< "$out"
+  grep -q 'GLYD_API_KEY' <<< "$out" || fail "glyd serve on 0.0.0.0 with no key did not ask for one"
 else
-  [ "$rc" = 127 ] && echo "$out" | grep -q 'engine is not installed here' || fail "glyd doctor (exit $rc) of the cpu image did not say the engine is elsewhere"
+  [ "$rc" = 127 ] && grep -q 'engine is not installed here' <<< "$out" || fail "glyd doctor (exit $rc) of the cpu image did not say the engine is elsewhere"
 fi
 echo "docker check: the $target image of $v is ok"

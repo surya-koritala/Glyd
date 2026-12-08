@@ -44,6 +44,9 @@ pub struct Context {
     /// GPU memory other programs took while the model is served, and what the scheduler did when a step found none (#247): the scheduler's thread writes it,
     /// `/v1/glyd/info` and `/v1/glyd/status` read it.
     pub pressure: Mutex<Pressure>,
+    /// The LoRA adapters the model is served with (src/lora.rs: `serve --lora`, a variant's `ADAPTER`), set once where its server starts: what a request's
+    /// `model` selects (`lora::Set::select`), what `/v1/models` lists beside the model and `/v1/glyd/info` names. Unset: none.
+    pub adapters: OnceLock<crate::lora::Set>,
     /// What the model is as an embedding model (src/embed.rs: its pooling, as its release says), set where it loads; unset: a model that writes text. An
     /// embedding model answers `/v1/embeddings` and Ollama's `/api/embed` and refuses a request for text; a model that writes text the reverse.
     pub embedding: OnceLock<crate::embed::Spec>,
@@ -163,6 +166,7 @@ impl Context {
             admission: OnceLock::new(),
             responses: Default::default(),
             pressure: Mutex::new(Pressure::default()),
+            adapters: OnceLock::new(),
             embedding: OnceLock::new(),
         })
     }

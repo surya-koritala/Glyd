@@ -1629,7 +1629,8 @@ pub fn qwen4x(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc>
     super::split::runs(d)?;
     use crate::runtime::kinds::{Act, Collapse, IndexForm, Ngram, NormWeight, Residual, RopeScaling};
     let m = &d.desc;
-    let what = "Qwen3.8-Flash-Next";
+    // (the family by its names: the preview's, Qwen3.8-Flash-Next, or the release's, Qwen4: `names::QWEN4X`, `names::QWEN4`)
+    let what = if d.convention == crate::runtime::names::QWEN4.name { d.convention } else { "Qwen3.8-Flash-Next" };
     let one = |roles: &[(String, Source)], r: &str| -> Result<String> {
         match role(roles, r) {
             Some(Source::Tensor(n)) => Ok(n.clone()),

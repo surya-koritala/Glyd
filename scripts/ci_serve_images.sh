@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Images on small random models made here (gpu-tests.yml): the two families whose vision towers are towers of described stages, LFM3-VL's
-# (the whole image in blocks of patches, gated convolutions and attention, an MLP projector) and Granite Vision's (tiles, window projectors,
-# rows added before layers of the text model). For each: `logitsmodel CASE DIR --servable` (the release's chat template, the image's tokens,
-# the image processor's settings of the small tower), `towercheck` on two pictures (every stage of the tower on this GPU against its CPU
-# reference), then `serve DIR:penguin` and tests/clients/image_check.py: an image's tokens in the prompt against its size and the model's
-# settings, the same request twice, two images, an image in a later turn, a stream, the Anthropic image block and Ollama's `images`; and
+# Images on small random models made here (gpu-tests.yml): the three families whose vision towers are towers of described stages, LFM3-VL's
+# (the whole image in blocks of patches, gated convolutions and attention, an MLP projector), Granite Vision's (tiles, window projectors,
+# rows added before layers of the text model) and MiniCPM-V 4.7's (a thumbnail and slices, the window merge, canvas M-RoPE positions in the
+# text). For each: `logitsmodel CASE DIR --servable` (the release's chat template, the image's tokens, the image processor's settings of the
+# small tower), `towercheck` on two pictures (every stage of the tower on this GPU against its CPU reference; MiniCPM-V's on a third, large
+# enough to be sliced), then `serve DIR:penguin` and tests/clients/image_check.py: an image's tokens in the prompt against its size and the
+# model's settings, the same request twice, a large image, two images, an image in a later turn, a stream, the Anthropic image block and
+# Ollama's `images`; and
 # `serve --exact-replies`, which a model that reads images is refused at the start. Then a model that reads text alone (the `granite`
 # case): an image is refused in words. No release is downloaded and no picture fetched: the pictures are made by the check and sent as
 # data: URLs.
@@ -45,10 +47,13 @@ served() {
     fi
 }
 
-for c in lfm3-vl granite-vision; do
+for c in lfm3-vl granite-vision minicpm-v; do
     echo "== $c"
     "$E" logitsmodel "$c" "$tmp/$c" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
-    "$E" towercheck "$tmp/$c" "$tmp/img/wide.png" "$tmp/img/tall.png"
+    pictures=("$tmp/img/wide.png" "$tmp/img/tall.png")
+    # (a reader of slices: a picture it cuts into a thumbnail and slices too)
+    [ "$c" = minicpm-v ] && pictures+=("$tmp/img/large.png")
+    "$E" towercheck "$tmp/$c" "${pictures[@]}"
     served "$c" see "$tmp/$c"
     # (the server said what it reads images as)
     grep -q "^images: " "$tmp/serve-$c.log" || { echo "$c: the server did not say it reads images"; tail -40 "$tmp/serve-$c.log"; exit 1; }

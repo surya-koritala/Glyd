@@ -3,8 +3,10 @@
 #
 # On Linux with an NVIDIA GPU (x86_64 or aarch64) it installs Glyd: the compression program and Glyd's engine (Rust, no Python: `glyd run`, `serve`,
 # `pull`, `fit` and the rest), from the release's tarballs, each checked against the sha256 the release lists and its signature; it sets up the
-# background service and ends with `glyd doctor`. On a Mac, or a Linux machine with no NVIDIA GPU, there is no `glyd run` to install: it installs the
-# compression program (glyd FILE -o OUT) from the release's tarball, checked the same way, and says what `glyd run` needs.
+# background service and ends with `glyd doctor`. On a Mac (Apple silicon) it installs the release's glyd for the Mac, checked the same way, whose
+# engine (linked in from the release after 0.37.0) runs models on the CPU backend (correct and slow; no Metal backend yet). On a Linux machine with no
+# NVIDIA GPU it installs the compression program (glyd FILE -o OUT), and with GLYD_CPU_ENGINE=1 Glyd's engine too, which runs models there on the
+# CPU backend.
 #
 # All of it is under your home directory, and there is no sudo. What it puts there:
 #   Glyd     the release pinned below: glyd (Glyd's engine linked into it, where the engine is installed), glyd-store and the link glyd-engine, in
@@ -25,6 +27,7 @@
 #                     SSL_CERT_FILE. With no network at all: GLYD_RELEASE_URL=file:///DIR with the release's files in DIR, and GLYD_SKIP_VERIFY=1 once their
 #                     signatures were checked where there is a network (docs/guide/src/corporate-networks.md)
 #   GLYD_NO_SERVICE   1: leave out the background service that the engine install sets up (a user unit of this account, 127.0.0.1:11434; docs/service.md)
+#   GLYD_CPU_ENGINE   1: on Linux with no NVIDIA GPU, install Glyd's engine as well, which runs models on the CPU backend there (correct and slow)
 #   GLYD_UNINSTALL    1, or the option --uninstall (curl -LsSf https://getglyd.com/install.sh | sh -s -- --uninstall): take out what this installer put in: the
 #                     background service, the program's folder and the links to it it made. Models, the cache and the config file stay (it says where they are).
 set -eu
@@ -154,7 +157,7 @@ install_cli() {
     *) say "$bin is not on your PATH. Add this line to your shell's startup file (~/.zshrc for zsh, ~/.bashrc for bash) and open a new terminal:  export PATH=\"$bin:\$PATH\"" ;;
   esac
   check_first "$bin" --version
-  [ -n "${engine_follows:-}" ] || say "Next: glyd --help, or glyd FILE -o FILE.glyd. glyd run needs Linux with an NVIDIA GPU (Ampere or newer); run this installer on that machine for it."
+  [ -n "${engine_follows:-}" ] || say "Next: glyd --help, or glyd FILE -o FILE.glyd. glyd run needs an NVIDIA GPU (Ampere or newer), or the CPU backend: GLYD_CPU_ENGINE=1 with this installer installs it (correct and slow)."
 }
 
 # Whether Glyd's Python tool of an earlier release is installed here (uv's tool list): the vLLM path, which was removed in v0.36.0. This installer
@@ -299,10 +302,22 @@ main() {
   if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then gpu=yes; fi
 
   if [ "$os" = Darwin ]; then
-    say "This computer is a Mac: glyd run (the local chat) needs Linux with an NVIDIA GPU. The compression commands work here."
+    say "This computer is a Mac: Glyd runs models here on the CPU backend (correct and slow; no Metal backend yet), and compresses files."
+    engine_follows=1
     install_cli
+    if "$bin/glyd" --version 2>/dev/null | grep -q '^engine: linked'; then
+      say "Next: glyd fit MODEL says whether a model fits this Mac's memory; glyd run MODEL runs it on the CPU (a small one: a few tokens a second for 1B parameters)."
+    else
+      say "Release $GLYD_VERSION's glyd for the Mac has the compression commands alone: the releases after 0.37.0 link the engine in (GLYD_VERSION=... chooses one)."
+    fi
+  elif [ "$gpu" = no ] && [ "${GLYD_CPU_ENGINE:-}" = 1 ]; then
+    say "No NVIDIA GPU answered here (nvidia-smi), and GLYD_CPU_ENGINE=1: installing the compression program and Glyd's engine, which runs models on the CPU backend (correct and slow)."
+    engine_follows=1
+    install_cli
+    install_engine
+    say "Next: glyd fit MODEL says whether a model fits this computer's memory; glyd run MODEL runs it on the CPU."
   elif [ "$gpu" = no ]; then
-    say "No NVIDIA GPU answered here (nvidia-smi): glyd run (the local chat) needs Linux with an NVIDIA GPU. The compression commands work without one."
+    say "No NVIDIA GPU answered here (nvidia-smi): this installs the compression commands. Glyd's engine runs models without a GPU on the CPU backend (correct and slow): GLYD_CPU_ENGINE=1 with this installer installs it."
     say "If this machine has an NVIDIA GPU, install its driver first (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN, then reboot) and run this again."
     install_cli
   elif [ "$arch" = x86_64 ] || [ "$arch" = aarch64 ]; then

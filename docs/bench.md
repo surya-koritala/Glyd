@@ -121,19 +121,19 @@ Exit 0: within the band. Exit 1: a regression (or failed requests). Exit 2: not 
 
 ### In CI
 
-`.github/workflows/gpu-bench.yml` runs on the self-hosted GPU machine (the repository variable `GPU_RUNNER`): on a merge to main it measures the gate's loads on Granite 4.2 3B at the wren level (released 2026-08-07, so `bench --bar` takes a result of it without `--stale-ok` until 2027-02-07; the gate, which compares a GPU with itself, does not look at a model's age) and keeps the result in the runner's volume as
-main's last on that GPU (`/cache/bench/main-GPU.json`, with the last 20 in `history-GPU/`); on a pull request labeled `gpu` it measures the same and runs `bench --compare` against main's last, then the synthetic
-slowdown. A result taken while the GPU was busy (other jobs of the runner do not wait for it) is taken again, up to 20 times 45 s apart.
+`.github/workflows/gpu-bench.yml` runs on the self-hosted GPU machine (the repository variable `GPU_RUNNER`): every night on main (and by hand, never on a pull request) it measures the gate's loads on Granite 4.2 3B at the wren level (released 2026-08-07, so `bench --bar` takes a result of it without `--stale-ok` until 2027-02-07; the gate, which compares a GPU with itself, does not look at a model's age) and keeps the result in the runner's volume as
+main's last on that GPU (`/cache/bench/main-GPU.json`, with the last 20 in `history-GPU/`) once it has passed `bench --compare` against the night before and the synthetic
+slowdown; a run by hand on another ref is compared and records nothing. A result taken while the GPU was busy (other jobs of the runner do not wait for it) is taken again, up to 20 times 45 s apart.
 
 ### Where the noise band is
 
-From the runs of the workflow itself: the project's GPU machine runs GitHub Actions jobs only (a model is measured in CI, or on a rented GPU, never by hand on it), so main's results keep in `history-GPU/` as the merges come, and
+From the runs of the workflow itself: the project's GPU machine runs GitHub Actions jobs only (a model is measured in CI, or on a rented GPU, never by hand on it), so main's results keep in `history-GPU/` as the nights come, and
 from the third on the gate's band takes in the spread from one session to another. Until then it is the spread of the runs of the two files with a floor of 0.3%. The floor of 0.3% was chosen from an earlier
 measurement of five sessions on a model older than six months (decode within 0.03-0.12% from session to session, the prefill of a long prompt and a single request's first token within 0.15-0.4%); its GPU, date
 and data were not kept, so no record in the tree backs those figures.
 
-A change of the bench's model (or a new GPU) starts the history again: `bench --compare` reads only the results of the same GPU and model, so while main's last result on a GPU is another model's a pull
-request's bench passes with "no history yet for this model" and is held to nothing. The next merge to main records the first result as main's last; from then a pull request is held to that one result with the spread of the
+A change of the bench's model (or a new GPU) starts the history again: `bench --compare` reads only the results of the same GPU and model, so while main's last result on a GPU is another model's a
+night's bench passes with "no history yet for this model" and is held to nothing. That night records the first result as main's last; from then the next night is held to that one result with the spread of the
 runs, and from the third result of the model in `history-GPU/` with the sessions' spread too (the earlier model's files stay there, unread, until newer ones push them out of the last 20).
 
 ## The speed bar

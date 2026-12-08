@@ -94,14 +94,20 @@ pub fn trim_heap() {
     }
 }
 
-/// /proc/meminfo's text, for the parsers that read it; on Windows its MemTotal and MemAvailable lines, made from GlobalMemoryStatusEx. None where the system does not say.
+/// /proc/meminfo's text, for the parsers that read it; on Windows its MemTotal and MemAvailable lines, made from GlobalMemoryStatusEx, and on macOS from
+/// sysctl (`unix::memory`: hw.memsize, and the share kern.memorystatus_level says is available). None where the system does not say.
 pub fn meminfo() -> Option<String> {
     #[cfg(windows)]
     {
         let (total, avail) = win::memory()?;
         Some(format!("MemTotal: {} kB\nMemAvailable: {} kB\n", total / 1024, avail / 1024))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let (total, avail) = unix::memory()?;
+        Some(format!("MemTotal: {} kB\nMemAvailable: {} kB\n", total / 1024, avail / 1024))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     std::fs::read_to_string("/proc/meminfo").ok()
 }
 
@@ -293,10 +299,25 @@ mod unix {
     /// macOS's cap on the memory programs wire (sysctl vm.user_wire_limit), where it says.
     #[cfg(target_os = "macos")]
     pub fn user_wire_limit() -> Option<u64> {
+        number(c"vm.user_wire_limit")
+    }
+
+    /// A sysctl number of 4 or 8 bytes, by name; None where the system does not say.
+    #[cfg(target_os = "macos")]
+    fn number(name: &std::ffi::CStr) -> Option<u64> {
         let (mut v, mut n) = (0u64, std::mem::size_of::<u64>());
         // SAFETY: the name is a NUL-terminated string; the call writes at most `n` bytes into `v`, which has them, and sets nothing (no new value).
-        let ok = unsafe { sysctlbyname(c"vm.user_wire_limit".as_ptr(), &mut v as *mut u64 as *mut c_void, &mut n, std::ptr::null(), 0) } == 0;
+        let ok = unsafe { sysctlbyname(name.as_ptr(), &mut v as *mut u64 as *mut c_void, &mut n, std::ptr::null(), 0) } == 0;
         (ok && (n == 4 || n == 8)).then_some(if n == 4 { v & 0xffff_ffff } else { v })
+    }
+
+    /// The Mac's memory in all (hw.memsize) and what is available of it: the share kern.memorystatus_level gives (the percentage of memory the
+    /// system counts free or reclaimable, which its memory pressure is read from). None where either is not said.
+    #[cfg(target_os = "macos")]
+    pub fn memory() -> Option<(u64, u64)> {
+        let total = number(c"hw.memsize")?;
+        let level = number(c"kern.memorystatus_level").filter(|&l| l <= 100)?;
+        Some((total, total / 100 * level))
     }
 }
 
@@ -508,5 +529,18 @@ pub mod win {
         };
         // SAFETY: a struct of the size its length says.
         (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some((s.total_phys, s.avail_phys))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    /// A Mac says its memory through sysctl, in all (hw.memsize) and what is available of it, and the plans read it as Linux's MemTotal and
+    /// MemAvailable (the CPU backend's plan on a Mac stands on it).
+    #[test]
+    fn a_mac_says_its_memory() {
+        let (total, avail) = super::unix::memory().expect("a Mac's memory");
+        assert!(total >= 1 << 30 && avail <= total, "{total} {avail}");
+        let text = super::meminfo().expect("its text");
+        assert_eq!(crate::offload::parse_meminfo(&text), Some(avail / 1024 * 1024));
     }
 }

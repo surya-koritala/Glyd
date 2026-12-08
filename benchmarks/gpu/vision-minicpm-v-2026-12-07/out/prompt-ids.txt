@@ -1,0 +1,10 @@
+image-describe: 99 tokens from the processor, 99 fed; the same: True
+image-count: 98 tokens from the processor, 98 fed; the same: True
+text-only: 28 tokens from the processor, 28 fed; the same: True
+image-large: 686 tokens from the processor, 686 fed; the same: True
+photo: 384 tokens from the processor, 384 fed; the same: True
+two-images: 371 tokens from the processor, 371 fed; the same: True
+later-turn: 123 tokens from the processor, 123 fed; the same: True
+sliced: 354 tokens from the processor, 354 fed; the same: True
+text-string: 28 tokens from the processor, 28 fed; the same: True
+9 of 9 prompts the same ids

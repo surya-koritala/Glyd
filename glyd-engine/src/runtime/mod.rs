@@ -3,11 +3,13 @@
 //!
 //! The kinds are data (`kinds`), a backend builds a `LayerImpl` per block and per piece around the blocks (`backend`), `reference` holds one
 //! plain-f32 function per kind with its tests against the per-family references (`*_ref.rs`) and against Hugging Face transformers, and
-//! `cuda` is the CUDA backend: every kind as a piece of the executor's (`dynamic`) own operations, which `kindcheck` holds to the reference.
+//! `cuda` is the CUDA backend: every kind as a piece of the executor's (`dynamic`) own operations, which `kindcheck` holds to the reference; `cpu` is the
+//! CPU backend, a described model run whole on the CPU by the reference itself (`glyd run --device cpu`, and where no GPU is found).
 
 pub mod backend;
 pub mod config;
 pub mod context;
+pub mod cpu;
 pub mod cuda;
 pub mod describe;
 #[cfg(test)]
