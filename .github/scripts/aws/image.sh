@@ -80,9 +80,9 @@ console() { aws ec2 get-console-output --instance-id "$1" --latest --query Outpu
 # exits, and the machine ends). Passes when it reaches "ready" and its runner program ran; prints the seconds from its start to "ready".
 trial() { # ami arch
   local ud="$work/trial.sh" id launch t ready="" out all="" i st
-  # (the machine waits 90 seconds after its runner exits, so that its console is read before it ends)
+  # (the machine waits 3 minutes after its runner exits, so that its console is read before it ends; the console of a running machine can lag)
   sed -e 's|__JIT__|none|' -e "s|__NAME__|image-trial|" -e 's|__IDLE_MIN__|5|g' -e 's|__HARD_MIN__|20|g' "$here/runner-linux.sh" \
-    | awk '{ print } /say "runner exited/ { print "sleep 90" }' > "$ud"
+    | awk '{ print } /say "runner exited/ { print "sleep 180" }' > "$ud"
   id=$(start "$1" "$(mtype "$2")" "$ud" image-trial 80 terminate) || die "no machine for the trial"
   launch=$(aws ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].LaunchTime' --output text)
   for i in $(seq 60); do
@@ -95,6 +95,8 @@ trial() { # ami arch
     if grep -aqE 'glyd-runner: [0-9:]{8} (runner exited|setup FAILED)' <<< "$all"; then break; fi
     case $st in shutting-down|terminated) break ;; esac
   done
+  # (and the console as EC2 kept it, once more, for a line the polls missed)
+  all=$(printf '%s\n%s\n' "$all" "$(aws ec2 get-console-output --instance-id "$id" --query Output --output text 2> /dev/null | tr -d '\r' | grep -aE '^glyd-runner:' || true)" | awk 'NF && !seen[$0]++')
   out=$all
   sed 's/^/  /' <<< "$all" >&2 || true
   [ "$(state "$id")" = terminated ] || aws ec2 terminate-instances --instance-ids "$id" > /dev/null
