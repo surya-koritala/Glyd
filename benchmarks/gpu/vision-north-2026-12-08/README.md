@@ -66,7 +66,9 @@ block 2e-2; a figure is the largest difference over the reference's largest magn
 | `photo.jpg` | 2,688, 672 | deepstack merger 0 (after block 8), 7.69e-3 of 1e-2 | 7.04e-2 | 9.91e-2 |
 | `tall.png` | 1,008, 252 | deepstack merger 2 (after block 24), 5.56e-3 of 1e-2 | 4.27e-2 | 2.89e-2 |
 
-The whole tower is not held to a bound: it is within 1.5 times the reference's own floor (its rounding points against f32), below it on the
+On `shapes.png` the final build's run prints each stage's figure: the patch stage 6.1e-4, the 27 blocks 3.3e-5 to 6.85e-3 (block 7), the merger
+7.14e-3, the deepstack mergers after blocks 8, 16 and 24 3.95e-3, 5.52e-3 and 5.88e-3; the run before the merge with main gave the same
+figures for the image. The whole tower is not held to a bound: it is within 1.5 times the reference's own floor (its rounding points against f32), below it on the
 photograph.
 
 ## (c) Through `serve` at penguin
