@@ -1,4 +1,4 @@
-# openbmb/MiniCPM-V-4.7-1B reads images: a thumbnail and slices, the window merge and canvas positions on the executor, RTX 4080 SUPER (2026-12-07)
+# openbmb/MiniCPM-V-4.7-1B reads images: a thumbnail and slices, the window merge and canvas positions on the executor, RTX 4080 SUPER and L4 (2026-12-07)
 
 The release: `openbmb/MiniCPM-V-4.7-1B` (Hugging Face repository created 2026-10-06), commit `ad9bf379feb71204c888b22923d63322452407f9`, one
 safetensors file of 3,109,054,480 bytes in bf16 (780 tensors: 321 of the text model, 459 of the SigLIP tower, its window merge and the merger,
@@ -11,13 +11,14 @@ or 3 x 3 slices, a tall one of 3 x 1 beside another image, an image in a later t
 token ids are the ones the release's own chat template and processor make (9 of 9), and the answers are right about what the pictures hold. The
 image's pixel tensor is the release's processor's to the bit and its tokens and their ids the same, on six images; its canvas positions are
 `get_rope_index`'s on four of the release's own prompts. The family's small random model passes the layer check on every stage and every image
-check of the GPU job. Not yet run on the release: the layer check of its tower, a lossy level, and an outside engine's tokens on the same
-prompts (vLLM 0.30.0 has no class for 4.7; llama.cpp's server with the release's GGUF is the one to set beside it). What is not shown is listed at
-the end.**
+check of the GPU job. On an L4 the release's tower passes the layer check stage by stage on two pictures, its rows are as near the release's
+own class as that class's bf16 is to its f32, the same nine prompts make the same tokens as on the RTX 4080 SUPER, and kestrel answers them as
+rightly; llama.cpp's server with the release's GGUF counts the same prompt tokens on all nine and makes the same tokens to the end on six of them.
+What is not shown is listed at the end.**
 
 Machine: one NVIDIA GeForce RTX 4080 SUPER (16,376 MiB, driver 595.99.02), 60 GiB of RAM, Ubuntu 26.04. Every run that used the card took the
 machine's GPU lock and waited for the card to hold no other process; each run's log says the card's memory and the machine's load at its start.
-Nothing here is a timing.
+Sections (d) and (e) ran on one NVIDIA L4 (23,034 MiB, sm_89 as the RTX 4080 SUPER) under the same lock and checks. Nothing here is a timing.
 
 ## What was built
 
@@ -109,13 +110,70 @@ the images' numbers, marks, slices and newlines included. An image part reaches 
 `<|image_pad|>` and joins a message's parts with a new line), as the release's processor has it; flattened to a string the new line after it
 would be lost.
 
+## (d) The release's tower, stage by stage, on an L4
+
+`glyd-engine towercheck MODEL shapes.png` and `... large.png` (the picture at 800 x 600, a thumbnail and 2 x 2 slices; `out/l4/tower-shapes.txt`,
+`out/l4/tower-large.txt`): each of the 30 stages run by the executor on its own input and set beside the CPU reference on the same input. Both PASS.
+
+| picture | patches, tokens | patch stage (1e-2) | the largest of a plain layer (2e-2) | window merge (its bound) | projector (1e-2) | the whole tower against the reference; against it in f32; the reference's own floor |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| `shapes.png` | 1,008, 63 | 4.1e-5 | 7.1e-3 | 2.29e-2 (5e-2) | 1.26e-3 | 2.50e-2; 3.31e-2; 8.1e-3 |
+| the picture at 800 x 600 | 5,040, 315 | 3.3e-4 | 6.9e-3 | 2.17e-2 (6e-2) | 4.83e-3 | 1.21e-1; 4.99e-2; 7.10e-2 |
+
+The window merge's difference is the bf16 roundings', not the engine's: `scripts/merge_f32.py` runs the merge on the engine's own input in f32
+numpy and again rounding to bf16 where a bf16 reader rounds (`out/l4/merge-f32.txt`); the two part by 2.55e-2 and 3.09e-2 of the largest
+magnitude, the engine is 2.28e-2 and 2.18e-2 from the rounding one, and its largest difference from f32 is the rounding one's, at the same
+row and channel (875, on both pictures). Its MLP over 17,216 of four rows side by side sums four times as long as a plain layer's. The layer check therefore holds a layer to twice the reference's own noise (its rounding points against f32,
+printed beside each layer) where that is larger than its kind's bound of 2e-2: 5e-2 and 6e-2 here; every plain layer keeps 2e-2.
+
+The rows the tower gives the text model against the release's class (`MiniCPMV4_7Model`'s image features in transformers 5.18.0 on a CPU, in bf16
+and in f32; `scripts/features_ref.py`, `scripts/compare_rows.py`, `out/l4/compare-rows.txt`), as a share of the largest magnitude:
+
+| picture | the engine against the class in bf16 | the engine against the class in f32 | the class's bf16 against its f32 | cosine of the rows, the engine against the class in bf16: smallest, mean |
+| :--- | ---: | ---: | ---: | :--- |
+| `shapes.png` | 1.50e-2 | 3.20e-2 | 2.70e-2 | 0.99902, 0.99984 |
+| the picture at 800 x 600 | 6.77e-2 | 4.91e-2 | 7.16e-2 | 0.97211, 0.99963 |
+
+The engine is as near the class as the class's own bf16 is to its f32, on both.
+
+## (e) The L4 through `serve`: penguin, kestrel, and llama.cpp beside them
+
+The nine prompts of (c) through `serve` on the L4 at penguin make the same tokens as on the RTX 4080 SUPER, all of them to the end
+(`out/l4/glyd-penguin.gen.jsonl`). At kestrel (about 6.5 bits a weight, 1.3 GiB in place of 1.9; `out/l4/glyd-kestrel.*`,
+`out/l4/compare-penguin-kestrel.tsv`) the prompt ids are penguin's on all nine; the tokens made are penguin's to the end on five (image-describe,
+text-only, image-large, photo, text-string) and part at 4 to 38 on the others, every answer right about its pictures (the three shapes, their
+colours and places; the landscape; the second picture's gradient under the same shapes).
+
+llama.cpp's server at commit `0b51bb2fe` (2026-11-22), built in CI's image, with the release's GGUF (`openbmb/MiniCPM-V-4.7-1B-gguf` at
+`e81247fa2eac0d99e43aeac55da199221959af15`: `MiniCPM-V-4_7-1B-F16.gguf` and `mmproj-model-f16.gguf`), `-ngl 99 -c 8192 -np 1`, each prompt sent
+to `/completion` as the text the release's chat template writes with the server's media marker in each image's place, the images beside it
+(`scripts/ask_llama_raw.py`). Its chat endpoint joins an image and the text after it with no new line, one token fewer an image than the
+release's processor makes, so it is not the one set beside the engine here. `out/l4/compare-llamaraw-penguin.tsv`:
+
+| prompt | prompt tokens, both | tokens made the same | where they part | llama.cpp's margin there |
+| :--- | ---: | :--- | ---: | ---: |
+| image-describe | 99 | 14 of 19 | 14 | 0.04 |
+| image-count | 98 | all 96 | - | - |
+| text-only | 28 | all 23 | - | - |
+| image-large | 686 | 17 of 21 | 17 | 0.43 |
+| photo | 384 | all 39 | - | - |
+| two-images | 371 | 64 of 96 | 64 | 0.17 |
+| later-turn | 123 | all 64 | - | - |
+| sliced | 354 | all 96 | - | - |
+| text-string | 28 | all 23 | - | - |
+
+llama.cpp's server does not return a prompt's ids with images, so only their count is compared. Where the two part, llama.cpp's own two likeliest
+tokens were within 0.04 to 0.43 of each other in log-probability; the largest difference of a likely token's log-probability before then is
+0.28 on the prompts of text alone (an F16 file read by other kernels) and 0.50 to 2.89 on those with images, over the places compared.
+
+vLLM 0.30.0 has no class of its own for 4.7 (its newest MiniCPM-V is 4.6, and its MiniCPM-V dispatch refuses version 4.7). Without
+`trust_remote_code` it resolves the release to its Transformers back end (`TransformersMultiModalForCausalLM`, transformers 5.18.0); not run on a
+GPU here.
+
 ## Not shown
 
-- The layer check of the release's own tower, and its rows against the release's class (`scripts/features_ref.py`, `scripts/compare_rows.py`
-  are written for it): not run yet, for want of the GPU.
-- Another engine's tokens on these prompts. vLLM 0.30.0 as installed has a class for MiniCPM-V 4.6 and none for 4.7; llama.cpp at the commit of
-  CI's cache reads 4.7's GGUF and mmproj: not run yet.
-- The lossy levels (kestrel, linnet, wren).
+- vLLM's tokens on these prompts, through its Transformers back end.
+- The lossy levels linnet and wren.
 - MiniCPM-V 4.7 35B-A3B (its text model with experts): described with the same tower; not loaded (about 70 GB in bf16).
 - MiniCPM-V 4.6 (released 2026-04-13, before the window) and MiniCPM-OCR 1.0 (the "4x" mode without the window merge, and a slicing of its own
   that measures text in the picture with OpenCV): still read as text alone, their towers left by name.
@@ -126,5 +184,6 @@ would be lost.
 
 ## Files
 
-`scripts/` (the prompts, the servers and their askers, the comparison, the processor's pixels and prompt ids, the release class's rows, the ground
-truth of the unit tests), `out/` (every log and table named above; `*.gen.jsonl` the tokens made and the likeliest tokens at each place, their log-probabilities to five decimals).
+`scripts/` (the prompts, the servers and their askers, the comparison, the processor's pixels and prompt ids, the release class's rows, the window
+merge in f32, the ground truth of the unit tests), `out/` (the RTX 4080 SUPER's runs) and `out/l4/` (the L4's): every log and table named above;
+`*.gen.jsonl` the tokens made and the likeliest tokens at each place, their log-probabilities to five decimals.

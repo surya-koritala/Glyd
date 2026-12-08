@@ -18,7 +18,12 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
 - `--split CUTS --devices GPUS` is the layer cuts and the GPUs they go to. `fit MODEL` shows the placement the planner
   would choose. If the GPUs do not hold the model, `run` says how much it needs and stops (exit 3).
 - A model one GPU holds stays on one GPU; more GPUs are used only where one does not hold it.
-- With layers split, one GPU works at a time. On datacenter GPUs that reach each other directly (A100, H100, B200), Kimi-K3
+- A model cut into stages serves several users at once where every user's keys and values fit beside the stages: `serve --users N`
+  holds them, each user's reply the reply alone. A prompt's chunks and a step's users are queued through the stages, so the
+  stages work at the same time on different chunks or users. This is held on one GPU (every stage on GPU 0, each its own
+  thread, the hand-over through the computer's memory as between GPUs); it has never run on several GPUs here, and how much
+  faster the queue makes a long prompt on two GPUs is not measured.
+- With layers split and one user, one GPU works at a time during decode. On datacenter GPUs that reach each other directly (A100, H100, B200), Kimi-K3
   and DeepSeek-V4 put every layer across all of them where no one GPU holds the model, so every GPU works on every token. The
   start checks two gathers of known values and refuses where the GPUs' writes to each other arrive wrong.
 
@@ -31,7 +36,7 @@ cache), how the parts meet, and what the computer's memory holds. Qwen3.5-9B at 
 Placement on 2 of the 2 GPUs (they do not reach each other directly):
   GPU 0 (NVIDIA GeForce RTX 4080 SUPER, 15.2 GiB free): layers 0-15, the embedding: 6.5 GiB of weights and cache
   GPU 1 (NVIDIA GeForce RTX 4080 SUPER, 15.2 GiB free): layers 16-31, the head: 6.5 GiB of weights and cache
-  a stage hands its rows to the next through the computer's memory, one stage at work at a time
+  a stage hands its rows to the next through the computer's memory; the stages work at once on different chunks or users
 ```
 
 On one 24 GB card the same model is whole, and `fit` says the other card holds nothing.

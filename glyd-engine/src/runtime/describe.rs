@@ -544,9 +544,11 @@ impl<'a> Keys<'a> {
             _ => Ok(()),
         }
     }
+    /// A key no getter read refuses the config, unless it is inert or null: a null value sets nothing (a dense release's config may carry its
+    /// family's expert keys as null, as gemma-4-31B-it's `expert_intermediate_size` is), as a getter reads null as absent.
     pub(crate) fn finish(&self) -> Result<()> {
         let used = self.used.borrow();
-        not_understood(&self.what, self.m.keys().filter(|k| !used.contains(*k) && !inert(k)))
+        not_understood(&self.what, self.m.iter().filter(|(k, v)| !used.contains(*k) && !inert(k) && !v.is_null()).map(|(k, _)| k))
     }
 }
 

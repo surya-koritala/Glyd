@@ -3619,6 +3619,21 @@ impl Drop for GivenFor {
     }
 }
 
+std::thread_local! {
+    static GIVEN_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Says that the model of this thread's command was given as `given` (a GGUF file or repo, `REPO:Q4_K_M`, or a quantized checkpoint) before
+/// `gguf::resolve_args` or `quantized::resolve_args` put a folder of the cache in its place: `fit` names the model by `given`, not by that folder.
+pub(crate) fn note_given_name(given: &str) {
+    GIVEN_NAME.with(|g| *g.borrow_mut() = Some(given.to_string()));
+}
+
+/// What `fit` calls MODEL: the name it was given where a folder of the cache stands for it (its level's tag aside), else MODEL.
+fn shown_name(model: &str) -> String {
+    GIVEN_NAME.with(|g| g.borrow().as_deref().map(|n| levels::split_tag(n).0.to_string())).unwrap_or_else(|| model.to_string())
+}
+
 /// The release given on this thread (`GivenFor`): where `model` names it (its level's tag aside), else with None whichever it is.
 pub(crate) fn given_release(model: Option<&str>) -> Option<std::rc::Rc<Given>> {
     GIVEN.with(|c| c.borrow().clone()).filter(|g| model.is_none_or(|m| levels::split_tag(m).0 == g.model))
@@ -3964,7 +3979,7 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
         s += &if sp.across {
             format!("  each product's slices gathered on every GPU {}\n", if m.peer { "over their direct links" } else { "through the computer's memory" })
         } else {
-            "  a stage hands its rows to the next through the computer's memory, one stage at work at a time\n".to_string()
+            "  a stage hands its rows to the next through the computer's memory; the stages work at once on different chunks or users\n".to_string()
         };
     }
     let (dense, tables) = lp.spread.as_ref().map_or((0, 0), |sp| (sp.dense_bytes, sp.tables));
@@ -4025,6 +4040,8 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     let mode = crate::load_mode::of(a)?;
     let f = planned(a)?;
     let (model, p) = (f.model.as_str(), &f.plan);
+    // (the name the model was given by, where a folder of the cache stands for it: a GGUF's or a quantized checkpoint's)
+    let given = shown_name(model);
     // each level's quality against the lossless level, as its card says (R14: src/quality.rs)
     let shown: Vec<&str> = p.options.iter().map(|o| o.level).collect();
     let (quality_text, quality_json) = crate::quality::fit_block_of(model, &shown, f.recognised);
@@ -4036,6 +4053,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         Some(c) => serde_json::from_str(&c.json(model, &f.machine)).unwrap_or_default(),
         None => serde_json::json!({"schema": SCHEMA, "model": model, "plan": null, "notes": p.notes}),
     };
+    v["model"] = serde_json::json!(given);
     v["degrade"] = f.ladder.as_ref().map_or(serde_json::Value::Null, Ladder::json);
     v["positions"] = serde_json::json!(f.positions);
     v["pack_level"] = serde_json::json!(f.packed);
@@ -4056,7 +4074,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     if let Some(pl) = placement_json(p.chosen.as_ref(), &f.machine, f.shape.layers) {
         v["placement_gpus"] = pl;
     }
-    let mut s = text(model, &f.shape, &f.machine, p);
+    let mut s = text(&given, &f.shape, &f.machine, p);
     s += &placement_text(p.chosen.as_ref(), &f.machine, f.shape.layers);
     s += &host_text(p, &f.machine, f.margin);
     if let Some(l) = &load {
@@ -4071,7 +4089,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
         if let Some(c) = p.chosen.as_ref().filter(|_| !l.named) {
             let above: Vec<String> =
                 p.options.iter().take_while(|o| o.level != c.level).filter_map(|o| Some(format!("{}: {}", o.level, o.why.as_ref()?))).collect();
-            if let Some(words) = unnamed_words(&f.name, model, c.level, &above) {
+            if let Some(words) = unnamed_words(&f.name, &given, c.level, &above) {
                 s += &format!("{words}\n");
             }
         }
@@ -4109,11 +4127,14 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
 }
 
 /// What `fit` says where the plan `lp` holds fewer sequences at once than the `asked` users (a plan never holds silently less than asked): a model in stages
-/// over GPUs, or with every layer across them, runs one sequence at a time.
+/// over GPUs where every user's sequence does not fit beside them (or its stages run one at a time), or with every layer across them, runs one sequence at a
+/// time.
 fn users_note(asked: usize, lp: &LoadPlan) -> Option<String> {
     let why = match &lp.spread {
         Some(s) if s.across => ": every layer across GPUs runs one sequence at a time",
-        Some(s) if !s.cuts.is_empty() => ": its layers in stages over GPUs run one sequence at a time",
+        Some(s) if !s.cuts.is_empty() => {
+            ": its layers in stages over GPUs hold one sequence here (every user's does not fit beside them, or its stages run one sequence at a time)"
+        }
         _ => "",
     };
     (lp.users < asked).then(|| format!("the plan holds {} of the {asked} users asked for at once{why}", lp.users))
@@ -4251,13 +4272,14 @@ pub mod sizing {
         }
     }
 
-    /// The pools' block 0 of groups whose rings take `bytes` a token in bf16 (`rows::SeqRoom::block`: a block of 16 tokens; a 12-bit page's is smaller).
+    /// The pools' block 0 of groups whose rings take `bytes` a row in bf16 (`rows::SeqRoom::block`: a block of 16 rows, a token's each, a compressed ring's an
+    /// entry's; a 12-bit page's is smaller).
     pub(crate) fn block_zero(bytes: &[u64]) -> u64 {
         bytes.iter().map(|b| 16 * b).sum()
     }
 
     /// What a model's sequences take on the executor beside their tokens' keys and values (`rows::SeqRoom`), its states `state` bytes a sequence and its pools' groups
-    /// `groups` bytes a token each. A server's (`served`: the scheduler's sequences in pools of blocks): each sequence's states and, where the engine keeps them
+    /// `groups` bytes a row each. A server's (`served`: the scheduler's sequences in pools of blocks): each sequence's states and, where the engine keeps them
     /// (`marks_kept`), a copy at its mark; once, the pool of copies at block boundaries (`snaps::count`) and each group's block 0 (`block_zero`). A run's one
     /// sequence (`run` answers by itself, its rings made at the load): its states, nothing more. A sequence's bytes, and what is taken once.
     pub(crate) fn pools_of(state: u64, groups: &[u64], served: bool) -> (u64, u64) {
@@ -5459,7 +5481,7 @@ pub mod sizing {
     /// What a model's description says its plan at a lossy route's level takes (`lossy_plan_inner`'s one rule reads nothing else of it): its weights at the level
     /// and in bf16; a sequence's recurrent states (copied at its mark where the engine keeps them: `pools_of`) and its sliding layers' rings at the context; a token's
     /// keys and values in the other layers; each in bf16 and in the executor's 12-bit pages where they take its rings (`[bf16, 12-bit]`), with the rings they take
-    /// and its pools' groups' bytes a token in bf16 (each group's block 0); its longest context, the prompt chunk its engine runs, and the page its contexts are cut
+    /// and its pools' groups' bytes a row in bf16 (each group's block 0); its longest context, the prompt chunk its engine runs, and the page its contexts are cut
     /// to; the bytes of a draft model where one is found or comes with the download (the rule drafts only for one user: `serve_rows` holds one sequence then);
     /// a smaller download that a refusal names; and, where it has experts (every description with the Moe kind's blocks), their description as the one
     /// expert-cache rule takes it (`CacheOf`; the reason in words where it cannot be read): the computer's memory holds them and a cache of them is on the GPU.
@@ -5740,8 +5762,9 @@ pub mod sizing {
 
     /// The rings of the lowered description `l` at `ctx` tokens of context and prompt chunks of `chunk`, each in bf16 and at the 12-bit pages' bytes where they
     /// take it (`twelve_bit_rings`; `[bf16, 12-bit]`): a sequence's bytes of the rings of a sliding window (fixed: the window and a chunk each, or the context where
-    /// it is shorter, as the pools give them out: src/dynamic/rows.rs `page`), a token's keys and values in the others, and each pools' group's bf16 bytes a token
-    /// (the windowed rings', the others'; a group of none left out: `rows::ring_groups`).
+    /// it is shorter, as the pools give them out: src/dynamic/rows.rs `page`), a token's keys and values in the others, and each pools' group's bf16 bytes a row
+    /// (the windowed rings', the others'; a group of none left out: `rows::ring_groups`), whose block 0 is BLOCK of its rows (`rows::SeqRoom::block`): a row a
+    /// token's, a compressed ring's an entry's, `ratio` tokens' bytes.
     fn ring_bytes(l: &crate::dynamic::ModelDesc, chunk: usize, ctx: usize) -> ([u64; 2], [u64; 2], Vec<u64>) {
         let pages = crate::dynamic::twelve_bit_rings(l);
         let (mut rings, mut per, mut groups) = ([0u64; 2], [0u64; 2], [0u64; 2]);
@@ -5756,7 +5779,7 @@ pub mod sizing {
                     per[t] += at[t];
                 }
             }
-            groups[(x.window == 0) as usize] += bf16;
+            groups[(x.window == 0) as usize] += ((1 + x.values as usize) * x.nk * x.d * 2) as u64;
         }
         (rings, per, groups.into_iter().filter(|&g| g > 0).collect())
     }
@@ -7448,10 +7471,22 @@ pub mod sizing {
         let mut served = serving;
         let mut kv_layers = with(seq.as_ref().filter(|_| serving).map_or(0, |s| s.least_bytes(users).saturating_sub(one_seq)));
         let mut fitted = place(&kv_layers);
+        // (where no one GPU holds them, the layers cut into stages that hold every user's sequence, each stage each user's keys, values and states of its
+        // layers at the context (`Dyn::add_seqs`, #614): where they fit so, and the stages can hold several (no operation that keeps a sequence's data
+        // outside its rings and states, no draft of the model's own); else one sequence, as a run's)
+        let mut staged_users = false;
         if served && !matches!(&fitted.1, Some((c, d)) if c.is_empty() && d.len() == 1) {
             served = false;
-            kv_layers = with(0);
-            fitted = place(&kv_layers);
+            let many = users > 1 && !row.drafts && crate::dynamic::one_sequence_op(low).is_none();
+            let each: Vec<u64> = with(0).iter().map(|b| b * users as u64).collect();
+            let staged = if many { Some(place(&each)) } else { None };
+            match staged.filter(|f| matches!(&f.1, Some((c, d)) if !c.is_empty() && d.len() > 1)) {
+                Some(f) => (staged_users, kv_layers, fitted) = (true, each, f),
+                None => {
+                    kv_layers = with(0);
+                    fitted = place(&kv_layers);
+                }
+            }
         }
         let ((per, base), cut, coded, mut twelve) = fitted;
         let chosen = a.flag("split").is_some() || a.flag("devices").is_some();
@@ -7663,7 +7698,11 @@ pub mod sizing {
                 "Its plan in bf16",
             ));
         }
-        let (users, kv) = if let Some(seq) = seq.as_ref().filter(|_| whole && served) {
+        // (stages that hold every user's sequence: what their cut was given, `staged_users`, where it is the plan's cut)
+        let staged_users = staged_users && cache.is_none() && !across && !chosen && !whole;
+        let (users, kv) = if staged_users {
+            (users, kv_layers.iter().sum::<u64>())
+        } else if let Some(seq) = seq.as_ref().filter(|_| whole && served) {
             let gpu = devs.iter().find(|t| t.ordinal == devices[0]);
             let left = gpu.map_or(0, |t| crate::plan::dynamic_room_of(t.free)).saturating_sub(total);
             seq.plan(users, left).ok_or_else(|| {
@@ -11035,6 +11074,23 @@ mod tests {
         crate::dev::Gpu { name: d.name.clone(), cc: d.cc, sms: 0, total: d.total, free: d.free, driver: d.driver, count: 1, ordinal }
     }
 
+    /// A GGUF repo's quantization tag or a quantized checkpoint is planned from a folder of the cache that stands for it (`gguf::resolve_args`,
+    /// `quantized::resolve_args`); `fit` names the model as it was given, in its first line and its JSON, and never by that folder, which is under the
+    /// home directory. Before, both said the folder.
+    #[test]
+    fn fit_names_a_model_as_it_was_given_not_by_the_cache_folder_for_it() {
+        let folder = "/home/someone/.cache/glyd/gguf-plan/org_m-GGUF_m-Q4_K_M-0123456789ab";
+        let _g = GivenFor::new(Given { model: folder.into(), config: DENSE_36L.into(), table: None, machine: None });
+        let words = || crate::args::Args::from(["fit", folder, "--machine", "rtx4080s"].map(String::from));
+        let plain = fit_report(&words()).unwrap();
+        assert!(plain.text.starts_with(&format!("{folder}: ")), "{}", plain.text);
+        note_given_name("org/m-GGUF:Q4_K_M:kestrel");
+        let f = fit_report(&words()).unwrap();
+        assert!(f.text.starts_with("org/m-GGUF:Q4_K_M: ") && !f.text.lines().next().unwrap_or_default().contains(".cache"), "{}", f.text);
+        assert_eq!(f.json["model"], "org/m-GGUF:Q4_K_M");
+        assert_eq!((&f.json["level"], &f.json["context"]), (&plain.json["level"], &plain.json["context"]), "the plan is the same");
+    }
+
     /// Each stage's share of what the computer's memory holds goes by its layers' bytes there and adds up to all of it exactly, the rounding the last stage's; none
     /// where nothing is there, all on the first where no layer holds any.
     #[test]
@@ -11341,6 +11397,31 @@ mod tests {
         assert_eq!(f.json["level"].as_str(), Some("penguin"), "{}", f.text);
         assert!(f.text.contains("its tables read by rows"), "{}", f.text);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A served lossy level's pools hold the context its plan gives where a ring is compressed (Qwen4's indexer: an entry every 4 tokens). The executor's
+    /// rule (`Dyn::page`: the plan's bytes less the sequence's states and each group's block 0, then `rows::pool_blocks` over each group's bytes a token)
+    /// holds one sequence's whole context in every group from the plan's keys and values. A group's block 0 is 16 of its rows, a compressed ring's row an
+    /// entry: the plan had counted it at a token's bytes, 30,720 bytes short, and `serve` of the release stopped at its pools a block short of the context.
+    #[test]
+    fn a_served_lossy_levels_pools_hold_a_compressed_rings_context() {
+        let (config, _) = recorded_release("Qwen4-35B-A3B");
+        let c = mc(&config);
+        for (layout, ctx) in [(crate::weights::Layout::Int6, 8192usize), (crate::weights::Layout::Int4, 32768)] {
+            let at = ctx.to_string();
+            let a = args(&["serve", "Qwen/Qwen4-35B-A3B", "--context", &at, "--users", "1"]);
+            let lv = sizing::level_of(&a, "Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B", layout, &c, None, None, Some(ctx)).unwrap_or_else(|r| panic!("{}", r.what));
+            let kv = lv.needs(layout, 1, false, true, 0).kv(1, ctx);
+            // (the sequence's rings and states as the loader lowers the model for the context: `qwen4x::stage_held`)
+            let low = crate::dynamic::split::lowered_of(&c, ctx + lv.chunk + 16).unwrap();
+            assert!(low.rings.iter().any(|r| r.ratio > 1) && low.rings.iter().all(|r| r.window == 0), "{:?}", low.rings);
+            let sr = crate::dynamic::SeqRoom::of(&low, ctx, lv.chunk);
+            let keep = vec![None; sr.per.len()];
+            let blocks = crate::dynamic::pool_blocks(sr.pool_budget(1, kv, 0), &sr.per, &sr.covers, &keep, &sr.least, &sr.least);
+            for (g, &b) in blocks.iter().enumerate() {
+                assert!(b >= ctx.div_ceil(sr.covers[g]), "{layout:?} at {ctx}: group {g} ({} tokens a block) holds {b} blocks of {blocks:?}", sr.covers[g]);
+            }
+        }
     }
 
     /// A release's config.json and its tensors as its recorded headers give them (tests/fixtures/headers: the Hub's safetensors headers, read by ranges, no weights).
@@ -12136,8 +12217,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
-    /// A plan never holds silently less than asked: `fit --users 4` of DeepSeek-V4.1 on eight H100s (its layers in stages over GPUs) plans one sequence, and
-    /// says so in words; a plan that holds the users asked says nothing.
+    /// A plan never holds silently less than asked: `fit --users 4` of DeepSeek-V4.1 on eight H100s (its layers in stages over GPUs, which hold one sequence
+    /// here) plans one sequence, and says so in words; a plan that holds the users asked says nothing.
     #[test]
     fn a_staged_plan_says_it_holds_one_sequence() {
         let (text, table) = recorded_release("DeepSeek-V4.1-Flash-1017");
@@ -12148,7 +12229,10 @@ mod tests {
         assert!(lp.users == 1 && !lp.spread.as_ref().unwrap().cuts.is_empty(), "{lp:?}");
         assert_eq!(
             super::users_note(4, &lp).as_deref(),
-            Some("the plan holds 1 of the 4 users asked for at once: its layers in stages over GPUs run one sequence at a time")
+            Some(
+                "the plan holds 1 of the 4 users asked for at once: its layers in stages over GPUs hold one sequence here (every user's does not fit beside \
+                 them, or its stages run one sequence at a time)"
+            )
         );
         assert_eq!(super::users_note(1, &lp), None);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
@@ -12157,6 +12241,33 @@ mod tests {
         let lp = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).unwrap();
         assert_eq!((lp.users, super::users_note(4, &lp)), (4, None));
         let _ = std::fs::remove_dir_all(qdir.parent().unwrap());
+    }
+
+    /// #614: a model cut into stages holds every user's sequence where they fit beside the stages (each stage each user's keys, values and states of its layers,
+    /// `Dyn::add_seqs`), and one where they do not, which it says. Qwen3.5-9B at penguin on two 16 GB GeForce cards (a machine of no peer access, made up):
+    /// for 4 users its two stages hold 4 sequences, four times one's bytes at the same context; for 64 they hold one, and `fit` says why.
+    #[test]
+    fn stages_hold_every_users_sequence_where_they_fit() {
+        let q35 = json::parse(&fixture("qwen35_configs.json")).unwrap();
+        let dir = model_dir("staged-many", "Qwen3.5-9B", &json::to_compact(q35.get("Qwen/Qwen3.5-9B").unwrap()));
+        header_only_checkpoint(&dir, &qwen35_tensors("Qwen3.5-9B").unwrap());
+        let gpu = serde_json::json!({"name": "NVIDIA GeForce RTX 4080 SUPER", "cc": [8, 9], "total_gib": 16});
+        let machine = dir.parent().unwrap().join("2x4080s.json");
+        std::fs::write(&machine, serde_json::json!({"name": "2x4080s", "ram_free_gib": 56, "gpus": [gpu.clone(), gpu]}).to_string()).unwrap();
+        let plan = |users: &str| -> LoadPlan {
+            let words = ["fit", &format!("{}:penguin", dir.to_str().unwrap()), "--machine", machine.to_str().unwrap(), "--context", "8192", "--users", users];
+            let f = planned(&args(&words)).unwrap();
+            f.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{users} users: {:?}", f.refusal))
+        };
+        let (one, four, many) = (plan("1"), plan("4"), plan("64"));
+        for lp in [&one, &four, &many] {
+            assert!(lp.spread.as_ref().is_some_and(|s| s.cuts.len() == 1 && s.devices == vec![0, 1] && !s.across), "{lp:?}");
+        }
+        assert_eq!((one.users, four.users, four.kv, four.context), (1, 4, 4 * one.kv, one.context));
+        assert_eq!(super::users_note(4, &four), None);
+        assert_eq!(many.users, 1);
+        assert!(super::users_note(64, &many).is_some_and(|n| n.contains("its layers in stages over GPUs hold one sequence here")));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     /// ERNIE 5.5 as released, by its recorded header (bf16: no stored form), planned as `fit` plans it from its files' headers, its DSpark drafter left

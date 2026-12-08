@@ -1,0 +1,13 @@
+
+
+up after 3 s
+image-describe 99 'There is a red circle, a blue square, and a green triangle in the picture.'
+image-count 98 'To determine which shape is furthest to the right:\n\n- Red circle: left side\n
+text-only 28 'The three primary colors are red, blue, and yellow, and the shape with three si
+image-large 686 'There is a red circle, a blue square, and a green triangle, each in a different
+photo 384 'A serene landscape features calm water reflecting distant mountains and a brigh
+two-images 371 'To analyze the difference between the two pictures:\n\n- The first image shows 
+later-turn 123 'The picture contains three colors: red, blue, and green.\n\n- Red is on the cir
+sliced 354 'Here’s a description of the shapes in the picture and their locations:\n\n1. **
+text-string 28 'The three primary colors are red, blue, and yellow, and the shape with three si
+client rc=0
