@@ -33,9 +33,9 @@ after a merge, fixing it comes first. GitHub's merge queue needs an organization
 |---|---|---|---|
 | `gpu.yml` (calls `gpu-tests.yml`) | the GPU tests | `vars.GPU_RUNNER` (`["self-hosted","linux","gpu"]`) | CUDA devel image, `--gpus all`, memory capped |
 | `gpu-bench.yml` | the engine's benchmark gate | `vars.GPU_RUNNER` | the same, capped |
-| `ci.yml` | the Linux jobs (`codec`, `lint`, `versions`, `rust`, `engine`, `engine-release`) | `vars.CI_RUNNER`, same-repository pull requests and pushes only (never a fork); unset: GitHub's | none (they run on the host: `.github/actions/pc-job` gives each its own home and limits cargo to 8 jobs) |
+| `ci.yml` | the Linux jobs (`codec`, `lint`, `versions`, `rust`, `engine`, `plans`, `engine-release`, `starlings`) | `vars.CI_RUNNER`, same-repository pull requests and pushes only (never a fork); unset: GitHub's | none (they run on the host: `.github/actions/pc-job` gives each its own home and limits cargo to 8 jobs) |
 | `starlings-ci.yml` | Linux x86_64 core jobs | `vars.CI_RUNNER`, same guard | none (`CARGO_BUILD_JOBS=8`) |
-| `kernels.yml` | nvcc compile of the engine's kernels | `vars.CI_RUNNER`, same guard | CUDA 13.0.3 devel image, `--memory=28g --memory-swap=28g`, nvcc processes limited to 2 |
+| `ci.yml`'s `kernels` (the slow tier: main, nightly, by hand, `full-ci`) | nvcc compile of the engine's kernels | `vars.CI_RUNNER`, same guard | CUDA 13.0.3 devel image, `--memory=28g --memory-swap=28g`, nvcc processes limited to 2 |
 
 Everything else (`gpu-check-bundle.yml`, `release*.yml`, `python.yml`, the CUDA 12.8 release jobs, Windows, macOS, arm64) runs on GitHub's machines and cannot
 land on glyd-pc. `CI_RUNNER` is not set today, so the first three rows' Linux jobs are on GitHub's runners; only `GPU_RUNNER` points at glyd-pc.

@@ -33,26 +33,27 @@ cargo build --release -p starlings-cli                  # cluster: target/releas
 
 On every pull request and push to main (`.github/workflows/`):
 
-- `ci.yml` on every pull request and push to main. Its `changes` job lists the files a pull request touches; a pull request that changes
-  only docs, benchmarks, research, ibis, starlings, cards, tools or other workflows skips the code jobs below, so it reports in seconds; it still runs the
-  Starlings job (tests, lint, dependency policy) where it changes `starlings/`, actionlint where it changes a workflow or an action, and Versions agree (which also runs the route tables' check) where it changes the route tables' record, `benchmarks/gpu/autotune-2026-10-06/`.
-  The jobs: Build & Test (the codec and store tests, regression floors, C ABI, a CLI round trip), Lint (`cargo fmt --check`,
-  `cargo clippy -D warnings` over the workspace and the engine's release feature set, cargo-deny), Versions agree, the `glyd-gpu`
-  crate's tests, and the engine's host tests as a development build (three jobs side by side: the one test of minutes alone, the other tests, the ignored tests that hold a rule) and as the release build, with no nvcc and no GPU. When Rust
-  code changes: a Minimum Rust version job (`rust-version` 1.89), the workspace compiled and unit-tested on Windows x86_64, Linux aarch64 and macOS arm64
-  (two jobs on each: the codec, store and CLI, and the engine; macOS's on main, nightly and by hand only, never on a pull request) where the pull request carries the `platforms` label, changes a manifest, a build script, the checkout rules or `ci.yml`, or
-  changes Rust lines near code for one system (`cfg` on windows, unix or target_os; the engine's release build on the three systems runs on main, the nightly and by hand only), and, when the kernels or the
-  engine's sources change, `HIP kernels compile (AMD)` (ROCm's compiler, no GPU). The tests build with `--profile ci`
-  (`Cargo.toml`: release code, no fat LTO) and keep their build in a cache saved from main.
-  **`CI result` is the one check to require** on main: it waits for all of them and passes when each succeeded or was skipped.
-  The Linux and Windows jobs run on self-hosted runners (the owner's PC, and the project's own machines on AWS, started for each queued job), on GitHub's
-  runners when those are off or for a fork's pull request; macOS runs on GitHub's runners, on main and nightly (`docs/ci-runners.md`).
-  Main is protected: `CI result`, `Tree size` and `signoff` must pass, and the rules apply to admins too (no `--admin` bypass). Merge with
-  `gh pr merge <N> --merge --auto`: it lands when the required checks pass, with no need to bring the branch up to date first. If main breaks after a merge,
-  fixing it comes first. (`ci.yml`, `tree.yml` and `dco.yml` also run for a GitHub merge queue, `merge_group`, which main would use if the repository moved to an
-  organization; a queue needs one.)
-- Only when their paths change: `kernels.yml` (the engine's kernels
-  compile with nvcc 13 for sm_80 to sm_120, no GPU), `starlings-ci.yml` (the full matrix, macOS and Windows included: nightly, by hand, and on a pull request labeled `full-ci`; the Linux run of a pull request or push is a job of `ci.yml`), `ibis-ci.yml`, `cpu-pack.yml`, `fuzz.yml` (a minute of each fuzz target that reads a parser the pull request changes, which `.github/scripts/fuzz-targets.sh` says; every target runs every night, and a night that fails opens or updates the one issue "Nightly fuzz: failures"; not a required check).
+- `ci.yml`, in two tiers. **The fast gate**, on every pull request and every push to main (about 10 minutes): which paths changed, Build & Test
+  (the codec and store tests, regression floors, C ABI, a CLI round trip), Lint (`cargo fmt --check`, `cargo clippy -D warnings` over the workspace
+  and the engine's release feature set, the WebAssembly build, cargo-deny), Versions agree, the `glyd-gpu` crate's tests, the engine's host tests on
+  Linux x86_64 (two jobs side by side, and the ignored tests that hold a rule) and actionlint. A pull request that changes only docs, benchmarks or
+  other workflows skips the code jobs and reports in seconds. **The slow tier**, on every push to main, nightly, by hand (`gh workflow run ci.yml
+  --ref BRANCH`) and on a pull request labeled `full-ci` (add the label before you push: adding it starts no run): Windows x86_64, Linux aarch64 and
+  macOS arm64 (compile and test, both builds of the engine), Minimum Rust version (1.89), the engine's recorded plans (one test of minutes), the
+  engine's release build, HIP kernels compile (AMD) and the engine's kernels compile (nvcc 13, sm_80 to sm_120). Without the label a pull request
+  still runs three of them where it needs them: Windows where it changes code that differs between systems (the `platforms` label, a manifest, a
+  build script, `ci.yml`, or Rust lines near `cfg` on windows, unix or target_os), the recorded plans where it changes the planner
+  (`glyd-engine/src/plan.rs`, `sizes.rs`, `costs.rs`, `machine.rs`) or its fixtures, and Starlings where it changes `starlings/`.
+  **`CI result` is the check to require**: it passes when the gate passed and every slow job that ran passed. A pull request merges on it, with no
+  need to be up to date with main (`gh pr merge <N> --merge --auto`). What a pull request no longer proves before it lands is proven on main
+  minutes later: a failure there, of the gate or the slow tier, opens or updates the one issue "Main: slow checks failing" (the gate's names the two
+  latest merges, since two pull requests that passed apart can fail together), and every open pull request's run warns "main is red since ..."
+  until main is fixed. Fixing main comes first. A newer push to main stops the older run's slow jobs, never its gate; a release needs a run with the
+  slow tier that passed on its commit (`scripts/release_ready.sh`). The Linux and Windows jobs run on self-hosted runners (the owner's PC, and the
+  project's own machines on AWS, started for each queued job), on GitHub's runners when those are off or for a fork's pull request; macOS on
+  GitHub's (`docs/ci-runners.md`). Main is protected: `CI result`, `Tree size` and `signoff` must pass, and the rules apply to admins too (no
+  `--admin` bypass). (`ci.yml`, `tree.yml` and `dco.yml` also run for a GitHub merge queue, `merge_group`, as a pull request does.)
+- Only when their paths change: `starlings-ci.yml` (the full matrix, macOS and Windows included: nightly, by hand, and on a pull request labeled `full-ci`; the Linux run of a pull request or push is a job of `ci.yml`), `ibis-ci.yml`, `cpu-pack.yml`, `fuzz.yml` (a minute of each fuzz target that reads a parser the pull request changes, which `.github/scripts/fuzz-targets.sh` says; every target runs every night, and a night that fails opens or updates the one issue "Nightly fuzz: failures"; not a required check).
 - Always: `tree.yml` (no large data files, `scripts/check_tree.sh`) and `dco.yml` (sign-off on every commit).
 
 GPU tests (`gpu.yml`) run on one self-hosted machine, the one `vars.GPU_RUNNER` names (`tools/ci/setup-gpu-runner.sh` registers
