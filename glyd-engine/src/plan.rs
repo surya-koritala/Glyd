@@ -3642,6 +3642,28 @@ pub(crate) fn note_given_name(given: &str) {
     GIVEN_NAME.with(|g| *g.borrow_mut() = Some(given.to_string()));
 }
 
+/// The folders of the cache that stand for a model given otherwise (a GGUF file or repo, `REPO:Q4_K_M`, a quantized checkpoint), each beside the name it
+/// was given by (a level's tag in both where one was given): what `serve` names the model by, and Ollama's names are made from the folder (its `gguf-source.json`).
+static STANDS_FOR: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Says that the folder `folder` stands for the model given as `given` (`gguf::resolve_args`, `quantized::resolve_args`, for every command).
+pub(crate) fn note_folder(folder: &str, given: &str) {
+    if let Ok(mut s) = STANDS_FOR.lock() {
+        s.retain(|(f, _)| f != folder);
+        s.push((folder.to_string(), given.to_string()));
+    }
+}
+
+/// The name the model of the folder `name` was given by (`note_folder`), where `name` is such a folder; else None.
+pub(crate) fn given_for(name: &str) -> Option<String> {
+    STANDS_FOR.lock().ok()?.iter().find(|(f, _)| f == name).map(|(_, g)| g.clone())
+}
+
+/// The folder that stands for the model given as `name` (`note_folder`), where it was given so; else None.
+pub(crate) fn folder_for(name: &str) -> Option<String> {
+    STANDS_FOR.lock().ok()?.iter().find(|(_, g)| g == name).map(|(f, _)| f.clone())
+}
+
 /// What `fit` calls MODEL: the name it was given where a folder of the cache stands for it (its level's tag aside), else MODEL.
 fn shown_name(model: &str) -> String {
     GIVEN_NAME.with(|g| g.borrow().as_deref().map(|n| levels::split_tag(n).0.to_string())).unwrap_or_else(|| model.to_string())
@@ -3820,6 +3842,22 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         let lad = ladder(&sh, &machine, fam, model, asked, level.is_some(), want, &size);
         (lad.plan.is_some() || lad.refusal.is_some()).then_some(lad)
     });
+    // (a context named that no level holds where a shorter one loads: the ladder's plan is the plan, its level's line with it, as `run --yes` and `serve`
+    // load it (the shorter context is a step they take unasked) and as `fit` plans without --context; the ladder's first step says the context is shorter.
+    // A named context is the longest the plan holds; only one past the model's own limit is refused)
+    let mut refusal = refusal;
+    if context.is_some() && p.chosen.is_none() && crate::support::machine(&machine).is_none() {
+        if let (Some(lp), Some((main, ..))) = (ladder.as_ref().and_then(|l| l.plan.clone()), sizing_inputs(&machine, probed)) {
+            let c = candidate_of(lp, &sh, &machine, main, ask.positions());
+            match p.options.iter_mut().find(|o| o.level == c.level) {
+                Some(o) => *o = c.clone(),
+                None => p.options.push(c.clone()),
+            }
+            p.chosen = Some(c);
+            p.notes.retain(|n| !n.starts_with("nothing fits"));
+            refusal = None;
+        }
+    }
     let packed = packed.and(level);
     if let Some(l) = packed {
         p.notes.insert(0, format!("{model} {PACK_NOTE} {l} level: this is the plan of that level alone, the one `glyd run {model}` loads"));
@@ -11065,6 +11103,36 @@ mod tests {
 
     fn args(v: &[&str]) -> crate::args::Args {
         crate::args::Args::from(v.iter().map(|s| s.to_string()))
+    }
+
+    /// A context named that no level holds, even with the dense layers the card cannot keep in the computer's memory (Granite 4.2 8B at penguin and
+    /// 131,072 tokens on the RTX 4080 SUPER preset, by its recorded headers), is planned at the longest shorter context the ladder loads, as `run --yes`
+    /// and `serve` load it: `fit` has that plan and no refusal (exit 0), the ladder's steps the shorter context first. Before, it refused ("Plan: none
+    /// fits", exit 3) beside a ladder that said it loads at 65,536 tokens. A named context the plan holds (65,536) is held, with no step, as before; the
+    /// level and the context are the same with no level named.
+    #[test]
+    fn a_named_context_no_level_holds_is_planned_as_run_loads_it() {
+        let (text, table) = recorded_release("granite-4.2-8b");
+        let dir = model_dir("named-context", "granite-4.2-8b", &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let fit = |model: String, ctx: &str| fit_report(&args(&["fit", &model, "--context", ctx, "--machine", "rtx4080s"])).unwrap();
+        let penguin = format!("{}:penguin", dir.display());
+        let long = fit(penguin.clone(), "131072");
+        assert!(long.refusal.is_none(), "{}", long.text);
+        let steps: Vec<&str> = long.json["degrade"]["steps"].as_array().unwrap().iter().filter_map(|s| s["kind"].as_str()).collect();
+        assert_eq!(steps.first(), Some(&"shorter_context"), "{}", long.json["degrade"]);
+        let planned = (&long.json["level"], &long.json["context"]);
+        assert_eq!(planned, (&serde_json::json!("penguin"), &serde_json::json!(65536)), "{}", long.text);
+        assert_eq!(planned, (&long.json["degrade"]["level"], &long.json["degrade"]["context"]), "the plan is the ladder's, which run loads");
+        assert!(long.text.contains("Plan: penguin") && !long.text.contains("none fits") && long.text.contains("<- chosen"), "{}", long.text);
+        // (no level named: the same plan)
+        let untagged = fit(dir.display().to_string(), "131072");
+        assert!(untagged.refusal.is_none() && (&untagged.json["level"], &untagged.json["context"]) == planned, "{}", untagged.text);
+        // (a context the plan holds is held, as before)
+        let held = fit(penguin, "65536");
+        assert!(held.refusal.is_none() && held.json["context"] == 65536, "{}", held.text);
+        assert!(held.json["degrade"]["steps"].as_array().is_none_or(|s| s.iter().all(|s| s["kind"] != "shorter_context")), "{}", held.json["degrade"]);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     /// A directory holding only a config.json, named `name`, which `fit` reads as it reads a model on the disk.

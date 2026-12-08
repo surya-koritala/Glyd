@@ -722,13 +722,19 @@ pub(crate) mod tests {
 
     /// `toy` whose words in `specials` are special tokens too (a family whose tokenizer has its marks as special tokens).
     pub(crate) fn toy_with(words: &[&str], specials: &[&str]) -> Tok {
+        toy_added(words, specials, &[])
+    }
+
+    /// `toy_with` whose words in `plain` are added tokens that are not special (MiniCPM5's `<think>` and `</think>`).
+    pub(crate) fn toy_added(words: &[&str], specials: &[&str], plain: &[&str]) -> Tok {
         let mut vocab = String::from("\"<unk>\":0");
         let mut added = Vec::new();
         for (i, w) in words.iter().enumerate() {
             vocab.push_str(&format!(",{}:{}", crate::server::jstr(w), i + 1));
-            if (w.starts_with("<|") && w.ends_with("|>")) || specials.contains(w) {
+            let special = (w.starts_with("<|") && w.ends_with("|>")) || specials.contains(w);
+            if special || plain.contains(w) {
                 added.push(format!(
-                    "{{\"id\":{},\"content\":{},\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}}",
+                    "{{\"id\":{},\"content\":{},\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":{special}}}",
                     i + 1,
                     crate::server::jstr(w)
                 ));

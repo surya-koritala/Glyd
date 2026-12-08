@@ -1,0 +1,1 @@
+- `glyd serve` of a GGUF repo's file (`REPO-GGUF:Q4_K_M`) or a quantized checkpoint (`ORG/NAME-GPTQ`) names the model as it was given in every answer's `model`, `/v1/models`, `/v1/glyd/info` (`model.id`, `model.source.repo`) and the start line; before, each said the folder of the cache it reads, a path under the home directory. Ollama's names for it are unchanged.

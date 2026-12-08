@@ -563,14 +563,29 @@ impl Marks {
     /// The special tokens (`specials`: the tokenizer's, `Tok::special_tokens`) that the row's marks name: its calls' as the model writes them (`Row::markup`) and its
     /// thinking's.
     pub fn of(row: &Row, specials: &[(String, u32)]) -> Marks {
-        let mut text = row.markup().marks();
-        if let Some((o, c)) = &row.reasoning {
-            text = format!("{text} {o} {c}");
-        }
+        let text = Marks::text(row);
         let mut ids: Vec<(String, u32)> = specials.iter().filter(|(n, _)| n.chars().count() > 1 && text.contains(n.as_str())).cloned().collect();
         ids.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
         ids.truncate(HIDDEN_N);
         Marks { ids }
+    }
+
+    /// `of` for the special tokens the tokenizer `tok` reads in the row's marks: one that is only a part of a longer added token there is not a mark's
+    /// (MiniCPM5's `/think` is special and a part of its `</think>`, an added token that is not: the model writes `</think>` as that one token, whose
+    /// text closes the thinking).
+    pub fn read_by(row: &Row, tok: &crate::tok::Tok) -> Marks {
+        let Ok(read) = tok.encode_with(&Marks::text(row), false) else { return Marks::of(row, tok.special_tokens()) };
+        let specials: Vec<(String, u32)> = tok.special_tokens().iter().filter(|(_, id)| read.contains(id)).cloned().collect();
+        Marks::of(row, &specials)
+    }
+
+    /// The row's marks as one text: its calls' as the model writes them (`Row::markup`) and its thinking's.
+    fn text(row: &Row) -> String {
+        let text = row.markup().marks();
+        match &row.reasoning {
+            Some((o, c)) => format!("{text} {o} {c}"),
+            None => text,
+        }
     }
 
     /// The marks' special tokens, each name with its id.

@@ -536,8 +536,11 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   0: none kept), `stored_response_bytes` (256 MiB unless `--responses-store-bytes` says) and `stored_response_idle_seconds` (1,800 unless
   `--responses-store-ttl` says; null: no time).
 - `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
+- `model.id` is the name the model is served by, the one every answer's `model` and `/v1/models` give: as it was given, a GGUF repo's file
+  (`REPO-GGUF:Q4_K_M`) and a quantized checkpoint (`ORG/NAME-GPTQ`) too, never the folder of the cache read for them.
 - `model.repo` and `revision` are read from the Hub cache's layout (`models--ORG--NAME/snapshots/REV`); null for another directory.
-  `source` and `made_by` are glyd.json's: the model the level was made from, at its revision, and the Glyd that made it.
+  `source` and `made_by` are glyd.json's: the model the level was made from, at its revision, and the Glyd that made it (a GGUF's or a
+  quantized checkpoint's source is named as it was given).
   `gguf_quantized` (version 14) is null but for a model read from a quantized GGUF file: then it lists the file's quantized types
   (`Q4_K (133 tensors), Q6_K (17 tensors)`), `level.lossless` is false at every level and `precision.weights` says the weights are the
   file's, decoded and held as bf16: as lossy as the file, not the release's.
