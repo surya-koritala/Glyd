@@ -12,6 +12,7 @@ use crate::ffi::{err, Error, Result};
 use crate::hb_codec::{LayerUse, Usage};
 use crate::hb_pack::moe_layers;
 use crate::runtime::describe::Described;
+use crate::weights::Layout;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -138,24 +139,23 @@ fn io<T>(r: std::io::Result<T>) -> Result<T> {
 /// The pass on the GPU: `model` (a directory, or a Hub name in the cache) on `devices` (layers cut at `cuts` across them), `tokens` of the
 /// corpus at most `ctx` a document; the usage file written to `out`.
 pub fn run(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32], cuts: &[usize], ctx: usize) -> Result<()> {
-    run_with(model, out, tokens, devices, cuts, ctx, false, None)
+    run_with(model, out, tokens, devices, cuts, ctx, false, At::default())
+}
+
+/// The level the pass runs a model at, where its lossless weights do not fit the GPUs: `layout` a block level (kestrel, linnet or wren) on the dynamic route,
+/// every expert on the GPUs (None: penguin's lossless); with `places`, on one GPU by the one-GPU route's loader of the lossy levels (`split::one_gpu`), each
+/// layer's experts in the expert cache of that many places a layer, every expert in the computer's memory at the level and each miss copied into a place
+/// (Qwen4's release on a 16 GB card at wren). The router's choices are read from the layer's scratch either way.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct At {
+    pub layout: Option<crate::weights::Layout>,
+    pub places: Option<usize>,
 }
 
 /// `run`; `synthetic`: documents of token ids drawn over the vocabulary in place of the corpus (a random test model, which has no tokenizer: its counts are a
-/// test's, not a recipe's); `layout`: the level the model runs the pass at where its loader takes one (a block level, kestrel, linnet or wren, for a model whose
-/// lossless weights the GPUs do not hold: Qwen4's on a 24 GB card at wren, every expert still on the GPU, as the pass needs to read their router's choices);
-/// None: penguin's lossless.
+/// test's, not a recipe's); `at`: the level and the experts' places the pass runs the model at (`At`).
 #[allow(clippy::too_many_arguments)]
-pub fn run_with(
-    model: &str,
-    out: &std::path::Path,
-    tokens: u64,
-    devices: &[i32],
-    cuts: &[usize],
-    ctx: usize,
-    synthetic: bool,
-    layout: Option<crate::weights::Layout>,
-) -> Result<()> {
+pub fn run_with(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32], cuts: &[usize], ctx: usize, synthetic: bool, at: At) -> Result<()> {
     let t0 = std::time::Instant::now();
     let dir = io(glyd_gpu::save::Source::find(model))?.dir;
     let cfg = crate::runtime::config::ModelConfig::load(&dir)?;
@@ -192,8 +192,27 @@ pub fn run_with(
         crate::calib::corpus_docs(&tok, chat.as_ref())?
     };
     // (one sequence a document, prompt passes only; no graph, for the choices are read back after each layer)
-    let o = crate::dynamic::Opts { ctx: ctx + 1, chunk: 256, graph: false, device: devices.first().copied().unwrap_or(0), layout };
-    let mut e = crate::dynamic::split::open(&dir, &o, cuts, devices)?;
+    let o = crate::dynamic::Opts { ctx: ctx + 1, chunk: 256, graph: false, device: devices.first().copied().unwrap_or(0), layout: at.layout };
+    let mut e = match at.places {
+        None => crate::dynamic::split::open(&dir, &o, cuts, devices)?,
+        Some(places) => {
+            use crate::dynamic::split::{one_gpu, Kept, KeptIn, OneGpuLoad};
+            let level = at.layout.filter(|l| matches!(l, Layout::Int6 | Layout::Int5 | Layout::Int4)).ok_or_else(|| {
+                Error("the experts' places of the corpus pass are those of a block level's expert cache: name kestrel, linnet or wren".into())
+            })?;
+            if !cuts.is_empty() || devices.len() > 1 {
+                return err("the experts' places of the corpus pass are one GPU's: no --split");
+            }
+            let one = one_gpu(&d)?;
+            if one.kept != KeptIn::Cache {
+                return err(format!("{model}: its loader of the lossy levels keeps no expert cache the pass can be given places in"));
+            }
+            let offload = crate::offload::Offload { mode: crate::offload::Mode::Copy, ..crate::offload::Offload::default() };
+            let caching = crate::hbg_store::HbCaching { places, ram: None, offload, dense: 0 };
+            let l = OneGpuLoad { o, level, draft: None, experts: Some(Kept::Cache(caching)) };
+            crate::dynamic::split::Run::One((one.load)(&dir, &cfg, &l)?)
+        }
+    };
     start();
     let mut ran = 0u64;
     let pass = (|| -> Result<()> {
@@ -213,6 +232,19 @@ pub fn run_with(
     })();
     let counts = stop();
     pass?;
+    // (every token of the pass chose a layer's top-k once: a count short of that is a layer whose choices were not read as made)
+    for m in moe_layers(&d)? {
+        let k = match &d.desc.blocks[m.block].body {
+            crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(x)) => x.router.top_k as u64,
+            _ => 0,
+        };
+        if let Some(c) = counts.layers.get(&m.layer) {
+            let sum: u64 = c.iter().sum();
+            if sum != ran * k {
+                return err(format!("decoder layer {}: {sum} choices counted over {ran} tokens of {k} a token", m.layer));
+            }
+        }
+    }
     let usage = usage_of(&d, &counts, model, ran)?;
     io(std::fs::write(out, usage.to_json()))?;
     eprintln!("{}: {} MoE layers counted over {ran} tokens of the corpus ({:.0} s)", out.display(), usage.layers.len(), t0.elapsed().as_secs_f64());

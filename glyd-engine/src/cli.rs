@@ -488,6 +488,7 @@ fn prepare(a: &Args, ui: &RefCell<Ui>) -> Done<PathBuf> {
     let model = a.need(1, "MODEL")?.to_string();
     let Some(layout) = layout else { return Err(unrun(&model)) };
     let name = short_name(&model);
+    hb_dir_at(&model, layout)?;
     if let Some(family) = dynamic_family(&model).filter(|f| !lossy_route(f, layout)) {
         let layout = hb_level(&model, layout);
         if !matches!(layout, Layout::Tiered | Layout::Hummingbird) {
@@ -2082,7 +2083,7 @@ fn load_lossy(
         return load_cpu(a, layout, served, ui);
     }
     match dynamic_family(&model) {
-        Some(family) if lossy_route(family, layout) => {}
+        Some(family) if lossy_route(family, layout) => hb_dir_at(&model, layout)?,
         Some(family) => return load_dynamic(a, &model, family, hb_level(&model, layout), served, ui),
         None => {}
     }
@@ -2606,9 +2607,18 @@ fn hb_dir_for(model: &str, name: &str, family: &str, ui: Option<&RefCell<Ui>>) -
     Err(Refusal::unsupported(
         format!("{name} ({family}) at the hummingbird level is packed ahead, from a count of each expert's use, and there is no pre-packed {repo}"),
         format!(
-            "Pack it: glyd-engine calibrate-experts {model} usage.json, then glyd-engine pack {model} DIR --layout hummingbird --usage usage.json, and run DIR"
+            "Pack it: glyd-engine calibrate-experts {model} usage.json (--level wren --places N where the GPU does not hold the model lossless), then glyd-engine pack {model} DIR --layout hummingbird --usage usage.json, and run DIR"
         ),
     ))
+}
+
+/// A hummingbird directory (src/hb_pack.rs) asked at a block level of the one-GPU route (Qwen4's kestrel, linnet or wren): refused in words, for its routed
+/// experts are packed at the hummingbird level alone (the planner refuses the same: `plan::sizing::hb_dir_lossy`).
+fn hb_dir_at(model: &str, layout: Layout) -> Done<()> {
+    match crate::plan::sizing::hb_dir_lossy(&short_name(model), model, layout) {
+        Some(r) => Err(r),
+        None => Ok(()),
+    }
 }
 
 /// The level a dynamic-route MODEL is run at: a hummingbird directory's own where no other level is asked.
@@ -3206,7 +3216,7 @@ fn check(a: &Args, ui: &RefCell<Ui>) -> Done<String> {
 /// `preflight MODEL[:LEVEL]` (or `--lossy`): the kind of model, the GPU and its driver, the memory, the disk a download takes (a family of the dynamic route at its own levels: `check_dynamic`).
 fn check_lossy(a: &Args, model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<String> {
     match dynamic_family(model) {
-        Some(family) if lossy_route(family, layout) => {}
+        Some(family) if lossy_route(family, layout) => hb_dir_at(model, layout)?,
         Some(family) => return check_dynamic(a, model, family, hb_level(model, layout), ui),
         None => {}
     }

@@ -5824,7 +5824,8 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
 /// 1.46e-2/2.92e-2, its first run once the corpus pass counted its layers; GLM-5.3-Flash 2.90e-2/4.79e-2, its first run once its
 /// directory loaded, by the executor's loader). Kimi-K3's was measured on the draw before `kimi_ref::random_with`'s well-conditioned one,
 /// which it holds as an upper bound (an A10, 2026-11-25: 6.17e-3/9.87e-3).
-pub const LEVEL_KL_HB: [(&str, f64, f64); 4] = [("deepseek-v4", 0.19, 0.26), ("muse", 0.042, 0.054), ("kimi", 0.029, 0.058), ("glm", 0.058, 0.096)];
+pub const LEVEL_KL_HB: [(&str, f64, f64); 5] =
+    [("deepseek-v4", 0.19, 0.26), ("muse", 0.042, 0.054), ("kimi", 0.029, 0.058), ("glm", 0.058, 0.096), ("qwen4", 1.0, 1.0)];
 
 /// The mixture-of-experts families that run at hummingbird (src/support.rs) and whose hummingbird directory this tree does not make or
 /// load on a random model, with what stops it: none now. The check runs each and holds it to that: one that runs after all fails the
@@ -5855,7 +5856,7 @@ fn hummingbird_dir(dir: &Path, out: &Path) -> Result<()> {
         return Ok(());
     }
     let (model, usage) = (dir.to_string_lossy(), out.with_extension("usage.json"));
-    crate::hb_usage::run_with(&model, &usage, 512, &[0], &[], 256, true, None)?;
+    crate::hb_usage::run_with(&model, &usage, 512, &[0], &[], 256, true, crate::hb_usage::At::default())?;
     crate::hb_pack::run(&model, out, std::thread::available_parallelism().map_or(8, |n| n.get()), &usage)
 }
 
@@ -5863,7 +5864,7 @@ fn hummingbird_dir(dir: &Path, out: &Path) -> Result<()> {
 /// same tokens as its R7 fixture, and the KL of the lossy level's rows from penguin's against the level's threshold: Qwen3.5, Gemma 4, the
 /// state-space case and the families of experts stacked a layer (Granite Swash, Ergo, Inkling, Intern-S2: `LEVEL_BLOCK_CASES`) at kestrel,
 /// linnet and wren (`LEVEL_KL`, `LEVEL_KL_GEMMA4` for Gemma 4, `LEVEL_KL_PUZZLE` for the puzzle Nemotron-H); DeepSeek-V4, Muse Spark, Kimi-K3 and
-/// GLM-5.3-Flash at hummingbird (`LEVEL_KL_HB`, the directory made here). Exit 1 where one is past its threshold, or does not load: a
+/// GLM-5.3-Flash and Qwen4 at hummingbird (`LEVEL_KL_HB`, the directory made here). Exit 1 where one is past its threshold, or does not load: a
 /// level that does not run is not one within its threshold. A family of `LEVEL_HB_OPEN` (none now) is printed as not held, with what
 /// stops it, and fails the day it runs without a threshold.
 pub fn level_check(a: &crate::args::Args) -> Result<()> {

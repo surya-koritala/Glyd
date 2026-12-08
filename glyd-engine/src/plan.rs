@@ -4169,7 +4169,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
             );
         } else {
             s += &format!(
-                "note: the hummingbird level is packed ahead: the pre-packed glyd/{}-hummingbird, or glyd-engine calibrate-experts MODEL usage.json, then glyd-engine pack MODEL DIR --layout hummingbird --usage usage.json\n",
+                "note: the hummingbird level is packed ahead: the pre-packed glyd/{}-hummingbird, or glyd-engine calibrate-experts MODEL usage.json (--level wren --places N where the GPU does not hold the model lossless), then glyd-engine pack MODEL DIR --layout hummingbird --usage usage.json\n",
                 f.name
             );
         }
@@ -5334,6 +5334,10 @@ pub mod sizing {
                 if (layout == Layout::Tiered && row.split_levels.contains(&"penguin")) || (layout == Layout::Hummingbird && row.hummingbird_dynamic()) {
                     return size_local_dynamic(a, model, c, row.name, devs, reach);
                 }
+                // (a hummingbird directory at a block level: refused, its experts being packed at hummingbird alone)
+                if let Some(r) = hb_dir_lossy(&name, model, layout) {
+                    return Err(r);
+                }
                 // (its layers in stages over the machine's GPUs where its row cuts them at this level and one GPU does not hold it: `lossy_plan_over`)
                 lossy_plan_over(a, model, layout_for(model, layout), c, None, t.free, &t.name, None, t.host, devs).map(Some)
             }
@@ -5378,6 +5382,7 @@ pub mod sizing {
                 None => Ok(None),
                 Some(Layout::Tiered) if row.split_levels.contains(&"penguin") => dynamic(),
                 Some(Layout::Hummingbird) if row.hummingbird_dynamic() => dynamic(),
+                Some(layout) if hb_dir_lossy(&name, model, layout).is_some() => Err(hb_dir_lossy(&name, model, layout).expect("refused above")),
                 Some(layout) => level_of(a, model, &name, layout_for(model, layout), c, None, None, None).map(|_| Some(level)),
             },
             // (a codes pack's level, where `size` finds the pack and the headers, else the refusal of a model here with none)
@@ -7449,6 +7454,18 @@ pub mod sizing {
     /// so `fit` refuses what `run` refuses and never sizes such a model by its config's estimate (#680).
     pub(crate) fn lowered(name: &str, c: &ModelConfig, max_pos: usize) -> Done<crate::dynamic::ModelDesc> {
         crate::dynamic::split::lowered_of(c, max_pos).map_err(|e| Refusal::unsupported(format!("{name}: {}", e.msg), unrun_fix()))
+    }
+
+    /// The refusal of a hummingbird directory (src/hb_pack.rs) at a block level of the one-GPU route (`layout`: kestrel, linnet or wren; Qwen4's), where `model`
+    /// is one: its routed experts are packed at the hummingbird level alone, which is the level it runs at. None for another model or level.
+    pub(crate) fn hb_dir_lossy(name: &str, model: &str, layout: Layout) -> Option<Refusal> {
+        let block = matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4 | Layout::Int4H | Layout::Int3);
+        let dir = local_dir(model).filter(|_| block)?;
+        dynamic_level(Some(&dir)).0?;
+        Some(Refusal::new(
+            format!("{name} is a hummingbird directory: its routed experts are packed at the hummingbird level, the one level it runs at"),
+            format!("glyd run {}", model.split_once(':').map_or(model, |m| m.0)),
+        ))
     }
 
     /// The level a model of the dynamic route loads as from `dir` (its files here, where they are), whatever level is asked: a hummingbird directory's
@@ -11483,6 +11500,57 @@ mod tests {
         let f = fit("h100");
         assert_eq!(f.json["level"].as_str(), Some("penguin"), "{}", f.text);
         assert!(f.text.contains("its tables read by rows"), "{}", f.text);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// A Qwen4 hummingbird directory as `glyd fit` plans it: its release's recorded headers less each decoder layer's routed experts, and each layer's record
+    /// as `pack --layout hummingbird --usage` writes it (256 experts of 2,048 x 512, a third of them and more at three bits, the rest at two). On the 16 GB card
+    /// (rtx4080s, 64 GB of memory): the hummingbird level, which the dynamic route sizes from the directory (its experts' bytes, the n-gram table and the
+    /// embedding read on the host), the experts in the computer's memory with places of them on the GPU. A block level is refused for it.
+    #[test]
+    fn a_qwen4_hummingbird_directory_on_the_16_gb_card() {
+        let (config, table) = recorded_release("Qwen4-35B-A3B");
+        let dir = model_dir("qwen4-hb", "Qwen4-35B-A3B-hummingbird", &config);
+        let d = crate::runtime::describe::describe_config(&mc(&config)).unwrap();
+        let moe = crate::hb_pack::moe_layers(&d).unwrap();
+        let routed: std::collections::BTreeSet<String> = moe
+            .iter()
+            .flat_map(|l| [&l.gate_up, &l.down])
+            .flat_map(|x| match x {
+                crate::hb_pack::Experts::Each(v) => v.iter().flatten().cloned().collect::<Vec<_>>(),
+                crate::hb_pack::Experts::Stacked(n) => vec![n.clone()],
+            })
+            .collect();
+        let rest = crate::sizes::Table { rows: table.rows.into_iter().filter(|r| !routed.contains(&r.name)).collect() };
+        rest.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let bits: Vec<u64> = (0..256).map(|e| if e < 103 { 3 } else { 2 }).collect();
+        let layers: Vec<serde_json::Value> = moe
+            .iter()
+            .map(|l| {
+                serde_json::json!({"block": l.block, "layer": l.layer, "file": format!("experts-{:04}.safetensors", l.block), "width": 2048, "rot": 1024,
+                    "inter": 512, "gated": true, "expert_bits": bits})
+            })
+            .collect();
+        let manifest = serde_json::json!({"format": crate::hb_pack::FORMAT, "level": "hummingbird",
+            "experts": {"format": crate::hb_pack::FORMAT, "recipe": "hb40", "rounding": "nearest", "layers": layers}});
+        std::fs::write(dir.join("glyd.json"), manifest.to_string()).unwrap();
+        let hb = crate::hb_pack::HbDir::open(&dir).unwrap().unwrap();
+        assert_eq!(hb.layers.len(), 40);
+        let fit = |m: &str, level: Option<&str>| {
+            let model = match level {
+                Some(l) => format!("{}:{l}", dir.display()),
+                None => dir.display().to_string(),
+            };
+            fit_report(&crate::args::Args::from(["fit", &model, "--machine", m].map(String::from)))
+        };
+        let f = fit("rtx4080s", None).unwrap_or_else(|r| panic!("{}", r.what));
+        let j = &f.json;
+        assert_eq!((j["family"].as_str(), j["level"].as_str()), (Some("Qwen4"), Some("hummingbird")), "{}", f.text);
+        let host = j["experts"]["host_bytes"].as_u64().or(j["experts"]["ram_bytes"].as_u64()).unwrap_or(0);
+        assert!(host > 8 << 30 && host <= hb.experts_bytes() * 11 / 10, "{host} of {}: {}", hb.experts_bytes(), f.text);
+        assert!(j["gpu_total_bytes"].as_u64().unwrap() <= 16 << 30, "{}", f.text);
+        let r = fit("rtx4080s", Some("kestrel")).map(|f| f.text).unwrap_or_else(|r| r.what);
+        assert!(r.contains("is a hummingbird directory"), "{r}");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

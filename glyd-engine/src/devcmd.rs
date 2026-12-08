@@ -9,9 +9,9 @@
 //!                                                             taken in and its header recorded in tests/fixtures/headers, every fixture config's missing description record written, every case's
 //!                                                             missing reference fixture recorded from its CPU reference (--case: anew), then what is half added, each a sentence (exit 3 where any)
 //!   glyd-engine pack MODEL OUT [--threads N] [--layout auto|mma|mma12|i6|i5|i4]   pack a checkpoint (every matrix, the embedding too); i6, i5 and i4: a lossy level's glyd-v7 directory (Qwen3.5, Nemotron 3 Super: at i4 its experts in four-bit codes, every other matrix in six-bit ones; GLM-5.3-Flash)
-//!   glyd-engine calibrate-experts MODEL OUT [--tokens 32768] [--devices 0,1 --split CUTS] [--context 4096] [--level wren] [--synthetic]   hummingbird's corpus pass (src/hb_usage.rs): the model on the engine over the
-//!                                                             calibration corpus, each MoE layer's router choices counted per expert into the usage file OUT (--level: a block level for a
-//!                                                             model whose lossless weights the GPUs do not hold, every expert still on them)
+//!   glyd-engine calibrate-experts MODEL OUT [--tokens 32768] [--devices 0,1 --split CUTS] [--context 4096] [--level wren [--places N]] [--synthetic]   hummingbird's corpus pass (src/hb_usage.rs): the model on the
+//!                                                             engine over the calibration corpus, each MoE layer's router choices counted per expert into the usage file OUT (--level: a block level
+//!                                                             for a model whose lossless weights the GPUs do not hold; --places: on one GPU, N of a layer's experts there, the rest copied in)
 //!   glyd-engine tiercheck MODEL [--places 2] [--tokens 24] [--mode copy] [--layout i6] [--dense N] [--device-plan] [--against copy]   the dynamic route's model with every expert on GPU 0, then in the expert cache (src/tiering.rs; --dense: its last N layers'
 //!                                                             dense matrices in the computer's memory too, src/dense_ram.rs): every position's logits compared, the same bits in copy mode
 //!                                                             (--device-plan: the decode calls planned on the GPU, src/devplan.rs, and the decode step one graph, checked; --pairs: each host pair against
@@ -462,7 +462,8 @@ fn cmd_pack(a: &Args) -> Result<()> {
 }
 
 /// `hbtoy MODEL OUT`: MODEL a tiny Nemotron-H model (`nemotron_ref.py moetoy`'s toy/ directory, bf16), a random export for its experts in OUT/export and the model packed at the Hummingbird level from it into OUT/packed.
-/// `calibrate-experts MODEL OUT [--tokens N] [--devices 0,1] [--split CUTS] [--context N] [--level kestrel|linnet|wren]`: hummingbird's corpus pass (src/hb_usage.rs).
+/// `calibrate-experts MODEL OUT [--tokens N] [--devices 0,1] [--split CUTS] [--context N] [--level kestrel|linnet|wren [--places N]]`: hummingbird's corpus pass
+/// (src/hb_usage.rs).
 fn cmd_calibrate_experts(a: &Args) -> Result<()> {
     let list = |k: &str| -> Result<Vec<usize>> {
         a.flag(k).map_or(Ok(Vec::new()), |v| {
@@ -489,7 +490,7 @@ fn cmd_calibrate_experts(a: &Args) -> Result<()> {
         &cuts,
         a.num("context", 4096usize)?,
         a.has("synthetic"),
-        layout,
+        glyd_engine::hb_usage::At { layout, places: a.flag("places").map(|_| a.num("places", 0usize)).transpose()? },
     )
 }
 
