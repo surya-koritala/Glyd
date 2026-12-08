@@ -1,1 +1,0 @@
-- On a Mac, `brew install glyd` installs the release's Mac tarball, whose `glyd` has had the engine linked since 0.38.0: it runs models on the CPU backend and `glyd doctor` says so (0.38.0's changelog said Homebrew's `glyd` stays the compression program; on Linux it does). The install check now expects that.

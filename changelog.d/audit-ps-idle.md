@@ -1,1 +1,0 @@
-- `glyd ps` and `/v1/glyd/info`'s `memory.pressure` see GPU memory another program takes while the model is idle: the server reads it once a second with no request running too (before, nothing was read until the next request).
