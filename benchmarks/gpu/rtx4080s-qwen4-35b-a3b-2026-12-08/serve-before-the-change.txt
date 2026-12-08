@@ -1,0 +1,52 @@
+== serve-kestrel.log (before the change; --users 1 --context 8192)
+The ladder, from kestrel at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 8192 tokens, with
+  1. experts in the computer's memory: 24.4 GiB there, a cache of them on the GPU (about 16% slower)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+There is no pre-packed download of Qwen4-35B-A3B at the kestrel level.
+Qwen4-35B-A3B at the kestrel level is read from the release's own files, each matrix packed as it loads: nothing is written to the cache, and every start packs them.
+Qwen4-35B-A3B: about 12.2 GiB on the GPU at the kestrel level (about 6.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+104 experts of 256 a layer are on the GPU, chosen as the router asks for them; all of them are in the computer's memory (24.4 GiB).
+Plan: kestrel level, 8192 tokens of context: 12.2 GiB of weights on the GPU, 0.8 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 104 places a layer of 256 on the GPU, 24.4 GiB in the computer's memory (2.2 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 57s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 11.7 GiB of weights loaded (the plan counted 12.2 GiB), 8192 tokens of context.
+glyd: the plan gives the keys, values and states of 1 sequences 800.8 MiB, where their pools hold 127 blocks of 64 tokens of a group whose one sequence takes 128.
+
+== serve-wren.log (before the change; --users 1 --context 8192)
+The ladder, from wren at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 8192 tokens, with
+  1. experts in the computer's memory: 16.9 GiB there, a cache of them on the GPU (about 21% slower)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+There is no pre-packed download of Qwen4-35B-A3B at the wren level.
+Qwen4-35B-A3B at the wren level is read from the release's own files, each matrix packed as it loads: nothing is written to the cache, and every start packs them.
+Qwen4-35B-A3B: about 12.2 GiB on the GPU at the wren level (about 4.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+157 experts of 256 a layer are on the GPU, chosen as the router asks for them; all of them are in the computer's memory (16.9 GiB).
+Plan: wren level, 8192 tokens of context: 12.2 GiB of weights on the GPU, 0.8 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 157 places a layer of 256 on the GPU, 16.9 GiB in the computer's memory (1.8 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 1m18s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 11.6 GiB of weights loaded (the plan counted 12.2 GiB), 8192 tokens of context.
+glyd: the plan gives the keys, values and states of 1 sequences 800.8 MiB, where their pools hold 127 blocks of 64 tokens of a group whose one sequence takes 128.
+
+== serve-kestrel-u1.log (before the change; --users 1, the context the plan gives: 32768)
+The ladder, from kestrel at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 32768 tokens, with
+  1. experts in the computer's memory: 24.4 GiB there, a cache of them on the GPU (about 16% slower)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+There is no pre-packed download of Qwen4-35B-A3B at the kestrel level.
+Qwen4-35B-A3B at the kestrel level is read from the release's own files, each matrix packed as it loads: nothing is written to the cache, and every start packs them.
+Qwen4-35B-A3B: about 11.6 GiB on the GPU at the kestrel level (about 6.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+98 experts of 256 a layer are on the GPU, chosen as the router asks for them; all of them are in the computer's memory (24.4 GiB).
+Plan: kestrel level, 32768 tokens of context: 11.6 GiB of weights on the GPU, 1.3 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 98 places a layer of 256 on the GPU, 24.4 GiB in the computer's memory (2.2 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 55s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 11.1 GiB of weights loaded (the plan counted 11.6 GiB), 32768 tokens of context.
+glyd: the plan gives the keys, values and states of 1 sequences 1355.8 MiB, where their pools hold 511 blocks of 64 tokens of a group whose one sequence takes 512.
+
+== serve-wren-u1.log (before the change; --users 1, the context the plan gives: 32768)
+The ladder, from wren at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 32768 tokens, with
+  1. experts in the computer's memory: 16.9 GiB there, a cache of them on the GPU (about 21% slower)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+There is no pre-packed download of Qwen4-35B-A3B at the wren level.
+Qwen4-35B-A3B at the wren level is read from the release's own files, each matrix packed as it loads: nothing is written to the cache, and every start packs them.
+Qwen4-35B-A3B: about 11.7 GiB on the GPU at the wren level (about 4.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+149 experts of 256 a layer are on the GPU, chosen as the router asks for them; all of them are in the computer's memory (16.9 GiB).
+Plan: wren level, 32768 tokens of context: 11.7 GiB of weights on the GPU, 1.3 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 149 places a layer of 256 on the GPU, 16.9 GiB in the computer's memory (1.8 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 1m21s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 11.1 GiB of weights loaded (the plan counted 11.7 GiB), 32768 tokens of context.
+glyd: the plan gives the keys, values and states of 1 sequences 1355.8 MiB, where their pools hold 511 blocks of 64 tokens of a group whose one sequence takes 512.
+

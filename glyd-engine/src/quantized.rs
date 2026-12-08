@@ -993,6 +993,10 @@ pub fn resolve_args(a: &mut Args) -> Option<i32> {
     let model = a.pos.get(1)?.clone();
     match resolve(&model, &|s| eprintln!("{s}"), plan) {
         Ok(Some(dir)) => {
+            // (fit names the model as it was given, not by the cache's folder)
+            if plan {
+                crate::plan::note_given_name(&model);
+            }
             a.pos[1] = dir;
             None
         }

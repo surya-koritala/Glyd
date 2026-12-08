@@ -1,0 +1,25 @@
+Qwen/Qwen4-35B-A3B: Qwen4MoeForConditionalGeneration (MoE, 56.4B parameters (20.5B of them tables a token reads a few rows of), 4.7B active; up to 1048576 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 15.0 GiB free of 15.6 GiB · 736 GB/s (683 measured here)
+RAM: 45.9 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: kestrel (4.1 bits) · experts in RAM, a 9.9 GiB cache on the GPU (~81% of expert reads), the CPU computes the rest · 32768 tokens of context · ~28 tokens/s (25-31)
+  kestrel level, 32768 tokens of context: 12.2 GiB of weights on the GPU, 0.8 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; experts: 104 places a layer of 256 on the GPU, 24.4 GiB in the computer's memory (2.2 GiB more there for the server's own), 0.0 GiB on the disk
+  speeds: class prior: sm89's 6 records (error of one predicted from the others: -9% to +11%)
+  penguin        0.0 GiB  does not fit: Qwen4-35B-A3B needs about 63.4 GiB of GPU memory at penguin, and the 1 GPU here have 15.0 GiB free
+  kestrel       26.7 GiB    32768 ctx  ~  28 tok/s  experts in RAM, a 9.9 GiB cache on the GPU (~81% of expert reads), the CPU computes the rest  <- chosen
+  linnet        22.7 GiB    32768 ctx  ~  31 tok/s  experts in RAM, a 10.2 GiB cache on the GPU (~85% of expert reads), the CPU computes the rest
+  wren          18.7 GiB    32768 ctx  ~  36 tok/s  experts in RAM, a 10.3 GiB cache on the GPU (~89% of expert reads), the CPU computes the rest
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+The computer's memory (46.0 GiB in all, 45.9 GiB free; 6.0 GiB kept for the system and other programs: --host-margin GIB sets it):
+  kestrel      24.4 GiB of experts and 2.2 GiB the server's own: 19.3 GiB left of 45.9 GiB free, 13.3 GiB over the margin
+  linnet       20.6 GiB of experts and 2.0 GiB the server's own: 23.3 GiB left of 45.9 GiB free, 17.3 GiB over the margin
+  wren         16.9 GiB of experts and 1.8 GiB the server's own: 27.2 GiB left of 45.9 GiB free, 21.2 GiB over the margin
+Load mode auto: the GPU's weights read past the page cache; 24.4 GiB locked in the computer's memory (24.4 GiB of it pinned by the driver), 0 KiB left in the page cache.
+The ladder, from kestrel at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 32768 tokens, with
+  1. experts in the computer's memory: 24.4 GiB there, a cache of them on the GPU (about 16% slower)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+No level was named: Qwen4-35B-A3B runs at the kestrel level, which is lossy (about 6.5 bits a weight, not the release's weights bit for bit): the first of its levels that loads on this machine (penguin: Qwen4-35B-A3B needs about 63.4 GiB of GPU memory at penguin, and the 1 GPU here have 15.0 GiB free). Name a level to hold it: Qwen/Qwen4-35B-A3B:kestrel
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured

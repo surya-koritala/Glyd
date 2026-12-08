@@ -1,0 +1,33 @@
+{
+ "first_token_s": 0.146,
+ "completion_tokens": 80,
+ "decode_tokens_per_s": 77.84,
+ "chunks": 79,
+ "usage": {
+  "prompt_tokens": 30,
+  "completion_tokens": 80,
+  "total_tokens": 110,
+  "completion_tokens_details": {
+   "reasoning_tokens": 0
+  }
+ },
+ "text": "The sea stretches beyond the edge of every map, its surface catching light like scattered coins. Salt wind carries the hum of distant engines and the creak of weathered hulls. Beneath the waves, coral cities pulse with color and quiet industry, indifferent to the world above. At dusk, the water turns the shade of old iron, and the horizon dissolves into a rumor of gold.",
+ "request": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write four sentences about the sea."
+   }
+  ],
+  "max_tokens": 160,
+  "temperature": 0,
+  "seed": 1,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  },
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  }
+ }
+}
