@@ -444,6 +444,13 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         ui.borrow_mut().line(&as_stored(&name));
         return Ok((dir, None, layout));
     }
+    // (a lossy level of a row the packer saves no level of and whose loader packs each matrix at the level as it loads (Qwen4's, whose n-gram table is
+    // read by rows from the release's files): the release's own files, read as stored; nothing is written to the cache)
+    let row = crate::support::row(crate::support::family_in(&*model_config(model)?, &name)?);
+    if row.saves.is_none() && row.lossy.is_some() && layout != Layout::Hummingbird {
+        ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
+        return Ok((dir, None, layout));
+    }
     if layout == Layout::Hummingbird {
         return Err(Refusal::unsupported(
             format!("{name} at the hummingbird level comes as a finished download or directory only: its experts' codes are made apart"),
@@ -666,7 +673,7 @@ fn about(
     lossless: bool,
     weights: &str,
     held: Option<&crate::dev::Held>,
-    gpu: &Gpu,
+    gpu: Option<&Gpu>,
 ) -> Vec<(&'static str, Value)> {
     use crate::tools::obj;
     let (s, opt) = (|t: &str| Value::from(t), |t: Option<String>| t.map_or(Value::Null, Value::String));
@@ -726,21 +733,31 @@ fn about(
             "precision",
             obj(vec![
                 ("weights", s(weights)),
-                ("activations", s("bf16")),
-                ("sums", s("fp32")),
+                // (the CPU backend's: the reference's arithmetic, f32 values and f64 sums)
+                ("activations", s(if gpu.is_some() { "bf16" } else { "f32" })),
+                ("sums", s(if gpu.is_some() { "fp32" } else { "fp64" })),
                 ("kv", held.map_or(Value::Null, |h| s(h.kv_type))),
                 ("state", held.map_or(Value::Null, |h| s(h.state_type))),
             ]),
         ),
         (
             "device",
-            obj(vec![
-                ("ordinal", Value::from(gpu.ordinal.max(0) as u64)),
-                ("name", s(&gpu.name)),
-                ("compute_capability", s(&format!("{}.{}", gpu.cc.0, gpu.cc.1))),
-                ("cuda", s(&format!("{}.{}", gpu.driver / 1000, gpu.driver % 1000 / 10))),
-                ("driver", opt(driver_version())),
-            ]),
+            match gpu {
+                Some(gpu) => obj(vec![
+                    ("ordinal", Value::from(gpu.ordinal.max(0) as u64)),
+                    ("name", s(&gpu.name)),
+                    ("compute_capability", s(&format!("{}.{}", gpu.cc.0, gpu.cc.1))),
+                    ("cuda", s(&format!("{}.{}", gpu.driver / 1000, gpu.driver % 1000 / 10))),
+                    ("driver", opt(driver_version())),
+                ]),
+                // (the CPU backend, src/runtime/cpu.rs: the computer's cores)
+                None => obj(vec![
+                    ("kind", s("cpu")),
+                    ("name", s("the CPU backend")),
+                    ("arch", s(std::env::consts::ARCH)),
+                    ("threads", Value::from(std::thread::available_parallelism().map_or(1, |n| n.get()) as u64)),
+                ]),
+            },
         ),
     ]
 }
@@ -808,6 +825,10 @@ pub(crate) fn degrade_decision(yes: bool, config: Option<&str>, can_ask: bool) -
 /// Returns the arguments and level the load goes on with: the lower level a step took, else those it was given.
 pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &Asked, interactive: bool, ui: &RefCell<Ui>) -> Done<(Args, Option<Layout>)> {
     let same = || Ok((a.clone(), layout));
+    // (the CPU backend, asked for: its one level is no GPU's ladder; `load_cpu` plans it in the computer's memory)
+    if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) {
+        return same();
+    }
     // (a glyd-v7 directory or a pre-packed repo is at its own level; a model whose config is not to be had is the paths' own to say)
     if v7_layout(model)?.is_some() || levels::repo_level(model).is_some() {
         return same();
@@ -1863,6 +1884,14 @@ fn as_stored(name: &str) -> String {
     format!("{name} at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.")
 }
 
+/// What `run` says of a lossy level read from the release as stored (`level_dir`: a row the packer saves no level of).
+fn packed_as_it_loads(name: &str, layout: Layout) -> String {
+    format!(
+        "{name} at the {} level is read from the release's own files, each matrix packed as it loads: nothing is written to the cache, and every start packs them.",
+        level_name(layout)
+    )
+}
+
 /// The status while a level's engine loads NAME: from a glyd-v7 directory (`packed`), else from a release read as stored (`level_dir` gives no other).
 fn loading_status(name: &str, packed: bool) -> String {
     format!("Reading {name}{} and loading it onto the GPU...", if packed { "" } else { " as stored" })
@@ -1945,6 +1974,10 @@ fn load_lossy(
             .filter(|&n| n > 0)
             .ok_or_else(|| Refusal::new(format!("--image-pixels {p}: a number of pixels"), "As --image-pixels 1048576"))?;
         let _ = crate::dynamic::images::MAX_PIXELS.set(n);
+    }
+    // (no GPU here, or --device cpu: the CPU backend)
+    if on_cpu(a)? {
+        return load_cpu(a, layout, served, ui);
     }
     match dynamic_family(&model) {
         Some(family) if lossy_route(family, layout) => {}
@@ -2054,7 +2087,7 @@ fn load_lossy(
     let info = (!served.is_empty()).then(|| {
         let (held, lossless) = (e.held(), matches!(layout, Layout::Tiered | Layout::Int4H) && !c.recognised());
         let weights = format!("{} level: about {bits:.1} bits per weight, {exact}", level_name(layout));
-        let mut about = about(served, &dir, requested(served, a.has("lossy")), level_name(layout), lossless, &weights, held.as_ref(), &gpu);
+        let mut about = about(served, &dir, requested(served, a.has("lossy")), level_name(layout), lossless, &weights, held.as_ref(), Some(&gpu));
         let first = used.first().map_or(gpu.ordinal, |g| g.ordinal);
         about.push(("costs", crate::costs::served(&dir, &c, served, requested(served, a.has("lossy")), e.capacity(), plan.chunk, held, first)));
         server::Info { about, gpu: Some(first), held, concurrency: 1, window: e.capacity(), refused: &[], started }
@@ -2122,6 +2155,119 @@ fn lora_on(e: &mut dyn Gen, dir: &Path, c: &ModelConfig, set: Vec<crate::lora::A
     let _ = crate::runtime::context::Context::current().adapters.set(crate::lora::Set { list, default });
     Ok(())
 }
+
+/// Whether a run loads on the CPU backend (src/runtime/cpu.rs): `--device cpu`; or no `--device` and no GPU here (no NVIDIA driver, or one that shows no
+/// GPU). `--device gpu` is a GPU's run, refused as one where there is none.
+pub(crate) fn on_cpu(a: &Args) -> Done<bool> {
+    Ok(match crate::plan::device_asked(a)? {
+        Some(d) => d == crate::plan::RunsOn::Cpu,
+        None => no_gpu_here(),
+    })
+}
+
+/// No GPU here: no driver to ask (`Kind::NoDriver`), or one that shows none. A driver that answers with an error is a GPU's problem, said by the GPU's
+/// path. The contexts the look made are let go (the load makes its own).
+pub(crate) fn no_gpu_here() -> bool {
+    match Dev::probe_all() {
+        Ok(gpus) => {
+            gpus.iter().for_each(|g| Dev::release(g.ordinal));
+            gpus.is_empty()
+        }
+        Err(e) => e.kind == crate::ffi::Kind::NoDriver,
+    }
+}
+
+/// MODEL on the CPU backend (src/runtime/cpu.rs), where no GPU was found or `--device cpu` asks for it: the release's own files read as stored, at the
+/// lossless level alone (a lossy level's packs are made for the GPU's kernels: refused, naming the run that loads it). Planned in the computer's memory
+/// before anything is downloaded (`plan::cpu_fit`: its weights, a sequence's keys and values in f32, the server's own and the margin kept for the system),
+/// and refused where it does not fit; a model whose description the reference does not run is refused in its loader's words. The engine, its tokenizer,
+/// chat template and sampling defaults, its vocabulary, the line that says it is ready, and what /v1/glyd/info says of it served as `served`.
+#[allow(clippy::type_complexity)]
+fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(Box<dyn Gen>, Tok, Option<Chat>, Params, usize, String, Option<server::Info>)> {
+    let (t0, started) = (Instant::now(), crate::monitor::clock());
+    let model = a.need(1, "MODEL")?.to_string();
+    let name = short_name(&model);
+    let base = levels::split_tag(&model).0.to_string();
+    if layout != Layout::Tiered {
+        return Err(Refusal::unsupported(
+            format!(
+                "{name} at the {} level on the CPU: the CPU backend runs the penguin level alone (the release's weights as stored); a lossy level's packs are made for the GPU",
+                level_name(layout)
+            ),
+            format!("Run it as released on the CPU: glyd run {base} --device cpu; :{} runs on an NVIDIA GPU", level_name(layout)),
+        ));
+    }
+    if v7_layout(&model)?.is_some() {
+        return Err(Refusal::unsupported(
+            format!("{name} is a directory of packs made for the GPU's kernels: the CPU backend reads a release's own files"),
+            "Give the model's Hub name, or its own directory (config.json and its safetensors), with --device cpu",
+        ));
+    }
+    let c = model_config(&model)?;
+    // (the reference runs a description: a model of no described family is refused before anything is downloaded)
+    crate::runtime::describe::describe_config(&c)
+        .map_err(|e| Refusal::unsupported(format!("{name}: the CPU backend runs a described model: {}", e.msg), ANOTHER_ON_CPU))?;
+    let fam = crate::support::row(crate::support::family_in(&c, &name)?);
+    let sh = crate::plan::shape_of(&model, &c).map_err(|e| Refusal::unsupported(format!("{name}: {e}"), ""))?;
+    let asked = match a.flag("context").or(a.flag("ctx")) {
+        Some(v) => Some(v.trim().parse::<usize>().map_err(|_| Refusal::new(format!("--context {v}: not a number of tokens"), "--context 4096"))?),
+        None => None,
+    };
+    crate::support::context_check(&name, fam, sh.max_ctx, asked)?;
+    let most = sh.max_ctx.min(fam.max_ctx.unwrap_or(usize::MAX));
+    let free = crate::offload::host_memory().unwrap_or(8 << 30);
+    let fit = crate::plan::cpu_fit(&sh, free, asked, most).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
+    let why = if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) { "--device cpu" } else { "no GPU was found" };
+    ui.borrow_mut().line(&format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS));
+    ui.borrow_mut().line(&format!("Plan: penguin (lossless) on the CPU: {}.", fit.text()));
+    // (the release's own directory: here, in the cache, else downloaded, the disks checked first)
+    let dir = if Path::new(&model).join("config.json").exists() {
+        PathBuf::from(&model)
+    } else {
+        match Source::find(&model) {
+            Ok(s) => s.dir,
+            Err(_) => {
+                let (hub, remote, wanted) = store::hub_plan_as(&model, ui, true)?;
+                first_run_checks(&name, 0, Layout::Tiered, None, hub.missing(&remote, &wanted))?;
+                store::download(&hub, &remote, &wanted, &model, ui)?;
+                Source::find(&model).map_err(cannot)?.dir
+            }
+        }
+    };
+    // (an embedding model's vectors are the GPU's path alone: src/embed.rs)
+    if crate::embed::Spec::read(&dir).map_err(cannot)?.is_some() {
+        return Err(Refusal::unsupported(
+            format!("{name} is an embedding model: the CPU backend writes text and gives no vectors yet"),
+            "Serve it on an NVIDIA GPU and ask for its vectors: glyd serve MODEL, then POST /v1/embeddings",
+        ));
+    }
+    let cd = dir_config(&dir, &name)?;
+    ui.borrow_mut().status(&loading_status(&name, false));
+    let e = crate::runtime::cpu::CpuModel::load(&dir, &cd, fit.context)
+        .map_err(|e| Refusal::unsupported(format!("{name} on the CPU backend: {}", e.msg), ANOTHER_ON_CPU))?;
+    let (bytes, vocab) = (e.weights_bytes(), e.vocab());
+    let tok = Tok::load_with(&dir, &cd).map_err(cannot)?;
+    let chat = Chat::serving(&dir, None, template_file(a)).map_err(cannot)?;
+    let mut defaults = sampler::generation_defaults(&dir);
+    sampling_defaults(a, &mut defaults)?;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let line = format!(
+        "Ready in {}: {name} on the CPU ({threads} threads), {} of weights in the computer's memory, {} tokens of context, one user at a time.",
+        fmt_time(t0.elapsed().as_secs_f64()),
+        gib(bytes as u64),
+        fit.context
+    );
+    let info = (!served.is_empty()).then(|| {
+        let held = e.held();
+        let weights = "penguin level: the release's weights as stored (lossless), on the CPU backend";
+        let about = about(served, &dir, requested(served, a.has("lossy")), "penguin", true, weights, held.as_ref(), None);
+        server::Info { about, gpu: None, held, concurrency: 1, window: fit.context, refused: &[], started }
+    });
+    Ok((Box::new(e), tok, chat, defaults, vocab, line, info))
+}
+
+/// What a refusal of a model on the CPU backend says to do instead.
+const ANOTHER_ON_CPU: &str = "Run another model on the CPU, or this one on an NVIDIA GPU";
 
 /// An embedding model's pooling, as its release's files say it (src/embed.rs): kept in the model's context, where `serve` answers `/v1/embeddings` and
 /// Ollama's `/api/embed` with it and refuses a request for text; refused where nothing is served (`run`, which writes text). The release's own files are
@@ -2688,7 +2834,7 @@ fn load_dynamic(
         } else {
             ("penguin", true, "penguin level: the release's weights exactly")
         };
-        let about = about(served, &dir, requested(served, a.has("lossy")), level, exact, words, held.as_ref(), gpu);
+        let about = about(served, &dir, requested(served, a.has("lossy")), level, exact, words, held.as_ref(), Some(gpu));
         server::Info { about, gpu: Some(devices[0]), held, concurrency: 1, window: e.capacity(), refused: &[], started }
     });
     let vocab = c.num("vocab_size").unwrap_or(0);
@@ -4157,7 +4303,7 @@ mod tests {
                 r.code == CANNOT
                     && r.what
                         == format!(
-                            "dense-36l: the {level} level on this path takes the Qwen3.5, Nemotron-H, Gemma 4, described layers rows, not the plain dense one"
+                            "dense-36l: the {level} level on this path takes the Qwen3.5, Nemotron-H, Gemma 4, Qwen4, described layers rows, not the plain dense one"
                         )
                     && r.fix == "Run it lossless: glyd run org/dense-36l",
                 "{r}"
@@ -4992,7 +5138,7 @@ mod tests {
             false,
             "linnet level: about 5.5 bits per weight, not lossless",
             Some(&held),
-            &gpu("NVIDIA GeForce RTX 4080 SUPER", (8, 9), 15),
+            Some(&gpu("NVIDIA GeForce RTX 4080 SUPER", (8, 9), 15)),
         ));
         let get = |path: &[&str]| path.iter().fold(&v, |v, k| v.get(k).unwrap_or_else(|| panic!("no {k}"))).clone();
         assert_eq!(
@@ -5015,7 +5161,7 @@ mod tests {
             (Value::from("bf16"), Value::from("fp32"), Value::from("8.9"), Value::from("13.0"))
         );
         // a directory out of the Hub's cache has no repo or revision
-        let plain = crate::tools::obj(about("m", &root, None, "linnet", false, "w", None, &gpu("g", (8, 9), 15)));
+        let plain = crate::tools::obj(about("m", &root, None, "linnet", false, "w", None, Some(&gpu("g", (8, 9), 15))));
         assert_eq!(
             (plain.get("model").and_then(|m| m.get("repo")), plain.get("level").and_then(|l| l.get("requested"))),
             (Some(&Value::Null), Some(&Value::Null))
@@ -5046,12 +5192,12 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let said = |twelve: bool| {
             let held = crate::dev::Held { kv_type: crate::plan::kv_format_of(twelve), state_type: "fp32", ..Default::default() };
-            let v = crate::tools::obj(about("m", &root, None, "penguin", true, "w", Some(&held), &gpu("g", (8, 9), 15)));
+            let v = crate::tools::obj(about("m", &root, None, "penguin", true, "w", Some(&held), Some(&gpu("g", (8, 9), 15))));
             v.get("precision").and_then(|p| p.get("kv")).cloned()
         };
         assert_eq!((said(false), said(true)), (Some(Value::from("bf16")), Some(Value::from("12-bit"))));
         // (no engine's account of itself: null, as before)
-        let none = crate::tools::obj(about("m", &root, None, "penguin", true, "w", None, &gpu("g", (8, 9), 15)));
+        let none = crate::tools::obj(about("m", &root, None, "penguin", true, "w", None, Some(&gpu("g", (8, 9), 15))));
         assert_eq!(none.get("precision").and_then(|p| p.get("kv")), Some(&Value::Null));
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -5063,7 +5209,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("glyd-engine-cli-ggufq-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let said = || {
-            let v = crate::tools::obj(about("m", &root, None, "penguin", true, "penguin level: lossless", None, &gpu("g", (8, 9), 15)));
+            let v = crate::tools::obj(about("m", &root, None, "penguin", true, "penguin level: lossless", None, Some(&gpu("g", (8, 9), 15))));
             let at = |a: &str, b: &str| v.get(a).and_then(|x| x.get(b)).cloned().unwrap();
             (at("model", "gguf_quantized"), at("level", "lossless"), at("precision", "weights"))
         };
@@ -5080,7 +5226,7 @@ mod tests {
         std::fs::remove_file(root.join("gguf-source.json")).unwrap();
         std::fs::write(root.join("quantized-source.json"), r#"{"model": "m", "method": "AWQ INT4", "quantized": "AWQ INT4 (7 matrices)", "files": "x"}"#)
             .unwrap();
-        let v = crate::tools::obj(about("m", &root, None, "penguin", true, "penguin level: lossless", None, &gpu("g", (8, 9), 15)));
+        let v = crate::tools::obj(about("m", &root, None, "penguin", true, "penguin level: lossless", None, Some(&gpu("g", (8, 9), 15))));
         let at = |a: &str, b: &str| v.get(a).and_then(|x| x.get(b)).cloned().unwrap();
         assert_eq!(
             (at("model", "gguf_quantized"), at("model", "checkpoint_quantized"), at("level", "lossless")),

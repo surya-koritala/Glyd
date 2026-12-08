@@ -429,13 +429,22 @@ pub trait Gen {
     }
 }
 
+/// A chat prompt's ids: of its segments where the tokenizer makes them so (Qwen4's: `qwen4_chat::ids`), else of its text whole.
+fn ids_of(tok: &Tok, text: &str, messages: &[Message], o: &crate::chat::Options) -> Result<Vec<u32>> {
+    match crate::qwen4_chat::ids(tok, text, &crate::chat::messages_json(messages), o) {
+        Some(ids) => Ok(ids),
+        None => tok.encode_with(text, false),
+    }
+}
+
 /// The ids a chat reply starts from, and whether the prompt ends inside the thinking (a template that opens `<think>` itself): the template's text read as ids, or, where the model has no template, `role: text` lines.
 pub fn chat_prompt(chat: Option<&Chat>, tok: &Tok, messages: &[Message], r: &Request) -> Result<(Vec<u32>, bool)> {
     match chat {
         Some(c) => {
-            let text = c.render_with(messages, &r.template_options())?;
+            let o = r.template_options();
+            let text = c.render_with(messages, &o)?;
             let in_thinking = text.trim_end().ends_with(OPEN);
-            Ok((tok.encode_with(&text, false)?, in_thinking))
+            Ok((ids_of(tok, &text, messages, &o)?, in_thinking))
         }
         None => {
             let mut t = messages.iter().map(|m| format!("{}: {}", m.role, m.content)).collect::<Vec<_>>().join("\n");
@@ -470,7 +479,10 @@ impl Talk<'_> {
     /// The messages as the token ids a reply starts from (the template's, with its generation prompt).
     pub fn prompt_ids(&self, messages: &[Message], r: &Request) -> Result<Vec<u32>> {
         match self.chat {
-            Some(c) => self.tok.encode_with(&c.render_with(messages, &r.template_options())?, false),
+            Some(c) => {
+                let o = r.template_options();
+                ids_of(self.tok, &c.render_with(messages, &o)?, messages, &o)
+            }
             None => {
                 let mut t = messages.iter().map(|m| format!("{}: {}", m.role, m.content)).collect::<Vec<_>>().join("\n");
                 t.push_str("\nassistant:");

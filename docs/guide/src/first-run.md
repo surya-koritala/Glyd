@@ -8,6 +8,16 @@ glyd fit gemma4:12b               # the plan for this GPU, before anything is do
 glyd run gemma4:12b               # download, pack, then a chat in the terminal and at http://localhost:8000
 ```
 
+On a Mac or a machine with no GPU the same commands run on the CPU backend ([Install](install.md#no-gpu-the-cpu-backend)): correct and
+slow, the release's weights as stored. Take a small model there, of 1B or 2B parameters:
+
+```bash
+glyd fit LiquidAI/LFM3-1.7B-GGUF:Q4_K_M          # the CPU backend's plan: weights, keys and values, the margin for the system
+glyd run LiquidAI/LFM3-1.7B-GGUF:Q4_K_M --prompt "What is the capital of France?" --max-tokens 64
+```
+
+On an Apple M1 Max that model (its Q4_K_M file, decoded and held as bf16: 3.2 GiB) loads in 3 seconds and writes about 8 tokens a second.
+
 ## Names
 
 A model is a Hub id (`google/gemma-4-12B-it`), a directory, a GGUF file, or a short name: `NAME[:SIZE][:LEVEL]`, for example
