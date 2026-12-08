@@ -34,7 +34,6 @@ run them.
 | `ci_serve_small.sh` | Small random models through the run path at penguin: `serve` started twice, a short completion each time; the second start must pack nothing. | NVIDIA GPU, the engine built | `gpu-tests.yml` |
 | `ci_serve_images.sh` | Images on small random models of the two vision families: every stage of the tower against its CPU reference, then `serve` and the image client checks. | NVIDIA GPU, the engine built, python3 | `gpu-tests.yml` |
 | `consumer_bench.sh` | The consumer benchmarks of a release on this computer's GPU: each row of `benchmarks/consumer/matrix.tsv`, on Glyd and on the other engines installed, by `glyd-engine bench`. | NVIDIA GPU, the models, network | `consumer-bench.yml` |
-| `planner_heldout_check.sh` | Compares the planner's predictions with runs they were not fitted on. A measurement: it ends 0 whatever the errors are. | NVIDIA GPU (the constants are an RTX 4080 SUPER's), nvcc, cargo, python3, the models in the Hugging Face cache | |
 
 ## The codec's corpora
 
@@ -56,7 +55,6 @@ run them.
 | `verify_roundtrip.sh` | Every file given, at every level, on one core and on all, must decompress to the original bytes, and corrupted copies must be refused. | cargo; `corpus/bench/` where no file is given | `ci.yml` |
 | `bench_versions.sh` | Glyd's base mode against `zstd --patch-from` on pairs of versions: sizes and times, every rebuild byte-exact. | `corpus/versions/`, zstd | |
 | `bench_chain.sh` | The same over a chain of Linux releases: each against the one before, and against the first. | `corpus/versions/` (both download scripts), zstd | |
-| `bench_weights.sh` | Model weights in safetensors: each file with zstd and Glyd, and each checkpoint against the one before it. Prints rows. | A directory of the checkpoints its header names, zstd, GNU `stat` and `date` (Linux) | |
 | `calc_rows.sh` | Measures the rows of the savings calculator (`docs/savings.html`): bytes stored and CPU seconds to decompress, per codec. | `corpus/bench/`, `corpus/ext2/`, `corpus/versions/`, zstd, lz4, GNU `time` (Linux) | |
 | `calc_page.py` | Fills `docs/savings.html`'s rows from `calc_rows.sh`'s output. | python3 | |
 | `landscape.py` | Every codec on this machine against Glyd, on every kind of data. | python3, the codecs' command lines, the corpora | |
@@ -77,10 +75,3 @@ command. Each script's header says what it costs: read it first.
 | `s3_workflow.sh` | One object-storage workflow per codec: compress, upload, download, decompress, verify, with times and the monthly cost. | An S3 bucket, a dataset directory | |
 | `gate_aws.sh` | The store's gate: one instance with NVMe downloads the terabyte corpus and runs `gate_run.sh` against a bucket. | An S3 bucket | |
 | `gate_run.sh` | The store's gate itself, on the machine that holds the corpus: zstd and the store, put, get and restore, every read compared. Writes `gate.txt`. | `glyd-store` built, an S3 bucket, the corpus of `gate_corpus.sh` | |
-| `gpu_aws.sh` | **Does not run.** It measured large models with compressed weights on four L40S by `gpu/e2e.py`, which went with the Python path at v0.36.0. The record is `benchmarks/gpu/`. | | |
-
-## Retired
-
-| File | What it was | Why it stays |
-| :--- | :--- | :--- |
-| `gpu_lambda.sh` | **Does not run, and must not be run.** It launched one Lambda Cloud GPU instance and ran `gpu/e2e.py` and `gpu/gemm.py` on it. The Lambda account is closed and those two files went with the Python path at v0.36.0. | It is the command behind the results under `benchmarks/gpu/lambda-*`. |

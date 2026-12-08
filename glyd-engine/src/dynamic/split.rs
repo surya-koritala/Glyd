@@ -1167,6 +1167,7 @@ pub fn served_many(e: &mut Run, prompts: &[Vec<u32>], tokens: usize, users: usiz
                 salt: 0,
                 pin: 0,
                 priority: 0,
+                key: 0,
                 images: Vec::new(),
             });
             rx
