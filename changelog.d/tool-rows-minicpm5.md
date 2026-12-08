@@ -1,3 +1,0 @@
-- MiniCPM5 serves tool calls: a request with tools was refused; its calls (`<function name="NAME"><param name="KEY">VALUE</param></function>`, a text with a new line, a `<` or a `&` between `<![CDATA[` and `]]>`) are read whole and streamed, and a required or named call is held to the tool's schema, by a row derived from its own chat template with no row written for it.
-- A tool call's list or object argument written as a Python literal (`['Bern', 'Basel']`, `{'pace': 'slow'}`), as a template that prints values as Jinja does writes it, is read as JSON where the tool's schema says it is not text.
-- `docs/tool-call-rows.md` lists every family's row (its calls' and thinking's marks, and whether its template derives it), made from the rows by a test.

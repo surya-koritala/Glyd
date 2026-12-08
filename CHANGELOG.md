@@ -8,6 +8,11 @@ every earlier format.
 
 ## v0.38.2 — 2026-12-08
 
+- MiniCPM5 serves tool calls: a request with tools was refused; its calls (`<function name="NAME"><param name="KEY">VALUE</param></function>`, a text with a new line, a `<` or a `&` between `<![CDATA[` and `]]>`) are read whole and streamed, and a required or named call is held to the tool's schema, by a row derived from its own chat template with no row written for it.
+- A tool call's list or object argument written as a Python literal (`['Bern', 'Basel']`, `{'pace': 'slow'}`), as a template that prints values as Jinja does writes it, is read as JSON where the tool's schema says it is not text.
+- `docs/tool-call-rows.md` lists every family's row (its calls' and thinking's marks, and whether its template derives it), made from the rows by a test.
+- GGUF files of Aion and Dory run: their metadata becomes the release's config and their tensors the release's (Aion 1.0 Instruct's BF16 file and Dory 1.0's own Q5_K_M file read whole). A Dory GGUF runs its recurrent loops as many times as the file says, as llama.cpp does. GGUF files with the `tekken` or `pixtral` pre-tokenizer are read.
+- A GGUF of Inkling 2, Hy4, Ergo, A.X-K2, ERNIE 5.5 or AliceAI is refused naming its family and saying its GGUF form is not read yet, where it was refused as an architecture of no family; a Qwen4 GGUF's refusal names Qwen4.
 - A flag that only other commands take is refused again, with exit 1 and the commands that take it: `glyd run MODEL --json` and `glyd ls --machine h100` say so and start nothing. Since the check for flags that nothing reads came in, they ran as if the flag were not there.
 - The examples in the README, the guide, the service and config pages and `glyd help run` use Granite 4.2 3B (`granite4.2:3b`), the model the install script's next step names, in place of Gemma 4 12B; the `fit`, `doctor` and `config show` output they print is the program's own for it.
 - MiniCPM5's answer is `content`: its `</think>` closes the thinking. A special token that is only a part of a longer mark (its `/think`, inside `</think>`) is no longer read as a mark of its own; before, the whole reply, the answer with it, was `reasoning_content` and `content` was empty.
