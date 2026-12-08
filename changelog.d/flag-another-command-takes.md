@@ -1,0 +1,1 @@
+- A flag that only other commands take is refused again, with exit 1 and the commands that take it: `glyd run MODEL --json` and `glyd ls --machine h100` say so and start nothing. Since the check for flags that nothing reads came in, they ran as if the flag were not there.

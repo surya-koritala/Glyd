@@ -81,7 +81,7 @@ fn the_help_the_man_page_and_the_flag_refusals_are_made_from_the_command_table()
     let o = run(&g, &["man"], &d, &[]);
     assert_eq!(text(&o.stdout), fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/glyd.1")).unwrap());
     // a flag a command does not take is refused, naming the commands that take it
-    let o = run(&g, &["run", "gemma4", "--json"], &d, &[]);
+    let o = run(&g, &["run", "granite4.2:3b", "--json"], &d, &[]);
     assert_eq!(o.status.code(), Some(1));
     assert!(
         text(&o.stderr).contains("--json is not a flag of this command") && text(&o.stderr).contains("ls, ps, service, config, fit, doctor"),
@@ -93,7 +93,7 @@ fn the_help_the_man_page_and_the_flag_refusals_are_made_from_the_command_table()
     assert!(text(&o.stderr).contains("fit, doctor, bench"), "{}", text(&o.stderr));
     // a flag that nothing reads is refused by every command before anything starts, with the nearest flag: exit 1, as the guide's table of exit codes says
     for c in ["run", "serve", "service", "fit", "prepare", "pull", "ls", "doctor"] {
-        let o = run(&g, &[c, "gemma4", "--exact-reply"], &d, &[]);
+        let o = run(&g, &[c, "granite4.2:3b", "--exact-reply"], &d, &[]);
         assert_eq!(o.status.code(), Some(1), "{c}");
         let said = format!("glyd: {c}: --exact-reply is not a flag of glyd's, and nothing was started. Did you mean --exact-replies? glyd help {c} lists this command's flags\n");
         assert_eq!((text(&o.stderr), text(&o.stdout)), (said, String::new()), "{c}");
@@ -110,7 +110,10 @@ fn the_names_are_listed_and_an_update_that_cannot_be_fetched_says_why() {
     let o = run(&g, &["names"], &d, &[]);
     let out = text(&o.stdout);
     assert!(out.contains("granite4.2:3b *") && out.contains("google/gemma-4-12B-it") && out.contains("(older)") && out.contains("deepseek:v4-flash"), "{out}");
-    assert!(out.find("granite4.2:3b").unwrap() < out.find("gemma4:12b").unwrap(), "the recent names first: {out}");
+    // the recent names first, the older ones after, on whatever day this runs (the window moves with the date): none that is not marked older follows one that is
+    let rows: Vec<&str> = out.lines().filter(|l| l.contains('/')).collect();
+    let first_older = rows.iter().position(|l| l.contains("(older)")).unwrap();
+    assert!(rows[first_older..].iter().all(|l| l.contains("(older)")), "the recent names first: {out}");
     let o = run(&g, &["names", "--json"], &d, &[]);
     assert!(text(&o.stdout).starts_with("{\"families\":[") || text(&o.stdout).contains("\"updated\":\"2026-"), "{}", text(&o.stdout));
     // offline (HF_HUB_OFFLINE): nothing is fetched, and a name that is none does not try

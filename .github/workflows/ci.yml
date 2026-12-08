@@ -727,6 +727,12 @@ jobs:
       - name: The Rust glyd's routing of the model commands to the engine
         if: matrix.part == 'tests-b'
         run: cargo test --profile ci -p glyd --test cli_engine_program
+      # (the glyd the release ships, the engine linked into it: help, the manual page, the refusals of flags and the names, as the program says them. The file needs `--features engine`,
+      # which no other job builds, so it is a second build of glyd-engine: 1.7 minutes on 32 vCPUs. Put in tests-b, which had the room: on the PC's runners tests-a took 6.8 minutes and
+      # tests-b 4.2, measured 2026-12-08.)
+      - name: The glyd with the engine linked in (its help, manual page, flag refusals and names)
+        if: matrix.part == 'tests-b'
+        run: cargo test --profile ci -p glyd --features engine --test cli_linked_engine
 
   # The engine's one test of minutes, alone: plan::tests::the_plans_are_the_recorded_ones (every recorded release planned on the machines that bound it, against
   # glyd-engine/tests/fixtures/plans_p2a.json). The slow tier's, and a pull request's where it changes the planner, its sizing or the fixtures the test reads
