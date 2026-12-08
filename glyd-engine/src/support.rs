@@ -112,9 +112,9 @@ pub enum Family {
     /// Command A+ (Cohere2 MoE, `cohere2_moe`) is one: each layer a parallel block (attention and the feed-forward on one normed input, both added in one
     /// step), its rotary's pairs interleaved, on the sliding layers and the dense prefix, none on the other full ones; the experts weighed by the softmax
     /// of the chosen logits or by their sigmoids, a shared expert averaged with them or added.
-    /// North (`cohere_compass`) is one, by its wrapper's model type, its text model alone: Cohere2's parallel blocks on LayerNorms with no bias, the rotary
-    /// a layer type's own (M-RoPE, the plain rotary at a text token's one position) or none; its vision tower and the deepstack features it adds to the
-    /// text are left by name, and a prompt with an image is refused (no tower is described).
+    /// North (`cohere_compass`) is one, by its wrapper's model type: Cohere2's parallel blocks on LayerNorms with no bias, the rotary a layer type's own
+    /// (M-RoPE, an image's tokens at three positions of the image's rows and columns) or none; its vision tower is the Qwen-VL tower kind with deepstack
+    /// mergers, whose rows are added to the text's residual at the image's tokens after its first layers.
     /// SigLIP-2 vision encoder and its diffusion generator are left by name. Kolibri-1 is one: Qwen3-style attention windowed with the rotary or over the
     /// whole context with none, each part between two norms, and experts chosen by their logits plus a choice bias and weighed by their sigmoid scores,
     /// beside a shared expert added in full; as released its products and experts are FP8 with fp32 scales a block, dequantised to bf16 as they are read.

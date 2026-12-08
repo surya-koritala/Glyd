@@ -8,7 +8,9 @@
 //! (`vision::rope_rows`, which it wrote into per-sequence tables), bit for bit. A tower of stages (`kinds::TowerDesc`, src/tower.rs) whose rows take their
 //! places in the sequence (`kinds::ImagePositions::Sequence`, LFM3-VL's) is staged the same way and turns no row otherwise than the text's own; one whose
 //! rows take canvas positions (`kinds::ImagePositions::Canvas`, MiniCPM-V 4.7's) turns its rows by them (`vision::canvas_positions`), each image's rows
-//! written over the runs of its crops' tokens in order, the marks between them the text's.
+//! written over the runs of its crops' tokens in order, the marks between them the text's. A Qwen-VL tower with deepstack mergers (`VisionDesc::deep`,
+//! North's) gives its rows in sets, as Granite Vision's window projectors do (`Deep`): the image's tokens' embeddings zero, the merger's set added before
+//! the first layer and each merger's before the layer its set says (`Op::Deep`).
 
 use super::{Dyn, ModelDesc, Op, Part, Slot};
 use crate::dev::{copy_h2d_async, Buf};
@@ -17,8 +19,8 @@ use crate::vision::{Image, Prep, Tower};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// The most rotary angles the kernels' map takes (two bits an angle in a u64).
-const MOST_ANGLES: usize = 32;
+/// The most rotary angles the kernels' map takes (its sections' limits, 16 bits each: kernels/attn.cu `mrope_ax`).
+const MOST_ANGLES: usize = 0xffff / 3;
 
 /// The images of a model with a vision tower: the tower (on the stage that stages the rows: a model's first, where it is split across GPUs; the stages after it
 /// turn their rows by the same positions), how images are read, the M-RoPE map, each sequence's positions and images, and the pass's rows' positions.
@@ -114,7 +116,20 @@ fn mrope_axes(k: &crate::runtime::describe::Described, d: &ModelDesc, label: &st
     if ropes.iter().any(|r| *r != rope) || rope.mrope.is_none() || pairs > MOST_ANGLES || d.ropes.iter().any(|r| r.pairs != pairs) {
         return err(format!("{label}: a vision tower with rotaries of {ropes:?}: the executor's images take one M-RoPE of at most {MOST_ANGLES} angles"));
     }
-    Ok((0..pairs).map(|i| (rope.mrope_axis(i) as u64) << (2 * i)).sum())
+    // (the sections' limits, which give each angle's position as `kinds::Rope::mrope_axis` does: interleaved)
+    let [_, h, w] = rope.mrope.unwrap_or_default();
+    let map = (3 * h as u64).min(0xffff) | ((3 * w as u64).min(0xffff) << 16);
+    debug_assert!((0..pairs).all(|i| rope.mrope_axis(i) == mrope_ax(map, i)));
+    Ok(map)
+}
+
+/// The position angle `k` turns by under the map `mrope_axes` makes (kernels/attn.cu `mrope_ax`, the kernels' reading of it).
+fn mrope_ax(map: u64, k: usize) -> usize {
+    match k % 3 {
+        1 if (k as u64) < (map & 0xffff) => 1,
+        2 if (k as u64) < ((map >> 16) & 0xffff) => 2,
+        _ => 0,
+    }
 }
 
 impl Images {
@@ -188,6 +203,21 @@ impl Images {
             return err(format!("{label}: indexers of pools of {blocks:?} tokens"));
         }
         let prep = Prep::load(dir, v, most)?;
+        // (deepstack mergers, North's: the merger's set and each merger's added before the text's layers, every set's operation among this stage's)
+        let deep = match v.deep.is_empty() {
+            true => None,
+            false => {
+                let ops = d.layers.iter().flatten().filter(|op| matches!(op, Op::Deep { .. })).count();
+                if ops != v.sets() || !tower {
+                    return err(format!(
+                        "{label}: its images' rows are added before {} layers of the text model, of which this GPU's part of the model has {ops}: images are read where the model is whole on one GPU",
+                        v.sets()
+                    ));
+                }
+                let cap = rows.max(1);
+                Some(Deep { sets: v.sets(), cap, rows: Buf::zeroed(v.sets() * cap * d.hidden * 2)?, flags: Buf::zeroed(cap * 4)?, k: dev.typed()? })
+            }
+        };
         let tower = if tower { Some(AnyTower::Vit(Tower::open(dir, v, roles, dev).map_err(|e| e.context(&label))?)) } else { None };
         let reserve = if tower.is_some() { Tower::bytes(v, prep.max_pixels / (v.patch * v.patch)) } else { 0 };
         Ok(Some(Images {
@@ -202,7 +232,7 @@ impl Images {
             seqs: HashMap::new(),
             next: Vec::new(),
             plain: std::cell::Cell::new(false),
-            deep: None,
+            deep,
         }))
     }
 
@@ -418,5 +448,24 @@ impl Dyn {
             unsafe { copy_h2d_async(dp.flags.ptr, marks.as_ptr() as *const _, marks.len() * 4, s)? };
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kernels' map of the M-RoPE's sections gives every angle the position `kinds::Rope::mrope_axis` gives it, past 32 angles too: North's heads of
+    /// 128 (64 angles, sections 24, 20 and 20) and Qwen3.8-Flash-Next's 32 angles (sections 11, 11 and 10).
+    #[test]
+    fn the_sections_map_gives_each_angle_its_position() {
+        for (pairs, sections) in [(64usize, [24usize, 20, 20]), (32, [11, 11, 10])] {
+            let rope = crate::runtime::kinds::Rope { mrope: Some(sections), ..crate::runtime::kinds::Rope::plain(10_000.0, 2 * pairs) };
+            let [_, h, w] = sections;
+            let map = (3 * h as u64) | ((3 * w as u64) << 16);
+            assert!((0..pairs).all(|i| rope.mrope_axis(i) == mrope_ax(map, i)), "{sections:?}");
+            // (each section's angles: as many as it says)
+            assert_eq!([0, 1, 2].map(|x| (0..pairs).filter(|&i| mrope_ax(map, i) == x).count()), sections, "{sections:?}");
+        }
     }
 }

@@ -1,0 +1,133 @@
+# 2026-12-08T22:54:50Z gpu NVIDIA L4, 0 MiB load 3.47 19.20 20.15
+== lfm3-vl
+/tmp/tmp.4pqc5a7BJG/lfm3-vl/config.json: a tower of 4 layers over 128 (convolution, convolution, attention, convolution), rows of 512; 22 steps
+  the patch stage: 3.165e-3 (bound 1e-2)
+  layer 0 (convolution; the reference's own noise 8.2e-3): 2.273e-3 (bound 2e-2)
+  layer 1 (convolution; the reference's own noise 7.2e-3): 1.506e-3 (bound 2e-2)
+  layer 2 (attention; the reference's own noise 4.0e-3): 5.682e-3 (bound 2e-2)
+  layer 3 (convolution; the reference's own noise 5.4e-3): 6.757e-4 (bound 2e-2)
+  the projector: 5.495e-3 (bound 1e-2)
+/tmp/tmp.4pqc5a7BJG/img/wide.png: 14 x 20 patches, 70 tokens; each stage on the engine's own input within its bound, the nearest 0.55 of it (the projector 5.495e-3 (bound 1e-2)); the whole tower 1.236e-2 from the reference (6698 of 35840 values the same bits) and 2.009e-2 from the reference in f32, the reference's own noise floor (its rounding points against f32) 2.122e-2; the tower 1 ms, the reference 61 ms
+  the patch stage: 3.448e-3 (bound 1e-2)
+  layer 0 (convolution; the reference's own noise 7.9e-3): 2.283e-3 (bound 2e-2)
+  layer 1 (convolution; the reference's own noise 6.5e-3): 3.289e-3 (bound 2e-2)
+  layer 2 (attention; the reference's own noise 5.2e-3): 6.061e-3 (bound 2e-2)
+  layer 3 (convolution; the reference's own noise 5.1e-3): 2.475e-3 (bound 2e-2)
+  the projector: 5.319e-3 (bound 1e-2)
+/tmp/tmp.4pqc5a7BJG/img/tall.png: 26 x 10 patches, 65 tokens; each stage on the engine's own input within its bound, the nearest 0.53 of it (the projector 5.319e-3 (bound 1e-2)); the whole tower 1.064e-2 from the reference (6024 of 33280 values the same bits) and 2.548e-2 from the reference in f32, the reference's own noise floor (its rounding points against f32) 2.285e-2; the tower 1 ms, the reference 57 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 70, 'tall': 65, 'other': 70, 'large': 264}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+ok   lfm3-vl with --exact-replies: refused at the start, in words
+== granite-vision
+/tmp/tmp.4pqc5a7BJG/granite-vision/config.json: a tower of 4 layers over 128 (plain, plain, plain, plain), rows of 512; 25 steps
+  the patch stage: 5.263e-3 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 4.5e-3): 6.579e-3 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 5.5e-3): 9.756e-3 (bound 2e-2)
+  layer 2 (plain; the reference's own noise 5.0e-3): 4.717e-3 (bound 2e-2)
+  layer 3 (plain; the reference's own noise 4.9e-3): 8.163e-3 (bound 2e-2)
+  window projector 0 (after layer 2, Mean, for the text's layer 0): 7.463e-3 (bound 2e-2)
+  window projector 1 (after layer 4, Mean, for the text's layer 1): 8.230e-3 (bound 2e-2)
+  window projector 2 (after layer 4, Corner(0), for the text's layer 2): 8.811e-3 (bound 2e-2)
+  window projector 3 (after layer 4, Corner(1), for the text's layer 3): 8.000e-3 (bound 2e-2)
+/tmp/tmp.4pqc5a7BJG/img/wide.png: 12 x 4 patches, 10 tokens; each stage on the engine's own input within its bound, the nearest 0.53 of it (the patch stage 5.263e-3 (bound 1e-2)); the whole tower 1.399e-2 from the reference (4010 of 24576 values the same bits) and 8.930e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.412e-3; the tower 2 ms, the reference 26 ms
+  packed for the text: 4 sets of 10 tokens, 20480 values
+  the patch stage: 5.348e-3 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 5.5e-3): 5.435e-3 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 5.9e-3): 5.495e-3 (bound 2e-2)
+  layer 2 (plain; the reference's own noise 5.3e-3): 9.524e-3 (bound 2e-2)
+  layer 3 (plain; the reference's own noise 5.0e-3): 8.850e-3 (bound 2e-2)
+  window projector 0 (after layer 2, Mean, for the text's layer 0): 7.812e-3 (bound 2e-2)
+  window projector 1 (after layer 4, Mean, for the text's layer 1): 8.197e-3 (bound 2e-2)
+  window projector 2 (after layer 4, Corner(0), for the text's layer 2): 6.897e-3 (bound 2e-2)
+  window projector 3 (after layer 4, Corner(1), for the text's layer 3): 7.463e-3 (bound 2e-2)
+/tmp/tmp.4pqc5a7BJG/img/tall.png: 12 x 4 patches, 16 tokens; each stage on the engine's own input within its bound, the nearest 0.53 of it (the patch stage 5.348e-3 (bound 1e-2)); the whole tower 1.034e-2 from the reference (4145 of 24576 values the same bits) and 9.051e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 1.117e-2; the tower 2 ms, the reference 25 ms
+  packed for the text: 4 sets of 16 tokens, 32768 values
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 10, 'tall': 16, 'other': 10, 'large': 14}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+ok   granite-vision with --exact-replies: refused at the start, in words
+== minicpm-v
+/tmp/tmp.4pqc5a7BJG/minicpm-v/config.json: a tower of 4 layers over 128 (plain, plain, window merge, plain), rows of 1024; 19 steps
+  the patch stage: 1.510e-4 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 6.2e-3): 1.000e-2 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 5.6e-3): 8.130e-3 (bound 2e-2)
+  layer 2 (window merge; the reference's own noise 5.7e-3): 8.658e-3 (bound 2e-2)
+  layer 3 (plain; the reference's own noise 7.0e-3): 9.756e-3 (bound 2e-2)
+  the projector: 2.242e-3 (bound 1e-2)
+/tmp/tmp.4pqc5a7BJG/img/wide.png: 1008 x 1 patches, 63 tokens; each stage on the engine's own input within its bound, the nearest 0.50 of it (layer 0 (plain; the reference's own noise 6.2e-3) 1.000e-2 (bound 2e-2)); the whole tower 6.726e-3 from the reference (18276 of 64512 values the same bits) and 5.567e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 5.546e-3; the tower 3 ms, the reference 365 ms
+  the patch stage: 1.215e-6 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 6.5e-3): 1.053e-2 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 5.1e-3): 8.197e-3 (bound 2e-2)
+  layer 2 (window merge; the reference's own noise 6.0e-3): 8.264e-3 (bound 2e-2)
+  layer 3 (plain; the reference's own noise 5.7e-3): 9.346e-3 (bound 2e-2)
+  the projector: 3.846e-3 (bound 1e-2)
+/tmp/tmp.4pqc5a7BJG/img/tall.png: 1040 x 1 patches, 65 tokens; each stage on the engine's own input within its bound, the nearest 0.53 of it (layer 0 (plain; the reference's own noise 6.5e-3) 1.053e-2 (bound 2e-2)); the whole tower 5.769e-3 from the reference (18119 of 66560 values the same bits) and 5.307e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 4.759e-3; the tower 3 ms, the reference 381 ms
+  the patch stage: 5.708e-4 (bound 1e-2)
+  layer 0 (plain; the reference's own noise 6.0e-3): 9.569e-3 (bound 2e-2)
+  layer 1 (plain; the reference's own noise 5.6e-3): 7.937e-3 (bound 2e-2)
+  layer 2 (window merge; the reference's own noise 6.2e-3): 7.905e-3 (bound 2e-2)
+  layer 3 (plain; the reference's own noise 5.3e-3): 8.439e-3 (bound 2e-2)
+  the projector: 4.505e-3 (bound 1e-2)
+/tmp/tmp.4pqc5a7BJG/img/large.png: 3104 x 1 patches, 194 tokens; each stage on the engine's own input within its bound, the nearest 0.48 of it (layer 0 (plain; the reference's own noise 6.0e-3) 9.569e-3 (bound 2e-2)); the whole tower 9.050e-3 from the reference (54630 of 198656 values the same bits) and 8.067e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 6.207e-3; the tower 4 ms, the reference 1123 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 63, 'tall': 65, 'other': 63, 'large': 194}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+ok   minicpm-v with --exact-replies: refused at the start, in words
+== north
+/tmp/tmp.4pqc5a7BJG/north/config.json: 3 blocks of 2 heads of 64 (128), 256 neurons, a table of 8 a side, rows of 512, deepstack mergers after blocks [0, 1]
+/tmp/tmp.4pqc5a7BJG/north/config.json /tmp/tmp.4pqc5a7BJG/img/wide.png: 14 x 20 patches, 70 tokens; each stage on the engine's own input within its bound, the nearest 0.59 of it (the merger 5.882e-3 (bound 1e-2)); the whole tower 9.887e-3 from the reference (23681 of 107520 values the same bits), the reference's own noise floor (its rounding points against f32) 7.671e-3; the tower 2 ms, the reference 89 ms
+/tmp/tmp.4pqc5a7BJG/north/config.json /tmp/tmp.4pqc5a7BJG/img/tall.png: 26 x 10 patches, 65 tokens; each stage on the engine's own input within its bound, the nearest 0.62 of it (deepstack merger 0 (after block 0) 6.250e-3 (bound 1e-2)); the whole tower 1.064e-2 from the reference (21877 of 99840 values the same bits), the reference's own noise floor (its rounding points against f32) 7.703e-3; the tower 1 ms, the reference 81 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 70, 'tall': 65, 'other': 70, 'large': 264}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+ok   north with --exact-replies: refused at the start, in words
+== granite (text alone)
+PASS the_model_says_it_reads_text_alone
+PASS an_image_url_part_is_refused_in_words
+PASS ollamas_images_are_refused_in_words
+PASS an_anthropic_image_block_is_left_out
+PASS the_server_goes_on_answering
+all passed
+ok   images through towercheck and serve on the small models
+# 2026-12-08T22:55:24Z gpu NVIDIA L4, 0 MiB load 2.97 17.33 19.48

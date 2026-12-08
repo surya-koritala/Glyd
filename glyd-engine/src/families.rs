@@ -860,6 +860,8 @@ enum Derived {
 ///   call block of the text is derived from: their turn rows (`tools::Turns`) and Kimi-K3's tag parser read them.
 /// - MiniCPM5: its calls are `<function name="NAME"><param name="KEY">VALUE</param></function>`, which the derivation does not read and no written row
 ///   has: a request with tools is refused, in words. Its thinking is read (`<think>` ... `</think>`, added tokens of its own that are not special).
+/// - North: its template writes no tool call, no tool's answer and no list of tools (it reads text and images), so nothing is derived; it names no
+///   tools, so a request with tools is served by the hermes row as any such template's.
 /// - A tool's answer between marks of no one name is given by the nearest marks (Ergo's, Nemotron 3's, Inkling's, Kimi-K3's; Qwen4's, a turn of the tool's own
 ///   with no `<tool_response>` in it); a list of tools with no marks of
 ///   one name around a tool has none (DeepSeek-V4's and V4.1's, in the system prompt's text; Muse's, a list of recipients; Inkling's, a block of JSON).
@@ -922,6 +924,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         ),
         ("Muse", "chat_muse_atem.jinja", MUSE.to_string(), Refused("no marks between"), Some(("<tool_output name=\"{name}\">", "</tool_output>")), None),
         ("Kimi-K3", "", crate::chat::KIMI_CHAT.to_string(), Refused("no marks between"), Some(("<|sep|>", "<|close|>")), Some(("```json", "```"))),
+        ("North", "chat_north.jinja", file("chat_north.jinja"), Refused("writes no tool call"), None, None),
     ];
     // (every template fixture has its line)
     for f in std::fs::read_dir(&dir).unwrap() {

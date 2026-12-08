@@ -262,8 +262,9 @@ pub(crate) fn walk(
         kept.extend(src.names().iter().map(|n| kept_of(n, r)).collect::<Result<Vec<_>>>()?);
     }
     kept.append(&mut parts);
-    // (a vision tower of stages, `Described::tower`: its tensors kept as saved, after the model's own. The tower reads them from the save for each image)
-    if let (Some(_), Some(v)) = (&d.tower, &d.vision) {
+    // (a vision tower of stages, `Described::tower`, or the Qwen-VL tower (`kinds::VisionDesc`, North's): its tensors kept as saved, after the model's own.
+    // The tower reads them from the save for each image)
+    if let (true, Some(v)) = (d.tower.is_some() || d.desc.vision.is_some(), &d.vision) {
         for (r, src) in v.own.iter().chain(v.blocks.iter().flatten()) {
             kept.extend(src.names().iter().map(|n| kept_of(n, r)).collect::<Result<Vec<_>>>()?);
         }
@@ -720,8 +721,8 @@ fn plain_plan(c: &ModelConfig, d: &Described, info: &dyn Fn(&str) -> Option<(Str
             rest.push(copy(&n)?);
         }
     }
-    // (a vision tower of stages: its tensors as they are, which the tower reads from the save for each image)
-    if let (Some(_), Some(v)) = (&d.tower, &d.vision) {
+    // (a vision tower of stages, or the Qwen-VL tower: its tensors as they are, which the tower reads from the save for each image)
+    if let (true, Some(v)) = (d.tower.is_some() || d.desc.vision.is_some(), &d.vision) {
         for (r, src) in v.own.iter().chain(v.blocks.iter().flatten()) {
             for n in tensors(r, src)? {
                 rest.push(copy(&n)?);

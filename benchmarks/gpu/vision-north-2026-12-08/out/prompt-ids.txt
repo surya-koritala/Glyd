@@ -1,0 +1,15 @@
+[transformers] `standardize_rope_params` was called but no RoPE parameters were found.
+[transformers] `standardize_rope_params` was called but no RoPE parameters were found.
+[transformers] `standardize_rope_params` was called but no RoPE parameters were found.
+[transformers] `standardize_rope_params` was called but no RoPE parameters were found.
+[transformers] `standardize_rope_params` was called but no RoPE parameters were found.
+[transformers] `standardize_rope_params` was called but no RoPE parameters were found.
+transformers 5.18.0 CohereCompassProcessor CohereCompassImageProcessor, images up to 1048576 pixels
+image-describe: 218 tokens from the processor (image grids [[1, 24, 32]]), 218 fed; the same: True
+image-count: 216 tokens from the processor (image grids [[1, 24, 32]]), 216 fed; the same: True
+text-only: 22 tokens from the processor (image grids []), 22 fed; the same: True
+photo: 687 tokens from the processor (image grids [[1, 42, 64]]), 687 fed; the same: True
+two-images: 468 tokens from the processor (image grids [[1, 24, 32], [1, 56, 18]]), 468 fed; the same: True
+later-turn: 234 tokens from the processor (image grids [[1, 24, 32]]), 234 fed; the same: True
+text-string: 22 tokens from the processor (image grids []), 22 fed; the same: True
+7 of 7 prompts the same ids

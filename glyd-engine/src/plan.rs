@@ -5728,10 +5728,11 @@ pub mod sizing {
             return Err(Refusal::unsupported(format!("{name}: {}", e.msg), fix));
         }
         let (packs, kept) = crate::pack::described(&d, &low).map_err(refuse)?;
-        // (a vision tower of stages, `Described::tower`: a save keeps its tensors and the tower reads them from the save for each image, so no GPU
-        // holds them between images; what an image takes while it is read is the tower's own room, `tower::Stages::bytes`)
-        let tower: std::collections::BTreeSet<String> = match (&d.tower, &d.vision) {
-            (Some(_), Some(v)) => v.own.iter().chain(v.blocks.iter().flatten()).flat_map(|(_, s)| s.names()).collect(),
+        // (a vision tower of stages, `Described::tower`, or the Qwen-VL tower (North's): a save keeps its tensors and the tower reads them from the save
+        // for each image, so no GPU holds them between images; what an image takes while it is read is the tower's own room, `tower::Stages::bytes`,
+        // `vision::Tower::bytes`)
+        let tower: std::collections::BTreeSet<String> = match (d.tower.is_some() || d.desc.vision.is_some(), &d.vision) {
+            (true, Some(v)) => v.own.iter().chain(v.blocks.iter().flatten()).flat_map(|(_, s)| s.names()).collect(),
             _ => Default::default(),
         };
         // (the tables its description reads by rows on the host take none of the GPU's memory: the checkpoint's files mapped, the page cache's, as the dynamic

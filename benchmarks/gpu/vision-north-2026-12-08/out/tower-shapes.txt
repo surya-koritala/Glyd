@@ -1,0 +1,5 @@
+# 2026-12-08T22:30:19Z gpu NVIDIA L4, 0 MiB load 4.08 2.15 0.96
+/w/model/config.json: 27 blocks of 16 heads of 72 (1152), 4304 neurons, a table of 48 a side, rows of 2048, deepstack mergers after blocks [8, 16, 24]
+/w/model/config.json /w/Glyd/benchmarks/gpu/vision-granite-2026-12-05/shapes.png: 24 x 32 patches, 192 tokens; each stage on the engine's own input within its bound, the nearest 0.71 of it (the merger 7.143e-3 (bound 1e-2)); the whole tower 3.606e-2 from the reference (149036 of 1572864 values the same bits), the reference's own noise floor (its rounding points against f32) 3.042e-2; the tower 143 ms, the reference 118531 ms
+PASS towercheck
+# 2026-12-08T22:33:19Z gpu NVIDIA L4, 0 MiB load 36.02 17.77 7.20

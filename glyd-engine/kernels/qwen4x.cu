@@ -510,7 +510,7 @@ extern "C" __global__ void qx_ix_prep(const bf16* qk, const bf16* wq, const bf16
     __syncthreads();
     float o = nrm[i];
     if (i < 2 * half && p >= 0) {
-        const int k = i < half ? i : i - half, pk = rpos ? rpos[6 * t + (int)((rax >> (2 * k)) & 3)] : p;
+        const int k = i < half ? i : i - half, pk = rpos ? rpos[6 * t + mrope_ax(rax, k)] : p;
         const float c = b2f(cs[(size_t)pk * half + k]), sv = b2f(sn[(size_t)pk * half + k]);
         o = i < half ? qx_r(qx_r(nrm[i] * c) - qx_r(nrm[i + half] * sv)) : qx_r(qx_r(nrm[i] * c) + qx_r(nrm[i - half] * sv));
     }
@@ -541,7 +541,7 @@ extern "C" __global__ void qx_ix_cmp(const bf16* ik, const int* ktab, long long 
     __syncthreads();
     float o = nrm[i];
     if (i < 2 * half) {
-        const int k = i < half ? i : i - half, p = rpos ? rpos[6 * (B * b + B - 1 - pos[0]) + 3 + (int)((rax >> (2 * k)) & 3)] : B * b;
+        const int k = i < half ? i : i - half, p = rpos ? rpos[6 * (B * b + B - 1 - pos[0]) + 3 + mrope_ax(rax, k)] : B * b;
         const float c = b2f(cs[(size_t)p * half + k]), sv = b2f(sn[(size_t)p * half + k]);
         o = i < half ? qx_r(qx_r(nrm[i] * c) - qx_r(nrm[i + half] * sv)) : qx_r(qx_r(nrm[i] * c) + qx_r(nrm[i - half] * sv));
     }

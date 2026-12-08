@@ -31,7 +31,7 @@ struct AttnArgs {
     const int* rpos;   // each row's M-RoPE position (t, h, w) at 6 r (src/dynamic/images.rs), each angle turning by the one `rax` names; null: qpos alone
     const bf16* sink;  // a learned logit a query head [nq] that joins each row's softmax and attends to nothing (`kinds::Attn::sinks`); null: none
     long long tstride; // row t's table at tab + t tstride (a pass's decode rows of several sequences: src/dynamic/rows.rs `RowTabs`); 0: one table for every row
-    unsigned long long rax; // two bits an angle: the position (0 t, 1 h, 2 w) of rpos its M-RoPE section turns by
+    unsigned long long rax; // the M-RoPE's interleaved sections (`mrope_ax`): the angles below its low 16 bits turn by h where k mod 3 is 1, below its next 16 by w where 2
     const unsigned* pick;   // the blocks of positions each row's key-value heads attend to, a bit a block (the block-max indexer's picks, qwen4x.cu qx_ix_max): row t's key-value
                             // head j at pick + (t nk + j) pwords words, block b its word b >> 5's bit b & 31; null: every position the row sees. The warp kernels alone read it.
     int d, stride, q_step, k_off, v_off;
@@ -135,6 +135,15 @@ __device__ __forceinline__ int at_head(const AttnArgs& a, int j, int heads, int 
 // is its dv values and zeros to d. Block (row, head), d / 2 threads: thread t holds t and t + d / 2.
 // Grid y: nq + nk heads, or nq where no keys are written (a draft model's). blockIdx.z above 0: `pf`'s prefetch of the next product. A padding row (a negative
 // position: a decode step padded to its graph's rows) writes nothing.
+// The position of a row's M-RoPE positions (0 t, 1 h, 2 w) angle k turns by, its sections interleaved (src/runtime/kinds.rs `Rope::mrope_axis`): h where k mod 3
+// is 1 and k < 3 sections[1] (`rax`'s low 16 bits), w where k mod 3 is 2 and k < 3 sections[2] (its next 16), else t. Any number of angles.
+__device__ __forceinline__ int mrope_ax(unsigned long long rax, int k) {
+    const int m = k % 3;
+    if (m == 1 && k < (int)(rax & 0xffff)) return 1;
+    if (m == 2 && k < (int)((rax >> 16) & 0xffff)) return 2;
+    return 0;
+}
+
 __device__ __forceinline__ float at_rot(const AttnArgs& a, const float* xs, int j, float v, int p, int r) {
     const int half = a.span >> 1;
     if (j >= a.span) return v;
@@ -142,7 +151,7 @@ __device__ __forceinline__ float at_rot(const AttnArgs& a, const float* xs, int 
     const bool lo = a.inter ? (j & 1) == 0 : j < half;
     const int k = a.inter ? j >> 1 : (lo ? j : j - half);
     if (k >= a.pairs) return v;
-    if (a.rpos) p = a.rpos[6 * r + (int)((a.rax >> (2 * k)) & 3)];
+    if (a.rpos) p = a.rpos[6 * r + mrope_ax(a.rax, k)];
     const float c = b2f(a.cs[(size_t)p * a.pairs + k]), sv = b2f(a.sn[(size_t)p * a.pairs + k]);
     const float o = xs[a.inter ? (j ^ 1) : (lo ? j + half : j - half)];
     if (a.round) return lo ? b2f(f2b(b2f(f2b(v * c)) - b2f(f2b(o * sv)))) : b2f(f2b(b2f(f2b(v * c)) + b2f(f2b(o * sv))));
