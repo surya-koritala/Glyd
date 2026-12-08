@@ -230,10 +230,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # (on an AWS arm64 runner of the CI image, target/ is the image's build of this job; elsewhere nothing)
+      - id: job
+        uses: ./.github/actions/pc-job
+        with:
+          keep-target: platform-${{ matrix.part }}
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # (GitHub's machines, and an AWS runner without the CI image's build)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: platform-${{ matrix.os }}-${{ matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -379,10 +386,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # (on an AWS arm64 runner of the CI image, target/ is the image's build of this job; elsewhere nothing)
+      - id: job
+        uses: ./.github/actions/pc-job
+        with:
+          keep-target: platform-engine-release
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # (GitHub's machines, and an AWS runner without the CI image's build)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: platform-${{ matrix.os }}-engine-release
           save-if: ${{ github.ref == 'refs/heads/main' }}

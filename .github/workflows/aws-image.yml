@@ -2,12 +2,12 @@ name: AWS runner image
 
 # The image of the project's Linux CI runners on AWS (.github/scripts/aws/image.sh): every night (and by hand) a machine builds main for each kind of job
 # that runs there, with what runner-linux.sh would otherwise install at every boot, and the image is made from it; a machine started from the image must
-# reach "ready" as a runner would; then AWS_LINUX_X64_AMI names it and older images but the last two are removed. A job on a runner of the image builds
+# reach "ready" as a runner would; then AWS_LINUX_X64_AMI (AWS_LINUX_ARM64_AMI) names it and older images but the last two are removed. A job on a runner of the image builds
 # only what changed since main's commit in the image (.github/actions/pc-job, .github/scripts/aws/warm-target.sh). Nothing is built when the newest image is
 # of main's newest commit and under a week old. Runs as the scaler's role (AWS_ROLE_ARN, from main only) once the repository variable AWS_IMAGE_NIGHTLY is
 # `on`, and is skipped while AWS_CI is `capped`. On GitHub's runner, not the PC's `scaler` runner (SCALER_RUNNER): the job mostly waits for the build
 # machine, about 45 minutes, and the scaler, which needs that one runner every minute, would wait behind it. Rollback: set AWS_LINUX_X64_AMI to Canonical's
-# Ubuntu 24.04 image (runner-linux.sh installs everything at boot there, as before).
+# Ubuntu 24.04 image, and AWS_LINUX_ARM64_AMI to its arm64 one (runner-linux.sh installs everything at boot there, as before).
 on:
   schedule:
     - cron: '23 2 * * *'
@@ -32,10 +32,14 @@ concurrency:
 
 jobs:
   image:
-    name: Linux x86_64 image
+    name: Linux ${{ matrix.arch }} image
     if: vars.AWS_IMAGE_NIGHTLY == 'on' && vars.AWS_CI != 'capped' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,4 +58,5 @@ jobs:
           COMMIT: ${{ github.sha }}
           FORCE: ${{ inputs.force && '1' || '0' }}
           SET_VARIABLE: ${{ (github.event_name == 'schedule' || inputs.set-variable) && '1' || '0' }}
-        run: bash .github/scripts/aws/image.sh build x64
+          ARCH: ${{ matrix.arch }}
+        run: bash .github/scripts/aws/image.sh build "$ARCH"

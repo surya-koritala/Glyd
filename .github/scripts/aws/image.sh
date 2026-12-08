@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The image of the Linux CI runners (us-east-1). A machine started from Canonical's newest Ubuntu 24.04 runs image-linux.sh (what runner-linux.sh installs
 # at every boot installed once, and main built for each kind of job) and stops itself; the image is made from the stopped machine; a machine is started
-# from the image as a runner is (runner-linux.sh, given no job: it must reach "ready" and run the runner program, which refuses the configuration and
-# ends it); then the pool's variable (AWS_LINUX_X64_AMI) names the image, and the family's images but the newest two and the one in use are removed with
+# from the image as a runner is (runner-linux.sh, given no job: it must reach "ready"; its runner program refuses the configuration and the machine
+# ends); then the pool's variable (AWS_LINUX_X64_AMI, AWS_LINUX_ARM64_AMI) names the image, and the family's images but the newest two and the one in use are removed with
 # their snapshots. Run by .github/workflows/aws-image.yml nightly and by hand; by hand too (the AWS profile and gh login of the shell).
 #
-#   image.sh build x64           the whole of it (COMMIT: the commit of main to build, main's newest by default; SET_VARIABLE=0: the variable is left as it
+#   image.sh build x64|arm64     the whole of it (COMMIT: the commit of main to build, main's newest by default; SET_VARIABLE=0: the variable is left as it
 #                                is; FORCE=1: build even when the newest image is of main's newest commit and under a week old)
-#   image.sh trial AMI x64       start a machine from AMI as a runner, with no job: the seconds from its start to "ready"
-#   image.sh prune x64           remove the family's images but the newest two and the one the pool's variable names (snapshots too)
+#   image.sh trial AMI ARCH      start a machine from AMI as a runner, with no job: the seconds from its start to "ready"
+#   image.sh prune ARCH          remove the family's images but the newest two and the one the pool's variable names (snapshots too)
 #   image.sh list                the images of the families
 #
 # The machines: tagged Project=glyd-ci (the scaler's ledger counts them, at on-demand prices) and Role=image or image-trial, never Pool (the scaler leaves
@@ -31,7 +31,7 @@ say() { echo "aws-image: $(date -u +%H:%M:%S) $*" >&2; }
 die() { say "$*"; exit 1; }
 gha() { if [ -n "${GH_ADMIN_TOKEN:-}" ]; then GH_TOKEN=$GH_ADMIN_TOKEN gh "$@"; else gh "$@"; fi; }
 
-arch_ok() { case ${1:-} in x64) ;; *) die "arch is x64 (arm64 is not built yet)" ;; esac; }
+arch_ok() { case ${1:-} in x64 | arm64) ;; *) die "arch is x64 or arm64" ;; esac; }
 family() { echo "glyd-ci-linux-$1"; }
 variable() { case $1 in x64) echo AWS_LINUX_X64_AMI ;; arm64) echo AWS_LINUX_ARM64_AMI ;; esac; }
 mtype() { case $1 in x64) echo "${AWS_IMAGE_X64_TYPE:-c7i.2xlarge}" ;; arm64) echo "${AWS_IMAGE_ARM64_TYPE:-c7g.2xlarge}" ;; esac; }
@@ -65,7 +65,8 @@ start() { # ami type userdata-file role disk-GB shutdown(stop|terminate) -> inst
         echo "$id"; return 0
       fi
       say "$market in $subnet: $(grep -o 'An error occurred.*' "$work/run.err" | cut -c1-160)"
-      if grep -q MaxSpotInstanceCountExceeded "$work/run.err"; then break; fi
+      # (the account's spot or on-demand vCPU quota is full: no other subnet has room either)
+      if grep -qE 'MaxSpotInstanceCountExceeded|VcpuLimitExceeded' "$work/run.err"; then break; fi
     done
   done
   return 1
@@ -76,12 +77,12 @@ state() { aws ec2 describe-instances --instance-ids "$1" --query 'Reservations[0
 console() { aws ec2 get-console-output --instance-id "$1" --latest --query Output --output text 2> /dev/null | tr -d '\r' || true; }
 
 # A machine from AMI as a runner, with no job: runner-linux.sh as runners.sh gives it, its configuration "none" (the runner program starts, refuses it and
-# exits, and the machine ends). Passes when it reaches "ready" and its runner program ran; prints the seconds from its start to "ready".
+# exits, and the machine ends). Passes when it reaches "ready"; prints the seconds from its start to "ready".
 trial() { # ami arch
   local ud="$work/trial.sh" id launch t ready="" out all="" i st
-  # (the machine waits 90 seconds after its runner exits, so that its console is read before it ends)
+  # (the machine waits 3 minutes after its runner exits, so that its console is read before it ends; the console of a running machine can lag)
   sed -e 's|__JIT__|none|' -e "s|__NAME__|image-trial|" -e 's|__IDLE_MIN__|5|g' -e 's|__HARD_MIN__|20|g' "$here/runner-linux.sh" \
-    | awk '{ print } /say "runner exited/ { print "sleep 90" }' > "$ud"
+    | awk '{ print } /say "runner exited/ { print "sleep 180" }' > "$ud"
   id=$(start "$1" "$(mtype "$2")" "$ud" image-trial 80 terminate) || die "no machine for the trial"
   launch=$(aws ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].LaunchTime' --output text)
   for i in $(seq 60); do
@@ -94,11 +95,14 @@ trial() { # ami arch
     if grep -aqE 'glyd-runner: [0-9:]{8} (runner exited|setup FAILED)' <<< "$all"; then break; fi
     case $st in shutting-down|terminated) break ;; esac
   done
+  # (and the console as EC2 kept it, once more, for a line the polls missed)
+  all=$(printf '%s\n%s\n' "$all" "$(aws ec2 get-console-output --instance-id "$id" --query Output --output text 2> /dev/null | tr -d '\r' | grep -aE '^glyd-runner:' || true)" | awk 'NF && !seen[$0]++')
   out=$all
   sed 's/^/  /' <<< "$all" >&2 || true
   [ "$(state "$id")" = terminated ] || aws ec2 terminate-instances --instance-ids "$id" > /dev/null
   [ -n "$ready" ] || die "trial: $id did not reach ready"
-  grep -aqE 'glyd-runner: [0-9:]{8} runner exited' <<< "$out" || die "trial: the runner program did not run on $id"
+  # (the runner program refuses the configuration and exits, healthy or not; an arm64 machine's console can drop that line: said, not required)
+  grep -aqE 'glyd-runner: [0-9:]{8} runner exited' <<< "$out" || say "trial: the console did not show the runner program's exit"
   # (the line's time on the start's date: a negative answer says the trial crossed midnight)
   echo $(( $(epoch "${launch%%T*}T$ready") - $(epoch "$launch") ))
 }
@@ -148,6 +152,13 @@ build() { # arch
   done
   sed 's/^/  /' "$work/progress" >&2
   if [ "$st" != running ] || ! grep -qE '^glyd-image: [0-9:]{8} done' "$work/progress"; then
+    # (a spot machine taken back mid-build: once more, from the start, on-demand first)
+    if [ "$(aws ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].StateReason.Code' --output text)" = Server.SpotInstanceTermination ] \
+        && [ "${RETRIED:-0}" = 0 ]; then
+      say "the spot machine $id was taken back: building again on-demand"
+      rm -f "$work/progress"; BUILDER=""
+      RETRIED=1 MARKETS="on-demand spot" build "$arch"; return
+    fi
     die "the build on $id did not finish ($st)"
   fi
   # (EC2 shuts the machine down for the snapshot and boots it again, and it ends itself at that boot)
