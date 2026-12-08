@@ -2589,6 +2589,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A byte-level BPE vocabulary whose control tokens come first, as Dory's GGUF has it (its recorded header: `pixtral`, its first 1,000 tokens control ones,
+    /// `<|im_start|>` 10 and `<|im_end|>` 11), keeps its control tokens' ids: its chat template's marks are read as 10 and 11, as the release's tokenizer reads
+    /// them. Before, they came out as 130082 and 130083 from the file (the added tokens given ids after the vocabulary, which left them out), and the model's
+    /// chats from its GGUF were wrong.
+    #[test]
+    fn control_tokens_that_come_first_keep_their_ids() {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gguf/NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.json");
+        let mut g = Gguf::from_record(&serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()).unwrap();
+        assert_eq!((g.str("tokenizer.ggml.model"), g.str("tokenizer.ggml.pre")), (Some("gpt2"), Some("pixtral")));
+        // (the record keeps the lists by their digests: a vocabulary of the file's form in their place, its first 1,000 tokens control ones, then the 256 bytes
+        // as byte-level BPE writes them and a word)
+        let mut pieces: Vec<String> = (0..1000).map(|i| format!("<SPECIAL_{i}>")).collect();
+        for (i, t) in [(0, "<unk>"), (1, "<s>"), (2, "</s>"), (3, "[INST]"), (4, "[/INST]"), (10, "<|im_start|>"), (11, "<|im_end|>")] {
+            pieces[i] = t.to_string();
+        }
+        let byte = |b: u8| -> char {
+            let shown = |c: u8| (b'!'..=b'~').contains(&c) || (0xA1..=0xAC).contains(&c) || (0xAE..=0xFF).contains(&c);
+            if shown(b) {
+                b as char
+            } else {
+                char::from_u32(256 + (0..b).filter(|c| !shown(*c)).count() as u32).unwrap()
+            }
+        };
+        pieces.extend((0..=255u8).map(|b| byte(b).to_string()));
+        pieces.extend(["us", "er", "user"].map(String::from));
+        let types: Vec<Value> = (0..pieces.len()).map(|i| Value::I(if i < 1000 { 3 } else { 1 })).collect();
+        g.meta
+            .retain(|(k, _)| !k.starts_with("tokenizer.ggml.tokens") && !k.starts_with("tokenizer.ggml.token_type") && !k.starts_with("tokenizer.ggml.merges"));
+        g.meta.push(("tokenizer.ggml.tokens".into(), Value::Array(pieces.iter().map(|p| Value::Str(p.clone())).collect())));
+        g.meta.push(("tokenizer.ggml.token_type".into(), Value::Array(types)));
+        g.meta.push(("tokenizer.ggml.merges".into(), Value::Array(["u s", "e r", "us er"].map(|m| Value::Str(m.into())).to_vec())));
+        let dir = temp("tok-first");
+        let (tj, tc) = crate::gguf_tok::files(&g).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), tj).unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), tc).unwrap();
+        let tok = crate::tok::Tok::load(&dir).unwrap();
+        let ids = tok.encode_with("<|im_start|>user\nhi<|im_end|>", true).unwrap();
+        // (the marks their ids, the word between them its own, after the 1,000 control tokens and the 256 bytes)
+        assert_eq!((ids.first(), ids.get(1), ids.last()), (Some(&10), Some(&1258), Some(&11)), "{ids:?}");
+        assert_eq!(tok.encode_with("</s>[INST]", true).unwrap(), vec![2, 3]);
+        assert_eq!(tok.decode(&[1258]).unwrap(), "user");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Every pre-tokenizer the table names makes a tokenizer the engine loads (the expressions compile), and one it does not have is refused by name, as is a kind of tokenizer.
     #[test]
     fn the_pre_tokenizers_load_and_the_others_are_refused_by_name() {
