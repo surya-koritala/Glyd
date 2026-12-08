@@ -5,17 +5,41 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
+
+/// Copying the program and starting a program must not happen at the same time in this process: a start's child holds every file the process has open until it
+/// execs, so a copy still being written is in it, and the program a test has just copied then cannot be started ("Text file busy"), a race the tests of one file run side
+/// by side meet. Each copy, and each start (not the wait for its end), holds this.
+static COPY_OR_START: Mutex<()> = Mutex::new(());
 
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// The folder of an install, taken away when the test ends: it holds a copy of the program (tens of megabytes), and a run of the file leaves five.
+struct Install(PathBuf);
+
+impl std::ops::Deref for Install {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Install {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// This program copied into a folder of its own (an install's `~/.local/share/glyd/cli`), with nothing else beside it.
-fn install(name: &str) -> PathBuf {
+fn install(name: &str) -> Install {
     let d = std::env::temp_dir().join(format!("glyd-linked-test-{}-{}", std::process::id(), name));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
+    let d = Install(d);
+    let _held = COPY_OR_START.lock().unwrap_or_else(|e| e.into_inner());
     fs::copy(env!("CARGO_BIN_EXE_glyd"), d.join("glyd")).unwrap();
     d
 }
@@ -32,7 +56,13 @@ fn run(exe: &Path, args: &[&str], home: &Path, env: &[(&str, &str)]) -> Output {
     for (k, v) in env {
         c.env(k, v);
     }
-    c.output().unwrap()
+    // (what `output` does: nothing to read from, the two outputs taken)
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = {
+        let _held = COPY_OR_START.lock().unwrap_or_else(|e| e.into_inner());
+        c.spawn().unwrap()
+    };
+    child.wait_with_output().unwrap()
 }
 
 #[test]
@@ -81,7 +111,7 @@ fn the_help_the_man_page_and_the_flag_refusals_are_made_from_the_command_table()
     let o = run(&g, &["man"], &d, &[]);
     assert_eq!(text(&o.stdout), fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/glyd.1")).unwrap());
     // a flag a command does not take is refused, naming the commands that take it
-    let o = run(&g, &["run", "gemma4", "--json"], &d, &[]);
+    let o = run(&g, &["run", "granite4.2:3b", "--json"], &d, &[]);
     assert_eq!(o.status.code(), Some(1));
     assert!(
         text(&o.stderr).contains("--json is not a flag of this command") && text(&o.stderr).contains("ls, ps, service, config, fit, doctor"),
@@ -93,7 +123,7 @@ fn the_help_the_man_page_and_the_flag_refusals_are_made_from_the_command_table()
     assert!(text(&o.stderr).contains("fit, doctor, bench"), "{}", text(&o.stderr));
     // a flag that nothing reads is refused by every command before anything starts, with the nearest flag: exit 1, as the guide's table of exit codes says
     for c in ["run", "serve", "service", "fit", "prepare", "pull", "ls", "doctor"] {
-        let o = run(&g, &[c, "gemma4", "--exact-reply"], &d, &[]);
+        let o = run(&g, &[c, "granite4.2:3b", "--exact-reply"], &d, &[]);
         assert_eq!(o.status.code(), Some(1), "{c}");
         let said = format!("glyd: {c}: --exact-reply is not a flag of glyd's, and nothing was started. Did you mean --exact-replies? glyd help {c} lists this command's flags\n");
         assert_eq!((text(&o.stderr), text(&o.stdout)), (said, String::new()), "{c}");
@@ -110,7 +140,10 @@ fn the_names_are_listed_and_an_update_that_cannot_be_fetched_says_why() {
     let o = run(&g, &["names"], &d, &[]);
     let out = text(&o.stdout);
     assert!(out.contains("granite4.2:3b *") && out.contains("google/gemma-4-12B-it") && out.contains("(older)") && out.contains("deepseek:v4-flash"), "{out}");
-    assert!(out.find("granite4.2:3b").unwrap() < out.find("gemma4:12b").unwrap(), "the recent names first: {out}");
+    // the recent names first, the older ones after, on whatever day this runs (the window moves with the date): none that is not marked older follows one that is
+    let rows: Vec<&str> = out.lines().filter(|l| l.contains('/')).collect();
+    let first_older = rows.iter().position(|l| l.contains("(older)")).unwrap();
+    assert!(rows[first_older..].iter().all(|l| l.contains("(older)")), "the recent names first: {out}");
     let o = run(&g, &["names", "--json"], &d, &[]);
     assert!(text(&o.stdout).starts_with("{\"families\":[") || text(&o.stdout).contains("\"updated\":\"2026-"), "{}", text(&o.stdout));
     // offline (HF_HUB_OFFLINE): nothing is fetched, and a name that is none does not try

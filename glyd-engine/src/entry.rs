@@ -146,6 +146,15 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    // a flag that the command does not take (--json on glyd run) is refused, with the commands that take it: after the model's name is read, so that `run MODEL --machine`
+    // says which size it took before it refuses
+    if let Some(c) = cmd {
+        let given: Vec<&str> = a.flags.iter().map(|(k, _)| k.as_str()).collect();
+        if let Some(why) = crate::cmdtable::refuse_flag(c, &given) {
+            eprintln!("{prog}: {why}");
+            std::process::exit(1);
+        }
+    }
     // a newer release, said in a line where there is one (at most once a day, never offline or in CI: src/update_check.rs)
     if matches!(cmd, Some("run" | "serve")) {
         crate::update_check::notice(&a);
