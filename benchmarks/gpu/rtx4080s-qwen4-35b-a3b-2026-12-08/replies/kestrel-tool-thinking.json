@@ -1,0 +1,73 @@
+{
+ "status": 200,
+ "seconds": 1.13,
+ "request": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the weather in Paris right now?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "The current weather of a city",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "max_tokens": 2048,
+  "temperature": 0,
+  "seed": 1
+ },
+ "response": {
+  "id": "chatcmpl-9",
+  "object": "chat.completion",
+  "created": 1796689948,
+  "model": "Qwen/Qwen4-35B-A3B:kestrel",
+  "system_fingerprint": "glyd-0.37.0-13f6dd25",
+  "choices": [
+   {
+    "index": 0,
+    "message": {
+     "role": "assistant",
+     "content": null,
+     "reasoning_content": "The user is asking about the weather in Paris. I'll call the get_weather tool.",
+     "reasoning": "The user is asking about the weather in Paris. I'll call the get_weather tool.",
+     "tool_calls": [
+      {
+       "id": "chatcmpl-tool-504f43277fdd6f49",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Paris\"}"
+       }
+      }
+     ]
+    },
+    "logprobs": null,
+    "finish_reason": "tool_calls"
+   }
+  ],
+  "usage": {
+   "prompt_tokens": 175,
+   "completion_tokens": 45,
+   "total_tokens": 220,
+   "completion_tokens_details": {
+    "reasoning_tokens": 19
+   }
+  }
+ }
+}
