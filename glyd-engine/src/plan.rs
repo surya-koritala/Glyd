@@ -398,6 +398,22 @@ impl Machine {
         crate::dev::keeping_context(Machine::probe_now)
     }
 
+    /// This computer as the CPU backend plans for it (`--device cpu`): its memory and cores, and no GPU, none of which is looked at (a look makes a
+    /// context on each, which holds some of its memory).
+    pub fn cpu_only() -> Machine {
+        Machine {
+            name: "this computer".into(),
+            devices: Vec::new(),
+            ram_free: crate::offload::host_memory().unwrap_or(8 << 30),
+            ram_total: crate::offload::host_total().unwrap_or(8 << 30),
+            ram_bandwidth: 50.0,
+            cores: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            arch: std::env::consts::ARCH.into(),
+            // (no GPUs: none to reach another)
+            peer: false,
+        }
+    }
+
     fn probe_now() -> Machine {
         let vendor = if cfg!(glyd_hip) { Vendor::Amd } else { Vendor::Nvidia };
         let root = crate::store::cache_root();
@@ -959,6 +975,8 @@ pub enum Placement {
     /// A dense model larger than its GPU's memory: the last `layers` layers' matrices (`bytes`) in the computer's memory, each copied to the GPU
     /// before it runs, every token (src/dense_ram.rs); the rest of the model on the GPU.
     DenseInRam { gpu: usize, layers: usize, bytes: u64 },
+    /// Every weight in the computer's memory, the model run whole by the CPU backend (src/runtime/cpu.rs: no GPU, or `--device cpu`).
+    Cpu,
 }
 
 impl Placement {
@@ -967,6 +985,7 @@ impl Placement {
         match self {
             Placement::Gpu(g) | Placement::ExpertsInRam { gpu: g, .. } | Placement::DenseInRam { gpu: g, .. } => *g,
             Placement::Split(v) => v.first().copied().unwrap_or(0),
+            Placement::Cpu => 0,
         }
     }
 }
@@ -1069,6 +1088,7 @@ impl Candidate {
             Some(Placement::DenseInRam { gpu, layers, bytes }) => {
                 serde_json::json!({"kind": "dense_in_ram", "gpus": [gpu], "layers": layers, "ram_bytes": bytes})
             }
+            Some(Placement::Cpu) => serde_json::json!({"kind": "cpu", "gpus": [], "ram_bytes": self.weights + self.kv}),
             None => serde_json::Value::Null,
         };
         let gpu = m.devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>();
@@ -1720,6 +1740,159 @@ pub fn host_need_words(experts: u64) -> String {
     )
 }
 
+// ---- the CPU backend's plan (src/runtime/cpu.rs) -----------------------------------------------------------------------------------------------------------------------------
+
+/// Why the CPU backend's plans give no speed: the planner's figures are the GPUs' (their memory rates and kernels' floors), and the CPU backend's
+/// arithmetic is the reference's, which no record times.
+pub const CPU_UNMODELLED: &str = "the CPU backend's speed is not predicted: it is the reference arithmetic, in f64 and not tuned (a few tokens a second for a model of 1B parameters, fewer for a larger one)";
+
+/// `fit`'s closing line for a plan on the CPU backend, in the place of the GPUs' predictions.
+pub const CPU_SPEED_WORDS: &str =
+    "no GPU: the CPU backend runs the model, correct and slow; it is the engine's reference arithmetic and nothing on it is tuned, so no speed is predicted";
+
+/// The level the CPU backend runs, the lossless one: the release's weights as stored (a lossy level's packs are made for the GPU's kernels).
+pub const CPU_LEVEL: &str = "penguin";
+
+/// What the CPU backend holds of the computer's memory for the model `sh` at `ctx` tokens: its weights as the reference holds them (two bytes a
+/// parameter, bf16 as most releases store them and as an FP8 or FP4 matrix decodes to; four for a release stored in f32), and its sequence's keys,
+/// values and recurrent states, which it keeps in f32 (twice the bytes the shape counts, its bf16's), every position of a window's layers too.
+pub fn cpu_bytes(sh: &Shape, ctx: usize) -> (u64, u64) {
+    let per = if sh.release_bits > 16.0 { 4.0 } else { 2.0 };
+    let weights = (sh.embed + sh.head + sh.dense + sh.routed) * per;
+    let kv = 2.0 * ((sh.kv_full + sh.kv_sliding) * ctx as f64 + sh.state);
+    (weights as u64, kv as u64)
+}
+
+/// The CPU backend's plan of a model: its context and what it holds of the computer's memory, with the server's own (`host_own` of the weights) and
+/// the margin kept for the system (`host_margin`, `--host-margin`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CpuFit {
+    pub context: usize,
+    pub weights: u64,
+    pub kv: u64,
+    pub own: u64,
+    pub margin: u64,
+}
+
+impl CpuFit {
+    /// The memory it needs free.
+    pub fn need(&self) -> u64 {
+        self.weights + self.kv + self.own + self.margin
+    }
+
+    pub fn text(&self) -> String {
+        format!(
+            "{} of weights and {} of keys and values for {} tokens in the computer's memory, {} the server's own besides, {} kept for the system (--host-margin GIB sets it)",
+            crate::ui::gib(self.weights),
+            crate::ui::gib(self.kv),
+            self.context,
+            crate::ui::gib(self.own),
+            crate::ui::gib(self.margin)
+        )
+    }
+}
+
+/// The CPU backend's plan of `sh` in `free` bytes of the computer's memory: the context asked (`asked`, at most the model's `most`), else the largest of
+/// `CPU_CTX` (src/runtime/cpu.rs) and the shorter ones down to 2,048 that fits; or why none does, in words.
+pub fn cpu_fit(sh: &Shape, free: u64, asked: Option<usize>, most: usize) -> Result<CpuFit, String> {
+    let at = |context: usize| {
+        let (weights, kv) = cpu_bytes(sh, context);
+        CpuFit { context, weights, kv, own: host_own(weights), margin: host_margin() }
+    };
+    let want = asked.unwrap_or(crate::runtime::cpu::CPU_CTX).min(most.max(1));
+    let tries: Vec<usize> = match asked {
+        Some(_) => vec![want],
+        None => std::iter::once(want).chain([4096, 2048].into_iter().filter(|&c| c < want)).collect(),
+    };
+    if let Some(f) = tries.iter().map(|&c| at(c)).find(|f| f.need() <= free) {
+        return Ok(f);
+    }
+    let f = at(*tries.last().unwrap_or(&want));
+    Err(format!("on the CPU it needs {} of the computer's memory ({}); {} are free", crate::ui::gib(f.need()), f.text(), crate::ui::gib(free)))
+}
+
+/// The refusal of `name` whose CPU plan does not fit (`cpu_fit`'s `why`): `run`'s and `fit`'s words.
+pub fn cpu_refusal(name: &str, why: &str) -> crate::ui::Refusal {
+    crate::ui::Refusal::unsupported(
+        format!("{name} does not fit this computer's memory: {why}"),
+        "A smaller model, more memory, or less context: --context 2048 (--host-margin GIB keeps less for the system)",
+    )
+}
+
+/// The plan for `sh` on a machine with no GPU (`plan`'s): the CPU backend (src/runtime/cpu.rs) at the lossless level alone, every weight in the computer's
+/// memory, sized by `cpu_fit`; each other level the family runs is listed with why the CPU does not run it. No speed is predicted (`CPU_UNMODELLED`).
+fn cpu_plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
+    let fam = ask.family;
+    let levels: Vec<&'static str> = levels::LEVELS
+        .iter()
+        .map(|l| l.name)
+        .filter(|n| ask.level.map_or(levels::names_now().contains(n), |a| a == *n))
+        .filter(|n| fam.is_none_or(|f| f.allows(n)))
+        .collect();
+    let most = ask.context.map_or(sh.max_ctx, |c| c.min(sh.max_ctx)).min(fam.and_then(|f| f.max_ctx).unwrap_or(usize::MAX));
+    let blank = |level: &'static str| Candidate {
+        level,
+        bits: 16.0,
+        weights: cpu_bytes(sh, 0).0,
+        placement: None,
+        context: 0,
+        kv: 0,
+        tok_s: 0.0,
+        prior: 0.0,
+        range: (0.0, 0.0),
+        prefill: None,
+        basis: "the CPU backend: no record".into(),
+        unmodelled: Some(CPU_UNMODELLED),
+        why: None,
+        load: None,
+    };
+    let options: Vec<Candidate> = levels
+        .iter()
+        .map(|&level| {
+            if level != CPU_LEVEL {
+                return Candidate {
+                    why: Some(format!(
+                        "the CPU backend runs the {CPU_LEVEL} level alone (the release's weights as stored): a lossy level's packs are the GPU's"
+                    )),
+                    ..blank(level)
+                };
+            }
+            match cpu_fit(sh, m.ram_free, ask.context, most) {
+                Ok(f) => Candidate { placement: Some(Placement::Cpu), context: f.context, weights: f.weights, kv: f.kv, ..blank(level) },
+                Err(why) => Candidate { why: Some(why), ..blank(level) },
+            }
+        })
+        .collect();
+    let chosen = options.iter().find(|o| o.why.is_none()).cloned();
+    let mut notes = vec!["no GPU found: the CPU backend runs the model (correct and slow: the engine's reference arithmetic, not tuned); --device cpu asks for it where there is a GPU".to_string()];
+    if chosen.is_none() {
+        notes.push("nothing fits this computer's memory on the CPU: a smaller model, more memory, or less context (--context 2048)".into());
+    }
+    Plan { backend: "CPU (the reference arithmetic of the layer kinds; no Metal or other GPU backend yet)".into(), chosen, options, notes }
+}
+
+/// Where a model runs, as `--device` (GLYD_DEVICE) says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunsOn {
+    /// The CPU backend (src/runtime/cpu.rs).
+    Cpu,
+    /// A GPU (NVIDIA's, or AMD's in a development build).
+    Gpu,
+}
+
+/// `--device cpu|gpu`: where a model runs; None where it is not given (a GPU where one is found, else the CPU backend: `cli::on_cpu`). Another value is refused.
+pub fn device_asked(a: &crate::args::Args) -> Result<Option<RunsOn>, crate::ui::Refusal> {
+    match a.flag("device").map(|v| v.trim().to_ascii_lowercase()) {
+        None => Ok(None),
+        Some(v) if v == "cpu" => Ok(Some(RunsOn::Cpu)),
+        Some(v) if v == "gpu" || v == "cuda" => Ok(Some(RunsOn::Gpu)),
+        Some(v) => Err(crate::ui::Refusal::new(
+            format!("--device {v}: cpu or gpu"),
+            "--device cpu runs the model on the CPU backend (correct and slow); --device gpu on a GPU; with neither, a GPU where one is found, else the CPU",
+        )),
+    }
+}
+
 /// `--host-margin GIB`: the computer's memory kept for the system, in GiB (0 keeps none); None where it is not given.
 pub fn margin_flag(a: &crate::args::Args) -> Result<Option<u64>, crate::ui::Refusal> {
     match a.flag("host-margin") {
@@ -1901,12 +2074,7 @@ fn backend_of(m: &Machine, main: usize) -> (String, Vec<String>) {
 pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
     // (the GPU with the most free memory; the first of equals)
     let Some(main) = (0..m.devices.len()).min_by_key(|&i| (std::cmp::Reverse(m.devices[i].free), i)) else {
-        return Plan {
-            backend: "none".into(),
-            chosen: None,
-            options: vec![],
-            notes: vec!["no GPU found: the CPU backend is not built yet (ROADMAP V4)".into()],
-        };
+        return cpu_plan(sh, m, ask);
     };
     let d0 = &m.devices[main];
     let (backend, mut notes) = backend_of(m, main);
@@ -3077,7 +3245,8 @@ fn first_reply(e: &mut dyn crate::conv::Gen, vocab: usize) -> Option<(usize, f64
     }
     // (token ids past the first thousand, which hold the special ones; the reply's tokens are not looked at)
     let prompt: Vec<u32> = (0..n).map(|i| (1000 + (i * 7919) % (vocab - 1100)) as u32).collect();
-    let o = crate::sched::Reply { params: Default::default(), max_new: 33, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false };
+    let o =
+        crate::sched::Reply { params: Default::default(), max_new: 33, ignore_eos: true, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
     let t0 = std::time::Instant::now();
     let (mut first, mut last, mut made) = (None, t0, 0usize);
     e.reply(&prompt, &o, &mut |_| {
@@ -3146,6 +3315,7 @@ fn gb(b: u64) -> String {
 
 fn where_(p: &Placement, m: &Machine) -> String {
     match p {
+        Placement::Cpu => format!("the CPU ({} cores), every weight in RAM", m.cores),
         Placement::Gpu(i) => format!("GPU {i} ({})", m.devices[*i].name),
         Placement::Split(g) => format!("split over GPUs {}", g.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")),
         Placement::DenseInRam { gpu, layers, bytes } => {
@@ -3213,7 +3383,14 @@ pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
             if let Some(l) = &c.load {
                 s += &format!("  {}\n", l.text());
             }
+            // (the CPU backend's: what it holds of the computer's memory, and no speed)
+            if c.placement == Some(Placement::Cpu) {
+                if let Ok(f) = cpu_fit(sh, m.ram_free, Some(c.context), c.context) {
+                    s += &format!("  {}: {} left of {} free\n", f.text(), gb(m.ram_free.saturating_sub(f.need() - f.margin)), gb(m.ram_free));
+                }
+            }
             match c.unmodelled {
+                Some(why) if why == CPU_UNMODELLED => s += &format!("  speeds: {why}\n"),
                 Some(why) if why == COPIED_UNMODELLED => {
                     s += &format!("  speeds: no estimate: {why}; once `glyd run` has made a reply here at this level, what it measured\n")
                 }
@@ -3235,6 +3412,10 @@ pub fn text(model: &str, sh: &Shape, m: &Machine, p: &Plan) -> String {
     }
     for n in p.notes.iter().filter(|n| !n.contains(PACK_NOTE)) {
         s += &format!("note: {n}\n");
+    }
+    if m.devices.is_empty() {
+        s += &format!("({CPU_SPEED_WORDS})\n");
+        return s;
     }
     s += &format!(
         "(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate {}, each class's floor a step and shares of that rate; prompts' a share of it too)\n",
@@ -3400,6 +3581,8 @@ pub struct Planned {
     pub packed: Option<&'static str>,
     /// The computer's memory the plans keep for the system (`margin_of` the machine's memory in all, or `--host-margin`).
     pub margin: u64,
+    /// The model was recognised from its files, no builder taking its type (`runtime::generic`): no level of it is called lossless.
+    pub recognised: bool,
 }
 
 // ---- a release given by its files ------------------------------------------------------------------------------------------------------------------------------------------
@@ -3489,6 +3672,8 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let level = (tagged || packed.is_some()).then(|| layout.map_or("penguin", levels::name_of));
     let described = given_release(None).and_then(|g| g.machine.clone());
     let machine = match a.flag("machine") {
+        // (the CPU backend asked for: this computer's memory and cores, no GPU looked at)
+        None if device_asked(a)? == Some(RunsOn::Cpu) => Machine::cpu_only(),
         None => Machine::probe(),
         Some(n) if described.is_some() => Machine::from_json(described.as_deref().unwrap_or_default()).map_err(|e| Refusal::new(format!("{n}: {e}"), ""))?,
         Some(n) => match Machine::preset(n) {
@@ -3499,12 +3684,16 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
             .map_err(|e| Refusal::new(format!("{n}: {e}"), ""))?,
         },
     };
+    // (--device cpu: the CPU backend's plan, the machine's GPUs set aside, as `run --device cpu` loads it)
+    let machine = if device_asked(a)? == Some(RunsOn::Cpu) { Machine { devices: Vec::new(), ..machine } } else { machine };
     // (the margin of the machine planned for, for every plan made here: `--host-margin`, else by its memory in all)
     let margin_for = MarginFor::machine(&machine, a)?;
     let margin = host_margin();
     let name = crate::cli::short_name(model);
-    // (config.json parsed once, every plan below sized from that one parse)
-    let config = crate::support::parsed(&crate::cli::config_text(model)?, &name)?;
+    // (config.json parsed once, every plan below sized from that one parse; with its files' tensors where no builder takes it, `runtime::generic`)
+    let text = crate::cli::config_text(model)?;
+    let config = crate::support::parsed(&text, &name)?;
+    let config = crate::cli::with_files_found(&text, std::sync::Arc::new(config), model).as_ref().clone();
     // the family as run treats it: a level it does not run at is refused in run's words
     let fam = match level {
         Some(l) => crate::support::check_in(&config, model, &name, l)?,
@@ -3529,6 +3718,10 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let positions = crate::tune!("GLYD_FIT_POSITIONS").and_then(|v| v.parse().ok()).unwrap_or(0);
     let ask = Ask { level, context, users, family: Some(fam), qat: levels::is_qat(model), positions };
     let mut p = plan(&sh, &machine, ask);
+    // (a model no builder takes, recognised from its files: said first among the notes)
+    if config.recognised() {
+        p.notes.insert(0, format!("{name}: {}", crate::runtime::generic::LABEL));
+    }
     if let Some(most) = whole {
         // (why not further: its readers norm its indexer's keys at two epsilons past there)
         p.notes.push(format!(
@@ -3572,10 +3765,15 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     // (the machine's refusal first: `run` checks the GPU before it sizes anything)
     let refusal = crate::support::machine(&machine).or(refusal).or_else(|| {
         p.chosen.is_none().then(|| {
-            Refusal::unsupported(
-                format!("{name} does not fit this machine at any level {} runs", fam.name),
-                "A smaller model, more memory, or less context: --context 4096",
-            )
+            // (the CPU backend's one level: why it does not fit, in the words `run` gives, `cli::load_cpu`)
+            let cpu = machine.devices.is_empty().then(|| p.options.iter().find(|o| o.level == CPU_LEVEL).and_then(|o| o.why.clone())).flatten();
+            match cpu {
+                Some(why) => cpu_refusal(&name, &why),
+                None => Refusal::unsupported(
+                    format!("{name} does not fit this machine at any level {} runs", fam.name),
+                    "A smaller model, more memory, or less context: --context 4096",
+                ),
+            }
         })
     });
     // the ladder from the level asked for, as `run` takes it: the steps printed with their costs, and the plan it loads (what `fit` shows first of all)
@@ -3599,7 +3797,21 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
         p.notes.insert(0, format!("{model} {PACK_NOTE} {l} level: this is the plan of that level alone, the one `glyd run {model}` loads"));
     }
     drop(margin_for);
-    Ok(Planned { model: model.to_string(), name, family: fam, shape: sh, machine, plan: p, refusal, ladder, positions: ask.positions(), packed, margin })
+    let recognised = config.recognised();
+    Ok(Planned {
+        model: model.to_string(),
+        name,
+        family: fam,
+        shape: sh,
+        machine,
+        plan: p,
+        refusal,
+        ladder,
+        positions: ask.positions(),
+        packed,
+        margin,
+        recognised,
+    })
 }
 
 /// The levels of `p` that `model` has run at on the GPU `gpu`, by the replies kept in `root`: each one's speed and band are what those replies reached,
@@ -3815,7 +4027,7 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
     let (model, p) = (f.model.as_str(), &f.plan);
     // each level's quality against the lossless level, as its card says (R14: src/quality.rs)
     let shown: Vec<&str> = p.options.iter().map(|o| o.level).collect();
-    let (quality_text, quality_json) = crate::quality::fit_block(model, &shown);
+    let (quality_text, quality_json) = crate::quality::fit_block_of(model, &shown, f.recognised);
     // (what the load leaves in the computer's memory by the load mode, #577: locked, pinned, in the page cache)
     let load = p.chosen.as_ref().and_then(|c| c.load.as_ref()).map(|lp| lp.host_load(crate::load_mode::choose(mode, lp.host_tier())));
     // (and where `--kv-host-memory` asks for the host tier of KV pages, #569: what `serve` gives it after the plan's weights there, and the memory then held in all)
@@ -5449,7 +5661,11 @@ pub mod sizing {
             (Some(_), Some(v)) => v.own.iter().chain(v.blocks.iter().flatten()).flat_map(|(_, s)| s.names()).collect(),
             _ => Default::default(),
         };
-        let kept: Vec<_> = kept.into_iter().filter(|t| !tower.contains(&t.name)).collect();
+        // (the tables its description reads by rows on the host take none of the GPU's memory: the checkpoint's files mapped, the page cache's, as the dynamic
+        // route holds them (`tables::off_gpu`): Qwen4's n-gram table and its embedding)
+        let host: std::collections::HashSet<String> = crate::dynamic::tables::host_names(c).into_iter().collect();
+        let kept: Vec<_> = kept.into_iter().filter(|t| !tower.contains(&t.name) && !host.contains(&t.name)).collect();
+        let packs: Vec<_> = packs.into_iter().filter(|p| !p.parts.iter().all(|(n, _)| host.contains(n))).collect();
         let typed = a.pos.get(1).map_or(name, |m| level(m, false).map_or(m.as_str(), |(m, _)| m));
         // (the smaller download a penguin refusal names, its weights at its layout)
         let smaller = match qat_wren(typed).filter(|_| layout == Layout::Tiered) {
@@ -10668,7 +10884,8 @@ mod tests {
         assert!(matches!(chosen(&p).placement, Some(Placement::ExpertsInRam { .. })) && chosen(&p).level == "hummingbird", "{p:?}");
         let p = plan(&qx, &Machine::preset("8xh100").unwrap(), Ask::default());
         assert!(chosen(&p).level == "penguin" && matches!(chosen(&p).placement, Some(Placement::Gpu(_) | Placement::Split(_))));
-        // the context is the most that fits, to 32,768 (or what is asked); a machine with no GPU has no plan yet
+        // the context is the most that fits, to 32,768 (or what is asked); a machine with no GPU plans the CPU backend: the lossless level alone, every
+        // weight in its memory, at its own context (src/runtime/cpu.rs `CPU_CTX`), no speed predicted
         assert_eq!(chosen(&plan(&q9, &Machine::preset("rtx4090").unwrap(), Ask::default())).context, TARGET_CTX);
         let none = Machine {
             name: "cpu".into(),
@@ -10680,7 +10897,40 @@ mod tests {
             arch: "x86_64".into(),
             peer: true,
         };
-        assert!(plan(&q9, &none, Ask::default()).chosen.is_none());
+        let p = plan(&q9, &none, Ask::default());
+        let c = chosen(&p);
+        assert_eq!(
+            (c.level, c.placement.clone(), c.context, c.unmodelled),
+            ("penguin", Some(Placement::Cpu), crate::runtime::cpu::CPU_CTX, Some(CPU_UNMODELLED))
+        );
+        assert!(p
+            .options
+            .iter()
+            .filter(|o| o.level != "penguin")
+            .all(|o| o.why.as_ref().is_some_and(|w| w.contains("CPU backend runs the penguin level alone"))));
+    }
+
+    /// The CPU backend's plan (`cpu_fit`): its weights two bytes a parameter, its keys and values in f32 for the context, the server's own and the margin
+    /// kept for the system; the context asked alone, else 8,192 and the shorter ones that fit; refused in words, naming the parts, where none does.
+    /// `--device` is cpu or gpu, another word refused.
+    #[test]
+    fn the_cpu_backend_plans_in_the_computers_memory() {
+        let sh = Shape { embed: 1e8, dense: 9e8, kv_full: 1000.0, release_bits: 16.0, max_ctx: 32768, ..Default::default() };
+        let gib = 1u64 << 30;
+        let f = cpu_fit(&sh, 64 * gib, None, 32768).unwrap();
+        assert_eq!((f.context, f.weights, f.kv, f.own, f.margin), (8192, 2_000_000_000, 2 * 1000 * 8192, host_own(f.weights), host_margin()));
+        // (room for 4,096 tokens and not 8,192: the shorter context; asked for 8,192: refused)
+        let tight = f.need() - f.kv + cpu_bytes(&sh, 4096).1;
+        assert_eq!(cpu_fit(&sh, tight, None, 32768).unwrap().context, 4096);
+        assert!(cpu_fit(&sh, tight, Some(8192), 32768).is_err());
+        let why = cpu_fit(&sh, gib, None, 32768).unwrap_err();
+        assert!(why.contains("on the CPU it needs") && why.contains("kept for the system") && why.contains("are free"), "{why}");
+        // (a release in f32: four bytes a parameter)
+        assert_eq!(cpu_bytes(&Shape { release_bits: 32.0, ..sh.clone() }, 0).0, 4_000_000_000);
+        let a = |v: &str| crate::args::Args::from(["run", "m", "--device", v].map(String::from));
+        assert_eq!((device_asked(&a("cpu")).unwrap(), device_asked(&a("GPU")).unwrap()), (Some(RunsOn::Cpu), Some(RunsOn::Gpu)));
+        assert!(device_asked(&a("tpu")).is_err());
+        assert_eq!(device_asked(&crate::args::Args::from(["run", "m"].map(String::from))).unwrap(), None);
     }
 
     #[test]
@@ -11065,6 +11315,34 @@ mod tests {
     }
 
     /// The released tensors of a fixture model of the dynamic route's families whose penguin is planned from its files' headers (GLM-5.3-Flash's, Qwen3.8-Flash-Next's).
+    /// Qwen4's release (its recorded headers, 105.8 GiB of files) as `glyd fit` plans it on the presets. Its n-gram table (128 shards, 39 GiB) and its
+    /// embedding are read by rows from the checkpoint's files on every route, on no GPU (`tables::host_names`). The 16 GB card (rtx4080s, 64 GB of RAM):
+    /// kestrel, the first of its levels that loads, its experts in the computer's memory at the level's block layout and a cache of them on the GPU; a
+    /// 24 GB card: wren on the GPU, every expert on it; an H100: penguin on the dynamic route, every expert on it.
+    #[test]
+    fn qwen4_on_the_presets() {
+        let (config, table) = recorded_release("Qwen4-35B-A3B");
+        let dir = model_dir("qwen4", "Qwen4-35B-A3B", &config);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let fit = |m: &str| {
+            let words = ["fit", dir.to_str().unwrap(), "--machine", m].map(String::from);
+            fit_report(&crate::args::Args::from(words)).unwrap_or_else(|r| panic!("{m}: {}", r.what))
+        };
+        let f = fit("rtx4080s");
+        let j = &f.json;
+        assert_eq!((j["family"].as_str(), j["level"].as_str()), (Some("Qwen4"), Some("kestrel")), "{}", f.text);
+        let host = j["experts"]["host_bytes"].as_u64().or(j["experts"]["ram_bytes"].as_u64()).unwrap_or(0);
+        assert!(!j["experts"].is_null() && host > 20 << 30 && j["gpu_total_bytes"].as_u64().unwrap() <= 16 << 30, "{}", f.text);
+        assert!(f.text.contains("penguin        0.0 GiB  does not fit"), "{}", f.text);
+        let f = fit("rtx4090");
+        assert_eq!(f.json["level"].as_str(), Some("wren"), "{}", f.text);
+        assert!(f.json["experts"].is_null(), "{}", f.text);
+        let f = fit("h100");
+        assert_eq!(f.json["level"].as_str(), Some("penguin"), "{}", f.text);
+        assert!(f.text.contains("its tables read by rows"), "{}", f.text);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// A release's config.json and its tensors as its recorded headers give them (tests/fixtures/headers: the Hub's safetensors headers, read by ranges, no weights).
     fn recorded_release(name: &str) -> (String, crate::sizes::Table) {
         let v: serde_json::Value = serde_json::from_str(&fixture(&format!("headers/{name}.json"))).unwrap();

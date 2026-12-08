@@ -1,15 +1,19 @@
 name: Fuzz
-# The parsers that read what a stranger sends (fuzz/: libFuzzer through cargo-fuzz, one target for each of them) fuzzed on CI machines of GitHub's: a minute for each on a pull request that touches a parser or the
-# targets (a job a target, side by side, each from its own corpus as the last nightly kept it: one after another in one job took 14 minutes of a pull request's 20), ten minutes each every night (a job a target), and by hand (gh workflow run fuzz.yml -f seconds=3600 -f targets="gguf json"). A target's corpus is cached from run to run and cut down to what adds coverage after a
-# long run. A crash fails its job, is kept as an artifact, and, on the nightly run, becomes an issue (label `fuzz-crash`) that names the run and holds no input.
+# The parsers that read what a stranger sends (fuzz/: libFuzzer through cargo-fuzz, one target for each of them) fuzzed on CI machines of GitHub's: ten minutes each every night (a job a target, each
+# from its own corpus as the last night kept it) and by hand (gh workflow run fuzz.yml -f seconds=3600 -f targets="gguf json"), and a minute each on a pull request, for the targets that read a
+# file the pull request changes (.github/scripts/fuzz-targets.sh: json.rs, the fuzz crate and its seeds are all of them), so a pull request that touches no parser does not start it and one
+# that touches plan.rs waits for config and machine, not fifteen. A target's corpus is cached from run to run and cut down to what adds coverage after a long run. A crash fails its job and is
+# kept as an artifact; the nightly's failure, a crash or a build that broke, opens or updates one issue, "Nightly fuzz: failures" (label `fuzz-crash`), that names the targets and links the run
+# and the artifacts (no input), and closes it on the first night that is clean. Nothing here is a required check.
 # Not in ci.yml: it builds with a nightly compiler and the sanitizers, and a pull request that touches no parser does not wait for it.
 on:
   pull_request:
     branches: [main]
     paths:
       - 'fuzz/**'
+      - '!fuzz/*.md'
+      - '!fuzz/**/*.md'
       - 'xtask/src/fuzz_seed.rs'
-      - '.github/workflows/fuzz.yml'
       - 'glyd-gpu/src/json.rs'
       - 'glyd-gpu/src/safetensors.rs'
       - 'glyd-engine/src/gguf.rs'
@@ -65,6 +69,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # (a pull request: its merge commit and the main it is merged into, which say what the pull request changes)
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: ${{ env.NIGHTLY }}
@@ -81,23 +87,58 @@ jobs:
           key: cargo-fuzz-${{ env.CARGO_FUZZ }}-${{ env.NIGHTLY }}
       - if: steps.tool.outputs.cache-hit != 'true'
         run: cargo "+$NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ" --locked
-      - name: Build
-        run: cd fuzz && cargo "+$NIGHTLY" fuzz build  # (debug assertions and overflow checks on: the default)
+      # Every target on the nightly and by hand (or the ones asked for); on a pull request the targets that read a file it changes (.github/scripts/fuzz-targets.sh), all of them when it
+      # changes the fuzz crate itself. A target that is in no row of the script fails here, so that a new one is not forgotten there.
       - id: list
         name: The targets
         env:
           ASKED: ${{ github.event.inputs.targets }}
         run: |
+          bash .github/scripts/fuzz-targets.sh --selftest
           all=$(cd fuzz && cargo "+$NIGHTLY" fuzz list)
-          if [ -n "$ASKED" ]; then
+          for t in $all; do
+            grep -qw "$t" .github/scripts/fuzz-targets.sh || { echo "::error::the fuzz target $t is in no row of .github/scripts/fuzz-targets.sh"; exit 1; }
+          done
+          chosen="$all"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --no-renames --name-only HEAD^1 HEAD | tee "$RUNNER_TEMP/changed"
+            want=$(bash .github/scripts/fuzz-targets.sh < "$RUNNER_TEMP/changed")
+            echo "targets of the changed files: ${want:-none known, so all}"
+            if [ -n "$want" ] && [ "$want" != all ]; then
+              chosen=""
+              for t in $all; do
+                case " $want " in *" $t "*) chosen="$chosen$t"$'\n' ;; esac
+              done
+              # (a target the pull request deletes is not in the list: a pull request that has none left fuzzes all)
+              [ -n "$chosen" ] || chosen="$all"
+            fi
+          elif [ -n "$ASKED" ]; then
             for t in $ASKED; do echo "$all" | grep -qx "$t" || { echo "no target $t"; exit 1; }; done
-            all=$(echo "$ASKED" | tr ' ' '\n')
+            chosen=$(echo "$ASKED" | tr ' ' '\n')
           fi
-          echo "targets=$(echo "$all" | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+          names=$(echo "$chosen" | xargs)
+          echo "fuzzing: $names"
+          echo "targets=$(echo "$names" | tr ' ' '\n' | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+          [ "$names" = "$(echo "$all" | xargs)" ] && echo "everything=true" >> "$GITHUB_OUTPUT" || echo "everything=false" >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          NAMES: ${{ steps.list.outputs.names }}
+          EVERYTHING: ${{ steps.list.outputs.everything }}
+        run: |
+          cd fuzz
+          # (debug assertions and overflow checks on: the default)
+          if [ "$EVERYTHING" = true ]; then
+            cargo "+$NIGHTLY" fuzz build
+          else
+            for t in $NAMES; do cargo "+$NIGHTLY" fuzz build "$t"; done
+          fi
       - name: Binaries
+        env:
+          NAMES: ${{ steps.list.outputs.names }}
         run: |
           mkdir -p bins
-          for t in $(cd fuzz && cargo "+$NIGHTLY" fuzz list); do cp "fuzz/target/x86_64-unknown-linux-gnu/release/$t" bins/; done
+          for t in $NAMES; do cp "fuzz/target/x86_64-unknown-linux-gnu/release/$t" bins/; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-bins
@@ -111,7 +152,6 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-      issues: write
     strategy:
       fail-fast: false
       matrix:
@@ -169,20 +209,65 @@ jobs:
           name: crash-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore
-      - name: Issue
-        if: failure() && github.event_name == 'schedule'
-        env:
+
+  # The nightly's one rolling issue. A night that failed (a target that crashed, or a build that broke) opens "Nightly fuzz: failures", or adds the night to it when it is open, naming the
+  # targets that failed and linking the run and the crash artifacts; the first clean night after closes it. The input of a crash stays in the artifact: a public issue is no place for
+  # the bytes of a crash that is not fixed yet. A cancelled night changes nothing.
+  report:
+    name: Nightly result
+    needs: [build, run]
+    if: always() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - env:
           GH_TOKEN: ${{ github.token }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
+          BUILT: ${{ needs.build.result }}
+          FUZZED: ${{ needs.run.result }}
         run: |
-          title="Fuzz crash: $TARGET"
-          if [ -n "$(gh issue list --state open --label fuzz-crash --search "\"$title\" in:title" --json number --jq '.[0].number')" ]; then
-            echo "an issue is open already"; exit 0
+          title="Nightly fuzz: failures"
+          night=$(date -u +%F)
+          open=$(gh issue list --state open --label fuzz-crash --search "\"$title\" in:title" --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ "$BUILT" = success ] && [ "$FUZZED" = success ]; then
+            if [ -n "$open" ]; then
+              gh issue close "$open" --comment "The nightly fuzz run of $night is clean: $RUN_URL. Closing this; a failure on a later night opens it again."
+            fi
+            exit 0
           fi
-          # (the input stays in the run's artifact: a public issue is no place for the bytes of a crash that is not fixed yet)
+          if [ "$BUILT" = cancelled ] || [ "$FUZZED" = cancelled ]; then echo "the run was cancelled: nothing to report"; exit 0; fi
+          failed=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" --paginate --jq '.jobs[] | select(.conclusion == "failure" and (.name | startswith("Fuzz "))) | .name | sub("^Fuzz "; "")')
+          crashes=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?per_page=100" --paginate --jq '.artifacts[] | select(.name | startswith("crash-")) | "\(.name) \(.id)"')
           {
-            echo "The nightly fuzz run of \`$TARGET\` crashed: $RUN (the input is the run's artifact \`crash-$TARGET\`)."
-            echo; echo "Replay: \`cd fuzz && cargo +$NIGHTLY fuzz run $TARGET <file>\`."
-          } > body.md
-          gh label create fuzz-crash --color B60205 --description "A fuzz target crashed" 2>/dev/null || true
-          gh issue create --title "$title" --label fuzz-crash --label "area: security" --body-file body.md
+            echo "The nightly fuzz run of $night failed: $RUN_URL"
+            echo
+            if [ "$BUILT" != success ]; then
+              echo "The targets did not build (the job \"Build the targets\" of the run)."
+            elif [ -z "$failed" ]; then
+              echo "A job of the run failed without a target's name: see the run."
+            else
+              echo "Targets that failed:"
+              for t in $failed; do
+                id=$(echo "$crashes" | awk -v n="crash-$t" '$1 == n { print $2 }')
+                if [ -n "$id" ]; then
+                  echo "- \`$t\`: the input is the run's artifact \`crash-$t\` ($RUN_URL/artifacts/$id)"
+                else
+                  echo "- \`$t\`: no input was kept (the job ended before one was written): see its log in the run"
+                fi
+              done
+              echo
+              echo "Replay an input: \`cd fuzz && cargo +$NIGHTLY fuzz run TARGET FILE\`."
+            fi
+          } > "$RUNNER_TEMP/body.md"
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh label create fuzz-crash --color B60205 --description "A fuzz target crashed" 2>/dev/null || true
+            gh issue create --title "$title" --label fuzz-crash --label "area: security" --body-file "$RUNNER_TEMP/body.md"
+          fi

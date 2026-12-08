@@ -1822,6 +1822,9 @@ impl Body {
             Body::Mixer(Mixer::Mamba2(_) | Mixer::ShortConv(_)) => &[&["in"], &["o"]],
             Body::Ffn(Ffn::Mlp(_)) => &[&["gate", "up"], &["down"]],
             Body::Ffn(Ffn::Moe(_)) => &[&["latent_down"], &["latent_up"], &["shared_gate", "shared_up"], &["shared_down"]],
+            // (the segmented n-gram embedding's key and value, one product as its lowering stacks them (`dynamic::lower::qwen4x`); its table is read by
+            // rows, no product)
+            Body::Ngram(n) if n.form == NgramForm::Segmented => &[&["key", "value"]],
             Body::Mixer(Mixer::Compressed(_)) | Body::Ngram(_) | Body::PerLayer(_) => return None,
         })
     }

@@ -54,9 +54,11 @@ These are exit 3 unless noted. The message says what to do; the usual ones:
 | `X is a ...ForCausalLM model, which this engine does not support yet` | The model's kind is not one of the [Models](models.md) families. | Pick a model of a listed family; `glyd supports MODEL` says whether the engine runs one before anything is downloaded. |
 | `GLM-5.3-Flash (GLM-5.3-Flash) runs at the penguin and hummingbird levels in this engine, not linnet` | The family does not run that level. | Use the level the message offers, or see [Models](models.md). |
 | `it needs ... GiB of GPU memory` | The model does not fit at the level and context asked. | A lower level, a smaller `--context`, another GPU, or for a mixture of experts more of the computer's memory (`--host-memory`). `glyd fit MODEL` shows each level's size first. |
-| `no GPU was found: the engine's CPU backend is not built yet` | No usable GPU. | See [Install](install.md). |
+| `... runs on the CPU backend (no GPU was found)` (not a refusal) | No GPU here: the model runs on the CPU, slowly. | Expected on a Mac or a machine without a GPU ([Install](install.md#no-gpu-the-cpu-backend)). A small model; `glyd fit MODEL` says whether it fits the memory. |
+| `X does not fit this computer's memory: on the CPU it needs ...` | The CPU backend's plan: weights, keys and values and the margin for the system are more than is free. | A smaller model, less `--context`, or `--host-margin GIB` to keep less for the system. |
+| `X at the wren level on the CPU: the CPU backend runs the penguin level alone` | A lossy level is the GPU's. | Run it as released (`glyd run MODEL --device cpu`), or the level on an NVIDIA GPU. |
 | `AMD GPUs run in development builds only (GLYD_HIP=1)` | AMD is a development build. | `GLYD_HIP=1 cargo build --release -p glyd-engine`. |
-| `Apple GPUs are not supported yet` | macOS. | The engine needs an NVIDIA GPU on Linux. |
+| `Apple GPUs are not supported yet` | A plan for a machine with an Apple GPU (`--machine`). | On a Mac itself models run on the CPU backend; the Metal backend is planned. |
 | `glyd service` says its port is in use, and names the program | Something else has the service's port. The service never moves to another port. | Stop that program, or `glyd service --port N`; `glyd ps`, `stop` and `run` read `--port N` or `GLYD_SERVICE_PORT=N`. |
 | `port 8000 is in use by another program` (exit 1) | You gave `--port` and something else has it. | Another port, `--port 8001`. Without `--port` the server takes the next free port up to 8020. |
 | `Gemma 4 ... not in this engine yet` | Gemma 4's 26B-A4B and E models are refused. | Gemma 4 12B or 31B. |

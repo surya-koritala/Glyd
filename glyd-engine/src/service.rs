@@ -412,6 +412,10 @@ impl Models {
                 if let (Some(_), Some(dir)) = (&v.template, &self.variants) {
                     set("chat-template", crate::variant::template_file(dir, &v.name).to_string_lossy().into_owned());
                 }
+                // (its adapter under its own name: the request, which names the variant, runs with it on that server; src/lora.rs)
+                if let Some(l) = v.lora_flag() {
+                    set("lora", l);
+                }
                 base.serve = Some(base.arg.clone());
                 base.arg = format!("{}@{}", base.arg, v.name);
                 base.name = v.name.clone();
@@ -1670,7 +1674,7 @@ fn pull_plan(
         e => (502, format!("cannot read {repo}'s config.json from the Hugging Face Hub ({e})")),
     })?;
     let name = crate::levels::short_name(repo);
-    let c = crate::cli::model_config_of(&config, &name).map_err(said)?;
+    let c = crate::cli::with_files_found(&config, crate::cli::model_config_of(&config, &name).map_err(said)?, repo);
     // (a family of the dynamic route runs its release as it is; any other is held to what the engine runs, and to bf16 weights, before anything is downloaded)
     if crate::dynamic::split::family_in(&c).is_none() {
         crate::cli::supported_in(&name, &c).map_err(said)?;

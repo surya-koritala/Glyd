@@ -749,6 +749,7 @@ fn sched(a: &Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     // each alone, on the engine's own sequence (`conv::Gen::reply`)
     let mut alone = Vec::new();

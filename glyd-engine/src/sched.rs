@@ -137,6 +137,9 @@ pub struct Reply {
     pub stop_ids: Vec<u32>,
     /// Progress events asked for while the prompt is read (`Ev::Progress`; llama.cpp's `return_progress`).
     pub progress: bool,
+    /// The LoRA adapter the reply runs with (src/lora.rs): 0 the base model, k the server's k-th adapter (`lora::Set::select`, by the request's `model`).
+    /// Its sequence's cache scope is the adapter's too: what one adapter's sequences leave in the cache is found by that adapter's alone.
+    pub adapter: u32,
 }
 
 /// A reply's thinking as the scheduler follows it: the tokens of the mark that opens it and of the mark that closes it (the family's own: `tools::Row::reasoning`),
@@ -409,6 +412,15 @@ pub trait ModelStep {
             Ok(())
         } else {
             Err(crate::ffi::Error::of(Kind::Request, "this model reads no images".to_string()))
+        }
+    }
+    /// The sequence that takes `slot` runs with LoRA adapter `k` (src/lora.rs: 1-based, 0 the base model): told beside `images`, each time it takes a slot.
+    /// A step that serves adapters runs each of its rows with its sequence's; any other refuses an adapter.
+    fn adapter(&mut self, _slot: i32, k: u32) -> Result<()> {
+        if k == 0 {
+            Ok(())
+        } else {
+            Err(crate::ffi::Error::of(Kind::Request, "this model serves no LoRA adapters".to_string()))
         }
     }
     /// Whether the step holds replies exact (`--exact-replies`, src/dynamic/rows.rs `exact`): a token's keys and values are then one thing as a prompt's row and
@@ -703,6 +715,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn images(&mut self, slot: i32, prompt: &[u32], images: &[Arc<crate::vision::Image>]) -> Result<()> {
         (**self).images(slot, prompt, images)
+    }
+    fn adapter(&mut self, slot: i32, k: u32) -> Result<()> {
+        (**self).adapter(slot, k)
     }
     fn prompt_len(&mut self, slot: i32, n: usize) -> Result<()> {
         (**self).prompt_len(slot, n)
@@ -1019,15 +1034,20 @@ struct Kept {
 /// the few tokens every prompt of a template begins with, nor for a system prompt that another conversation shares, unless that is most of it.
 const KEEP_LEAST: usize = 32;
 
-/// A request's cache scope (`Submit::salt`) with its images: the same where it has none, else a digest of the scope and the images' keys in order, so that
-/// what one prompt's tokens left in the cache is found again only by a prompt with the same images in the same places (their tokens are all the image token).
-fn image_scope(salt: u64, images: &[Arc<crate::vision::Image>]) -> u64 {
-    if images.is_empty() {
+/// A request's cache scope (`Submit::salt`) with its images and its adapter (`Reply::adapter`): the same where it has neither, else a digest of the scope,
+/// the images' keys in order and the adapter, so that what one prompt's tokens left in the cache is found again only by a prompt with the same images in
+/// the same places (their tokens are all the image token) run with the same adapter (an adapter's keys and values are not the base model's).
+fn image_scope(salt: u64, images: &[Arc<crate::vision::Image>], adapter: u32) -> u64 {
+    if images.is_empty() && adapter == 0 {
         return salt;
     }
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (salt, images.iter().map(|i| i.key).collect::<Vec<u64>>()).hash(&mut h);
+    if adapter == 0 {
+        (salt, images.iter().map(|i| i.key).collect::<Vec<u64>>()).hash(&mut h);
+    } else {
+        (salt, images.iter().map(|i| i.key).collect::<Vec<u64>>(), "lora", adapter).hash(&mut h);
+    }
     h.finish() | 1
 }
 
@@ -1806,7 +1826,7 @@ impl<B: ModelStep> Sched<B> {
             if s.reply.params.prompt_logprobs.is_some() && s.images.is_empty() && prompt.len() > 1 { prompt.split_off(1).into() } else { VecDeque::new() };
         let (prompt_len, asked) = (prompt.len(), prompt.len() + scoring.len());
         // (a prompt with images finds in the cache, and leaves there, only what prompts with the same images do: its scope is its images' too)
-        let salt = image_scope(s.salt, &s.images);
+        let salt = image_scope(s.salt, &s.images, s.reply.adapter);
         // (the span of the caller's its request came under, where traces are on and it carried one: its spans go under it)
         let caller = crate::otel::adopted(&s.abort);
         let seq = Seq {
@@ -2337,7 +2357,12 @@ impl<B: ModelStep> Sched<B> {
             }
             let mut s = self.waiting.remove(k).expect("a waiting sequence");
             // (a step on shared pages reads no images: a prompt with them ends in words)
-            if let Err(e) = self.be.images(-1, &s.tokens[..s.prompt], &s.images).and_then(|_| self.be.prompt_len(-1, s.asked)) {
+            if let Err(e) = self
+                .be
+                .images(-1, &s.tokens[..s.prompt], &s.images)
+                .and_then(|_| self.be.adapter(-1, s.reply.adapter))
+                .and_then(|_| self.be.prompt_len(-1, s.asked))
+            {
                 self.rt.figures.finished("error", s.began, &s.trace, s.generated);
                 self.pending.push((s.out.clone(), Ev::End(Err(e))));
                 continue;
@@ -2588,7 +2613,12 @@ impl<B: ModelStep> Sched<B> {
         }
         let mut s = self.waiting.remove(k).expect("a waiting sequence");
         // (its images told to the step: a step that cannot read them ends the request in words, its slot given back)
-        if let Err(e) = self.be.images(slot, &s.tokens[..s.prompt], &s.images).and_then(|_| self.be.prompt_len(slot, s.asked)) {
+        if let Err(e) = self
+            .be
+            .images(slot, &s.tokens[..s.prompt], &s.images)
+            .and_then(|_| self.be.adapter(slot, s.reply.adapter))
+            .and_then(|_| self.be.prompt_len(slot, s.asked))
+        {
             self.be.release(&[slot])?;
             self.free.as_mut().expect("a slot step").push(slot);
             self.rt.figures.finished("error", s.began, &s.trace, s.generated);
@@ -2651,6 +2681,7 @@ impl<B: ModelStep> Sched<B> {
         }
         // (its images told to the step again, in this slot: the rows it has not run yet read them, all turn by their positions)
         self.be.images(slot, &s.tokens[..s.prompt], &s.images)?;
+        self.be.adapter(slot, s.reply.adapter)?;
         self.be.prompt_len(slot, s.asked)?;
         s.trace.admit();
         s.ran.get_or_insert_with(std::time::Instant::now);
@@ -4053,7 +4084,15 @@ pub(crate) mod tests {
     }
 
     fn reply(max_new: usize) -> Reply {
-        Reply { params: Params { temperature: 0.0, ..Params::default() }, max_new, ignore_eos: false, logprobs: None, stop_ids: Vec::new(), progress: false }
+        Reply {
+            params: Params { temperature: 0.0, ..Params::default() },
+            max_new,
+            ignore_eos: false,
+            logprobs: None,
+            stop_ids: Vec::new(),
+            progress: false,
+            adapter: 0,
+        }
     }
 
     pub fn add<B: ModelStep>(s: &mut Sched<B>, prompt: Vec<u32>, max_new: usize) -> (Receiver<Ev>, Arc<AtomicBool>) {
@@ -5451,7 +5490,7 @@ pub(crate) mod tests {
                 let (tx, rx) = channel();
                 s.submit(Submit {
                     prompt: p.clone(),
-                    reply: Reply { params, max_new: 12, ignore_eos: false, logprobs: None, stop_ids: Vec::new(), progress: false },
+                    reply: Reply { params, max_new: 12, ignore_eos: false, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 },
                     out: tx,
                     abort: Arc::new(AtomicBool::new(false)),
                     resumed: Default::default(),
@@ -5622,7 +5661,7 @@ pub(crate) mod tests {
                 let (tx, rx) = channel();
                 s.submit(Submit {
                     prompt: p.clone(),
-                    reply: Reply { params, max_new: 10, ignore_eos: false, logprobs, stop_ids: Vec::new(), progress: false },
+                    reply: Reply { params, max_new: 10, ignore_eos: false, logprobs, stop_ids: Vec::new(), progress: false, adapter: 0 },
                     out: tx,
                     abort: Arc::new(AtomicBool::new(false)),
                     resumed: Default::default(),
@@ -5676,6 +5715,7 @@ pub(crate) mod tests {
                 logprobs: None,
                 stop_ids: Vec::new(),
                 progress: false,
+                adapter: 0,
             },
             out: tx,
             abort: Arc::new(AtomicBool::new(false)),
@@ -5706,6 +5746,7 @@ pub(crate) mod tests {
                     logprobs: None,
                     stop_ids: Vec::new(),
                     progress: false,
+                    adapter: 0,
                 },
                 out: tx,
                 abort: Arc::new(AtomicBool::new(false)),
@@ -5751,7 +5792,8 @@ pub(crate) mod tests {
             let rxs: Vec<_> = which
                 .iter()
                 .map(|&k| {
-                    let reply = Reply { params: kinds[k].clone(), max_new: 12, ignore_eos: false, logprobs: None, stop_ids: Vec::new(), progress: false };
+                    let reply =
+                        Reply { params: kinds[k].clone(), max_new: 12, ignore_eos: false, logprobs: None, stop_ids: Vec::new(), progress: false, adapter: 0 };
                     add_reply(&mut s, prompt(k as u32 + 3, 9 + 4 * k), reply)
                 })
                 .collect();
@@ -5793,6 +5835,7 @@ pub(crate) mod tests {
                     logprobs: None,
                     stop_ids,
                     progress: false,
+                    adapter: 0,
                 },
                 out: tx,
                 abort: Arc::new(AtomicBool::new(false)),

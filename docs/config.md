@@ -210,9 +210,11 @@ These are a command line's or the environment's alone.
 
 | Flag | Environment | What |
 | :--- | :--- | :--- |
+| `--device WHERE` | `GLYD_DEVICE` | Where the model runs: gpu, or cpu (the CPU backend: the release's weights as stored, correct and slow); not given, a GPU where one is found, else the CPU |
 | `--config FILE` | `GLYD_CONFIG` | The config file to read in place of the default one (docs/config.md); none reads no file |
 | `--api-key KEY` | `GLYD_API_KEY` | The API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps) |
 | `--status-file FILE` | `GLYD_STATUS_FILE` | A file the start writes its state to: ready, or the reason of a refusal |
+| `--lora NAME=PATH` | `GLYD_LORA` | A LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter) |
 
 ## The schema
 
