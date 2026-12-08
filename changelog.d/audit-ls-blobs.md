@@ -1,1 +1,0 @@
-- `glyd ls` counts a model's files in the Hugging Face cache's shared blob store (`hub/blobs/`, where a recent `huggingface_hub` keeps them), and `glyd rm` takes them out where no other repo links to them, saying what it left; before, `ls` showed 0.1 MiB for a 2.2 GB model and `rm` left its weights.

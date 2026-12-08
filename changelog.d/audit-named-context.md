@@ -1,1 +1,0 @@
-- `glyd fit MODEL --context N` where no level holds that context plans the longest shorter context that loads, as `run` and `serve` load it, and exits 0; before, it said "Plan: none fits" and exited 3 beside a ladder that said the model loads.
