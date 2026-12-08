@@ -5110,9 +5110,18 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
         let mut next: Option<Job> = None;
         loop {
             if next.is_none() {
-                next = if sched.idle() { wrx.recv().ok() } else { wrx.try_recv().ok() };
-                if next.is_none() && sched.idle() {
-                    return;
+                if sched.idle() {
+                    // (nothing runs: a job is waited for, a second at most, and what other programs hold of the GPU is read between, `Sched::read_idle`)
+                    match wrx.recv_timeout(crate::sched::MEMORY_READ) {
+                        Ok(job) => next = Some(job),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            sched.read_idle();
+                            continue;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                } else {
+                    next = wrx.try_recv().ok();
                 }
             }
             while let Some(job) = next.take() {
@@ -5622,6 +5631,37 @@ pub(crate) mod tests {
         for class in ["{priority=\"-5\",key=\"sha256:", "{priority=\"10\",key=\"other\"} 1"] {
             assert!(metrics.lines().any(|l| l.starts_with("glyd_sequences_admitted_total") && l.contains(class)), "{class}: {metrics}");
         }
+    }
+
+    /// #863: GPU memory another program takes while the model is idle is read all the same (the server's loop waits a second at most for a job and reads
+    /// what other programs hold between, `Sched::read_idle`): it is in `memory.pressure` (and `glyd ps`) within two seconds, with no request. Before, the loop
+    /// waited for a job with no end and nothing was read until the next request.
+    #[test]
+    fn memory_taken_while_the_model_is_idle_is_in_the_pressure_within_two_seconds() {
+        let rt = crate::runtime::context::Context::new();
+        let others = Arc::new(std::sync::atomic::AtomicU64::new(700 << 20));
+        let mut f = Fake::new(64, 32);
+        f.others = Some(others.clone());
+        let _addr = serve_fake_in(f, None, 2, false, None, &[], rt.clone());
+        let within = |ok: &dyn Fn(&crate::runtime::context::Pressure) -> bool| {
+            let t = std::time::Instant::now();
+            // (two seconds, and a little for a busy machine's threads)
+            while t.elapsed() < std::time::Duration::from_millis(2500) {
+                if ok(&rt.pressure()) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            false
+        };
+        // (no request has come: the first reading is what other programs hold when serving begins)
+        assert!(within(&|p| p.base == Some(700 << 20) && p.measured_at.is_some()), "{:?}", rt.pressure());
+        others.store((700 << 20) + (3 << 30), Relaxed);
+        assert!(within(&|p| p.taken == 3 << 30 && p.since.is_some()), "{:?}", rt.pressure());
+        assert!(rt.pressure().words().unwrap().starts_with("GPU memory taken by another process: 3072 MiB since"), "{:?}", rt.pressure().words());
+        // (and given back while still idle)
+        others.store(700 << 20, Relaxed);
+        assert!(within(&|p| p.taken == 0 && p.since.is_none()), "{:?}", rt.pressure());
     }
 
     /// P5e: the prompt tokens a completion found in the cache are in its usage as OpenAI's API has them (`prompt_tokens_details.cached_tokens`, among `prompt_tokens`), whole

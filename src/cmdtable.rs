@@ -581,12 +581,21 @@ pub const CMDS: &[Cmd] = &[
                  its licence and to run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate-networks.md.",
         flags: &["offline"],
     },
-    Cmd { name: "ls", args: "", summary: "the models downloaded, with their level and size on disk", detail: "The packed copies made for this GPU are totalled below.", flags: &["json", "all"] },
+    Cmd {
+        name: "ls",
+        args: "",
+        summary: "the models downloaded, with their level and size on disk",
+        detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size. The packed copies made for this GPU \
+                 are totalled below.",
+        flags: &["json", "all"],
+    },
     Cmd {
         name: "rm",
         args: "MODEL[:LEVEL]",
         summary: "take a model out of the cache, and its packed copies",
-        detail: "A name with no level takes every level of the model. No other model's files are touched.",
+        detail: "A name with no level takes every level of the model, and the copies decoded from its GGUF files or quantized weights. A file the Hub cache's \
+                 shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes out the copies decoded from that file (the file stays). \
+                 No other model's files are touched.",
         flags: &[],
     },
     Cmd {

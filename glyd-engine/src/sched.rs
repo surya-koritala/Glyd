@@ -1306,8 +1306,9 @@ const MEMORY_CLEAR: std::time::Duration = std::time::Duration::from_secs(10);
 pub const MEMORY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 /// The words a sequence ends with when GPU memory held it back past MEMORY_PATIENCE: answered 503 with `Retry-After`, as a server that is busy.
 pub const MEMORY_TAKEN: &str = "another program has taken the GPU memory this request needs: it waited 30 seconds for the memory to be free; try again later";
-/// How often the scheduler reads what other programs hold of the GPU (`ModelStep::others_hold`).
-const MEMORY_READ: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often the scheduler reads what other programs hold of the GPU (`ModelStep::others_hold`): in its rounds, and while nothing runs (the server's
+/// loop waits this long at most for a job, then reads it: `Sched::read_idle`).
+pub const MEMORY_READ: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// GPU memory another program took (`Sched::squeeze`): when the squeeze began and when a step last found no memory, nothing let in until `until`, the wait before
 /// the next try, and the sequences that may run together until it is over.
@@ -2320,6 +2321,15 @@ impl<B: ModelStep> Sched<B> {
         });
         self.flush();
         self.gauges();
+    }
+
+    /// While nothing runs: what other programs hold of the GPU read as a round reads it (`read_memory`, once a second at most), the step's GPU made current
+    /// first. A server whose model is idle still sees memory another program takes (`glyd ps`, `/v1/glyd/info`'s `memory.pressure`); before, nothing was
+    /// read until the next request. An error making the GPU current is the next round's to meet and say.
+    pub fn read_idle(&mut self) {
+        if self.be.make_current().is_ok() {
+            self.read_memory();
+        }
     }
 
     /// Once a second: what other programs hold of the GPU read for the status (`Context::pressure`), and a squeeze whose steps have had their memory for MEMORY_CLEAR over.
