@@ -6,6 +6,124 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.38.0 — 2026-12-08
+
+- The engine can be embedded (#249): a Rust API (`glyd_engine::library`) and a C library over it (`glyd-engine-c`, `libglydengine`, its header
+  `include/glyd_engine.h`). A program opens a model as `glyd serve` loads it (by directory, Hub name, short name or GGUF file, with a level, a context
+  and a GPU), generates from a text, token ids or a conversation with a callback for each token, tokenizes, detokenizes and closes it.
+  - A load callback is told the stages and their bytes (files, weights on the GPU, ready) and can stop the load: what it had allocated is freed.
+    A generation callback is told the prompt as it is read, then each token with its text, and can stop the reply.
+  - The C interface: opaque handles, status codes with the last error in words, no panic across the boundary, UTF-8 strings with stated
+    lifetimes, a version and an interface number; a test holds the header to the library's exports. docs/library.md says how to build and link
+    it, and the rules for threads and errors.
+- `glyd serve` holds its queue's bounds exactly: the scheduler, which owns the queue, refuses a request that would pass `--max-queued-requests` or `--max-queued-tokens` once its prompt is counted, so requests that come together can no longer pass a bound by a few. Two new bounds: `--first-token-target SECS` caps the waiting prompt tokens at what this model's prompts run in that time on this machine (the rate its plan's runs measured, then the server's own), and `--kv-free-floor X` refuses new requests while requests wait and less than that share of the KV cache is free. Every refusal of these bounds, and every request a waiting or running timeout ends, is now 503 with `Retry-After` in its API's error shape, answered at once. `glyd service` holds a request waiting for a free model place to `--waiting-timeout` where it is given (30 s otherwise), and its 503s carry `Retry-After` too.
+- `--admission-order lpm|shortest-prefill-first` (SGLang's policies) lets in first, within a priority and over the first 64 waiting requests, the request whose prompt the KV cache holds most of, or the one with the fewest prompt tokens still to run; `--admission-aging SECS` (10 s) bounds how long the order may hold a request back. The default stays arrival order. `glyd_queue_uncached_prompt_tokens` and `/stats`' `queue_uncached_prompt_tokens` say how much waiting prompt work the cache does not already hold.
+- With `--long-prefill-token-threshold`, two of vLLM's settings: `--long-prefill-token-threshold-adaptive` gives long prompts read together an equal share of each step, and `--max-long-partial-prefills N` limits how many long prompts are read in one step so short prompts go beside them. A short prompt's first token no longer waits for a long prompt to finish reading.
+- Request priorities reach every API: the Messages API and Ollama's `/api/chat` and `/api/generate` take the same `priority` field as chat, completions and Responses. `--wait-cap SECS` lets a request that has waited that long in next, whatever its priority, so a low-priority request is not starved by a steady stream of high ones. `--priority-scheduling-preemption-threshold N` (SGLang's) sends a running request back for a waiting one more preferred by more than N; the one sent back goes on later with its stream whole. `--key-policy JSON` names API keys by their SHA-256 and gives each a weight and a priority range: the turns within a priority are shared among the keys by deficit round robin (two keys of equal weight, one flooding, each had half of the tokens let in). New metrics count sequences by priority and key, and the tokens each key used.
+- `glyd fit` names a GGUF repo's file (`REPO-GGUF:Q4_K_M`) or a quantized checkpoint as you gave it, in its first line and in `--json`'s `model`; before, both named the folder in the cache it plans from, a path under your home directory.
+- A release's config key that is null no longer refuses the model: gemma-4-31B-it, whose config carries `expert_intermediate_size: null`, was refused by `fit`, `run` and `serve` with "config key expert_intermediate_size is not understood".
+- In the compression program's image (`ghcr.io/surya-koritala/glyd:cpu`), `glyd run`, `serve` and `doctor` say to use the engine's image (`ghcr.io/surya-koritala/glyd`), not the release script.
+- `glyd service` answers `GET /api/version` itself, as `glyd serve` does: Ollama's clients ask it first (`ollama --version`, Open WebUI), and the service answered 404.
+- A model cut into stages over GPUs serves several users at once: each stage holds every user's keys, values and states of its layers, the planner keeps `--users` where they fit beside the stages (it planned one sequence before), and each user's reply is the reply alone. A prompt's chunks, and a step's sequences, are queued through the stages, so the stages work at the same time on different chunks or sequences; a slow stage holds the ones before it back. The plain dense kind and the described layers load in stages too. All of it is held on one GPU (every stage on GPU 0, each its own thread), never run on several GPUs; how much faster the queue makes a prompt on two GPUs is not measured.
+- `glyd-engine towercheck` holds a tower layer to twice the CPU reference's own rounding noise (its bf16 rounding points against f32, printed
+  beside each layer) where that is larger than the layer kind's bound. MiniCPM-V 4.7's window merge, whose MLP sums four times as long as a plain
+  layer's, is within it on the release; every plain layer keeps its bound.
+
+- `glyd serve` of Qwen4 (`Qwen/Qwen4-35B-A3B`) at a lossy level starts: the plan counted the first block of the sparse attention's
+  pooled keys (an entry every 4 tokens) at a token's bytes, and the server stopped after loading, its pools a block short of the context. On a
+  16 GB card with the experts in the computer's memory it answered chats, tool calls and thinking requests at kestrel and wren (77.8 and 111.4
+  tokens a second for one user).
+- LoRA adapters: `glyd serve MODEL --lora NAME=PATH_OR_REPO` (once for each adapter) serves PEFT LoRA adapters beside the model, a directory of `adapter_config.json` and `adapter_model.safetensors` or its Hub id, and a request whose `model` is NAME runs with that adapter, as vLLM's `--lora-modules` do; `/v1/models` lists each adapter with the model as its `parent`, and `/v1/glyd/info` names them (`adapters`, `info_version` 19). An Ollama Modelfile's `ADAPTER` line is read too: `glyd serve VARIANT` runs every request with the variant's adapter. The adapter's update is added at each adapted product's output and never folded into the weights, so the model's own replies stay as they were, at every level, and requests of different adapters run in one batch, each with its own; the prefix cache is each adapter's own. DoRA, LoRA biases, modules saved whole, aLoRA, GGUF adapters, `--exact-replies` with adapters and a module the model computes where no adapter is taken are refused by name. Adapters are given as the server starts: none are loaded or unloaded while it runs yet.
+- Models run where there is no GPU: on a Mac, or a computer without an NVIDIA GPU, `glyd run` and `glyd serve` load the model on the new CPU backend,
+  and `--device cpu` asks for it beside a GPU (`--device gpu` refuses to fall back). It is the engine's reference arithmetic of the layer kinds,
+  run whole: correct (its logits are that reference's, bit for bit, on every logits case's small model) and slow, with nothing tuned yet. On an
+  Apple M1 Max, LFM3-1.7B (its Q4_K_M GGUF, held as bf16) loaded in 3 s and wrote about 8 tokens a second. It runs the lossless level alone (the
+  release's weights as stored; a quantized GGUF file or checkpoint decoded as on a GPU), one request at a time, and reads no images yet; a lossy
+  level is refused on it. `glyd fit` plans it in the computer's memory (the weights, the keys and values in f32, the server's own and the margin
+  kept for the system) before anything is downloaded, at 8,192 tokens of context unless `--context` asks for another, and `glyd doctor` says
+  "GPU none found: models run on the CPU backend here" where it used to fail.
+- The Mac's release tarball holds `glyd` with the engine linked, so `glyd run`, `serve`, `fit` and `doctor` work on an Apple silicon Mac from a
+  release file (the PyPI wheel and Homebrew's `glyd` stay the compression program). The release script says so on a Mac, and on Linux with no
+  NVIDIA GPU `GLYD_CPU_ENGINE=1` installs the engine too.
+- MiniCPM-V 4.7 reads images: an image is a thumbnail and up to nine slices, as the release's processor cuts it, through its SigLIP tower and window
+  merge on the GPU, and its tokens take the release's canvas positions in the text. The image's pixels, tokens and positions are the release's own
+  processor's and model class's; the tower is held to its CPU reference layer by layer. MiniCPM-V 4.6 and MiniCPM-OCR still read text alone.
+- Qwen4 runs (`Qwen/Qwen4-35B-A3B`, `qwen4_moe`): the release of the Qwen 4 preview's layers (Gated DeltaNet, the sparse attention's indexer, four
+  residual streams, the hashed n-gram embedding, 256 experts) at its own counts. Penguin needs about 63 GiB of GPU memory; on a 16 GB card
+  `glyd fit` plans kestrel, the experts in the computer's memory (about 24 GiB) and a cache of them on the GPU, the n-gram table (39 GiB) read
+  from the release's files where it lies. Its prompts are tokenized as the release's own tokenizer does it: each part of the conversation on its
+  own, so that `<think>` written by a user stays text and the token ids are the release's (its README's example, id for id). Its FP8 release is
+  refused by name: its n-gram table has one scale for the whole table, which no table reader takes yet.
+- A model whose type no description builder takes is now read from its own files before it is refused: its `config.json` and the headers of its
+  safetensors, by the structure of its tensors (a pre-norm decoder of attention with grouped heads, rotary positions, windows by layer type, and
+  a gated MLP or experts with a router), each tensor accounted for by a layer kind the engine has. It runs in the row of the described layers,
+  and `glyd fit`, `glyd run`, `glyd serve` and `/v1/glyd/info` (`model.recognised_from_files`, `info_version` 18) say that it was recognised from
+  its files and has not been checked against a reference; no level of it is called lossless. Where a tensor, a config key or an option is not
+  settled by the files, it is refused with every one of them named, and `glyd-engine intake` says `Verdict: recognised generically` or
+  `Verdict: refused` with the list. Of the 145 configs the tests hold, 5 are recognised this way and each describes exactly as its family's builder
+  does; none is read differently.
+- Qwen3.8-2.4T-A95B's own chat template refuses a request that turns thinking off, in its words; its template, GLM-5.3's and the first
+  DeepSeek-V4.1-Flash's (each differs from its family's other releases') are read by their families' tool-call rows. Kimi-K3.1-Pro's and
+  Qwen3.8-2.4T-A95B's layer shapes have small models of their own in the GPU checks, and `glyd fit`'s recorded plans now hold DeepSeek-V4's
+  DSpark releases. None of the largest releases (GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro, DeepSeek-V4.1-Flash, the DSpark releases) has been
+  loaded on the machines they need.
+- `fit` on a machine of several GPUs prints one placement: what each GPU holds (a stage of layers with the embedding or the head, a slice of every layer, the whole model, or nothing) and its bytes, how the parts meet, and what the computer's memory holds; `fit --json` has it as `placement_gpus`. A model one GPU holds stays on one GPU, so every layer across several is planned only where none holds it. A machine file says whether its GPUs reach each other directly (`"peer": true` or `false`); where it does not say, datacenter GPUs (A100, H100, B200) do and other cards (GeForce, L4, workstation cards) do not, and their models are cut into stages.
+- A family of the described layers with a mixture of experts now runs at penguin (lossless) where its GPU does not hold every expert: the experts it has no room for stay in the computer's memory, as released, and are copied to the GPU as the router asks for them, as the lossy levels already did. `fit` offers it as the same step of the ladder, asked first (the misses are copied in, so no speed is said until it has run on the machine), with the computer's memory counted with the system's margin. Mellum 2.1 12B on an RTX 4080 SUPER (16 GB) is one: `glyd run JetBrains/Mellum2.1-12B-A2.5B-Instruct:penguin --yes` loads it with 47 of each layer's 64 experts on the card and 14.9 GiB of them in the computer's memory, and made 111 tokens a second there (kestrel, whole on the card, 264). With no level named, a level the GPU holds whole (kestrel there) is still taken first; where none is held whole, penguin with its experts in the computer's memory now comes before a lower level with them there (North Mini Code on an RTX 4080 SUPER, which was planned at kestrel).
+- Embedding models are served: `glyd serve` of a release whose files say how its token rows are pooled (sentence-transformers' `modules.json`, its Pooling module's `config.json` and a Normalize module, or a `pooling` key in `config.json`) answers `POST /v1/embeddings` (a string, a list of strings, token ids or lists of them; `encoding_format` float or base64; `dimensions` where the release allows a cut) and Ollama's `/api/embed` and `/api/embeddings`. Pooling by the first token, the mean, the maximum, the last token and sentence-transformers' other modes, normalised where the release says so. A model whose config says `is_causal: false` reads its input both ways, in one pass. Ministral 3 is read alone, as Nemotron 3 Embed has it. A model that writes text refuses the embedding routes in words, and an embedding model refuses requests for text. Rerankers and encoder (BERT-style) models are not served yet.
+- `glyd run`, `glyd serve` and `glyd service` write a record of a crash on this computer when they end by a panic, or by an engine error nothing can go on after (the GPU's
+  context lost): a small text file in `crashes/` of glyd's state folder (`$XDG_STATE_HOME/glyd`, else `~/.local/state/glyd`), with the version, the flags, the GPU and driver, the
+  panic's message and place, and the last lines of the engine's own log where it has one. No prompt, no path under your home folder and no token is in it (a flag's value is kept only
+  where it is a number or a time), the last 5 are kept, and nothing is sent anywhere. `glyd doctor --report` ends with the latest record (without the log's lines). `GLYD_NO_CRASH_RECORD=1`
+  turns it off. The opt-in public table of machines and models that work is not part of this.
+- A sliding latent attention layer (Hunyuan's and dots3.note's sliding layers) keeps only its window and a prompt chunk of keys in memory
+  when serving, as a sliding layer of plain attention does: its older pages go back to the pool, and `fit` counts it by its window. A
+  sequence of dots3.note took a whole context of latents on each such layer before. Those layers' pages stay 16-bit with `GLYD_KV=lossless`.
+- A tool call held to its schema now has every key the schema's `required` names, in every call format: the XML of Qwen3.5 to Qwen3.8 and Nemotron 3, GLM's keys and values, DeepSeek-V4's DSML, Muse's ATEM and Kimi-K3's tags took the parameters in any number, so a forced call could be `{}` (a random Qwen3.8-layout model wrote it at 17 of 20 seeds). The parameters are now held as the JSON grammar holds an object of the schema: in the schema's order, each required one there, none twice. Hermes JSON and Gemma 4's calls held `required` already.
+- `glyd run` and `glyd serve` say in one line where a newer release is out, at most once a day: they ask where the repository's `releases/latest` sends, in two seconds at the
+  most, and nothing is downloaded (`glyd update` moves to it). `GLYD_NO_UPDATE_CHECK=1`, or `update_check = false` in the config file's `[global]`, turns it off; it is never made
+  with `--offline`, `GLYD_OFFLINE` or `HF_HUB_OFFLINE`, nor where `CI` is set, and nothing that goes wrong with it is said.
+- `/v1/glyd/info` says what the chat template writes around a tool's answer and around a tool in the list of tools (`tool_calls.result_marks` and `tool_calls.list_marks`, each
+  `{"open": ..., "close": ...}` or null; `info_version` 17). They are said, not used: a request is answered as it was.
+- `glyd service` answers an error of Ollama's routes (`/api/show`, `/api/chat`, `/api/generate` and the rest under `/api/`: a model that fails to load, a name that is not
+  downloaded, a missing key) as Ollama does, `{"error": "..."}`; it answered in OpenAI's shape, which an Ollama client does not read.
+- `install.ps1 -Uninstall` (`& ([scriptblock]::Create((irm https://getglyd.com/install.ps1))) -Uninstall`, or `$env:GLYD_UNINSTALL = '1'` before `irm ... | iex`) takes out
+  `glyd.exe`, `glyd-engine.exe`, the engine's licence and GPU libraries from the install folder, and the folder's entry on your user PATH; the models, the cache and the config
+  file stay, and it says where they are. It has not been run on a Windows computer yet.
+- The user guide has a fit calculator, "What fits on a machine": pick a release and a machine (one of `fit`'s presets, or one with its GPUs'
+  count, their memory or the computer's free memory changed) and the page shows what `glyd fit` says, its table, its text and the command to
+  run it on a computer. The answer comes from `fit`'s own planner built for WebAssembly and run in the page; a pasted `config.json` is planned
+  too. `fit --machine FILE` reads the machine file the page writes for a changed machine.
+- The dense families besides the Qwen3.5 layout run larger than the GPU's memory: where no level of a dense model of the plain
+  dense kind (Llama's, Mistral's and Qwen's dense decoders) or of a family of the described layers (Granite, Domyn Edge,
+  Ricursive, Muse Glimmer and the others) fits the card, Glyd keeps the matrices of its last layers in the computer's memory and
+  copies each layer to the GPU before it runs, as it does for the Qwen3.5 layout. The answers are the same bits as with the whole
+  model on the GPU. It works at penguin too, the lossless packs copied as they are, so a named `:penguin` that does not fit loads
+  with more layers there instead of being refused. `glyd fit` shows the step, `glyd run` asks first and `glyd serve` takes it with
+  `--yes`; with no level named the level that keeps the fewest bytes there is taken. A model of looped depth, and penguin of a
+  model released in FP8, keep every layer on the GPU and say why.
+  Granite 4.2 30B (16.6 GB at wren), which `fit` refused on a 16 GB card, answers there at wren with 17 of its 64 layers in the
+  computer's memory.
+- Docker images: `ghcr.io/surya-koritala/glyd` (glyd with the engine, on NVIDIA's CUDA base image with cuBLAS) and `ghcr.io/surya-koritala/glyd:cpu` (the compression program), for amd64 and arm64, built from each release's signed tarballs and pushed when a release is published: `docker run --gpus all -p 8000:8000 -e GLYD_API_KEY=KEY ghcr.io/surya-koritala/glyd serve MODEL --host 0.0.0.0`.
+- `install.sh --uninstall` (`curl -LsSf https://getglyd.com/install.sh | sh -s -- --uninstall`) removes the program, its links and the background service, and keeps your models, cache and config.
+- winget: manifests for `Glyd.Glyd` are generated from each release (`scripts/winget_manifest.sh`); `winget install Glyd.Glyd` works once the package is accepted into winget's repository.
+- Connecting tools has the settings for the OpenAI Agents SDK and LlamaIndex agents (the base URL, the key, and the one thing each needs besides), and the GPU job runs both through a forced tool call, the result sent back and the model's reply (the Agents SDK on chat completions and on Responses, LlamaIndex streamed and not), holding each call to the schema the framework sent. The client checks' forced calls have a seed and a token budget past what a call takes, so a call cannot end half-written.
+- GGUF files of four more families load (#557): GLM-5.3 (`glm-dsa`), GLM-5.3-Flash (`glm5-next`), Ling (`bailingmoe3`) and Nemotron 3's
+  mixture of experts (`nemotron_h_moe`). `glyd run`, `serve` and `fit` take a 16-bit or a quantized file of them as they take the release; before,
+  each was refused.
+  - llama.cpp's converter stores the latent attention's kv_b product of GLM-5.3, GLM-5.3-Flash and Ling as two tensors (each head's key rows
+    turned, and its value rows): the reading joins them back into the release's one tensor, bit for bit from a 16-bit file.
+  - GLM-5.3's and Ling's draft layer is read as the draft head the release's description has; GLM-5.3-Flash's and Nemotron 3's is left, as their
+    descriptions leave it.
+  - A_log, which the converter stores as exp(A_log) (Ling) or -exp(A_log) (GLM-5.3-Flash, Nemotron 3), is read back within an ulp of the release's,
+    and the run says so.
+  - Still refused, with the reason: Qwen3.8 Flash-Next (the converter joins the n-gram embedding's shards into one table and moves its hash
+    constants, int64 tensors of the release, into the metadata), and the dense form of Nemotron-H (`nemotron_h`), whose MLP layers the engine
+    does not run.
+  - Not proven on a real file: every check is the family's small random model written as a GGUF in the tests and read back.
+- DeepSeek-V4.1's tool calls are read: its release's chat template writes DSML as `<｜DSML｜ calls>` (a space, and `calls`), which the row written for
+  DeepSeek-V4 did not read. Found by comparing the row derived from each family's template with the written one, now done for every template the
+  tests hold.
+
 ## v0.37.0 — 2026-12-07
 
 - Quantized safetensors checkpoints load and answer (#178). `glyd run`, `serve` and `fit` take a Hugging Face repo or directory whose
