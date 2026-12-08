@@ -220,9 +220,11 @@ fn listeners() -> Vec<Listener> {
 
 impl Facts {
     pub fn probe() -> Facts {
+        // (no driver to ask, or one that shows no GPU: no GPU, where the CPU backend runs; a driver that answers with an error is the GPU's failure)
         let gpus = match Dev::probe_all() {
             Ok(all) if machine::pick(&all).is_some() => Ok(all),
-            Ok(_) => Err("the driver shows none".to_string()),
+            Ok(_) => Ok(Vec::new()),
+            Err(e) if e.kind == crate::ffi::Kind::NoDriver => Ok(Vec::new()),
             Err(e) => Err(e.msg),
         };
         let wddm = gpus.as_ref().is_ok_and(|all| all.iter().any(|g| Dev::wddm(g.ordinal)));
@@ -285,6 +287,20 @@ impl Facts {
             peer,
         }
     }
+}
+
+/// What the GPU line says where there is none: the CPU backend runs the models (src/runtime/cpu.rs).
+pub const NO_GPU: &str = "none found: models run on the CPU backend here (correct and slow); a GPU needs its driver";
+
+/// What the CPU backend's line says: it is built, and when it runs.
+pub const CPU_BACKEND: &str = "built: a model of a described family runs whole on the CPU, the release's weights as stored, correct and slow \
+     (the default where no GPU is found; --device cpu where there is one)";
+
+/// The CPU backend's plan of the sample model on a machine with no GPU (`plan::cpu_fit`), or why it does not fit.
+pub fn sample_cpu(m: &Machine) -> Result<plan::CpuFit, String> {
+    let c = crate::support::parsed(SAMPLE_CONFIG, SAMPLE_MODEL).map_err(|r| r.what)?;
+    let sh = plan::Shape::from_model(&c)?;
+    plan::cpu_fit(&sh, m.ram_free, None, sh.max_ctx)
 }
 
 /// The plan `run` would load for the sample model on this machine (the level the ladder takes), or why none fits.
@@ -457,13 +473,18 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             let other = if l == crate::weights::Layout::Tiered { "mma12" } else { "mma" };
             v.push(check("layout", "layout", Status::Ok, format!("{} (the default here: {why}); --layout {other} for the other", l.name()), None));
         }
+        // (no GPU at all: the CPU backend runs the models here, said as a note with what a GPU needs)
+        (Ok(all), None) if all.is_empty() => v.push(check("gpu", "GPU", Status::Note, NO_GPU, Some(MATRIX[0].fix))),
         _ => {
             let why = f.gpus.as_ref().err().cloned().unwrap_or_else(|| "the driver shows none".to_string());
             v.push(check("gpu", "GPU", Status::Fail, format!("none usable: {why}"), Some(MATRIX[0].fix)));
         }
     }
+    let no_gpu = f.gpus.as_ref().is_ok_and(Vec::is_empty);
     match &f.library {
         Ok(p) => v.push(check("gpu-library", "GPU library", Status::Ok, p.clone(), None)),
+        // (the CPU backend needs no GPU library)
+        Err(e) if no_gpu => v.push(check("gpu-library", "GPU library", Status::Note, format!("not found ({e}): the CPU backend needs none"), None)),
         Err(e) => v.push(check("gpu-library", "GPU library", Status::Fail, format!("not found: {e}"), Some(MATRIX[3].fix))),
     }
     match &f.cublas {
@@ -511,7 +532,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         },
         None,
     ));
-    v.push(check("backend-cpu", "backend CPU", Status::Note, "not built yet (ROADMAP V4): without a GPU glyd compresses files", None));
+    v.push(check("backend-cpu", "backend CPU", Status::Ok, CPU_BACKEND, None));
     // a refusal that the GPU and driver checks above do not already say (AMD, Apple, an Arm computer)
     if let (Some(g), Some(r)) = (&main, &refusal) {
         if g.cc.0 >= 8 && g.driver >= machine::driver_min(g.cc) {
@@ -558,8 +579,12 @@ pub fn checks(f: &Facts) -> Vec<Check> {
         None => v.push(check("ram", "RAM", Status::Note, "the system does not say how much is available", None)),
     }
     v.push(memlock_check(&f.memlock));
-    // what this machine can run: the sample plan
-    v.push(match sample_plan(&m) {
+    // what this machine can run: the sample plan (on the CPU backend where there is no GPU)
+    v.push(match if m.devices.is_empty() { Err(String::new()) } else { sample_plan(&m) } {
+        Err(_) if m.devices.is_empty() => match sample_cpu(&m) {
+            Ok(f) => check("plan", "sample plan", Status::Ok, format!("{SAMPLE_MODEL} on the CPU backend: {}", f.text()), None),
+            Err(why) => check("plan", "sample plan", Status::Note, format!("{SAMPLE_MODEL} does not load here: {why}"), Some(MATRIX[10].fix)),
+        },
         Ok(p) => check("plan", "sample plan", Status::Ok, format!("{SAMPLE_MODEL}: {}", p.text()), None),
         Err(why) => check("plan", "sample plan", Status::Note, format!("{SAMPLE_MODEL} does not load here: {why}"), Some(MATRIX[10].fix)),
     });
@@ -1116,8 +1141,12 @@ mod tests {
             seen.insert(id);
         };
         let mut f = healthy();
-        f.gpus = Err("no CUDA driver found (libcuda.so.1: cannot open shared object file)".into());
-        case("no driver", f, "gpu", Status::Fail);
+        f.gpus = Err("CUDA_ERROR_NO_DEVICE: the driver failed to read the GPU".into());
+        case("a driver that fails", f, "gpu", Status::Fail);
+        // (no driver, or none shown: no GPU, a note, where the CPU backend runs; the fix is a GPU's still)
+        let mut f = healthy();
+        f.gpus = Ok(Vec::new());
+        case("no driver", f, "gpu", Status::Note);
         let mut f = healthy();
         f.gpus = Ok(vec![gpu("NVIDIA GeForce GTX 1080", (6, 1), 8, 7, 13000)]);
         case("pascal", f, "gpu-age", Status::Fail);
@@ -1203,7 +1232,7 @@ mod tests {
         let cs = checks(&f);
         let cuda = get(&cs, "backend-cuda")[0];
         assert!(cuda.found.contains("detected (driver CUDA 12.7)") && cuda.found.contains("rejected: the driver supports CUDA 12.7"), "{cuda:?}");
-        assert!(get(&cs, "backend-metal")[0].found.contains("not detected") && get(&cs, "backend-cpu")[0].found.contains("not built"));
+        assert!(get(&cs, "backend-metal")[0].found.contains("not detected") && get(&cs, "backend-cpu")[0].found.starts_with("built"));
         f.os = "macos".into();
         f.gpus = Err("no CUDA driver".into());
         assert!(get(&checks(&f), "backend-metal")[0].found.contains("rejected: Apple GPUs are not supported yet"));

@@ -36,7 +36,8 @@ A crash is replayed with `cargo +nightly fuzz run <target> fuzz/artifacts/<targe
 
 ## CI
 
-`.github/workflows/fuzz.yml`: a minute for each target on a pull request that touches a parser or this crate, ten minutes each every night (the corpus cached between runs and cut down after each), and by hand (`gh workflow run fuzz.yml -f seconds=3600 -f targets="gguf json"`).
-A nightly crash becomes an issue labelled `fuzz-crash`.
+`.github/workflows/fuzz.yml`: ten minutes for each target every night (the corpus cached between runs and cut down after each), and by hand (`gh workflow run fuzz.yml -f seconds=3600 -f targets="gguf json"`).
+A pull request that changes a parser runs a minute of the targets that read it, not of all of them: `.github/scripts/fuzz-targets.sh` maps the files it changes to targets (`json.rs`, the fuzz crate and its seeds are all of them), and a pull request that changes none of those files does not start the workflow. The workflow is not a required check.
+A night that fails (a crash, or a build that broke) opens one issue, "Nightly fuzz: failures" (label `fuzz-crash`), or adds the night to it when it is open: the targets that failed, the run, and the artifacts that hold the inputs (never in the issue). The first clean night closes it.
 
-A new parser gets a target: a file in `fuzz_targets/`, a `[[bin]]` in Cargo.toml, seeds in `xtask/src/fuzz_seed.rs` and a row above.
+A new parser gets a target: a file in `fuzz_targets/`, a `[[bin]]` in Cargo.toml, seeds in `xtask/src/fuzz_seed.rs`, a row above, and its source files in a row of `.github/scripts/fuzz-targets.sh` and in the `pull_request` paths of `fuzz.yml`.

@@ -138,6 +138,11 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory"),
     Flag::new("users", "N", "how many users the server holds at once").model("4"),
     Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").global("the GPU with the most free memory"),
+    Flag::new(
+        "device",
+        "WHERE",
+        "where the model runs: gpu, or cpu (the CPU backend: the release's weights as stored, correct and slow); not given, a GPU where one is found, else the CPU",
+    ),
     Flag::new("machine", "NAME|FILE", "plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on"),
     Flag::new("json", "", "the answer as JSON on the standard output, for a program to read"),
     Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service"),
@@ -424,7 +429,7 @@ pub const CMDS: &[Cmd] = &[
                  said in a line where it is a lossy one. \
                  --prompt TEXT answers once and exits: within 2,048 tokens (--max-tokens N), of which the thinking of a model that thinks takes at most half \
                  (--reasoning-budget N: that many, -1 no bound; --no-think: none). Where the service is running the chat goes through it.",
-        flags: &["context", "users", "devices", "port", "host", "load-mode", "host-margin", "exact-replies", "offline"],
+        flags: &["context", "users", "device", "devices", "port", "host", "load-mode", "host-margin", "exact-replies", "offline"],
     },
     Cmd {
         name: "serve",
@@ -435,6 +440,7 @@ pub const CMDS: &[Cmd] = &[
         flags: &[
             "context",
             "users",
+            "device",
             "devices",
             "port",
             "host",
@@ -638,7 +644,7 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL[:LEVEL]",
         summary: "what a run would do on this computer, before anything is downloaded",
         detail: "The level, where the weights go, the context and the predicted tokens a second. --machine plans for another computer.",
-        flags: &["context", "users", "devices", "machine", "load-mode", "host-margin", "json"],
+        flags: &["context", "users", "device", "devices", "machine", "load-mode", "host-margin", "json"],
     },
     Cmd {
         name: "doctor",

@@ -1,0 +1,20 @@
+== glyd-penguin 2026-12-07T19:53:44Z: glyd-engine serve MODEL:penguin --port 8362 --users 1 --ctx 8192 --no-draft
+gpu at the start: 305 MiB; load 11.29 14.05 15.78; containers: nvidia/cuda:13.0.3-devel-ubuntu24.04 nvidia/cuda:13.0.3-devel-ubuntu24.04 
+seconds to the first answer of /v1/models: 5; gpu with the model loaded: 2497 MiB
+served as: MODEL:penguin
+client rc=0
+gpu after the prompts: 2497 MiB; load 12.05 14.12 15.79
+gpu at the end: 305 MiB; containers: nvidia/cuda:13.0.3-devel-ubuntu24.04 nvidia/cuda:13.0.3-devel-ubuntu24.04 
+== end 2026-12-07T19:53:52Z
+m (Qwen3.5): about 1.4 GiB on the GPU at the penguin level (lossless: the release's weights exactly); layers 0..24 on GPU 0 (NVIDIA GeForce RTX 4080 SUPER).
+Plan: penguin level, 8192 tokens of context: 1.4 GiB of weights on the GPU, 0.4 GiB of cache (keys and values in bf16), 3.0 GiB for the engine's work, 0.8 GiB kept free; 5.6 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free; stages from layer [0] on GPUs [0].
+images: as a thumbnail and up to 9 slices of about 448 x 448 pixels each, up to 1280 tokens an image
+Ready in 2s: m on the NVIDIA GeForce RTX 4080 SUPER, 1.4 GiB of weights, 8192 tokens of context.
+an image of 1008 x 1 patches, 63 tokens: the vision tower 810 ms
+an image of 1008 x 1 patches, 63 tokens: the vision tower 77 ms
+an image of 10080 x 1 patches, 630 tokens: the vision tower 149 ms
+an image of 5600 x 1 patches, 350 tokens: the vision tower 113 ms
+an image of 1008 x 1 patches, 63 tokens: the vision tower 74 ms
+an image of 4192 x 1 patches, 262 tokens: the vision tower 103 ms
+an image of 1008 x 1 patches, 63 tokens: the vision tower 81 ms
+an image of 5040 x 1 patches, 315 tokens: the vision tower 111 ms
