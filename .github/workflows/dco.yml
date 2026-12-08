@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   signoff:
-    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (the AWS pool while AWS_CI is `on`, never for a fork; ci.yml)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (LIGHT_RUNNER: a kept small runner on the PC, so a seconds-long check waits for no machine; else the AWS pool; never for a fork)
     steps:
       - uses: actions/checkout@v7
         with:

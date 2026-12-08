@@ -26,6 +26,14 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
 - With layers split and one user, one GPU works at a time during decode. On datacenter GPUs that reach each other directly (A100, H100, B200), Kimi-K3
   and DeepSeek-V4 put every layer across all of them where no one GPU holds the model, so every GPU works on every token. The
   start checks two gathers of known values and refuses where the GPUs' writes to each other arrive wrong.
+- GPUs that do not reach each other directly (many GeForce cards) can still put every layer across them: the slices are
+  gathered through pinned memory of the computer that every GPU maps, with the same kernels. The planner does not choose
+  that yet (it cuts such a machine's model into stages); a development build's `GLYD_TP=1` asks for it.
+- What has run where: every layer across GPUs over both paths, and for the families whose loaders slice their matrices
+  (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, the described layers, Hunyuan and Inkling 2), is held on one GPU with virtual
+  devices (two places of the group on GPU 0, each its own thread), every logit the one-GPU run's to the bit. Muse Spark's
+  and the plain dense kind's decode steps are too, their prompts' passes are not (the last bits differ). It has never run
+  on several GPUs here, and nothing about its speed is measured.
 
 ### The placement `fit` prints
 

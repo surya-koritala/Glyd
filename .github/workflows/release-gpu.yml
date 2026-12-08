@@ -103,7 +103,8 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
       - name: CI passed on the commit
-        # A push's or a by-hand run of ci.yml tests the commit itself; a pull request's run tests its merge with main, so it does not count.
+        # A push's, the nightly's or a by-hand run of ci.yml tests the commit itself with the slow tier; a pull request's run tests its merge with main, and it and a
+        # merge queue's run only the fast gate, so they do not count.
         if: steps.plan.outputs.publish == 'true'
         env:
           SHA: ${{ steps.plan.outputs.sha }}
@@ -117,7 +118,7 @@ jobs:
             echo "::warning::untested_ok: $TAG ($SHA) is released without CI's success on its commit"; exit 0
           fi
           runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA"
-          passed=$(gh api "$runs&status=success&per_page=100" --jq '[.workflow_runs[] | select(.event != "pull_request")] | length') \
+          passed=$(gh api "$runs&status=success&per_page=100" --jq '[.workflow_runs[] | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")] | length') \
             || fail "cannot read CI's (ci.yml) runs on $SHA"
           if ! [[ "$passed" =~ ^[1-9][0-9]*$ ]]; then
             last=$(gh api "$runs&per_page=1" --jq '.workflow_runs[0] // empty | "\(.event) \(.status) \(.conclusion // "-") \(.html_url)"') || last="unreadable"
@@ -375,6 +376,10 @@ jobs:
           "$h  $d.zip" | Set-Content -NoNewline "out\$d.zip.sha256"
           Get-Content "out\$d.zip.sha256"; Get-ChildItem out | Select-Object Name, Length
           # the installer (scripts/install.ps1) on this zip, from a folder (GLYD_RELEASE_URL): it installs, and `glyd doctor` on a runner with no GPU says so in words
+          # (first, PowerShell's own parser on the whole script: a parse error stops it before anything runs, on every path; v0.38.0's did)
+          $tokens = $null; $errs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts\install.ps1).Path, [ref]$tokens, [ref]$errs) | Out-Null
+          if ($errs.Count) { $errs | ForEach-Object { Write-Host "scripts\install.ps1:$($_.Extent.StartLineNumber): $($_.Message)" }; throw 'scripts\install.ps1 does not parse' }
           $env:GLYD_VERSION = $env:VERSION; $env:GLYD_RELEASE_URL = (Resolve-Path out).Path; $env:GLYD_HOME = Join-Path $PWD 'install-test'; $env:GLYD_NO_PATH = '1'
           & .\scripts\install.ps1
           foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'LICENSE-engine') {
@@ -385,6 +390,11 @@ jobs:
           $doctor = & (Join-Path $env:GLYD_HOME 'glyd.exe') doctor 2>&1 | Out-String
           $doctor
           if ($doctor -notmatch 'NVIDIA|GPU') { throw 'glyd doctor says nothing of the GPU' }
+          # and -Uninstall takes out what the install put in
+          & .\scripts\install.ps1 -Uninstall
+          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'LICENSE-engine') {
+            if (Test-Path (Join-Path $env:GLYD_HOME $f)) { throw "install.ps1 -Uninstall left $f in $env:GLYD_HOME" }
+          }
           # (doctor exits 1 here, rightly: this runner has no GPU. The step's result is the checks above, not doctor's exit code, which pwsh would return)
           exit 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

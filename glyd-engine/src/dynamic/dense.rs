@@ -68,10 +68,11 @@ pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::
     let st = part.unwrap_or_else(|| super::Stage::whole(d.layers.len()));
     if super::experts::of_layers(&kinds, (0, d.layers.len()), 2).next().is_none() {
         return match caching {
-            None => Dyn::new_stage(dir, m, d, None, st, o),
+            // (on a GPU of a group, every layer across them: its slice of each large matrix, src/dynamic/tp.rs)
+            None => Dyn::new_placed(dir, m, d, None, st, o, &|_, _| Ok(Vec::new()), &super::Placing { across: true, ..Default::default() }),
             // (a dense model larger than its GPU: its last layers' matrices in the computer's memory, the rest on the GPU)
             Some(c) if c.dense_only() => {
-                let placing = super::Placing { across: false, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, c.dense), hi: None };
+                let placing = super::Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, c.dense), hi: None };
                 Dyn::new_placed(dir, m, d, None, st, o, &|_, _| Ok(Vec::new()), &placing).map_err(|e| e.context(&label))
             }
             Some(_) => crate::ffi::err(format!("{label}: it has no experts to keep in the expert cache")),
@@ -106,6 +107,6 @@ pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::
             })
             .collect()
     };
-    let placing = super::Placing { across: false, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
+    let placing = super::Placing { across: true, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, caching.map_or(0, |x| x.dense)), hi: None };
     Dyn::new_placed(dir, m, d, None, st, o, &experts, &placing).map_err(|e| e.context(&label))
 }

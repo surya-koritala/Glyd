@@ -31,7 +31,7 @@ Each step lands alone, keeps `libglyd_gpu` loadable (the Python package needs it
 ## Limits to keep
 
 - The release fatbin must stay small: the engine bundle and the `glyd-gpu` wheels (PyPI's 100 MB). The library's release build is about 24 MB per CUDA version (`-DGLYD_RELEASE`: the default plans' kernels alone, no PTX, size-compressed device code); the folded kernels compile the same default plans only.
-- Compile time: the library alone takes minutes of nvcc per architecture; the engine's kernels are already a long build. The `kernels.yml` compile check (cached by kernel hash, `Kernels compile`) and `build.rs`'s fatbin gain the folded kernels; budget for it.
+- Compile time: the library alone takes minutes of nvcc per architecture; the engine's kernels are already a long build. The kernels compile check (ci.yml's `kernels` job, cached by kernel hash) and `build.rs`'s fatbin gain the folded kernels; budget for it.
 - A Python consumer must see no change: the library's C API and `gpu/glyd_gpu.h` are frozen, not edited.
 
 ## Acceptance (from the issue)

@@ -2,7 +2,7 @@
 //!
 //!     cargo xtask kernel-regs PTXAS_OUTPUT KERNELS_DIR
 //!
-//! PTXAS_OUTPUT is nvcc's `-Xptxas -v` output for one architecture (kernels.yml compiles every architecture a build takes for it: consumer
+//! PTXAS_OUTPUT is nvcc's `-Xptxas -v` output for one architecture (ci.yml's kernels job compiles every architecture a build takes for it: consumer
 //! Blackwell's compiler gives some kernels more registers than Ada's). A block of N threads needs N times the registers a thread uses, and an
 //! SM's register file holds 65,536: a kernel with no __launch_bounds__ may be launched with 1,024 threads, so it keeps to 64. g4_add_norm used
 //! 80 on sm_120 and could not be launched on an RTX 5060 Ti ("too many resources requested for launch", the M1 gate, 2026-11-21).

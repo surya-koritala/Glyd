@@ -3,8 +3,9 @@
 #
 #     scripts/release_ready.sh 0.30.0 [COMMIT]      # COMMIT: default HEAD (needs git, cargo, curl and gh signed in)
 #
-# It says, of COMMIT: CI's (ci.yml) result on that exact commit, in a push or a run by hand (release.yml refuses a tag whose commit
-# CI has not passed), whether its version files say the version (cargo xtask bump-version --check, COMMIT's own xtask on COMMIT's own files), whether
+# It says, of COMMIT: CI's (ci.yml) result on that exact commit, in a push, the nightly run or a run by hand: the runs that hold the slow tier
+# (Windows, aarch64 Linux, macOS, the minimum Rust, the recorded plans, the release build, HIP and the kernels' compile), which a pull request's
+# and a merge queue's runs do not (release.yml refuses a tag whose commit CI has not passed so), whether its version files say the version (cargo xtask bump-version --check, COMMIT's own xtask on COMMIT's own files), whether
 # the tag exists already elsewhere, and says whether glyd VERSION is on PyPI already (release.yml publishes the wheels of the glyd program on the
 # tag; no other package is published: the tag's crates.io step is skipped unless a registry token is configured, and none is).
 # Exit 0: ready to tag.
@@ -17,10 +18,11 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 ready=true
 no() { ready=false; echo "  NOT READY: $*"; }
 
-# CI on a commit: "success" (a push's or a by-hand run; a pull request's run tests a merge, not the commit), or its latest run
+# CI on a commit: "success" (a push's, the nightly's or a by-hand run, with the slow tier; a pull request's run tests a merge, not the commit, and runs
+# the fast gate only, as a merge queue's does), or its latest run
 ci() {
   local runs="repos/$here/actions/workflows/ci.yml/runs?head_sha=$1" n
-  n=$(gh api "$runs&status=success&per_page=100" --jq '[.workflow_runs[] | select(.event != "pull_request")] | length') || { echo "unreadable (gh api failed)"; return; }
+  n=$(gh api "$runs&status=success&per_page=100" --jq '[.workflow_runs[] | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")] | length') || { echo "unreadable (gh api failed)"; return; }
   [ "$n" -gt 0 ] && { echo success; return; }
   n=$(gh api "$runs&per_page=1" --jq '.workflow_runs[0] // empty | "\(.event) \(.status) \(.conclusion // "-") \(.html_url)"') || { echo "unreadable (gh api failed)"; return; }
   echo "${n:-no run}"
@@ -37,7 +39,7 @@ py=$(bump --py "$1")
 
 echo "$here at ${sha:0:12} ($(git log -1 --format=%s "$sha")), release v$py:"
 c=$(ci "$sha"); echo "  CI: $c"
-[ "$c" = success ] || no "CI has not succeeded on this commit: run it on a branch or tag at this commit (gh workflow run ci.yml --ref REF) and check again"
+[ "$c" = success ] || no "CI with its slow tier has not succeeded on this commit (a newer push to main stops an older run's slow jobs): run it on a branch or tag at this commit (gh workflow run ci.yml --ref REF) and check again"
 if out=$(bump --check "v$py" --root "$tmp/tree" 2>&1); then echo "  $out"; else echo "$out" | sed 's/^/  /'; no "the version files do not say v$py"; fi
 t=$(gh api "repos/$here/commits/v$py" --jq .sha 2>/dev/null || true)
 if [[ "$t" =~ ^[0-9a-f]{40}$ ]]; then
