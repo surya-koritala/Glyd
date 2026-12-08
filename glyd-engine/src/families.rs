@@ -14,6 +14,7 @@ const MUSE: &str = include_str!("../tests/fixtures/chat_muse_atem.jinja");
 const ERGO: &str = include_str!("../tests/fixtures/chat_ergo.jinja");
 const INKLING: &str = include_str!("../tests/fixtures/chat_inkling.jinja");
 const INKLING2: &str = include_str!("../tests/fixtures/chat_inkling2.jinja");
+const MINICPM5: &str = include_str!("../tests/fixtures/chat_minicpm5.jinja");
 
 /// The tool the conversation calls: a string, an integer, a number, a boolean, a list and an object of its parameters.
 const TOOL: &str = r#"{"type":"function","function":{"name":"plan_trip","description":"Plan a trip","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"budget":{"type":"number"},"refundable":{"type":"boolean"},"stops":{"type":"array","items":{"type":"string"}},"prefs":{"type":"object"}},"required":["city"]}}}"#;
@@ -231,6 +232,39 @@ fn ergo() {
         chat.render_json(&m, &Options::new(true).thinking(thinking)).unwrap()
     };
     assert!(prompt(None).ends_with("\nAssistant<ctrl0><ctrl1>") && prompt(Some(false)).ends_with("<ctrl1><ctrl2>"), "{}", prompt(None));
+}
+
+/// MiniCPM5: `<function name="NAME"><param name="KEY">VALUE</param>...</function>`, a call with no block around it, a text with a new line, a `<` or a `&`
+/// between `<![CDATA[` and `]]>`, the thinking in `<think>`. No row is written for it: the row derived from its template serves it, and reads its calls whole
+/// and in pieces, a text value written between the wrapping marks as what they hold.
+#[test]
+fn minicpm5() {
+    let chat = Chat::from_template(MINICPM5).unwrap();
+    let row = chat.row();
+    assert!(row.derived && chat.tools_refused().is_none(), "{row:?}");
+    let tools::Shape::Tagged(t) = &row.call else { panic!("{row:?}") };
+    assert_eq!(
+        (t.open.as_str(), t.func.as_str(), t.name_end.as_str(), t.param.as_str(), t.param_end.as_str(), t.func_end.as_str(), t.close.as_str()),
+        ("<function name=\"", "<function name=\"", "\">", "<param name=\"", "</param>", "</function>", "</function>")
+    );
+    assert!(t.bare && t.one_per_block && t.wrap == Some(("<![CDATA[".into(), "]]>".into())), "{t:?}");
+    assert_eq!(row.reasoning, Some(("<think>".into(), "</think>".into())));
+    let text = rendered(MINICPM5, vec![]);
+    round_trip(cut(&text, "<function name=", "</function>"), row);
+    reasoning(cut(&text, "<think>", "</think>"), None, false);
+    // (a text that holds a new line, a `<` and a `&`, as the template writes it: between the wrapping marks, read back as it was)
+    let reply = "<function name=\"plan_trip\"><param name=\"city\"><![CDATA[Zürich\n<old town> & lake]]></param><param name=\"days\">3</param></function>";
+    let e = tools::extract(reply, row, &tools());
+    assert_eq!(e.calls.len(), 1, "{e:?}");
+    same_json(&e.calls[0].arguments, r#"{"city":"Zürich\n<old town> & lake","days":3}"#);
+    for n in [1, 5, 1000] {
+        let calls = streamed(reply, row, n);
+        same_json(&calls[0].arguments, r#"{"city":"Zürich\n<old town> & lake","days":3}"#);
+    }
+    // (a call forced by name opens at the function's mark, and its name; one required opens at the mark)
+    use tools::ToolChoice;
+    assert_eq!(row.forced(&ToolChoice::Named("plan_trip".into())).as_deref(), Some("<function name=\"plan_trip\">"));
+    assert_eq!(row.forced(&ToolChoice::Required).as_deref(), Some("<function name=\""));
 }
 
 /// Gemma 4: `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>`, the thinking in `<|channel>thought\n...<channel|>`; both through its reader, the call then read as a hermes one.
@@ -534,6 +568,13 @@ fn recorded(family: &str) -> (Option<crate::reader::ReaderKind>, Row, bool, Stri
             // (the prompt ends with `<think>`: the reply is the thinking, its end and the call)
             (None, row, true, upto(&turn, "<think>", "</tool_call>").trim_start_matches('\n').to_string())
         }
+        "minicpm5" => {
+            let row = Chat::from_template(MINICPM5).unwrap().row().clone();
+            let turn = turn_of(&rendered(MINICPM5, vec![]));
+            // (the prompt ends with the assistant's label: the reply is the thinking with its marks, and the call)
+            let a = turn.find("<think>").unwrap();
+            (None, row, false, upto(&turn[a..], "", "</function>"))
+        }
         "ergo" => {
             let row = Chat::from_template(ERGO).unwrap().row().clone();
             let turn = turn_of(&rendered(ERGO, vec![]));
@@ -604,6 +645,10 @@ fn saved(family: &str) -> Vec<(&'static str, String)> {
         "qwen" => from(&turn_with(QWEN38, vec![], 2, "</tool_call>"), "<think>").trim_start_matches('\n').to_string(),
         "glm" => from(&turn_with(GLM53, vec![], 2, "</tool_call>"), "<think>").trim_start_matches('\n').to_string(),
         "ergo" => from(&turn_with(ERGO, vec![], 2, "<ctrl4>"), "<ctrl1>"),
+        "minicpm5" => {
+            let t = turn_with(MINICPM5, vec![], 2, "</function>");
+            t[t.find("<think>").unwrap()..].to_string()
+        }
         "gemma" => {
             let t = turn_with(GEMMA4, vec![("preserve_thinking", Value::Bool(true))], 2, "<tool_call|>");
             t[t.find("<|channel>thought\n").unwrap()..].to_string()
@@ -619,6 +664,7 @@ fn saved(family: &str) -> Vec<(&'static str, String)> {
     let said = match family {
         "qwen" | "glm" | "dsv4" => format!("{THOUGHT}\n</think>\n\n{answer}"),
         "ergo" => format!("{THOUGHT}<ctrl2>{answer}"),
+        "minicpm5" => format!("<think>\n{THOUGHT}\n</think>\n\n{answer}"),
         "gemma" => format!("<|channel>thought\n{THOUGHT}<channel|>{answer}<turn|>"),
         "muse" => format!(" to=self<|message|>{THOUGHT}<|eom|><|start|>assistant to=user<|message|>{answer}<|eot|>"),
         "kimi" => format!("{THOUGHT}<|close|>think<|sep|><|open|>response<|sep|>{answer}<|close|>response<|sep|><|close|>message<|sep|>"),
@@ -684,7 +730,7 @@ fn digest(s: &str) -> u64 {
 #[test]
 fn every_family_streams_as_recorded() {
     let mut lines = Vec::new();
-    for family in ["qwen", "glm", "gemma", "muse", "kimi", "dsv4", "ergo"] {
+    for family in ["qwen", "glm", "gemma", "muse", "kimi", "dsv4", "ergo", "minicpm5"] {
         for (what, reply) in saved(family) {
             for n in [1, 3, 7, 1000] {
                 for stream in [true, false] {
@@ -720,7 +766,9 @@ fn every_family_streams_as_recorded() {
 #[test]
 fn every_family_token_by_token() {
     // (family, its arguments arrive in pieces)
-    for (family, in_pieces) in [("qwen", true), ("glm", false), ("gemma", true), ("muse", true), ("kimi", false), ("dsv4", true), ("ergo", true)] {
+    for (family, in_pieces) in
+        [("qwen", true), ("glm", false), ("gemma", true), ("muse", true), ("kimi", false), ("dsv4", true), ("ergo", true), ("minicpm5", true)]
+    {
         let (kind, row, in_thinking, reply) = recorded(family);
         for n in [1, 3, 7, 1000] {
             let s = seen(kind, row.clone(), in_thinking, &reply, n);
@@ -845,8 +893,8 @@ enum Derived {
     Differs(&'static [&'static str]),
     /// None: the derivation says why in a sentence that holds these words.
     Refused(&'static str),
-    /// None, and no written row reads its calls either: a request with tools is refused (`Chat::tools_refused`), the derivation's sentence holding these words.
-    Unread(&'static str),
+    /// No written row fits its template: the row derived from it serves the family.
+    Only,
 }
 
 /// Every family with a template fixture (each `tests/fixtures/chat_*` file, and the two the engine writes itself, Kimi-K3's and DeepSeek-V4's): a row derived from its
@@ -858,8 +906,8 @@ enum Derived {
 /// - Inkling: the derivation takes the header and the function's name it rendered for the call's opening; the family's turns are read by its row of the turn markups.
 /// - Gemma 4, Inkling 2, Muse and Kimi-K3: their calls are inside a markup of their own (a function syntax, blocks, messages to a recipient, tags), which no
 ///   call block of the text is derived from: their turn rows (`tools::Turns`) and Kimi-K3's tag parser read them.
-/// - MiniCPM5: its calls are `<function name="NAME"><param name="KEY">VALUE</param></function>`, which the derivation does not read and no written row
-///   has: a request with tools is refused, in words. Its thinking is read (`<think>` ... `</think>`, added tokens of its own that are not special).
+/// - MiniCPM5: its calls are `<function name="NAME"><param name="KEY">VALUE</param></function>`, with no block around them, which no written row has: the
+///   row derived from its template serves it (`Only`; `minicpm5`). Its thinking is read (`<think>` ... `</think>`, added tokens of its own that are not special).
 /// - A tool's answer between marks of no one name is given by the nearest marks (Ergo's, Nemotron 3's, Inkling's, Kimi-K3's; Qwen4's, a turn of the tool's own
 ///   with no `<tool_response>` in it); a list of tools with no marks of
 ///   one name around a tool has none (DeepSeek-V4's and V4.1's, in the system prompt's text; Muse's, a list of recipients; Inkling's, a block of JSON).
@@ -902,7 +950,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         ("Ergo", "chat_ergo.jinja", ERGO.to_string(), Differs(&["reasoning"]), Some(("<ctrl0>", "<ctrl100>")), Some(("```json", "```"))),
         ("Granite Vision", "chat_granite_vision.jinja", file("chat_granite_vision.jinja"), Differs(&["gap"]), tr, tools),
         ("MiniCPM-V", "chat_minicpm_v.jinja", file("chat_minicpm_v.jinja"), Same, tr, tools),
-        ("MiniCPM5", "chat_minicpm5.jinja", file("chat_minicpm5.jinja"), Unread("no marks between"), tr, tools),
+        ("MiniCPM5", "chat_minicpm5.jinja", file("chat_minicpm5.jinja"), Only, tr, tools),
         ("Inkling", "chat_inkling.jinja", INKLING.to_string(), Differs(&["reasoning", "call", "sep"]), Some(("<|content_text|>", "<|end_message|>")), None),
         (
             "Inkling 2",
@@ -931,12 +979,15 @@ fn every_template_is_derived_or_its_difference_listed() {
         }
     }
     let pair = |m: Marks| m.map(|(o, c)| (o.to_string(), c.to_string()));
+    let mut guide = Vec::new();
     for (family, _, src, want, result, list) in cases {
         let chat = Chat::from_template(&src).unwrap();
         let written = chat.row();
-        assert!(!written.derived, "{family}: a written row serves it");
-        assert_eq!(chat.tools_refused().is_some(), matches!(want, Unread(_)), "{family}: {:?}", chat.tools_refused());
+        guide.push(guide_line(family, &chat, &want));
+        assert_eq!(written.derived, matches!(want, Only), "{family}: a written row serves it, or the derived one where none fits");
+        assert_eq!(chat.tools_refused(), None, "{family}: every family's template is served tool calls");
         match (chat.derive_row(), &want) {
+            (Ok(d), Only) => assert_eq!((&d.call, &d.sep, &d.gap), (&written.call, &written.sep, &written.gap), "{family}"),
             (Ok(d), Same | Differs(_)) if d.derived => {
                 let parts = [
                     ("reasoning", d.reasoning == written.reasoning),
@@ -948,7 +999,7 @@ fn every_template_is_derived_or_its_difference_listed() {
                 let listed: &[&str] = if let Differs(l) = want { l } else { &[] };
                 assert_eq!(differ, listed, "{family}:\n{d:?}\n{written:?}");
             }
-            (Err(why), Refused(words) | Unread(words)) => assert!(why.contains(words), "{family}: {why}"),
+            (Err(why), Refused(words)) => assert!(why.contains(words), "{family}: {why}"),
             (got, _) => panic!("{family}: {got:?}"),
         }
         assert_eq!(chat.derive_tool_result(), pair(result), "{family}: a tool's answer");
@@ -960,6 +1011,55 @@ fn every_template_is_derived_or_its_difference_listed() {
             assert!(t.body == tools::Body::AsIs || (known.contains(&&open) && known.contains(&&close)), "{family}: {open} {close} {t:?}");
         }
     }
+    // (the guide's table of the families' rows is this test's: docs/tool-call-rows.md, between its marks; GLYD_WRITE_DOCS=1 writes it again)
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("docs").join("tool-call-rows.md");
+    let doc = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+    let (head, rest) = doc.split_once(GUIDE_FROM).expect("the guide's mark where its table of rows begins");
+    let (_, tail) = rest.split_once(GUIDE_TO).expect("the guide's mark where its table of rows ends");
+    let table = format!("\n| Family | Row | Its calls | Its thinking | From its template |\n| :--- | :--- | :--- | :--- | :--- |\n{}\n", guide.join("\n"));
+    let made = format!("{head}{GUIDE_FROM}{table}{GUIDE_TO}{tail}");
+    if std::env::var_os("GLYD_WRITE_DOCS").is_some() {
+        std::fs::write(&path, &made).unwrap();
+    }
+    assert!(made == doc, "docs/tool-call-rows.md's table of rows is not the families' rows: run this test with GLYD_WRITE_DOCS=1 to write it\n{table}");
+}
+
+/// The marks the guide's generated table of rows stands between.
+const GUIDE_FROM: &str = "<!-- generated from the rows (families::every_template_is_derived_or_its_difference_listed; GLYD_WRITE_DOCS=1 writes it) -->\n";
+const GUIDE_TO: &str = "<!-- end of the generated table -->";
+
+/// A family's line of the guide's table: the row that serves it (written, derived, or a turn markup's reader), its calls' marks as the model writes them, its
+/// thinking's marks, and how the row derived from its template compares.
+fn guide_line(family: &str, chat: &Chat, want: &Derived) -> String {
+    let row = chat.row();
+    let code = |t: &str| if t.is_empty() { String::new() } else { format!("`{}`", t.replace('|', "\\|").replace('\n', "\\n")) };
+    let m = row.markup();
+    let calls = match &m.call {
+        tools::Shape::Tagged(t) if t.bare => format!("{} NAME{} ... {} (no block around it)", code(&t.func), code(&t.name_end), code(&t.func_end)),
+        tools::Shape::Tagged(t) => format!("{} {} NAME{} ... {} {}", code(&t.open), code(&t.func), code(&t.name_end), code(&t.func_end), code(&t.close)),
+        tools::Shape::Json { open, close, name, args } => format!("{} JSON of `{name}` and `{args}` {}", code(open), code(close)),
+        tools::Shape::Pairs { open, close, key, value, .. } => format!("{} NAME {} ... {} ... {}", code(open), code(key), code(value), code(close)),
+        tools::Shape::Func { open, close, lead, .. } => format!("{} {}NAME{{...}} {}", code(open), code(lead), code(close)),
+    };
+    let wrap = match &m.call {
+        tools::Shape::Tagged(t) => t.wrap.as_ref().map_or(String::new(), |(a, b)| format!("; a text between {} and {}", code(a), code(b))),
+        _ => String::new(),
+    };
+    let calls =
+        if row.forces().is_some() || row.turn == Some(tools::Turn::Inkling) { "its blocks (a turn markup)".to_string() } else { format!("{calls}{wrap}") };
+    let thinking = row.reasoning.as_ref().map_or("none".to_string(), |(o, c)| format!("{} ... {}", code(o), code(c)));
+    let name = match (row.derived, row.turn) {
+        (true, _) => "derived".to_string(),
+        (false, Some(_)) => format!("`{}` (turn markup)", row.name),
+        (false, None) => format!("`{}`", row.name),
+    };
+    let derived = match want {
+        Derived::Same => "the written row".to_string(),
+        Derived::Differs(parts) => format!("differs in {}", parts.join(", ")),
+        Derived::Refused(_) => "none".to_string(),
+        Derived::Only => "serves it".to_string(),
+    };
+    format!("| {family} | {name} | {calls} | {thinking} | {derived} |")
 }
 
 /// A template no row of the table fits, made up for this test: its calls are `[CALL] {"fn": NAME, "input": ARGS} [/CALL]` and its thinking `<reason>` ... `</reason>`. A row is
@@ -1093,4 +1193,22 @@ fn every_family_has_a_grammar_of_its_calls() {
     // (and the call the template writes is the one `write_call` writes, which the grammar's tests are written by)
     let written = crate::constrain::write_call("plan_trip", &parse(ARGS), "call:", "<|\"|>").unwrap();
     assert_eq!(format!("{written}<tool_call|>"), after_open);
+    // (MiniCPM5, its row derived: a function with no block around it, from its mark on; a list and a dict as JSON, which the grammar writes and the reader
+    // reads (its template prints them as Python does, which the reader reads too); a text between the wrapping marks; the call read back)
+    let chat = Chat::from_template(MINICPM5).unwrap();
+    let row = chat.row();
+    let after_open = "plan_trip\"><param name=\"city\"><![CDATA[Zürich\n& Bern]]></param><param name=\"days\">3</param><param name=\"stops\">[\"Bern\", \"Basel\"]</param><param name=\"prefs\">{\"pace\": \"slow\"}</param></function>";
+    let auto = auto_grammar(&tools(), row).unwrap();
+    assert_eq!(takes(&auto, after_open), (after_open.len(), true), "MiniCPM5: {after_open:?}\n{auto}");
+    for choice in [tools::ToolChoice::Named("plan_trip".into()), tools::ToolChoice::Required] {
+        let opening = row.forced(&choice).unwrap();
+        let name = if let tools::ToolChoice::Named(n) = &choice { Some(n.as_str()) } else { None };
+        let block = format!("{}{after_open}", row.call.open());
+        let rest = block.strip_prefix(&opening).unwrap_or_else(|| panic!("MiniCPM5: {block:?} does not begin with {opening:?}"));
+        assert_eq!(takes(&forced_grammar(&tools(), name, row, &opening).unwrap(), rest), (rest.len(), true), "MiniCPM5: {rest:?}");
+    }
+    let e = tools::extract(&format!("{}{after_open}", row.call.open()), row, &tools());
+    same_json(&e.calls[0].arguments, r#"{"city":"Zürich\n& Bern","days":3,"stops":["Bern","Basel"],"prefs":{"pace":"slow"}}"#);
+    let three = after_open.find(">3<").unwrap() + 1;
+    assert_eq!(takes(&auto, &format!("{}three", &after_open[..three])).0, three, "MiniCPM5: an integer is not text");
 }

@@ -17,7 +17,24 @@ fuzz_target!(|data: &[u8]| {
             vec![json::parse(r#"{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}}}"#)
                 .unwrap()]
         });
-    for row in [Row::hermes(), Row::xml(), Row::dsml(), Row::dsml_v41(), Row::glm(), Row::atem(), Row::ergo()] {
+    // (functions with no block around them and a text between wrapping marks, as a row derived from MiniCPM5's template has them)
+    let mut bare = Row::xml();
+    bare.name = "bare".into();
+    bare.sep = String::new();
+    bare.call = tools::Shape::Tagged(tools::Tagged {
+        open: "<function name=\"".into(),
+        close: "</function>".into(),
+        func: "<function name=\"".into(),
+        name_end: "\">".into(),
+        func_end: "</function>".into(),
+        param: "<param name=\"".into(),
+        param_end: "</param>".into(),
+        typing: tools::Typing::Schema { key_end: "\">".into(), trim: false },
+        one_per_block: true,
+        bare: true,
+        wrap: Some(("<![CDATA[".into(), "]]>".into())),
+    });
+    for row in [Row::hermes(), Row::xml(), Row::dsml(), Row::dsml_v41(), Row::glm(), Row::atem(), Row::ergo(), bare] {
         let e = tools::extract(text, &row, &tools);
         if !text.contains(row.call.open()) && !matches!(&row.call, tools::Shape::Tagged(t) if text.contains(t.func.as_str())) {
             assert!(!e.called && e.content.as_deref() == Some(text), "{}: a reply with no call is its text", row.name);
