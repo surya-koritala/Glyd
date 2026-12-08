@@ -3,8 +3,9 @@
 [graph]
 all-features = true
 # glyd-engine (publish = false) was never in this policy: its dependencies (ureq, rustls) are not checked here. glyd lists it as an optional dependency (the `engine`
-# feature), which would bring them in; they stay out as before, so this file says the same as it did.
-exclude = ["glyd-engine"]
+# feature), which would bring them in; they stay out as before, so this file says the same as it did. glyd-engine-c (publish = false) is the engine as a C library:
+# its one dependency is glyd-engine, out of the policy with it.
+exclude = ["glyd-engine", "glyd-engine-c"]
 
 [advisories]
 ignore = []

@@ -1,0 +1,65 @@
+name: New releases
+# Once a day: every model the organisations of .github/release-orgs.txt (the ones that released the families README.md names) created on the Hugging Face
+# Hub in the last two days, taken in by `glyd-engine intake` (its config.json and its safetensors' headers, read by HTTP ranges: no weights), each said
+# recognised by its own builder, recognised generically (from its files: no builder takes its type), or refused with what kept it from being recognised
+# (scripts/new_releases.sh). The result is the job's summary and the body of one issue, "New releases: what loads", which each run writes anew (it is opened
+# where there is none). The job opens no pull request and changes no file. By hand: gh workflow run new-releases.yml -f days=7
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'Days back from now'
+        default: '2'
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: new-releases
+  cancel-in-progress: false
+
+jobs:
+  intake:
+    name: Take in the new releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: new-releases
+      - name: "Build the engine's development commands (no GPU kernels: intake reads files alone)"
+        run: cargo build --locked -p glyd-engine --bin glyd-engine
+      - name: Take in what was released
+        env:
+          DAYS: ${{ inputs.days || '2' }}
+        run: |
+          bash scripts/new_releases.sh target/debug/glyd-engine "$DAYS" "$RUNNER_TEMP/releases.md"
+          cat "$RUNNER_TEMP/releases.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: 'The issue "New releases: what loads", written anew'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="New releases: what loads"
+          {
+            echo "The daily check of new releases ($RUN): what each one the organisations of \`.github/release-orgs.txt\` put on the Hub loads as, by \`glyd-engine intake\` on main."
+            echo "\"Recognised generically\" is a model no builder takes whose files are of the class the engine reads from them: it runs, and says it has not been checked against a reference."
+            echo
+            cat "$RUNNER_TEMP/releases.md"
+          } | head -c 60000 > "$RUNNER_TEMP/body.md"
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create --title "$title" --label "area: models" --body-file "$RUNNER_TEMP/body.md"
+          fi

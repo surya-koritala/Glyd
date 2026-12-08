@@ -418,7 +418,7 @@ impl Machine {
         let vendor = if cfg!(glyd_hip) { Vendor::Amd } else { Vendor::Nvidia };
         let root = crate::store::cache_root();
         let mut ram_bandwidth = None;
-        let devices: Vec<Device> = crate::dev::Dev::probe_all()
+        let devices: Vec<Device> = crate::dev::Dev::probe_asked()
             .map(|gs| {
                 gs.into_iter()
                     .map(|g| {
@@ -3174,6 +3174,19 @@ pub fn observed_for(root: &std::path::Path, model: &str, level: &str, gpu: &str,
     let x: Vec<f64> = v["observed"].as_array()?.iter().filter(counts).filter_map(|s| s["decode_ratio"].as_f64()).collect();
     let n = x.len();
     band_of(x).map(|b| (b, n))
+}
+
+/// The rate the runs kept with the plan being watched (`watch_in`) read their prompts at on this GPU, in tokens a second (their median; those measured against
+/// this build's figures), where any did (#150): what a server reads a first-token target at until its own prompt passes have run (`Context::prefill_rate`).
+pub fn recorded_prefill() -> Option<f64> {
+    let file = WATCH.lock().ok()?.as_ref()?.file.clone();
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+    let mut x: Vec<f64> = v["observed"].as_array()?.iter().filter(|s| current(s)).filter_map(|s| s["prefill_tok_s"].as_f64()).filter(|r| *r > 0.0).collect();
+    if x.is_empty() {
+        return None;
+    }
+    x.sort_by(f64::total_cmp);
+    Some(x[x.len() / 2])
 }
 
 /// What a run is measured against: the plan's file, its prediction by positions (`speed_at`), its prompts' prediction, and whether a draft model drafts.

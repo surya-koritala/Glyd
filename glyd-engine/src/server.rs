@@ -673,14 +673,15 @@ pub(crate) fn failure_status(e: &Error) -> u16 {
     }
 }
 
-/// The headers of a failure's answer: `cors`, and where it is a 503 for GPU memory another program took (`sched::MEMORY_TAKEN`, or the driver's out of memory)
-/// `Retry-After: 5` unless they have one. A timeout's 503 has none, as SGLang's.
+/// The headers of a failure's answer: `cors`, and where it is a 503 `Retry-After` unless they have one (#578: every refusal of the queue's bounds and every
+/// sequence an operator's bound ended is 503 with it, a load balancer's sign to try again or elsewhere): 5 seconds for GPU memory another program took
+/// (`sched::MEMORY_TAKEN`, or the driver's out of memory), else 1, as the server's door says (`dispatch`).
 pub(crate) fn retry_headers(cors: &str, code: u16, msg: &str) -> String {
-    let memory = msg == crate::sched::MEMORY_TAKEN || msg.contains("out of memory");
-    if code != 503 || !memory || cors.to_ascii_lowercase().contains("retry-after:") {
+    if code != 503 || cors.to_ascii_lowercase().contains("retry-after:") {
         return cors.to_string();
     }
-    format!("{cors}Retry-After: 5\r\n")
+    let memory = msg == crate::sched::MEMORY_TAKEN || msg.contains("out of memory");
+    format!("{cors}Retry-After: {}\r\n", if memory { 5 } else { 1 })
 }
 
 /// The server runs alone (qwenserve, and `glyd serve` of a mode of the same model's published packs): `tool_choice: "none"` keeps the tools out of the prompt (the model would write calls that are not read), and a call
@@ -2354,6 +2355,45 @@ fn priority_of(v: &Value, on: bool) -> std::result::Result<i32, String> {
     }
 }
 
+/// A request's `priority` (`priority_of`) as its API key may use it (`ops::KeyRule::priorities`, `--key-policy`, served by priority): one it names outside its
+/// key's range is refused (what is wrong, answered 400); one it does not name is 0 brought into the range.
+fn priority_in(sh: &Shared, v: &Value, key: u64) -> std::result::Result<i32, String> {
+    let a = sh.rt.admission();
+    let p = priority_of(v, a.priority)?;
+    match a.keys.as_ref().and_then(|k| k.rule(key).priorities).filter(|_| a.priority) {
+        Some((lo, hi)) if v.get("priority").is_none_or(|x| *x == Value::Null) => Ok(p.clamp(lo, hi)),
+        Some((lo, hi)) if p < lo || p > hi => Err(format!("priority {p} is outside the range this API key may use, {lo} to {hi} (the server's --key-policy)")),
+        _ => Ok(p),
+    }
+}
+
+thread_local! {
+    /// The key of the request this thread answers (`caller_of`; 0: none): the sequences it sends carry it (`Remote::start_in`), and its priority is held to it.
+    static CALLER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A request's key as the scheduler tells keys apart (`ops::key_id`): of its bearer token (`Authorization`, or Anthropic's `x-api-key`, which the head reads as
+/// one), as `key_scope` reads it; 0 where it carried none.
+pub(crate) fn caller_of(auth: Option<&str>) -> u64 {
+    match auth.and_then(|a| a.split_once(' ')).filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")) {
+        Some((_, token)) => crate::ops::key_id(token),
+        None => 0,
+    }
+}
+
+/// `f` run as the request whose `Authorization` is `auth`, on its own thread: what it sends the scheduler carries its key (`CALLER`).
+fn as_caller<T>(auth: Option<&str>, f: impl FnOnce() -> T) -> T {
+    let before = CALLER.with(|c| c.replace(caller_of(auth)));
+    let r = f();
+    CALLER.with(|c| c.set(before));
+    r
+}
+
+/// The key of the request this thread answers (`as_caller`).
+fn caller() -> u64 {
+    CALLER.with(|c| c.get())
+}
+
 /// The seconds a request asks what it leaves in the cache to be held (`sched::Submit::pin`): `cache_pin_seconds`, which the Anthropic endpoint sets from a request's
 /// `cache_control` (and any request may carry); an hour at most.
 fn pin_of(v: &Value) -> u32 {
@@ -2675,6 +2715,7 @@ fn start_chat(sh: &Shared, tx: &Sender<Job>, o: &Value, hide_reasoning: bool) ->
 fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning: bool) -> std::result::Result<Started, Refused> {
     overflow::shift_fields(o).map_err(|m| (400, m))?;
     let Prepared { pr, r, api, truncated, window } = prepare_as(sh, o, chat)?;
+    let priority = priority_in(sh, o, caller()).map_err(|m| (400, m))?;
     let reading = api.tools.as_ref().filter(|t| t.choice != ToolChoice::None);
     let tools_cfg = reading.map(|t| ToolsCfg {
         choice: t.choice.clone(),
@@ -2731,14 +2772,12 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
             .or_else(|| int_field(o, "max_tokens").ok().flatten())
             .filter(|&n| n > 0)
             .map_or(10 * window, |n| n as usize),
-        scope: (salt, pin_of(o), priority_of(o, true).unwrap_or(0)),
+        scope: (salt, pin_of(o), priority),
         keep: overflow::kept(sh, o, &r, &pr.ids, chat, window),
         discard: int_field(o, "n_discard").ok().flatten().filter(|&n| n > 0).map(|n| n as usize),
         tell: salt != 0 || sh.rt.tell_cached.load(Ordering::Relaxed),
     });
-    let h = (Remote { tx: tx.clone(), window })
-        .start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(o), priority_of(o, true).unwrap_or(0)))
-        .map_err(|e| (500, e.to_string()))?;
+    let h = (Remote { tx: tx.clone(), window }).start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(o), priority)).map_err(|e| (500, e.to_string()))?;
     Ok(Started { h: told(sh, salt, h), cfg, prompt_tokens: pr.ids.len(), api, truncated, again, window })
 }
 
@@ -2763,10 +2802,11 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     }
     warn_unknown(&v, chat);
     let not_here = || sh.refused.iter().find(|(n, d)| asked(&v, n, d)).map(|(n, _)| format!("{n} is not supported by the engine this model runs on yet"));
-    let priority = || priority_of(&v, sh.rt.admission().priority).err();
+    let priority = || priority_in(sh, &v, caller()).err();
     if let Some(why) = unsupported(&v).or_else(not_here).or_else(priority).or_else(|| invalid(&v, chat, sh.vocab)) {
         return bad(s, &why);
     }
+    let priority = priority_in(sh, &v, caller()).unwrap_or(0);
     let mut r = request_with(&v, sh.window, &sh.defaults, &sh.operator);
     // (the whole row is read for a draw with a bias: its tokens are the vocabulary's, which the engine's logits are as wide as)
     r.params.logit_bias = logit_bias_of(&v, sh.vocab).unwrap_or_default();
@@ -2953,7 +2993,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 reply.params.prompt_logprobs = api.prompt_logprobs.filter(|_| i == 0);
                 // (the token that ends the reply, where its ids are asked for: each choice its own)
                 reply.params.end_token = api.token_ids.then(|| Arc::new(AtomicU32::new(u32::MAX)));
-                let h = match remote.start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(&v), priority_of(&v, true).unwrap_or(0))) {
+                let h = match remote.start_in(&pr.ids, pr.images.clone(), &reply, (salt, pin_of(&v), priority)) {
                     Ok(h) => told(sh, salt, h),
                     Err(e) => {
                         failure = Some(e.to_string());
@@ -3942,8 +3982,10 @@ fn generates(method: &str, path: &str) -> bool {
 }
 
 /// The bound a request for a reply is past (`ops::Admission`), where it is: (status, the refusal's reason, its words). `inflight`: the requests in flight, this one
-/// among them. TGI's `--max-concurrent-requests` first (429 at once, TGI's `Model is overloaded`), then SGLang's `--max-queued-requests` (the sequences waiting:
-/// 503 in its words) and vLLM's `--max-num-queued-tokens` (the prompt tokens still to run: 503 in its words).
+/// among them. TGI's `--max-concurrent-requests` first (429 at once, TGI's `Model is overloaded`), then the queue's bounds as the scheduler's last round left
+/// its figures (`ops::Admission::over_queue`, 503): SGLang's `--max-queued-requests` (the sequences waiting), vLLM's `--max-num-queued-tokens` or a first-token
+/// target (the prompt tokens still to run), and the floor of the cache's free pages while requests wait. Here, before the prompt is made, a bound that is reached
+/// refuses; the scheduler holds each exactly once the prompt is counted (`sched::Sched::submit`).
 fn over_bounds(
     method: &str,
     path: &str,
@@ -3958,15 +4000,14 @@ fn over_bounds(
         return Some((429, "concurrency", "Model is overloaded"));
     }
     let figure = |i: usize| rt.sched[i].load(Ordering::Relaxed);
-    // (served by priority, the scheduler holds the queue's bound itself: a request that comes more preferred than the least preferred waiting one takes its place,
-    // as SGLang's does (`sched::Sched::submit`), which the request's priority, not yet read here, decides)
-    if bounds.max_queued.is_some_and(|n| figure(6) >= n as u64) && !bounds.priority {
-        return Some((503, "queue_full", crate::ops::QUEUE_FULL));
-    }
-    if bounds.max_queued_tokens.is_some_and(|n| figure(30) >= n) {
-        return Some((503, "queued_tokens", "The engine has reached its prefill token backlog limit. Please try again later or on a different instance."));
-    }
-    None
+    let pages = rt.figures.kv_pages.load(Ordering::Relaxed);
+    let q = crate::ops::Queue {
+        waiting: figure(6),
+        prompt_tokens: figure(30),
+        pages,
+        free_pages: pages.saturating_sub(rt.figures.kv_pages_held.load(Ordering::Relaxed)),
+    };
+    bounds.over_queue(&q, 0, rt.prefill_rate()).map(|(reason, words)| (503, reason, words))
 }
 
 /// A refusal's body in the shape of the API `path` is: Anthropic's for the Messages API, Ollama's `{"error": ...}` for its own, OpenAI's for the rest.
@@ -4336,7 +4377,9 @@ pub const API: &str = "glyd-serve/1";
 /// 18: whether the model was recognised from its files, no builder taking its type (`model.recognised_from_files`, and the words in `model.note`), whose
 /// level is then not called lossless.
 /// 19: the LoRA adapters served with the model (`adapters`: each one's name, source, rank, alpha, scale, modules and bytes, and which is the default).
-pub const INFO_VERSION: usize = 19;
+/// 20: the queue's further bounds and orders (#578 to #580: `limits.first_token_target_seconds`, `kv_free_floor`, `wait_cap_seconds`,
+/// `priority_preemption_threshold`, `admission_order`, `admission_aging_seconds`, `key_rules`).
+pub const INFO_VERSION: usize = 20;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -4765,6 +4808,15 @@ fn info_json(i: &Info, rt: &crate::runtime::context::Context) -> String {
             ("running_timeout_seconds", bounds.running_timeout.map_or(Value::Null, |t| Value::from(t.as_secs()))),
             // (the order the requests are served in: `fcfs`, arrival, or `priority`, their `priority` then arrival)
             ("scheduling_policy", Value::from(if bounds.priority { "priority" } else { "fcfs" })),
+            // (#578 to #580: a first-token target the queue's prompt tokens are bounded by, the floor of the cache's free pages while requests wait, the wait cap,
+            // the threshold of a preemption on arrival, the order within a priority and its aging, and the keys the operator gave rules of; null where none)
+            ("first_token_target_seconds", bounds.first_token_target.map_or(Value::Null, |t| secs(t.as_secs_f64()))),
+            ("kv_free_floor", bounds.kv_free_floor.map_or(Value::Null, secs)),
+            ("wait_cap_seconds", bounds.wait_cap.map_or(Value::Null, |t| secs(t.as_secs_f64()))),
+            ("priority_preemption_threshold", bounds.preempt_over.map_or(Value::Null, |n| Value::Number(n.to_string()))),
+            ("admission_order", Value::from(bounds.order.name())),
+            ("admission_aging_seconds", secs(bounds.aging.as_secs_f64())),
+            ("key_rules", bounds.keys.as_ref().map_or(Value::Null, |k| num(k.keys.len()))),
             // (the Responses API's store of finished responses: how many, their bytes, the seconds one is kept once it is not used; 0 and null: none kept, no time)
             ("stored_responses", num(kept.count)),
             ("stored_response_bytes", num(kept.bytes)),
@@ -4897,6 +4949,7 @@ impl Remote {
                 salt,
                 pin,
                 priority,
+                key: caller(),
                 images,
             }))
             .map_err(|_| Error("the engine is not running".into()))?;
@@ -4976,28 +5029,32 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
     let (sh, tx) = (shared.clone(), tx.clone());
     match job {
         Job::Http { s, req, chat, id } => spawn_handler(s, move |s| {
-            crate::otel::with_parent(req.trace, || match req.path.split('?').next() {
-                Some(p) if decodes(p) => detokenize(&sh, s, &req),
-                Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
-                Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
-                Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
-                Some("/health_generate") => health_generate(&sh, &tx, s, &req),
-                Some(p @ ("/parse_function_call" | "/separate_reasoning")) => {
-                    match body_of(&req).map_err(|e| e.1).and_then(|b| read_text(&sh, &b, p == "/parse_function_call")) {
-                        Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),
-                        Err(why) => respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
+            crate::otel::with_parent(req.trace, || {
+                as_caller(req.auth.as_deref(), || match req.path.split('?').next() {
+                    Some(p) if decodes(p) => detokenize(&sh, s, &req),
+                    Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
+                    Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
+                    Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
+                    Some("/health_generate") => health_generate(&sh, &tx, s, &req),
+                    Some(p @ ("/parse_function_call" | "/separate_reasoning")) => {
+                        match body_of(&req).map_err(|e| e.1).and_then(|b| read_text(&sh, &b, p == "/parse_function_call")) {
+                            Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),
+                            Err(why) => respond_with(s, 400, "application/json", &req.cors, error_body(&why, 400).as_bytes()),
+                        }
                     }
-                }
-                _ => handle_completion(&sh, &tx, s, &req, chat, id),
+                    _ => handle_completion(&sh, &tx, s, &req, chat, id),
+                })
             })
         }),
-        Job::Messages { s, req, count, id } => {
-            spawn_handler(s, move |s| crate::otel::with_parent(req.trace, || anthropic::handle(&sh, &tx, s, &req, count, id)))
-        }
+        Job::Messages { s, req, count, id } => spawn_handler(s, move |s| {
+            crate::otel::with_parent(req.trace, || as_caller(req.auth.as_deref(), || anthropic::handle(&sh, &tx, s, &req, count, id)))
+        }),
         Job::Api { s, req, kind, id: _ } => spawn_handler(s, move |s| {
-            crate::otel::with_parent(req.trace, || match kind {
-                Endpoint::Responses => responses::handle(&sh, &tx, s, &req),
-                Endpoint::Ollama => ollama::handle(&sh, &tx, s, &req),
+            crate::otel::with_parent(req.trace, || {
+                as_caller(req.auth.as_deref(), || match kind {
+                    Endpoint::Responses => responses::handle(&sh, &tx, s, &req),
+                    Endpoint::Ollama => ollama::handle(&sh, &tx, s, &req),
+                })
             })
         }),
         Job::Term { messages, request, out, abort } => {
@@ -5508,6 +5565,8 @@ pub(crate) mod tests {
             let text = match path {
                 "/v1/completions" => at(&d, &["choices", "0", "text"]).as_str(),
                 "/v1/chat/completions" => at(&d, &["choices", "0", "message", "content"]).as_str(),
+                "/v1/messages" => at(&d, &["content", "0", "text"]).as_str(),
+                "/api/chat" => at(&d, &["message", "content"]).as_str(),
                 _ => d.get("output").and_then(Value::as_array).unwrap().iter().find_map(|i| i.get("content")?.as_array()?.first()?.get("text")?.as_str()),
             };
             text.unwrap_or_else(|| panic!("{b}")).to_string()
@@ -5516,6 +5575,9 @@ pub(crate) mod tests {
             ("/v1/completions", r#"{"prompt":"w1 w2 w3","max_tokens":6,"temperature":0P}"#),
             ("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"w1 w2"}],"max_tokens":6,"temperature":0P}"#),
             ("/v1/responses", r#"{"input":"w1 w2","max_output_tokens":6,"temperature":0P}"#),
+            // (#579: the Messages API and Ollama's too, which have no such field: the server's own, read as vLLM's)
+            ("/v1/messages", r#"{"model":"m","max_tokens":6,"temperature":0,"messages":[{"role":"user","content":"w1 w2"}]P}"#),
+            ("/api/chat", r#"{"model":"m","stream":false,"options":{"temperature":0,"num_predict":6},"messages":[{"role":"user","content":"w1 w2"}]P}"#),
         ] {
             let plain = said(path, q.replace('P', ""));
             assert!(!plain.is_empty());
@@ -5524,6 +5586,41 @@ pub(crate) mod tests {
                 let (st, b) = call(addr, path, &q.replace('P', bad));
                 assert!(st == 400 && b.contains(want), "{path} {bad}: {st} {b}");
             }
+        }
+    }
+
+    /// #579: the priorities an API key may name (`--key-policy`): one outside its key's range is refused 400 in words, one inside it is served, and a request that
+    /// names none runs at 0 brought into the range (the metrics' class says which); a key the policy does not name has the rest's rule (`*`).
+    #[test]
+    fn an_api_key_names_only_the_priorities_its_rule_lets_it() {
+        let alpha = format!("{:016x}", crate::ops::key_id("alpha"));
+        let policy =
+            crate::ops::KeyPolicy::parse(&format!(r#"{{"sha256:{alpha}": {{"priority": [-5, 5], "weight": 2}}, "*": {{"priority": [10, 20]}}}}"#)).unwrap();
+        let rt = crate::runtime::context::Context::new();
+        rt.admission.set(crate::ops::Admission { priority: true, keys: Some(policy), ..Default::default() }).unwrap();
+        let addr = serve_fake_in(Fake::new(64, 32), None, 2, false, None, &[], rt.clone());
+        let post = |key: &str, extra: &str| -> (u16, String) {
+            let body = format!(r#"{{"prompt":"w1 w2","max_tokens":3,"temperature":0{extra}}}"#);
+            let mut c = TcpStream::connect(addr).unwrap();
+            let head = format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            c.write_all(head.as_bytes()).unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            let (h, b) = out.split_once("\r\n\r\n").unwrap();
+            (h.split_whitespace().nth(1).unwrap().parse().unwrap(), b.to_string())
+        };
+        let (st, b) = post("alpha", r#","priority":7"#);
+        assert!(st == 400 && b.contains("priority 7 is outside the range this API key may use, -5 to 5"), "{st} {b}");
+        assert_eq!(post("alpha", r#","priority":-5"#).0, 200);
+        assert_eq!(post("beta", "").0, 200);
+        let (st, b) = post("beta", r#","priority":3"#);
+        assert!(st == 400 && b.contains("10 to 20"), "{st} {b}");
+        let metrics = ask(addr, "GET", "/metrics", &[]).2;
+        for class in ["{priority=\"-5\",key=\"sha256:", "{priority=\"10\",key=\"other\"} 1"] {
+            assert!(metrics.lines().any(|l| l.starts_with("glyd_sequences_admitted_total") && l.contains(class)), "{class}: {metrics}");
         }
     }
 
@@ -5921,6 +6018,37 @@ pub(crate) mod tests {
         assert_eq!(texts(&ask(r#","stream_interval":3"#).1), vec![one[0].clone(), one[1..4].concat(), one[4..7].concat(), one[7..].concat()]);
         let (st, body) = ask(r#","stream_interval":0"#);
         assert!(st == 400 && body.contains("stream_interval must be at least 1, got 0."), "{body}");
+        // (#581: the text and the usage are the same at every interval, on both APIs; the chunks carry N tokens each after the first)
+        for (path, q, text_at) in [
+            ("/v1/completions", r#"{"prompt":"hi","max_tokens":10,"temperature":0,"stream":true,"stream_options":{"include_usage":true}N}"#, ["text", ""]),
+            (
+                "/v1/chat/completions",
+                r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":10,"temperature":0,"stream":true,"stream_options":{"include_usage":true}N}"#,
+                ["delta", "content"],
+            ),
+        ] {
+            let read = |n: usize| -> (Vec<String>, Value) {
+                let (st, body) = call(addr, path, &q.replace('N', &format!(r#","stream_interval":{n}"#)));
+                assert_eq!(st, 200, "{body}");
+                let ev = events(&body);
+                let parts: Vec<String> = ev
+                    .iter()
+                    .filter_map(|e| {
+                        let c = e.get("choices")?.as_array()?.first()?.get(text_at[0])?;
+                        (if text_at[1].is_empty() { Some(c) } else { c.get(text_at[1]) })?.as_str().map(str::to_string)
+                    })
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let usage = ev.iter().filter_map(|e| e.get("usage").filter(|u| matches!(u, Value::Object(_))).cloned()).next_back().expect("the usage");
+                (parts, usage)
+            };
+            let (one, usage) = read(1);
+            for n in [2, 3, 4, 10] {
+                let (parts, u) = read(n);
+                assert_eq!((parts.concat(), &u), (one.concat(), &usage), "{path} at {n}");
+                assert!(parts.len() == 1 + (one.len() - 1).div_ceil(n), "{path} at {n}: {parts:?}");
+            }
+        }
     }
 
     /// The operator's defaults of a stream (vLLM's flags): `--stream-interval` where a request names none (its own goes over it), `--enable-force-include-usage`
@@ -6641,7 +6769,10 @@ pub(crate) mod tests {
         assert_eq!(h, "Retry-After: 5\r\n");
         assert_eq!(failure_status(&Error::of(crate::ffi::Kind::OutOfMemory, "cuMemAlloc of 3 MiB: out of memory (2)")), 503);
         assert_eq!(retry_headers("Retry-After: 2\r\n", 503, crate::sched::MEMORY_TAKEN), "Retry-After: 2\r\n");
-        assert_eq!(retry_headers("", 503, crate::ops::WAITING_TIMEOUT), "", "a timeout's 503 has none");
+        // (#578: every 503 of a bound has one, a timeout's and a full queue's too; a 400 has none)
+        assert_eq!(retry_headers("", 503, crate::ops::WAITING_TIMEOUT), "Retry-After: 1\r\n");
+        assert_eq!(retry_headers("", 503, crate::ops::QUEUE_FULL), "Retry-After: 1\r\n");
+        assert_eq!(retry_headers("", 400, "bad"), "");
     }
 
     /// Two models in one process (R16), one of which hits a sticky device error: its request is answered with the error at once (no wait on the GPU it lost), the server ends itself
@@ -7128,8 +7259,17 @@ pub(crate) mod tests {
     #[test]
     fn the_operators_bounds_refuse_a_request_as_the_reference_servers_do() {
         let rt = crate::runtime::context::Context::new();
-        let bounds = crate::ops::Admission { max_concurrent: Some(1), max_queued: Some(3), max_queued_tokens: Some(500), ..Default::default() };
+        let bounds = crate::ops::Admission {
+            max_concurrent: Some(1),
+            max_queued: Some(3),
+            max_queued_tokens: Some(500),
+            first_token_target: Some(Duration::from_secs(1)),
+            kv_free_floor: Some(0.25),
+            ..Default::default()
+        };
         rt.admission.set(bounds).unwrap();
+        // (the rate this model's prompts ran at here: 300 tokens in the target's second, below the operator's 500)
+        rt.recorded_prefill.set(300.0).unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();
         let life = Arc::new(crate::ops::Life::default());
         let addr = listen_in("127.0.0.1:0", "m", 4096, None, true, tx, Arc::new(AtomicBool::new(false)), life.clone(), rt.clone()).unwrap();
@@ -7157,7 +7297,17 @@ pub(crate) mod tests {
         rt.sched[30].store(500, Relaxed);
         let (st, _, b) = answer("/v1/completions", r#"{"prompt":"hi"}"#);
         assert!(st == 503 && b.contains("prefill token backlog limit"), "{st} {b}");
+        rt.sched[30].store(300, Relaxed);
+        let (st, head, b) = answer("/v1/messages", r#"{"max_tokens":5,"messages":[]}"#);
+        assert!(st == 503 && head.contains("retry-after: 1") && b.contains("prefill token backlog limit") && b.contains("overloaded_error"), "{st} {b}");
         rt.sched[30].store(0, Relaxed);
+        // (the floor of the free pages: three quarters held and one request waiting)
+        rt.figures.kv_pages.store(100, Relaxed);
+        rt.figures.kv_pages_held.store(80, Relaxed);
+        let (st, head, b) = answer("/v1/chat/completions", chat);
+        assert!(st == 503 && head.contains("retry-after: 1") && b.contains("KV cache is nearly full"), "{st} {b}");
+        rt.figures.kv_pages.store(0, Relaxed);
+        rt.sched[6].store(0, Relaxed);
         // one request for a reply in flight (it waits in the engine's queue: nobody runs it here), and the next is 429 at once, in the Messages API's shape there
         let _held = send("/v1/chat/completions", chat);
         let t = std::time::Instant::now();
@@ -7178,7 +7328,7 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let metrics = ask(addr, "GET", "/metrics", &[]).2;
-        for (code, reason, n) in [(503, "queue_full", 2), (503, "queued_tokens", 1), (429, "concurrency", 2)] {
+        for (code, reason, n) in [(503, "queue_full", 2), (503, "queued_tokens", 2), (503, "kv_floor", 1), (429, "concurrency", 2)] {
             assert!(metrics.contains(&format!("glyd_requests_refused_total{{code=\"{code}\",reason=\"{reason}\"}} {n}\n")), "{reason}: {metrics}");
         }
         // the requests in flight: the bound is the operator's
@@ -7202,8 +7352,19 @@ pub(crate) mod tests {
         let mut f = Fake::new(64, 32);
         f.decode_delay = Duration::from_millis(20);
         let addr3 = serve_fake_in(f, None, 2, false, None, &[], rt3);
-        let (st, b) = call(addr3, "/v1/completions", r#"{"prompt":"hi","max_tokens":64,"temperature":0}"#);
-        assert!(st == 503 && b.contains("Request running timeout reached.") && b.contains("server_error"), "{st} {b}");
+        let body = r#"{"prompt":"hi","max_tokens":64,"temperature":0}"#;
+        let mut c = TcpStream::connect(addr3).unwrap();
+        let head = format!("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        c.write_all(head.as_bytes()).unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        let (head, b) = out.split_once("\r\n\r\n").unwrap();
+        let st: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        // (#578: one status for every bound, with `Retry-After`)
+        assert!(
+            st == 503 && head.to_ascii_lowercase().contains("retry-after: 1") && b.contains("Request running timeout reached.") && b.contains("server_error"),
+            "{st} {b}"
+        );
     }
 
     /// The API key as vLLM's middleware checks it: `Authorization: Bearer KEY` (the scheme in any case; the token is what follows the first space), by the digests of both in constant time; for every path of /v1, and
@@ -9329,6 +9490,11 @@ pub(crate) mod tests {
         let list = |k: &str| at(&d, &["fields", k]).as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>();
         // (served in arrival order: a request's `priority` other than 0 is refused)
         assert_eq!(at(&d, &["limits", "scheduling_policy"]).as_str(), Some("fcfs"));
+        // (#578 to #580: none of the further bounds by default, the order by arrival)
+        assert_eq!((at(&d, &["limits", "admission_order"]).as_str(), f64_of(at(&d, &["limits", "admission_aging_seconds"]))), (Some("fcfs"), 10.0));
+        for k in ["first_token_target_seconds", "kv_free_floor", "wait_cap_seconds", "priority_preemption_threshold", "key_rules"] {
+            assert_eq!(at(&d, &["limits", k]), &Value::Null, "{k}");
+        }
         for f in ["logprobs", "min_tokens", "guided_whitespace_pattern", "use_beam_search", "priority"] {
             assert!(list("refused").contains(&f.to_string()), "{f}");
         }

@@ -307,6 +307,7 @@ fn serve(e: &mut crate::dynamic::Dyn, prompts: &[Vec<u32>], adapter: &dyn Fn(usi
             salt: 0,
             pin: 0,
             priority: 0,
+            key: 0,
             images: Vec::new(),
         });
         rx.push(r);

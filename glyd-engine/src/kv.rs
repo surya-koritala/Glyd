@@ -187,6 +187,12 @@ impl Pager {
         out
     }
 
+    /// How many of the blocks named `names` (a prompt's full blocks, in order: `block_names`) the cache holds from the first on, without taking them: what
+    /// `lookup_in` would find of that prompt.
+    pub fn cached_by_names(&self, names: &[u128]) -> usize {
+        names.iter().take_while(|k| self.cache.get(k).is_some_and(|&p| self.entry[p as usize].as_ref().is_some_and(|e| e.key == **k))).count()
+    }
+
     /// A page written in full with `toks`, after the pages whose chain ends in `prev`: kept under its key (unless the same tokens are cached on another page, or the page is lost or heavy). Returns the key, for the next page's chain.
     pub fn publish(&mut self, page: i32, prev: u128, toks: &[u32]) -> u128 {
         self.publish_in(page, prev, toks, false, false)
