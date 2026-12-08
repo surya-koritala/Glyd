@@ -10,17 +10,21 @@
 #   DRY_RUN=1 ...               decide and print, change nothing (no machine started or ended, no variable written)
 #
 # Pools (the label a job asks for: runs-on ["self-hosted","<label>"]):
-#   aws-linux-x64    c7i.2xlarge  image.sh's CI image   runner-linux.sh (on Canonical's Ubuntu 24.04 too: it installs what the image has)
+#   aws-linux-x64    c7i.2xlarge  image.sh's CI image   runner-linux.sh  the seconds-long Linux jobs (the PC's light runners carry the label too)
+#   aws-ci-cpu       c7i.2xlarge  image.sh's CI image   runner-linux.sh  the PC's heavy jobs, label `ci-cpu` (below)
 #   aws-linux-arm64  c7g.2xlarge  Ubuntu 24.04 (arm64)  runner-linux.sh
 #   aws-windows-x64  c7i.2xlarge  windows-image.ps1's   runner-windows.ps1
-# The x86_64 runners also carry `ci-cpu`, the label the PC's CPU runners carry too: a job sent there (CI_POOL_RUNNER) goes to whichever is free, and a
-# machine is started for it only when it has waited AWS_OVERFLOW_AFTER seconds (120), so the PC, which costs nothing, takes it first when it can. (An
-# overflow job on the project's CI image (image.sh, nightly) starts from the image's build of main, as a PC job starts from its kept one; on Canonical's
-# plain image it builds from nothing: the engine's took 27 minutes there against 13 on the PC.)
+# (runner-linux.sh works on Canonical's plain Ubuntu 24.04 too: it installs at boot what the image has.)
+# The aws-ci-cpu runners carry `ci-cpu` (and only it), the label the PC's CPU runners carry too: a job sent there (CI_POOL_RUNNER: the build and test
+# jobs, Minimum Rust version among them) goes to whichever is free, and a machine is started for it only when it has waited AWS_OVERFLOW_AFTER seconds
+# (120), so the PC, which costs nothing, takes it first when it can; a seconds-long job never takes such a machine. (An overflow job on the project's CI
+# image (image.sh, nightly) starts from the image's build of main, as a PC job starts from its kept one; on Canonical's plain image it builds from
+# nothing: the engine's took 27 minutes there against 13 on the PC.)
 # Spot first in every subnet, then on-demand. Each machine runs ONE job: its runner is registered just in time (generate-jitconfig: a one-use configuration,
 # no registration token on the machine), the job runs as an unprivileged user that cannot reach the instance metadata service, and the machine ends after
-# the job. No inbound port, no instance role, IMDSv2 only, its disk deleted with it, tagged Project=glyd-ci, Pool=<label> and Runner=<runner name>. At most
-# 6 CPU machines at once, 4 of a pool. Only this repository's own runs are served: a fork's pull request is never given a machine (and its jobs never ask
+# the job. No inbound port, no instance role, IMDSv2 only, its disk deleted with it, tagged Project=glyd-ci, Pool=<pool> and Runner=<runner name>. At most
+# AWS_MAX_MACHINES CPU machines at once (12), AWS_MAX_POOL of a pool (8); a launch the account's vCPU quota refuses (Starlings may hold 64 of its 96
+# on-demand vCPU) is not a failure: the job waits for a machine to end. Only this repository's own runs are served: a fork's pull request is never given a machine (and its jobs never ask
 # for one: the workflows send them to GitHub's runners).
 #
 # The spend caps (the owner's: $600 a month for ALL of Glyd's AWS use, untagged spend included (Starlings, in the same account, has a budget of
@@ -44,8 +48,8 @@ export AWS_DEFAULT_REGION=${AWS_REGION:-us-east-1}
 CAP_MONTH=${AWS_CAP_MONTH:-600}
 CAP_CI=${AWS_CAP_CI_MONTH:-350}
 CAP_DAY=${AWS_CAP_DAY:-25}
-MAX_CPU=6
-MAX_POOL=4
+MAX_CPU=${AWS_MAX_MACHINES:-12}
+MAX_POOL=${AWS_MAX_POOL:-8}
 IDLE_MIN=${IDLE_MIN:-10}
 OVERFLOW_AFTER=${AWS_OVERFLOW_AFTER:-120}
 MARKETS=${AWS_MARKETS:-spot on-demand}  # ("on-demand" alone: no spot machine, which AWS may take back mid-job)
@@ -55,7 +59,7 @@ LEDGER_VAR=${AWS_LEDGER_VAR:-AWS_CI_LEDGER}  # (another name for a test: a made-
 HARD_MIN=${HARD_MIN:-360}
 DRY=${DRY_RUN:-0}
 # (Windows and arm first: the x86_64 pool also takes the PC's overflow, which the PC can run when a machine is short)
-POOLS=${AWS_POOLS:-"aws-windows-x64 aws-linux-arm64 aws-linux-x64"}
+POOLS=${AWS_POOLS:-"aws-windows-x64 aws-linux-arm64 aws-ci-cpu aws-linux-x64"}
 SUBNETS=${AWS_SUBNET_IDS:-}
 SG=${AWS_SG_ID:-}
 NOW=$(date +%s)
@@ -73,13 +77,14 @@ setvar() { # name value
 pool_type() {
   case $1 in
     aws-linux-x64) echo "${AWS_LINUX_X64_TYPE:-c7i.2xlarge}" ;;
+    aws-ci-cpu) echo "${AWS_CI_CPU_TYPE:-c7i.2xlarge}" ;;
     aws-linux-arm64) echo "${AWS_LINUX_ARM64_TYPE:-c7g.2xlarge}" ;;
     aws-windows-x64) echo "${AWS_WINDOWS_X64_TYPE:-c7i.2xlarge}" ;;
   esac
 }
 pool_ami() {
   case $1 in
-    aws-linux-x64) echo "${AWS_LINUX_X64_AMI:-}" ;;
+    aws-linux-x64 | aws-ci-cpu) echo "${AWS_LINUX_X64_AMI:-}" ;;
     aws-linux-arm64) echo "${AWS_LINUX_ARM64_AMI:-}" ;;
     aws-windows-x64) echo "${AWS_WINDOWS_AMI:-}" ;;
   esac
@@ -212,14 +217,14 @@ queued_jobs() {
 jit_config() { # pool name -> JSON
   local wf=_work
   [ "$(pool_os "$1")" = windows ] && wf=w
-  # (a just-in-time runner has only the labels given here: `self-hosted` too, as the workflows ask for it)
-  local extra=()
-  [ "$1" = aws-linux-x64 ] && extra=(-f "labels[]=ci-cpu")
-  gha api -X POST "repos/$REPO/actions/runners/generate-jitconfig" -f name="$2" -F runner_group_id=1 -f "labels[]=self-hosted" -f "labels[]=$1" ${extra[@]+"${extra[@]}"} -f work_folder="$wf"
+  # (a just-in-time runner has only the labels given here: `self-hosted` too, as the workflows ask for it; the aws-ci-cpu pool's is the PC's `ci-cpu`)
+  local label=$1
+  [ "$1" = aws-ci-cpu ] && label=ci-cpu
+  gha api -X POST "repos/$REPO/actions/runners/generate-jitconfig" -f name="$2" -F runner_group_id=1 -f "labels[]=self-hosted" -f "labels[]=$label" -f work_folder="$wf"
 }
 
-launch() { # pool -> instance id on stdout; 1 when no subnet would take it
-  local pool=$1 type ami os ud src name rid market subnet id disk
+launch() { # pool -> instance id on stdout; 1 when no subnet would take it; 2 when the account's vCPU quota is full (not a failure: wait)
+  local pool=$1 type ami os ud src name rid market subnet id disk quota=0
   type=$(pool_type "$pool"); ami=$(pool_ami "$pool"); os=$(pool_os "$pool")
   if [ -z "$ami" ] || [ -z "$SUBNETS" ] || [ -z "$SG" ]; then say "$pool: no image, subnets or security group configured"; return 1; fi
   if [ "$DRY" = 1 ]; then say "(dry run) would start $type for $pool"; echo dry-run; return 0; fi
@@ -234,6 +239,7 @@ launch() { # pool -> instance id on stdout; 1 when no subnet would take it
   rm -f "$work/jit.json" "$work/jit.txt"
   for market in $MARKETS; do
     local opts=()
+    quota=0
     if [ "$market" = spot ]; then
       if [ "$(aws ec2 describe-instances --filters Name=tag:Project,Values=glyd-ci Name=tag-key,Values=Pool Name=tag:Market,Values=spot Name=instance-state-name,Values=pending,running \
           --query 'length(Reservations[].Instances[])' --output text)" -ge "$SPOT_MAX" ]; then say "$pool: CI holds $SPOT_MAX spot machines: on-demand"; continue; fi
@@ -256,12 +262,13 @@ launch() { # pool -> instance id on stdout; 1 when no subnet would take it
         rm -f "$ud"; echo "$id"; return 0
       fi
       say "$pool: $market in $subnet: $(grep -o 'An error occurred.*' "$work/run.err" | cut -c1-160)"
-      # (the account's spot quota is full: no other subnet has room either)
-      if grep -q MaxSpotInstanceCountExceeded "$work/run.err"; then break; fi
+      # (the account's spot or on-demand vCPU quota is full: no other subnet has room either)
+      if grep -qE 'MaxSpotInstanceCountExceeded|VcpuLimitExceeded' "$work/run.err"; then quota=1; break; fi
     done
   done
   rm -f "$ud"
   gha api -X DELETE "repos/$REPO/actions/runners/$rid" > /dev/null || true
+  [ "$quota" = 0 ] || return 2
   return 1
 }
 
@@ -302,10 +309,10 @@ tick() {
     say "GitHub did not list the runners: nothing started or ended this pass"; return 1
   fi
   cut -d' ' -f1 "$work/runners" | sed 's/$/ /' > "$work/runner-ids-all"
-  local pool type rate q idle booting alive total need n name fails=""
+  local pool type rate q idle booting alive total need n name rc fails=""
   total=$(jq '[.[] | select(.pool != null and (.state == "pending" or .state == "running"))] | length' "$I")
   for pool in $POOLS; do
-    q=$(awk -v p="$pool" -v o="$OVERFLOW_AFTER" '$2 == p || (p == "aws-linux-x64" && $2 == "ci-cpu" && $3 >= o)' "$work/queued" | wc -l | tr -d ' ')
+    q=$(awk -v p="$pool" -v o="$OVERFLOW_AFTER" '$2 == p || (p == "aws-ci-cpu" && $2 == "ci-cpu" && $3 >= o)' "$work/queued" | wc -l | tr -d ' ')
     idle=$(awk -v p="$pool-" 'index($1, p) == 1 && $2 == "online" && $3 == "false"' "$work/runners" | wc -l | tr -d ' ')
     alive=$(jq --arg p "$pool" '[.[] | select(.pool == $p and (.state == "pending" or .state == "running"))] | length' "$I")
     # (started in the last 15 minutes and its runner registered but not online yet: a runner that is gone has had its job)
@@ -325,9 +332,14 @@ tick() {
     [ $((MAX_POOL - alive)) -lt "$n" ] && n=$((MAX_POOL - alive))
     [ $((MAX_CPU - total)) -lt "$n" ] && n=$((MAX_CPU - total))
     while [ "$n" -gt 0 ]; do
-      if launch "$pool" > /dev/null; then
+      rc=0
+      launch "$pool" > /dev/null || rc=$?
+      if [ "$rc" = 0 ]; then
         total=$((total + 1))
         jq --arg p "$pool" 'del(.fail[$p])' "$L" > "$L.new" && mv "$L.new" "$L"
+      elif [ "$rc" = 2 ]; then
+        # (the account's vCPU quota is full, Starlings or the build machine holding part of it: the job waits for a machine to end; no fallback)
+        say "$pool: the account's vCPU quota is full: its jobs wait for a machine to end"; break
       else
         jq --arg p "$pool" --argjson now "$NOW" '.fail[$p] = (.fail[$p] // $now)' "$L" > "$L.new" && mv "$L.new" "$L"
         fails="$fails $pool"; break
