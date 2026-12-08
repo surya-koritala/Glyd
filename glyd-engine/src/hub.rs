@@ -973,7 +973,7 @@ pub fn second_copy(remote: &Remote) -> Option<&'static str> {
 }
 
 /// The files of a repo this engine reads: the checkpoint's safetensors at the top (the other copies in folders, and Mistral's consolidated one where both are there), and the small files
-/// at the top (config, index, tokenizer, chat template, generation config).
+/// at the top (config, index, tokenizer, chat template, generation config), and the chat template a release whose chat format is code keeps in a folder (`chat::COMPAT_TEMPLATE`).
 pub fn wanted(remote: &Remote) -> Vec<Entry> {
     wanted_reading(remote, &[])
 }
@@ -1001,9 +1001,11 @@ pub fn wanted_reading(remote: &Remote, folders: &[&Entry]) -> Vec<Entry> {
                     || e.path.starts_with("tokenizer"));
             // (a draft model a pre-packed repo carries in draft/: Gemma 4's "-assistant", which the engine drafts with)
             let draft = e.path.starts_with("draft/") && !e.path[6..].contains('/');
+            // (the Jinja template a release whose chat format is code keeps for other engines: Qwen4's, which the engine reads it by)
+            let compat = e.path == crate::chat::COMPAT_TEMPLATE;
             // (an embedding release's sentence-transformers module configs, `1_Pooling/config.json` and the like: how its rows are pooled, src/embed.rs)
             let module = e.path.split_once('/').is_some_and(|(d, f)| f == "config.json" && st_module(d));
-            weight || small || draft || module
+            weight || small || draft || compat || module
         })
         .cloned()
         .collect()

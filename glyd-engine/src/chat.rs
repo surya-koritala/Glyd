@@ -63,6 +63,16 @@ impl Options {
     }
 }
 
+/// Plain messages as the JSON messages a template is given (`render_with`): each its role and its text.
+pub fn messages_json(messages: &[Message]) -> Json {
+    Json::Array(
+        messages
+            .iter()
+            .map(|m| Json::Object(vec![("role".to_string(), Json::from(m.role.as_str())), ("content".to_string(), Json::from(m.content.as_str()))]))
+            .collect(),
+    )
+}
+
 /// A date and time as `strftime_now` formats them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Civil {
@@ -339,6 +349,10 @@ fn generation_plain(src: &str) -> String {
     out
 }
 
+/// Where a release whose chat format is code (its tokenizer's own, Qwen4's `encoding_qwen4.py`) keeps the Jinja template it gives other engines, beside
+/// the files at its top: the same text as its code writes (`qwen4_chat` makes the token ids its code makes of it).
+pub const COMPAT_TEMPLATE: &str = "tokenizer-compat/chat_template.jinja";
+
 /// DeepSeek-V4's chat format, from its release's encoding notes. The system's text follows the start token, then the tools where the request has them. A user
 /// turn is `<｜User｜>TEXT`, and tool results join it as `<tool_result>TEXT</tool_result>`. Before an assistant turn, and at the generation prompt, come
 /// `<｜Assistant｜>` and `<think>` where `enable_thinking` is set, else `</think>`. An assistant turn keeps its reasoning after the last user turn, or in every
@@ -606,7 +620,8 @@ impl Chat {
         Chat::load_or(dir, None)
     }
 
-    /// `load`, with `fallback` where the directory has no template (a release that gives its chat format as code: DeepSeek-V4's, `DSV4_CHAT`).
+    /// `load`, with `fallback` where the directory has no template (a release that gives its chat format as code: DeepSeek-V4's, `DSV4_CHAT`). A release
+    /// that gives its chat format as code and keeps a Jinja template beside it for other engines (`COMPAT_TEMPLATE`: Qwen4's) is read by that template.
     pub fn load_or(dir: &Path, fallback: Option<&str>) -> Result<Option<Chat>> {
         let p = dir.join("tokenizer_config.json");
         let cfg = match std::fs::read_to_string(&p) {
@@ -617,6 +632,7 @@ impl Chat {
             Ok(t) => Some(t),
             Err(_) => cfg.as_ref().and_then(|v| v.get("chat_template")).and_then(Json::as_str).map(str::to_string),
         };
+        let own = own.or_else(|| std::fs::read_to_string(dir.join(COMPAT_TEMPLATE)).ok());
         let origin = if own.is_some() { "model" } else { "builtin" };
         let Some(template) = own.or_else(|| fallback.map(str::to_string)) else { return Ok(None) };
         let tokens = cfg.as_ref().map_or_else(Vec::new, tokens_of);
@@ -629,13 +645,7 @@ impl Chat {
     }
 
     pub fn render_with(&self, messages: &[Message], o: &Options) -> Result<String> {
-        let msgs = Json::Array(
-            messages
-                .iter()
-                .map(|m| Json::Object(vec![("role".to_string(), Json::from(m.role.as_str())), ("content".to_string(), Json::from(m.content.as_str()))]))
-                .collect(),
-        );
-        self.render_json(&msgs, o)
+        self.render_json(&messages_json(messages), o)
     }
 
     /// The conversation given as the JSON messages of an API request (a message may carry `tool_calls`, a `tool_call_id` ...): what the template reads of them it reads as transformers' does.
