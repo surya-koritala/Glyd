@@ -5823,9 +5823,10 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
 /// (A10, 2026-11-25, the same figures in two runs: mean/max KL DeepSeek-V4 9.32e-2/1.30e-1, Muse Spark 2.10e-2/2.69e-2, Kimi-K3
 /// 1.46e-2/2.92e-2, its first run once the corpus pass counted its layers; GLM-5.3-Flash 2.90e-2/4.79e-2, its first run once its
 /// directory loaded, by the executor's loader). Kimi-K3's was measured on the draw before `kimi_ref::random_with`'s well-conditioned one,
-/// which it holds as an upper bound (an A10, 2026-11-25: 6.17e-3/9.87e-3).
+/// which it holds as an upper bound (an A10, 2026-11-25: 6.17e-3/9.87e-3). Qwen4's (an L4, 2026-12-08: 2.42e-4/5.62e-4; its small model's routed
+/// experts are a small part of each layer's output beside its shared expert and gated residuals).
 pub const LEVEL_KL_HB: [(&str, f64, f64); 5] =
-    [("deepseek-v4", 0.19, 0.26), ("muse", 0.042, 0.054), ("kimi", 0.029, 0.058), ("glm", 0.058, 0.096), ("qwen4", 1.0, 1.0)];
+    [("deepseek-v4", 0.19, 0.26), ("muse", 0.042, 0.054), ("kimi", 0.029, 0.058), ("glm", 0.058, 0.096), ("qwen4", 0.00048, 0.0011)];
 
 /// The mixture-of-experts families that run at hummingbird (src/support.rs) and whose hummingbird directory this tree does not make or
 /// load on a random model, with what stops it: none now. The check runs each and holds it to that: one that runs after all fails the
