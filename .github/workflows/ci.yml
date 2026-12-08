@@ -167,12 +167,14 @@ jobs:
           else
             echo "versions=false" >> "$GITHUB_OUTPUT"
           fi
-          # Windows and macOS: a pull request runs them when it carries the `platforms` label, changes a manifest, a build script, the checkout rules or this workflow, or changes
+          # Windows and macOS: a pull request runs them when it carries the `platforms` label, changes a build script or the checkout rules, or changes
           # Rust lines within 15 of code for one system (cfg on windows, unix or target_os, or std::os::unix/windows). The rest is the same on every system and is tested on Linux;
           # main and the nightly run build everything, and a failure there opens an issue.
           platforms=false
           [ "$PLATFORMS_LABEL" = true ] && platforms=true
-          if grep -Eq '(^|/)(Cargo\.toml|Cargo\.lock|build\.rs|rust-toolchain\.toml)$|^\.gitattributes$|^\.github/workflows/ci\.yml$|^src/mmap' "$RUNNER_TEMP/changed"; then
+          # (a manifest, the lock file, the toolchain file or this workflow no longer start them: every version bump and dependency update paid about 45 minutes of
+          # Windows for it; main's run after the merge and the release check build them on every system, and a failure there opens the rolling issue)
+          if grep -Eq '(^|/)build\.rs$|^\.gitattributes$|^src/mmap' "$RUNNER_TEMP/changed"; then
             platforms=true
           fi
           if git diff --no-renames -U15 "$base" HEAD -- '*.rs' | grep -E '^[ +-]' | grep -Eq 'cfg\(.*(windows|unix|target_os)|cfg!\(.*(windows|unix|target_os)|std::os::(unix|windows)'; then
