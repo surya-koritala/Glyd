@@ -167,6 +167,8 @@ const BY_COMMAND: &[(&str, &str, bool)] = &[
     ("usercheck", "floor", false),
     ("storecheck", "floor", false),
     ("floortrace", "sequence", true),
+    // (`kindcheck --lora` checks the adapters, where `serve --lora NAME=PATH` names one)
+    ("kindcheck", "lora", false),
 ];
 
 /// Every flag a command of the engine reads by name, the shared flags of the commands' table (src/cmdtable.rs) apart: a flag that is none of these, of that table's or of
