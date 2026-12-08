@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   signoff:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (the AWS pool while AWS_CI is `on`, never for a fork; ci.yml)
     steps:
       - uses: actions/checkout@v7
         with:
