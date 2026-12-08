@@ -1,0 +1,1 @@
+- The examples in the README, the guide, the service and config pages and `glyd help run` use Granite 4.2 3B (`granite4.2:3b`), the model the install script's next step names, in place of Gemma 4 12B; the `fit`, `doctor` and `config show` output they print is the program's own for it.

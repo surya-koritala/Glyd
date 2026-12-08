@@ -39,8 +39,8 @@ Nothing is sent anywhere and nothing is installed.
 ## The same on a computer
 
 ```bash
-glyd fit google/gemma-4-12B-it --machine rtx4080s
-glyd fit google/gemma-4-12B-it --machine machine.json --json
+glyd fit ibm-granite/granite-4.2-3b --machine rtx4080s
+glyd fit ibm-granite/granite-4.2-3b --machine machine.json --json
 ```
 
 `fit --json` is the JSON the page's table is read from. `fit` exits 0 where `run` would load the plan, and 3 where `run` would refuse.

@@ -20,19 +20,19 @@ On an Apple M1 Max that model (its Q4_K_M file, decoded and held as bf16: 3.2 Gi
 
 ## Names
 
-A model is a Hub id (`google/gemma-4-12B-it`), a directory, a GGUF file, or a short name: `NAME[:SIZE][:LEVEL]`, for example
-`gemma4`, `qwen3.8:27b`, `gemma4:12b:wren`. A tag of letters only is a level, so `:27b` is a size. Without a size, `glyd run`, `serve`, `fit` and
+A model is a Hub id (`ibm-granite/granite-4.2-3b`), a directory, a GGUF file, or a short name: `NAME[:SIZE][:LEVEL]`, for example
+`granite4.2`, `qwen3.8:27b`, `granite4.2:3b:wren`. A tag of letters only is a level, so `:27b` is a size. Without a size, `glyd run`, `serve`, `fit` and
 `pull` pick the largest size of the family whose plan on this computer reaches 10 tokens a second and 8,192 tokens of context (the
-plan `glyd fit` shows, with the level it takes), and say so in one line:
-`glyd: gemma4 is gemma4:12b (google/gemma-4-12B-it) at kestrel: the largest size that gets 10 tokens/s and 8192 tokens of context on ..., about 38 tokens/s, 32768 context; the others: 31b: 4 tokens/s, 8192 context. To choose another: gemma4:SIZE[:LEVEL]`.
-`gemma4:31b` (a size, and `:wren` for its level) is taken as it is; a level alone (`gemma4:wren`) is asked of every size. Where no size
-reaches the floors the fastest that fits is taken and the line says so; where none fits, the refusal says why for each. `glyd fit gemma4 --machine rtx4090`
+plan `glyd fit` shows, with the level it takes), and say so in one line (this one is `glyd fit granite4.2 --machine rtx4080s`, the preset of an RTX 4080 SUPER):
+`glyd: granite4.2 is granite4.2:8b (ibm-granite/granite-4.2-8b) at penguin: the largest size that gets 10 tokens/s and 8192 tokens of context on NVIDIA GeForce RTX 4080 SUPER, about 57 tokens/s, 14065 context; the others: 3b: 124 tokens/s, 32768 context; 30b: 6 tokens/s, 4269 context. To choose another: granite4.2:SIZE[:LEVEL]`.
+`granite4.2:30b` (a size, and `:wren` for its level) is taken as it is; a level alone (`granite4.2:wren`) is asked of every size. Where no size
+reaches the floors the fastest that fits is taken and the line says so; where none fits, the refusal says why for each. `glyd fit granite4.2 --machine rtx4090`
 shows the choice for another machine. `glyd ls --all` lists the names and what each is:
 
 ```bash
 glyd ls --all        # name, level, size on disk, repo; "not pulled" for a name not downloaded
-glyd pull gemma4:12b # download a model by name or Hub id
-glyd rm gemma4:12b   # take it out of the cache
+glyd pull granite4.2:3b # download a model by name or Hub id
+glyd rm granite4.2:3b   # take it out of the cache
 ```
 
 Short names offer models released in the last six months: the window moves with the date, and `glyd ls --all` lists the names inside it.
@@ -104,15 +104,15 @@ where the checkpoint has one) and held as bf16, rounded to the nearest; the mode
 ## fit
 
 `fit` reads the model's `config.json` from the Hub and prints the plan: the level, where the weights go, the context, and a
-predicted speed. For gemma-4-12B with `--machine rtx4090`, the preset for an RTX 4090 with 23 GiB free (the plan line and the levels; the lines
+predicted speed. For granite-4.2-3b with `--machine rtx4090`, the preset for an RTX 4090 with 23 GiB free (the plan line and the levels; the lines
 between them and the ones after, on quality and on where the speeds come from, are left out):
 
 ```
-Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4090) · 32768 tokens of context · ~54 tokens/s (48-59) · prompts ~4583 tokens/s
-  penguin       15.0 GiB    32768 ctx  ~  54 tok/s  GPU 0 (NVIDIA GeForce RTX 4090)  <- chosen
-  kestrel        9.1 GiB    32768 ctx  ~  83 tok/s  GPU 0 (NVIDIA GeForce RTX 4090)
-  linnet         7.7 GiB    32768 ctx  ~  95 tok/s  GPU 0 (NVIDIA GeForce RTX 4090)
-  wren           6.3 GiB    32768 ctx  ~ 111 tok/s  GPU 0 (NVIDIA GeForce RTX 4090)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA GeForce RTX 4090) · 32768 tokens of context · ~159 tokens/s (143-175) · prompts ~10960 tokens/s
+  penguin        4.6 GiB    32768 ctx  ~ 159 tok/s  GPU 0 (NVIDIA GeForce RTX 4090)  <- chosen
+  kestrel        2.8 GiB    32768 ctx  ~ 228 tok/s  GPU 0 (NVIDIA GeForce RTX 4090)
+  linnet         2.4 GiB    32768 ctx  ~ 253 tok/s  GPU 0 (NVIDIA GeForce RTX 4090)
+  wren           1.9 GiB    32768 ctx  ~ 283 tok/s  GPU 0 (NVIDIA GeForce RTX 4090)
 ```
 
 It lists every level the model runs at with its size on your GPU, and marks the one it chose. The speeds are predictions for

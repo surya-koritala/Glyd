@@ -80,7 +80,7 @@ Ask the network's administrators for the authority's certificate (a `.pem` or `.
 export HTTPS_PROXY=http://proxy.corp.example:3128
 export SSL_CERT_FILE=/etc/corp/ca.pem
 glyd doctor
-glyd pull gemma4:12b:wren
+glyd pull granite4.2:3b
 ```
 
 ## The Hugging Face token
@@ -98,10 +98,10 @@ request for a model goes there:
 
 ```bash
 export HF_ENDPOINT=https://artifacts.corp.example/api/huggingfaceml/hf
-glyd pull gemma4:12b:wren
+glyd pull granite4.2:3b
 ```
 
-A mirror inside the network usually belongs in `NO_PROXY` too. The short model names (`gemma4:12b`) are in the program; the daily look for newer ones asks
+A mirror inside the network usually belongs in `NO_PROXY` too. The short model names (`granite4.2:3b`) are in the program; the daily look for newer ones asks
 GitHub, and `GLYD_NO_REFRESH=1` turns it off. The daily look of `glyd run` and `glyd serve` for a newer release of Glyd asks GitHub too, and `GLYD_NO_UPDATE_CHECK=1` turns it off ([Updating](install.md)).
 
 ## A computer with no network
@@ -110,8 +110,8 @@ GitHub, and `GLYD_NO_REFRESH=1` turns it off. The daily look of `glyd run` and `
 a model or for the list of names. A model that is on the computer runs; one that is not is refused with what to copy:
 
 ```text
-google/gemma-4-12B-it is not on this computer, and nothing is downloaded offline (--offline)
-On a computer with a connection run glyd pull google/gemma-4-12B-it, then copy its folder models--google--gemma-4-12B-it from that computer's
+ibm-granite/granite-4.2-3b is not on this computer, and nothing is downloaded offline (--offline)
+On a computer with a connection run glyd pull ibm-granite/granite-4.2-3b, then copy its folder models--ibm-granite--granite-4.2-3b from that computer's
 Hub cache into /home/you/.cache/huggingface/hub here
 ```
 
@@ -123,23 +123,25 @@ A downloaded model is one folder of the Hub's cache, `models--ORG--NAME` (`glyd 
 unless `HF_HOME` or `HF_HUB_CACHE` moves it). On a computer with a connection:
 
 ```bash
-glyd pull gemma4:12b:wren
-glyd ls                            # the Hub id of what was downloaded, here glyd/gemma-4-12B-wren
+glyd pull granite4.2:3b
+glyd ls                            # the Hub id of what was downloaded, here ibm-granite/granite-4.2-3b
 cd ~/.cache/huggingface/hub
-tar -cf gemma4-wren.tar models--glyd--gemma-4-12B-wren
+tar -cf granite-4.2-3b.tar models--ibm-granite--granite-4.2-3b
 ```
 
 Carry the file over, and on the computer with no network:
 
 ```bash
 mkdir -p ~/.cache/huggingface/hub
-tar -xf gemma4-wren.tar -C ~/.cache/huggingface/hub
-glyd run gemma4:12b:wren --offline
+tar -xf granite-4.2-3b.tar -C ~/.cache/huggingface/hub
+glyd run granite4.2:3b --offline
 ```
 
 `tar` keeps the links the folder is made of. On Windows the cache is `%USERPROFILE%\.cache\huggingface\hub`, and copying the folder (Explorer, `robocopy /E`)
 works: its files are whole files there. A model pulled at the lossless level (no `:LEVEL`, or `:penguin`) is packed for the GPU at its first run on each
-computer, which needs no network. `glyd ls` on the second computer shows what arrived.
+computer, which needs no network. At a lossy level, `glyd pull MODEL:LEVEL` fetches that level's pre-packed repo where the Hub has one (`glyd ls` then names
+that repo, and its folder is the one to copy), and the release's own weights, which the first run packs, where it has none.
+`glyd ls` on the second computer shows what arrived.
 
 ### Installing without a network
 
