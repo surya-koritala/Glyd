@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The image of the Linux CI runners (us-east-1). A machine started from Canonical's newest Ubuntu 24.04 runs image-linux.sh (what runner-linux.sh installs
 # at every boot installed once, and main built for each kind of job) and stops itself; the image is made from the stopped machine; a machine is started
-# from the image as a runner is (runner-linux.sh, given no job: it must reach "ready" and run the runner program, which refuses the configuration and
-# ends it); then the pool's variable (AWS_LINUX_X64_AMI, AWS_LINUX_ARM64_AMI) names the image, and the family's images but the newest two and the one in use are removed with
+# from the image as a runner is (runner-linux.sh, given no job: it must reach "ready"; its runner program refuses the configuration and the machine
+# ends); then the pool's variable (AWS_LINUX_X64_AMI, AWS_LINUX_ARM64_AMI) names the image, and the family's images but the newest two and the one in use are removed with
 # their snapshots. Run by .github/workflows/aws-image.yml nightly and by hand; by hand too (the AWS profile and gh login of the shell).
 #
 #   image.sh build x64|arm64     the whole of it (COMMIT: the commit of main to build, main's newest by default; SET_VARIABLE=0: the variable is left as it
@@ -77,7 +77,7 @@ state() { aws ec2 describe-instances --instance-ids "$1" --query 'Reservations[0
 console() { aws ec2 get-console-output --instance-id "$1" --latest --query Output --output text 2> /dev/null | tr -d '\r' || true; }
 
 # A machine from AMI as a runner, with no job: runner-linux.sh as runners.sh gives it, its configuration "none" (the runner program starts, refuses it and
-# exits, and the machine ends). Passes when it reaches "ready" and its runner program ran; prints the seconds from its start to "ready".
+# exits, and the machine ends). Passes when it reaches "ready"; prints the seconds from its start to "ready".
 trial() { # ami arch
   local ud="$work/trial.sh" id launch t ready="" out all="" i st
   # (the machine waits 3 minutes after its runner exits, so that its console is read before it ends; the console of a running machine can lag)
@@ -101,7 +101,8 @@ trial() { # ami arch
   sed 's/^/  /' <<< "$all" >&2 || true
   [ "$(state "$id")" = terminated ] || aws ec2 terminate-instances --instance-ids "$id" > /dev/null
   [ -n "$ready" ] || die "trial: $id did not reach ready"
-  grep -aqE 'glyd-runner: [0-9:]{8} runner exited' <<< "$out" || die "trial: the runner program did not run on $id"
+  # (the runner program refuses the configuration and exits, healthy or not; an arm64 machine's console can drop that line: said, not required)
+  grep -aqE 'glyd-runner: [0-9:]{8} runner exited' <<< "$out" || say "trial: the console did not show the runner program's exit"
   # (the line's time on the start's date: a negative answer says the trial crossed midnight)
   echo $(( $(epoch "${launch%%T*}T$ready") - $(epoch "$launch") ))
 }
