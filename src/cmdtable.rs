@@ -400,6 +400,11 @@ pub const FLAGS: &[Flag] = &[
     )
     .model("off"),
     Flag::new(
+        "lora",
+        "NAME=PATH",
+        "a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)",
+    ),
+    Flag::new(
         "load-mode",
         "MODE",
         "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct",
@@ -498,6 +503,7 @@ pub const CMDS: &[Cmd] = &[
             "host-memory",
             "host-margin",
             "exact-replies",
+            "lora",
             "load-mode",
             "kv-host-memory",
             "yes",
@@ -523,10 +529,10 @@ pub const CMDS: &[Cmd] = &[
     Cmd {
         name: "create",
         args: "NAME -f MODELFILE",
-        summary: "make a variant: a base model with a system prompt, sampling defaults, a template, a context",
-        detail: "MODELFILE is Ollama's: FROM, PARAMETER, SYSTEM, MESSAGE, a Jinja TEMPLATE and LICENSE (a Go template, an ADAPTER and a parameter Glyd has no field for are refused, \
-                 named). A variant holds no weights; glyd serve NAME serves its base with its settings, and the service serves two variants of one base on one load. glyd rm NAME \
-                 takes it out.",
+        summary: "make a variant: a base model with a system prompt, sampling defaults, a template, a context, a LoRA adapter",
+        detail: "MODELFILE is Ollama's: FROM, PARAMETER, SYSTEM, MESSAGE, a Jinja TEMPLATE, LICENSE and ADAPTER (a PEFT LoRA adapter's directory or Hub id; a Go template, \
+                 a GGUF adapter and a parameter Glyd has no field for are refused, named). A variant holds no weights; glyd serve NAME serves its base with its settings \
+                 (its adapter under its name), and the service serves two variants of one base on one load. glyd rm NAME takes it out.",
         flags: &[],
     },
     Cmd { name: "cp", args: "SOURCE DEST", summary: "copy a variant, or give a model a second name, as a variant", detail: "", flags: &[] },

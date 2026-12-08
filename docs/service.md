@@ -186,13 +186,17 @@ glyd rm fr                       # the variant alone: its base stays
 
 `FROM` is a model's name or Hub id, never a file; `PARAMETER` takes `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop` (more than once), `num_predict`,
 `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta`, `num_ctx` (the context) and
-Glyd's own `users`; `SYSTEM`, `MESSAGE ROLE TEXT`, `TEMPLATE` (Jinja, as a model's `tokenizer_config.json` has its template) and `LICENSE` are read. What Glyd does not
-take is refused by its name, with its line: a Go template (Ollama's `{{ .Prompt }}`), `ADAPTER`, a parameter it has no field for. Variants are kept in Glyd's
+Glyd's own `users`; `SYSTEM`, `MESSAGE ROLE TEXT`, `TEMPLATE` (Jinja, as a model's `tokenizer_config.json` has its template), `LICENSE` and `ADAPTER` are read.
+`ADAPTER` names a PEFT LoRA adapter: its directory (`adapter_config.json` and `adapter_model.safetensors`; a path relative to the Modelfile, as Ollama reads it, is
+kept as its whole path) or its Hub id (`ORG/NAME`, downloaded when the variant is first served). The variant is served with the adapter under its own name: `glyd
+serve NAME` runs every request with it, as Ollama runs a model made with `ADAPTER` (docs/serve-api.md, LoRA adapters). What Glyd does not take is refused by its
+name, with its line: a Go template (Ollama's `{{ .Prompt }}`), a GGUF adapter (llama.cpp's form), a parameter it has no field for. Variants are kept in Glyd's
 cache, `variants/NAME.json` (and `NAME.jinja` for a template).
 
 The service serves a variant over its base: a request for it goes to the base's server with the variant's system prompt (where the request has none), its messages
 (before the request's) and each sampling default the request does not set written into it, through the OpenAI, Anthropic and Ollama APIs alike. So two variants of one
-base load the base once. A variant that sets a context, users or a template needs a server of its own: its base is started with them (and its memory is that load's).
+base load the base once. A variant that sets a context, users, a template or an adapter needs a server of its own: its base is started with them (an adapter as
+`--lora NAME=ADAPTER`, the variant's name, which the request names), and its memory is that load's.
 `/v1/models` lists each downloaded model and variant with its `status`, as mistral.rs's list has it: `loaded`, `loading` (its program is starting) or
 `unloaded` (a request that names it loads it). It lists each variant with `"variant": true` and its base as `parent` (a variant's status is its server's: its
 base's, or its own where it sets a context), `/api/tags` with `"variant": true` and `parent_model`; `/api/show` of a variant says
