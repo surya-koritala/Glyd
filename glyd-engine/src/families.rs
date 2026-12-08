@@ -845,6 +845,8 @@ enum Derived {
     Differs(&'static [&'static str]),
     /// None: the derivation says why in a sentence that holds these words.
     Refused(&'static str),
+    /// None, and no written row reads its calls either: a request with tools is refused (`Chat::tools_refused`), the derivation's sentence holding these words.
+    Unread(&'static str),
 }
 
 /// Every family with a template fixture (each `tests/fixtures/chat_*` file, and the two the engine writes itself, Kimi-K3's and DeepSeek-V4's): a row derived from its
@@ -856,6 +858,8 @@ enum Derived {
 /// - Inkling: the derivation takes the header and the function's name it rendered for the call's opening; the family's turns are read by its row of the turn markups.
 /// - Gemma 4, Inkling 2, Muse and Kimi-K3: their calls are inside a markup of their own (a function syntax, blocks, messages to a recipient, tags), which no
 ///   call block of the text is derived from: their turn rows (`tools::Turns`) and Kimi-K3's tag parser read them.
+/// - MiniCPM5: its calls are `<function name="NAME"><param name="KEY">VALUE</param></function>`, which the derivation does not read and no written row
+///   has: a request with tools is refused, in words. Its thinking is read (`<think>` ... `</think>`, added tokens of its own that are not special).
 /// - A tool's answer between marks of no one name is given by the nearest marks (Ergo's, Nemotron 3's, Inkling's, Kimi-K3's; Qwen4's, a turn of the tool's own
 ///   with no `<tool_response>` in it); a list of tools with no marks of
 ///   one name around a tool has none (DeepSeek-V4's and V4.1's, in the system prompt's text; Muse's, a list of recipients; Inkling's, a block of JSON).
@@ -898,6 +902,7 @@ fn every_template_is_derived_or_its_difference_listed() {
         ("Ergo", "chat_ergo.jinja", ERGO.to_string(), Differs(&["reasoning"]), Some(("<ctrl0>", "<ctrl100>")), Some(("```json", "```"))),
         ("Granite Vision", "chat_granite_vision.jinja", file("chat_granite_vision.jinja"), Differs(&["gap"]), tr, tools),
         ("MiniCPM-V", "chat_minicpm_v.jinja", file("chat_minicpm_v.jinja"), Same, tr, tools),
+        ("MiniCPM5", "chat_minicpm5.jinja", file("chat_minicpm5.jinja"), Unread("no marks between"), tr, tools),
         ("Inkling", "chat_inkling.jinja", INKLING.to_string(), Differs(&["reasoning", "call", "sep"]), Some(("<|content_text|>", "<|end_message|>")), None),
         (
             "Inkling 2",
@@ -929,7 +934,8 @@ fn every_template_is_derived_or_its_difference_listed() {
     for (family, _, src, want, result, list) in cases {
         let chat = Chat::from_template(&src).unwrap();
         let written = chat.row();
-        assert!(!written.derived && chat.tools_refused().is_none(), "{family}: a written row serves it");
+        assert!(!written.derived, "{family}: a written row serves it");
+        assert_eq!(chat.tools_refused().is_some(), matches!(want, Unread(_)), "{family}: {:?}", chat.tools_refused());
         match (chat.derive_row(), &want) {
             (Ok(d), Same | Differs(_)) if d.derived => {
                 let parts = [
@@ -942,7 +948,7 @@ fn every_template_is_derived_or_its_difference_listed() {
                 let listed: &[&str] = if let Differs(l) = want { l } else { &[] };
                 assert_eq!(differ, listed, "{family}:\n{d:?}\n{written:?}");
             }
-            (Err(why), Refused(words)) => assert!(why.contains(words), "{family}: {why}"),
+            (Err(why), Refused(words) | Unread(words)) => assert!(why.contains(words), "{family}: {why}"),
             (got, _) => panic!("{family}: {got:?}"),
         }
         assert_eq!(chat.derive_tool_result(), pair(result), "{family}: a tool's answer");

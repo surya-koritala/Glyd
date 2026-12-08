@@ -1,0 +1,1 @@
+- MiniCPM5's answer is `content`: its `</think>` closes the thinking. A special token that is only a part of a longer mark (its `/think`, inside `</think>`) is no longer read as a mark of its own; before, the whole reply, the answer with it, was `reasoning_content` and `content` was empty.

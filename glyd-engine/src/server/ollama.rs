@@ -69,9 +69,17 @@ fn repo_of(name: &str) -> Option<String> {
     (base.matches('/').count() == 1 && !base.starts_with(['/', '.', '~']) && !base.ends_with('/')).then(|| base.to_string())
 }
 
+/// The folder of the cache a model served by the name it was given stands for (a GGUF's, a quantized checkpoint's: `plan::note_folder`), else the name:
+/// Ollama's names, digests and details are made from the folder, as they were before the server named the model as given.
+fn folder_of(name: &str) -> String {
+    crate::plan::folder_for(name).unwrap_or_else(|| name.to_string())
+}
+
 /// The GGUF a served directory was made from (`gguf::materialize` writes `gguf-source.json` beside the config, with the file's name): the model's name without its file's `.gguf`, a split's part count and a quantization
 /// tag (`Qwen3-8B-BF16.gguf` is `Qwen3-8B`), and that tag lowercased (`bf16`). None where the name is not such a directory (a level's `:linnet` after it is not part of the directory).
 fn gguf_of(name: &str) -> Option<(String, Option<String>)> {
+    let name = folder_of(name);
+    let name = name.as_str();
     static CACHE: std::sync::Mutex<Vec<(String, Option<(String, Option<String>)>)>> = std::sync::Mutex::new(Vec::new());
     if let Some((_, hit)) = CACHE.lock().ok()?.iter().find(|(n, _)| n == name) {
         return hit.clone();
@@ -109,6 +117,8 @@ fn short_by_repo_name(model: &str) -> Option<String> {
 /// The name the model has in the list: its short name in the manifest as Ollama writes one (`qwen3:8b`), else the repo (`Qwen/Qwen3-8B`) of a Hub cache's directory or the last name of a path, with a tag
 /// (`:latest`) where it has none, as Ollama's names all have one.
 pub(super) fn listed_name(name: &str) -> String {
+    let name = folder_of(name);
+    let name = name.as_str();
     // a GGUF served as a checkpoint: by its file's name, its short name in the manifest where it is a model's, and its quantization as the tag (`qwen3:8b-bf16`, `my-model:f16`)
     if let Some((model, quant)) = gguf_of(name) {
         return match (short_by_repo_name(&model), quant) {
@@ -164,6 +174,12 @@ fn parameter_size(name: &str) -> String {
 
 /// Whether a name asks for the model that is served: the same repo, with a tag or without, in any case, a name that ends the served one's, or a short name of the manifest (`qwen3:8b`, `qwen3`) that is its repo.
 fn is_served(asked: &str, name: &str) -> bool {
+    // (the name the model is served by, as it was given)
+    if asked.eq_ignore_ascii_case(name) {
+        return true;
+    }
+    let name = folder_of(name);
+    let name = name.as_str();
     let norm = |n: &str| repo_of(n).unwrap_or_else(|| last_name(&unix(n)).trim_end_matches(":latest").to_string()).to_ascii_lowercase();
     let (a, b) = (norm(asked), norm(name));
     if a == b || b.rsplit('/').next() == Some(a.as_str()) {
@@ -187,6 +203,8 @@ fn is_served(asked: &str, name: &str) -> bool {
 }
 
 fn digest(name: &str) -> String {
+    let name = folder_of(name);
+    let name = name.as_str();
     use sha2::{Digest, Sha256};
     Sha256::digest(name.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1062,6 +1080,36 @@ mod tests {
         let none = std::env::temp_dir().join(format!("glyd-ollama-none-{}", std::process::id()));
         std::fs::create_dir_all(&none).unwrap();
         assert_eq!(listed_name(&none.display().to_string()), format!("{}:latest", none.file_name().unwrap().to_string_lossy()));
+    }
+
+    /// A GGUF repo's file and a quantized checkpoint served by the names they were given (`cli::served_as_given`): the OpenAI routes answer with that name,
+    /// and Ollama's names, made from the folder of the cache that stands for each, are what they were where the folder was the name.
+    #[test]
+    fn a_model_served_as_given_keeps_its_ollama_name() {
+        let root = std::env::temp_dir().join(format!("glyd-ollama-given-{}", std::process::id()));
+        let gguf = root.join("gguf").join("Served-3B-Q4_K_M-0123456789ab");
+        std::fs::create_dir_all(&gguf).unwrap();
+        std::fs::write(gguf.join("gguf-source.json"), r#"{"file": "Served-3B-Q4_K_M.gguf", "size": 1, "files": "x"}"#).unwrap();
+        let quantized = root.join("quantized").join("models--served-org--Served-4B-AWQ").join("bf258ae18e83");
+        std::fs::create_dir_all(&quantized).unwrap();
+        for (folder, given, ollama) in
+            [(&gguf, "served-org/Served-3B-GGUF:Q4_K_M", "served-3b:q4_k_m"), (&quantized, "served-org/Served-4B-AWQ", "served-org/Served-4B-AWQ:latest")]
+        {
+            let folder = folder.display().to_string();
+            let before = (listed_name(&folder), digest(&folder), details(&folder));
+            assert_eq!(before.0, ollama);
+            crate::plan::note_folder(&folder, given);
+            assert_eq!((listed_name(given), digest(given), details(given)), before, "{given}");
+            assert!(is_served(ollama, given) && is_served(given, given), "{given}");
+            let addr = serve_script_named("the answer", &qwen3_template(), "<|im_end|>", given);
+            let (st, _, b) = http(addr, "GET", "/v1/models", "", "");
+            assert!(st == 200 && at(&parse(&b), &["data", "0", "id"]).as_str() == Some(given), "{b}");
+            let (st, _, b) = post(addr, "/v1/chat/completions", r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#);
+            assert!(st == 200 && at(&parse(&b), &["model"]).as_str() == Some(given) && !b.contains(&folder), "{b}");
+            let (st, _, b) = http(addr, "GET", "/api/tags", "", "");
+            assert!(st == 200 && at(&parse(&b), &["models", "0", "name"]).as_str() == Some(ollama) && !b.contains(&folder), "{b}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A chat as `ollama-python` and Open WebUI read it: one object where `stream` is false; else JSON lines, the pieces of the reply, then the end with its durations and counts.

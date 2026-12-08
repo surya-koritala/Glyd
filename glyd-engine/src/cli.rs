@@ -667,6 +667,49 @@ fn nv_version(text: &str) -> Option<String> {
 /// the model it was made from and the Glyd that made it (glyd.json); each file's size and SHA-256 (a large one's the cache's blob name, which the download checked; one of up to 64 MiB read now; else null); the level
 /// asked for and the one that runs; the precision of the weights, the activations, the sums, the keys and values and the states; and the GPU.
 #[allow(clippy::too_many_arguments)]
+/// The name a model is served by: where `name` is a folder of the cache that stands for a model given as a GGUF or a quantized checkpoint
+/// (`plan::note_folder`), the name it was given (`REPO-GGUF:Q4_K_M`, `ORG/NAME-GPTQ`), never that folder, a path under the home directory: in every
+/// answer, the start line and what /v1/glyd/info says (`info`). Else `name`. Ollama's names are made from the folder still (`server::ollama`).
+fn served_as_given(name: String, info: &mut Option<server::Info>) -> String {
+    let Some(given) = crate::plan::given_for(&name) else { return name };
+    if let Some(i) = info {
+        named_as_given(&mut i.about, &name, &given);
+    }
+    given
+}
+
+/// `about` of a model served from `folder`, a folder of the cache that stands for the model given as `given` (a GGUF's, a quantized checkpoint's): its
+/// `model.id`, and its `model.source.repo` where that is the folder (its level's tag aside), are `given`; and the same of its costs' `model`.
+fn named_as_given(about: &mut [(&'static str, Value)], folder: &str, given: &str) {
+    fn rename(model: &mut [(String, Value)], folder: &str, given: &str) {
+        let path = levels::split_tag(folder).0;
+        for (k, v) in model.iter_mut() {
+            match (k.as_str(), v) {
+                ("id", v) => *v = Value::from(given),
+                ("source", Value::Object(source)) => {
+                    for (k, v) in source.iter_mut() {
+                        if k == "repo" && v.as_str().is_some_and(|r| r == path || r == folder) {
+                            *v = Value::from(levels::split_tag(given).0);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (k, v) in about.iter_mut() {
+        match (*k, v) {
+            ("model", Value::Object(model)) => rename(model, folder, given),
+            ("costs", Value::Object(costs)) => {
+                if let Some((_, Value::Object(model))) = costs.iter_mut().find(|(k, _)| k == "model") {
+                    rename(model, folder, given);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn about(
     served: &str,
     dir: &Path,
@@ -1404,6 +1447,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         Ok(x) => x,
         Err(r) => return fail(ui, &r),
     };
+    let name = served_as_given(name, &mut info);
     ui.borrow_mut().line(&line);
     let users = match users_of(a) {
         Ok(u) => u,
@@ -5215,6 +5259,50 @@ mod tests {
             assert!(is_empty_input(&std::fs::File::open("/dev/null").unwrap()) && !is_empty_input(&std::fs::File::open("/dev/zero").unwrap()));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A GGUF repo's file (`REPO-GGUF:Q4_K_M`) and a quantized checkpoint (`ORG/NAME-GPTQ`) are served from a folder of the cache that stands for each
+    /// (`gguf::resolve_args`, `quantized::resolve_args`); the server names the model as it was given, and /v1/glyd/info's `model.id` and
+    /// `model.source.repo` too, never by that folder, which is under the home directory. Before, all three were the folder.
+    #[test]
+    fn a_gguf_or_a_quantized_checkpoint_is_served_by_the_name_it_was_given() {
+        let root = std::env::temp_dir().join(format!("glyd-engine-cli-given-{}", std::process::id()));
+        let gguf = root.join("gguf").join("Given-1B-Q4_K_M-636e3b211411");
+        let quantized = root.join("quantized").join("models--given-org--Given-2B-GPTQ").join("bf258ae18e83");
+        for (folder, given) in [(&gguf, "given-org/Given-1B-GGUF:Q4_K_M"), (&quantized, "given-org/Given-2B-GPTQ")] {
+            std::fs::create_dir_all(folder).unwrap();
+            let path = folder.display().to_string();
+            let manifest = format!(r#"{{"format":"glyd-v4","source":{{"repo":{},"revision":null}},"layout":"mma","level":"penguin"}}"#, server::jstr(&path));
+            std::fs::write(folder.join("glyd.json"), manifest).unwrap();
+            let mut about = about(&path, folder, None, "penguin", true, "w", None, Some(&gpu("g", (8, 9), 15)));
+            // (the costs' model, as `costs::served` names it: by the folder and its glyd.json's source)
+            let named = |id: &str| crate::tools::obj(vec![("id", Value::from(id)), ("source", crate::tools::obj(vec![("repo", Value::from(id))]))]);
+            about.push(("costs", crate::tools::obj(vec![("model", named(&path))])));
+            let info = || Some(server::Info { about: about.clone(), gpu: None, held: None, concurrency: 1, window: 4096, refused: &[], started: 0.0 });
+            let get = |i: &Option<server::Info>, path: &[&str]| {
+                let v = crate::tools::obj(i.as_ref().unwrap().about.clone());
+                path.iter().fold(Some(&v), |v, k| v?.get(k)).cloned()
+            };
+            // (a folder no model was given for stands for nothing: its name is its own)
+            let mut before = info();
+            assert_eq!(served_as_given(path.clone(), &mut before), path);
+            assert_eq!(get(&before, &["model", "id"]), Some(Value::from(path.as_str())));
+            crate::plan::note_folder(&path, given);
+            let mut after = info();
+            assert_eq!(served_as_given(path.clone(), &mut after), given);
+            assert_eq!(
+                (get(&after, &["model", "id"]), get(&after, &["model", "source", "repo"]), get(&after, &["costs", "model"])),
+                (Some(Value::from(given)), Some(Value::from(given)), Some(named(given))),
+                "{given}"
+            );
+            // (a level's tag is kept in the name served, and not in the source's repo)
+            let tagged = format!("{path}:wren");
+            crate::plan::note_folder(&tagged, &format!("{given}:wren"));
+            let mut wren = Some(server::Info { about: about.clone(), ..info().unwrap() });
+            assert_eq!(served_as_given(tagged, &mut wren), format!("{given}:wren"));
+            assert_eq!(get(&wren, &["model", "source", "repo"]), Some(Value::from(given)));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// What /v1/glyd/info says of a model served from the Hub's cache (`models--ORG--NAME/snapshots/REV`): the repo and the revision; the model it was made from and the Glyd that made it (glyd.json); each file's

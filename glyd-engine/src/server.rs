@@ -1453,7 +1453,7 @@ fn calls_of(sh: &Shared, api: &Api) -> std::result::Result<Option<Arc<crate::con
 /// The marks of the model's calls and thinking that are special tokens of its tokenizer (`tools::Marks`): the grammar writes them as their tokens, the sampler and the
 /// reader find them by their ids.
 pub(crate) fn marks(sh: &Shared) -> tools::Marks {
-    sh.chat.as_ref().map_or_else(tools::Marks::default, |c| tools::Marks::of(c.row(), sh.tok.special_tokens()))
+    sh.chat.as_ref().map_or_else(tools::Marks::default, |c| tools::Marks::read_by(c.row(), &sh.tok))
 }
 
 /// The marks the reply's reader finds by their ids: the row's where the server reads the reply as the row has it, none where a family's reader reads its markup
@@ -8060,6 +8060,59 @@ pub(crate) mod tests {
         let (t, thinking, p) =
             text(&format!("{{{msgs},\"tools\":[{WEATHER}],\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\"}}}}}}"));
         assert!(!thinking && t.ends_with(&format!("<|assistant|><think></think>{p}")) && p.starts_with("<tool_call>get_weather"), "{t}");
+    }
+
+    /// MiniCPM5's template (as published) opens the thinking with `<think>\n` where `enable_thinking` is on; its tokenizer has `<think>` and `</think>`
+    /// as added tokens that are not special (8 and 9) and `/think` as a special one. The reply's `</think>` (one token) closes the thinking and the text after
+    /// it is the answer, whole and streamed. Before, `/think` was taken for a mark read by its id inside `</think>`, the close was never found, and the
+    /// whole reply, `</think>` and answer, was `reasoning_content`.
+    #[test]
+    fn minicpm5s_thinking_closes_at_its_added_token() {
+        let marks = ["<s>", "<|im_start|>", "<|im_end|>", "<tool_call>", "</tool_call>", "<think>", "</think>", "/think", "/no_think"];
+        let words = [&marks[..], &["First,", " brief.", "\n", "\n\n", "2+2=4."]].concat();
+        let tok = crate::tok::tests::toy_added(&words, &["<s>", "<tool_call>", "</tool_call>", "/think", "/no_think"], &["<think>", "</think>"]);
+        let id = |w: &str| words.iter().position(|x| *x == w).unwrap() as u32 + 1;
+        let shared = Shared {
+            tok,
+            chat: Some(Chat::from_template(include_str!("../tests/fixtures/chat_minicpm5.jinja")).unwrap()),
+            name: "m".into(),
+            defaults: Params::default(),
+            window: 4096,
+            vocab: 2048,
+            operator: Operator::default(),
+            refused: &[],
+            rt: crate::runtime::context::Context::process().clone(),
+        };
+        let body = r#"{"messages":[{"role":"user","content":"What is 2+2?"}],"chat_template_kwargs":{"enable_thinking":true}}"#;
+        let v = json::parse(body).unwrap();
+        let r = request_of(&v, 4096, &Params::default());
+        let api = api_of(&v, true, 2048).unwrap();
+        let (text, in_thinking, ..) = chat_text_of(&shared, &v, &api, &r).unwrap();
+        assert!(text.ends_with("<|im_start|>assistant\n<think>\n") && in_thinking, "{text}");
+        // (the special tokens read as marks are the row's calls', not `/think`: it is a part of `</think>`, which the tokenizer reads as its own token)
+        let names: Vec<String> = reader_marks(&shared).ids().iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names, ["</tool_call>", "<tool_call>"]);
+        let reply = [id("First,"), id(" brief."), id("\n"), id("</think>"), id("\n\n"), id("2+2=4.")];
+        for skip in [true, false] {
+            let mut c = Choice::new(crate::choice::Cfg {
+                chat: true,
+                in_thinking,
+                skip_special: skip,
+                marks: shared.chat.as_ref().map(|c| c.row().split_marks()),
+                by_id: reader_marks(&shared),
+                ..crate::choice::Cfg::default()
+            });
+            let (mut reasoning, mut content) = (String::new(), String::new());
+            for t in reply {
+                let d = c.token(&shared.tok, t).unwrap();
+                reasoning.push_str(&d.reasoning);
+                content.push_str(&d.content);
+            }
+            let (d, done) = c.end(&shared.tok, crate::sched::Finish::Stop).unwrap();
+            reasoning.push_str(&d.reasoning);
+            content.push_str(&d.content);
+            assert_eq!((reasoning.as_str(), content.as_str(), done.content.as_deref()), ("First, brief.", "2+2=4.", Some("2+2=4.")), "skip {skip}");
+        }
     }
 
     pub(crate) fn serve_script(reply: &str) -> std::net::SocketAddr {
