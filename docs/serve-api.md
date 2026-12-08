@@ -641,7 +641,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   serve. The counters are the process's.
 - `pressure` (`info_version` 15): GPU memory other programs took while the model is served, and what the scheduler did when a step found
   none (GPU memory another program takes, under The scheduler). `taken_bytes`: what other programs (and the driver's context) hold now beyond
-  the least they held since serving began (`base_bytes`), read once a second (`measured_at`); `since`: when that passed 256 MiB (null:
+  the least they held since serving began (`base_bytes`), read once a second (`measured_at`), with requests running or none; `since`: when that passed 256 MiB (null:
   it is under that now), `most_bytes` the most since then, `last_seen` the last reading that found it; `short_steps`, `short_at`,
   `short_error`: the steps that found no memory, the last one's time and the driver's words; `sent_back`, `ended`: the requests sent back to
   wait for it and those it ended; `holding`: whether fewer requests run together for it now; `words`: all of it as a line (null where

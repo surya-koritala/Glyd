@@ -2083,7 +2083,7 @@ impl Server {
                 let freed: u64 = gone.iter().map(|g| g.bytes).sum();
                 self.pool.events.emit("deleted", &name, &repo, serde_json::json!({ "freed_bytes": freed }));
                 let removed: Vec<serde_json::Value> =
-                    gone.iter().map(|g| serde_json::json!({"repo": g.repo, "packed_copy": g.packed, "bytes": g.bytes})).collect();
+                    gone.iter().map(|g| serde_json::json!({"repo": g.repo, "packed_copy": g.packed, "decoded_copy": g.decoded, "bytes": g.bytes})).collect();
                 // (Ollama's answer is a 200 with nothing to read; Glyd's says what went)
                 let body = if ollama { "{}".to_string() } else { serde_json::json!({"model": name, "removed": removed, "freed_bytes": freed}).to_string() };
                 respond(s, 200, "application/json", &body);
