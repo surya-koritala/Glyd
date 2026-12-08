@@ -377,15 +377,21 @@ tick() {
 
   # tidying: a pool's runner whose machine is gone is removed; a pool's machine ends when its runner is gone (its one job is done) 2 minutes after it
   # started, when its runner is still not online after 20 minutes, or past its hard stop. (The machines as they are now, those this process started
-  # among them: a runner still booting is offline, and must not be taken for one whose machine is gone.)
+  # among them: a runner still booting is offline, and must not be taken for one whose machine is gone.) A runner is removed only when two passes
+  # in a row found it with no machine: one registered by another process (a start by hand, start.sh) between this pass's two listings has its
+  # machine by the next pass; removed at once, its machine started and found no registration.
   instances > "$I" || return 1
   gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.id) \(.name) \(.status)"' > "$work/runner-ids" || return 1
+  : > "$work/orphans.now"
   while read -r rid name status; do
     if [ "$status" = offline ] && ! grep -qx "$name" "$work/launched" 2> /dev/null \
         && ! jq -e --arg n "$name" '.[] | select(.runner == $n and (.state == "pending" or .state == "running"))' "$I" > /dev/null; then
+      echo "$name" >> "$work/orphans.now"
+      grep -qx "$name" "$work/orphans" 2> /dev/null || continue
       if [ "$DRY" = 1 ]; then say "(dry run) would remove runner $name"; else gha api -X DELETE "repos/$REPO/actions/runners/$rid" > /dev/null && say "removed runner $name"; fi
     fi
   done < "$work/runner-ids"
+  mv "$work/orphans.now" "$work/orphans"
   jq -r --argjson now "$NOW" --argjson hard "$HARD_MIN" '.[] | select(.pool != null and (.state == "pending" or .state == "running") and (($now - .launch) > 120))
       | "\(.id) \(.runner // "none") \($now - .launch) \($now - .launch > $hard * 60 + 900)"' "$I" > "$work/old"
   local end
