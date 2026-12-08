@@ -251,14 +251,23 @@ jobs:
           glyd --max a.txt -o a.glyd
           glyd -d a.glyd -o b.txt
           cmp a.txt b.txt
-          # glyd doctor: Homebrew's glyd is the compression program alone, so doctor says where the engine is and how to get it (exit 127), as the wheel's does
           rc=0; out=$(glyd doctor 2>&1) || rc=$?
           echo "$out" | head -4
-          [ "$rc" = 127 ] || { echo "glyd doctor exited $rc, not 127"; exit 1; }
-          # (a release before the CPU backend said a Mac needs Linux or Windows with an NVIDIA GPU; from it, install.sh on both)
-          says='not installed here.*https://getglyd.com/install.sh|needs Linux or Windows with an NVIDIA GPU'
-          echo "$out" | grep -qE "$says" || { echo "glyd doctor did not say how to get the engine"; exit 1; }
-          echo "brew: glyd $got, round trip ok, glyd doctor says where the engine is"
+          if [ "$RUNNER_OS" = macOS ] && grep -q '^engine: linked' <<< "$(glyd --version)"; then
+            # glyd doctor on a Mac from 0.38.0: the formula installs the Mac's release tarball, whose glyd has the engine linked, so doctor says the CPU backend
+            # runs the models here (exit 0)
+            [ "$rc" = 0 ] || { echo "glyd doctor exited $rc, not 0"; exit 1; }
+            grep -q 'models run on the CPU backend' <<< "$out" || { echo "glyd doctor did not say the CPU backend runs the models"; exit 1; }
+            echo "brew: glyd $got, round trip ok, the engine linked (the CPU backend)"
+          else
+            # glyd doctor where Homebrew's glyd is the compression program alone (Linux; a Mac before 0.38.0): doctor says where the engine is and how to get it
+            # (exit 127), as the wheel's does
+            [ "$rc" = 127 ] || { echo "glyd doctor exited $rc, not 127"; exit 1; }
+            # (a release before the CPU backend said a Mac needs Linux or Windows with an NVIDIA GPU; from it, install.sh on both)
+            says='not installed here.*https://getglyd.com/install.sh|needs Linux or Windows with an NVIDIA GPU'
+            grep -qE "$says" <<< "$out" || { echo "glyd doctor did not say how to get the engine"; exit 1; }
+            echo "brew: glyd $got, round trip ok, glyd doctor says where the engine is"
+          fi
 
   release-assets:
     needs: version
