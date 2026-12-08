@@ -457,17 +457,17 @@
   },
   "headers/MiniCPM-V-4.7-1B.json": {
     "blocks": 48,
-    "tensors": 321,
-    "kinds": "f6f10febc7c87bb6",
-    "weights": "322bbf8ab1caa7de",
+    "tensors": 780,
+    "kinds": "a5d8690b21eeb8ec",
+    "weights": "e4dbc72d9efdd43e",
     "plan": "c14da9bfee72d123",
     "family": "Qwen35"
   },
   "headers/MiniCPM-V-4.7-35B-A3B.json": {
     "blocks": 80,
-    "tensors": 31333,
-    "kinds": "a7c210f2b9a98809",
-    "weights": "a4a0c1cb6dcbbfa4",
+    "tensors": 31792,
+    "kinds": "1b749644bd438443",
+    "weights": "8fb7974c69ac1045",
     "plan": "c15cd36daad813ea",
     "family": "Qwen35"
   },

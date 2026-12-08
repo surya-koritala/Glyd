@@ -4265,6 +4265,7 @@ fn granite_vision_tower(mut d: Described, c: &ModelConfig) -> Result<Described> 
         projector: TowerOut::Windows(Windows { norm_eps: 1e-6, window, queries, heads: hidden / 64, inter: q_inter, act: q_act, eps: q_eps, out, taps }),
         splice: Splice { image_token, place: "<image>\n", positions: ImagePositions::Sequence },
         tiles: Some(Tiles { side, grids }),
+        slices: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread = vec![format!("{at}.head."), format!("{at}.post_layernorm.")];
@@ -6228,7 +6229,7 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             match layer.mixer {
                 TowerMixer::Attention { .. } => r.extend(names::roles(part::TOWER_ATTENTION, &p, 0, all)),
                 TowerMixer::GatedConv { .. } => r.extend(names::roles(part::TOWER_CONV, &p, 0, all)),
-                TowerMixer::Plain { .. } => unreachable!("the layers above are convolutions and attention"),
+                TowerMixer::Plain { .. } | TowerMixer::WindowMerge { .. } => unreachable!("the layers above are convolutions and attention"),
             }
             shape_roles(
                 &mut shapes,
@@ -6259,9 +6260,10 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         hidden,
         embed: PatchEmbed::LinearRms { eps },
         layers,
-        projector: TowerOut::Mlp(Projector { norm_eps, hidden: proj_hidden, act, out, bias }),
+        projector: TowerOut::Mlp(Projector { norm_eps, hidden: proj_hidden, act, out, bias, merged_norm: None }),
         splice: Splice { image_token, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence },
         tiles: None,
+        slices: None,
     });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|p| p != &format!("{at}.") && p != &format!("{pat}."));
@@ -7753,9 +7755,10 @@ pub const MINICPM_V: &[&str] = &["minicpmv4_6", "minicpmv4_7", "minicpm_ocr"];
 /// from `text_config` by its own type (`AutoModel`: the Qwen3.5 layout, `qwen3_5_text` dense or `qwen3_5_moe_text` with experts) and put the head beside
 /// it (`lm_head`, tied as `tie_word_embeddings` says), so the text model is read as the Qwen3.5 layout's builder reads it, under `model.language_model.`
 /// (`names::MINICPM`). A text token's three M-RoPE positions are its one position (the canvas positions, `mrope_mode`, are an image's tokens'), at which
-/// M-RoPE is the plain rotary. Left unread, by name: the SigLIP vision tower with its window-attention merger after layer `insert_layer_id` and the merger
-/// into the text model's width (`vision_config`, `image_size`, `downsample_mode`, `merge_kernel_size`, `merger_times`, `drop_vision_last_layer`); the
-/// image, slice and newline ids are the processor's, `version` the release's number.
+/// M-RoPE is the plain rotary. MiniCPM-V 4.7's vision tower is read (`minicpm_v_tower`); MiniCPM-V 4.6's and MiniCPM-OCR's are left unread, by name: the
+/// SigLIP vision tower with its window-attention merger after layer `insert_layer_id` and the merger into the text model's width (`vision_config`,
+/// `image_size`, `downsample_mode`, `merge_kernel_size`, `merger_times`, `drop_vision_last_layer`); the image, slice and newline ids are the
+/// processor's, `version` the release's number.
 fn minicpm_v(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Described> {
     let (top, mt) = (c.model_type.as_str(), c.text_type.as_str());
     if !c.nested || !matches!(mt, "qwen3_5_text" | "qwen3_5_moe_text") {
@@ -7767,6 +7770,150 @@ fn minicpm_v(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> Result<Describ
     top_keys(&c.top, top, &known)?;
     let mut d = qwen35(&c.text, c.prefix(), mt, c.top.get("tie_word_embeddings").and_then(Value::as_bool), have)?;
     (d.convention, d.unread) = (names::MINICPM.name, names::MINICPM.unread());
+    if top == "minicpmv4_7" {
+        return minicpm_v_tower(d, c);
+    }
+    Ok(d)
+}
+
+/// MiniCPM-V 4.7's vision tower and merger (`kinds::TowerDesc` of slices; transformers' modeling_minicpmv4_7.py, vLLM's minicpmv4_6.py and
+/// minicpmv4_7.py) added to its text model's description `d`: an image read as a thumbnail and slices (`kinds::Slices`, the processor class's
+/// `scale_resolution` 448 and `max_slice_nums` 9, the config's marks); a SigLIP vision transformer over each crop (a patch product with a bias, the
+/// learned row of the patch's bucketed place, `kinds::PatchEmbed::BiasBuckets`), its plain layers with the window merge (`vit_merger`) after layer
+/// `insert_layer_id`; the tower's last norm and the merger (blocks of `merge_kernel_size`, a LayerNorm of the block's row, two products with a GELU
+/// between) into the text's width; the image's tokens at canvas M-RoPE positions (`mrope_mode` "canvas"). Refused in words: the "4x" mode (the
+/// window merge skipped), a merger of more than one round, a window or a block other than 2 x 2, a text rotary that is not interleaved M-RoPE, a
+/// mark that is not a token of the vocabulary. `d` as it is where the config says no vision tower, or leaves out one of the image's marks.
+fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
+    use crate::runtime::kinds::{ImagePositions, PatchEmbed, Patches, Projector, Slices, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
+    let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let Some(Value::Object(v)) = top("vision_config") else { return Ok(d) };
+    // (an image's marks are the config's: where one is not said, no image can be placed, and the text model is read alone)
+    let marks = ["image_token_id", "image_start_id", "image_end_id", "slice_start_id", "slice_end_id", "newline_id"];
+    if marks.iter().any(|m| top(m).is_none()) {
+        return Ok(d);
+    }
+    let k = Keys::new(v, "vision_config");
+    let _ = (k.raw("model_type"), k.raw("attention_dropout"), k.raw("insert_layer_id"));
+    let (hidden, inter, n) =
+        (k.opt_usize("hidden_size")?.unwrap_or(768), k.opt_usize("intermediate_size")?.unwrap_or(3072), k.opt_usize("num_hidden_layers")?.unwrap_or(12));
+    let heads = k.opt_usize("num_attention_heads")?.unwrap_or(12);
+    let (size, patch, channels) =
+        (k.opt_usize("image_size")?.unwrap_or(224), k.opt_usize("patch_size")?.unwrap_or(16), k.opt_usize("num_channels")?.unwrap_or(3));
+    let eps = k.opt_f64("layer_norm_eps")?.unwrap_or(1e-6) as f32;
+    let tower_act = act(k.str("hidden_act")?.unwrap_or("gelu_pytorch_tanh"))?;
+    // (a pair of twos where it is said)
+    let two = |x: Option<&Value>| x.is_none_or(|x| x.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|v| v.as_u64() == Some(2))));
+    if !two(k.raw("window_kernel_size")) {
+        return err("vision_config: window_kernel_size other than [2, 2]: only windows of 2 x 2 are supported");
+    }
+    k.finish()?;
+    if [hidden, inter, n, heads, size, patch, channels].contains(&0) || hidden % heads != 0 || size % patch != 0 {
+        return err(format!(
+            "vision_config: a tower of {n} layers of {heads} heads over {hidden}, a table of {size} pixels in patches of {patch}: not a tower of this kind"
+        ));
+    }
+    let at = match top("insert_layer_id").map_or(Some(6), Value::as_u64) {
+        Some(l) if (l as usize) < n => l as usize,
+        l => return err(format!("insert_layer_id {l:?}: the window merge goes after one of the tower's {n} layers")),
+    };
+    match top("downsample_mode").map_or(Some("16x"), Value::as_str) {
+        Some("16x") => {}
+        m => return err(format!("downsample_mode {m:?}: only \"16x\" is supported (\"4x\" skips the window merge)")),
+    }
+    if !two(top("merge_kernel_size")) {
+        return err("merge_kernel_size other than [2, 2]: only blocks of 2 x 2 are supported");
+    }
+    if top("merger_times").map_or(Some(1), Value::as_u64) != Some(1) {
+        return err(format!("merger_times {:?}: only one round of the merger is supported", top("merger_times")));
+    }
+    if top("mrope_mode").and_then(Value::as_str) != Some("canvas") {
+        return err(format!("mrope_mode {:?}: only \"canvas\" positions are supported", top("mrope_mode")));
+    }
+    let interleaved = ["rope_parameters", "rope_scaling"].iter().find_map(|r| c.text.get(*r)?.get("mrope_interleaved")?.as_bool()) == Some(true);
+    if !d.desc.rope.as_ref().is_some_and(|r| r.mrope.is_some()) || !interleaved {
+        return err(format!("text_config: a rotary of {:?}, where an image's tokens take canvas positions of interleaved M-RoPE sections", d.desc.rope));
+    }
+    let vocab = d.desc.vocab;
+    let id = |key: &str| -> Result<u32> {
+        match top(key).and_then(Value::as_u64) {
+            Some(t) if (t as usize) < vocab => Ok(t as u32),
+            t => err(format!("{key} {t:?}: an image's mark must be one of the vocabulary's {vocab} tokens")),
+        }
+    };
+    let (image_token, image, slice, newline) =
+        (id("image_token_id")?, [id("image_start_id")?, id("image_end_id")?], [id("slice_start_id")?, id("slice_end_id")?], id("newline_id")?);
+    let scale = match top("image_size").map_or(Some(448), Value::as_u64) {
+        Some(s) if s > 0 => s as usize,
+        s => return err(format!("image_size {s:?}: not a side in pixels")),
+    };
+    let (out, side, merged) = (d.desc.hidden, size / patch, 4 * hidden);
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let mut own = names::roles(part::TILE_TOWER, part::SLICE_TOWER_AT, 0, all);
+    own.extend(names::roles(part::SLICE_TOWER_NORM, part::SLICE_TOWER_AT, 0, all));
+    own.extend(names::roles(part::SLICE_MERGER, part::SLICE_MERGER_AT, 0, all));
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, channels, patch, patch]),
+            ("patch_bias", vec![hidden]),
+            ("pos", vec![side * side, hidden]),
+            ("proj_norm", vec![hidden]),
+            ("proj_norm_bias", vec![hidden]),
+            ("proj_merged_norm", vec![merged]),
+            ("proj_merged_norm_bias", vec![merged]),
+            ("proj_up", vec![merged, merged]),
+            ("proj_up_bias", vec![merged]),
+            ("proj_down", vec![out, merged]),
+            ("proj_down_bias", vec![out]),
+        ],
+    );
+    let plain = TowerLayer { mixer: TowerMixer::Plain { heads, act: tower_act }, inter, eps };
+    let merge = TowerLayer { mixer: TowerMixer::WindowMerge { heads, window: 2, act: tower_act }, inter: 4 * inter, eps };
+    let mut layers = Vec::with_capacity(n + 1);
+    let mut roles: Vec<Vec<(String, Source)>> = Vec::with_capacity(n + 1);
+    for l in 0..n {
+        let r = names::roles(part::TILE_LAYER, &format!("{}.encoder.layers.{l}", part::SLICE_TOWER_AT), 0, all);
+        let mut want: Vec<(&str, Vec<usize>)> = vec![("up", vec![inter, hidden]), ("up_bias", vec![inter]), ("down", vec![hidden, inter])];
+        for (role, _) in part::TILE_LAYER {
+            if !want.iter().any(|(w, _)| w == role) {
+                want.push((role, if ["q", "k", "v", "o"].contains(role) { vec![hidden, hidden] } else { vec![hidden] }));
+            }
+        }
+        shape_roles(&mut shapes, &r, &want);
+        (layers.push(plain), roles.push(r));
+        if l == at {
+            let r = names::roles(part::WINDOW_MERGE, part::SLICE_WINDOW_AT, 0, all);
+            let mut want: Vec<(&str, Vec<usize>)> = vec![
+                ("norm_ffn", vec![merged]),
+                ("norm_ffn_bias", vec![merged]),
+                ("up", vec![4 * inter, merged]),
+                ("up_bias", vec![4 * inter]),
+                ("down", vec![hidden, 4 * inter]),
+            ];
+            for (role, _) in part::WINDOW_MERGE {
+                if !want.iter().any(|(w, _)| w == role) {
+                    want.push((role, if ["q", "k", "v", "o"].contains(role) { vec![hidden, hidden] } else { vec![hidden] }));
+                }
+            }
+            shape_roles(&mut shapes, &r, &want);
+            (layers.push(merge), roles.push(r));
+        }
+    }
+    d.shapes = shapes;
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels, patch, frames: 1, merge: 2 },
+        hidden,
+        embed: PatchEmbed::BiasBuckets { side },
+        layers,
+        projector: TowerOut::Mlp(Projector { norm_eps: eps, hidden: merged, act: Act::Gelu, out, bias: true, merged_norm: Some(1e-6) }),
+        splice: Splice { image_token, place: "<|image_pad|>\n", positions: ImagePositions::Canvas },
+        tiles: None,
+        slices: Some(Slices { scale, most: 9, block: patch * 4, image, slice, newline }),
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    d.unread.retain(|u| u != "model.vision_tower." && u != "model.merger.");
     Ok(d)
 }
 
