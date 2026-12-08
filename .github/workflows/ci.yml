@@ -544,6 +544,13 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
     timeout-minutes: 45
+    # Three jobs side by side (one of 15 minutes held a single test of 6 and the whole suite behind it), each test run once: `plans` is that test alone
+    # (plan::tests::the_plans_are_the_recorded_ones), `tests` every other test of every target of the crate, the pack check and the routing, `ignored` the ignored tests that
+    # hold a rule. `plans` and `tests` together list the names one `cargo test -p glyd-engine` did (cargo test -- --list), and no name twice. `CI result` waits for the three through this job.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [plans, tests, ignored]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -560,22 +567,30 @@ jobs:
         with:
           shared-key: engine
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: The engine's one test of minutes, alone (the development build)
+        if: matrix.part == 'plans'
+        timeout-minutes: 50
+        run: cargo test --profile ci -p glyd-engine --lib -- --exact plan::tests::the_plans_are_the_recorded_ones
       # (four tests at once: a runner on the project's machine is given 9 GiB, and several of the suite's tests each hold a gibibyte and a half (every family's small
       # model, every recorded release planned); at one test a core of its 32, and at twelve, the kernel ended the job, which reads "The runner has received a
       # shutdown signal")
       - name: The engine's tests (the development build)
+        if: matrix.part == 'tests'
         timeout-minutes: 50
-        run: cargo test --profile ci -p glyd-engine -- --test-threads=4
+        run: cargo test --profile ci -p glyd-engine -- --test-threads=4 --skip plan::tests::the_plans_are_the_recorded_ones
       # (the tests #[ignore]d for their minutes that hold a rule, a random test model's noise floor at most a tenth of the kind's bound and the two references' agreement: the `run` lines of
       # glyd-engine/tests/ignored-in-gate.txt, the one list; scripts/check_tree.sh fails on an ignored test that is on neither list)
       - name: The engine's ignored tests that hold a rule (the noise floors, the references' agreement)
+        if: matrix.part == 'ignored'
         timeout-minutes: 20
         run: bash scripts/test_ignored.sh
       # (R10: each saved checkpoint of tests/data/packs, every pack format Glyd has written, read as its readers read it and run on the CPU reference of the layer kinds, its
       # logits against the digest recorded for it in glyd-engine/tests/packs; the unit test above holds the same, this prints a line for each format)
       - name: Every pack format loads to its recorded logits on the CPU (src/packcheck.rs)
+        if: matrix.part == 'tests'
         run: cargo run --profile ci -q -p glyd-engine -- packcheck
       - name: The Rust glyd's routing of the model commands to the engine
+        if: matrix.part == 'tests'
         run: cargo test --profile ci -p glyd --test cli_engine_program
 
   # The engine's release build (--no-default-features), in a job of its own so that the two builds of the crate run side by side.
