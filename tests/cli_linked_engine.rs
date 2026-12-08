@@ -5,17 +5,41 @@
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
+
+/// Copying the program and starting a program must not happen at the same time in this process: a start's child holds every file the process has open until it
+/// execs, so a copy still being written is in it, and the program a test has just copied then cannot be started ("Text file busy"), a race the tests of one file run side
+/// by side meet. Each copy, and each start (not the wait for its end), holds this.
+static COPY_OR_START: Mutex<()> = Mutex::new(());
 
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// The folder of an install, taken away when the test ends: it holds a copy of the program (tens of megabytes), and a run of the file leaves five.
+struct Install(PathBuf);
+
+impl std::ops::Deref for Install {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Install {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// This program copied into a folder of its own (an install's `~/.local/share/glyd/cli`), with nothing else beside it.
-fn install(name: &str) -> PathBuf {
+fn install(name: &str) -> Install {
     let d = std::env::temp_dir().join(format!("glyd-linked-test-{}-{}", std::process::id(), name));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
+    let d = Install(d);
+    let _held = COPY_OR_START.lock().unwrap_or_else(|e| e.into_inner());
     fs::copy(env!("CARGO_BIN_EXE_glyd"), d.join("glyd")).unwrap();
     d
 }
@@ -32,7 +56,13 @@ fn run(exe: &Path, args: &[&str], home: &Path, env: &[(&str, &str)]) -> Output {
     for (k, v) in env {
         c.env(k, v);
     }
-    c.output().unwrap()
+    // (what `output` does: nothing to read from, the two outputs taken)
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = {
+        let _held = COPY_OR_START.lock().unwrap_or_else(|e| e.into_inner());
+        c.spawn().unwrap()
+    };
+    child.wait_with_output().unwrap()
 }
 
 #[test]
