@@ -170,7 +170,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /ready` | no | `{"status":"ready"}` where the model is loaded and the server takes requests; 503 `{"status":"loading"}` while it loads (`qwenserve`, which listens while it loads; `serve` binds its port after the load), 503 `{"status":"draining"}` after SIGTERM (readiness probe) |
 | `GET /version` | no | `{"version", "commit", "api"}`: the build's version (vLLM's route and key), the commit it was built from (null where the build was given none) and the API's version |
 | `GET /metrics` | with a key | Prometheus text (version 0.0.4): see Operations |
-| `GET /v1/models`, `GET /v1/models/ID` | yes | the one model: `id` is MODEL as typed (with its tag, or the directory's path), `max_model_len` the context; another id is 404 |
+| `GET /v1/models`, `GET /v1/models/ID` | yes | the model: `id` is MODEL as typed (with its tag, or the directory's path), `max_model_len` the context; then each LoRA adapter served with it (`--lora`, see LoRA adapters), `id` its name, `parent` the model, `root` its directory, as vLLM lists its adapters; another id is 404 |
 | `POST /v1/chat/completions` | yes | a chat, JSON or SSE |
 | `POST /v1/completions` | yes | a plain completion, JSON or SSE; `suffix` makes it a fill in the middle (see below) |
 | `POST /v1/responses` | yes | OpenAI's Responses API: JSON or SSE, its finished responses kept for `previous_response_id` (see below) |
@@ -207,8 +207,9 @@ A method an API path does not take is 405 (the health, readiness, metrics, stats
 A route another server has and Glyd will not is 501, behind the key as the API is, with one sentence of why and what to use instead (`NOT_HERE` in
 `glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): raw pooling, classification, scores and reranking
 (`/embeddings`, `/v2/embed`, `/pooling`, `/encode`, `/classify`, `/score`, `/rerank` and their `/v1` and `/v2` forms, `/generative_scoring`,
-`/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters,
-weight updates, sleep and memory release (vLLM's and SGLang's `load_lora_adapter` and `unload_lora_adapter`, `/update_weights...`, `/sleep`, `/wake_up`,
+`/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters
+loaded or unloaded while the server runs (they are given as it starts: see LoRA adapters), weight updates, sleep and memory release (vLLM's and SGLang's
+`load_lora_adapter` and `unload_lora_adapter`, `/update_weights...`, `/sleep`, `/wake_up`,
 `/is_sleeping`, `/release_memory...`, `/resume_memory...`, `/checkpoint/...`); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
 `/reset_encoder_cache`, `/flush_cache`); sessions (`/open_session`, `/close_session`); pausing (`/pause_generation`, `/continue_generation`, `/pause`,
 `/resume`); profiling (`/start_profile`, `/stop_profile`); render (`/v1/chat/completions/render`, `/v1/completions/render`, `/v1/messages/render`,
@@ -500,7 +501,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 18 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`; 17: `tool_calls.result_marks` and `tool_calls.list_marks`; 18: `model.recognised_from_files` and `model.note`). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 19 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`; 17: `tool_calls.result_marks` and `tool_calls.list_marks`; 18: `model.recognised_from_files` and `model.note`; 19: `adapters`, the LoRA adapters served with the model, see LoRA adapters). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -1113,6 +1114,42 @@ exact replies the fingerprint tells a client when a difference between two repli
 curl -s http://127.0.0.1:8238/version
 {"version":"0.35.1","commit":null,"api":"glyd-serve/1"}
 ```
+
+## LoRA adapters
+
+`glyd serve MODEL --lora NAME=PATH_OR_REPO` serves a PEFT LoRA adapter beside the model: PATH a directory that holds `adapter_config.json` and
+`adapter_model.safetensors` (as PEFT's `save_pretrained` writes them), or REPO its Hub id (`ORG/NAME`, its two files downloaded into the Hub cache as
+the server starts). Give `--lora` once for each adapter; they are served together, on one load of the model. A request runs with an adapter where its
+`model` is the adapter's NAME, as vLLM's `--lora-modules` adapters are selected; any other `model` runs on the model itself. `/v1/models` lists each
+adapter after the model, with the model as its `parent` and its directory as `root`, and a reply's `model` (chat and completions) is the adapter's name.
+A variant made with an Ollama Modelfile's `ADAPTER` line (`glyd create NAME -f Modelfile`, docs/service.md) is served by `glyd serve NAME` with its
+adapter under the variant's name, and every request to that server runs with it, as Ollama runs a model made with `ADAPTER`; `glyd service` serves it
+on a server of its own, where a request that names the variant runs with it.
+
+How an adapter runs: the model's products are what they are without it, at any level (the lossless packs or a lossy level's), and after each product an
+adapter adapts, the adapter's low-rank update is added to the product's output: `y + s B (A x)`, `s` its `lora_alpha / r` (`lora_alpha / sqrt(r)`
+with `use_rslora`, and a module's own rank and alpha where `rank_pattern` or `alpha_pattern` names it), fp32 inside and rounded once into the bf16
+output. The update is never folded into the weights, so the model's own replies are as they were, and requests of different adapters (and of none) run
+in the same batch, each row of a pass with its own request's adapter. The prefix cache is the adapter's own: what one adapter's requests leave is
+found by that adapter's requests alone (its scope is the request's `cache_salt` and its adapter). A module lands on the product the model's
+description stacks it in (q, k and v in one product, gate and up in another) by its matrix's name: the adapter's
+`base_model.model.NAME.lora_A.weight` adapts the checkpoint's `NAME.weight`.
+
+What is refused as the server starts, in words: a PEFT method that is not plain LoRA (`use_dora`, `lora_bias`, a `bias` other than `none`,
+`modules_to_save`, activated LoRA's `alora_invocation_tokens`, `layer_replication`, `fan_in_fan_out`, `target_parameters`, `trainable_token_indices`,
+an `init_lora_weights` that changes the base model's weights: PiSSA, OLoRA, CorDA, LoftQ), an embedding's LoRA, a pickled `adapter_model.bin`, a
+module the model's description has no product of, or computes in an operation that takes no adapter (a mixture's experts, a latent attention's own
+products), an A or a B whose shape is not the module's at the adapter's rank, `--exact-replies` (exact replies are held by a check of the kernels
+that has not been made for the adapters'), and a model whose layers are cut over GPUs. A GGUF adapter (llama.cpp's form) is not read.
+
+`/v1/glyd/info`'s `adapters` (`info_version` 19) lists each adapter: `name`, `source` (as given), `root` (the directory read), `rank`, `alpha`,
+`rslora`, `scale`, `modules` (the products it adapts), `target_modules` (its config's), `bytes` (its A and B on the GPU, bf16) and `default` (true for
+a variant's adapter that every request runs with); empty where none is served. Adapters are given as the server starts: vLLM's and SGLang's
+routes that load and unload one while it runs answer 501.
+
+What is not done yet: adapters loaded or unloaded at run time, a pool of adapter slots with adapters kept in the computer's memory, GGUF adapters, the
+adapters' memory in the plan (`glyd fit` does not count it), metrics of the adapters in use, and a check of exact replies with adapters. The update
+is computed by kernels of its own after the product, a pass's rows of all its adapters at once; they are not tuned for speed.
 
 ## Exact replies
 

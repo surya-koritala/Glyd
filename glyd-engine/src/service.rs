@@ -412,6 +412,10 @@ impl Models {
                 if let (Some(_), Some(dir)) = (&v.template, &self.variants) {
                     set("chat-template", crate::variant::template_file(dir, &v.name).to_string_lossy().into_owned());
                 }
+                // (its adapter under its own name: the request, which names the variant, runs with it on that server; src/lora.rs)
+                if let Some(l) = v.lora_flag() {
+                    set("lora", l);
+                }
                 base.serve = Some(base.arg.clone());
                 base.arg = format!("{}@{}", base.arg, v.name);
                 base.name = v.name.clone();
