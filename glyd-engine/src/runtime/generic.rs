@@ -1541,13 +1541,24 @@ mod tests {
             match COMPARED.iter().find(|(n, ..)| n == name) {
                 Some((_, want, _)) if outcome.starts_with(want) => {}
                 Some((_, want, why)) => wrong.push(format!("{name}: {outcome}\n    the table says {want} ({why})")),
-                None => wrong.push(format!("{name}: {outcome}\n    not in the table: add it, with why")),
+                // (a fixture added since, a recorded header or a small model's manifest: each has a row, its outcome's first words and why)
+                None => wrong.push(format!(
+                    "{name}: {outcome}\n    a fixture with no row in `COMPARED` (src/runtime/generic.rs): every config the tests hold has one, so add \
+                     (\"{name}\", \"{}\", \"why\") to it, the outcome's first words and why the generic reading reads it so",
+                    outcome.chars().take(60).collect::<String>()
+                )),
             }
         }
         for (n, ..) in COMPARED.iter().filter(|(n, ..)| !seen.iter().any(|(s, _)| s == n)) {
             wrong.push(format!("{n}: in the table and no fixture"));
         }
-        assert!(wrong.is_empty(), "{} of {} fixtures:\n{}", wrong.len(), seen.len(), wrong.join("\n"));
+        assert!(
+            wrong.is_empty(),
+            "{} of {} fixtures are not as the table `COMPARED` says (a new fixture needs a row there):\n{}",
+            wrong.len(),
+            seen.len(),
+            wrong.join("\n")
+        );
         let count = |w: &str| seen.iter().filter(|(_, o)| o.starts_with(w)).count();
         println!(
             "{} fixtures: {} equal, {} differ, {} refused, {} with no files to read, {} with no builder",
@@ -1582,6 +1593,7 @@ mod tests {
         ("headers/DeepSeek-V4-Flash-0731.json", "refused: config keys expert_dtype, hc_eps", "compressed attention and residual streams, kinds the class does not take"),
         ("headers/DeepSeek-V4-Flash-DSpark.json", "refused: config keys expert_dtype, hc_eps", "compressed attention and residual streams, kinds the class does not take"),
         ("headers/DeepSeek-V4-Pro-DSpark.json", "refused: config keys expert_dtype, hc_eps", "compressed attention and residual streams, kinds the class does not take"),
+        ("headers/Qwen4-35B-A3B.json", "refused: config keys full_attention_interval, hc_count", "Gated DeltaNet layers, residual streams, an indexer and the hashed n-gram embedding, kinds the class does not take"),
         ("headers/DeepSeek-V4.1-Flash-1017.json", "refused: config keys dspark_num_experts_per_tok, qk_rope_head_dim", "compressed attention and residual streams, kinds the class does not take"),
         ("headers/Domyn-Edge-Base.json", "refused: config keys position_layers, window_sizes", "a head width, a rotary and a window a layer under the family's own keys"),
         ("headers/ERNIE-5.5-Flash-Preview-BF16.json", "refused: config keys activation_situ_beta, activation_situ_linear_beta", "compressed attention and residual streams, kinds the class does not take"),
@@ -1619,7 +1631,6 @@ mod tests {
         ("headers/North-Mini-Code-1.0.json", "refused: config keys expert_selection_fn, first_k_dense_replace", "Cohere's parallel blocks and experts averaged with a shared one"),
         ("headers/Qwen3.8-2.4T-A95B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
         ("headers/Qwen3.8-27B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("headers/Qwen4-35B-A3B.json", "refused: config keys full_attention_interval, hc_count", "Gated DeltaNet layers, gated residual streams, an indexer and the hashed n-gram embedding"),
         ("headers/Ripple-65B-Preview.json", "refused: config keys embed_scale, ffn_clamp_threshold", "a value residual and a clamped MLP: the family's own keys"),
         ("headers/Step-5-Preview.json", "refused: config keys sparse_config, att_impl_type", "attention groups of its own and a sparse indexer"),
         ("headers/Unlimited-OCR-2.json", "refused: config keys _ring_window, aux_loss_alpha", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),

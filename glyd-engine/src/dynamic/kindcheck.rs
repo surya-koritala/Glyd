@@ -1610,6 +1610,10 @@ fn memory_words(id: &str, dir: &Path, range: Option<&[usize]>, said: &str) -> St
 }
 
 pub fn run(a: &crate::args::Args) -> Result<()> {
+    // (`--lora`: LoRA adapters' kernels and adapted models held to their references, src/loracheck.rs)
+    if a.flag("lora").is_some() {
+        return crate::loracheck::run(a);
+    }
     let want: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
     if let Some(w) = want.iter().find(|w| !CASES.contains(w)) {
         return err(format!("no case {w}: {}", CASES.join(", ")));

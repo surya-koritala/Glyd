@@ -337,7 +337,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         return fail(s, cors, 400, &m);
     }
     let o = match openai_of(&v) {
-        Ok(o) => o,
+        Ok(o) => super::with_model(o, &v),
         Err(m) => return fail(s, cors, 400, &m),
     };
     let (thinking, began) = (thinking_on(&v), std::time::Instant::now());
