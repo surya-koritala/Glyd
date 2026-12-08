@@ -655,7 +655,8 @@ jobs:
     # plans together list the names one `cargo test -p glyd-engine` does (cargo test -- --list), and no name twice. The Fast gate waits for the three through this job.
     env:
       # (the names that hold one of these words, the plan, devplan, logits, runtime and costs modules' tests: 588 of the 2,047 names and 1,036 of the
-      # 2,051 test-seconds of the library's tests measured 2026-12-08; a new test of these modules is tests-a's, any other tests-b's)
+      # 2,051 test-seconds of the library's tests measured 2026-12-08; on the PC's runners the two jobs took 6.8 and 4.2 minutes with their builds, where
+      # the one `tests` job took 9.3. A new test of these modules is tests-a's, any other tests-b's)
       SHARD_A: "plan:: logits:: runtime:: costs::"
     strategy:
       fail-fast: false
