@@ -1402,7 +1402,13 @@ fn error_for(s: &mut TcpStream, path: &str, code: u16, why: &str) {
 }
 
 fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &str) {
-    let head = format!("HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", reason(code), body.len());
+    // (a 503 is the service's refusal of a request it has no room for now: a client and a load balancer try again, #578)
+    let retry = if code == 503 { "Retry-After: 1\r\n" } else { "" };
+    let head = format!(
+        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{retry}Connection: close\r\n\r\n",
+        reason(code),
+        body.len()
+    );
     let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes()));
     let _ = s.flush();
 }
@@ -2189,6 +2195,8 @@ impl Server {
             ("GET", "/v1/glyd/service") => respond(&mut s, 200, "application/json", &self.pool.status_json(self.port)),
             ("GET", "/v1/glyd/events") => self.watch(&mut s),
             ("GET" | "HEAD", "/api/tags") => respond(&mut s, 200, "application/json", &self.ollama_tags()),
+            // (the server's version, as glyd serve answers it: Ollama's clients ask it to tell an Ollama server, `ollama --version` and Open WebUI among them)
+            ("GET" | "HEAD", "/api/version") => respond(&mut s, 200, "application/json", &crate::server::ollama_version_json()),
             ("POST", "/api/create") => self.create(&mut s, &req),
             ("POST", "/api/copy") => self.copy(&mut s, &req),
             ("POST", "/api/pull" | "/v1/glyd/pull") => self.pull(&mut s, &req, path == "/api/pull"),
@@ -2548,10 +2556,18 @@ pub fn run(a: &Args) -> i32 {
             return 1;
         }
     };
+    // (the wait for a place among the loaded models is the models' own wait for their turn, `--waiting-timeout`, where it is given: #578)
+    let wait_for_room = match wait_for_room_of(a) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("glyd service: {e}");
+            return 1;
+        }
+    };
     let pool = Pool::new(
         Box::new(Processes { stop: stop_grace }),
         Box::new(NvidiaSmi),
-        Config { keep_alive, max_loaded, margin, wait_for_room: DEFAULT_WAIT_FOR_ROOM, autoload, max_queue, busy_timeout },
+        Config { keep_alive, max_loaded, margin, wait_for_room, autoload, max_queue, busy_timeout },
     );
     let secret = match ensure_secret() {
         Ok(s) => s,
@@ -2645,6 +2661,22 @@ fn router_options(a: &Args) -> Result<(u64, Duration, bool), String> {
 
 /// `--max-queue N` (Ollama's `OLLAMA_MAX_QUEUE`: the most requests that wait for their model; none where not given) and `--busy-timeout SECS` (LocalAI's: a
 /// model busy with a request that long is ended; none where not given, or 0). Err: the refusal, in words.
+/// How long a request waits for a place where every loaded model is in use (`Config::wait_for_room`): the operator's `--waiting-timeout SECS`, the same bound
+/// a model's server holds a request to while it waits for its turn (0: no bound), else 30 seconds.
+fn wait_for_room_of(a: &Args) -> Result<Duration, String> {
+    match a.flag("waiting-timeout") {
+        None => Ok(DEFAULT_WAIT_FOR_ROOM),
+        Some(t) => match t.trim().parse::<u64>() {
+            Ok(0) => Ok(NO_END),
+            Ok(n) => Ok(Duration::from_secs(n)),
+            Err(_) => Err(format!("--waiting-timeout {t}: not a number of seconds")),
+        },
+    }
+}
+
+/// A wait with no bound, as a time a wait can be given (a year).
+const NO_END: Duration = Duration::from_secs(365 * 24 * 3600);
+
 fn queue_options(a: &Args) -> Result<(Option<usize>, Option<Duration>), String> {
     let queue = match a.flag("max-queue") {
         None => None,
@@ -4622,6 +4654,10 @@ pub(crate) mod tests {
         // without --allow-unsigned-local: the server is up (HEAD /), and the pull and the delete are refused in Ollama's error shape, saying how to allow them
         let (addr, sv) = start(false, made_up_fit);
         assert_eq!(as_ollama_cli(addr, "HEAD", "/", None, "application/json").0, 200);
+        // (`ollama --version` and Open WebUI ask the server's version first: the service answers it itself, as glyd serve does, with no model loaded)
+        let (c, _, b) = as_ollama_cli(addr, "GET", "/api/version", None, "application/json");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap_or_default();
+        assert!(c == 200 && v["version"].is_string() && v["glyd_version"] == env!("CARGO_PKG_VERSION"), "{c} {b}");
         for (m, p, b, acc) in [("POST", "/api/pull", pull, nd), ("DELETE", "/api/delete", rm, "application/json")] {
             let (c, _, b) = as_ollama_cli(addr, m, p, Some(b), acc);
             let e: serde_json::Value = serde_json::from_str(&b).unwrap();

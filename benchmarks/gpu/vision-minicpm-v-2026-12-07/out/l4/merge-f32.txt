@@ -1,0 +1,8 @@
+== shapes
+engine vs f32: largest difference 2.550e-02 of the largest magnitude 10.989, at row 33 channel 875 (-3.7500 against -3.4698)
+engine vs bf16 points: largest difference 2.275e-02 of the largest magnitude 10.989, at row 10 channel 875 (-2.2500 against -2.0000)
+bf16 points vs f32: largest difference 2.550e-02 of the largest magnitude 10.989, at row 33 channel 875 (-3.7500 against -3.4698)
+== large
+engine vs f32: largest difference 3.094e-02 of the largest magnitude 11.461, at row 54 channel 875 (-2.5000 against -2.8546)
+engine vs bf16 points: largest difference 2.181e-02 of the largest magnitude 11.461, at row 19 channel 875 (-1.7500 against -1.5000)
+bf16 points vs f32: largest difference 3.094e-02 of the largest magnitude 11.461, at row 54 channel 875 (-2.5000 against -2.8546)

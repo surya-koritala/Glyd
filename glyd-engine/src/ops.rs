@@ -76,6 +76,12 @@ pub struct Figures {
     prompt_tokens: AtomicU64,
     /// The served model's name, which its sequences' spans carry (`otel::record`): set where its server starts.
     pub model: std::sync::OnceLock<String>,
+    /// By a request's class (its priority's label and its key's, `Admission::label_of`; a bounded number of each): the sequences let in to run, and those
+    /// waiting at the scheduler's last round. Set by the scheduler.
+    classes: Mutex<BTreeMap<(String, String), [u64; 2]>>,
+    /// By a key's label: the tokens its sequences cost in the scheduler's fairness among keys (their prompt tokens not found in the cache, and their tokens
+    /// made: `Admission::keys`).
+    key_tokens: Mutex<BTreeMap<String, u64>>,
 }
 
 impl Default for Figures {
@@ -99,7 +105,31 @@ impl Figures {
             kv_host: crate::kv_host::Gauges::new(),
             prompt_tokens: AtomicU64::new(0),
             model: std::sync::OnceLock::new(),
+            classes: Mutex::new(BTreeMap::new()),
+            key_tokens: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// A sequence of the class (`priority`, `key`: their labels) let in to run for the first time.
+    pub fn admitted(&self, priority: &str, key: &str) {
+        let mut c = self.classes.lock().unwrap_or_else(|e| e.into_inner());
+        c.entry((priority.to_string(), key.to_string())).or_insert([0; 2])[0] += 1;
+    }
+
+    /// The sequences waiting now, by class (their labels): every class's count set, those not given 0.
+    pub fn waiting_by(&self, now: &BTreeMap<(String, String), u64>) {
+        let mut c = self.classes.lock().unwrap_or_else(|e| e.into_inner());
+        for v in c.values_mut() {
+            v[1] = 0;
+        }
+        for (k, &n) in now {
+            c.entry(k.clone()).or_insert([0; 2])[1] = n;
+        }
+    }
+
+    /// Tokens charged to the key of label `key` by the fairness among keys.
+    pub fn charged(&self, key: &str, tokens: u64) {
+        *self.key_tokens.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_string()).or_insert(0) += tokens;
     }
 
     /// A request for one of the APIs is taken (`path`: its path); the label of its API.
@@ -350,9 +380,140 @@ pub const MAX_IN_FLIGHT: usize = 8192;
 /// The most bytes a request's body may be where the operator says no other number (`--max-body-bytes`), as it came and once inflated.
 pub const MAX_BODY: usize = 16 << 20;
 
+/// The order a priority's waiting requests are let in to run in (`--admission-order`, `Admission::order`), within a window at the head of the queue: by arrival
+/// (`fcfs`, the default), the most prompt tokens found in the cache first (SGLang's `lpm`, longest prefix match), or the fewest prompt tokens not found in the
+/// cache first (SGLang's `shortest-prefill-first`, TensorRT-LLM's `shortest_uncached_first`). Ties go by arrival.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Order {
+    #[default]
+    Fcfs,
+    Lpm,
+    ShortestPrefill,
+}
+
+impl Order {
+    /// The order a flag's value names, SGLang's and TensorRT-LLM's words; None: none of them.
+    pub fn of(word: &str) -> Option<Order> {
+        match word {
+            "fcfs" => Some(Order::Fcfs),
+            "lpm" | "cached-first" => Some(Order::Lpm),
+            "shortest-prefill-first" | "spf" | "shortest_uncached_first" => Some(Order::ShortestPrefill),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Order::Fcfs => "fcfs",
+            Order::Lpm => "lpm",
+            Order::ShortestPrefill => "shortest-prefill-first",
+        }
+    }
+}
+
+/// The requests a reordering looks at, from the head of a priority's waiting queue (`Order`): SGLang's bounded window of its longest-prefix order.
+pub const ORDER_WINDOW: usize = 64;
+
+/// The longest a request waits behind others an order (`Order`) put ahead of it where the operator says no other time (`--admission-aging`): past it, it is let
+/// in before them, in arrival order.
+pub const ORDER_AGING: Duration = Duration::from_secs(10);
+
+/// What the operator says of an API key (`--key-policy`, `KeyPolicy`): the label the metrics give its requests, its weight in the fairness among keys, and the
+/// priorities its requests may name (None: any).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyRule {
+    pub label: String,
+    pub weight: u32,
+    pub priorities: Option<(i32, i32)>,
+}
+
+/// The operator's rules of the API keys (`--key-policy JSON`): a key is named by the first 16 hex digits (or more) of its SHA-256, as
+/// `printf %s KEY | sha256sum` prints it, so that the file and the command line hold no key; `*` is every other key and a request with none. Given, the scheduler
+/// shares each priority's turns among the keys by deficit round robin, a request costing its prompt tokens not found in the cache and its tokens made (Dynamo's
+/// cost, `FAIR_QUANTUM` a round times the key's weight).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyPolicy {
+    /// (the key: `key_id` of its digest's first 8 bytes, its rule)
+    pub keys: Vec<(u64, KeyRule)>,
+    pub other: KeyRule,
+}
+
+impl KeyPolicy {
+    /// The policy a flag's JSON says, or what is wrong with it: `{"sha256:HEX": {"weight": 2, "priority": [-10, 10]}, "*": {...}}` (`sha256:` may be left out;
+    /// each field of a rule may be).
+    pub fn parse(text: &str) -> std::result::Result<KeyPolicy, String> {
+        let v = glyd_gpu::json::parse(text).map_err(|e| format!("not JSON ({e})"))?;
+        let o = v.as_object().ok_or("not a JSON object of keys")?;
+        let mut keys = Vec::new();
+        let mut other = KeyRule { label: "other".into(), weight: 1, priorities: None };
+        for (name, rule) in o {
+            let r = rule.as_object().ok_or(format!("{name}: not an object (\"weight\", \"priority\")"))?;
+            let mut k = KeyRule { label: String::new(), weight: 1, priorities: None };
+            for (f, x) in r {
+                match f.as_str() {
+                    "weight" => {
+                        k.weight =
+                            x.as_u64().filter(|&w| (1..=1000).contains(&w)).ok_or(format!("{name}: weight must be a whole number from 1 to 1000"))? as u32
+                    }
+                    "priority" => {
+                        let pair = x.as_array().filter(|a| a.len() == 2).ok_or(format!("{name}: priority must be [lowest, highest]"))?;
+                        let n = |v: &glyd_gpu::json::Value| v.as_i64().and_then(|n| i32::try_from(n).ok());
+                        match (n(&pair[0]), n(&pair[1])) {
+                            (Some(a), Some(b)) if a <= b => k.priorities = Some((a, b)),
+                            _ => return Err(format!("{name}: priority must be [lowest, highest], two integers, the first no more than the second")),
+                        }
+                    }
+                    other => return Err(format!("{name}: {other} is not a field of a key's rule (weight, priority)")),
+                }
+            }
+            if name == "*" {
+                k.label = "other".into();
+                other = k;
+                continue;
+            }
+            let hex = name.strip_prefix("sha256:").unwrap_or(name).to_ascii_lowercase();
+            if hex.len() < 16 || hex.len() > 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("{name}: a key is named by 16 to 64 hex digits of its SHA-256 (printf %s KEY | sha256sum), or * for the rest"));
+            }
+            let id = u64::from_str_radix(&hex[..16], 16).map_err(|e| e.to_string())?.max(1);
+            k.label = format!("sha256:{}", &hex[..16]);
+            if keys.iter().any(|(x, _)| *x == id) {
+                return Err(format!("{name}: named twice"));
+            }
+            keys.push((id, k));
+        }
+        Ok(KeyPolicy { keys, other })
+    }
+
+    /// The rule of the key `id` (`key_id`; 0: no key): its own, else the rest's.
+    pub fn rule(&self, id: u64) -> &KeyRule {
+        self.keys.iter().find(|(k, _)| *k == id && id != 0).map_or(&self.other, |(_, r)| r)
+    }
+}
+
+/// A request's key as the scheduler tells keys apart (`sched::Submit::key`): the first 8 bytes of the SHA-256 of the key it carried, as a number (0: it carried none).
+pub fn key_id(key: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(key.as_bytes());
+    u64::from_be_bytes(d[..8].try_into().expect("8 bytes")).max(1)
+}
+
+/// The tokens a round of the fairness among keys gives a key of weight 1 (`KeyPolicy`).
+pub const FAIR_QUANTUM: i64 = 512;
+
+/// What a queue holds as a bound reads it (`Admission::over_queue`): the sequences waiting, the prompt tokens still to run before their first tokens, and the
+/// cache's pages, all of them and those that can be had now (free, or cached and held by no one).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Queue {
+    pub waiting: u64,
+    pub prompt_tokens: u64,
+    pub pages: u64,
+    pub free_pages: u64,
+}
+
 /// What the operator bounds a model's requests by (src/cli.rs `admission_of`; a runtime context's, `Context::admission`): the server refuses a request for a reply past
 /// the first four before any work, and the scheduler ends a sequence past the two times. None: no bound (the default of each but `max_in_flight`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Admission {
     /// Requests for the engine in flight (`--max-in-flight`): past it 503 with `Retry-After`, `in_flight`.
     pub max_in_flight: usize,
@@ -372,6 +533,23 @@ pub struct Admission {
     /// and a request's `priority` other than 0 refused; true, `priority`, by each request's `priority` (the lower first), then arrival, the least preferred running
     /// sequence sent back first, and under `max_queued` the least preferred waiting one ending for a more preferred one that comes (SGLang's).
     pub priority: bool,
+    /// A time to the first token the queue's prompt tokens are bounded by (`--first-token-target SECS`, vLLM's advice for its token bound made a setting):
+    /// the bound is this time at the rate this model's prompts run at on this machine (`Context::prefill_rate`), with `max_queued_tokens` the lower of the two.
+    pub first_token_target: Option<Duration>,
+    /// The share of the cache's pages (0 to 1) below which, while requests wait, a new request for a reply is refused (`--kv-free-floor`), 503 `kv_floor`.
+    pub kv_free_floor: Option<f64>,
+    /// TensorRT-LLM's `waiting_queue_max_wait_s` (`--wait-cap SECS`): a request that has waited this long is let in next, before every other that has not,
+    /// whatever its priority, its key or the order.
+    pub wait_cap: Option<Duration>,
+    /// SGLang's `priority_scheduling_preemption_threshold` (`--priority-scheduling-preemption-threshold N`, served by priority): a request that waits for a
+    /// place has a running one sent back for it (to run again, its stream going on whole) where its priority is lower than that one's by more than this.
+    /// None: a request is not sent back for another that comes, only for room.
+    pub preempt_over: Option<i64>,
+    /// The order within a priority (`--admission-order`), and the longest a request waits behind the ones it put ahead of it (`--admission-aging SECS`).
+    pub order: Order,
+    pub aging: Duration,
+    /// The operator's rules of the API keys (`--key-policy`): their labels, weights and priorities; given, each priority's turns are shared among the keys.
+    pub keys: Option<KeyPolicy>,
 }
 
 impl Default for Admission {
@@ -385,9 +563,78 @@ impl Default for Admission {
             running_timeout: None,
             max_body: MAX_BODY,
             priority: false,
+            first_token_target: None,
+            kv_free_floor: None,
+            wait_cap: None,
+            preempt_over: None,
+            order: Order::Fcfs,
+            aging: ORDER_AGING,
+            keys: None,
         }
     }
 }
+
+impl Admission {
+    /// The most prompt tokens the queue may hold (`max_queued_tokens`, and `first_token_target` at the prompts' rate `rate` in tokens a second where there is
+    /// one: the lower of the two). None: no bound.
+    pub fn queued_token_limit(&self, rate: Option<f64>) -> Option<u64> {
+        let by_target = self.first_token_target.zip(rate).map(|(t, r)| ((t.as_secs_f64() * r) as u64).max(1));
+        match (self.max_queued_tokens, by_target) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The bound of the queue a request for a reply of `prompt` tokens is past, where it is (#578): (its reason, its words), each answered 503 with
+    /// `Retry-After`. At the door (`prompt` 0: before the prompt is made) a bound that is reached refuses; once the prompt is counted, one it would pass does (a
+    /// prompt alone longer than the token bound is let in where nothing waits: it would never run). Served by priority the queue's count is the scheduler's own
+    /// rule (a more preferred request takes the least preferred one's place), so the count is not read here then.
+    pub fn over_queue(&self, q: &Queue, prompt: u64, rate: Option<f64>) -> Option<(&'static str, &'static str)> {
+        if !self.priority && self.max_queued.is_some_and(|n| q.waiting >= n as u64) {
+            return Some(("queue_full", QUEUE_FULL));
+        }
+        if let Some(n) = self.queued_token_limit(rate) {
+            let over = if prompt == 0 { q.prompt_tokens >= n } else { q.prompt_tokens > 0 && q.prompt_tokens + prompt > n };
+            if over {
+                return Some(("queued_tokens", QUEUED_TOKENS));
+            }
+        }
+        if let Some(f) = self.kv_free_floor {
+            if q.waiting > 0 && q.pages > 0 && (q.free_pages as f64) < f * q.pages as f64 {
+                return Some(("kv_floor", KV_FLOOR));
+            }
+        }
+        None
+    }
+
+    /// The labels of a request's class in the metrics (`Figures::admitted`): its priority (served by priority; else `0`) and its key's (`KeyPolicy`: its rule's
+    /// label, `other` for a key it does not name, `none` for a request with none). Bounded by the policy's keys; a priority's by `seen` (the scheduler keeps the
+    /// first 16 it sees, the rest are `other`).
+    pub fn label_of(&self, priority: i32, key: u64, seen: &mut Vec<i32>) -> (String, String) {
+        let p = if !self.priority {
+            "0".to_string()
+        } else if seen.contains(&priority) {
+            priority.to_string()
+        } else if seen.len() < 16 {
+            seen.push(priority);
+            priority.to_string()
+        } else {
+            "other".to_string()
+        };
+        let k = match (&self.keys, key) {
+            (_, 0) => "none".to_string(),
+            (Some(p), _) => p.rule(key).label.clone(),
+            (None, _) => "other".to_string(),
+        };
+        (p, k)
+    }
+}
+
+/// vLLM's words for a request past the bound of the queue's prompt tokens (`Admission::max_queued_tokens`, `first_token_target`), answered 503.
+pub const QUEUED_TOKENS: &str = "The engine has reached its prefill token backlog limit. Please try again later or on a different instance.";
+
+/// The words of a request refused while the cache's free pages are below the operator's floor and requests wait (`Admission::kv_free_floor`), answered 503.
+pub const KV_FLOOR: &str = "The KV cache is nearly full and requests are waiting for room. Please try again later or on a different instance.";
 
 /// The words SGLang ends a sequence with at its waiting and running bounds (`Admission::waiting_timeout`, `running_timeout`), answered 503.
 pub const WAITING_TIMEOUT: &str = "Request waiting timeout reached.";
@@ -518,7 +765,7 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         &mut o,
         "glyd_requests_refused_total",
         "counter",
-        "Requests refused before any work, by status and why: key, origin, host, secret, timeout, body_size, header_size, malformed, draining, in_flight, connections, bodies, threads, unavailable, concurrency, queue_full, queued_tokens; and sequences an operator's bound ended: waiting_timeout, running_timeout.",
+        "Requests refused before any work, by status and why: key, origin, host, secret, timeout, body_size, header_size, malformed, draining, in_flight, connections, bodies, threads, unavailable, concurrency, queue_full, queued_tokens, kv_floor; and sequences an operator's bound ended: waiting_timeout, running_timeout.",
         &refused,
     );
     let ends: Vec<_> = ENDS.iter().zip(&f.ended).map(|(r, c)| (format!("{{reason=\"{r}\"}}"), c.load(Relaxed).to_string())).collect();
@@ -579,6 +826,34 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         "counter",
         "Of the sequences sent back for room, those whose cache was swapped to the host and copied back.",
         &one(v[29]),
+    );
+    // (by a request's class, where the scheduler has let one in: its priority and its key's label, each a bounded set; and the tokens the fairness among keys
+    // charged each key)
+    let classes = f.classes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !classes.is_empty() {
+        let label = |(p, k): &(String, String)| format!("{{priority=\"{p}\",key=\"{k}\"}}");
+        let admitted: Vec<_> = classes.iter().map(|(c, v)| (label(c), v[0].to_string())).collect();
+        family(&mut o, "glyd_sequences_admitted_total", "counter", "Sequences let in to run, by their request's priority and key (bounded labels).", &admitted);
+        let waiting: Vec<_> = classes.iter().map(|(c, v)| (label(c), v[1].to_string())).collect();
+        family(&mut o, "glyd_queue_depth_by_class", "gauge", "Sequences waiting for room in the scheduler, by their request's priority and key.", &waiting);
+    }
+    let charged = f.key_tokens.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !charged.is_empty() {
+        let by: Vec<_> = charged.iter().map(|(k, n)| (format!("{{key=\"{k}\"}}"), n.to_string())).collect();
+        family(
+            &mut o,
+            "glyd_key_tokens_total",
+            "counter",
+            "Tokens each key's sequences cost in the scheduler's fairness among keys: prompt tokens not found in the cache, and tokens made.",
+            &by,
+        );
+    }
+    family(
+        &mut o,
+        "glyd_queue_uncached_prompt_tokens",
+        "gauge",
+        "Prompt tokens still to run before their first tokens, less those the prefix cache holds as the scheduler last looked (the waiting ones' as they came, or as a cache-aware order last read them).",
+        &one(v[34]),
     );
     let pages = f.kv_pages.load(Relaxed);
     if pages > 0 {

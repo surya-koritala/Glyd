@@ -1065,6 +1065,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyd-engine-c"
+version = "0.0.0"
+dependencies = [
+ "glyd-engine",
+]
+
+[[package]]
 name = "glyd-gpu"
 version = "0.38.0"
 dependencies = [

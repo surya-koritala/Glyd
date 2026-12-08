@@ -1,0 +1,10 @@
+
+
+== glyd-penguin 2026-12-07T23:16:51Z: glyd-engine serve MODEL:penguin --port 8362 --users 1 --ctx 8192 --no-draft
+gpu at the start: 0 MiB; load 37.74 41.91 38.92; containers: 
+seconds to the first answer of /v1/models: 6; gpu with the model loaded: 2128 MiB
+served as: MODEL:penguin
+client rc=0
+gpu after the prompts: 2128 MiB; load 34.72 41.22 38.71
+gpu at the end: 0 MiB; containers: 
+== end 2026-12-07T23:17:01Z

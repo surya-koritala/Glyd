@@ -1,6 +1,7 @@
 //! `glyd-engine towercheck DIR IMAGE... [--pixels N] [--out D] [--patches=1]` (development): the vision tower of stages (`runtime::kinds::TowerDesc`) of the model in
 //! DIR on the executor (src/tower.rs), held to its CPU reference (src/runtime/reference/tower.rs) on each image: every stage on the engine's own input
-//! at its kinds' bound (the patch stage, each layer, the projector), and the whole tower against the reference's, beside the reference's own noise
+//! at its kinds' bound (the patch stage, each layer, the projector; a layer at twice the reference's own noise on that input where that is larger), and
+//! the whole tower against the reference's, beside the reference's own noise
 //! floor (its rounding points against f32). With --out, the image's patches (D/NAME.patches.bf16, [patches, a patch's pixels], in the blocks' order),
 //! its grid (D/NAME.json), its rows (D/NAME.rows.bf16, [tokens, the text's width]) and each stage's rows (D/NAME.stageI.bf16: the patch stage's,
 //! then each layer's) are written, to set the patches beside another reader's
@@ -24,6 +25,12 @@ use std::path::Path;
 fn far(got: &[u16], want: &[f32]) -> f32 {
     let scale = want.iter().fold(0f32, |m, x| m.max(x.abs())).max(f32::MIN_POSITIVE);
     got.iter().zip(want).map(|(&g, &w)| (f32::from_bits((g as u32) << 16) - w).abs()).fold(0f32, f32::max) / scale
+}
+
+/// The largest difference of the reference rounded at a bf16 reader's points (`once`) from itself in f32 (`exact`), over `exact`'s largest magnitude.
+fn noise_of(once: &[f32], exact: &[f32]) -> f32 {
+    let scale = exact.iter().fold(0f32, |m, x| m.max(x.abs())).max(f32::MIN_POSITIVE);
+    once.iter().zip(exact).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / scale
 }
 
 fn f32s(v: &[u16]) -> Vec<f32> {
@@ -131,9 +138,9 @@ pub fn run(a: &Args) -> Result<()> {
             Some(c) => reference.run_crops(&px, c, r),
             None => reference.run(&px, img.gh, img.gw, r),
         };
-        let layer = |l: usize, x: &[f32]| match &crops {
-            Some(c) => reference.layer_at_crops(l, x, c, Rounding::Once),
-            None => reference.layer_at(l, x, img.gh, img.gw, Rounding::Once),
+        let layer = |l: usize, x: &[f32], r: Rounding| match &crops {
+            Some(c) => reference.layer_at_crops(l, x, c, r),
+            None => reference.layer_at(l, x, img.gh, img.gw, r),
         };
         let once = whole(Rounding::Once)?;
         let f = whole(Rounding::F32)?;
@@ -152,8 +159,12 @@ pub fn run(a: &Args) -> Result<()> {
         };
         judge("the patch stage".into(), far(&stages[0], &once.embedded), PRODUCT_BOUND);
         for l in 0..ran {
-            let want = layer(l, &f32s(&stages[l]))?;
-            judge(format!("layer {l} ({})", kinds[l]), far(&stages[l + 1], &want), LAYER_BOUND);
+            // (a stage is held to its kind's bound, or to twice the reference's own noise on the same input (its rounding points against f32) where that
+            // is the larger: no engine in bf16 comes nearer the reference than the reference's own roundings leave it)
+            let x = f32s(&stages[l]);
+            let (want, exact) = (layer(l, &x, Rounding::Once)?, layer(l, &x, Rounding::F32)?);
+            let noise = noise_of(&want, &exact);
+            judge(format!("layer {l} ({}; the reference's own noise {noise:.1e})", kinds[l]), far(&stages[l + 1], &want), LAYER_BOUND.max(2.0 * noise));
         }
         if taps.is_empty() {
             judge("the projector".into(), far(&rows, &reference.project_at(&f32s(&stages[ran]), Rounding::Once)), PRODUCT_BOUND);

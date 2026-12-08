@@ -1,0 +1,54 @@
+{
+ "identical": 3,
+ "prompts": 6,
+ "rows": [
+  {
+   "prompt": "The capital of France is",
+   "prompt_tokens": 4,
+   "agree": 7,
+   "of": 32,
+   "glyd": 2610,
+   "vllm": 2334,
+   "glyd_margin": 0.0625,
+   "vllm_margin": 0.0
+  },
+  {
+   "prompt": "def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n",
+   "prompt_tokens": 22,
+   "agree": 32,
+   "of": 32
+  },
+  {
+   "prompt": "In 1905, Albert Einstein published four papers that",
+   "prompt_tokens": 14,
+   "agree": 12,
+   "of": 32,
+   "glyd": 8616,
+   "vllm": 18075,
+   "glyd_margin": 0.0625,
+   "vllm_margin": 0.0625
+  },
+  {
+   "prompt": "The three primary colors of light are",
+   "prompt_tokens": 6,
+   "agree": 11,
+   "of": 32,
+   "glyd": 1982,
+   "vllm": 267,
+   "glyd_margin": 0.125,
+   "vllm_margin": 0.0
+  },
+  {
+   "prompt": "Water boils at a temperature of",
+   "prompt_tokens": 6,
+   "agree": 32,
+   "of": 32
+  },
+  {
+   "prompt": "Once upon a time, in a small village by the sea,",
+   "prompt_tokens": 10,
+   "agree": 32,
+   "of": 32
+  }
+ ]
+}

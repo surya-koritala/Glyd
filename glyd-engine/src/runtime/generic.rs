@@ -1541,13 +1541,24 @@ mod tests {
             match COMPARED.iter().find(|(n, ..)| n == name) {
                 Some((_, want, _)) if outcome.starts_with(want) => {}
                 Some((_, want, why)) => wrong.push(format!("{name}: {outcome}\n    the table says {want} ({why})")),
-                None => wrong.push(format!("{name}: {outcome}\n    not in the table: add it, with why")),
+                // (a fixture added since, a recorded header or a small model's manifest: each has a row, its outcome's first words and why)
+                None => wrong.push(format!(
+                    "{name}: {outcome}\n    a fixture with no row in `COMPARED` (src/runtime/generic.rs): every config the tests hold has one, so add \
+                     (\"{name}\", \"{}\", \"why\") to it, the outcome's first words and why the generic reading reads it so",
+                    outcome.chars().take(60).collect::<String>()
+                )),
             }
         }
         for (n, ..) in COMPARED.iter().filter(|(n, ..)| !seen.iter().any(|(s, _)| s == n)) {
             wrong.push(format!("{n}: in the table and no fixture"));
         }
-        assert!(wrong.is_empty(), "{} of {} fixtures:\n{}", wrong.len(), seen.len(), wrong.join("\n"));
+        assert!(
+            wrong.is_empty(),
+            "{} of {} fixtures are not as the table `COMPARED` says (a new fixture needs a row there):\n{}",
+            wrong.len(),
+            seen.len(),
+            wrong.join("\n")
+        );
         let count = |w: &str| seen.iter().filter(|(_, o)| o.starts_with(w)).count();
         println!(
             "{} fixtures: {} equal, {} differ, {} refused, {} with no files to read, {} with no builder",

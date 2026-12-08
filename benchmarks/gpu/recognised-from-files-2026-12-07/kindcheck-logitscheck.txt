@@ -1,0 +1,74 @@
+waited 420 s; programs on the GPU: 
+NVIDIA GeForce RTX 4080 SUPER, 565 MiB
+ok   mellum      L2 before B5           residual (add) and the RMS norm: prompt 3.61e-3, steps 3.41e-3 (bound 2e-2)
+ok   mellum      L2 B5                  MLP: Silu, gated: prompt 4.30e-3, steps 4.45e-3 (bound 1e-2)
+ok   mellum      L2 before B6           residual (add) and the RMS norm: prompt 3.84e-3, steps 4.35e-3 (bound 2e-2)
+ok   mellum      L3 before B6           residual (add) and the RMS norm: prompt 2.97e-3, steps 3.15e-3 (bound 2e-2)
+ok   mellum      L3 B6                  attention: 4 heads over 2 of 128, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 4.73e-3, steps 9.03e-3 (bound 2e-2)
+ok   mellum      L3 before B7           residual (add) and the RMS norm: prompt 3.07e-3, steps 2.49e-3 (bound 2e-2)
+ok   mellum      L3 B7                  MoE: Softmax router, top 2 of 8, Silu experts: prompt 4.05e-3, steps 3.74e-3 (bound 2e-2)
+ok   mellum      L3 the head's final norm the final norm: prompt 3.26e-3, steps 3.46e-3 (bound 2e-2)
+ok   mellum      the head               head: the LM head: prompt 3.77e-3, steps 2.15e-3 (bound 1e-2)
+$WORK/home/kc/dense-generic: a random plain dense model, 47 tensors, 143 MB
+ok   dense-generic the embedding into B0  embedding: scale 1, 1 streams, and the residual (add) and the RMS norm: prompt 2.73e-3, steps 2.74e-3 (bound 2e-2)
+ok   dense-generic L0 B0                  attention: 16 heads over 8 of 128, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 3.43e-3, steps 5.84e-3 (bound 2e-2)
+ok   dense-generic L0 before B1           residual (add) and the RMS norm: prompt 3.48e-3, steps 2.54e-3 (bound 2e-2)
+ok   dense-generic L0 B1                  MLP: Silu, gated: prompt 4.31e-3, steps 5.03e-3 (bound 1e-2)
+ok   dense-generic L0 before B2           residual (add) and the RMS norm: prompt 4.24e-3, steps 3.98e-3 (bound 2e-2)
+ok   dense-generic L1 before B2           residual (add) and the RMS norm: prompt 2.99e-3, steps 3.15e-3 (bound 2e-2)
+ok   dense-generic L1 B2                  attention: 16 heads over 8 of 128, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 3.34e-3, steps 6.87e-3 (bound 2e-2)
+ok   dense-generic L1 before B3           residual (add) and the RMS norm: prompt 3.19e-3, steps 2.53e-3 (bound 2e-2)
+ok   dense-generic L1 B3                  MLP: Silu, gated: prompt 3.71e-3, steps 4.56e-3 (bound 1e-2)
+ok   dense-generic L1 before B4           residual (add) and the RMS norm: prompt 4.64e-3, steps 3.91e-3 (bound 2e-2)
+ok   dense-generic L2 before B4           residual (add) and the RMS norm: prompt 2.96e-3, steps 3.10e-3 (bound 2e-2)
+ok   dense-generic L2 B4                  attention: 16 heads over 8 of 128, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 3.11e-3, steps 6.13e-3 (bound 2e-2)
+ok   dense-generic L2 before B5           residual (add) and the RMS norm: prompt 2.91e-3, steps 2.90e-3 (bound 2e-2)
+ok   dense-generic L2 B5                  MLP: Silu, gated: prompt 3.88e-3, steps 4.40e-3 (bound 1e-2)
+ok   dense-generic L2 before B6           residual (add) and the RMS norm: prompt 4.08e-3, steps 4.65e-3 (bound 2e-2)
+ok   dense-generic L3 before B6           residual (add) and the RMS norm: prompt 3.01e-3, steps 3.13e-3 (bound 2e-2)
+ok   dense-generic L3 B6                  attention: 16 heads over 8 of 128, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 3.78e-3, steps 6.11e-3 (bound 2e-2)
+ok   dense-generic L3 before B7           residual (add) and the RMS norm: prompt 3.20e-3, steps 2.65e-3 (bound 2e-2)
+ok   dense-generic L3 B7                  MLP: Silu, gated: prompt 4.02e-3, steps 4.12e-3 (bound 1e-2)
+ok   dense-generic L3 the head's final norm the final norm: prompt 3.07e-3, steps 3.95e-3 (bound 2e-2)
+ok   dense-generic the head               head: the LM head: prompt 2.74e-3, steps 2.19e-3 (bound 1e-2)
+$WORK/home/kc/mellum-generic: a random Mellum model, 113 tensors, 37 MB
+ok   mellum-generic the embedding into B0  embedding: scale 1, 1 streams, and the residual (add) and the RMS norm: prompt 2.76e-3, steps 3.32e-3 (bound 2e-2)
+ok   mellum-generic L0 B0                  attention: 4 heads over 2 of 128, window 8, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 2.79e-3, steps 5.77e-3 (bound 2e-2)
+ok   mellum-generic L0 before B1           residual (add) and the RMS norm: prompt 2.88e-3, steps 3.39e-3 (bound 2e-2)
+ok   mellum-generic L0 B1                  MoE: Softmax router, top 2 of 8, Silu experts: prompt 3.94e-3, steps 3.89e-3 (bound 2e-2); past the bound near a tie, not compared: position 20 (margin 1.1e-3, off by 5.4e-1)
+ok   mellum-generic L0 before B2           residual (add) and the RMS norm: prompt 3.98e-3, steps 3.92e-3 (bound 2e-2)
+ok   mellum-generic L1 before B2           residual (add) and the RMS norm: prompt 2.97e-3, steps 3.15e-3 (bound 2e-2)
+ok   mellum-generic L1 B2                  attention: 4 heads over 2 of 128, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 4.97e-3, steps 6.96e-3 (bound 2e-2)
+ok   mellum-generic L1 before B3           residual (add) and the RMS norm: prompt 2.93e-3, steps 2.66e-3 (bound 2e-2)
+ok   mellum-generic L1 B3                  MoE: Softmax router, top 2 of 8, Silu experts: prompt 3.30e-3, steps 3.64e-3 (bound 2e-2)
+ok   mellum-generic L1 before B4           residual (add) and the RMS norm: prompt 4.13e-3, steps 4.95e-3 (bound 2e-2)
+ok   mellum-generic L2 before B4           residual (add) and the RMS norm: prompt 2.97e-3, steps 3.13e-3 (bound 2e-2)
+ok   mellum-generic L2 B4                  attention: 4 heads over 2 of 128, window 8, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 5.00e-3, steps 4.16e-3 (bound 2e-2)
+ok   mellum-generic L2 before B5           residual (add) and the RMS norm: prompt 3.13e-3, steps 3.41e-3 (bound 2e-2)
+ok   mellum-generic L2 B5                  MLP: Silu, gated: prompt 3.90e-3, steps 3.68e-3 (bound 1e-2)
+ok   mellum-generic L2 before B6           residual (add) and the RMS norm: prompt 4.03e-3, steps 4.69e-3 (bound 2e-2)
+ok   mellum-generic L3 before B6           residual (add) and the RMS norm: prompt 2.92e-3, steps 3.21e-3 (bound 2e-2)
+ok   mellum-generic L3 B6                  attention: 4 heads over 2 of 128, scale 0.0884, bf16 probabilities, bf16 cos and sin: prompt 7.38e-3, steps 9.29e-3 (bound 2e-2)
+ok   mellum-generic L3 before B7           residual (add) and the RMS norm: prompt 2.85e-3, steps 2.39e-3 (bound 2e-2)
+ok   mellum-generic L3 B7                  MoE: Softmax router, top 2 of 8, Silu experts: prompt 4.02e-3, steps 4.88e-3 (bound 2e-2)
+ok   mellum-generic L3 the head's final norm the final norm: prompt 3.91e-3, steps 3.84e-3 (bound 2e-2)
+ok   mellum-generic the head               head: the LM head: prompt 2.01e-3, steps 2.19e-3 (bound 1e-2)
+
+the worst of each kind (the largest difference over the reference's largest magnitude):
+  Attention    9.29e-3 (bound 2e-2) over 16 comparisons: dense, mellum, dense-generic, mellum-generic
+  Mlp          5.03e-3 (bound 1e-2) over 14 comparisons: dense, mellum, dense-generic, mellum-generic
+  Moe          4.88e-3 (bound 2e-2) over 6 comparisons (1 rows past the bound near a tie, not compared): mellum, mellum-generic
+  Residual     5.68e-3 (bound 2e-2) over 48 comparisons: dense, mellum, dense-generic, mellum-generic
+kindcheck: PASS
+KINDCHECK-RC=0
+$WORK/home/lc/mellum: a random Mellum model, 113 tensors, 37 MB
+PASS mellum               penguin   14 rows: bits-equal 0, KL mean 7.86e-6 max 9.90e-6, best token 10/10 with a lead, largest logit difference 0.0375  [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; a reference] (0.1 s to load, 0.2 s)
+       the experts on the GPU at the lossless level: 3 blocks, 0 of 9437184 words not the checkpoint's
+$WORK/home/lc/dense-generic: a random plain dense model, 47 tensors, 143 MB
+PASS dense-generic        penguin   14 rows: bits-equal 0, KL mean 6.36e-6 max 1.07e-5, best token 10/10 with a lead, largest logit difference 0.0313  [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; a reference] (0.1 s to load, 0.1 s)
+$WORK/home/lc/mellum-generic: a random Mellum model, 113 tensors, 37 MB
+PASS mellum-generic       penguin   14 rows: bits-equal 0, KL mean 7.86e-6 max 9.90e-6, best token 10/10 with a lead, largest logit difference 0.0375  [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; a reference] (0.1 s to load, 0.2 s)
+       the experts on the GPU at the lossless level: 3 blocks, 0 of 9437184 words not the checkpoint's
+3 comparisons in 2.4 s against glyd-engine/tests/logits: 3 held to a reference, 0 pinned, 0 not held
+every comparison made is kept: a reference's bound, or a pin's bits unchanged (a pin does not show the logits are right)
+LOGITS-RC=0

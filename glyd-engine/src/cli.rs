@@ -246,7 +246,7 @@ fn gpu_pick() -> Done<Gpu> {
 /// `gpu_pick`'s GPU and every GPU of the Ampere generation or newer the driver shows, that one among them (a lossy level's layers cut into stages over them:
 /// `plan_level`); their contexts are made again by the stages that use them.
 fn gpus_pick() -> Done<(Gpu, Vec<Gpu>)> {
-    let gpus = Dev::probe_all().map_err(|e| {
+    let gpus = Dev::probe_asked().map_err(|e| {
         if e.kind == crate::ffi::Kind::NoDriver {
             Refusal::unsupported(
                 "no NVIDIA driver was found on this computer",
@@ -1069,6 +1069,9 @@ pub(crate) fn knobs_of(a: &Args) -> Done<crate::sched::Knobs> {
         long_prefill: num("long-prefill-token-threshold", 0, "tokens")?.filter(|&n| n > 0).map(|n| n as usize),
         prefill_interval: num("prefill-schedule-interval", 1, "rounds")?.filter(|&n| n > 1),
         batch_wait: ms.map(std::time::Duration::from_millis),
+        // (vLLM's two that go with the threshold: its adaptive floor, a fair share of the step's prompt tokens, and its bound of the long prompts in a step)
+        fair_share: a.has("long-prefill-token-threshold-adaptive"),
+        max_long: num("max-long-partial-prefills", 1, "prompts")?.map(|n| n as usize),
     })
 }
 
@@ -1118,6 +1121,42 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
             ))
         }
     };
+    // (#578 to #580: a first-token target, the floor of the free pages, the wait cap, a preemption on arrival, the order within a priority and its aging, the keys' rules)
+    let decimal = |name: &str, what: &str, ok: &dyn Fn(f64) -> bool| -> Done<Option<f64>> {
+        let Some(t) = a.flag(name) else { return Ok(None) };
+        t.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|&x| x.is_finite() && ok(x))
+            .map(Some)
+            .ok_or_else(|| Refusal::new(format!("--{name} {t}: not {what}"), format!("Give {what}, or leave the flag out")))
+    };
+    b.first_token_target = decimal("first-token-target", "a number of seconds above 0", &|x| x > 0.0)?.map(std::time::Duration::from_secs_f64);
+    b.kv_free_floor = decimal("kv-free-floor", "a share of the cache from 0 to 1", &|x| (0.0..=1.0).contains(&x))?.filter(|&x| x > 0.0);
+    b.wait_cap = secs("wait-cap")?;
+    if let Some(t) = a.flag("priority-scheduling-preemption-threshold") {
+        let n = t.trim().parse::<i64>().ok().filter(|&n| n >= 0);
+        b.preempt_over =
+            Some(n.ok_or_else(|| {
+                Refusal::new(format!("--priority-scheduling-preemption-threshold {t}: not a number"), "Give 0 or more (SGLang's default is 10)")
+            })?);
+    }
+    if let Some(t) = a.flag("admission-order") {
+        b.order = crate::ops::Order::of(t.trim()).ok_or_else(|| {
+            Refusal::new(
+                format!("--admission-order {t}: not an order"),
+                "Give fcfs (the default), lpm (the most found in the KV cache first) or shortest-prefill-first",
+            )
+        })?;
+    }
+    if let Some(t) = secs("admission-aging")? {
+        b.aging = t;
+    }
+    if let Some(t) = a.flag("key-policy") {
+        b.keys = Some(crate::ops::KeyPolicy::parse(t).map_err(|e| {
+            Refusal::new(format!("--key-policy: {e}"), "Give {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10]}, \"*\": {\"weight\": 1}}")
+        })?);
+    }
     Ok(b)
 }
 
@@ -1451,6 +1490,11 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     if let Some(i) = info {
         let _ = crate::runtime::context::Context::current().info.set(i);
     }
+    // (the rate this model's prompts ran at on this GPU, as its plan's kept runs measured it: what a first-token target is read at until the server's own passes
+    // have run, `Context::prefill_rate`)
+    if let Some(r) = crate::plan::recorded_prefill() {
+        let _ = crate::runtime::context::Context::current().recorded_prefill.set(r);
+    }
     let shared = Arc::new(server::Shared {
         vocab,
         tok,
@@ -1500,6 +1544,16 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         Err(err) => return fail(ui, &cannot(err)),
     }
     0
+}
+
+/// What a program that embeds the engine loads (src/library.rs, whose arguments are `serve`'s: its plan is a server's, of the sequences `--users` says):
+/// MODEL loaded as `serve` loads it, its level and its degrade steps as `serve` takes them (a step that needs a word is refused: no one is asked), said
+/// to `ui`. The engine, its tokenizer, its chat template, its sampling defaults and its vocabulary's size.
+pub(crate) fn load_for_library(a: &Args, ui: &RefCell<Ui>) -> Done<(Box<dyn Gen>, Tok, Option<Chat>, Params, usize)> {
+    let (a, layout) = served(a, ui)?;
+    let Some(layout) = layout else { return Err(unrun(a.pos.get(1).map_or("", String::as_str))) };
+    let (e, tok, chat, defaults, vocab, ..) = load_lossy(&a, layout, "", ui)?;
+    Ok((e, tok, chat, defaults, vocab))
 }
 
 /// A prompt that is not there.
@@ -2061,6 +2115,8 @@ fn load_lossy(
         ui.borrow_mut().line(&l);
     }
     ui.borrow_mut().status(&loading_status(&name, packed.is_some()));
+    // (a load a program watches counts its allocations against the plan's: src/load_watch.rs)
+    crate::load_watch::expect_gpu(on_gpu + plan.kv);
     let opened = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui);
     crate::load_mode::finish(&dir);
     let (mut e, bytes, vocab) = opened?;
@@ -2409,7 +2465,7 @@ fn twelve_bit_pages(e: &mut crate::dynamic::Dyn, plan: &LoadPlan, dir: &Path, m:
 
 /// The GPUs the dynamic route uses (Ampere or newer, as the driver lists them) and the first, which the machine's checks are of.
 fn dynamic_gpus() -> Done<(Vec<Gpu>, Gpu)> {
-    let gpus: Vec<Gpu> = Dev::probe_all()
+    let gpus: Vec<Gpu> = Dev::probe_asked()
         .map_err(|e| Refusal::unsupported(format!("the GPU cannot be used: {}", e.msg), "Check that nvidia-smi shows it"))?
         .into_iter()
         .filter(|g| g.cc.0 >= 8)
@@ -2782,6 +2838,7 @@ fn load_dynamic(
         ui.borrow_mut().line(&l);
     }
     ui.borrow_mut().status(&format!("Reading {name} and loading it onto the GPU{}...", if devices.len() == 1 { "" } else { "s" }));
+    crate::load_watch::expect_gpu(total + plan.kv);
     let opened = open_dynamic(a, &plan, &dir, &c);
     crate::load_mode::finish(&dir);
     let mut e = opened?.map_err(|e| {
@@ -3475,9 +3532,52 @@ mod tests {
             (["--max-queued-requests", "0"], "not a number of requests waiting"),
             (["--waiting-timeout", "soon"], "not a number of seconds"),
             (["--scheduling-policy", "lpm"], "not a policy"),
+            (["--first-token-target", "0"], "not a number of seconds above 0"),
+            (["--kv-free-floor", "1.5"], "not a share of the cache"),
+            (["--admission-order", "random"], "not an order"),
+            (["--priority-scheduling-preemption-threshold", "-1"], "not a number"),
+            (["--key-policy", "{\"abc\": {}}"], "16 to 64 hex digits"),
+            (["--key-policy", "{\"*\": {\"weight\": 0}}"], "weight must be"),
+            (["--key-policy", "{\"*\": {\"priority\": [3, 1]}}"], "the first no more than the second"),
         ] {
             assert!(admission_of(&args(&words)).err().unwrap().what.contains(said), "{words:?}");
         }
+        // #578 to #580: a first-token target, the floor of the free pages, the wait cap, a preemption on arrival, the order and its aging, the keys' rules
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let policy = format!(r#"{{"sha256:{key}": {{"weight": 3, "priority": [-5, 5]}}, "*": {{"priority": [0, 10]}}}}"#);
+        let b = admission_of(&args(&[
+            "--first-token-target",
+            "0.5",
+            "--kv-free-floor",
+            "0.05",
+            "--wait-cap",
+            "20",
+            "--priority-scheduling-preemption-threshold",
+            "10",
+            "--admission-order",
+            "shortest-prefill-first",
+            "--admission-aging",
+            "3",
+            "--key-policy",
+            &policy,
+        ]))
+        .ok()
+        .unwrap();
+        assert_eq!(
+            (b.first_token_target, b.kv_free_floor, b.wait_cap, b.preempt_over, b.order, b.aging),
+            (
+                Some(std::time::Duration::from_millis(500)),
+                Some(0.05),
+                Some(std::time::Duration::from_secs(20)),
+                Some(10),
+                crate::ops::Order::ShortestPrefill,
+                std::time::Duration::from_secs(3)
+            )
+        );
+        let keys = b.keys.unwrap();
+        let id = u64::from_str_radix(&key[..16], 16).unwrap();
+        assert_eq!((keys.rule(id).weight, keys.rule(id).priorities, keys.rule(id).label.as_str()), (3, Some((-5, 5)), "sha256:0123456789abcdef"));
+        assert_eq!((keys.rule(7).weight, keys.rule(7).priorities, keys.rule(0).label.as_str()), (1, Some((0, 10)), "other"));
         // the Responses API's store: its defaults unless said; 0 responses keeps none, `never` no idle time
         assert_eq!(responses_of(&args(&[])).ok(), Some(crate::server::stored::Bounds::default()));
         let r = responses_of(&args(&["--responses-store", "0", "--responses-store-bytes", "4096", "--responses-store-ttl", "never"])).ok().unwrap();
@@ -3497,6 +3597,9 @@ mod tests {
             "4",
             "--batch-wait-timeout-ms",
             "20",
+            "--long-prefill-token-threshold-adaptive",
+            "--max-long-partial-prefills",
+            "1",
         ]))
         .ok()
         .unwrap();
@@ -3505,6 +3608,8 @@ mod tests {
             long_prefill: Some(512),
             prefill_interval: Some(4),
             batch_wait: Some(std::time::Duration::from_millis(20)),
+            fair_share: true,
+            max_long: Some(1),
         };
         assert_eq!(k, want);
         assert!(knobs_of(&args(&["--max-num-active-seqs", "0"])).err().unwrap().what.contains("not a number of sequences"));

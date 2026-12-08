@@ -51,6 +51,12 @@ pub fn load_of(dir: &Path, m: &ModelConfig, o: &Opts) -> Result<Dyn> {
 /// layers' matrices in the computer's memory where the caching says so (src/dense_ram.rs: each copied to the GPU before it runs, at any level). A model
 /// with no experts refuses every other caching but one of its last layers' matrices alone (`HbCaching::dense_only`: a dense model larger than its GPU).
 pub fn load_cached(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
+    load_part(dir, m, o, caching, None)
+}
+
+/// `load_cached` of a stage of the model's layers (`part`: the first stage holds the embedding, the last the head; none: the whole model): a model cut into
+/// stages over GPUs (src/dynamic/split.rs), each stage's experts and its last layers' matrices where the caching says.
+pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::hbg_store::HbCaching>, part: Option<super::Stage>) -> Result<Dyn> {
     let (kinds, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
     let (eos, max_pos) = ends(dir, m);
     // (a model a lowering holds to the positions within which its indexers keep every key, `lower::whole_within`: a longer context is refused here,
@@ -59,10 +65,10 @@ pub fn load_cached(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate
         return crate::ffi::err(format!("{label}: {}", super::lower::past_whole(o.ctx, most, super::lower::whole_why(&kinds))));
     }
     let d = super::lower::dense(&kinds, eos, max_pos).map_err(|e| e.context(&label))?;
-    let st = super::Stage::whole(d.layers.len());
+    let st = part.unwrap_or_else(|| super::Stage::whole(d.layers.len()));
     if super::experts::of_layers(&kinds, (0, d.layers.len()), 2).next().is_none() {
         return match caching {
-            None => Dyn::new(dir, m, d, None, o),
+            None => Dyn::new_stage(dir, m, d, None, st, o),
             // (a dense model larger than its GPU: its last layers' matrices in the computer's memory, the rest on the GPU)
             Some(c) if c.dense_only() => {
                 let placing = super::Placing { across: false, ram: crate::dense_ram::Placer::last(st.layers.0, st.layers.1, c.dense), hi: None };

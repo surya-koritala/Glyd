@@ -156,6 +156,20 @@ impl Dev {
         Ok(all)
     }
 
+    /// `probe_all`'s GPUs, or the one a program's load names (src/load_watch.rs `device`) alone, the others' contexts let go.
+    pub fn probe_asked() -> Result<Vec<Gpu>> {
+        let all = Dev::probe_all()?;
+        let Some(d) = crate::load_watch::device() else { return Ok(all) };
+        if !all.iter().any(|g| g.ordinal == d) {
+            let shown: Vec<String> = all.iter().map(|g| g.ordinal.to_string()).collect();
+            return err(format!("no GPU {d}: the driver shows GPU {}", shown.join(", ")));
+        }
+        for g in all.iter().filter(|g| g.ordinal != d) {
+            Dev::release(g.ordinal);
+        }
+        Ok(all.into_iter().filter(|g| g.ordinal == d).collect())
+    }
+
     /// The context `probe` made on GPU `ordinal` let go (the memory it held is the GPU's again).
     pub fn release(ordinal: i32) {
         // (a context `probe` retained, released once)
@@ -781,6 +795,8 @@ pub struct Held {
 impl Buf {
     /// `bytes` bytes of device memory in the context current on this thread.
     pub fn new(bytes: usize) -> Result<Buf> {
+        // (a load a program watches is told, and stops here where it says so: src/load_watch.rs)
+        crate::load_watch::gpu_alloc(bytes as u64)?;
         let ctx = current_ctx()?;
         // (at least one byte is taken)
         let p = D::alloc(bytes)?;

@@ -345,6 +345,60 @@ pub const FLAGS: &[Flag] = &[
     )
     .model("fcfs"),
     Flag::new(
+        "first-token-target",
+        "X",
+        "a time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with --max-queued-tokens the lower; past it 503",
+    )
+    .model("none"),
+    Flag::new(
+        "kv-free-floor",
+        "X",
+        "a share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry-After",
+    )
+    .model("none"),
+    Flag::new(
+        "wait-cap",
+        "SECS",
+        "a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s)",
+    )
+    .model("none"),
+    Flag::new(
+        "priority-scheduling-preemption-threshold",
+        "N",
+        "with --scheduling-policy priority, a request that finds no place has the least preferred running one sent back for it (to go on later, its stream whole) where its priority is lower by more than N (SGLang's flag)",
+    )
+    .model("none (only for room)"),
+    Flag::new(
+        "admission-order",
+        "ORDER",
+        "the order within a priority, over the first 64 waiting requests: fcfs, as they come; lpm, the most prompt tokens found in the KV cache first; shortest-prefill-first, the fewest prompt tokens not found there first (SGLang's policies)",
+    )
+    .model("fcfs"),
+    Flag::new(
+        "admission-aging",
+        "SECS",
+        "with an --admission-order other than fcfs, a request that has waited this long goes before the ones the order put ahead of it",
+    )
+    .model("10"),
+    Flag::new(
+        "key-policy",
+        "JSON",
+        "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin",
+    )
+    .model("none"),
+    Flag::new(
+        "long-prefill-token-threshold-adaptive",
+        "",
+        "with --long-prefill-token-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag)",
+    )
+    .model("off"),
+    Flag::new(
+        "max-long-partial-prefills",
+        "N",
+        "the most prompts longer than --long-prefill-token-threshold read in one step: a shorter one goes beside them, the next long one waits (vLLM's flag)",
+    )
+    .model("none"),
+    Flag::new(
         "responses-store",
         "N",
         "the most finished responses the Responses API keeps in memory for previous_response_id and GET /v1/responses/ID, the one used longest ago going first; 0: none",
@@ -489,6 +543,15 @@ pub const CMDS: &[Cmd] = &[
             "prefill-schedule-interval",
             "batch-wait-timeout-ms",
             "scheduling-policy",
+            "first-token-target",
+            "kv-free-floor",
+            "wait-cap",
+            "priority-scheduling-preemption-threshold",
+            "admission-order",
+            "admission-aging",
+            "key-policy",
+            "long-prefill-token-threshold-adaptive",
+            "max-long-partial-prefills",
             "responses-store",
             "responses-store-bytes",
             "responses-store-ttl",
@@ -616,6 +679,15 @@ pub const CMDS: &[Cmd] = &[
             "prefill-schedule-interval",
             "batch-wait-timeout-ms",
             "scheduling-policy",
+            "first-token-target",
+            "kv-free-floor",
+            "wait-cap",
+            "priority-scheduling-preemption-threshold",
+            "admission-order",
+            "admission-aging",
+            "key-policy",
+            "long-prefill-token-threshold-adaptive",
+            "max-long-partial-prefills",
             "responses-store",
             "responses-store-bytes",
             "responses-store-ttl",
