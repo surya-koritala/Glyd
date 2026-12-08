@@ -1,19 +1,26 @@
-name: A clean job on the PC
+name: A clean job on the PC, a warm one on AWS
 description: >-
-  On the self-hosted runner (the owner's PC, label glyd-pc), this job's own home, tool cache, cache and temp folder, which the runner removes
-  when the job ends: GitHub's machines start every job clean, and a job here must not see another's Pythons, packages or files in the PC's home.
+  On the owner's PC (a self-hosted runner whose name does not start with aws-), this job's own home, tool cache, cache and temp folder, which the runner
+  removes when the job ends: GitHub's machines start every job clean, and a job here must not see another's Pythons, packages or files in the PC's home.
+  On the project's AWS Linux runners (one job a machine) the image's own home, toolchains and cargo registry, and the image's build of keep-target.
 inputs:
   keep-target:
     description: >-
-      A name (codec, lint, engine, ...): the job's target/ is this runner's build directory of that name, kept from job to job (a runner runs one job at a time), so a
+      A name (codec, lint, engine, ...): on the PC the job's target/ is this runner's build directory of that name, kept from job to job (a runner runs one job at a time), so a
       build here starts from the last one instead of from GitHub's cache. One name for each kind of build, as their flags differ. Main's runs and the pull requests'
       keep separate directories (a pull request's build never reaches a run on main); a Dependabot pull request keeps none; a fork's pull request never runs on the PC.
+      On an AWS Linux runner started from the project's CI image, target/ is the image's build of that name: main at the image's commit, built with the job's
+      commands (.github/scripts/aws/image-linux.sh), and the checkout's unchanged files are given the times they were built with (.github/scripts/aws/warm-target.sh).
       Empty: target/ is the checkout's own.
     default: ''
+outputs:
+  warm:
+    description: "`true` where target/ is the AWS image's build (the job need not restore a build from GitHub's cache)"
+    value: ${{ steps.warm.outputs.warm }}
 runs:
   using: composite
   steps:
-    - if: runner.environment == 'self-hosted'
+    - if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'aws-')
       shell: bash
       run: |
         # (from nothing each time: a job cut short (cancelled) leaves its half-installed toolchains here, and a later job on this runner would
@@ -29,8 +36,9 @@ runs:
           echo "CARGO_BUILD_JOBS=8"
           echo "RUST_TEST_THREADS=8"
         } >> "$GITHUB_ENV"
-    # (not on an AWS runner, which ends after its job and builds from the restored cache: a link there made cargo fail, "target: Not a directory")
-    - if: runner.environment == 'self-hosted' && inputs.keep-target != '' && !startsWith(runner.name, 'aws-')
+    # (not on an AWS runner, which ends after its job: there target/ is the image's build (below) or the checkout's own, never a link to a kept
+    # directory, which made cargo fail when a restored cache held it, "target: Not a directory")
+    - if: runner.environment == 'self-hosted' && !startsWith(runner.name, 'aws-') && inputs.keep-target != ''
       shell: bash
       env:
         NAME: ${{ inputs.keep-target }}
@@ -50,3 +58,9 @@ runs:
         if [ "$(du -s --block-size=1G "$keep" | cut -f1)" -gt 15 ]; then rm -rf "$keep"; mkdir -p "$keep"; fi
         rm -rf target && ln -s "$keep" target
         echo "target/ is $keep ($(du -sh "$keep" | cut -f1))"
+    - id: warm
+      if: runner.os == 'Linux' && startsWith(runner.name, 'aws-') && inputs.keep-target != ''
+      shell: bash
+      env:
+        NAME: ${{ inputs.keep-target }}
+      run: bash .github/scripts/aws/warm-target.sh "$NAME"
