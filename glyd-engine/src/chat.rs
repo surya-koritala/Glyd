@@ -1098,7 +1098,50 @@ impl Chat {
         let value_end = p3.trim();
         let Some(tail) = p5.trim_start().strip_prefix(value_end) else { return no("ends a call's last value in another way than the others") };
         let head = marks(p0);
+        // (how a parameter's value is typed: by the tool's schema where the text's and the count's keys end alike, else by the flag that differs between them)
+        let typing = || -> std::result::Result<Typing, String> {
+            if p2 == p4 {
+                Ok(Typing::Schema { key_end: p2.trim().to_string(), trim: p2.ends_with('\n') && p3.starts_with('\n') })
+            } else {
+                match flag_of(p2, p4) {
+                    Some((attr, end, text, json)) => Ok(Typing::Flag { attr, end, json, text }),
+                    None => Err(no("writes a parameter's type in a way the server does not read").unwrap_err()),
+                }
+            }
+        };
+        // (functions of parameters with no block around them: one mark before the name and one after the last value, and each of two calls opens at that
+        // mark: Kimi-K3's one mark before the name is its block's and its call's, which a second call does not write again)
+        let bare = match head.as_slice() {
+            [func] if !p1.trim().is_empty() && p0.trim() == *func && marks(tail).len() == 1 => {
+                self.probe(&[PROBE_TEXT.1, "glyd_probe_again"], None, "", true).is_ok_and(|two| difference(&two, &without).matches(*func).count() == 2)
+            }
+            _ => false,
+        };
         match head.as_slice() {
+            // (functions of parameters with no block around them: the call opens at the function's own mark, its name then the name's end (MiniCPM5's
+            // `<function name="NAME">`), each function a block of its own)
+            [func] if bare => {
+                let typing = typing()?;
+                let func_end = marks(tail)[0];
+                if matches!(&typing, Typing::Schema { key_end, .. } if key_end.is_empty()) {
+                    return no("writes a call's end in a way the server does not read");
+                }
+                let wrap = self.derive_wrap(&typing, value_end, &without);
+                let call = Shape::Tagged(Tagged {
+                    open: func.to_string(),
+                    close: func_end.to_string(),
+                    func: func.to_string(),
+                    name_end: p1.trim().to_string(),
+                    func_end: func_end.to_string(),
+                    param,
+                    param_end: value_end.to_string(),
+                    typing,
+                    one_per_block: true,
+                    bare: true,
+                    wrap,
+                });
+                Ok(row("derived", call, ""))
+            }
             // (keys and values: the name follows the block's opening)
             [open] => {
                 let sep = &p0[open.len()..];
@@ -1122,12 +1165,7 @@ impl Chat {
                 let p0 = p0.trim();
                 let open = p0[..p0.len() - func.len()].trim_end();
                 let sep = &p0[open.len()..p0.len() - func.len()];
-                let typing = if p2 == p4 {
-                    Typing::Schema { key_end: p2.trim().to_string(), trim: p2.ends_with('\n') && p3.starts_with('\n') }
-                } else {
-                    let Some((attr, end, text, json)) = flag_of(p2, p4) else { return no("writes a parameter's type in a way the server does not read") };
-                    Typing::Flag { attr, end, json, text }
-                };
+                let typing = typing()?;
                 let ends = marks(tail);
                 let (Some(func_end), Some(close)) = (ends.first(), ends.last()) else { return no("writes no mark that ends a call") };
                 if ends.len() != 2 || matches!(&typing, Typing::Schema { key_end, .. } if key_end.is_empty()) {
@@ -1138,6 +1176,7 @@ impl Chat {
                     .probe(&[PROBE_TEXT.1, "glyd_probe_again"], None, "", true)
                     .map_err(|e| format!("this model's chat template does not render two tool calls: {e}"))?;
                 let one_per_block = difference(&two, &without).matches(open).count() > 1;
+                let wrap = self.derive_wrap(&typing, value_end, &without);
                 let call = Shape::Tagged(Tagged {
                     open: open.to_string(),
                     close: close.to_string(),
@@ -1148,11 +1187,30 @@ impl Chat {
                     param_end: value_end.to_string(),
                     typing,
                     one_per_block,
+                    bare: false,
+                    wrap,
                 });
                 Ok(row("derived", call, sep))
             }
             [] => no("writes a call with no mark before it"),
         }
+    }
+
+    /// The marks a text value is written between where it holds a new line, a `<` and a `&` (MiniCPM5's `<![CDATA[` and `]]>`): what stands between the
+    /// key's end and such a probe value, and between the value and its parameter's end, in the render of a call with it (one new line at each end taken off
+    /// where the values are trimmed). None where the template writes such a value as it is, and for a value typed by a flag.
+    fn derive_wrap(&self, typing: &crate::tools::Typing, param_end: &str, without: &str) -> Option<(String, String)> {
+        let crate::tools::Typing::Schema { key_end, trim } = typing else { return None };
+        let (first, last) = ("glyd_probe_wrap", "glyd_probe_end");
+        let t = self.probe(&[&format!("{first}\\n<&{last}")], None, "", true).ok()?;
+        let d = difference(&t, without);
+        let a = d.find(first)?;
+        let b = a + d[a..].find(last)? + last.len();
+        let key = d[..a].rfind(PROBE_TEXT.0)? + PROBE_TEXT.0.len();
+        let before = d[key..a].strip_prefix(key_end.as_str())?;
+        let after = &d[b..b + d[b..].find(param_end)?];
+        let (before, after) = if *trim { (before.strip_prefix('\n').unwrap_or(before), after.strip_suffix('\n').unwrap_or(after)) } else { (before, after) };
+        (!before.is_empty() && !after.is_empty() && before.len() + after.len() <= 64).then(|| (before.to_string(), after.to_string()))
     }
 
     /// The marks of the thinking as the template writes them: the mark before the probe's thinking and the one after it in an assistant's turn; else, where the template

@@ -8089,9 +8089,11 @@ pub(crate) mod tests {
         let api = api_of(&v, true, 2048).unwrap();
         let (text, in_thinking, ..) = chat_text_of(&shared, &v, &api, &r).unwrap();
         assert!(text.ends_with("<|im_start|>assistant\n<think>\n") && in_thinking, "{text}");
-        // (the special tokens read as marks are the row's calls', not `/think`: it is a part of `</think>`, which the tokenizer reads as its own token)
+        // (no special token is read as a mark: the row derived from the template has its calls' marks as text (`<function name="` ...), and `/think` is a part of
+        // `</think>`, which the tokenizer reads as its own token)
         let names: Vec<String> = reader_marks(&shared).ids().iter().map(|(n, _)| n.clone()).collect();
-        assert_eq!(names, ["</tool_call>", "<tool_call>"]);
+        assert!(names.is_empty(), "{names:?}");
+        assert!(shared.chat.as_ref().unwrap().row().derived);
         let reply = [id("First,"), id(" brief."), id("\n"), id("</think>"), id("\n\n"), id("2+2=4.")];
         for skip in [true, false] {
             let mut c = Choice::new(crate::choice::Cfg {

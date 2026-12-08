@@ -938,6 +938,11 @@ fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &cra
                 }
                 let rule = format!("params{i}");
                 rules.push(format!("{rule}: {}", if pinned(t) { in_order(&held) } else { format!("({})*", params.join(" | ")) }));
+                // (a function with no block around it: its mark is the block's opening, which the prompt or the model has written)
+                if tg.bare {
+                    alts.push(vec![Text(format!("{}{}", name_of(t)?, tg.name_end)), text(sep), Rule(rule), text(&tg.func_end)]);
+                    continue;
+                }
                 let head = Text(format!("{}{}{}", tg.func, name_of(t)?, tg.name_end));
                 if tg.one_per_block {
                     alts.push(vec![text(sep), head, text(sep), Rule(rule), Text(format!("{}{sep}{}", tg.func_end, tg.close))]);
@@ -979,7 +984,9 @@ fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &cra
             }
         }
     }
-    if auto {
+    // (any white space where the template writes the block's separator; none where a function's name follows its mark at once)
+    let bare = matches!(&row.call, Shape::Tagged(t) if t.bare);
+    if auto && !bare {
         for a in &mut alts {
             match a.first() {
                 Some(Text(t)) if t == sep => a[0] = Ws,
@@ -1702,6 +1709,14 @@ mod tests {
             "get_weather\", \"arguments\": {\"city\": \"Paris\"}}<ctrl4>".into(),
             "{}}<ctrl4>".into(),
         ));
+        // (MiniCPM5's, derived from its template: a function with no block around it, a text with a new line and a `&` between its wrapping marks)
+        cases.push((
+            crate::chat::Chat::from_template(include_str!("../tests/fixtures/chat_minicpm5.jinja")).unwrap().derive_row().unwrap(),
+            "<param name=\"city\"><![CDATA[São Paulo\n& Rio]]></param><param name=\"days\">3</param><param name=\"opts\">{\"hourly\": true}</param></function>"
+                .into(),
+            "get_weather\"><param name=\"city\">Paris</param></function>".into(),
+            "</function>".into(),
+        ));
         // (a markup no family writes, as a row with no code of its own: its grammar too)
         cases.push((
             crate::tools::tests::made_up(),
@@ -2353,6 +2368,7 @@ mod tests {
         // (what closes a call from where its arguments begin: an object's brace and the block's close for JSON, the function's close and the block's else)
         let closing = |row: &Row| match &row.call {
             Shape::Json { close, .. } => format!("}}}}{}{close}", row.sep),
+            Shape::Tagged(t) if t.bare => t.func_end.clone(),
             Shape::Tagged(t) if t.one_per_block => format!("{}{}{}", t.func_end, row.sep, t.close),
             Shape::Tagged(t) => format!("{}{}", t.func_end, t.close),
             Shape::Pairs { close, .. } => close.clone(),
@@ -2369,6 +2385,7 @@ mod tests {
             Row::kimi_tags(),
             Row::gemma_calls(),
             crate::tools::tests::made_up(),
+            crate::chat::Chat::from_template(include_str!("../tests/fixtures/chat_minicpm5.jinja")).unwrap().derive_row().unwrap(),
         ];
         // (the bytes of `text` a grammar takes from its start, and whether it is whole there)
         let takes = |c: &Arc<Constraint>, text: &str| {
