@@ -9,11 +9,12 @@ API alike: one image, two images in a message, an image in a later turn, a photo
 describe the photograph rightly. Every prompt's token ids are the release's own chat template and processor's (7 of 7), and the image's pixel
 tensor is the release's processor's to the bit after bf16 rounding, on four images. On an L4 the release's tower passes the layer check stage by
 stage on three pictures, its three deepstack mergers among the stages, the nearest at 0.77 of its bound. The family's small random model passes
-every image check of the GPU job. VLLM_PLACEHOLDER What is not shown is listed at the end.**
+every image check of the GPU job. No outside engine was run on these prompts. What is not shown is listed at the end.**
 
 Machine: one NVIDIA L4 (23,034 MiB, sm_89 as the RTX 4080 SUPER), 8 vCPUs, 32 GiB of RAM, the engine built in CI's image as CI's GPU job builds
 it. Every run that used the card took the machine's GPU lock and found no other process on the card; each log says the card's memory and the
-machine's load at its start. Section (e) ran on the RTX 4080 SUPER machine under its lock. Nothing here is a timing.
+machine's load at its start. Section (a) ran on the CPU of the RTX 4080 SUPER machine, which has transformers 5.18.0 installed. Nothing here
+is a timing.
 
 ## What was built
 
@@ -107,7 +108,8 @@ and MiniCPM-V 4.7's checks and the text-alone model's refusals pass in the same 
 
 ## What is not shown
 
-- An outside engine's tokens on the same prompts: VLLM_NOT_SHOWN llama.cpp has no class for the family.
+- An outside engine's tokens on the same prompts. The L4 machine has no outside engine installed; vLLM 0.30.0, which has a class for the family,
+  is installed on the RTX 4080 SUPER machine, whose card CI's GPU jobs held throughout these runs. llama.cpp has no class for the family.
 - Levels below penguin with images: a level's save keeps the tower's tensors in bf16 (the dense loader's save test holds it on the small model);
   kestrel, linnet and wren were not run on the release.
 - The release's processor allows images of up to 16,777,216 pixels; the engine's default top stays 1,048,576 (`--image-pixels`), and section (a)
