@@ -12,7 +12,7 @@
 # Pools (the label a job asks for: runs-on ["self-hosted","<label>"]):
 #   aws-linux-x64    c7i.2xlarge  image.sh's CI image   runner-linux.sh  the seconds-long Linux jobs (the PC's light runners carry the label too)
 #   aws-ci-cpu       c7i.2xlarge  image.sh's CI image   runner-linux.sh  the PC's heavy jobs, label `ci-cpu` (below)
-#   aws-linux-arm64  c7g.2xlarge  Ubuntu 24.04 (arm64)  runner-linux.sh
+#   aws-linux-arm64  c7g.2xlarge  image.sh's CI image   runner-linux.sh  the aarch64 platform jobs
 #   aws-windows-x64  c7i.2xlarge  windows-image.ps1's   runner-windows.ps1
 # (runner-linux.sh works on Canonical's plain Ubuntu 24.04 too: it installs at boot what the image has.)
 # The aws-ci-cpu runners carry `ci-cpu` (and only it), the label the PC's CPU runners carry too: a job sent there (CI_POOL_RUNNER: the build and test

@@ -2,13 +2,13 @@
 # The image of the Linux CI runners (us-east-1). A machine started from Canonical's newest Ubuntu 24.04 runs image-linux.sh (what runner-linux.sh installs
 # at every boot installed once, and main built for each kind of job) and stops itself; the image is made from the stopped machine; a machine is started
 # from the image as a runner is (runner-linux.sh, given no job: it must reach "ready" and run the runner program, which refuses the configuration and
-# ends it); then the pool's variable (AWS_LINUX_X64_AMI) names the image, and the family's images but the newest two and the one in use are removed with
+# ends it); then the pool's variable (AWS_LINUX_X64_AMI, AWS_LINUX_ARM64_AMI) names the image, and the family's images but the newest two and the one in use are removed with
 # their snapshots. Run by .github/workflows/aws-image.yml nightly and by hand; by hand too (the AWS profile and gh login of the shell).
 #
-#   image.sh build x64           the whole of it (COMMIT: the commit of main to build, main's newest by default; SET_VARIABLE=0: the variable is left as it
+#   image.sh build x64|arm64     the whole of it (COMMIT: the commit of main to build, main's newest by default; SET_VARIABLE=0: the variable is left as it
 #                                is; FORCE=1: build even when the newest image is of main's newest commit and under a week old)
-#   image.sh trial AMI x64       start a machine from AMI as a runner, with no job: the seconds from its start to "ready"
-#   image.sh prune x64           remove the family's images but the newest two and the one the pool's variable names (snapshots too)
+#   image.sh trial AMI ARCH      start a machine from AMI as a runner, with no job: the seconds from its start to "ready"
+#   image.sh prune ARCH          remove the family's images but the newest two and the one the pool's variable names (snapshots too)
 #   image.sh list                the images of the families
 #
 # The machines: tagged Project=glyd-ci (the scaler's ledger counts them, at on-demand prices) and Role=image or image-trial, never Pool (the scaler leaves
@@ -31,7 +31,7 @@ say() { echo "aws-image: $(date -u +%H:%M:%S) $*" >&2; }
 die() { say "$*"; exit 1; }
 gha() { if [ -n "${GH_ADMIN_TOKEN:-}" ]; then GH_TOKEN=$GH_ADMIN_TOKEN gh "$@"; else gh "$@"; fi; }
 
-arch_ok() { case ${1:-} in x64) ;; *) die "arch is x64 (arm64 is not built yet)" ;; esac; }
+arch_ok() { case ${1:-} in x64 | arm64) ;; *) die "arch is x64 or arm64" ;; esac; }
 family() { echo "glyd-ci-linux-$1"; }
 variable() { case $1 in x64) echo AWS_LINUX_X64_AMI ;; arm64) echo AWS_LINUX_ARM64_AMI ;; esac; }
 mtype() { case $1 in x64) echo "${AWS_IMAGE_X64_TYPE:-c7i.2xlarge}" ;; arm64) echo "${AWS_IMAGE_ARM64_TYPE:-c7g.2xlarge}" ;; esac; }

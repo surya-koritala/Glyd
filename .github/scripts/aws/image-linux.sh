@@ -1,5 +1,5 @@
 #!/bin/bash
-# The image of the Linux CI runners (.github/scripts/aws/runners.sh's aws-linux-x64 pool), made by image.sh from Canonical's Ubuntu 24.04: what
+# The image of the Linux CI runners (.github/scripts/aws/runners.sh's x86_64 pools, and aws-linux-arm64), made by image.sh from Canonical's Ubuntu 24.04: what
 # runner-linux.sh would otherwise install at every boot (the packages, the user `runner`, rustup with the pinned toolchain and the minimum one and the
 # components and target the jobs add, the Actions runner, unconfigured), and a build of main at __COMMIT__ for each kind of job (/home/runner/warm/NAME,
 # NAME the keep-target a job gives .github/actions/pc-job), made at the job's checkout path with its commands and environment, so that cargo takes it as
@@ -95,7 +95,10 @@ engine||cargo test --profile ci -p glyd-engine --no-run && cargo run --profile c
 engine-release||cargo test --profile ci -p glyd-engine --no-default-features --no-run
 lint|export CARGO_PROFILE_RELEASE_LTO=false|cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p glyd-engine --no-default-features --all-targets -- -D warnings && cargo check -p glyd-engine --lib --no-default-features --target wasm32-unknown-unknown
 msrv|export RUSTUP_TOOLCHAIN=$msrv|cargo check --workspace --exclude 'starlings-*' --all-targets" ;;
-  *) say "no builds listed for $arch"; exit 1 ;;
+  # (ci.yml's platform and platform-release jobs on aarch64 Linux)
+  arm64) builds="platform-codec||cargo build --profile ci -p glyd --bin glyd && cargo build --profile ci -p glyd-store && cargo test --profile ci -p glyd -p glyd-store -p glyd-gpu --lib --bins --no-run
+platform-engine||cargo test --profile ci -p glyd-engine --no-run
+platform-engine-release||cargo test --profile ci -p glyd-engine --no-default-features --no-run" ;;
 esac
 
 built=""
