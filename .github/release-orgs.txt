@@ -1,0 +1,36 @@
+# The organisations whose new releases the daily check takes in (.github/workflows/new-releases.yml, scripts/new_releases.sh): the ones that
+# released the families README.md names. One a line, the families after a `#`.
+google              # Gemma
+Qwen                # Qwen
+meta-llama          # Llama
+mistralai           # Mistral
+nvidia              # Nemotron, Cosmos, Dory, Alpamayo
+moonshotai          # Kimi
+zai-org             # GLM
+deepseek-ai         # DeepSeek
+meta-models         # Muse
+domyn               # Domyn Edge
+ibm-granite         # Granite
+JetBrains           # Mellum
+microsoft           # Aion
+LiquidAI            # LFM
+XiaomiMiMo          # MiMo
+MiniMaxAI           # MiniMax
+baidu               # ERNIE, Unlimited OCR
+tencent             # Hunyuan
+inclusionAI         # Ling
+RecursiveSI         # Flint
+CohereLabs          # Cohere
+Aleph-Alpha         # Kolibri
+reflection          # Beam
+skt                 # A.X
+yandex              # AliceAI
+ricursiveAI         # Ricursive
+Nanbeige            # Nanbeige
+meituan-longcat     # LongCat
+thinkingmachines    # Inkling
+dots-studio         # dots
+openbmb             # MiniCPM
+Amazon-FMR          # Ergo
+internlm            # Intern
+stepfun-ai          # Step
