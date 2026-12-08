@@ -15,7 +15,7 @@
 #                          (docs/guide/src/corporate-networks.md)
 param([switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
-$GlydVersion = if ($env:GLYD_VERSION) { $env:GLYD_VERSION } else { '0.38.0' }
+$GlydVersion = if ($env:GLYD_VERSION) { $env:GLYD_VERSION } else { '0.38.1' }
 $Repo = 'https://github.com/surya-koritala/Glyd'
 
 function Say($m) { Write-Host "==> $m" }
@@ -50,7 +50,7 @@ function Uninstall-Glyd {
         Remove-Item -Force -LiteralPath $Home_
         $gone += $Home_
     }
-    if ($gone.Count) { Say ('Removed: ' + ($gone -join ', ')) } else { Say "Nothing of this installer's is in $Home_: nothing to remove." }
+    if ($gone.Count) { Say ('Removed: ' + ($gone -join ', ')) } else { Say "Nothing of this installer's is in ${Home_}: nothing to remove." }
     foreach ($p in $stuck) { Write-Warning "$p is in use (a glyd that is still running? glyd stop, then run this again) and was not removed." }
     $cache = if ($env:GLYD_CACHE) { $env:GLYD_CACHE } elseif ($env:XDG_CACHE_HOME) { Join-Path $env:XDG_CACHE_HOME 'glyd' } else { Join-Path $env:USERPROFILE '.cache\glyd' }
     $hub = if ($env:HF_HUB_CACHE) { $env:HF_HUB_CACHE } elseif ($env:HF_HOME) { Join-Path $env:HF_HOME 'hub' } else { Join-Path $env:USERPROFILE '.cache\huggingface\hub' }
