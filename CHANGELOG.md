@@ -6,6 +6,13 @@ Versioning follows [SemVer](https://semver.org); the on-disk format has its
 own version in every block header (v6, v7) and every release decodes
 every earlier format.
 
+## v0.38.1 — 2026-12-08
+
+- Every layer across GPUs no longer needs the GPUs to reach each other directly: GPUs with no peer access (many GeForce cards) gather each product's slices through pinned memory of the computer that every GPU maps, with the same kernels; the planner still cuts such a machine's model into stages unless a development build asks (`GLYD_TP=1`). The plain dense kind, the described layers, Hunyuan's layout and Inkling 2's slice their matrices across a group of GPUs too; the GPU job holds Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, the described layers, Hunyuan and Inkling 2 on one GPU (two places of the group, both gather paths), every logit the one-GPU run's to the bit. None of this has run on several GPUs yet.
+- `install.ps1` runs again on Windows: 0.38.0's did not parse (a variable followed by a colon in one message of `-Uninstall`), so it stopped before installing
+  anything, and 0.38.0 has no Windows zip. The release's Windows check now parses the script with PowerShell's own parser and runs `install.ps1 -Uninstall`
+  after the install.
+
 ## v0.38.0 — 2026-12-08
 
 - The engine can be embedded (#249): a Rust API (`glyd_engine::library`) and a C library over it (`glyd-engine-c`, `libglydengine`, its header

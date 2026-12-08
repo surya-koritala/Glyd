@@ -24,7 +24,8 @@ echo "$out"
 if [ "$target" = gpu ]; then
   ver=$(docker run --rm "$tag" --version)
   grep -q '^engine: linked' <<< "$ver" || fail "the gpu image's glyd has no engine linked"
-  [ "$rc" = 1 ] && grep -qE '^  GPU +none usable' <<< "$out" || fail "glyd doctor (exit $rc) did not say there is no GPU here"
+  # (since 0.38.0 a machine with no GPU runs models on the CPU backend: doctor says "none found" and exits 0; before, "none usable" and 1)
+  { [ "$rc" = 0 ] || [ "$rc" = 1 ]; } && grep -qE '^  GPU +none (usable|found)' <<< "$out" || fail "glyd doctor (exit $rc) did not say there is no GPU here"
   out=$(docker run --rm "$tag" serve Qwen/Qwen3.8-27B --host 0.0.0.0 2>&1 || true)
   head -n 2 <<< "$out"
   grep -q 'GLYD_API_KEY' <<< "$out" || fail "glyd serve on 0.0.0.0 with no key did not ask for one"

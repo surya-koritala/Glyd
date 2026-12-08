@@ -107,6 +107,7 @@ jobs:
       workflows: ${{ steps.diff.outputs.workflows }}
       slow: ${{ steps.diff.outputs.slow }}
       plans: ${{ steps.diff.outputs.plans }}
+      installers: ${{ steps.diff.outputs.installers }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,6 +142,7 @@ jobs:
                 echo "workflows=true"
                 echo "slow=true"
                 echo "plans=true"
+                echo "installers=true"
               } >> "$GITHUB_OUTPUT"
               exit 0 ;;
           esac
@@ -155,6 +157,8 @@ jobs:
             esac
           done < "$RUNNER_TEMP/changed"
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          # (the installers, read by their shells' own parsers: a script that does not parse fails before it runs anything)
+          if grep -Eq '^scripts/install\.(sh|ps1)$|^\.github/workflows/ci\.yml$' "$RUNNER_TEMP/changed"; then echo "installers=true" >> "$GITHUB_OUTPUT"; else echo "installers=false" >> "$GITHUB_OUTPUT"; fi
           # (a workflow file or an action: actionlint reads them all)
           if grep -Eq '^\.github/(workflows|actions)/' "$RUNNER_TEMP/changed"; then echo "workflows=true" >> "$GITHUB_OUTPUT"; else echo "workflows=false" >> "$GITHUB_OUTPUT"; fi
           # (the Versions agree job also runs the route tables' check, xtask's tests: gpu/route_tables.h against its record in benchmarks/gpu/autotune-2026-10-06)
@@ -205,7 +209,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.platforms == 'true'
     runs-on: ${{ matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     # (on a push to main a slow job: a newer push's run stops this one's; a pull request's, the nightly's and a run by hand's are groups of their own)
     concurrency:
       group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-${{ matrix.name }}
@@ -255,7 +259,7 @@ jobs:
           done
       - name: The engine's tests (the development build)
         if: matrix.part == 'engine'
-        timeout-minutes: 50
+        timeout-minutes: 75  # (on Windows the build and the tests passed 50 minutes on 2026-12-08: the 2,026 tests alone took 2,134 s)
         shell: bash
         run: cargo test --profile ci -p glyd-engine
       - name: The engine program runs
@@ -869,12 +873,37 @@ jobs:
           # (the syntax and the expressions; the shell and Python style checks of the scripts inside are off)
           "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes= -color
 
+  # The installers parse: install.ps1 by PowerShell's own parser (pwsh, on GitHub's Linux machine, which has it), install.sh by sh -n. A parse error stops a script
+  # before it runs anything, on every path: v0.38.0's install.ps1 did not parse, and its Windows zip was not released. Where a change touches either, and on main.
+  installers:
+    name: Installers parse
+    needs: changes
+    if: needs.changes.outputs.installers == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install.ps1 (PowerShell's parser)
+        shell: pwsh
+        run: |
+          $tokens = $null; $errs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install.ps1).Path, [ref]$tokens, [ref]$errs) | Out-Null
+          foreach ($e in $errs) { Write-Host "::error file=scripts/install.ps1,line=$($e.Extent.StartLineNumber)::$($e.Message)" }
+          if ($errs.Count) { exit 1 }
+          Write-Host "scripts/install.ps1: no parse errors"
+      - name: install.sh (sh -n)
+        run: |
+          sh -n scripts/install.sh
+          echo "scripts/install.sh: no parse errors"
+
   # The fast gate: passes when every job of the gate succeeded or was skipped (a pull request that changes only docs skips the heavy ones, so it reports in
   # seconds). On main the slow jobs but Windows, the recorded plans and Starlings wait for it, so the gate's jobs get the runners first.
   gate:
     name: Fast gate
     if: always()
-    needs: [changes, codec, lint, versions, rust, engine, workflows]
+    needs: [changes, codec, lint, versions, rust, engine, workflows, installers]
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (LIGHT_RUNNER: a kept small runner on the PC, so a seconds-long check waits for no machine; else the AWS pool; never for a fork)
     timeout-minutes: 5
     steps:
