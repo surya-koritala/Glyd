@@ -20,7 +20,7 @@ name: CI
 # The PC's jobs go, where CI_POOL_RUNNER names a label the PC's CPU runners and the AWS aws-ci-cpu runners share (ci-cpu), to whichever is free: the scaler starts an AWS
 # machine for one only when it has waited 2 minutes, so the PC (free) stays first; Minimum Rust version is one of them (a build: not for the small jobs' pool). The jobs that are not the PC's run on the project's own runners on AWS
 # where a pool's variable names them (LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER: a label list) and AWS_CI is `on` (.github/workflows/aws-runners.yml starts a machine for each queued job and sets AWS_CI to `capped` near its spending cap); on GitHub's
-# runners otherwise, and always for a fork's pull request. macOS runs on main, nightly and by hand, not on a pull request.
+# runners otherwise, and always for a fork's pull request. macOS runs on main, nightly and by hand, not on a pull request without full-ci.
 # A run on main or by hand is a group of its own: its gate always runs to the end; on a push, its slow jobs until a newer push's reach theirs (a release's
 # commit whose run was stopped so: gh workflow run ci.yml --ref <the release's tag or commit>). The nightly run and a run by hand always run to the end.
 # The check to require on main is `CI result` (the last job): it passes when every job above succeeded or was skipped, which is what a pull request that changes only docs gets.
