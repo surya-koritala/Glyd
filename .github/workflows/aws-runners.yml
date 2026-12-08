@@ -2,7 +2,8 @@ name: AWS runners
 
 # The project's own CI runners on AWS (.github/scripts/aws/runners.sh): a machine is started for each job queued for a pool (aws-linux-x64, aws-linux-arm64,
 # aws-windows-x64) and ends itself when idle; the spend of the whole AWS account is counted, and near the cap AWS_CI turns to `capped`, which sends new jobs to
-# GitHub's runners. Every 5 minutes, when a CI, Tree or DCO run is requested, and by hand; a pass a minute while runs are in progress, for up to 9 minutes.
+# GitHub's runners. Every 5 minutes, when a CI, Tree or DCO run is requested, and by hand; a pass a minute while runs are in progress, for up to 25 minutes;
+# while runs are still waiting or running at its end it starts itself again, since GitHub's schedule can be many minutes late.
 # Off until the repository variable AWS_SCALER is `on`. Configuration (repository variables): AWS_ROLE_ARN (assumed through GitHub's OIDC, from main only),
 # AWS_REGION, AWS_SUBNET_IDS, AWS_SG_ID, AWS_LINUX_X64_AMI, AWS_LINUX_ARM64_AMI, AWS_WINDOWS_AMI, AWS_CAP_MONTH (600, the account), AWS_CAP_CI_MONTH (350, CI's
 # share), AWS_CAP_DAY (25, CI's day), AWS_OVERFLOW_AFTER (seconds a PC job waits before an AWS machine is started for it: 120), AWS_SPOT_MAX (CI's spot machines at most: 3),
@@ -37,7 +38,7 @@ jobs:
     name: Scale the AWS runner pools
     if: vars.AWS_SCALER == 'on'
     runs-on: ${{ vars.SCALER_RUNNER && fromJSON(vars.SCALER_RUNNER) || 'ubuntu-latest' }}
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,4 +72,17 @@ jobs:
           AWS_SPOT_MAX: ${{ vars.AWS_SPOT_MAX }}
           AWS_MARKETS: ${{ vars.AWS_MARKETS }}
           DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
-        run: bash .github/scripts/aws/runners.sh loop 540
+        run: bash .github/scripts/aws/runners.sh loop 1500
+      # (the schedule alone left jobs waiting 25 minutes for a pass: a re-run starts no workflow_run, and the cron was late)
+      - name: Start the next pass while runs are still waiting or running
+        if: ${{ always() && !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          queued=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=queued&per_page=1" --jq .total_count)
+          running=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=in_progress&per_page=1" --jq .total_count)
+          echo "queued $queued, in progress $running (this run is one of them)"
+          if [ "$queued" -gt 0 ] || [ "$running" -gt 1 ]; then
+            sleep 20
+            gh workflow run aws-runners.yml --repo "$GITHUB_REPOSITORY" --ref main
+          fi
