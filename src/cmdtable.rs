@@ -789,7 +789,13 @@ pub const CMDS: &[Cmd] = &[
         detail: "A model name is the engine's; a file or directory of packed weights is glyd-gpu's.",
         flags: &[],
     },
-    Cmd { name: "pack", args: "MODEL OUT", summary: "a model's weights for Glyd's GPU layouts, packed on the CPU", detail: "glyd-gpu's command.", flags: &[] },
+    Cmd {
+        name: "pack",
+        args: "MODEL OUT",
+        summary: "a model's weights for Glyd's GPU layouts, packed on the CPU (glyd-gpu's)",
+        detail: "The glyd-gpu program's command, which the release's install does not include: cargo install --git https://github.com/surya-koritala/Glyd glyd-gpu. glyd itself packs a model for this computer's GPU (glyd prepare MODEL, or its first glyd run).",
+        flags: &[],
+    },
     Cmd {
         name: "cluster",
         args: "",

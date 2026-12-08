@@ -62,8 +62,8 @@ mod tests {
         let v = crate::json::Json::parse(&std::fs::read_to_string(&out).unwrap()).unwrap();
         let _ = std::fs::remove_file(&out);
         let repos: Vec<&str> = v.arr().iter().filter_map(|m| m.get("repo").and_then(crate::json::Json::str)).collect();
-        assert!(repos.contains(&"google/gemma-4-12B-it"), "{repos:?}");
-        assert!(!repos.iter().any(|r| r.starts_with("Qwen/Qwen3.5-") || r.starts_with("Qwen/Qwen3-")), "{repos:?}");
+        assert!(repos.contains(&"ibm-granite/granite-4.2-3b"), "{repos:?}");
+        assert!(!repos.iter().any(|r| r.starts_with("Qwen/Qwen3.5-") || r.starts_with("Qwen/Qwen3-") || r.starts_with("google/gemma-4-")), "{repos:?}");
         assert!(v.arr().iter().all(|m| m.get("record").and_then(|r| r.get("config")).is_some()), "{said}");
     }
 }

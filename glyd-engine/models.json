@@ -1,9 +1,10 @@
 {
   "version": 1,
-  "updated": "2026-11-20",
+  "updated": "2026-12-08",
   "families": [
     {
       "name": "gemma4",
+      "legacy": true,
       "aliases": ["gemma-4", "gemma"],
       "models": [
         {
@@ -68,6 +69,24 @@
         {
           "size": "v4-flash", "repo": "deepseek-ai/DeepSeek-V4-Flash-0731", "default": true, "released": "2026-07-31",
           "license": "mit", "gated": false, "measured": "research/tp-8xa100-2026-10-22"
+        }
+      ]
+    },
+    {
+      "name": "granite4.2",
+      "aliases": ["granite-4.2", "granite"],
+      "models": [
+        {
+          "size": "3b", "repo": "ibm-granite/granite-4.2-3b", "default": true, "released": "2026-08-07",
+          "license": "apache-2.0", "gated": false, "measured": "benchmarks/gpu/rtx4080s-granite-4.2-3b-2026-12-04"
+        },
+        {
+          "size": "8b", "repo": "ibm-granite/granite-4.2-8b", "released": "2026-08-07",
+          "license": "apache-2.0", "gated": false, "measured": null
+        },
+        {
+          "size": "30b", "repo": "ibm-granite/granite-4.2-30b", "released": "2026-08-07",
+          "license": "apache-2.0", "gated": false, "measured": null
         }
       ]
     },

@@ -42,3 +42,33 @@ fn compress_and_decompress_are_the_codecs_words() {
     assert!(engine < codec && help.contains("docs/codec/README.md"), "{help}");
     let _ = fs::remove_dir_all(&d);
 }
+
+/// `glyd help compress` and `glyd help decompress` print the codec's options, as the usage's last line names those words (before, "is not a command of glyd", exit 1).
+#[test]
+fn help_compress_and_decompress_print_the_codecs_options() {
+    let d = std::env::temp_dir();
+    for word in ["compress", "decompress"] {
+        let o = glyd(&d, &["help", word]);
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success(), "{word}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(out.starts_with(&format!("Usage: glyd {word} FILE [-o OUT]")), "{out}");
+        assert!(out.contains("-9, --max") && out.contains("-o, --output <FILE>") && out.contains("glyd decompress input.tar.glyd -o input.tar"), "{out}");
+    }
+}
+
+/// The program's own output (the help, the manual page) on a file that refuses writes (Linux's /dev/full: a full disk) is one line that says so and status 1, not a
+/// panic (status 101).
+#[cfg(target_os = "linux")]
+#[test]
+fn output_that_cannot_be_written_is_a_line_and_status_1() {
+    if !std::path::Path::new("/dev/full").exists() {
+        return;
+    }
+    for words in [&["help", "serve"][..], &["man"], &["help", "compress"]] {
+        let full = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_glyd")).args(words).stdout(full).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{words:?}: {said}");
+        assert!(said.contains("glyd: the output could not be written: No space left on device") && !said.contains("panicked"), "{words:?}: {said}");
+    }
+}
