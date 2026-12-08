@@ -15,9 +15,10 @@ name: CI
 # publishing are release.yml's and release-gpu.yml's; they need a run of this workflow that succeeded on the release's commit, which only a run with the
 # slow tier is (scripts/release_ready.sh). A newer push to a pull request stops its older run.
 # The Rust jobs build with `--profile ci` (Cargo.toml: the release build's code without fat LTO). On GitHub's machines they keep their build in Swatinem/rust-cache, saved from
-# main's runs; on the PC (CI_RUNNER) in a build directory of the runner's own (.github/actions/pc-job), so GitHub's 10 GB cache holds the Windows, macOS and arm builds.
-# The PC's jobs go, where CI_POOL_RUNNER names a label the PC's CPU runners and the AWS x86_64 runners share, to whichever is free: the scaler starts an AWS
-# machine for one only when it has waited 2 minutes, so the PC (free) stays first. The jobs that are not the PC's run on the project's own runners on AWS
+# main's runs; on the PC (CI_RUNNER) in a build directory of the runner's own (.github/actions/pc-job), so GitHub's 10 GB cache holds the Windows, macOS and arm builds; on
+# an AWS Linux runner started from the project's CI image (.github/scripts/aws/image-linux.sh, rebuilt nightly by aws-image.yml) the image's build of main for the job (pc-job).
+# The PC's jobs go, where CI_POOL_RUNNER names a label the PC's CPU runners and the AWS aws-ci-cpu runners share (ci-cpu), to whichever is free: the scaler starts an AWS
+# machine for one only when it has waited 2 minutes, so the PC (free) stays first; Minimum Rust version is one of them (a build: not for the small jobs' pool). The jobs that are not the PC's run on the project's own runners on AWS
 # where a pool's variable names them (LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER: a label list) and AWS_CI is `on` (.github/workflows/aws-runners.yml starts a machine for each queued job and sets AWS_CI to `capped` near its spending cap); on GitHub's
 # runners otherwise, and always for a fork's pull request. macOS runs on main, nightly and by hand, not on a pull request.
 # A run on main or by hand is a group of its own: its gate always runs to the end; on a push, its slow jobs until a newer push's reach theirs (a release's
@@ -60,15 +61,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pc-job
+      - id: job
+        uses: ./.github/actions/pc-job
         with:
           keep-target: codec
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines and the AWS runners: on the PC target/ is kept by pc-job)
-        if: runner.environment == 'github-hosted' || startsWith(runner.name, 'aws-')
+        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: codec
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -94,7 +96,7 @@ jobs:
   # A skipped job counts as passed for a required check, which a path filter on the whole workflow would not. A push to main and a manual run always build.
   changes:
     name: Rust code changed
-    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (as msrv)
+    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (LINUX_X64_RUNNER: the AWS pool of seconds-long jobs while AWS_CI is `on`, never for a fork; GitHub's otherwise)
     timeout-minutes: 5
     outputs:
       code: ${{ steps.diff.outputs.code }}
@@ -396,7 +398,7 @@ jobs:
     name: Minimum Rust version
     needs: [changes, gate]
     if: needs.changes.outputs.slow == 'true'
-    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (LINUX_X64_RUNNER: the AWS pool while AWS_CI is `on`, never for a fork; GitHub's otherwise)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (a build: the PC's jobs' route, as below; never for a fork)
     timeout-minutes: 20
     concurrency:  # (as platform)
       group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-msrv
@@ -408,10 +410,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: job
+        uses: ./.github/actions/pc-job
+        with:
+          keep-target: msrv
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.89.0"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: msrv
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -555,7 +563,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pc-job
+      - id: job
+        uses: ./.github/actions/pc-job
         with:
           keep-target: lint
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -565,8 +574,8 @@ jobs:
           # (the guide's fit calculator: the engine built for WebAssembly, checked below)
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines and the AWS runners: on the PC target/ is kept by pc-job)
-        if: runner.environment == 'github-hosted' || startsWith(runner.name, 'aws-')
+        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -595,6 +604,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/pc-job
+        with:
+          keep-target: xtask
       # (cargo xtask: the repository's own tasks, the standard library only, built here in seconds)
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
@@ -615,15 +626,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pc-job
+      - id: job
+        uses: ./.github/actions/pc-job
         with:
           keep-target: gpu
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines and the AWS runners: on the PC target/ is kept by pc-job)
-        if: runner.environment == 'github-hosted' || startsWith(runner.name, 'aws-')
+        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: gpu
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -711,15 +723,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pc-job
+      - id: job
+        uses: ./.github/actions/pc-job
         with:
           keep-target: engine
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines and the AWS runners: on the PC target/ is kept by pc-job)
-        if: runner.environment == 'github-hosted' || startsWith(runner.name, 'aws-')
+        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: engine
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -742,15 +755,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/pc-job
+      - id: job
+        uses: ./.github/actions/pc-job
         with:
           keep-target: engine-release
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines and the AWS runners: on the PC target/ is kept by pc-job)
-        if: runner.environment == 'github-hosted' || startsWith(runner.name, 'aws-')
+        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: engine-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -836,7 +850,7 @@ jobs:
     name: Workflow files (actionlint)
     needs: changes
     if: needs.changes.outputs.workflows == 'true'
-    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (as msrv)
+    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (LINUX_X64_RUNNER: the AWS pool of seconds-long jobs while AWS_CI is `on`, never for a fork; GitHub's otherwise)
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -860,7 +874,7 @@ jobs:
     name: Fast gate
     if: always()
     needs: [changes, codec, lint, versions, rust, engine, workflows]
-    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (as msrv)
+    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (LINUX_X64_RUNNER: the AWS pool of seconds-long jobs while AWS_CI is `on`, never for a fork; GitHub's otherwise)
     timeout-minutes: 5
     steps:
       - env:
@@ -878,7 +892,7 @@ jobs:
     name: CI result
     if: always()
     needs: [gate, plans, platform, platform-slow, platform-release, msrv, hip, kernels, engine-release, starlings]
-    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (as msrv)
+    runs-on: ${{ vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.LINUX_X64_RUNNER) || 'ubuntu-latest' }}  # (LINUX_X64_RUNNER: the AWS pool of seconds-long jobs while AWS_CI is `on`, never for a fork; GitHub's otherwise)
     timeout-minutes: 5
     steps:
       - env:

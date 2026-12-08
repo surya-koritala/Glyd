@@ -1,7 +1,9 @@
 #!/bin/bash
-# The first boot of a Linux CI runner (Ubuntu 24.04, x86_64 or aarch64), the user data .github/scripts/aws/runners.sh launches it with. As root: the tools the
-# jobs use (a C compiler, libclang for bindgen, zstd for actions/cache), a user `runner` with no sudo and rustup with the pinned toolchain in its home, the
-# Actions runner, and a firewall rule that lets only root reach the instance metadata service (no job can read this user data back). Then the runner runs
+# The first boot of a Linux CI runner (Ubuntu 24.04, x86_64 or aarch64), the user data .github/scripts/aws/runners.sh launches it with. As root: on the
+# project's CI image (image-linux.sh, /etc/glyd-ci-image) everything is installed already, with a warm build of main for each kind of job; on Canonical's
+# plain image (AWS_LINUX_*_AMI set back to it) the tools the jobs use (a C compiler, libclang for bindgen, zstd for actions/cache), a user `runner` with no
+# sudo and rustup with the pinned toolchain in its home, and the Actions runner are installed here. Then, on both, a firewall rule that lets only root reach
+# the instance metadata service (no job can read this user data back). Then the runner runs
 # ONCE, as `runner`, from a just-in-time configuration: one job, after which GitHub removes the runner and the machine ends itself (it was launched to
 # terminate at its own shutdown). It also ends when no job has come in __IDLE_MIN__ minutes, and __HARD_MIN__ minutes after it starts whatever happens.
 # Each step is written to the serial console (aws ec2 get-console-output) as a line that starts with "glyd-runner:".
@@ -18,24 +20,28 @@ __JIT__
 JIT
 case "$(dpkg --print-architecture)" in amd64) arch=x64 ;; arm64) arch=arm64 ;; esac
 
-say "packages"
-export DEBIAN_FRONTEND=noninteractive
-apt-get -o DPkg::Lock::Timeout=600 update -q
-apt-get -o DPkg::Lock::Timeout=600 install -yq --no-install-recommends build-essential pkg-config clang libclang-dev zstd jq unzip file git curl ca-certificates iptables
+if [ -s /etc/glyd-ci-image ]; then
+  say "image: $(cat /etc/glyd-ci-image)"
+else
+  say "packages"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -o DPkg::Lock::Timeout=600 update -q
+  apt-get -o DPkg::Lock::Timeout=600 install -yq --no-install-recommends build-essential pkg-config clang libclang-dev zstd jq unzip file git curl ca-certificates iptables
 
-useradd -m -s /bin/bash runner
-chmod 755 /home/runner
-umask 022
-say "rust"
-runuser -u runner -- bash -c "curl --proto '=https' --tlsv1.2 -fsSL --retry 5 https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.97.1 -c clippy -c rustfmt"
+  useradd -m -s /bin/bash runner
+  chmod 755 /home/runner
+  umask 022
+  say "rust"
+  runuser -u runner -- bash -c "curl --proto '=https' --tlsv1.2 -fsSL --retry 5 https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.97.1 -c clippy -c rustfmt"
 
-say "runner"
-mkdir -p /home/runner/actions-runner && cd /home/runner/actions-runner
-v=$(curl -fsSL --retry 5 https://api.github.com/repos/actions/runner/releases/latest | jq -r .tag_name | sed 's/^v//')
-curl -fsSL --retry 5 -o runner.tgz "https://github.com/actions/runner/releases/download/v${v}/actions-runner-linux-${arch}-${v}.tar.gz"
-tar xzf runner.tgz && rm runner.tgz
-chown -R runner:runner /home/runner
-umask 077
+  say "runner"
+  mkdir -p /home/runner/actions-runner && cd /home/runner/actions-runner
+  v=$(curl -fsSL --retry 5 https://api.github.com/repos/actions/runner/releases/latest | jq -r .tag_name | sed 's/^v//')
+  curl -fsSL --retry 5 -o runner.tgz "https://github.com/actions/runner/releases/download/v${v}/actions-runner-linux-${arch}-${v}.tar.gz"
+  tar xzf runner.tgz && rm runner.tgz
+  chown -R runner:runner /home/runner
+  umask 077
+fi
 
 # Only root reaches the metadata service from here on: a job runs as `runner` and cannot read the user data (nor change the rule: no sudo).
 iptables -I OUTPUT -d 169.254.169.254 -m owner ! --uid-owner 0 -j REJECT
