@@ -15,7 +15,7 @@
 #                          (docs/guide/src/corporate-networks.md)
 param([switch]$Uninstall)
 $ErrorActionPreference = 'Stop'
-$GlydVersion = if ($env:GLYD_VERSION) { $env:GLYD_VERSION } else { '0.38.1' }
+$GlydVersion = if ($env:GLYD_VERSION) { $env:GLYD_VERSION } else { '0.38.2' }
 $Repo = 'https://github.com/surya-koritala/Glyd'
 
 function Say($m) { Write-Host "==> $m" }

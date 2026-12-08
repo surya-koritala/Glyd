@@ -1482,6 +1482,18 @@ mod tests {
             });
             out.push((format!("manifest/{f}"), cfg, tensors, true));
         }
+        // the GGUF headers on record (tests/fixtures/gguf: a real file's metadata and tensor table): the config its row makes of the metadata, and the
+        // release's tensors the file holds at their shapes, as a run of the file is given them
+        let dir = tree.join("tests/fixtures/gguf");
+        let mut ggufs: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|f| f.ends_with(".json")).collect();
+        ggufs.sort();
+        for f in ggufs {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(&f)).unwrap()).unwrap();
+            let g = crate::gguf::Gguf::from_record(&v).unwrap();
+            let (_, cfg, outs) = crate::gguf::read(&g, &|t| crate::gguf::Gguf::recorded_values(&v, &t.name)).unwrap_or_else(|e| panic!("gguf/{f}: {}", e.what));
+            out.push((format!("gguf/{f}"), cfg, Some(of_table(&crate::sizes::Table::from_gguf(&outs))), true));
+        }
         out
     }
 
@@ -1582,6 +1594,10 @@ mod tests {
         ("glm5_next_toy_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
         ("glm_moe_dsa_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
         ("glm_moe_dsa_toy_config.json", "refused: config keys ep_size, first_k_dense_replace", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
+        ("gguf/Aion-1.0-Instruct-2.3B-BF16.json", "equal", "the config Aion's GGUF row makes of the file's metadata, and the release's tensors the file holds: every key the class's, as the release's header is"),
+        ("gguf/LFM3-1.7B-BF16.json", "refused: config keys norm_eps, conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take, as the release's header is"),
+        ("gguf/NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.json", "refused: config keys n_input_layers, n_recurrent_layers", "a looped middle and nGPT's normalized residual: the family's own keys, as the release's header is"),
+        ("gguf/granite-4.2-3b-bf16.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers, which the GGUF's metadata holds as the release's config does"),
         ("headers/A.X-K2.json", "refused: config keys attention_output_gate, attn_gate_fused", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/Aion-1.0-Instruct-2.3B.json", "equal", "Qwen3-style attention (q and k normed a head), a rotary a layer type (yarn on the full layers, a window on the sliding ones), a gated MLP: every key the class's"),
         ("headers/AliceAI-Foundation-80B-A3B-Base.json", "refused: config keys block_attn_res_block_size, kda_allow_negative_eigenvalues", "the Kimi delta attention and the latent attention, mixers the class does not take"),

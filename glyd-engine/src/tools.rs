@@ -225,6 +225,12 @@ pub struct Tagged {
     pub typing: Typing,
     /// A block holds one function (XML's: a forced call's opening writes the function's mark), not the reply's calls together (DSML's, ATEM's).
     pub one_per_block: bool,
+    /// The functions stand in the reply with no block around them (MiniCPM5's `<function name="NAME">...</function>`): each function is a block of its own,
+    /// whose marks are the function's (`open` is `func` and `close` is `func_end`).
+    pub bare: bool,
+    /// The marks a text value is written between where its characters would else be read as the markup's (MiniCPM5's `<![CDATA[` and `]]>`, around a value
+    /// with a `<`, a `&` or a new line): not the value's, and taken off where a value is wholly between them.
+    pub wrap: Option<(String, String)>,
 }
 
 /// How a parameter's value is read.
@@ -280,6 +286,8 @@ impl Row {
                 param_end: s("</parameter>"),
                 typing: Typing::Schema { key_end: s(">"), trim: true },
                 one_per_block: true,
+                bare: false,
+                wrap: None,
             }),
         )
     }
@@ -311,6 +319,8 @@ impl Row {
                 param_end: format!("</{dsml}parameter>"),
                 typing: Typing::Flag { attr: s("\" string=\""), end: s("\">"), json: s("false"), text: s("true") },
                 one_per_block: false,
+                bare: false,
+                wrap: None,
             }),
         );
         r.gap = s("\n\n");
@@ -332,6 +342,8 @@ impl Row {
                 param_end: s("</atem:parameter>"),
                 typing: Typing::Schema { key_end: s("\">"), trim: false },
                 one_per_block: false,
+                bare: false,
+                wrap: None,
             }),
         )
     }
@@ -377,6 +389,8 @@ impl Row {
                 param_end: s("<|close|>argument<|sep|>"),
                 typing: Typing::Flag { attr: s("\" type=\""), end: s("\"<|sep|>"), json: s("{json-type}"), text: s("string") },
                 one_per_block: false,
+                bare: false,
+                wrap: None,
             }),
         );
         r.sep = String::new();
@@ -397,7 +411,10 @@ impl Row {
             Shape::Func { open, close, quote, .. } => format!("{open} {close} {quote}"),
             Shape::Json { open, close, .. } => format!("{open} {close}"),
             Shape::Pairs { open, close, key, key_end, value, value_end } => format!("{open} {close} {key} {key_end} {value} {value_end}"),
-            Shape::Tagged(t) => format!("{} {} {} {} {} {} {}", t.open, t.close, t.func, t.name_end, t.func_end, t.param, t.param_end),
+            Shape::Tagged(t) => {
+                let wrap = t.wrap.as_ref().map_or(String::new(), |(a, b)| format!(" {a} {b}"));
+                format!("{} {} {} {} {} {} {}{wrap}", t.open, t.close, t.func, t.name_end, t.func_end, t.param, t.param_end)
+            }
         }
     }
 
@@ -488,7 +505,9 @@ impl Row {
             (Shape::Json { name: key, args, .. }, Some(n)) => {
                 format!("{base}{{{}: {}, {}: ", py_dumps(&Value::from(key.as_str())), py_dumps(&Value::from(n)), py_dumps(&Value::from(args.as_str())))
             }
-            (Shape::Tagged(t), None) => format!("{base}{}", if t.one_per_block { t.func.as_str() } else { "" }),
+            // (a function with no block around it: the block's opening is the function's mark, which the base writes)
+            (Shape::Tagged(t), None) => format!("{base}{}", if t.one_per_block && !t.bare { t.func.as_str() } else { "" }),
+            (Shape::Tagged(t), Some(n)) if t.bare => format!("{base}{n}{}{}", t.name_end, self.sep),
             (Shape::Tagged(t), Some(n)) => format!("{base}{}{n}{}{}", t.func, t.name_end, self.sep),
             (Shape::Pairs { .. }, None) => base,
             (Shape::Pairs { .. }, Some(n)) => format!("{base}{n}"),
@@ -664,6 +683,8 @@ impl Marks {
                 param_end: h(&t.param_end),
                 typing: typing(&t.typing),
                 one_per_block: t.one_per_block,
+                bare: t.bare,
+                wrap: t.wrap.as_ref().map(|(a, b)| (h(a), h(b))),
             }),
             Shape::Pairs { open, close, key, key_end, value, value_end } => {
                 Shape::Pairs { open: h(open), close: h(close), key: h(key), key_end: h(key_end), value: h(value), value_end: h(value_end) }
@@ -1093,7 +1114,8 @@ fn properties<'a>(tools: &'a [Value], name: &str) -> Option<&'a Value> {
 
 /// A parameter's text as the JSON text of its value, typed by the parameter's schema (`schema`) as vLLM's `qwen3_coder` parser types it: `null` in any case is null; a string, and a parameter with no schema (it, or its function,
 /// is not among the tools), stay text; an integer or a number is read where it is one (else it stays text; a number with no fraction is an integer); a boolean is true for `true` in any case and false for any other text;
-/// an object, an array, an `anyOf` and any other type are read as JSON where the text is JSON (vLLM goes on to Python's `ast.literal_eval`, which is not done here), else they stay text.
+/// an object, an array, an `anyOf` and any other type are read as JSON where the text is JSON, else as a Python literal where it is one (vLLM's `ast.literal_eval`: a template
+/// that prints a value as Jinja does writes a list or a dict so, `['a', 'b']`), else they stay text.
 fn typed(v: &str, schema: Option<&Value>) -> String {
     let text = || py_dumps(&Value::from(v));
     if v.to_lowercase() == "null" {
@@ -1115,8 +1137,124 @@ fn typed(v: &str, schema: Option<&Value>) -> String {
     } else if ["boolean", "bool", "binary"].contains(&ty.as_str()) {
         (v.to_lowercase() == "true").to_string()
     } else {
-        json::parse(v).map_or_else(|_| text(), |j| py_dumps(&j))
+        json::parse(v).ok().or_else(|| py_literal(v)).map_or_else(text, |j| py_dumps(&j))
     }
+}
+
+/// A Python literal as JSON, where the whole text is one: a dict (its keys strings or numbers), a list or a tuple, a string in single or double quotes,
+/// a number as JSON writes one, `True`, `False` and `None`; nested at most 64 deep. None for anything else (an expression, a set, bytes).
+pub fn py_literal(text: &str) -> Option<Value> {
+    fn ws(b: &[u8], i: &mut usize) {
+        while *i < b.len() && b[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    }
+    fn string(t: &str, i: &mut usize) -> Option<String> {
+        let b = t.as_bytes();
+        let q = b[*i];
+        *i += 1;
+        let mut out = String::new();
+        loop {
+            let c = t[*i..].chars().next()?;
+            *i += c.len_utf8();
+            match c {
+                c if c as u32 == q as u32 => return Some(out),
+                '\\' => {
+                    let e = t[*i..].chars().next()?;
+                    *i += e.len_utf8();
+                    let hex = |i: &mut usize, n: usize| -> Option<char> {
+                        let h = t.get(*i..*i + n)?;
+                        *i += n;
+                        char::from_u32(u32::from_str_radix(h, 16).ok()?)
+                    };
+                    out.push(match e {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        '0' => '\0',
+                        'x' => hex(i, 2)?,
+                        'u' => hex(i, 4)?,
+                        'U' => hex(i, 8)?,
+                        '\\' | '\'' | '"' => e,
+                        '\n' => continue,
+                        _ => return None,
+                    });
+                }
+                '\n' => return None,
+                c => out.push(c),
+            }
+        }
+    }
+    fn value(t: &str, i: &mut usize, depth: usize) -> Option<Value> {
+        let b = t.as_bytes();
+        ws(b, i);
+        if depth > 64 || *i >= b.len() {
+            return None;
+        }
+        let word = |i: &mut usize, w: &str, v: Value| -> Option<Value> {
+            t[*i..].starts_with(w).then(|| {
+                *i += w.len();
+                v
+            })
+        };
+        match b[*i] {
+            b'\'' | b'"' => string(t, i).map(Value::String),
+            b'T' => word(i, "True", Value::Bool(true)),
+            b'F' => word(i, "False", Value::Bool(false)),
+            b'N' => word(i, "None", Value::Null),
+            open @ (b'[' | b'(' | b'{') => {
+                let close = match open {
+                    b'[' => b']',
+                    b'(' => b')',
+                    _ => b'}',
+                };
+                *i += 1;
+                let (mut items, mut pairs) = (Vec::new(), Vec::new());
+                loop {
+                    ws(b, i);
+                    if b.get(*i) == Some(&close) {
+                        *i += 1;
+                        break;
+                    }
+                    let v = value(t, i, depth + 1)?;
+                    if open == b'{' {
+                        let key = match v {
+                            Value::String(k) => k,
+                            Value::Number(n) => n,
+                            _ => return None,
+                        };
+                        ws(b, i);
+                        (b.get(*i) == Some(&b':')).then_some(())?;
+                        *i += 1;
+                        pairs.push((key, value(t, i, depth + 1)?));
+                    } else {
+                        items.push(v);
+                    }
+                    ws(b, i);
+                    match b.get(*i) {
+                        Some(b',') => *i += 1,
+                        Some(c) if *c == close => {}
+                        _ => return None,
+                    }
+                }
+                Some(if open == b'{' { Value::Object(pairs) } else { Value::Array(items) })
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = *i;
+                *i += 1;
+                while *i < b.len() && (b[*i].is_ascii_digit() || matches!(b[*i], b'.' | b'e' | b'E' | b'+' | b'-')) {
+                    *i += 1;
+                }
+                let n = &t[start..*i];
+                matches!(json::parse(n), Ok(Value::Number(_))).then(|| Value::Number(n.to_string()))
+            }
+            _ => None,
+        }
+    }
+    let mut i = 0;
+    let v = value(text, &mut i, 0)?;
+    ws(text.as_bytes(), &mut i);
+    (i == text.len()).then_some(v)
 }
 
 /// The type a parameter's schema gives, as `typed` reads it: its `type` (lowercased), `object` for an `anyOf`, and `string` for a schema with neither (an `enum` alone).
@@ -1143,17 +1281,23 @@ fn item(k: &str, v: &str, props: Option<&Value>) -> String {
 /// A parameter of a call as its key and its item of the arguments (`item`), from the text after its mark to its end, as `typing` reads it: `KEY{key_end}VALUE`, typed by the
 /// schema `props` (the value less one new line at each end where `trim`), or `KEY{attr}FLAG{end}VALUE`, JSON where the flag says so and the value is JSON, else a string.
 /// None where it is not that.
-fn param_item<'a>(typing: &Typing, g: &'a str, props: Option<&Value>) -> Option<(&'a str, String)> {
-    match typing {
+fn param_item<'a>(tags: &Tagged, g: &'a str, props: Option<&Value>) -> Option<(&'a str, String)> {
+    // (a value wholly between the row's wrapping marks is what they hold)
+    let unwrap = |v: &'a str| match &tags.wrap {
+        Some((a, b)) => v.strip_prefix(a.as_str()).and_then(|x| x.strip_suffix(b.as_str())).unwrap_or(v),
+        None => v,
+    };
+    match &tags.typing {
         Typing::Schema { key_end, trim } => {
             let (k, v) = g.split_once(key_end.as_str())?;
             let v = if *trim { v.strip_prefix('\n').unwrap_or(v) } else { v };
             let v = if *trim { v.strip_suffix('\n').unwrap_or(v) } else { v };
-            Some((k, item(k, v, props)))
+            Some((k, item(k, unwrap(v), props)))
         }
         Typing::Flag { attr, end, json: as_json, .. } => {
             let (k, rest) = g.split_once(attr.as_str())?;
             let (flag, v) = rest.split_once(end.as_str())?;
+            let v = unwrap(v);
             let value = match (flag == as_json, json::parse(v)) {
                 (true, Ok(j)) => py_dumps(&j),
                 _ => py_dumps(&Value::from(v)),
@@ -1225,13 +1369,16 @@ fn xml_scan<'a>(text: &'a str, last: bool, tags: &Tagged) -> Vec<XmlBlock<'a>> {
     let (mut out, mut pos) = (Vec::new(), 0);
     while let Some(r) = text[pos..].find(tags.open.as_str()) {
         let (from, body) = (pos + r, pos + r + tags.open.len());
+        // (a function with no block around it: the block is the function, its marks with it)
+        let inner = if tags.bare { from } else { body };
         match text[body..].find(tags.close.as_str()) {
             Some(e) => {
-                out.push(XmlBlock { from, to: body + e + tags.close.len(), funcs: xml_funcs(&text[body..body + e], true, tags) });
-                pos = body + e + tags.close.len();
+                let to = body + e + tags.close.len();
+                out.push(XmlBlock { from, to, funcs: xml_funcs(&text[inner..if tags.bare { to } else { body + e }], true, tags) });
+                pos = to;
             }
             None => {
-                let rest = &text[body..];
+                let rest = &text[inner..];
                 out.push(XmlBlock { from, to: text.len(), funcs: xml_funcs(if last { rest.strip_suffix('\n').unwrap_or(rest) } else { rest }, last, tags) });
                 break;
             }
@@ -1257,7 +1404,7 @@ fn extract_tagged(text: &str, tools: &[Value], tags: &Tagged, gap: &str) -> Extr
         let props = properties(tools, &known_name(f.name, tools));
         let mut items: Vec<(&str, String)> = Vec::new();
         for g in &f.params {
-            let Some((k, it)) = param_item(&tags.typing, g, props) else { return plain() };
+            let Some((k, it)) = param_item(tags, g, props) else { return plain() };
             match items.iter_mut().find(|(n, _)| *n == k) {
                 Some(x) => x.1 = it,
                 None => items.push((k, it)),
@@ -1480,7 +1627,7 @@ impl ToolStream {
             let (s, props) = (&mut self.calls[i], properties(&self.tools, &known_name(f.name, &self.tools)));
             let mut items = String::new();
             for g in f.params.get(s.params..).unwrap_or_default() {
-                if let Some((_, it)) = param_item(&tags.typing, g, props) {
+                if let Some((_, it)) = param_item(tags, g, props) {
                     if s.streamed.len() > 1 || !items.is_empty() {
                         items.push_str(", ");
                     }
@@ -2187,8 +2334,26 @@ pub(crate) mod tests {
             param_end: "<</arg>>".into(),
             typing: Typing::Flag { attr: " as=".into(), end: ">>".into(), json: "json".into(), text: "text".into() },
             one_per_block: false,
+            bare: false,
+            wrap: None,
         });
         r
+    }
+
+    /// A value whose schema is not text is read as a Python literal where it is not JSON (a template that prints a list or a dict as Jinja does, MiniCPM5's):
+    /// vLLM's `ast.literal_eval`. What is not a literal stays text.
+    #[test]
+    fn a_python_literal_is_read_as_json() {
+        let j = |t: &str| py_literal(t).map(|v| json::to_compact(&v));
+        assert_eq!(j("['Bern', \"Basel\", 3, -1.5e2, True, None]").as_deref(), Some(r#"["Bern","Basel",3,-1.5e2,true,null]"#));
+        assert_eq!(j(" {'pace': 'slow', 2: (1, 2,), 'esc': 'it\\'s\\n'} ").as_deref(), Some(r#"{"pace":"slow","2":[1,2],"esc":"it's\n"}"#));
+        let deep = "[".repeat(100);
+        for bad in ["[1, 2", "{'a' 1}", "x", "[1] + [2]", "{1, 2}", "'a' 'b'", "'\\q'", "01x", deep.as_str()] {
+            assert_eq!(j(bad), None, "{bad}");
+        }
+        let list = v(r#"{"type":"array"}"#);
+        assert_eq!(typed("['a', 'b']", Some(&list)), r#"["a", "b"]"#);
+        assert_eq!(typed("[a, b]", Some(&list)), r#""[a, b]""#);
     }
 
     #[test]
