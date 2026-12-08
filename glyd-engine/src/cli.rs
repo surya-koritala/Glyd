@@ -1302,7 +1302,8 @@ fn serve_two(a: &Args, with: String) -> i32 {
         return fail(&ui, &Refusal::new("serve --with: the first model is not named", "glyd serve MODEL --with MODEL2"));
     }
     b.pos[1] = with.clone();
-    b.flags.retain(|(k, _)| !matches!(k.as_str(), "with" | "with-port" | "port" | "status-file" | "ollama-port"));
+    // (the adapters, `--lora`, are the first model's: another model's products are not theirs)
+    b.flags.retain(|(k, _)| !matches!(k.as_str(), "with" | "with-port" | "port" | "status-file" | "ollama-port" | "lora"));
     if let Some(p) = a.flag("with-port") {
         b.flags.push(("port".into(), Some(p.into())));
     }
@@ -1988,6 +1989,8 @@ fn load_lossy(
     if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
     }
+    // (the LoRA adapters asked for, read and held to plain LoRA before the model is: a bad one is said before a long load)
+    let adapters = lora_asked(a, served)?;
     // (the directory made ready, as `glyd prepare` makes it: downloaded, packed once)
     let (dir, packed, layout) = level_dir(a, &model, layout_for(&model, layout), &gpu, &gpus, ui)?;
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
@@ -2061,6 +2064,7 @@ fn load_lossy(
     let opened = open_lossy(a, &plan, &dir, &c, &gpu, &name, ui);
     crate::load_mode::finish(&dir);
     let (mut e, bytes, vocab) = opened?;
+    lora_on(&mut *e, &dir, &c, adapters, served, ui)?;
     loaded_report(&model, &c, &plan, &used, if plan.spread.is_some() { 0 } else { bytes as u64 });
     // (the model's first load on this GPU: a reply timed, its speeds measured here from then on)
     crate::plan::first_use(&mut *e, vocab);
@@ -2089,6 +2093,67 @@ fn load_lossy(
         server::Info { about, gpu: Some(first), held, concurrency: 1, window: e.capacity(), refused: &[], started }
     });
     Ok((e, tok, chat, defaults, vocab, line, info))
+}
+
+/// The LoRA adapters `serve` is asked for (`--lora NAME=PATH_OR_REPO`, given once an adapter; a variant's `ADAPTER` comes as one under the variant's
+/// name: src/variant.rs `serve_args`), each found (a Hub id downloaded) and held to plain LoRA (src/lora.rs), before the model loads. `served`: the name
+/// served (empty: `run`, which takes none). None asked: none.
+fn lora_asked(a: &Args, served: &str) -> Done<Vec<crate::lora::Adapter>> {
+    let asked = a
+        .flags
+        .iter()
+        .filter(|(k, _)| k == "lora")
+        .map(|(_, v)| crate::lora::parse_asked(v.as_deref().unwrap_or("")))
+        .collect::<std::result::Result<Vec<_>, String>>()
+        .map_err(|e| Refusal::new(e, "As --lora NAME=PATH (a PEFT adapter's directory) or --lora NAME=ORG/REPO (a Hub id), once an adapter"))?;
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    if served.is_empty() {
+        return Err(Refusal::new("--lora: adapters are served (glyd serve), where a request names one as its model", "glyd serve MODEL --lora NAME=PATH"));
+    }
+    if crate::dynamic::exact() {
+        return Err(Refusal::new(crate::dynamic::adapters::EXACT_WITH_ADAPTERS, "Leave out --exact-replies"));
+    }
+    if let Some(x) = asked.iter().find(|x| x.name == served && crate::variant::served().is_none_or(|v| v.name != x.name)) {
+        return Err(Refusal::new(format!("--lora {}: the model served has that name", x.name), "Give the adapter a name of its own: --lora NAME=PATH"));
+    }
+    crate::lora::read_all(&asked)
+        .map_err(|e| Refusal::new(e, "--lora takes a PEFT LoRA adapter: a directory of adapter_config.json and adapter_model.safetensors, or its Hub id"))
+}
+
+/// The adapters `lora_asked` read, placed on the engine `e` loaded from `dir` (config `c`), and said to its server (`Context::adapters`: what `/v1/models`
+/// lists beside the model, what a request's `model` selects, what `/v1/glyd/info` names). The default for a request that names none is the base model, or
+/// the variant's own adapter where `glyd serve VARIANT` serves one.
+fn lora_on(e: &mut dyn Gen, dir: &Path, c: &ModelConfig, set: Vec<crate::lora::Adapter>, served: &str, ui: &RefCell<Ui>) -> Done<()> {
+    if set.is_empty() {
+        return Ok(());
+    }
+    e.adapt(dir, c, &set).map_err(cannot)?;
+    let list: Vec<crate::lora::Served> = set.iter().map(crate::lora::Served::of).collect();
+    let default = crate::variant::served()
+        .filter(|v| v.adapter.is_some() && v.name == served)
+        .and_then(|v| list.iter().position(|x| x.name == v.name))
+        .map_or(0, |k| k as u32 + 1);
+    for x in &list {
+        ui.borrow_mut().line(&format!(
+            "LoRA adapter {} ({}): rank {}, alpha {}{}, {} modules, {:.1} MiB on the GPU{}.",
+            x.name,
+            x.source,
+            x.rank,
+            x.alpha,
+            if x.rslora { " (rsLoRA)" } else { "" },
+            x.modules,
+            x.bytes as f64 / (1u64 << 20) as f64,
+            if default > 0 && list[default as usize - 1].name == x.name {
+                format!("; every request to {served} runs with it")
+            } else {
+                format!("; a request runs with it where its model is {}", x.name)
+            }
+        ));
+    }
+    let _ = crate::runtime::context::Context::current().adapters.set(crate::lora::Set { list, default });
+    Ok(())
 }
 
 /// Whether a run loads on the CPU backend (src/runtime/cpu.rs): `--device cpu`; or no `--device` and no GPU here (no NVIDIA driver, or one that shows no
@@ -2647,6 +2712,7 @@ fn load_dynamic(
     }
     let hb = layout == Layout::Hummingbird;
     crate::plan::sizing::name_pack(a);
+    let adapters = lora_asked(a, served)?;
     let dir = dynamic_dir(model, &name, family, hb, ui)?;
     let (c, gpus, first, plan) = dynamic_plan(a, &name, family, &dir, hb)?;
     let nl = c.layers().unwrap_or(0);
@@ -2734,6 +2800,7 @@ fn load_dynamic(
         _ if plan.kv12 => return Err(cannot("a plan of 12-bit KV pages holds the whole model on one GPU")),
         _ => {}
     }
+    lora_on(&mut e, &dir, &c, adapters, served, ui)?;
     // (the weights the engine holds on one GPU; stages and layers across GPUs hold theirs on their own threads and say none: 0)
     let weights = crate::conv::Gen::held(&e).map_or(0, |h| h.weights);
     loaded_report(model, &c, &plan, &gpus.iter().filter(|g| devices.contains(&g.ordinal)).collect::<Vec<_>>(), weights);

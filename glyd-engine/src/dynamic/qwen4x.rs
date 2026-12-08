@@ -932,6 +932,7 @@ pub fn serve_check(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let mut ok = true;
     for (p, served) in prompts.iter().zip(&got) {
