@@ -10,12 +10,13 @@
 #   DRY_RUN=1 ...               decide and print, change nothing (no machine started or ended, no variable written)
 #
 # Pools (the label a job asks for: runs-on ["self-hosted","<label>"]):
-#   aws-linux-x64    c7i.2xlarge  Ubuntu 24.04          runner-linux.sh
+#   aws-linux-x64    c7i.2xlarge  image.sh's CI image   runner-linux.sh (on Canonical's Ubuntu 24.04 too: it installs what the image has)
 #   aws-linux-arm64  c7g.2xlarge  Ubuntu 24.04 (arm64)  runner-linux.sh
 #   aws-windows-x64  c7i.2xlarge  windows-image.ps1's   runner-windows.ps1
 # The x86_64 runners also carry `ci-cpu`, the label the PC's CPU runners carry too: a job sent there (CI_POOL_RUNNER) goes to whichever is free, and a
 # machine is started for it only when it has waited AWS_OVERFLOW_AFTER seconds (120), so the PC, which costs nothing, takes it first when it can. (An
-# overflow job builds from rust-cache, not the PC's kept build: the engine's took 27 minutes there against 13 on the PC; a longer wait suits long jobs.)
+# overflow job on the project's CI image (image.sh, nightly) starts from the image's build of main, as a PC job starts from its kept one; on Canonical's
+# plain image it builds from nothing: the engine's took 27 minutes there against 13 on the PC.)
 # Spot first in every subnet, then on-demand. Each machine runs ONE job: its runner is registered just in time (generate-jitconfig: a one-use configuration,
 # no registration token on the machine), the job runs as an unprivileged user that cannot reach the instance metadata service, and the machine ends after
 # the job. No inbound port, no instance role, IMDSv2 only, its disk deleted with it, tagged Project=glyd-ci, Pool=<label> and Runner=<runner name>. At most
