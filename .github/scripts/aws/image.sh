@@ -78,18 +78,24 @@ console() { aws ec2 get-console-output --instance-id "$1" --latest --query Outpu
 # A machine from AMI as a runner, with no job: runner-linux.sh as runners.sh gives it, its configuration "none" (the runner program starts, refuses it and
 # exits, and the machine ends). Passes when it reaches "ready" and its runner program ran; prints the seconds from its start to "ready".
 trial() { # ami arch
-  local ud="$work/trial.sh" id launch t ready="" out i
-  sed -e 's|__JIT__|none|' -e "s|__NAME__|image-trial|" -e 's|__IDLE_MIN__|5|g' -e 's|__HARD_MIN__|20|g' "$here/runner-linux.sh" > "$ud"
+  local ud="$work/trial.sh" id launch t ready="" out all="" i st
+  # (the machine waits 90 seconds after its runner exits, so that its console is read before it ends)
+  sed -e 's|__JIT__|none|' -e "s|__NAME__|image-trial|" -e 's|__IDLE_MIN__|5|g' -e 's|__HARD_MIN__|20|g' "$here/runner-linux.sh" \
+    | awk '{ print } /say "runner exited/ { print "sleep 90" }' > "$ud"
   id=$(start "$1" "$(mtype "$2")" "$ud" image-trial 80 terminate) || die "no machine for the trial"
   launch=$(aws ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].LaunchTime' --output text)
-  for i in $(seq 40); do
-    sleep 15
+  for i in $(seq 60); do
+    sleep 10
+    st=$(state "$id")
     out=$(console "$id")
-    t=$(grep -aoE 'glyd-runner: [0-9:]{8} ready' <<< "$out" | head -1 | cut -d' ' -f2 || true)
+    all=$(printf '%s\n%s\n' "$all" "$(grep -aE '^glyd-runner:' <<< "$out" || true)" | awk 'NF && !seen[$0]++')
+    t=$(grep -aoE 'glyd-runner: [0-9:]{8} ready' <<< "$all" | head -1 | cut -d' ' -f2 || true)
     [ -n "$t" ] && [ -z "$ready" ] && ready=$t
-    if grep -aqE 'glyd-runner: [0-9:]{8} (runner exited|setup FAILED)' <<< "$out"; then break; fi
+    if grep -aqE 'glyd-runner: [0-9:]{8} (runner exited|setup FAILED)' <<< "$all"; then break; fi
+    case $st in shutting-down|terminated) break ;; esac
   done
-  grep -aE '^glyd-runner:' <<< "$out" | sed 's/^/  /' >&2 || true
+  out=$all
+  sed 's/^/  /' <<< "$all" >&2 || true
   [ "$(state "$id")" = terminated ] || aws ec2 terminate-instances --instance-ids "$id" > /dev/null
   [ -n "$ready" ] || die "trial: $id did not reach ready"
   grep -aqE 'glyd-runner: [0-9:]{8} runner exited' <<< "$out" || die "trial: the runner program did not run on $id"
