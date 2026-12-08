@@ -1,10 +1,24 @@
 # CI runners
 
-CI here runs on GitHub's free runners (`ubuntu-latest`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-latest`, `macos-latest`) and on the owner's PC
-`glyd-pc` (self-hosted). The repository is public, so both cost nothing. **Keep it that way: never use a larger, paid or GPU-hosted runner label**
+CI here runs on self-hosted runners for Linux and Windows (the owner's PC `glyd-pc`, and the project's own machines on AWS) and on GitHub's free runners
+(`ubuntu-latest`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-latest`, `macos-latest`), which cost nothing for a public repository. macOS runs on GitHub's
+runners, on main, nightly and by hand, not on a pull request. **Never use a larger, paid or GPU-hosted GitHub runner label**
 (anything with cores, xlarge or GPU in its name), and add no workflow to a private repository. Keep the Actions caches under the repository's 10 GB:
 rust-cache keys carry the lock file's hash, so every `Cargo.lock` change adds a copy of each job's cache (about 2 GB in all); delete the old ones
 (`gh api -X DELETE repos/OWNER/REPO/actions/caches/ID`, older duplicates of a key and caches of merged pull requests first) before evictions slow the runs.
+
+## The AWS runners
+
+`aws-runners.yml` (`.github/scripts/aws/runners.sh`) starts a machine for each job queued for a pool and the machine ends itself after 10 minutes with no
+job, or 6 hours after it starts; spot first, on-demand where there is no spot. Pools: `aws-linux-x64` and `aws-linux-arm64` (Ubuntu 24.04) and
+`aws-windows-x64` (Windows Server 2022 with Visual Studio's C++ build tools, Git, LLVM and rustup). A job goes to a pool when the pool's repository
+variable names it (`LINUX_X64_RUNNER`, `LINUX_ARM64_RUNNER`, `WINDOWS_RUNNER`, a label list such as `["self-hosted","aws-linux-x64"]`), `AWS_CI` is `on`
+and the run is not a fork's pull request; otherwise it runs on GitHub's runner as before. Deleting a pool's variable sends its jobs back to GitHub's
+runners at the next run. The scaler counts what the AWS account spends (`AWS_CI_LEDGER`) and sets `AWS_CI` to `capped` near the caps (`AWS_CAP_MONTH` for all of the
+project's AWS use, `AWS_CAP_CI_MONTH` and `AWS_CAP_DAY` for CI's machines): new jobs then go to GitHub's runners, and a job already waiting for a pool that will get no machine is cancelled and run
+again there. Where `CI_POOL_RUNNER` names the label the PC's CPU runners and the AWS x86_64 runners share (`["self-hosted","ci-cpu"]`), the PC's jobs go to
+whichever is free, and an AWS machine is started for one only after it has waited 2 minutes. A spot machine taken back by AWS fails the job it was
+running: run that job again.
 
 ## Merging
 

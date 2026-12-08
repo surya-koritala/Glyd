@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v DIR --servable`), and the
 refusal of an image by a model that reads text alone. The models' words are random characters: what is checked is what a client can rely on whatever
 the weights write. Each picture is made here and sent as a data: URL, so nothing is fetched.
 
@@ -23,9 +23,9 @@ import urllib.request
 import zlib
 from fractions import Fraction
 
-# (width, height): a wide picture and a tall one, neither side a whole number of blocks or tiles, so every reader resizes them; and one of the wide
-# one's size with other colours
-SIZES = {"wide": (320, 230), "tall": (150, 420), "other": (320, 230)}
+# (width, height): a wide picture and a tall one, neither side a whole number of blocks or tiles, so every reader resizes them; one of the wide
+# one's size with other colours; and a large one, which a reader of slices cuts into a thumbnail and slices
+SIZES = {"wide": (320, 230), "tall": (150, 420), "other": (320, 230), "large": (720, 400)}
 failures = []
 
 
@@ -71,9 +71,19 @@ class Settings:
 
     def __init__(self, directory):
         config = json.load(open(f"{directory}/config.json"))
-        ip = json.load(open(f"{directory}/processor_config.json"))["image_processor"]
         tower = config["vision_config"]
         self.patch = tower["patch_size"]
+        self.marks = lambda w, h: 0
+        if config.get("model_type") == "minicpmv4_7":
+            # (a thumbnail and slices, MiniCPM-V's processor's arithmetic: its settings in preprocessor_config.json, the class's 448 a side)
+            pre = json.load(open(f"{directory}/preprocessor_config.json"))
+            self.image_token = config["image_token_id"]
+            self.scale, self.most, self.block = pre.get("scale_resolution", 448), pre.get("max_slice_nums", 9), self.patch * 4
+            self.tokens = lambda w, h: sum(a * b for a, b in self.crops(w, h)) // (self.patch * self.patch * 16)
+            # (the marks beside its tokens: its number in the prompt, the thumbnail's two, a slice's two, a newline between rows of slices)
+            self.marks = lambda w, h: 5 + 2 * (len(self.crops(w, h)) - 1) + max(0, self.grid(w, h)[0] - 1)
+            return
+        ip = json.load(open(f"{directory}/processor_config.json"))["image_processor"]
         if "image_grid_pinpoints" in ip:
             # (tiles: the base tile and a grid of tiles, the LLaVA-NeXT processor's arithmetic)
             self.image_token = config["image_token_index"]
@@ -98,6 +108,40 @@ class Settings:
             beta = math.sqrt(self.low / (h * w))
             hb, wb = math.ceil(h * beta / f) * f, math.ceil(w * beta / f) * f
         return (hb // f) * (wb // f)
+
+    def grid(self, w, h):
+        multiple = min(math.ceil(w * h / (self.scale * self.scale)), self.most)
+        if multiple <= 1:
+            return (0, 0)
+        best, least = (1, 1), math.inf
+        for n in (multiple - 1, multiple, multiple + 1):
+            if n == 1 or n > self.most:
+                continue
+            for rows in range(1, n + 1):
+                if n % rows == 0:
+                    e = abs(math.log(w / h) - math.log((n // rows) / rows))
+                    if e < least or (e == least and rows > best[0]):
+                        best, least = (rows, n // rows), e
+        return best
+
+    def resized(self, h, w, upscale):
+        def divide(x):
+            return max(round(x / self.block) * self.block, self.block)
+        if h * w > self.scale * self.scale or upscale:
+            shape = w / h
+            h = int(self.scale / math.sqrt(shape))
+            w = int(h * shape)
+        return divide(h), divide(w)
+
+    def crops(self, w, h):
+        """Each crop's (height, width) in pixels: the thumbnail, then the slices."""
+        rows, cols = self.grid(w, h)
+        out = [self.resized(h, w, rows == 0)]
+        if rows:
+            rh, rw = max(round(h / rows) * rows, rows), max(round(w / cols) * cols, cols)
+            sh, sw = self.resized(rh / rows, rw / cols, True)
+            out += [(sh, sw)] * (rows * cols)
+        return out
 
     def tiles(self, w, h):
         best, most, least = None, 0, None
@@ -195,7 +239,7 @@ def see(url, directory):
         # (the same words with no image: the image's tokens fewer, and the marks its place has beside them)
         plain = ask([{"role": "user", "content": [text_part("What is in the picture?")]}])
         more = d["usage"]["prompt_tokens"] - plain["usage"]["prompt_tokens"]
-        assert count["wide"] <= more <= count["wide"] + 4, (d["usage"], plain["usage"])
+        assert count["wide"] <= more <= count["wide"] + s.marks(*SIZES["wide"]) + 4, (d["usage"], plain["usage"])
         assert d["usage"]["completion_tokens"] >= 1 and d["choices"][0]["finish_reason"] in ("length", "stop"), d
 
     @check
@@ -215,6 +259,14 @@ def see(url, directory):
         # (and another picture in its place is another prompt)
         other = ask([{"role": "user", "content": [image_part("tall"), text_part("What is in the picture?")]}], ignore_eos=True)
         assert other["usage"]["prompt_tokens"] - said[0][2] == count["tall"] - count["wide"], (other["usage"], said[0][2])
+
+    @check
+    def a_large_image_is_its_tokens():
+        # (a large picture: as many tokens as the arithmetic says, a thumbnail and slices for a reader of slices, and answered)
+        messages = [{"role": "user", "content": [image_part("large"), text_part("What is in the picture?")]}]
+        assert places(messages) == count["large"], (places(messages), count)
+        d = ask(messages)
+        assert d["usage"]["prompt_tokens"] == len(prompt_of(messages)) and d["usage"]["completion_tokens"] >= 1, d["usage"]
 
     @check
     def two_images_in_a_message():
@@ -353,7 +405,7 @@ def text(url):
 def main():
     mode, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("", [])
     if mode == "make" and len(args) == 1:
-        for name in ("wide", "tall"):
+        for name in ("wide", "tall", "large"):
             open(f"{args[0]}/{name}.png", "wb").write(PICTURES[name])
         return 0
     if mode == "see" and len(args) == 2:

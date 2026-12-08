@@ -1,0 +1,88 @@
+name: AWS runners
+
+# The project's own CI runners on AWS (.github/scripts/aws/runners.sh): a machine is started for each job queued for a pool (aws-linux-x64, aws-linux-arm64,
+# aws-windows-x64) and ends itself when idle; the spend of the whole AWS account is counted, and near the cap AWS_CI turns to `capped`, which sends new jobs to
+# GitHub's runners. Every 5 minutes, when a CI, Tree or DCO run is requested, and by hand; a pass a minute while runs are in progress, for up to 25 minutes;
+# while runs are still waiting or running at its end it starts itself again, since GitHub's schedule can be many minutes late.
+# Off until the repository variable AWS_SCALER is `on`. Configuration (repository variables): AWS_ROLE_ARN (assumed through GitHub's OIDC, from main only),
+# AWS_REGION, AWS_SUBNET_IDS, AWS_SG_ID, AWS_LINUX_X64_AMI, AWS_LINUX_ARM64_AMI, AWS_WINDOWS_AMI, AWS_CAP_MONTH (600, the account), AWS_CAP_CI_MONTH (350, CI's
+# share), AWS_CAP_DAY (25, CI's day), AWS_OVERFLOW_AFTER (seconds a PC job waits before an AWS machine is started for it: 120), AWS_SPOT_MAX (CI's spot machines at most: 3),
+# AWS_MARKETS ("spot on-demand", or "on-demand"), SCALER_RUNNER (a label list; GitHub's ubuntu-latest when unset); secret GH_RUNNER_TOKEN (Administration and
+# Variables, read and write, on this repository: it registers and removes the runners and writes AWS_CI and AWS_CI_LEDGER).
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_run:
+    workflows: [CI, Tree, DCO]
+    types: [requested]
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Decide and print, change nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  # (a run whose pool gets no machine is cancelled and its failed jobs run again, on GitHub's runners)
+  actions: write
+  id-token: write
+
+# one at a time; a request that comes while one runs waits, and a newer request replaces it
+concurrency:
+  group: aws-runners
+  cancel-in-progress: false
+
+jobs:
+  scale:
+    name: Scale the AWS runner pools
+    if: vars.AWS_SCALER == 'on'
+    runs-on: ${{ vars.SCALER_RUNNER && fromJSON(vars.SCALER_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/aws
+      # (reads only: the token lists the runners (Administration) and reads a variable (Variables); without both the scaler cannot work, so it stops here)
+      - name: The runner token can read the runners and the variables
+        env:
+          GH_TOKEN: ${{ secrets.GH_RUNNER_TOKEN }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runners?per_page=1" --jq '"runners: \(.total_count)"' || { echo "::error::GH_RUNNER_TOKEN cannot list the runners (Administration: read and write)"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/variables/AWS_REGION" --jq '"variables: read"' || { echo "::error::GH_RUNNER_TOKEN cannot read variables (Variables: read and write)"; exit 1; }
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-duration-seconds: 1800
+      - name: Start runners for queued jobs, count the spend
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ADMIN_TOKEN: ${{ secrets.GH_RUNNER_TOKEN }}
+          AWS_SUBNET_IDS: ${{ vars.AWS_SUBNET_IDS }}
+          AWS_SG_ID: ${{ vars.AWS_SG_ID }}
+          AWS_LINUX_X64_AMI: ${{ vars.AWS_LINUX_X64_AMI }}
+          AWS_LINUX_ARM64_AMI: ${{ vars.AWS_LINUX_ARM64_AMI }}
+          AWS_WINDOWS_AMI: ${{ vars.AWS_WINDOWS_AMI }}
+          AWS_CAP_MONTH: ${{ vars.AWS_CAP_MONTH }}
+          AWS_CAP_CI_MONTH: ${{ vars.AWS_CAP_CI_MONTH }}
+          AWS_CAP_DAY: ${{ vars.AWS_CAP_DAY }}
+          AWS_OVERFLOW_AFTER: ${{ vars.AWS_OVERFLOW_AFTER }}
+          AWS_SPOT_MAX: ${{ vars.AWS_SPOT_MAX }}
+          AWS_MARKETS: ${{ vars.AWS_MARKETS }}
+          DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
+        run: bash .github/scripts/aws/runners.sh loop 1500
+      # (the schedule alone left jobs waiting 25 minutes for a pass: a re-run starts no workflow_run, and the cron was late)
+      - name: Start the next pass while runs are still waiting or running
+        if: ${{ always() && !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          queued=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=queued&per_page=1" --jq .total_count)
+          running=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=in_progress&per_page=1" --jq .total_count)
+          echo "queued $queued, in progress $running (this run is one of them)"
+          if [ "$queued" -gt 0 ] || [ "$running" -gt 1 ]; then
+            sleep 20
+            gh workflow run aws-runners.yml --repo "$GITHUB_REPOSITORY" --ref main
+          fi

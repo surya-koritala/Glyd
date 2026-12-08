@@ -178,6 +178,19 @@ jobs:
           python-version: "3.12"
       - name: Build
         run: cargo build --release --workspace --exclude 'starlings-*'  # (Starlings' own binary is not in these packages)
+      # The Mac's tarball: glyd with the engine linked, which runs models on the CPU backend there (glyd run, serve, fit and doctor; no GPU code is
+      # used on a Mac). The wheel stays the compression program alone, as on Linux: it is made from the codec's glyd, kept aside first.
+      - name: The Mac's glyd with the engine linked (the CPU backend)
+        if: runner.os == 'macOS'
+        run: |
+          set -e
+          cp target/release/glyd "$RUNNER_TEMP/glyd-codec"
+          cargo build --release -p glyd --bin glyd --features engine
+          target/release/glyd --version | tee "$RUNNER_TEMP/version.txt"
+          grep -q '^engine: linked' "$RUNNER_TEMP/version.txt" || { echo "the Mac's glyd has no engine linked"; exit 1; }
+          # (no GPU here: doctor says the CPU backend runs the models, and fit plans one on it from its config alone)
+          target/release/glyd doctor --json > "$RUNNER_TEMP/doctor.json" || true
+          grep -q '"backend-cpu"' "$RUNNER_TEMP/doctor.json" || { echo "glyd doctor printed no CPU backend line"; exit 1; }
       - name: Package binaries
         env:
           TAG: ${{ needs.plan.outputs.label }}
@@ -197,7 +210,10 @@ jobs:
           PLATFORM: ${{ matrix.wheel }}
         run: |
           set -e
-          cargo xtask wheel --bin target/release/glyd --version "$VERSION" --platform "$PLATFORM" --out wheels
+          # (a Mac's tarball has the engine linked; its wheel is the codec's glyd, kept aside before that build)
+          bin=target/release/glyd
+          if [ -f "$RUNNER_TEMP/glyd-codec" ]; then bin="$RUNNER_TEMP/glyd-codec"; fi
+          cargo xtask wheel --bin "$bin" --version "$VERSION" --platform "$PLATFORM" --out wheels
           ls -l wheels
           # plan checked the version files (a release's against its tag); this, that the wheel is of that version
           [ "$(ls wheels)" = "glyd-$VERSION-py3-none-$PLATFORM.whl" ] || { echo "the wheel is not glyd-$VERSION-py3-none-$PLATFORM.whl"; exit 1; }
@@ -231,11 +247,11 @@ jobs:
           "$g" --max "$RUNNER_TEMP/a.txt" -o "$RUNNER_TEMP/a.glyd"
           "$g" -d "$RUNNER_TEMP/a.glyd" -o "$RUNNER_TEMP/b.txt"
           cmp "$RUNNER_TEMP/a.txt" "$RUNNER_TEMP/b.txt"
-          # the engine is not in the wheel: glyd run says how to get it (on Linux, install.sh; on a Mac, that it needs Linux or Windows with an NVIDIA GPU) and starts nothing
+          # the engine is not in the wheel: glyd run says how to get it (install.sh, on Linux and on a Mac, whose release glyd runs models on the CPU backend) and starts nothing
           rc=0; out=$("$g" run Qwen/Qwen3.8-27B 2>&1) || rc=$?
           echo "$out" | head -4
           [ "$rc" = 127 ] || { echo "glyd run exited $rc, not 127"; exit 1; }
-          if [ "$(uname)" = Linux ]; then says='not installed here.*https://getglyd.com/install.sh'; else says='needs Linux or Windows with an NVIDIA GPU'; fi
+          says='not installed here.*https://getglyd.com/install.sh'
           echo "$out" | grep -qE "$says" || { echo "glyd run did not say how to get the engine"; exit 1; }
           ! echo "$out" | grep -qiE 'vllm|pip install' || { echo "glyd run names another way to run the model"; exit 1; }
           # and pip takes it out again, by its RECORD
