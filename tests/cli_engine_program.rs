@@ -92,11 +92,8 @@ fn with_no_engine_the_answer_says_how_to_get_it() {
         assert_eq!(o.status.code(), Some(127), "{cmd}");
         let err = text(&o.stderr);
         assert!(!text(&o.stdout).contains("some other glyd") && !err.contains("Usage:"), "{cmd}: {err}");
-        if cfg!(target_os = "linux") {
-            assert!(err.contains("not installed here") && err.contains("https://getglyd.com/install.sh"), "{err}");
-        } else {
-            assert!(err.contains("needs Linux or Windows with an NVIDIA GPU"), "{err}");
-        }
+        // (Linux and a Mac: the release's installer, whose glyd has the engine linked; a Mac's runs models on the CPU backend)
+        assert!(err.contains("not installed here") && err.contains("https://getglyd.com/install.sh"), "{err}");
         assert!(err.contains(&format!("./{cmd}")) && !err.contains("vLLM") && !err.contains("pip install"), "{err}");
         // (a file named run is still reached)
     }

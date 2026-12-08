@@ -106,6 +106,7 @@ fn gpu_command(args: &[String]) -> ! {
 
 /// What `glyd CMD` says where the engine is not here (this program was built without it, as the PyPI package's glyd is, and there is no glyd-engine
 /// beside it or on PATH): how to get it on this computer's system, or that the engine does not run on it.
+/// A Mac's is the release's own glyd (install.sh), which has the engine linked and runs models on the CPU backend.
 fn no_engine(cmd: &str) -> String {
     no_engine_in(cmd, env::var("GLYD_IMAGE").ok().as_deref())
 }
@@ -116,11 +117,13 @@ fn no_engine_in(cmd: &str, image: Option<&str>) -> String {
     let why = if cfg!(target_os = "linux") && image == Some("cpu") {
         "Glyd's engine is not installed here: this is the image of the compression program alone (ghcr.io/surya-koritala/glyd:cpu). The engine is in the image ghcr.io/surya-koritala/glyd: docker run --rm --gpus all ghcr.io/surya-koritala/glyd doctor"
     } else if cfg!(target_os = "linux") {
-        "Glyd's engine is not installed here: this glyd has the compression commands alone (as the PyPI package's has), and there is no glyd-engine beside it or on PATH. On Linux with an NVIDIA GPU: curl -LsSf https://getglyd.com/install.sh | sh"
+        "Glyd's engine is not installed here: this glyd has the compression commands alone (as the PyPI package's has), and there is no glyd-engine beside it or on PATH. On Linux (an NVIDIA GPU, or the CPU backend where there is none): curl -LsSf https://getglyd.com/install.sh | sh"
     } else if cfg!(windows) {
         "Glyd's engine is not installed here: this glyd has the compression commands alone, and there is no glyd-engine beside it or on PATH. On Windows with an NVIDIA GPU, in PowerShell: irm https://getglyd.com/install.ps1 | iex"
+    } else if cfg!(target_os = "macos") {
+        "Glyd's engine is not installed here: this glyd has the compression commands alone (as the PyPI package's and Homebrew's have), and there is no glyd-engine beside it or on PATH. On a Mac (Apple silicon) the release's own glyd has it and runs models on the CPU backend, correct and slow: curl -LsSf https://getglyd.com/install.sh | sh"
     } else {
-        "Glyd's engine needs Linux or Windows with an NVIDIA GPU, and this computer is not one; this program compresses files here (glyd --help)"
+        "Glyd's engine runs on Linux, Windows and macOS (Apple silicon), and this computer is none of them; this program compresses files here (glyd --help)"
     };
     format!("glyd {cmd}: {why} (a file named {cmd} is compressed as ./{cmd})")
 }
@@ -920,8 +923,8 @@ mod tests {
             assert!(said.contains("not installed here") && said.contains("https://getglyd.com/install.sh"), "{said}");
         } else if cfg!(windows) {
             assert!(said.contains("not installed here") && said.contains("https://getglyd.com/install.ps1"), "{said}");
-        } else {
-            assert!(said.contains("needs Linux or Windows with an NVIDIA GPU"), "{said}");
+        } else if cfg!(target_os = "macos") {
+            assert!(said.contains("not installed here") && said.contains("CPU backend") && said.contains("https://getglyd.com/install.sh"), "{said}");
         }
         assert!(!said.contains("vLLM") && !said.contains("Python") && !said.contains("pip"), "{said}");
     }

@@ -7,7 +7,9 @@
 //! corners aligned) to the image's grid; its blocks of LayerNorm, attention (a 2D rotary of the patch's row and column, over every patch of the image) and an
 //! MLP; the merger (LayerNorm, a block's patches as one row, two products with a GELU between) into one row of the text's width a block: the image's tokens in
 //! the text (kernels/vision.cu beside the engine's dense products). In the text the image's tokens take M-RoPE positions (`positions`). The CPU reference of the
-//! tower is src/runtime/reference/vision.rs.
+//! tower is src/runtime/reference/vision.rs. The preprocessing of the towers of stages (`kinds::TowerDesc`, src/tower.rs) is here too: the whole image in
+//! blocks (LFM3-VL's), tiles (Granite Vision's: `TileGrid`), a thumbnail and slices (MiniCPM-V 4.7's: `SliceGrid`, its places in the text with their
+//! marks, its canvas positions `canvas_positions`).
 
 use crate::dev::{copy_h2d_async, memset_async, Buf, Dev};
 use crate::ffi::{err, Error, Result};
@@ -87,6 +89,47 @@ pub struct Prep {
     pub place: &'static str,
     /// The image read as tiles (`kinds::Tiles`, a tower of tiles') and the rows a side a tile gives the text; None: the whole image resized.
     pub tiles: Option<(crate::runtime::kinds::Tiles, usize)>,
+    /// The image read as a thumbnail and slices (`kinds::Slices`, a tower of slices'), and the tokens of its number in the prompt where the
+    /// processor writes one; None: as `tiles` says.
+    pub slices: Option<(crate::runtime::kinds::Slices, Option<Numbered>)>,
+}
+
+/// The tokens an image's number in its prompt is written with (MiniCPM-V's `<image_id>N</image_id>`, the processor's `use_image_id`): the two marks
+/// and each digit's token.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Numbered {
+    pub marks: [u32; 2],
+    pub digits: [u32; 10],
+}
+
+/// An image read as a thumbnail and slices (`kinds::Slices`): each crop's patches (rows, columns), the thumbnail first, then the slices in row order;
+/// the grid of slices (rows, columns; (0, 0) for the thumbnail alone); the image's tokens as the text has them (its marks and its tokens), and its
+/// number's tokens where the processor writes one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliceGrid {
+    pub crops: Vec<(usize, usize)>,
+    pub grid: (usize, usize),
+    pub text: Vec<u32>,
+    pub numbered: Option<Numbered>,
+}
+
+impl SliceGrid {
+    /// The tokens a crop of `rows` x `cols` patches is in the text: its patches over the window merge's and the projector's blocks.
+    pub fn crop_tokens(rows: usize, cols: usize) -> usize {
+        rows * cols / 16
+    }
+
+    /// The image's place in the text as image `k` of its prompt: its number (where it has one), its marks and its tokens.
+    pub fn ids(&self, k: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.text.len() + 4);
+        if let Some(n) = &self.numbered {
+            out.push(n.marks[0]);
+            out.extend(k.to_string().bytes().map(|b| n.digits[(b - b'0') as usize]));
+            out.push(n.marks[1]);
+        }
+        out.extend_from_slice(&self.text);
+        out
+    }
 }
 
 /// An image as the tower reads it: its grid of patches (rows, columns: whole blocks), the patches (bf16 [rows cols, 3 x frames x patch x patch], in its blocks), the
@@ -99,6 +142,9 @@ pub struct Image {
     pub merge: usize,
     pub key: u64,
     pub tiles: Option<TileGrid>,
+    /// An image read as a thumbnail and slices: its crops (their patches one crop after another, each in the cut `kinds::Slices` says; `gh` the
+    /// patches of all of them, `gw` 1).
+    pub slices: Option<SliceGrid>,
 }
 
 /// The tiles of an image read as tiles (`kinds::Tiles`), beside its base tile: the grid's `rows` x `cols` tiles, the rows of the text a side a tile
@@ -180,12 +226,110 @@ pub fn kept(h: usize, w: usize, ch: usize, cw: usize) -> [usize; 4] {
     }
 }
 
+/// A length rounded to a whole number of `d` (half to even, as Python's `round`), `d` at least: MiniCPM-V's processor's ensure_divide.
+fn ensure_divide(len: f64, d: usize) -> usize {
+    (((len / d as f64).round_ties_even() as usize) * d).max(d)
+}
+
+/// The size (height, width) a crop of `h` x `w` pixels is resized to (MiniCPM-V's processor's find_best_resize, its arithmetic): where it is more
+/// than `scale` x `scale` pixels, or `upscale`, the height `scale` over the root of its shape and the width that height times its shape (each cut
+/// to a whole number); each side then a whole number of `block`.
+pub fn best_resize(h: f64, w: f64, scale: usize, block: usize, upscale: bool) -> (usize, usize) {
+    let (mut h, mut w) = (h, w);
+    if h * w > (scale * scale) as f64 || upscale {
+        let shape = w / h;
+        h = (scale as f64 / shape.sqrt()).trunc();
+        w = (h * shape).trunc();
+    }
+    (ensure_divide(h, block), ensure_divide(w, block))
+}
+
+/// The size an image of `h` x `w` pixels is resized to before it is cut into `grid` (rows, columns) of slices, each a crop of `best_resize`'s (the
+/// processor's get_refine_size).
+pub fn refine_size(h: usize, w: usize, grid: (usize, usize), scale: usize, block: usize) -> (usize, usize) {
+    let (rh, rw) = (ensure_divide(h as f64, grid.0), ensure_divide(w as f64, grid.1));
+    let (bh, bw) = best_resize(rh as f64 / grid.0 as f64, rw as f64 / grid.1 as f64, scale, block, true);
+    (bh * grid.0, bw * grid.1)
+}
+
+/// The grid (rows, columns) of slices an image of `h` x `w` pixels is cut into, None where it is not sliced (the processor's get_sliced_grid): of
+/// the counts one less, as many as and one more than its area over `scale` squared (rounded up, at most `most`, not one), the grid whose shape is
+/// nearest the image's by the logarithm, the one of more rows where two are as near.
+pub fn sliced_grid(h: usize, w: usize, most: usize, scale: usize) -> Option<(usize, usize)> {
+    let log = (w as f64 / h as f64).ln();
+    let ratio = (w * h) as f64 / (scale * scale) as f64;
+    let multiple = (ratio.ceil() as usize).min(most);
+    if multiple <= 1 {
+        return None;
+    }
+    let (mut best, mut least) = ((1, 1), f64::INFINITY);
+    for n in [multiple - 1, multiple, multiple + 1] {
+        if n == 1 || n > most {
+            continue;
+        }
+        for rows in (1..=n).filter(|r| n % r == 0) {
+            let cols = n / rows;
+            let e = (log - (cols as f64 / rows as f64).ln()).abs();
+            if e < least || (e == least && rows > best.0) {
+                (best, least) = ((rows, cols), e);
+            }
+        }
+    }
+    Some(best)
+}
+
+/// Each patch's (row, column) of a crop of `gh` x `gw` patches in the cut of `kinds::Slices`: blocks of 4 x 4 patches in row order, a block's
+/// quarters of 2 x 2 in row order, a quarter's patches in theirs.
+pub fn slice_places(gh: usize, gw: usize) -> Vec<(usize, usize)> {
+    let mut rc = Vec::with_capacity(gh * gw);
+    for br in 0..gh / 4 {
+        for bc in 0..gw / 4 {
+            for q in 0..4 {
+                for i in 0..4 {
+                    rc.push((br * 4 + q / 2 * 2 + i / 2, bc * 4 + q % 2 * 2 + i % 2));
+                }
+            }
+        }
+    }
+    rc
+}
+
+/// The tokenizer's image id marks (`<image_id>`, `</image_id>`) and each digit's token (tokenizer.json of the model in `dir`).
+fn numbered(dir: &Path) -> Result<Numbered> {
+    let path = dir.join("tokenizer.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    let t = json::parse(&text).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    let added = |name: &str| -> Option<u32> {
+        t.get("added_tokens")?.as_array()?.iter().find(|a| a.get("content").and_then(Value::as_str) == Some(name))?.get("id")?.as_u64().map(|x| x as u32)
+    };
+    let vocab = |name: &str| -> Option<u32> { t.get("model")?.get("vocab")?.get(name)?.as_u64().map(|x| x as u32) };
+    let mut digits = [0u32; 10];
+    for (d, slot) in digits.iter_mut().enumerate() {
+        *slot = vocab(&d.to_string()).ok_or_else(|| Error(format!("{}: no token of the digit {d}", path.display())))?;
+    }
+    match (added("<image_id>"), added("</image_id>")) {
+        (Some(a), Some(b)) => Ok(Numbered { marks: [a, b], digits }),
+        _ => err(format!("{}: no <image_id> and </image_id> tokens, where the processor numbers an image (use_image_id)", path.display())),
+    }
+}
+
 impl Image {
-    /// Its tokens in the text: a block of patches each; an image of tiles', its tiles' kept rows and their newlines.
+    /// Its tokens in the text: a block of patches each; an image of tiles', its tiles' kept rows and their newlines; an image of slices', its crops'.
     pub fn tokens(&self) -> usize {
+        if let Some(s) = &self.slices {
+            return s.crops.iter().map(|&(r, c)| SliceGrid::crop_tokens(r, c)).sum();
+        }
         match &self.tiles {
             Some(t) => t.tokens(),
             None => self.gh * self.gw / (self.merge * self.merge),
+        }
+    }
+
+    /// The runs of image tokens its place in the text is, in order: one, or one a crop of an image of slices.
+    pub fn runs(&self) -> Vec<usize> {
+        match &self.slices {
+            Some(s) => s.crops.iter().map(|&(r, c)| SliceGrid::crop_tokens(r, c)).collect(),
+            None => vec![self.tokens()],
         }
     }
 
@@ -205,6 +349,9 @@ impl Prep {
 
     /// `load` for a tower of stages: its patches' cut and its splice's token and place.
     pub fn load_stages(dir: &Path, t: &crate::runtime::kinds::TowerDesc, max_pixels: Option<usize>) -> Result<Prep> {
+        if let Some(s) = &t.slices {
+            return Prep::load_slices(dir, t, s);
+        }
         if let (Some(tiles), Some((_, per))) = (&t.tiles, t.tile_rows()) {
             return Prep::load_tiles(dir, t, tiles, per);
         }
@@ -252,7 +399,7 @@ impl Prep {
         }
         let (lo, hi) = (size("shortest_edge").unwrap_or(65536), size("longest_edge").unwrap_or(16_777_216));
         let hi = max_pixels.map_or(hi, |m| m.min(hi)).max(lo);
-        Ok(Prep { min_pixels: lo, max_pixels: hi, image_token, patch: cut.patch, merge: cut.merge, frames: cut.frames, place, tiles: None })
+        Ok(Prep { min_pixels: lo, max_pixels: hi, image_token, patch: cut.patch, merge: cut.merge, frames: cut.frames, place, tiles: None, slices: None })
     }
 
     /// `load_stages` for a tower of tiles (`kinds::Tiles`): the image processor's settings must be the LLaVA-NeXT processor's with the tower's tiles
@@ -306,11 +453,66 @@ impl Prep {
             frames: 1,
             place: t.splice.place,
             tiles: Some((tiles.clone(), per)),
+            slices: None,
+        })
+    }
+
+    /// `load_stages` for a tower of slices (`kinds::Slices`): the image processor's settings (preprocessor_config.json) must be MiniCPM-V's with the
+    /// description's slices (its `max_slice_nums` and `scale_resolution`, patches of the tower's size, a mean and deviation of 0.5, bicubic, the
+    /// "16x" mode, slicing and every step on); where `use_image_id` is not turned off, the tokenizer's image id marks and digits (tokenizer.json). An
+    /// image's pixels are bounded by its crops (`max_pixels`: room for each of the most crops at twice the area a crop is fitted to).
+    fn load_slices(dir: &Path, t: &crate::runtime::kinds::TowerDesc, s: &crate::runtime::kinds::Slices) -> Result<Prep> {
+        let (p, pc) = settings(dir)?;
+        let num = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
+        let halves = |k: &str| {
+            pc.get(k).is_none_or(|v| {
+                v.as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|x| matches!(x, Value::Number(n) if n.parse::<f64>().ok() == Some(0.5))))
+            })
+        };
+        let off = ["do_resize", "do_rescale", "do_normalize", "do_convert_rgb", "slice_mode"].iter().any(|k| pc.get(k).and_then(Value::as_bool) == Some(false));
+        if num("max_slice_nums").is_some_and(|m| m != s.most)
+            || num("scale_resolution").is_some_and(|r| r != s.scale)
+            || num("patch_size").is_some_and(|x| x != t.patches.patch)
+            || pc.get("downsample_mode").is_some_and(|m| m.as_str() != Some("16x"))
+            || pc.get("resample").and_then(Value::as_u64).is_some_and(|r| r != 3)
+            || !halves("image_mean")
+            || !halves("image_std")
+            || off
+            || t.patches.channels != 3
+            || t.patches.frames != 1
+            || s.block != t.patches.patch * 4
+        {
+            return err(format!(
+                "{}: not the slicing processor of this tower (crops of about {} x {} pixels, up to {} slices, patches of {}, a mean and deviation of 0.5, bicubic, the \"16x\" mode, every step on): not supported",
+                p.display(),
+                s.scale,
+                s.scale,
+                s.most,
+                t.patches.patch
+            ));
+        }
+        let numbered = match pc.get("use_image_id").and_then(Value::as_bool) {
+            Some(false) => None,
+            _ => Some(numbered(dir)?),
+        };
+        Ok(Prep {
+            min_pixels: s.block * s.block,
+            max_pixels: (s.most + 1) * 2 * s.scale * s.scale,
+            image_token: t.splice.image_token,
+            patch: t.patches.patch,
+            merge: 4,
+            frames: 1,
+            place: t.splice.place,
+            tiles: None,
+            slices: Some((s.clone(), numbered)),
         })
     }
 
     /// The most tokens an image is in the text.
     pub fn most_tokens(&self) -> usize {
+        if self.slices.is_some() {
+            return self.max_pixels / (self.patch * self.patch * 16);
+        }
         match &self.tiles {
             // (a grid's rows whole, each with its newline, and the base tile's)
             Some((t, per)) => {
@@ -367,11 +569,81 @@ impl Prep {
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, side, tiles.grids.len()).hash(&mut k);
         let keep = kept(h, w, tr * per, tc * per);
-        Ok(Image { gh: (1 + tr * tc) * g, gw: g, patches, merge: 1, key: k.finish(), tiles: Some(TileGrid { rows: tr, cols: tc, per, keep }) })
+        Ok(Image { gh: (1 + tr * tc) * g, gw: g, patches, merge: 1, key: k.finish(), tiles: Some(TileGrid { rows: tr, cols: tc, per, keep }), slices: None })
+    }
+
+    /// An image's bytes as a tower of slices reads them (`kinds::Slices`): the thumbnail and the slices, each normalized and cut into patches in the
+    /// blocks' order the description says; its place in the text.
+    fn image_slices(&self, bytes: &[u8], s: &crate::runtime::kinds::Slices, numbered: Option<Numbered>) -> Result<Image> {
+        let (w, h, rgb) = crate::pixels::rgb(bytes).map_err(Error)?;
+        let p = self.patch;
+        if w == 0 || h == 0 || s.block != 4 * p {
+            return err(format!("an image of {w} x {h} for crops in blocks of {} pixels in patches of {p}", s.block));
+        }
+        let grid = sliced_grid(h, w, s.most, s.scale);
+        let (th, tw) = best_resize(h as f64, w as f64, s.scale, s.block, grid.is_none());
+        let mut crops: Vec<(Vec<u8>, usize, usize)> = vec![(resize(&rgb, w, h, tw, th), th, tw)];
+        if let Some((gy, gx)) = grid {
+            let (rh, rw) = refine_size(h, w, (gy, gx), s.scale, s.block);
+            let whole = resize(&rgb, w, h, rw, rh);
+            let (ph, pw) = (rh / gy, rw / gx);
+            for i in 0..gy {
+                for j in 0..gx {
+                    let mut c = Vec::with_capacity(ph * pw * 3);
+                    for y in 0..ph {
+                        let at = ((i * ph + y) * rw + j * pw) * 3;
+                        c.extend_from_slice(&whole[at..at + pw * 3]);
+                    }
+                    crops.push((c, ph, pw));
+                }
+            }
+        }
+        let pixels: usize = crops.iter().map(|(_, ch, cw)| ch * cw).sum();
+        if pixels > self.max_pixels {
+            return err(format!("an image of {w} x {h}: its crops are {pixels} pixels, more than the {} an image may be here", self.max_pixels));
+        }
+        let mut patches = Vec::with_capacity(pixels * 3);
+        let mut grids = Vec::with_capacity(crops.len());
+        for (c, ch, cw) in &crops {
+            let (gh, gw) = (ch / p, cw / p);
+            for (r, col) in slice_places(gh, gw) {
+                for k in 0..3 {
+                    for y in 0..p {
+                        let row = ((r * p + y) * cw + col * p) * 3 + k;
+                        patches.extend((0..p).map(|x| bf16((c[row + x * 3] as f32 - 127.5) / 127.5)));
+                    }
+                }
+            }
+            grids.push((gh, gw));
+        }
+        // (its place in the text: the thumbnail between the image's marks, then each row of slices, rows apart by the newline)
+        let run = |n: usize| std::iter::repeat_n(self.image_token, n);
+        let mut text = vec![s.image[0]];
+        text.extend(run(SliceGrid::crop_tokens(grids[0].0, grids[0].1)));
+        text.push(s.image[1]);
+        let (gy, gx) = grid.unwrap_or((0, 0));
+        for i in 0..gy {
+            if i > 0 {
+                text.push(s.newline);
+            }
+            for &(r, c) in &grids[1 + i * gx..1 + (i + 1) * gx] {
+                text.push(s.slice[0]);
+                text.extend(run(SliceGrid::crop_tokens(r, c)));
+                text.push(s.slice[1]);
+            }
+        }
+        use std::hash::{Hash, Hasher};
+        let mut k = std::collections::hash_map::DefaultHasher::new();
+        (bytes, s.scale, s.most).hash(&mut k);
+        let n = grids.iter().map(|g| g.0 * g.1).sum();
+        Ok(Image { gh: n, gw: 1, patches, merge: 4, key: k.finish(), tiles: None, slices: Some(SliceGrid { crops: grids, grid: (gy, gx), text, numbered }) })
     }
 
     /// An image's bytes as the tower reads them: decoded, resized, normalized, cut into patches.
     pub fn image(&self, bytes: &[u8]) -> Result<Image> {
+        if let Some((s, numbered)) = &self.slices {
+            return self.image_slices(bytes, s, *numbered);
+        }
         if let Some((tiles, per)) = &self.tiles {
             return self.image_tiles(bytes, tiles, *per);
         }
@@ -401,7 +673,7 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, self.min_pixels, self.max_pixels).hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None })
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None })
     }
 }
 
@@ -748,7 +1020,11 @@ pub fn expand(ids: &[u32], image: u32, imgs: &[Arc<Image>]) -> Result<Vec<u32>> 
     let mut k = 0;
     for &t in ids {
         if t == image {
-            out.extend(std::iter::repeat_n(image, imgs[k].tokens()));
+            // (an image of slices: its number in the prompt, its marks and its tokens)
+            match &imgs[k].slices {
+                Some(s) => out.extend(s.ids(k)),
+                None => out.extend(std::iter::repeat_n(image, imgs[k].tokens())),
+            }
             k += 1;
         } else {
             out.push(t);
@@ -788,6 +1064,195 @@ pub fn positions(ids: &[u32], image: u32, grids: &[(usize, usize)]) -> Result<(V
         return err(format!("{} images and {g} places for them in the prompt", grids.len()));
     }
     Ok((out, p))
+}
+
+/// `torch.linspace(0, end, steps).round()` (f32, as a GPU's linspace makes it: from the start up to half the steps, from the end after; the
+/// rounding half to even).
+fn spread(end: usize, steps: usize) -> Vec<u32> {
+    if steps <= 1 {
+        return vec![0; steps];
+    }
+    let (e, n) = (end as f32, steps as i64);
+    let step = e / (n - 1) as f32;
+    (0..n).map(|i| if i < n / 2 { step * i as f32 } else { e - step * (n - i - 1) as f32 }.round_ties_even().max(0.0) as u32).collect()
+}
+
+/// MiniCPM-V 4.7's canvas M-RoPE positions (t, h, w) of each row of `ids` and the position after the largest (transformers'
+/// `MiniCPMV4_7Model.get_rope_index` of one sequence, its arithmetic): `image` the image token, `s` the marks (`kinds::Slices`), `crops` every crop's
+/// patches (rows, columns) in the prompt's order, a crop's tokens its patches over 16. A run of image tokens is a crop: a slice where `<slice>` is
+/// before it, else a thumbnail that opens a frame; frames with nothing but marks between them are one group. Text takes (p, p, p) and goes on by
+/// one; a frame's canvas begins at the position p it reaches: its marks and tokens p, but `<image>` (p - 1) a side, `</image>` the canvas's far
+/// corner, the thumbnail's tokens stretched over the canvas (a GPU's linspace, rounded), each slice's at its place, its marks at its corners, a newline
+/// between rows of slices past the row's right edge; the text after it from p + the larger side of the canvas + 1.
+pub fn canvas_positions(ids: &[u32], image: u32, s: &crate::runtime::kinds::Slices, crops: &[(usize, usize)]) -> Result<(Vec<[u32; 3]>, u32)> {
+    const MERGE: usize = 4;
+    let marks = [s.slice[0], s.slice[1], s.image[0], s.image[1], s.newline];
+    let n = ids.len();
+    // (each run of image tokens, a crop)
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if ids[i] != image {
+            i += 1;
+            continue;
+        }
+        let a = i;
+        while i < n && ids[i] == image {
+            i += 1;
+        }
+        if a == 0 {
+            return err("an image's tokens at the prompt's start, with no mark before them");
+        }
+        runs.push((a, i));
+    }
+    // (the groups of frames: each frame its thumbnail, its slices and the end of the marks that close it)
+    struct Frame {
+        thumb: (usize, usize),
+        slices: Vec<(usize, usize)>,
+        end: usize,
+    }
+    let mut groups: Vec<(usize, Vec<Frame>)> = Vec::new();
+    let mut prev_end = 0;
+    for &(a, b) in &runs {
+        let open = groups.last().and_then(|g| g.1.last()).is_some();
+        if open && ids[a - 1] == s.slice[0] {
+            groups.last_mut().and_then(|g| g.1.last_mut()).expect("open").slices.push((a, b));
+        } else {
+            let adjacent = !groups.is_empty() && ids[prev_end..a - 1].iter().all(|t| marks.contains(t));
+            let f = Frame { thumb: (a, b), slices: Vec::new(), end: 0 };
+            match groups.last_mut() {
+                Some(g) if adjacent => g.1.push(f),
+                _ => groups.push((a - 1, vec![f])),
+            }
+        }
+        prev_end = b;
+    }
+    for g in groups.iter_mut() {
+        for f in g.1.iter_mut() {
+            let mut e = f.slices.last().map_or(f.thumb.1, |x| x.1);
+            while e < n && marks.contains(&ids[e]) {
+                e += 1;
+            }
+            f.end = e;
+        }
+    }
+    let mut pos: Vec<[u32; 3]> = (0..n as u32).map(|p| [p; 3]).collect();
+    let mut sizes = crops.iter();
+    let mut next_crop = |what: &str| -> Result<(usize, usize)> {
+        sizes.next().copied().ok_or_else(|| Error(format!("the prompt has more crops of images than its images' {} ({what})", crops.len())))
+    };
+    let (mut cur, mut at) = (0u32, 0usize);
+    let line = |pos: &mut Vec<[u32; 3]>, from: usize, to: usize, p: u32| {
+        for (j, x) in pos[from..to].iter_mut().enumerate() {
+            *x = [p + j as u32; 3];
+        }
+    };
+    for (start, frames) in &groups {
+        let group_end = frames.last().map_or(*start, |f| f.end);
+        if *start > at {
+            line(&mut pos, at, *start, cur);
+            cur += (*start - at) as u32;
+        }
+        let mut cursor = *start;
+        for f in frames {
+            let thumb = next_crop("a thumbnail")?;
+            let frame_start = f.thumb.0 - 1;
+            if frame_start > cursor {
+                line(&mut pos, cursor, frame_start, cur);
+                cur += (frame_start - cursor) as u32 + 1;
+            }
+            let frame_end = f.end.min(group_end);
+            let origin = cur;
+            let halo = origin.saturating_sub(1);
+            let (mut ch, mut cw) = (thumb.0 / MERGE, thumb.1 / MERGE);
+            let (mut sh, mut sw, mut cols) = (0usize, 0usize, 0usize);
+            let mut slice_sizes = Vec::with_capacity(f.slices.len());
+            if !f.slices.is_empty() {
+                cols = f.slices.len();
+                for k in 0..f.slices.len() - 1 {
+                    if f.slices[k + 1].0 - f.slices[k].1 > 2 {
+                        cols = k + 1;
+                        break;
+                    }
+                }
+                let mut rows = f.slices.len() / cols;
+                if rows * cols != f.slices.len() {
+                    (rows, cols) = (1, f.slices.len());
+                }
+                for _ in &f.slices {
+                    slice_sizes.push(next_crop("a slice")?);
+                }
+                (sh, sw) = (slice_sizes[0].0 / MERGE, slice_sizes[0].1 / MERGE);
+                (ch, cw) = (rows * sh, cols * sw);
+            }
+            for x in pos[frame_start..frame_end].iter_mut() {
+                *x = [origin; 3];
+            }
+            pos[frame_start][1] = halo;
+            pos[frame_start][2] = halo;
+            if f.thumb.1 < frame_end {
+                pos[f.thumb.1][1] = origin + ch as u32;
+                pos[f.thumb.1][2] = origin + cw as u32;
+            }
+            // (the thumbnail stretched over the canvas: its own grid where it has no slices)
+            let (th, tw) = (thumb.0 / MERGE, thumb.1 / MERGE);
+            if th * tw != f.thumb.1 - f.thumb.0 {
+                return err(format!("a thumbnail of {} tokens, where its crop of {} x {} patches is {}", f.thumb.1 - f.thumb.0, thumb.0, thumb.1, th * tw));
+            }
+            let (hs, ws) = (spread(ch.max(1) - 1, th), spread(cw.max(1) - 1, tw));
+            for r in 0..th {
+                for c in 0..tw {
+                    pos[f.thumb.0 + r * tw + c] = [origin, origin + hs[r], origin + ws[c]];
+                }
+            }
+            for (k, (&(a, b), &size)) in f.slices.iter().zip(&slice_sizes).enumerate() {
+                let (ho, wo) = ((k / cols * sh) as u32, (k % cols * sw) as u32);
+                let (h, w) = (size.0 / MERGE, size.1 / MERGE);
+                if h * w != b - a {
+                    return err(format!("a slice of {} tokens, where its crop of {} x {} patches is {}", b - a, size.0, size.1, h * w));
+                }
+                if a - 1 >= frame_start {
+                    pos[a - 1][1] = origin + ho;
+                    pos[a - 1][2] = origin + wo;
+                }
+                if b < frame_end {
+                    pos[b][1] = origin + ho + h as u32 - 1;
+                    pos[b][2] = origin + wo + w as u32 - 1;
+                }
+                for r in 0..h {
+                    for c in 0..w {
+                        pos[a + r * w + c] = [origin, origin + ho + r as u32, origin + wo + c as u32];
+                    }
+                }
+            }
+            // (the newline that ends a row of slices: past the row's right edge, on its last row)
+            for k in 0..f.slices.len().saturating_sub(1) {
+                let (g0, g1) = (f.slices[k].1, f.slices[k + 1].0);
+                if g1 - g0 <= 2 {
+                    continue;
+                }
+                let (bh, right) = (((k / cols + 1) * sh - 1) as u32, (cols * sw) as u32);
+                for x in pos[g0 + 1..g1 - 1].iter_mut() {
+                    (x[1], x[2]) = (origin + bh, origin + right);
+                }
+            }
+            cur = origin + ch.max(cw) as u32 + 1;
+            cursor = frame_end;
+        }
+        if cursor < group_end {
+            line(&mut pos, cursor, group_end, cur);
+            cur += (group_end - cursor) as u32;
+        }
+        at = group_end;
+    }
+    if at < n {
+        line(&mut pos, at, n, cur);
+    }
+    if sizes.next().is_some() {
+        return err(format!("{} crops of images and fewer places for them in the prompt", crops.len()));
+    }
+    let next = pos.iter().flatten().copied().max().map_or(0, |m| m + 1);
+    Ok((pos, next))
 }
 
 /// The rotary's cos and sin (bf16, `half` of each a row) of M-RoPE positions: frequency i (theta^(-2i / (2 half))) turns by the position's t, h or w as i mod 3 is 0, 1 or 2 (the checkpoint's
@@ -1376,9 +1841,10 @@ mod tests {
             hidden: 128,
             embed: PatchEmbed::LinearRms { eps: 1e-5 },
             layers: Vec::new(),
-            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 256, act: Act::Gelu, out: 512, bias: true }),
+            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 256, act: Act::Gelu, out: 512, bias: true, merged_norm: None }),
             splice: Splice { image_token: 7, place: "<s><i><e>", positions: ImagePositions::Sequence },
             tiles: None,
+            slices: None,
         };
         let dir = std::env::temp_dir().join(format!("glyd-prep-stages-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1444,7 +1910,7 @@ mod tests {
         }
         // a small tower's: tiles of 4 pixels in patches of 2, one row of the text a side a tile; a picture of 6 x 4 pixels, each pixel its own grey
         let tiles = Tiles { side: 4, grids: vec![(4, 4), (4, 8), (8, 4)] };
-        let prep = Prep { min_pixels: 16, max_pixels: 48, image_token: 7, patch: 2, merge: 1, frames: 1, place: "<i>", tiles: Some((tiles, 1)) };
+        let prep = Prep { min_pixels: 16, max_pixels: 48, image_token: 7, patch: 2, merge: 1, frames: 1, place: "<i>", tiles: Some((tiles, 1)), slices: None };
         assert_eq!(prep.most_tokens(), 1 + 2 * 2);
         let mut png = vec![0u8; 0];
         {
@@ -1511,6 +1977,7 @@ mod tests {
             projector: TowerOut::Windows(Windows { norm_eps: 1e-6, window: 2, queries: 1, heads: 2, inter: 256, act: Act::Gelu, eps: 1e-12, out: 512, taps }),
             splice: Splice { image_token: 7, place: "<image>\n", positions: ImagePositions::Sequence },
             tiles: Some(Tiles { side: 64, grids: vec![(64, 64), (64, 128)] }),
+            slices: None,
         };
         let dir = std::env::temp_dir().join(format!("glyd-prep-tiles-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1571,7 +2038,7 @@ mod tests {
         assert!(positions(&ids, 9, &[]).is_err());
         assert_eq!(positions(&[5, 6], 9, &[]).unwrap(), (vec![[0; 3], [1; 3]], 2));
         // the template's one place an image, made as long as its tokens
-        let img = |gh, gw| Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None });
+        let img = |gh, gw| Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None, slices: None });
         assert_eq!(expand(&[1, 9, 2, 9, 3], 9, &[img(2, 4), img(4, 2)]).unwrap(), [1, 9, 9, 2, 9, 9, 3]);
         assert!(expand(&[1, 9, 9], 9, &[img(2, 2)]).is_err());
     }
@@ -1621,7 +2088,7 @@ mod tests {
     /// The decode, the bicubic resize, the normalization and the order of the patches are held by it.
     #[test]
     fn a_whole_images_pixels_are_the_processors() {
-        let prep = Prep { min_pixels: 65536, max_pixels: 1 << 20, image_token: 7, patch: 16, merge: 2, frames: 2, place: "<i>", tiles: None };
+        let prep = Prep { min_pixels: 65536, max_pixels: 1 << 20, image_token: 7, patch: 16, merge: 2, frames: 2, place: "<i>", tiles: None, slices: None };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 1_179_648));
         assert!(img.tiles.is_none());
@@ -1653,6 +2120,7 @@ mod tests {
             frames: 1,
             place: "<i>",
             tiles: Some((tiles, 12)),
+            slices: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.patches.len()), (72, 24, 1, 1_327_104));
@@ -1660,19 +2128,295 @@ mod tests {
         assert_eq!(digest(&img), "c311ce853cae856b23a0b920c3c3ce5d9b22c3a2a27fb96767a8b3df58a3c456");
     }
 
+    /// MiniCPM-V 4.7's marks (the release's config.json) and its tokenizer's image id marks and digits.
+    fn minicpm_slices(scale: usize) -> Prep {
+        use crate::runtime::kinds::Slices;
+        let s = Slices { scale, most: 9, block: 56, image: [248_078, 248_079], slice: [248_088, 248_089], newline: 198 };
+        let numbered = Numbered { marks: [248_090, 248_091], digits: [15, 16, 17, 18, 19, 20, 21, 22, 23, 24] };
+        Prep {
+            min_pixels: 56 * 56,
+            max_pixels: 10 * 2 * scale * scale,
+            image_token: 248_056,
+            patch: 14,
+            merge: 4,
+            frames: 1,
+            place: "<|image_pad|>\n",
+            tiles: None,
+            slices: Some((s, Some(numbered))),
+        }
+    }
+
+    /// MiniCPM-V 4.7's slicing arithmetic is its processor's: for each size, the grid of slices and every crop's patches (thumbnail first) that
+    /// transformers 5.18.0's `MiniCPMV4_6ImageProcessor` gives at the release's settings (448 a side, up to 9 slices), taken apart from this code. Small,
+    /// square, wide, tall, past the bounds and at them.
+    #[test]
+    fn slices_are_the_processors() {
+        let want: &[((usize, usize), (usize, usize), &[(usize, usize)])] = &[
+            ((500, 375), (0, 0), &[(28, 36)]),
+            ((800, 600), (2, 2), &[(28, 36); 5]),
+            ((448, 448), (0, 0), &[(32, 32)]),
+            ((449, 449), (2, 1), &[(32, 32), (24, 44), (24, 44)]),
+            ((1500, 1125), (3, 3), &[(28, 36); 10]),
+            ((300, 900), (3, 1), &[(56, 20), (32, 32), (32, 32), (32, 32)]),
+            ((2000, 300), (1, 4), &[(12, 84), (24, 40), (24, 40), (24, 40), (24, 40)]),
+            ((1024, 683), (2, 2), &[(28, 40); 5]),
+            ((100, 2000), (0, 0), &[(144, 8)]),
+            ((3000, 40), (0, 0), &[(4, 272)]),
+            ((60, 60), (0, 0), &[(32, 32)]),
+            ((640, 480), (1, 2), &[(28, 36), (40, 28), (40, 28)]),
+            ((1280, 720), (2, 3), &[(24, 44), (28, 36), (28, 36), (28, 36), (28, 36), (28, 36), (28, 36)]),
+            ((720, 400), (1, 2), &[(24, 44), (32, 32), (32, 32)]),
+        ];
+        for &((w, h), grid, crops) in want {
+            let g = sliced_grid(h, w, 9, 448);
+            assert_eq!(g.unwrap_or((0, 0)), grid, "{w} x {h}");
+            let (th, tw) = best_resize(h as f64, w as f64, 448, 56, g.is_none());
+            let mut got = vec![(th / 14, tw / 14)];
+            if let Some((gy, gx)) = g {
+                let (rh, rw) = refine_size(h, w, (gy, gx), 448, 56);
+                got.extend(std::iter::repeat_n((rh / gy / 14, rw / gx / 14), gy * gx));
+            }
+            assert_eq!(got, crops, "{w} x {h}");
+        }
+    }
+
+    /// The bucketed places of a crop (`kinds::bucket`) are the ones a GPU gives a crop of 25, 49 and 100 patches a side over a table of 70 (torch's
+    /// bucketize over arange on CUDA; on the CPU, where the boundaries are each rounded from f64, these three differ at some places).
+    #[test]
+    fn a_crops_places_are_bucketed_as_a_gpu_buckets_them() {
+        use crate::runtime::kinds::bucket;
+        let of = |n: usize| (0..n).map(|i| bucket(i, n, 70)).collect::<Vec<_>>();
+        let s25 = [0, 2, 5, 8, 11, 13, 16, 19, 22, 25, 27, 30, 33, 36, 39, 41, 44, 47, 50, 53, 55, 58, 61, 64, 67];
+        assert_eq!(of(25), s25);
+        let s49 = [
+            0, 1, 2, 4, 5, 7, 8, 9, 11, 12, 14, 15, 17, 18, 19, 21, 22, 24, 25, 27, 28, 30, 31, 32, 34, 35, 37, 38, 39, 41, 42, 44, 45, 47, 48, 49, 51, 52, 54,
+            55, 57, 58, 60, 61, 62, 64, 65, 67, 68,
+        ];
+        assert_eq!(of(49), s49);
+        let s100 = [
+            0, 0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 11, 12, 13, 13, 14, 15, 16, 16, 17, 18, 18, 19, 20, 20, 21, 22, 23, 23, 24, 25, 25, 26, 27,
+            27, 28, 29, 30, 30, 31, 32, 32, 33, 34, 35, 35, 36, 37, 37, 38, 39, 39, 40, 41, 41, 42, 43, 44, 44, 45, 46, 46, 47, 48, 49, 49, 50, 51, 51, 52, 53,
+            53, 54, 55, 55, 56, 57, 58, 58, 59, 60, 60, 61, 62, 63, 63, 64, 65, 65, 66, 67, 67, 68, 69,
+        ];
+        assert_eq!(of(100), s100);
+        // (a crop as wide as the table is its places one for one)
+        assert_eq!(of(70), (0..70).collect::<Vec<_>>());
+    }
+
+    /// MiniCPM-V 4.7's preprocessing on any machine: the fixture's picture at the release's settings is one thumbnail of 28 x 36 patches (63 tokens),
+    /// and at 224 a side a thumbnail and a grid of 2 x 2 slices of 12 x 20 patches (15 tokens each); each pixel tensor is, value for value, the one
+    /// transformers 5.18.0's `MiniCPMV4_6ImageProcessor` makes, rounded to bf16 and put in the cut of `kinds::Slices`: the digests are of the
+    /// processor's tensors, taken apart from this code. Its place in the text: its number, the thumbnail between its marks, the rows of slices.
+    #[test]
+    fn an_image_of_slices_pixels_are_the_processors() {
+        let prep = minicpm_slices(448);
+        let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
+        let g = img.slices.as_ref().expect("slices");
+        assert_eq!((&g.crops[..], g.grid, img.tokens(), img.runs(), img.patches.len()), (&[(28, 36)][..], (0, 0), 63, vec![63], 1008 * 588));
+        assert_eq!(digest(&img), "68293784f05d817e58815abe34fed9b58270b4f9fe123b371974b021b19c0725");
+        let small = minicpm_slices(224).image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
+        let g = small.slices.as_ref().expect("slices");
+        assert_eq!((&g.crops[..], g.grid, small.tokens(), small.runs()), (&[(12, 20); 5][..], (2, 2), 75, vec![15; 5]));
+        assert_eq!(digest(&small), "eac0c7db4c02425aff046b96d5a1599db962cf3cd39faf69516735479e4cc6be");
+        let pad = |n: usize| std::iter::repeat_n(248_056u32, n);
+        let mut want: Vec<u32> = vec![248_090, 16, 17, 248_091, 248_078];
+        want.extend(pad(15));
+        want.push(248_079);
+        for row in 0..2 {
+            if row > 0 {
+                want.push(198);
+            }
+            for _ in 0..2 {
+                want.push(248_088);
+                want.extend(pad(15));
+                want.push(248_089);
+            }
+        }
+        assert_eq!(g.ids(12), want);
+        // (the template's place for each image made its number, its marks and its tokens; the first image 0)
+        let ids = expand(&[5, 248_056, 198, 248_056, 7], 248_056, &[Arc::new(small), Arc::new(img)]).unwrap();
+        assert_eq!((&ids[..5], ids[want.len()], ids.len()), (&[5, 248_090, 15, 248_091, 248_078][..], 198, 3 + (want.len() - 1) + 3 + 2 + 63));
+    }
+
+    /// MiniCPM-V 4.7's canvas positions are transformers 5.18.0's `MiniCPMV4_7Model.get_rope_index` of the release's own prompts (made by its processor
+    /// and chat template: one image of 2 x 2 slices; two images in a message, one of 3 x 3 slices; an image after text in a later turn, a tall one of 3 x
+    /// 1 slices; a wide one of 1 x 4), on the CPU and on the GPU alike: the digests are of its positions, the next position its rope deltas'.
+    #[test]
+    fn canvas_positions_are_the_releases() {
+        let s = minicpm_slices(448).slices.expect("slices").0;
+        let one: &[(u32, usize)] = &[
+            (248045, 1),
+            (846, 1),
+            (198, 1),
+            (248090, 1),
+            (15, 1),
+            (248091, 1),
+            (248078, 1),
+            (248056, 63),
+            (248079, 1),
+            (248088, 1),
+            (248056, 63),
+            (248089, 1),
+            (248088, 1),
+            (248056, 63),
+            (248089, 1),
+            (198, 1),
+            (248088, 1),
+            (248056, 63),
+            (248089, 1),
+            (248088, 1),
+            (248056, 63),
+            (248089, 1),
+            (198, 1),
+            (72240, 1),
+            (424, 1),
+            (13, 1),
+            (248046, 1),
+            (198, 1),
+            (248045, 1),
+            (74455, 1),
+            (198, 1),
+            (248068, 1),
+            (271, 1),
+            (248069, 1),
+            (271, 1),
+        ];
+        let mut two: Vec<(u32, usize)> = vec![(248045, 1), (846, 1), (198, 1), (248090, 1), (15, 1), (248091, 1), (248078, 1), (248056, 63), (248079, 1)];
+        for row in 0..3 {
+            if row > 0 {
+                two.push((198, 1));
+            }
+            for _ in 0..3 {
+                two.extend([(248088, 1), (248056, 63), (248089, 1)]);
+            }
+        }
+        two.extend([(198, 1), (248090, 1), (16, 1), (248091, 1), (248078, 1), (248056, 63), (248079, 1), (198, 1), (22365, 1), (30, 1), (248046, 1)]);
+        two.extend([(198, 1), (248045, 1), (74455, 1), (198, 1), (248068, 1), (271, 1), (248069, 1), (271, 1)]);
+        let later: &[(u32, usize)] = &[
+            (248045, 1),
+            (846, 1),
+            (198, 1),
+            (12675, 1),
+            (13, 1),
+            (248046, 1),
+            (198, 1),
+            (248045, 1),
+            (74455, 1),
+            (198, 1),
+            (248068, 1),
+            (271, 1),
+            (248069, 1),
+            (271, 1),
+            (9419, 1),
+            (13, 1),
+            (248046, 1),
+            (198, 1),
+            (248045, 1),
+            (846, 1),
+            (198, 1),
+            (2939, 1),
+            (411, 1),
+            (30, 1),
+            (198, 1),
+            (248090, 1),
+            (15, 1),
+            (248091, 1),
+            (248078, 1),
+            (248056, 70),
+            (248079, 1),
+            (248088, 1),
+            (248056, 64),
+            (248089, 1),
+            (198, 1),
+            (248088, 1),
+            (248056, 64),
+            (248089, 1),
+            (198, 1),
+            (248088, 1),
+            (248056, 64),
+            (248089, 1),
+            (248046, 1),
+            (198, 1),
+            (248045, 1),
+            (74455, 1),
+            (198, 1),
+            (248068, 1),
+            (271, 1),
+            (248069, 1),
+            (271, 1),
+        ];
+        let wide: &[(u32, usize)] = &[
+            (248045, 1),
+            (846, 1),
+            (198, 1),
+            (248090, 1),
+            (15, 1),
+            (248091, 1),
+            (248078, 1),
+            (248056, 63),
+            (248079, 1),
+            (248088, 1),
+            (248056, 60),
+            (248089, 1),
+            (248088, 1),
+            (248056, 60),
+            (248089, 1),
+            (248088, 1),
+            (248056, 60),
+            (248089, 1),
+            (248088, 1),
+            (248056, 60),
+            (248089, 1),
+            (198, 1),
+            (4274, 1),
+            (13, 1),
+            (248046, 1),
+            (198, 1),
+            (248045, 1),
+            (74455, 1),
+            (198, 1),
+            (248068, 1),
+            (271, 1),
+            (248069, 1),
+            (271, 1),
+        ];
+        let cases: [(&[(u32, usize)], Vec<(usize, usize)>, &str, u32); 4] = [
+            (one, vec![(28, 36); 5], "70d1ed06eac46c105fd431d807d34614600513a6a2ada280f831cb37cdc694bb", 37),
+            (&two, vec![(28, 36); 11], "70ad55e6e5811cc9ca9604de1ea6e4a90c7bb23c8114b0126fd91c82b353d9f6", 58),
+            (later, vec![(56, 20), (32, 32), (32, 32), (32, 32)], "e80ccc774ba87938ee0708c553f07363bf4a0cd68b93568988d510210299d5dc", 62),
+            (wide, vec![(12, 84), (24, 40), (24, 40), (24, 40), (24, 40)], "b9717de0739eeb88c30aff53c181810e49ccd24b096fdd51809eb2dc37853c70", 58),
+        ];
+        for (k, (rle, crops, want, next)) in cases.into_iter().enumerate() {
+            let ids: Vec<u32> = rle.iter().flat_map(|&(t, n)| std::iter::repeat_n(t, n)).collect();
+            let (pos, after) = canvas_positions(&ids, 248_056, &s, &crops).unwrap_or_else(|e| panic!("case {k}: {}", e.msg));
+            let text: Vec<String> = pos.iter().map(|p| format!("{},{},{}", p[0], p[1], p[2])).collect();
+            use sha2::{Digest, Sha256};
+            let got: String = Sha256::digest(text.join(";").as_bytes()).iter().map(|x| format!("{x:02x}")).collect();
+            assert_eq!((got.as_str(), after), (want, next), "case {k}");
+        }
+        // (crops that do not fit the prompt's places are refused in words)
+        let ids: Vec<u32> = one.iter().flat_map(|&(t, n)| std::iter::repeat_n(t, n)).collect();
+        assert!(canvas_positions(&ids, 248_056, &s, &[(28, 36); 4]).is_err() && canvas_positions(&ids, 248_056, &s, &[(28, 36); 6]).is_err());
+        assert!(canvas_positions(&ids, 248_056, &s, &[(28, 32); 5]).is_err());
+    }
+
     /// The small random models that read images, as `logitsmodel CASE DIR --servable` makes them for the GPU job's image checks: the description
     /// has the tower, the image processor's settings written beside it are read, the tokenizer has the image's place with the image token at the
     /// id config.json names, the release's chat template writes an image part as that place, and the fixture's picture is as many tokens as the
     /// family's arithmetic says for the small tower (LFM3-VL's: 512 x 384 pixels in blocks of 32; Granite Vision's: tiles of 64 pixels, two rows a
-    /// side a tile, the base tile and the kept part of a grid of 1 x 2 tiles with a newline a row).
+    /// side a tile, the base tile and the kept part of a grid of 1 x 2 tiles with a newline a row; MiniCPM-V 4.7's: the release's thumbnail of 28 x
+    /// 36 patches).
     #[cfg(feature = "dev")]
     #[test]
     fn the_small_models_that_read_images_are_servable() {
-        for (case, place, tokens) in [("lfm3-vl", "<|vision_start|><|image|><|vision_end|>", 192), ("granite-vision", "<image>\n", 4 + 2 * 3)] {
+        for (case, place, tokens) in
+            [("lfm3-vl", "<|vision_start|><|image|><|vision_end|>", 192), ("granite-vision", "<image>\n", 4 + 2 * 3), ("minicpm-v", "<|image_pad|>\n", 63)]
+        {
             let dir = std::env::temp_dir().join(format!("glyd-seeing-{}-{case}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             match case {
                 "lfm3-vl" => crate::logits::lfm3_vl_random(&dir),
+                "minicpm-v" => crate::logits::minicpm_v_random(&dir),
                 _ => crate::logits::granite_vision_random(&dir),
             }
             .unwrap_or_else(|e| panic!("{case}: {}", e.msg));
@@ -1689,7 +2433,9 @@ mod tests {
             let ids = tok.encode_with(&format!("a{place}b"), false).unwrap();
             assert_eq!(ids.iter().filter(|&&i| i == prep.image_token).count(), 1, "{case}: {ids:?}");
             assert!(!ids.contains(&0), "{case}: {ids:?}");
-            assert_eq!(expand(&ids, prep.image_token, &[Arc::new(img)]).unwrap().len(), ids.len() + tokens - 1, "{case}");
+            // (an image of slices' place has its marks too: its number's three and the thumbnail's two)
+            let marks = if img.slices.is_some() { 5 } else { 0 };
+            assert_eq!(expand(&ids, prep.image_token, &[Arc::new(img)]).unwrap().len(), ids.len() + tokens + marks - 1, "{case}");
             let chat = crate::chat::Chat::load(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg)).unwrap_or_else(|| panic!("{case}: no chat template"));
             assert_eq!(chat.image_part().as_deref(), Some(place), "{case}");
             std::fs::remove_dir_all(&dir).unwrap();
