@@ -12,7 +12,7 @@
 # Pools (the label a job asks for: runs-on ["self-hosted","<label>"]):
 #   aws-linux-x64    c7i.2xlarge  image.sh's CI image   runner-linux.sh  the seconds-long Linux jobs (the PC's light runners carry the label too)
 #   aws-ci-cpu       c7i.2xlarge  image.sh's CI image   runner-linux.sh  the PC's heavy jobs, label `ci-cpu` (below)
-#   aws-linux-arm64  c7g.2xlarge  Ubuntu 24.04 (arm64)  runner-linux.sh
+#   aws-linux-arm64  c7g.2xlarge  image.sh's CI image   runner-linux.sh  the aarch64 platform jobs
 #   aws-windows-x64  c7i.2xlarge  windows-image.ps1's   runner-windows.ps1
 # (runner-linux.sh works on Canonical's plain Ubuntu 24.04 too: it installs at boot what the image has.)
 # The aws-ci-cpu runners carry `ci-cpu` (and only it), the label the PC's CPU runners carry too: a job sent there (CI_POOL_RUNNER: the build and test
@@ -77,6 +77,8 @@ setvar() { # name value
 pool_type() {
   case $1 in
     aws-linux-x64) echo "${AWS_LINUX_X64_TYPE:-c7i.2xlarge}" ;;
+    # (AWS_CI_CPU_TYPE: c8a.2xlarge ran the engine's tests in 497 s and its plans test in 342 s, against 641-696 s and 490-541 s on c7i.2xlarge and
+    # 305 s and 364 s on the PC (2026-12-08); the CI role must allow the type)
     aws-ci-cpu) echo "${AWS_CI_CPU_TYPE:-c7i.2xlarge}" ;;
     aws-linux-arm64) echo "${AWS_LINUX_ARM64_TYPE:-c7g.2xlarge}" ;;
     aws-windows-x64) echo "${AWS_WINDOWS_X64_TYPE:-c7i.2xlarge}" ;;
@@ -94,6 +96,7 @@ pool_os() { case $1 in aws-windows-*) echo windows ;; *) echo linux ;; esac; }
 # On-demand prices, us-east-1, dollars an hour (Windows with its licence). A type not listed counts as $4 an hour.
 PRICES='{"c7i.large":0.08925,"c7i.xlarge":0.1785,"c7i.2xlarge":0.357,"c7i.4xlarge":0.714,"c7i.8xlarge":1.428,"c7i.16xlarge":2.856,
 "c7g.xlarge":0.1445,"c7g.2xlarge":0.289,"c7g.4xlarge":0.578,"m7i.2xlarge":0.4032,"m7g.2xlarge":0.3264,"c7a.2xlarge":0.41056,
+"c8a.2xlarge":0.43108,"c8a.4xlarge":0.86216,"c8i.2xlarge":0.37484,"c8i.4xlarge":0.74968,
 "t3.micro":0.0104,"t3.small":0.0208,"t3.medium":0.0416,"t3.large":0.0832,"t3.xlarge":0.1664,
 "g6.xlarge":0.8048,"g6.2xlarge":0.9776,"g6.4xlarge":1.3232,"g6.12xlarge":4.6016,"g6e.xlarge":1.861,"g6e.2xlarge":2.24208,"g5.xlarge":1.006,"g4dn.xlarge":0.526,
 "c7i.xlarge/windows":0.3625,"c7i.2xlarge/windows":0.725,"c7i.4xlarge/windows":1.45,"m7i.2xlarge/windows":0.7712}'
@@ -377,15 +380,21 @@ tick() {
 
   # tidying: a pool's runner whose machine is gone is removed; a pool's machine ends when its runner is gone (its one job is done) 2 minutes after it
   # started, when its runner is still not online after 20 minutes, or past its hard stop. (The machines as they are now, those this process started
-  # among them: a runner still booting is offline, and must not be taken for one whose machine is gone.)
+  # among them: a runner still booting is offline, and must not be taken for one whose machine is gone.) A runner is removed only when two passes
+  # in a row found it with no machine: one registered by another process (a start by hand, start.sh) between this pass's two listings has its
+  # machine by the next pass; removed at once, its machine started and found no registration.
   instances > "$I" || return 1
   gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.id) \(.name) \(.status)"' > "$work/runner-ids" || return 1
+  : > "$work/orphans.now"
   while read -r rid name status; do
     if [ "$status" = offline ] && ! grep -qx "$name" "$work/launched" 2> /dev/null \
         && ! jq -e --arg n "$name" '.[] | select(.runner == $n and (.state == "pending" or .state == "running"))' "$I" > /dev/null; then
+      echo "$name" >> "$work/orphans.now"
+      grep -qx "$name" "$work/orphans" 2> /dev/null || continue
       if [ "$DRY" = 1 ]; then say "(dry run) would remove runner $name"; else gha api -X DELETE "repos/$REPO/actions/runners/$rid" > /dev/null && say "removed runner $name"; fi
     fi
   done < "$work/runner-ids"
+  mv "$work/orphans.now" "$work/orphans"
   jq -r --argjson now "$NOW" --argjson hard "$HARD_MIN" '.[] | select(.pool != null and (.state == "pending" or .state == "running") and (($now - .launch) > 120))
       | "\(.id) \(.runner // "none") \($now - .launch) \($now - .launch > $hard * 60 + 900)"' "$I" > "$work/old"
   local end
