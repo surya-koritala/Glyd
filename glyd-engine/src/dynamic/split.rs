@@ -4,6 +4,17 @@
 //! GPUs (some machines' direct copies are not to be trusted). A draft head of the model drafts on the last stage (src/dynamic/head.rs): a round's
 //! drafts there, its verify pass through every stage (`Dyn::verify_rows`), every stage gone back to the drafts kept (`Dyn::rewind`), the head again
 //! on the kept rows there; the tokens are the steps' one at a time, as on one GPU.
+//!
+//! A pass's work goes through the stages as a queue (`Split::pass`, #197): a prompt's chunk, or a sequence's decode row, is a job; each stage takes its
+//! jobs in order, and hands each one's rows to the next stage as soon as it is done with it, then starts its next job at once, so the stages work at the
+//! same time on different jobs. At most a job a stage and one more are in the queue at once (`QUEUED`): a slow stage holds the ones before it back, and
+//! the rows in flight stay bounded. A decode step of one sequence is one job, one round trip through the stages.
+//!
+//! The stages hold several sequences where the scheduler asks for them (#614, `ModelStep::slots`): each stage's engine holds each sequence's keys, values
+//! and states (`Dyn::add_seqs`), a job names its sequence (`Dyn::select`), and a decode step of several sequences is a job a sequence, queued through the
+//! stages one after another, the last stage keeping each row's head output in its place among the step's rows, as one GPU's step of rows one at a time
+//! does (`Dyn::decode_rows`): each sequence's reply is its reply alone. Two or more stages on one GPU are what a machine with one GPU checks this on
+//! (`splitcheck`: every stage on GPU 0, each its own thread and stream, the hand-over through host memory as on several).
 
 use super::{Dyn, HeadOut, ModelDesc, Opts, Stage};
 use crate::ffi::{err, Error, Result};
@@ -13,15 +24,23 @@ use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 enum Cmd {
-    Reset,
-    /// Rows through the stage; `chunk`: a prompt's chunk (the stage that drafts runs its head on its rows too).
+    /// Sequence `slot` empty again (its tokens none, its states zeroed).
+    Reset(usize),
+    /// Rows of sequence `slot` through the stage; `chunk`: a prompt's chunk (the stage that drafts runs its head on its rows too). The last stage, where `head`,
+    /// reads the row's sample after its pass and, where `keep` says, moves the head's row to that row of the head's (a step of several sequences' rows).
     Rows {
+        slot: usize,
         tokens: Vec<u32>,
         at: usize,
         io: Vec<u16>,
         head: bool,
         chunk: bool,
+        keep: Option<usize>,
     },
+    /// Room for `n` sequences: the head's rows for `n` on the last stage (`Dyn::set_head_rows`), the keys, values and states of `n - 1` more (`Dyn::add_seqs`).
+    Seqs(usize),
+    /// The last stage's head rows are a step's `n` rows (their candidates and sums made afresh when asked).
+    Fresh(usize),
     /// A round's verify pass through the stage (the head on every row on the last).
     Verify {
         tokens: Vec<u32>,
@@ -52,13 +71,15 @@ enum Cmd {
     /// A question of the last pass's head rows, answered on the last stage's GPU as one GPU's step answers it (`RowAsk`).
     Row(RowAsk),
     Describe,
-    /// The sequence's prompt and its images (`Dyn::set_images`): the first stage runs the tower over them, each stage turns its rows by their positions.
-    Images(Vec<u32>, Vec<std::sync::Arc<crate::vision::Image>>),
+    /// Sequence `slot`'s prompt and its images (`Dyn::set_images`): the first stage runs the tower over them, each stage turns its rows by their positions.
+    Images(usize, Vec<u32>, Vec<std::sync::Arc<crate::vision::Image>>),
 }
 
 enum Out {
     Done(Result<()>),
     Rows(Result<Vec<u16>>),
+    /// A job's rows for the next stage, and on the last stage the row's sample where it ran the head.
+    Passed(Result<(Vec<u16>, Option<Sample>)>),
     Tokens(Result<Vec<u32>>),
     Head(Result<HeadOut>),
     Flag(bool),
@@ -80,8 +101,12 @@ pub type MakeStage = std::sync::Arc<dyn Fn(Stage, &Opts) -> Result<Dyn> + Send +
 
 pub struct Split {
     w: Vec<Worker>,
-    /// Tokens in the cache.
+    /// Tokens in the cache (sequence 0's: a reply alone's, `prefill` and `step`).
     pub n: usize,
+    /// The tokens of each other sequence the stages hold (`Cmd::Seqs`): sequence k's at k - 1.
+    more: Vec<usize>,
+    /// The sequences the plan holds (`Gen::take_plan`): the scheduler's step holds no more (none: a check's, as many as it asks).
+    planned: Option<usize>,
     ctx: usize,
     chunk: usize,
     eos: Vec<i64>,
@@ -93,6 +118,48 @@ pub struct Split {
 
 fn gone() -> Error {
     Error("a GPU stage's thread ended".into())
+}
+
+/// A job of a pass through the stages (`Split::pass`): sequence `slot`'s `tokens` from position `at`, a prompt's chunk where `chunk`; the head on its last row
+/// where `head`, the row then kept at row `keep` of the head's where given.
+struct Job {
+    slot: usize,
+    tokens: Vec<u32>,
+    at: usize,
+    head: bool,
+    chunk: bool,
+    keep: Option<usize>,
+}
+
+/// The most jobs a pass has had in flight at once since the process began (`Split::pass`): a check reads that its stages worked at the same time.
+pub static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The jobs in flight at once (`Split::pass`): one a stage and one more queued; a development build's GLYD_SPLIT_QUEUE=0 holds every job to the stages one
+/// after another (a job through every stage before the next begins), to compare.
+fn queued(stages: usize) -> usize {
+    match crate::tune!("GLYD_SPLIT_QUEUE").as_deref() {
+        Some("0") => 1,
+        _ => stages + 1,
+    }
+}
+
+/// A stage's job (`Cmd::Rows`) on its engine: the sequence's rows through it, and where it is the last and runs the head, the row's sample and its place.
+#[allow(clippy::too_many_arguments)]
+fn stage_job(e: &mut Dyn, slot: usize, tokens: &[u32], at: usize, io: &mut Vec<u16>, head: bool, chunk: bool, keep: Option<usize>) -> Result<Option<Sample>> {
+    e.select(slot)?;
+    if chunk {
+        e.stage_chunk(tokens, at, io, head as usize)?;
+    } else {
+        e.stage_rows(tokens, at, io, head as usize)?;
+    }
+    if !(head && e.stage.last) {
+        return Ok(None);
+    }
+    let s = e.read_sample()?;
+    if let Some(row) = keep.filter(|&r| r > 0) {
+        e.move_head_rows(row, 1)?;
+    }
+    Ok(Some(s))
 }
 
 impl Split {
@@ -130,11 +197,20 @@ impl Split {
                     let _ = otx.send(Out::Done(Ok(())));
                     while let Ok(c) = crx.recv() {
                         let out = match c {
-                            Cmd::Reset => Out::Done(e.reset()),
-                            Cmd::Rows { tokens, at, mut io, head, chunk } => Out::Rows(
-                                if chunk { e.stage_chunk(&tokens, at, &mut io, head as usize) } else { e.stage_rows(&tokens, at, &mut io, head as usize) }
-                                    .map(|_| io),
-                            ),
+                            Cmd::Reset(slot) => Out::Done(e.select(slot).and_then(|_| e.reset())),
+                            Cmd::Rows { slot, tokens, at, mut io, head, chunk, keep } => {
+                                Out::Passed(stage_job(&mut e, slot, &tokens, at, &mut io, head, chunk, keep).map(|s| (io, s)))
+                            }
+                            Cmd::Seqs(n) => Out::Done((|| {
+                                if e.stage.last {
+                                    e.set_head_rows(n)?;
+                                }
+                                e.add_seqs(n.saturating_sub(e.seqs().0))
+                            })()),
+                            Cmd::Fresh(n) => {
+                                e.cands.fresh(n);
+                                Out::Done(Ok(()))
+                            }
                             Cmd::Verify { tokens, at, mut io } => Out::Rows(e.verify_rows(&tokens, at, &mut io, tokens.len()).map(|_| io)),
                             Cmd::Drafts { last, given } => Out::Tokens(e.stage_drafts(last, given.as_deref())),
                             Cmd::HeadOut { rows, words } => Out::Head(e.head_out(rows, words)),
@@ -146,7 +222,7 @@ impl Split {
                             Cmd::Logprob(l) => Out::Logprob(e.logprob(l)),
                             Cmd::Row(a) => Out::Row(row_ask(&mut e, a)),
                             Cmd::Describe => Out::Text(e.describe()),
-                            Cmd::Images(prompt, images) => Out::Done(e.set_images(&prompt, &images)),
+                            Cmd::Images(slot, prompt, images) => Out::Done(e.select(slot).and_then(|_| e.set_images(&prompt, &images))),
                         };
                         if otx.send(out).is_err() {
                             break;
@@ -163,7 +239,8 @@ impl Split {
                 _ => return Err(gone()),
             }
         }
-        let mut s = Split { w, n: 0, ctx: o.ctx.div_ceil(16) * 16, chunk: o.chunk.max(1), eos, drafting: false, next: Vec::new() };
+        let mut s =
+            Split { w, n: 0, more: Vec::new(), planned: None, ctx: o.ctx.div_ceil(16) * 16, chunk: o.chunk.max(1), eos, drafting: false, next: Vec::new() };
         let last = s.w.len() - 1;
         s.drafting = matches!(s.ask(last, Cmd::Drafting)?, Out::Flag(true));
         Ok(s)
@@ -185,28 +262,116 @@ impl Split {
         Ok(())
     }
 
-    /// The rows through every stage in turn, the first at `at`; the head on the last row where `head`; `chunk`: a prompt's chunk.
-    fn rows(&mut self, tokens: &[u32], at: usize, head: bool, chunk: bool) -> Result<()> {
-        let mut io = Vec::new();
-        for k in 0..self.w.len() {
-            match self.ask(k, Cmd::Rows { tokens: tokens.to_vec(), at, io, head, chunk })? {
-                Out::Rows(r) => io = r?,
-                _ => return Err(gone()),
+    /// The jobs through the stages as a queue (see the module's words): each stage takes its jobs in order and hands each one's rows to the next as soon as it
+    /// is done, at most `queued` jobs in flight; each job's sample, where the last stage ran its head. A stage that fails a job fails the pass, after every job
+    /// in flight has come back (no answer is left for a later question).
+    fn pass(&self, jobs: Vec<Job>) -> Result<Vec<Option<Sample>>> {
+        let (k, n) = (self.w.len(), jobs.len());
+        let most = queued(k);
+        let send = |s: usize, j: &Job, io: Vec<u16>| -> Result<()> {
+            let c = Cmd::Rows { slot: j.slot, tokens: j.tokens.clone(), at: j.at, io, head: j.head, chunk: j.chunk, keep: j.keep };
+            self.w[s].tx.as_ref().ok_or_else(gone)?.send(c).map_err(|_| gone())
+        };
+        let mut out = vec![None; n];
+        // (the jobs sent and not answered, oldest first: a stage answers its own in the order they were sent, so the oldest is the next answer of its stage)
+        let mut fifo = std::collections::VecDeque::new();
+        let (mut next, mut ended, mut failed) = (0, 0, None);
+        loop {
+            while failed.is_none() && next < n && next - ended < most {
+                match send(0, &jobs[next], Vec::new()) {
+                    Ok(()) => fifo.push_back((0, next)),
+                    Err(e) => failed = Some(e),
+                }
+                next += 1;
+            }
+            IN_FLIGHT.fetch_max(fifo.len(), std::sync::atomic::Ordering::Relaxed);
+            let Some((s, j)) = fifo.pop_front() else { break };
+            let got = match self.w[s].rx.recv() {
+                Ok(Out::Passed(r)) => r,
+                _ => Err(gone()),
+            };
+            match got {
+                Ok((io, sample)) if failed.is_none() => {
+                    if s + 1 == k {
+                        out[j] = sample;
+                        ended += 1;
+                    } else if let Err(e) = send(s + 1, &jobs[j], io) {
+                        failed = Some(e);
+                    } else {
+                        fifo.push_back((s + 1, j));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
             }
         }
-        Ok(())
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+
+    /// A prompt of sequence `slot` after its `at` tokens, in chunks queued through the stages; the head on its last row where `head` (its sample).
+    fn chunks(&self, slot: usize, tokens: &[u32], at: usize, head: bool) -> Result<Option<Sample>> {
+        let pieces: Vec<&[u32]> = tokens.chunks(self.chunk).collect();
+        let last = pieces.len().saturating_sub(1);
+        let jobs = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Job { slot, tokens: p.to_vec(), at: at + i * self.chunk, head: head && i == last, chunk: true, keep: None })
+            .collect();
+        Ok(self.pass(jobs)?.pop().flatten())
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        self.each(&|| Cmd::Reset)?;
+        self.each(&|| Cmd::Reset(0))?;
         self.n = 0;
         Ok(())
+    }
+
+    /// The sequences the stages hold (`Cmd::Seqs`).
+    pub fn seqs(&self) -> usize {
+        1 + self.more.len()
+    }
+
+    /// Room for `n` sequences on every stage (more than one: not where the last stage drafts with a head of the model, whose rounds are one sequence's).
+    fn hold(&mut self, n: usize) -> Result<()> {
+        if n <= self.seqs() || self.drafting {
+            return Ok(());
+        }
+        self.each(&|| Cmd::Seqs(n))?;
+        self.more.resize(n - 1, 0);
+        Ok(())
+    }
+
+    /// Sequence `slot`'s tokens in the cache.
+    fn held_of(&self, slot: usize) -> usize {
+        if slot == 0 {
+            self.n
+        } else {
+            self.more.get(slot - 1).copied().unwrap_or(0)
+        }
+    }
+
+    fn set_held(&mut self, slot: usize, n: usize) {
+        if slot == 0 {
+            self.n = n;
+        } else if let Some(x) = self.more.get_mut(slot - 1) {
+            *x = n;
+        }
     }
 
     /// The sequence begins with `prompt`, whose images are `images` in order (none: a text): every stage told before its first chunk, the first running the
     /// tower as the chunks reach their rows (src/dynamic/images.rs). A model with no vision tower refuses images in words.
     pub fn set_images(&self, prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<()> {
-        self.each(&|| Cmd::Images(prompt.to_vec(), images.to_vec()))
+        self.set_images_of(0, prompt, images)
+    }
+
+    /// `set_images` of sequence `slot`.
+    fn set_images_of(&self, slot: usize, prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<()> {
+        self.each(&|| Cmd::Images(slot, prompt.to_vec(), images.to_vec()))
     }
 
     /// Whether the last stage drafts with a head of the model (`spec_round`).
@@ -267,13 +432,8 @@ impl Split {
         if self.n + tokens.len() + 1 > self.ctx {
             return err(format!("{} tokens and {} more, where the cache holds {}", self.n, tokens.len(), self.ctx));
         }
-        let mut at = 0;
-        while at < tokens.len() {
-            let n = self.chunk.min(tokens.len() - at);
-            self.rows(&tokens[at..at + n], self.n, at + n == tokens.len(), true)?;
-            self.n += n;
-            at += n;
-        }
+        self.chunks(0, tokens, self.n, true)?;
+        self.n += tokens.len();
         self.sample()
     }
 
@@ -282,7 +442,7 @@ impl Split {
         if self.n + 1 > self.ctx {
             return err("the cache is full");
         }
-        self.rows(&[token], self.n, true, false)?;
+        self.pass(vec![Job { slot: 0, tokens: vec![token], at: self.n, head: true, chunk: false, keep: None }])?;
         self.n += 1;
         self.sample()
     }
@@ -650,10 +810,13 @@ impl crate::conv::Gen for Run {
             Run::Split(_) | Run::Tp(_) => None,
         }
     }
-    /// One GPU: the engine's pools are the plan's (`Dyn::take_plan`); stages and layers across GPUs hold one sequence, its rings made at the load.
+    /// One GPU: the engine's pools are the plan's (`Dyn::take_plan`); stages hold the plan's sequences at most (`as_step`), each its rings and states made
+    /// when the scheduler asks for them; layers across GPUs hold one sequence, its rings made at the load.
     fn take_plan(&mut self, users: usize, kv: u64) {
-        if let Run::One(e) = self {
-            e.take_plan(users, kv);
+        match self {
+            Run::One(e) => e.take_plan(users, kv),
+            Run::Split(e) => e.planned = Some(users.max(1)),
+            Run::Tp(_) => {}
         }
     }
     /// One GPU: the engine's adapters (src/dynamic/adapters.rs); stages and layers across GPUs serve none.
@@ -679,13 +842,23 @@ impl crate::conv::Gen for Run {
             Run::Tp(_) => err("a model with every layer across GPUs reads no images yet"),
         }
     }
-    /// One GPU: the engine's own step (src/dynamic/rows.rs); stages and layers across GPUs: a step of one sequence at a time (`ModelStep for Run`), its slot empty (what a
-    /// reply before this left in the cache is not a scheduler's sequence, which begins at its first token: `serve_rows` empties the executor's the same way).
+    /// One GPU: the engine's own step (src/dynamic/rows.rs); stages: a step of as many sequences as `users` asks, the plan's at most (`take_plan`; one where the
+    /// last stage drafts), layers across GPUs: of one sequence (`ModelStep for Run`); their slots empty (what a reply before this left in the cache is not a
+    /// scheduler's sequence, which begins at its first token: `serve_rows` empties the executor's the same way).
     fn as_step(&mut self, users: usize) -> Result<Option<(usize, &mut dyn crate::sched::ModelStep)>> {
         match self {
             Run::One(e) => crate::conv::Gen::as_step(e, users),
             Run::Split(_) | Run::Tp(_) if super::rows::exact() => err(super::rows::exact_refused("it is spread over more than one GPU")),
-            Run::Split(_) | Run::Tp(_) => {
+            Run::Split(e) => {
+                e.hold(e.planned.map_or(users, |p| p.min(users)).max(1))?;
+                for slot in 0..e.seqs() {
+                    e.each(&|| Cmd::Reset(slot))?;
+                    e.set_held(slot, 0);
+                }
+                let k = e.seqs();
+                Ok(Some((k, self as &mut dyn crate::sched::ModelStep)))
+            }
+            Run::Tp(_) => {
                 self.reset()?;
                 Ok(Some((1, self as &mut dyn crate::sched::ModelStep)))
             }
@@ -703,19 +876,20 @@ impl Run {
         }
     }
 
-    /// Tokens in the cache.
-    fn held(&self) -> usize {
+    /// Tokens in the cache of sequence `slot` (stages hold several; one GPU and layers across GPUs, as a step of this kind, one).
+    fn held(&self, slot: usize) -> usize {
         match self {
             Run::One(e) => e.n,
-            Run::Split(e) => e.n,
+            Run::Split(e) => e.held_of(slot),
             Run::Tp(e) => e.held(),
         }
     }
 }
 
-/// Stages or layers across GPUs as a scheduler's step of one sequence at a time (R4a #138: every model is served by `Sched`, none by a loop of its own): one slot, emptied
-/// at the sequence's end; a prompt in one call (the stages run it a chunk at a time), a token a decode step, a draw read from the last stage's logits row. Across
-/// GPUs a step holds one sequence: `stage_rows` and the gathers take one.
+/// Stages or layers across GPUs as a scheduler's step (R4a #138: every model is served by `Sched`, none by a loop of its own): stages hold as many sequences as
+/// `as_step` made them room for (#614), layers across GPUs one; a slot emptied at its sequence's end; a prompt in one call (the stages run it a chunk at a time,
+/// queued through them), a token a sequence a decode step (the stages' jobs, one a sequence, queued), a draw read from the last stage's logits rows. Across GPUs
+/// a step holds one sequence: the gathers take one.
 impl crate::sched::ModelStep for Run {
     fn window(&self) -> usize {
         crate::conv::Gen::capacity(self)
@@ -727,7 +901,10 @@ impl crate::sched::ModelStep for Run {
         0
     }
     fn slots(&self) -> Option<usize> {
-        Some(1)
+        Some(match self {
+            Run::Split(e) => e.seqs(),
+            _ => 1,
+        })
     }
     /// One GPU: its engine's context (it runs on this thread); stages and every layer across GPUs run on threads of their own, each its GPU's.
     fn make_current(&mut self) -> Result<()> {
@@ -754,22 +931,58 @@ impl crate::sched::ModelStep for Run {
     fn images(&mut self, slot: i32, prompt: &[u32], images: &[std::sync::Arc<crate::vision::Image>]) -> Result<()> {
         match self {
             Run::One(e) => crate::sched::ModelStep::images(e, slot, prompt, images),
-            Run::Split(e) => e.set_images(prompt, images),
+            Run::Split(e) => e.set_images_of(slot.max(0) as usize, prompt, images),
             Run::Tp(_) if images.is_empty() => Ok(()),
             Run::Tp(_) => err("a model with every layer across GPUs reads no images yet"),
         }
     }
-    fn prefill(&mut self, _pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
-        if start != self.held() {
-            return err(format!("a chunk at {start} of a sequence that holds {}", self.held()));
+    fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
+        let slot = pages.first().map_or(0, |&p| p.max(0) as usize);
+        if start != self.held(slot) {
+            return err(format!("a chunk at {start} of a sequence that holds {}", self.held(slot)));
+        }
+        if let Run::Split(e) = self {
+            // (sequence `slot`'s prompt queued through the stages a chunk at a time; its sample where it is the prompt's last)
+            if tokens.is_empty() || start + tokens.len() + 1 > e.ctx {
+                return err(format!("{} prompt tokens after {start}, where the cache holds {}", tokens.len(), e.ctx));
+            }
+            let s = e.chunks(slot, tokens, start, last)?;
+            e.set_held(slot, start + tokens.len());
+            return Ok(s.filter(|_| last));
         }
         let s = Run::prefill(self, tokens)?;
         Ok(last.then_some(s))
     }
     fn decode(&mut self, rows: &[crate::sched::Row]) -> Result<Vec<Sample>> {
+        if let Run::Split(e) = self {
+            // (a row of each sequence, a job each, queued through the stages the last row first; the last stage keeps each row's head output at its place among the
+            // step's rows, as one GPU's step of rows one at a time does)
+            let slot = |r: &crate::sched::Row| r.pages.first().map_or(0, |&p| p.max(0) as usize);
+            if let Some(r) = rows.iter().find(|r| r.pos != e.held_of(slot(r)) || r.pos + 1 > e.ctx) {
+                return err(format!("a token at {} of sequence {}, which holds {}", r.pos, slot(r), e.held_of(slot(r))));
+            }
+            let jobs: Vec<Job> = (0..rows.len())
+                .rev()
+                .map(|j| Job { slot: slot(&rows[j]), tokens: vec![rows[j].token], at: rows[j].pos, head: true, chunk: false, keep: Some(j) })
+                .collect();
+            let got = e.pass(jobs)?;
+            let last = e.w.len() - 1;
+            match e.ask(last, Cmd::Fresh(rows.len()))? {
+                Out::Done(r) => r?,
+                _ => return Err(gone()),
+            }
+            let mut out = vec![None; rows.len()];
+            for (i, s) in got.into_iter().enumerate() {
+                out[rows.len() - 1 - i] = s;
+            }
+            for r in rows {
+                e.set_held(slot(r), r.pos + 1);
+            }
+            return out.into_iter().map(|s| s.ok_or_else(|| Error("a decode row with no sample from the last stage".into()))).collect();
+        }
         match rows {
-            [r] if r.pos == self.held() => Ok(vec![Run::step(self, r.token)?]),
-            [r] => err(format!("a token at {} of a sequence that holds {}", r.pos, self.held())),
+            [r] if r.pos == self.held(0) => Ok(vec![Run::step(self, r.token)?]),
+            [r] => err(format!("a token at {} of a sequence that holds {}", r.pos, self.held(0))),
             _ => err(format!("a step of {} rows on a model that runs one sequence at a time", rows.len())),
         }
     }
@@ -830,8 +1043,16 @@ impl crate::sched::ModelStep for Run {
             Run::One(_) => err("a gather of a model on one GPU through stages' steps"),
         }
     }
-    fn release(&mut self, _pages: &[i32]) -> Result<()> {
-        self.reset()
+    fn release(&mut self, pages: &[i32]) -> Result<()> {
+        match self {
+            Run::Split(e) => {
+                let slot = pages.first().map_or(0, |&p| p.max(0) as usize);
+                e.each(&|| Cmd::Reset(slot))?;
+                e.set_held(slot, 0);
+                Ok(())
+            }
+            _ => self.reset(),
+        }
     }
     /// Stages whose last drafts with a head of the model: the sequence's decode a drafting round (`Split::spec_round`), as a reply alone runs it.
     fn draft(&mut self, row: &crate::sched::Row, sampler: Option<&mut crate::sampler::Sampler>) -> Result<Option<Vec<u32>>> {
@@ -911,6 +1132,64 @@ pub fn served(e: &mut Run, prompt: &[u32], tokens: usize, k: Option<usize>) -> R
             }
         }
     }
+}
+
+/// Greedy replies of `tokens` tokens to each of `prompts`, all submitted at once to the scheduler with the model as its step of `users` sequences (`as_step`: stages
+/// hold that many), the replies in the prompts' order (`splitcheck --users`: each the reply alone).
+#[cfg(feature = "dev")]
+pub fn served_many(e: &mut Run, prompts: &[Vec<u32>], tokens: usize, users: usize) -> Result<(usize, Vec<Vec<u32>>)> {
+    use crate::conv::Gen;
+    use crate::sched::{Ev, Reply, Sched, Submit};
+    let reply = Reply {
+        params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+        max_new: tokens,
+        ignore_eos: true,
+        logprobs: None,
+        stop_ids: Vec::new(),
+        progress: false,
+        adapter: 0,
+    };
+    let Some((n, step)) = e.as_step(users)? else { return err("no scheduler's step") };
+    let mut s = Sched::new(step, n);
+    let rxs: Vec<_> = prompts
+        .iter()
+        .map(|p| {
+            let (tx, rx) = channel();
+            s.submit(Submit {
+                prompt: p.clone(),
+                reply: reply.clone(),
+                out: tx,
+                abort: Default::default(),
+                resumed: Default::default(),
+                cached: Default::default(),
+                created: Default::default(),
+                salt: 0,
+                pin: 0,
+                priority: 0,
+                images: Vec::new(),
+            });
+            rx
+        })
+        .collect();
+    while !s.idle() {
+        s.tick()?;
+    }
+    let mut out = Vec::new();
+    for rx in rxs {
+        let mut got = Vec::new();
+        loop {
+            match rx.recv().map_err(|_| Error("the scheduler dropped a sequence".into()))? {
+                Ev::Token(t) => got.push(t),
+                Ev::End(r) => {
+                    r?;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        out.push(got);
+    }
+    Ok((n, out))
 }
 
 /// The name of the support row of the model whose config.json is `text`, where the row's layers split over GPUs on the dynamic route (`Support::split_levels`)
@@ -1547,6 +1826,12 @@ pub fn loader(d: &crate::runtime::describe::Described) -> Result<Loader> {
     })
 }
 
+/// Whether the model of config `c` is of the dense lowering's layers (`one_gpu_own`: the plain dense kind's and the described layers'), whose loader loads them
+/// in stages too (`dense::load_part`), though their rows do not cut them over GPUs (`splitcheck` holds the stages to one GPU's run).
+pub fn dense_layers(c: &ModelConfig) -> bool {
+    crate::runtime::describe::describe_config(c).ok().is_some_and(|d| one_gpu_own(&d) == Some(OneGpuOwn::Dense))
+}
+
 /// The layer kinds whose loader is the one-GPU route's alone, as a description tells them apart (`one_gpu_own`), beside the dynamic route's (`Lowering`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OneGpuOwn {
@@ -1762,19 +2047,19 @@ pub fn open_tp_cached_of(dir: &Path, m: &ModelConfig, o: &Opts, devices: &[i32],
 type CachedStage = std::sync::Arc<dyn Fn(Stage, &Opts, Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> + Send + Sync>;
 
 /// The layers, end tokens and stage loader (`CachedStage`) of the model of `dir` (`m`: its config.json, parsed once, which each stage's loader reads from), by its
-/// description's loader (`loader`). The dense lowering's layers, whose loader is the one-GPU route's (`one_gpu_own`: `dense::load_cached`), load whole on one
-/// GPU, their last layers' matrices in the computer's memory where a caching says so (a dense model larger than its GPU, src/dense_ram.rs); a stage of them, or
-/// every layer across GPUs, is refused in words.
+/// description's loader (`loader`). The dense lowering's layers, whose loader is the one-GPU route's (`one_gpu_own`: `dense::load_part`), load on one GPU or
+/// in stages over several (#614), their last layers' matrices in the computer's memory where a caching says so (a dense model larger than its GPU,
+/// src/dense_ram.rs); every layer across GPUs is refused in words.
 fn cached_stage(dir: &Path, m: &ModelConfig) -> Result<(usize, Vec<i64>, CachedStage)> {
     let (d, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
     if one_gpu_own(&d) == Some(OneGpuOwn::Dense) {
         let low = super::dense::lowered_of(dir, m)?;
         let (owned, m) = (dir.to_path_buf(), std::sync::Arc::new(m.clone()));
         let stage: CachedStage = std::sync::Arc::new(move |st: Stage, o: &Opts, c: Option<&crate::hbg_store::HbCaching>| {
-            if !(st.first && st.last) || super::tp::slicer().is_some() {
-                return err(format!("{label}: the dense lowering's layers load whole on one GPU, not in stages or across GPUs"));
+            if super::tp::slicer().is_some() {
+                return err(format!("{label}: the dense lowering's layers load on one GPU or in stages, not across GPUs"));
             }
-            super::dense::load_cached(&owned, &m, o, c)
+            super::dense::load_part(&owned, &m, o, c, Some(st))
         });
         return Ok((low.layers.len(), low.eos, stage));
     }

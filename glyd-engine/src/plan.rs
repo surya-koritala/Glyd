@@ -3964,7 +3964,7 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
         s += &if sp.across {
             format!("  each product's slices gathered on every GPU {}\n", if m.peer { "over their direct links" } else { "through the computer's memory" })
         } else {
-            "  a stage hands its rows to the next through the computer's memory, one stage at work at a time\n".to_string()
+            "  a stage hands its rows to the next through the computer's memory; the stages work at once on different chunks or users\n".to_string()
         };
     }
     let (dense, tables) = lp.spread.as_ref().map_or((0, 0), |sp| (sp.dense_bytes, sp.tables));
@@ -4109,11 +4109,14 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
 }
 
 /// What `fit` says where the plan `lp` holds fewer sequences at once than the `asked` users (a plan never holds silently less than asked): a model in stages
-/// over GPUs, or with every layer across them, runs one sequence at a time.
+/// over GPUs where every user's sequence does not fit beside them (or its stages run one at a time), or with every layer across them, runs one sequence at a
+/// time.
 fn users_note(asked: usize, lp: &LoadPlan) -> Option<String> {
     let why = match &lp.spread {
         Some(s) if s.across => ": every layer across GPUs runs one sequence at a time",
-        Some(s) if !s.cuts.is_empty() => ": its layers in stages over GPUs run one sequence at a time",
+        Some(s) if !s.cuts.is_empty() => {
+            ": its layers in stages over GPUs hold one sequence here (every user's does not fit beside them, or its stages run one sequence at a time)"
+        }
         _ => "",
     };
     (lp.users < asked).then(|| format!("the plan holds {} of the {asked} users asked for at once{why}", lp.users))
@@ -7450,10 +7453,22 @@ pub mod sizing {
         let mut served = serving;
         let mut kv_layers = with(seq.as_ref().filter(|_| serving).map_or(0, |s| s.least_bytes(users).saturating_sub(one_seq)));
         let mut fitted = place(&kv_layers);
+        // (where no one GPU holds them, the layers cut into stages that hold every user's sequence, each stage each user's keys, values and states of its
+        // layers at the context (`Dyn::add_seqs`, #614): where they fit so, and the stages can hold several (no operation that keeps a sequence's data
+        // outside its rings and states, no draft of the model's own); else one sequence, as a run's)
+        let mut staged_users = false;
         if served && !matches!(&fitted.1, Some((c, d)) if c.is_empty() && d.len() == 1) {
             served = false;
-            kv_layers = with(0);
-            fitted = place(&kv_layers);
+            let many = users > 1 && !row.drafts && crate::dynamic::one_sequence_op(low).is_none();
+            let each: Vec<u64> = with(0).iter().map(|b| b * users as u64).collect();
+            let staged = if many { Some(place(&each)) } else { None };
+            match staged.filter(|f| matches!(&f.1, Some((c, d)) if !c.is_empty() && d.len() > 1)) {
+                Some(f) => (staged_users, kv_layers, fitted) = (true, each, f),
+                None => {
+                    kv_layers = with(0);
+                    fitted = place(&kv_layers);
+                }
+            }
         }
         let ((per, base), cut, coded, mut twelve) = fitted;
         let chosen = a.flag("split").is_some() || a.flag("devices").is_some();
@@ -7665,7 +7680,11 @@ pub mod sizing {
                 "Its plan in bf16",
             ));
         }
-        let (users, kv) = if let Some(seq) = seq.as_ref().filter(|_| whole && served) {
+        // (stages that hold every user's sequence: what their cut was given, `staged_users`, where it is the plan's cut)
+        let staged_users = staged_users && cache.is_none() && !across && !chosen && !whole;
+        let (users, kv) = if staged_users {
+            (users, kv_layers.iter().sum::<u64>())
+        } else if let Some(seq) = seq.as_ref().filter(|_| whole && served) {
             let gpu = devs.iter().find(|t| t.ordinal == devices[0]);
             let left = gpu.map_or(0, |t| crate::plan::dynamic_room_of(t.free)).saturating_sub(total);
             seq.plan(users, left).ok_or_else(|| {
@@ -12163,8 +12182,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
-    /// A plan never holds silently less than asked: `fit --users 4` of DeepSeek-V4.1 on eight H100s (its layers in stages over GPUs) plans one sequence, and
-    /// says so in words; a plan that holds the users asked says nothing.
+    /// A plan never holds silently less than asked: `fit --users 4` of DeepSeek-V4.1 on eight H100s (its layers in stages over GPUs, which hold one sequence
+    /// here) plans one sequence, and says so in words; a plan that holds the users asked says nothing.
     #[test]
     fn a_staged_plan_says_it_holds_one_sequence() {
         let (text, table) = recorded_release("DeepSeek-V4.1-Flash-1017");
@@ -12175,7 +12194,10 @@ mod tests {
         assert!(lp.users == 1 && !lp.spread.as_ref().unwrap().cuts.is_empty(), "{lp:?}");
         assert_eq!(
             super::users_note(4, &lp).as_deref(),
-            Some("the plan holds 1 of the 4 users asked for at once: its layers in stages over GPUs run one sequence at a time")
+            Some(
+                "the plan holds 1 of the 4 users asked for at once: its layers in stages over GPUs hold one sequence here (every user's does not fit beside \
+                 them, or its stages run one sequence at a time)"
+            )
         );
         assert_eq!(super::users_note(1, &lp), None);
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
@@ -12184,6 +12206,33 @@ mod tests {
         let lp = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).unwrap();
         assert_eq!((lp.users, super::users_note(4, &lp)), (4, None));
         let _ = std::fs::remove_dir_all(qdir.parent().unwrap());
+    }
+
+    /// #614: a model cut into stages holds every user's sequence where they fit beside the stages (each stage each user's keys, values and states of its layers,
+    /// `Dyn::add_seqs`), and one where they do not, which it says. Qwen3.5-9B at penguin on two 16 GB GeForce cards (a machine of no peer access, made up):
+    /// for 4 users its two stages hold 4 sequences, four times one's bytes at the same context; for 64 they hold one, and `fit` says why.
+    #[test]
+    fn stages_hold_every_users_sequence_where_they_fit() {
+        let q35 = json::parse(&fixture("qwen35_configs.json")).unwrap();
+        let dir = model_dir("staged-many", "Qwen3.5-9B", &json::to_compact(q35.get("Qwen/Qwen3.5-9B").unwrap()));
+        header_only_checkpoint(&dir, &qwen35_tensors("Qwen3.5-9B").unwrap());
+        let gpu = serde_json::json!({"name": "NVIDIA GeForce RTX 4080 SUPER", "cc": [8, 9], "total_gib": 16});
+        let machine = dir.parent().unwrap().join("2x4080s.json");
+        std::fs::write(&machine, serde_json::json!({"name": "2x4080s", "ram_free_gib": 56, "gpus": [gpu.clone(), gpu]}).to_string()).unwrap();
+        let plan = |users: &str| -> LoadPlan {
+            let words = ["fit", &format!("{}:penguin", dir.to_str().unwrap()), "--machine", machine.to_str().unwrap(), "--context", "8192", "--users", users];
+            let f = planned(&args(&words)).unwrap();
+            f.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{users} users: {:?}", f.refusal))
+        };
+        let (one, four, many) = (plan("1"), plan("4"), plan("64"));
+        for lp in [&one, &four, &many] {
+            assert!(lp.spread.as_ref().is_some_and(|s| s.cuts.len() == 1 && s.devices == vec![0, 1] && !s.across), "{lp:?}");
+        }
+        assert_eq!((one.users, four.users, four.kv, four.context), (1, 4, 4 * one.kv, one.context));
+        assert_eq!(super::users_note(4, &four), None);
+        assert_eq!(many.users, 1);
+        assert!(super::users_note(64, &many).is_some_and(|n| n.contains("its layers in stages over GPUs hold one sequence here")));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     /// ERNIE 5.5 as released, by its recorded header (bf16: no stored form), planned as `fit` plans it from its files' headers, its DSpark drafter left
