@@ -8,6 +8,10 @@ every earlier format.
 
 ## v0.38.0 — 2026-12-08
 
+- `glyd serve` of Qwen4 (`Qwen/Qwen4-35B-A3B`) at a lossy level starts: the plan counted the first block of the sparse attention's
+  pooled keys (an entry every 4 tokens) at a token's bytes, and the server stopped after loading, its pools a block short of the context. On a
+  16 GB card with the experts in the computer's memory it answered chats, tool calls and thinking requests at kestrel and wren (77.8 and 111.4
+  tokens a second for one user).
 - LoRA adapters: `glyd serve MODEL --lora NAME=PATH_OR_REPO` (once for each adapter) serves PEFT LoRA adapters beside the model, a directory of `adapter_config.json` and `adapter_model.safetensors` or its Hub id, and a request whose `model` is NAME runs with that adapter, as vLLM's `--lora-modules` do; `/v1/models` lists each adapter with the model as its `parent`, and `/v1/glyd/info` names them (`adapters`, `info_version` 19). An Ollama Modelfile's `ADAPTER` line is read too: `glyd serve VARIANT` runs every request with the variant's adapter. The adapter's update is added at each adapted product's output and never folded into the weights, so the model's own replies stay as they were, at every level, and requests of different adapters run in one batch, each with its own; the prefix cache is each adapter's own. DoRA, LoRA biases, modules saved whole, aLoRA, GGUF adapters, `--exact-replies` with adapters and a module the model computes where no adapter is taken are refused by name. Adapters are given as the server starts: none are loaded or unloaded while it runs yet.
 - Models run where there is no GPU: on a Mac, or a computer without an NVIDIA GPU, `glyd run` and `glyd serve` load the model on the new CPU backend,
   and `--device cpu` asks for it beside a GPU (`--device gpu` refuses to fall back). It is the engine's reference arithmetic of the layer kinds,
