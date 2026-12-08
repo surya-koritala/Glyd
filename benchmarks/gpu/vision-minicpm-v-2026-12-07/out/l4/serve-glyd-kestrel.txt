@@ -1,0 +1,10 @@
+
+
+== glyd-kestrel 2026-12-07T23:17:15Z: glyd-engine serve MODEL:kestrel --port 8362 --users 1 --ctx 8192 --no-draft
+gpu at the start: 0 MiB; load 27.09 39.21 38.10; containers: 
+seconds to the first answer of /v1/models: 11; gpu with the model loaded: 1702 MiB
+served as: MODEL:kestrel
+client rc=0
+gpu after the prompts: 1702 MiB; load 21.31 37.34 37.50
+gpu at the end: 0 MiB; containers: 
+== end 2026-12-07T23:17:30Z
