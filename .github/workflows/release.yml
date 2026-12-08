@@ -184,7 +184,8 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -e
-          cp target/release/glyd "$RUNNER_TEMP/glyd-codec"
+          # (kept under its own name: the wheel's script is named after the file, and must be glyd)
+          mkdir -p "$RUNNER_TEMP/codec" && cp target/release/glyd "$RUNNER_TEMP/codec/glyd"
           cargo build --release -p glyd --bin glyd --features engine
           target/release/glyd --version | tee "$RUNNER_TEMP/version.txt"
           grep -q '^engine: linked' "$RUNNER_TEMP/version.txt" || { echo "the Mac's glyd has no engine linked"; exit 1; }
@@ -212,7 +213,7 @@ jobs:
           set -e
           # (a Mac's tarball has the engine linked; its wheel is the codec's glyd, kept aside before that build)
           bin=target/release/glyd
-          if [ -f "$RUNNER_TEMP/glyd-codec" ]; then bin="$RUNNER_TEMP/glyd-codec"; fi
+          if [ -f "$RUNNER_TEMP/codec/glyd" ]; then bin="$RUNNER_TEMP/codec/glyd"; fi
           cargo xtask wheel --bin "$bin" --version "$VERSION" --platform "$PLATFORM" --out wheels
           ls -l wheels
           # plan checked the version files (a release's against its tag); this, that the wheel is of that version
