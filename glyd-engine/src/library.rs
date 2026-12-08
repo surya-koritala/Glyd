@@ -352,8 +352,16 @@ impl Model {
         if ids.len() + 1 > window {
             return Err(Error::invalid(format!("the prompt has {} tokens, where the model's context holds {window}", ids.len())));
         }
-        let reply =
-            Reply { params, max_new: options.max_tokens.min(window - ids.len()), ignore_eos: false, logprobs: None, stop_ids: Vec::new(), progress: true };
+        // (the base model: a library's model loads no LoRA adapters)
+        let reply = Reply {
+            params,
+            max_new: options.max_tokens.min(window - ids.len()),
+            ignore_eos: false,
+            logprobs: None,
+            stop_ids: Vec::new(),
+            progress: true,
+            adapter: 0,
+        };
         let prompt_tokens = ids.len();
         let stream = self.remote.submit(Request::new(ids, reply)).map_err(|r| Error::failed(r.0))?;
         let mut text = crate::conv::Stream::skipping();
