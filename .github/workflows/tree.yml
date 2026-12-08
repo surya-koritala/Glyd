@@ -20,10 +20,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # (on the AWS runners' CI image target/ is the image's build of xtask; elsewhere nothing)
-      - uses: ./.github/actions/pc-job
-        with:
-          keep-target: xtask
       # (cargo xtask: the gate pages' check and the guide's generated pages, the standard library only, built here in seconds)
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:

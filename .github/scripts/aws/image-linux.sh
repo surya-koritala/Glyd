@@ -16,7 +16,7 @@ set -Eeuo pipefail
 line=0
 trap 'line=$LINENO' ERR
 # (a failure says where, with the end of the build's log, and ends the machine)
-trap 'rc=$?; if [ "$rc" != 0 ]; then say "FAILED ($rc) near line $line"; tail -n 25 /var/log/glyd-image-build.log | cut -c1-250 | sed "s/^/glyd-image: | /" > /dev/console; sync; shutdown -h now; fi' EXIT
+trap 'rc=$?; if [ "$rc" != 0 ]; then say "FAILED ($rc) near line $line"; tail -n 25 /var/log/glyd-image-build.log | cut -c1-250 | sed "s/^/glyd-image: | /" > /dev/console; sync; sleep 150; shutdown -h now; fi' EXIT
 COMMIT=__COMMIT__
 REPO=__REPO__
 case "$(dpkg --print-architecture)" in amd64) arch=x64 ;; arm64) arch=arm64 ;; esac
@@ -83,13 +83,15 @@ R curl -fsSL --retry 5 -o /home/runner/actions-runner/runner.tgz "https://github
 R tar xzf /home/runner/actions-runner/runner.tgz -C /home/runner/actions-runner
 R rm /home/runner/actions-runner/runner.tgz
 
-# NAME|ENVIRONMENT|COMMANDS: the cargo commands of the jobs that keep NAME (ci.yml's pc-job keep-target, tree.yml), their tests built and not run.
-# Keep in step with the jobs: a command or a variable that differs builds again in the job (correct, only slower).
+# NAME|ENVIRONMENT|COMMANDS: the cargo commands of the jobs that keep NAME (ci.yml's pc-job keep-target), their tests built and not run, in the job's
+# order. Keep in step with the jobs: a command or a variable that differs builds again in the job (correct, only slower). A job's commands can build
+# one crate in two ways (codec's second command builds glyd for itself alone, with other features of its dependencies, and the first then builds it
+# again, on the PC too): the build here ends with the first command again, so that a job starts with nothing to build.
 case $arch in
-  x64) builds="xtask||cargo build -p xtask && cargo test --locked -p xtask --no-run
+  x64) builds="xtask||cargo xtask bump-version --check && cargo test --locked -p xtask --no-run
 codec|export RUSTFLAGS='-C target-cpu=x86-64-v3'|cargo test --profile ci --all-targets -p glyd -p glyd-store --no-run && cargo test --profile ci -p glyd --test regression_floors --no-run && cargo build --profile ci -p glyd --lib && cargo build --profile ci -p glyd --bin glyd
 gpu||cargo test --profile ci --all-targets -p glyd-gpu --no-run
-engine||cargo test --profile ci -p glyd-engine --no-run && cargo build --profile ci -p glyd-engine && cargo test --profile ci -p glyd --test cli_engine_program --no-run
+engine||cargo test --profile ci -p glyd-engine --no-run && cargo run --profile ci -q -p glyd-engine -- --version && cargo test --profile ci -p glyd --test cli_engine_program --no-run
 engine-release||cargo test --profile ci -p glyd-engine --no-default-features --no-run
 lint|export CARGO_PROFILE_RELEASE_LTO=false|cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p glyd-engine --no-default-features --all-targets -- -D warnings && cargo check -p glyd-engine --lib --no-default-features --target wasm32-unknown-unknown
 msrv|export RUSTUP_TOOLCHAIN=$msrv|cargo check --workspace --exclude 'starlings-*' --all-targets" ;;
@@ -102,7 +104,7 @@ while IFS='|' read -r name envs cmds; do
   say "build $name"
   s=$(date +%s)
   R mkdir -p "$warm/$name"
-  if R bash -c "set -euo pipefail; cd '$ws'; ${envs:-:}; rm -rf target; ln -s '$warm/$name' target; $cmds" < /dev/null; then
+  if R bash -c "set -euo pipefail; cd '$ws'; ${envs:-:}; rm -rf target; ln -s '$warm/$name' target; $cmds && ${cmds%% && *}" < /dev/null; then
     built="$built $name"; say "build $name: $(($(date +%s) - s)) s, $(du -sh "$warm/$name" | cut -f1)"
   else
     # (main that does not build or pass clippy: the build is kept as far as it got, its dependencies at least, and not checked below)
@@ -111,13 +113,13 @@ while IFS='|' read -r name envs cmds; do
 done <<< "$builds"
 if [ -z "$built" ]; then say "no build succeeded"; exit 1; fi
 
-# A job's start, done here: a fresh checkout (every file new), warm-target.sh, the same commands: cargo must build nothing
-say "check: a job's fresh checkout builds nothing"
+# A job's start, done here: a fresh checkout (every file new), warm-target.sh, the job's first command: cargo must build nothing
+say "check: a job's fresh checkout and first command build nothing"
 checkout
 while IFS='|' read -r name envs cmds; do
   case " $built " in *" $name "*) ;; *) continue ;; esac
   log=/var/log/glyd-image-check-$name.log
-  if ! R bash -c "set -euo pipefail; cd '$ws'; glyd-warm-target '$name'; ${envs:-:}; export CARGO_TERM_VERBOSE=true CARGO_TERM_COLOR=never; $cmds" < /dev/null > "$log" 2>&1; then
+  if ! R bash -c "set -euo pipefail; cd '$ws'; glyd-warm-target '$name'; ${envs:-:}; export CARGO_TERM_VERBOSE=true CARGO_TERM_COLOR=never; ${cmds%% && *}" < /dev/null > "$log" 2>&1; then
     say "check $name: the commands failed"; tail -n 15 "$log" | cut -c1-230 | sed 's/^/glyd-image: | /' > /dev/console
     exit 1
   fi

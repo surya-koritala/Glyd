@@ -134,7 +134,9 @@ build() { # arch
     sleep 60
     st=$(state "$id")
     out=$(console "$id")
-    grep -aE '^glyd-image:' <<< "$out" > "$work/progress" || true
+    # (every line seen, kept: the console of a machine that has ended may be an older copy)
+    grep -aE '^glyd-image:' <<< "$out" | cat "$work/progress" - 2> /dev/null | awk '!seen[$0]++' > "$work/progress.new" || true
+    mv "$work/progress.new" "$work/progress"
     [ "$((i % 5))" = 1 ] && say "$st: $(tail -1 "$work/progress")"
     if [ "$st" != running ] || grep -qE '^glyd-image: [0-9:]{8} (done|FAILED)' "$work/progress"; then break; fi
   done
