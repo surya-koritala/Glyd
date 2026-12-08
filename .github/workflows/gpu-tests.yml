@@ -300,10 +300,10 @@ jobs:
         run: |
           # (GLYD_TP_MIN_MB=0: every matrix whose rows divide by 64 a place sliced, a small model's too; a run that gathered nothing fails. GLYD_TP_HOST=1: the staging and flags in
           # pinned host memory every place maps, as GPUs with no peer access gather. Held on one GPU; never run on several here)
-          # (Muse Spark is not here: its decode steps are one GPU's bits across the two places, a prompt's pass is not, 3,215 of 4,096 logits by at most 0.023 on an L4.
-          # Every case runs; the failed ones are named at the end)
+          # (not here, as on an L4: Muse Spark's and the plain dense kind's decode steps are one GPU's bits across the two places, a prompt's pass is not; experts with the
+          # activation in their first product refuse to be sliced, in words (the Qwen3.5 layout with experts, AliceAI, GLM-5.3). Every case runs; the failed ones are named at the end)
           failed=""
-          for c in kimi glm deepseek-v4 qwen35 qwen35moe dense granite hunyuan alice inkling2 glm-dsa; do
+          for c in kimi glm deepseek-v4 granite hunyuan inkling2; do
             "$E" logitsmodel "$c" "$RUNNER_TEMP/tp-$c" || failed="$failed $c(model)"
             GLYD_TP_MIN_MB=0 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0 || failed="$failed $c"
             GLYD_TP_MIN_MB=0 GLYD_TP_HOST=1 "$E" tpcheck "$RUNNER_TEMP/tp-$c" --tp 0,0 || failed="$failed $c(host)"

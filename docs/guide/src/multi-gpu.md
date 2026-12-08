@@ -25,10 +25,10 @@ glyd serve MODEL --split CUTS --devices GPUS              # your own split, see 
   gathered through pinned memory of the computer that every GPU maps, with the same kernels. The planner does not choose
   that yet (it cuts such a machine's model into stages); a development build's `GLYD_TP=1` asks for it.
 - What has run where: every layer across GPUs over both paths, and for the families whose loaders slice their matrices
-  (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4 and the others the GPU job lists), is held on one GPU with virtual
+  (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, the described layers, Hunyuan and Inkling 2), is held on one GPU with virtual
   devices (two places of the group on GPU 0, each its own thread), every logit the one-GPU run's to the bit. Muse Spark's
-  decode steps are too, its prompt's passes are not (the last bits differ). It has never run on several GPUs here, and
-  nothing about its speed is measured.
+  and the plain dense kind's decode steps are too, their prompts' passes are not (the last bits differ). It has never run
+  on several GPUs here, and nothing about its speed is measured.
 
 ### The placement `fit` prints
 
