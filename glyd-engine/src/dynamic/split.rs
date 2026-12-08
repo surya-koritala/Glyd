@@ -1147,6 +1147,7 @@ pub fn served_many(e: &mut Run, prompts: &[Vec<u32>], tokens: usize, users: usiz
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let Some((n, step)) = e.as_step(users)? else { return err("no scheduler's step") };
     let mut s = Sched::new(step, n);
