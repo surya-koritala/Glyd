@@ -54,6 +54,10 @@ stages and never put across the GPUs.
 - To see a split before you rent the machines: `glyd fit zai-org/GLM-5.3-Flash --machine 8xh100` plans GLM-5.3-Flash at
   penguin over the eight GPUs of the preset. Measurements of the split are in
   [research/tp-8xa100-2026-10-22](https://github.com/surya-koritala/Glyd/tree/main/research/tp-8xa100-2026-10-22).
+- The largest releases of these families (GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro, DeepSeek-V4.1-Flash and DeepSeek-V4's
+  DSpark releases) are described from their configs and file headers, planned by `glyd fit` on the `h100` and `8xh100` presets,
+  and held on small random models of their layer kinds against the engine's CPU reference on one GPU. None of these releases
+  has been loaded: no machine of the size they need has run them, so their first `glyd run` on such a machine is untested.
 
 ## Starlings, one model across machines
 

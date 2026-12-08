@@ -2175,7 +2175,9 @@ impl Dyn {
         let Some(e) = self.big.mats[self.big.d.embed].packed_opt().map(|p| p.pack) else { return Ok(()) };
         // (not a model whose attention's window keeps the prompt: its masks are made of what the host holds of each row's sequence when a step is launched,
         // one step after another)
+        // (nor a model served with adapters: a pass's rows' adapters are written as it begins, `lora_rows`, which a launched step's own lookup does not do)
         if !crate::sched::overlap_forced()
+            || self.lora.is_some()
             || exact()
             || super::keeps_prompt(&self.big.d)
             || !ModelStep::one_step(self)
@@ -2875,6 +2877,18 @@ impl ModelStep for Dyn {
             None => err("this model reads no images (its description has no vision tower)"),
         }
     }
+    /// The slot's rows run with adapter `k` from now on (src/dynamic/adapters.rs: every pass writes its rows' adapters as it begins).
+    fn adapter(&mut self, slot: i32, k: u32) -> Result<()> {
+        match (self.lora.as_mut(), usize::try_from(slot)) {
+            (Some(lo), Ok(t)) => lo.set_slot(t, k),
+            (_, _) if k == 0 => Ok(()),
+            (Some(_), Err(_)) => err("an adapter for a sequence in no slot"),
+            (None, _) => Err(crate::ffi::Error::of(
+                crate::ffi::Kind::Request,
+                "this model serves no LoRA adapters (glyd serve MODEL --lora NAME=PATH serves one)".to_string(),
+            )),
+        }
+    }
     fn prefill(&mut self, pages: &[i32], start: usize, tokens: &[u32], last: bool) -> Result<Option<Sample>> {
         let slot = pages[0] as usize;
         if self.seq_n(slot) != start {
@@ -3122,8 +3136,11 @@ impl ModelStep for Dyn {
             if let Some(v) = self.vis.as_mut() {
                 v.forget(p as usize);
             }
-            // (what this step's growths promised it of the 12-bit pools goes with it)
+            // (what this step's growths promised it of the 12-bit pools goes with it; its adapter, the base's until it is taken again)
             self.kv12_unpromise(p as usize);
+            if let Some(lo) = self.lora.as_mut() {
+                lo.set_slot(p as usize, 0)?;
+            }
             if let Some(pg) = &mut self.paged {
                 // (its 12-bit pages that no one reads again cleared: their chunks and slabs back to the pools, for the sequences that go on)
                 let freed = if self.lossless.is_some() { pg.pages.sole_unnamed(p as usize) } else { Vec::new() };

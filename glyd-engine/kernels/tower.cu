@@ -106,6 +106,27 @@ extern "C" __global__ void tw_pick(const bf16* src, const int* idx, int k, const
     }
 }
 
+// x [n, C] = bf16(bf16(e + b) + bf16(table[idx])): a tower of slices' patch stage, the patch product's sums e [n, C] in f32 as the f32 product leaves
+// them, its bias (b [C]) and the learned row of each patch's bucketed place (table [., C], idx [n]): a bf16 reader's product with its bias rounded once,
+// then the sum. Block a row.
+extern "C" __global__ void tw_embed32(const float* e, const bf16* b, const bf16* table, const int* idx, bf16* x, int C) {
+    const int t = blockIdx.x;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        const size_t i = (size_t)t * C + c;
+        x[i] = f2b(b2f(f2b(e[i] + b2f(b[c]))) + b2f(table[(size_t)idx[t] * C + c]));
+    }
+}
+
+// y [rows, C] = bf16(act(bf16(y32 + b))) (act 0 none, 1 GELU tanh, 2 GELU erf: vision.cu's): a product's f32 sums with its bias rounded once, as a bf16
+// reader's product with a bias, then its activation; with plus, plus = bf16(plus + bf16(y32 + b)) and y is not written (a residual sum). total = rows C.
+extern "C" __global__ void tw_bias32(const float* y32, const bf16* b, bf16* y, bf16* plus, int C, int act, long long total) {
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
+        const float v = b2f(f2b(y32[i] + b2f(b[i % C])));
+        if (plus) plus[i] = f2b(b2f(plus[i]) + v);
+        else y[i] = f2b(vis_act(v, act));
+    }
+}
+
 #define TWK 256  // the most keys a window's attention takes
 
 // Attention within windows: query row i (q, rows qs values apart: its H heads of D) over the nk key rows of its window i / nq (k and v, rows ks values apart), no mask;
@@ -131,6 +152,33 @@ extern "C" __global__ void tw_wattn(const bf16* q, int qs, const bf16* k, const 
         float acc = 0.f;
         for (int j = 0; j < nk; j++) acc += b2f(f2b(expf(p[j] - mx) / total)) * b2f(v[(k0 + j) * ks + h * D + d]);
         out[((size_t)i * H + h) * D + d] = f2b(acc);
+    }
+}
+
+// Attention within windows at a flash attention's rounding points (a tower of slices' window merge, whose release runs it so; the reference's `attend`):
+// query row i (q, rows qs values apart: its H heads of D) over the nk key rows of its window i / nq (k and v, rows ks values apart), no mask; out [m, H D].
+// The scores q . k times scale in fp32, the probabilities unnormalized against the row's largest score and each rounded for the values, the sum of the
+// values in fp32 divided by the probabilities' fp32 sum and rounded once. Block a query row and a head; nk at most 256.
+extern "C" __global__ void tw_wattn_f(const bf16* q, int qs, const bf16* k, const bf16* v, int ks, bf16* out, int nq, int nk, int D, float scale) {
+    __shared__ float p[TWK];
+    const int i = blockIdx.x, h = blockIdx.y, H = gridDim.y;
+    const bf16* qr = q + (size_t)i * qs + h * D;
+    const size_t k0 = (size_t)(i / nq) * nk;
+    for (int j = threadIdx.x; j < nk; j += blockDim.x) {
+        const bf16* kr = k + (k0 + j) * ks + h * D;
+        float a = 0.f;
+        for (int d = 0; d < D; d++) a += b2f(qr[d]) * b2f(kr[d]);
+        p[j] = a * scale;
+    }
+    __syncthreads();
+    float mx = p[0];
+    for (int j = 1; j < nk; j++) mx = fmaxf(mx, p[j]);
+    float total = 0.f;
+    for (int j = 0; j < nk; j++) total += expf(p[j] - mx);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float acc = 0.f;
+        for (int j = 0; j < nk; j++) acc += b2f(f2b(expf(p[j] - mx))) * b2f(v[(k0 + j) * ks + h * D + d]);
+        out[((size_t)i * H + h) * D + d] = f2b(acc / total);
     }
 }
 

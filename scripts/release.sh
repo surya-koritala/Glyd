@@ -195,7 +195,7 @@ step_site() { # install.sh from the tag byte for byte, release.json, the post; t
 }
 step_install_check() { # printed, never run: it costs a pod
   cat <<EOT
-  Fresh GPU pod (tools/runpod): save this as /tmp/accept-$V.sh, then run the launcher; \$MODEL:\$LEVEL e.g. Qwen/Qwen3.5-9B:kestrel
+  Fresh GPU pod (tools/runpod): save this as /tmp/accept-$V.sh, then run the launcher; \$MODEL:\$LEVEL e.g. ibm-granite/granite-4.2-3b:kestrel
       #!/usr/bin/env bash
       R=\$HOME/results; mkdir -p \$R; trap 'touch \$R/DONE' EXIT
       curl -LsSf https://getglyd.com/install.sh | sh 2>&1 | tee \$R/install.log

@@ -8,7 +8,8 @@
 //!   kl:   the KL divergence of the reference's softmax from the engine's, over the reference's 64 largest tokens and the tail as one bin, at most `max` and `mean` on average, and the engine's
 //!         best token the reference's at every position where the reference's lead over its second is past 0.1 (a lead within the roundings is a coin's toss), `top1` of them at least.
 //!
-//! `logitscheck [CASE...] [--fixtures DIR] [--cpu-ref]` runs the engine (or, with --cpu-ref, the CPU reference, to see the fixture is still what the reference makes), `logitsrecord CASE --from cpu|engine`
+//! `logitscheck [CASE...] [--fixtures DIR] [--cpu-ref | --cpu-backend]` runs the engine (or, with --cpu-ref, the CPU reference, to see the fixture is still what the reference makes;
+//! with --cpu-backend, the CPU backend of src/runtime/cpu.rs through its scheduler's step, to the bit of the layer kinds' reference's fixtures), `logitsrecord CASE --from cpu|engine`
 //! writes a fixture, tools/logits_ref_hf.py writes the ones whose reference is transformers. A development build's only.
 
 mod exact;
@@ -896,11 +897,20 @@ fn ref_model(d: &Path) -> Result<crate::runtime::reference::model::RefModel> {
     ref_model_with(d, |_| {})
 }
 
+/// The description of the model of `cfg` in `dir`: from its config, or where no builder takes it from its files as well (`runtime::generic`: the cases read
+/// that way, `dense-generic` and `mellum-generic`).
+pub(crate) fn described_from(cfg: &Value, dir: &Path) -> Result<crate::runtime::describe::Described> {
+    match crate::runtime::describe::describe(cfg) {
+        Err(e) if e.msg.contains("has no description builder yet") => Ok(crate::runtime::describe::describe_dir(dir)?.0),
+        other => other,
+    }
+}
+
 /// `ref_model` of the description `edit` changes (a test's: another rounding point, say).
 fn ref_model_with(d: &Path, edit: fn(&mut crate::runtime::describe::Described)) -> Result<crate::runtime::reference::model::RefModel> {
     use crate::runtime::reference::model::{described_source, RefModel};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(d.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-    let mut desc = crate::runtime::describe::describe(&cfg)?;
+    let mut desc = described_from(&cfg, d)?;
     edit(&mut desc);
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(d))?;
     let mut m = RefModel::load(&desc, &described_source(&ck, &desc))?;
@@ -908,24 +918,114 @@ fn ref_model_with(d: &Path, edit: fn(&mut crate::runtime::describe::Described)) 
     Ok(m)
 }
 
-/// Engram's compressed vocabulary (the directory's map, else its tokenizer's: src/tok.rs `engram_map`) into the reference's Engram blocks (role `ngram_map`),
-/// where the model in `dir` has them.
-pub(crate) fn put_token_map(m: &mut crate::runtime::reference::model::RefModel, dir: &Path) -> Result<()> {
-    use crate::runtime::kinds::{Body, NgramForm};
-    let Some(g) = m.layers.iter().find_map(|l| match l.block.body {
-        Body::Ngram(g) if g.form == NgramForm::Engram => Some(g),
-        _ => None,
-    }) else {
-        return Ok(());
-    };
-    let vocab = crate::runtime::config::ModelConfig::load(dir)?.num("vocab_size").ok_or_else(|| Error(format!("{}: no vocab_size", dir.display())))?;
-    if let Some(map) = crate::tok::engram_map(dir, vocab, g.vocab, g.eos)? {
-        let map: Vec<f32> = map.into_iter().map(|x| x as f32).collect();
-        for l in m.layers.iter_mut().filter(|l| matches!(l.block.body, Body::Ngram(g) if g.form == NgramForm::Engram)) {
-            l.p.put("ngram_map", &[map.len()], map.clone());
-        }
+/// Engram's compressed vocabulary into the reference's Engram blocks (the CPU backend's loader's, which a release build has too).
+pub(crate) use crate::runtime::cpu::put_token_map;
+
+/// The words of a fixture the layer kinds' reference recorded (its provenance's source, as `logitsrecord --from cpu` writes it): the CPU reference and the
+/// CPU backend make its rows to the bit.
+pub const KINDS_REF: &str = "the model's description (src/runtime/describe.rs) on the CPU reference of the layer kinds (src/runtime/reference)";
+
+/// The CPU backend (src/runtime/cpu.rs) driven through its scheduler's step as `serve` drives it (`logitscheck --cpu-backend`): a prompt told and run in
+/// chunks of `chunk` tokens, each decode token a row of a step, a reset its slot given back (the model loaded once). Its context: 1,024 tokens.
+pub struct CpuBackend {
+    dir: PathBuf,
+    chunk: usize,
+    m: Option<crate::runtime::cpu::CpuModel>,
+    last: Vec<f32>,
+}
+
+impl CpuBackend {
+    pub fn new(dir: &Path, chunk: usize) -> CpuBackend {
+        CpuBackend { dir: dir.to_path_buf(), chunk, m: None, last: Vec::new() }
     }
-    Ok(())
+
+    fn model(&mut self) -> Result<&mut crate::runtime::cpu::CpuModel> {
+        if self.m.is_none() {
+            let c = crate::runtime::config::ModelConfig::load(&self.dir)?;
+            let mut m = crate::runtime::cpu::CpuModel::load(&self.dir, &c, 1024)?;
+            m.set_chunk(self.chunk);
+            self.m = Some(m);
+        }
+        self.m.as_mut().ok_or_else(|| Error("no model".into()))
+    }
+}
+
+impl Run for CpuBackend {
+    fn describe(&self) -> String {
+        "the CPU backend (src/runtime/cpu.rs) through its scheduler's step".into()
+    }
+    fn reset(&mut self) -> Result<()> {
+        use crate::sched::ModelStep;
+        self.model()?.release(&[0])
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
+        use crate::sched::ModelStep;
+        let m = self.model()?;
+        let (start, chunk) = (m.held_tokens(), m.chunk());
+        m.prompt_len(0, start + tokens.len())?;
+        for (i, part) in tokens.chunks(chunk).enumerate() {
+            let at = start + i * chunk;
+            m.prefill(&[0], at, part, at + part.len() == start + tokens.len())?;
+        }
+        self.last = m.logits(0)?;
+        Ok(())
+    }
+    fn step(&mut self, t: u32) -> Result<()> {
+        use crate::sched::ModelStep;
+        let m = self.model()?;
+        let pos = m.held_tokens();
+        m.decode(&[crate::sched::Row::new(t, pos, &[0])])?;
+        self.last = m.logits(0)?;
+        Ok(())
+    }
+    fn logits(&mut self) -> Result<Vec<f32>> {
+        Ok(self.last.clone())
+    }
+}
+
+/// The CPU backend's rows of a case's random model in `dir` against one of its fixtures (`fx`, at penguin). The backend is the layer kinds' reference: a
+/// fixture that reference recorded (`KINDS_REF`) is held every row to the bit; any other (transformers', a family's hand-written reference's) holds the
+/// backend to that reference run a token at a time on the same model, to the bit, and says how far the fixture is, within its bound or not (the distance
+/// of the layer kinds' reference from another implementation: the fixture's own case holds that, not this check). Whether it holds, and its line.
+pub fn cpu_backend_held(id: &str, dir: &Path, fx: &Fixture, chunk: usize) -> Result<(bool, String)> {
+    let Some(lb) = fx.bounds.iter().find(|b| fx.gpu.is_none() && b.level == "penguin") else {
+        return Ok((true, format!("SKIP {id:12} no reference fixture at penguin")));
+    };
+    let t0 = std::time::Instant::now();
+    let mut run = CpuBackend::new(dir, chunk);
+    let got = drive(&mut run, &fx.prompt, &fx.decode, &fx.long)?;
+    let own = fx.provenance.get("source").is_some_and(|s| s.starts_with(KINDS_REF));
+    let v = compare(fx, if own { &Bound::Bits } else { &lb.bound }, &got);
+    let (ok, against) = if own {
+        (v.ok, "the layer kinds' reference's own rows: every one to the bit".to_string())
+    } else {
+        let want = drive(described_cpu(dir)?.as_mut(), &fx.prompt, &fx.decode, &fx.long)?;
+        let rows = want.iter().map(|r| Row::from_logits(r)).collect::<Result<Vec<_>>>()?;
+        let bits = compare_rows(&rows, &Bound::Bits, &got);
+        (
+            bits.ok,
+            format!(
+                "the layer kinds' reference a token at a time: {} of {} rows to the bit; the fixture's ({}) {} its bound, {}",
+                bits.identical,
+                bits.rows,
+                fx.provenance.get("source").map_or("another reference", |s| s.split([',', '(']).next().unwrap_or(s).trim()),
+                if v.ok { "within" } else { "PAST" },
+                bound_words(&lb.bound)
+            ),
+        )
+    };
+    Ok((
+        ok,
+        format!(
+            "{} {id:12} {} rows: against the fixture bits-equal {}, KL mean {:.2e} max {:.2e} [{against}] ({:.1} s)",
+            if ok { "PASS" } else { "FAIL" },
+            v.rows,
+            v.identical,
+            v.mean_kl,
+            v.max_kl,
+            t0.elapsed().as_secs_f64()
+        ),
+    ))
 }
 
 /// `ref_model` a token at a time: the reference of every case with no hand-written one.
@@ -1502,7 +1602,7 @@ pub(crate) fn engine_at(case: &str, dir: &Path, level: &str, layout: Layout) -> 
     let o = dyn_opts(Some(layout));
     match case_of_form(case) {
         "gemma4" | "gemma4-kv" => gemma4_at(dir, Some(layout)),
-        "qwen35" | "qwen35-wide" | "qwen35moe" => boxed(crate::dynamic::qwen35::load(dir, &o)),
+        "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen38moe" => boxed(crate::dynamic::qwen35::load(dir, &o)),
         "dense" => boxed(crate::dynamic::dense::load(dir, &o)),
         "nemotron-h" => nemotron_at(dir, Some(layout)),
         other => err(format!("{other}: no saved format of this case is checked (packcheck::SAVED)")),
@@ -1663,6 +1763,49 @@ pub fn qwen4x_random(out: &Path) -> Result<()> {
 /// decay as the family initializes it (`qwen4x_s2_manifest`).
 pub fn qwen4x_s2_random(out: &Path) -> Result<()> {
     manifest_random(&qwen4x_s2_manifest()?, out, 0x2026_1125_0000_0002, false, "Qwen3.8-Flash-Next family of 2 streams, index heads of 64 over pools of 2")
+}
+
+/// The small Qwen4 (`qwen4_moe`, the release of Qwen3.8-Flash-Next's layers): the preview's tiny model under the release's class, at the release's ratios
+/// and options (`qwen4_manifest`), its tensors drawn by the same rules from a seed of its own.
+pub fn qwen4_random(out: &Path) -> Result<()> {
+    manifest_random(&qwen4_manifest()?, out, QWEN4_SEED, false, "Qwen4 of the tiny shape")
+}
+
+/// The small Qwen4's seed.
+const QWEN4_SEED: u64 = 0x2026_1207_0000_0004;
+
+/// `qwen4_random`'s manifest: the preview's tiny model's (tests/fixtures/qwen4x_tiny_manifest.json) under the release's model types and architecture, with
+/// what the release has otherwise turned on: two value heads a key head of the Gated DeltaNet (32 over 16), eight query heads a key-value head (16 over 2),
+/// the n-gram table padded to 512 rows, the layers' types as the release writes them (`full_attention`), and no count of conv states (the release's config
+/// has none). The same tensors by name, each at the shape the release's description says (`runtime::describe`), the int64 tables of the n-gram hashes as
+/// the preview's (the same vocabulary and seed).
+pub fn qwen4_manifest() -> Result<String> {
+    let mut m: Value = serde_json::from_str(include_str!("../tests/fixtures/qwen4x_tiny_manifest.json")).map_err(|e| Error(e.to_string()))?;
+    let mut c: Value = serde_json::from_str(m["config"].as_str().unwrap_or("{}")).map_err(|e| Error(e.to_string()))?;
+    c["architectures"] = json!(["Qwen4MoeForConditionalGeneration"]);
+    c["model_type"] = "qwen4_moe".into();
+    let t = c["text_config"].as_object_mut().ok_or_else(|| Error("the tiny manifest has no text_config".into()))?;
+    t.insert("model_type".into(), "qwen4_moe_text".into());
+    t.insert("num_attention_heads".into(), 16.into());
+    t.insert("linear_num_value_heads".into(), 4.into());
+    t.insert("make_ngram_vocab_size_divisible_by".into(), 512.into());
+    t.remove("number_of_conv_states");
+    let types: Vec<Value> = t["layer_types"].as_array().cloned().unwrap_or_default();
+    let types: Vec<Value> = types.into_iter().map(|x| if x == "indexed_attention" { "full_attention".into() } else { x }).collect();
+    t.insert("layer_types".into(), Value::Array(types));
+    let d = crate::runtime::describe::describe(&c)?;
+    let mut tensors = Vec::new();
+    for mut x in m["tensors"].as_array().cloned().unwrap_or_default() {
+        let name = x[0].as_str().unwrap_or("").to_string();
+        let shape = d.shapes.get(&name).ok_or_else(|| Error(format!("the release's description says no shape of {name}")))?;
+        x[2] = json!(shape);
+        tensors.push(x);
+    }
+    m["tensors"] = Value::Array(tensors);
+    m["config"] = Value::String(c.to_string());
+    // (its Gated DeltaNet's dt_bias about N(-4.6, 1), as the family initializes it (`qwen4x_s2_manifest`): well conditioned for the kind's bound)
+    m["dt_bias"] = (-4.6).into();
+    Ok(m.to_string())
 }
 
 /// The places a layer the expert cache's random case keeps of its 8 experts: fewer than a token takes (4), so every call has misses the host computes.
@@ -2159,7 +2302,7 @@ pub fn ref_head(dir: &Path, rows: &[HeadRow], edit: fn(&mut crate::runtime::desc
     use crate::runtime::kinds::{Body, Ffn, Mixer, MtpInput};
     use crate::runtime::reference::{mla::LatentCache, model::described_source, mtp::RefMtp, SeqState};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-    let mut desc = crate::runtime::describe::describe(&cfg)?;
+    let mut desc = described_from(&cfg, dir)?;
     edit(&mut desc);
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
     let src = described_source(&ck, &desc);
@@ -2212,7 +2355,7 @@ pub fn ref_head(dir: &Path, rows: &[HeadRow], edit: fn(&mut crate::runtime::desc
 pub fn ref_dspark(dir: &Path) -> Result<(Vec<f32>, Vec<f32>, crate::runtime::reference::mtp::RefDSpark)> {
     use crate::runtime::reference::{model::described_source, mtp::RefDSpark};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-    let desc = crate::runtime::describe::describe(&cfg)?;
+    let desc = described_from(&cfg, dir)?;
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
     let src = described_source(&ck, &desc);
     let t = |n: &str| src(n).map(|x| x.1).ok_or_else(|| Error(format!("the checkpoint has no tensor {n}")));
@@ -2338,6 +2481,28 @@ pub const GRANITE_VISION_SEED: u64 = 0x2026_1201_0000_0727;
 /// MLP; 4 query and 2 key-value heads of 128, a head of its own, a vocabulary of 4096): the family's case, no release's.
 pub fn mellum_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/mellum_tiny_manifest.json"), out, 0x2026_1127_0000_0043, true, "Mellum model")
+}
+
+/// The plain dense kind's small model (`dense_random`, its weights to the bit) with its config's type names taken out (`runtime::generic::nameless`): no
+/// builder takes it, and its description is read from its files, which describe as the `llama` builder's does (`generic`'s
+/// `the_generic_reading_against_every_written_builder`).
+pub fn dense_generic_random(out: &Path) -> Result<()> {
+    dense_random(out)?;
+    nameless_in(out)
+}
+
+/// Mellum 2's small model (`mellum_random`, its weights to the bit) with its config's type names taken out: read from its files, as `dense_generic_random`.
+pub fn mellum_generic_random(out: &Path) -> Result<()> {
+    mellum_random(out)?;
+    nameless_in(out)
+}
+
+/// The config.json in `dir` with its type's names taken out (`runtime::generic::nameless`).
+fn nameless_in(dir: &Path) -> Result<()> {
+    let p = dir.join("config.json");
+    let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(&p))?).map_err(|e| Error(format!("{}: {e}", p.display())))?;
+    let text = serde_json::to_string_pretty(&crate::runtime::generic::nameless(&cfg)).map_err(|e| Error(e.to_string()))?;
+    io(std::fs::write(&p, text))
 }
 
 /// LFM's small model (six layers, each a mixer then the gated MLP between two norms: four of the gated short convolution of 7 taps, one of attention over
@@ -3297,6 +3462,17 @@ pub fn qwen35moe_stacked(out: &Path, real: Option<(usize, usize, Option<String>)
     std::fs::remove_dir_all(&at).map_err(|e| Error(format!("{}: {e}", at.display())))
 }
 
+/// The Qwen3.5 layout with experts as Qwen3.8-2.4T-A95B has it, scaled down (the qwen38moe case): `qwen35moe_random`'s config with the release's ratios of
+/// heads, 8 linear-attention value heads to a key head (2 key heads and 16 value heads, of 128 as released) and 16 query heads to a key-value head (16 heads
+/// of 256 and 1), its 10 experts a token with the gated shared expert; drawn as `qwen35moe_random` draws its model.
+pub fn qwen38moe_random(out: &Path) -> Result<()> {
+    let mut c: Value = serde_json::from_str(include_str!("../tests/fixtures/qwen35moe_tiny_config.json")).map_err(|e| Error(e.to_string()))?;
+    for (k, v) in [("linear_num_key_heads", 2), ("linear_num_value_heads", 16), ("num_attention_heads", 16), ("num_key_value_heads", 1)] {
+        c[k] = v.into();
+    }
+    qwen35moe_draw(&c.to_string(), out, 1.0)
+}
+
 /// `qwen35moe_random`'s draw of the model of config `text`, its LM head `head` times the manifest's rule.
 fn qwen35moe_draw(text: &str, out: &Path, head: f64) -> Result<()> {
     let d = crate::runtime::describe::describe(&serde_json::from_str(text).map_err(|e| Error(e.to_string()))?)?;
@@ -3536,6 +3712,15 @@ pub fn minicpm_random(out: &Path) -> Result<()> {
 /// The seed of `minicpm_random`'s draw.
 pub const MINICPM_SEED: u64 = 0x2026_1201_0000_0047;
 
+/// MiniCPM-V 4.7's small model for its images (`logitsmodel minicpm-v`, not a case of the logits checks): `minicpm_random`'s text model under the
+/// 4.7 wrapper (canvas M-RoPE, the image's marks at ids past the tokens of a servable model's tokenizer, its newline the tokenizer's), then a small
+/// vision tower of the kind after its text tensors: patches of 14 pixels, a table of 70 x 70 places, three plain layers 128 wide, the window merge
+/// after the second, the merger into the text's width.
+pub fn minicpm_v_random(out: &Path) -> Result<()> {
+    manifest_random(include_str!("../tests/fixtures/minicpm_v_tiny_manifest.json"), out, MINICPM_SEED, false, "MiniCPM-V model")?;
+    head_scaled(out, "model.language_model.norm.weight", MINICPM_HEAD)
+}
+
 /// Intern-S2-Mobius's small model, its text model under its wrapper (`interns2_mobius`, the release's: its vision tower left by name and drawn none of):
 /// the Qwen3.5 layout with experts, 1,024 wide, three Gated DeltaNet layers (16 key heads and 32 value heads, as the release has them) and a gated full
 /// attention, each layer with its own gated shared expert of 128; its routers and routed experts two banks of 64 experts of 128 (`num_blocks` 2), 8 a
@@ -3648,7 +3833,19 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
         }
         let cols = *shape.last().unwrap_or(&1) as usize;
         // (Granite Vision's tower of tiles, its window projectors and its newline row, by its release's names)
-        let tiles = ["model.vision_tower.vision_model.", "model.layerwise_projectors.", "model.spatial_projectors."].iter().any(|p| name.starts_with(p))
+        // (and MiniCPM-V 4.7's tower of slices, its window merge and its merger)
+        let tiles = [
+            "model.vision_tower.vision_model.",
+            "model.layerwise_projectors.",
+            "model.spatial_projectors.",
+            "model.vision_tower.embeddings.",
+            "model.vision_tower.encoder.",
+            "model.vision_tower.vit_merger.",
+            "model.vision_tower.post_layernorm.",
+            "model.merger.mlp.",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
             || name == "model.image_newline";
         // (a layer's norms an index each, LongCat-Flash's `input_layernorm.0.weight`, are norms too)
         let indexed_norm = ["_layernorm.0.weight", "_layernorm.1.weight"].iter().any(|k| name.ends_with(k));
@@ -4175,6 +4372,26 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "dense-generic",
+            family: "the plain dense kind's case with its config's type names taken out: no builder takes it, its description read from its files (runtime/generic.rs), on the executor",
+            weights: Weights::Random(dense_generic_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
+            id: "mellum-generic",
+            family: "Mellum 2's case with its config's type names taken out: no builder takes it, its description read from its files (runtime/generic.rs), on the executor",
+            weights: Weights::Random(mellum_generic_random),
+            engine: dense_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: None,
+            also: None,
+        },
+        Case {
             id: "lfm3",
             family: "LFM (the gated short convolution and attention gated a head, each between two norms, on the executor)",
             weights: Weights::Random(lfm3_random),
@@ -4656,6 +4873,16 @@ pub fn cases() -> Vec<Case> {
             also: None,
         },
         Case {
+            id: "qwen38moe",
+            family: "Qwen3.8-2.4T-A95B's layout (the Qwen3.5 layout with experts at the release's ratios of heads: 8 linear-attention value heads to a key head, 16 query heads to a key-value head; 10 experts a token and the gated shared expert)",
+            weights: Weights::Random(qwen38moe_random),
+            engine: qwen35_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
             id: "intern",
             family: "Intern-S2 (the Qwen3.5 layout with experts, its routers and routed experts banks several layers read, each layer its own gated shared expert)",
             weights: Weights::Random(intern_random),
@@ -4690,6 +4917,16 @@ pub fn cases() -> Vec<Case> {
             id: "kimi-dsa",
             family: "Kimi-K3 family with the newer config's sparse attention (latent attention over the tokens its indexer picks, a key a token, RMS-normed)",
             weights: Weights::Random(crate::kimi_ref::random_dsa),
+            engine: kimi_engine,
+            cpu: Some(described_cpu),
+            vocab: 4096,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "kimi-k31",
+            family: "Kimi-K3.1-Pro's layout as released (Kimi-K3's under the kimi_k31 wrapper; its sparse attention's keys LayerNorm-ed with a bias, index heads of 128)",
+            weights: Weights::Random(crate::kimi_ref::random_k31),
             engine: kimi_engine,
             cpu: Some(described_cpu),
             vocab: 4096,
@@ -4762,6 +4999,16 @@ pub fn cases() -> Vec<Case> {
             id: "qwen4x",
             family: "Qwen3.8-Flash-Next (Gated DeltaNet, indexed attention, hyper-connections, per-layer embeddings, mixture of experts)",
             weights: Weights::Random(qwen4x_random),
+            engine: qwen4x_engine,
+            cpu: Some(described_cpu),
+            vocab: 2048,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "qwen4",
+            family: "Qwen4 (the preview's layers under the release's class: two value heads a key head, eight query heads a key-value head, an n-gram table padded to 512 rows)",
+            weights: Weights::Random(qwen4_random),
             engine: qwen4x_engine,
             cpu: Some(described_cpu),
             vocab: 2048,
@@ -4954,7 +5201,8 @@ fn fixtures_dir(a: &crate::args::Args) -> PathBuf {
     a.flag("fixtures").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits"))
 }
 
-/// `logitscheck [CASE...] [--fixtures DIR] [--scratch DIR] [--cpu-ref] [--level L]`: each case's engine (or CPU reference) against its fixture at each level the fixture bounds. Exit 1 where one is not within,
+/// `logitscheck [CASE...] [--fixtures DIR] [--scratch DIR] [--cpu-ref | --cpu-backend] [--level L]`: each case's engine (or CPU reference, or the CPU backend through its
+/// step: `cpu_backend_held`) against its fixture at each level the fixture bounds. Exit 1 where one is not within,
 /// and where a case had no fixture this GPU can be held to (every one of them another kernel set's bits, `pin_key`): a case with nothing compared is not one within its bounds.
 /// A line says what held it (`Held`): PASS a reference's bound kept, PIN the engine's own recorded bits unchanged. The last lines count them apart ("N held to a
 /// reference, M pinned, K not held") and name the cases pinned only (no reference of another implementation: GLM-5.3's case today) and not held.
@@ -4975,6 +5223,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         return Ok(());
     }
     let (cpu, only_level) = (a.has("cpu-ref"), a.flag("level"));
+    let backend = a.has("cpu-backend");
     let scratch = Scratch::new(a)?;
     let (mut failed, mut ran) = (Vec::new(), 0usize);
     let mut tally = Tally::default();
@@ -4986,8 +5235,18 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         let (refs_before, pins_before) = (tally.refs, tally.pins);
         for path in fixture_files(&fixtures, c.id)? {
             let fx = Fixture::read(&path)?;
-            if cpu && fx.gpu.is_some() {
+            if (cpu || backend) && fx.gpu.is_some() {
                 continue; // (an engine's own bits: not what a CPU reference makes)
+            }
+            // (--cpu-backend: the CPU backend through its step, a long prompt in chunks of 64, against the reference's fixture: its own rows to the bit)
+            if backend {
+                let (ok, line) = cpu_backend_held(c.id, &dir, &fx, 64)?;
+                (ran, tally.refs) = (ran + 1, tally.refs + 1);
+                println!("{line}");
+                if !ok {
+                    failed.push(format!("{} on the CPU backend", c.id));
+                }
+                continue;
             }
             if let (Some(want), Some(have)) = (&fx.gpu, &gpu) {
                 if want != have && !cpu {
@@ -5416,7 +5675,7 @@ fn carry_lines(dir: &Path, fx: &Fixture, own: &RefRun, d: &Apart) -> Result<()> 
 fn cpu_layers(dir: &Path, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
     use crate::runtime::reference::model::{described_source, RefModel};
     let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(dir.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-    let desc = crate::runtime::describe::describe(&cfg)?;
+    let desc = described_from(&cfg, dir)?;
     let ck = io(glyd_gpu::safetensors::Checkpoint::open(dir))?;
     let mut m = RefModel::load(&desc, &described_source(&ck, &desc))?;
     m.record = Some(Vec::new());
@@ -5549,6 +5808,7 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
         Some(F::DeepSeekV41) => "deepseek-v41",
         Some(F::Muse) => "muse",
         Some(F::FlashNext) => "qwen4x",
+        Some(F::Qwen4) => "qwen4",
         Some(F::Ernie) => "ernie",
         Some(F::Hunyuan) => "hunyuan",
         // (the latent attention's loader, GLM-5.3's, a layer its five blocks: `glm::load_plain`)
@@ -5735,24 +5995,27 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
         codes_sidecar(dir)?;
     }
     // (`--servable`: the files a server needs besides the weights, for a client to talk to it: a tokenizer, the chat template and the end token; the
-    // family's chat template where one is made: Qwen's for the Qwen3.5 layout's and Qwen3.8-Flash-Next's cases, GLM-5.3's for its layout's and
-    // GLM-5.3-Flash's, Kimi-K3's own (src/chat.rs `KIMI_CHAT`) for its cases, DeepSeek-V4.1's release's own (tests/fixtures/chat_deepseek_v41.jinja, its
-    // chat_template.jinja) for its case)
+    // family's chat template where one is made: Qwen's for the Qwen3.5 layout's and Qwen3.8-Flash-Next's cases (Qwen3.8-2.4T-A95B's own for its
+    // layout's), GLM-5.3-Flash's for its case and GLM-5.3's own for its layout's, Kimi-K3's own (src/chat.rs `KIMI_CHAT`) for its cases,
+    // DeepSeek-V4.1's release's own (tests/fixtures/chat_deepseek_v41.jinja, its chat_template.jinja) for its case)
     if a.has("servable") {
         let template = match base {
             "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen4x" | "qwen4x-s2" | "qwen4x-cb" | "qwen4x-rel" => include_str!("../tests/fixtures/chat_qwen38_tools.jinja"),
-            "glm" | "glm-dsa" | "glm-dsa-f8" => include_str!("../tests/fixtures/chat_glm53_tools.jinja"),
-            "kimi" | "kimi-dsa" => crate::chat::KIMI_CHAT,
+            "qwen4" => include_str!("../tests/fixtures/chat_qwen4.jinja"),
+            "qwen38moe" => include_str!("../tests/fixtures/chat_qwen38_moe.jinja"),
+            "glm" => include_str!("../tests/fixtures/chat_glm53_tools.jinja"),
+            "glm-dsa" | "glm-dsa-f8" => include_str!("../tests/fixtures/chat_glm_moe_dsa.jinja"),
+            "kimi" | "kimi-dsa" | "kimi-k31" => crate::chat::KIMI_CHAT,
             "deepseek-v41" => include_str!("../tests/fixtures/chat_deepseek_v41.jinja"),
             // (cases of the described layers' row, served for a completion through the run path at penguin: no template of the family's is made, each
             // message's text on a line)
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" => return write_seeing_files(dir, base),
+            "lfm3-vl" | "granite-vision" | "minicpm-v" => return write_seeing_files(dir, base),
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, deepseek-v41, lfm3-vl, granite-vision), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -5761,7 +6024,7 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
     Ok(())
 }
 
-/// A small model that reads images (`lfm3-vl`, `granite-vision`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
+/// A small model that reads images (`lfm3-vl`, `granite-vision`, `minicpm-v`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
 /// image token, and the marks around it, are the tokens config.json names by id, and `processor_config.json` with the image processor's settings of
 /// the small tower (LFM3-VL's: the release's bounds and steps with the tower's patches; Granite Vision's: the tile processor's with the config's
 /// grids and tile). With them `serve` reads an image part of a chat, and `towercheck` an image file.
@@ -5790,6 +6053,24 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
                     "do_rescale": true, "do_resize": true, "image_grid_pinpoints": grids, "image_mean": halves, "image_processor_type": "LlavaNextImageProcessor",
                     "image_std": halves, "resample": 3, "rescale_factor": 1.0 / 255.0, "size": {"height": side, "width": side}}),
             )
+        }
+        // (MiniCPM-V 4.7's: the release's own preprocessor_config.json beside an empty processor_config.json, as the release has them; the image's
+        // number's marks past the config's)
+        "minicpm-v" => {
+            let marks = vec![
+                ("<|image_pad|>", id("image_token_id")?),
+                ("<|video_pad|>", id("video_token_id")?),
+                ("<image>", id("image_start_id")?),
+                ("</image>", id("image_end_id")?),
+                ("<slice>", id("slice_start_id")?),
+                ("</slice>", id("slice_end_id")?),
+                ("<image_id>", 4006),
+                ("</image_id>", 4007),
+            ];
+            write_serving_files_at(dir, include_str!("../tests/fixtures/chat_minicpm_v.jinja"), &marks)?;
+            io(std::fs::write(dir.join("processor_config.json"), "{}"))?;
+            let pre = json!({"max_slice_nums": 9, "image_mean": halves, "image_std": halves, "mrope_mode": "canvas"});
+            return io(std::fs::write(dir.join("preprocessor_config.json"), pre.to_string()));
         }
         other => return err(format!("{other}: not a small model that reads images")),
     };
@@ -6005,6 +6286,25 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
+    /// The two cases read from their files (`dense-generic`, `mellum-generic`: their configs' type names taken out, no builder taking them) are their
+    /// builders' cases to the bit on the CPU reference of the layer kinds: the same weights, described by structure (`runtime::generic`), make the same
+    /// logits as the `llama` builder's and Mellum's descriptions of them, on a prompt and steps.
+    #[test]
+    fn the_cases_read_from_their_files_are_their_builders_cases_to_the_bit() {
+        let tokens = token_list(12, 4096, 0);
+        for (case, read) in [("dense", "dense-generic"), ("mellum", "mellum-generic")] {
+            let logits = |id: &str| -> Vec<Vec<u32>> {
+                let dir = std::env::temp_dir().join(format!("glyd-generic-bits-{id}-{}", std::process::id()));
+                random_model(id, &dir).unwrap();
+                let mut m = ref_model(&dir).unwrap();
+                let rows = tokens.iter().enumerate().map(|(p, &t)| m.forward(&[t], p as u32).unwrap().pop().unwrap()).collect::<Vec<_>>();
+                let _ = std::fs::remove_dir_all(&dir);
+                rows.into_iter().map(|r| r.iter().map(|x| x.to_bits()).collect()).collect()
+            };
+            assert_eq!(logits(case), logits(read), "{read}");
+        }
+    }
+
     /// A fixture's provenance is its CPU reference's own words, not a list of case ids: every case on the description's reference says so (the two Gemma 4
     /// cases too, which such a list had left out, so that gemma4-kv's fixture named a src/gemma4kv_ref.rs that never was), and a hand-written reference
     /// names its file, which is in the tree. (The references load on the first reset: nothing is read here.)
@@ -6089,7 +6389,7 @@ mod tests {
     /// where the reference computes with the unrounded product of an FP8 code and its fp32 scale. A code times a power of two is a bf16 already.
     fn ref_model_held(d: &Path, edit: fn(&mut crate::runtime::describe::Described)) -> Result<crate::runtime::reference::model::RefModel> {
         let cfg: Value = serde_json::from_str(&io(std::fs::read_to_string(d.join("config.json")))?).map_err(|e| Error(format!("config.json: {e}")))?;
-        let mut desc = crate::runtime::describe::describe(&cfg)?;
+        let mut desc = described_from(&cfg, d)?;
         edit(&mut desc);
         let ck = io(glyd_gpu::safetensors::Checkpoint::open(d))?;
         let st = desc.stored();
@@ -7191,11 +7491,17 @@ mod tests {
     fn noise_floor_against_fp32() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
         let mut wrong = Vec::new();
-        for (id, dsa) in [("kimi", false), ("kimi-dsa", true)] {
+        type Draw = fn(&Path, u64) -> Result<()>;
+        let draws: [(&str, Draw); 3] = [
+            ("kimi", |d, s| crate::kimi_ref::random_seeded(d, false, s)),
+            ("kimi-dsa", |d, s| crate::kimi_ref::random_seeded(d, true, s)),
+            ("kimi-k31", crate::kimi_ref::random_k31_seeded),
+        ];
+        for (id, draw) in draws {
             let fx = Fixture::read(&fixtures.join(format!("{id}.json.gz"))).unwrap();
             for k in 0..4u64 {
                 let dir = std::env::temp_dir().join(format!("glyd-fp32floor-{id}-{k}-{}", std::process::id()));
-                crate::kimi_ref::random_seeded(&dir, dsa, crate::kimi_ref::RANDOM_SEED ^ (k << 32)).unwrap();
+                draw(&dir, crate::kimi_ref::RANDOM_SEED ^ (k << 32)).unwrap();
                 let v = noise_floor_with(&dir, &fx, true, &TENTH, |d| d.desc.f32_arithmetic()).unwrap_or_else(|e| panic!("{id}: {}", e.msg));
                 let _ = std::fs::remove_dir_all(&dir);
                 println!(
@@ -8135,6 +8441,7 @@ mod tests {
             logprobs: None,
             stop_ids: Vec::new(),
             progress: false,
+            adapter: 0,
         };
         let mut step = RefStep::new(&d.0, 4);
         let (served, fails) = served_at_once(&mut step, 4, &prompts, &reply, true, true, None).unwrap();
@@ -8241,6 +8548,7 @@ mod tests {
             logprobs: None,
             stop_ids: Vec::new(),
             progress: false,
+            adapter: 0,
         };
         let given: Vec<Vec<u32>> = f.seqs.iter().map(|s| s.1.clone()).collect();
         let mut step = RefStep::new(&d.0, 4);
@@ -8356,7 +8664,6 @@ mod tests {
     #[test]
     #[ignore]
     fn every_reference_holds_its_fixture() {
-        const KINDS_REF: &str = "the model's description (src/runtime/describe.rs) on the CPU reference of the layer kinds (src/runtime/reference)";
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
         let held: Vec<Case> = cases().into_iter().filter(|c| c.cpu.is_some()).collect();
         assert!(!held.is_empty(), "no case with a CPU reference");
@@ -8424,6 +8731,61 @@ mod tests {
             bad.is_empty(),
             "fixtures the CPU reference no longer makes (record them again: logitsrecord CASE --from cpu, the commit says which rows moved and why): {bad:#?}"
         );
+    }
+
+    /// The CPU backend's rows of `ids`' random models through its step against their reference fixtures (`cpu_backend_held`): a case at a time, its model
+    /// made in a directory of its own and removed after.
+    fn cpu_backend_lines(ids: &[&str], chunk: usize) -> Vec<(bool, String)> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
+        let one = |c: &Case| -> Vec<(bool, String)> {
+            let Weights::Random(make) = &c.weights else { return vec![(true, format!("SKIP {:12} a Hub model (no download in a test)", c.id))] };
+            let dir = std::env::temp_dir().join(format!("glyd-cpubackend-{}-{}", c.id, std::process::id()));
+            let out = (|| -> Result<Vec<(bool, String)>> {
+                make(&dir)?;
+                let fx = Fixture::read(&fixtures.join(fixture_name(c.id, None, "penguin")))?;
+                Ok(vec![cpu_backend_held(c.id, &dir, &fx, chunk)?])
+            })();
+            let _ = std::fs::remove_dir_all(&dir);
+            out.unwrap_or_else(|e| vec![(false, format!("FAIL {:12} {}", c.id, e.msg))])
+        };
+        // (four cases at once: the gate runs this beside `every_reference_holds_its_fixture`, sixteen at once, on a runner whose memory is shared)
+        let all: Vec<Case> = cases().into_iter().filter(|c| ids.is_empty() || ids.contains(&c.id)).collect();
+        all.chunks(4)
+            .flat_map(|part| {
+                std::thread::scope(|s| {
+                    let jobs: Vec<_> = part.iter().map(|c| s.spawn(move || one(c))).collect();
+                    jobs.into_iter().flat_map(|j| j.join().expect("a case's thread")).collect::<Vec<_>>()
+                })
+            })
+            .collect()
+    }
+
+    /// The CPU backend (src/runtime/cpu.rs) is the layer kinds' reference, through the step the scheduler drives: on five cases' random models (the plain
+    /// dense kind, LFM's short convolutions, the Qwen3.5 layout's Gated DeltaNet, Gemma 4's windows and soft-capped head, Mellum's experts), the prompt in
+    /// one pass, each decode token a row, and after the slot is given back a prompt of 150 in chunks of 64 give every row of a fixture the reference recorded
+    /// to the bit, and the dense kind's rows the reference's a token at a time to the bit, its transformers fixture within its bound.
+    /// `every_case_holds_its_fixture_on_the_cpu_backend` runs every case.
+    #[test]
+    fn the_cpu_backend_is_the_reference_to_the_bit() {
+        let lines = cpu_backend_lines(&["dense", "lfm3", "qwen35", "gemma4", "mellum"], 64);
+        assert_eq!(lines.len(), 5, "{lines:#?}");
+        let bad: Vec<&String> = lines.iter().filter(|(ok, _)| !ok).map(|(_, l)| l).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+        // (the reference's own fixtures to the bit: 1 + 12 + 1 rows each)
+        assert_eq!(lines.iter().filter(|(_, l)| l.contains("bits-equal 14") && l.contains("every one to the bit")).count(), 4, "{lines:#?}");
+        // (the dense kind's fixture is transformers': the backend is held to the kinds' reference run beside it, every row to the bit)
+        assert!(lines.iter().any(|(_, l)| l.contains("dense") && l.contains("14 of 14 rows to the bit") && l.contains("within its bound")), "{lines:#?}");
+    }
+
+    /// Every case with a random model on the CPU backend through its step, against its reference fixture: the layer kinds' reference's own rows to the bit, a
+    /// hand-written reference's or transformers' within the fixture's bound. Seconds a case in a release build (`logitscheck --cpu-backend` prints the same).
+    #[test]
+    #[ignore]
+    fn every_case_holds_its_fixture_on_the_cpu_backend() {
+        let lines = cpu_backend_lines(&[], 64);
+        lines.iter().for_each(|(_, l)| println!("{l}"));
+        let bad: Vec<&String> = lines.iter().filter(|(ok, _)| !ok).map(|(_, l)| l).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     /// The draw's floor (`draw_floor`): rows the same bits measure nothing; rows apart within a tenth of the bound hold, past it they fail; a sequence's rows after
@@ -8959,14 +9321,14 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
             let c = crate::gemma4::ConfigG4::load(dir)?;
             Dyn::new(dir, &crate::runtime::config::ModelConfig::load(dir)?, crate::dynamic::gemma4::lowered(dir, &c)?, None, o)?
         }
-        "qwen35" | "qwen35-wide" | "qwen35moe" | "minicpm" | "intern" => crate::dynamic::qwen35::load(dir, o)?,
+        "qwen35" | "qwen35-wide" | "qwen35moe" | "qwen38moe" | "minicpm" | "intern" => crate::dynamic::qwen35::load(dir, o)?,
         "dense" | "domynedge" | "granite-swa" | "granite-moe" | "granite" | "granite-speech" | "granite-docling" | "mellum" | "lfm3" | "lfm3-vl" | "muse-glimmer" | "flint" | "cohere2-moe" | "north" | "kolibri" | "apertus" | "ricursive" | "beam" | "nanbeige" | "dory" | "inkling" | "mimo"
         | "mimo-released" | "minimax"
         | "minimax-released" | "cosmos" | "cosmos-nano" | "alpamayo-edge" | "alpamayo-super" => {
             crate::dynamic::dense::load(dir, o)?
         }
         "muse" => crate::dynamic::muse::load(dir, o)?,
-        "kimi" | "kimi-dsa" => crate::dynamic::kimi::load(dir, o)?,
+        "kimi" | "kimi-dsa" | "kimi-k31" => crate::dynamic::kimi::load(dir, o)?,
         "glm-dsa" | "glm-dsa-f8" | "glm-looped" | "ling" | "ling-looped" | "ling-released" | "mistral" | "mistral-released" | "axk2" | "longcat" | "longcat-lite" | "dots3" => {
             crate::dynamic::glm::load_plain(dir, o)?
         }
@@ -8979,7 +9341,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         "nemotron" | "nemotron-puzzle" => crate::dynamic::nemotron::load(dir, o, level_layout(level)?.unwrap_or(Layout::Tiered))?,
         // (DeepSeek-V4 and V4.1: one loader of the compressed attention's lowering)
         "deepseek-v4" | "deepseek-v41" => crate::dynamic::deepseek_v4::load(dir, o)?,
-        "qwen4x" | "qwen4x-s2" => crate::dynamic::qwen4x::load(dir, o)?,
+        "qwen4x" | "qwen4x-s2" | "qwen4" => crate::dynamic::qwen4x::load(dir, o)?,
         "qwen4x-cb" | "qwen4x-rel" => qwen4x_cb_load(dir, o)?,
         "ernie" => crate::dynamic::ernie::load(dir, o)?,
         // (a family a description is the whole of, by its model's config: the dense loader runs every one, so a new case of one needs no line here)
@@ -8988,7 +9350,7 @@ pub(crate) fn load_dyn(case: &str, dir: &Path, o: &DynOpts, level: &str) -> Resu
         }
         other => {
             return err(format!(
-                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, nemotron-puzzle, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, ernie or a family of described layers"
+                "{other}: gemma4, gemma4-kv, qwen35, qwen35-wide, qwen35moe, dense, muse, kimi, kimi-dsa, glm, glm-dsa, glm-dsa-f8, nemotron, nemotron-puzzle, deepseek-v4, deepseek-v41, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, qwen4, ernie or a family of described layers"
             ))
         }
     })
@@ -9055,6 +9417,7 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "qwen35" => qwen35_random(dir),
         "qwen35-wide" => qwen35_wide_random(dir),
         "minicpm" => minicpm_random(dir),
+        "minicpm-v" => minicpm_v_random(dir),
         "qwen35moe" => qwen35moe_random(dir),
         "qwen35moe-st" => qwen35moe_stacked(dir, None),
         "dense" => dense_random(dir),
@@ -9065,6 +9428,8 @@ fn random_model_of(case: &str, dir: &Path) -> Result<()> {
         "granite-speech" => granite_speech_random(dir),
         "granite-docling" => granite_docling_random(dir),
         "mellum" => mellum_random(dir),
+        "dense-generic" => dense_generic_random(dir),
+        "mellum-generic" => mellum_generic_random(dir),
         "lfm3" => lfm3_random(dir),
         "muse-glimmer" => muse_glimmer_random(dir),
         "flint" => flint_random(dir),
@@ -9165,6 +9530,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
             logprobs: None,
             stop_ids: Vec::new(),
             progress: false,
+            adapter: 0,
         };
         // (the model's own replies, its engine without the head)
         let mut plain = load_dyn(case, &dir, &o, level)?;
@@ -9181,6 +9547,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     println!(
         "{case} at {level}: drafting {k} tokens a round with its draft head, {users} prompts of {:?} tokens, {tokens} tokens each",
@@ -9514,6 +9881,7 @@ pub fn two_models_check(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let prompts = |vocab: u32, seed: u32| -> Vec<Vec<u32>> {
         (0..3u32).map(|k| (0..7 + 23 * k).map(|i| 3 + (i * 7919 + (k + seed) * 104_729) % (vocab - 3)).collect()).collect()
@@ -10735,6 +11103,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let q = toks(40, 11);
     // (the other conversation is kept no longer than a chunk past the start the two share, so that sliding layers hold it still, and longer than twice the start, so that
@@ -10980,6 +11349,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let ask = |sched: &mut Sched<&mut dyn ModelStep>, prompt: &[u32], n: usize, salt: u64| -> Result<(Vec<u32>, usize)> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -11181,6 +11551,7 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
         logprobs: kinds[u % kinds.len()].2,
         stop_ids: stop.clone(),
         progress: false,
+        adapter: 0,
     };
     type Got = (Vec<u32>, Vec<Lp>, Finish);
     // the requests `which` through the scheduler at once: each one's tokens, log-probabilities and end, with the scheduler's figures
@@ -11383,6 +11754,7 @@ pub fn prompt_lp_check(a: &crate::args::Args) -> Result<()> {
                     logprobs: None,
                     stop_ids: Vec::new(),
                     progress: false,
+                    adapter: 0,
                 },
                 out: tx,
                 abort: Default::default(),
@@ -11919,6 +12291,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     if refd {
         let from = a.flag("ref-dir").or(a.flag("dir")).map(PathBuf::from).unwrap_or_default();

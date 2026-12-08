@@ -1822,6 +1822,9 @@ impl Body {
             Body::Mixer(Mixer::Mamba2(_) | Mixer::ShortConv(_)) => &[&["in"], &["o"]],
             Body::Ffn(Ffn::Mlp(_)) => &[&["gate", "up"], &["down"]],
             Body::Ffn(Ffn::Moe(_)) => &[&["latent_down"], &["latent_up"], &["shared_gate", "shared_up"], &["shared_down"]],
+            // (the segmented n-gram embedding's key and value, one product as its lowering stacks them (`dynamic::lower::qwen4x`); its table is read by
+            // rows, no product)
+            Body::Ngram(n) if n.form == NgramForm::Segmented => &[&["key", "value"]],
             Body::Mixer(Mixer::Compressed(_)) | Body::Ngram(_) | Body::PerLayer(_) => return None,
         })
     }
@@ -2335,8 +2338,8 @@ impl VisionDesc {
     }
 }
 
-/// A vision tower of stages, each a described kind (LFM3-VL's is the first, Granite Vision's the second): an image's patches (`patches`, of the whole
-/// image or of its `tiles`) made rows of `hidden` (`embed`), the rows through `layers` in order, then the `projector` into the text model's width and
+/// A vision tower of stages, each a described kind (LFM3-VL's is the first, Granite Vision's the second, MiniCPM-V 4.7's the third): an image's patches
+/// (`patches`, of the whole image, of its `tiles` or of its `slices`) made rows of `hidden` (`embed`), the rows through `layers` in order, then the `projector` into the text model's width and
 /// the `splice` of its rows into the text. What a stage is not said to do, it does not: no class token, no position added to the rows but where the
 /// patch stage says one. Its tensors are the description's `vision` roles (`names::part::TOWER`, `TOWER_ATTENTION`, `TOWER_CONV`, a layer's by its
 /// mixer; `names::part::TILE_TOWER` and its parts for a tower of tiles). The CPU reference is src/runtime/reference/tower.rs; the executor's is
@@ -2354,6 +2357,8 @@ pub struct TowerDesc {
     pub splice: Splice,
     /// The image read as tiles (None: the whole image resized, `patches` its cut).
     pub tiles: Option<Tiles>,
+    /// The image read as a thumbnail and slices (None: as `tiles` says).
+    pub slices: Option<Slices>,
 }
 
 impl std::fmt::Debug for TowerDesc {
@@ -2368,8 +2373,32 @@ impl std::fmt::Debug for TowerDesc {
         if let Some(t) = &self.tiles {
             d.field("tiles", t);
         }
+        if let Some(s) = &self.slices {
+            d.field("slices", s);
+        }
         d.finish()
     }
+}
+
+/// An image read as a thumbnail and slices (MiniCPM-V's processor, its arithmetic): the image resized whole to the thumbnail, a crop whose area is
+/// about `scale` x `scale` pixels (larger images shrunk to it, smaller ones grown to it when they are not sliced), keeping its shape, each side a whole
+/// number of `block` pixels (rounded half to even, a block at least); an image of more than `scale` x `scale` pixels is also cut into a grid of up to
+/// `most` slices (of the counts about its area over `scale` squared, the grid whose shape is nearest the image's, the more rows of two alike), the
+/// image resized so that each slice is such a crop of its own, the slices in row order. Each crop (the thumbnail first) is read by the tower alone,
+/// its patches of `Patches::patch` pixels cut in blocks of `block` x `block` pixels in row order, a block's in its quarters in row order (each
+/// quarter `Patches::merge` patches a side, a window of the window merge: `TowerMixer::WindowMerge`), a quarter's patches in theirs.
+///
+/// In the text an image is `image[0]`, the thumbnail's tokens, `image[1]`; then each row of slices, rows apart by `newline`, a slice `slice[0]`, its
+/// tokens, `slice[1]`; a crop's tokens are its patches over 16 (the window merge's and the projector's blocks), each `Splice::image_token`. Before
+/// it, where the processor says so, the image's number in its prompt between the tokenizer's image id marks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slices {
+    pub scale: usize,
+    pub most: usize,
+    pub block: usize,
+    pub image: [u32; 2],
+    pub slice: [u32; 2],
+    pub newline: u32,
 }
 
 /// How an image is cut for a tower: patches of `channels` x `frames` x `patch` x `patch` pixels (a still image's pixels `frames` times over), in blocks of
@@ -2409,6 +2438,31 @@ pub enum PatchEmbed {
     /// One product with a bias (roles `patch`, `patch_bias`: a convolution of a patch's stride), then the learned row of the patch's place in its tile
     /// added (role `pos`, `side` x `side` rows in row order): SigLIP's embeddings at the size they were trained at.
     BiasPositions { side: usize },
+    /// As `BiasPositions`, the learned rows' table `side` x `side`, for a crop of any number of patches a side (NaViT's packing, MiniCPM-V's): the
+    /// patch at row r of a crop of h rows takes the table's row b, b the count of the boundaries k / side (k = 1 .. side - 1, each the f32 multiply-add
+    /// of 1 / side, as a GPU's arange makes them) at or below r / h (f32), and likewise its column (`bucket`).
+    BiasBuckets { side: usize },
+}
+
+impl PatchEmbed {
+    /// The learned rows' table's side, where the stage adds one.
+    pub fn table_side(&self) -> Option<usize> {
+        match *self {
+            PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } => Some(side),
+            PatchEmbed::LinearRms { .. } => None,
+        }
+    }
+}
+
+/// The bucket of `BiasBuckets` the place `i` of `n` takes in a table of `side` a side: the count of its boundaries at or below i / n (torch's
+/// bucketize with right=True over arange(1 / side, 1, 1 / side) on a GPU: each boundary 1 / side + k / side in one f32 rounding; i / n as a GPU
+/// divides a tensor by a number, i times the f32 inverse of n).
+pub fn bucket(i: usize, n: usize, side: usize) -> usize {
+    let s = 1.0f64 / side as f64;
+    // (arange's length: ceil((end - start) / step) in f64)
+    let bounds = ((1.0 - s) / s).ceil().max(0.0) as usize;
+    let (step, x) = (s as f32, i as f32 * (1.0f32 / n as f32));
+    (0..bounds).take_while(|&k| step.mul_add(k as f32, step) <= x).count()
 }
 
 /// A layer of a tower: x += mixer(norm(x)), then x += mlp(norm(x)), each norm an RMS norm with a weight (roles `norm_in`, `norm_ffn`, eps `eps`, rounded
@@ -2436,8 +2490,15 @@ pub enum TowerMixer {
     /// The plain vision transformer's layer (SigLIP's), the whole of it: both norms LayerNorms with a bias (roles `norm_in`, `norm_in_bias`,
     /// `norm_ffn`, `norm_ffn_bias`, the layer's eps); attention of each patch over every patch of its tile, no mask and no rotary, `heads` heads of
     /// hidden / heads, every product with a bias (roles `q`, `k`, `v`, `o` and their `_bias`), the scores scaled by head^-0.5; the MLP two products
-    /// with a bias and `act` between (roles `up`, `up_bias`, `down`, `down_bias`), of the layer's `inter` neurons.
+    /// with a bias and `act` between (roles `up`, `up_bias`, `down`, `down_bias`), of the layer's `inter` neurons. A tower of slices
+    /// (`Slices`): each patch over every patch of its crop.
     Plain { heads: usize, act: Act },
+    /// The window merge (MiniCPM-V's `vit_merger`), a layer that makes the grid `window` times smaller a side: x += o(attention of each patch over the
+    /// patches of its window of `window` x `window`, no mask and no rotary, `heads` heads of hidden / heads, every product with a bias; roles `q`, `k`,
+    /// `v`, `o` and their `_bias`) of the LayerNorm with a bias of x (`norm_in`, `norm_in_bias`, the layer's eps); then each window's rows side by side
+    /// as one row (window^2 hidden): its rows' mean plus down(act(up(the LayerNorm with a bias of that row (`norm_ffn`, `norm_ffn_bias`, the layer's
+    /// eps)))), both products with a bias (`up`, `down`, of the layer's `inter` neurons). A window's patches are consecutive rows (the cut of `Slices`).
+    WindowMerge { heads: usize, window: usize, act: Act },
 }
 
 /// A tower's last stage, into the text model's width.
@@ -2486,14 +2547,29 @@ impl TowerOut {
 
 /// A LayerNorm with a bias of each patch's row (roles `proj_norm`, `proj_norm_bias`, eps `norm_eps`), each block of patches
 /// (`Patches::merge` a side) as one row, then two products with `act` between (roles `proj_up`, `proj_down`, and their `_bias` where `bias`), of `hidden`
-/// neurons, into `out`: the text model's width, a row a block.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// neurons, into `out`: the text model's width, a row a block. With `merged_norm`, the block's row through a LayerNorm with a bias of its own (roles
+/// `proj_merged_norm`, `proj_merged_norm_bias`, that eps) before the first product (MiniCPM-V's tower's last norm and its merger's).
+#[derive(Clone, Copy, PartialEq)]
 pub struct Projector {
     pub norm_eps: f32,
     pub hidden: usize,
     pub act: Act,
     pub out: usize,
     pub bias: bool,
+    pub merged_norm: Option<f32>,
+}
+
+/// The derived form, with `merged_norm` said only where it is set: LFM3-VL's projector reads as it did before the field (the digests of
+/// tests/fixtures/descriptions.json are of this text).
+impl std::fmt::Debug for Projector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Projector");
+        d.field("norm_eps", &self.norm_eps).field("hidden", &self.hidden).field("act", &self.act).field("out", &self.out).field("bias", &self.bias);
+        if let Some(e) = self.merged_norm {
+            d.field("merged_norm", &e);
+        }
+        d.finish()
+    }
 }
 
 /// Window Q-Former projectors (Granite Vision's): one a tap (`taps`, each with tensors of its own, roles `p{k}.*` of projector k), all of one shape.
@@ -2557,6 +2633,10 @@ pub struct Splice {
 pub enum ImagePositions {
     /// Each row its place in the sequence, as a text token's (LFM3-VL: its text model's rotary turns by one position).
     Sequence,
+    /// MiniCPM-V 4.7's canvas M-RoPE (transformers' `MiniCPMV4_7Model.get_rope_index`; `vision::canvas_positions`): an image of slices (`Slices`) laid
+    /// on one canvas of its slices' grid of tokens, the thumbnail stretched over it, each slice at its place, the marks at the corners they open or
+    /// close; the text's rotary is M-RoPE (t, h, w).
+    Canvas,
 }
 
 impl TowerDesc {
@@ -2565,11 +2645,16 @@ impl TowerDesc {
         self.layers
             .iter()
             .filter_map(|l| match l.mixer {
-                TowerMixer::Attention { heads, .. } | TowerMixer::Plain { heads, .. } => Some(self.hidden / heads),
+                TowerMixer::Attention { heads, .. } | TowerMixer::Plain { heads, .. } | TowerMixer::WindowMerge { heads, .. } => Some(self.hidden / heads),
                 TowerMixer::GatedConv { .. } => None,
             })
             .max()
             .unwrap_or(0)
+    }
+
+    /// How many times smaller a side the grid of patches is after layer `l` than at the patch stage: the windows of the window merges up to it.
+    pub fn shrunk_after(&self, l: usize) -> usize {
+        self.layers.iter().take(l + 1).map(|x| if let TowerMixer::WindowMerge { window, .. } = x.mixer { window } else { 1 }).product()
     }
 
     /// The sets of rows an image gives the text: one, or one a window projector.

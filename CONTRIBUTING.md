@@ -38,25 +38,27 @@ On every pull request and push to main (`.github/workflows/`):
   Starlings job (tests, lint, dependency policy) where it changes `starlings/`, actionlint where it changes a workflow or an action, and Versions agree (which also runs the route tables' check) where it changes the route tables' record, `benchmarks/gpu/autotune-2026-10-06/`.
   The jobs: Build & Test (the codec and store tests, regression floors, C ABI, a CLI round trip), Lint (`cargo fmt --check`,
   `cargo clippy -D warnings` over the workspace and the engine's release feature set, cargo-deny), Versions agree, the `glyd-gpu`
-  crate's tests, and the engine's host tests as a development build and as the release build, with no nvcc and no GPU. When Rust
+  crate's tests, and the engine's host tests as a development build (three jobs side by side: the one test of minutes alone, the other tests, the ignored tests that hold a rule) and as the release build, with no nvcc and no GPU. When Rust
   code changes: a Minimum Rust version job (`rust-version` 1.89), the workspace compiled and unit-tested on Windows x86_64, Linux aarch64 and macOS arm64
-  (six jobs: the codec, store and CLI, and the engine, on each) where the pull request carries the `platforms` label, changes a manifest, a build script, the checkout rules or `ci.yml`, or
+  (two jobs on each: the codec, store and CLI, and the engine; macOS's on main, nightly and by hand only, never on a pull request) where the pull request carries the `platforms` label, changes a manifest, a build script, the checkout rules or `ci.yml`, or
   changes Rust lines near code for one system (`cfg` on windows, unix or target_os; the engine's release build on the three systems runs on main, the nightly and by hand only), and, when the kernels or the
   engine's sources change, `HIP kernels compile (AMD)` (ROCm's compiler, no GPU). The tests build with `--profile ci`
   (`Cargo.toml`: release code, no fat LTO) and keep their build in a cache saved from main.
   **`CI result` is the one check to require** on main: it waits for all of them and passes when each succeeded or was skipped.
+  The Linux and Windows jobs run on self-hosted runners (the owner's PC, and the project's own machines on AWS, started for each queued job), on GitHub's
+  runners when those are off or for a fork's pull request; macOS runs on GitHub's runners, on main and nightly (`docs/ci-runners.md`).
   Main is protected: `CI result`, `Tree size` and `signoff` must pass, and the rules apply to admins too (no `--admin` bypass). Merge with
   `gh pr merge <N> --merge --auto`: it lands when the required checks pass, with no need to bring the branch up to date first. If main breaks after a merge,
   fixing it comes first. (`ci.yml`, `tree.yml` and `dco.yml` also run for a GitHub merge queue, `merge_group`, which main would use if the repository moved to an
   organization; a queue needs one.)
 - Only when their paths change: `kernels.yml` (the engine's kernels
-  compile with nvcc 13 for sm_80 to sm_120, no GPU), `starlings-ci.yml` (the full matrix, macOS and Windows included: nightly, by hand, and on a pull request labeled `full-ci`; the Linux run of a pull request or push is a job of `ci.yml`), `ibis-ci.yml`, `cpu-pack.yml`.
+  compile with nvcc 13 for sm_80 to sm_120, no GPU), `starlings-ci.yml` (the full matrix, macOS and Windows included: nightly, by hand, and on a pull request labeled `full-ci`; the Linux run of a pull request or push is a job of `ci.yml`), `ibis-ci.yml`, `cpu-pack.yml`, `fuzz.yml` (a minute of each fuzz target that reads a parser the pull request changes, which `.github/scripts/fuzz-targets.sh` says; every target runs every night, and a night that fails opens or updates the one issue "Nightly fuzz: failures"; not a required check).
 - Always: `tree.yml` (no large data files, `scripts/check_tree.sh`) and `dco.yml` (sign-off on every commit).
 
 GPU tests (`gpu.yml`) run on one self-hosted machine, the one `vars.GPU_RUNNER` names (`tools/ci/setup-gpu-runner.sh` registers
 an Ubuntu machine's GPU). They run on pushes to main that touch `glyd-engine/`, `gpu/`, `glyd-gpu/`, `tests/clients/`, the lockfile or the job's own scripts and workflows, on a
 pull request from this repository labeled `gpu`, and by hand, never for a fork. They build the engine for sm_89 (set
-`vars.GPU_RUNNER_ARCHS` for another GPU), run its kernel checks, google/gemma-4-12B-it end to end, and every family's checks on small random models of its
+`vars.GPU_RUNNER_ARCHS` for another GPU), run its kernel checks, ibm-granite/granite-4.2-3b end to end (the client checks on it at the kestrel level), and every family's checks on small random models of its
 layout made in the job (`gpu-tests.yml`: logits, several users at once, the lossy levels, the expert cache). That covers one GPU
 architecture and one released model: other releases, other GPUs and multi-GPU runs are tested by hand (the table above). `gpu-cloud.yml` starts a cloud instance for a run you ask for; it never runs by itself.
 

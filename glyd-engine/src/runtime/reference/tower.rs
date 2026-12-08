@@ -12,7 +12,7 @@ use super::Libm;
 use super::{act, bf16, dot, matvec, silu, softmax};
 use crate::ffi::{err, Error, Result};
 use crate::runtime::describe::VisionRoles;
-use crate::runtime::kinds::{PatchEmbed, Pick, Rounding, TowerDesc, TowerMixer, TowerOut};
+use crate::runtime::kinds::{bucket, PatchEmbed, Pick, Rounding, TowerDesc, TowerMixer, TowerOut};
 
 /// A layer's mixer's weights (f32 values of the checkpoint's bf16).
 enum Mix {
@@ -31,6 +31,8 @@ enum Mix {
     },
     /// A plain layer's, the whole of it (`TowerMixer::Plain`): the layer's own norms and MLP are then empty.
     Plain(Box<Plain>),
+    /// The window merge's, the whole of it (`TowerMixer::WindowMerge`): its MLP's norm, products and biases are `Plain`'s, of the windows' rows.
+    Merge(Box<Plain>),
 }
 
 /// A weight and its bias.
@@ -90,6 +92,8 @@ pub struct RefTower {
     pos: Vec<f32>,
     layers: Vec<Layer>,
     proj_norm: (Vec<f32>, Vec<f32>),
+    /// The norm of a block's row before the projector's first product (`Projector::merged_norm`).
+    proj_merged: Option<Wb>,
     proj_up: (Vec<f32>, Option<Vec<f32>>),
     proj_down: (Vec<f32>, Option<Vec<f32>>),
     /// The window projectors, a tap each (`TowerOut::Windows`; else none, and the three tensors above are its MLP projector's).
@@ -138,25 +142,30 @@ impl RefTower {
                     TowerMixer::GatedConv { kernel } => {
                         Mix::Conv { inp: get(at, "conv_in", 3 * h * h)?, taps: get(at, "conv", h * kernel * kernel)?, out: get(at, "conv_out", h * h)? }
                     }
-                    TowerMixer::Plain { .. } => {
+                    TowerMixer::Plain { .. } | TowerMixer::WindowMerge { .. } => {
+                        // (the window merge's MLP reads a window's rows side by side)
+                        let wide = match layer.mixer {
+                            TowerMixer::WindowMerge { window, .. } => window * window * h,
+                            _ => h,
+                        };
                         let wb = |r: &str, rows: usize, cols: usize| -> Result<Wb> { Ok((get(at, r, rows * cols)?, get(at, &format!("{r}_bias"), rows)?)) };
-                        let plain = Plain {
+                        let plain = Box::new(Plain {
                             norm_in: wb("norm_in", h, 1)?,
                             q: wb("q", h, h)?,
                             k: wb("k", h, h)?,
                             v: wb("v", h, h)?,
                             o: wb("o", h, h)?,
-                            norm_ffn: wb("norm_ffn", h, 1)?,
-                            up: wb("up", layer.inter, h)?,
+                            norm_ffn: wb("norm_ffn", wide, 1)?,
+                            up: wb("up", layer.inter, wide)?,
                             down: wb("down", h, layer.inter)?,
-                        };
+                        });
                         return Ok(Layer {
                             norm_in: Vec::new(),
                             norm_ffn: Vec::new(),
                             gate: Vec::new(),
                             up: Vec::new(),
                             down: Vec::new(),
-                            mix: Mix::Plain(Box::new(plain)),
+                            mix: if matches!(layer.mixer, TowerMixer::WindowMerge { .. }) { Mix::Merge(plain) } else { Mix::Plain(plain) },
                         });
                     }
                 };
@@ -173,7 +182,7 @@ impl RefTower {
         let patch = get(None, "patch", h * t.patches.dim())?;
         let (embed_norm, pos) = match t.embed {
             PatchEmbed::LinearRms { .. } => (get(None, "embed_norm", h)?, Vec::new()),
-            PatchEmbed::BiasPositions { side } => (get(None, "patch_bias", h)?, get(None, "pos", side * side * h)?),
+            PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } => (get(None, "patch_bias", h)?, get(None, "pos", side * side * h)?),
         };
         let p = match &t.projector {
             TowerOut::Mlp(p) => p,
@@ -214,6 +223,7 @@ impl RefTower {
                     pos,
                     layers,
                     proj_norm: (Vec::new(), Vec::new()),
+                    proj_merged: None,
                     proj_up: none(),
                     proj_down: none(),
                     windows,
@@ -228,6 +238,10 @@ impl RefTower {
                 Ok(None)
             }
         };
+        let proj_merged = match p.merged_norm {
+            Some(_) => Some((get(None, "proj_merged_norm", m)?, get(None, "proj_merged_norm_bias", m)?)),
+            None => None,
+        };
         Ok(RefTower {
             t: t.clone(),
             patch,
@@ -235,6 +249,7 @@ impl RefTower {
             pos,
             layers,
             proj_norm: (get(None, "proj_norm", h)?, get(None, "proj_norm_bias", h)?),
+            proj_merged,
             proj_up: (get(None, "proj_up", p.hidden * m)?, bias("proj_up_bias", p.hidden)?),
             proj_down: (get(None, "proj_down", p.out * p.hidden)?, bias("proj_down_bias", p.out)?),
             windows: Vec::new(),
@@ -243,20 +258,91 @@ impl RefTower {
 
     /// The patch stage: the patches' rows (`patches`: [n, a patch's pixels]) after it, rounded at `r`'s points.
     pub fn embed_at(&self, patches: &[f32], r: Rounding) -> Vec<f32> {
+        let n = patches.len() / self.t.patches.dim();
+        self.embed_crops(patches, &[(n, 1)], r).unwrap_or_default()
+    }
+
+    /// The patch stage on an image of crops (`crops`: each crop's patches, rows and columns, one crop after another, each in the cut of
+    /// `kinds::Slices`; for the other patch stages one crop of all the patches): the patches' rows after it, rounded at `r`'s points.
+    pub fn embed_crops(&self, patches: &[f32], crops: &[(usize, usize)], r: Rounding) -> Result<Vec<f32>> {
         let (pd, h) = (self.t.patches.dim(), self.t.hidden);
         let n = patches.len() / pd;
         let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
-        match self.t.embed {
+        // (each patch's row of the learned table: its place in its tile, or its bucketed place in its crop)
+        let table: Vec<usize> = match self.t.embed {
             PatchEmbed::LinearRms { eps } => {
-                rows(n, |i| rms(&product(&self.patch, None, &patches[i * pd..(i + 1) * pd], r), &self.embed_norm, eps, r)).concat()
+                return Ok(rows(n, |i| rms(&product(&self.patch, None, &patches[i * pd..(i + 1) * pd], r), &self.embed_norm, eps, r)).concat())
             }
-            PatchEmbed::BiasPositions { side } => rows(n, |i| {
-                let at = i % (side * side) * h;
-                let e = product(&self.patch, Some(&self.embed_norm), &patches[i * pd..(i + 1) * pd], r);
-                e.iter().zip(&self.pos[at..at + h]).map(|(&e, &p)| rd(e + p)).collect()
-            })
-            .concat(),
+            PatchEmbed::BiasPositions { side } => (0..n).map(|i| i % (side * side)).collect(),
+            PatchEmbed::BiasBuckets { side } => crops
+                .iter()
+                .flat_map(|&(gh, gw)| {
+                    crate::vision::slice_places(gh, gw).into_iter().map(move |(row, col)| bucket(row, gh, side) * side + bucket(col, gw, side))
+                })
+                .collect(),
+        };
+        if table.len() != n || patches.len() != n * pd {
+            return err(format!("{} values of patches of {pd} for crops of {crops:?}", patches.len()));
         }
+        Ok(rows(n, |i| {
+            let at = table[i] * h;
+            let e = product(&self.patch, Some(&self.embed_norm), &patches[i * pd..(i + 1) * pd], r);
+            e.iter().zip(&self.pos[at..at + h]).map(|(&e, &p)| rd(e + p)).collect()
+        })
+        .concat())
+    }
+
+    /// An image of crops (`crops`, each its patches' rows and columns; `patches`: bf16 values [patches, patch dim], a crop after a crop, each in the cut
+    /// of `kinds::Slices`) through the tower of slices, rounded at `r`'s points: each crop's rows after the projector one crop after another (a crop's
+    /// in its blocks' row order).
+    pub fn run_crops(&self, patches: &[f32], crops: &[(usize, usize)], r: Rounding) -> Result<TowerRows> {
+        if crops.iter().any(|&(gh, gw)| gh == 0 || gw == 0 || gh % 4 != 0 || gw % 4 != 0) {
+            return err(format!("crops of {crops:?} patches, where a tower of slices takes whole blocks of 4 x 4"));
+        }
+        let mut x = self.embed_crops(patches, crops, r)?;
+        let embedded = x.clone();
+        let mut after = Vec::with_capacity(self.layers.len());
+        for l in 0..self.layers.len() {
+            x = self.layer_at_crops(l, &x, crops, r)?;
+            after.push(x.clone());
+        }
+        Ok(TowerRows { out: self.project_at(&x, r), embedded, after })
+    }
+
+    /// Layer `l` of a tower of slices on the patches' rows `x` of an image of `crops` (each crop's patches at the patch stage, rows and columns; the
+    /// rows as the layers before it left them, a window merge's grid the smaller), rounded at `r`'s points: its rows after it.
+    pub fn layer_at_crops(&self, l: usize, x: &[f32], crops: &[(usize, usize)], r: Rounding) -> Result<Vec<f32>> {
+        let layer = self.layers.get(l).ok_or_else(|| Error(format!("the tower has no layer {l}")))?;
+        let k = if l == 0 { 1 } else { self.t.shrunk_after(l - 1) };
+        let units: Vec<usize> = crops.iter().map(|&(gh, gw)| (gh / k) * (gw / k)).collect();
+        if units.iter().sum::<usize>() * self.t.hidden != x.len() {
+            return err(format!("{} values for crops of {crops:?} patches a {k}th a side", x.len()));
+        }
+        match &layer.mix {
+            Mix::Plain(p) => self.plain_at(p, self.t.layers[l], x, &units, r),
+            Mix::Merge(p) => self.merge_at(p, self.t.layers[l], x, r),
+            _ => err(format!("the tower's layer {l} is not a layer of a tower of slices")),
+        }
+    }
+
+    /// The window merge (`TowerMixer::WindowMerge`) on the rows `x`, each window's rows consecutive: the attention within each window, then each
+    /// window one row, its mean plus the MLP of its rows side by side. The attention's rounding points are a plain layer's.
+    fn merge_at(&self, p: &Plain, kind: crate::runtime::kinds::TowerLayer, x: &[f32], r: Rounding) -> Result<Vec<f32>> {
+        let h = self.t.hidden;
+        let TowerMixer::WindowMerge { heads, window, act: a } = kind.mixer else { return err("not a window merge") };
+        let w = window * window;
+        if x.len() % (w * h) != 0 {
+            return err(format!("{} values, where whole windows of {w} rows of {h} are wanted", x.len()));
+        }
+        let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        let x1 = self.attend(p, heads, kind.eps, x, &vec![w; x.len() / (w * h)], r);
+        Ok(rows(x1.len() / w, |i| {
+            let flat: Vec<f32> = x1[i * w..(i + 1) * w].concat();
+            let mean: Vec<f32> = (0..h).map(|d| rd(x1[i * w..(i + 1) * w].iter().map(|row| row[d]).sum::<f32>() / w as f32)).collect();
+            let up: Vec<f32> = product(&p.up.0, Some(&p.up.1), &layer_norm(&flat, &p.norm_ffn, kind.eps, r), r).iter().map(|&u| rd(act(a, u))).collect();
+            product(&p.down.0, Some(&p.down.1), &up, r).iter().zip(&mean).map(|(&d, &m)| rd(m + d)).collect()
+        })
+        .concat())
     }
 
     /// The image of `gh` x `gw` patches (`patches`: bf16 values [gh gw, patch dim] in its blocks' order) through the tower, rounded at `r`'s points.
@@ -367,23 +453,42 @@ impl RefTower {
         Ok(out)
     }
 
-    /// A plain layer (`TowerMixer::Plain`) on the tiles' rows: each tile's patches over that tile's alone.
-    fn plain_at(&self, p: &Plain, kind: crate::runtime::kinds::TowerLayer, x: &[f32], r: Rounding) -> Result<Vec<f32>> {
+    /// A plain layer (`TowerMixer::Plain`) on the rows `x`, in units of `units` rows (tiles, or crops): each unit's patches over that unit's alone.
+    fn plain_at(&self, p: &Plain, kind: crate::runtime::kinds::TowerLayer, x: &[f32], units: &[usize], r: Rounding) -> Result<Vec<f32>> {
         let h = self.t.hidden;
-        let (TowerMixer::Plain { heads, act: a }, PatchEmbed::BiasPositions { side }) = (kind.mixer, self.t.embed) else {
-            return err("a plain layer of a tower whose patch stage says no tile");
-        };
-        let (n, tile, hd) = (x.len() / h, side * side, h / heads);
-        if n % tile != 0 {
-            return err(format!("{n} rows, where whole tiles of {tile} are wanted"));
+        let TowerMixer::Plain { heads, act: a } = kind.mixer else { return err("not a plain layer") };
+        if units.iter().sum::<usize>() * h != x.len() {
+            return err(format!("{} rows, where units of {units:?} are wanted", x.len() / h));
         }
         let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
         let lin = |wb: &Wb, row: &[f32]| product(&wb.0, Some(&wb.1), row, r);
-        let normed = rows(n, |i| layer_norm(&x[i * h..(i + 1) * h], &p.norm_in, kind.eps, r));
+        let x1 = self.attend(p, heads, kind.eps, x, units, r);
+        Ok(rows(x1.len(), |i| {
+            let up: Vec<f32> = lin(&p.up, &layer_norm(&x1[i], &p.norm_ffn, kind.eps, r)).iter().map(|&u| rd(act(a, u))).collect();
+            lin(&p.down, &up).iter().zip(&x1[i]).map(|(&d, &x)| rd(x + d)).collect()
+        })
+        .concat())
+    }
+
+    /// x + o(attention(the q, k, v products of the LayerNorm of x)) of a plain layer's or a window merge's weights `p`, `heads` heads, each of `units`
+    /// consecutive rows over that unit's alone; a row each.
+    fn attend(&self, p: &Plain, heads: usize, eps: f32, x: &[f32], units: &[usize], r: Rounding) -> Vec<Vec<f32>> {
+        let h = self.t.hidden;
+        let (n, hd) = (x.len() / h, h / heads);
+        let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        let lin = |wb: &Wb, row: &[f32]| product(&wb.0, Some(&wb.1), row, r);
+        let normed = rows(n, |i| layer_norm(&x[i * h..(i + 1) * h], &p.norm_in, eps, r));
         let (qs, ks, vs) = (rows(n, |i| lin(&p.q, &normed[i])), rows(n, |i| lin(&p.k, &normed[i])), rows(n, |i| lin(&p.v, &normed[i])));
         let scale = (hd as f32).lpowf(-0.5);
-        let x1 = rows(n, |i| {
-            let t0 = i / tile * tile;
+        // (each row's unit: its first row and its length)
+        let mut unit_of = Vec::with_capacity(n);
+        let mut first = 0;
+        for &u in units {
+            unit_of.extend(std::iter::repeat_n((first, u), u));
+            first += u;
+        }
+        rows(n, |i| {
+            let (t0, tile) = unit_of[i];
             let mut out = vec![0f32; h];
             for hh in 0..heads {
                 let at = hh * hd..(hh + 1) * hd;
@@ -413,15 +518,11 @@ impl RefTower {
                 }
             }
             lin(&p.o, &out).iter().zip(&x[i * h..(i + 1) * h]).map(|(&o, &x)| rd(x + o)).collect()
-        });
-        Ok(rows(n, |i| {
-            let up: Vec<f32> = lin(&p.up, &layer_norm(&x1[i], &p.norm_ffn, kind.eps, r)).iter().map(|&u| rd(act(a, u))).collect();
-            lin(&p.down, &up).iter().zip(&x1[i]).map(|(&d, &x)| rd(x + d)).collect()
         })
-        .concat())
     }
 
-    /// Layer `l` on the patches' rows `x` ([gh gw, hidden], in the blocks' order), rounded at `r`'s points: its rows after it.
+    /// Layer `l` on the patches' rows `x` ([gh gw, hidden], in the blocks' order), rounded at `r`'s points: its rows after it. A tower of tiles: `gh`
+    /// x `gw` its tiles' patches, its plain layers' attention a tile at a time.
     pub fn layer_at(&self, l: usize, x: &[f32], gh: usize, gw: usize, r: Rounding) -> Result<Vec<f32>> {
         let (t, h) = (&self.t, self.t.hidden);
         let layer = self.layers.get(l).ok_or_else(|| Error(format!("the tower has no layer {l}")))?;
@@ -431,7 +532,15 @@ impl RefTower {
         }
         let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
         if let Mix::Plain(p) = &layer.mix {
-            return self.plain_at(p, kind, x, r);
+            let PatchEmbed::BiasPositions { side } = t.embed else { return err("a plain layer of a tower whose patch stage says no tile") };
+            let tile = side * side;
+            if n % tile != 0 {
+                return err(format!("{n} rows, where whole tiles of {tile} are wanted"));
+            }
+            return self.plain_at(p, kind, x, &vec![tile; n / tile], r);
+        }
+        if let Mix::Merge(_) = &layer.mix {
+            return err("a window merge outside a tower of slices");
         }
         let normed = rows(n, |i| rms(&x[i * h..(i + 1) * h], &layer.norm_in, kind.eps, r));
         let rc = places(gh, gw, t.patches.merge);
@@ -547,8 +656,13 @@ impl RefTower {
         let m = t.patches.merge * t.patches.merge;
         let normed: Vec<f32> = x.chunks(h).flat_map(|row| layer_norm(row, &self.proj_norm, p.norm_eps, r)).collect();
         rows(x.len() / h / m, |i| {
-            let row = &normed[i * m * h..(i + 1) * m * h];
-            let up: Vec<f32> = product(&self.proj_up.0, self.proj_up.1.as_deref(), row, r).iter().map(|&u| rd(act(p.act, u))).collect();
+            let block = &normed[i * m * h..(i + 1) * m * h];
+            // (the block's row through its own norm, where the projector has one)
+            let row = match (&self.proj_merged, p.merged_norm) {
+                (Some(wb), Some(eps)) => layer_norm(block, wb, eps, r),
+                _ => block.to_vec(),
+            };
+            let up: Vec<f32> = product(&self.proj_up.0, self.proj_up.1.as_deref(), &row, r).iter().map(|&u| rd(act(p.act, u))).collect();
             product(&self.proj_down.0, self.proj_down.1.as_deref(), &up, r)
         })
         .concat()
@@ -638,9 +752,10 @@ pub(crate) mod tests {
             hidden: 32,
             embed: PatchEmbed::LinearRms { eps: 1e-5 },
             layers: vec![conv, attn, conv],
-            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 48, act: Act::Gelu, out: 24, bias: true }),
+            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 48, act: Act::Gelu, out: 24, bias: true, merged_norm: None }),
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence },
             tiles: None,
+            slices: None,
         };
         let mut own = roles(part::TOWER, "t", 0, |_| true);
         own.extend(roles(part::TOWER_PROJECTOR, "p", 0, |_| true));
@@ -765,6 +880,7 @@ pub(crate) mod tests {
             projector: TowerOut::Windows(Windows { norm_eps: 1e-6, window: 2, queries: 1, heads: 2, inter: 48, act: Act::Gelu, eps: 1e-12, out: 24, taps }),
             splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence },
             tiles: Some(Tiles { side: 8, grids: vec![(8, 8), (8, 16)] }),
+            slices: None,
         };
         let mut own = roles(part::TILE_TOWER, "t", 0, |_| true);
         for k in 0..3 {
@@ -860,6 +976,118 @@ pub(crate) mod tests {
         let differ: Vec<usize> = (0..tiles * 4).filter(|&i| w0[i * out..(i + 1) * out] != w1[i * out..(i + 1) * out]).collect();
         assert_eq!(differ, [1]);
         assert!(t.window_at(3, &a.after[0], Rounding::Once).is_err() && t.window_at(0, &a.after[0][..h], Rounding::Once).is_err());
+    }
+
+    /// A small tower of slices (patches of 2 x 2 pixels, a table of 4 x 4 places, a plain layer, the window merge, a plain layer, the merger into 24)
+    /// and its roles.
+    pub(crate) fn tiny_slices() -> (TowerDesc, VisionRoles) {
+        use crate::runtime::describe::Source;
+        use crate::runtime::kinds::Slices;
+        use crate::runtime::names::{part, roles};
+        let plain = TowerLayer { mixer: TowerMixer::Plain { heads: 2, act: Act::GeluTanh }, inter: 40, eps: 1e-6 };
+        let merge = TowerLayer { mixer: TowerMixer::WindowMerge { heads: 2, window: 2, act: Act::GeluTanh }, inter: 64, eps: 1e-6 };
+        let t = TowerDesc {
+            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 2 },
+            hidden: 32,
+            embed: PatchEmbed::BiasBuckets { side: 4 },
+            layers: vec![plain, merge, plain],
+            projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 48, act: Act::Gelu, out: 24, bias: true, merged_norm: Some(1e-6) }),
+            splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Canvas },
+            tiles: None,
+            slices: Some(Slices { scale: 8, most: 4, block: 8, image: [1, 2], slice: [3, 4], newline: 5 }),
+        };
+        let mut own = roles(part::TILE_TOWER, "t", 0, |_| true);
+        own.extend(roles(part::SLICE_TOWER_NORM, "t", 0, |_| true));
+        own.extend(roles(part::SLICE_MERGER, "m", 0, |_| true));
+        let blocks: Vec<Vec<(String, Source)>> = vec![
+            roles(part::TILE_LAYER, "t.encoder.layers.0", 0, |_| true),
+            roles(part::WINDOW_MERGE, "t.vit_merger", 0, |_| true),
+            roles(part::TILE_LAYER, "t.encoder.layers.1", 0, |_| true),
+        ];
+        (t, VisionRoles { own, blocks })
+    }
+
+    /// `tiny_slices`'s tower with weights drawn from `seed`.
+    pub(crate) fn tiny_slices_tower(seed: u64) -> RefTower {
+        let (t, roles) = tiny_slices();
+        let mut s = seed;
+        let mut u = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f32 / (1u64 << 53) as f32 - 0.5
+        };
+        let (h, i, mi) = (32, 40, 64);
+        let size = |n: &str| -> usize {
+            match () {
+                _ if n.ends_with("patch_embedding.weight") => h * 12,
+                _ if n.ends_with("position_embedding.weight") => 16 * h,
+                _ if n.ends_with("fc1.weight") || n.ends_with("fc2.weight") => i * h,
+                _ if n.ends_with("fc1.bias") => i,
+                _ if n == "t.vit_merger.pre_norm.weight" || n == "t.vit_merger.pre_norm.bias" => 4 * h,
+                _ if n == "t.vit_merger.linear_1.weight" => mi * 4 * h,
+                _ if n == "t.vit_merger.linear_1.bias" => mi,
+                _ if n == "t.vit_merger.linear_2.weight" => h * mi,
+                _ if n == "m.pre_norm.weight" || n == "m.pre_norm.bias" => 4 * h,
+                _ if n == "m.linear_1.bias" => 48,
+                _ if n == "m.linear_1.weight" => 48 * 4 * h,
+                _ if n == "m.linear_2.weight" => 24 * 48,
+                _ if n == "m.linear_2.bias" => 24,
+                _ if n.ends_with("_proj.weight") => h * h,
+                _ => h,
+            }
+        };
+        let mut w = std::collections::HashMap::new();
+        for (_, src) in roles.own.iter().chain(roles.blocks.iter().flatten()) {
+            let crate::runtime::describe::Source::Tensor(n) = src else { unreachable!() };
+            let norm = (n.contains("norm") || n.contains("layer_norm")) && n.ends_with("weight");
+            let scale = if n.ends_with("bias") { 0.2 } else { 0.6 };
+            let vals: Vec<f32> = (0..size(n)).map(|_| bf16(if norm { 1.0 + u() * 0.2 } else { u() * scale })).collect();
+            w.insert(n.clone(), vals);
+        }
+        RefTower::load(&t, &roles, &|n: &str| w.get(n).map(|x| (vec![x.len()], x.clone()))).unwrap()
+    }
+
+    /// A tower of slices on a tiny random checkpoint, a thumbnail of 4 x 4 patches and a slice of 8 x 4: rounded at the bf16 reader's points it is
+    /// within bf16's rounding of itself in f32; a layer alone on its input is the tower's own step, the window merge's grid a quarter as many rows and
+    /// the projector a row of each block of 2 x 2 of them; a crop's rows are of that crop's patches alone; the bucketed places are each crop's own.
+    #[test]
+    fn a_tiny_tower_of_slices() {
+        let t = tiny_slices_tower(23);
+        let (crops, pd, out) = ([(4usize, 4usize), (8, 4)], 12, 24);
+        let n = 16 + 32;
+        let mut s = 7u64;
+        let px: Vec<f32> = (0..n * pd)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                bf16((s >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0)
+            })
+            .collect();
+        let a = t.run_crops(&px, &crops, Rounding::Once).unwrap();
+        let f = t.run_crops(&px, &crops, Rounding::F32).unwrap();
+        // (a row of 24 for each block of 4 x 4 patches: one for the thumbnail, two for the slice)
+        assert_eq!((a.out.len(), a.after.len(), a.after[0].len(), a.after[1].len(), a.after[2].len()), (3 * out, 3, n * 32, n * 8, n * 8));
+        let scale = f.out.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let far = a.out.iter().zip(&f.out).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / scale;
+        assert!(far < 5e-2 && far > 0.0, "{far}");
+        assert_eq!(t.layer_at_crops(1, &a.after[0], &crops, Rounding::Once).unwrap(), a.after[1]);
+        assert_eq!(t.layer_at_crops(2, &a.after[1], &crops, Rounding::Once).unwrap(), a.after[2]);
+        assert_eq!(t.project_at(&a.after[2], Rounding::Once), a.out);
+        // (the slice's patches changed: the thumbnail's rows are the ones they were, every stage)
+        let mut other = px.clone();
+        other[16 * pd..].reverse();
+        let b = t.run_crops(&other, &crops, Rounding::Once).unwrap();
+        for (x, y, first) in
+            [(&a.after[0], &b.after[0], 16 * 32), (&a.after[1], &b.after[1], 4 * 32), (&a.after[2], &b.after[2], 4 * 32), (&a.out, &b.out, out)]
+        {
+            assert!(x[..first] == y[..first] && x[first..] != y[first..]);
+        }
+        // (a crop's places are bucketed over its own grid: the same patches as a crop of 8 x 4 and as two of 4 x 4 take other rows of the table)
+        let two = t.embed_crops(&px[16 * pd..], &[(4, 4), (4, 4)], Rounding::Once).unwrap();
+        assert_ne!(two, a.embedded[16 * 32..]);
+        assert!(t.run_crops(&px, &[(4, 4), (4, 6)], Rounding::Once).is_err() && t.layer_at_crops(3, &a.after[2], &crops, Rounding::Once).is_err());
     }
 
     /// The convolution reads a patch's neighbours in the grid, not in the blocks' order: a tower whose first layer's taps are the centre alone gives a

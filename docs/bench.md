@@ -6,7 +6,7 @@ One harness for the speed of a server, one JSON format for the result, and a gat
 ## Measure
 
 ```bash
-glyd-engine bench google/gemma-4-12B-it:wren --suite gate --runs 5 --no-draft --out result.json   # starts `glyd-engine serve` of this program, measures it, stops it
+glyd-engine bench ibm-granite/granite-4.2-3b:wren --suite gate --runs 5 --no-draft --out result.json   # starts `glyd-engine serve` of this program, measures it, stops it
 glyd-engine bench --against http://127.0.0.1:8001 --suite bar --out vllm.json   # any OpenAI-compatible server: vLLM, SGLang, llama.cpp
 ```
 
@@ -64,7 +64,7 @@ holds its own events). `bench` starts its server with the variable, reads the se
 under the load's line and keeps them in the load's cell (`gpu_profile`); `glyd-engine run` prints them when it ends.
 
 ```bash
-GLYD_PROF=1 glyd-engine bench google/gemma-4-12B-it:wren --loads short:1,short:8,1k:1,4k:1 --runs 3 --no-draft --out prof.json
+GLYD_PROF=1 glyd-engine bench ibm-granite/granite-4.2-3b:wren --loads short:1,short:8,1k:1,4k:1 --runs 3 --no-draft --out prof.json
 ```
 
 For each kind of pass (decode rows alone, a prompt's chunk alone, or both in one pass; prompts grouped by the power of two above their tokens) it gives the passes, how many
@@ -79,8 +79,8 @@ counted in the next operation that has one.
 ## The ceiling
 
 `pct_of_ceiling` of a load is its decode tokens/s a user over the ceiling: the memory's bandwidth over the weights' bytes a token. The bandwidth is the spec sheet's for the GPU's name (`bench::spec_bandwidth`:
-736 GB/s for an RTX 4080 SUPER, 3,352 for an H100 SXM; `--bandwidth-gbs` for any other) and the bytes are what the server says it holds (`/v1/glyd/info`, `memory.weights_bytes`) or `--weights-gib` (Gemma 4 12B at the wren
-level in the engine: 6.28 GiB, 6,745,502,052 bytes in the records of 2026-11-22 under `benchmarks/gpu/rtx4080-step-profile-2026-11-22`, a ceiling of 109.1 tokens/s on the RTX 4080 SUPER). KV reads are not counted, so a long prompt's share is lower than its ceiling would make it. The engine drafts for
+736 GB/s for an RTX 4080 SUPER, 3,352 for an H100 SXM; `--bandwidth-gbs` for any other) and the bytes are what the server says it holds (`/v1/glyd/info`, `memory.weights_bytes`) or `--weights-gib` (the gate's model, Granite 4.2 3B at the wren
+level in the engine: 1.93 GiB, 2,072,623,678 bytes by `glyd-engine fit --json` in the record of 2026-12-07 under `benchmarks/gpu/rtx4080s-ci-models-2026-12-07`, a ceiling of 355 tokens/s on the RTX 4080 SUPER). KV reads are not counted, so a long prompt's share is lower than its ceiling would make it. The engine drafts for
 Gemma 4 (speculative decoding, 8 tokens a round), which can pass the ceiling: `--no-draft` starts the server without it, and the gate's results are taken that way.
 
 ## The format: `glyd-bench/1`
@@ -121,16 +121,20 @@ Exit 0: within the band. Exit 1: a regression (or failed requests). Exit 2: not 
 
 ### In CI
 
-`.github/workflows/gpu-bench.yml` runs on the self-hosted GPU machine (the repository variable `GPU_RUNNER`): on a merge to main it measures the gate's loads on Gemma 4 12B at the wren level (released 2026-05-23, the tree's one named model; it passed the speed bar's 183 days on 2026-11-23, so `bench --bar` takes a result of it only with `--stale-ok`, while the gate, which compares a GPU with itself, does not look at a model's age) and keeps the result in the runner's volume as
-main's last on that GPU (`/cache/bench/main-GPU.json`, with the last 20 in `history-GPU/`); on a pull request labeled `gpu` it measures the same and runs `bench --compare` against main's last, then the synthetic
-slowdown. A result taken while the GPU was busy (other jobs of the runner do not wait for it) is taken again, up to 20 times 45 s apart.
+`.github/workflows/gpu-bench.yml` runs on the self-hosted GPU machine (the repository variable `GPU_RUNNER`): every night on main (and by hand, never on a pull request) it measures the gate's loads on Granite 4.2 3B at the wren level (released 2026-08-07, so `bench --bar` takes a result of it without `--stale-ok` until 2027-02-07; the gate, which compares a GPU with itself, does not look at a model's age) and keeps the result in the runner's volume as
+main's last on that GPU (`/cache/bench/main-GPU.json`, with the last 20 in `history-GPU/`) once it has passed `bench --compare` against the night before and the synthetic
+slowdown; a run by hand on another ref is compared and records nothing. A result taken while the GPU was busy (other jobs of the runner do not wait for it) is taken again, up to 20 times 45 s apart.
 
 ### Where the noise band is
 
-From the runs of the workflow itself: the project's GPU machine runs GitHub Actions jobs only (a model is measured in CI, or on a rented GPU, never by hand on it), so main's results keep in `history-GPU/` as the merges come, and
+From the runs of the workflow itself: the project's GPU machine runs GitHub Actions jobs only (a model is measured in CI, or on a rented GPU, never by hand on it), so main's results keep in `history-GPU/` as the nights come, and
 from the third on the gate's band takes in the spread from one session to another. Until then it is the spread of the runs of the two files with a floor of 0.3%. The floor of 0.3% was chosen from an earlier
 measurement of five sessions on a model older than six months (decode within 0.03-0.12% from session to session, the prefill of a long prompt and a single request's first token within 0.15-0.4%); its GPU, date
 and data were not kept, so no record in the tree backs those figures.
+
+A change of the bench's model (or a new GPU) starts the history again: `bench --compare` reads only the results of the same GPU and model, so while main's last result on a GPU is another model's a
+night's bench passes with "no history yet for this model" and is held to nothing. That night records the first result as main's last; from then the next night is held to that one result with the spread of the
+runs, and from the third result of the model in `history-GPU/` with the sessions' spread too (the earlier model's files stay there, unread, until newer ones push them out of the last 20).
 
 ## The speed bar
 
