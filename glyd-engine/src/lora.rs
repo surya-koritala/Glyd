@@ -1,0 +1,836 @@
+//! LoRA adapters (F4, issue 179): a PEFT adapter directory (`adapter_config.json` and `adapter_model.safetensors`) read, held to plain LoRA, and placed on
+//! the products of the description the engine serves, so that a request that names the adapter (its `model`, as vLLM's `--lora-modules` adapters are
+//! named; a variant's name, as Ollama's `ADAPTER`) runs with it.
+//!
+//! The arithmetic is the unmerged form: where the description multiplies a row x by a matrix W that the adapter adapts, the engine computes the base product
+//! as it always does (at any level: penguin's lossless packs or a lossy level's), then adds the adapter's low-rank update to that product's output,
+//! `y + s B (A x)`, with s = alpha / r (alpha / sqrt(r) for rsLoRA). The base's weights are never changed, so the base stays exact and several adapters
+//! are served at once: each row of a pass carries its sequence's adapter (`Lora::ids`), and rows of different adapters run in the same pass. The update is
+//! fp32 inside and rounded once into the product's bf16 output (kernels/lora.cu; `reference_add` is its CPU reference).
+//!
+//! A module is placed by its tensor's name: the adapter's `base_model.model.NAME.lora_A.weight` adapts the matrix `NAME.weight` of the checkpoint, which
+//! the description stacks into one of its products (q, k and v one product; gate and up another), so the update lands on that product's output columns of
+//! the matrix. What does not hold is refused in words: a feature that is not plain LoRA (DoRA, LoRA biases, modules saved whole, aLoRA, ...), a module the
+//! description has no product of, a module it computes in an operation that takes no adapter (the experts of a mixture, a latent attention's own
+//! products), a rank or a shape that is not the module's.
+
+use crate::dev::Buf;
+use crate::ffi::{err, Error, Result};
+use std::path::{Path, PathBuf};
+
+/// The adapter's configuration file, as PEFT saves it.
+pub const CONFIG: &str = "adapter_config.json";
+/// The adapter's weights, as PEFT saves them.
+pub const WEIGHTS: &str = "adapter_model.safetensors";
+
+/// What `--lora NAME=SOURCE` asks for: the name requests select it by, and its directory or Hub id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub name: String,
+    pub source: String,
+}
+
+/// `--lora`'s value: NAME=SOURCE, a name of no spaces and no '=', a source that is a directory or a Hub id (ORG/NAME). Err: why not, in words.
+pub fn parse_asked(v: &str) -> std::result::Result<Asked, String> {
+    let Some((name, source)) = v.split_once('=') else {
+        return Err(format!("--lora {v}: NAME=PATH_OR_REPO (the name requests select the adapter by, then its directory or Hub id)"));
+    };
+    let (name, source) = (name.trim(), source.trim());
+    if name.is_empty() || name.len() > 128 || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("--lora {v}: the adapter's name is 1 to 128 characters, no spaces"));
+    }
+    if source.is_empty() {
+        return Err(format!("--lora {v}: no directory or Hub id after the '='"));
+    }
+    Ok(Asked { name: name.to_string(), source: source.to_string() })
+}
+
+/// An adapter's configuration as Glyd serves it: plain LoRA's rank and alpha, rsLoRA's scale, and the per-module ranks and alphas of PEFT's patterns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub rank: usize,
+    pub alpha: f64,
+    pub rslora: bool,
+    pub targets: Vec<String>,
+    /// PEFT's `rank_pattern` and `alpha_pattern`: a key matches a module whose name it ends, at a '.' (plain names only).
+    pub rank_pattern: Vec<(String, usize)>,
+    pub alpha_pattern: Vec<(String, f64)>,
+    pub base: Option<String>,
+}
+
+impl Config {
+    /// The rank and the scale PEFT gives `module` (a module's name, without `.weight`): its pattern's where one ends it, else the adapter's.
+    pub fn of(&self, module: &str) -> (usize, f32) {
+        let ends = |key: &str| module == key || module.ends_with(&format!(".{key}"));
+        let r = self.rank_pattern.iter().find(|(k, _)| ends(k)).map_or(self.rank, |x| x.1);
+        let alpha = self.alpha_pattern.iter().find(|(k, _)| ends(k)).map_or(self.alpha, |x| x.1);
+        (r, scale_of(r, alpha, self.rslora))
+    }
+}
+
+/// The scale of an update of rank `r`: alpha / r, or alpha / sqrt(r) for rsLoRA (PEFT's `scaling`, vLLM's `vllm_lora_scaling_factor`).
+pub fn scale_of(r: usize, alpha: f64, rslora: bool) -> f32 {
+    let r = r.max(1) as f64;
+    (if rslora { alpha / r.sqrt() } else { alpha / r }) as f32
+}
+
+/// PEFT's inits that change the base model's weights when PEFT loads the adapter (PiSSA, OLoRA, CorDA, LoftQ): the adapter is not an update of the
+/// base as it is released. The inits that only set the adapter's first values are taken.
+const INITS_TAKEN: &[&str] = &["gaussian", "eva", "orthogonal", "mica", "lora_ga"];
+
+/// A pattern's keys, plain module names: a key with a regular expression's marks is refused (Glyd matches a name's end, not an expression).
+fn pattern<T>(v: &serde_json::Value, key: &str, num: impl Fn(&serde_json::Value) -> Option<T>) -> std::result::Result<Vec<(String, T)>, String> {
+    let mut out = Vec::new();
+    for (k, x) in v.get(key).and_then(|p| p.as_object()).into_iter().flatten() {
+        if k.chars().any(|c| "^$*+?()[]{}|\\".contains(c)) {
+            return Err(format!("{key} key {k:?} is a regular expression: Glyd reads a pattern's keys as module names"));
+        }
+        out.push((k.clone(), num(x).ok_or_else(|| format!("{key}.{k} = {x}: not a positive number"))?));
+    }
+    Ok(out)
+}
+
+/// An adapter's configuration read from its `adapter_config.json`, held to plain LoRA: every PEFT feature that changes what the update is, or adds weights
+/// beside it, is refused by its name.
+pub fn read_config(text: &str) -> std::result::Result<Config, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("{CONFIG}: {e}"))?;
+    let peft = v.get("peft_type").and_then(|t| t.as_str()).unwrap_or("LORA");
+    if !peft.eq_ignore_ascii_case("LORA") {
+        return Err(format!("peft_type {peft}: Glyd serves LoRA adapters (peft_type LORA)"));
+    }
+    let on = |k: &str| v.get(k).is_some_and(|x| x.as_bool() == Some(true));
+    let some = |k: &str| {
+        v.get(k).is_some_and(|x| {
+            !x.is_null() && x.as_bool() != Some(false) && x.as_array().is_none_or(|a| !a.is_empty()) && x.as_object().is_none_or(|o| !o.is_empty())
+        })
+    };
+    // (each a feature that is not plain LoRA, by PEFT's name for it)
+    let refused: [(bool, &str); 10] = [
+        (on("use_dora"), "use_dora: DoRA (each column of the update renormed by a magnitude), not plain LoRA"),
+        (on("lora_bias"), "lora_bias: a bias beside B, not plain LoRA"),
+        (v.get("bias").and_then(|b| b.as_str()).is_some_and(|b| b != "none"), "bias: the adapter trains the base's biases too, not plain LoRA"),
+        (some("modules_to_save"), "modules_to_save: whole modules saved beside the update (a head or an embedding), not plain LoRA"),
+        (some("alora_invocation_tokens"), "alora_invocation_tokens: activated LoRA (aLoRA), which applies from a token sequence on"),
+        (some("layer_replication"), "layer_replication: layers copied, not plain LoRA"),
+        (some("use_bdlora") || on("use_qalora"), "a block-diagonal or quantization-aware LoRA (use_bdlora, use_qalora), not plain LoRA"),
+        (on("fan_in_fan_out"), "fan_in_fan_out: weights stored [in, out] (Conv1D layers), which no description here has"),
+        (some("target_parameters"), "target_parameters: LoRA on parameters (a mixture's experts), which Glyd does not place"),
+        (some("trainable_token_indices"), "trainable_token_indices: rows of the embedding trained, not plain LoRA"),
+    ];
+    if let Some((_, why)) = refused.iter().find(|x| x.0) {
+        return Err(format!("{why}: Glyd serves plain LoRA adapters"));
+    }
+    if let Some(init) = v.get("init_lora_weights").and_then(|i| i.as_str()) {
+        if !INITS_TAKEN.contains(&init.to_ascii_lowercase().as_str()) {
+            return Err(format!(
+                "init_lora_weights {init:?}: this init changes the base model's weights when PEFT loads the adapter, so the update is not of the base as \
+                 released (convert it with PEFT's path_initial_model_for_weight_conversion)"
+            ));
+        }
+    }
+    let rank = v.get("r").and_then(|r| r.as_u64()).filter(|&r| r > 0).ok_or("r: the rank, a whole number above 0")? as usize;
+    // (PEFT's LoraConfig: lora_alpha 8 where it is not said)
+    let alpha = match v.get("lora_alpha") {
+        None | Some(serde_json::Value::Null) => 8.0,
+        Some(a) => a.as_f64().filter(|a| a.is_finite()).ok_or("lora_alpha: a number")?,
+    };
+    let targets = match v.get("target_modules") {
+        Some(serde_json::Value::Array(a)) => a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect(),
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    };
+    Ok(Config {
+        rank,
+        alpha,
+        rslora: on("use_rslora"),
+        targets,
+        rank_pattern: pattern(&v, "rank_pattern", |x| x.as_u64().filter(|&r| r > 0).map(|r| r as usize))?,
+        alpha_pattern: pattern(&v, "alpha_pattern", |x| x.as_f64().filter(|a| a.is_finite()))?,
+        base: v.get("base_model_name_or_path").and_then(|b| b.as_str()).map(str::to_string),
+    })
+}
+
+/// An adapter's tensor by its name: the module it adapts (the base checkpoint's matrix `MODULE.weight`, as `MODULE`) and whether it is A. Err: a tensor
+/// that is not a LoRA pair's, named (an embedding's LoRA, DoRA's magnitudes, a module saved whole).
+pub fn tensor_of(name: &str) -> std::result::Result<(String, bool), String> {
+    let n = name.strip_prefix("base_model.model.").unwrap_or(name);
+    if let Some(m) = n.strip_suffix(".lora_A.weight") {
+        return Ok((m.to_string(), true));
+    }
+    if let Some(m) = n.strip_suffix(".lora_B.weight") {
+        return Ok((m.to_string(), false));
+    }
+    let why = if n.contains("lora_embedding_") {
+        "an embedding's LoRA (lora_embedding_A/B), which Glyd does not place"
+    } else if n.contains("lora_magnitude_vector") {
+        "DoRA's magnitudes (lora_magnitude_vector), not plain LoRA"
+    } else {
+        "not a LoRA pair's A or B (a module saved whole, or a bias)"
+    };
+    Err(format!("{name}: {why}"))
+}
+
+/// One module's update: A [rank, cols] and B [rows, rank], bf16 words, and its scale.
+#[derive(Clone, Debug)]
+pub struct Pair {
+    /// The base checkpoint's matrix it adapts (`MODULE.weight`).
+    pub matrix: String,
+    pub rank: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub scale: f32,
+    pub a: Vec<u16>,
+    pub b: Vec<u16>,
+}
+
+/// A PEFT LoRA adapter read from its directory, under the name requests select it by.
+#[derive(Clone, Debug)]
+pub struct Adapter {
+    pub name: String,
+    /// As it was given (a directory or a Hub id), and the directory it was read from.
+    pub source: String,
+    pub dir: PathBuf,
+    pub config: Config,
+    /// Its updates, one a module, by the matrix's name.
+    pub pairs: Vec<Pair>,
+}
+
+impl Adapter {
+    /// The adapter's bytes once on the GPU (bf16 A and B).
+    pub fn bytes(&self) -> usize {
+        self.pairs.iter().map(|p| 2 * (p.a.len() + p.b.len())).sum()
+    }
+}
+
+/// A tensor of the adapter's file as bf16 words: BF16 as stored, F16 and F32 each rounded to the nearest bf16 once (an adapter saved in fp32 is
+/// held as vLLM holds it, in the model's bf16). Err: another dtype.
+fn words(file: &glyd_gpu::safetensors::File, name: &str) -> std::result::Result<(Vec<u16>, Vec<usize>), String> {
+    let t = file.get(name).ok_or_else(|| format!("{name}: not in {}", file.path.display()))?;
+    let bytes = file.read(t).map_err(|e| format!("{name}: {e}"))?;
+    let w: Vec<u16> = match t.dtype.as_str() {
+        "BF16" => bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect(),
+        "F16" => bytes.chunks_exact(2).map(|b| crate::weights::bf16_bits(f16_to_f32(u16::from_le_bytes([b[0], b[1]])))).collect(),
+        "F32" => bytes.chunks_exact(4).map(|b| crate::weights::bf16_bits(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect(),
+        d => return Err(format!("{name}: dtype {d}, where an adapter's A and B are BF16, F16 or F32")),
+    };
+    Ok((w, t.shape.iter().map(|&d| d as usize).collect()))
+}
+
+/// An IEEE half's value.
+fn f16_to_f32(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
+    let bits = match (e, m) {
+        (0, 0) => s << 31,
+        (0, _) => {
+            // (a subnormal: normalized)
+            let mut e = 127 - 15 + 1;
+            let mut m = m;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            (s << 31) | ((e as u32) << 23) | ((m & 0x3ff) << 13)
+        }
+        (31, 0) => (s << 31) | 0x7f80_0000,
+        (31, _) => (s << 31) | 0x7fc0_0000,
+        _ => (s << 31) | ((e + 127 - 15) << 23) | (m << 13),
+    };
+    f32::from_bits(bits)
+}
+
+/// The adapter in `dir` under `name` (`source` as it was given): its configuration held to plain LoRA, and each module's A and B, their shapes held to
+/// the module's rank (its pattern's where one names it). Err: what is not so, in words.
+pub fn read_dir(name: &str, source: &str, dir: &Path) -> std::result::Result<Adapter, String> {
+    let cfg_path = dir.join(CONFIG);
+    let text =
+        std::fs::read_to_string(&cfg_path).map_err(|e| format!("{}: {e} (a PEFT adapter's directory holds {CONFIG} and {WEIGHTS})", cfg_path.display()))?;
+    let config = read_config(&text)?;
+    let wpath = dir.join(WEIGHTS);
+    if !wpath.exists() {
+        let bin = dir.join("adapter_model.bin");
+        return Err(if bin.exists() {
+            format!("{}: a pickle, which Glyd does not read: save the adapter as {WEIGHTS} (PEFT's save_pretrained does by default)", bin.display())
+        } else {
+            format!("{}: no such file (a PEFT adapter's directory holds {CONFIG} and {WEIGHTS})", wpath.display())
+        });
+    }
+    let file = glyd_gpu::safetensors::File::open(&wpath).map_err(|e| e.to_string())?;
+    let mut halves: std::collections::BTreeMap<String, [Option<String>; 2]> = Default::default();
+    for (t, _) in &file.tensors {
+        let (module, is_a) = tensor_of(t)?;
+        halves.entry(module).or_default()[usize::from(!is_a)] = Some(t.clone());
+    }
+    if halves.is_empty() {
+        return Err(format!("{}: no LoRA tensors", wpath.display()));
+    }
+    let mut pairs = Vec::with_capacity(halves.len());
+    for (module, [a, b]) in halves {
+        let (Some(a), Some(b)) = (a, b) else { return Err(format!("{module}: an A without its B, or a B without its A")) };
+        let ((aw, ash), (bw, bsh)) = (words(&file, &a)?, words(&file, &b)?);
+        let (rank, scale) = config.of(&module);
+        let (r, cols) = match ash[..] {
+            [r, c] => (r, c),
+            _ => return Err(format!("{a}: shape {ash:?}, where A is [rank, in]")),
+        };
+        let (rows, rb) = match bsh[..] {
+            [o, r] => (o, r),
+            _ => return Err(format!("{b}: shape {bsh:?}, where B is [out, rank]")),
+        };
+        if r != rank || rb != rank {
+            return Err(format!("{module}: A is {ash:?} and B {bsh:?}, where the adapter's rank for it is {rank} (r, or its rank_pattern)"));
+        }
+        if aw.iter().chain(&bw).any(|&w| (w & 0x7f80) == 0x7f80) {
+            return Err(format!("{module}: A or B holds a value that is not a finite number"));
+        }
+        pairs.push(Pair { matrix: format!("{module}.weight"), rank, rows, cols, scale, a: aw, b: bw });
+    }
+    Ok(Adapter { name: name.to_string(), source: source.to_string(), dir: dir.to_path_buf(), config, pairs })
+}
+
+/// Where `source` is: a directory that holds an adapter, else a Hub id whose adapter files are downloaded (or found in the cache) now. Err: neither, in words.
+pub fn find(source: &str) -> std::result::Result<PathBuf, String> {
+    let p = Path::new(source);
+    if p.is_dir() {
+        return Ok(p.to_path_buf());
+    }
+    let hub_id = source.split('/').count() == 2 && !source.starts_with(['.', '/', '~']) && !source.contains('\\');
+    if !hub_id {
+        return Err(format!("{source}: no such directory, and not a Hub id (ORG/NAME)"));
+    }
+    let (repo, rev) = source.split_once('@').map_or((source, "main"), |(r, v)| (r, v));
+    let hub = crate::hub::Hub::from_env();
+    let remote = hub.list(repo, rev).map_err(|e| format!("{source}: {e}"))?;
+    let wanted: Vec<crate::hub::Entry> = remote.files.iter().filter(|e| e.path == CONFIG || e.path == WEIGHTS).cloned().collect();
+    if !wanted.iter().any(|e| e.path == CONFIG) {
+        return Err(format!("{source}: the repo has no {CONFIG}: not a PEFT adapter"));
+    }
+    if !wanted.iter().any(|e| e.path == WEIGHTS) {
+        return Err(format!("{source}: the repo has no {WEIGHTS} (a pickle's adapter_model.bin is not read)"));
+    }
+    hub.fetch(&remote, &wanted, &|_, _| {}).map_err(|e| format!("{source}: {e}"))
+}
+
+/// The adapters `--lora` asks for, read: each one's directory found (downloaded where it is a Hub id) and held to plain LoRA. Two of one name are refused.
+pub fn read_all(asked: &[Asked]) -> std::result::Result<Vec<Adapter>, String> {
+    let mut out: Vec<Adapter> = Vec::new();
+    for a in asked {
+        if out.iter().any(|o| o.name == a.name) {
+            return Err(format!("--lora {}: two adapters of that name", a.name));
+        }
+        let dir = find(&a.source).map_err(|e| format!("--lora {}: {e}", a.name))?;
+        out.push(read_dir(&a.name, &a.source, &dir).map_err(|e| format!("--lora {} ({}): {e}", a.name, a.source))?);
+    }
+    Ok(out)
+}
+
+// ---- where an adapter's modules land on a description --------------------------------------------------------------------------------------------------
+
+/// One product of the description an adapter's module lands on: op `op` of layer `layer`, its matrix `w`, the module's rows `col` .. `col + rows` of the
+/// product's output (each row of the output `stride` wide), and the adapter's pair, whose B rows `first` .. `first + rows` they are (all of B, from 0,
+/// unless the product reads some rows of the matrix).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Landing {
+    pub layer: usize,
+    pub op: usize,
+    pub w: usize,
+    pub col: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub stride: usize,
+    pub pair: usize,
+    pub first: usize,
+}
+
+/// The rows each member of `item` takes in its product's output, in order: (the matrix it reads, its first row, its rows). None where a member's shape is not
+/// known, or the item stacks a member in a form an adapter's B cannot follow (two halves interleaved, a matrix stored turned).
+fn member_rows(item: &crate::weights::Item, dims: &dyn Fn(&str) -> Option<Vec<usize>>) -> Option<Vec<(String, usize, usize)>> {
+    let mut at = 0usize;
+    let mut out = Vec::new();
+    for (i, m) in item.members.iter().enumerate() {
+        if m == crate::weights::ZERO_ROWS && i + 1 == item.members.len() {
+            break;
+        }
+        if crate::weights::member_halves(m).is_some() || crate::weights::member_turned(m).is_some() {
+            return None;
+        }
+        let rows = if item.members.len() == 1 { item.rows } else { crate::weights::member_shape(m, dims)?.0 };
+        out.push((m.clone(), at, rows));
+        at += rows;
+    }
+    (at <= item.rows).then_some(out)
+}
+
+/// Where each of an adapter's pairs lands on the description `d` (its layers' products: `Op::Linear`, `Op::LinearAt` and the gate and up product of
+/// `Op::GateUpSilu`), the products' members' shapes by `dims`. A module lands where its matrix is a member of a product's matrix, or some rows of one (a
+/// member cut from a stored matrix: B's rows cut alike). Err: a module that lands nowhere (the description has no product of it, or computes it in another
+/// operation), or whose shape is not its member's, in words.
+pub(crate) fn land(
+    layers: &[Vec<crate::dynamic::Op>],
+    mats: &[crate::weights::Item],
+    dims: &dyn Fn(&str) -> Option<Vec<usize>>,
+    pairs: &[Pair],
+) -> std::result::Result<Vec<Landing>, String> {
+    use crate::dynamic::Op;
+    let mut out = Vec::new();
+    let mut landed = vec![false; pairs.len()];
+    // (the matrices the layers' other operations read: a module of one of these is computed where no adapter is taken)
+    let mut elsewhere: std::collections::BTreeMap<usize, String> = Default::default();
+    for (l, ops) in layers.iter().enumerate() {
+        for (i, op) in ops.iter().enumerate() {
+            let w = match *op {
+                Op::Linear { w, .. } | Op::LinearAt { w, .. } | Op::GateUpSilu { w, .. } => w,
+                _ => {
+                    let label = format!("{op:?}").split([' ', '(', '{']).next().unwrap_or("").to_string();
+                    for w in op.mats() {
+                        elsewhere.entry(w).or_insert_with(|| label.clone());
+                    }
+                    continue;
+                }
+            };
+            let Some(item) = mats.get(w) else { continue };
+            let wanted: Vec<usize> = (0..pairs.len()).filter(|&k| item.members.iter().any(|m| member_of(m, &pairs[k].matrix))).collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let Some(rows) = member_rows(item, dims) else {
+                return Err(format!(
+                    "{}: its product ({}) stacks a matrix whose shape is not known, or one stored in a form an adapter cannot follow (interleaved halves, \
+                     turned)",
+                    pairs[wanted[0]].matrix,
+                    item.members.join(" + ")
+                ));
+            };
+            for k in wanted {
+                let p = &pairs[k];
+                for (m, at, n) in rows.iter().filter(|(m, _, _)| member_of(m, &p.matrix)) {
+                    // (some rows of the matrix: B's own rows of them)
+                    let (first, count) = match crate::weights::member_rows(m) {
+                        Some((_, a, b)) => (a, b - a),
+                        None => (0, *n),
+                    };
+                    if p.cols != item.cols || first + count > p.rows || (crate::weights::member_rows(m).is_none() && p.rows != *n) {
+                        return Err(format!(
+                            "{}: A is [{}, {}] and B [{}, {}], where the matrix is [{n}, {}] in the model",
+                            p.matrix, p.rank, p.cols, p.rows, p.rank, item.cols
+                        ));
+                    }
+                    out.push(Landing { layer: l, op: i, w, col: *at, rows: count, cols: item.cols, stride: item.rows, pair: k, first });
+                    landed[k] = true;
+                }
+            }
+        }
+    }
+    if let Some(k) = landed.iter().position(|&l| !l) {
+        let m = &pairs[k].matrix;
+        let label = mats.iter().position(|it| it.members.iter().any(|x| member_of(x, m))).and_then(|w| elsewhere.get(&w));
+        return Err(match label {
+            Some(op) => format!("{m}: the model computes it in an operation that takes no adapter ({op})"),
+            None => format!(
+                "{m}: the model's description has no product of this matrix (a module of another family, or one Glyd's description of it does not have)"
+            ),
+        });
+    }
+    Ok(out)
+}
+
+/// Whether the item member `m` reads the matrix `matrix` (the whole of it, or rows of it).
+fn member_of(m: &str, matrix: &str) -> bool {
+    m == matrix || crate::weights::member_rows(m).is_some_and(|(n, _, _)| n == matrix)
+}
+
+/// B's rows `first..first + count` ([rows, rank] words), the whole where they are all of it.
+fn b_rows(p: &Pair, first: usize, count: usize) -> Vec<u16> {
+    p.b[first * p.rank..(first + count) * p.rank].to_vec()
+}
+
+// ---- the CPU reference ------------------------------------------------------------------------------------------------------------------------------------
+
+/// The CPU reference of the update kernels/lora.cu adds (f32 throughout, as fp32 inside the kernels): `y` [n, stride] holds the base product's output
+/// (bf16 values); each row r whose adapter is given (`ids[r]`: an index into `adapters`, or None) gets, on its columns `col..col + out`, y += s B (A x_r),
+/// rounded to bf16 once. `adapters[k]` is (A [rank, cols], B [out, rank], s) as f32.
+#[allow(clippy::type_complexity)]
+pub fn reference_add(x: &[f32], cols: usize, y: &mut [f32], stride: usize, col: usize, ids: &[Option<usize>], adapters: &[(&[f32], &[f32], f32)]) {
+    let bf = crate::kern35::bf16_round;
+    for (r, id) in ids.iter().enumerate() {
+        let Some(&(a, b, s)) = id.and_then(|k| adapters.get(k)) else { continue };
+        let rank = a.len() / cols.max(1);
+        let out = b.len() / rank.max(1);
+        let xr = &x[r * cols..(r + 1) * cols];
+        let t: Vec<f32> = (0..rank).map(|j| s * a[j * cols..(j + 1) * cols].iter().zip(xr).map(|(p, q)| p * q).sum::<f32>()).collect();
+        for o in 0..out {
+            let u: f32 = (0..rank).map(|j| t[j] * b[o * rank + j]).sum();
+            let at = &mut y[r * stride + col + o];
+            *at = bf(*at + u);
+        }
+    }
+}
+
+// ---- the adapters on the GPU ------------------------------------------------------------------------------------------------------------------------------
+
+/// One product's update on the GPU: its output's columns `col..col + rows`, each adapter's A and B there in one stack (A bf16 [adapters, rank, cols], B
+/// bf16 [adapters, rows, rank], the stack's rank the largest of the adapters'; zeros past an adapter's own rank), and each adapter's scale (0 where the
+/// adapter does not adapt it).
+pub(crate) struct Target {
+    pub col: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub rank: usize,
+    pub a: Buf,
+    pub b: Buf,
+    pub scale: Buf,
+}
+
+/// What a served adapter is, for `/v1/models` and `/v1/glyd/info`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Served {
+    pub name: String,
+    pub source: String,
+    pub dir: String,
+    pub rank: usize,
+    pub alpha: f64,
+    pub rslora: bool,
+    pub scale: f32,
+    pub modules: usize,
+    pub targets: Vec<String>,
+    pub bytes: usize,
+}
+
+/// The adapters a server serves (`runtime::context::Context::adapters`): each one's description, and the one a request that names none runs with (0: the
+/// base model; k: the k-th adapter, a variant's served by its name).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Set {
+    pub list: Vec<Served>,
+    pub default: u32,
+}
+
+impl Set {
+    /// The adapter a request's `model` selects: the adapter of that name (1-based), else the default.
+    pub fn select(&self, model: Option<&str>) -> u32 {
+        model.and_then(|m| self.list.iter().position(|a| a.name == m)).map_or(self.default, |k| k as u32 + 1)
+    }
+
+    /// The name of adapter `k` (1-based), where there is one.
+    pub fn name(&self, k: u32) -> Option<&str> {
+        (k > 0).then(|| self.list.get(k as usize - 1)).flatten().map(|a| a.name.as_str())
+    }
+}
+
+impl Served {
+    pub fn of(a: &Adapter) -> Served {
+        Served {
+            name: a.name.clone(),
+            source: a.source.clone(),
+            dir: a.dir.display().to_string(),
+            rank: a.config.rank,
+            alpha: a.config.alpha,
+            rslora: a.config.rslora,
+            scale: scale_of(a.config.rank, a.config.alpha, a.config.rslora),
+            modules: a.pairs.len(),
+            targets: a.config.targets.clone(),
+            bytes: a.bytes(),
+        }
+    }
+}
+
+/// The adapters on the GPU of an engine (`Dyn::lora`): each adapted product's targets by (layer, operation), the adapter of each sequence's slot, and the
+/// pass's rows' adapters (`ids`, int32 a row: the slot's adapter less one, -1 for the base), which every adapted product of a pass reads.
+pub(crate) struct Lora {
+    pub targets: std::collections::HashMap<(usize, usize), Vec<Target>>,
+    pub ids: Buf,
+    pub mid: Buf,
+    pub cap: usize,
+    pub kern: crate::kern::KernLora,
+    /// What `ids` holds now, from its first row.
+    pub written: std::cell::RefCell<Vec<i32>>,
+    /// Each slot's adapter (1-based; 0 the base).
+    pub slots: Vec<u32>,
+    pub adapters: usize,
+    pub bytes: usize,
+}
+
+impl Lora {
+    /// The adapters `set` on the products of `d` where `land` puts them, for passes of up to `cap` rows. Err: a module that lands nowhere, in words.
+    pub(crate) fn new(
+        dev: &crate::dev::Dev,
+        d: &crate::dynamic::ModelDesc,
+        dims: &dyn Fn(&str) -> Option<Vec<usize>>,
+        set: &[Adapter],
+        cap: usize,
+    ) -> Result<Lora> {
+        let n = set.len();
+        // (each adapter's landings, by (layer, op, column))
+        let mut by: std::collections::BTreeMap<(usize, usize, usize), (usize, usize, Vec<Option<(usize, usize)>>)> = Default::default();
+        for (k, a) in set.iter().enumerate() {
+            let lands = land(&d.layers, &d.mats, dims, &a.pairs).map_err(|e| Error(format!("--lora {}: {e}", a.name)))?;
+            for l in lands {
+                let e = by.entry((l.layer, l.op, l.col)).or_insert_with(|| (l.rows, l.cols, vec![None; n]));
+                if e.0 != l.rows || e.1 != l.cols {
+                    return err(format!("--lora {}: {} lands on rows of another shape than another adapter's there", a.name, a.pairs[l.pair].matrix));
+                }
+                e.2[k] = Some((l.pair, l.first));
+            }
+        }
+        let mut targets: std::collections::HashMap<(usize, usize), Vec<Target>> = Default::default();
+        let (mut bytes, mut rank_max) = (0usize, 1usize);
+        for ((layer, op, col), (rows, cols, who)) in by {
+            let rank = who.iter().enumerate().filter_map(|(k, x)| x.map(|(p, _)| set[k].pairs[p].rank)).max().unwrap_or(1);
+            rank_max = rank_max.max(rank);
+            let (mut a, mut b, mut scale) = (vec![0u16; n * rank * cols], vec![0u16; n * rows * rank], vec![0f32; n]);
+            for (k, x) in who.iter().enumerate() {
+                let Some((p, first)) = *x else { continue };
+                let p = &set[k].pairs[p];
+                for j in 0..p.rank {
+                    a[(k * rank + j) * cols..(k * rank + j + 1) * cols].copy_from_slice(&p.a[j * cols..(j + 1) * cols]);
+                }
+                let bb = b_rows(p, first, rows);
+                for o in 0..rows {
+                    b[(k * rows + o) * rank..(k * rows + o) * rank + p.rank].copy_from_slice(&bb[o * p.rank..(o + 1) * p.rank]);
+                }
+                scale[k] = p.scale;
+            }
+            let up = |w: &[u8]| -> Result<Buf> {
+                let buf = Buf::new(w.len().max(4))?;
+                buf.write(0, w)?;
+                Ok(buf)
+            };
+            let t = Target {
+                col,
+                rows,
+                cols,
+                rank,
+                a: up(crate::weights::as_bytes(&a))?,
+                b: up(crate::weights::as_bytes(&b))?,
+                scale: up(crate::weights::as_bytes(&scale))?,
+            };
+            bytes += t.a.bytes + t.b.bytes + t.scale.bytes;
+            targets.entry((layer, op)).or_default().push(t);
+        }
+        let ids = Buf::new(4 * cap.max(1))?;
+        ids.write(0, &vec![-1i32; cap.max(1)])?;
+        let mid = Buf::zeroed(4 * cap.max(1) * rank_max)?;
+        Ok(Lora {
+            targets,
+            ids,
+            mid,
+            cap: cap.max(1),
+            kern: crate::kern::KernLora::load(dev)?,
+            written: std::cell::RefCell::new(vec![-1; cap.max(1)]),
+            slots: Vec::new(),
+            adapters: n,
+            bytes,
+        })
+    }
+
+    /// The adapter of slot `slot` (1-based; 0: the base).
+    pub fn slot(&self, slot: usize) -> u32 {
+        self.slots.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Slot `slot` runs adapter `k` (1-based; 0: the base) from now on. Err: no such adapter.
+    pub fn set_slot(&mut self, slot: usize, k: u32) -> Result<()> {
+        if k as usize > self.adapters {
+            return err(format!("adapter {k} of a model served with {}", self.adapters));
+        }
+        if self.slots.len() <= slot {
+            self.slots.resize(slot + 1, 0);
+        }
+        self.slots[slot] = k;
+        Ok(())
+    }
+
+    /// Whether the rows' adapters `ids` (a row each: -1 for the base) are not what `ids` holds from its first row.
+    pub fn differs(&self, ids: &[i32]) -> bool {
+        let w = self.written.borrow();
+        ids.len() > w.len() || w[..ids.len()] != *ids
+    }
+
+    /// The pass's rows' adapters written to `ids` (`differs`): the caller has the GPU idle for the copy.
+    pub fn write_ids(&self, ids: &[i32]) -> Result<()> {
+        if ids.len() > self.cap {
+            return err(format!("a pass of {} rows, where the adapters' rows hold {}", ids.len(), self.cap));
+        }
+        self.ids.write(0, ids)?;
+        self.written.borrow_mut()[..ids.len()].copy_from_slice(ids);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A random number in [-1, 1) from a 64-bit state (xorshift).
+    fn rnd(s: &mut u64) -> f32 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        (*s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    }
+
+    /// The adapted product's CPU reference against the merged product: y = bf16(x W^T) with s B (A x) added on the module's columns (the update unmerged, as
+    /// the engine adds it) is x (W + s B A)^T (the update folded into the weights, as a merged checkpoint holds it) within bf16's rounding of the output, for
+    /// rows of different adapters in one pass and a row of none, whose output is the base product's to the bit.
+    #[test]
+    fn the_unmerged_update_is_the_merged_product() {
+        let bf = crate::kern35::bf16_round;
+        let (rows, cols, stride, col, n) = (24usize, 48usize, 40usize, 8usize, 6usize);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let w: Vec<f32> = (0..stride * cols).map(|_| bf(rnd(&mut s) * 0.2)).collect();
+        let x: Vec<f32> = (0..n * cols).map(|_| bf(rnd(&mut s))).collect();
+        let ranks = [4usize, 16];
+        let mats: Vec<(Vec<f32>, Vec<f32>, f32)> = ranks
+            .iter()
+            .enumerate()
+            .map(|(k, &r)| {
+                let a = (0..r * cols).map(|_| bf(rnd(&mut s) * 0.3)).collect();
+                let b = (0..rows * r).map(|_| bf(rnd(&mut s) * 0.3)).collect();
+                (a, b, scale_of(r, 16.0, k == 1))
+            })
+            .collect();
+        let ids = [Some(0), None, Some(1), Some(0), Some(1), None];
+        // (the base product, rounded once to bf16 as a product's output is)
+        let mut y: Vec<f32> = (0..n * stride).map(|i| bf((0..cols).map(|c| x[(i / stride) * cols + c] * w[(i % stride) * cols + c]).sum())).collect();
+        let base = y.clone();
+        let refs: Vec<(&[f32], &[f32], f32)> = mats.iter().map(|(a, b, s)| (&a[..], &b[..], *s)).collect();
+        reference_add(&x, cols, &mut y, stride, col, &ids, &refs);
+        for r in 0..n {
+            let merged: Vec<f32> = (0..stride)
+                .map(|o| {
+                    let mut wr: Vec<f32> = w[o * cols..(o + 1) * cols].to_vec();
+                    if let (Some(k), true) = (ids[r], (col..col + rows).contains(&o)) {
+                        let (a, b, sc) = &mats[k];
+                        let rank = ranks[k];
+                        for (c, v) in wr.iter_mut().enumerate() {
+                            *v += sc * (0..rank).map(|j| b[(o - col) * rank + j] * a[j * cols + c]).sum::<f32>();
+                        }
+                    }
+                    (0..cols).map(|c| x[r * cols + c] * wr[c]).sum()
+                })
+                .collect();
+            let big = merged.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for o in 0..stride {
+                let got = y[r * stride + o];
+                assert!((got - merged[o]).abs() <= big * 2f32.powi(-7), "row {r} column {o}: {got} against the merged {}", merged[o]);
+                if ids[r].is_none() || !(col..col + rows).contains(&o) {
+                    assert_eq!(got.to_bits(), base[r * stride + o].to_bits(), "row {r} column {o} is not the base product's");
+                }
+            }
+        }
+    }
+
+    /// A PEFT configuration: plain LoRA and rsLoRA taken (the scale alpha / r and alpha / sqrt(r), a pattern's own rank and alpha for its modules); every
+    /// feature that is not plain LoRA refused by its name.
+    #[test]
+    fn a_config_is_plain_lora_or_refused_by_name() {
+        let c = read_config(
+            r#"{"peft_type":"LORA","r":16,"lora_alpha":32,"target_modules":["q_proj","v_proj"],"bias":"none","use_dora":false,"modules_to_save":null}"#,
+        )
+        .unwrap();
+        assert_eq!((c.rank, c.alpha, c.rslora, c.targets.len()), (16, 32.0, false, 2));
+        assert_eq!(c.of("model.layers.0.self_attn.q_proj"), (16, 2.0));
+        let rs =
+            read_config(r#"{"r":16,"lora_alpha":32,"use_rslora":true,"rank_pattern":{"v_proj":4},"alpha_pattern":{"layers.1.self_attn.v_proj":8}}"#).unwrap();
+        assert_eq!(rs.of("model.layers.0.self_attn.q_proj"), (16, 8.0));
+        assert_eq!(rs.of("model.layers.0.self_attn.v_proj"), (4, 16.0));
+        assert_eq!(rs.of("model.layers.1.self_attn.v_proj"), (4, 4.0));
+        // (a name that only ends with the key's letters is not the key's module)
+        assert_eq!(rs.of("model.layers.0.self_attn.xv_proj"), (16, 8.0));
+        for (cfg, says) in [
+            (r#"{"r":8,"use_dora":true}"#, "DoRA"),
+            (r#"{"r":8,"lora_bias":true}"#, "lora_bias"),
+            (r#"{"r":8,"bias":"all"}"#, "bias"),
+            (r#"{"r":8,"modules_to_save":["lm_head"]}"#, "modules_to_save"),
+            (r#"{"r":8,"alora_invocation_tokens":[1,2]}"#, "aLoRA"),
+            (r#"{"r":8,"fan_in_fan_out":true}"#, "fan_in_fan_out"),
+            (r#"{"r":8,"target_parameters":["experts.gate_up_proj"]}"#, "target_parameters"),
+            (r#"{"r":8,"init_lora_weights":"pissa"}"#, "init_lora_weights"),
+            (r#"{"r":8,"rank_pattern":{"q_.*":4}}"#, "regular expression"),
+            (r#"{"peft_type":"IA3","r":8}"#, "peft_type IA3"),
+            (r#"{"r":0}"#, "r:"),
+        ] {
+            let e = read_config(cfg).unwrap_err();
+            assert!(e.contains(says), "{cfg}: {e}");
+        }
+        // (inits that only set the adapter's first values are plain LoRA once trained)
+        assert!(read_config(r#"{"r":8,"init_lora_weights":"gaussian","modules_to_save":[]}"#).is_ok());
+        assert_eq!(tensor_of("base_model.model.model.layers.3.mlp.down_proj.lora_B.weight").unwrap(), ("model.layers.3.mlp.down_proj".to_string(), false));
+        assert!(tensor_of("base_model.model.model.embed_tokens.lora_embedding_A").unwrap_err().contains("embedding"));
+        assert!(tensor_of("base_model.model.model.layers.0.self_attn.q_proj.lora_magnitude_vector").unwrap_err().contains("DoRA"));
+        assert!(tensor_of("base_model.model.lm_head.weight").unwrap_err().contains("saved whole"));
+        assert_eq!(parse_asked("sql=org/sql-lora").unwrap(), Asked { name: "sql".into(), source: "org/sql-lora".into() });
+        for bad in ["sql", "=x", "a b=x", "sql="] {
+            assert!(parse_asked(bad).is_err(), "{bad}");
+        }
+        let set = Set {
+            list: vec![Served::of(&Adapter { name: "a".into(), source: "s".into(), dir: "d".into(), config: c.clone(), pairs: Vec::new() })],
+            default: 0,
+        };
+        assert_eq!((set.select(Some("a")), set.select(Some("base")), set.select(None), set.name(1), set.name(0)), (1, 0, 0, Some("a"), None));
+    }
+
+    /// An adapter's directory as PEFT writes it, read: its pairs by module (an fp32 file's values held as bf16), its scale from its config; an A without its
+    /// B, a rank that is not the config's, an embedding's LoRA and a pickle refused in words.
+    #[test]
+    fn an_adapter_directory_is_read_and_held_to_its_rank() {
+        let d = std::env::temp_dir().join(format!("glyd-lora-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f32s = |n: usize, v: f32| (0..n).flat_map(|i| (v + i as f32 * 0.25).to_le_bytes()).collect::<Vec<u8>>();
+        let write = |cfg: &str, tensors: &[(&str, Vec<u64>, Vec<u8>)]| {
+            std::fs::write(d.join(CONFIG), cfg).unwrap();
+            let t: Vec<(&str, &str, Vec<u64>, &[u8])> = tensors.iter().map(|(n, sh, b)| (*n, "F32", sh.clone(), &b[..])).collect();
+            crate::pack::write_safetensors(&d.join(WEIGHTS), &[], &t).unwrap();
+        };
+        let a = "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight";
+        let b = "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight";
+        write(r#"{"peft_type":"LORA","r":2,"lora_alpha":8,"target_modules":["q_proj"]}"#, &[(a, vec![2, 4], f32s(8, 1.0)), (b, vec![3, 2], f32s(6, -1.0))]);
+        let ad = read_dir("x", "src", &d).unwrap();
+        assert_eq!(ad.pairs.len(), 1);
+        let p = &ad.pairs[0];
+        assert_eq!((p.matrix.as_str(), p.rank, p.rows, p.cols, p.scale), ("model.layers.0.self_attn.q_proj.weight", 2, 3, 4, 4.0));
+        assert_eq!((p.a[1], p.b[0]), (crate::weights::bf16_bits(1.25), crate::weights::bf16_bits(-1.0)));
+        assert_eq!(ad.bytes(), 2 * (8 + 6));
+        write(r#"{"r":4,"lora_alpha":8}"#, &[(a, vec![2, 4], f32s(8, 1.0)), (b, vec![3, 2], f32s(6, -1.0))]);
+        assert!(read_dir("x", "src", &d).unwrap_err().contains("rank for it is 4"));
+        write(r#"{"r":2}"#, &[(a, vec![2, 4], f32s(8, 1.0))]);
+        assert!(read_dir("x", "src", &d).unwrap_err().contains("without its B"));
+        write(r#"{"r":2}"#, &[("base_model.model.model.embed_tokens.lora_embedding_A", vec![2, 4], f32s(8, 1.0))]);
+        assert!(read_dir("x", "src", &d).unwrap_err().contains("embedding"));
+        std::fs::remove_file(d.join(WEIGHTS)).unwrap();
+        std::fs::write(d.join("adapter_model.bin"), b"pickle").unwrap();
+        assert!(read_dir("x", "src", &d).unwrap_err().contains("pickle"));
+        assert!(find(&d.join("nothing").display().to_string()).unwrap_err().contains("no such directory"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An adapter's modules land on the description's products by their matrices' names: a module stacked with others (q, k and v in one product) on its own
+    /// rows of the product's output; a module the description has no product of, and one whose shape is not its matrix's, refused in words.
+    #[test]
+    fn modules_land_on_their_rows_of_a_stacked_product() {
+        use crate::dynamic::{Op, Slot};
+        let item = |m: &[&str], rows, cols| crate::weights::Item { members: m.iter().map(|s| s.to_string()).collect(), rows, cols };
+        let mats = vec![
+            item(&["l.0.q.weight", "l.0.k.weight", "l.0.v.weight"], 32, 16),
+            item(&["l.0.o.weight"], 16, 16),
+            item(&["l.0.gate.weight", "l.0.up.weight"], 64, 16),
+        ];
+        let layers = vec![vec![
+            Op::Linear { w: 0, x: Slot::H, y: Slot::Proj, name: "qkv" },
+            Op::Linear { w: 1, x: Slot::Att, y: Slot::O, name: "o" },
+            Op::GateUpSilu { w: 2, inter: 32 },
+        ]];
+        let dims = |n: &str| match n {
+            "l.0.q.weight" => Some(vec![16, 16]),
+            "l.0.k.weight" | "l.0.v.weight" => Some(vec![8, 16]),
+            "l.0.gate.weight" | "l.0.up.weight" => Some(vec![32, 16]),
+            _ => None,
+        };
+        let pair = |m: &str, rows| Pair { matrix: m.to_string(), rank: 2, rows, cols: 16, scale: 1.0, a: vec![0; 32], b: vec![0; rows * 2] };
+        let pairs = [pair("l.0.v.weight", 8), pair("l.0.up.weight", 32), pair("l.0.o.weight", 16)];
+        let l = land(&layers, &mats, &dims, &pairs).unwrap();
+        let at: Vec<(usize, usize, usize, usize)> = l.iter().map(|x| (x.op, x.col, x.rows, x.stride)).collect();
+        assert_eq!(at, vec![(0, 24, 8, 32), (1, 0, 16, 16), (2, 32, 32, 64)]);
+        assert!(land(&layers, &mats, &dims, &[pair("l.0.lm_head.weight", 16)]).unwrap_err().contains("no product"));
+        assert!(land(&layers, &mats, &dims, &[pair("l.0.k.weight", 16)]).unwrap_err().contains("where the matrix is [8, 16]"));
+    }
+}
