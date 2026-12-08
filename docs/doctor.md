@@ -32,7 +32,7 @@ glyd engine 0.36.1
   backend CUDA  detected (driver CUDA 13.0), accepted
   backend ROCm  not in this build (a development build with GLYD_HIP=1 runs AMD GPUs: ROADMAP V1)
   backend Metal not detected (planned: ROADMAP V3)
-  backend CPU   not built yet (ROADMAP V4): without a GPU glyd compresses files
+  backend CPU   built: a model of a described family runs whole on the CPU, the release's weights as stored, correct and slow (the default where no GPU is found; --device cpu where there is one)
   GPU budget    15.0 GiB free of 16.0 GiB (1.0 GiB used by other programs and the driver); the engine keeps 0.8 GiB and its work takes 1.2 GiB (3.0 GiB on the dynamic route): 13.0 GiB for the weights and the cache
   RAM           56.0 GiB available of 64.0 GiB; 6.4 GiB kept for the system: 49.6 GiB for experts held in memory
   locked memory no limit (none: RLIMIT_MEMLOCK is unlimited): --load-mode lock locks the host tier
@@ -65,9 +65,11 @@ container's or a `taskset`'s limit lowers the number. What the system does not s
 The GPU the engine would use: its name, its compute capability, its free and total memory and the CUDA version its driver
 runs. With several GPUs it is the one with the most free memory.
 
-A problem (counted) when the line says `none usable:` and the reason: no NVIDIA driver is loaded, or the process sees no GPU.
-Fix: check `nvidia-smi`; install a current NVIDIA driver; in a container give it the GPU (`--gpus all`); an empty
-`CUDA_VISIBLE_DEVICES` hides every GPU.
+Where there is no GPU at all (no NVIDIA driver is loaded, or it shows no GPU: a Mac, a machine without one) the line says
+`none found:` and that models run on the CPU backend here: a note, not counted, since `glyd run` and `glyd serve` work there
+(correct and slow; see `backend CPU`). A problem (counted) when the line says `none usable:` and the reason: a driver that is
+there and fails to read the GPU. Fix: check `nvidia-smi`; install a current NVIDIA driver; in a container give it the GPU
+(`--gpus all`); an empty `CUDA_VISIBLE_DEVICES` hides every GPU.
 
 ## older than the engine runs on (`gpu-age`)
 
@@ -98,7 +100,8 @@ other. Never a problem.
 ## GPU library (`gpu-library`)
 
 The GPU library in use. A CUDA build runs its own kernels and loads a library only where `GLYD_GPU_LIB` names one, so the usual
-line is `none: the engine runs its own kernels`. A problem (counted) when the line says `not found:`. Fix: unset `GLYD_GPU_LIB`,
+line is `none: the engine runs its own kernels`. A problem (counted) when the line says `not found:` on a computer with a GPU (with
+none, a note: the CPU backend needs no GPU library). Fix: unset `GLYD_GPU_LIB`,
 which names a library that does not load. On an AMD development build: `bash gpu/build_lib_hip.sh target/release`, or
 `GLYD_GPU_LIB=/path/to/libglyd_gpu_hip.so`.
 
@@ -125,7 +128,10 @@ not counted.
 
 ## backend CPU (`backend-cpu`)
 
-The engine has no CPU backend yet: without a GPU, `glyd` compresses files and does not run models. A note, not counted.
+The CPU backend: a model of a described family runs whole on the CPU, by the engine's reference arithmetic of the layer kinds, at
+the lossless level (the release's weights as stored). It is correct (its logits are the reference's, bit for bit) and slow (a few
+tokens a second for a model of 1B parameters, fewer for a larger one; nothing on it is tuned yet). `glyd run` and `glyd serve` take
+it where no GPU is found, and with `--device cpu` where there is one. Always fine.
 
 ## machine (`machine`)
 
@@ -157,7 +163,8 @@ model still loads.
 ## sample plan (`plan`)
 
 What this computer can run, shown on one small model: the plan `glyd run` would load for Gemma 4 12B, whose `config.json` is in
-the program, so no network is needed. A note (not counted) when the line says `does not load here:` and why. Fix:
+the program, so no network is needed (with no GPU, the CPU backend's plan: its weights, its keys and values and what is kept
+for the system in the computer's memory). A note (not counted) when the line says `does not load here:` and why. Fix:
 `glyd fit MODEL` shows each level's size; a lower level, `--context 4096`, or another GPU.
 
 ## cache (`cache`)

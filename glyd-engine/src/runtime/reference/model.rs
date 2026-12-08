@@ -553,6 +553,17 @@ impl RefModel {
         self.layers.iter_mut().for_each(|l| l.prompt_is(0, n));
     }
 
+    /// Every sequence's caches and states let go, and the tokens an averaged n-gram embedding reads: the model as loaded, before any token ran (the CPU
+    /// backend's sequence ended, `runtime::cpu`).
+    pub fn clear(&mut self) {
+        for l in &mut self.layers {
+            l.seqs.clear();
+            l.v0.clear();
+            l.take.clear();
+        }
+        self.before.clear();
+    }
+
     /// The tokens of one sequence (slot 0) from position `start`: each token's logits.
     pub fn forward(&mut self, tokens: &[u32], start: u32) -> Result<Vec<Vec<f32>>> {
         self.forward_seen(tokens, start, &mut |_| {})
@@ -562,6 +573,17 @@ impl RefModel {
     /// check holds another backend's residual to, block by block, or rounds as another backend stores it. (A depth mix's residual is its sources and
     /// partial sums, which this does not show.)
     pub fn forward_seen(&mut self, tokens: &[u32], start: u32, seen: &mut dyn FnMut(&mut [f32])) -> Result<Vec<Vec<f32>>> {
+        self.forward_rows(tokens, start, false, seen)
+    }
+
+    /// `forward`'s logits of the last token alone (the same bits as its last row): the blocks run on every token, the head on the last. What a prompt's
+    /// pass needs, where the head over every token would multiply the vocabulary's matrix once a token (the CPU backend's prompts, `runtime::cpu`).
+    pub fn forward_last(&mut self, tokens: &[u32], start: u32) -> Result<Vec<f32>> {
+        self.forward_rows(tokens, start, true, &mut |_| {})?.pop().ok_or_else(|| Error("no token to run".into()))
+    }
+
+    /// `forward_seen`, the head on every token's row, or on the last alone (`last`).
+    fn forward_rows(&mut self, tokens: &[u32], start: u32, last: bool, seen: &mut dyn FnMut(&mut [f32])) -> Result<Vec<Vec<f32>>> {
         let (d, v, n) = (self.desc.hidden, self.desc.vocab, self.desc.embed.streams.max(1));
         let e = self.desc.embed;
         let mut x: Vec<f32> = Vec::with_capacity(tokens.len() * n * d);
@@ -742,7 +764,8 @@ impl RefModel {
         }
         seen(&mut x);
         let mut out = Vec::with_capacity(tokens.len());
-        for (t, xt) in x.chunks(n * d).enumerate() {
+        let from = if last { tokens.len().saturating_sub(1) } else { 0 };
+        for (t, xt) in x.chunks(n * d).enumerate().skip(from) {
             let y = self.final_h_with(xt, Some(&depth[t]), &lag[t])?;
             out.push(self.logits_of(&y)?);
         }
