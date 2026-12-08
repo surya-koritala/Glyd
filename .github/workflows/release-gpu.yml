@@ -103,7 +103,8 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
       - name: CI passed on the commit
-        # A push's or a by-hand run of ci.yml tests the commit itself; a pull request's run tests its merge with main, so it does not count.
+        # A push's, the nightly's or a by-hand run of ci.yml tests the commit itself with the slow tier; a pull request's run tests its merge with main, and it and a
+        # merge queue's run only the fast gate, so they do not count.
         if: steps.plan.outputs.publish == 'true'
         env:
           SHA: ${{ steps.plan.outputs.sha }}
@@ -117,7 +118,7 @@ jobs:
             echo "::warning::untested_ok: $TAG ($SHA) is released without CI's success on its commit"; exit 0
           fi
           runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA"
-          passed=$(gh api "$runs&status=success&per_page=100" --jq '[.workflow_runs[] | select(.event != "pull_request")] | length') \
+          passed=$(gh api "$runs&status=success&per_page=100" --jq '[.workflow_runs[] | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")] | length') \
             || fail "cannot read CI's (ci.yml) runs on $SHA"
           if ! [[ "$passed" =~ ^[1-9][0-9]*$ ]]; then
             last=$(gh api "$runs&per_page=1" --jq '.workflow_runs[0] // empty | "\(.event) \(.status) \(.conclusion // "-") \(.html_url)"') || last="unreadable"
