@@ -209,6 +209,7 @@ fn tower_case(what: &str, dir: &Path, v: &VisionDesc, roles: &VisionRoles, image
         frames: v.frames,
         place: crate::tools::IMAGE_PLACE,
         tiles: None,
+        slices: None,
     };
     println!(
         "{what}: {} blocks of {} heads of {} ({}), {} neurons, a table of {} a side, rows of {}",
@@ -748,6 +749,7 @@ fn sched(a: &Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     // each alone, on the engine's own sequence (`conv::Gen::reply`)
     let mut alone = Vec::new();

@@ -2,6 +2,7 @@
 
 pub mod gemma4;
 pub mod glm;
+pub mod lora;
 pub mod mamba2;
 pub mod qwen35;
 pub mod qwen4x;
@@ -9,6 +10,7 @@ pub mod short_conv;
 
 pub(crate) use gemma4::KernG4;
 pub use glm::{mla_positions, mla_smem, Hc, KernGlm, GM_CHUNK_SMEM, GM_D, GM_HC, GM_L, GM_NP};
+pub use lora::KernLora;
 pub use mamba2::{KernMamba2, SsdWs, MAMBA2_CHUNK, MAMBA2_HEAD, MAMBA2_STATE};
 pub use qwen35::Kern35;
 pub use short_conv::{KernShortConv, SHORT_CONV_TAPS};

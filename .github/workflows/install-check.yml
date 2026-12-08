@@ -98,7 +98,7 @@ jobs:
           "$g" --max a.txt -o a.glyd
           "$g" -d a.glyd -o b.txt
           cmp a.txt b.txt
-          # (the engine is not in the wheel: on Linux it says how to get it, on a Mac that it needs Linux or Windows with an NVIDIA GPU)
+          # (the engine is not in the wheel: it says how to get it, install.sh on Linux and on a Mac; a release before the CPU backend said a Mac needs Linux or Windows with an NVIDIA GPU)
           rc=0; out=$("$g" run Qwen/Qwen3.8-27B 2>&1) || rc=$?
           echo "$out" | head -4
           [ "$rc" = 127 ] || { echo "glyd run exited $rc, not 127"; exit 1; }
@@ -135,7 +135,8 @@ jobs:
             sleep 30
           done
           [ "$ok" = 1 ] || { echo "scripts/install.sh never finished"; exit 1; }
-          grep -q 'needs Linux with an NVIDIA GPU' install.log || { echo "install.sh did not say what glyd run needs"; exit 1; }
+          # (a release before the CPU backend said glyd run needs Linux with an NVIDIA GPU; from it, that the CPU backend runs models)
+          grep -qE 'needs Linux with an NVIDIA GPU|the CPU backend' install.log || { echo "install.sh did not say what glyd run needs"; exit 1; }
       - name: glyd is the release, a file goes through it and back, and glyd run says what it needs
         run: |
           set -e
@@ -147,9 +148,10 @@ jobs:
           glyd --max a.txt -o a.glyd
           glyd -d a.glyd -o b.txt
           cmp a.txt b.txt
+          # (a 27B model: with no engine here glyd run says how to get it; a Mac's glyd from 0.38 has the engine, whose CPU backend refuses a model larger than the runner's memory)
           out=$(glyd run Qwen/Qwen3.8-27B 2>&1) && { echo "glyd run succeeded with no GPU"; exit 1; } || true
           echo "$out" | head -4
-          echo "$out" | grep -qE 'needs Linux( or Windows)? with an NVIDIA GPU|not installed here' || { echo "glyd run did not say what it needs"; exit 1; }
+          echo "$out" | grep -qE "needs Linux( or Windows)? with an NVIDIA GPU|not installed here|does not fit this (machine|computer's memory)" || { echo "glyd run did not say what it needs"; exit 1; }
           echo "installer: glyd $V, round trip ok, glyd run says what it needs"
 
   # The Rust-only install on the GPU runner (vars.GPU_RUNNER: the owner's PC, CI only), as a user with an NVIDIA GPU and no Python tools runs it: the release's own scripts/install.sh with its
@@ -253,7 +255,8 @@ jobs:
           rc=0; out=$(glyd doctor 2>&1) || rc=$?
           echo "$out" | head -4
           [ "$rc" = 127 ] || { echo "glyd doctor exited $rc, not 127"; exit 1; }
-          if [ "$(uname)" = Linux ]; then says='not installed here.*https://getglyd.com/install.sh'; else says='needs Linux or Windows with an NVIDIA GPU'; fi
+          # (a release before the CPU backend said a Mac needs Linux or Windows with an NVIDIA GPU; from it, install.sh on both)
+          says='not installed here.*https://getglyd.com/install.sh|needs Linux or Windows with an NVIDIA GPU'
           echo "$out" | grep -qE "$says" || { echo "glyd doctor did not say how to get the engine"; exit 1; }
           echo "brew: glyd $got, round trip ok, glyd doctor says where the engine is"
 

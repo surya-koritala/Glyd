@@ -693,7 +693,7 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     // (the stored turns, then this input: the chat request of the whole conversation)
     let whole = if before.is_empty() { v.clone() } else { with(&v, "input", Value::Array(before.iter().chain(&input).cloned().collect())) };
     let o = match chat_of(&whole) {
-        Ok(o) => o,
+        Ok(o) => super::with_model(o, &v),
         Err(m) => return fail(s, cors, 400, &m),
     };
     // what is kept of a finished response: the response object, its input, and the turns a request that goes on from it begins with

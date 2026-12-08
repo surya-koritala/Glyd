@@ -858,6 +858,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let t0 = std::time::Instant::now();
     let tables = super::kv12::calibrate(&mut e, &seqs.iter().map(|s| s[..positions.min(s.len())].to_vec()).collect::<Vec<_>>(), &dir)?;
