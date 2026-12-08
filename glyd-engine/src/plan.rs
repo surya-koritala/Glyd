@@ -5328,8 +5328,10 @@ pub mod sizing {
             }
             Sizing::OneGpu => {
                 let Some(layout) = levels::layout_of(level) else { return Ok(None) };
-                // (penguin of a family with lossy levels on the dynamic route: its layers cut over the GPUs as their room holds them; its row's name is the route's)
-                if layout == Layout::Tiered && row.split_levels.contains(&"penguin") {
+                // (penguin of a family with lossy levels on the dynamic route: its layers cut over the GPUs as their room holds them; its row's name is the route's;
+                // its hummingbird level there too where the row says so (`Support::hummingbird_dynamic`: a hummingbird directory, sized as penguin is with its
+                // experts the directory's))
+                if (layout == Layout::Tiered && row.split_levels.contains(&"penguin")) || (layout == Layout::Hummingbird && row.hummingbird_dynamic()) {
                     return size_local_dynamic(a, model, c, row.name, devs, reach);
                 }
                 // (its layers in stages over the machine's GPUs where its row cuts them at this level and one GPU does not hold it: `lossy_plan_over`)
@@ -5375,6 +5377,7 @@ pub mod sizing {
             Sizing::OneGpu => match levels::layout_of(level) {
                 None => Ok(None),
                 Some(Layout::Tiered) if row.split_levels.contains(&"penguin") => dynamic(),
+                Some(Layout::Hummingbird) if row.hummingbird_dynamic() => dynamic(),
                 Some(layout) => level_of(a, model, &name, layout_for(model, layout), c, None, None, None).map(|_| Some(level)),
             },
             // (a codes pack's level, where `size` finds the pack and the headers, else the refusal of a model here with none)
@@ -6807,16 +6810,19 @@ pub mod sizing {
     }
 
     /// A hummingbird directory's experts (src/hbg_store.rs), for any family (`m`: its config, parsed once): places at the mean of the experts' bytes, those the
-    /// computer's memory does not hold read from the expert files as the router asks for them (the disk).
+    /// computer's memory does not hold read from the expert files as the router asks for them (the disk). The tables its description reads on the host
+    /// (`dynamic::tables::host_names`: Qwen4's n-gram table, an embedding read there) take none of the GPU's memory.
     pub(crate) fn hb_dir_experts(dir: &Path, m: &ModelConfig, nl: usize, twelve: bool) -> Done<CacheOf> {
         let hb = crate::hb_pack::HbDir::open(dir).map_err(cannot)?.ok_or_else(|| cannot(format!("{}: not a hummingbird directory", dir.display())))?;
         let bf16 = if twelve { crate::dynamic::split::TWELVE_PCT } else { crate::dynamic::split::TIERED_PCT };
-        let (dense, base) = crate::dynamic::split::layer_bytes_with(dir, nl, crate::dynamic::split::CODED_PCT, bf16, &|_| true, false).map_err(cannot)?;
+        let host: std::collections::HashSet<String> = crate::dynamic::tables::host_names(m).into_iter().collect();
+        let on_gpu = |n: &str| !host.contains(crate::formats::stands_for(n).as_ref());
+        let (dense, base) = crate::dynamic::split::layer_bytes_with(dir, nl, crate::dynamic::split::CODED_PCT, bf16, &on_gpu, false).map_err(cannot)?;
         let sh = crate::plan::Shape::from_model(m).map_err(cannot)?;
         let mut moe = vec![false; nl];
         let (mut all, mut experts, mut count) = (0u64, 0usize, 0usize);
         for r in &hb.layers {
-            if let Some(m) = moe.get_mut(r.block / 2) {
+            if let Some(m) = moe.get_mut(r.layer) {
                 *m = true;
             }
             all += crate::hbg_store::layer_store_bytes(r).map_err(cannot)?;

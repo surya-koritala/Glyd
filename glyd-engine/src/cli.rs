@@ -228,9 +228,11 @@ fn dynamic_family(model: &str) -> Option<&'static str> {
 }
 
 /// Whether a family of the dynamic route takes `layout` on the one-GPU path of the lossy levels instead (`load_lossy`'s own): every level but penguin of a
-/// family whose row has lossy levels (Nemotron-H, the Qwen3.5 layout); the others run penguin and hummingbird on the dynamic route alone.
+/// family whose row has lossy levels (Nemotron-H, the Qwen3.5 layout), and but hummingbird where the row runs it on the dynamic route (Qwen4's directory
+/// of every family's format: `Support::hummingbird_dynamic`); the others run penguin and hummingbird on the dynamic route alone.
 fn lossy_route(family: &str, layout: Layout) -> bool {
-    layout != Layout::Tiered && crate::support::row_named(family).is_some_and(|r| r.allows("kestrel"))
+    layout != Layout::Tiered
+        && crate::support::row_named(family).is_some_and(|r| r.allows("kestrel") && !(layout == Layout::Hummingbird && r.hummingbird_dynamic()))
 }
 
 // ---- the GPU --------------------------------------------------------------------------------------------------------------------------------------------
@@ -4126,7 +4128,8 @@ mod tests {
         }
     }
 
-    /// The dynamic route takes the Qwen3.5 layout at penguin; its lossy levels stay on the one-GPU lossy path; Kimi-K3's hummingbird stays on the dynamic route.
+    /// The dynamic route takes the Qwen3.5 layout at penguin; its lossy levels stay on the one-GPU lossy path; Kimi-K3's and Qwen4's hummingbird stay on the
+    /// dynamic route, Nemotron-H's on the one-GPU path.
     #[test]
     fn the_route_of_each_level() {
         let q35: Value = json::parse(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen35_configs.json")).unwrap()).unwrap();
@@ -4138,6 +4141,10 @@ mod tests {
             ("Qwen3.5", Layout::Int4, true),
             ("Kimi-K3", Layout::Hummingbird, false),
             ("GLM-5.3-Flash", Layout::Tiered, false),
+            // (Qwen4: its block levels on the one-GPU path, its hummingbird directory on the dynamic route)
+            ("Qwen4", Layout::Int4, true),
+            ("Qwen4", Layout::Hummingbird, false),
+            ("Nemotron-H", Layout::Hummingbird, true),
         ] {
             assert_eq!(lossy_route(family, layout), lossy, "{family} {layout:?}");
         }

@@ -1144,7 +1144,7 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
     }
     // (the experts' width: a hummingbird directory's record's, which holds no matrix of theirs; else their first matrix's rows)
     let inter = match at.and_then(|(x, h)| h.hb.map(|d| (d, x.layer))) {
-        Some((d, l)) => d.layer(2 * l + 1).ok_or_else(|| Error(format!("{}: no experts for decoder layer {l}", d.dir.display())))?.inter,
+        Some((d, l)) => d.of_layer(l).ok_or_else(|| Error(format!("{}: no experts for decoder layer {l}", d.dir.display())))?.inter,
         None => {
             let (rows, _) = up.dims(ck, v7, e)?;
             if gated {
@@ -2215,7 +2215,7 @@ pub(crate) fn latent_block(
     let (latent, experts, top_k) = (lat.dim, m.experts, m.router.top_k);
     // (the experts' width: a hummingbird directory's record's, which holds no matrix of theirs; else their gate's rows as released, its codes two a byte
     // [inter, latent / 2])
-    let inter = match held.hb.map(|d| (d, d.layer(2 * l + 1))) {
+    let inter = match held.hb.map(|d| (d, d.of_layer(l))) {
         Some((_, Some(r))) => r.inter,
         Some((d, None)) => return err(format!("{}: no experts for decoder layer {l}", d.dir.display())),
         None => {

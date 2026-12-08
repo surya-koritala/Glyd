@@ -5855,7 +5855,7 @@ fn hummingbird_dir(dir: &Path, out: &Path) -> Result<()> {
         return Ok(());
     }
     let (model, usage) = (dir.to_string_lossy(), out.with_extension("usage.json"));
-    crate::hb_usage::run_with(&model, &usage, 512, &[0], &[], 256, true)?;
+    crate::hb_usage::run_with(&model, &usage, 512, &[0], &[], 256, true, None)?;
     crate::hb_pack::run(&model, out, std::thread::available_parallelism().map_or(8, |n| n.get()), &usage)
 }
 

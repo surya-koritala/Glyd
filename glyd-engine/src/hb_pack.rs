@@ -7,7 +7,7 @@
 //!
 //! The directory: `glyd.json` (format `glyd-hbg/1`, level hummingbird: not a glyd-v7 directory, whose readers take every matrix as packed at a
 //! level; here the rest is the release's, read as the release is; an `experts` record: the format, the recipe, the usage file's
-//! tokens and hash, each layer's block, file, width, rotation block, sizes, experts' bits, bytes and sha256); `experts-BBBB.safetensors`
+//! tokens and hash, each layer's block, decoder layer, file, width, rotation block, sizes, experts' bits, bytes and sha256); `experts-BBBB.safetensors`
 //! for the MoE layer at the description's block BBBB, holding `glyd_rot_signs` (I8 [W]) and for each expert e and matrix m (`gate_up`,
 //! `down_t`) `eEEEE.m.codes` (U8 [rows, W bits / 8]), `eEEEE.m.scales` (BF16 [rows, W / 32]) and `eEEEE.m.codebook` (BF16 [rows, 2^bits]);
 //! `model-NNNNN-of-MMMMM.safetensors` and `model.safetensors.index.json`, the release's other tensors; and the release's other files
@@ -42,10 +42,12 @@ pub enum Experts {
     Stacked(String),
 }
 
-/// A MoE layer of a description: its block, whether its experts are gated, how many, and where their two matrices are.
+/// A MoE layer of a description: its block, its decoder layer (the feed-forward blocks before it: a layer's blocks are its mixer's and its feed-forward's,
+/// and an n-gram embedding's where it has one, Qwen4's), whether its experts are gated, how many, and where their two matrices are.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MoeLayer {
     pub block: usize,
+    pub layer: usize,
     pub gated: bool,
     pub experts: usize,
     pub gate_up: Experts,
@@ -63,7 +65,10 @@ fn experts_of(src: &Src, n: usize, what: &str) -> Result<Experts> {
 /// The MoE layers of a description, in order.
 pub fn moe_layers(d: &Described) -> Result<Vec<MoeLayer>> {
     let mut out = Vec::new();
+    let mut ffns = 0;
     for (b, block) in d.desc.blocks.iter().enumerate() {
+        let layer = ffns;
+        ffns += matches!(block.body, Body::Ffn(_)) as usize;
         let Body::Ffn(Ffn::Moe(m)) = &block.body else { continue };
         let role = |name: &str| d.blocks[b].iter().find(|(r, _)| r == name).map(|(_, s)| s);
         let first = if m.expert.gated { "experts_gate_up" } else { "experts_up" };
@@ -71,6 +76,7 @@ pub fn moe_layers(d: &Described) -> Result<Vec<MoeLayer>> {
         let dn = role("experts_down").ok_or_else(|| Error(format!("block {b}: no experts_down in the weight map")))?;
         out.push(MoeLayer {
             block: b,
+            layer,
             gated: m.expert.gated,
             experts: m.experts,
             gate_up: experts_of(gu, m.experts, &format!("block {b}'s {first}"))?,
@@ -360,17 +366,25 @@ fn copy_rest(ck: &Checkpoint, dir: &Path, skip: &BTreeSet<String>) -> Result<(us
     Ok((names.len(), bytes))
 }
 
-/// The release's other files (config, tokenizer, templates: every file of its directory that is no safetensors and no index) copied.
+/// The release's other files (config, tokenizer, templates: every file of its directory that holds no weights and is no index, and those of its folders, such
+/// as the chat template a release whose chat format is code keeps in one: `chat::COMPAT_TEMPLATE`, Qwen4's) copied, each to its place. Hidden entries
+/// (a download's own records) are left.
 fn copy_files(src: &Path, dir: &Path) -> Result<usize> {
     let mut n = 0;
     for e in io(std::fs::read_dir(src))? {
         let p = io(e)?.path();
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-        if !p.is_file() || name.ends_with(".safetensors") || name == "model.safetensors.index.json" || name == "glyd.json" {
+        let weights = [".safetensors", ".pth", ".pt", ".gguf"].iter().any(|x| name.ends_with(x)) || name.starts_with("pytorch_model");
+        if name.starts_with('.') || weights || name == "model.safetensors.index.json" || name == "glyd.json" {
             continue;
         }
-        io(std::fs::copy(&p, dir.join(&name)))?;
-        n += 1;
+        if p.is_dir() {
+            io(std::fs::create_dir_all(dir.join(&name)))?;
+            n += copy_files(&p, &dir.join(&name))?;
+        } else if p.is_file() {
+            io(std::fs::copy(&p, dir.join(&name)))?;
+            n += 1;
+        }
     }
     Ok(n)
 }
@@ -419,6 +433,7 @@ pub fn run(model: &str, out: &Path, threads: usize, usage: &Path) -> Result<()> 
         threes += bits.iter().filter(|&&b| b == 3).count();
         recs.push(Value::Object(vec![
             ("block".into(), Value::from(l.block as u64)),
+            ("layer".into(), Value::from(l.layer as u64)),
             ("file".into(), Value::from(file.as_str())),
             ("width".into(), Value::from(rows.width as u64)),
             ("rot".into(), Value::from(rows.rot as u64)),
@@ -480,10 +495,12 @@ pub struct HbDir {
     pub layers: Vec<LayerRec>,
 }
 
-/// A MoE layer's record in glyd.json.
+/// A MoE layer's record in glyd.json: its block and its decoder layer (a directory packed before the record held it: the block over 2, a layer's blocks
+/// then being its mixer's and its feed-forward's), its file, sizes and experts' bits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerRec {
     pub block: usize,
+    pub layer: usize,
     pub file: String,
     pub width: usize,
     pub rot: usize,
@@ -521,12 +538,20 @@ impl HbDir {
                 .and_then(Value::as_str)
                 .filter(|f| !f.is_empty() && !f.contains('/') && *f != "..")
                 .ok_or_else(|| what(format!("layer {i}: no file")))?;
-            let (width, rot) = (n("width")?, n("rot")?);
+            let (width, rot, block) = (n("width")?, n("rot")?, n("block")?);
             if block_of(width) != Some(rot) {
                 return Err(what(format!("layer {i}: a rotation of {rot} for a width of {width}")));
             }
+            let layer = match r.get("layer") {
+                None => block / 2,
+                Some(_) => n("layer")?,
+            };
+            if layers.iter().any(|x: &LayerRec| x.layer == layer || x.block == block) {
+                return Err(what(format!("layer {i}: decoder layer {layer} (block {block}) twice")));
+            }
             layers.push(LayerRec {
-                block: n("block")?,
+                block,
+                layer,
                 file: file.to_string(),
                 width,
                 rot,
@@ -541,6 +566,11 @@ impl HbDir {
     /// The record of the MoE layer at block `block`.
     pub fn layer(&self, block: usize) -> Option<&LayerRec> {
         self.layers.iter().find(|l| l.block == block)
+    }
+
+    /// The record of decoder layer `l`'s experts (its feed-forward block's), None where the directory has none of that layer.
+    pub fn of_layer(&self, l: usize) -> Option<&LayerRec> {
+        self.layers.iter().find(|r| r.layer == l)
     }
 
     /// The signs of the MoE layer at block `block`'s rotation (its file's `glyd_rot_signs`), held to the record.
@@ -580,13 +610,11 @@ impl HbDir {
         Ok(LayerRows { block, width: r.width, rot: r.rot, inter: r.inter, gated: r.gated, signs, experts })
     }
 
-    /// The routed experts of decoder layer `l` (the description's block 2 l + 1) on the GPU, for `moe::MoeLayer::new_hb`; None where the
+    /// The routed experts of decoder layer `l` (its record's block: `of_layer`) on the GPU, for `moe::MoeLayer::new_hb`; None where the
     /// directory has no experts of that layer. A family's loader asks this of a hummingbird directory in place of the release's experts.
     pub fn upload_layer(&self, l: usize) -> Result<Option<crate::moe_hbg::HbgExperts>> {
-        if self.layer(2 * l + 1).is_none() {
-            return Ok(None);
-        }
-        crate::moe_hbg::HbgExperts::upload(&self.read_layer(2 * l + 1)?).map(Some)
+        let Some(r) = self.of_layer(l) else { return Ok(None) };
+        crate::moe_hbg::HbgExperts::upload(&self.read_layer(r.block)?).map(Some)
     }
 
     /// The directory's experts for decoder layer `l` where `hb` is a hummingbird directory, refused where it is one and the layer is
@@ -598,7 +626,7 @@ impl HbDir {
         }
         match d.upload_layer(l)? {
             Some(x) => Ok(Some(x)),
-            None => err(format!("{}: no experts for decoder layer {l} (block {})", d.dir.display(), 2 * l + 1)),
+            None => err(format!("{}: no experts for decoder layer {l}", d.dir.display())),
         }
     }
 
@@ -619,10 +647,9 @@ impl HbDir {
         self.layers.iter().map(HbDir::bytes_of).sum()
     }
 
-    /// Each MoE layer's experts' bytes by its decoder layer (the description's block over 2: a decoder layer is the mixer's block, then the
-    /// feed-forward's).
+    /// Each MoE layer's experts' bytes by its decoder layer (its record's).
     pub fn layer_bytes(&self) -> Vec<(usize, u64)> {
-        self.layers.iter().map(|r| (r.block / 2, HbDir::bytes_of(r))).collect()
+        self.layers.iter().map(|r| (r.layer, HbDir::bytes_of(r))).collect()
     }
 }
 
@@ -699,9 +726,10 @@ pub(crate) mod tests {
         let (with, _) = crate::dynamic::split::layer_bytes_where(&out, nl, 100, 100, &|_| true).unwrap();
         let (without, _) = crate::dynamic::split::layer_bytes_where(&src, nl, 100, 100, &|n| !n.contains(".experts.")).unwrap();
         for r in &hb.layers {
-            assert_eq!(with[r.block / 2], without[r.block / 2] + HbDir::bytes_of(r), "decoder layer {}", r.block / 2);
+            assert_eq!(r.layer, r.block / 2, "a layer of two blocks");
+            assert_eq!(with[r.layer], without[r.layer] + HbDir::bytes_of(r), "decoder layer {}", r.layer);
         }
-        let first = hb.layers[0].block / 2;
+        let first = hb.layers[0].layer;
         assert!(HbDir::experts_for(None, first, false).unwrap().is_none());
         assert!(HbDir::experts_for(Some(&hb), first, true).err().expect("refused").msg.contains("every layer across GPUs"));
         assert!(HbDir::experts_for(Some(&hb), 0, false).err().expect("refused").msg.contains("no experts for decoder layer 0"));
@@ -731,6 +759,70 @@ pub(crate) mod tests {
             crate::stacked::same_files(&dir.join("hb-each"), &dir.join("hb-stacked"), (each.to_str().unwrap(), stacked.to_str().unwrap())).unwrap(),
             None
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Qwen4's small model (`logits::qwen4_random`: an n-gram embedding before its third layer, so its blocks are not two a layer) counted on the
+    /// reference backend and packed at the hummingbird level: each layer's experts are recorded by their decoder layer and found by it (the loaders',
+    /// `of_layer`), the usage file maps each decoder layer's counts to its block, the dynamic route sizes each decoder layer with its own experts' bytes,
+    /// the planner's GPU bytes leave out the tables read on the host (the n-gram table), and the chat template in the release's folder is copied. A
+    /// directory packed before the record held the decoder layer reads it as the block over 2.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_qwen4_release_packs_by_its_decoder_layers() {
+        let dir = std::env::temp_dir().join(format!("glyd-hbpack-qwen4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        crate::logits::qwen4_random(&src).unwrap();
+        std::fs::create_dir_all(src.join("tokenizer-compat")).unwrap();
+        std::fs::write(src.join(crate::chat::COMPAT_TEMPLATE), "{{ messages }}").unwrap();
+        let (d, _) = crate::runtime::describe::describe_dir(&src).unwrap();
+        let layers = moe_layers(&d).unwrap();
+        let nl = d.desc.blocks.iter().filter(|b| matches!(b.body, Body::Ffn(_))).count();
+        assert_eq!(layers.iter().map(|l| l.layer).collect::<Vec<_>>(), (0..nl).collect::<Vec<_>>(), "a MoE layer a decoder layer");
+        assert!(layers.iter().any(|l| l.block != 2 * l.layer + 1), "the n-gram embedding's block shifts the later layers' blocks");
+        // (the corpus pass on the reference backend: counted by decoder layer, written by block)
+        let ck = Checkpoint::open(&src).unwrap();
+        let mut m = crate::runtime::reference::model::RefModel::load(&d, &crate::runtime::reference::model::described_source(&ck, &d)).unwrap();
+        let docs: Vec<Vec<u32>> = (0..2u32).map(|k| (0..10u32).map(|i| (i * 11 + k * 5 + 1) % d.desc.vocab as u32).collect()).collect();
+        let counts = crate::hb_usage::count_on_ref(&mut m, &docs).unwrap();
+        let u = crate::hb_usage::usage_of(&d, &counts, "tiny", 20).unwrap();
+        for l in &layers {
+            assert_eq!(u.layer(l.block).unwrap().counts, counts.layers[&l.layer], "block {}", l.block);
+        }
+        let up = dir.join("usage.json");
+        std::fs::write(&up, u.to_json()).unwrap();
+        let out = dir.join("out");
+        run(src.to_str().unwrap(), &out, 3, &up).unwrap();
+        let hb = HbDir::open(&out).unwrap().unwrap();
+        for l in &layers {
+            let r = hb.of_layer(l.layer).unwrap();
+            assert_eq!((r.block, r.layer), (l.block, l.layer));
+        }
+        assert!(hb.of_layer(nl).is_none());
+        assert_eq!(std::fs::read_to_string(out.join(crate::chat::COMPAT_TEMPLATE)).unwrap(), "{{ messages }}");
+        // (the dynamic route's sizing: each decoder layer with its own experts)
+        let per = crate::dynamic::split::hb_layer_bytes(&out, nl).unwrap();
+        for r in &hb.layers {
+            assert_eq!(per[r.layer], HbDir::bytes_of(r), "decoder layer {}", r.layer);
+        }
+        // (the planner's GPU bytes of a hummingbird directory: the tables read on the host are not among them)
+        let cfg = ModelConfig::load(&out).unwrap();
+        let host = crate::dynamic::tables::host_names(&cfg);
+        assert!(host.iter().any(|n| n.contains("ngram")), "{host:?}");
+        let c = crate::plan::sizing::hb_dir_experts(&out, &cfg, nl, false).unwrap();
+        let (all, all_base) =
+            crate::dynamic::split::layer_bytes_with(&out, nl, crate::dynamic::split::CODED_PCT, crate::dynamic::split::TIERED_PCT, &|_| true, false).unwrap();
+        assert!(c.dense.iter().sum::<u64>() + c.base < all.iter().sum::<u64>() + all_base);
+        assert_eq!(c.moe, vec![true; nl]);
+        // (a record with no decoder layer: the block over 2, as directories packed before it was recorded)
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join("glyd.json")).unwrap()).unwrap();
+        for r in v["experts"]["layers"].as_array_mut().unwrap() {
+            r.as_object_mut().unwrap().remove("layer");
+        }
+        std::fs::write(out.join("glyd.json"), v.to_string()).unwrap();
+        let old = HbDir::open(&out).unwrap().unwrap();
+        assert!(old.layers.iter().all(|r| r.layer == r.block / 2));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

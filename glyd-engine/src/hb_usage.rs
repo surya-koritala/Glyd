@@ -4,9 +4,9 @@
 //! per expert; OUT is the usage file (`hb_codec::Usage`) that `pack MODEL OUT --layout hummingbird --usage FILE` gives each expert its bits by.
 //!
 //! The counts are kept by the model's decoder layer while the pass runs (`record`, from the executor's MoE operations: src/dynamic) and
-//! written by the description's block (`usage_of`: a decoder layer is two blocks, the mixer's then the feed-forward's, so layer l's experts
-//! are block 2 l + 1). A layer whose experts are not all on the GPU routes in a block of its own and is not counted (`missed`): the pass
-//! then says which, and the packer refuses the file for them.
+//! written by the description's block (`usage_of`: a decoder layer's experts are its feed-forward block, the layer the feed-forward blocks
+//! before it, `hb_pack::MoeLayer::layer`). A layer whose experts are not all on the GPU routes in a block of its own and is not counted
+//! (`missed`): the pass then says which, and the packer refuses the file for them.
 
 use crate::ffi::{err, Error, Result};
 use crate::hb_codec::{LayerUse, Usage};
@@ -85,16 +85,13 @@ pub fn usage_of(d: &Described, counts: &Counts, model: &str, tokens: u64) -> Res
     let mut layers = Vec::new();
     let mut missing = Vec::new();
     for m in &moe {
-        if m.block % 2 != 1 {
-            return err(format!("the MoE layer at block {} is not a decoder layer's feed-forward", m.block));
-        }
-        match counts.layers.get(&(m.block / 2)) {
+        match counts.layers.get(&m.layer) {
             Some(c) if c.len() == m.experts => layers.push(LayerUse { block: m.block, counts: c.clone() }),
-            Some(c) => return err(format!("decoder layer {}: {} experts counted, where the description has {}", m.block / 2, c.len(), m.experts)),
-            None => missing.push(m.block / 2),
+            Some(c) => return err(format!("decoder layer {}: {} experts counted, where the description has {}", m.layer, c.len(), m.experts)),
+            None => missing.push(m.layer),
         }
     }
-    if let Some(l) = counts.layers.keys().find(|&&l| !moe.iter().any(|m| m.block / 2 == l)) {
+    if let Some(l) = counts.layers.keys().find(|&&l| !moe.iter().any(|m| m.layer == l)) {
         return err(format!("decoder layer {l} was counted, and it is not a MoE layer of the description"));
     }
     if !missing.is_empty() {
@@ -109,7 +106,7 @@ pub fn usage_of(d: &Described, counts: &Counts, model: &str, tokens: u64) -> Res
 }
 
 /// The corpus pass on the reference backend (tiny models, the host tests): each document's tokens as one sequence, the MoE layers' choices
-/// counted by decoder layer.
+/// counted by decoder layer (the feed-forward blocks before the layer's: `hb_pack::MoeLayer::layer`).
 pub fn count_on_ref(m: &mut crate::runtime::reference::model::RefModel, docs: &[Vec<u32>]) -> Result<Counts> {
     for l in &mut m.layers {
         l.routes = Some(Vec::new());
@@ -121,11 +118,14 @@ pub fn count_on_ref(m: &mut crate::runtime::reference::model::RefModel, docs: &[
         m.forward(d, 0)?;
     }
     let mut c = Counts::default();
-    for (b, l) in m.layers.iter_mut().enumerate() {
+    let mut ffns = 0;
+    for l in m.layers.iter_mut() {
+        let layer = ffns;
+        ffns += matches!(l.block.body, crate::runtime::kinds::Body::Ffn(_)) as usize;
         let Some(r) = l.routes.take() else { continue };
         if let crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(moe)) = &l.block.body {
             let ids: Vec<i64> = r.into_iter().map(|e| e as i64).collect();
-            c.add(b / 2, moe.experts, &ids)?;
+            c.add(layer, moe.experts, &ids)?;
         }
     }
     Ok(c)
@@ -138,11 +138,24 @@ fn io<T>(r: std::io::Result<T>) -> Result<T> {
 /// The pass on the GPU: `model` (a directory, or a Hub name in the cache) on `devices` (layers cut at `cuts` across them), `tokens` of the
 /// corpus at most `ctx` a document; the usage file written to `out`.
 pub fn run(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32], cuts: &[usize], ctx: usize) -> Result<()> {
-    run_with(model, out, tokens, devices, cuts, ctx, false)
+    run_with(model, out, tokens, devices, cuts, ctx, false, None)
 }
 
-/// `run`; `synthetic`: documents of token ids drawn over the vocabulary in place of the corpus (a random test model, which has no tokenizer: its counts are a test's, not a recipe's).
-pub fn run_with(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32], cuts: &[usize], ctx: usize, synthetic: bool) -> Result<()> {
+/// `run`; `synthetic`: documents of token ids drawn over the vocabulary in place of the corpus (a random test model, which has no tokenizer: its counts are a
+/// test's, not a recipe's); `layout`: the level the model runs the pass at where its loader takes one (a block level, kestrel, linnet or wren, for a model whose
+/// lossless weights the GPUs do not hold: Qwen4's on a 24 GB card at wren, every expert still on the GPU, as the pass needs to read their router's choices);
+/// None: penguin's lossless.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with(
+    model: &str,
+    out: &std::path::Path,
+    tokens: u64,
+    devices: &[i32],
+    cuts: &[usize],
+    ctx: usize,
+    synthetic: bool,
+    layout: Option<crate::weights::Layout>,
+) -> Result<()> {
     let t0 = std::time::Instant::now();
     let dir = io(glyd_gpu::save::Source::find(model))?.dir;
     let cfg = crate::runtime::config::ModelConfig::load(&dir)?;
@@ -151,7 +164,7 @@ pub fn run_with(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32]
         return err(format!("{model}: no mixture of experts to count"));
     }
     let family = crate::dynamic::split::family_in(&cfg)
-        .ok_or_else(|| Error(format!("{model}: not a model of the dynamic route (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, Muse Spark)")))?;
+        .ok_or_else(|| Error(format!("{model}: not a model of the dynamic route (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, Muse Spark, Qwen4)")))?;
     let docs = if synthetic {
         let vocab = cfg.num("vocab_size").unwrap_or(1000).max(16) as u64;
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
@@ -179,7 +192,7 @@ pub fn run_with(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32]
         crate::calib::corpus_docs(&tok, chat.as_ref())?
     };
     // (one sequence a document, prompt passes only; no graph, for the choices are read back after each layer)
-    let o = crate::dynamic::Opts { ctx: ctx + 1, chunk: 256, graph: false, device: devices.first().copied().unwrap_or(0), layout: None };
+    let o = crate::dynamic::Opts { ctx: ctx + 1, chunk: 256, graph: false, device: devices.first().copied().unwrap_or(0), layout };
     let mut e = crate::dynamic::split::open(&dir, &o, cuts, devices)?;
     start();
     let mut ran = 0u64;
@@ -240,7 +253,7 @@ mod tests {
             assert_eq!(c.layers.len(), moe.len(), "{fixture}");
             for l in &moe {
                 let Some(crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(k))) = d.desc.blocks.get(l.block).map(|b| &b.body) else { panic!() };
-                assert_eq!(c.layers[&(l.block / 2)].iter().sum::<u64>(), 36 * k.router.top_k as u64, "{fixture} block {}", l.block);
+                assert_eq!(c.layers[&l.layer].iter().sum::<u64>(), 36 * k.router.top_k as u64, "{fixture} block {}", l.block);
             }
             let u = usage_of(&d, &c, "tiny", 36).unwrap();
             assert_eq!(u.layers.len(), moe.len());
@@ -250,8 +263,8 @@ mod tests {
             assert!(crate::hb_pack::HbDir::open(&dir.join("out")).unwrap().is_some());
             // refused: a layer not counted, a layer counted that has no experts
             let mut less = c.clone();
-            less.layers.remove(&(moe[0].block / 2));
-            less.missed.insert(moe[0].block / 2);
+            less.layers.remove(&moe[0].layer);
+            less.missed.insert(moe[0].layer);
             let e = usage_of(&d, &less, "tiny", 36).unwrap_err().msg;
             assert!(e.contains("were not counted") && e.contains("on the GPUs"), "{e}");
             let mut more = c.clone();
