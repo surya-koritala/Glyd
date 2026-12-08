@@ -65,7 +65,8 @@ start() { # ami type userdata-file role disk-GB shutdown(stop|terminate) -> inst
         echo "$id"; return 0
       fi
       say "$market in $subnet: $(grep -o 'An error occurred.*' "$work/run.err" | cut -c1-160)"
-      if grep -q MaxSpotInstanceCountExceeded "$work/run.err"; then break; fi
+      # (the account's spot or on-demand vCPU quota is full: no other subnet has room either)
+      if grep -qE 'MaxSpotInstanceCountExceeded|VcpuLimitExceeded' "$work/run.err"; then break; fi
     done
   done
   return 1
@@ -148,6 +149,13 @@ build() { # arch
   done
   sed 's/^/  /' "$work/progress" >&2
   if [ "$st" != running ] || ! grep -qE '^glyd-image: [0-9:]{8} done' "$work/progress"; then
+    # (a spot machine taken back mid-build: once more, from the start, on-demand first)
+    if [ "$(aws ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].StateReason.Code' --output text)" = Server.SpotInstanceTermination ] \
+        && [ "${RETRIED:-0}" = 0 ]; then
+      say "the spot machine $id was taken back: building again on-demand"
+      rm -f "$work/progress"; BUILDER=""
+      RETRIED=1 MARKETS="on-demand spot" build "$arch"; return
+    fi
     die "the build on $id did not finish ($st)"
   fi
   # (EC2 shuts the machine down for the snapshot and boots it again, and it ends itself at that boot)
