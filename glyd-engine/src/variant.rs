@@ -5,8 +5,9 @@
 //! server with the variant's defaults written into the request, so two variants of one base load the base once (one that sets a context, users or a template
 //! needs a server of its own).
 //!
-//! Ollama's Modelfile is read so that the files people have work (`FROM`, `PARAMETER`, `SYSTEM`, `MESSAGE`, `TEMPLATE` in Jinja, `LICENSE`); what Glyd does not
-//! take is refused by its name (a Go template, `ADAPTER`, a parameter it has no field for). The stored form is Glyd's own JSON.
+//! Ollama's Modelfile is read so that the files people have work (`FROM`, `PARAMETER`, `SYSTEM`, `MESSAGE`, `TEMPLATE` in Jinja, `LICENSE`, `ADAPTER`: a
+//! PEFT LoRA adapter's directory or Hub id, served over the base under the variant's name, src/lora.rs); what Glyd does not take is refused by its name (a
+//! Go template, a GGUF adapter, a parameter it has no field for). The stored form is Glyd's own JSON.
 
 use crate::models::Manifest;
 use serde_json::{json, Map, Value};
@@ -50,6 +51,8 @@ pub struct Variant {
     pub context: Option<usize>,
     pub users: Option<usize>,
     pub license: Option<String>,
+    /// A LoRA adapter served over the base for this variant (`ADAPTER`): a PEFT adapter's directory (absolute) or its Hub id (src/lora.rs).
+    pub adapter: Option<String>,
 }
 
 /// Where the variants are kept: `variants/` in Glyd's cache (`store::cache_root`).
@@ -129,10 +132,15 @@ impl Variant {
         Ok(())
     }
 
-    /// Whether a server that runs this variant differs from its base's: it sets a context, users or a chat template (the system prompt, the messages and the
-    /// sampling defaults are a request's, and go into each one).
+    /// Whether a server that runs this variant differs from its base's: it sets a context, users, a chat template or an adapter (the system prompt, the
+    /// messages and the sampling defaults are a request's, and go into each one).
     pub fn own_server(&self) -> bool {
-        self.context.is_some() || self.users.is_some() || self.template.is_some()
+        self.context.is_some() || self.users.is_some() || self.template.is_some() || self.adapter.is_some()
+    }
+
+    /// `--lora`'s value that serves the variant's adapter under its name (`serve_args`, the service's server of its own), where it has one.
+    pub fn lora_flag(&self) -> Option<String> {
+        self.adapter.as_ref().map(|a| format!("{}={a}", self.name))
     }
 
     /// The variant as Glyd keeps it.
@@ -142,6 +150,7 @@ impl Variant {
             "format": FORMAT, "name": self.name, "from": self.from, "system": self.system,
             "messages": self.messages.iter().map(|(r, c)| json!({"role": r, "content": c})).collect::<Vec<_>>(),
             "parameters": params, "template": self.template, "context": self.context, "users": self.users, "license": self.license,
+            "adapter": self.adapter,
         })
     }
 
@@ -157,6 +166,7 @@ impl Variant {
             system: text("system"),
             template: text("template"),
             license: text("license"),
+            adapter: text("adapter"),
             context: v["context"].as_u64().map(|n| n as usize),
             users: v["users"].as_u64().map(|n| n as usize),
             ..Variant::default()
@@ -198,6 +208,9 @@ impl Variant {
         }
         if let Some(t) = &self.license {
             s.push_str(&format!("LICENSE {}\n", quote(t)));
+        }
+        if let Some(a) = &self.adapter {
+            s.push_str(&format!("ADAPTER {a}\n"));
         }
         s
     }
@@ -286,6 +299,20 @@ impl Variant {
         }
         Value::Object(v).to_string().into_bytes()
     }
+}
+
+/// An `ADAPTER` line's value as a variant keeps it: a PEFT LoRA adapter's directory (as written: `glyd create` makes a relative one the Modelfile's) or its
+/// Hub id. Err: a GGUF adapter (llama.cpp's form, not read), or nothing.
+fn adapter_of(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Err("ADAPTER: the adapter's directory or Hub id".into());
+    }
+    if value.to_ascii_lowercase().ends_with(".gguf") {
+        return Err(format!(
+            "ADAPTER {value}: a GGUF adapter, which Glyd does not read: give the PEFT adapter's directory (adapter_config.json and adapter_model.safetensors) or its Hub id"
+        ));
+    }
+    Ok(value.to_string())
 }
 
 /// Whether a template is Go's (Ollama's own: `{{ .Prompt }}`, `{{ if .System }}`, `{{ range .Messages }}`), which Glyd does not run, and not Jinja.
@@ -382,8 +409,8 @@ pub fn parse_modelfile(text: &str) -> Result<Variant, String> {
             }
             "TEMPLATE" => v.template = Some(value),
             "LICENSE" => v.license = Some(value),
-            "ADAPTER" => return Err(at("ADAPTER: Glyd does not load adapters yet (issue 179)".into())),
-            other => return Err(at(format!("{other}: not an instruction Glyd's variants take (FROM, PARAMETER, SYSTEM, MESSAGE, TEMPLATE, LICENSE)"))),
+            "ADAPTER" => v.adapter = Some(adapter_of(value.trim()).map_err(at)?),
+            other => return Err(at(format!("{other}: not an instruction Glyd's variants take (FROM, PARAMETER, SYSTEM, MESSAGE, TEMPLATE, LICENSE, ADAPTER)"))),
         }
         line += used.matches('\n').count();
         rest = after;
@@ -476,6 +503,14 @@ pub fn save_in(dir: &Path, v: &Variant, manifest: &Manifest) -> Result<(), Strin
             let _ = std::fs::remove_file(&tpl);
         }
     }
+    // (an adapter by a directory that holds one, by its whole path, or by a Hub id: read when the variant is served)
+    if let Some(a) = &v.adapter {
+        let p = Path::new(a);
+        let hub_id = a.split('/').count() == 2 && !a.starts_with(['.', '/', '~']);
+        if !(p.is_absolute() && p.join(crate::lora::CONFIG).is_file()) && !hub_id {
+            return Err(format!("ADAPTER {a}: no {} there; an adapter is a PEFT adapter's directory or its Hub id (ORG/NAME)", crate::lora::CONFIG));
+        }
+    }
     let mut kept = v.clone();
     kept.name = name.clone();
     let path = file_of(dir, &name);
@@ -556,6 +591,10 @@ pub fn serve_args(a: &crate::args::Args, dir: &Path, manifest: &Manifest) -> Opt
             give(&flag, x.to_string());
         }
     }
+    // (its adapter, under its own name: a request to the variant runs with it, src/lora.rs)
+    if let Some(l) = v.lora_flag() {
+        b.flags.push(("lora".to_string(), Some(l)));
+    }
     Some((b, v))
 }
 
@@ -574,6 +613,16 @@ pub fn create_cmd(a: &crate::args::Args) -> i32 {
         return 1;
     };
     let made = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}")).and_then(|t| parse_modelfile(&t).map_err(|e| format!("{file}: {e}")));
+    // (an adapter's directory written relative to the Modelfile, as Ollama reads it, kept by its whole path)
+    let made = made.map(|mut v| {
+        if let Some(a) = v.adapter.clone().filter(|a| !Path::new(a).is_absolute()) {
+            let p = Path::new(&file).parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf).join(a);
+            if p.exists() {
+                v.adapter = Some(std::fs::canonicalize(&p).unwrap_or(p).to_string_lossy().into_owned());
+            }
+        }
+        v
+    });
     let saved = made.and_then(|mut v| {
         v.name = name.clone();
         save_in(&dir(), &v, &m).map(|_| v)
@@ -661,7 +710,7 @@ mod tests {
         assert_eq!(Variant::from_json(&named.to_json()).unwrap(), named);
         for (text, says) in [
             ("FROM qwen3\nTEMPLATE \"\"\"{{ if .System }}{{ .System }}{{ end }}{{ .Prompt }}\"\"\"\n", "line 2: TEMPLATE is a Go template"),
-            ("FROM qwen3\nADAPTER ./lora\n", "line 2: ADAPTER"),
+            ("FROM qwen3\nADAPTER ./lora.gguf\n", "line 2: ADAPTER ./lora.gguf: a GGUF adapter"),
             ("FROM qwen3\n\nPARAMETER num_gpu 1\n", "line 3: PARAMETER num_gpu: a parameter Glyd's variants do not take"),
             ("FROM qwen3\nPARAMETER temperature hot\n", "PARAMETER temperature: \"hot\" is not a number"),
             ("FROM ./model.gguf\n", "line 1: FROM ./model.gguf: a variant is over a model"),
@@ -675,6 +724,11 @@ mod tests {
         }
         // a Jinja template is taken
         assert!(parse_modelfile("FROM qwen3\nTEMPLATE \"\"\"{% for m in messages %}{{ m.content }}{% endfor %}\"\"\"\n").unwrap().template.is_some());
+        // an adapter: kept as written, written back, and its server is its own
+        let ad = Variant { name: "sql".into(), ..parse_modelfile("FROM qwen3\nADAPTER org/sql-lora\n").unwrap() };
+        assert_eq!((ad.adapter.as_deref(), ad.own_server(), ad.lora_flag().as_deref()), (Some("org/sql-lora"), true, Some("sql=org/sql-lora")));
+        assert_eq!(Variant { name: "sql".into(), ..parse_modelfile(&ad.modelfile()).unwrap() }, ad);
+        assert_eq!(Variant::from_json(&ad.to_json()).unwrap(), ad);
         // Ollama's /api/create: its fields, a field it does not take named
         let c = from_create(&json!({"model": "x", "from": "qwen3:8b", "system": "S", "parameters": {"temperature": 0.5, "stop": ["a", "b"], "num_ctx": 4096}}))
             .unwrap();
@@ -737,6 +791,14 @@ mod tests {
         }
         assert!(save_in(&d, &Variant { name: "p".into(), from: "/etc/passwd".into(), ..Variant::default() }, &m).is_err());
         assert!(save_in(&d, &Variant { name: "t".into(), from: "qwen3".into(), template: Some("{% if %}".into()), ..Variant::default() }, &m).is_err());
+        // (an adapter by a directory that holds none, or by a relative path, is refused; by a Hub id it is kept, and `glyd serve` serves it under the variant's name)
+        for bad in ["./lora", "/nonexistent/lora"] {
+            let v = Variant { name: "a".into(), from: "qwen3".into(), adapter: Some(bad.into()), ..Variant::default() };
+            assert!(save_in(&d, &v, &m).unwrap_err().contains("ADAPTER"), "{bad}");
+        }
+        save_in(&d, &Variant { name: "sql".into(), from: "qwen3:8b".into(), adapter: Some("org/sql-lora".into()), ..Variant::default() }, &m).unwrap();
+        let (b, _) = serve_args(&crate::args::Args::from(["serve", "sql"].map(String::from)), &d, &m).unwrap();
+        assert_eq!((b.pos[1].as_str(), b.flag("lora")), ("qwen3:8b", Some("sql=org/sql-lora")));
         assert!(remove_in(&d, "fr", &m) && !remove_in(&d, "fr", &m) && !template_file(&d, "fr").exists());
         // `glyd serve NAME`: the base, with the variant's settings as flags the command line did not give
         let a = crate::args::Args::from(["serve", "fr2", "--context", "1024"].map(String::from));

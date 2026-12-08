@@ -8441,6 +8441,7 @@ mod tests {
             logprobs: None,
             stop_ids: Vec::new(),
             progress: false,
+            adapter: 0,
         };
         let mut step = RefStep::new(&d.0, 4);
         let (served, fails) = served_at_once(&mut step, 4, &prompts, &reply, true, true, None).unwrap();
@@ -8547,6 +8548,7 @@ mod tests {
             logprobs: None,
             stop_ids: Vec::new(),
             progress: false,
+            adapter: 0,
         };
         let given: Vec<Vec<u32>> = f.seqs.iter().map(|s| s.1.clone()).collect();
         let mut step = RefStep::new(&d.0, 4);
@@ -9528,6 +9530,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
             logprobs: None,
             stop_ids: Vec::new(),
             progress: false,
+            adapter: 0,
         };
         // (the model's own replies, its engine without the head)
         let mut plain = load_dyn(case, &dir, &o, level)?;
@@ -9544,6 +9547,7 @@ fn users_drafted(case: &str, level: &str, users: usize, tokens: usize, k: usize)
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     println!(
         "{case} at {level}: drafting {k} tokens a round with its draft head, {users} prompts of {:?} tokens, {tokens} tokens each",
@@ -9829,6 +9833,7 @@ pub fn two_models_check(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let prompts = |vocab: u32, seed: u32| -> Vec<Vec<u32>> {
         (0..3u32).map(|k| (0..7 + 23 * k).map(|i| 3 + (i * 7919 + (k + seed) * 104_729) % (vocab - 3)).collect()).collect()
@@ -11050,6 +11055,7 @@ pub fn keep_check(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let q = toks(40, 11);
     // (the other conversation is kept no longer than a chunk past the start the two share, so that sliding layers hold it still, and longer than twice the start, so that
@@ -11295,6 +11301,7 @@ pub fn keep_host_check(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     let ask = |sched: &mut Sched<&mut dyn ModelStep>, prompt: &[u32], n: usize, salt: u64| -> Result<(Vec<u32>, usize)> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -11496,6 +11503,7 @@ pub fn sample_check(a: &crate::args::Args) -> Result<()> {
         logprobs: kinds[u % kinds.len()].2,
         stop_ids: stop.clone(),
         progress: false,
+        adapter: 0,
     };
     type Got = (Vec<u32>, Vec<Lp>, Finish);
     // the requests `which` through the scheduler at once: each one's tokens, log-probabilities and end, with the scheduler's figures
@@ -11698,6 +11706,7 @@ pub fn prompt_lp_check(a: &crate::args::Args) -> Result<()> {
                     logprobs: None,
                     stop_ids: Vec::new(),
                     progress: false,
+                    adapter: 0,
                 },
                 out: tx,
                 abort: Default::default(),
@@ -12234,6 +12243,7 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         logprobs: None,
         stop_ids: Vec::new(),
         progress: false,
+        adapter: 0,
     };
     if refd {
         let from = a.flag("ref-dir").or(a.flag("dir")).map(PathBuf::from).unwrap_or_default();
