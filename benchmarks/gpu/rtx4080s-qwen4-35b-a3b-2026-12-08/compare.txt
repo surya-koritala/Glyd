@@ -1,0 +1,6 @@
+kestrel 80 tokens, wren 82 tokens; the same token at the first 5 places
+first difference at place 5: kestrel ' edge' (-0.683; its next [(' reach', -1.558128592262399)]), wren ' reach' (-0.120; its next [(' edge', -2.8699878131447214)])
+kestrel's top two there: [(' edge', -0.6831285922623991), (' reach', -1.558128592262399)]  wren's: [(' reach', -0.1199878131447214), (' edge', -2.8699878131447214)]
+over the 5 shared places: largest log-probability difference of the chosen token 0.393 nat, mean 0.1124
+kestrel: 'The sea stretches beyond the edge of every map, its surface catching light like scattered coins. Salt wind carries the hum of distant engines and the creak of weathered hulls. Beneath the waves, coral cities pulse with color and quiet industry, indifferent to the world above. At dusk, the water turns the shade of old iron, and the horizon dissolves into a rumor of gold.'
+wren:    'The sea stretches beyond the reach of the eye, its surface catching the last copper light of the afternoon. Beneath the hull, something vast and unhurried moves through the dark. Salt hangs in the air, and the wind carries the low, rhythmic percussion of waves against stone. Even when the water turns still, there is always the sense of a great, slow breath rising from the deep.'

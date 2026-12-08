@@ -986,7 +986,7 @@ fn by_sequence(op: &Op) -> bool {
 /// The first operation of a description that keeps something of a sequence outside the rings and states each sequence holds (`Dyn::add_seqs`, `Dyn::select`
 /// swaps those): neither one that acts row by row (it keeps nothing) nor one that takes a sequence's cache or states. None: an engine of the description
 /// holds as many sequences as it has room for. A draft model's input (`Op::DraftIn`, the big model's last hidden state) is the one such today.
-pub(super) fn one_sequence_op(d: &super::ModelDesc) -> Option<&Op> {
+pub(crate) fn one_sequence_op(d: &super::ModelDesc) -> Option<&Op> {
     std::iter::once(&d.first).chain(d.layers.iter().flatten()).find(|op| !row_wise(op) && !by_sequence(op))
 }
 
@@ -2775,7 +2775,7 @@ impl Dyn {
     /// The head's first `n` rows (each one's logits, token and largest logit: `logits_pass`'s) moved to rows `at` .. `at` + n, `at` at least n (a pass of fewer rows run before
     /// the rows below it: `decode_rows`). Every sum, candidate and log-probability of a row is then of its own (a row's largest left behind gave rows past the first another
     /// row's largest: their served log-probabilities were not their own).
-    fn move_head_rows(&self, at: usize, n: usize) -> Result<()> {
+    pub(super) fn move_head_rows(&self, at: usize, n: usize) -> Result<()> {
         let w = self.big.d.vocab * 2;
         // SAFETY: the head's logits, tokens and largest hold head_room rows, at + n of them at most (the step's rows); the rows moved do not reach their place.
         unsafe {
