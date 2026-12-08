@@ -5,13 +5,13 @@ than one model at a time. After `install.sh` on Linux with an NVIDIA GPU it is a
 every login, with no command typed (`GLYD_NO_SERVICE=1` in front of `sh` leaves it out; `glyd service uninstall` takes it out).
 
 ```
-glyd pull gemma4:12b:wren                      # download a model (by name or Hub id)
+glyd pull granite4.2:3b                        # download a model (by name or Hub id)
 curl localhost:11434/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"gemma4:12b:wren","messages":[{"role":"user","content":"hi"}]}'    # loads it; the answer streams as with glyd serve
+  -d '{"model":"granite4.2:3b","messages":[{"role":"user","content":"hi"}]}'    # loads it; the answer streams as with glyd serve
 glyd ps                              # what is loaded, for how long, and when it is unloaded (or that it is pinned)
-glyd service pin gemma4:12b:wren               # keep it loaded once it is loaded (glyd service unpin to let it go)
-glyd stop gemma4:12b:wren                      # unload it now (glyd stop --all)
-glyd run gemma4:12b:wren                       # a chat through the service (its model, no second copy on the GPU)
+glyd service pin granite4.2:3b                 # keep it loaded once it is loaded (glyd service unpin to let it go)
+glyd stop granite4.2:3b                        # unload it now (glyd stop --all)
+glyd run granite4.2:3b                         # a chat through the service (its model, no second copy on the GPU)
 glyd service install | uninstall | status | stop
 ```
 
@@ -50,8 +50,8 @@ for it under.
 keep_alive = "10m"
 max_loaded = 2
 
-[model."gemma4:12b"]
-level = "wren"            # a request for gemma4:12b is served at wren
+[model."granite4.2:3b"]
+level = "wren"            # a request for granite4.2:3b is served at wren
 context = 16384
 keep_alive = "1h"         # this model's own, over the service's
 pin = true                # kept once loaded: not unloaded when idle, nor to make room (glyd stop still unloads it)
@@ -72,9 +72,9 @@ ends), or a negative number or `"-1"` (no end). A request with none gives the mo
 service's `--keep-alive`. So two models told different times unload at their own times. What is not a time is refused (400).
 
 ```
-curl localhost:11434/api/chat -d '{"model":"gemma4:12b:wren","messages":[]}'                    # loads the model, runs nothing
-curl localhost:11434/api/chat -d '{"model":"gemma4:12b:wren","messages":[],"keep_alive":-1}'    # loads it, kept until told otherwise
-curl localhost:11434/api/chat -d '{"model":"gemma4:12b:wren","messages":[],"keep_alive":0}'     # unloads it now (not loaded for that)
+curl localhost:11434/api/chat -d '{"model":"granite4.2:3b","messages":[]}'                      # loads the model, runs nothing
+curl localhost:11434/api/chat -d '{"model":"granite4.2:3b","messages":[],"keep_alive":-1}'      # loads it, kept until told otherwise
+curl localhost:11434/api/chat -d '{"model":"granite4.2:3b","messages":[],"keep_alive":0}'       # unloads it now (not loaded for that)
 ```
 
 A chat with no messages, or a generate with no prompt, loads its model through the service and runs nothing (`done_reason` `load`); with `keep_alive: 0` it
@@ -102,7 +102,7 @@ progress, deletes one, loads and unloads one, and follows every change.
 
 | Request | What it does |
 |---|---|
-| `POST /api/pull` (Ollama's), `POST /v1/glyd/pull` | `{"model": NAME, "stream": true}`: the model fetched from the Hub into the store `glyd pull` uses. NAME is a name (`qwen3.5:9b`, `gemma4:12b:wren`) or a Hub id (`ORG/NAME[:LEVEL]`), never a path; a lossy level fetches its pre-packed repo where the Hub has one, as `glyd pull` does. Off unless the operator starts the service with `--allow-pull`. |
+| `POST /api/pull` (Ollama's), `POST /v1/glyd/pull` | `{"model": NAME, "stream": true}`: the model fetched from the Hub into the store `glyd pull` uses. NAME is a name (`qwen3.8:27b`, `granite4.2:3b:wren`) or a Hub id (`ORG/NAME[:LEVEL]`), never a path; a lossy level fetches its pre-packed repo where the Hub has one, as `glyd pull` does. Off unless the operator starts the service with `--allow-pull`. |
 | `DELETE /api/delete` (Ollama's), `POST /v1/glyd/delete` | `{"model": NAME}`: the model's files taken out of the store (the Hub cache's directories of its repos, and their packed copies), as `glyd rm NAME` does, by the names the store knows. A model that is loaded and idle is unloaded first; one that is in use, being loaded, pulled or deleted is not removed (409). |
 | `POST /v1/glyd/load` | `{"model": NAME, "keep_alive": T}`: the model loaded; the answer comes when it is ready (`{"loaded": true, "secs": ...}`). `keep_alive` as in a request (below). |
 | `POST /v1/glyd/unload` | `{"model": NAME}` or `{"all": true}`: what `glyd stop` sends. |
@@ -168,9 +168,9 @@ A variant is a name over a model that carries what a request to it gets where th
 conversation, sampling defaults, and for its server a Jinja chat template, a context and a number of users. It holds no weights. Make one from an Ollama Modelfile:
 
 ```
-FROM gemma4:12b:wren
+FROM granite4.2:3b:wren
 PARAMETER temperature 0.3
-PARAMETER stop "<end_of_turn>"
+PARAMETER stop "<|im_end|>"
 PARAMETER num_ctx 16384
 SYSTEM """You answer in French, briefly."""
 MESSAGE user Bonjour
@@ -179,7 +179,7 @@ MESSAGE assistant Bonjour ! Que puis-je faire ?
 
 ```
 glyd create fr -f Modelfile      # the variant fr (glyd show fr prints its Modelfile; glyd ls lists it)
-glyd cp fr fr-copy               # a copy; glyd cp gemma4:12b:wren g is a second name for the model
+glyd cp fr fr-copy               # a copy; glyd cp granite4.2:3b:wren g is a second name for the model
 glyd serve fr                    # its base, with its settings
 glyd rm fr                       # the variant alone: its base stays
 ```

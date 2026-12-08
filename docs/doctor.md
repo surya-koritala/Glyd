@@ -36,7 +36,7 @@ glyd engine 0.36.1
   GPU budget    15.0 GiB free of 16.0 GiB (1.0 GiB used by other programs and the driver); the engine keeps 0.8 GiB and its work takes 1.2 GiB (3.0 GiB on the dynamic route): 13.0 GiB for the weights and the cache
   RAM           56.0 GiB available of 64.0 GiB; 6.4 GiB kept for the system: 49.6 GiB for experts held in memory
   locked memory no limit (none: RLIMIT_MEMLOCK is unlimited): --load-mode lock locks the host tier
-  sample plan   google/gemma-4-12B-it: kestrel level, 32768 tokens of context: 9.1 GiB of weights on the GPU, 1.0 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.6 GiB for the draft model, 0.8 GiB kept free; 12.7 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
+  sample plan   ibm-granite/granite-4.2-3b: penguin level, 32768 tokens of context: 4.6 GiB of weights on the GPU, 2.5 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 9.1 GiB of the NVIDIA GeForce RTX 4080 SUPER's 15.0 GiB free
   cache         /home/u/.cache/glyd (536.9 GB free)
   models        /home/u/.cache/huggingface/hub (536.9 GB free)
   cached        1 models, 25.8 GB in the Hub's cache, 0 models, 0 MB packed here
@@ -162,7 +162,7 @@ model still loads.
 
 ## sample plan (`plan`)
 
-What this computer can run, shown on one small model: the plan `glyd run` would load for Gemma 4 12B, whose `config.json` is in
+What this computer can run, shown on one small model: the plan `glyd run` would load for Granite 4.2 3B, whose `config.json` is in
 the program, so no network is needed (with no GPU, the CPU backend's plan: its weights, its keys and values and what is kept
 for the system in the computer's memory). A note (not counted) when the line says `does not load here:` and why. Fix:
 `glyd fit MODEL` shows each level's size; a lower level, `--context 4096`, or another GPU.

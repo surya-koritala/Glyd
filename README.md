@@ -47,9 +47,9 @@ irm https://getglyd.com/install.ps1 | iex
 Then:
 
 ```bash
-glyd fit google/gemma-4-12B-it      # the plan for this machine: level, context, where each part lives
-glyd run google/gemma-4-12B-it      # chat in the terminal and at http://localhost:8000
-glyd serve google/gemma-4-12B-it    # the API for your tools; glyd connect says how to point them at it
+glyd fit granite4.2:3b      # the plan for this machine: level, context, where each part lives
+glyd run granite4.2:3b      # chat in the terminal and at http://localhost:8000
+glyd serve granite4.2:3b    # the API for your tools; glyd connect says how to point them at it
 ```
 
 `glyd run` loads the plan `glyd fit` prints. Pre-packed models download from [huggingface.co/glyd](https://huggingface.co/glyd);
@@ -68,7 +68,7 @@ serving, tools and troubleshooting.
 | **hummingbird** | 2 to 3 on experts | no | mixture-of-experts layers: the busiest experts at 3 bits, the rest at 2 |
 
 The planner picks the best level that fits: penguin where the model fits, else the highest lossy level that does. Ask for
-one with a tag: `glyd run google/gemma-4-12B-it:wren`. The KV cache is bf16 pages; `GLYD_KV=lossless` asks a server for 12-bit lossless pages where the plan finds them no bigger.
+one with a tag: `glyd run granite4.2:3b:wren`. The KV cache is bf16 pages; `GLYD_KV=lossless` asks a server for 12-bit lossless pages where the plan finds them no bigger.
 
 ## Supported hardware
 

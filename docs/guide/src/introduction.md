@@ -18,7 +18,7 @@ tokens, with an OpenAI and Anthropic compatible server and a chat page.
 
 ## How it works
 
-1. You name a model: `gemma4:12b`, `google/gemma-4-12B-it`, or a path.
+1. You name a model: `granite4.2:3b`, `ibm-granite/granite-4.2-3b`, or a path.
 2. `fit` reads the model's config and plans a level, where the weights go and how much context fits.
 3. On the first run Glyd downloads the model and packs it for your GPU (and, where its plan has the 12-bit KV pages, builds their tables once).
 4. The kernels read the packed weights and decode them as they compute. Nothing is unpacked into memory first.
