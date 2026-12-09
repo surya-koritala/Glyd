@@ -894,7 +894,7 @@ pub fn image_parts(v: &Value) -> Vec<Option<Vec<Value>>> {
 }
 
 /// An image's place in the text as Qwen's chat templates write it: the image's tokens are the one `<|image_pad|>` token repeated (the server's, once the image is read).
-pub const IMAGE_PLACE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+pub const IMAGE_PLACE: &str = crate::runtime::kinds::QWEN_IMAGE_PLACE;
 
 /// An image's place in the text for the model served: its tower's own (`vision::Prep::place`), Qwen's where no model that reads images is loaded.
 pub fn image_place() -> &'static str {

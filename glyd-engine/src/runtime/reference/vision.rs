@@ -6,7 +6,9 @@
 //! activation; each residual sum. `Rounding::F32`: none of them (the tower in f32 on the same weights: its noise floor).
 //!
 //! The image's patches are in its 2 x 2 blocks' order (`vision::Image`), each patch's pixels as the patch product reads them (channel, frame, row, column);
-//! the output is a row of `out` for each block of `merge` x `merge` patches, in the same order.
+//! the output is a row of `out` for each block of `merge` x `merge` patches, in the same order. A tower with deepstack mergers (`VisionDesc::deep`,
+//! transformers' `Qwen3VLVisionModel` and North's `CohereCompassVisionModel`) gives a set of such rows of each besides: its block of patches as one row,
+//! the LayerNorm of that row (`use_postshuffle_norm`), the merger's two products.
 
 use super::Libm;
 use super::{act, bf16, dot, softmax};
@@ -24,6 +26,13 @@ struct Block {
     down: (Vec<f32>, Vec<f32>),
 }
 
+/// A merger's weights: its norm (a patch's width, or a block's of patches where it norms the block's row), its two products.
+struct Merger {
+    norm: (Vec<f32>, Vec<f32>),
+    up: (Vec<f32>, Vec<f32>),
+    down: (Vec<f32>, Vec<f32>),
+}
+
 /// The tower's weights by its description's roles.
 pub struct RefTower {
     pub v: VisionDesc,
@@ -33,14 +42,16 @@ pub struct RefTower {
     merge_norm: (Vec<f32>, Vec<f32>),
     merge_up: (Vec<f32>, Vec<f32>),
     merge_down: (Vec<f32>, Vec<f32>),
+    deep: Vec<Merger>,
 }
 
-/// What `RefTower::run` gives: the rows of the image's tokens (f32 values, bf16 where the rounding is), and the patches' rows after the embedding and after each
-/// block (a check holds each block of an engine to the reference on the engine's own input: `RefTower::block`).
+/// What `RefTower::run` gives: the rows of the image's tokens (f32 values, bf16 where the rounding is), the patches' rows after the embedding and after each
+/// block (a check holds each block of an engine to the reference on the engine's own input: `RefTower::block`), and each deepstack merger's rows.
 pub struct TowerRows {
     pub out: Vec<f32>,
     pub embedded: Vec<f32>,
     pub after: Vec<Vec<f32>>,
+    pub deep: Vec<Vec<f32>>,
 }
 
 impl RefTower {
@@ -71,6 +82,12 @@ impl RefTower {
                 })
             })
             .collect::<Result<_>>()?;
+        let deep = (0..v.deep.len())
+            .map(|k| {
+                let r = |x: &str| format!("deep{k}_{x}");
+                Ok(Merger { norm: pair(None, &r("norm"), &[m])?, up: pair(None, &r("up"), &[m, m])?, down: pair(None, &r("down"), &[v.out, m])? })
+            })
+            .collect::<Result<_>>()?;
         Ok(RefTower {
             v: v.clone(),
             patch: pair(None, "patch", &[h, v.patch_dim()])?,
@@ -79,6 +96,7 @@ impl RefTower {
             merge_norm: pair(None, "merge_norm", &[h])?,
             merge_up: pair(None, "merge_up", &[m, m])?,
             merge_down: pair(None, "merge_down", &[v.out, m])?,
+            deep,
         })
     }
 
@@ -119,13 +137,33 @@ impl RefTower {
                 (a.iter().map(|a| a.lcos()).collect(), a.iter().map(|a| a.lsin()).collect())
             })
             .collect();
-        let mut after = Vec::with_capacity(v.blocks);
-        for b in &self.blocks {
+        let (mut after, mut deep) = (Vec::with_capacity(v.blocks), Vec::with_capacity(v.deep.len()));
+        for (l, b) in self.blocks.iter().enumerate() {
             x = self.block(b, &x, &rot, r);
             after.push(x.concat());
+            if let Some(k) = v.deep.iter().position(|&at| at == l) {
+                deep.push(self.deep_at(k, &x.concat(), r)?);
+            }
         }
         let out = self.merge_at(&x.concat(), r);
-        Ok(TowerRows { out, embedded, after })
+        Ok(TowerRows { out, embedded, after, deep })
+    }
+
+    /// Deepstack merger `k` on the patches' rows `x` ([n, hidden], n whole blocks of merge x merge in order): a block of patches as one row, its
+    /// LayerNorm, its two products with the GELU (erf) between; rounded at `r`'s points.
+    pub fn deep_at(&self, k: usize, x: &[f32], r: Rounding) -> Result<Vec<f32>> {
+        let (v, mg) = (&self.v, self.v.hidden * self.v.merge * self.v.merge);
+        let d = self.deep.get(k).ok_or_else(|| Error(format!("the tower has no deepstack merger {k}")))?;
+        let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        if x.len() % mg != 0 {
+            return err(format!("{} values, where a deepstack merger reads whole blocks of {mg}", x.len()));
+        }
+        Ok(rows(x.len() / mg, |t| {
+            let row = layer_norm(&x[t * mg..(t + 1) * mg], &d.norm, v.eps, r);
+            let up: Vec<f32> = product(&d.up.0, Some(&d.up.1), &row, r).iter().map(|&u| rd(act(Act::Gelu, u))).collect();
+            product(&d.down.0, Some(&d.down.1), &up, r)
+        })
+        .concat())
     }
 
     /// The merger on the patches' rows `x` ([n, hidden], n whole blocks of merge x merge in order): LayerNorm, a block of patches as one row, its two
@@ -315,8 +353,9 @@ mod tests {
         assert!(corner.iter().any(|&(idx, w)| idx == 15 && w == 1.0), "{corner:?}");
     }
 
-    /// The tower on a tiny random checkpoint: rounded at the release's points it is within bf16's rounding of itself in f32 (its noise floor is small), a
-    /// block alone on its input is the tower's own step, and its rows are its patches'.
+    /// The tower on a tiny random checkpoint, a deepstack merger after its first block: rounded at the release's points it is within bf16's rounding of
+    /// itself in f32 (its noise floor is small), a block alone on its input is the tower's own step, the merger after it too, and its rows are its
+    /// patches'.
     #[test]
     fn a_tiny_tower() {
         let v = VisionDesc {
@@ -334,9 +373,16 @@ mod tests {
             theta: 10_000.0,
             eps: 1e-6,
             image_token: 9,
+            deep: vec![0],
+            place: crate::runtime::kinds::QWEN_IMAGE_PLACE,
         };
+        let deep0: Vec<(String, crate::runtime::describe::Source)> =
+            crate::runtime::names::roles(crate::runtime::names::part::VISION_DEEP, "t.deepstack_merger_list.0", 0, |_| true)
+                .into_iter()
+                .map(|(r, s)| (format!("deep0_{r}"), s))
+                .collect();
         let roles = crate::runtime::describe::VisionRoles {
-            own: crate::runtime::names::roles(crate::runtime::names::part::VISION, "t", 0, |_| true),
+            own: crate::runtime::names::roles(crate::runtime::names::part::VISION, "t", 0, |_| true).into_iter().chain(deep0).collect(),
             blocks: (0..2).map(|l| crate::runtime::names::roles(crate::runtime::names::part::VISION_BLOCK, &format!("t.blocks.{l}"), 0, |_| true)).collect(),
         };
         let mut seed = 7u64;
@@ -355,10 +401,11 @@ mod tests {
                 match () {
                     _ if n.contains("patch_embed.proj.weight") => h * 24,
                     _ if n.contains("pos_embed") => 16 * h,
-                    _ if n.contains("merger.linear_fc1.weight") => 128 * 128,
-                    _ if n.contains("merger.linear_fc1.bias") => 128,
-                    _ if n.contains("merger.linear_fc2.weight") => 24 * 128,
-                    _ if n.contains("merger.linear_fc2.bias") => 24,
+                    _ if n.contains("merger.linear_fc1.weight") || n.contains("merger_list.0.linear_fc1.weight") => 128 * 128,
+                    _ if n.contains("merger.linear_fc1.bias") || n.contains("merger_list.0.linear_fc1.bias") => 128,
+                    _ if n.contains("merger.linear_fc2.weight") || n.contains("merger_list.0.linear_fc2.weight") => 24 * 128,
+                    _ if n.contains("merger.linear_fc2.bias") || n.contains("merger_list.0.linear_fc2.bias") => 24,
+                    _ if n.contains("merger_list.0.norm") => 128,
                     _ if n.contains("qkv.weight") => 3 * h * h,
                     _ if n.contains("qkv.bias") => 3 * h,
                     _ if n.contains("proj.weight") => h * h,
@@ -394,6 +441,14 @@ mod tests {
         // a block alone, on the tower's own rows before it, is the tower's next step
         let again = t.block_at(1, &a.after[0], gh, gw, Rounding::Once).unwrap();
         assert_eq!(again, a.after[1]);
+        // the deepstack merger after block 0: a row a block of patches, of the merger's width, its own step on the rows it read, and other rows than
+        // the merger's
+        assert_eq!((a.deep.len(), a.deep[0].len()), (1, 4 * 24));
+        assert_eq!(t.deep_at(0, &a.after[0], Rounding::Once).unwrap(), a.deep[0]);
+        assert_ne!(t.deep_at(0, &a.after[1], Rounding::Once).unwrap(), a.out);
+        let dscale = f.deep[0].iter().fold(0f32, |m, x| m.max(x.abs()));
+        let dfar = a.deep[0].iter().zip(&f.deep[0]).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / dscale;
+        assert!(dfar < 2e-2 && dfar > 0.0, "{dfar}");
         // (an image of other blocks is other rows: a tower that read no patch would pass the checks above)
         let other: Vec<f32> = px.iter().map(|x| -x).collect();
         assert_ne!(t.run(&other, gh, gw, Rounding::F32).unwrap().out, f.out);

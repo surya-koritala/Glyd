@@ -537,9 +537,9 @@
   },
   "headers/North-Micro-Vision-Instruct.json": {
     "blocks": 56,
-    "tensors": 226,
-    "kinds": "18664eb68996486a",
-    "weights": "c64541d8c5efe3d6",
+    "tensors": 577,
+    "kinds": "d762a5e2c5f6d006",
+    "weights": "38de2c3bc946add1",
     "plan": "3015c64f3de50e7d",
     "family": "Layers"
   },

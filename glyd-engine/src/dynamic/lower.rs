@@ -12,10 +12,12 @@ use crate::weights::Item;
 /// A tensor's dims by its name in the checkpoint (None: not there).
 pub type Shape<'a> = &'a dyn Fn(&str) -> Option<Vec<usize>>;
 
-/// The refusal of M-RoPE beside a vision tower on the dense lowering (`dense`): an image's tokens turn by three positions that differ (`vision::positions`).
-/// The M-RoPE of a text model, whose tokens' three positions are one, is the plain rotary over the head and lowers (Cosmos3-Edge's).
-pub const MROPE_IMAGES_NOT_RUN: &str =
-    "an image's tokens turn by three positions that differ, which the dense lowering does not take yet (a text model's M-RoPE, its three positions one, lowers)";
+/// The refusal of M-RoPE beside a tower of stages whose rows take their places in the sequence (`kinds::ImagePositions::Sequence`) on the dense lowering
+/// (`dense`): nothing would turn an image's tokens by three positions. The M-RoPE of a text model, whose tokens' three positions are one, is the plain
+/// rotary over the head and lowers (Cosmos3-Edge's); so does one beside the Qwen-VL tower, whose images' tokens turn by their positions of the image's
+/// rows and columns (`vision::positions`, `Dyn::rope3`: North's).
+pub const MROPE_IMAGES_NOT_RUN: &str = "a tower whose rows take their places in the sequence beside a text whose rotary is M-RoPE: an image's tokens would \
+                                        turn by one position where the text's rotary has three";
 
 /// `lowered`, where it is the family's own description of the same config (`own`, which the family's loader sizes its buffers by): two readings of one config.json
 /// that differ would give operations of other widths than the buffers they run on, so a model whose two readings differ is not loaded, the first difference named.
@@ -244,8 +246,9 @@ pub fn gemma4(d: &Described, shape: Shape, eos: Vec<i64>, max_pos: usize) -> Res
 /// (`Op::NormAdd`); the embedding normed with no weight (its rows normed in place before the first block's norm); and an attention's output gated by a value a
 /// channel of its own product (its matrix stacked after q, k and v). An MLP may have no gate, relu(x)^2 between
 /// its two products (Cosmos3-Edge's: its up product into Gu, `Op::GatedAct` of `moe::Act::Relu2`, the experts' kernel's mode, into M, its down product),
-/// and a text model's rotary M-RoPE, which at a text token's three positions, one, is the plain rotary over the head (Cosmos3-Edge's; beside a vision
-/// tower it is refused by name, `MROPE_IMAGES_NOT_RUN`). A layer may be a parallel block (`Residual::Parallel`, Cohere's: every layer's or none's): one
+/// and a text model's rotary M-RoPE, which at a text token's three positions, one, is the plain rotary over the head (Cosmos3-Edge's; beside the Qwen-VL
+/// vision tower an image's tokens turn on the same table by their positions of the image's rows and columns, `Dyn::rope3`, North's; beside a tower of
+/// stages whose rows take their places in the sequence it is refused by name, `MROPE_IMAGES_NOT_RUN`). A layer may be a parallel block (`Residual::Parallel`, Cohere's: every layer's or none's): one
 /// norm, the attention's, into H; the attention into O and the feed-forward into D, both from H; O added to the residual at once (`Op::Add`) and D by the
 /// next layer's first operation (`Op::NormAdd`) or, after the last, by the head: X = bf16(bf16(X + O) + D), the release's sum of the two outputs left to
 /// right, on the operations a layer of one block after another has; with LayerNorms times their weight and no bias (North's), each layer's two outputs added
@@ -479,8 +482,13 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         None if m.embed.scale == 1.0 => Op::RmsNorm { x: Slot::X, w: norm, y: Slot::H, weight: nw, eps },
         None => Op::EmbedNorm { scale: bf16_round(m.embed.scale), norm },
     };
-    // (the text layers a tower's window projectors add their rows before, a set each: `kinds::Tap::layer`)
-    let deep_sets: Vec<usize> = d.tower.as_ref().and_then(|t| t.projector.windows()).map_or(Vec::new(), |w| w.taps.iter().map(|t| t.layer).collect());
+    // (the text layers a tower's window projectors add their rows before, a set each: `kinds::Tap::layer`; or, the Qwen-VL tower's with deepstack
+    // mergers (`kinds::VisionDesc::deep`), its merger's set before the first layer and merger k's before layer k)
+    let deep_sets: Vec<usize> = match (d.tower.as_ref().and_then(|t| t.projector.windows()), m.vision.as_ref().filter(|v| !v.deep.is_empty())) {
+        (Some(w), _) => w.taps.iter().map(|t| t.layer).collect(),
+        (None, Some(v)) => (0..v.sets()).collect(),
+        (None, None) => Vec::new(),
+    };
     let mut lowered_sets = 0;
     for l in 0..layers {
         let (ab, fb) = (&m.blocks[2 * l], &m.blocks[2 * l + 1]);
@@ -593,8 +601,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
             }
             let table = match &a.rope {
                 None => None,
-                // (M-RoPE beside a vision tower: an image's tokens turn by three positions that differ, which this lowering's tables do not)
-                Some(r) if r.mrope.is_some() && m.vision.is_some() => {
+                // (M-RoPE beside a tower of stages whose rows take their places in the sequence: nothing turns an image's tokens by their three
+                // positions. Beside the Qwen-VL tower (`kinds::VisionDesc`, North's) or a tower of canvas positions they are each row's of the
+                // images' (`Dyn::rope3`), on the plain table below)
+                Some(r) if r.mrope.is_some() && d.tower.as_ref().is_some_and(|t| t.splice.positions == crate::runtime::kinds::ImagePositions::Sequence) => {
                     return err(format!("{what}: layer {l}'s rotary is M-RoPE of sections {:?} beside a vision tower: {MROPE_IMAGES_NOT_RUN}", r.mrope));
                 }
                 // (DASH's rotary, below: a table of its own frequencies, the pairs that turn by position at exponents over them alone or over the head)
@@ -1288,8 +1298,16 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
         if let (true, Some(zero)) = (parallel, zeros) {
             // (LayerNorms: as below, both outputs added here, each in turn, then the next layer's norm, or the final one, of the residual into H)
             let ln = |w: usize| Op::LayerNorm { x: Slot::X, w, b: zero, y: Slot::H, eps };
+            // (deepstack, the Qwen-VL tower's (`kinds::VisionDesc::deep`, North's): set k's rows added to the residual at the image's tokens before
+            // layer k's norm of it: the first layer's set after the embedding's own operation, which normed it, then normed again; a later layer's at
+            // the end of the layer before, before its norm of the residual for the next)
+            let deep_at = |at: usize| deep_sets.iter().position(|&x| x == at).map(|set| Op::Deep { set, last: deep_sets.iter().all(|&x| x <= at) });
             if l == 0 {
                 first = Some(ln(norm_in));
+                if let Some(op) = deep_at(0) {
+                    layer.extend([op, ln(norm_in)]);
+                    lowered_sets += 1;
+                }
             }
             layer.extend(mixer);
             layer.push(Op::Add { x: Slot::O });
@@ -1299,6 +1317,10 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
                 true => name(&mut small, one(&d.blocks[2 * (l + 1)], "norm_in")?),
                 false => *final_at.insert(name(&mut small, d.final_norm.clone())),
             };
+            if let Some(op) = deep_at(l + 1).filter(|_| l + 1 < layers) {
+                layer.push(op);
+                lowered_sets += 1;
+            }
             layer.push(ln(next));
             ops.push(layer);
             (proj_w, q_w, att_w, inter_w) = (proj_w.max(stride), q_w.max(heads_w), att_w.max(out_w), inter_w.max(inter));
@@ -1455,7 +1477,7 @@ pub fn dense(d: &Described, eos: Vec<i64>, max_pos: usize) -> Result<ModelDesc> 
     };
     if lowered_sets != deep_sets.len() {
         return err(format!(
-            "{what}: an image's rows are added before layers {deep_sets:?} (deepstack), which this lowering takes in a model whose blocks' residual is a scaled add: {lowered_sets} of {} lowered",
+            "{what}: an image's rows are added before layers {deep_sets:?} (deepstack), which this lowering takes in a model whose blocks' residual is a scaled add or whose layers are parallel blocks on LayerNorms: {lowered_sets} of {} lowered",
             deep_sets.len()
         ));
     }
@@ -6658,12 +6680,14 @@ mod tests {
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
 
-    /// North's small model (the logits checks' random one, its text model alone): the description reads every tensor of its manifest at the manifest's shape,
-    /// and the dense lowering names every one of them, a matrix's member or a small tensor; the first operation the first layer's LayerNorm into H, each layer
-    /// the attention into O and the gated MLP into D from it, both added in turn, then the next layer's LayerNorm, or the final one, of the residual into H (the
-    /// head reads it: no final norm of the head's), every LayerNorm's bias the one small tensor of zeros; a ring a layer, the first three a window of 8 turned
-    /// by the plain rotary over the head (M-RoPE at a text's one position), the last with no positions; the logits times 0.25; a family the description is the
-    /// whole of, which reads no images.
+    /// North's small model (the logits checks' random one, with its small tower): the description reads every tensor of its manifest at the manifest's
+    /// shape, and the dense lowering names every one of them but the tower's, a matrix's member or a small tensor; the first operation the first layer's
+    /// LayerNorm into H, each layer the attention into O and the gated MLP into D from it, both added in turn, then the next layer's LayerNorm, or the final
+    /// one, of the residual into H (the head reads it: no final norm of the head's), every LayerNorm's bias the one small tensor of zeros; a ring a layer,
+    /// the first three a window of 8 turned by the plain rotary over the head (an image's tokens by their three M-RoPE positions on it), the last with no
+    /// positions; the logits times 0.25; a family the description is the whole of. Its tower's three sets of rows (the merger's and two deepstack
+    /// mergers') are added at the image's tokens: the first before the first layer, which norms the residual again after it, the others at the ends of
+    /// layers 0 and 1, before the next layer's norm (`Op::Deep`, the last set's clearing the marks).
     #[test]
     fn the_random_north_lowers_with_every_tensor_named() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -6678,8 +6702,11 @@ mod tests {
             assert_eq!(kinds.shapes.get(t[0].as_str().unwrap()), Some(&shape), "{}", t[0]);
         }
         let d = dense(&kinds, vec![3], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        let tower: std::collections::BTreeSet<String> =
+            kinds.vision.iter().flat_map(|v| v.own.iter().chain(v.blocks.iter().flatten())).flat_map(|(_, s)| s.names()).collect();
+        assert_eq!(tower.len(), 57);
         let named: std::collections::BTreeSet<String> =
-            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().collect();
+            d.mats.iter().flat_map(|it| it.members.iter()).chain(&d.small).filter(|n| !n.is_empty()).cloned().chain(tower).collect();
         assert_eq!(named, have);
         assert_eq!((d.layers.len(), d.states.is_empty(), d.lm == d.embed, d.final_norm.is_none(), d.logit_mult), (4, true, true, true, 0.25));
         assert_eq!(d.rings.iter().map(|r| (r.d, r.nk, r.window)).collect::<Vec<_>>(), vec![(128, 2, 8), (128, 2, 8), (128, 2, 8), (128, 2, 0)]);
@@ -6688,12 +6715,22 @@ mod tests {
         let ln = |o: &Op, w: &str| matches!(o, Op::LayerNorm { x: Slot::X, y: Slot::H, w: at, b, eps } if d.small[*at] == w && *b == zeros[0] && *eps == 1e-5);
         assert!(ln(&d.first, "model.language_model.layers.0.input_layernorm.weight"));
         for (l, ops) in d.layers.iter().enumerate() {
-            let Op::Attn(a) = &ops[1] else { panic!("layer {l}: {:?}", ops[1]) };
+            // (the first layer: the merger's set, then its norm again)
+            let s = if l == 0 { 2 } else { 0 };
+            if l == 0 {
+                assert!(matches!(ops[0], Op::Deep { set: 0, last: false }) && ln(&ops[1], "model.language_model.layers.0.input_layernorm.weight"), "{ops:?}");
+            }
+            let Op::Attn(a) = &ops[s + 1] else { panic!("layer {l}: {:?}", ops[s + 1]) };
             assert_eq!(a.rope.map(|r| (r.span, r.pairs, r.inter)), (l < 3).then_some((128, 64, false)), "layer {l}");
-            assert!(matches!(ops[3], Op::Add { x: Slot::O }) && matches!(ops[4], Op::GateUpSilu { .. }), "layer {l}: {ops:?}");
-            assert!(matches!(ops[6], Op::Add { x: Slot::D }) && ops.len() == 8, "layer {l}: {ops:?}");
+            assert!(matches!(ops[s + 3], Op::Add { x: Slot::O }) && matches!(ops[s + 4], Op::GateUpSilu { .. }), "layer {l}: {ops:?}");
+            assert!(matches!(ops[s + 6], Op::Add { x: Slot::D }), "layer {l}: {ops:?}");
+            // (a deepstack merger's set at the ends of layers 0 and 1)
+            let e = s + 7 + (l < 2) as usize;
+            if l < 2 {
+                assert!(matches!(ops[s + 7], Op::Deep { set, last } if set == l + 1 && last == (l == 1)), "layer {l}: {ops:?}");
+            }
             let next = if l < 3 { format!("model.language_model.layers.{}.input_layernorm.weight", l + 1) } else { "model.language_model.norm.weight".into() };
-            assert!(ln(&ops[7], &next), "layer {l}: {:?}", ops[7]);
+            assert!(ln(&ops[e], &next) && ops.len() == e + 1, "layer {l}: {:?}", ops[e]);
         }
         assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
     }
@@ -8078,8 +8115,9 @@ mod tests {
 
     /// The dense lowering's MLP of two products and no gate, relu(x)^2 between them: the up product into Gu, `Op::GatedAct` of `moe::Act::Relu2` (the
     /// experts' kernel's mode, which reads its `inter` columns of Gu alone) into M, the down product; Gu is the up's width, not twice it. A text model's
-    /// M-RoPE (sections 12, 10 and 10 of a head of 64) lowers as the plain rotary over the head, its table the same as with no sections; beside a vision
-    /// tower it is refused by name (`MROPE_IMAGES_NOT_RUN`), and an MLP of no gate and another activation is refused by name too. Every model's own gated
+    /// M-RoPE (sections 12, 10 and 10 of a head of 64) lowers as the plain rotary over the head, its table the same as with no sections, beside the
+    /// Qwen-VL tower too; beside a tower of stages whose rows take their places in the sequence it is refused by name (`MROPE_IMAGES_NOT_RUN`), and an
+    /// MLP of no gate and another activation is refused by name too. Every model's own gated
     /// MLP keeps its operations and its widths.
     #[test]
     fn an_mlp_of_relu_squared_with_no_gate_and_a_text_s_mrope_lower() {
@@ -8122,8 +8160,20 @@ mod tests {
             theta: 1e4,
             eps: 1e-6,
             image_token: 19,
+            deep: Vec::new(),
+            place: crate::runtime::kinds::QWEN_IMAGE_PLACE,
         });
-        let e = dense(&seen, vec![2], 4096).unwrap_err().msg;
+        // (beside the Qwen-VL tower the same table: an image's tokens turn on it by their three positions, `Dyn::rope3`)
+        let low_seen = dense(&seen, vec![2], 4096).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(format!("{:?}", low_seen.ropes), format!("{:?}", before.ropes));
+        // (beside a tower of stages whose rows take their places in the sequence it is refused, by name)
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lfm: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("tests/fixtures/lfm3_vl_tiny_manifest.json")).unwrap()).unwrap();
+        let lfm = crate::runtime::describe::describe(&serde_json::from_str(lfm["config"].as_str().unwrap()).unwrap()).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!(lfm.tower.as_ref().map(|t| t.splice.positions), Some(crate::runtime::kinds::ImagePositions::Sequence));
+        let mut staged = d.clone();
+        staged.tower = lfm.tower.clone();
+        let e = dense(&staged, vec![2], 4096).unwrap_err().msg;
         assert!(e.contains("layer 0's rotary is M-RoPE of sections Some([12, 10, 10]) beside a vision tower") && e.contains(MROPE_IMAGES_NOT_RUN), "{e}");
         d.desc.blocks[1].body =
             Body::Ffn(Ffn::Mlp(Mlp { act: Act::Silu, gated: false, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None }));

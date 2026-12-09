@@ -2309,7 +2309,13 @@ impl std::fmt::Debug for DSpark {
 /// `merge` x `merge` block of patches as one row, two products with a bias and a GELU (erf) between, into `out` (the text model's width): the image's tokens,
 /// `image_token` in the text, one a row, in their blocks' order. Its tensors are the description's `vision` roles (`names::part::VISION`, `VISION_BLOCK`).
 /// In the text its tokens take M-RoPE positions (the attention's `Rope::mrope`): see `vision::positions`.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// With `deep` (Qwen3-VL's deepstack, North's): after each block it names, a merger of its own reads the patches' rows: each `merge` x `merge` block
+/// of them as one row, a LayerNorm with a bias of that row (eps `eps`), then the merger's two products with the GELU (erf) between (roles
+/// `deep{k}_norm`, `deep{k}_norm_bias`, `deep{k}_up`, `deep{k}_down` and their `_bias`). The image then gives the text 1 + `deep.len()` sets of rows,
+/// the merger's first: the image's tokens' embeddings are set 0's rows, and set k's rows (k >= 1) are added to the residual at the image's tokens
+/// after the text model's layer k - 1, before layer k reads it.
+#[derive(Clone, PartialEq)]
 pub struct VisionDesc {
     pub blocks: usize,
     pub hidden: usize,
@@ -2325,9 +2331,39 @@ pub struct VisionDesc {
     pub theta: f64,
     pub eps: f32,
     pub image_token: u32,
+    /// The blocks after which a deepstack merger reads the rows, in order (empty: none).
+    pub deep: Vec<usize>,
+    /// The text the chat's image part is written as before the template runs (`kinds::Splice::place`'s, for this tower).
+    pub place: &'static str,
+}
+
+/// An image's place in the text as Qwen's chat templates write it (the Qwen-VL tower's place where a family says no other).
+pub const QWEN_IMAGE_PLACE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
+/// The derived form, with `deep` and `place` said only where they are not Qwen3.8-Flash-Next's (none, and Qwen's place): its description reads as
+/// it did before the fields (the digests of tests/fixtures/descriptions.json are of this text).
+impl std::fmt::Debug for VisionDesc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("VisionDesc");
+        d.field("blocks", &self.blocks).field("hidden", &self.hidden).field("heads", &self.heads).field("inter", &self.inter).field("act", &self.act);
+        d.field("channels", &self.channels).field("patch", &self.patch).field("frames", &self.frames).field("merge", &self.merge).field("out", &self.out);
+        d.field("table", &self.table).field("theta", &self.theta).field("eps", &self.eps).field("image_token", &self.image_token);
+        if !self.deep.is_empty() {
+            d.field("deep", &self.deep);
+        }
+        if self.place != QWEN_IMAGE_PLACE {
+            d.field("place", &self.place);
+        }
+        d.finish()
+    }
 }
 
 impl VisionDesc {
+    /// The sets of rows an image gives the text: the merger's, then one a deepstack merger.
+    pub fn sets(&self) -> usize {
+        1 + self.deep.len()
+    }
+
     pub fn head_dim(&self) -> usize {
         self.hidden / self.heads
     }
