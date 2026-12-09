@@ -1,5 +1,6 @@
 // The vision tower kind (src/runtime/kinds.rs `VisionDesc`, the Qwen-VL vision transformer; src/vision.rs): the kernels beside the engine's dense products. The math: transformers'
-// Qwen4ExpVisionModel (modeling_qwen4_exp.py); the rounding where it rounds (each bf16 tensor it makes), the rest in fp32. Heads of up to 80 channels (a multiple of 8), any number of them.
+// Qwen4ExpVisionModel (modeling_qwen4_exp.py); the rounding where it rounds (each bf16 tensor it makes), the rest in fp32. Heads of up to 80 channels (a multiple of 8), any number of them;
+// the attention and the rotary also for heads of up to 96 (vis_rope96, vis_attn96: Muse Spark's tower, whose attention is over windows of the image).
 // Included from engine.cu after the prompt attention's helpers (cp16, ldsm4, ldsm4t, mma16816, ex2, pack_bf16).
 
 // y [n, C] = LayerNorm(x [n, C]) w + b: the mean and the (biased) variance in fp32, eps inside the root. Block a row.
@@ -45,17 +46,15 @@ extern "C" __global__ void vis_embed(const bf16* e, const bf16* b, const bf16* t
     }
 }
 
-#define VHD 80  // a head's D values (72 for Qwen3.8-Flash-Next's tower) padded with zeros to the mma's 5 steps of 16
-#define VS 88   // a row of a tile in shared memory: 176 bytes, so that ldmatrix's eight rows fall on distinct banks
-
-// The heads of qkv [n, 3, H, D] (bias added) into q, k, v [H, n, 80] (zeros past D): q and k turned by the 2D rotary of the patch's (row, column) (pos [n, 2]), the row on the first D / 4
+// The heads of qkv [n, 3, H, D] (bias added) into q, k, v [H, n, HD] (zeros past D): q and k turned by the 2D rotary of the patch's (row, column) (pos [n, 2]), the row on the first D / 4
 // frequencies of each half and the column on the last D / 4 (rot [positions, D / 4, 2]: the cos and sin of a position on a frequency, fp32), q cos + rotate_half(q) sin in fp32, rounded once.
-// Block a patch.
-extern "C" __global__ void vis_rope(const bf16* qkv, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int D) {
+// Block a patch. HD: a head's D values padded with zeros to the attention kernel's steps of 16 (80: up to 72 for Qwen3.8-Flash-Next's tower; 96: Muse Spark's).
+template <int HD>
+__device__ __forceinline__ void vis_rope_t(const bf16* qkv, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int D) {
     const int t = blockIdx.x, half = D / 2, q4 = D / 4;
-    for (int i = threadIdx.x; i < 3 * H * VHD; i += blockDim.x) {
-        const int which = i / (H * VHD), h = (i / VHD) % H, d = i % VHD;
-        bf16* out = (which == 0 ? q : which == 1 ? k : v) + ((size_t)h * n + t) * VHD + d;
+    for (int i = threadIdx.x; i < 3 * H * HD; i += blockDim.x) {
+        const int which = i / (H * HD), h = (i / HD) % H, d = i % HD;
+        bf16* out = (which == 0 ? q : which == 1 ? k : v) + ((size_t)h * n + t) * HD + d;
         if (d >= D) {
             *out = f2b(0.f);
             continue;
@@ -72,26 +71,41 @@ extern "C" __global__ void vis_rope(const bf16* qkv, const int* pos, const float
     }
 }
 
-// The attention of each patch over every patch of its image (no mask): q, k, v [H, n, 80], out [n, H D] (H the grid's y). fp32 softmax and sums, the probabilities rounded to bf16 for
+extern "C" __global__ void vis_rope(const bf16* qkv, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int D) {
+    vis_rope_t<80>(qkv, pos, rot, q, k, v, n, H, D);
+}
+
+// vis_rope for heads of up to 96 channels (q, k, v [H, n, 96]).
+extern "C" __global__ void vis_rope96(const bf16* qkv, const int* pos, const float* rot, bf16* q, bf16* k, bf16* v, int n, int H, int D) {
+    vis_rope_t<96>(qkv, pos, rot, q, k, v, n, H, D);
+}
+
+// The attention of each patch over every patch of its segment (no mask): q, k, v [H, N, HD], out [N, H D] (H the grid's y). fp32 softmax and sums, the probabilities rounded to bf16 for
 // the values (as FlashAttention does). A block takes 64 query rows of a head (4 warps of 16), the keys 64 at a time, K and V two tiles deep (cp.async), the scores and the output in
-// registers (mma.sync m16n8k16). sl2 = the softmax's scale * log2(e). Dynamic shared memory: 320 rows of VS.
-extern "C" __global__ void __launch_bounds__(128) vis_attn(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v, bf16* __restrict__ out, int n, float sl2, int D) {
+// registers (mma.sync m16n8k16). sl2 = the softmax's scale * log2(e). The segments (seg [segments + 1]: their first rows, then N; the grid's z a segment): each patch's keys are its
+// segment's; no seg: one segment of the N rows. Dynamic shared memory: 320 rows of HD + 8.
+template <int HD>
+__device__ __forceinline__ void vis_attn_t(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v, bf16* __restrict__ out, int N, float sl2, int D, const int* seg) {
+    constexpr int VS = HD + 8;  // a row of a tile in shared memory: an odd number of 16 bytes, so that ldmatrix's eight rows fall on distinct banks
+    constexpr int CH = HD / 8;  // a row's 16-byte chunks
     extern __shared__ __align__(128) unsigned char vis_smem[];
     bf16* sQ = reinterpret_cast<bf16*>(vis_smem);  // [64][VS]
     bf16* sK = sQ + 64 * VS;                       // [2][64][VS]
     bf16* sV = sK + 2 * 64 * VS;                   // [2][64][VS]
+    const int base = seg ? seg[blockIdx.z] : 0, n = seg ? seg[blockIdx.z + 1] - base : N;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, h = blockIdx.y, q0 = blockIdx.x * 64;
-    const size_t hoff = (size_t)h * n * VHD;
-    for (int i = tid; i < 64 * 10; i += 128) {
-        const int r = i / 10, c = i % 10;
+    if (q0 >= n) return;  // (a segment shorter than the grid's longest: the whole block leaves)
+    const size_t hoff = ((size_t)h * N + base) * HD;
+    for (int i = tid; i < 64 * CH; i += 128) {
+        const int r = i / CH, c = i % CH;
         const bool ok = q0 + r < n;
-        cp16(s_addr(sQ + r * VS + c * 8), q + hoff + (size_t)(ok ? q0 + r : 0) * VHD + c * 8, ok);
+        cp16(s_addr(sQ + r * VS + c * 8), q + hoff + (size_t)(ok ? q0 + r : 0) * HD + c * 8, ok);
     }
     auto load_kv = [&](int st, int kb) {
-        for (int i = tid; i < 64 * 10; i += 128) {
-            const int r = i / 10, c = i % 10, key = kb * 64 + r;
+        for (int i = tid; i < 64 * CH; i += 128) {
+            const int r = i / CH, c = i % CH, key = kb * 64 + r;
             const bool ok = key < n;
-            const size_t off = hoff + (size_t)(ok ? key : 0) * VHD + c * 8;
+            const size_t off = hoff + (size_t)(ok ? key : 0) * HD + c * 8;
             cp16(s_addr(sK + (st * 64 + r) * VS + c * 8), k + off, ok);
             cp16(s_addr(sV + (st * 64 + r) * VS + c * 8), v + off, ok);
         }
@@ -102,10 +116,10 @@ extern "C" __global__ void __launch_bounds__(128) vis_attn(const bf16* __restric
     const int g = lane >> 2, t4 = lane & 3;   // the row of an accumulator and its column pair
     const int mi = lane >> 3, r8 = lane & 7;  // ldmatrix: the matrix a lane's address is for, and its row
     const int wrow = warp * 16;
-    uint32_t qa[VHD / 16][4];
-    float o[VHD / 8][4];
+    uint32_t qa[HD / 16][4];
+    float o[HD / 8][4];
 #pragma unroll
-    for (int i = 0; i < VHD / 8; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    for (int i = 0; i < HD / 8; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
     for (int jb = 0; jb < nblk; jb++) {
         if (jb + 1 < nblk) load_kv((jb + 1) & 1, jb + 1);
@@ -114,7 +128,7 @@ extern "C" __global__ void __launch_bounds__(128) vis_attn(const bf16* __restric
         __syncthreads();
         if (jb == 0) {
 #pragma unroll
-            for (int ks = 0; ks < VHD / 16; ks++) ldsm4(qa[ks], s_addr(sQ + (wrow + (mi & 1) * 8 + r8) * VS + (ks * 2 + (mi >> 1)) * 8));
+            for (int ks = 0; ks < HD / 16; ks++) ldsm4(qa[ks], s_addr(sQ + (wrow + (mi & 1) * 8 + r8) * VS + (ks * 2 + (mi >> 1)) * 8));
         }
         const bf16* cK = sK + (jb & 1) * 64 * VS;
         const bf16* cV = sV + (jb & 1) * 64 * VS;
@@ -122,7 +136,7 @@ extern "C" __global__ void __launch_bounds__(128) vis_attn(const bf16* __restric
 #pragma unroll
         for (int i = 0; i < 8; i++) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.f;
 #pragma unroll
-        for (int ks = 0; ks < VHD / 16; ks++) {
+        for (int ks = 0; ks < HD / 16; ks++) {
 #pragma unroll
             for (int nt2 = 0; nt2 < 4; nt2++) {
                 uint32_t b[4];
@@ -131,7 +145,7 @@ extern "C" __global__ void __launch_bounds__(128) vis_attn(const bf16* __restric
                 mma16816(s[nt2 * 2 + 1], qa[ks], b[2], b[3]);
             }
         }
-        // the scale, the keys past the image's last masked, the new row maxima
+        // the scale, the keys past the segment's last masked, the new row maxima
         const bool tail = jb * 64 + 64 > n;
         float mx[2] = {m[0], m[1]};
 #pragma unroll
@@ -158,7 +172,7 @@ extern "C" __global__ void __launch_bounds__(128) vis_attn(const bf16* __restric
             l[i] *= corr[i];
         }
 #pragma unroll
-        for (int i = 0; i < VHD / 8; i++) {
+        for (int i = 0; i < HD / 8; i++) {
             o[i][0] *= corr[0];
             o[i][1] *= corr[0];
             o[i][2] *= corr[1];
@@ -177,7 +191,7 @@ extern "C" __global__ void __launch_bounds__(128) vis_attn(const bf16* __restric
         for (int kk = 0; kk < 4; kk++) {
             uint32_t pa[4] = {pack_bf16(s[2 * kk][0], s[2 * kk][1]), pack_bf16(s[2 * kk][2], s[2 * kk][3]), pack_bf16(s[2 * kk + 1][0], s[2 * kk + 1][1]), pack_bf16(s[2 * kk + 1][2], s[2 * kk + 1][3])};
 #pragma unroll
-            for (int nt2 = 0; nt2 < VHD / 16; nt2++) {
+            for (int nt2 = 0; nt2 < HD / 16; nt2++) {
                 uint32_t b[4];
                 ldsm4t(b, s_addr(cV + (kk * 16 + (mi & 1) * 8 + r8) * VS + (nt2 * 2 + (mi >> 1)) * 8));
                 mma16816(o[nt2 * 2], pa, b[0], b[1]);
@@ -196,13 +210,24 @@ extern "C" __global__ void __launch_bounds__(128) vis_attn(const bf16* __restric
     }
     const int row0 = q0 + wrow + g, row1 = row0 + 8;
     const size_t os = (size_t)gridDim.y * D;
+    bf16* o_seg = out + (size_t)base * os;
 #pragma unroll
-    for (int nt = 0; nt < VHD / 8; nt++) {  // (the D values; the padding's are not written)
+    for (int nt = 0; nt < HD / 8; nt++) {  // (the D values; the padding's are not written)
         if (nt * 8 >= D) break;
         const int col = h * D + nt * 8 + 2 * t4;
-        if (row0 < n) *reinterpret_cast<uint32_t*>(out + (size_t)row0 * os + col) = pack_bf16(o[nt][0] * inv[0], o[nt][1] * inv[0]);
-        if (row1 < n) *reinterpret_cast<uint32_t*>(out + (size_t)row1 * os + col) = pack_bf16(o[nt][2] * inv[1], o[nt][3] * inv[1]);
+        if (row0 < n) *reinterpret_cast<uint32_t*>(o_seg + (size_t)row0 * os + col) = pack_bf16(o[nt][0] * inv[0], o[nt][1] * inv[0]);
+        if (row1 < n) *reinterpret_cast<uint32_t*>(o_seg + (size_t)row1 * os + col) = pack_bf16(o[nt][2] * inv[1], o[nt][3] * inv[1]);
     }
+}
+
+// Each patch over every patch of its image: heads of up to 80 channels (q, k, v [H, n, 80]). Dynamic shared memory: 320 rows of 88.
+extern "C" __global__ void __launch_bounds__(128) vis_attn(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v, bf16* __restrict__ out, int n, float sl2, int D) {
+    vis_attn_t<80>(q, k, v, out, n, sl2, D, nullptr);
+}
+
+// Each patch over the patches of its segment (seg, the grid's z): heads of up to 96 channels (q, k, v [H, N, 96]; Muse Spark's tower's windows). Dynamic shared memory: 320 rows of 104.
+extern "C" __global__ void __launch_bounds__(128) vis_attn96(const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v, bf16* __restrict__ out, int N, float sl2, int D, const int* seg) {
+    vis_attn_t<96>(q, k, v, out, N, sl2, D, seg);
 }
 
 // dst [rows, cd] = src [rows, cs] with zeros past cs (cd >= cs): a matrix's columns padded to the products' step.
@@ -214,5 +239,3 @@ extern "C" __global__ void vis_pad(const bf16* src, bf16* dst, int cs, int cd, l
     }
 }
 
-#undef VHD
-#undef VS

@@ -93,6 +93,18 @@ pub struct Prep {
     /// The image read as a thumbnail and slices (`kinds::Slices`, a tower of slices'), and the tokens of its number in the prompt where the
     /// processor writes one; None: as `tiles` says.
     pub slices: Option<(crate::runtime::kinds::Slices, Option<Numbered>)>,
+    /// The image sized by its count of tokens (`TokenCut`: Muse Spark's processor); None: as `tiles` and `slices` say, else by `min_pixels` and
+    /// `max_pixels`.
+    pub tokens: Option<TokenCut>,
+}
+
+/// An image sized by its count of tokens (Muse Glimmer's and Muse Spark's processor, transformers' `MuseGlimmerImageProcessor`): resized whole to the grid
+/// of blocks of `merge` x `merge` patches nearest its shape of at most `most` blocks (`token_grid`), Lanczos, antialiased; each patch its frames' pixels
+/// in turn, a frame's channels in turn (`kinds::Patches::frame_major`); its tokens between the `marks` (the tokenizer's ids of `kinds::Splice::marks`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TokenCut {
+    pub most: usize,
+    pub marks: Option<[u32; 2]>,
 }
 
 /// The tokens an image's number in its prompt is written with (MiniCPM-V's `<image_id>N</image_id>`, the processor's `use_image_id`): the two marks
@@ -146,6 +158,8 @@ pub struct Image {
     /// An image read as a thumbnail and slices: its crops (their patches one crop after another, each in the cut `kinds::Slices` says; `gh` the
     /// patches of all of them, `gw` 1).
     pub slices: Option<SliceGrid>,
+    /// The tokens its tokens are put between in the text (`TokenCut::marks`), where it has them.
+    pub marks: Option<[u32; 2]>,
 }
 
 /// The tiles of an image read as tiles (`kinds::Tiles`), beside its base tile: the grid's `rows` x `cols` tiles, the rows of the text a side a tile
@@ -295,6 +309,20 @@ pub fn slice_places(gh: usize, gw: usize) -> Vec<(usize, usize)> {
     rc
 }
 
+/// The id of the added token `name` of the tokenizer of the model in `dir` (tokenizer.json), else an error that names it.
+fn added_token(dir: &Path, name: &str) -> Result<u32> {
+    let path = dir.join("tokenizer.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    let t = json::parse(&text).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+    t.get("added_tokens")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().find(|x| x.get("content").and_then(Value::as_str) == Some(name)))
+        .and_then(|x| x.get("id"))
+        .and_then(Value::as_u64)
+        .map(|x| x as u32)
+        .ok_or_else(|| Error(format!("{}: no token {name}, where the processor puts an image's tokens between it and its pair", path.display())))
+}
+
 /// The tokenizer's image id marks (`<image_id>`, `</image_id>`) and each digit's token (tokenizer.json of the model in `dir`).
 fn numbered(dir: &Path) -> Result<Numbered> {
     let path = dir.join("tokenizer.json");
@@ -344,12 +372,15 @@ impl Prep {
     /// The image bounds of the model in `dir` whose tower is `v` (preprocessor_config.json: its patches the tower's, its mean and deviation 0.5); `max_pixels`
     /// lowers the top bound (the processor's 16.8 M pixels are 16,384 tokens an image).
     pub fn load(dir: &Path, v: &VisionDesc, max_pixels: Option<usize>) -> Result<Prep> {
-        let cut = crate::runtime::kinds::Patches { channels: v.channels, patch: v.patch, frames: v.frames, merge: v.merge };
+        let cut = crate::runtime::kinds::Patches { channels: v.channels, patch: v.patch, frames: v.frames, merge: v.merge, frame_major: false };
         Prep::load_cut(dir, &cut, v.image_token, v.place, max_pixels)
     }
 
     /// `load` for a tower of stages: its patches' cut and its splice's token and place.
     pub fn load_stages(dir: &Path, t: &crate::runtime::kinds::TowerDesc, max_pixels: Option<usize>) -> Result<Prep> {
+        if t.patches.frame_major {
+            return Prep::load_tokens(dir, t, max_pixels);
+        }
         if let Some(s) = &t.slices {
             return Prep::load_slices(dir, t, s);
         }
@@ -400,7 +431,18 @@ impl Prep {
         }
         let (lo, hi) = (size("shortest_edge").unwrap_or(65536), size("longest_edge").unwrap_or(16_777_216));
         let hi = max_pixels.map_or(hi, |m| m.min(hi)).max(lo);
-        Ok(Prep { min_pixels: lo, max_pixels: hi, image_token, patch: cut.patch, merge: cut.merge, frames: cut.frames, place, tiles: None, slices: None })
+        Ok(Prep {
+            min_pixels: lo,
+            max_pixels: hi,
+            image_token,
+            patch: cut.patch,
+            merge: cut.merge,
+            frames: cut.frames,
+            place,
+            tiles: None,
+            slices: None,
+            tokens: None,
+        })
     }
 
     /// `load_stages` for a tower of tiles (`kinds::Tiles`): the image processor's settings must be the LLaVA-NeXT processor's with the tower's tiles
@@ -455,6 +497,7 @@ impl Prep {
             place: t.splice.place,
             tiles: Some((tiles.clone(), per)),
             slices: None,
+            tokens: None,
         })
     }
 
@@ -506,11 +549,109 @@ impl Prep {
             place: t.splice.place,
             tiles: None,
             slices: Some((s.clone(), numbered)),
+            tokens: None,
         })
+    }
+
+    /// `load_stages` for a tower whose patches are a frame's channels in turn (`kinds::Patches::frame_major`: Muse Spark's): the image processor's settings
+    /// (processor_config.json's `image_processor`, else preprocessor_config.json) must be Muse Glimmer's processor's with the tower's patches (its
+    /// `patch_size`, `merge_size` and `temporal_patch_size`), a mean and deviation of 0.5, Lanczos (PIL's 1) and every step on; an image is at most
+    /// `max_image_tokens` tokens (4,096 where unsaid), fewer where `max_pixels` (pixels of whole blocks) says so; the marks around its tokens are the
+    /// tokenizer's tokens of the splice's (tokenizer.json).
+    fn load_tokens(dir: &Path, t: &crate::runtime::kinds::TowerDesc, max_pixels: Option<usize>) -> Result<Prep> {
+        let (p, pc) = settings(dir)?;
+        let num = |k: &str| pc.get(k).and_then(Value::as_u64).map(|x| x as usize);
+        let halves = |k: &str| {
+            pc.get(k)
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.len() == 3 && a.iter().all(|x| matches!(x, Value::Number(n) if n.parse::<f64>().ok() == Some(0.5))))
+        };
+        let off = ["do_resize", "do_rescale", "do_normalize", "do_convert_rgb"].iter().any(|k| pc.get(k).and_then(Value::as_bool) == Some(false));
+        let class = pc.get("image_processor_type").and_then(Value::as_str);
+        let cut = &t.patches;
+        if class.is_some_and(|c| c != "MuseGlimmerImageProcessor")
+            || num("patch_size").is_some_and(|x| x != cut.patch)
+            || num("merge_size").is_some_and(|x| x != cut.merge)
+            || num("temporal_patch_size").is_some_and(|x| x != cut.frames)
+            || num("resample").is_some_and(|r| r != 1)
+            || !halves("image_mean")
+            || !halves("image_std")
+            || off
+            || cut.channels != 3
+        {
+            return err(format!(
+                "{}: not the processor of this tower (Muse Glimmer's: patches of {} in blocks of {}, {} frames, a mean and deviation of 0.5, Lanczos, every step on): not supported",
+                p.display(),
+                cut.patch,
+                cut.merge,
+                cut.frames
+            ));
+        }
+        let block = cut.patch * cut.merge;
+        let said = num("max_image_tokens").unwrap_or(4096);
+        let most = max_pixels.map_or(said, |m| said.min(m / (block * block))).max(1);
+        let marks = match t.splice.marks {
+            None => None,
+            Some([a, b]) => {
+                let (ta, tb) = (added_token(dir, a)?, added_token(dir, b)?);
+                Some([ta, tb])
+            }
+        };
+        Ok(Prep {
+            min_pixels: block * block,
+            max_pixels: most * block * block,
+            image_token: t.splice.image_token,
+            patch: cut.patch,
+            merge: cut.merge,
+            frames: cut.frames,
+            place: t.splice.place,
+            tiles: None,
+            slices: None,
+            tokens: Some(TokenCut { most, marks }),
+        })
+    }
+
+    /// An image's bytes as a tower sized by tokens reads them (`TokenCut`): decoded, resized whole to its grid of blocks (`token_grid`, Lanczos), normalized,
+    /// cut into patches in its blocks, each patch's frames in turn and a frame's channels in turn.
+    fn image_tokens(&self, bytes: &[u8], cut: TokenCut) -> Result<Image> {
+        let (w, h, rgb) = crate::pixels::rgb(bytes).map_err(Error)?;
+        let (p, m) = (self.patch, self.merge);
+        if w == 0 || h == 0 {
+            return err(format!("an image of {w} x {h}"));
+        }
+        let (bh, bw) = token_grid(h, w, p * m, cut.most);
+        let (nh, nw) = (bh * p * m, bw * p * m);
+        let rgb = resize_with(&rgb, w, h, nw, nh, Resample::Lanczos);
+        let (gh, gw) = (nh / p, nw / p);
+        let mut patches = Vec::with_capacity(gh * gw * 3 * self.frames * p * p);
+        let px = |c: usize, y: usize, x: usize| bf16((rgb[(y * nw + x) * 3 + c] as f32 - 127.5) / 127.5);
+        for br in 0..gh / m {
+            for bc in 0..gw / m {
+                for ir in 0..m {
+                    for ic in 0..m {
+                        let (r, c) = ((br * m + ir) * p, (bc * m + ic) * p);
+                        for _ in 0..self.frames {
+                            for ch in 0..3 {
+                                for y in 0..p {
+                                    patches.extend((0..p).map(|x| px(ch, r + y, c + x)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        use std::hash::{Hash, Hasher};
+        let mut k = std::collections::hash_map::DefaultHasher::new();
+        (bytes, cut.most, "tokens").hash(&mut k);
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: cut.marks })
     }
 
     /// The most tokens an image is in the text.
     pub fn most_tokens(&self) -> usize {
+        if let Some(c) = &self.tokens {
+            return c.most;
+        }
         if self.slices.is_some() {
             return self.max_pixels / (self.patch * self.patch * 16);
         }
@@ -570,7 +711,16 @@ impl Prep {
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, side, tiles.grids.len()).hash(&mut k);
         let keep = kept(h, w, tr * per, tc * per);
-        Ok(Image { gh: (1 + tr * tc) * g, gw: g, patches, merge: 1, key: k.finish(), tiles: Some(TileGrid { rows: tr, cols: tc, per, keep }), slices: None })
+        Ok(Image {
+            gh: (1 + tr * tc) * g,
+            gw: g,
+            patches,
+            merge: 1,
+            key: k.finish(),
+            tiles: Some(TileGrid { rows: tr, cols: tc, per, keep }),
+            slices: None,
+            marks: None,
+        })
     }
 
     /// An image's bytes as a tower of slices reads them (`kinds::Slices`): the thumbnail and the slices, each normalized and cut into patches in the
@@ -637,11 +787,23 @@ impl Prep {
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, s.scale, s.most).hash(&mut k);
         let n = grids.iter().map(|g| g.0 * g.1).sum();
-        Ok(Image { gh: n, gw: 1, patches, merge: 4, key: k.finish(), tiles: None, slices: Some(SliceGrid { crops: grids, grid: (gy, gx), text, numbered }) })
+        Ok(Image {
+            gh: n,
+            gw: 1,
+            patches,
+            merge: 4,
+            key: k.finish(),
+            tiles: None,
+            slices: Some(SliceGrid { crops: grids, grid: (gy, gx), text, numbered }),
+            marks: None,
+        })
     }
 
     /// An image's bytes as the tower reads them: decoded, resized, normalized, cut into patches.
     pub fn image(&self, bytes: &[u8]) -> Result<Image> {
+        if let Some(cut) = self.tokens {
+            return self.image_tokens(bytes, cut);
+        }
         if let Some((s, numbered)) = &self.slices {
             return self.image_slices(bytes, s, *numbered);
         }
@@ -674,7 +836,7 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, self.min_pixels, self.max_pixels).hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None })
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None })
     }
 }
 
@@ -930,9 +1092,81 @@ fn smart_resize(h: usize, w: usize, min_pixels: usize, max_pixels: usize, factor
     Ok((hb as usize, wb as usize))
 }
 
-/// The taps of each output pixel of an axis `inp` long resized to `out` (bicubic, a = -0.5, widened by the scale where it shrinks, as torchvision's antialiased resize has them): the first
-/// input pixel and the weights, in int16 at the precision (bits) the largest weight allows.
-fn taps(inp: usize, out: usize) -> (Vec<(usize, Vec<i16>)>, u32) {
+/// Muse Glimmer's processor's `smart_resize` (transformers' image_processing_muse_glimmer.py), its grid of blocks: an image of `h` x `w` pixels in blocks of
+/// `block` pixels is h / block by w / block blocks, brought down keeping its shape to `most` blocks where it is more; of that size's whole numbers of
+/// blocks above and below each side (none of them 0, no more than `most` blocks in all), the one whose shape is nearest the image's, the first of
+/// those as near in the order Python's set of them gives (`py_set_order`); none: each side rounded (half to even), 1 at least.
+pub fn token_grid(h: usize, w: usize, block: usize, most: usize) -> (usize, usize) {
+    let (mut ih, mut iw) = (h as f64 / block as f64, w as f64 / block as f64);
+    let ratio = if ih > 0.0 { iw / ih } else { 1.0 };
+    if ih * iw > most as f64 {
+        ih = (most as f64 / ratio).powf(0.5);
+        iw = ih * ratio;
+    }
+    let (fh, ch, fw, cw) = (ih.floor() as i64, ih.ceil() as i64, iw.floor() as i64, iw.ceil() as i64);
+    let found: Vec<(i64, i64)> =
+        py_set_order(&[(fh, fw), (fh, cw), (ch, fw), (ch, cw)]).into_iter().filter(|&(a, b)| a >= 1 && b >= 1 && a * b <= most as i64).collect();
+    let near = |&(a, b): &(i64, i64)| (a as f64 / b as f64 - h as f64 / w as f64).abs();
+    let best = found.iter().fold(None, |best: Option<(i64, i64)>, g| match best {
+        Some(b) if near(&b) <= near(g) => Some(b),
+        _ => Some(*g),
+    });
+    let (a, b) = best.unwrap_or(((ih.round_ties_even() as i64).max(1), (iw.round_ties_even() as i64).max(1)));
+    (a as usize, b as usize)
+}
+
+/// Pairs of small non-negative numbers in the order CPython's `list(set(pairs))` gives them (the processor's candidates' order, which picks among
+/// those as near): each pair's tuple hash (CPython's xxHash-based `tuplehash`, a small number's hash itself), put in order in a table of 8 slots at
+/// hash & 7 or, where that slot is taken, at the next place of CPython's probe (i = 5 i + 1 + perturb, perturb shifted 5 down each time), a pair
+/// already there not again; the slots then read in order.
+pub fn py_set_order(pairs: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    const P1: u64 = 11_400_714_785_074_694_791;
+    const P2: u64 = 14_029_467_366_897_019_727;
+    const P5: u64 = 2_870_177_450_012_600_261;
+    let hash = |&(a, b): &(i64, i64)| -> u64 {
+        let mut acc = P5;
+        for lane in [a as u64, b as u64] {
+            acc = acc.wrapping_add(lane.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        }
+        let acc = acc.wrapping_add(2 ^ (P5 ^ 3_527_539));
+        if acc == u64::MAX {
+            1_546_275_796
+        } else {
+            acc
+        }
+    };
+    let mut table: [Option<(i64, i64)>; 8] = [None; 8];
+    for p in pairs {
+        let h = hash(p);
+        let (mut i, mut perturb) = ((h & 7) as usize, h);
+        loop {
+            match table[i] {
+                None => {
+                    table[i] = Some(*p);
+                    break;
+                }
+                Some(q) if q == *p => break,
+                Some(_) => {
+                    perturb >>= 5;
+                    i = ((i as u64).wrapping_mul(5).wrapping_add(1).wrapping_add(perturb) & 7) as usize;
+                }
+            }
+        }
+    }
+    table.into_iter().flatten().collect()
+}
+
+/// A resize's filter: bicubic (a = -0.5, two pixels either side) or Lanczos (a = 3, three either side), each widened by the scale where it shrinks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Resample {
+    Bicubic,
+    Lanczos,
+}
+
+/// The taps of each output pixel of an axis `inp` long resized to `out` by the filter `f` (bicubic, a = -0.5; Lanczos, sinc(x) sinc(x / 3) within 3,
+/// sinc(x) = sin(pi x) / (pi x), PIL's; widened by the scale where it shrinks, as torchvision's antialiased resize has them): the first input pixel and
+/// the weights, in int16 at the precision (bits) the largest weight allows.
+fn taps_with(inp: usize, out: usize, f: Resample) -> (Vec<(usize, Vec<i16>)>, u32) {
     let cubic = |x: f64| -> f64 {
         let (a, x) = (-0.5, x.abs());
         if x < 1.0 {
@@ -943,8 +1177,27 @@ fn taps(inp: usize, out: usize) -> (Vec<(usize, Vec<i16>)>, u32) {
             0.0
         }
     };
+    let sinc = |x: f64| -> f64 {
+        if x == 0.0 {
+            1.0
+        } else {
+            let x = x * std::f64::consts::PI;
+            x.sin() / x
+        }
+    };
+    let lanczos = |x: f64| -> f64 {
+        if (-3.0..3.0).contains(&x) {
+            sinc(x) * sinc(x / 3.0)
+        } else {
+            0.0
+        }
+    };
+    let (half, filter): (f64, &dyn Fn(f64) -> f64) = match f {
+        Resample::Bicubic => (2.0, &cubic),
+        Resample::Lanczos => (3.0, &lanczos),
+    };
     let scale = inp as f64 / out as f64;
-    let support = if scale >= 1.0 { 2.0 * scale } else { 2.0 };
+    let support = if scale >= 1.0 { half * scale } else { half };
     let most = (support as f32).ceil() as i64 * 2 + 1;
     let invscale = if scale >= 1.0 { 1.0 / scale } else { 1.0 };
     let mut rows = Vec::with_capacity(out);
@@ -953,7 +1206,7 @@ fn taps(inp: usize, out: usize) -> (Vec<(usize, Vec<i16>)>, u32) {
         let center = scale * (i as f64 + 0.5);
         let xmin = ((center - support + 0.5) as i64).max(0);
         let xsize = (((center + support + 0.5) as i64).min(inp as i64) - xmin).clamp(0, most);
-        let mut w: Vec<f64> = (0..xsize).map(|j| cubic((j as f64 + xmin as f64 - center + 0.5) * invscale)).collect();
+        let mut w: Vec<f64> = (0..xsize).map(|j| filter((j as f64 + xmin as f64 - center + 0.5) * invscale)).collect();
         let total: f64 = w.iter().sum();
         if total != 0.0 {
             w.iter_mut().for_each(|x| *x /= total);
@@ -985,9 +1238,14 @@ fn taps(inp: usize, out: usize) -> (Vec<(usize, Vec<i16>)>, u32) {
 /// RGB8 rows (w x h) resized to nw x nh: the width first, then the height, each a pass of `taps` rounded to 8 bits (a side that keeps its length is not resampled), as torchvision resizes
 /// a uint8 image (bicubic, antialiased: the processor's).
 fn resize(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
+    resize_with(rgb, w, h, nw, nh, Resample::Bicubic)
+}
+
+/// `resize` with the filter `f`.
+fn resize_with(rgb: &[u8], w: usize, h: usize, nw: usize, nh: usize, f: Resample) -> Vec<u8> {
     // (a pass along an axis of `inp` pixels to `out`: `lines` lines, (the lines' stride, the pixels' step) in bytes in and out)
     let pass = |src: &[u8], inp: usize, out: usize, lines: usize, (si, ti): (usize, usize), (so, to): (usize, usize)| -> Vec<u8> {
-        let (taps, prec) = taps(inp, out);
+        let (taps, prec) = taps_with(inp, out, f);
         let mut dst = vec![0u8; lines * out * 3];
         for line in 0..lines {
             for (o, (x0, wt)) in taps.iter().enumerate() {
@@ -1022,9 +1280,15 @@ pub fn expand(ids: &[u32], image: u32, imgs: &[Arc<Image>]) -> Result<Vec<u32>> 
     for &t in ids {
         if t == image {
             // (an image of slices: its number in the prompt, its marks and its tokens)
-            match &imgs[k].slices {
-                Some(s) => out.extend(s.ids(k)),
-                None => out.extend(std::iter::repeat_n(image, imgs[k].tokens())),
+            match (&imgs[k].slices, imgs[k].marks) {
+                (Some(s), _) => out.extend(s.ids(k)),
+                // (its tokens between its marks, as the processor puts them)
+                (None, Some([a, b])) => {
+                    out.push(a);
+                    out.extend(std::iter::repeat_n(image, imgs[k].tokens()));
+                    out.push(b);
+                }
+                (None, None) => out.extend(std::iter::repeat_n(image, imgs[k].tokens())),
             }
             k += 1;
         } else {
@@ -1896,12 +2160,12 @@ mod tests {
     fn a_tower_of_stages_reads_the_processors_settings() {
         use crate::runtime::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerDesc, TowerOut};
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 16, frames: 2, merge: 2 },
+            patches: Patches { channels: 3, patch: 16, frames: 2, merge: 2, frame_major: false },
             hidden: 128,
             embed: PatchEmbed::LinearRms { eps: 1e-5 },
             layers: Vec::new(),
             projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 256, act: Act::Gelu, out: 512, bias: true, merged_norm: None }),
-            splice: Splice { image_token: 7, place: "<s><i><e>", positions: ImagePositions::Sequence },
+            splice: Splice { image_token: 7, place: "<s><i><e>", positions: ImagePositions::Sequence, marks: None },
             tiles: None,
             slices: None,
         };
@@ -1969,7 +2233,18 @@ mod tests {
         }
         // a small tower's: tiles of 4 pixels in patches of 2, one row of the text a side a tile; a picture of 6 x 4 pixels, each pixel its own grey
         let tiles = Tiles { side: 4, grids: vec![(4, 4), (4, 8), (8, 4)] };
-        let prep = Prep { min_pixels: 16, max_pixels: 48, image_token: 7, patch: 2, merge: 1, frames: 1, place: "<i>", tiles: Some((tiles, 1)), slices: None };
+        let prep = Prep {
+            min_pixels: 16,
+            max_pixels: 48,
+            image_token: 7,
+            patch: 2,
+            merge: 1,
+            frames: 1,
+            place: "<i>",
+            tiles: Some((tiles, 1)),
+            slices: None,
+            tokens: None,
+        };
         assert_eq!(prep.most_tokens(), 1 + 2 * 2);
         let mut png = vec![0u8; 0];
         {
@@ -2029,12 +2304,12 @@ mod tests {
         use crate::runtime::kinds::{Act, ImagePositions, PatchEmbed, Patches, Pick, Splice, Tap, Tiles, TowerDesc, TowerOut, Windows};
         let taps = vec![Tap { after: 1, pick: Pick::Mean, layer: 0 }];
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 16, frames: 1, merge: 1 },
+            patches: Patches { channels: 3, patch: 16, frames: 1, merge: 1, frame_major: false },
             hidden: 128,
             embed: PatchEmbed::BiasPositions { side: 4 },
             layers: Vec::new(),
             projector: TowerOut::Windows(Windows { norm_eps: 1e-6, window: 2, queries: 1, heads: 2, inter: 256, act: Act::Gelu, eps: 1e-12, out: 512, taps }),
-            splice: Splice { image_token: 7, place: "<image>\n", positions: ImagePositions::Sequence },
+            splice: Splice { image_token: 7, place: "<image>\n", positions: ImagePositions::Sequence, marks: None },
             tiles: Some(Tiles { side: 64, grids: vec![(64, 64), (64, 128)] }),
             slices: None,
         };
@@ -2097,7 +2372,7 @@ mod tests {
         assert!(positions(&ids, 9, &[]).is_err());
         assert_eq!(positions(&[5, 6], 9, &[]).unwrap(), (vec![[0; 3], [1; 3]], 2));
         // the template's one place an image, made as long as its tokens
-        let img = |gh, gw| Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None, slices: None });
+        let img = |gh, gw| Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None, slices: None, marks: None });
         assert_eq!(expand(&[1, 9, 2, 9, 3], 9, &[img(2, 4), img(4, 2)]).unwrap(), [1, 9, 9, 2, 9, 9, 3]);
         assert!(expand(&[1, 9, 9], 9, &[img(2, 2)]).is_err());
     }
@@ -2141,13 +2416,88 @@ mod tests {
         Sha256::digest(&bytes).iter().map(|x| format!("{x:02x}")).collect()
     }
 
+    /// Muse Spark's preprocessing on any machine: the fixture's picture at the release's settings (patches of 14 in blocks of 2, two frames, up to 4,096
+    /// tokens) is resized to 26 x 34 patches (221 tokens) and its pixel tensor is, value for value, the one transformers 5.18.0's
+    /// `MuseGlimmerImageProcessor` makes with those settings (torchvision 0.28.0, Lanczos on the CPU), rounded to bf16, its patches put in the blocks'
+    /// order: the digest is of the processor's tensor, taken apart from this code. The decode, the grid, the Lanczos resize, the normalization and a
+    /// patch's frames before its channels are held by it; and its tokens are put between its marks.
+    #[test]
+    fn a_muse_images_pixels_are_the_processors() {
+        let cut = TokenCut { most: 4096, marks: Some([5, 6]) };
+        let prep = Prep {
+            min_pixels: 28 * 28,
+            max_pixels: 4096 * 28 * 28,
+            image_token: 7,
+            patch: 14,
+            merge: 2,
+            frames: 2,
+            place: "<i>",
+            tiles: None,
+            slices: None,
+            tokens: Some(cut),
+        };
+        let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (26, 34, 2, 221, 26 * 34 * 1176));
+        assert_eq!(digest(&img), "4c44489b9a9b7909a9c72172dde40cd915d4fee5ec04aae893aa12ba3d50d533");
+        assert_eq!(expand(&[1, 7, 2], 7, &[Arc::new(img)]).unwrap(), [vec![1, 5], vec![7; 221], vec![6, 2]].concat());
+    }
+
+    /// Muse Spark's processor's grids of blocks (28 pixels, at most 4,096 or 256 tokens) are transformers 5.18.0's `smart_resize`'s
+    /// (image_processing_muse_glimmer.py), taken apart from this code: square (where two grids are as near and the order of Python's set of them
+    /// picks), wide, tall, past the cap, tiny, very wide; and the order of a set of pairs is CPython's (`list(set(itertools.product(..)))`).
+    #[test]
+    fn muse_grids_are_the_processors() {
+        let sizes = [
+            (1000, 1000),
+            (230, 320),
+            (420, 150),
+            (400, 720),
+            (3000, 4000),
+            (4000, 3000),
+            (10, 10),
+            (28, 28),
+            (100, 5000),
+            (1080, 1920),
+            (512, 512),
+            (777, 333),
+        ];
+        let most = [(36, 36), (8, 11), (15, 5), (14, 25), (55, 73), (73, 55), (1, 1), (1, 1), (4, 179), (39, 69), (19, 19), (28, 12)];
+        let few = [(16, 16), (8, 11), (15, 5), (12, 21), (14, 18), (18, 14), (1, 1), (1, 1), (2, 113), (12, 21), (16, 16), (24, 10)];
+        for ((&(h, w), &a), &b) in sizes.iter().zip(&most).zip(&few) {
+            assert_eq!((token_grid(h, w, 28, 4096), token_grid(h, w, 28, 256)), (a, b), "{h} x {w}");
+        }
+        let product = |a: [i64; 2], b: [i64; 2]| [(a[0], b[0]), (a[0], b[1]), (a[1], b[0]), (a[1], b[1])];
+        for (a, b, want) in [
+            ([35, 36], [35, 36], vec![(35, 36), (36, 35), (36, 36), (35, 35)]),
+            ([8, 9], [11, 12], vec![(9, 11), (9, 12), (8, 11), (8, 12)]),
+            ([5, 6], [15, 15], vec![(5, 15), (6, 15)]),
+            ([0, 1], [3, 4], vec![(1, 3), (0, 3), (0, 4), (1, 4)]),
+            ([63, 64], [63, 64], vec![(64, 63), (63, 63), (63, 64), (64, 64)]),
+            ([10, 11], [10, 11], vec![(10, 10), (10, 11), (11, 10), (11, 11)]),
+            ([2, 3], [2, 3], vec![(2, 3), (3, 2), (3, 3), (2, 2)]),
+        ] {
+            assert_eq!(py_set_order(&product(a, b)), want, "{a:?} {b:?}");
+        }
+    }
+
     /// LFM3-VL's preprocessing on any machine: the fixture's picture at the release's settings (patches of 16 in blocks of 2, two frames, the bounds
     /// 65,536 to 1,048,576 pixels) is resized to 512 x 384 and its pixel tensor is, value for value, the one transformers 5.18.0's
     /// `Qwen2VLImageProcessor` makes with those settings, rounded to bf16: the digest is of the processor's tensor, taken apart from this code.
     /// The decode, the bicubic resize, the normalization and the order of the patches are held by it.
     #[test]
     fn a_whole_images_pixels_are_the_processors() {
-        let prep = Prep { min_pixels: 65536, max_pixels: 1 << 20, image_token: 7, patch: 16, merge: 2, frames: 2, place: "<i>", tiles: None, slices: None };
+        let prep = Prep {
+            min_pixels: 65536,
+            max_pixels: 1 << 20,
+            image_token: 7,
+            patch: 16,
+            merge: 2,
+            frames: 2,
+            place: "<i>",
+            tiles: None,
+            slices: None,
+            tokens: None,
+        };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.tokens(), img.patches.len()), (24, 32, 2, 192, 1_179_648));
         assert!(img.tiles.is_none());
@@ -2180,6 +2530,7 @@ mod tests {
             place: "<i>",
             tiles: Some((tiles, 12)),
             slices: None,
+            tokens: None,
         };
         let img = prep.image(SHAPES).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((img.gh, img.gw, img.merge, img.patches.len()), (72, 24, 1, 1_327_104));
@@ -2202,6 +2553,7 @@ mod tests {
             place: "<|image_pad|>\n",
             tiles: None,
             slices: Some((s, Some(numbered))),
+            tokens: None,
         }
     }
 
@@ -2464,18 +2816,22 @@ mod tests {
     /// id config.json names, the release's chat template writes an image part as that place, and the fixture's picture is as many tokens as the
     /// family's arithmetic says for the small tower (LFM3-VL's: 512 x 384 pixels in blocks of 32; Granite Vision's: tiles of 64 pixels, two rows a
     /// side a tile, the base tile and the kept part of a grid of 1 x 2 tiles with a newline a row; MiniCPM-V 4.7's: the release's thumbnail of 28 x
-    /// 36 patches).
+    /// 36 patches; Muse Spark's: 26 x 34 patches in blocks of 2 x 2, within its 256 tokens, between two marks).
     #[cfg(feature = "dev")]
     #[test]
     fn the_small_models_that_read_images_are_servable() {
-        for (case, place, tokens) in
-            [("lfm3-vl", "<|vision_start|><|image|><|vision_end|>", 192), ("granite-vision", "<image>\n", 4 + 2 * 3), ("minicpm-v", "<|image_pad|>\n", 63)]
-        {
+        for (case, place, tokens) in [
+            ("lfm3-vl", "<|vision_start|><|image|><|vision_end|>", 192),
+            ("granite-vision", "<image>\n", 4 + 2 * 3),
+            ("minicpm-v", "<|image_pad|>\n", 63),
+            ("muse", "<|patch|>", 221),
+        ] {
             let dir = std::env::temp_dir().join(format!("glyd-seeing-{}-{case}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             match case {
                 "lfm3-vl" => crate::logits::lfm3_vl_random(&dir),
                 "minicpm-v" => crate::logits::minicpm_v_random(&dir),
+                "muse" => crate::muse_ref::random(&dir),
                 _ => crate::logits::granite_vision_random(&dir),
             }
             .unwrap_or_else(|e| panic!("{case}: {}", e.msg));
@@ -2492,8 +2848,14 @@ mod tests {
             let ids = tok.encode_with(&format!("a{place}b"), false).unwrap();
             assert_eq!(ids.iter().filter(|&&i| i == prep.image_token).count(), 1, "{case}: {ids:?}");
             assert!(!ids.contains(&0), "{case}: {ids:?}");
-            // (an image of slices' place has its marks too: its number's three and the thumbnail's two)
-            let marks = if img.slices.is_some() { 5 } else { 0 };
+            // (an image of slices' place has its marks too: its number's three and the thumbnail's two; Muse Spark's its two)
+            let marks = if img.slices.is_some() {
+                5
+            } else if img.marks.is_some() {
+                2
+            } else {
+                0
+            };
             assert_eq!(expand(&ids, prep.image_token, &[Arc::new(img)]).unwrap().len(), ids.len() + tokens + marks - 1, "{case}");
             let chat = crate::chat::Chat::load(&dir).unwrap_or_else(|e| panic!("{case}: {}", e.msg)).unwrap_or_else(|| panic!("{case}: no chat template"));
             assert_eq!(chat.image_part().as_deref(), Some(place), "{case}");

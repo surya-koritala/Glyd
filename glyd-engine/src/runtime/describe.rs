@@ -4262,12 +4262,12 @@ fn granite_vision_tower(mut d: Described, c: &ModelConfig) -> Result<Described> 
         .collect();
     d.shapes = shapes;
     d.tower = Some(TowerDesc {
-        patches: Patches { channels, patch, frames: 1, merge: 1 },
+        patches: Patches { channels, patch, frames: 1, merge: 1, frame_major: false },
         hidden,
         embed: PatchEmbed::BiasPositions { side: grid },
         layers: vec![TowerLayer { mixer: TowerMixer::Plain { heads, act: tower_act }, inter, eps }; n],
         projector: TowerOut::Windows(Windows { norm_eps: 1e-6, window, queries, heads: hidden / 64, inter: q_inter, act: q_act, eps: q_eps, out, taps }),
-        splice: Splice { image_token, place: "<image>\n", positions: ImagePositions::Sequence },
+        splice: Splice { image_token, place: "<image>\n", positions: ImagePositions::Sequence, marks: None },
         tiles: Some(Tiles { side, grids }),
         slices: None,
     });
@@ -6139,6 +6139,7 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         patch: k.opt_usize("patch_size")?.unwrap_or(16),
         frames: k.opt_usize("temporal_patch_size")?.unwrap_or(2),
         merge: k.opt_usize("spatial_merge_size")?.unwrap_or(2),
+        frame_major: false,
     };
     let kernel = k.opt_usize("conv_kernel_size")?.unwrap_or(3);
     let eps = k.opt_f64("norm_eps")?.unwrap_or(1e-5) as f32;
@@ -6233,7 +6234,9 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             match layer.mixer {
                 TowerMixer::Attention { .. } => r.extend(names::roles(part::TOWER_ATTENTION, &p, 0, all)),
                 TowerMixer::GatedConv { .. } => r.extend(names::roles(part::TOWER_CONV, &p, 0, all)),
-                TowerMixer::Plain { .. } | TowerMixer::WindowMerge { .. } => unreachable!("the layers above are convolutions and attention"),
+                TowerMixer::Plain { .. } | TowerMixer::WindowMerge { .. } | TowerMixer::Windowed { .. } => {
+                    unreachable!("the layers above are convolutions and attention")
+                }
             }
             shape_roles(
                 &mut shapes,
@@ -6265,7 +6268,7 @@ fn lfm3_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
         embed: PatchEmbed::LinearRms { eps },
         layers,
         projector: TowerOut::Mlp(Projector { norm_eps, hidden: proj_hidden, act, out, bias, merged_norm: None }),
-        splice: Splice { image_token, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence },
+        splice: Splice { image_token, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence, marks: None },
         tiles: None,
         slices: None,
     });
@@ -7914,12 +7917,12 @@ fn minicpm_v_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     }
     d.shapes = shapes;
     d.tower = Some(TowerDesc {
-        patches: Patches { channels, patch, frames: 1, merge: 2 },
+        patches: Patches { channels, patch, frames: 1, merge: 2, frame_major: false },
         hidden,
         embed: PatchEmbed::BiasBuckets { side },
         layers,
         projector: TowerOut::Mlp(Projector { norm_eps: eps, hidden: merged, act: Act::Gelu, out, bias: true, merged_norm: Some(1e-6) }),
-        splice: Splice { image_token, place: "<|image_pad|>\n", positions: ImagePositions::Canvas },
+        splice: Splice { image_token, place: "<|image_pad|>\n", positions: ImagePositions::Canvas, marks: None },
         tiles: None,
         slices: Some(Slices { scale, most: 9, block: patch * 4, image, slice, newline }),
     });
@@ -11765,7 +11768,138 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         vision: None,
         rope: None,
     };
-    finish(&k, desc, &names::MUSE, prefix, roles, 0)
+    muse_tower(finish(&k, desc, &names::MUSE, prefix, roles, 0)?, c)
+}
+
+/// Muse Spark's vision tower, its adapter and its projection (`kinds::TowerDesc`; transformers' `MuseSparkVisionModel`, which is Muse Glimmer's class, and
+/// `MuseSparkModel.get_image_features`) added to its text model's description `d`: an image resized whole to a grid of blocks of 2 x 2 patches of 14
+/// pixels (`vision::Prep`), each patch two frames deep, a frame's channels in turn (`kinds::Patches::frame_major`); the patch product with no bias and the
+/// learned table of 32 x 32 rows resampled to the image's grid, then `ln_pre` (`kinds::PatchEmbed::LinearTable`); `num_hidden_layers` plain layers turned
+/// by a 2-D rotary (`rope_parameters`, `axial`), each over the patches of its window of `pos_emb_height` patches a side (`window_attention`) or of
+/// the whole image (`full_attention`), as `layer_types` says (`kinds::TowerMixer::Windowed`); `ln_post`, each block of 2 x 2 patches as one row of
+/// their channels interleaved, the adapter's two products with `projector_hidden_act` after each and the projection into the text's width
+/// (`kinds::Adapter`); the image's tokens (`image_token_id`) between the tokenizer's `<|image_start|>` and `<|image_end|>`, at their places in the
+/// sequence (the text's positions are one a token). The class's layers' norms take 1e-5 whatever the config says (its `norm1` and `norm2`); its
+/// `ln_pre` and `ln_post` the config's `layer_norm_eps`. The release's perception norm of the rows (no weight, the text's `rms_norm_eps`) is the text
+/// model's own norm of its embedding, which reads them (`kinds::Adapter`). Refused in words: a table that is not square, a rotary that is not axial,
+/// a layer of another type, an activation other than a GELU, a projection that is not the text's width. `d` as it is where the config says no
+/// vision tower. Video and audio are not read: images alone.
+fn muse_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
+    use crate::runtime::kinds::{Adapter, ImagePositions, PatchEmbed, Patches, Splice, TowerDesc, TowerLayer, TowerMixer, TowerOut};
+    let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let Some(v) = top("vision_config") else { return Ok(d) };
+    let Value::Object(v) = v else { return err(format!("vision_config {v}: not an object")) };
+    let k = Keys::new(v, "vision_config");
+    let _ = k.raw("model_type");
+    let num = |key: &str, default: usize| -> Result<usize> { Ok(k.opt_usize(key)?.unwrap_or(default)) };
+    let (hidden, inter, n, heads) =
+        (num("hidden_size", 1536)?, num("intermediate_size", 8960)?, num("num_hidden_layers", 50)?, num("num_attention_heads", 16)?);
+    let (patch, frames, merge) = (num("patch_size", 14)?, num("patch_temporal", 2)?, num("merge_size", 2)?);
+    let (side, side_w) = (num("pos_emb_height", 32)?, num("pos_emb_width", 32)?);
+    let eps = k.opt_f64("layer_norm_eps")?.unwrap_or(1e-5) as f32;
+    let tower_act = act(k.str("hidden_act")?.unwrap_or("gelu"))?;
+    if side != side_w || k.opt_usize("max_position_embeddings")?.is_some_and(|m| m != side * side) {
+        return err(format!("vision_config: a learned table of {side} x {side_w} rows: the release's class reads a square one (its pos_emb_height a side)"));
+    }
+    let theta = match k.raw("rope_parameters") {
+        Some(Value::Object(rp)) => {
+            let rk = Keys::new(rp, "vision_config.rope_parameters");
+            rk.expect("rope_type", &Value::from("axial"))?;
+            let t = rk.f64("rope_theta")?;
+            rk.finish()?;
+            t
+        }
+        other => return err(format!("vision_config: rope_parameters {other:?}: the tower's axial rotary's base is not said")),
+    };
+    let types: Vec<String> = match k.raw("layer_types") {
+        None => (0..n).map(|i| if (i + 1) % 4 == 0 || i + 1 == n { "full_attention" } else { "window_attention" }.to_string()).collect(),
+        Some(t) => t.as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default(),
+    };
+    k.finish()?;
+    if [hidden, inter, n, heads, patch, frames, merge, side].contains(&0) || hidden % heads != 0 || side % merge != 0 || types.len() != n {
+        return err(format!(
+            "vision_config: a tower of {n} layers ({} layer_types) of {heads} heads over {hidden}, patches of {patch} in blocks of {merge}, a table of {side}: not a tower of this kind",
+            types.len()
+        ));
+    }
+    let layers: Vec<TowerLayer> = types
+        .iter()
+        .enumerate()
+        .map(|(l, t)| {
+            let window = match t.as_str() {
+                "window_attention" => side,
+                "full_attention" => 0,
+                other => return err(format!("vision_config: layer {l} is {other:?}, where a layer is window_attention or full_attention")),
+            };
+            // (the class's layer norms: 1e-5, its own)
+            Ok(TowerLayer { mixer: TowerMixer::Windowed { heads, act: tower_act, theta, window }, inter, eps: 1e-5 })
+        })
+        .collect::<Result<_>>()?;
+    let out = d.desc.hidden;
+    let merged = hidden * merge * merge;
+    let said = |key: &str, default: usize| -> Result<usize> {
+        match top(key) {
+            None => Ok(default),
+            Some(x) => x.as_u64().map(|x| x as usize).ok_or_else(|| Error(format!("{key} {x}: not a count"))),
+        }
+    };
+    let (out_hidden, proj_hidden) = (said("out_hidden_size", 6144)?, said("projector_hidden_size", 4096)?);
+    if out_hidden != merged || proj_hidden == 0 {
+        return err(format!("out_hidden_size {out_hidden}, projector_hidden_size {proj_hidden}: the merged rows of a tower {hidden} wide in blocks of {merge} x {merge} are {merged}"));
+    }
+    let proj_act = act(top("projector_hidden_act").and_then(Value::as_str).unwrap_or("gelu"))?;
+    if !matches!(tower_act, Act::Gelu | Act::GeluTanh) || !matches!(proj_act, Act::Gelu | Act::GeluTanh) {
+        return err(format!("vision_config: activations {tower_act:?} and {proj_act:?}, where the tower and the adapter take a GELU"));
+    }
+    let image_token = match top("image_token_id").map_or(Some(200_092), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("image_token_id {t:?}: an image's token must be one of the vocabulary's {} tokens", d.desc.vocab)),
+    };
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let mut own = names::roles(part::MUSE_TOWER, part::MUSE_TOWER_AT, 0, all);
+    own.extend(names::roles(part::MUSE_ADAPTER, part::MUSE_ADAPTER_AT, 0, all));
+    shape_roles(
+        &mut shapes,
+        &own,
+        &[
+            ("patch", vec![hidden, frames * 3 * patch * patch]),
+            ("pos", vec![side * side, hidden]),
+            ("embed_norm", vec![hidden]),
+            ("embed_norm_bias", vec![hidden]),
+            ("proj_norm", vec![hidden]),
+            ("proj_norm_bias", vec![hidden]),
+            ("proj_up", vec![proj_hidden, merged]),
+            ("proj_mid", vec![proj_hidden, proj_hidden]),
+            ("proj_down", vec![out, proj_hidden]),
+        ],
+    );
+    let roles: Vec<Vec<(String, Source)>> = (0..n)
+        .map(|l| {
+            let r = names::roles(part::MUSE_TOWER_LAYER, &format!("{}.layers.{l}", part::MUSE_TOWER_AT), 0, all);
+            let mut want: Vec<(&str, Vec<usize>)> = vec![("up", vec![inter, hidden]), ("up_bias", vec![inter]), ("down", vec![hidden, inter])];
+            for (role, _) in part::MUSE_TOWER_LAYER {
+                if !want.iter().any(|(w, _)| w == role) {
+                    want.push((role, if ["q", "k", "v", "o"].contains(role) { vec![hidden, hidden] } else { vec![hidden] }));
+                }
+            }
+            shape_roles(&mut shapes, &r, &want);
+            r
+        })
+        .collect();
+    d.shapes = shapes;
+    d.tower = Some(TowerDesc {
+        patches: Patches { channels: 3, patch, frames, merge, frame_major: true },
+        hidden,
+        embed: PatchEmbed::LinearTable { side, eps },
+        layers,
+        projector: TowerOut::Adapter(Adapter { norm_eps: eps, hidden: proj_hidden, act: proj_act, out }),
+        splice: Splice { image_token, place: "<|patch|>", positions: ImagePositions::Sequence, marks: Some(["<|image_start|>", "<|image_end|>"]) },
+        tiles: None,
+        slices: None,
+    });
+    d.vision = Some(VisionRoles { own, blocks: roles });
+    d.unread.retain(|u| !["model.vision_tower.", "model.vision_adapter.", "model.vision_projection."].contains(&u.as_str()));
+    Ok(d)
 }
 
 /// Muse Glimmer (`muse_glimmer`, a `muse_glimmer_text` text model beside a vision tower): a dense decoder of Gemma 2's four norms around Llama-style parts.

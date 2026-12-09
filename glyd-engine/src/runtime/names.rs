@@ -71,7 +71,8 @@ pub const GEMMA: Convention = Convention {
     ..HF
 };
 
-/// Muse Spark's: Hugging Face's, with its audio and vision towers, the vision adapter and its projection, which the text model does not run.
+/// Muse Spark's: Hugging Face's, with its audio and vision towers, the vision adapter and its projection, which the text model does not run (the
+/// description reads the vision tower, its adapter and its projection where its config says the tower: `describe::muse_tower`).
 pub const MUSE: Convention =
     Convention { name: "Muse Spark", unread: &["model.audio_tower.", "model.vision_tower.", "model.vision_adapter.", "model.vision_projection."], ..HF };
 
@@ -1266,6 +1267,43 @@ pub mod part {
     pub const SLICE_TOWER_AT: &str = "model.vision_tower";
     pub const SLICE_WINDOW_AT: &str = "model.vision_tower.vit_merger";
     pub const SLICE_MERGER_AT: &str = "model.merger.mlp.0";
+
+    // ---- Muse Spark's vision tower of windowed layers (`kinds::TowerDesc` with `kinds::PatchEmbed::LinearTable`, `kinds::TowerMixer::Windowed` and
+    // `kinds::Adapter`; Muse Glimmer's class), under `model.vision_tower`, its adapter and projection beside it under `model.`
+    /// The tower's own: the patch product, the learned table, the norm after the patch stage (`ln_pre`) and before the blocks are merged (`ln_post`).
+    pub const MUSE_TOWER: Roles = &[
+        ("patch", "patch_embedder.patch_embedding.weight"),
+        ("pos", "patch_embedder.position_embedding_table.weight"),
+        ("embed_norm", "ln_pre.weight"),
+        ("embed_norm_bias", "ln_pre.bias"),
+        ("proj_norm", "ln_post.weight"),
+        ("proj_norm_bias", "ln_post.bias"),
+    ];
+    /// A windowed layer (`kinds::TowerMixer::Windowed`), under `model.vision_tower.layers.{l}`.
+    pub const MUSE_TOWER_LAYER: Roles = &[
+        ("norm_in", "norm1.weight"),
+        ("norm_in_bias", "norm1.bias"),
+        ("q", "attn.q_proj.weight"),
+        ("q_bias", "attn.q_proj.bias"),
+        ("k", "attn.k_proj.weight"),
+        ("k_bias", "attn.k_proj.bias"),
+        ("v", "attn.v_proj.weight"),
+        ("v_bias", "attn.v_proj.bias"),
+        ("o", "attn.proj.weight"),
+        ("o_bias", "attn.proj.bias"),
+        ("norm_ffn", "norm2.weight"),
+        ("norm_ffn_bias", "norm2.bias"),
+        ("up", "mlp.fc1.weight"),
+        ("up_bias", "mlp.fc1.bias"),
+        ("down", "mlp.fc2.weight"),
+        ("down_bias", "mlp.fc2.bias"),
+    ];
+    /// The adapter's two products and the projection into the text's width (`kinds::Adapter`), under `model`.
+    pub const MUSE_ADAPTER: Roles =
+        &[("proj_up", "vision_adapter.fc1.weight"), ("proj_mid", "vision_adapter.fc2.weight"), ("proj_down", "vision_projection.weight")];
+    /// Where the tower's tensors are, and its adapter's.
+    pub const MUSE_TOWER_AT: &str = "model.vision_tower";
+    pub const MUSE_ADAPTER_AT: &str = "model";
 
     // ---- Gemma 4: sandwich norms and the layer's scalar
     pub const GEMMA_ATTN_OUT: Roles = &[("norm_out", "post_attention_layernorm.weight")];

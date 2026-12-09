@@ -3266,7 +3266,10 @@ fn granite_vision_describes_its_text_model_its_tower_and_its_projectors() {
     assert_eq!(parts.map(|p| left.iter().filter(|n| n.starts_with(p)).count()), [11, 2]);
     use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Pick, Splice, Tap, TowerLayer, TowerMixer, TowerOut, Windows};
     let t = d.tower.as_ref().expect("its tower");
-    assert_eq!((t.hidden, t.patches, t.embed), (1152, Patches { channels: 3, patch: 16, frames: 1, merge: 1 }, PatchEmbed::BiasPositions { side: 24 }));
+    assert_eq!(
+        (t.hidden, t.patches, t.embed),
+        (1152, Patches { channels: 3, patch: 16, frames: 1, merge: 1, frame_major: false }, PatchEmbed::BiasPositions { side: 24 })
+    );
     assert_eq!(t.layers, vec![TowerLayer { mixer: TowerMixer::Plain { heads: 16, act: Act::GeluTanh }, inter: 4304, eps: 1e-6 }; 27]);
     let tiles = t.tiles.as_ref().expect("its tiles");
     assert_eq!((tiles.side, tiles.grids.len(), tiles.grids[0], tiles.grids[26]), (384, 27, (384, 384), (3840, 384)));
@@ -3277,7 +3280,7 @@ fn granite_vision_describes_its_text_model_its_tower_and_its_projectors() {
         t.projector,
         TowerOut::Windows(Windows { norm_eps: 1e-6, window: 8, queries: 4, heads: 18, inter: 3072, act: Act::Gelu, eps: 1e-12, out: 2560, taps })
     );
-    assert_eq!(t.splice, Splice { image_token: 100_266, place: "<image>\n", positions: ImagePositions::Sequence });
+    assert_eq!(t.splice, Splice { image_token: 100_266, place: "<image>\n", positions: ImagePositions::Sequence, marks: None });
     assert_eq!((t.sets(), t.tile_rows()), (8, Some((24, 12))));
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
     // (its tower's tensors at the shapes the checkpoint holds them)
@@ -4038,14 +4041,17 @@ fn lfm3_vl_describes_its_text_model_under_the_wrapper() {
     use super::kinds::{Act, ImagePositions, PatchEmbed, Patches, Projector, Splice, TowerMixer};
     assert!(d.desc.vision.is_none() && d.unread.is_empty(), "the tower is one of stages, and nothing is left: {:?}", d.unread);
     let t = d.tower.as_ref().expect("its tower");
-    assert_eq!((t.hidden, t.patches, t.embed), (1024, Patches { channels: 3, patch: 16, frames: 2, merge: 2 }, PatchEmbed::LinearRms { eps: 1e-5 }));
+    assert_eq!(
+        (t.hidden, t.patches, t.embed),
+        (1024, Patches { channels: 3, patch: 16, frames: 2, merge: 2, frame_major: false }, PatchEmbed::LinearRms { eps: 1e-5 })
+    );
     let sorts: String = t.layers.iter().map(|l| if matches!(l.mixer, TowerMixer::GatedConv { kernel: 3 }) { 'c' } else { 'a' }).collect();
     assert_eq!(sorts, "ccacacacacacac");
     assert!(t.layers.iter().all(|l| l.inter == 2560 && l.eps == 1e-5));
     assert!(t.layers.iter().any(|l| l.mixer == TowerMixer::Attention { heads: 16, kv_heads: 8, theta: 1e6 }));
     assert_eq!(t.projector, super::kinds::TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4096, act: Act::Gelu, out: 2048, bias: true, merged_norm: None }));
     assert!(t.tiles.is_none());
-    assert_eq!(t.splice, Splice { image_token: 125_030, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence });
+    assert_eq!(t.splice, Splice { image_token: 125_030, place: "<|vision_start|><|image|><|vision_end|>", positions: ImagePositions::Sequence, marks: None });
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
     assert_eq!(crate::tower::lower(t, d.vision.as_ref().unwrap()).unwrap().len(), 1 + 5 * 14 + 1);
     // (with no vision_config: the text model alone, the tower and its projector left by name)
@@ -8905,13 +8911,16 @@ fn minicpm_v_describes_its_tower_of_slices() {
     let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
     let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
     let t = d.tower.as_ref().expect("its tower");
-    assert_eq!((t.hidden, t.patches, t.embed), (1152, Patches { channels: 3, patch: 14, frames: 1, merge: 2 }, PatchEmbed::BiasBuckets { side: 70 }));
+    assert_eq!(
+        (t.hidden, t.patches, t.embed),
+        (1152, Patches { channels: 3, patch: 14, frames: 1, merge: 2, frame_major: false }, PatchEmbed::BiasBuckets { side: 70 })
+    );
     let plain = TowerLayer { mixer: TowerMixer::Plain { heads: 16, act: Act::GeluTanh }, inter: 4304, eps: 1e-6 };
     let mut layers = vec![plain; 28];
     layers[7] = TowerLayer { mixer: TowerMixer::WindowMerge { heads: 16, window: 2, act: Act::GeluTanh }, inter: 17216, eps: 1e-6 };
     assert_eq!(t.layers, layers);
     assert_eq!(t.projector, TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 4608, act: Act::Gelu, out: 1024, bias: true, merged_norm: Some(1e-6) }));
-    assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Canvas });
+    assert_eq!(t.splice, Splice { image_token: 248_056, place: "<|image_pad|>\n", positions: ImagePositions::Canvas, marks: None });
     assert_eq!(t.slices, Some(Slices { scale: 448, most: 9, block: 56, image: [248_078, 248_079], slice: [248_088, 248_089], newline: 198 }));
     assert_eq!((t.tiles.is_none(), t.shrunk_after(6), t.shrunk_after(7), t.shrunk_after(27)), (true, 1, 2, 2));
     crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
@@ -10421,4 +10430,99 @@ fn nemotron_3_embed_is_the_dense_kind_read_both_ways_and_alone() {
     refused(mscale, "apply_yarn_scaling false");
     let wrapped = serde_json::json!({"architectures": ["Mistral3Model"], "model_type": "mistral3", "text_config": config(), "vision_config": {}});
     refused(wrapped, "inside its vision-language wrapper");
+}
+
+/// Muse Spark's vision tower (the release's config.json): patches of 14 two frames deep, a frame's channels in turn, in blocks of 2 x 2; the patch
+/// product with no bias and the table of 32 x 32 resampled, then `ln_pre`; 50 layers of 16 heads of 96 and 8,960 neurons, each fourth and the last over
+/// the image and the rest over windows of 32 x 32 patches, the axial rotary at 10,000; the adapter (`ln_post`, blocks of 2 x 2 interleaved, 4,096
+/// neurons, a GELU after each of its two products) and the projection into the text's 8,192; the image's tokens between the marks the tokenizer
+/// names, at their places in the sequence. Its 809 tensors are the release's names (as its index lists them: the tower's six, 16 a layer, the
+/// adapter's two and the projection), and the kernels take it. Refused in words: a table that is not square, a rotary that is not axial, a layer of
+/// another type, merged rows other than the tower's width in blocks. A config with no vision_config is the text model alone, its tower left by name.
+#[test]
+fn muse_spark_describes_its_tower_of_windows() {
+    use super::kinds::{Act, Adapter, ImagePositions, PatchEmbed, Patches, Splice, TowerLayer, TowerMixer, TowerOut};
+    let base = fixture("muse_spark_config.json");
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let t = d.tower.as_ref().expect("its tower");
+    assert_eq!(
+        (t.hidden, t.patches, t.embed),
+        (1536, Patches { channels: 3, patch: 14, frames: 2, merge: 2, frame_major: true }, PatchEmbed::LinearTable { side: 32, eps: 1e-5 })
+    );
+    let layer = |window| TowerLayer { mixer: TowerMixer::Windowed { heads: 16, act: Act::Gelu, theta: 10_000.0, window }, inter: 8960, eps: 1e-5 };
+    let want: Vec<TowerLayer> = (0..50).map(|i| layer(if (i + 1) % 4 == 0 || i == 49 { 0 } else { 32 })).collect();
+    assert_eq!(t.layers, want);
+    assert_eq!(t.projector, TowerOut::Adapter(Adapter { norm_eps: 1e-5, hidden: 4096, act: Act::Gelu, out: 8192 }));
+    assert_eq!(
+        t.splice,
+        Splice { image_token: 200_092, place: "<|patch|>", positions: ImagePositions::Sequence, marks: Some(["<|image_start|>", "<|image_end|>"]) }
+    );
+    assert!(t.tiles.is_none() && t.slices.is_none() && t.head_dim() == 96);
+    crate::tower::takes(t).unwrap_or_else(|e| panic!("{}", e.msg));
+    let roles = d.vision.as_ref().expect("its roles");
+    let own = [
+        "patch_embedder.patch_embedding.weight",
+        "patch_embedder.position_embedding_table.weight",
+        "ln_pre.weight",
+        "ln_pre.bias",
+        "ln_post.weight",
+        "ln_post.bias",
+    ];
+    let per = [
+        "norm1.weight",
+        "norm1.bias",
+        "attn.q_proj.weight",
+        "attn.q_proj.bias",
+        "attn.k_proj.weight",
+        "attn.k_proj.bias",
+        "attn.v_proj.weight",
+        "attn.v_proj.bias",
+        "attn.proj.weight",
+        "attn.proj.bias",
+        "norm2.weight",
+        "norm2.bias",
+        "mlp.fc1.weight",
+        "mlp.fc1.bias",
+        "mlp.fc2.weight",
+        "mlp.fc2.bias",
+    ];
+    let mut released: std::collections::BTreeSet<String> = own.iter().map(|n| format!("model.vision_tower.{n}")).collect();
+    released.extend((0..50).flat_map(|l| per.iter().map(move |n| format!("model.vision_tower.layers.{l}.{n}"))));
+    released.extend(["model.vision_adapter.fc1.weight", "model.vision_adapter.fc2.weight", "model.vision_projection.weight"].map(String::from));
+    let named: std::collections::BTreeSet<String> = roles
+        .own
+        .iter()
+        .chain(roles.blocks.iter().flatten())
+        .map(|(_, s)| match s {
+            super::describe::Source::Tensor(n) => n.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!((named.len(), &named), (809, &released));
+    for (name, shape) in [
+        ("model.vision_tower.patch_embedder.patch_embedding.weight", vec![1536, 1176]),
+        ("model.vision_tower.patch_embedder.position_embedding_table.weight", vec![1024, 1536]),
+        ("model.vision_tower.layers.7.mlp.fc1.weight", vec![8960, 1536]),
+        ("model.vision_adapter.fc1.weight", vec![4096, 6144]),
+        ("model.vision_adapter.fc2.weight", vec![4096, 4096]),
+        ("model.vision_projection.weight", vec![8192, 4096]),
+    ] {
+        assert_eq!(d.shapes.get(name), Some(&shape), "{name}");
+    }
+    // (the audio tower is left by name; the vision tower, its adapter and its projection no longer)
+    assert_eq!(d.unread, vec!["model.audio_tower.".to_string()]);
+    let refused = |edit: &dyn Fn(&mut serde_json::Value), words: &str| {
+        let mut c = base.clone();
+        edit(&mut c);
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(&|c| c["vision_config"]["pos_emb_width"] = 16.into(), "a learned table of 32 x 16 rows");
+    refused(&|c| c["vision_config"]["rope_parameters"]["rope_type"] = "default".into(), "rope_type");
+    refused(&|c| c["vision_config"]["layer_types"][3] = "sliding_attention".into(), "layer 3 is \"sliding_attention\"");
+    refused(&|c| c["out_hidden_size"] = 4096.into(), "out_hidden_size 4096");
+    let mut text_alone = base.clone();
+    text_alone.as_object_mut().unwrap().remove("vision_config");
+    let d = describe(&text_alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(d.tower.is_none() && d.unread.contains(&"model.vision_tower.".to_string()));
 }
