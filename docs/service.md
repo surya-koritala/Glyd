@@ -116,12 +116,13 @@ files, 16.4 GB to download, 120 GB free on the disk"`, with the numbers in `glyd
 `writing manifest` and `success`, or `{"error": ...}`. With `"stream": false` the answer is one object at the end. The model is checked before anything is
 downloaded as `glyd pull` checks it (the engine runs it, its weights are bf16; a gated model needs the operator's Hub token, `glyd login`, in the service's
 environment), and a disk without room for it and 1 GiB more refuses it (507). A file that is here already is not fetched again, and a pull that was cut off goes on
-from where it stopped (each large file is checked against the Hub's SHA-256). A client that leaves does not stop the pull: what it fetched stays, and a second pull of
-the same model while one runs is refused (409) and can follow the first on the events.
+from where it stopped (each large file is checked against the Hub's SHA-256). A client that leaves stops the pull, as Ollama's does (`ollama pull` stopped with
+Ctrl-C, or a program that closes the connection, whether the pull streams or not): what it fetched stays, and the next pull of the model goes on from there. A
+second pull of the same model while one runs is refused (409) and can follow the first on the events.
 
 The events: `loading`, `ready` (with `load_secs` and `gpu_bytes`), `load_failed` (with `error`), `unloaded` (with `reason`: `idle`, `keep_alive`, `stop`, `deleted`,
 `ended` where its program stopped by itself, `shutdown`), `evicted` (unloaded to make room `for` another), `pulling` (`completed` and `total` bytes), `pulled`,
-`pull_failed` (with `error`) and `deleted` (with `freed_bytes`). Each has `event`, `name` (as `glyd ps` shows it), `model` (the repo and level its server runs) and
+`pull_failed` (with `error`), `pull_cancelled` (its client left) and `deleted` (with `freed_bytes`). Each has `event`, `name` (as `glyd ps` shows it), `model` (the repo and level its server runs) and
 `time`. A comment line comes every 15 s while nothing happens; at most 32 watchers follow at once.
 
 What each of these requests needs (all but the events change what is loaded or stored):

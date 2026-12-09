@@ -1,0 +1,1 @@
+- `glyd service` stops a pull whose client leaves, as Ollama does: `ollama pull` stopped with Ctrl-C, or a program that closes the connection, whether the pull streams its progress or not. What was fetched stays, and the next pull of the model goes on from there; the status events say `pull_cancelled`. Before, the download ran to its end with no one waiting for it.
