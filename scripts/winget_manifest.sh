@@ -5,6 +5,7 @@
 # The zip's sha256 is the line of the release's SHA256SUMS-engine for glyd-engine-vVERSION-windows-x86_64.zip; where cosign is on the PATH, that list's
 # signature is checked first (signed by release-gpu.yml at the tag), as install.sh checks a tarball's.
 #   GLYD_RELEASE_URL  where the release's files are (https://... or file:///DIR; default: the GitHub release v<VERSION>)
+#   GLYD_VERIFY_IDENTITY  who signed the list, in place of release-gpu.yml at the tag (the release pipeline's rehearsal: that workflow at a branch)
 set -eu
 v=${1:?usage: sh scripts/winget_manifest.sh VERSION [OUT]}
 v=${v#v}
@@ -23,9 +24,9 @@ get "$url/SHA256SUMS-engine" "$tmp/SHA256SUMS-engine"
 if command -v cosign > /dev/null 2>&1; then
   get "$url/SHA256SUMS-engine.sigstore.json" "$tmp/SHA256SUMS-engine.sigstore.json"
   cosign verify-blob --bundle "$tmp/SHA256SUMS-engine.sigstore.json" \
-    --certificate-identity "$REPO/.github/workflows/release-gpu.yml@refs/tags/v$v" \
+    --certificate-identity "${GLYD_VERIFY_IDENTITY:-$REPO/.github/workflows/release-gpu.yml@refs/tags/v$v}" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com "$tmp/SHA256SUMS-engine" > /dev/null 2>&1 \
-    || die "SHA256SUMS-engine of v$v is not signed by release-gpu.yml at v$v"
+    || die "SHA256SUMS-engine of v$v is not signed by ${GLYD_VERIFY_IDENTITY:-release-gpu.yml at v$v}"
   echo "SHA256SUMS-engine: signature checked"
 else
   echo "SHA256SUMS-engine: no cosign on the PATH, so its signature is not checked (the list is read over TLS from $url)"

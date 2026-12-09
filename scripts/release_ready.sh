@@ -8,7 +8,7 @@
 # Rust, the recorded plans, the release build, HIP and the kernels' compile), which a pull request's and a merge queue's runs do not (release.yml refuses
 # a tag whose commit CI has not passed so; .github/scripts/ci-passed.sh), whether its version files say the version (cargo xtask bump-version --check, COMMIT's own xtask on COMMIT's own files), whether
 # the tag exists already elsewhere, and says whether glyd VERSION is on PyPI already (release.yml publishes the wheels of the glyd program on the
-# tag; no other package is published: the tag's crates.io step is skipped unless a registry token is configured, and none is).
+# tag; no other package is published, and nothing goes to crates.io). scripts/release.sh tag runs it before it tags.
 # Exit 0: ready to tag.
 set -euo pipefail
 [ $# -ge 1 ] && [ $# -le 2 ] || { sed -n '2,10p' "$0"; exit 2; }
@@ -40,7 +40,7 @@ t=$(gh api "repos/$here/commits/v$py" --jq .sha 2>/dev/null || true)
 if [[ "$t" =~ ^[0-9a-f]{40}$ ]]; then
   [ "$t" = "$sha" ] && echo "  (tag v$py exists already, at this commit)" || no "tag v$py exists already in $here at ${t:0:12}, not at this commit"
 fi
-echo "glyd $py on PyPI (release.yml publishes the program's wheels on this tag; nothing goes to crates.io unless CARGO_REGISTRY_TOKEN is set, and it is not):"
+echo "glyd $py on PyPI (release.yml publishes the program's wheels on this tag; nothing goes to crates.io):"
 if curl -fsS -o /dev/null "https://pypi.org/pypi/glyd/$py/json" 2>/dev/null; then echo "  on PyPI already"; else echo "  not on PyPI yet: the tag publishes it"; fi
 
 if $ready; then echo "READY: tag v$py at $sha"; else echo "not ready to tag v$py"; exit 1; fi

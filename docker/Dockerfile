@@ -4,7 +4,7 @@
 #   docker build -f docker/Dockerfile --target gpu --build-arg GLYD_VERSION=0.37.0 -t glyd docker/        glyd with the engine (glyd run, serve, pull, fit, doctor)
 #   docker build -f docker/Dockerfile --target cpu --build-arg GLYD_VERSION=0.37.0 -t glyd:cpu docker/    the compression program alone
 #
-# .github/workflows/docker.yml builds both for linux/amd64 and linux/arm64 on a release and pushes them to ghcr.io/surya-koritala/glyd
+# The release pipeline (.github/workflows/release.yml, jobs docker and docker-tags) builds both for linux/amd64 and linux/arm64 and pushes them to ghcr.io/surya-koritala/glyd
 # (VERSION and latest: the engine's; VERSION-cpu and cpu: the compression program's). Run (docs/guide/src/install.md, Docker):
 #
 #   docker run --gpus all -p 8000:8000 -e GLYD_API_KEY=KEY -v glyd-cache:/home/glyd/.cache ghcr.io/surya-koritala/glyd serve MODEL --host 0.0.0.0

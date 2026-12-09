@@ -2,19 +2,31 @@
 # Builds one of docker/Dockerfile's images from release VERSION's files and checks it on a machine with no GPU given to the container:
 #   bash docker/check.sh gpu|cpu VERSION [TAG]      (TAG: the local name, default glyd-image)
 # glyd --version is the release, a file goes through glyd and back, and glyd doctor (and, in the gpu image, glyd serve on 0.0.0.0 with no key) say what
-# they need. .github/workflows/docker.yml runs it for each image and architecture before anything is pushed.
+# they need. The release pipeline (.github/workflows/release.yml, job docker) runs it for each image and architecture before anything is pushed, and ci.yml
+# where a pull request changes docker/.
+#   GLYD_RELEASE_DIR  a folder with the release's files in place of the GitHub release (the pipeline's rehearsal, whose files are its run's): fetch.sh
+#                     lays them out here, their signatures and sha256 checked, and the image's fetch stage is that layout (a named build context)
+#   GLYD_VERIFY_REF   with GLYD_RELEASE_DIR: the ref the release workflow that signed them ran for (default refs/tags/vVERSION)
 set -euo pipefail
 target=${1:?gpu or cpu}
 v=${2:?the release version, e.g. 0.37.0}
 tag=${3:-glyd-image}
 fail() { printf 'docker check: %s\n' "$*" >&2; exit 1; }
 cd "$(dirname "$0")"
+# (the version as Cargo spells it, which glyd --version prints: 0.39.0rc2 is 0.39.0-rc.2)
+sv=$(sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+)rc([0-9]+)$/\1-rc.\2/; s/^([0-9]+\.[0-9]+\.[0-9]+)a([0-9]+)$/\1-alpha.\2/; s/^([0-9]+\.[0-9]+\.[0-9]+)b([0-9]+)$/\1-beta.\2/' <<< "$v")
 
-docker build -f Dockerfile --target "$target" --build-arg "GLYD_VERSION=$v" -t "$tag" .
+if [ -n "${GLYD_RELEASE_DIR:-}" ]; then
+  fetched=$(mktemp -d)
+  GLYD_VERSION="$v" GLYD_RELEASE_URL="file://$GLYD_RELEASE_DIR" GLYD_OUT="$fetched/out" sh fetch.sh
+  docker build -f Dockerfile --target "$target" --build-arg "GLYD_VERSION=$v" --build-context "fetch=$fetched" -t "$tag" .
+else
+  docker build -f Dockerfile --target "$target" --build-arg "GLYD_VERSION=$v" -t "$tag" .
+fi
 docker image ls "$tag"
 
 docker run --rm "$tag" --version
-[ "$(docker run --rm "$tag" --version | head -n 1)" = "glyd $v" ] || fail "the image's glyd --version is not glyd $v"
+[ "$(docker run --rm "$tag" --version | head -n 1)" = "glyd $sv" ] || fail "the image's glyd --version is not glyd $sv"
 docker run --rm --entrypoint sh "$tag" -c 'printf "glyd image check %.0s" $(seq 1 300) > /tmp/a && glyd --max /tmp/a -o /tmp/a.glyd && glyd -d /tmp/a.glyd -o /tmp/b && cmp /tmp/a /tmp/b' \
   || fail "a file does not go through the image's glyd and back"
 rc=0; out=$(docker run --rm "$tag" doctor 2>&1) || rc=$?

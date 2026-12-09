@@ -1,220 +1,87 @@
 #!/usr/bin/env bash
-# One command for a Glyd release, from the version commit to the fresh-install check. Each step of the runbook is a named step; each
-# prints the commands it will run and the check that proves it worked, then runs them:
+# The steps of a Glyd release that are done by hand (RELEASING.md); the release itself is one run of .github/workflows/release.yml, which the tag starts.
 #
-#     scripts/release.sh 0.30.0 --private-notes FILE --public-notes FILE [--post FILE] [--dry-run] [--from STEP] [--only STEP]
+#     scripts/release.sh tag VERSION NOTES [COMMIT]   tag COMMIT (default origin/main) as vVERSION, once scripts/release_ready.sh says READY; push the tag;
+#                                                     the release page as a draft with NOTES as its notes (the pipeline publishes it when its files are there)
+#     scripts/release.sh files VERSION                the pull request of Formula/glyd.rb and the winget manifests, from the tag run's artifact release-files
+#                                                     (signed off by you, auto-merge on)
+#     scripts/release.sh tap VERSION                  Formula/glyd.rb of that artifact into the tap, surya-koritala/homebrew-glyd
+#     scripts/release.sh check VERSION                the install check of the published release, Homebrew included, by hand; watched to its end
 #
-# Run it from the glyd-gpu worktree on the release's pull request branch (not main; it commits the version files there). It needs git,
-# cargo, curl, and gh signed in. FILE: the CHANGELOG entry that goes under `## Unreleased` (the private one may link and name
-# formats and kernels; the public one never does), and the public notes are also the GitHub release's. --post: the site's release post
-# (an .mdx with a description of at most 155 characters). Steps, in order:
-#     private-bump  public-pr  shim  private-merge  private-tag  pypi-gpu  public-merge  public-tag  release-page  pypi-glyd
-#     formula  tap  site  install-check
-# Finished steps are written to ${XDG_STATE_HOME:-~/.local/state}/glyd-release/VERSION, one a line; a rerun skips them (--from STEP
-# runs STEP and every later step again, --only STEP runs just that one). --dry-run prints every step and runs nothing that writes
-# (no state file either); a value it cannot know is shown as <name>. Two steps stop for your "go" (read from the terminal): the
-# public merge and the site merge. The remotes: `private` is Sigbound/glyd-gpu-private, `origin` is surya-koritala/Glyd; to `origin`
-# this pushes only the public release branch, the public tag and the formula branch.
+# --dry-run (anywhere) prints each command and runs nothing that writes. It needs git, gh signed in, curl and cargo; run it from a clone of this repository.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-STEPS=(private-bump public-pr shim private-merge private-tag pypi-gpu public-merge public-tag release-page pypi-glyd formula tap site install-check)
-PRIV=Sigbound/glyd-gpu-private; PUB=surya-koritala/Glyd; TAP=surya-koritala/homebrew-glyd; SITE_REPO=Sigbound/glyd-website
-SITE=${GLYD_SITE:-$HOME/glyd-website}
-ID=(-c user.name="Surya Koritala" -c user.email="suryakoritala1324@gmail.com")
-
+REPO=surya-koritala/Glyd
+TAP=surya-koritala/homebrew-glyd
 die() { echo "release.sh: $*" >&2; exit 1; }
-usage() { sed -n '2,19p' "$0"; exit 2; }
-DRY=false FROM="" ONLY="" PRIV_NOTES="" PUB_NOTES="" POST="" V=""
-while [ $# -gt 0 ]; do
-  case $1 in
-    --private-notes) PRIV_NOTES=${2:?}; shift;; --public-notes) PUB_NOTES=${2:?}; shift;; --post) POST=${2:?}; shift;;
-    --from) FROM=${2:?}; shift;; --only) ONLY=${2:?}; shift;; --dry-run) DRY=true;;
-    -h|--help) usage;; -*) die "unknown option $1";; *) [ -z "$V" ] || usage; V=$1;;
-  esac; shift
-done
-[[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
-[ -n "$PRIV_NOTES" ] && [ -n "$PUB_NOTES" ] || usage
-for s in "$FROM" "$ONLY"; do [ -z "$s" ] || [[ " ${STEPS[*]} " == *" $s "* ]] || die "no step $s (steps: ${STEPS[*]})"; done
-[ -e "$PRIV_NOTES" ] && [ -e "$PUB_NOTES" ] || die "notes file not found"
+usage() { sed -n '2,11p' "$0"; exit 2; }
+DRY=false
+args=()
+for a in "$@"; do if [ "$a" = --dry-run ]; then DRY=true; else args+=("$a"); fi; done
+set -- "${args[@]+"${args[@]}"}"
+[ $# -ge 2 ] || usage
+step=$1 V=${2#v}
+[[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+((rc|a|b)[0-9]+)?$ ]] || die "$2 is not a version (X.Y.Z, or X.Y.ZrcN)"
 T=v$V
-STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/glyd-release
-STATE=$STATE_DIR/$V
-PUBWT=$STATE_DIR/$V.public   # the public tree: a worktree of this repository, from origin/main
-SITEWT=$STATE_DIR/$V.site    # the site's branch, a worktree of $SITE
-
-# --- the machinery -------------------------------------------------------------------------------------------------------------
 run() { printf '  +'; printf ' %q' "$@"; echo; $DRY || "$@"; }
-check() { local d=$1; shift; echo "  check: $d"; $DRY || "$@" || die "check failed: $d"; }
-# KEY=value for a later step (a rerun reads it back); a dry run shows <key>
-put() { $DRY || { mkdir -p "$STATE_DIR"; echo "$1=$2" >> "$STATE.vars"; }; }
-get() { if $DRY; then echo "<$1>"; else sed -n "s/^$1=//p" "$STATE.vars" 2>/dev/null | tail -1; fi; }
-rec() { local k=$1; shift; printf '  + %s=$(' "$k"; printf '%q ' "$@"; echo ')'; $DRY || put "$k" "$("$@")"; }
-approve() { echo "  STOP: $1"; $DRY && { echo "  (dry run: would wait for \"go\")"; return; }
-  local a; read -r -p "  type go to continue: " a < /dev/tty || a=""; [ "$a" = go ] || die "not approved; the step stays unfinished"; }
-# wait_for WHAT TRIES SECONDS CMD...: CMD until it succeeds
-wait_for() { local what=$1 n=$2 s=$3; shift 3; echo "  wait (up to $((n * s / 60)) min, every ${s} s): $what"; $DRY && return
-  while ! "$@"; do n=$((n - 1)); [ "$n" -gt 0 ] || die "gave up waiting: $what"; sleep "$s"; done; }
-# the newest run of a workflow on a ref, watched to its end
-watch_run() { local id; wait_for "a $2 run on $3 in $1" 30 10 bash -c "gh run list -R $1 -w $2 --branch $3 --limit 1 --json databaseId --jq '.[0].databaseId' | grep -q ."
-  $DRY && { echo "  + gh run watch <run> -R $1 --exit-status"; return; }
-  id=$(gh run list -R "$1" -w "$2" --branch "$3" --limit 1 --json databaseId --jq '.[0].databaseId'); gh run watch "$id" -R "$1" --exit-status >/dev/null; }
-pypi_has() { # PACKAGE: this version is on the JSON API and in the simple index (its files are named with - or _)
-  local p=$1; curl -fsS -o /dev/null "https://pypi.org/pypi/$p/$V/json" && curl -fsS "https://pypi.org/simple/$p/" | grep -qE "${p//-/[_-]}-${V//./\\.}[-.]"; }
-# CHANGELOG NOTES: the notes go under `## Unreleased` (bump-version turns that heading into the release's)
-changelog_insert() { cargo xtask changelog-insert "$1" "$2"; }
-pubtask() { cargo run --quiet --manifest-path "$PUBWT/Cargo.toml" --package xtask -- "$@"; } # the public tree's own tasks, on the public tree
-clean() { [ -z "$(git status --porcelain)" ]; }
-tag_is() { [ "$(git rev-parse "$T^{commit}")" = "$1" ]; } # the local tag points at this commit
-remote_is() { [ "$(git ls-remote "$1" "$2" | cut -f1)" = "$3" ]; } # REMOTE REF SHA
-ready() { local out; out=$("$@" 2>&1) && return 0; echo "$out" | grep -q "CI: .*failure" && die "CI failed:"$'\n'"$out"; return 1; }
-tag_install_is() { cmp "$1" <(git show "$T:scripts/install.sh"); } # FILE is the tag's install.sh
-pr_merged() { [ "$(gh pr view "$1" -R "$2" --json state --jq .state)" = MERGED ]; }
-site_install_ok() { curl -fsSL https://getglyd.com/install.sh | cmp -s - <(git show "$T:scripts/install.sh"); }
 
-# --- the steps -----------------------------------------------------------------------------------------------------------------
-step_private_bump() { # the version commit on the release PR branch, and its pull request
-  local br; br=$(git branch --show-current)
-  [ -n "$br" ] && [ "$br" != main ] && [ "$br" != glyd-shim ] || die "run this on the release's pull request branch, not '$br'"
-  check "the tree is clean" clean
-  run changelog_insert CHANGELOG.md "$PRIV_NOTES"
-  run cargo xtask bump-version "$V"
-  check "every version file says $T" cargo xtask bump-version --check "$T"
-  run git "${ID[@]}" commit -s -am "$T: CHANGELOG and versions"
-  rec PRIV_SHA git rev-parse HEAD
-  run git push private "HEAD:refs/heads/$br"
-  run gh pr create -R "$PRIV" --base main --head "$br" --title "$T: CHANGELOG and versions" --body ""
-  rec PRIV_PR gh pr view "$br" -R "$PRIV" --json number --jq .number
-  check "the pull request exists" test -n "$(get PRIV_PR)"
-}
-step_public_pr() { # the public release branch, from origin/main, with the public notes
-  run git fetch origin main
-  run git worktree add -B "public-release-$V" "$PUBWT" origin/main
-  run changelog_insert "$PUBWT/CHANGELOG.md" "$PUB_NOTES"
-  run pubtask bump-version "$V"
-  check "the public tree says $T" pubtask bump-version --check "$T"
-  run git -C "$PUBWT" "${ID[@]}" commit -s -am "$T: CHANGELOG and versions"
-  rec PUB_SHA git -C "$PUBWT" rev-parse HEAD
-  run git -C "$PUBWT" push origin "HEAD:refs/heads/release-$V"
-  run gh pr create -R "$PUB" --base main --head "release-$V" --title "$T: CHANGELOG and versions" --body ""
-  rec PUB_PR gh pr view "release-$V" -R "$PUB" --json number --jq .number
-}
-step_shim() { # glyd-shim to the public release commit BEFORE private CI runs (test_onboard compares install.sh's pin to glyd-shim's version)
-  run git push private "$(get PUB_SHA):refs/heads/glyd-shim"
-  check "private glyd-shim is at the public release commit" remote_is private refs/heads/glyd-shim "$(get PUB_SHA)"
-}
-step_private_merge() { # no review needed; the exact head commit; then the redundant CI runs go
-  run gh pr merge "$(get PRIV_PR)" -R "$PRIV" --merge --match-head-commit "$(get PRIV_SHA)"
-  rec PRIV_MAIN gh pr view "$(get PRIV_PR)" -R "$PRIV" --json mergeCommit --jq .mergeCommit.oid
-  echo "  + cancel every CI run on $PRIV main that is not at the merge commit"
-  if ! $DRY; then
-    gh run list -R "$PRIV" -w ci.yml --branch main --limit 20 --json databaseId,headSha,status \
-      --jq ".[] | select(.status != \"completed\" and .headSha != \"$(get PRIV_MAIN)\") | .databaseId" |
-      while read -r id; do gh run cancel "$id" -R "$PRIV"; done
-  fi
-  check "the PR is merged" pr_merged "$(get PRIV_PR)" "$PRIV"
-}
-step_private_tag() { # after ci.yml passed on that exact commit; release.yml then publishes glyd-gpu
-  local sha; sha=$(get PRIV_MAIN)
-  run git fetch private main
-  wait_for "scripts/release_ready.sh $V $sha says READY" 60 60 ready scripts/release_ready.sh "$V" "$sha"
-  run git "${ID[@]}" tag -a "$T" "$sha" -m "$T"
-  run git push private "refs/tags/$T"
-  check "the private tag is at $sha" remote_is private "refs/tags/$T^{}" "$sha"
-}
-step_pypi_gpu() { wait_for "glyd-gpu $V on PyPI (JSON and the simple index; release.yml takes about 20 minutes)" 90 60 pypi_has glyd-gpu; }
-step_public_merge() { # after the release is on PyPI, the owner's go
-  check "glyd-gpu $V is on PyPI" pypi_has glyd-gpu
-  echo "  PR checks (shown only):"; $DRY || gh pr checks "$(get PUB_PR)" -R "$PUB" || true
-  approve "merge $PUB PR #$(get PUB_PR) ($T: CHANGELOG and versions) with --admin"
-  run gh pr merge "$(get PUB_PR)" -R "$PUB" --merge --admin
-  run git fetch origin main
-  rec PUB_MAIN gh pr view "$(get PUB_PR)" -R "$PUB" --json mergeCommit --jq .mergeCommit.oid
-  run git push private "$(get PUB_MAIN):refs/heads/glyd-shim"
-  check "private glyd-shim is at the public merge" remote_is private refs/heads/glyd-shim "$(get PUB_MAIN)"
-}
-step_public_tag() { # `git fetch private` brings the PRIVATE tag back: the local one is deleted, made again on the public merge, and checked
-  local sha; sha=$(get PUB_MAIN)
-  run git -C "$PUBWT" checkout --detach "$sha"
-  wait_for "$PUBWT/scripts/release_ready.sh $V $sha says READY" 60 60 ready "$PUBWT/scripts/release_ready.sh" "$V" "$sha"
-  echo "  + git tag -d $T   (if the private tag is here)"; $DRY || git tag -d "$T" 2>/dev/null || true
-  run git "${ID[@]}" tag -a "$T" "$sha" -m "$T"
-  check "git rev-parse $T^{commit} is the public merge $sha" tag_is "$sha"
-  run git push origin "refs/tags/$T"
-  check "the public tag is at $sha" remote_is origin "refs/tags/$T^{}" "$sha"
-}
-step_release_page() { # right away: the Release workflow's attach job needs it
-  run gh release create "$T" -R "$PUB" --verify-tag --title "$T" --notes-file "$PUB_NOTES"
-  watch_run "$PUB" release.yml "$T"
-}
-step_pypi_glyd() { wait_for "glyd $V on PyPI (JSON and the simple index; the index can lag)" 60 30 pypi_has glyd; }
-step_formula() { # the formula branch, its PR, admin-merged once CI passes
-  run git -C "$PUBWT" fetch origin main
-  run git -C "$PUBWT" checkout -B "formula-$V" origin/main
-  run pubtask bump-formula "$V"
-  check "the formula says $V" grep -q "version \"$V\"" "$PUBWT/Formula/glyd.rb"
-  run git -C "$PUBWT" "${ID[@]}" commit -s -am "glyd $V: Homebrew formula"
-  run git -C "$PUBWT" push origin "HEAD:refs/heads/formula-$V"
-  run gh pr create -R "$PUB" --base main --head "formula-$V" --title "glyd $V: Homebrew formula" --body ""
-  rec FORMULA_PR gh pr view "formula-$V" -R "$PUB" --json number --jq .number
-  run gh pr checks "$(get FORMULA_PR)" -R "$PUB" --watch --fail-fast
-  run gh pr merge "$(get FORMULA_PR)" -R "$PUB" --merge --admin
-}
-step_tap() { # Formula/glyd.rb into the tap, then the Install check on this version
-  local d; d=${TMPDIR:-/tmp}/glyd-tap-$V
-  run rm -rf "$d"
-  run gh repo clone "$TAP" "$d" -- -o tap
-  run cp "$PUBWT/Formula/glyd.rb" "$d/Formula/glyd.rb"
-  run git -C "$d" "${ID[@]}" commit -s -am "glyd $V"
-  run git -C "$d" push tap HEAD:main
-  run gh workflow run install-check.yml -R "$PUB" -f "version=$V"
-  watch_run "$PUB" install-check.yml main
-}
-step_site() { # install.sh from the tag byte for byte, release.json, the post; the owner's go before the merge
-  local br=release-$V
-  run git -C "$SITE" fetch origin main
-  run git -C "$SITE" worktree add -B "$br" "$SITEWT" origin/main
-  run sh -c "git show '$T:scripts/install.sh' > '$SITEWT/public/install.sh'"
-  check "public/install.sh is the tag's, byte for byte" tag_install_is "$SITEWT/public/install.sh"
-  check "it installs $V" grep -q "^GLYD_VERSION=.*$V" "$SITEWT/public/install.sh"
-  run sh -c "cd '$SITEWT' && npm run sync"
-  run cargo xtask site-release "$SITEWT/data/release.json" "$T"
-  approve "edit $SITEWT/data/release.json by hand (highlights, history, gaps: RELEASING.md step 2) and data/releases/$T.json if a GPU run was made"
-  if [ -n "$POST" ]; then
-    check "the post's description is at most 155 characters" bash -c "d=\$(sed -n 's/^description: *//p' '$POST' | head -1 | sed -E 's/^[\"]|[\"]\$//g'); [ -n \"\$d\" ] && [ \${#d} -le 155 ]"
-    run cp "$POST" "$SITEWT/src/content/blog/$(basename "$POST")"
-  else echo "  (no --post: RELEASING.md step 4 wants a release post; add one by hand)"; fi
-  run git -C "$SITEWT" add -A
-  run git -C "$SITEWT" "${ID[@]}" commit -s -m "$T: release data, post and install.sh"
-  run git -C "$SITEWT" push origin "HEAD:refs/heads/$br"
-  run gh pr create -R "$SITE_REPO" --base main --head "$br" --title "$T: release data, post and install.sh" --body ""
-  rec SITE_PR gh pr view "$br" -R "$SITE_REPO" --json number --jq .number
-  run gh pr checks "$(get SITE_PR)" -R "$SITE_REPO" --watch --fail-fast
-  approve "merge $SITE_REPO PR #$(get SITE_PR) (deploys getglyd.com)"
-  run gh pr merge "$(get SITE_PR)" -R "$SITE_REPO" --merge
-  wait_for "https://getglyd.com/install.sh is the tag's, byte for byte" 40 30 site_install_ok
-}
-step_install_check() { # printed, never run: it costs a pod
-  cat <<EOT
-  Fresh GPU pod (tools/runpod): save this as /tmp/accept-$V.sh, then run the launcher; \$MODEL:\$LEVEL e.g. ibm-granite/granite-4.2-3b:kestrel
-      #!/usr/bin/env bash
-      R=\$HOME/results; mkdir -p \$R; trap 'touch \$R/DONE' EXIT
-      curl -LsSf https://getglyd.com/install.sh | sh 2>&1 | tee \$R/install.log
-      export PATH=\$HOME/.local/bin:\$PATH; glyd --version | tee \$R/version.txt
-      glyd run \$MODEL:\$LEVEL -p "Say hello in five words." 2>&1 | tee \$R/run.log
-  launch:   NAME=accept-$V MAX_MIN=40 bash tools/runpod/rp_try.sh /tmp/accept-$V.sh
-  check:    results-accept-$V/ has install.log ending in glyd doctor's all-clear, version.txt saying $V, and run.log with an answer
-EOT
+# The tag run of release.yml for vVERSION: its id, once it has one
+tag_run() { gh run list -R "$REPO" -w release.yml --branch "$T" --event push --limit 1 --json databaseId --jq '.[0].databaseId // empty'; }
+
+# The artifact release-files of the tag's run, in a folder of its own: its path
+release_files() {
+  local id d
+  id=$(tag_run); [ -n "$id" ] || die "no run of release.yml for $T"
+  d=$(mktemp -d)
+  gh run download "$id" -R "$REPO" -n release-files -D "$d" > /dev/null || die "run $id has no artifact release-files yet (its job release-files has not passed)"
+  [ -f "$d/Formula/glyd.rb" ] && [ -d "$d/winget/manifests/g/Glyd/Glyd/$V" ] || die "run $id's release-files has no formula or winget manifests of $V"
+  grep -q "^  version \"$V\"$" "$d/Formula/glyd.rb" || die "run $id's formula is not of $V"
+  echo "$d"
 }
 
-# --- the order -----------------------------------------------------------------------------------------------------------------
-started=false
-for s in "${STEPS[@]}"; do
-  if [ -n "$ONLY" ]; then [ "$s" = "$ONLY" ] || continue
-  elif [ -n "$FROM" ]; then [ "$s" = "$FROM" ] && started=true; $started || continue
-  elif [ -f "$STATE" ] && grep -qx "$s" "$STATE"; then echo "== $s: done already"; continue; fi
-  echo "== $s"
-  "step_${s//-/_}"
-  $DRY || { mkdir -p "$STATE_DIR"; echo "$s" >> "$STATE"; }
-done
-$DRY && echo "dry run: nothing was run"
-echo "release $T: ${ONLY:-all steps} finished"
+case "$step" in
+  tag)
+    [ $# -ge 3 ] || usage
+    notes=$3; [ -s "$notes" ] || die "no notes in $notes"
+    run git fetch -q origin main --tags
+    sha=$(git rev-parse --verify "${4:-origin/main}^{commit}")
+    scripts/release_ready.sh "$V" "$sha" || die "not ready to tag $T at $sha (above)"
+    run git tag -a "$T" "$sha" -m "$T"
+    run git push origin "refs/tags/$T"
+    run gh release create "$T" -R "$REPO" --draft --verify-tag --title "$T" --notes-file "$notes"
+    echo "the tag starts .github/workflows/release.yml: gh run list -R $REPO -w release.yml --branch $T, then gh run watch RUN -R $REPO"
+    ;;
+  files)
+    d=$(release_files)
+    br=release-files-$V
+    wt=$(mktemp -d)/glyd
+    run git fetch -q origin main
+    run git worktree add -q -b "$br" "$wt" origin/main
+    run cp "$d/Formula/glyd.rb" "$wt/Formula/glyd.rb"
+    run mkdir -p "$wt/winget/manifests/g/Glyd/Glyd"
+    run cp -R "$d/winget/manifests/g/Glyd/Glyd/$V" "$wt/winget/manifests/g/Glyd/Glyd/"
+    run git -C "$wt" add Formula/glyd.rb "winget/manifests/g/Glyd/Glyd/$V"
+    run git -C "$wt" commit -s -q -m "glyd $V: Homebrew formula and winget manifests"
+    run git -C "$wt" push -q origin "HEAD:refs/heads/$br"
+    run gh pr create -R "$REPO" --base main --head "$br" --title "glyd $V: Homebrew formula and winget manifests" \
+      --body "Formula/glyd.rb and winget/manifests/g/Glyd/Glyd/$V/, regenerated from release $T's own files by its release run (job release-files) and checked there."
+    run gh pr merge "$br" -R "$REPO" --auto --squash
+    run git worktree remove "$wt"
+    ;;
+  tap)
+    d=$(release_files)
+    t=$(mktemp -d)/tap
+    run gh repo clone "$TAP" "$t" -- -q
+    run cp "$d/Formula/glyd.rb" "$t/Formula/glyd.rb"
+    run git -C "$t" commit -s -q -am "glyd $V"
+    run git -C "$t" push -q origin HEAD:main
+    ;;
+  check)
+    run gh workflow run release.yml -R "$REPO" --ref main -f task=install-check -f "tag=$T"
+    $DRY && exit 0
+    sleep 10
+    id=$(gh run list -R "$REPO" -w release.yml --branch main --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId')
+    gh run watch "$id" -R "$REPO" --exit-status
+    ;;
+  *) usage ;;
+esac

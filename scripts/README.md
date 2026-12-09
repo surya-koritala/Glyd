@@ -10,30 +10,30 @@ run them.
 
 | File | What it does | Needs | Workflows |
 | :--- | :--- | :--- | :--- |
-| `install.sh` | The installer for Linux and macOS (`curl ... \| sh`): the release's tarballs, each checked against its sha256 and its signature, the background service, then `glyd doctor`. | Network | `release.yml`, `release-gpu.yml`, `install-check.yml` |
-| `install.ps1` | The installer for Windows x86_64: the release's zip, checked against its sha256, under `%LOCALAPPDATA%\Glyd`, then `glyd doctor`. `-Uninstall` (or `GLYD_UNINSTALL=1`) takes out the files it wrote, by name, and its PATH entry, and keeps the models, the cache and the config file. | Network, Windows | `release.yml`, `release-gpu.yml` |
+| `install.sh` | The installer for Linux and macOS (`curl ... \| sh`): the release's tarballs, each checked against its sha256 and its signature, the background service, then `glyd doctor`. | Network | `release.yml` |
+| `install.ps1` | The installer for Windows x86_64: the release's zip, checked against its sha256, under `%LOCALAPPDATA%\Glyd`, then `glyd doctor`. `-Uninstall` (or `GLYD_UNINSTALL=1`) takes out the files it wrote, by name, and its PATH entry, and keeps the models, the cache and the config file. | Network, Windows | `release.yml` |
 | `check_install_verify.sh` | Tests `install.sh`'s signature check on a release folder made on the spot: unsigned, signed, refused and skipped cases. | No GPU, no network | `ci.yml` |
-| `winget_manifest.sh` | Writes the winget manifests (version, installer, en-US locale) of a release's Windows zip into `winget/manifests/g/Glyd/Glyd/VERSION/`, from the release's `SHA256SUMS-engine`. | Network (cosign, optional: the list's signature) | `winget.yml` |
-| `check_winget.sh` | Checks the three winget manifests of a release (the files, the package and version, the schema each names, the zip's address and its sha256 against the release's `SHA256SUMS-engine`). | Network | `winget.yml` |
-| `../docker/fetch.sh`, `../docker/check.sh` | The Docker images' download of a release's tarballs (the signature of `SHA256SUMS` and `SHA256SUMS-engine`, each tarball's sha256), and the build and check of an image. | Network, Docker | `docker.yml` |
-| `release.sh` | One command for a release, from the version commit to the fresh-install check; each step prints what it runs and the check that proves it. `--dry-run` runs nothing. | git, cargo, curl, `gh` signed in | |
-| `release_ready.sh` | Says whether a commit is ready to be tagged: CI's result on it, the version files, the tag, and whether the version is on PyPI. | git, cargo, curl, `gh` signed in | `release.yml`, `release-gpu.yml` |
+| `winget_manifest.sh` | Writes the winget manifests (version, installer, en-US locale) of a release's Windows zip into `winget/manifests/g/Glyd/Glyd/VERSION/`, from the release's `SHA256SUMS-engine`. | Network (cosign, optional: the list's signature) | `release.yml`, `ci.yml` |
+| `check_winget.sh` | Checks the three winget manifests of a release (the files, the package and version, the schema each names, the zip's address and its sha256 against the release's `SHA256SUMS-engine`). | Network | `release.yml`, `ci.yml` |
+| `../docker/fetch.sh`, `../docker/check.sh` | The Docker images' download of a release's tarballs (the signature of `SHA256SUMS` and `SHA256SUMS-engine`, each tarball's sha256), and the build and check of an image. | Network, Docker | `release.yml`, `ci.yml` |
+| `release.sh` | The steps of a release done by hand (RELEASING.md): the tag and its draft release page, the pull request of the formula and winget manifests, the tap, the install check. `--dry-run` writes nothing. | git, cargo, curl, `gh` signed in | |
+| `release_ready.sh` | Says whether a commit is ready to be tagged: CI's result on it, the version files, the tag, and whether the version is on PyPI. | git, cargo, curl, `gh` signed in | `release.sh` |
 | `check_tree.sh` | Fails where a tracked file is over 1 MiB, or a data file under `benchmarks/`, `research/` or `ibis/results/` is over 64 KB, unless `large-files.allow` lists it. | git | `tree.yml`, `ci.yml` |
 | `large-files.allow` | The list `check_tree.sh` reads: the files that may be over its limits, each with its reason. Not a script. | | |
 | `test_ignored.sh` | Runs the `#[ignore]`d tests that `glyd-engine/tests/ignored-in-gate.txt` names, each once. | cargo | `ci.yml` |
-| `build_site.sh` | Builds the user guide: the models page from the code, then mdBook. | cargo, mdbook 0.4.x | `pages.yml` |
-| `build_pages.sh` | Builds the whole Pages site: the root pages of `docs/`, the guide at main, and the guide of each release tag. | git with tags, cargo, python3, mdbook 0.4.x | `pages.yml` |
+| `build_site.sh` | Builds the user guide: the models page from the code, then mdBook. | cargo, mdbook 0.4.x | `ci.yml` |
+| `build_pages.sh` | Builds the whole Pages site: the root pages of `docs/`, the guide at main, and the guide of each release tag. | git with tags, cargo, python3, mdbook 0.4.x | `ci.yml` |
 | `term_svg.py` | Makes one SVG image from terminal captures, the text as captured. | python3 | |
 
 ## The engine's checks on a GPU
 
 | File | What it does | Needs | Workflows |
 | :--- | :--- | :--- | :--- |
-| `ci_gpu_build.sh` | Builds the engine and the GPU library for the CI runner's GPU, reusing an earlier run's build where the sources are the same. | NVIDIA GPU, nvcc, cargo, `GLYD_ENGINE_ARCHS`, `NVCC`, `CARGO_TARGET_DIR` | `gpu.yml`, `gpu-tests.yml`, `gpu-bench.yml`, `consumer-bench.yml` |
+| `ci_gpu_build.sh` | Builds the engine and the GPU library for the CI runner's GPU, reusing an earlier run's build where the sources are the same. | NVIDIA GPU, nvcc, cargo, `GLYD_ENGINE_ARCHS`, `NVCC`, `CARGO_TARGET_DIR` | `gpu.yml`, `gpu-tests.yml`, `gpu-bench.yml`, `release.yml` (consumer bench) |
 | `ci_hipcc_cache.sh` | Stands in for `hipcc` in CI: returns the kernels' compiled bundle where one is kept, else runs the real compiler and keeps its output. | `HIP_BUNDLE_DIR`, `HIP_REAL` | `ci.yml` |
 | `ci_serve_small.sh` | Small random models through the run path at penguin: `serve` started twice, a short completion each time; the second start must pack nothing. | NVIDIA GPU, the engine built | `gpu-tests.yml` |
 | `ci_serve_images.sh` | Images on small random models of the two vision families: every stage of the tower against its CPU reference, then `serve` and the image client checks. | NVIDIA GPU, the engine built, python3 | `gpu-tests.yml` |
-| `consumer_bench.sh` | The consumer benchmarks of a release on this computer's GPU: each row of `benchmarks/consumer/matrix.tsv`, on Glyd and on the other engines installed, by `glyd-engine bench`. | NVIDIA GPU, the models, network | `consumer-bench.yml` |
+| `consumer_bench.sh` | The consumer benchmarks of a release on this computer's GPU: each row of `benchmarks/consumer/matrix.tsv`, on Glyd and on the other engines installed, by `glyd-engine bench`. | NVIDIA GPU, the models, network | `release.yml` (by hand: `-f task=consumer-bench`) |
 
 ## The codec's corpora
 

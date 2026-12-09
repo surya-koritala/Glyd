@@ -1106,15 +1106,16 @@ whole of it is in [CONTRIBUTING.md](CONTRIBUTING.md); the
 [code of conduct](CODE_OF_CONDUCT.md) applies to everyone taking part.
 
 Install checks: every release is installed the way a user installs it, on
-a fresh machine, by
-[.github/workflows/install-check.yml](.github/workflows/install-check.yml) —
-PyPI (the wheel of the glyd program: its version, a file through it and back, what `glyd run` says) on Linux x86_64, Linux aarch64 and
-macOS arm64 across the Python versions this project supports, Homebrew on
-macOS and Linux, and the release's own tarballs (every asset present, each
-`.sha256` matching, the tag's commit and `Formula/glyd.rb` agreeing with
-it). It runs when a release publishes, weekly, and by hand for a chosen
-version (`gh workflow run install-check.yml -f version=X.Y.Z`). GitHub's
-runners have no GPU; the engine's install is checked on the GPU runner (`installer-gpu`: install.sh and a first answer).
+a fresh machine, by the release's own run
+([.github/workflows/release.yml](.github/workflows/release.yml), jobs
+`install` and `install-gpu`), right after its files are published: PyPI (the
+wheel of the glyd program: its version, a file through it and back, what
+`glyd run` says) with Python 3.8 and 3.14 and `install.sh` on Linux x86_64,
+Linux aarch64 and macOS arm64, and on the GPU runner `install.sh` and a
+first answer. Before that the run checks the release's 29 files (names,
+sha256, signatures). Homebrew on macOS and Linux is checked by hand once
+the tap has the release's formula, with the rest of the install check
+(`gh workflow run release.yml --ref main -f task=install-check -f tag=vX.Y.Z`).
 
 ---
 

@@ -535,7 +535,7 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 - The Responses API's store of finished responses (version 12; /v1/responses, above): `limits.stored_responses` (1,024 unless `--responses-store` says;
   0: none kept), `stored_response_bytes` (256 MiB unless `--responses-store-bytes` says) and `stored_response_idle_seconds` (1,800 unless
   `--responses-store-ttl` says; null: no time).
-- `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (release-gpu.yml gives the tag's); null where it was given none.
+- `build.commit` is what the build was given in GLYD_SOURCE_COMMIT (a release's build, release.yml, gives the tag's); null where it was given none.
 - `model.id` is the name the model is served by, the one every answer's `model` and `/v1/models` give: as it was given, a GGUF repo's file
   (`REPO-GGUF:Q4_K_M`) and a quantized checkpoint (`ORG/NAME-GPTQ`) too, never the folder of the cache read for them.
 - `model.repo` and `revision` are read from the Hub cache's layout (`models--ORG--NAME/snapshots/REV`); null for another directory.
