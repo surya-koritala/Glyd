@@ -28,7 +28,10 @@ fn cache_pin(v: &Value) -> Option<u64> {
     [blocks(v.get("system")), blocks(v.get("tools")), of_messages].into_iter().flatten().max()
 }
 
-/// `openai_of`, its image blocks image_url parts where `images` (the model reads them), else left out.
+/// What a request with an image block is refused with where the model reads text alone (400), as the other routes refuse an image part.
+const TEXT_ONLY: &str = "a content block of type \"image\": this model reads text only";
+
+/// `openai_of`, its image blocks image_url parts where `images` (the model reads them), else refused (`TEXT_ONLY`).
 pub fn openai_of_with(v: &Value, images: bool) -> std::result::Result<Value, String> {
     let text_of = |c: &Value| -> String {
         match c {
@@ -74,8 +77,10 @@ pub fn openai_of_with(v: &Value, images: bool) -> std::result::Result<Value, Str
                     text.push_str(t);
                     parts.push(obj(vec![("type", Value::from("text")), ("text", Value::from(t))]));
                 }
-                // (where the model reads images; a text model's server leaves them out, as it always has)
-                Some("image") if images => {
+                // (a text model's server refuses an image in words, as the chat, Responses and Ollama routes do: left out, the model answered
+                // about a picture it was never given)
+                Some("image") if !images => return Err(TEXT_ONLY.to_string()),
+                Some("image") => {
                     let src = b.get("source");
                     let field = |k: &str| src.and_then(|s| s.get(k)).and_then(Value::as_str).unwrap_or("");
                     let url = match field("type") {
@@ -493,13 +498,15 @@ mod tests {
         assert_eq!(o.get("chat_template_kwargs").and_then(|k| k.get("enable_thinking")).and_then(Value::as_bool), Some(false));
         // (the messages the template reads)
         assert!(tools::template_messages(&o).is_ok());
-        // an image block: left out where the model reads text alone; where it reads images, an image_url part beside the text, in order
+        // an image block: refused in words where the model reads text alone, as the chat route refuses an image part (left out, a text model answered
+        // about a picture it was never given: the audit of 2026-12-09); where it reads images, an image_url part beside the text, in order
         let v = json::parse(r#"{"max_tokens":9,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},{"type":"text","text":"What is it?"},{"type":"image","source":{"type":"url","url":"https://x/y.jpg"}}]}]}"#).unwrap();
-        let o = openai_of_with(&v, false).unwrap();
-        assert_eq!(
-            o.get("messages").and_then(Value::as_array).and_then(|m| m.first()).and_then(|m| m.get("content")).and_then(Value::as_str),
-            Some("What is it?")
-        );
+        assert_eq!(openai_of_with(&v, false).unwrap_err(), TEXT_ONLY);
+        // (an image alone, too: before, the message was left with nothing and the request refused as having no messages)
+        let alone =
+            json::parse(r#"{"max_tokens":9,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://x/y.jpg"}}]}]}"#)
+                .unwrap();
+        assert_eq!(openai_of_with(&alone, false).unwrap_err(), TEXT_ONLY);
         let o = openai_of_with(&v, true).unwrap();
         let mut urls = Vec::new();
         let m = tools::template_messages_with(&o, Some(&mut urls)).unwrap();

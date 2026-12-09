@@ -1151,7 +1151,8 @@ What is refused as the server starts, in words: a PEFT method that is not plain 
 an `init_lora_weights` that changes the base model's weights: PiSSA, OLoRA, CorDA, LoftQ), an embedding's LoRA, a pickled `adapter_model.bin`, a
 module the model's description has no product of, or computes in an operation that takes no adapter (a mixture's experts, a latent attention's own
 products), an A or a B whose shape is not the module's at the adapter's rank, `--exact-replies` (exact replies are held by a check of the kernels
-that has not been made for the adapters'), and a model whose layers are cut over GPUs. A GGUF adapter (llama.cpp's form) is not read.
+that has not been made for the adapters'), a model whose layers are cut over GPUs, and the CPU backend (`--device cpu`, or no GPU found), which runs no
+adapter yet. A GGUF adapter (llama.cpp's form) is not read.
 
 `/v1/glyd/info`'s `adapters` (`info_version` 19) lists each adapter: `name`, `source` (as given), `root` (the directory read), `rank`, `alpha`,
 `rslora`, `scale`, `modules` (the products it adapts), `target_modules` (its config's), `bytes` (its A and B on the GPU, bf16) and `default` (true for
@@ -1488,7 +1489,7 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   on this computer or its network too), `--limit-mm-per-prompt '{"image": 4}'` (vLLM's: `At most 4 image(s) may be provided in one prompt.`; another
   modality is refused at the start), `--image-fetch-timeout SECS`, `--max-image-fetch-size BYTES` (a data: URL's image too). A model with no vision tower
   fetches none: an `image_url` part and Ollama's `images` are refused (400, `a message part of type "image_url": this model reads text only`), and an
-  Anthropic `image` block is left out, as before.
+  Anthropic `image` block too (400, `a content block of type "image": this model reads text only`).
 
 ## Differences from Glyd-Compute's service adapter
 

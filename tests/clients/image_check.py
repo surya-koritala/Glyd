@@ -8,7 +8,7 @@ the weights write. Each picture is made here and sent as a data: URL, so nothing
                                     and the model's settings make it (worked out here from config.json and processor_config.json, apart from the
                                     engine), the usage counts them, the same request twice is the same reply, two images and an image in a later
                                     turn are answered, and the Anthropic image block and Ollama's `images` reach the same prompt
-    image_check.py text URL         a served model that reads text alone: an image is refused in words, or left out as the API reference says
+    image_check.py text URL         a served model that reads text alone: an image is refused in words on every API
 
 The standard library alone. Every check prints PASS or FAIL; the exit status is the number of failures.
 """
@@ -387,15 +387,17 @@ def text(url):
             assert status == 400 and "this model reads text only" in str(d.get("error")), (path, status, d)
 
     @check
-    def an_anthropic_image_block_is_left_out():
-        # (docs/serve-api.md: a model with no vision tower leaves an Anthropic image block out; the prompt is the text's alone)
-        def count(content):
-            status, d = post(url, "/v1/messages", {"model": "tiny", "max_tokens": 8, "messages": [{"role": "user", "content": content}]}, {"anthropic-version": "2023-06-01"})
-            assert status == 200 and d["type"] == "message", (status, d)
-            return d["usage"]["input_tokens"]
-
+    def an_anthropic_image_block_is_refused_in_words():
+        # (docs/serve-api.md: a model with no vision tower refuses an Anthropic image block as the other routes refuse an image, in Anthropic's error shape)
         block = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64("wide")}}
-        assert count([block, {"type": "text", "text": "abc abc"}]) == count([{"type": "text", "text": "abc abc"}])
+        content = [block, {"type": "text", "text": "abc abc"}]
+        for path, body in [
+            ("/v1/messages", {"model": "tiny", "max_tokens": 8, "messages": [{"role": "user", "content": content}]}),
+            ("/v1/messages/count_tokens", {"model": "tiny", "messages": [{"role": "user", "content": content}]}),
+        ]:
+            status, d = post(url, path, body, {"anthropic-version": "2023-06-01"})
+            assert status == 400 and d.get("type") == "error", (path, status, d)
+            assert d["error"]["type"] == "invalid_request_error" and "this model reads text only" in d["error"]["message"], (path, d)
 
     @check
     def the_server_goes_on_answering():
