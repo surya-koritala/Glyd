@@ -384,9 +384,12 @@ The server reads each family's tool calls and reasoning from the markup its chat
 and streamed (a call's name when it is complete, its arguments as they are written; the thinking as it comes). One parser reads every family: a family's markup is a row of a table (`tools::Row`: the shape of
 its calls with their marks, how a value is typed, the marks of its thinking), and the opening of a forced call and its grammar come from the same row. Kimi-K3, Gemma 4 and Muse have a reader
 (`glyd-engine/src/reader.rs`) for the channels, messages or tags around their calls; it passes the calls on in their row's shape. [Adding a family's row](tool-call-rows.md) says how a new family is added.
-A template that no row of the table fits gets a row derived from it: the server renders the template with a call in the assistant's turn and without one, and reads the call's marks, its shape
-and the marks of the thinking from the difference (`Chat::derive_row`). A template that takes tools but writes no call the server can read has no row: a request with tools is refused with
-a sentence that says why, and `/v1/glyd/info` says it in `tool_calls.refused`.
+A template that takes tools gets a row derived from it: the server renders the template with a call in the assistant's turn and without one, and reads the call's marks, its shape
+and the marks of the thinking from the difference (`Chat::derive_row`). The derived row serves Qwen3, Qwen3.5 to Qwen4, Nemotron 3, LFM3-VL, MiniCPM-V, MiniCPM5, GLM-5.3 and
+DeepSeek-V4 and V4.1; for each but MiniCPM5 it is, mark for mark, the row the table held before (a test holds them equal). A written row of the table serves a template where it says
+more than the derivation (Ergo's thinking's close, Granite Vision's new line before a call kept as text) or where nothing can be derived (Muse's). A template that takes tools but
+writes no call the server can read has no row, whatever marks it names: a request with tools is refused with a sentence that says why, and `/v1/glyd/info` says it in
+`tool_calls.refused`.
 
 | family | tool calls | reasoning | forced calls (`tool_choice`) |
 | :--- | :--- | :--- | :--- |
@@ -397,7 +400,7 @@ a sentence that says why, and `/v1/glyd/info` says it in `tool_calls.refused`.
 | Kimi-K3 | its tags (`xtml::Xtml`) | the think channel | grammar of its tags; the prompt opens the call |
 | Gemma 4 | `<|tool_call>call:NAME{key:<|"|>text<|"|>,...}<tool_call|>` (its row of the turn markups, `tools::Turns::gemma`) | `<|channel>thought\n...<channel|>` | grammar of its call syntax; the prompt opens the call |
 | Muse | ATEM `<atem:function_calls>` blocks in a message to the tool (`tools::Turns::muse`), typed by the schema | a message to `self` | grammar of the block; the prompt opens the message and the block |
-| Inkling, Inkling 2 | a block `NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>` under `<|message_model|>` (`tools::Turns::inkling`) | a `<|content_thinking|>` block | refused in words for now (a call's name comes before its block); `auto` is served |
+| Inkling, Inkling 2 | a block `NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>` under `<|message_model|>` (`tools::Turns::inkling`) | a `<|content_thinking|>` block | grammar of its blocks, derived from its template (the name before the block and again in its compact JSON); the prompt opens the block, or the call to its arguments |
 
 A mark that is a special token of the model's tokenizer (a family whose tokenizer has `<tool_call>`, `<arg_key>` or `</think>` as one) is read by its id, as vLLM's
 token-id terminals are: the mark is the token the model writes, not the same characters written as text (a reply that writes `<tool_call>` in its answer is that
@@ -581,7 +584,7 @@ How the model is served, so that a client does not have to guess it (`info_versi
  "modalities":{"input":["text"],"output":["text"]},
  "defaults":{"temperature":1,"top_p":1,"top_k":0,"min_p":0,"repetition_penalty":1,"presence_penalty":0,"frequency_penalty":0,"samplers":["top_n_sigma","top_k","temperature","typical_p","top_p","min_p","xtc"],
              "max_tokens":null,"completions_max_tokens":16,"thinking":null,"chat_template_kwargs":{},"reasoning_effort_map":{},"reasoning_budget":null},
- "tool_calls":{"reader":"hermes","forced":"grammar","row":"written","refused":null,"strict":"forced","by_id":[],
+ "tool_calls":{"reader":"derived","forced":"grammar","row":"derived","refused":null,"strict":"forced","by_id":[],
                "result_marks":{"open":"<tool_response>","close":"</tool_response>"},"list_marks":{"open":"<tools>","close":"</tools>"}},
  "reply_forms":["json_object","json_schema","regex","choice","grammar","gbnf"]}
 ```
@@ -601,9 +604,10 @@ How the model is served, so that a client does not have to guess it (`info_versi
   no budget (`--reasoning-budget`; null: no bound); `max_logprobs` (version 8), the most likeliest tokens a place's log-probabilities may list
   (`--max-logprobs`, 20 unless set); `exact_replies` (version 13), whether a request's reply is the same bits alone, beside other requests and going on from the
   cache (`--exact-replies`: Exact replies, below). The context is `limits.context_tokens`.
-- `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `hermes`, `xml`,
-  `glm`, `dsml`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's), `inkling` (Inkling's blocks), `derived` (a row derived from the template); null where the template has no tools or its calls are refused.
-  `row` says whose row it is: `written` (the table's) or `derived` (made from the template, since no row of the table fits it). `refused` is the sentence a request with
+- `tool_calls.reader`: which reader takes the model's calls, by the markup its template writes (the table in Tool calls and thinking by family): `derived` (a row derived from the
+  template: Qwen3, Qwen3.5 to Qwen4, Nemotron 3, GLM-5.3, DeepSeek-V4 and the others it reads), `hermes`, `ergo`, `xtml` (Kimi's tags), `gemma`, `atem` (Muse's), `inkling`
+  (Inkling's blocks); null where the template has no tools or its calls are refused. `row` says whose row it is: `written` (the table's, where it says more than the derivation or
+  none can be made) or `derived` (made from the template). `refused` is the sentence a request with
   tools is refused with, where the template takes tools and writes no call the server can read (`capabilities` then has no `tools`); else null. `strict` is the
   server's strict level (`off`, `forced`, `function`, `all`: Calls held to their schemas, above). `forced` says how a call that `tool_choice` asks for is
   held: `grammar` (the function is one of the request's and the arguments follow its schema) or `prompt` (the prompt opens the call and the model's own arguments

@@ -155,7 +155,7 @@ fn reasoning(text: &str, reader: Option<fn() -> Box<dyn Reader>>, in_thinking: b
 fn qwen_3_8() {
     let t = rendered(QWEN38, vec![]);
     let chat = Chat::from_template(QWEN38).unwrap();
-    assert_eq!((chat.row().name.as_str(), chat.row().reasoning.clone()), ("xml", Some(("<think>".into(), "</think>".into()))));
+    assert_eq!((chat.row().derived, &chat.row().call, chat.row().reasoning.clone()), (true, &Row::xml().call, Some(("<think>".into(), "</think>".into()))));
     round_trip(cut(&t, "<tool_call>", "</tool_call>"), chat.row());
     reasoning(cut(&t, "<think>", "</think>"), None, false);
 }
@@ -165,7 +165,7 @@ fn qwen_3_8() {
 fn glm_5_3_flash() {
     let t = rendered(GLM53, vec![]);
     let chat = Chat::from_template(GLM53).unwrap();
-    assert_eq!((chat.row().name.as_str(), chat.row().reasoning.clone()), ("glm", Some(("<think>".into(), "</think>".into()))));
+    assert_eq!((chat.row().derived, &chat.row().call, chat.row().reasoning.clone()), (true, &Row::glm().call, Some(("<think>".into(), "</think>".into()))));
     round_trip(cut(&t, "<tool_call>", "</tool_call>"), chat.row());
     reasoning(cut(&t, "<think>", "</think>"), None, false);
 }
@@ -177,13 +177,13 @@ fn glm_5_3_flash() {
 fn the_large_releases_own_templates() {
     let glm = include_str!("../tests/fixtures/chat_glm_moe_dsa.jinja");
     let chat = Chat::from_template(glm).unwrap();
-    assert_eq!((chat.row().name.as_str(), chat.row().reasoning.clone()), ("glm", Some(("<think>".into(), "</think>".into()))));
+    assert_eq!((chat.row().derived, &chat.row().call, chat.row().reasoning.clone()), (true, &Row::glm().call, Some(("<think>".into(), "</think>".into()))));
     let t = rendered(glm, vec![]);
     round_trip(cut(&t, "<tool_call>", "</tool_call>"), chat.row());
     reasoning(cut(&t, "<think>", "</think>"), None, false);
     let qwen = include_str!("../tests/fixtures/chat_qwen38_moe.jinja");
     let chat = Chat::from_template(qwen).unwrap();
-    assert_eq!((chat.row().name.as_str(), chat.row().reasoning.clone()), ("xml", Some(("<think>".into(), "</think>".into()))));
+    assert_eq!((chat.row().derived, &chat.row().call, chat.row().reasoning.clone()), (true, &Row::xml().call, Some(("<think>".into(), "</think>".into()))));
     let t = rendered(qwen, vec![]);
     round_trip(cut(&t, "<tool_call>", "</tool_call>"), chat.row());
     reasoning(cut(&t, "<think>", "</think>"), None, false);
@@ -330,10 +330,27 @@ fn inkling() {
         let chat = Chat::from_template(src).unwrap();
         let row = chat.row().clone();
         assert!(chat.is_inkling() && chat.tools_refused().is_none(), "{family}");
-        assert_eq!((row.name.as_str(), &row.call, row.turn, row.raw.is_none()), ("inkling", &Row::hermes().call, Some(tools::Turn::Inkling), true), "{family}");
+        assert_eq!((row.name.as_str(), &row.call, row.turn), ("inkling", &Row::hermes().call, Some(tools::Turn::Inkling)), "{family}");
         assert_eq!(row.reasoning, Some((INK_THINK.to_string(), INK_END.to_string())), "{family}");
         assert_eq!((row.split_marks().0.as_str(), row.answer_opening()), ("<think>", "<|message_model|><|content_text|>"), "{family}");
-        assert!(row.forces().is_some_and(|why| why.contains("a required or a named call is not")), "{family}");
+        // (its calls' markup as the model writes them, derived from its template: the name after the block's head, the call's mark, the compact object of the
+        // name and `args`, the block's close; a forced call's opening is made from it)
+        let raw = row.raw.as_deref().unwrap_or_else(|| panic!("{family}: no raw row"));
+        let want = tools::Shape::Json {
+            open: "<|content_invoke_tool_json|>".into(),
+            close: INK_END.into(),
+            name: "name".into(),
+            args: "args".into(),
+            compact: true,
+            head: INK_HEADER.into(),
+        };
+        assert_eq!((&raw.call, raw.sep.as_str(), raw.gap.as_str(), row.forces()), (&want, "", "", None), "{family}");
+        assert_eq!(raw.forced(&tools::ToolChoice::Required).as_deref(), Some(INK_HEADER), "{family}");
+        assert_eq!(
+            raw.forced(&tools::ToolChoice::Named("plan_trip".into())).as_deref(),
+            Some("<|message_model|>plan_trip<|content_invoke_tool_json|>{\"name\":\"plan_trip\",\"args\":"),
+            "{family}"
+        );
         // (the turn as the template writes it: the thinking's block, then the call's, its name before the mark and in the JSON, its keys sorted)
         let turn = cut(&t, INK_HEADER, "<|content_model_end_sampling|>");
         // (Inkling's template writes a turn's text block whatever it holds, Inkling 2's only where there is text)
@@ -394,18 +411,17 @@ fn inkling() {
         let opened = format!("{prompt}{}", crate::reader::inkling_answer(&prompt));
         assert!(opened.ends_with(&format!("<|end_message|>{INK_HEADER}{INK_TEXT}")), "{family}: {opened}");
         assert_eq!(ReaderKind::of(&row, &format!("{opened}{{")), Some(ReaderKind::Inkling { in_answer: true }), "{family}");
-        // (the row is the reader's, not one derived from the template alone: from Inkling's the derivation finds no thinking and takes the header with
-        // the name of the function it rendered for a call's opening mark, which no call of another function begins with; Inkling 2's it refuses)
-        match chat.derive_row() {
-            Ok(d) => {
-                let open = d.call.open();
-                assert!(
-                    family == "Inkling" && d.reasoning.is_none() && d.turn.is_none() && open.starts_with(INK_HEADER) && open != INK_HEADER,
-                    "{family}: {d:?}"
-                );
-            }
-            Err(why) => assert!(family == "Inkling 2" && why.contains("not between marks of its own"), "{family}: {why}"),
-        }
+        // (the reader's row serves it; the row derived from the template is its calls' markup, which no reader takes alone: a template of that markup and no
+        // turn reader of its own is refused in words)
+        let d = chat.derive_row().unwrap();
+        assert_eq!(&d.call, &want, "{family}");
+        let alone = src.replace("<|end_message|>", "<|end_block|>");
+        let other = Chat::from_template(&alone).unwrap();
+        assert!(
+            !other.is_inkling() && other.tools_refused().is_some_and(|why| why.contains("name before the call's block")),
+            "{family}: {:?}",
+            other.tools_refused()
+        );
     }
 }
 
@@ -479,7 +495,7 @@ fn kimi_k3() {
 fn deepseek_v4() {
     let t = rendered(crate::chat::DSV4_CHAT, vec![]);
     let chat = Chat::from_template(crate::chat::DSV4_CHAT).unwrap();
-    assert_eq!(chat.row().name, "dsml");
+    assert_eq!((chat.row().derived, &chat.row().call, chat.row().gap.as_str()), (true, &Row::dsml().call, "\n\n"));
     let block = cut(&t, "<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>");
     round_trip(block, chat.row());
     // (its template drops the reasoning of an earlier turn: the reply that opens the think block, as the prompt ends with `<think>`)
@@ -887,25 +903,34 @@ fn marks_that_are_special_tokens_are_read_by_their_ids() {
 
 /// How a row derived from a family's template compares with the written one.
 enum Derived {
-    /// The same row.
-    Same,
-    /// A row that differs from the written one in these of its parts (of `reasoning`, `call`, `sep`, `gap`), each said why in the test.
+    /// The row derived from its template serves the family, and it is this written row, part for part (the call with all its marks, `sep`, `gap`, the thinking's marks,
+    /// no turn): a row the derivation finds, not in the table (`Row::xml`, `Row::glm`, `Row::dsml`, `Row::dsml_v41`), or hermes, Qwen3's.
+    Same(fn() -> Row),
+    /// A written row of the table serves it: the derived row has its call, and differs from it in these of its other parts (of `reasoning`, `sep`, `gap`), each said why
+    /// in the test.
     Differs(&'static [&'static str]),
     /// None: the derivation says why in a sentence that holds these words.
     Refused(&'static str),
     /// No written row fits its template: the row derived from it serves the family.
     Only,
+    /// A family whose turns its reader reads: the row derived from its template is its calls' markup as the model writes them (`Row::raw`: a call's name before its
+    /// block and again in it), what a forced call's opening and the call's grammar are made from (Inkling's).
+    Raw,
 }
 
 /// Every family with a template fixture (each `tests/fixtures/chat_*` file, and the two the engine writes itself, Kimi-K3's and DeepSeek-V4's): a row derived from its
 /// template (`Chat::derive_row`: rendered with a call and without, the difference read for its marks) is the written row of the table, or the difference is listed
 /// here; and the marks the template writes around a tool's answer and around a tool of the list (`Chat::derive_tool_result`, `Chat::derive_tool_list`, each the
 /// difference of a render with it and without) are the ones listed. A fixture with no line here fails the test. The listed differences:
+/// - The families whose derived row is a written one (`Same`): the derived row serves them, and the written rows it equals for every family they served are not in
+///   the table (`Row::xml` for Qwen3.5, Qwen3.8, Qwen4, Qwen3.8-2.4T-A95B, Nemotron 3, LFM3-VL and MiniCPM-V; `Row::glm` for GLM-5.3 and -Flash; `Row::dsml` and
+///   `Row::dsml_v41` for DeepSeek-V4 and V4.1); hermes stays, for Granite Vision.
 /// - Ergo: its thinking closes at `<ctrl2>`, which the written row says and the derivation, taking the close from the open mark, does not.
 /// - Granite Vision: its template writes a new line before a call (a gap), which the written hermes row leaves to the text.
-/// - Inkling: the derivation takes the header and the function's name it rendered for the call's opening; the family's turns are read by its row of the turn markups.
-/// - Gemma 4, Inkling 2, Muse and Kimi-K3: their calls are inside a markup of their own (a function syntax, blocks, messages to a recipient, tags), which no
-///   call block of the text is derived from: their turn rows (`tools::Turns`) and Kimi-K3's tag parser read them.
+/// - Inkling and Inkling 2: a call's name before its block's mark (`<|message_model|>NAME<|content_invoke_tool_json|>`) and again in its compact JSON; the derived
+///   row is the family's raw row (`Raw`), its turns read by its row of the turn markups.
+/// - Gemma 4, Muse and Kimi-K3: their calls are inside a markup of their own (a function syntax, messages to a recipient, tags), which no call block of the text is
+///   derived from: their turn rows (`tools::Turns`) and Kimi-K3's tag parser read them.
 /// - MiniCPM5: its calls are `<function name="NAME"><param name="KEY">VALUE</param></function>`, with no block around them, which no written row has: the
 ///   row derived from its template serves it (`Only`; `minicpm5`). Its thinking is read (`<think>` ... `</think>`, added tokens of its own that are not special).
 /// - North: its template writes no tool call, no tool's answer and no list of tools (it reads text and images), so nothing is derived; it names no
@@ -923,45 +948,38 @@ fn every_template_is_derived_or_its_difference_listed() {
     let tr: Marks = Some(("<tool_response>", "</tool_response>"));
     let tools: Marks = Some(("<tools>", "</tools>"));
     let cases: Vec<(&str, &str, String, Derived, Marks, Marks)> = vec![
-        ("Qwen3", "chat_qwen3.json", qwen3, Same, tr, tools),
-        ("Qwen3.5", "chat_qwen35_tools.jinja", file("chat_qwen35_tools.jinja"), Same, tr, tools),
-        ("Qwen3.8", "chat_qwen38_tools.jinja", QWEN38.to_string(), Same, tr, tools),
-        ("Qwen4", "chat_qwen4.jinja", file("chat_qwen4.jinja"), Same, Some(("<|im_start|>", "<|im_end|>")), tools),
-        ("Qwen3.8-2.4T-A95B", "chat_qwen38_moe.jinja", file("chat_qwen38_moe.jinja"), Same, tr, tools),
+        ("Qwen3", "chat_qwen3.json", qwen3, Same(Row::hermes), tr, tools),
+        ("Qwen3.5", "chat_qwen35_tools.jinja", file("chat_qwen35_tools.jinja"), Same(Row::xml), tr, tools),
+        ("Qwen3.8", "chat_qwen38_tools.jinja", QWEN38.to_string(), Same(Row::xml), tr, tools),
+        ("Qwen4", "chat_qwen4.jinja", file("chat_qwen4.jinja"), Same(Row::xml), Some(("<|im_start|>", "<|im_end|>")), tools),
+        ("Qwen3.8-2.4T-A95B", "chat_qwen38_moe.jinja", file("chat_qwen38_moe.jinja"), Same(Row::xml), tr, tools),
         (
             "Nemotron 3",
             "chat_nemotron3_tools.jinja",
             file("chat_nemotron3_tools.jinja"),
-            Same,
+            Same(Row::xml),
             Some(("<|im_start|>", "<|im_end|>")),
             Some(("<function>", "</function>")),
         ),
-        ("LFM3-VL", "chat_lfm3_vl.jinja", file("chat_lfm3_vl.jinja"), Same, tr, tools),
-        ("GLM-5.3-Flash", "chat_glm53_tools.jinja", GLM53.to_string(), Same, tr, tools),
-        ("GLM-5.3", "chat_glm_moe_dsa.jinja", file("chat_glm_moe_dsa.jinja"), Same, tr, tools),
-        ("DeepSeek-V4", "", crate::chat::DSV4_CHAT.to_string(), Same, Some(("<tool_result>", "</tool_result>")), None),
-        ("DeepSeek-V4.1", "chat_deepseek_v41.jinja", file("chat_deepseek_v41.jinja"), Same, Some(("<tool_result>", "</tool_result>")), None),
+        ("LFM3-VL", "chat_lfm3_vl.jinja", file("chat_lfm3_vl.jinja"), Same(Row::xml), tr, tools),
+        ("GLM-5.3-Flash", "chat_glm53_tools.jinja", GLM53.to_string(), Same(Row::glm), tr, tools),
+        ("GLM-5.3", "chat_glm_moe_dsa.jinja", file("chat_glm_moe_dsa.jinja"), Same(Row::glm), tr, tools),
+        ("DeepSeek-V4", "", crate::chat::DSV4_CHAT.to_string(), Same(Row::dsml), Some(("<tool_result>", "</tool_result>")), None),
+        ("DeepSeek-V4.1", "chat_deepseek_v41.jinja", file("chat_deepseek_v41.jinja"), Same(Row::dsml_v41), Some(("<tool_result>", "</tool_result>")), None),
         (
             "DeepSeek-V4.1 (first)",
             "chat_deepseek_v41_first.jinja",
             file("chat_deepseek_v41_first.jinja"),
-            Same,
+            Same(Row::dsml_v41),
             Some(("<tool_result>", "</tool_result>")),
             None,
         ),
         ("Ergo", "chat_ergo.jinja", ERGO.to_string(), Differs(&["reasoning"]), Some(("<ctrl0>", "<ctrl100>")), Some(("```json", "```"))),
         ("Granite Vision", "chat_granite_vision.jinja", file("chat_granite_vision.jinja"), Differs(&["gap"]), tr, tools),
-        ("MiniCPM-V", "chat_minicpm_v.jinja", file("chat_minicpm_v.jinja"), Same, tr, tools),
+        ("MiniCPM-V", "chat_minicpm_v.jinja", file("chat_minicpm_v.jinja"), Same(Row::xml), tr, tools),
         ("MiniCPM5", "chat_minicpm5.jinja", file("chat_minicpm5.jinja"), Only, tr, tools),
-        ("Inkling", "chat_inkling.jinja", INKLING.to_string(), Differs(&["reasoning", "call", "sep"]), Some(("<|content_text|>", "<|end_message|>")), None),
-        (
-            "Inkling 2",
-            "chat_inkling2.jinja",
-            INKLING2.to_string(),
-            Refused("not between marks of its own"),
-            Some(("<|content_text|>", "<|end_message|>")),
-            None,
-        ),
+        ("Inkling", "chat_inkling.jinja", INKLING.to_string(), Raw, Some(("<|content_text|>", "<|end_message|>")), None),
+        ("Inkling 2", "chat_inkling2.jinja", INKLING2.to_string(), Raw, Some(("<|content_text|>", "<|end_message|>")), None),
         (
             "Gemma 4",
             "chat_gemma4_tools.jinja",
@@ -987,20 +1005,28 @@ fn every_template_is_derived_or_its_difference_listed() {
         let chat = Chat::from_template(&src).unwrap();
         let written = chat.row();
         guide.push(guide_line(family, &chat, &want));
-        assert_eq!(written.derived, matches!(want, Only), "{family}: a written row serves it, or the derived one where none fits");
+        assert_eq!(written.derived, matches!(want, Only | Same(_)), "{family}: the derived row serves it, or a written one where it says more");
         assert_eq!(chat.tools_refused(), None, "{family}: every family's template is served tool calls");
+        let think = Some(("<think>".to_string(), "</think>".to_string()));
         match (chat.derive_row(), &want) {
             (Ok(d), Only) => assert_eq!((&d.call, &d.sep, &d.gap), (&written.call, &written.sep, &written.gap), "{family}"),
-            (Ok(d), Same | Differs(_)) if d.derived => {
-                let parts = [
-                    ("reasoning", d.reasoning == written.reasoning),
-                    ("call", d.call == written.call),
-                    ("sep", d.sep == written.sep),
-                    ("gap", d.gap == written.gap),
-                ];
+            // (the written row the derived one is, part for part: the markup, its separator and gap, the thinking's marks, no turn and no raw row; only its name
+            // and its `derived` say whose it is)
+            (Ok(d), Same(w)) => {
+                let w = w();
+                assert_eq!(*written, d, "{family}: the derived row serves it");
+                assert_eq!((&d.call, &d.sep, &d.gap, &d.reasoning, d.turn, &d.raw), (&w.call, &w.sep, &w.gap, &think, None, &None), "{family}: {}", w.name);
+            }
+            (Ok(d), Differs(listed)) => {
+                assert_eq!(d.call, written.call, "{family}: the written row serving it has the derived one's call");
+                let parts = [("reasoning", d.reasoning == written.reasoning), ("sep", d.sep == written.sep), ("gap", d.gap == written.gap)];
                 let differ: Vec<&str> = parts.iter().filter(|p| !p.1).map(|p| p.0).collect();
-                let listed: &[&str] = if let Differs(l) = want { l } else { &[] };
-                assert_eq!(differ, listed, "{family}:\n{d:?}\n{written:?}");
+                assert_eq!(&differ, listed, "{family}:\n{d:?}\n{written:?}");
+            }
+            (Ok(d), Raw) => {
+                let raw = written.raw.as_deref().unwrap_or_else(|| panic!("{family}: no raw row"));
+                assert_eq!((&raw.call, &raw.sep, &raw.gap, written.forces()), (&d.call, &d.sep, &d.gap, None), "{family}");
+                assert!(matches!(&d.call, tools::Shape::Json { head, compact: true, .. } if !head.is_empty()), "{family}: {d:?}");
             }
             (Err(why), Refused(words)) => assert!(why.contains(words), "{family}: {why}"),
             (got, _) => panic!("{family}: {got:?}"),
@@ -1040,7 +1066,13 @@ fn guide_line(family: &str, chat: &Chat, want: &Derived) -> String {
     let calls = match &m.call {
         tools::Shape::Tagged(t) if t.bare => format!("{} NAME{} ... {} (no block around it)", code(&t.func), code(&t.name_end), code(&t.func_end)),
         tools::Shape::Tagged(t) => format!("{} {} NAME{} ... {} {}", code(&t.open), code(&t.func), code(&t.name_end), code(&t.func_end), code(&t.close)),
-        tools::Shape::Json { open, close, name, args } => format!("{} JSON of `{name}` and `{args}` {}", code(open), code(close)),
+        tools::Shape::Json { open, close, name, args, compact, head } => {
+            let json = format!("{}JSON of `{name}` and `{args}`", if *compact { "compact " } else { "" });
+            match head.as_str() {
+                "" => format!("{} {json} {}", code(open), code(close)),
+                h => format!("{} NAME {} {json} {} (the name before the block and in it)", code(h), code(open), code(close)),
+            }
+        }
         tools::Shape::Pairs { open, close, key, value, .. } => format!("{} NAME {} ... {} ... {}", code(open), code(key), code(value), code(close)),
         tools::Shape::Func { open, close, lead, .. } => format!("{} {}NAME{{...}} {}", code(open), code(lead), code(close)),
     };
@@ -1048,8 +1080,7 @@ fn guide_line(family: &str, chat: &Chat, want: &Derived) -> String {
         tools::Shape::Tagged(t) => t.wrap.as_ref().map_or(String::new(), |(a, b)| format!("; a text between {} and {}", code(a), code(b))),
         _ => String::new(),
     };
-    let calls =
-        if row.forces().is_some() || row.turn == Some(tools::Turn::Inkling) { "its blocks (a turn markup)".to_string() } else { format!("{calls}{wrap}") };
+    let calls = if row.forces().is_some() { "its blocks (a turn markup)".to_string() } else { format!("{calls}{wrap}") };
     let thinking = row.reasoning.as_ref().map_or("none".to_string(), |(o, c)| format!("{} ... {}", code(o), code(c)));
     let name = match (row.derived, row.turn) {
         (true, _) => "derived".to_string(),
@@ -1057,10 +1088,11 @@ fn guide_line(family: &str, chat: &Chat, want: &Derived) -> String {
         (false, None) => format!("`{}`", row.name),
     };
     let derived = match want {
-        Derived::Same => "the written row".to_string(),
+        Derived::Same(w) => format!("serves it, the `{}` row", w().name),
         Derived::Differs(parts) => format!("differs in {}", parts.join(", ")),
         Derived::Refused(_) => "none".to_string(),
         Derived::Only => "serves it".to_string(),
+        Derived::Raw => "its calls' markup (`raw`)".to_string(),
     };
     format!("| {family} | {name} | {calls} | {thinking} | {derived} |")
 }
@@ -1080,7 +1112,9 @@ fn a_made_up_template_gets_its_calls_read() {
     let chat = Chat::from_template(MADE_UP).unwrap();
     let row = chat.row();
     assert!(row.derived && chat.tools_refused().is_none(), "{row:?} {:?}", chat.tools_refused());
-    assert_eq!(row.call, tools::Shape::Json { open: "[CALL]".into(), close: "[/CALL]".into(), name: "fn".into(), args: "input".into() });
+    let want =
+        tools::Shape::Json { open: "[CALL]".into(), close: "[/CALL]".into(), name: "fn".into(), args: "input".into(), compact: false, head: String::new() };
+    assert_eq!(row.call, want);
     assert_eq!(row.reasoning, Some(("<reason>".into(), "</reason>".into())));
     let reply = format!("{THOUGHT}</reason> Let me plan. [CALL] {{\"fn\": \"plan_trip\", \"input\": {ARGS}}} [/CALL]");
     for stream in [true, false] {
@@ -1214,4 +1248,40 @@ fn every_family_has_a_grammar_of_its_calls() {
     same_json(&e.calls[0].arguments, r#"{"city":"Zürich\n& Bern","days":3,"stops":["Bern","Basel"],"prefs":{"pace":"slow"}}"#);
     let three = after_open.find(">3<").unwrap() + 1;
     assert_eq!(takes(&auto, &format!("{}three", &after_open[..three])).0, three, "MiniCPM5: an integer is not text");
+    // (Inkling and Inkling 2, their calls' markup derived from their templates (`Row::raw`): a call the model opens itself is held from its mark, the compact
+    // object of the name and `args`, the block's close; a forced one from the block's head, the name and the mark, or from the arguments where the prompt names
+    // the function; a call as the template writes it, whole, its arguments in the order of the tool's schema (the JSON grammar's; the template sorts them); an
+    // integer is not text)
+    for (family, src) in [("Inkling", INKLING), ("Inkling 2", INKLING2)] {
+        let chat = Chat::from_template(src).unwrap();
+        let row = chat.row().markup();
+        let tools::Shape::Json { head, open, close, .. } = &row.call else { panic!("{family}: {row:?}") };
+        let lead = format!("{head}plan_trip{open}{{\"name\":\"plan_trip\",\"args\":");
+        let written = cut(&rendered(src, vec![]), &lead, close).to_string();
+        assert!(written.starts_with(&lead) && written.ends_with(&format!("}}}}{close}")), "{family}: {written}");
+        same_json(&written[lead.len()..written.len() - 1 - close.len()], ARGS);
+        let block = format!("{lead}{ARGS}}}{close}");
+        let after_open = &block[block.find(open.as_str()).unwrap() + open.len()..];
+        let auto = auto_grammar(&tools(), row).unwrap();
+        assert_eq!(takes(&auto, after_open), (after_open.len(), true), "{family}: {after_open:?}\n{auto}");
+        for choice in [tools::ToolChoice::Named("plan_trip".into()), tools::ToolChoice::Required] {
+            let opening = row.forced(&choice).unwrap();
+            let name = if let tools::ToolChoice::Named(n) = &choice { Some(n.as_str()) } else { None };
+            let rest = block.strip_prefix(&opening).unwrap_or_else(|| panic!("{family}: {block:?} does not begin with {opening:?}"));
+            let forced = forced_grammar(&tools(), name, row, &opening).unwrap();
+            assert_eq!(takes(&forced, rest), (rest.len(), true), "{family}: {rest:?}\n{forced}");
+            // (a call of a function the tools do not have is not taken)
+            if name.is_none() {
+                assert_eq!(takes(&forced, "plan_tour").0, "plan_t".len(), "{family}");
+            }
+        }
+        let three = after_open.find("\"days\":").unwrap() + "\"days\":".len();
+        assert_eq!(takes(&auto, &format!("{}three", &after_open[..three])).0, three, "{family}: an integer is not text");
+        // (the call the grammar takes, through the family's reader, is the template's)
+        let mut r = crate::reader::Turned::new(tools::Turns::inkling(), false, false);
+        let read = r.feed(&block) + &r.finish();
+        let e = tools::extract(&read, chat.row(), &tools());
+        assert_eq!((e.calls.len(), e.calls[0].name.as_str()), (1, "plan_trip"), "{family}: {read}");
+        same_json(&e.calls[0].arguments, ARGS);
+    }
 }

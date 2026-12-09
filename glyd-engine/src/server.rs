@@ -1369,13 +1369,14 @@ fn calls_of(sh: &Shared, api: &Api) -> std::result::Result<Option<Arc<crate::con
     use crate::constrain::{try_auto_grammar, try_forced_grammar};
     let (Some(t), Some(whole)) = (api.tools.as_ref(), sh.chat.as_ref().map(|c| c.row())) else { return Ok(None) };
     let (forced, auto) = sh.operator.tool_strict.holds(t);
-    // (Inkling's calls have no grammar: a call's name comes before its block, `tools::Row::forces`)
-    if whole.turn == Some(tools::Turn::Inkling) {
+    let (muse, kimi, gemma) = (whole.turn == Some(tools::Turn::Muse), whole.turn == Some(tools::Turn::Kimi), whole.turn == Some(tools::Turn::Gemma));
+    // (Inkling's calls have a grammar where its template's markup of them was derived, `tools::Row::of`: a call's name before its block and again in it)
+    let inkling = whole.turn == Some(tools::Turn::Inkling);
+    if inkling && whole.raw.is_none() {
         return Ok(None);
     }
-    let (muse, kimi, gemma) = (whole.turn == Some(tools::Turn::Muse), whole.turn == Some(tools::Turn::Kimi), whole.turn == Some(tools::Turn::Gemma));
-    // (the markup as the model writes it: Kimi-K3's tags and Gemma 4's calls, which their readers pass on as hermes calls; a mark that is a special token of the
-    // model's, its token: `marks`)
+    // (the markup as the model writes it: Kimi-K3's tags, Gemma 4's calls and Inkling's blocks, which their readers pass on as hermes calls; a mark that is a special
+    // token of the model's, its token: `marks`)
     let row = whole.markup();
     let marks = marks(sh);
     let ids = marks.ids();
@@ -1391,7 +1392,7 @@ fn calls_of(sh: &Shared, api: &Api) -> std::result::Result<Option<Arc<crate::con
     // (nothing held, or a tokenizer that makes no grammar: no schema is read, and none is refused)
     let held = match &choice {
         ToolChoice::Auto => auto,
-        ToolChoice::Required | ToolChoice::Named(_) => forced && (muse || kimi || gemma),
+        ToolChoice::Required | ToolChoice::Named(_) => forced && (muse || kimi || gemma || inkling),
         ToolChoice::None => false,
     };
     let Some(g) = held.then(|| sh.tok.grammars(sh.vocab).ok()).flatten() else { return Ok(None) };
@@ -1407,9 +1408,9 @@ fn calls_of(sh: &Shared, api: &Api) -> std::result::Result<Option<Arc<crate::con
             let opening = crate::xtml::forced(false, named);
             (opening.find(open).map(|at| try_forced_grammar(&t.list, named, row, &opening[at..], hold)).transpose()?.flatten(), true, None)
         }
-        // (Gemma 4's forced call: the prompt opens it, to `call:` or to the function's arguments (`Row::forced` of its markup); a call the model opens after it is
-        // held from its mark, as one it makes of its own accord)
-        ToolChoice::Required | ToolChoice::Named(_) if gemma && forced => {
+        // (Gemma 4's forced call: the prompt opens it, to `call:` or to the function's arguments (`Row::forced` of its markup); Inkling's: to the head of a block, or
+        // to the function's arguments; a call the model opens after it is held from its mark, as one it makes of its own accord)
+        ToolChoice::Required | ToolChoice::Named(_) if (gemma || inkling) && forced => {
             let first = row.forced(&choice).map(|o| try_forced_grammar(&t.list, named, row, &o, hold)).transpose()?.flatten();
             let own: Vec<Value> = t
                 .list
@@ -2129,8 +2130,9 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
                 _ => None,
             };
         }
-        // (Gemma 4's own: the call's mark and `call:`, and for a named function its name and the `{` of its arguments, as its markup's row writes them)
-        let gemma = c.is_gemma().then(|| c.row().markup().forced(&choice));
+        // (Gemma 4's own: the call's mark and `call:`, and for a named function its name and the `{` of its arguments, as its markup's row writes them; Inkling's:
+        // a block's head, and for a named function its name, the call's mark and its object up to the arguments)
+        let gemma = (c.is_gemma() || c.row().turn == Some(tools::Turn::Inkling)).then(|| c.row().markup().forced(&choice));
         // (Muse's: the message to the function, and for a named one its ATEM block opened)
         let muse = c.is_muse().then(|| match &choice {
             ToolChoice::Required => Some(" to=".to_string()),
@@ -2239,6 +2241,12 @@ fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(Strin
             return err("this model's prompt does not end where its reply begins, so a call cannot be required of it");
         }
         prefix = crate::xtml::forced(in_think, name.as_deref());
+    }
+    // (a forced call whose head the prompt ends with already, Inkling's generation prompt: the head once)
+    if let tools::Shape::Json { head, .. } = &c.row().markup().call {
+        if blocks && !head.is_empty() && prefix.starts_with(head.as_str()) && text.ends_with(head.as_str()) {
+            prefix.drain(..head.len());
+        }
     }
     text.push_str(&prefix);
     let ids = rendered.and_then(|(m, o)| crate::qwen4_chat::ids(&sh.tok, &text, &m, &o));
@@ -8033,10 +8041,53 @@ pub(crate) mod tests {
         assert_eq!(p, crate::xtml::forced(true, None));
     }
 
+    /// Inkling's forced call (its calls' markup derived from its template, `tools::Row::raw`): the prompt opens a block, and for a named function writes the
+    /// name, the call's mark and its object up to the arguments; the block's head once where the generation prompt ends with it (Inkling's, not Inkling 2's).
+    /// A request with tools and no forced call is the template's prompt alone.
+    #[test]
+    fn an_inkling_prompt_ends_with_its_forced_call() {
+        use crate::reader::INK_HEADER;
+        for (family, src) in
+            [("Inkling", include_str!("../tests/fixtures/chat_inkling.jinja")), ("Inkling 2", include_str!("../tests/fixtures/chat_inkling2.jinja"))]
+        {
+            let shared = Shared {
+                tok: crate::tok::tests::toy(&["x"]),
+                chat: Some(Chat::from_template(src).unwrap()),
+                name: "m".into(),
+                defaults: Params::default(),
+                window: 4096,
+                vocab: 2048,
+                operator: Operator::default(),
+                refused: &[],
+                rt: crate::runtime::context::Context::process().clone(),
+            };
+            let text = |body: &str| {
+                let v = json::parse(body).unwrap();
+                let r = request_of(&v, 4096, &Params::default());
+                let api = api_of(&v, true, 2048).unwrap();
+                chat_text_of(&shared, &v, &api, &r).map(|(t, _, p, _, _)| (t, p)).unwrap()
+            };
+            let msgs = r#""messages":[{"role":"user","content":"Weather in Paris?"}]"#;
+            let (plain, p) = text(&format!("{{{msgs},\"tools\":[{WEATHER}]}}"));
+            assert!(p.is_empty() && plain.ends_with(INK_HEADER) == (family == "Inkling"), "{family}: {plain}");
+            let call = "get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":";
+            let (t, p) = text(&format!("{{{msgs},\"tools\":[{WEATHER}],\"tool_choice\":{{\"type\":\"function\",\"function\":{{\"name\":\"get_weather\"}}}}}}"));
+            assert_eq!(t, format!("{plain}{p}"), "{family}");
+            assert!(t.ends_with(&format!("{INK_HEADER}{call}")) && t.matches(&format!("{INK_HEADER}{INK_HEADER}")).count() == 0, "{family}: {t}");
+            let (t, p) = text(&format!("{{{msgs},\"tools\":[{WEATHER}],\"tool_choice\":\"required\"}}"));
+            assert_eq!(
+                (t.ends_with(INK_HEADER), p.as_str(), t.matches(&format!("{INK_HEADER}{INK_HEADER}")).count()),
+                (true, if family == "Inkling" { "" } else { INK_HEADER }, 0),
+                "{family}: {t}"
+            );
+        }
+    }
+
     /// A template that opens the thinking with no switch for it (GLM-5.3-Flash's): a forced call closes it empty before the call's opening.
     #[test]
     fn a_forced_call_closes_a_thinking_the_template_opens() {
-        let template = "{%- for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}{% if tools %}<tools>{% for t in tools %}{{ t | tojson }}{% endfor %}</tools><tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>{% endif %}{%- if add_generation_prompt %}<|assistant|><think>{% endif %}";
+        // (its calls GLM's, as it writes them in an assistant's turn: the row derived from it)
+        let template = "{%- for m in messages %}<|{{ m.role }}|>{{ m.content }}{% for c in m.tool_calls or [] %}<tool_call>{{ c.function.name }}{% for k, v in c.function.arguments.items() %}<arg_key>{{ k }}</arg_key><arg_value>{{ v }}</arg_value>{% endfor %}</tool_call>{% endfor %}{% endfor %}{% if tools %}<tools>{% for t in tools %}{{ t | tojson }}{% endfor %}</tools>{% endif %}{%- if add_generation_prompt %}<|assistant|><think>{% endif %}";
         let shared = Shared {
             tok: crate::tok::tests::toy(&["x"]),
             chat: Some(Chat::from_template(template).unwrap()),
@@ -10469,8 +10520,9 @@ pub(crate) mod tests {
             (1.0, 1.0, 0.0, &Value::Null)
         );
         assert_eq!((at(defaults, &["thinking"]), f64_of(at(defaults, &["repetition_penalty"]))), (&Value::Null, 1.0));
-        assert_eq!((at(&d, &["tool_calls", "reader"]).as_str(), at(&d, &["tool_calls", "forced"]).as_str()), (Some("hermes"), Some("grammar")));
-        assert_eq!((at(&d, &["tool_calls", "row"]).as_str(), at(&d, &["tool_calls", "refused"])), (Some("written"), &Value::Null));
+        // (Qwen3's row is the one derived from its template, which is hermes's: `families::every_template_is_derived_or_its_difference_listed`)
+        assert_eq!((at(&d, &["tool_calls", "reader"]).as_str(), at(&d, &["tool_calls", "forced"]).as_str()), (Some("derived"), Some("grammar")));
+        assert_eq!((at(&d, &["tool_calls", "row"]).as_str(), at(&d, &["tool_calls", "refused"])), (Some("derived"), &Value::Null));
         assert_eq!(at(&d, &["tool_calls", "strict"]).as_str(), Some("forced"));
         // (version 17: what the template writes around a tool's answer and around a tool of the list, found by rendering it with and without one)
         let pair =
@@ -11422,11 +11474,14 @@ pub(crate) mod tests {
     fn each_familys_template_names_its_reader() {
         let sh = |c: Chat| Shared { chat: Some(c), ..described(None, 1.0, 4096, "linnet").0 };
         let field = |p: &[(&'static str, Value)], k: &str, f: &str| p.iter().find(|(n, _)| *n == k).map(|(_, v)| at(v, &[f]).clone()).unwrap();
+        // (the families whose template the derivation reads have the row derived from it: `tools::Row::of`)
         for (template, reader, forced) in [
-            (qwen3_template(), "hermes", "grammar"),
-            (qwen35_template().to_string(), "xml", "grammar"),
-            (include_str!("../tests/fixtures/chat_glm53_tools.jinja").to_string(), "glm", "grammar"),
-            (crate::chat::DSV4_CHAT.to_string(), "dsml", "grammar"),
+            (qwen3_template(), "derived", "grammar"),
+            (qwen35_template().to_string(), "derived", "grammar"),
+            (include_str!("../tests/fixtures/chat_glm53_tools.jinja").to_string(), "derived", "grammar"),
+            (crate::chat::DSV4_CHAT.to_string(), "derived", "grammar"),
+            // (Inkling's grammar is of its calls' markup derived from its template, as Gemma 4's)
+            (include_str!("../tests/fixtures/chat_inkling2.jinja").to_string(), "inkling", "prompt"),
             // (Muse's calls' grammar lets go of the reply after the block: #560)
             (muse_template().to_string(), "atem", "grammar"),
             // (Kimi-K3's and Gemma 4's grammars are of their markup as the model writes it, its special tokens by their ids: a tokenizer that makes no grammar has
