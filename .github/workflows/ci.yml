@@ -307,7 +307,7 @@ jobs:
   tree:
     name: Tree size
     needs: check
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
@@ -321,7 +321,7 @@ jobs:
   signoff:
     name: signoff
     needs: check
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
@@ -1448,7 +1448,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [changes, gate, tree, signoff, full, kernels, hip, mac-route, platform, msrv, engine-release, new-releases, main-state]
+    needs: [changes, gate, tree, signoff, full, kernels, hip, site-deploy, mac-route, platform, msrv, engine-release, new-releases, main-state]
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
