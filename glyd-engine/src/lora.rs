@@ -317,16 +317,33 @@ fn find_in(source: &str, cache: &Path, offline: bool) -> std::result::Result<Pat
     if !wanted.iter().any(|e| e.path == WEIGHTS) {
         return Err(format!("{source}: the repo has no {WEIGHTS} (a pickle's adapter_model.bin is not read)"));
     }
-    hub.fetch(&remote, &wanted, &|_, _| {}).map_err(|e| format!("{source}: {e}"))
+    let dir = hub.fetch(&remote, &wanted, &|_, _| {}).map_err(|e| format!("{source}: {e}"))?;
+    // (the commit recorded under the name asked, `refs/main`, as a model's download records it: an offline lookup by the name finds the snapshot)
+    hub.pin(&remote).map_err(|e| format!("{source}: {e}"))?;
+    Ok(dir)
 }
 
 /// The snapshot of the Hub id `repo` at `rev` (a name the cache's refs hold, as `main`, or a commit) in the Hub's cache `cache` that holds an adapter's
-/// two files, as a download left them; else None.
+/// two files, as a download left them; else None. `main` where the refs do not hold it (a download by an earlier Glyd, which recorded no name) is the
+/// repo's one snapshot that holds both files, where there is exactly one.
 fn cached(cache: &Path, repo: &str, rev: &str) -> Option<PathBuf> {
     let folder = crate::hub::repo_folder(cache, repo);
-    let commit = std::fs::read_to_string(folder.join("refs").join(rev)).map_or_else(|_| rev.to_string(), |c| c.trim().to_string());
-    let snap = folder.join("snapshots").join(commit);
-    [CONFIG, WEIGHTS].iter().all(|f| snap.join(f).is_file()).then_some(snap)
+    let holds = |snap: &Path| [CONFIG, WEIGHTS].iter().all(|f| snap.join(f).is_file());
+    if let Ok(commit) = std::fs::read_to_string(folder.join("refs").join(rev)) {
+        return Some(folder.join("snapshots").join(commit.trim())).filter(|s| holds(s));
+    }
+    let named = folder.join("snapshots").join(rev);
+    if holds(&named) {
+        return Some(named);
+    }
+    if rev != "main" {
+        return None;
+    }
+    let mut all = std::fs::read_dir(folder.join("snapshots")).ok()?.flatten().map(|e| e.path()).filter(|s| holds(s));
+    match (all.next(), all.next()) {
+        (Some(one), None) => Some(one),
+        _ => None,
+    }
 }
 
 /// The adapters `--lora` asks for, read: each one's directory found (downloaded where it is a Hub id) and held to plain LoRA. Two of one name are refused.
@@ -703,6 +720,16 @@ mod tests {
         assert_eq!(find_in(&format!("org/adapter@{commit}"), &cache, true), Ok(snap.clone()));
         let e = find_in("org/other", &cache, true).unwrap_err();
         assert!(e.starts_with("org/other: ") && e.contains("offline"), "{e}");
+        // (a download by an earlier Glyd recorded no `refs/main`: the repo's one snapshot that holds both files is `main`'s; another name is not it)
+        std::fs::remove_file(repo.join("refs").join("main")).unwrap();
+        assert_eq!(find_in("org/adapter", &cache, true), Ok(snap.clone()));
+        assert!(find_in("org/adapter@v2", &cache, true).is_err());
+        let second = repo.join("snapshots").join("d".repeat(40));
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join(CONFIG), "{}").unwrap();
+        std::fs::write(second.join(WEIGHTS), "").unwrap();
+        assert!(find_in("org/adapter", &cache, true).is_err(), "two snapshots and no name: not told which");
+        std::fs::remove_dir_all(&second).unwrap();
         std::fs::remove_file(snap.join(WEIGHTS)).unwrap();
         assert!(find_in("org/adapter", &cache, true).is_err(), "a snapshot without the weights");
         std::fs::remove_dir_all(&cache).unwrap();
