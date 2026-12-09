@@ -2632,7 +2632,7 @@ fn hb_dir_for(model: &str, name: &str, family: &str, ui: Option<&RefCell<Ui>>) -
 /// The release MODEL's hummingbird directory made here, once (src/store.rs `hummingbird`), where its row's runs make it (`Support::hummingbird_made_here`):
 /// the release downloaded where it is not here (the disks checked first for it and the directory), the corpus pass planned on this machine's GPUs
 /// (`plan::sizing::corpus_plan`: every expert on them, or a block level's expert cache of some places a layer), what it takes said before it starts
-/// (`plan::sizing::hb_make_words`), then the pass and the pack, each step's lines as it goes.
+/// (`plan::sizing::hb_make_steps`), then the pass and the pack, each step's lines as it goes.
 fn make_hb(model: &str, name: &str, ui: &RefCell<Ui>) -> Done<PathBuf> {
     let source = match Source::find(model) {
         Ok(s) => s,
@@ -2653,14 +2653,8 @@ fn make_hb(model: &str, name: &str, ui: &RefCell<Ui>) -> Done<PathBuf> {
     let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
     let m = crate::plan::sizing::hb_make(model, &c, &targets, &target(&first), &crate::dynamic::tp::reach, cores)?
         .ok_or_else(|| cannot(format!("{name}: its files' headers cannot be read to plan its hummingbird directory")))?;
-    ui.borrow_mut().line(&format!("{}.", capitalized(&crate::plan::sizing::hb_make_words(name, &m))));
+    ui.borrow_mut().line(&format!("{name} at the hummingbird level: its directory is made here first, once {}.", crate::plan::sizing::hb_make_steps(&m)));
     store::hummingbird(&source, model, &m.pass, m.bytes, ui)
-}
-
-/// `s` with its first letter a capital.
-fn capitalized(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
 }
 
 /// A hummingbird directory (src/hb_pack.rs) asked at a block level of the one-GPU route (Qwen4's kestrel, linnet or wren): refused in words, for its routed

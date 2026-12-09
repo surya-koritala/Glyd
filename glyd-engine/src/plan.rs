@@ -7665,13 +7665,18 @@ pub mod sizing {
         pub bytes: u64,
     }
 
-    /// `fit`'s and `preflight`'s words for `hb_make`'s figures, of the release `name`.
+    /// `fit`'s words for `hb_make`'s figures, of the release `name`: what its first run at the hummingbird level does.
     pub fn hb_make_words(name: &str, m: &HbMake) -> String {
+        format!("the first run of {name} at the hummingbird level makes its hummingbird directory here, once {}", hb_make_steps(m))
+    }
+
+    /// The steps of making a hummingbird directory, and about how long each takes (`hb_make`): what `fit` says before the first run and that run says as
+    /// it starts.
+    pub fn hb_make_steps(m: &HbMake) -> String {
         let mins = |s: f64| (s / 60.0).round().max(1.0);
         format!(
-            "the first run of {name} at the hummingbird level makes its hummingbird directory here, once (about {:.0} minutes): it counts its experts' use over \
-             {} tokens of text with the release {} (about {:.0} minutes), then codes each expert at 2 or 3 bits by its use and copies the rest (about {:.0} \
-             minutes), {} on the disk in the engine's cache",
+            "(about {:.0} minutes): it counts its experts' use over {} tokens of text with the release {} (about {:.0} minutes), then codes each expert at 2 \
+             or 3 bits by its use and copies the rest (about {:.0} minutes), {} on the disk in the engine's cache",
             mins(m.pass_secs + m.pack_secs),
             m.pass.tokens,
             m.pass.words,
