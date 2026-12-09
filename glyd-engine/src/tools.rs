@@ -196,8 +196,12 @@ impl Turns {
 /// The shape of a call, with its marks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shape {
-    /// Each block one call, a JSON object of its name and arguments: `OPEN {"NAME": ..., "ARGS": {...}} CLOSE` (vLLM's `hermes`).
-    Json { open: String, close: String, name: String, args: String },
+    /// Each block one call, a JSON object of its name and arguments: `OPEN {"NAME": ..., "ARGS": {...}} CLOSE` (vLLM's `hermes`). `compact`: the template writes
+    /// the object with no space after its colons and commas (`{"name":...,"args":...}`), as a forced call's opening and the call's grammar write it. `head`: the
+    /// mark the call's name is written after before its block, the name then written again in the object (Inkling's `<|message_model|>NAME<|content_invoke_tool_json|>
+    /// {"name":"NAME","args":{...}}<|end_message|>`), empty where there is none. A row with a head is a family's `raw` row only (as `Func`'s): the family's turn
+    /// reader reads its blocks and passes each call on as a hermes one; the row is what a forced call's opening and the call's grammar are made from.
+    Json { open: String, close: String, name: String, args: String, compact: bool, head: String },
     /// Blocks of functions of parameters (see `Tagged`).
     Tagged(Tagged),
     /// Each block one call, its name the text before its first key, then its keys and values: `OPEN NAME KEY k KEY_END VALUE v VALUE_END ... CLOSE` (GLM's); a value typed
@@ -263,16 +267,31 @@ impl Shape {
             Shape::Tagged(t) => &t.close,
         }
     }
+
+    /// The text a forced call's opening begins with after the row's gap: the mark the call's name is written after where the call has one before its block
+    /// (`Json`'s `head`), else the block's opening.
+    pub fn start(&self) -> &str {
+        match self {
+            Shape::Json { head, .. } if !head.is_empty() => head,
+            s => s.open(),
+        }
+    }
 }
 
 impl Row {
-    /// Qwen3's `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` (vLLM's `hermes`), and what the readers of the families with a markup of their own write.
+    /// Qwen3's `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` (vLLM's `hermes`), what the readers of the families with a markup of their own write, and the
+    /// row of a template that takes no tools. A template that names `<tool_call>` is served by it where the row derived from the template has its call and differs
+    /// elsewhere (Granite Vision's, whose gap the derivation reads), or where no row can be derived; the row derived from Qwen3's is this one.
     pub fn hermes() -> Row {
-        Row::plain("hermes", Shape::Json { open: s("<tool_call>"), close: s("</tool_call>"), name: s("name"), args: s("arguments") })
+        Row::plain(
+            "hermes",
+            Shape::Json { open: s("<tool_call>"), close: s("</tool_call>"), name: s("name"), args: s("arguments"), compact: false, head: String::new() },
+        )
     }
 
     /// Qwen3.5's, Qwen3.6's, Qwen3.8's and Nemotron 3's `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>` (vLLM's `qwen3_coder`), a value typed by the
-    /// tool's schema.
+    /// tool's schema. Not a row of the table: the row derived from each of these families' templates is this one and serves it
+    /// (`families::every_template_is_derived_or_its_difference_listed`); kept as the markup the tests and the fuzz target read.
     pub fn xml() -> Row {
         Row::plain(
             "xml",
@@ -293,14 +312,14 @@ impl Row {
     }
 
     /// DeepSeek-V4's DSML: `<｜DSML｜tool_calls>`, in it `<｜DSML｜invoke name="NAME">`, in that `<｜DSML｜parameter name="KEY" string="true|false">VALUE</｜DSML｜parameter>`; the two new
-    /// lines before the block are not text.
+    /// lines before the block are not text. Not a row of the table: the row derived from DeepSeek-V4's template is this one and serves it.
     pub fn dsml() -> Row {
         Row::dsml_of("｜DSML｜", "tool_calls")
     }
 
     /// DeepSeek-V4.1's DSML, as its release's template writes it: a space after the marks' `｜DSML｜`, and the block `calls`: `<｜DSML｜ calls>`, in it
-    /// `<｜DSML｜ invoke name="NAME">`, in that `<｜DSML｜ parameter name="KEY" string="true|false">VALUE</｜DSML｜ parameter>` (found by the row derived from the
-    /// template, `families::every_template_is_derived_or_its_difference_listed`).
+    /// `<｜DSML｜ invoke name="NAME">`, in that `<｜DSML｜ parameter name="KEY" string="true|false">VALUE</｜DSML｜ parameter>`. Not a row of the table: the row
+    /// derived from DeepSeek-V4.1's templates is this one and serves them (`families::every_template_is_derived_or_its_difference_listed`).
     pub fn dsml_v41() -> Row {
         Row::dsml_of("｜DSML｜ ", "calls")
     }
@@ -348,7 +367,8 @@ impl Row {
         )
     }
 
-    /// GLM's `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>`, a value a string as it is or JSON (typed by the tool's schema).
+    /// GLM's `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>`, a value a string as it is or JSON (typed by the tool's schema). Not a
+    /// row of the table: the row derived from GLM-5.3's templates is this one and serves them.
     pub fn glm() -> Row {
         let mut r = Row::plain(
             "glm",
@@ -365,10 +385,14 @@ impl Row {
         r
     }
 
-    /// Ergo's `<ctrl3>{"name":NAME,"arguments":{...}}<ctrl4>`, each call a block of its own written with nothing between the marks and the JSON (its control
-    /// tokens: a mark is read by its id where the tokenizer holds it as one, `Marks`); its thinking `<ctrl1>` ... `<ctrl2>` (`reasoning_of`).
+    /// Ergo's `<ctrl3>{"name":NAME,"arguments":{...}}<ctrl4>`, each call a block of its own written with nothing between the marks and the JSON, compact (its control
+    /// tokens: a mark is read by its id where the tokenizer holds it as one, `Marks`); its thinking `<ctrl1>` ... `<ctrl2>` (`reasoning_of`), which the row derived
+    /// from its template does not have (it takes the thinking's close from its open mark), so this row serves it.
     pub fn ergo() -> Row {
-        let mut r = Row::plain("ergo", Shape::Json { open: s("<ctrl3>"), close: s("<ctrl4>"), name: s("name"), args: s("arguments") });
+        let mut r = Row::plain(
+            "ergo",
+            Shape::Json { open: s("<ctrl3>"), close: s("<ctrl4>"), name: s("name"), args: s("arguments"), compact: true, head: String::new() },
+        );
         r.sep = String::new();
         r
     }
@@ -409,7 +433,7 @@ impl Row {
     pub fn marks(&self) -> String {
         match &self.call {
             Shape::Func { open, close, quote, .. } => format!("{open} {close} {quote}"),
-            Shape::Json { open, close, .. } => format!("{open} {close}"),
+            Shape::Json { open, close, head, .. } => format!("{head} {open} {close}"),
             Shape::Pairs { open, close, key, key_end, value, value_end } => format!("{open} {close} {key} {key_end} {value} {value_end}"),
             Shape::Tagged(t) => {
                 let wrap = t.wrap.as_ref().map_or(String::new(), |(a, b)| format!(" {a} {b}"));
@@ -428,22 +452,20 @@ impl Row {
     }
 
     /// The written rows, each with the marks that tell its markup in a chat template (a template names them where it shows its model a call), in the order they are
-    /// tried: the first that fits is the template's.
+    /// tried: the first that fits is the template's. A written row is kept where it says what the row derived from its family's template does not (Ergo's thinking's
+    /// close, Granite Vision's gap kept as text) or where none can be derived (Muse's ATEM, whose calls are messages to a recipient); the rows the derivation finds
+    /// for a family whose template it reads (`Row::xml`, `Row::glm`, `Row::dsml`, `Row::dsml_v41`; hermes for Qwen3's) are not here, or do not serve it: the derived
+    /// row serves those families (`Row::of`).
     pub fn table() -> Vec<(&'static [&'static str], Row)> {
-        vec![
-            (&["<atem:function_calls>"], Row::atem()),
-            (&["<｜DSML｜ calls>"], Row::dsml_v41()),
-            (&["｜DSML｜"], Row::dsml()),
-            (&["<arg_key>"], Row::glm()),
-            (&["<ctrl3>", "<ctrl4>"], Row::ergo()),
-            (&["<function="], Row::xml()),
-            (&["<tool_call>"], Row::hermes()),
-        ]
+        vec![(&["<atem:function_calls>"], Row::atem()), (&["<ctrl3>", "<ctrl4>"], Row::ergo()), (&["<tool_call>"], Row::hermes())]
     }
 
-    /// The row of a chat template, and why its tool calls are refused where they are: Kimi-K3's and Gemma 4's markup are read by their readers, which write their calls as
-    /// hermes ones; else the first row of the table whose marks the template names; else, for a template that takes tools, the row derived from it (`Chat::derive_row`), or
-    /// none, the reason said; else hermes. With the marks of the family's thinking (`reasoning_of`, or those the derivation found).
+    /// The row of a chat template, and why its tool calls are refused where they are. Kimi-K3's, Gemma 4's and Inkling's markup are read by their readers, which write
+    /// their calls as hermes ones, with the markup as the model writes it (`raw`: Kimi-K3's tags, Gemma 4's function syntax, and Inkling's blocks, the row derived from
+    /// its template) for the call's grammar and a forced call's opening. For a template that takes tools, the row derived from it (`Chat::derive_row`), but where the
+    /// first row of the table whose marks the template names has the derived row's call and differs from it elsewhere (it says more than the derivation does), or
+    /// where nothing can be derived and the template names the marks of a written row of a markup of its own (Ergo's); else none, the reason said. For a template
+    /// that takes no tools, the table's row it names, else hermes. With the marks of the family's thinking (`reasoning_of`, or those the derivation found).
     pub fn of(template: &Chat) -> (Row, Option<String>) {
         let turn = if template.is_xtml() {
             Some(Turn::Kimi)
@@ -460,13 +482,26 @@ impl Row {
             Some(Turn::Kimi | Turn::Gemma | Turn::Inkling) => Some(Row::hermes()),
             _ => Row::table().into_iter().find(|(marks, _)| marks.iter().all(|m| template.mentions(m))).map(|(_, r)| r),
         };
-        let (mut row, refused) = match written {
-            Some(r) => (r, None),
-            None if template.mentions("tools") => match template.derive_row() {
-                Ok(r) => (r, None),
-                Err(why) => (Row::hermes(), Some(why)),
-            },
-            None => (Row::hermes(), None),
+        let reads = turn.is_none() && template.mentions("tools");
+        let (mut row, refused) = match (written, reads.then(|| template.derive_row())) {
+            // (a family whose turns are read by its reader: its row is the reader's; Muse's ATEM; a template that takes no tools)
+            (Some(w), None) => (w, None),
+            (None, None) => (Row::hermes(), None),
+            (Some(w), Some(Ok(d))) if d.call == w.call && (d.sep != w.sep || d.gap != w.gap || d.reasoning != reasoning_of(template, turn)) => (w, None),
+            // (a row with a head is a family's raw row: no reader takes it alone)
+            (_, Some(Ok(d))) if matches!(&d.call, Shape::Json { head, .. } if !head.is_empty()) => (
+                Row::hermes(),
+                Some(
+                    "this model's chat template writes a call's name before the call's block, which the server reads only behind its family's own reader, \
+                     so its tool calls cannot be read: a request with tools cannot be served here"
+                        .to_string(),
+                ),
+            ),
+            (_, Some(Ok(d))) => (d, None),
+            // (nothing derived: a written row of a markup of its own its marks name (Ergo's control tokens); `<tool_call>` alone is not taken for hermes's, since
+            // other markups write their calls in it too)
+            (Some(w), Some(Err(_))) if w.name != "hermes" => (w, None),
+            (_, Some(Err(why))) => (Row::hermes(), Some(why)),
         };
         match turn {
             Some(Turn::Kimi) => {
@@ -477,9 +512,16 @@ impl Row {
                 row.name = s("gemma");
                 row.raw = Some(Box::new(Row::gemma_calls()));
             }
-            // (Inkling's reader passes its calls on as hermes ones; no row of the model's own markup: a call's name is written before its block, which no
-            // shape of the table writes, so no grammar is made of it and no call is forced, `Row::forces`)
-            Some(Turn::Inkling) => row.name = s("inkling"),
+            // (Inkling's reader passes its calls on as hermes ones; its markup as the model writes it, a call's name before its block and again inside it, is the
+            // row derived from its template, where it is one of that form: the call's grammar and a forced call's opening are made from it, `Row::forces`)
+            Some(Turn::Inkling) => {
+                row.name = s("inkling");
+                row.raw = template
+                    .derive_row()
+                    .ok()
+                    .filter(|d| matches!(&d.call, Shape::Json { head, .. } if !head.is_empty()))
+                    .map(|d| Box::new(Row { name: s("inkling"), reasoning: None, turn: None, ..d }));
+            }
             _ => {}
         }
         row.turn = turn;
@@ -492,7 +534,8 @@ impl Row {
     /// What the prompt gets after the generation prompt where the reply must be a call: the block's opening and, for a named function, the call's name and where its
     /// arguments begin (hermes: their key, the reply is then the arguments; the functions of parameters: the line after the name, the reply is then the parameters);
     /// where the reply names the function, the opening of a function where a block holds one. The model's words go on from there; those words are part of the reply's
-    /// text for the parsers. None where the choice forces no call.
+    /// text for the parsers. A call whose name is written before its block (`Json`'s `head`): the head alone where the reply names the function (the model writes the
+    /// name, the block's mark and the object), else the head, the name, the block's mark and the object up to the arguments. None where the choice forces no call.
     pub fn forced(&self, choice: &ToolChoice) -> Option<String> {
         let base = format!("{}{}{}", self.gap, self.call.open(), self.sep);
         let name = match choice {
@@ -500,10 +543,17 @@ impl Row {
             ToolChoice::Required => None,
             _ => return None,
         };
+        let key = |k: &str| py_dumps(&Value::from(k));
         Some(match (&self.call, name) {
-            (Shape::Json { name: key, .. }, None) => format!("{base}{{{}: \"", py_dumps(&Value::from(key.as_str()))),
-            (Shape::Json { name: key, args, .. }, Some(n)) => {
-                format!("{base}{{{}: {}, {}: ", py_dumps(&Value::from(key.as_str())), py_dumps(&Value::from(n)), py_dumps(&Value::from(args.as_str())))
+            (Shape::Json { head, .. }, None) if !head.is_empty() => format!("{}{head}", self.gap),
+            (Shape::Json { name: k, args, compact, head, open, .. }, Some(n)) if !head.is_empty() => {
+                let (colon, comma) = if *compact { (":", ",") } else { (": ", ", ") };
+                format!("{}{head}{n}{open}{}{{{}{colon}{}{comma}{}{colon}", self.gap, self.sep, key(k), key(n), key(args))
+            }
+            (Shape::Json { name: k, compact, .. }, None) => format!("{base}{{{}{}\"", key(k), if *compact { ":" } else { ": " }),
+            (Shape::Json { name: k, args, compact, .. }, Some(n)) => {
+                let (colon, comma) = if *compact { (":", ",") } else { (": ", ", ") };
+                format!("{base}{{{}{colon}{}{comma}{}{colon}", key(k), key(n), key(args))
             }
             // (a function with no block around it: the block's opening is the function's mark, which the base writes)
             (Shape::Tagged(t), None) => format!("{base}{}", if t.one_per_block && !t.bare { t.func.as_str() } else { "" }),
@@ -546,11 +596,12 @@ impl Row {
         }
     }
 
-    /// Why a call cannot be required of the family, None where one can: Inkling writes a call's name twice, before its block's mark and inside it, which
-    /// the opening of a forced call and the grammar of a call do not write yet. Its calls are read where the model makes them of its own accord.
+    /// Why a call cannot be required of the family, None where one can: an Inkling template from which no row of its calls' markup is derived (a call's name before
+    /// its block and again inside it, `Row::of`), so that no forced call's opening or call's grammar is made. Its calls are read where the model makes them of its own
+    /// accord.
     pub fn forces(&self) -> Option<&'static str> {
-        (self.turn == Some(Turn::Inkling))
-            .then_some("this model writes a call's name before the call's block, which a required call's opening does not write yet: tool_choice \"auto\" is served, a required or a named call is not")
+        (self.turn == Some(Turn::Inkling) && self.raw.is_none())
+            .then_some("this model's chat template writes its calls in a form the server does not derive a forced call's opening from: tool_choice \"auto\" is served, a required or a named call is not")
     }
 
     /// The canonical marks the reasoning split reads (`conv::Splitter`): a reader writes the thinking as `<think>` ... `</think>`; the others' own (`<think>` where none).
@@ -672,7 +723,9 @@ impl Marks {
             Typing::Flag { attr, end, json, text } => Typing::Flag { attr: h(attr), end: h(end), json: json.clone(), text: text.clone() },
         };
         let call = match &row.call {
-            Shape::Json { open, close, name, args } => Shape::Json { open: h(open), close: h(close), name: name.clone(), args: args.clone() },
+            Shape::Json { open, close, name, args, compact, head } => {
+                Shape::Json { open: h(open), close: h(close), name: name.clone(), args: args.clone(), compact: *compact, head: h(head) }
+            }
             Shape::Tagged(t) => Shape::Tagged(Tagged {
                 open: h(&t.open),
                 close: h(&t.close),
@@ -997,7 +1050,7 @@ pub struct Extracted {
 /// The reply's tool calls, read by the model's row (`tools`: the request's, for the types of a parameter's value), and the text before the first.
 pub fn extract(text: &str, row: &Row, tools: &[Value]) -> Extracted {
     let mut e = match &row.call {
-        Shape::Json { open, close, name, args } => extract_json(text, open, close, name, args),
+        Shape::Json { open, close, name, args, .. } => extract_json(text, open, close, name, args),
         Shape::Tagged(t) => extract_tagged(text, tools, t, &row.gap),
         Shape::Pairs { .. } => extract_pairs(text, tools, &row.call),
         // (the markup as the model writes it: its reader reads it, and what the reader writes is read by the row the reader names)
@@ -2395,7 +2448,10 @@ pub(crate) mod tests {
         assert!(!extract("<tool_call><arg_key>x</arg_key><arg_value>1</arg_value></tool_call>", &Row::glm(), &tools).called);
         assert_eq!(Row::glm().forced(&ToolChoice::Required).as_deref(), Some("<tool_call>"));
         assert_eq!(Row::glm().forced(&ToolChoice::Named("lookup".into())).as_deref(), Some("<tool_call>lookup"));
-        let t = Chat::from_template("{% if tools %}<tool_call>{name}<arg_key>{key}</arg_key><arg_value>{value}</arg_value></tool_call>{% endif %}").unwrap();
+        // (the format is the one the template writes: derived from GLM-5.3-Flash's; a template that names the marks and writes no call is refused, not guessed)
+        let t = Chat::from_template(include_str!("../tests/fixtures/chat_glm53_tools.jinja")).unwrap();
         assert_eq!(Row::of(&t).0.call, Row::glm().call);
+        let t = Chat::from_template("{% if tools %}<tool_call>{name}<arg_key>{key}</arg_key><arg_value>{value}</arg_value></tool_call>{% endif %}").unwrap();
+        assert!(Row::of(&t).1.is_some_and(|why| why.contains("writes no tool call")), "{:?}", Row::of(&t).1);
     }
 }

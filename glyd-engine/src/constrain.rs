@@ -770,7 +770,7 @@ pub fn try_forced_grammar(
     opening: &str,
     hold: Hold,
 ) -> Result<Option<String>, String> {
-    match opening.strip_prefix(&format!("{}{}", row.gap, row.call.open())) {
+    match opening.strip_prefix(&format!("{}{}", row.gap, row.call.start())) {
         Some(written) => grammar_of(tools, named, row, written, false, hold),
         None => Ok(None),
     }
@@ -877,19 +877,27 @@ fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &cra
     let mut alts: Vec<Vec<Piece>> = Vec::new();
     let text = |t: &str| Text(t.to_string());
     match &row.call {
-        Shape::Json { close, name, args, .. } => {
+        Shape::Json { open, close, name, args, compact, head } => {
+            let (colon, comma) = if *compact { (":", ",") } else { (": ", ", ") };
             for t in &pick {
-                alts.push(vec![
+                let f = name_of(t)?;
+                let mut a = Vec::new();
+                // (a call whose name is written before its block, from its head on (a forced call): the name, and the block's mark)
+                if !head.is_empty() && !auto {
+                    a.push(Text(format!("{f}{open}")));
+                }
+                a.extend([
                     text(sep),
                     Text(format!(
-                        "{{{}: {}, {}: ",
+                        "{{{}{colon}{}{comma}{}{colon}",
                         py_dumps(&Value::from(name.as_str())),
-                        py_dumps(&Value::from(name_of(t)?)),
+                        py_dumps(&Value::from(f)),
                         py_dumps(&Value::from(args.as_str()))
                     )),
                     Rule(format!("%json{}", if pinned(t) { parameters_of(t) } else { "{\"type\":\"object\"}".to_string() })),
                     Text(format!("}}{sep}{close}")),
                 ]);
+                alts.push(a);
             }
         }
         Shape::Tagged(tg) => {
@@ -1702,11 +1710,11 @@ mod tests {
                 format!("</atem:invoke>\n{}", atem.close),
             ),
         ];
-        // (Ergo's: a JSON object between its control tokens, nothing between the marks and the object)
+        // (Ergo's: a compact JSON object between its control tokens, nothing between the marks and the object)
         cases.push((
             Row::ergo(),
             format!("{}}}<ctrl4>", weather("Zürich")),
-            "get_weather\", \"arguments\": {\"city\": \"Paris\"}}<ctrl4>".into(),
+            "get_weather\",\"arguments\":{\"city\": \"Paris\"}}<ctrl4>".into(),
             "{}}<ctrl4>".into(),
         ));
         // (MiniCPM5's, derived from its template: a function with no block around it, a text with a new line and a `&` between its wrapping marks)
