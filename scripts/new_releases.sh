@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The daily check of new releases (.github/workflows/new-releases.yml): every model the organisations of .github/release-orgs.txt created on the
+# The daily check of new releases (ci.yml's nightly job `new-releases`): every model the organisations of .github/release-orgs.txt created on the
 # Hugging Face Hub in the last DAYS days, taken in by `glyd-engine intake` (its config.json and its safetensors' headers, read by HTTP ranges: no
 # weights are downloaded), written to OUT as Markdown: each release recognised by its own builder, recognised generically (from its files: no
 # builder takes its type), or refused with what kept it from being recognised. Nothing else is written.
