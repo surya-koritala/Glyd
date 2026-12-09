@@ -1,0 +1,40 @@
+{
+ "turn1": {
+  "reply": "The Birch river at station 42 had the largest flow of 987 cubic metres a second in year 1925.",
+  "usage": {
+   "prompt_tokens": 1410,
+   "completion_tokens": 25,
+   "total_tokens": 1435,
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "ttft_s": 0.3376138210296631
+ },
+ "other": {
+  "reply": "The Moss river is recorded at stations 78, 92, 9, 23, 49, 37, 63, 76, and 51 in the given records.",
+  "usage": {
+   "prompt_tokens": 2782,
+   "completion_tokens": 40,
+   "total_tokens": 2822,
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "ttft_s": 0.4587514400482178
+ },
+ "turn2": {
+  "reply": "The Alder river at station 34 had the smallest flow of 136 cubic metres a second in year 1976.",
+  "usage": {
+   "prompt_tokens": 1463,
+   "completion_tokens": 26,
+   "total_tokens": 1489,
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "ttft_s": 0.20221328735351562
+ },
+ "kv_host_before": null,
+ "kv_host_after": null
+}
