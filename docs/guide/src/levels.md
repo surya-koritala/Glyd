@@ -23,7 +23,7 @@ A level you name is that level or a refusal, never another: `MODEL:penguin` runs
 | kestrel | 6.5 | no | The closest lossy level. |
 | linnet | 5.5 | no | Smaller again. |
 | wren | 4.5 | no | The smallest dense level. Exact on a quantization-aware checkpoint (Google's `-qat-` releases). |
-| hummingbird | 2 to 3 on the experts | no | A mixture of experts' experts at 2 to 3 bits by use. Pre-packed. |
+| hummingbird | 2 to 3 on the experts | no | A mixture of experts' experts at 2 to 3 bits by use. Pre-packed, or made by the first run at this level (Qwen4). |
 
 Which families run at which level is on the [Models](models.md) page. A level a family does not run is refused.
 

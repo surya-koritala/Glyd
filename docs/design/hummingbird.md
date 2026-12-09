@@ -8,7 +8,11 @@ Written 2026-11-21 against main ca0b6a4b.
 
 Status (2026-11-26): built for the families above: the calibration is `calibrate-experts` (`src/hb_usage.rs`), the packer `pack MODEL OUT --layout hummingbird --usage FILE` (`src/hb_pack.rs`) and the block `src/moe_hbg.rs`; `docs/design/runtime.md` and `glyd-engine/REFERENCE.md` describe what runs. The "Today" and "exists for Nemotron 3 Super alone" lines below are those of 2026-11-21. Qwen4 (2026-12): its loader
 (`dynamic::qwen4x::load_stage_hb`) reads the directory too, and the corpus pass runs a model whose lossless weights a card does not hold at a block level,
-its experts in that level's expert cache (`calibrate-experts --level wren --places N`).
+its experts in that level's expert cache (`calibrate-experts --level wren --places N`). Since then `glyd run` and `glyd serve` of Qwen4's release at
+`:hummingbird` make the directory themselves where none is in the engine's cache (`store::hummingbird`: the corpus pass at the first block level
+whose plan loads on this machine, with that plan's places of the experts, then the pack), and `fit` plans the level by the directory before it is made
+(`plan::sizing::hb_planned`, a planning directory of the release's tensors and the recipe's records) and says what that first run does and about how
+long it takes. The dynamic route's own families (Kimi-K3, DeepSeek-V4, GLM-5.3-Flash, Muse Spark) are still packed ahead by the two commands.
 
 ## What a hummingbird expert is
 
