@@ -14,7 +14,7 @@
 #
 # Afterwards, in each repository: Settings > Secrets and variables > Actions > Variables:
 #   GPU_RUNNER        ["self-hosted","linux","gpu"]
-#   GPU_RUNNER_ARCHS  the compute capability this script prints (e.g. 89, 120)
+# ci.yml's GPU jobs build for sm_89 (the archs it passes to gpu-tests.yml): a GPU of another compute capability (this script prints it) needs that changed.
 #
 # Re-running is safe: a repository whose runner folder is already configured is skipped (its service is (re)started).
 # To remove one: cd ~/actions-runners/<owner>-<repo> && sudo ./svc.sh uninstall && ./config.sh remove --token <removal token>
@@ -133,6 +133,6 @@ cat <<EOF
 
 Done. In each repository, set these Actions variables (Settings > Secrets and variables > Actions > Variables):
   GPU_RUNNER        ["self-hosted","linux","gpu"]
-  GPU_RUNNER_ARCHS  $CC
-Then run the GPU workflow by hand (Actions > GPU > Run workflow) to check it.
+CI's GPU jobs build for sm_89; this GPU is sm_$CC (another needs ci.yml's archs changed).
+Then run the GPU tests by hand to check it: gh workflow run ci.yml --ref main -f task=gpu
 EOF

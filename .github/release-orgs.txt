@@ -1,4 +1,4 @@
-# The organisations whose new releases the daily check takes in (.github/workflows/new-releases.yml, scripts/new_releases.sh): the ones that
+# The organisations whose new releases the daily check takes in (ci.yml's nightly job `new-releases`, scripts/new_releases.sh): the ones that
 # released the families README.md names. One a line, the families after a `#`.
 google              # Gemma
 Qwen                # Qwen

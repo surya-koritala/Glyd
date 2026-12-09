@@ -30,14 +30,14 @@ cargo xtask fuzz-seed gguf                      # the seeds: the repository's fi
 cd fuzz && cargo +nightly fuzz run gguf -- -max_total_time=600 -timeout=10 -rss_limit_mb=3072 -max_len=65536
 ```
 
-CI pins the nightly in `.github/workflows/fuzz.yml`. On Linux that is all. On a Mac the engine does not link (`sched_getcpu` in cpu_cb.rs), so build with
+CI pins the nightly in `.github/workflows/ci.yml` (the fuzz jobs). On Linux that is all. On a Mac the engine does not link (`sched_getcpu` in cpu_cb.rs), so build with
 `RUSTFLAGS="-C link-arg=-Wl,-undefined,dynamic_lookup"`. Pass `-fork=1 -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1` to keep going past a crash and collect the inputs under `fuzz/artifacts/<target>/`.
 A crash is replayed with `cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<file>`; fix it in the parser, with a test of the input in the parser's own module, never by narrowing a target.
 
 ## CI
 
-`.github/workflows/fuzz.yml`: ten minutes for each target every night (the corpus cached between runs and cut down after each), and by hand (`gh workflow run fuzz.yml -f seconds=3600 -f targets="gguf json"`).
-A pull request that changes a parser runs a minute of the targets that read it, not of all of them: `.github/scripts/fuzz-targets.sh` maps the files it changes to targets (`json.rs`, the fuzz crate and its seeds are all of them), and a pull request that changes none of those files does not start the workflow. The workflow is not a required check.
+`.github/workflows/ci.yml`: ten minutes for each target every night (the corpus cached between runs and cut down after each), and by hand (`gh workflow run ci.yml --ref main -f task=fuzz -f seconds=3600 -f targets="gguf json"`).
+A pull request that changes a parser runs a minute of the targets that read it, not of all of them: `.github/scripts/fuzz-targets.sh` maps the files it changes to targets (`json.rs`, the fuzz crate and its seeds are all of them), and a pull request that changes none of those files runs no fuzzing. A target that crashes fails the run's `CI result`.
 A night that fails (a crash, or a build that broke) opens one issue, "Nightly fuzz: failures" (label `fuzz-crash`), or adds the night to it when it is open: the targets that failed, the run, and the artifacts that hold the inputs (never in the issue). The first clean night closes it.
 
-A new parser gets a target: a file in `fuzz_targets/`, a `[[bin]]` in Cargo.toml, seeds in `xtask/src/fuzz_seed.rs`, a row above, and its source files in a row of `.github/scripts/fuzz-targets.sh` and in the `pull_request` paths of `fuzz.yml`.
+A new parser gets a target: a file in `fuzz_targets/`, a `[[bin]]` in Cargo.toml, seeds in `xtask/src/fuzz_seed.rs`, a row above, and its source files in a row of `.github/scripts/fuzz-targets.sh`.

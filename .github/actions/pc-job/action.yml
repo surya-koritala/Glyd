@@ -19,6 +19,12 @@ outputs:
   warm:
     description: "`true` where target/ is the AWS image's build (the job need not restore a build from GitHub's cache)"
     value: ${{ steps.warm.outputs.warm }}
+  threads:
+    description: >-
+      On Linux: how many tests at once the runner's memory and cores hold, for a suite whose tests hold up to 1.5 GiB each (the engine's): the lower of its
+      cores and (its memory less 3 GiB) / 1.5 GiB, both as its cgroup limits them (a PC runner: 8 cores and 12 GiB, so 6; an AWS machine: 8 cores and
+      16 GiB, so 8; GitHub's: 4 cores, so 4). Empty elsewhere.
+    value: ${{ steps.threads.outputs.threads }}
 runs:
   using: composite
   steps:
@@ -76,3 +82,24 @@ runs:
       env:
         NAME: ${{ inputs.keep-target }}
       run: bash .github/scripts/aws/warm-target.sh "$NAME"
+    - id: threads
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        # (the cores and the memory this job may use: the machine's, or less where a cgroup on the way up from the job's limits them, as the PC's runner
+        # services do: CPUQuota=800%, MemoryMax=12G)
+        cores=$(nproc)
+        mem=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) / 1024 ))
+        d=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup 2> /dev/null)
+        while [ -d "$d" ] && [ "$d" != /sys/fs/cgroup ]; do
+          if [ -r "$d/memory.max" ] && v=$(cat "$d/memory.max") && [ "$v" != max ] && [ $((v / 1048576)) -lt "$mem" ]; then mem=$((v / 1048576)); fi
+          if [ -r "$d/cpu.max" ] && read -r quota period < "$d/cpu.max" && [ "$quota" != max ] && [ $(( (quota + period - 1) / period )) -lt "$cores" ]; then
+            cores=$(( (quota + period - 1) / period ))
+          fi
+          d=$(dirname "$d")
+        done
+        n=$(( (mem - 3072) / 1536 ))
+        [ "$n" -le "$cores" ] || n=$cores
+        [ "$n" -ge 1 ] || n=1
+        echo "this job may use $cores cores and $mem MiB: $n tests at once"
+        echo "threads=$n" >> "$GITHUB_OUTPUT"

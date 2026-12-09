@@ -84,7 +84,7 @@ One public repository for all of Glyd under Apache-2.0; a release built entirely
 
 - [x] S7 Security updates: rustls and Dependabot for every manifest ([#211](https://github.com/surya-koritala/Glyd/issues/211))
 - [x] S1 Merge the monorepo branch and retire the predecessor repositories ([#126](https://github.com/surya-koritala/Glyd/issues/126))
-- [x] S2 Self-hosted GPU runner for gpu.yml ([#127](https://github.com/surya-koritala/Glyd/issues/127))
+- [x] S2 Self-hosted GPU runner for the GPU tests ([#127](https://github.com/surya-koritala/Glyd/issues/127))
 - [x] S4 Release v0.33.0 from this repository ([#129](https://github.com/surya-koritala/Glyd/issues/129))
 - [x] S8 Rust baseline: toolchain, clippy, rustfmt, cargo-deny, all crates tested in CI ([#212](https://github.com/surya-koritala/Glyd/issues/212))
 - [x] S6 Required checks and branch protection on main ([#131](https://github.com/surya-koritala/Glyd/issues/131))
@@ -289,7 +289,7 @@ One SLO-aware planner and runtime from 1 GPU to 8-GPU datacenter nodes and N-mac
 - [ ] C6 One 8-GPU node as a drop-in OpenAI server ([#257](https://github.com/surya-koritala/Glyd/issues/257))
 - [ ] C7 Compressed streaming and peer-to-peer weight distribution for fast cold start ([#450](https://github.com/surya-koritala/Glyd/issues/450))
 - [ ] C8 Multi-model tenancy and sleep-to-host-RAM on GPU servers ([#451](https://github.com/surya-koritala/Glyd/issues/451))
-- [ ] S3 Ephemeral cloud GPU runners for gpu-cloud.yml ([#128](https://github.com/surya-koritala/Glyd/issues/128))
+- [ ] S3 Ephemeral cloud GPU runners for the GPU tests ([#128](https://github.com/surya-koritala/Glyd/issues/128))
 - [ ] Admission limits: queued requests and queued prompt tokens, wait and run timeouts ([#578](https://github.com/surya-koritala/Glyd/issues/578))
 - [ ] Request priorities, preemption by priority, a wait cap and per-key fairness ([#579](https://github.com/surya-koritala/Glyd/issues/579))
 - [ ] Cache-aware and shortest-prefill-first admission order ([#580](https://github.com/surya-koritala/Glyd/issues/580))

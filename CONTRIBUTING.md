@@ -31,26 +31,31 @@ cargo build --release -p starlings-cli                  # cluster: target/releas
 
 ## What CI runs today
 
-A pull request and a push to main start one run of one workflow, `.github/workflows/ci.yml` (named CI), and nothing else
-(`.github/scripts/check-one-ci.sh` fails a workflow file that would start on them); its timers start the full runs. Besides it only the release
-workflows (a version tag, a published release, by hand), the runner scaler and the by-hand workflows start; Starlings' two workflows are their own.
-`ci.yml` has two levels:
+One workflow, `.github/workflows/ci.yml` (named CI), and one run of it for each pull request, each push to main and each timer: nothing else starts on
+them. Besides it `.github/workflows/` holds only `release.yml` (a version tag, or by hand), `runners.yml` (the AWS runners' scaler and their nightly image),
+Starlings' two workflows, and the pieces `ci.yml` and `release.yml` call (`gpu-tests.yml`, `release-gpu.yml`); `.github/scripts/check-one-ci.sh` fails any
+other file, and any trigger of another file that a pull request or a push would start. The job `changes` decides what a run checks:
 
-- **The gate**, on every pull request, merge-queue entry and push to main (never cancelled on main; about 10 minutes): `Checks` (rustfmt,
-  `cargo clippy -D warnings` over the workspace and the engine's release feature set, the WebAssembly build, cargo-deny, Versions agree, the tree's
-  size, every commit's sign-off, and the workflow files: actionlint, the fork guard, the scaler's self-test and the one-workflow rule, each a step that
-  fails with its own message), Build & Test (the codec and store tests, regression floors, C ABI, a CLI round trip), the `glyd-gpu` crate's tests and
-  the engine's host tests on Linux x86_64 (three jobs side by side). Where a change touches their files: the recorded plans (`glyd-engine/src/plan.rs`,
-  `sizes.rs`, `costs.rs`, `machine.rs` or their fixtures), the kernels' compile (nvcc for sm_80 to sm_120, and HIP), the installers, the site (deployed
-  from main), the container images, the CPU pack, the release signing, the winget manifests, Ibis, the fuzz targets that read a changed parser (a
-  minute each), Starlings, and the GPU tests (below). A pull request that changes only docs or benchmarks skips the code jobs and reports in seconds.
-- **The full run**, every two hours when main has changed since its last one, nightly, by hand (`gh workflow run ci.yml --ref main -f
-  commit=<commit>`, which no push stops: a release's commit is tested so right after its pull request merges) and on a pull request labeled
-  `full-ci` (add the label before you push: adding it starts no run): the gate, then Windows x86_64, Linux aarch64 and macOS arm64 once each in the
-  release build (compile and unit tests), Minimum Rust version (1.89), the recorded plans, the engine's release-build tests, both kernel compiles, the
-  site, the signing check and Ibis; nightly also every fuzz target for ten minutes and the check of the new releases on the Hub. `Full tier` passes
-  when all of it did, and a release needs a run whose `Full tier` passed on its commit (`scripts/release_ready.sh`). The label `platforms` runs the
-  three systems' job alone.
+- **A pull request** (and a push to main, which is never cancelled): the gate. `Checks` (rustfmt, `cargo clippy -D warnings` over the workspace and the
+  engine's release feature set, the WebAssembly build, cargo-deny, Versions agree, the tree's size, every commit's sign-off, and the workflow files: the
+  one-workflow rule, the fork guard, the scaler's and the result check's self-tests, actionlint; each a step that fails with its own message), Build & Test
+  (the codec, the store and the `glyd-gpu` crate: tests, regression floors, C ABI, a CLI round trip) and the engine's host tests on Linux x86_64 (three
+  jobs side by side, as many tests at once as each runner's memory holds). Where a change touches their files: the recorded plans (`plan.rs`, `sizes.rs`,
+  `costs.rs`, `machine.rs` or their fixtures), the kernels' compile (nvcc for sm_80 to sm_120, and HIP), the installers, the site (deployed by a push to
+  main), the container images, the CPU pack, the release signing, the winget manifests, Ibis, the fuzz targets that read a changed parser (a minute each),
+  Starlings; on a push to main that changes the engine, the GPU tests. A pull request that changes only docs or benchmarks skips the builds and reports in
+  seconds; an ordinary one in under 10 minutes.
+- **The timers** (UTC): at 23 minutes past every even hour but 4 the full run when main has changed since its last one; nightly at 04:47 the full run, every fuzz
+  target for ten minutes and the check of the new releases on the Hub (the issue "New releases: what loads").
+- **The full run** (the timers, `gh workflow run ci.yml --ref main [-f commit=<commit>]`, which no push stops, and a pull request labeled `full-ci`): the
+  gate; Windows x86_64, Linux aarch64 and macOS arm64 once each in the release build (compile and unit tests), from the run's start; after the gate Minimum
+  Rust version (1.89) and the engine's release-build tests; the recorded plans, both kernel compiles, the site, the signing check and Ibis. `Full tier`
+  passes when all of it did, and a release needs a run whose `Full tier` passed on its commit (`scripts/release_ready.sh`, `release.yml`).
+- **Labels** (add them before you push: adding a label starts no run): `full-ci` the full run, `platforms` the three systems alone, `gpu` the GPU tests
+  (a pull request from this repository only).
+- **By hand** (`gh workflow run ci.yml --ref <ref> -f task=<task>`; a task runs its own jobs and nothing else): `full` (the default), `site` (the site
+  built from main and deployed; `release.yml` runs it after a release), `gpu` (`-f model=ORG/NAME:LEVEL`), `gpu-bench` (the speed gate on the project's
+  GPU, by hand only), `cpu-pack` (`-f model -f revision -f mode=plan|pack -f layout`), `fuzz` (`-f seconds=3600 -f targets="gguf json"`).
 
 **What a pull request no longer proves before it merges** (unless labeled `full-ci`): Windows, macOS and aarch64 Linux, the release build's
 tests, the minimum Rust version, and the recorded plans outside the planner's files. A break there is found on main within two hours and always
@@ -58,19 +63,21 @@ before a release: a failed gate on a push to main, or a failed full run of main,
 gate's names the two latest merges, since two pull requests that passed apart can fail together; the full run's the commits since the last one that
 passed), and every open pull request's run warns "main is red since ..." until the gate is green again. Fixing main comes first.
 
-**`CI result` is the check to require** (with `Tree size` and `signoff`, which report two steps of `Checks`): it passes when the gate passed and
-every other job that ran passed. A pull request merges on it, with no need to be up to date with main (`gh pr merge <N> --merge --auto`). Main is
-protected and the rules apply to admins too (no `--admin` bypass). The Linux and Windows jobs run on self-hosted runners (the owner's PC, and the
-project's own machines on AWS, started for each queued job), on GitHub's runners when those are off or for a fork's pull request; macOS on the owner's
-Mac where `MACOS_RUNNER` is set and it is online, else on GitHub's (`docs/ci-runners.md`). By hand only: `fuzz.yml` (longer fuzzing), `cpu-pack.yml`
-(a pack on the CPU), `gpu.yml` (the GPU tests), `gpu-bench.yml` (the speed gate).
+**Where jobs run** (`docs/ci-runners.md`): the builds on the owner's PC (four CPU runners, and a machine of the project's on AWS started for a job that
+waited), the seconds-long jobs, `Checks` and the site on the PC's two light runners (or an AWS machine), aarch64 Linux and Windows on the project's AWS
+machines, macOS on the owner's Mac when it is online at the run's start, the GPU tests on the PC's GPU (and the AWS L4s when they are up). GitHub's
+runners take a fork's pull request, everything while the AWS runners are off, macOS while the Mac is off, and the jobs that need what only they have
+(HIP's compile installs ROCm with sudo; the installers' parse needs PowerShell; the container images, Docker and an arm64 machine; the CPU pack, Python and
+sudo for its disk; the signing check, the winget manifests, Ibis and the fuzz targets, run where they change).
 
-GPU tests (`gpu-tests.yml`, a job of `ci.yml`, and `gpu.yml` by hand) run on the self-hosted machines `vars.GPU_TEST_RUNNER` names (`tools/ci/setup-gpu-runner.sh` registers
-an Ubuntu machine's GPU). They run on pushes to main that touch `glyd-engine/`, `gpu/`, `glyd-gpu/`, `tests/clients/`, the lockfile or the job's own scripts, on a
-pull request from this repository labeled `gpu` (label it before you push), and by hand, never for a fork. They build the engine for sm_89 (set
-`vars.GPU_RUNNER_ARCHS` for another GPU), run its kernel checks, ibm-granite/granite-4.2-3b end to end (the client checks on it at the kestrel level), and every family's checks on small random models of its
-layout made in the job (`gpu-tests.yml`: logits, several users at once, the lossy levels, the expert cache). That covers one GPU
-architecture and one released model: other releases, other GPUs and multi-GPU runs are tested by hand (the table above). `gpu-cloud.yml` starts a cloud instance for a run you ask for; it never runs by itself.
+**`CI result` is the check to require** (with `Tree size` and `signoff`, which report two steps of `Checks`): it passes when every job it waits for
+succeeded, or was skipped by design (a path rule, a label, a task); a job cancelled, never run or skipped because one it needs did not pass fails it
+(`.github/scripts/ci-result.sh`, which `Fast gate` and `Full tier` run too). A pull request merges on it, with no need to be up to date with main
+(`gh pr merge <N> --squash --auto`). Main is protected and the rules apply to admins too (no `--admin` bypass).
+
+The GPU tests (`gpu-tests.yml`) build the engine for sm_89, run its kernel checks, ibm-granite/granite-4.2-3b end to end (the client checks on it at the
+kestrel level), and every family's checks on small random models of its layout made in the job (logits, several users at once, the lossy levels, the
+expert cache). That covers one GPU architecture and one released model: other releases, other GPUs and multi-GPU runs are tested by hand (the table above).
 
 ## What a change must show
 

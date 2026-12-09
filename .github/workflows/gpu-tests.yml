@@ -1,7 +1,8 @@
 name: GPU tests (reusable)
 
 # The engine and the GPU library built for the runner's GPU, the kernel checks that need no model, a small model end to end, and every family's logits against its stored reference.
-# Called by ci.yml (a pull request labeled gpu, a push to main that changes the engine), gpu.yml (by hand) and gpu-cloud.yml (an ephemeral cloud GPU instance).
+# Called by ci.yml (a pull request labeled gpu, a push to main that changes the engine, and by hand: gh workflow run ci.yml -f task=gpu -f model=ORG/NAME:LEVEL);
+# starts on nothing itself (.github/scripts/check-one-ci.sh).
 on:
   workflow_call:
     inputs:

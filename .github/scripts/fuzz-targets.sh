@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The fuzz targets a pull request needs: reads the paths it changes (a line each, on stdin) and prints the targets that read what those files hold, separated by spaces.
-# Prints `all` for a change to the fuzz crate, its seeds or the JSON reader every target starts from, and nothing for a path no target reads (the caller then runs all of them:
-# a path the `pull_request` paths of fuzz.yml lists and no row here names must not skip the fuzzing).
-# A new target is named in a row below (fuzz.yml fails the build of the targets when one is in none).
+# Prints `all` for a change to the fuzz crate, its seeds or the JSON reader every target starts from, and nothing for a path no target reads (ci.yml's `changes` then
+# starts no fuzzing; where it does start it, the job `Fuzz targets build` runs all of them when this prints nothing).
+# A new target is named in a row below (ci.yml's `Fuzz targets build` fails when one is in none).
 #   fuzz-targets.sh              the targets of the paths on stdin
 #   fuzz-targets.sh --selftest   a few sets of paths and the targets they must give
 set -euo pipefail
