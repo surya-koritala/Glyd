@@ -338,7 +338,9 @@ Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`. `glyd s
 (with the account's secret, and a pull where the operator turned pulls on; the pull's first line is what `glyd fit` says of the model on this computer), and
 loads one and follows every change of state over `/v1/glyd/load` and `/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. An
 unmodified Ollama client (`OLLAMA_HOST=127.0.0.1:PORT ollama pull NAME`, `ollama rm NAME`), which cannot sign, pulls and deletes there when the service is started
-with `--allow-unsigned-local`: Ollama's own routes alone, from this computer's own address alone (the service's page, An Ollama client). `HEAD /` answers 200 on
+with `--allow-unsigned-local`: Ollama's own routes alone, from this computer's own address alone (the service's page, An Ollama client). A pull whose client
+leaves (Ctrl-C in `ollama pull`) stops there, as Ollama's does, and the next goes on from what it fetched. `tests/clients/ollama_manage_check.py` runs Ollama's
+Python client through it: a pull left part way, the pull again with a progress bar, a chat, `ollama stop`'s unload, the delete. `HEAD /` answers 200 on
 both servers (Ollama's clients ask it first), and on both a `/api/generate` whose prompt and suffix are empty strings, with `keep_alive` 0 (`ollama stop`,
 `ollama rm`), unloads and runs nothing. A variant (a name over a model with a system prompt, sampling defaults and a
 template: the service's page, Variants) is made with `glyd create` or `glyd cp`, or over HTTP with `POST /api/create` and `POST /api/copy`. Those two
