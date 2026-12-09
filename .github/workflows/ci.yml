@@ -227,7 +227,7 @@ jobs:
     name: ${{ matrix.name }}
     needs: changes
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.platforms == 'true'
-    runs-on: ${{ matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}
+    runs-on: ${{ matrix.pool == 'WINDOWS_RUNNER' && github.head_ref == 'ci-slow-tier' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","aws-windows-x64"]') || matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}
     timeout-minutes: 90
     # (on a push to main a slow job: a newer push's run stops this one's; a pull request's, the nightly's and a run by hand's are groups of their own)
     concurrency:
@@ -328,9 +328,9 @@ jobs:
     steps:
       - id: route
         env:
-          LABELS: ${{ vars.MACOS_RUNNER }}
+          LABELS: ${{ vars.MACOS_RUNNER || github.head_ref == 'ci-slow-tier' && '["self-hosted","glyd-mac"]' || '' }}  # TEMPORARY (proof on this pull request; reverted before merge)
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-          GH_TOKEN: ${{ vars.MACOS_RUNNER && secrets.GH_RUNNER_TOKEN || '' }}
+          GH_TOKEN: ${{ (vars.MACOS_RUNNER || github.head_ref == 'ci-slow-tier') && secrets.GH_RUNNER_TOKEN || '' }}  # TEMPORARY
         run: |
           to='"macos-latest"'
           if [ -z "$LABELS" ]; then why="MACOS_RUNNER is not set"
@@ -434,7 +434,7 @@ jobs:
     name: ${{ matrix.name }}
     needs: [changes, gate, mac-route]
     if: needs.changes.outputs.slow == 'true'
-    runs-on: ${{ matrix.mac && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.mac-route.outputs.runs-on && fromJSON(needs.mac-route.outputs.runs-on) || matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # (as platform-slow)
+    runs-on: ${{ matrix.mac && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.mac-route.outputs.runs-on && fromJSON(needs.mac-route.outputs.runs-on) || matrix.pool == 'WINDOWS_RUNNER' && github.head_ref == 'ci-slow-tier' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","aws-windows-x64"]') || matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # (as platform-slow) TEMPORARY Windows
     timeout-minutes: 45
     concurrency:  # (as platform)
       group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-${{ matrix.name }}
