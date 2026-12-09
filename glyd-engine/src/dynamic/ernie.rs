@@ -497,7 +497,7 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
     let (_, eos, max_pos) = super::deepseek_v4::ends_of(dir, m)?;
     let d = lower(&kinds, eos, max_pos, &st).map_err(|e| e.context(&label))?;
     let dev = crate::dev::Dev::new(o.device)?;
-    let held = super::experts::Held { hb: None, cache: None, ordinal: o.device, f8: None, dense: None, codebooks: None, codes: None, stored: None };
+    let held = super::experts::Held { hb: None, cache: None, ordinal: o.device, f8: None, dense: None, codebooks: None, codes: None, stored: None, saved: None };
     let hidden = kinds.desc.hidden;
     let experts = |ck: &Checkpoint, layout: Layout| -> Result<Vec<Box<dyn super::experts::MoeBlock>>> {
         let k = std::rc::Rc::new(super::experts::KernLatent::load(&dev)?);

@@ -371,6 +371,194 @@ pub struct Held<'a> {
     /// the checkpoint holds quantized with scales the description names (4-bit codes with their runs' scales; FP8 with scales under a release's own
     /// name) is dequantised to bf16 as it is read (`weights::item_words_as`), then held at the level as a bf16 one is. None: by the checkpoint's names.
     pub stored: Option<&'a Stored>,
+    /// The routed experts at the stage's block level saved once from the release (`SavedExperts`: Qwen4's block levels, whose row saves no level), read in
+    /// place of packing them from the release at every start. None: packed from the checkpoint as it loads.
+    pub saved: Option<&'a SavedExperts>,
+}
+
+/// The format of a block level's routed experts saved once (`save_experts`), the glyd.json of their directory.
+pub const EXPERTS_FORMAT: &str = "glyd-experts/1";
+
+/// A matrix of a block of experts as `Joined` or `RowsJoined` holds it, but its bytes: its layout's tag, its tiers' words (a row layout has none), its
+/// experts, rows and columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JoinedShape {
+    tag: u32,
+    tiers: [u32; 3],
+    experts: usize,
+    rows: usize,
+    cols: usize,
+}
+
+/// The routed experts of a model at a block level, saved once from the release by `save_experts` (src/store.rs `experts_saved`: the cache's copy of the
+/// release at the level's layout, `ORG--NAME-REVISION-LAYOUT`) and read back by `held` as `block_packs` would make them: glyd.json (`EXPERTS_FORMAT`,
+/// the layout, the release's repo and revision, a record a block of experts: its number among the model's blocks of experts, its file and its two
+/// matrices' shapes) and a file a block of experts (`experts-MMMM.safetensors`: the first matrices' codes and scales, then the second's, U8).
+pub struct SavedExperts {
+    pub dir: std::path::PathBuf,
+    pub layout: Layout,
+    blocks: std::collections::BTreeMap<usize, (String, JoinedShape, JoinedShape, bool)>,
+}
+
+impl SavedExperts {
+    /// The saved experts in `dir`, where it holds them whole (its glyd.json is written last), else None.
+    pub fn open(dir: &std::path::Path) -> Result<Option<SavedExperts>> {
+        let Ok(text) = std::fs::read_to_string(dir.join("glyd.json")) else { return Ok(None) };
+        let m = glyd_gpu::json::parse(&text).map_err(|e| Error(format!("{}: glyd.json: {e}", dir.display())))?;
+        if m.get("format").and_then(Value::as_str) != Some(EXPERTS_FORMAT) {
+            return Ok(None);
+        }
+        let what = |why: String| Error(format!("{}: glyd.json: {why}", dir.display()));
+        let layout = m
+            .get("layout")
+            .and_then(Value::as_str)
+            .and_then(crate::levels::layout_of)
+            .filter(|l| matches!(l, Layout::Int6 | Layout::Int5 | Layout::Int4))
+            .ok_or_else(|| what("no block layout".into()))?;
+        let shape = |v: Option<&Value>, k: usize| -> Result<JoinedShape> {
+            let v = v.ok_or_else(|| what(format!("block {k}: a matrix's shape is missing")))?;
+            let n = |f: &str| v.get(f).and_then(Value::as_u64).ok_or_else(|| what(format!("block {k}: no {f}")));
+            let t = v.get("tiers").and_then(Value::as_u64s).filter(|t| t.len() == 3).ok_or_else(|| what(format!("block {k}: no tiers")))?;
+            Ok(JoinedShape {
+                tag: n("tag")? as u32,
+                tiers: [t[0] as u32, t[1] as u32, t[2] as u32],
+                experts: n("experts")? as usize,
+                rows: n("rows")? as usize,
+                cols: n("cols")? as usize,
+            })
+        };
+        let mut blocks = std::collections::BTreeMap::new();
+        for r in m.get("blocks").and_then(Value::as_array).ok_or_else(|| what("no blocks".into()))? {
+            let k = r.get("moe").and_then(Value::as_u64).ok_or_else(|| what("a block with no number".into()))? as usize;
+            let file = r.get("file").and_then(Value::as_str).filter(|f| !f.is_empty() && !f.contains('/') && *f != "..");
+            let file = file.ok_or_else(|| what(format!("block {k}: no file")))?.to_string();
+            let rows_down = r.get("down_rows").and_then(Value::as_bool).unwrap_or(false);
+            blocks.insert(k, (file, shape(r.get("up"), k)?, shape(r.get("down"), k)?, rows_down));
+        }
+        Ok(Some(SavedExperts { dir: dir.to_path_buf(), layout, blocks }))
+    }
+
+    /// The block of experts `moe` (its number among the model's blocks of experts) as `block_packs` makes it, read from its file; None where it is not saved.
+    pub fn read(&self, moe: usize) -> Result<Option<(Joined, DownHost)>> {
+        let Some((file, up, down, rows_down)) = self.blocks.get(&moe) else { return Ok(None) };
+        let path = self.dir.join(file);
+        let f = glyd_gpu::safetensors::File::open(&path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        let read = |n: &str| -> Result<Vec<u8>> {
+            let t = f.get(n).ok_or_else(|| Error(format!("{}: no {n}", path.display())))?;
+            f.read(t).map_err(|e| Error(format!("{}: {n}: {e}", path.display())))
+        };
+        let ju = Joined { tag: up.tag, tiers: up.tiers, experts: up.experts, rows: up.rows, cols: up.cols, data: read("up.data")?, scales: read("up.scales")? };
+        let (data, scales) = (read("down.data")?, read("down.scales")?);
+        let jd = if *rows_down {
+            DownHost::Rows(RowsJoined { tag: down.tag, experts: down.experts, rows: down.rows, cols: down.cols, data, scales })
+        } else {
+            DownHost::Block(Joined { tag: down.tag, tiers: down.tiers, experts: down.experts, rows: down.rows, cols: down.cols, data, scales })
+        };
+        // (each matrix's bytes as its layout makes them for its shape: a file cut short or of another shape is refused, never read as experts)
+        for (what, s, d, sc) in [("first", up, &ju.data, &ju.scales), ("second", down, jd.bytes()[0], jd.bytes()[1])] {
+            if *rows_down && what == "second" {
+                if d.is_empty() || d.len() % s.experts.max(1) != 0 || sc.len() % s.experts.max(1) != 0 {
+                    return err(format!("{}: the second matrices are {} and {} bytes for {} experts", path.display(), d.len(), sc.len(), s.experts));
+                }
+                continue;
+            }
+            let (db, sb) = crate::moe::expert_strides(s.tag, s.rows, s.cols)?;
+            if d.len() as u64 != db * s.experts as u64 || sc.len() as u64 != sb * s.experts as u64 {
+                return err(format!("{}: the {what} matrices are {} and {} bytes, where {} experts of {} x {} take {} and {}", path.display(), d.len(), sc.len(), s.experts, s.rows, s.cols, db * s.experts as u64, sb * s.experts as u64));
+            }
+        }
+        Ok(Some((ju, jd)))
+    }
+
+    /// The blocks of experts it holds.
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+}
+
+/// The routed experts of the release in `release` (its config.json `m`, parsed once) packed at the block level `level` as `held` packs them (`block_packs`:
+/// each expert's packs joined, a relu squared expert's second matrices in the row layout) and saved into `out`, a file a block of experts, its glyd.json
+/// last (`SavedExperts`); `said` is told each block saved and the bytes written so far. The model's draft head's experts are not saved (the one-GPU route
+/// loads none). What `store::save_experts` makes once into the cache.
+pub fn save_experts(release: &std::path::Path, m: &crate::runtime::config::ModelConfig, level: Layout, out: &std::path::Path, source: (&str, Option<&str>), said: &dyn Fn(usize, usize, u64)) -> Result<u64> {
+    if !matches!(level, Layout::Int6 | Layout::Int5 | Layout::Int4) {
+        return err(format!("the experts are saved at kestrel, linnet or wren: {} is asked", level.name()));
+    }
+    let (kinds, _) = crate::runtime::describe::describe_dir_of(release, m)?;
+    let ck = Checkpoint::open(release).map_err(|e| Error(format!("{}: {e}", release.display())))?;
+    if crate::weights::v7_manifest(release)?.is_some() {
+        return err(format!("{}: a glyd-v7 directory, whose experts are packed already", release.display()));
+    }
+    let nl = m.layers().unwrap_or(0);
+    let all: Vec<_> = of_ffn_layers(&kinds, (0, nl)).collect();
+    std::fs::create_dir_all(out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
+    let mut recs = Vec::new();
+    let mut bytes = 0u64;
+    for (i, (ix, moe, roles)) in all.iter().enumerate() {
+        let (ju, jd) = level_packs(moe, roles, &ck, level, &PLAIN)?;
+        let file = format!("experts-{:04}.safetensors", ix.moe);
+        let [dd, ds] = jd.bytes();
+        let tensors: Vec<(&str, &str, Vec<u64>, &[u8])> = vec![
+            ("up.data", "U8", vec![ju.data.len() as u64], &ju.data[..]),
+            ("up.scales", "U8", vec![ju.scales.len() as u64], &ju.scales[..]),
+            ("down.data", "U8", vec![dd.len() as u64], dd),
+            ("down.scales", "U8", vec![ds.len() as u64], ds),
+        ];
+        crate::pack::write_safetensors(&out.join(&file), &[("format", "glyd-experts".to_string())], &tensors)?;
+        bytes += (ju.data.len() + ju.scales.len() + dd.len() + ds.len()) as u64;
+        let shape = |s: JoinedShape| {
+            Value::Object(vec![
+                ("tag".into(), Value::from(s.tag as u64)),
+                ("tiers".into(), Value::Array(s.tiers.iter().map(|&t| Value::from(t as u64)).collect())),
+                ("experts".into(), Value::from(s.experts as u64)),
+                ("rows".into(), Value::from(s.rows as u64)),
+                ("cols".into(), Value::from(s.cols as u64)),
+            ])
+        };
+        let up = JoinedShape { tag: ju.tag, tiers: ju.tiers, experts: ju.experts, rows: ju.rows, cols: ju.cols };
+        let (down, rows) = match &jd {
+            DownHost::Block(j) => (JoinedShape { tag: j.tag, tiers: j.tiers, experts: j.experts, rows: j.rows, cols: j.cols }, false),
+            DownHost::Rows(j) => (JoinedShape { tag: j.tag, tiers: [0; 3], experts: j.experts, rows: j.rows, cols: j.cols }, true),
+        };
+        recs.push(Value::Object(vec![
+            ("moe".into(), Value::from(ix.moe as u64)),
+            ("layer".into(), Value::from(ix.layer as u64)),
+            ("file".into(), Value::from(file.as_str())),
+            ("up".into(), shape(up)),
+            ("down".into(), shape(down)),
+            ("down_rows".into(), Value::Bool(rows)),
+        ]));
+        said(i + 1, all.len(), bytes);
+    }
+    let manifest = Value::Object(vec![
+        ("format".into(), Value::from(EXPERTS_FORMAT)),
+        ("level".into(), Value::from(crate::levels::name_of(level))),
+        ("layout".into(), Value::from(level.name())),
+        (
+            "source".into(),
+            Value::Object(vec![("repo".into(), Value::from(source.0)), ("revision".into(), source.1.map_or(Value::Null, Value::from))]),
+        ),
+        ("blocks".into(), Value::Array(recs)),
+    ]);
+    std::fs::write(out.join("glyd.json"), glyd_gpu::json::to_compact(&manifest)).map_err(|e| Error(format!("{}: {e}", out.display())))?;
+    Ok(bytes)
+}
+
+/// A block of experts' two matrices at the block level `level` as `held` packs them from the release (`block_packs`), the experts every token takes after
+/// the routed ones (`kinds::Moe::sink`) among them.
+fn level_packs(m: &kinds::Moe, roles: &[(String, Source)], ck: &Checkpoint, level: Layout, st: &Stored) -> Result<(Joined, DownHost)> {
+    let find = |r: &str| roles.iter().find(|(n, _)| n == r).map(|(_, s)| s);
+    let up_role = if m.expert.gated { "experts_gate_up" } else { "experts_up" };
+    let (mut up, mut down) = (Stacked::stored(find(up_role), m.experts, up_role, st)?, Stacked::stored(find("experts_down"), m.experts, "experts_down", st)?);
+    if m.sink > 0 {
+        up = up.then(Stacked::stored(find("sink_gate_up"), m.sink, "sink_gate_up", st)?, m.sink, m.experts)?;
+        down = down.then(Stacked::stored(find("sink_down"), m.sink, "sink_down", st)?, m.sink, m.experts)?;
+    }
+    block_packs(&up, &down, ck, None, m.experts + m.sink, level, m)
 }
 
 /// The experts and the shared expert held in the library's FP8 format as released (src/f8.rs: E4M3 bytes bit for bit, their 128 x 128 block scales), where the
@@ -1265,7 +1453,15 @@ pub fn held(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Chec
         Some((u, d)) => l.with_shared8(u, d),
         None => Ok(l),
     };
-    let blocks = || block_packs(&up, &down, ck, v7, e, level, m);
+    // (the experts at this block level saved once from the release, where the stage has them (`SavedExperts`): read in place of packing them again)
+    let saved = at.and_then(|(ix, h)| h.saved.map(|s| (ix, s)));
+    if let Some((_, s)) = saved.filter(|(_, s)| s.layout != level) {
+        return err(format!("{}: experts saved at {}, where the stage asks for {}", s.dir.display(), s.layout.name(), level.name()));
+    }
+    let blocks = || match saved {
+        Some((ix, s)) => s.read(ix.moe)?.ok_or_else(|| Error(format!("{}: no experts saved of block {}", s.dir.display(), ix.moe))),
+        None => block_packs(&up, &down, ck, v7, e, level, m),
+    };
     // (a stage that holds its experts its own way has its layers across the thread's group of GPUs, where it is one's)
     let across = at.and_then(|_| super::tp::slicer());
     if let Some((ix, h)) = at {
@@ -2423,6 +2619,52 @@ pub(crate) fn latent_block(
 mod tests {
     use crate::moe::{Act, Scoring};
     use crate::runtime::kinds::{self, Mlp, Moe, Router, RouterScore};
+
+    /// A block level's routed experts saved once from the release (`save_experts`, Qwen4's block levels) read back (`SavedExperts::read`) as `held` packs
+    /// them from the release (`level_packs`, `block_packs`): every block of Qwen4's small model (its n-gram embedding shifting its blocks) byte for byte, at
+    /// kestrel, linnet and wren, the bytes said the files'. A file cut short is refused, never read as experts; a directory with no glyd.json of this format
+    /// holds none; penguin is not saved.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn saved_experts_read_back_as_the_release_packs_them() {
+        use super::{level_packs, of_ffn_layers, save_experts, SavedExperts, PLAIN};
+        use crate::weights::Layout;
+        let dir = std::env::temp_dir().join(format!("glyd-saved-experts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        crate::logits::qwen4_random(&src).unwrap();
+        let m = crate::runtime::config::ModelConfig::load(&src).unwrap();
+        let (kinds, _) = crate::runtime::describe::describe_dir_of(&src, &m).unwrap();
+        let ck = glyd_gpu::safetensors::Checkpoint::open(&src).unwrap();
+        let blocks: Vec<_> = of_ffn_layers(&kinds, (0, m.layers().unwrap())).collect();
+        assert!(blocks.len() > 1 && blocks.iter().any(|(ix, _, _)| ix.moe != ix.layer || ix.layer > 0));
+        for level in [Layout::Int6, Layout::Int5, Layout::Int4] {
+            let out = dir.join(level.name());
+            let bytes = save_experts(&src, &m, level, &out, ("tiny", None), &|_, _, _| {}).unwrap();
+            let saved = SavedExperts::open(&out).unwrap().unwrap();
+            assert_eq!((saved.layout, saved.len()), (level, blocks.len()));
+            let mut sum = 0u64;
+            for (ix, moe, roles) in &blocks {
+                let (ju, jd) = level_packs(moe, roles, &ck, level, &PLAIN).unwrap();
+                let (su, sd) = saved.read(ix.moe).unwrap().unwrap();
+                assert_eq!((su.tag, su.tiers, su.experts, su.rows, su.cols), (ju.tag, ju.tiers, ju.experts, ju.rows, ju.cols), "{level:?} block {}", ix.moe);
+                assert!(su.data == ju.data && su.scales == ju.scales && sd.bytes() == jd.bytes(), "{level:?} block {}", ix.moe);
+                sum += (su.data.len() + su.scales.len() + sd.bytes()[0].len() + sd.bytes()[1].len()) as u64;
+            }
+            assert_eq!(sum, bytes);
+            assert!(saved.read(blocks.len() + 7).unwrap().is_none());
+        }
+        // (a file cut short: refused)
+        let out = dir.join(Layout::Int6.name());
+        let f = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "safetensors")).unwrap();
+        let len = std::fs::metadata(&f).unwrap().len();
+        std::fs::OpenOptions::new().write(true).open(&f).unwrap().set_len(len - 64).unwrap();
+        let saved = SavedExperts::open(&out).unwrap().unwrap();
+        assert!(blocks.iter().any(|(ix, _, _)| saved.read(ix.moe).is_err()), "a file cut short is refused");
+        assert!(SavedExperts::open(&src).unwrap().is_none(), "the release holds none");
+        assert!(save_experts(&src, &m, Layout::Tiered, &dir.join("mma"), ("tiny", None), &|_, _, _| {}).is_err(), "penguin is not saved");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn qwen() -> Moe {
         let mlp = Mlp { act: kinds::Act::Silu, gated: true, bias: false, clamp: None, scales: None, norm: None, out_scale: false, conv: None };

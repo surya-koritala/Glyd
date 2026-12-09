@@ -118,6 +118,7 @@ fn load_experts(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, kinds: &Descri
         codebooks: None,
         codes: None,
         stored: None,
+        saved: None,
     };
     let hidden = kinds.desc.hidden;
     let experts = |ck: &Checkpoint, level: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {

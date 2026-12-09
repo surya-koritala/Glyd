@@ -78,6 +78,7 @@ pub fn load_cached_of(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, cach
         codebooks: Some(&codebooks),
         codes: None,
         stored: None,
+        saved: None,
     };
     let hidden = kinds.desc.hidden;
     let experts = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
