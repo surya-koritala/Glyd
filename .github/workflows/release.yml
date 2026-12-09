@@ -274,9 +274,17 @@ jobs:
         with:
           toolchain: stable
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         with:
           python-version: "3.12"
+      # (setup-python's macOS builds install only under /Users/runner, which the owner's Mac has not: there, Homebrew's Python in a virtual environment of the job's own)
+      - name: Python (the owner's Mac)
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: |
+          py=$(command -v python3.12 || command -v python3)
+          "$py" -m venv "$RUNNER_TEMP/py"
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/py/bin/python" -V
       - name: The rehearsal's version (in this run only)
         if: needs.plan.outputs.publish != 'true'
         run: cargo xtask bump-version "$VERSION" && cargo xtask bump-version --check "v$VERSION"
