@@ -521,7 +521,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # (as many tests at once as the runner's memory holds, pc-job's `threads`: several of the suite's tests each hold a gibibyte and a half (every family's
       # small model, every recorded release planned), and past the runner's memory the kernel ends the job, which reads "The runner has received a shutdown
-      # signal". 6 on the PC's runners (12 GiB and 8 cores each; 4 when they had 9 GiB), 8 on an AWS machine (16 GiB), 4 on GitHub's (4 cores).)
+      # signal". 6 on the PC's runners (12 GiB and 8 cores each; 4 when they had 9 GiB), 8 on an AWS machine (16 GiB), 4 on GitHub's (4 cores). Where the
+      # longest tests set the time, more at once does not shorten it: tests-a's 201 s at 4 and at 6.)
       - name: The engine's tests, part a (the development build)
         if: matrix.part == 'tests-a'
         timeout-minutes: 30
@@ -553,8 +554,9 @@ jobs:
         if: matrix.part == 'tests-b'
         run: cargo test --profile ci -p glyd --test cli_engine_program
       # (the glyd the release ships, the engine linked into it: help, the manual page, the refusals of flags and the names, as the program says them. The file needs `--features engine`,
-      # which no other job builds, so it is a second build of glyd-engine: about a minute on a PC runner. In tests-b, which ends first at 6 tests at once: on the PC's runners (the
-      # push of #909, 2026-12-09, 4 at once) tests-a ran 201 s of tests, tests-b 115 s, `ignored` 159 s and this step 64 s, each after the same 2 minutes of build)
+      # which no other job builds, so it is a second build of glyd-engine: about a minute on a PC runner. In tests-b, whose tests take the least: on the PC's runners (the first run
+      # of #910, 2026-12-09, 6 at once, the four builds and Checks side by side) tests-a ran 201 s of tests, tests-b 136 s and this step 57 s, `ignored` 165 s, each after 1.4 to
+      # 2.5 minutes of build; the three jobs took 5.0, 6.4 and 5.5 minutes and `CI result` passed at 6.7)
       - name: The glyd with the engine linked in (its help, manual page, flag refusals and names)
         if: matrix.part == 'tests-b'
         run: cargo test --profile ci -p glyd --features engine --test cli_linked_engine
