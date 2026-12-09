@@ -1,0 +1,13 @@
+start k2: ready=1 after 42.665406379 s
+14375 MiB
+Mem:              60          58           0          24          27           2
+reply in 2.676265612 s: "content":"Paris"
+The ladder, from kestrel at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 32768 tokens, with
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+There is no pre-packed download of Qwen4-35B-A3B at the kestrel level.
+Qwen4-35B-A3B at the kestrel level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.
+Qwen4-35B-A3B: about 9.0 GiB on the GPU at the kestrel level (about 6.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+Plan: kestrel level, 32768 tokens of context for each of 4 users: 9.0 GiB of weights on the GPU, 3.9 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free; experts: 70 places a layer of 256 on the GPU, 24.4 GiB in the computer's memory (2.2 GiB more there for the server's own), 0.0 GiB on the disk.
+Ready in 41s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 8.5 GiB of weights loaded (the plan counted 9.0 GiB), 32768 tokens of context.
+25G	home/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i6
+item2 done 14:49:42

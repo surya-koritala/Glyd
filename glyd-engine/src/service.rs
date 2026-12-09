@@ -680,7 +680,7 @@ const MAX_WATCHERS: usize = 32;
 const WATCH_BEAT: Duration = Duration::from_secs(15);
 
 /// The service's status events (`GET /v1/glyd/events`): each change of a model's state (`loading`, `ready`, `load_failed`, `unloaded`, `evicted`) and of
-/// the store (`pulling`, `pulled`, `pull_failed`, `deleted`, and `created` for a variant), each a JSON object sent to every watcher as it happens.
+/// the store (`pulling`, `pulled`, `pull_failed`, `pull_cancelled`, `deleted`, and `created` for a variant), each a JSON object sent to every watcher as it happens.
 #[derive(Default)]
 pub struct Events {
     watchers: Mutex<Vec<std::sync::mpsc::Sender<String>>>,
@@ -1516,10 +1516,13 @@ impl Fit {
 }
 
 /// `glyd fit MODEL` on this computer (`plan::planned`, the plan `glyd run` loads): the level chosen, or the refusal `run` would give. The pull of the model
-/// is not refused for it.
+/// is not refused for it. The look at the GPUs it takes holds a context on each, let go after it: the service runs nothing on a GPU itself, and a model
+/// it unloads gives all of the GPU's memory back (it kept 186 MiB of an L4's after the first pull).
 pub fn fit_here(model: &str) -> Fit {
     let a = Args::from(["fit".to_string(), model.to_string()]);
-    match crate::plan::planned(&a) {
+    let planned = crate::plan::planned(&a);
+    crate::dev::Dev::release_looks();
+    match planned {
         Ok(p) => match (&p.refusal, &p.plan.chosen) {
             (None, Some(c)) => Fit {
                 fits: Some(true),
@@ -1646,6 +1649,20 @@ pub fn hub_model(name: &str, manifest: &Manifest) -> Result<(String, Option<Stri
         }
     }
     Ok((repo, level))
+}
+
+/// Whether the client on `s` has closed the connection: a look at what it sent past its request, which finds its end where it left and nothing yet where it
+/// waits (a request that came after the pull's, on the same connection, is not read: the service closes each connection after its answer).
+fn client_left(s: &TcpStream) -> bool {
+    if s.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let left = match s.peek(&mut [0u8; 1]) {
+        Ok(n) => n == 0,
+        Err(e) => !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted),
+    };
+    let _ = s.set_nonblocking(false);
+    left
 }
 
 /// A line of a pull's progress, as Ollama's clients read one: a status, and for a file its digest, its size and the bytes of it that are here.
@@ -1924,7 +1941,8 @@ impl Server {
     /// `POST /api/pull` and `/v1/glyd/pull` (`{"model": NAME, "stream": true}`): the model fetched from the Hub into the store, its size and the disk's room said
     /// before a byte of it is fetched, then each file's progress as Ollama's clients read it (`digest`, `total`, `completed`), as JSON lines ending in
     /// `{"status": "success"}` or `{"error": ...}` (one object where `stream` is false). A file that is here already is not fetched again, and one that a pull
-    /// that was cut off left in part goes on from where it stopped. The events say it too (`pulling`, `pulled`, `pull_failed`).
+    /// that was cut off left in part goes on from where it stopped. A client that leaves stops the pull, as Ollama's does (an `ollama pull` stopped with Ctrl-C):
+    /// what it fetched stays for the next. The events say it too (`pulling`, `pulled`, `pull_failed`, `pull_cancelled`).
     fn pull(&self, s: &mut TcpStream, req: &Request, ollama: bool) {
         let fail = |s: &mut TcpStream, code: u16, why: &str| if ollama { ollama_error(s, code, why) } else { error(s, code, why) };
         let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
@@ -1945,17 +1963,26 @@ impl Server {
         let mut alive = !stream
             || s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
                 .is_ok();
-        // (a client that left does not stop the pull: what it fetched is kept, and the next pull finds it)
+        // (a client that left stops the pull, as Ollama's does: seen as each line of progress is said, by the write where the pull streams and by the
+        // connection's end where it does not; what it fetched is kept, and the next pull goes on from it)
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(!alive));
         let mut say = |s: &mut TcpStream, line: serde_json::Value| {
             if stream && alive {
                 alive = s.write_all(format!("{line}\n").as_bytes()).and_then(|_| s.flush()).is_ok();
+            }
+            if !alive || client_left(s) {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         };
         if let Some(f) = &fit {
             say(s, f.line());
         }
-        let result = self.fetch(&name, &repo, level.as_deref(), &mut |line| say(s, line));
+        let result = self.fetch(&name, &repo, level.as_deref(), &stop, &mut |line| say(s, line));
         self.unclaim(&claimed);
+        if result.is_err() && stop.load(std::sync::atomic::Ordering::SeqCst) {
+            self.pool.events.emit("pull_cancelled", &name, &repo, serde_json::json!({}));
+            return;
+        }
         match result {
             Ok(fetched) => {
                 self.pool.events.emit("pulled", &name, &fetched, serde_json::json!({}));
@@ -1978,9 +2005,17 @@ impl Server {
 
     /// A pull's work: `repo` at `level` planned (`pull_plan`), its size and the disk's room said and checked, then each file fetched with its progress said; the repo
     /// fetched. Err: (status, why).
-    fn fetch(&self, name: &str, repo: &str, level: Option<&str>, say: &mut dyn FnMut(serde_json::Value)) -> Result<String, (u16, String)> {
+    fn fetch(
+        &self,
+        name: &str,
+        repo: &str,
+        level: Option<&str>,
+        stop: &Arc<std::sync::atomic::AtomicBool>,
+        say: &mut dyn FnMut(serde_json::Value),
+    ) -> Result<String, (u16, String)> {
         say(progress_line("pulling manifest", None));
         let (hub, remote, wanted, packed) = pull_plan(&*self.admin.store.hub, repo, level)?;
+        let hub = hub.stop_on(stop.clone());
         let total: u64 = wanted.iter().map(|e| e.size).sum();
         let missing = hub.missing(&remote, &wanted);
         let free = crate::hub::disk_free(&store::existing_ancestor(hub.cache()));
@@ -4578,6 +4613,92 @@ pub(crate) mod tests {
         let auth = control_auth(SECRET, addr2.port(), "POST", "/api/pull", pull, now_secs());
         let (c, b) = http(addr2, "POST", "/api/pull", &[("X-Glyd-Auth", &auth)], pull);
         assert!(c == 403 && b.contains("--allow-pull") && b.contains("allow_pull = true"), "{b}");
+        sv.pool.shutdown();
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// #563: a pull whose client leaves (an `ollama pull` stopped with Ctrl-C) stops, as Ollama's does, whether it streams or not: the events say
+    /// `pull_cancelled`, the Hub is asked for nothing more, the model may be pulled again at once, and that pull goes on from what the first one fetched.
+    #[test]
+    fn a_pull_whose_client_leaves_stops_and_the_next_goes_on_from_there() {
+        let tiny = r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 128, "intermediate_size": 128, "num_hidden_layers": 1,
+"num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64, "vocab_size": 128, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "max_position_embeddings": 4096,
+"tie_word_embeddings": true, "hidden_act": "silu"}"#;
+        // (bf16 weights of 1,000 parameters, fetched in 16 ranges of 128 bytes on two connections, each range 150 ms late)
+        let weights: Vec<u8> = (0..2000u32).map(|i| (i * 11 % 251) as u8).collect();
+        let files = vec![("config.json".to_string(), tiny.as_bytes().to_vec()), ("model.safetensors".to_string(), weights.clone())];
+        let (mock, hub, cache) = crate::hub::tests::mock_with(files);
+        let _ = std::fs::remove_dir_all(&cache);
+        let (endpoint, at) = (hub.endpoint().to_string(), cache.clone());
+        let store = Store {
+            cache: cache.clone(),
+            packed: cache.with_extension("packed"),
+            hub: Box::new(move || Ok(crate::hub::Hub::new(&endpoint, None, at.clone(), 128, 2))),
+            fit: Box::new(made_up_fit),
+        };
+        let f = Fakes::new();
+        let scan_at = cache.clone();
+        let (addr, _stop, sv) = serve(
+            "127.0.0.1:0",
+            pool(&f, None, 2),
+            Manifest::load(),
+            Box::new(move || models::scan(&scan_at, &Manifest::load())),
+            None,
+            SECRET.to_string(),
+            true,
+            Models::default(),
+            Admin { store, allow_pull: true, remote: false, unsigned_local: true },
+        )
+        .unwrap();
+        let events = watch_events(addr);
+        assert_eq!(events.recv_timeout(Duration::from_secs(10)).unwrap()["event"], "status");
+        let ranges =
+            || mock.log.lock().unwrap().iter().filter(|(p, r, _)| p == "/store/model.safetensors" && r.as_deref().is_some_and(|r| r != "bytes=0-0")).count();
+        let open = |body: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let req = format!("POST /api/pull HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            s.write_all(req.as_bytes()).unwrap();
+            s
+        };
+        *mock.slow.lock().unwrap() = 150;
+        // a streamed pull, left once the weights' first bytes are in
+        let s = open(r#"{"model":"org/model"}"#);
+        for l in std::io::BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok) {
+            let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_default();
+            if v["status"] == "pulling model.safetensors" && v["completed"].as_u64().is_some_and(|n| n > 0) {
+                break;
+            }
+        }
+        drop(s);
+        let seen = events_until(&events, "pull_cancelled");
+        assert!(!seen.iter().any(|(e, _)| e == "pulled" || e == "pull_failed"), "{seen:?}");
+        let asked = ranges();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(asked < 16 && ranges() == asked, "{asked} of 16 ranges, then {}: the pull went on", ranges());
+        let blobs = cache.join("models--org--model").join("blobs");
+        let part = std::fs::read_dir(&blobs).unwrap().flatten().find(|e| e.path().to_string_lossy().ends_with(".ranges")).unwrap().path();
+        let kept = std::fs::metadata(&part).unwrap().len() as usize / 4;
+        assert!((1..16).contains(&kept), "{kept} ranges kept");
+        // pulled again at once (not refused as running): it asks for the ranges that are not kept, and the model is whole
+        *mock.slow.lock().unwrap() = 0;
+        mock.log.lock().unwrap().clear();
+        let (c, b) = http(addr, "POST", "/api/pull", &[], r#"{"model":"org/model","stream":false}"#);
+        assert_eq!((c, b.as_str(), ranges()), (200, "{\"status\":\"success\"}", 16 - kept));
+        let snap = cache.join("models--org--model").join("snapshots").join("c".repeat(40));
+        assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), weights);
+        let _ = events_until(&events, "pulled");
+        // a pull that does not stream, whose client leaves while it waits for the one answer, stops too
+        assert_eq!(http(addr, "DELETE", "/api/delete", &[], r#"{"model":"org/model"}"#).0, 200);
+        *mock.slow.lock().unwrap() = 150;
+        mock.log.lock().unwrap().clear();
+        let s = open(r#"{"model":"org/model","stream":false}"#);
+        std::thread::sleep(Duration::from_millis(600));
+        drop(s);
+        let seen = events_until(&events, "pull_cancelled");
+        assert!(!seen.iter().any(|(e, _)| e == "pulled"), "{seen:?}");
+        let asked = ranges();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(asked < 16 && ranges() == asked, "{asked} of 16 ranges, then {}", ranges());
         sv.pool.shutdown();
         let _ = std::fs::remove_dir_all(&cache);
     }

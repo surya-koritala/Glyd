@@ -509,6 +509,9 @@ pub struct Shape {
     /// The parameters of its tables read by rows besides the embedding (an n-gram block's: Qwen3.8-Flash-Next's n-gram tables, DeepSeek-V4.1's Engram ones,
     /// `tables::ngram_names`), counted in `dense`: a token reads a few rows of each, so they are not among the parameters a token reads (`active`).
     pub tables: f64,
+    /// Those tables' bytes as the checkpoint stores them (`with_tables`): a plan's weights hold them as stored at every level, so the bits a weight `fit`
+    /// says of a level leave them out (`bits_a_weight`). Not part of the derived form (`Debug`).
+    pub tables_bytes: f64,
     /// The layers whose experts are their own where the others of the `moe_layers` read theirs (banks several layers read, `kinds::Moe::experts_from`:
     /// Intern-S2-Mobius's): `routed` is theirs, once, and a token reads `topk` of a bank's in each of the `moe_layers` (`routed_active`). 0: every layer of
     /// experts holds its own.
@@ -914,8 +917,17 @@ impl Shape {
     pub fn with_tables(mut self, t: &crate::sizes::Table, names: &[String]) -> Shape {
         let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
         let rows: Vec<crate::sizes::Row> = t.rows.iter().filter(|r| names.contains(crate::formats::stands_for(&r.name).as_ref())).cloned().collect();
+        self.tables_bytes = rows.iter().map(|r| r.bytes as f64).sum();
         let p = crate::sizes::Table { rows }.params_by_part(self.layers, self.release_bits.max(1.0), self.expert_bits_released().max(1.0));
         self.tables = p.values().sum();
+        self
+    }
+
+    /// The same model with a hummingbird directory's routed experts counted (src/hb_pack.rs: in files of their own, which no table of its tensors lists, so
+    /// `with_table` counts none): each layer's experts' two matrices from its record, the first `2 inter` rows where gated (gate and up) else `inter`, the
+    /// second `inter`, each its record's width.
+    pub fn with_hb_experts(mut self, hb: &crate::hb_pack::HbDir) -> Shape {
+        self.routed += hb.layers.iter().map(|r| (r.bits.len() * (if r.gated { 3 } else { 2 }) * r.inter * r.width) as f64).sum::<f64>();
         self
     }
 
@@ -2942,6 +2954,20 @@ pub fn ladder(
     none(refusal, None)
 }
 
+/// The bits a weight of a plan, as `fit` says them of its level: its weights' bytes over the model's parameters, the n-gram tables read by rows on the
+/// host left out of both where the plan holds them there (`Spread::tables`: Qwen4's n-gram table, Hunyuan's n-gram memory, held as the checkpoint stores
+/// them at every level, a token reading a few rows of each). With them in (and a hummingbird directory's experts not counted among its parameters,
+/// `Shape::with_hb_experts`), Qwen4's hummingbird directory was said at 21.7 bits a weight, its experts at 2 and 3 bits.
+fn bits_a_weight(lp: &LoadPlan, sh: &Shape) -> f64 {
+    let held = lp.spread.as_ref().map_or(0.0, |s| s.tables as f64);
+    let (bytes, params) = if held > 0.0 && sh.tables > 0.0 {
+        ((lp.weights as f64 - sh.tables_bytes.min(held)).max(0.0), sh.params() - sh.tables)
+    } else {
+        (lp.weights as f64, sh.params())
+    };
+    bytes * 8.0 / params.max(1.0)
+}
+
 /// An option of the ladder from the plan `run` loads at that level.
 fn candidate_of(lp: LoadPlan, sh: &Shape, m: &Machine, main: usize, positions: f64) -> Candidate {
     let tok_s = speed_at(sh, m, main, &lp, positions);
@@ -2972,7 +2998,7 @@ fn candidate_of(lp: LoadPlan, sh: &Shape, m: &Machine, main: usize, positions: f
     let d = &m.devices[main];
     let c = Candidate {
         level: lp.level,
-        bits: lp.weights as f64 * 8.0 / sh.params().max(1.0),
+        bits: bits_a_weight(&lp, sh),
         weights: lp.weights,
         placement: Some(placement),
         context: lp.context,
@@ -3548,8 +3574,16 @@ pub fn shape_of(model: &str, config: &ModelConfig) -> Result<Shape, String> {
             None => sh,
         });
     }
+    // (a hummingbird directory's routed experts are files of their own, which its table does not list: counted from its records)
+    let hb = crate::hb_pack::HbDir::open(std::path::Path::new(levels::split_tag(model).0)).ok().flatten();
     Ok(match crate::sizes::Table::find(model) {
-        Some(t) => sh.with_table(&t).with_tables(&t, &crate::dynamic::tables::ngram_names(config)),
+        Some(t) => {
+            let sh = sh.with_table(&t).with_tables(&t, &crate::dynamic::tables::ngram_names(config));
+            match &hb {
+                Some(hb) => sh.with_hb_experts(hb),
+                None => sh,
+            }
+        }
         None => match index_total(model) {
             Some(total) => sh.scaled_to(total),
             None => sh,
@@ -11551,6 +11585,13 @@ mod tests {
         let host = j["experts"]["host_bytes"].as_u64().or(j["experts"]["ram_bytes"].as_u64()).unwrap_or(0);
         assert!(host > 8 << 30 && host <= hb.experts_bytes() * 11 / 10, "{host} of {}: {}", hb.experts_bytes(), f.text);
         assert!(j["gpu_total_bytes"].as_u64().unwrap() <= 16 << 30, "{}", f.text);
+        // (its parameters the release's, its experts' counted from the records (files of their own, which its table does not list); the bits a weight of the
+        // plan its experts' 2 and 3 and the rest's lossless, the n-gram table read by rows left out: it said 24.2B parameters and 21.7 bits)
+        let sh = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().shape;
+        let routed = 40.0 * 256.0 * 3.0 * 512.0 * 2048.0;
+        assert!((sh.routed - routed).abs() < 1.0 && sh.params() > 50e9, "{} parameters, {} routed: {}", sh.params(), sh.routed, f.text);
+        let said = f.text.split("Plan: hummingbird (").nth(1).and_then(|t| t.split(" bits)").next()).and_then(|b| b.parse::<f64>().ok());
+        assert!(said.is_some_and(|b| (3.0..7.0).contains(&b)), "{said:?} bits a weight: {}", f.text);
         let r = fit("rtx4080s", Some("kestrel")).map(|f| f.text).unwrap_or_else(|r| r.what);
         assert!(r.contains("is a hummingbird directory"), "{r}");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
@@ -12504,7 +12545,7 @@ mod tests {
         assert_eq!((&sp.cuts[..], &sp.devices[..], sp.host_bytes, sp.across), (&[7, 13, 19, 25, 31, 37][..], &[0, 1, 2, 3, 4, 5, 6][..], 0, false));
         assert!(lp.gpu_total() <= lp.free, "{lp:?}");
         let t = super::text(name, &f.shape, &f.machine, &f.plan);
-        assert!(t.contains("Plan: penguin (15.9 bits) · split over GPUs 0, 1, 2, 3, 4, 5, 6 · 8192 tokens of context"), "{t}");
+        assert!(t.contains("Plan: penguin (15.8 bits) · split over GPUs 0, 1, 2, 3, 4, 5, 6 · 8192 tokens of context"), "{t}");
         assert!(t.contains("286.2 GiB of weights on the GPU") && t.contains("its tables read by rows (118.0 GiB) from the checkpoint's files"), "{t}");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
@@ -14943,7 +14984,7 @@ mod tests {
              of its levels that loads on this machine (penguin: too large). Name a level to hold it: google/gemma-4-12B-it:kestrel"
         );
         assert!(unnamed_words("m", "m", "hummingbird", &[]).unwrap().contains(
-            "which is lossy (its experts at 2-4 bits, not the release's weights bit for bit): the first of its levels that loads on this machine. Name"
+            "which is lossy (its experts at 2-3 bits, not the release's weights bit for bit): the first of its levels that loads on this machine. Name"
         ));
         assert_eq!(unnamed_words("m", "m", "penguin", &[]), None);
         // (a model that loads as asked has nothing to say)

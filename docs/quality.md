@@ -39,7 +39,7 @@ a text or task the candidate lacks is a refusal, not a pass.
 | kestrel (6.5 bits) | 0.02 | 94% | 5 points |
 | linnet (5.5) | 0.05 | 91% | 7.5 points |
 | wren (4.5) | 0.08 | 86% | 10 points |
-| hummingbird (experts at 2-4) | 0.12 | 90% | 10 points |
+| hummingbird (experts at 2-3) | 0.12 | 90% | 10 points |
 
 The bars come from what the levels' layouts measured on released models with `research/lossy-2026/kld_study.py` and the MoE study, against bf16:
 six-bit codes 0.0048 to 0.0147 (the Qwen3.5, 3.6 and 3.8 cards; top-1 96.9% on Qwen3.8-27B), five-bit 0.0139 to 0.0373 (top-1 94.3%), four-bit

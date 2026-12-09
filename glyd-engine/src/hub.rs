@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const RANGE: u64 = 32 << 20;
@@ -88,7 +88,12 @@ pub struct Hub {
     cache: PathBuf,
     range: u64,
     threads: usize,
+    /// Set by whoever asked for the download to have it stop (`stop_on`): the service's pull whose client left (#563).
+    stop: Option<Arc<AtomicBool>>,
 }
+
+/// What a download that was told to stop (`Hub::stop_on`) ends with: the ranges it fetched are kept, and the next download of the file goes on from them.
+pub const STOPPED: &str = "the download was stopped";
 
 /// The cache directory as huggingface_hub names it: $HF_HUB_CACHE, else $HF_HOME/hub, else ~/.cache/huggingface/hub.
 pub fn hub_cache() -> PathBuf {
@@ -268,7 +273,19 @@ impl Hub {
             cache,
             range: range.max(1),
             threads: threads.max(1),
+            stop: None,
         }
+    }
+
+    /// The same Hub, whose downloads stop once `flag` is set: between ranges and within one (a range cut short is fetched again whole next time), with
+    /// `STOPPED`; the ranges done stay in the file's part, which the next download goes on from.
+    pub fn stop_on(mut self, flag: Arc<AtomicBool>) -> Hub {
+        self.stop = Some(flag);
+        self
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
     }
 
     pub fn cache(&self) -> &Path {
@@ -457,6 +474,9 @@ impl Hub {
                 done.fetch_add(e.size, Ordering::Relaxed);
                 continue;
             }
+            if self.stopped() {
+                return Err(other(STOPPED));
+            }
             progress(done.load(Ordering::Relaxed), total);
             let blob = self.fetch_blob(remote, e, &blobs, &done, total, progress)?;
             if let Some(dir) = link.parent() {
@@ -530,6 +550,10 @@ impl Hub {
             let work = || loop {
                 let k = next.fetch_add(1, Ordering::SeqCst);
                 if k >= todo.len() || failed.lock().unwrap().is_some() {
+                    break;
+                }
+                if self.stopped() {
+                    failed.lock().unwrap().get_or_insert(other(STOPPED));
                     break;
                 }
                 let i = todo[k];
@@ -635,6 +659,9 @@ impl Hub {
                 let mut r = resp.body_mut().as_reader();
                 let mut buf = vec![0u8; 1 << 20];
                 while got < len {
+                    if self.stopped() {
+                        return Err(other(STOPPED));
+                    }
                     let want = buf.len().min((len - got) as usize);
                     let n = r.read(&mut buf[..want]).map_err(net)?;
                     if n == 0 {
@@ -1118,6 +1145,8 @@ pub(crate) mod tests {
         pub(crate) log: Log,
         files: Arc<Vec<(String, Vec<u8>)>>,
         corrupt: Arc<Mutex<bool>>,
+        /// Milliseconds the storage waits before it answers for a range: a download slow enough to be stopped in the middle.
+        pub(crate) slow: Arc<Mutex<u64>>,
     }
 
     fn bytes_of(seed: u8, n: usize) -> Vec<u8> {
@@ -1181,6 +1210,10 @@ pub(crate) mod tests {
             if *mock.corrupt.lock().unwrap() && name == "model.safetensors" {
                 b[10] ^= 1;
             }
+            let slow = *mock.slow.lock().unwrap();
+            if slow > 0 && range.as_deref() != Some("bytes=0-0") {
+                std::thread::sleep(Duration::from_millis(slow));
+            }
             match range.as_deref().and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')) {
                 Some((a, e)) => {
                     let (a, e): (usize, usize) = (a.parse().unwrap(), e.parse::<usize>().unwrap().min(b.len() - 1));
@@ -1206,11 +1239,12 @@ pub(crate) mod tests {
     pub(crate) fn mock_with(files: Vec<(String, Vec<u8>)>) -> (Mock, Hub, PathBuf) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let m = Mock { port, log: Arc::new(Mutex::new(Vec::new())), files: Arc::new(files), corrupt: Arc::new(Mutex::new(false)) };
-        let (log, files, corrupt) = (m.log.clone(), m.files.clone(), m.corrupt.clone());
+        let m =
+            Mock { port, log: Arc::new(Mutex::new(Vec::new())), files: Arc::new(files), corrupt: Arc::new(Mutex::new(false)), slow: Arc::new(Mutex::new(0)) };
+        let (log, files, corrupt, slow) = (m.log.clone(), m.files.clone(), m.corrupt.clone(), m.slow.clone());
         std::thread::spawn(move || {
             for s in listener.incoming().flatten() {
-                let mm = Mock { port, log: log.clone(), files: files.clone(), corrupt: corrupt.clone() };
+                let mm = Mock { port, log: log.clone(), files: files.clone(), corrupt: corrupt.clone(), slow: slow.clone() };
                 std::thread::spawn(move || serve(&mm, s));
             }
         });
@@ -1296,6 +1330,49 @@ pub(crate) mod tests {
         let e = hub.fetch(&remote, std::slice::from_ref(big), &|_, _| {}).unwrap_err();
         assert!(e.to_string().contains("checksum"), "{e}");
         assert!(!dir.join("models--org--model").join("blobs").join(&big.blob).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #563: a download told to stop (the service's pull whose client left) ends at once with `STOPPED`, keeps the ranges it fetched in the file's part, and the
+    /// next download asks only for the others.
+    #[test]
+    fn a_download_told_to_stop_ends_and_the_next_goes_on_from_where_it_stopped() {
+        let (m, hub, dir) = mock();
+        let stop = Arc::new(AtomicBool::new(false));
+        let hub = hub.stop_on(stop.clone());
+        let remote = hub.list("org/model", "main").unwrap();
+        let big = remote.files.iter().find(|e| e.path == "model.safetensors").unwrap().clone();
+        *m.slow.lock().unwrap() = 150;
+        let ranges =
+            || m.log.lock().unwrap().iter().filter(|(p, r, _)| p == "/store/model.safetensors" && r.as_deref().is_some_and(|r| r != "bytes=0-0")).count();
+        let e = hub
+            .fetch(&remote, std::slice::from_ref(&big), &|done, _| {
+                if done >= 3 * 1024 {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            })
+            .unwrap_err();
+        assert!(e.to_string() == STOPPED, "{e}");
+        let asked = ranges();
+        assert!(asked < 10, "{asked} of the 10 ranges asked for: the download did not stop");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(ranges(), asked, "nothing is asked for once it stopped");
+        let blobs = dir.join("models--org--model").join("blobs");
+        let kept = std::fs::metadata(blobs.join(format!("{}.ranges", big.blob))).unwrap().len() as usize / 4;
+        assert!(blobs.join(format!("{}.incomplete", big.blob)).exists() && (1..10).contains(&kept), "{kept} ranges kept");
+        // the next download (not told to stop) asks for the ranges that are not kept, and the file is whole
+        *m.slow.lock().unwrap() = 0;
+        stop.store(false, Ordering::SeqCst);
+        m.log.lock().unwrap().clear();
+        let snap = hub.fetch(&remote, std::slice::from_ref(&big), &|_, _| {}).unwrap();
+        assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), m.files[1].1);
+        assert_eq!(ranges(), 10 - kept);
+        // and one told to stop before it begins asks for nothing
+        std::fs::remove_dir_all(&dir).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        m.log.lock().unwrap().clear();
+        assert!(hub.fetch(&remote, std::slice::from_ref(&big), &|_, _| {}).is_err_and(|e| e.to_string() == STOPPED));
+        assert_eq!(ranges(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

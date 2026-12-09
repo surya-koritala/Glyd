@@ -97,6 +97,7 @@ pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::
         codebooks: None,
         codes: None,
         stored: Some(&stored),
+        saved: None,
     };
     let hidden = kinds.desc.hidden;
     let experts = |ck: &glyd_gpu::safetensors::Checkpoint, level: crate::weights::Layout| -> Result<Vec<Box<dyn super::experts::MoeBlock>>> {

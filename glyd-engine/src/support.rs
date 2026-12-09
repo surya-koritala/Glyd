@@ -86,7 +86,9 @@ pub enum Family {
     /// Qwen4 (`qwen4_moe`, its text model `qwen4_moe_text`): the preview's layers and tower under the release's class (`runtime::describe` `qwen4x`),
     /// the same loader (src/dynamic/qwen4x.rs). Penguin on the dynamic route, every expert on the GPUs (one, or its layers cut over several); the lossy
     /// levels on one GPU, from the release, the experts in the computer's memory at the level's block layout and places of them on the GPU where the
-    /// GPU does not hold them (src/dynamic/split.rs `one_gpu`, `dynamic::qwen4x::stage_held`). Hummingbird on the dynamic route from a directory packed
+    /// GPU does not hold them (src/dynamic/split.rs `one_gpu`, `dynamic::qwen4x::stage_held`), the experts packed once into the cache at the first start
+    /// at a level and read from there at every later one (src/store.rs `save_experts`: no save of the whole model is made, its n-gram table being read
+    /// by rows from the release's files). Hummingbird on the dynamic route from a directory packed
     /// ahead (`calibrate-experts`, then `pack --layout hummingbird --usage`: src/hb_pack.rs), its experts on the GPUs or in the expert cache of every
     /// family's hummingbird directory (src/hbg_store.rs, `dynamic::qwen4x::load_stage_hb`); no such directory is published.
     Qwen4,

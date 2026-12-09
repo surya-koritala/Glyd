@@ -1,0 +1,22 @@
+start k1: ready=1 after 91.880622631 s
+14375 MiB
+Mem:              60          40           5          24          40          20
+reply in 1.674198310 s: "content":"Paris"
+The ladder, from kestrel at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 32768 tokens, with
+There is no pre-packed download of Qwen4-35B-A3B at the kestrel level.
+Packing Qwen4-35B-A3B's experts for this GPU (kestrel), once; every later start reads them from there: /w/home/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i6
+Packing Qwen4-35B-A3B's experts: 10% (2.8 GB of 26.3 GB)
+Packing Qwen4-35B-A3B's experts: 20% (5.9 GB of 26.3 GB)
+Packing Qwen4-35B-A3B's experts: 30% (8.2 GB of 26.3 GB)
+Packing Qwen4-35B-A3B's experts: 40% (11.1 GB of 26.3 GB)
+Packing Qwen4-35B-A3B's experts: 50% (13.4 GB of 26.3 GB)
+Packing Qwen4-35B-A3B's experts: 60% (16.4 GB of 26.3 GB)
+Packing Qwen4-35B-A3B's experts: 70% (19.0 GB of 26.3 GB)
+Packing Qwen4-35B-A3B's experts: 80% (21.6 GB of 26.3 GB)
+Packing Qwen4-35B-A3B's experts: 90% (24.1 GB of 26.3 GB)
+Packing Qwen4-35B-A3B's experts: 100% (26.3 GB of 26.3 GB)
+Packed in 51s (26.2 GB).
+Qwen4-35B-A3B at the kestrel level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.
+Qwen4-35B-A3B: about 9.0 GiB on the GPU at the kestrel level (about 6.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+Plan: kestrel level, 32768 tokens of context for each of 4 users: 9.0 GiB of weights on the GPU, 3.9 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free; experts: 70 places a layer of 256 on the GPU, 24.4 GiB in the computer's memory (2.2 GiB more there for the server's own), 0.0 GiB on the disk.
+Ready in 1m30s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 8.5 GiB of weights loaded (the plan counted 9.0 GiB), 32768 tokens of context.

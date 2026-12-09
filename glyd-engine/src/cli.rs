@@ -452,6 +452,15 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
     // read by rows from the release's files): the release's own files, read as stored; nothing is written to the cache)
     let row = crate::support::row(crate::support::family_in(&*model_config(model)?, &name)?);
     if row.saves.is_none() && row.lossy.is_some() && layout != Layout::Hummingbird {
+        // (its routed experts at a block level saved once into the cache, which every later start reads in place of packing them again (`store::save_experts`):
+        // the rest of it packed as it loads, from the release's files)
+        if let (true, Ok(source)) = (saves_experts(&*model_config(model)?, layout), Source::find(model)) {
+            let expect = crate::plan::Shape::from_model(&*model_config(model)?).map_or(0, |s| (s.routed * bits(layout) / 8.0) as u64);
+            if store::save_experts(&source, model, &*model_config(model)?, layout, expect, ui)?.is_some() {
+                ui.borrow_mut().line(&experts_saved_words(&name, layout));
+                return Ok((dir, None, layout));
+            }
+        }
         ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
         return Ok((dir, None, layout));
     }
@@ -1995,6 +2004,21 @@ fn packed_as_it_loads(name: &str, layout: Layout) -> String {
     )
 }
 
+/// Whether a model of a row that saves no level (its config `c`) has its routed experts saved once at `layout` (`store::save_experts`): a block level, and a
+/// model with experts.
+fn saves_experts(c: &ModelConfig, layout: Layout) -> bool {
+    matches!(layout, Layout::Int6 | Layout::Int5 | Layout::Int4)
+        && crate::runtime::describe::describe_config(c).is_ok_and(|d| crate::hb_pack::moe_layers(&d).is_ok_and(|l| !l.is_empty()))
+}
+
+/// What `run` says of a release whose routed experts at a block level are saved in the cache (`store::save_experts`).
+fn experts_saved_words(name: &str, layout: Layout) -> String {
+    format!(
+        "{name} at the {} level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.",
+        level_name(layout)
+    )
+}
+
 /// The status while a level's engine loads NAME: from a glyd-v7 directory (`packed`), else from a release read as stored (`level_dir` gives no other).
 fn loading_status(name: &str, packed: bool) -> String {
     format!("Reading {name}{} and loading it onto the GPU...", if packed { "" } else { " as stored" })
@@ -2492,7 +2516,12 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
             plan.experts.map(|c| Kept::Store(c.slots, &store))
         }
     };
-    let load = OneGpuLoad { o, level: plan.layout, draft: draft.as_ref().map(|(d, k)| (d.as_path(), *k)), experts };
+    // (the routed experts at this level saved once from the release, where its row saves no level of it (Qwen4's: `store::save_experts`))
+    let saved = match a.pos.get(1).and_then(|m| Source::find(levels::split_tag(m).0).ok()).and_then(|s| store::experts_saved(&s, plan.layout)) {
+        Some(d) => crate::dynamic::experts::SavedExperts::open(&d).map_err(cannot)?,
+        None => None,
+    };
+    let load = OneGpuLoad { o, level: plan.layout, draft: draft.as_ref().map(|(d, k)| (d.as_path(), *k)), experts, saved: saved.as_ref() };
     let mut e = (one.load)(dir, m, &load).map_err(|e| if one.need_words { engine_refusal(e, name, plan, gpu) } else { oom(e) })?;
     if draft.is_none() {
         twelve_bit_pages(&mut e, plan, dir, m, name, ui)?;

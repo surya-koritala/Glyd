@@ -170,7 +170,7 @@ flowchart LR
   T["token state"] --> AT["attention (GPU)"] --> RT["router: k of N experts"]
   RT -- "hit (~70-76% on 16 GB)" --> SL["expert slots in VRAM"]
   RT -- miss --> CPU["CPU computes from RAM<br/>AVX2 / AVX-512 / NEON"]
-  RAM[("RAM: every expert, 2-4 bits by use")] --> CPU
+  RAM[("RAM: every expert, 2-3 bits by use")] --> CPU
   RAM -. "promote: used twice in 16 calls" .-> SL
   NVMe[("NVMe pack")] --> RAM
   SL --> SUM["weighted sum → next layer"]
