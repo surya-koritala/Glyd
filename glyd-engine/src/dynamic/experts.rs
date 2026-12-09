@@ -455,7 +455,7 @@ impl SavedExperts {
             DownHost::Block(Joined { tag: down.tag, tiers: down.tiers, experts: down.experts, rows: down.rows, cols: down.cols, data, scales })
         };
         // (each matrix's bytes as its layout makes them for its shape: a file cut short or of another shape is refused, never read as experts)
-        for (what, s, d, sc) in [("first", up, &ju.data, &ju.scales), ("second", down, jd.bytes()[0], jd.bytes()[1])] {
+        for (what, s, d, sc) in [("first", up, &ju.data[..], &ju.scales[..]), ("second", down, jd.bytes()[0], jd.bytes()[1])] {
             if *rows_down && what == "second" {
                 if d.is_empty() || d.len() % s.experts.max(1) != 0 || sc.len() % s.experts.max(1) != 0 {
                     return err(format!("{}: the second matrices are {} and {} bytes for {} experts", path.display(), d.len(), sc.len(), s.experts));
