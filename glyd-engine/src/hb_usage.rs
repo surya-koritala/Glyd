@@ -253,7 +253,7 @@ pub fn run_watched(
             }
             let offload = crate::offload::Offload { mode: crate::offload::Mode::Copy, ..crate::offload::Offload::default() };
             let caching = crate::hbg_store::HbCaching { places, ram: None, offload, dense: 0 };
-            let l = OneGpuLoad { o, level, draft: None, experts: Some(Kept::Cache(caching)) };
+            let l = OneGpuLoad { o, level, draft: None, experts: Some(Kept::Cache(caching)), saved: None };
             crate::dynamic::split::Run::One((one.load)(&dir, &cfg, &l)?)
         }
     };

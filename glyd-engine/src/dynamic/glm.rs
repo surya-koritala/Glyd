@@ -59,6 +59,7 @@ pub fn load_stage_hb(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: S
         codebooks: None,
         codes: None,
         stored: None,
+        saved: None,
     };
     let hidden = kinds.desc.hidden;
     let experts = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
@@ -187,6 +188,7 @@ fn plain(dir: &Path, m: &ModelConfig, o: &Opts, st: Option<Stage>, draft: Option
         codebooks: None,
         codes: None,
         stored: Some(&stored),
+        saved: None,
     };
     let experts = |ck: &Checkpoint, level: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
         super::experts::of_layers(&kinds, st.layers, per)

@@ -126,6 +126,7 @@ pub fn load_stage_hb(
         codebooks: None,
         codes: None,
         stored: None,
+        saved: None,
     };
     let hidden = kinds.desc.hidden;
     let blocks = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
@@ -143,8 +144,15 @@ pub fn load_stage_hb(
 /// the level `o.layout` names, each layer's experts the Moe kind's block of its roles (`experts::block`) at that level, every one on the GPU, or in the
 /// expert cache `caching` gives (src/tiering.rs: its places a layer on the GPU, every expert in the computer's memory at the level's block layout, the
 /// cache's layer a block's number among the model's blocks of experts), as the Qwen3.5 layout's loader holds its experts. A caching that asks for layers'
-/// matrices in the computer's memory is refused in words: the family's stay on the GPU.
-pub fn stage_held(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
+/// matrices in the computer's memory is refused in words: the family's stay on the GPU. `saved`: the experts at the level saved once from the release
+/// (`experts::SavedExperts`, src/store.rs `save_experts`), read in place of packing them from it again.
+pub fn stage_held(
+    dir: &Path,
+    m: &ModelConfig,
+    o: &Opts,
+    caching: Option<&crate::hbg_store::HbCaching>,
+    saved: Option<&super::experts::SavedExperts>,
+) -> Result<Dyn> {
     let c = m.read_with(dir, crate::qwen4x::ConfigQx::of)?;
     if let Some(k) = caching.filter(|k| k.dense > 0) {
         return err(format!(
@@ -166,6 +174,7 @@ pub fn stage_held(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate:
         codebooks: None,
         codes: None,
         stored: None,
+        saved,
     };
     let hidden = kinds.desc.hidden;
     let blocks = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
@@ -246,7 +255,8 @@ pub fn load_stage(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: impl
     // (each layer's experts the Moe kind's block of its roles, every expert on the GPU at the level; the MTP layers' after the model's, each the expert cache's
     // next layer)
     let (kinds, _) = crate::runtime::describe::describe_dir_of(dir, m)?;
-    let held = super::experts::Held { hb: None, cache: None, ordinal: o.device, f8: None, dense: None, codebooks: None, codes: None, stored: None };
+    let held =
+        super::experts::Held { hb: None, cache: None, ordinal: o.device, f8: None, dense: None, codebooks: None, codes: None, stored: None, saved: None };
     let hidden = kinds.desc.hidden;
     let blocks = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
         super::experts::of_ffn_layers(&kinds, st.layers).map(|(ix, m, roles)| super::experts::block(m, roles, hidden, ck, level, (ix, &held))).collect()
@@ -474,7 +484,8 @@ pub fn load_cached_stage(dir: &Path, m: &ModelConfig, o: &Opts, k: &Caching, st:
         };
         // (each layer's experts the Moe kind's block at the codes pack's hummingbird level: its places in the stage's one store)
         let codes = Codes { pack: &pack, places, store: &store, common: &common };
-        let held = super::experts::Held { hb: None, cache: None, ordinal: dev, f8: None, dense: None, codebooks: None, codes: Some(codes), stored: None };
+        let held =
+            super::experts::Held { hb: None, cache: None, ordinal: dev, f8: None, dense: None, codebooks: None, codes: Some(codes), stored: None, saved: None };
         super::experts::of_ffn_layers(&kinds, st.layers)
             .map(|(ix, m, roles)| {
                 crate::status::STATUS.beat();
