@@ -170,6 +170,17 @@ impl Dev {
         Ok(all.into_iter().filter(|g| g.ordinal == d).collect())
     }
 
+    /// The context a look at every GPU (`probe_all`) retained on each let go, once each: for a process that looks at the GPUs and runs nothing on them (the
+    /// service, which plans a pull's model for the pull's first line while each model runs in a process of its own), so that the look leaves none of a GPU's
+    /// memory held (a context on an L4 holds 186 MiB) once nothing else in the process holds the context.
+    pub fn release_looks() {
+        if let Ok(n) = D::count() {
+            for i in 0..n {
+                Dev::release(i);
+            }
+        }
+    }
+
     /// The context `probe` made on GPU `ordinal` let go (the memory it held is the GPU's again).
     pub fn release(ordinal: i32) {
         // (a context `probe` retained, released once)

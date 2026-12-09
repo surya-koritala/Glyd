@@ -1,0 +1,68 @@
+{
+ "turn1": {
+  "reply": "The Birch river at station 42 had the largest flow of 987 cubic metres a second in year 1925.",
+  "usage": {
+   "prompt_tokens": 1410,
+   "completion_tokens": 25,
+   "total_tokens": 1435,
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "ttft_s": 0.32733821868896484
+ },
+ "other": {
+  "reply": "The Moss river is recorded at stations 78, 92, 9, 23, 49, 37, 63, 76, and 51 in the given records.",
+  "usage": {
+   "prompt_tokens": 2782,
+   "completion_tokens": 40,
+   "total_tokens": 2822,
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "ttft_s": 0.46386122703552246
+ },
+ "turn2": {
+  "reply": "The Alder river at station 34 had the smallest flow of 136 cubic metres a second in year 1976.",
+  "usage": {
+   "prompt_tokens": 1463,
+   "completion_tokens": 26,
+   "total_tokens": 1489,
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "ttft_s": 0.06963539123535156
+ },
+ "kv_host_before": {
+  "state": "on",
+  "limit_bytes": 8589934592,
+  "held_bytes": 254288992,
+  "blocks": 194,
+  "stored": 194,
+  "returned": 0,
+  "evicted": 0,
+  "refused": 0,
+  "declined": 0,
+  "owed": 0,
+  "waited": 0,
+  "out_bytes_per_s": 669889409,
+  "back_bytes_per_s": 2111151467
+ },
+ "kv_host_after": {
+  "state": "on",
+  "limit_bytes": 8589934592,
+  "held_bytes": 351285824,
+  "blocks": 268,
+  "stored": 268,
+  "returned": 66,
+  "evicted": 0,
+  "refused": 0,
+  "declined": 0,
+  "owed": 0,
+  "waited": 0,
+  "out_bytes_per_s": 646907090,
+  "back_bytes_per_s": 2221786611
+ }
+}

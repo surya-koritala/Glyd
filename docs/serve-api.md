@@ -103,6 +103,9 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 
 - The host tier's experts and dense layers are pinned by the driver (page-locked) in every mode. What `lock` locks besides is the files mapped for the host's reads:
   the tables read by rows (the embedding's and the n-gram tables of a model that keeps them on the host) and the experts of a layer a codes pack leaves mapped.
+  The pinned weights stay resident under memory pressure in every mode. The system does not count them in `VmLck` (they are the process's shared memory,
+  `RssShmem`), and the lock limit does not bound them. Measured on an L4 with a 30B mixture at kestrel, 22.2 GiB of experts on the host: `ulimit -l` 64 KiB
+  loaded and served as no limit does (benchmarks/gpu/l4-load-modes-nemotron-3.5-lightning-2026-12-09).
 - `lock` reads the system's limit of locked memory first (RLIMIT_MEMLOCK, `ulimit -l`; on macOS also `sysctl vm.user_wire_limit`; on Linux none where the process has
   CAP_IPC_LOCK; on Windows the working set is raised for each lock). A range the limit does not hold, or that the system refuses, stays mapped, and the start says
   so with the limit and what to run to raise it (`ulimit -l unlimited` in the shell that starts glyd; the line `* - memlock unlimited` in /etc/security/limits.conf
@@ -338,7 +341,9 @@ Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`. `glyd s
 (with the account's secret, and a pull where the operator turned pulls on; the pull's first line is what `glyd fit` says of the model on this computer), and
 loads one and follows every change of state over `/v1/glyd/load` and `/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. An
 unmodified Ollama client (`OLLAMA_HOST=127.0.0.1:PORT ollama pull NAME`, `ollama rm NAME`), which cannot sign, pulls and deletes there when the service is started
-with `--allow-unsigned-local`: Ollama's own routes alone, from this computer's own address alone (the service's page, An Ollama client). `HEAD /` answers 200 on
+with `--allow-unsigned-local`: Ollama's own routes alone, from this computer's own address alone (the service's page, An Ollama client). A pull whose client
+leaves (Ctrl-C in `ollama pull`) stops there, as Ollama's does, and the next goes on from what it fetched. `tests/clients/ollama_manage_check.py` runs Ollama's
+Python client through it: a pull left part way, the pull again with a progress bar, a chat, `ollama stop`'s unload, the delete. `HEAD /` answers 200 on
 both servers (Ollama's clients ask it first), and on both a `/api/generate` whose prompt and suffix are empty strings, with `keep_alive` 0 (`ollama stop`,
 `ollama rm`), unloads and runs nothing. A variant (a name over a model with a system prompt, sampling defaults and a
 template: the service's page, Variants) is made with `glyd create` or `glyd cp`, or over HTTP with `POST /api/create` and `POST /api/copy`. Those two

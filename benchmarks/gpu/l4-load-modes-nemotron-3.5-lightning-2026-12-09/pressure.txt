@@ -1,0 +1,46 @@
+== 2026-12-09T15:02:01Z pressure NVIDIA L4, 0 MiB; containers: 
+--- lock, memory pressure in a container of 34 GiB
+locked memory limit (ulimit -l, KiB): unlimited; container memory limit: 36507222016
+The ladder, from kestrel at 4096 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 4096 tokens, with
+  1. experts in the computer's memory: 22.2 GiB there, a cache of them on the GPU (slower, by how much is not estimated until it has run here: they are copied to the GPU as they are read): asks first (--yes takes it)
+100 experts of 128 a layer are on the GPU, chosen as the router asks for them; all of them are in the computer's memory (22.2 GiB).
+Plan: kestrel level, 4096 tokens of context: 19.2 GiB of weights on the GPU, 0.6 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 21.7 GiB of the NVIDIA L4's 21.9 GiB free; experts: 100 places a layer of 128 on the GPU, 22.2 GiB in the computer's memory (2.1 GiB more there for the server's own), 0.0 GiB on the disk.
+Load mode lock: the GPU's weights read through the page cache; 22.2 GiB locked in the computer's memory (22.2 GiB of it pinned by the driver), 1.8 GiB left in the page cache.
+The computer's memory holds the experts but not the 11.1 GiB more that the CPU needs to compute the experts that are not on the GPU: they are copied in as the router asks for them.
+Ready in 40s: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 on the NVIDIA L4, 19.1 GiB of weights loaded (the plan counted 19.2 GiB), 4096 tokens of context.
+nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16:kestrel is served at http://127.0.0.1:18577: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+info load: {"mode": "lock", "uncached": false, "lock": true, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 23867036200, "lock_limit_bytes": null, "lock_limit": "none: RLIMIT_MEMLOCK is unlimited", "warnings": []}
+VmLck: 0 kB VmPin: 0 kB VmRSS: 24823824 kB RssAnon: 1314736 kB RssFile: 105952 kB RssShmem: 23403136 kB 
+smaps Locked total: 0 kB
+'' {'prompt_tokens': 22, 'completion_tokens': 48, 'total_tokens': 70, 'completion_tokens_details': {'reasoning_tokens': 48}}
+reply in 1.831126808 s
+filled: 10560 MiB in /dev/shm; memory.current 36507009024 of 36507222016; anon 1347223552 file 35013230592 shmem 34952581120 unevictable 0 
+VmLck: 0 kB VmPin: 0 kB VmRSS: 24824200 kB RssAnon: 1314756 kB RssFile: 106308 kB RssShmem: 23403136 kB 
+smaps Locked total: 0 kB
+'' {'prompt_tokens': 22, 'completion_tokens': 48, 'total_tokens': 70, 'completion_tokens_details': {'reasoning_tokens': 48}}
+reply in .668022168 s
+oom_kill 0
+the server's exit: done
+--- mmap, memory pressure in a container of 34 GiB
+locked memory limit (ulimit -l, KiB): unlimited; container memory limit: 36507222016
+The ladder, from kestrel at 4096 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 4096 tokens, with
+  1. experts in the computer's memory: 22.2 GiB there, a cache of them on the GPU (slower, by how much is not estimated until it has run here: they are copied to the GPU as they are read): asks first (--yes takes it)
+100 experts of 128 a layer are on the GPU, chosen as the router asks for them; all of them are in the computer's memory (22.2 GiB).
+Plan: kestrel level, 4096 tokens of context: 19.2 GiB of weights on the GPU, 0.6 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 21.7 GiB of the NVIDIA L4's 21.9 GiB free; experts: 100 places a layer of 128 on the GPU, 22.2 GiB in the computer's memory (2.1 GiB more there for the server's own), 0.0 GiB on the disk.
+Load mode mmap: the GPU's weights read through the page cache; 22.2 GiB locked in the computer's memory (22.2 GiB of it pinned by the driver), 1.8 GiB left in the page cache.
+The computer's memory holds the experts but not the 11.1 GiB more that the CPU needs to compute the experts that are not on the GPU: they are copied in as the router asks for them.
+Ready in 1m17s: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 on the NVIDIA L4, 19.1 GiB of weights loaded (the plan counted 19.2 GiB), 4096 tokens of context.
+nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16:kestrel is served at http://127.0.0.1:18577: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+info load: {"mode": "mmap", "uncached": false, "lock": false, "locked_bytes": 0, "lock_refused_bytes": 0, "pinned_bytes": 23867036200, "lock_limit_bytes": null, "lock_limit": "none: RLIMIT_MEMLOCK is unlimited", "warnings": []}
+VmLck: 0 kB VmPin: 0 kB VmRSS: 24822280 kB RssAnon: 1313300 kB RssFile: 105844 kB RssShmem: 23403136 kB 
+smaps Locked total: 0 kB
+'' {'prompt_tokens': 22, 'completion_tokens': 48, 'total_tokens': 70, 'completion_tokens_details': {'reasoning_tokens': 48}}
+reply in 1.828758681 s
+filled: 10560 MiB in /dev/shm; memory.current 36506992640 of 36507222016; anon 1345777664 file 35015225344 shmem 34952581120 unevictable 0 
+VmLck: 0 kB VmPin: 0 kB VmRSS: 24822636 kB RssAnon: 1313336 kB RssFile: 106164 kB RssShmem: 23403136 kB 
+smaps Locked total: 0 kB
+'' {'prompt_tokens': 22, 'completion_tokens': 48, 'total_tokens': 70, 'completion_tokens_details': {'reasoning_tokens': 48}}
+reply in .672053763 s
+oom_kill 0
+the server's exit: done
+== end 2026-12-09T15:04:53Z
