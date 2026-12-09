@@ -146,8 +146,9 @@ fn bpe(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64, merges: &[Value]) -
         .map(|r| obj(vec![("type", s("Split")), ("pattern", obj(vec![("Regex", s(r))])), ("behavior", s("Isolated")), ("invert", J::Bool(false))]))
         .chain([byte_level(false)])
         .collect();
-    // (Qwen's tokenizers normalize to NFC; llama.cpp's reading of the same vocabulary does not, and a text already in NFC is the same to both)
-    let nfc = pre.starts_with("qwen") || pre == "deepseek-r1-qwen";
+    // (Qwen's tokenizers normalize to NFC; llama.cpp's reading of the same vocabulary does not, and a text already in NFC is the same to both. Qwen4's
+    // does not: its tokenizer.json has no normalizer, and its own encoding is tiktoken's, which normalizes nothing)
+    let nfc = (pre.starts_with("qwen") && pre != "qwen4") || pre == "deepseek-r1-qwen";
     let merges: Vec<J> = merges.iter().map(|m| s(m.as_str().unwrap_or(""))).collect();
     Ok(obj(vec![
         ("version", s("1.0")),

@@ -1070,12 +1070,18 @@ fn write_safetensors(f: &File, outs: &[Out], out: &Path, lossy: bool) -> Done<()
     let mut sorted: Vec<&Out> = outs.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     for o in sorted {
-        let bf = in_bf16(f, o, lossy)?;
-        let bytes = o.rows * o.cols * if bf { 2 } else { 4 };
+        // (a list of the metadata the release holds as int64: as it is)
+        let bf = o.ints.is_none() && in_bf16(f, o, lossy)?;
+        let (dtype, width) = match (o.ints.is_some(), bf) {
+            (true, _) => ("I64", 8),
+            (false, true) => ("BF16", 2),
+            (false, false) => ("F32", 4),
+        };
+        let bytes = o.rows * o.cols * width;
         entries.push((
             o.name.clone(),
             J::Object(vec![
-                ("dtype".into(), J::String(if bf { "BF16" } else { "F32" }.into())),
+                ("dtype".into(), J::String(dtype.into())),
                 ("shape".into(), J::Array(o.shape.iter().map(|d| J::Number(d.to_string())).collect())),
                 ("data_offsets".into(), J::Array(vec![J::Number(pos.to_string()), J::Number((pos + bytes).to_string())])),
             ]),
@@ -1093,6 +1099,10 @@ fn write_safetensors(f: &File, outs: &[Out], out: &Path, lossy: bool) -> Done<()
     w.write_all(&header).map_err(io)?;
     let mut buf: Vec<u8> = Vec::new();
     for (o, bf) in plan {
+        if let Some(v) = &o.ints {
+            w.write_all(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).map_err(io)?;
+            continue;
+        }
         let t = &f.gguf.tensors[o.src];
         // (a run of a BF16 tensor stored as released: its bytes as they are)
         if let (Some(a), true, Values::Stored) = (o.contiguous(), t.ty == BF16, o.values) {

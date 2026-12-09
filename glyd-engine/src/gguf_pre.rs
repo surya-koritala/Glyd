@@ -139,8 +139,9 @@ pub const PRE: &[(&[&str], &[&str], bool, bool)] = &[
         false,
         false,
     ),
+    // (`hyv4`: the name the Hy4 preview's maker's own converter writes for Hy4's tokenizer, the same expressions)
     (
-        &["hy_v4"],
+        &["hy_v4", "hyv4"],
         &[
             r#"\p{N}{1,3}"#,
             r#"[一-龥぀-ゟ゠-ヿ]+"#,
@@ -221,8 +222,9 @@ pub const PRE: &[(&[&str], &[&str], bool, bool)] = &[
         false,
         false,
     ),
+    // (`qwen4`: the name a newer converter writes for Qwen4's, the same vocabulary and expressions as Qwen3.5's)
     (
-        &["qwen35"],
+        &["qwen35", "qwen4"],
         &[
             r#"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#,
         ],
