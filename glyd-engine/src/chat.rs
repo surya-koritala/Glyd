@@ -742,6 +742,11 @@ fn difference<'a>(with: &'a str, without: &str) -> &'a str {
     &with[a..b.max(a)]
 }
 
+/// Where the text `part`, a slice of `t`, begins in `t`.
+fn at_of(t: &str, part: &str) -> usize {
+    part.as_ptr() as usize - t.as_ptr() as usize
+}
+
 /// The longest end `a` and `b` share, from where a mark may begin: at its last `<` or `[`, else after its last white space.
 fn shared_mark(a: &str, b: &str) -> String {
     let mut k = a.len() - a.bytes().rev().zip(b.bytes().rev()).take_while(|(x, y)| x == y).count();
@@ -1070,14 +1075,42 @@ impl Chat {
             turn: None,
             raw: None,
         };
-        // (a JSON object of the name and the arguments, between marks)
+        // (a JSON object of the name and the arguments, between marks; compact where the template writes no space after the name's key)
         if let Some((start, end, name, args)) = json_call(t, PROBE_FN, PROBE_TEXT.0) {
+            let compact = t[start..end].contains(&format!("\"{name}\":\"{PROBE_FN}\""));
             let open = t[..start].trim_end();
+            // (the call's name written before its block, and again in it (Inkling's `<|message_model|>NAME<|content_invoke_tool_json|>{...}<|end_message|>`): the
+            // mark before the name is the call's head, the one after it the block's opening; a head or a close the renders share, written for any block of a
+            // turn, is the mark of the render with the call next to the name or the object)
+            if let Some(i) = open.find(PROBE_FN) {
+                let at = t.as_ptr() as usize - with.as_ptr() as usize;
+                let (lead, after) = (open[..i].trim(), &open[i + PROBE_FN.len()..]);
+                let mark = after.trim_start();
+                let head = match lead {
+                    "" => angle_marks(&with[..at + i]).last().filter(|m| m.1 == at + i).map(|m| &with[m.0..m.1]).unwrap_or(""),
+                    l => l,
+                };
+                let close = match t[end..].trim() {
+                    "" => angle_marks(&with[at + end..]).first().filter(|m| m.0 == 0).map(|m| &with[at + end..at + end + m.1]).unwrap_or(""),
+                    c => c,
+                };
+                if head.is_empty()
+                    || mark.is_empty()
+                    || close.is_empty()
+                    || [head, mark, close].iter().any(|m| marks(m).len() != 1)
+                    || mark.len() != after.len()
+                {
+                    return no("writes a call's name before its block in a way the server does not read");
+                }
+                let sep = &t[at_of(t, mark) + mark.len()..start];
+                let call = Shape::Json { open: mark.to_string(), close: close.to_string(), name, args, compact, head: head.to_string() };
+                return Ok(row("derived", call, sep));
+            }
             let (sep, close) = (&t[open.len()..start], t[end..].trim());
             if open.is_empty() || close.is_empty() || marks(open).len() != 1 || marks(close).len() != 1 {
                 return no("writes a call as JSON that is not between marks of its own");
             }
-            return Ok(row("derived", Shape::Json { open: open.to_string(), close: close.to_string(), name, args }, sep));
+            return Ok(row("derived", Shape::Json { open: open.to_string(), close: close.to_string(), name, args, compact, head: String::new() }, sep));
         }
         // (the probe's words in the call, in order: the name, the text key and value, the count key and value)
         let count = PROBE_COUNT.1.to_string();

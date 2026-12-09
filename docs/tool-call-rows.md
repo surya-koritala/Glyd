@@ -1,8 +1,9 @@
 # Adding a family's tool-call row
 
-The server reads every family's tool calls and thinking with one parser. A family's markup is one row of a table (`glyd-engine/src/tools.rs`,
-`Row::table`). The parser reads a whole reply (`tools::extract`) and a streamed one (`tools::ToolStream`) from the row. The opening of a forced call
-(`Row::forced`) and its grammar (`constrain::call_grammar`) come from the same row. A family whose calls are a block in its text needs a row and no code.
+The server reads every family's tool calls and thinking with one parser. A family's markup is one row (`glyd-engine/src/tools.rs`, `Row`), derived
+from its chat template where the template takes tools (Rows derived from a template, below), else written in a table (`Row::table`). The parser reads a
+whole reply (`tools::extract`) and a streamed one (`tools::ToolStream`) from the row. The opening of a forced call (`Row::forced`) and its grammar
+(`constrain::call_grammar`) come from the same row. A family whose calls are a block in its text needs no code, and most need no written row.
 
 ## A row
 
@@ -17,10 +18,14 @@ The server reads every family's tool calls and thinking with one parser. A famil
 
 A call has one of these shapes:
 
-- `Shape::Json`: each block holds one JSON object of the name and the arguments. Its fields are `open`, `close`, and the keys of the name and the
-  arguments. This is Qwen3's `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, vLLM's `hermes`. Ergo's row is this shape between its control
-  tokens, `<ctrl3>{"name":...,"arguments":{...}}<ctrl4>`, with nothing between the marks and the object (`sep` empty); its thinking is `<ctrl1>` ...
-  `<ctrl2>`, which its generation prompt opens.
+- `Shape::Json`: each block holds one JSON object of the name and the arguments. Its fields are `open`, `close`, the keys of the name and the
+  arguments, `compact` (the template writes the object with no space after its colons and commas, as a forced call's opening and the grammar then
+  write it) and `head`. This is Qwen3's `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`, vLLM's `hermes`. Ergo's row is this shape between its
+  control tokens, `<ctrl3>{"name":...,"arguments":{...}}<ctrl4>`, compact, with nothing between the marks and the object (`sep` empty); its thinking is
+  `<ctrl1>` ... `<ctrl2>`, which its generation prompt opens. `head` is the mark a call's name is written after before its block, the name then written
+  again in the object: Inkling's `<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>`. A row with a head is a
+  family's `raw` row only, as `Shape::Func`'s is: its turn reader reads the blocks, and the row is what a forced call's opening (the head, or for a
+  named function the head, the name, the mark and the object up to the arguments) and the call's grammar are made from.
 - `Shape::Tagged`: blocks of functions of parameters. Its fields are `open`, `close`, `func` and `name_end` around a function's name, `func_end`, and
   `param` and `param_end` around a parameter. `typing` says how a value is read: by the tool's schema (`Typing::Schema`, where the key ends at
   `key_end`; `trim` takes one new line off each end of the value), or by a flag the parameter carries (`Typing::Flag`, DSML's `string="true|false"`).
@@ -48,24 +53,24 @@ one. The table is made from the rows by a test and checked against them, so it c
 
 | Family | Row | Its calls | Its thinking | From its template |
 | :--- | :--- | :--- | :--- | :--- |
-| Qwen3 | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | `<think>` ... `</think>` | the written row |
-| Qwen3.5 | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
-| Qwen3.8 | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
-| Qwen4 | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
-| Qwen3.8-2.4T-A95B | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
-| Nemotron 3 | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
-| LFM3-VL | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
-| GLM-5.3-Flash | `glm` | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | the written row |
-| GLM-5.3 | `glm` | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | the written row |
-| DeepSeek-V4 | `dsml` | `<｜DSML｜tool_calls>` `<｜DSML｜invoke name="` NAME`">` ... `</｜DSML｜invoke>` `</｜DSML｜tool_calls>` | `<think>` ... `</think>` | the written row |
-| DeepSeek-V4.1 | `dsml` | `<｜DSML｜ calls>` `<｜DSML｜ invoke name="` NAME`">` ... `</｜DSML｜ invoke>` `</｜DSML｜ calls>` | `<think>` ... `</think>` | the written row |
-| DeepSeek-V4.1 (first) | `dsml` | `<｜DSML｜ calls>` `<｜DSML｜ invoke name="` NAME`">` ... `</｜DSML｜ invoke>` `</｜DSML｜ calls>` | `<think>` ... `</think>` | the written row |
-| Ergo | `ergo` | `<ctrl3>` JSON of `name` and `arguments` `<ctrl4>` | `<ctrl1>` ... `<ctrl2>` | differs in reasoning |
+| Qwen3 | derived | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | `<think>` ... `</think>` | serves it, the `hermes` row |
+| Qwen3.5 | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
+| Qwen3.8 | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
+| Qwen4 | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
+| Qwen3.8-2.4T-A95B | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
+| Nemotron 3 | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
+| LFM3-VL | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
+| GLM-5.3-Flash | derived | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | serves it, the `glm` row |
+| GLM-5.3 | derived | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | serves it, the `glm` row |
+| DeepSeek-V4 | derived | `<｜DSML｜tool_calls>` `<｜DSML｜invoke name="` NAME`">` ... `</｜DSML｜invoke>` `</｜DSML｜tool_calls>` | `<think>` ... `</think>` | serves it, the `dsml` row |
+| DeepSeek-V4.1 | derived | `<｜DSML｜ calls>` `<｜DSML｜ invoke name="` NAME`">` ... `</｜DSML｜ invoke>` `</｜DSML｜ calls>` | `<think>` ... `</think>` | serves it, the `dsml` row |
+| DeepSeek-V4.1 (first) | derived | `<｜DSML｜ calls>` `<｜DSML｜ invoke name="` NAME`">` ... `</｜DSML｜ invoke>` `</｜DSML｜ calls>` | `<think>` ... `</think>` | serves it, the `dsml` row |
+| Ergo | `ergo` | `<ctrl3>` compact JSON of `name` and `arguments` `<ctrl4>` | `<ctrl1>` ... `<ctrl2>` | differs in reasoning |
 | Granite Vision | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | none | differs in gap |
-| MiniCPM-V | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
+| MiniCPM-V | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
 | MiniCPM5 | derived | `<function name="` NAME`">` ... `</function>` (no block around it); a text between `<![CDATA[` and `]]>` | `<think>` ... `</think>` | serves it |
-| Inkling | `inkling` (turn markup) | its blocks (a turn markup) | `<\|content_thinking\|>` ... `<\|end_message\|>` | differs in reasoning, call, sep |
-| Inkling 2 | `inkling` (turn markup) | its blocks (a turn markup) | `<\|content_thinking\|>` ... `<\|end_message\|>` | none |
+| Inkling | `inkling` (turn markup) | `<\|message_model\|>` NAME `<\|content_invoke_tool_json\|>` compact JSON of `name` and `args` `<\|end_message\|>` (the name before the block and in it) | `<\|content_thinking\|>` ... `<\|end_message\|>` | its calls' markup (`raw`) |
+| Inkling 2 | `inkling` (turn markup) | `<\|message_model\|>` NAME `<\|content_invoke_tool_json\|>` compact JSON of `name` and `args` `<\|end_message\|>` (the name before the block and in it) | `<\|content_thinking\|>` ... `<\|end_message\|>` | its calls' markup (`raw`) |
 | Gemma 4 | `gemma` (turn markup) | `<\|tool_call>` `call:`NAME{...} `<tool_call\|>` | `<\|channel>` ... `<channel\|>` | none |
 | Muse | `atem` (turn markup) | `<atem:function_calls>` `<atem:invoke name="` NAME`">` ... `</atem:invoke>` `</atem:function_calls>` | `self<\|message\|>` ... `<\|eom\|>` | none |
 | Kimi-K3 | `xtml` (turn markup) | `<\|open\|>tools<\|sep\|>` `<\|open\|>call tool="` NAME`" index="1"<\|sep\|>` ... `<\|close\|>call<\|sep\|>` `<\|close\|>tools<\|sep\|>` | `<\|open\|>think<\|sep\|>` ... `<\|close\|>think<\|sep\|>` | none |
@@ -74,11 +79,13 @@ one. The table is made from the rows by a test and checked against them, so it c
 
 ## Steps
 
-1. Read how the family's chat template shows a call, and how a reference engine (vLLM, llama.cpp, Ollama) reads it. Write the row from the marks.
-   Copy no code.
-2. Add a constructor beside `Row::xml` and the others. Add the row to `Row::table`, with the text that tells its markup in a template. Put it before
-   any row whose mark its template also names. The first row whose marks a template names is the template's row.
-3. Add the family's template under `glyd-engine/tests/fixtures/`. Add a test to `glyd-engine/src/families.rs`. The test renders a conversation with a
+1. Read how the family's chat template shows a call, and how a reference engine (vLLM, llama.cpp, Ollama) reads it. Copy no code. Add the
+   template under `glyd-engine/tests/fixtures/` and see what row is derived from it (Rows derived from a template, below): where it is the family's
+   markup, the family needs no written row.
+2. Where the derivation cannot read the markup, or says less than the family needs (Ergo's thinking's close), write a row: a constructor beside
+   `Row::ergo` and the others, in `Row::table` with the text that tells its markup in a template, before any row whose mark its template also names.
+   A written row serves a template where the derived row has its call and differs from it elsewhere, or where nothing can be derived.
+3. Add a test to `glyd-engine/src/families.rs`. The test renders a conversation with a
    call and a thinking through the template, cuts the call out, and reads it back whole and in pieces of every size. Add the family to `saved` and run
    `every_family_streams_as_recorded` once with `GLYD_WRITE_RECORD=1`, so the record holds what its replies stream.
 4. Add the row to the forced calls of `constrain.rs`'s `forced_calls_of_every_format_are_the_calls_the_reader_reads`, and to the fuzz target
@@ -101,23 +108,35 @@ text, and passes each call on in the row's shape. A row of the turn markups says
 - `body`: how a call is passed on. `AsIs` (Muse's ATEM block, which its row reads); `Json` with the keys of the name and the arguments (Inkling's, written
   whole when its block closes); `Func` with the `lead` and `quote` of a `Shape::Func` row (Gemma 4's, written as JSON as it comes).
 
-Gemma 4, Muse and Inkling are rows (`Turns::gemma`, `Turns::muse`, `Turns::inkling`). Kimi-K3's replies are a tag language, any tag
+Gemma 4, Muse and Inkling are rows (`Turns::gemma`, `Turns::muse`, `Turns::inkling`). A family whose reader passes its calls on as hermes ones has
+its calls' markup as the model writes them in its row's `raw` (Gemma 4's `Shape::Func` row; Inkling's `Shape::Json` row with a head, derived from its
+template), which a forced call's opening and the call's grammar are made from. Kimi-K3's replies are a tag language, any tag
 `<|open|>NAME KEY="VALUE"<|sep|>` nested in another, a value escaped as XML's, a call's index and an argument's type in attributes that change from call to
-call, so its reader is a tag parser of its own (`xtml::Xtml`).
+call, and a call's arguments either typed tags or one tag of raw JSON. No row of the table reads that without loss: a function's name ends at a fixed
+mark (Kimi-K3's `" index="N"<|sep|>` changes with each call), a name and a key are read as written (Kimi-K3 escapes `"` and `&` in them), and a call
+has one form of its parameters. So its reader is a tag parser of its own (`xtml::Xtml`); its calls' grammar is made from a row of its tags
+(`Row::kimi_tags`, which writes each call's index as 1).
 
 ## Rows derived from a template
 
-A template that no row of the table fits gets a row derived from it (`Chat::derive_row` in `glyd-engine/src/chat.rs`), as llama.cpp works out a
-template's markup. The server renders a conversation with a call in the assistant's turn and the same conversation without it. The difference is the
+A template that takes tools gets a row derived from it (`Chat::derive_row` in `glyd-engine/src/chat.rs`), as llama.cpp works out a template's
+markup. The server renders a conversation with a call in the assistant's turn and the same conversation without it. The difference is the
 call as the template writes it. The probe's function name, its text and integer parameters and their values set apart the marks. The shape follows
-from them: a JSON object between marks; functions of parameters, their values typed by the schema or by a flag that differs between the text and the
-integer; functions with no block around them, where one mark comes before the name and each of two calls opens at it; or keys and values. A second
+from them: a JSON object between marks (compact where no space follows the name's key; with a head where the name is also written before the
+block's mark, the head being the mark before it); functions of parameters, their values typed by the schema or by a flag that differs between the
+text and the integer; functions with no block around them, where one mark comes before the name and each of two calls opens at it; or keys and
+values. A second
 call tells whether a block holds one call. A third render, with a text value that holds a new line, a `<` and a `&`, finds the marks a template
 writes around such a value (`wrap`). The thinking's marks are those around a probe thinking, else the
 mark the generation prompt ends with.
 
-`/v1/glyd/info` says `tool_calls.row: "derived"` for such a row. A template that writes no call the server can read gets no row, and a request with
-tools is refused with the reason. The renders are bounded as every render is, and a call of more than 64 KiB is not read.
+The derived row serves the template, but where a written row of the table whose marks the template names has the derived row's call and differs from
+it elsewhere (Ergo's thinking, Granite Vision's gap), or where nothing is derived and the template names the marks of a written row of a markup of its
+own (Ergo's control tokens; `<tool_call>` alone is not taken for hermes's, since other markups write their calls in it too). The rows the derivation finds for
+Qwen3.5 to Qwen4, Nemotron 3, LFM3-VL, MiniCPM-V, GLM-5.3 and DeepSeek-V4 and V4.1 were written rows; they are not in the table now, and a test holds
+each family's derived row to the row it was, mark for mark (`Same` in the test below). `/v1/glyd/info` says `tool_calls.row: "derived"` for a derived
+row. A template that writes no call the server can read gets no row, and a request with tools is refused with the reason; so is one that writes a
+call's name before its block and has no turn reader of its own. The renders are bounded as every render is, and a call of more than 64 KiB is not read.
 
 The marks around a tool's answer and around a tool of the list of tools are taken the same way (`Chat::derive_tool_result`, `Chat::derive_tool_list`):
 the template is rendered with the tool's answer and without, with the list and without, and the marks around the probe's answer or the probe tool's
@@ -126,5 +145,6 @@ definition in the difference are the pair of marks of one name nearest it (`<too
 
 `families::every_template_is_derived_or_its_difference_listed` derives a row, the answer's marks and the list's marks from every template under
 `glyd-engine/tests/fixtures/` (and the two the engine writes, Kimi-K3's and DeepSeek-V4's), and holds each to the written row or to the difference listed
-in the test. A template fixture with no line there fails it, so a new family's template is compared when it is added. Gemma 4, Inkling 2, Muse and
-Kimi-K3 write their calls inside a markup of their own, which only their turn rows (or Kimi-K3's tag parser) read; the test lists why for each.
+in the test. A template fixture with no line there fails it, so a new family's template is compared when it is added. Gemma 4, Muse and Kimi-K3 write
+their calls inside a markup of their own, which only their turn rows (or Kimi-K3's tag parser) read; Inkling's derived row is its raw row; the test
+lists why for each.
