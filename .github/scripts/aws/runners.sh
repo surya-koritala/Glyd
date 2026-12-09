@@ -17,7 +17,7 @@
 #   aws-linux-arm64  c7g.2xlarge  image.sh's CI image   runner-linux.sh  the aarch64 platform jobs
 #   aws-windows-x64  c7i.2xlarge  windows-image.ps1's   runner-windows.ps1
 # (runner-linux.sh works on Canonical's plain Ubuntu 24.04 too: it installs at boot what the image has.)
-# The aws-ci-cpu runners carry `ci-cpu` (and only it), the label the PC's CPU runners carry too: a job sent there (CI_POOL_RUNNER: the build and test
+# The aws-ci-cpu runners carry `ci-cpu` (and only it), the label the PC's CPU runners carry too: a job sent there (ci.yml's builds while AWS_CI is on: the build and test
 # jobs, Minimum Rust version among them) goes to whichever is free, and a machine is started for it only when it has waited AWS_OVERFLOW_AFTER seconds
 # (120), so the PC, which costs nothing, takes it first when it can; a seconds-long job never takes such a machine. (An overflow job on the project's CI
 # image (image.sh, nightly) starts from the image's build of main, as a PC job starts from its kept one; on Canonical's plain image it builds from
@@ -39,7 +39,7 @@
 # each write keeps the higher of each day's counts (the variable's and the run's): a pass that cannot read it writes nothing, so its history is never
 # lost. The ledger's `state` is the one truth; AWS_CI, which the workflows read, follows it (at once on a change, and again with every write of the
 # ledger, every 5 minutes):
-#   on        the pools (each pool also needs its variable: LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER; the PC's overflow CI_POOL_RUNNER)
+#   on        the pools (ci.yml sends jobs to their labels while AWS_CI is on, and the PC's builds to ci-cpu where CI_RUNNER names the PC)
 #   capped    within $20 of AWS_CAP_MONTH (600, Glyd), $15 of AWS_CAP_CI_MONTH (350, CI) or $3 of AWS_CAP_DAY (25, CI today): new jobs go to
 #             GitHub's runners (the PC's to the PC); jobs already queued for a pool still get a machine until one more hour of it would pass a cap
 #   fallback  no machine could be started (capacity, quota, an AWS error) for 10 minutes: GitHub's runners for 30 minutes, then the pools again

@@ -1,6 +1,6 @@
 # Logits tests
 
-Every model family the engine runs has a fixture of reference logits, and `glyd-engine logitscheck` compares the engine's logits with it. The GPU job (`.github/workflows/gpu-tests.yml`, started by `gpu.yml`) runs it on merges to main that touch the engine, `gpu/`, `glyd-gpu/`, `tests/clients/`, the lockfile or the job's own scripts and workflows, and on every pull request labeled `gpu`; no checkpoint is downloaded: every case is a random model. The suite took about 25 s on the RTX 4080 SUPER runner when it had nine cases (2026-11-20); it has 18 now and has not been timed since. The code is `src/logits.rs`, the fixtures are `tests/logits/`.
+Every model family the engine runs has a fixture of reference logits, and `glyd-engine logitscheck` compares the engine's logits with it. The GPU job (`.github/workflows/gpu-tests.yml`, a job of `ci.yml`; by hand `gh workflow run ci.yml -f task=gpu`) runs it on merges to main that touch the engine, `gpu/`, `glyd-gpu/`, `tests/clients/`, the lockfile or the job's own scripts and workflows, and on every pull request labeled `gpu`; no checkpoint is downloaded: every case is a random model. The suite took about 25 s on the RTX 4080 SUPER runner when it had nine cases (2026-11-20); it has 18 now and has not been timed since. The code is `src/logits.rs`, the fixtures are `tests/logits/`.
 
 ## What is compared
 

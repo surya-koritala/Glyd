@@ -10,11 +10,11 @@ unless the row says where they come from. The tables count a pass of each gate o
 
 | Machine | What it is | Used for |
 | :--- | :--- | :--- |
-| glyd-pc | RTX 4080 SUPER 16 GB (sm_89), 60 GB RAM, Ubuntu, driver reporting CUDA 13.2 ([record](../benchmarks/gpu/rtx4080s-qwen3-8b-engine-2026-11-20/README.md)). The self-hosted runner `vars.GPU_RUNNER` names (`tools/ci/setup-gpu-runner.sh`) | `gpu.yml`; the 16 GB consumer tier |
+| glyd-pc | RTX 4080 SUPER 16 GB (sm_89), 60 GB RAM, Ubuntu, driver reporting CUDA 13.2 ([record](../benchmarks/gpu/rtx4080s-qwen3-8b-engine-2026-11-20/README.md)). The self-hosted runner `vars.GPU_RUNNER` names (`tools/ci/setup-gpu-runner.sh`) | `ci.yml`'s GPU tests (`task=gpu` by hand); the 16 GB consumer tier |
 | The owner's Mac | MacBook Pro, Apple M1 Max | Metal and macOS checks, by hand; covers the M1 row of M5a |
 | Lambda | Account with credits. 8x A100, 8x H100 and 1x H100 runs were made through its API (`research/*/launch.sh`, `go.sh`; the account is closed) | Datacenter GPUs, 8-GPU nodes |
 | Vast.ai | Account with credits. Consumer cards, rented by offer | RTX 3000, 4000 and 5000 series; Windows VM offers were not checked |
-| AWS | Account with credits. `gpu-cloud.yml` starts a GPU runner, but its role and variables are not set up ([#128](https://github.com/surya-koritala/Glyd/issues/128)) | L4, A10G, L40S, T4; Windows GPU instances |
+| AWS | Account with credits. CI's runner pools (Linux x86_64 and arm64, Windows) and GPU runners for the GPU tests' pool, started by hand ([#128](https://github.com/surya-koritala/Glyd/issues/128)) | L4, A10G, L40S, T4; Windows GPU instances |
 | GitHub-hosted runners | Free for standard runners in a public repository ([GitHub docs](https://docs.github.com/en/billing/concepts/product-billing/github-actions)) | Everything without a GPU: Windows, macOS, arm64 Linux, installers |
 
 Owner for every row below: Surya Koritala, the only maintainer ([GOVERNANCE.md](../GOVERNANCE.md)). A row gets a second name when a
@@ -55,10 +55,10 @@ Gate: A tag on main produces every release artifact; on a clean Linux machine wi
 | Run | Devices | Covered by | Started by | Hours | Rate | Cost |
 | :--- | :--- | :--- | :--- | ---: | :--- | ---: |
 | GPU CI on every main push that touches the engine or GPU code | RTX 4080 SUPER (sm_89) | glyd-pc | `ci.yml`'s GPU tests, automatic | 0.5 | owned | $0 |
-| GPU CI on an L4 | L4 24 GB (sm_89) | AWS g6.xlarge | `gpu-cloud.yml`, by hand | 1 | AWS $0.8048/h | $0.80 |
-| GPU CI on an A10G | A10G 24 GB (sm_86) | AWS g5.xlarge | `gpu-cloud.yml`, by hand | 1 | AWS $1.006/h | $1.01 |
-| GPU CI on an L40S | L40S 48 GB (sm_89) | AWS g6e.xlarge | `gpu-cloud.yml`, by hand | 1 | AWS $1.861/h | $1.86 |
-| T4 is refused with a clear message (Turing, until V5) | T4 16 GB (sm_75) | AWS g4dn.xlarge | `gpu-cloud.yml`, by hand | 0.5 | AWS $0.526/h | $0.26 |
+| GPU CI on an L4 | L4 24 GB (sm_89) | AWS g6.xlarge | a GPU runner of the pool, by hand | 1 | AWS $0.8048/h | $0.80 |
+| GPU CI on an A10G | A10G 24 GB (sm_86) | AWS g5.xlarge | a GPU runner of the pool, by hand | 1 | AWS $1.006/h | $1.01 |
+| GPU CI on an L40S | L40S 48 GB (sm_89) | AWS g6e.xlarge | a GPU runner of the pool, by hand | 1 | AWS $1.861/h | $1.86 |
+| T4 is refused with a clear message (Turing, until V5) | T4 16 GB (sm_75) | AWS g4dn.xlarge | a GPU runner of the pool, by hand | 0.5 | AWS $0.526/h | $0.26 |
 | Clean machine: `install.sh`, first token, no Python | an NVIDIA GPU with driver 580+, fresh Ubuntu 24.04 | AWS g6.xlarge | by hand (no script yet) | 0.75 | AWS $0.8048/h | $0.60 |
 | Windows and macOS compile and unit tests | none (no GPU) | GitHub-hosted | `ci.yml` matrix (S9, #213), automatic | 0.25 | free in a public repository | $0 |
 
@@ -86,8 +86,8 @@ Gate: 64 concurrent requests through one scheduler on an RTX 4080 SUPER and an L
 
 | Run | Devices | Covered by | Started by | Hours | Rate | Cost |
 | :--- | :--- | :--- | :--- | ---: | :--- | ---: |
-| 64 concurrent requests, logits against the CPU reference | RTX 4080 SUPER | glyd-pc | `gpu.yml` by hand, then `glyd bench` (R8) | 2 | owned | $0 |
-| The same on an L4 | L4 24 GB | AWS g6.xlarge | `gpu-cloud.yml`, by hand | 2 | AWS $0.8048/h | $1.61 |
+| 64 concurrent requests, logits against the CPU reference | RTX 4080 SUPER | glyd-pc | `ci.yml` `task=gpu` by hand, then `glyd bench` (R8) | 2 | owned | $0 |
+| The same on an L4 | L4 24 GB | AWS g6.xlarge | a GPU runner of the pool, by hand | 2 | AWS $0.8048/h | $1.61 |
 | 1x H100 single-token and batched occupancy canary (`P20`, `V8a`) | 1x H100 80 GB | Lambda 1x H100 SXM | by hand | 1 | Lambda $4.89/h | $4.89 |
 | Kimi-K3 single-user parity | 8x A100 80 GB | Lambda 8x A100 80 GB | a copy of `research/kimi-k3-a100-2026-10-22b/go.sh` | 2.5 | Lambda $3.19 per GPU-h x 8 | $63.80 |
 | DeepSeek-V4 single-user parity | 8x A100 80 GB (8x H100 if it does not fit) | Lambda 8x A100 80 GB | the same script, another bundle | 2.5 | Lambda $3.19 per GPU-h x 8 | $63.80 |
@@ -135,7 +135,7 @@ Gate: Apple M1 and M4 (Metal via `mlx-c` + Glyd Metal kernels) and CPU x86_64/ar
 | :--- | :--- | :--- | :--- | ---: | :--- | ---: |
 | Apple M1 and M4: fitting M3 subset, KL against CUDA | Apple silicon | owner's machine | by hand | 4 | owned | $0 |
 | CPU x86_64 and arm64 | no GPU | GitHub-hosted (x86_64 and arm64 Linux) | `ci.yml`, automatic | 0.5 | free in a public repository | $0 |
-| Vision, Embeddings, Batched LoRA and Spec Decode gates | RTX 4080 SUPER + L4 24 GB | glyd-pc + AWS g6.xlarge | `gpu.yml` / `gpu-cloud.yml` | 2 | AWS $0.8048/h | $1.61 |
+| Vision, Embeddings, Batched LoRA and Spec Decode gates | RTX 4080 SUPER + L4 24 GB | glyd-pc + AWS g6.xlarge | `ci.yml` `task=gpu` on the PC / an L4 of the pool | 2 | AWS $0.8048/h | $1.61 |
 
 Total for one pass of M5a: **$1.61**.
 
@@ -145,9 +145,9 @@ Gate (runs in parallel as hardware/contributors become available; does not block
 
 | Run | Devices | Covered by | Started by | Hours | Rate | Cost |
 | :--- | :--- | :--- | :--- | ---: | :--- | ---: |
-| Per device: the M3 subset that fits, KL against CUDA: T4 (`V5`) | T4 16 GB | AWS g4dn.xlarge | `gpu-cloud.yml` or by hand | 2 | AWS $0.526/h | $1.05 |
-| L4 (regression baseline) | L4 24 GB | AWS g6.xlarge | `gpu-cloud.yml` or by hand | 2 | AWS $0.8048/h | $1.61 |
-| RTX 4080 SUPER | RTX 4080 SUPER | glyd-pc | `gpu.yml` | 2 | owned | $0 |
+| Per device: the M3 subset that fits, KL against CUDA: T4 (`V5`) | T4 16 GB | AWS g4dn.xlarge | a GPU runner of the pool, or by hand | 2 | AWS $0.526/h | $1.05 |
+| L4 (regression baseline) | L4 24 GB | AWS g6.xlarge | a GPU runner of the pool, or by hand | 2 | AWS $0.8048/h | $1.61 |
+| RTX 4080 SUPER | RTX 4080 SUPER | glyd-pc | `ci.yml` `task=gpu` | 2 | owned | $0 |
 | A100 | A100 40 GB | Lambda 1x A100 SXM 40 GB | by hand | 2 | Lambda $1.99/h | $3.98 |
 | H100 | H100 80 GB | Lambda 1x H100 SXM | by hand | 2 | Lambda $4.89/h | $9.78 |
 | DGX Spark | GB10, aarch64 | owner's machine (none rentable) | by hand | 2 | gap: see below | $0 |
@@ -223,7 +223,7 @@ These need a machine the owner buys or borrows. The issue ([#219](https://github
 
 **Manual release gates** (a person starts them, on the release candidate, before the tag):
 
-- `gpu-cloud.yml`, by hand, for L4, A10G, L40S and T4.
+- A GPU runner of the AWS pool started by hand for L4, A10G, L40S and T4, then `gh workflow run ci.yml -f task=gpu`.
 - Every Lambda and Vast.ai run, and the 8-GPU runs above. No script runs them today beyond the launchers in `research/` and `scripts/`.
 - The clean-machine install checks (M0, M1) and the Windows, Apple and AMD checks.
 
@@ -234,8 +234,9 @@ cap (the L4 run, about $0.80). Everything over $5 stays manual and is started wi
 
 Already in the repository:
 
-- `gpu-cloud.yml`: the instance runs `shutdown -h +180` at start (a three-hour cap), a `stop` job runs `always()` after the tests,
-  and every instance carries the tags `Project=glyd-ci` and `Run=<run id>`. The tests have a 90-minute timeout (`gpu-tests.yml`).
+- The AWS runners (`runners.yml`, `.github/scripts/aws/`): each machine runs one job and ends, or ends after 10 minutes with no job and 6 hours
+  after it starts; every one carries the tag `Project=glyd-ci`, and the scaler holds CI to its monthly and daily caps (`docs/ci-runners.md`). The
+  tests have a 90-minute timeout (`gpu-tests.yml`).
 - The `research/*/launch.sh` and `go.sh` scripts terminate at their cap (60 minutes; 2 h 25 min for the 8x A100 Kimi run) and start
   a second terminator that outlives the script (`go.sh`).
 - `tools/runpod/rp_guard.sh` and `rp_budget.sh` (Runpod: a per-pod age cap and a $100 daily cap that deletes `glyd-*` pods). Runpod
