@@ -168,7 +168,7 @@ pub fn cached_layer(
     ordinal: i32,
     top_k: usize,
 ) -> Result<(HbgExperts, HbCache)> {
-    let rec = dir.layer(2 * l + 1).ok_or_else(|| Error(format!("{}: no experts for decoder layer {l} (block {})", dir.dir.display(), 2 * l + 1)))?.clone();
+    let rec = dir.of_layer(l).ok_or_else(|| Error(format!("{}: no experts for decoder layer {l}", dir.dir.display())))?.clone();
     let (group_of, local_of, members) = groups_of(&rec.bits);
     let counts = [members[0].len(), members[1].len()];
     let slots = crate::moe_hb::split_slots(places.max(1), counts);
@@ -178,9 +178,9 @@ pub fn cached_layer(
     let disk = store.host_memory().filter(|m| m.bytes < m.total);
     let (experts, host) = match disk {
         // (the computer's memory holds some of the experts: the signs alone are read now, each expert when the router first asks for it)
-        Some(_) => (HbgExperts::pooled_shape(shape, gplaces, counts, slots, &dir.read_signs(2 * l + 1)?)?, None),
+        Some(_) => (HbgExperts::pooled_shape(shape, gplaces, counts, slots, &dir.read_signs(rec.block)?)?, None),
         None => {
-            let h = HbgHost::of(&dir.read_layer(2 * l + 1)?)?;
+            let h = HbgHost::of(&dir.read_layer(rec.block)?)?;
             (HbgExperts::pooled(&h, slots)?, Some(h))
         }
     };
@@ -265,8 +265,8 @@ pub fn hb_layer(
     }
     let finish = match finish {
         Finish::Normed { signs, w, eps, .. } if signs.is_empty() => {
-            let rec = d.layer(2 * l + 1).ok_or_else(|| Error(format!("{}: no experts for decoder layer {l}", d.dir.display())))?;
-            Finish::Normed { signs: d.read_signs(2 * l + 1)?, rot: rec.rot, w, eps }
+            let rec = d.of_layer(l).ok_or_else(|| Error(format!("{}: no experts for decoder layer {l}", d.dir.display())))?;
+            Finish::Normed { signs: d.read_signs(rec.block)?, rot: rec.rot, w, eps }
         }
         f => f,
     };

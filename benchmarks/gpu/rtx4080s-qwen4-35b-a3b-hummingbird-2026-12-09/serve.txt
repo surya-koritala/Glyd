@@ -1,0 +1,18 @@
+start 1: ready=1 after 26.668237040 s
+12725 MiB
+Mem:              60          17          26          11          28          43
+(the requests of this start stopped in the client: a quoting slip in the script printed no lines; its first reply, saved before it, was `Paris`, replies/first-start-capital.json)
+start 2: ready=1 after 24.613199029 s
+12725 MiB
+Mem:              60          18          25          11          28          42
+capital: 1.60 s, finish stop, usage {'prompt_tokens': 35, 'completion_tokens': 2, 'total_tokens': 37, 'completion_tokens_details': {'reasoning_tokens': 0}}
+  content 'Paris'
+chat: 1.04 s, finish stop, usage {'prompt_tokens': 36, 'completion_tokens': 61, 'total_tokens': 97, 'completion_tokens_details': {'reasoning_tokens': 0}}
+  content 'A mixture-of-experts (MoE) model is an architecture that uses multiple specialized sub-networks ("experts") and a gating mechanism that routes each input to only a subset of those experts, allowing the model to have a very large total number of parameters while keeping computational cost per token low.'
+tool: 0.87 s, finish tool_calls, usage {'prompt_tokens': 180, 'completion_tokens': 37, 'total_tokens': 217, 'completion_tokens_details': {'reasoning_tokens': 0}}
+  content 'Let me check the current weather in Paris for you.'
+  tool_calls [{"id": "chatcmpl-tool-f10ba25cd6d1870e", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]
+No level was named: q4hb runs at the hummingbird level, which is lossy (its experts at 2-4 bits, not the release's weights bit for bit): the first of its levels that loads on this machine. Name a level to hold it: /w/q4hb:hummingbird
+q4hb (Qwen4): about 9.4 GiB on the GPU at the hummingbird level (the routed experts a few bits each, packed by their use, the rest the release's weights exactly); layers 0..40 on GPU 0 (NVIDIA GeForce RTX 4080 SUPER).
+Plan: hummingbird level, 8192 tokens of context for each of 4 users: 9.4 GiB of weights on the GPU, 1.7 GiB of cache (keys and values in bf16), 3.0 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free; stages from layer [0] on GPUs [0], 146 experts a layer of 256 on the GPUs, 11.0 GiB in the computer's memory, its tables read by rows (39.1 GiB) from the checkpoint's files; experts: 146 places a layer of 256 on the GPU, 11.0 GiB in the computer's memory (1.6 GiB more there for the server's own), 0.0 GiB on the disk.
+Ready in 23s: q4hb on the NVIDIA GeForce RTX 4080 SUPER, 9.4 GiB of weights, 8192 tokens of context.

@@ -1,0 +1,41 @@
+{
+ "request": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "In one sentence, what is a mixture-of-experts model?"
+   }
+  ],
+  "max_tokens": 120,
+  "temperature": 0,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "reply": {
+  "id": "chatcmpl-3",
+  "object": "chat.completion",
+  "created": 1796776212,
+  "model": "/w/q4hb",
+  "system_fingerprint": "glyd-0.38.2-05b69d73",
+  "choices": [
+   {
+    "index": 0,
+    "message": {
+     "role": "assistant",
+     "content": "A mixture-of-experts (MoE) model is an architecture that uses multiple specialized sub-networks (\"experts\") and a gating mechanism that routes each input to only a subset of those experts, allowing the model to have a very large total number of parameters while keeping computational cost per token low."
+    },
+    "logprobs": null,
+    "finish_reason": "stop"
+   }
+  ],
+  "usage": {
+   "prompt_tokens": 36,
+   "completion_tokens": 61,
+   "total_tokens": 97,
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  }
+ }
+}
