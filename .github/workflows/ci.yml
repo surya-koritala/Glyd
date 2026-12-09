@@ -1250,9 +1250,9 @@ jobs:
     steps:
       - id: route
         env:
-          LABELS: ${{ vars.MACOS_RUNNER || github.head_ref == 'ci-one' && '["self-hosted","glyd-mac"]' || '' }}  # TEMPORARY (proof on this pull request; reverted before merge)
+          LABELS: ${{ vars.MACOS_RUNNER }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-          GH_TOKEN: ${{ (vars.MACOS_RUNNER || github.head_ref == 'ci-one') && secrets.GH_RUNNER_TOKEN || '' }}  # TEMPORARY
+          GH_TOKEN: ${{ vars.MACOS_RUNNER && secrets.GH_RUNNER_TOKEN || '' }}
         run: |
           to='"macos-latest"'
           if [ -z "$LABELS" ]; then why="MACOS_RUNNER is not set"
@@ -1278,7 +1278,7 @@ jobs:
     name: ${{ matrix.name }}
     needs: [changes, gate, mac-route]
     if: ${{ !cancelled() && needs.gate.result == 'success' && needs.mac-route.result == 'success' && needs.changes.outputs.platforms == 'true' }}  # (as mac-route)
-    runs-on: ${{ matrix.mac && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.mac-route.outputs.runs-on && fromJSON(needs.mac-route.outputs.runs-on) || matrix.pool == 'WINDOWS_RUNNER' && github.head_ref == 'ci-one' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","aws-windows-x64"]') || matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # TEMPORARY Windows; (macOS as mac-route says, the pools while AWS_CI is on; never the project's machines for a fork)
+    runs-on: ${{ matrix.mac && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.mac-route.outputs.runs-on && fromJSON(needs.mac-route.outputs.runs-on) || matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # (macOS as mac-route says, the pools while AWS_CI is on; never the project's machines for a fork)
     timeout-minutes: 90
     strategy:
       fail-fast: false
