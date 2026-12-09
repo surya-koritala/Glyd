@@ -31,7 +31,7 @@ the PC's and the L4s' architecture.
 What still runs on GitHub's runners for a same-repository pull request, and why: HIP's compile (it installs ROCm with sudo, which the project's runners do
 not give), the installers' parse (PowerShell's parser), the container images (Docker, and arm64 machines), the CPU pack (its action installs Python, and a
 pack makes room on the disk with sudo), the signing check, the winget manifests, Ibis and the fuzz targets (a job a target, on the pinned nightly compiler);
-each only where a change touches its files. On a push or a timer also the rolling issues' jobs and the new releases' check.
+each only where a change touches its files; and `mac-route` on a full run (seconds, at the run's start, when the light runners are busy with Checks and the site). On a push or a timer also the rolling issues' jobs and the new releases' check.
 
 ## The AWS runners
 
@@ -74,7 +74,7 @@ breaks after a merge, fixing it comes first. GitHub's merge queue needs an organ
 | `gpu` (the GPU tests, `gpu-tests.yml`) | `GPU_TEST_RUNNER`'s pool, the PC's GPU runner among them | CUDA devel image, `--gpus all`, memory capped |
 | `gpu-bench` (by hand), and `release.yml`'s install on a GPU and consumer bench | `GPU_RUNNER` (the PC's GPU runner) | the same, capped |
 | `codec`, `engine`, `plans`, `engine-release`, `msrv` | the PC's four CPU runners (`ci-cpu`; 8 cores and 12 GiB each, systemd's limits) | none (on the host: `.github/actions/pc-job` gives each its own home, 8 cargo jobs, and the engine's tests as many at once as 12 GiB holds) |
-| `changes`, `check`, `site`, `tree`, `signoff`, `mac-route`, `gate`, `full`, `result`, `main-state`, `site-deploy` | the PC's two light runners (`ci-light`; 4 cores and 8 GiB each) | none |
+| `changes`, `check`, `site`, `tree`, `signoff`, `gate`, `full`, `result`, `main-state`, `site-deploy` | the PC's two light runners (`ci-light`; 4 cores and 8 GiB each) | none |
 | `kernels`, `starlings`; `starlings-ci.yml`'s Linux jobs; `release.yml`'s rehearsal of the Linux x86_64 builds | the PC's CPU runners (`CI_RUNNER`) | `kernels`: CUDA 13.0.3 devel image, `--memory=28g --memory-swap=28g`, nvcc processes limited to 2 |
 
 A release's own builds run on GitHub's machines only (`release.yml`).

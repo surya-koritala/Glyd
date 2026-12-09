@@ -1478,7 +1478,9 @@ jobs:
     name: Where the macOS jobs run
     needs: changes
     if: needs.changes.outputs.platforms == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON('["self-hosted","ci-light"]') || 'ubuntu-latest' }}  # (as changes)
+    # (GitHub's: seconds of work at a full run's start, when Checks and the site hold the PC's two light runners for minutes, and the three systems wait
+    # for this)
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       runs-on: ${{ steps.route.outputs.runs-on }}
