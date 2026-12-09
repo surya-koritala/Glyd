@@ -1,0 +1,6 @@
+--- keepcheck dense --kv-host --dir /w/hf/hub/models--ibm-granite--granite-4.2-3b/snapshots/4e9c275e232f10211ec88644d106a1f6a1b60e06/
+dense at penguin: a chunk 256, a sequence of 384 tokens at most (GLYD_ENGINE_PAGES=24); boundaries every 0; a prompt of 64, others of 336; experts computed on the host: false
+  /stats kv_host after the second turn: {"state":"on","limit_bytes":1073741824,"held_bytes":61606096,"blocks":47,"stored":47,"returned":5,"evicted":0,"refused":0,"declined":0,"owed":0,"waited":0,"out_bytes_per_s":652239604,"back_bytes_per_s":2085531234}
+PASS the first conversation's blocks left the GPU for the others' (40 blocks stored on the host) and its second turn found 80 of its 96 prompt tokens (it should 80), 5 blocks copied back
+PASS the two turns' replies against the same passes by hand in a slot that never lost a block (cut back to 80 of 83): the first token for token, the second token for token
+keepcheck dense --kv-host: PASS
