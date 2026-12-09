@@ -2,7 +2,7 @@
 //! parser every command uses, a level's name from a layout, the Hub repo a model is pre-packed in at a level, and the
 //! checkpoints whose wren is exact (quantization-aware releases).
 //!
-//! Levels: penguin (lossless), kestrel (6.5 bits), linnet (5.5), wren (4.5), hummingbird (MoE experts at 2-4 bits by use).
+//! Levels: penguin (lossless), kestrel (6.5 bits), linnet (5.5), wren (4.5), hummingbird (MoE experts at 2-3 bits by use).
 
 use crate::weights::Layout;
 
@@ -49,7 +49,7 @@ pub static LEVELS: [Level; 5] = [
     Level {
         name: "hummingbird",
         layout: Some(Layout::Hummingbird),
-        bits: "2-4 on experts",
+        bits: "2-3 on experts",
         lossless: false,
         bar: Some(Bar { kl_mean: 0.12, top1: 0.90, task_drop: 0.10 }),
     },
