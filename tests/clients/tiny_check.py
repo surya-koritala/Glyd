@@ -180,13 +180,20 @@ def main():
         m = r.model_dump()["choices"][0]["message"]
         reasoning = m.get("reasoning_content") or m.get("reasoning") or ""
         # (what it writes first is reasoning, and none of it is the answer: with no reasoning there is no answer either. Random weights can close the thinking (or end)
-        # at once, or write only tokens that are no text (spaces trimmed, special tokens): main's GPU job had 24 of those, and nothing in either field)
-        assert reasoning or not (m.get("content") or "").strip() or r.usage.completion_tokens <= 2, r.model_dump()
+        # at once, or write only tokens that are no text (spaces trimmed, special tokens): main's GPU job had 24 of those, and nothing in either field.
+        # Most of the model's 4,096 ids are no character of its tokenizer's 105, so the thinking can also close after tokens of no text and the answer after it
+        # have some (run 48192994794: 15 thinking tokens, no reasoning, the answer 'W'): the answer is then no longer than the tokens after the thinking, a
+        # character a token, which the usage's reasoning_tokens (the closing mark counted) leaves)
+        def after_thinking(text, u):
+            rt = u.completion_tokens_details.reasoning_tokens if u and u.completion_tokens_details else None
+            return rt is not None and len(text.strip()) <= u.completion_tokens - rt
+        assert reasoning or not (m.get("content") or "").strip() or r.usage.completion_tokens <= 2 or after_thinking(m.get("content") or "", r.usage), r.model_dump()
         assert r.choices[0].finish_reason in ("stop", "length"), r.model_dump()
-        chunks = list(c.chat.completions.create(model=model, messages=ask, max_tokens=24, stream=True))
+        chunks = list(c.chat.completions.create(model=model, messages=ask, max_tokens=24, stream=True, stream_options={"include_usage": True}))
         streamed = "".join((x.choices[0].delta.model_dump().get("reasoning_content") or x.choices[0].delta.model_dump().get("reasoning") or "") for x in chunks if x.choices)
         answer = "".join((x.choices[0].delta.content or "") for x in chunks if x.choices)
-        assert streamed or not answer.strip() or (chunks[-1].usage and chunks[-1].usage.completion_tokens <= 2) or len([x for x in chunks if x.choices]) <= 3, chunks
+        assert streamed or not answer.strip() or (chunks[-1].usage and chunks[-1].usage.completion_tokens <= 2) or len([x for x in chunks if x.choices]) <= 3 \
+            or after_thinking(answer, chunks[-1].usage), chunks
 
     @check
     def openai_several_choices_and_a_seed():
