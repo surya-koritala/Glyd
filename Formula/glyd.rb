@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.38.1"
+  version "0.38.2"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.38.1/glyd-v0.38.1-macos-arm64.tar.gz"
-      sha256 "031b1e78f40bb172e2acb588b8b35b809066405cb43c8ae568d10ae3e7c2a62c"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.38.2/glyd-v0.38.2-macos-arm64.tar.gz"
+      sha256 "366df6e4a26ab109657d36193dafc2c200d2b4dc016e1ba43a5fe77523207300"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.38.1.tar.gz"
-      sha256 "d0830ae2a367605eeeef86ec332c8e6ebcde73edc1fddd45bd5821c21605f8d5"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.38.2.tar.gz"
+      sha256 "9b0964e12990a03109f4a8407aa114f85c95c53eab27d608a956281b61c717ff"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.38.1/glyd-v0.38.1-linux-x86_64.tar.gz"
-      sha256 "e25471eae19baf45608303b832dbfb4974d759f05ce1826c5899e6467ac5022b"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.38.2/glyd-v0.38.2-linux-x86_64.tar.gz"
+      sha256 "c9bb1221b5af9b9b0070eb69c585ba5b35be3080e8fbad804d4c57566a2c4c44"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.38.1/glyd-v0.38.1-linux-aarch64.tar.gz"
-      sha256 "be2f7b34475c03a5cf1f5d8387690f2d70b7ac4305fb93ac8e65442cd3e24e5c"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.38.2/glyd-v0.38.2-linux-aarch64.tar.gz"
+      sha256 "55eff1cf2e503cf507d6170f6d8dd9f9de09bf3415a30b8b8f80155a75fb78d4"
     end
   end
 
