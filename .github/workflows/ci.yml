@@ -1400,17 +1400,18 @@ jobs:
       - run: cargo test --profile ci -p glyd-engine --no-default-features
 
   # The fast gate: passes when every job of the gate succeeded or was skipped (a pull request that changes only docs skips the heavy ones, so it reports in
-  # seconds). On a full run the recorded plans and the kernels' compile are in it; the three systems, Minimum Rust version and the release build wait for it.
+  # seconds). On a full run the recorded plans are in it, and the three systems, Minimum Rust version and the release build wait for it; the kernels' compile
+  # (nvcc and HIP, the gate's only where a change touches the kernels) runs beside it and counts in `Full tier` and `CI result`.
   gate:
     name: Fast gate
     if: always()
-    needs: [changes, check, codec, rust, engine, plans, kernels, hip, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, gpu]
+    needs: [changes, check, codec, rust, engine, plans, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, gpu]
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
       - env:
           CHANGES: ${{ needs.changes.result }}
-          RESULTS: ${{ needs.changes.result }} ${{ needs.check.result }} ${{ needs.codec.result }} ${{ needs.rust.result }} ${{ needs.engine.result }} ${{ needs.plans.result }} ${{ needs.kernels.result }} ${{ needs.hip.result }} ${{ needs.installers.result }} ${{ needs.site.result }} ${{ needs.docker.result }} ${{ needs.cpu-pack.result }} ${{ needs.sign.result }} ${{ needs.winget.result }} ${{ needs.ibis.result }} ${{ needs.fuzz-build.result }} ${{ needs.fuzz.result }} ${{ needs.starlings.result }}
+          RESULTS: ${{ needs.changes.result }} ${{ needs.check.result }} ${{ needs.codec.result }} ${{ needs.rust.result }} ${{ needs.engine.result }} ${{ needs.plans.result }} ${{ needs.installers.result }} ${{ needs.site.result }} ${{ needs.docker.result }} ${{ needs.cpu-pack.result }} ${{ needs.sign.result }} ${{ needs.winget.result }} ${{ needs.ibis.result }} ${{ needs.fuzz-build.result }} ${{ needs.fuzz.result }} ${{ needs.starlings.result }}
           GPU: ${{ needs.gpu.result }}
         run: |
           echo "the gate's jobs: $RESULTS; the GPU tests: $GPU"
@@ -1447,7 +1448,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [changes, gate, tree, signoff, full, mac-route, platform, msrv, engine-release, new-releases, main-state]
+    needs: [changes, gate, tree, signoff, full, kernels, hip, mac-route, platform, msrv, engine-release, new-releases, main-state]
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
