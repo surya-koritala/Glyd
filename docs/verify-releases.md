@@ -1,7 +1,9 @@
 # Verifying a release
 
-Every release's files are signed and attested by the workflow that built them, with no key of ours involved: GitHub's OIDC identity for the workflow run is
-what Sigstore certifies. A file that did not come from `surya-koritala/Glyd`'s release workflows at a `v*` tag does not verify.
+Every release's files are signed and attested by the release's own run, with no key of ours involved: GitHub's OIDC identity for the workflow run is
+what Sigstore certifies. One run of `.github/workflows/release.yml` builds and signs a release; the compression program's files are signed by `release.yml`
+itself, and the engine's by `release-gpu.yml`, a piece of the same run (a certificate names the workflow file whose job signed, and that is the name every
+earlier release's engine files carry). A file that did not come from `surya-koritala/Glyd`'s release run at a `v*` tag does not verify.
 
 ## What is published
 
@@ -10,7 +12,7 @@ For a release `vX.Y.Z`, on its GitHub release page:
 | File | What it is |
 |---|---|
 | `glyd-vX.Y.Z-PLATFORM.tar.gz`, `glyd-engine-vX.Y.Z-PLATFORM.tar.gz`, the wheels | the files themselves (`.sha256` beside each tarball, as before) |
-| `SHA256SUMS` and `SHA256SUMS-engine` | the SHA-256 of every tarball and wheel of `release.yml` and of `release-gpu.yml` |
+| `SHA256SUMS` and `SHA256SUMS-engine` | the SHA-256 of the compression program's tarballs and wheels, and of the engine's tarballs and Windows zip |
 | `FILE.sigstore.json` | a keyless [cosign](https://docs.sigstore.dev/) signature bundle for each tarball and for each `SHA256SUMS*` list |
 | `glyd-vX.Y.Z.spdx.json`, `glyd-engine-vX.Y.Z.spdx.json` | an SBOM (SPDX 2.3) of the source the files were built from (the Rust crates in `Cargo.lock`) |
 
@@ -28,7 +30,7 @@ gh attestation verify glyd-vX.Y.Z-linux-x86_64.tar.gz --repo surya-koritala/Glyd
   --signer-workflow surya-koritala/Glyd/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z --predicate-type https://spdx.dev/Document/v2.3
 ```
 
-The first checks where and how the file was built (the workflow, the tag, the commit); the second, its SBOM. For the engine bundles (`glyd-engine-...`) the workflow is `release-gpu.yml`.
+The first checks where and how the file was built (the workflow, the tag, the commit); the second, its SBOM. For the engine's files (`glyd-engine-...`) the signing workflow is `release-gpu.yml`.
 
 With `cosign` alone, no GitHub account needed:
 
@@ -39,7 +41,7 @@ cosign verify-blob --bundle glyd-vX.Y.Z-linux-x86_64.tar.gz.sigstore.json \
   glyd-vX.Y.Z-linux-x86_64.tar.gz
 ```
 
-The identity is exact: the workflow (`release.yml`; `release-gpu.yml` for the engine bundles) at the tag of the release you are checking.
+The identity is exact: the workflow (`release.yml`; `release-gpu.yml` for the engine's files) at the tag of the release you are checking.
 
 Or verify the list once and check the files against it: `cosign verify-blob` the same way on `SHA256SUMS` (and `SHA256SUMS-engine`), then `sha256sum -c SHA256SUMS --ignore-missing`.
 
@@ -52,10 +54,10 @@ From release 0.34.0, `scripts/install.sh` downloads the signature beside each ta
 or signed by anything else is not installed. A release before 0.34.0 has no signature: the installer says so and goes on with the sha256 alone.
 
 - `GLYD_SKIP_VERIFY=1` installs a tarball without the signature check (the sha256 is still checked), for a mirror or a build of your own that has none.
-- `GLYD_VERIFY_IDENTITY` replaces the whole identity that may have signed (`https://github.com/surya-koritala/Glyd/.github/workflows/release.yml@refs/heads/BRANCH`), to try a release built from a branch (a dry run of the release workflow).
+- `GLYD_VERIFY_IDENTITY` replaces the whole identity that may have signed (`https://github.com/surya-koritala/Glyd/.github/workflows/release.yml@refs/heads/BRANCH`), to try the files of a rehearsal of the release from a branch (`gh workflow run release.yml --ref BRANCH`).
 - `GLYD_ENGINE_TARBALL` (your own build of the engine) is not checked: it is yours.
 
-`scripts/check_install_verify.sh` (run in CI) checks these cases with a stand-in cosign; `install-check.yml` runs the installer on each published release.
+`scripts/check_install_verify.sh` (run in CI) checks these cases with a stand-in cosign. The release's run checks every file's signature as the installers do before it attaches it, and runs the installer on the published release.
 
 ## What is not covered yet
 

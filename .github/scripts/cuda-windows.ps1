@@ -1,4 +1,4 @@
-# One CUDA toolkit on a Windows runner, for release-gpu.yml: NVIDIA's network installer for VERSION, checked against SHA256, with only what nvcc
+# One CUDA toolkit on a Windows runner, for release.yml (the engine's Windows build): NVIDIA's network installer for VERSION, checked against SHA256, with only what nvcc
 # needs to build the engine's kernels and the GPU library (the compiler, the runtime's headers and static library; from CUDA 13 the crt headers and
 # NVVM are their own packages). (Install and Probe write with Write-Host: a function's output is its return value in PowerShell.) A probe .cu with the headers both use is compiled and linked; where that fails (a package named differently in a later
 # installer), the whole toolkit is installed, as before.

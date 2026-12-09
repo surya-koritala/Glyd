@@ -5,8 +5,6 @@
 # Run by ci.yml's Checks job (with the fork guard's lint); by hand: bash .github/scripts/check-one-ci.sh [FILES]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-# (the release chain's one link left until the release is one pipeline: docker.yml starts when release-gpu.yml ends. Nothing else.)
-allowed=" docker.yml:workflow_run "
 fail=0
 if [ $# -eq 0 ]; then set -- .github/workflows/*.yml; fi
 for f in "$@"; do
@@ -25,7 +23,7 @@ for f in "$@"; do
     on && ev == "push" && /^    [a-z-]+:/ { k = $1; sub(/:.*$/, "", k); print "push." k }
   ' "$f")
   for ev in pull_request pull_request_target merge_group workflow_run; do
-    if grep -qx "$ev" <<< "$events" && [[ "$allowed" != *" $base:$ev "* ]]; then
+    if grep -qx "$ev" <<< "$events"; then
       echo "$f: starts on $ev: only ci.yml may (a pull request, a push or a timer starts one run, of CI)"; fail=1
     fi
   done

@@ -1,175 +1,275 @@
-name: Release (glyd)
+name: Release
 
-# On a version tag: build the CLIs, the shared libraries and the PyPI package glyd (a binary wheel of the glyd
-# program, no Python code: cargo xtask wheel) for Linux (x86_64, aarch64: glibc 2.28, manylinux_2_28) and macOS (arm64),
-# attach them to the GitHub release, and publish them: to PyPI by trusted
-# publishing (pypi.org trusts this workflow file, in the `pypi` environment, no
-# token), to crates.io when the CARGO_REGISTRY_TOKEN secret is set. Glyd's engine (glyd
-# with the engine linked, the tarballs and the zip install.sh and install.ps1 take) is
-# built by release-gpu.yml on the same tag: nothing of it is built here, and the wheel
-# does not hold it (PyPI takes at most 100 MB a file).
+# The release, one pipeline, one run: from a pushed v* tag to the install check. In order:
+#   plan            the tag, its commit (on main or a release-* branch), its version files (cargo xtask bump-version --check TAG), and CI's full run passed on
+#                   that commit (.github/scripts/ci-passed.sh, as this workflow's commit has it; -f untested_ok=true in an emergency only)
+#   cli             the compression program and its libraries for Linux x86_64 and aarch64 (manylinux_2_28: glibc 2.28) and macOS arm64 (with the engine
+#                   linked: the CPU backend), and the PyPI wheels of the glyd program (cargo xtask wheel: no Python code), each wheel installed and run
+#   engine          Glyd's engine (glyd with the engine linked, CUDA 13 and CUDA 12 kernels) for Linux x86_64 and aarch64 (glibc 2.28), and engine-bundle
+#                   packs and checks its tarballs; engine-windows-exe and engine-windows the Windows x86_64 glyd.exe and zip, installed by install.ps1
+#   sign            provenance, SBOM and Sigstore signatures of the compression program's files (this file's identity); sign-engine the engine's, in
+#                   release-gpu.yml (that file's identity, which every released verifier of the engine's files names: see its comment)
+#   release         the 29 files checked (names, sha256, signatures as the installers check them), attached to the GitHub release, which is made a draft
+#                   first where there is none and published once every file is there
+#   pypi            glyd on PyPI by trusted publishing (pypi.org trusts this file in the `pypi` environment; no token)
+#   docker          the images ghcr.io/surya-koritala/glyd:VERSION (the engine) and :VERSION-cpu, amd64 and arm64, built from the release's own files and
+#                   run (docker/check.sh), then pushed and joined into multi-arch tags (docker-tags; latest and cpu move to the newest release only)
+#   release-files   Formula/glyd.rb (cargo xtask bump-formula) and the winget manifests (scripts/winget_manifest.sh) regenerated from the release's
+#                   files and checked, kept as the run's artifact `release-files`: scripts/release.sh files and tap propose them (RELEASING.md)
+#   install         the release installed as users install it, on fresh machines: pip install glyd==VERSION (Python 3.8 and 3.14) and scripts/install.sh on
+#                   Linux x86_64, aarch64 and macOS; install-gpu the install and a first answer on the GPU machine (GPU_RUNNER)
+#   site            the site rebuilt on main with this tag's guide at /guide/vX.Y.Z/ (gh workflow run ci.yml --ref main -f task=site: a tag's run may not
+#                   deploy to the github-pages environment)
+# No crates.io publish: nothing has ever been published there, and no registry token is configured.
 #
-# What publishes: a pushed v* tag, or a dispatch whose `tag` is one, that exists, whose
-# commit is on main or a release-X.Y.Z branch, whose version files all say the tag's version
-# (cargo xtask bump-version --check TAG), and on whose exact commit CI (ci.yml) has succeeded in a
-# push or a run by hand (a pull request's run tests a merge, not the commit). Tag a commit after
-# its CI passed (scripts/release_ready.sh VERSION says), an rc too: tag a main commit whose own CI
-# run passed. A tag whose commit has no passed run fails here: run CI on the tag (gh workflow run
-# ci.yml --ref vX.Y.Z), then re-run this run (gh run rerun RUN). In an emergency only, a dispatch
-# with the tag and -f untested_ok=true publishes it without CI's success, and says so in a
-# warning. The `plan` job decides that once; every later job builds the commit it names, and
-# a dispatch builds the tag's commit, not the ref it was run on (run it on a branch with a fixed
-# workflow to re-run a tag whose own run failed).
-# Run by hand without a tag (gh workflow run release.yml --ref BRANCH): the same builds and
-# checks of that branch, kept as the run's artifacts only; no release, no tag, no publishing.
+# By hand (gh workflow run release.yml --ref REF [-f ...]):
+#   on a v* tag (--ref vX.Y.Z)     the same as its push: publishes it (a release's files are signed by this workflow at the tag, which the installers check)
+#   on any other ref               a REHEARSAL: every build, check and signature, with a throwaway pre-release version that exists only in this run (-f version=,
+#                                  default the next patch's rcN, N this run's number; never a tag), and each publishing job in a dry run that checks its
+#                                  inputs and prints what it would do. Nothing public changes: no tag, no release, no PyPI, no image, no tap, no pull request,
+#                                  no site. (The signatures are real, of a branch: they are in Sigstore's public log, named by the branch, and no installer
+#                                  takes them for a release's.)
+#   -f task=install-check [-f tag=vX.Y.Z]   a published release installed as users install it, Homebrew too (run it after the tap is updated)
+#   -f task=consumer-bench         the consumer benchmarks of the ref against llama.cpp and Ollama on the GPU machine (by hand only)
 #
-# Permissions: read everywhere but `attach` (it uploads to the release); `plan` also reads the
-# Actions runs (actions: read), in a step that runs nothing of the tag's tree. `publish-pypi`
-# has id-token: write, and runs only Python's setup, the wheels' download and PyPI's action, and `sign` (id-token and attestations: write) only the
-# sign-release action on the files the build made (provenance, SBOM and Sigstore signatures: docs/verify-releases.md); the
-# crates.io token is in the environment of the one step that publishes. Every action is a commit,
-# with its version in the comment.
+# Where the jobs run: a release on GitHub's fresh machines, every job: its files are signed and published, and the project's own machines keep state between
+# jobs and run pull requests' code (the PC, Dependabot's too; the Mac), and the AWS pools have no Docker (Linux) and no administrator to install CUDA (Windows),
+# which these builds need. A rehearsal builds Linux x86_64 on the PC (CI_RUNNER) and macOS on the owner's Mac where MACOS_RUNNER names it and it is online.
+#
+# Permissions: read everywhere; `release` writes the release (contents: write), `docker` and `docker-tags` push images (packages: write), `site` starts a run
+# of ci.yml (actions: write); `sign` (here) and `sign` (release-gpu.yml) have id-token and attestations: write and run pinned actions only on the files as
+# built; `pypi` has id-token: write and runs no code of the repository. Every action is a commit, with its version in the comment.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      task:
+        description: "release: on a v* tag (--ref vX.Y.Z) publish it; on any other ref a rehearsal that publishes nothing. install-check: a published release installed as users install it. consumer-bench: the consumer benchmarks on the GPU machine"
+        type: choice
+        options: [release, install-check, consumer-bench]
+        default: release
       tag:
-        description: "Release to publish (e.g. v0.26.0): that tag's commit is built and published; it must exist and be on main or a release-* branch. Empty: build only, of the ref chosen, as the run's artifacts"
-        required: false
+        description: "install-check: the release to check, vX.Y.Z (default: the latest release)"
+        type: string
+        default: ""
+      version:
+        description: "A rehearsal's version, in this run only (X.Y.ZrcN, aN or bN; default: the next patch's rcN, N this run's number)"
+        type: string
         default: ""
       untested_ok:
-        description: "Emergencies only, with a tag: publish it although CI has not succeeded on its commit"
+        description: "Emergencies only, on a tag: publish it although CI's full run has not passed on its commit"
         type: boolean
-        required: false
         default: false
 
 permissions:
   contents: read
 
+# (a release's run is never cancelled; one run at a time for each ref and task)
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.task || 'release' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   plan:
-    # What this run builds (a commit, not a ref: a tag can move between jobs) and whether it publishes.
+    name: Plan
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read # CI's runs on the tag's commit
     outputs:
+      task: ${{ steps.plan.outputs.task }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
       sha: ${{ steps.plan.outputs.sha }}
       tag: ${{ steps.plan.outputs.tag }}
       label: ${{ steps.plan.outputs.label }}
       version: ${{ steps.plan.outputs.version }}
-      publish: ${{ steps.plan.outputs.publish }}
+      semver: ${{ steps.plan.outputs.semver }}
+      x64: ${{ steps.route.outputs.x64 }}
+      x64-pc: ${{ steps.route.outputs.x64-pc }}
+      mac: ${{ steps.route.outputs.mac }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # every branch and tag: which branches hold the tag's commit
           persist-credentials: false
-      # (cargo xtask bump-version --check below: the repository's own tasks, the standard library only, built here in seconds)
+      # (cargo xtask bump-version below: the repository's own tasks, the standard library only, built here in seconds)
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.97.1"
-      - name: Plan
+      - name: Plan (what this run builds, and whether it publishes)
         id: plan
         env:
           EVENT: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          TASK: ${{ inputs.task }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RUN_NUMBER: ${{ github.run_number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           fail() { printf '::error::%s\n' "$*"; exit 1; }
-          case "$EVENT" in
-            push) tag="$REF_NAME" ;;
-            workflow_dispatch) tag="$INPUT_TAG" ;;
-            *) fail "release.yml does not run on $EVENT" ;;
+          cargo_version() { grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2; }
+          # (a version as Cargo spells it, which glyd --version prints: 0.39.0rc2 is 0.39.0-rc.2)
+          semver() { sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+)rc([0-9]+)$/\1-rc.\2/; s/^([0-9]+\.[0-9]+\.[0-9]+)a([0-9]+)$/\1-alpha.\2/; s/^([0-9]+\.[0-9]+\.[0-9]+)b([0-9]+)$/\1-beta.\2/' <<< "$1"; }
+          task=${TASK:-release}; build=true; publish=false; tag=""
+          case "$EVENT/$task" in
+            push/*) tag=$REF_NAME; publish=true ;;
+            workflow_dispatch/release) if [ "$REF_TYPE" = tag ]; then tag=$REF_NAME; publish=true; fi ;;
+            workflow_dispatch/install-check | workflow_dispatch/consumer-bench) build=false ;;
+            *) fail "release.yml does not run on $EVENT ($task)" ;;
           esac
-          if [ -z "$tag" ]; then
-            # no tag: build this ref as it stands, publish nothing
-            sha="$GITHUB_SHA"; label="dev-${GITHUB_SHA:0:7}"; publish=false
-            cargo xtask bump-version --check
-          else
+          sha=$GITHUB_SHA
+          if [ "$publish" = true ]; then
             [[ "$tag" =~ ^v[0-9][0-9A-Za-z._-]*$ ]] || fail "$(printf '%q' "$tag") is not a v* version tag"
             git rev-parse -q --verify "refs/tags/$tag^{commit}" > /dev/null || fail "$tag is not a tag of this repository"
             sha=$(git rev-parse "refs/tags/$tag^{commit}")
+            [ "$sha" = "$GITHUB_SHA" ] || fail "$tag is at $sha, and this run is of $GITHUB_SHA: run it on the tag (--ref $tag)"
             on=$(git branch -r --contains "$sha" --format='%(refname:short)' | grep -E '^origin/(main|release-[0-9].*)$' || true)
             [ -n "$on" ] || fail "$tag is at $sha, which is on neither main nor a release-* branch"
             echo "$tag is $sha, on: $(echo "$on" | tr '\n' ' ')"
-            git checkout -q --detach "$sha"
             [ -f xtask/Cargo.toml ] || fail "$tag has no xtask/, which checks its version files"
             cargo xtask bump-version --check "$tag"
-            label="$tag"; publish=true
+            version=$(cargo xtask bump-version --py "$(cargo_version)")
+            # (the installers name the files by the version in Python's spelling: the tag is spelled so, v0.39.0rc1, never v0.39.0-rc.1)
+            [ "$tag" = "v$version" ] || fail "$tag: a release's tag is v$version (the version as the installers spell it)"
+            label=$tag
+          elif [ "$build" = true ]; then
+            # a rehearsal: this ref's files, under a throwaway pre-release version that exists only in this run
+            cargo xtask bump-version --check
+            base=$(cargo_version); base=${base%%[!0-9.]*}
+            if [ -n "$INPUT_VERSION" ]; then v=$INPUT_VERSION; else IFS=. read -r x y z <<< "$base"; v="$x.$y.$((z + 1))rc$RUN_NUMBER"; fi
+            version=$(cargo xtask bump-version --py "$v") || fail "$(printf '%q' "$v") is not a version here (X.Y.Z with rcN, aN or bN)"
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(rc|a|b)[0-9]+$ ]] || fail "a rehearsal's version is a pre-release (X.Y.ZrcN, aN or bN), not $version"
+            ! git rev-parse -q --verify "refs/tags/v$version" > /dev/null || fail "v$version is a tag: a rehearsal's version is never one"
+            label=v$version
+            echo "a rehearsal of $GITHUB_REF ($sha) as $version: nothing is published"
+          elif [ "$task" = install-check ]; then
+            tag=$INPUT_TAG
+            [ -n "$tag" ] || tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName) || fail "cannot read the latest release"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+((rc|a|b)[0-9]+)?$ ]] || fail "$(printf '%q' "$tag") is not a release's tag"
+            git rev-parse -q --verify "refs/tags/$tag^{commit}" > /dev/null || fail "$tag is not a tag of this repository"
+            sha=$(git rev-parse "refs/tags/$tag^{commit}"); version=${tag#v}; label=$tag
+          else
+            version=""; label=""
           fi
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "$sha is not a commit"
-          # (the version in Python's spelling, 0.36.0rc1, as the wheel is named: the version files agree, checked above)
-          version=$(cargo xtask bump-version --py "$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)")
           {
+            echo "task=$task"
+            echo "build=$build"
+            echo "publish=$publish"
             echo "sha=$sha"
             echo "tag=$tag"
             echo "label=$label"
             echo "version=$version"
-            echo "publish=$publish"
+            echo "semver=$(semver "$version")"
           } >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
-      - name: CI passed on the commit
-        # A push's, the nightly's or a by-hand run of ci.yml tests the commit itself with the slow tier (or a run by hand on main that names it, -f commit=SHA); a pull
-        # request's run tests its merge with main, and it and a merge queue's run only the fast gate, so they do not count. (.github/scripts/ci-passed.sh, as this
-        # workflow's commit has it: the tag's tree may be older than the script.)
+      - name: CI's full run passed on the commit
+        # A run of ci.yml counts when its `Full tier` passed on the commit itself (a push's, a timer's or one by hand), or in a run by hand on main that names it
+        # (-f commit=SHA); a pull request's tests a merge, and never counts. (.github/scripts/ci-passed.sh as this workflow's commit has it: the tag's tree may be older.)
         if: steps.plan.outputs.publish == 'true'
         env:
           SHA: ${{ steps.plan.outputs.sha }}
           TAG: ${{ steps.plan.outputs.tag }}
-          UNTESTED_OK: ${{ github.event.inputs.untested_ok }}
+          UNTESTED_OK: ${{ inputs.untested_ok }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           fail() { printf '::error::%s\n' "$*"; exit 1; }
           if [ "$UNTESTED_OK" = true ]; then
-            echo "::warning::untested_ok: $TAG ($SHA) is released without CI's success on its commit"; exit 0
+            echo "::warning::untested_ok: $TAG ($SHA) is released without CI's full run passed on its commit"; exit 0
           fi
           git show "$GITHUB_SHA:.github/scripts/ci-passed.sh" > "$RUNNER_TEMP/ci-passed.sh" || fail "this workflow's commit has no .github/scripts/ci-passed.sh"
           rc=0; last=$(bash "$RUNNER_TEMP/ci-passed.sh" "$SHA" "$GITHUB_REPOSITORY") || rc=$?
           [ "$rc" != 2 ] || fail "cannot read CI's (ci.yml) runs on $SHA: $last"
           if [ "$rc" != 0 ]; then
-            fail "CI (ci.yml) has not succeeded on $SHA, $TAG's commit, in a push or a run by hand (its latest run: ${last:-none}). Run it in full by hand, which no push stops: gh workflow run ci.yml --ref main -f commit=$SHA; once it has passed, re-run this run: gh run rerun $GITHUB_RUN_ID. In an emergency only, run this workflow by hand with -f tag=$TAG -f untested_ok=true"
+            fail "CI's full run (ci.yml) has not passed on $SHA, $TAG's commit ($last). Run it by hand, which no push stops: gh workflow run ci.yml --ref main -f commit=$SHA; once it has passed, re-run this run: gh run rerun $GITHUB_RUN_ID. In an emergency only: gh workflow run release.yml --ref $TAG -f untested_ok=true"
           fi
-          echo "CI (ci.yml) succeeded on $SHA"
+          echo "CI's full run (ci.yml) passed on $SHA"
+      - name: Where the builds run
+        # (a release: GitHub's fresh machines. A rehearsal: Linux x86_64 on the PC where CI_RUNNER names it, macOS on the owner's Mac where MACOS_RUNNER names it
+        # and a runner with those labels is online, listed with GH_RUNNER_TOKEN, which may read the runners; GitHub's otherwise)
+        id: route
+        env:
+          PUBLISH: ${{ steps.plan.outputs.publish }}
+          BUILD: ${{ steps.plan.outputs.build }}
+          PC: ${{ vars.CI_RUNNER }}
+          LABELS: ${{ vars.MACOS_RUNNER }}
+          GH_TOKEN: ${{ vars.MACOS_RUNNER && secrets.GH_RUNNER_TOKEN || '' }}
+        run: |
+          set -uo pipefail
+          x64='"ubuntu-latest"'; pc=false; mac='"macos-latest"'
+          if [ "$PUBLISH" = true ] || [ "$BUILD" != true ]; then
+            echo "every job on GitHub's machines"
+          else
+            if [ -n "$PC" ] && jq -e 'type == "array" and length > 0' <<< "$PC" > /dev/null 2>&1; then x64=$(jq -c . <<< "$PC"); pc=true; fi
+            if [ -z "$LABELS" ]; then why="MACOS_RUNNER is not set"
+            elif ! want=$(jq -ce 'select(type == "array" and length > 0 and all(.[]; type == "string"))' <<< "$LABELS" 2> /dev/null); then why="MACOS_RUNNER is not a list of labels"
+            elif [ -z "$GH_TOKEN" ]; then why="no token that may list the runners"
+            elif ! list=$(curl -fsS --max-time 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100"); then why="the runners could not be listed"
+            else
+              up=$(jq -r --argjson want "$want" '[.runners[] | select(.status == "online" and (($want | map(ascii_downcase)) - [.labels[].name | ascii_downcase] | length) == 0) | .name] | join(", ")' <<< "$list" 2> /dev/null) || up=""
+              if [ -n "$up" ]; then mac=$want; why="online: $up"; else why="no runner with those labels is online"; fi
+            fi
+            echo "Linux x86_64 on $x64; macOS on $mac ($why)"
+          fi
+          { echo "x64=$x64"; echo "x64-pc=$pc"; echo "mac=$mac"; } >> "$GITHUB_OUTPUT"
 
-  build:
+  cli:
+    # The compression program, its libraries and the PyPI wheel of each platform. Linux in the manylinux_2_28 image (AlmaLinux 8, glibc 2.28, its gcc-toolset),
+    # so they run on any glibc 2.28 system and auditwheel checks the wheel's tag. The Mac's tarball holds glyd with the engine linked (the CPU backend); its wheel
+    # is the compression program alone, as on Linux (PyPI takes at most 100 MB a file, and the engine is install.sh's).
+    name: CLI ${{ matrix.name }}
     needs: plan
+    if: needs.plan.outputs.build == 'true'
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Linux: built in the manylinux_2_28 image (AlmaLinux 8, glibc 2.28, its gcc-toolset), so the
-          # libraries, the CLIs and the wheel run on any glibc 2.28 system, and auditwheel checks the tag.
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
             name: linux-x86_64
             wheel: manylinux_2_28_x86_64
             container: quay.io/pypa/manylinux_2_28_x86_64
             python: /opt/python/cp312-cp312/bin/python
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
             name: linux-aarch64
             wheel: manylinux_2_28_aarch64
             container: quay.io/pypa/manylinux_2_28_aarch64
             python: /opt/python/cp312-cp312/bin/python
           - os: macos-latest
-            target: aarch64-apple-darwin
             name: macos-arm64
             wheel: macosx_11_0_arm64
             python: python
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.name == 'macos-arm64' && fromJSON(needs.plan.outputs.mac) || matrix.name == 'linux-x86_64' && fromJSON(needs.plan.outputs.x64) || matrix.os }}
     container: ${{ matrix.container }}
     env:
       RUSTFLAGS: ${{ matrix.name == 'linux-x86_64' && '-C target-cpu=x86-64-v3' || '' }}
+      PUBLISH: ${{ needs.plan.outputs.publish }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      LABEL: ${{ needs.plan.outputs.label }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
+      # (a rehearsal on the PC or the owner's Mac: the job's own home, caches and temp folder, and on the PC a quarter of its cores; nothing on GitHub's machines)
+      - uses: ./.github/actions/pc-job
+      - name: The job's own home (the owner's Mac)
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: bash .github/scripts/own-home.sh
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
@@ -177,6 +277,9 @@ jobs:
         if: runner.os == 'macOS'
         with:
           python-version: "3.12"
+      - name: The rehearsal's version (in this run only)
+        if: needs.plan.outputs.publish != 'true'
+        run: cargo xtask bump-version "$VERSION" && cargo xtask bump-version --check "v$VERSION"
       - name: Build
         run: cargo build --release --workspace --exclude 'starlings-*'  # (Starlings' own binary is not in these packages)
       # The Mac's tarball: glyd with the engine linked, which runs models on the CPU backend there (glyd run, serve, fit and doctor; no GPU code is
@@ -194,11 +297,9 @@ jobs:
           target/release/glyd doctor --json > "$RUNNER_TEMP/doctor.json" || true
           grep -q '"backend-cpu"' "$RUNNER_TEMP/doctor.json" || { echo "glyd doctor printed no CPU backend line"; exit 1; }
       - name: Package binaries
-        env:
-          TAG: ${{ needs.plan.outputs.label }}
         run: |
           set -e
-          DIR="glyd-$TAG-${{ matrix.name }}"
+          DIR="glyd-$LABEL-${{ matrix.name }}"
           mkdir -p "$DIR"
           cp target/release/glyd target/release/glyd-store "$DIR/"
           cp target/release/libglyd_store.* target/release/libglyd.* "$DIR/" 2>/dev/null || true
@@ -208,7 +309,6 @@ jobs:
           (shasum -a 256 "$DIR.tar.gz" 2> /dev/null || sha256sum "$DIR.tar.gz") > "$DIR.tar.gz.sha256"
       - name: "The PyPI wheel (cargo xtask wheel: the glyd program as the wheel's one script, no Python code)"
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
           PLATFORM: ${{ matrix.wheel }}
         run: |
           set -e
@@ -231,7 +331,6 @@ jobs:
           [ -n "$v" ] && [ "$(printf '%s\n' "$v" 2.28 | sort -V | tail -1)" = 2.28 ] || { echo "the wheel needs $tag, past manylinux_2_28"; exit 1; }
       - name: Test the wheel
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
           PY: ${{ matrix.python }}
         run: |
           set -e
@@ -265,16 +364,315 @@ jobs:
           path: |
             glyd-*.tar.gz
             glyd-*.tar.gz.sha256
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-${{ matrix.name }}
           path: wheels/*.whl
+          if-no-files-found: error
+      - name: The workspace back to the runner's user (the container wrote it as root; the PC's next job cleans it as that user)
+        if: always() && runner.os == 'Linux' && runner.environment == 'self-hosted'
+        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
+  engine:
+    # Glyd's own engine: its release build (--no-default-features: none of a development build's commands or tuning variables), once for each Linux
+    # architecture, with CUDA 13's nvcc for its kernels (GLYD_ENGINE_RELEASE=1: machine code for sm_80, 86, 89, 90a, 100 and 120) and CUDA 12.9's beside it (the
+    # kernels a driver of CUDA 12 loads), stripped, on Rocky Linux 8 (glibc 2.28), with the build machine's paths remapped. It opens the CUDA driver at run time;
+    # nothing else is linked. Checked here: its glibc, its libraries, and that it is stripped. Rust by rustup (its files checked against Rust's signed hashes).
+    # A rehearsal takes the compiled kernels from the Actions cache where their sources did not change; a release compiles everything.
+    name: Engine ${{ matrix.name }}
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, name: linux-x86_64}
+          - {os: ubuntu-24.04-arm, name: linux-aarch64}
+    runs-on: ${{ matrix.name == 'linux-x86_64' && fromJSON(needs.plan.outputs.x64) || matrix.os }}
+    container:
+      image: nvidia/cuda:13.0.3-devel-rockylinux8
+      # (on the PC a cap on the container's memory, swap included, and its cores: ptxas cannot take the machine)
+      options: ${{ matrix.name == 'linux-x86_64' && needs.plan.outputs.x64-pc == 'true' && '--memory=12g --memory-swap=12g --cpus=8' || '' }}
+    env:
+      GLYD_ENGINE_RELEASE: "1"
+      GLYD_ENGINE_NVCC_THREADS: "2"
+      GLYD_SOURCE_COMMIT: ${{ needs.plan.outputs.sha }}
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      RUST_VERSION: "1.98.1"
+      PUBLISH: ${{ needs.plan.outputs.publish }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - id: memo
+        if: needs.plan.outputs.publish != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: .fatbin
+          key: engine-fatbin-${{ matrix.name }}-cuda13.0.3-12.9-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/hip.h', 'gpu/warp_emu.h', 'gpu/glyd_gpu_kernels.h') }}-v1
+      - name: Build
+        run: |
+          set -e
+          dnf install -y -q --disablerepo="cuda*" --setopt=install_weak_deps=False gcc-toolset-13-gcc-c++ gcc-toolset-13-binutils curl ca-certificates
+          source /opt/rh/gcc-toolset-13/enable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+          source "$HOME/.cargo/env"
+          # (a rehearsal's throwaway version, in this run only)
+          if [ "$PUBLISH" != true ]; then cargo xtask bump-version "$VERSION"; fi
+          # CUDA 12.9's nvcc beside CUDA 13's (the cuda repository of the image): the engine's kernels are built a second time, not compressed, for drivers that report CUDA 12
+          # (NVCC12: build.rs; the binary loads the one the driver's version asks for)
+          dnf install -y -q --setopt=install_weak_deps=False cuda-nvcc-12-9 cuda-cudart-devel-12-9
+          export NVCC12=/usr/local/cuda-12.9/bin/nvcc
+          rustc --version; nvcc --version | tail -2; "$NVCC12" --version | tail -2
+          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo --remap-path-prefix=$HOME/.rustup=rustup"
+          # (the engine's compiled kernels from the Actions cache where they did not change; a release compiles them)
+          if [ "$PUBLISH" != true ]; then export GLYD_ENGINE_FATBIN_CACHE="$PWD/.fatbin"; fi
+          time cargo build --release --locked -p glyd-engine --no-default-features
+          mkdir engine && cp target/release/glyd-engine engine/
+          # glyd, the one program: the compression program with this engine linked (its `engine` feature takes the engine's library without its development
+          # commands, the build just made, so cargo builds only glyd's own code now). The tarball (engine-bundle) holds it, and glyd-engine as a link to it.
+          time cargo build --release --locked -p glyd --features engine --bin glyd
+          cp target/release/glyd engine/
+      - name: Check (glibc 2.28, the system's libraries only; stripped)
+        run: |
+          set -e
+          source /opt/rh/gcc-toolset-13/enable
+          for f in engine/glyd-engine engine/glyd; do
+            needed=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
+            top() { objdump -T "$f" | grep -oE "$1_[0-9]+(\.[0-9]+)*" | sed "s/$1_//" | sort -uV | tail -1; }
+            echo "$f: $(stat -c %s "$f") bytes; needs $needed; GLIBC up to $(top GLIBC)"
+            [ "$(printf '%s\n' "$(top GLIBC)" 2.28 | sort -V | tail -1)" = 2.28 ] || { echo "$f needs GLIBC $(top GLIBC), past 2.28"; exit 1; }
+            ! readelf -S "$f" | grep -qE '\.symtab|\.debug' || { echo "$f is not stripped"; exit 1; }
+          done
+          cd engine && sha256sum glyd-engine glyd > glyd-engine.sha256 && cat glyd-engine.sha256
+      - if: needs.plan.outputs.publish != 'true' && steps.memo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: .fatbin
+          key: engine-fatbin-${{ matrix.name }}-cuda13.0.3-12.9-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/hip.h', 'gpu/warp_emu.h', 'gpu/glyd_gpu_kernels.h') }}-v1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glyd-engine-${{ matrix.name }}
+          path: |
+            engine/glyd-engine
+            engine/glyd
+            engine/glyd-engine.sha256
+          if-no-files-found: error
+      - name: The workspace back to the runner's user (the container wrote it as root; the PC's next job cleans it as that user)
+        if: always() && runner.environment == 'self-hosted'
+        # (the temp folder too: the runner cleans it as its user before the next job, and leaves it where it cannot)
+        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
+  engine-bundle:
+    # The engine's tarball for each Linux architecture, what install.sh puts beside the compression program on Linux with an NVIDIA GPU: glyd with the engine
+    # linked, glyd-engine as a link to it, LICENSE. Its GPU kernels are in the program, which loads no GPU library: none ships beside it, and this fails where
+    # the tarball holds one or the program links one. The very program the engine job built (its sha256 checked again), packed on a machine with no CUDA.
+    name: Engine tarball ${{ matrix.name }}
+    needs: [plan, engine]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: linux-x86_64}
+          - {name: linux-aarch64}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: glyd-engine/LICENSE
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: glyd-engine-${{ matrix.name }}
+          path: engine
+      - name: The tarball (glyd with the engine linked, glyd-engine as a link to it, LICENSE; no GPU library) and its sha256
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          (cd engine && sha256sum -c glyd-engine.sha256)
+          # (the program links no GPU library: it opens the driver and cuBLAS by their system names, and its kernels are its own)
+          if ldd engine/glyd | grep -i libglyd_gpu; then echo "glyd links Glyd's GPU library, which the engine no longer loads" >&2; exit 1; fi
+          d="glyd-engine-v$VERSION-$NAME"
+          mkdir -p "out/$d"
+          cp engine/glyd "out/$d/"
+          cp glyd-engine/LICENSE "out/$d/LICENSE"
+          chmod +x "out/$d/glyd"
+          # (the engine's old command: this program under that name, which it takes for the engine's command line; install.sh and ibis/tools/install.sh copy it)
+          ln -s glyd "out/$d/glyd-engine"
+          tar -C out --owner=0 --group=0 -czf "out/$d.tar.gz" "$d"
+          (cd out && sha256sum "$d.tar.gz" > "$d.tar.gz.sha256" && cat "$d.tar.gz.sha256" && tar -tzvf "$d.tar.gz")
+          if tar -tzf "out/$d.tar.gz" | grep -i libglyd_gpu; then echo "the tarball holds a GPU library, which the engine no longer loads" >&2; exit 1; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-bundle-${{ matrix.name }}
+          path: |
+            out/*.tar.gz
+            out/*.tar.gz.sha256
+          if-no-files-found: error
+
+  # Windows x86_64: glyd.exe (the compression program with Glyd's engine linked), built with CUDA 13.0.3's nvcc and CUDA 12.9.1's (NVCC12: the kernels a driver of
+  # CUDA 12 loads) in engine-windows-exe, then checked, zipped and installed by scripts/install.ps1 on a machine with no CUDA in engine-windows. No GPU library
+  # ships: the kernels are in the program, which opens nvcuda.dll. The CUDA toolkits are NVIDIA's network installers, checked against the sha256 written here, the
+  # compiler and the runtime only (.github/scripts/cuda-windows.ps1). Built here, not run on a GPU. A rehearsal takes the compiled kernels from the Actions cache.
+  # (windows-2022: its Visual Studio 2022 is the host compiler CUDA 13.0 and 12.9 list; windows-latest has Visual Studio 2026, whose STL asks for CUDA 13.4 or newer)
+  engine-windows-exe:
+    name: Engine windows-x86_64 (build)
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GLYD_ENGINE_RELEASE: "1"
+      GLYD_ENGINE_NVCC_THREADS: "2"
+      RUST_VERSION: "1.98.1"
+      PUBLISH: ${{ needs.plan.outputs.publish }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      GLYD_SOURCE_COMMIT: ${{ needs.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - id: memo
+        if: needs.plan.outputs.publish != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: .fatbin
+          key: engine-fatbin-windows-cuda13.0.3-12.9.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/hip.h', 'gpu/warp_emu.h', 'gpu/glyd_gpu_kernels.h') }}-v1
+      - name: The CUDA toolkits (13.0.3 and 12.9.1; the compiler and the runtime)
+        run: |
+          ./.github/scripts/cuda-windows.ps1 -Version 13.0.3 -Sha256 6b544a8cfea2ca18cc816dacda92064dcf821a201b35185e6c14ca17ccbc026f
+          ./.github/scripts/cuda-windows.ps1 -Version 12.9.1 -Sha256 de45c336ab4e9825018b546357dc9de5ded9f89c4f5200ef52b8eeac3b1b4072
+      - name: Build glyd.exe (MSVC's environment, both nvcc, the engine linked in)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && set" | ForEach-Object { if ($_ -match '^(.*?)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] } }
+          # (the runner's Visual Studio can be newer than the one a CUDA release lists: the build is checked by what it makes, not by nvcc's list)
+          $env:NVCC_APPEND_FLAGS = '-allow-unsupported-compiler'
+          $cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA'
+          $nvcc13 = "$cuda\v13.0\bin\nvcc.exe"; $nvcc12 = "$cuda\v12.9\bin\nvcc.exe"
+          & $nvcc13 --version | Select-Object -Last 2; & $nvcc12 --version | Select-Object -Last 2
+          rustup toolchain install $env:RUST_VERSION --profile minimal --no-self-update
+          rustup default $env:RUST_VERSION
+          # (a rehearsal's throwaway version, in this run only)
+          if ($env:PUBLISH -ne 'true') { cargo xtask bump-version $env:VERSION; if ($LASTEXITCODE) { throw 'bump-version failed' } }
+          $env:NVCC = $nvcc13; $env:NVCC12 = $nvcc12
+          # (the engine's kernels from the cache where they did not change; a release compiles them)
+          if ($env:PUBLISH -ne 'true') { $env:GLYD_ENGINE_FATBIN_CACHE = Join-Path $PWD '.fatbin' }
+          cargo build --release --locked -p glyd --features engine --bin glyd
+          if ($LASTEXITCODE) { throw 'cargo build glyd failed' }
+          Get-ChildItem target\release\glyd.exe | Select-Object FullName, Length
+      - if: needs.plan.outputs.publish != 'true' && steps.memo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: .fatbin
+          key: engine-fatbin-windows-cuda13.0.3-12.9.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/hip.h', 'gpu/warp_emu.h', 'gpu/glyd_gpu_kernels.h') }}-v1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glyd-exe-windows
+          path: target/release/glyd.exe
+          if-no-files-found: error
+
+  engine-windows:
+    name: Engine windows-x86_64 (check, zip, install)
+    needs: [plan, engine-windows-exe]
+    runs-on: windows-2022
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: glyd-exe-windows
+          path: target/release
+      - name: Check (the program starts; the system's DLLs alone), the zip, and install.ps1 on it
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          SEMVER: ${{ needs.plan.outputs.semver }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target\release\glyd.exe'
+          & $exe --version
+          if ($LASTEXITCODE) { throw 'glyd.exe does not start' }
+          # imports: the system's DLLs only (the C runtime is linked in: .cargo/config.toml)
+          # (dumpbin of the Visual Studio vswhere finds, the 64-bit host's: Visual Studio 2022 lives under Program Files, not Program Files (x86))
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1).FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found under $vs" }
+          $deps = & $dumpbin /dependents $exe | Select-String -Pattern '\.dll' | ForEach-Object { $_.Line.Trim().ToLower() }
+          $deps
+          $other = $deps | Where-Object { $_ -notmatch '^(kernel32|user32|advapi32|ws2_32|bcrypt|ntdll|userenv|shell32|ole32|oleaut32|crypt32|secur32|ncrypt|msvcrt|api-ms-win-.*|iphlpapi|dbghelp|gdi32|winmm|setupapi|cfgmgr32|rpcrt4|shlwapi|version|wintrust|ucrtbase|normaliz|psapi|propsys|mswsock|dnsapi|netapi32|bcryptprimitives|cabinet)\.dll$' }
+          if ($other) { throw "glyd.exe imports more than the system's DLLs: $other" }
+          $d = "glyd-engine-v$($env:VERSION)-windows-x86_64"
+          New-Item -ItemType Directory -Force "out\$d" | Out-Null
+          Copy-Item $exe "out\$d\glyd.exe"; Copy-Item $exe "out\$d\glyd-engine.exe"
+          Copy-Item glyd-engine\LICENSE "out\$d\LICENSE"
+          Compress-Archive -Path "out\$d" -DestinationPath "out\$d.zip"
+          $h = (Get-FileHash "out\$d.zip" -Algorithm SHA256).Hash.ToLower()
+          "$h  $d.zip" | Set-Content -NoNewline "out\$d.zip.sha256"
+          Get-Content "out\$d.zip.sha256"; Get-ChildItem out | Select-Object Name, Length
+          # the installer (scripts/install.ps1) on this zip, from a folder (GLYD_RELEASE_URL): it installs, and `glyd doctor` on a runner with no GPU says so in words
+          # (first, PowerShell's own parser on the whole script: a parse error stops it before anything runs, on every path; v0.38.0's did)
+          $tokens = $null; $errs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts\install.ps1).Path, [ref]$tokens, [ref]$errs) | Out-Null
+          if ($errs.Count) { $errs | ForEach-Object { Write-Host "scripts\install.ps1:$($_.Extent.StartLineNumber): $($_.Message)" }; throw 'scripts\install.ps1 does not parse' }
+          $env:GLYD_VERSION = $env:VERSION; $env:GLYD_RELEASE_URL = (Resolve-Path out).Path; $env:GLYD_HOME = Join-Path $PWD 'install-test'; $env:GLYD_NO_PATH = '1'
+          & .\scripts\install.ps1
+          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'LICENSE-engine') {
+            if (-not (Test-Path (Join-Path $env:GLYD_HOME $f))) { throw "the installer did not put $f in $env:GLYD_HOME" }
+          }
+          # (glyd --version says the version as Cargo spells it: 0.39.0-rc.2 for the files' 0.39.0rc2)
+          $v = & (Join-Path $env:GLYD_HOME 'glyd.exe') --version | Out-String
+          if ($v -notmatch [regex]::Escape("glyd $($env:SEMVER)")) { throw "the installed glyd says: $v" }
+          $doctor = & (Join-Path $env:GLYD_HOME 'glyd.exe') doctor 2>&1 | Out-String
+          $doctor
+          if ($doctor -notmatch 'NVIDIA|GPU') { throw 'glyd doctor says nothing of the GPU' }
+          # and -Uninstall takes out what the install put in
+          & .\scripts\install.ps1 -Uninstall
+          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'LICENSE-engine') {
+            if (Test-Path (Join-Path $env:GLYD_HOME $f)) { throw "install.ps1 -Uninstall left $f in $env:GLYD_HOME" }
+          }
+          # (doctor exits 1 here, rightly: this runner has no GPU. The step's result is the checks above, not doctor's exit code, which pwsh would return)
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-bundle-windows-x86_64
+          path: |
+            out/*.zip
+            out/*.zip.sha256
+          if-no-files-found: error
 
   sign:
-    # Provenance, an SBOM and keyless signatures of the files the release gets (.github/actions/sign-release): the one job besides publish-pypi with id-token: write; it builds nothing,
-    # takes the build's files as they are, and runs pinned actions only. docs/verify-releases.md says how to check them.
-    # (on every run, a build-only dispatch included: that is the dry run of the signing, whose files are the run's artifacts)
-    needs: [plan, build]
+    # Provenance, an SBOM and keyless signatures of the compression program's files (.github/actions/sign-release): signed by this file, at the run's ref. It builds
+    # nothing, takes the build's files as they are, and runs pinned actions only. docs/verify-releases.md says how to check them.
+    name: Sign the CLI's files
+    needs: [plan, cli]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -308,63 +706,150 @@ jobs:
             out/SHA256SUMS
             out/*.sigstore.json
             out/*.spdx.json
+          if-no-files-found: error
 
-  attach:
-    # The Linux builds run in the manylinux containers, which have no gh: the release takes every build's files
-    # here, on the runner (v0.21.0's first run stopped at "gh: command not found").
-    needs: [plan, build, sign]
-    if: needs.plan.outputs.publish == 'true' && (github.event_name == 'push' || inputs.tag != '')
+  sign-engine:
+    # The engine's files, signed in release-gpu.yml: the identity every released verifier of them names (that file's comment says why)
+    needs: [plan, engine-bundle, engine-windows]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release-gpu.yml
+    with:
+      sha: ${{ needs.plan.outputs.sha }}
+      label: ${{ needs.plan.outputs.label }}
+
+  release:
+    # The 29 files: their names, their sha256 and their signatures checked as the installers check them (cosign, the workflow file that signed, at this run's
+    # ref), then (a release) attached to the GitHub release of the tag, a draft made first where there is none (its notes the CHANGELOG's section of the version;
+    # a draft made by hand with its notes file is kept), and published once every file is there: a pre-release for an rc, "latest" for the newest version.
+    # A rehearsal checks the same and prints what it would do.
+    name: The GitHub release (29 files)
+    needs: [plan, cli, sign, sign-engine]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
+      attestations: read # (gh attestation verify)
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      LABEL: ${{ needs.plan.outputs.label }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      PUBLISH: ${{ needs.plan.outputs.publish }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: tarballs-*
+          pattern: "{tarballs,wheels,engine-bundle}-*"
           path: out
           merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: wheels-*
+          pattern: "{signatures,engine-signatures}"
           path: out
           merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: signatures
-          path: out
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
-          sparse-checkout: glyd-engine/models.json
+          sparse-checkout: |
+            glyd-engine/models.json
+            CHANGELOG.md
+          sparse-checkout-cone-mode: false
           path: src
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.4 # (install.sh pins the same)
       - name: The model names, for glyd names update
         # glyd-engine/models.json and its sha256 are assets of the release: `glyd names update` fetches the latest release's (releases/latest/download/models.json) and keeps it only where the sha256 matches
         run: |
           cp src/glyd-engine/models.json out/models.json
           (cd out && sha256sum models.json > models.json.sha256 && cat models.json.sha256)
-      - name: Attach to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.plan.outputs.tag }}
+      - name: The 29 files, their sha256 and their signatures
         run: |
-          ls -la out
-          gh release upload "$TAG" out/* --clobber --repo "$GITHUB_REPOSITORY"
+          set -euo pipefail
+          fail() { printf '::error::%s\n' "$*"; exit 1; }
+          want=()
+          for p in linux-x86_64 linux-aarch64 macos-arm64; do want+=("glyd-$LABEL-$p.tar.gz" "glyd-$LABEL-$p.tar.gz.sha256" "glyd-$LABEL-$p.tar.gz.sigstore.json"); done
+          for w in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_11_0_arm64; do want+=("glyd-$VERSION-py3-none-$w.whl"); done
+          want+=(SHA256SUMS SHA256SUMS.sigstore.json "glyd-$LABEL.spdx.json" models.json models.json.sha256)
+          for f in "glyd-engine-v$VERSION-linux-x86_64.tar.gz" "glyd-engine-v$VERSION-linux-aarch64.tar.gz" "glyd-engine-v$VERSION-windows-x86_64.zip"; do want+=("$f" "$f.sha256" "$f.sigstore.json"); done
+          want+=(SHA256SUMS-engine SHA256SUMS-engine.sigstore.json "glyd-engine-$LABEL.spdx.json")
+          [ "${#want[@]}" = 29 ] || fail "the list of a release's files has ${#want[@]}, not 29"
+          printf '%s\n' "${want[@]}" | sort > "$RUNNER_TEMP/want.txt"
+          (cd out && ls -1) | sort > "$RUNNER_TEMP/have.txt"
+          diff "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/have.txt" || fail "the files are not the 29 a release has (above: < missing, > not a release's)"
+          cd out
+          for s in *.sha256; do sha256sum -c --strict "$s"; done
+          sha256sum -c --strict SHA256SUMS
+          sha256sum -c --strict SHA256SUMS-engine
+          # (as install.sh, glyd update, docker/fetch.sh and winget_manifest.sh check them: the workflow file that signed, at this run's ref; a release's is its tag)
+          who() { echo "$GITHUB_SERVER_URL/$REPO/.github/workflows/$1@$GITHUB_REF"; }
+          verify() { cosign verify-blob --bundle "$2.sigstore.json" --certificate-identity "$(who "$1")" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$2" > /dev/null 2>&1 \
+            || fail "$2 is not signed by $(who "$1")"; echo "$2: signed by $(who "$1")"; }
+          for f in glyd-"$LABEL"-*.tar.gz SHA256SUMS; do verify release.yml "$f"; done
+          for f in glyd-engine-v"$VERSION"-*.tar.gz glyd-engine-v"$VERSION"-*.zip SHA256SUMS-engine; do verify release-gpu.yml "$f"; done
+          # (the build provenance GitHub keeps, as docs/verify-releases.md has a user check it)
+          gh attestation verify "glyd-$LABEL-linux-x86_64.tar.gz" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "$GITHUB_REF" > /dev/null
+          gh attestation verify "glyd-engine-v$VERSION-linux-x86_64.tar.gz" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release-gpu.yml" --source-ref "$GITHUB_REF" > /dev/null
+          echo "the 29 files are a release's: names, sha256, signatures and provenance checked"
+      - name: The release's notes (a draft made by hand keeps its own)
+        run: |
+          set -euo pipefail
+          tag=${TAG:-$LABEL}
+          # (the CHANGELOG's section of the version, `## vX.Y.Z — date`; a pre-release has none, and says where the changes are)
+          awk -v h="## $tag " 'index($0, h) == 1 { on = 1; next } on && /^## / { exit } on { print }' src/CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          [ -s "$RUNNER_TEMP/notes.md" ] || printf 'Glyd %s, a pre-release. The changes since the last release: CHANGELOG.md and changelog.d/ at this tag.\n' "$VERSION" > "$RUNNER_TEMP/notes.md"
+          echo "notes for a draft made here ($(wc -l < "$RUNNER_TEMP/notes.md") lines):"; head -5 "$RUNNER_TEMP/notes.md"
+      - name: Attach and publish
+        if: needs.plan.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          fail() { printf '::error::%s\n' "$*"; exit 1; }
+          if ! gh release view "$TAG" -R "$REPO" --json isDraft > /dev/null 2>&1; then
+            gh release create "$TAG" -R "$REPO" --draft --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          gh release upload "$TAG" -R "$REPO" --clobber out/*
+          gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/attached.txt"
+          missing=$(comm -23 "$RUNNER_TEMP/want.txt" "$RUNNER_TEMP/attached.txt")
+          [ -z "$missing" ] || fail "release $TAG lacks: $missing"
+          if [ "$(gh release view "$TAG" -R "$REPO" --json isDraft --jq .isDraft)" = true ]; then
+            pre=false; [[ "$VERSION" =~ [a-z] ]] && pre=true
+            latest=false
+            if [ "$pre" = false ]; then
+              newest=$(gh release list -R "$REPO" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // ""')
+              if [ -z "$newest" ] || [ "$(printf '%s\n%s\n' "${newest#v}" "$VERSION" | sort -V | tail -1)" = "$VERSION" ]; then latest=true; fi
+            fi
+            gh release edit "$TAG" -R "$REPO" --draft=false --prerelease="$pre" --latest="$latest"
+            echo "release $TAG published (pre-release $pre, latest $latest)"
+          else
+            echo "release $TAG was published already: its files are attached"
+          fi
+          gh release view "$TAG" -R "$REPO" --json url,isDraft,isPrerelease --jq '"\(.url) draft=\(.isDraft) prerelease=\(.isPrerelease)"'
+      - name: What a release would do (a rehearsal)
+        if: needs.plan.outputs.publish != 'true'
+        run: |
+          echo "a rehearsal publishes nothing. A release of tag v$VERSION would run:"
+          echo "  gh release create v$VERSION --draft --verify-tag --title v$VERSION --notes-file notes.md   (where no release exists yet; the notes above)"
+          echo "  gh release upload v$VERSION --clobber <the 29 files above>"
+          echo "  gh release edit v$VERSION --draft=false --prerelease=<an rc> --latest=<the newest version>"
+          ls -l out
 
-  publish-pypi:
-    # Trusted publishing: pypi.org trusts this workflow file in the `pypi` environment, so no token. The one
-    # job with id-token: write; it has no source tree, no Rust and no secret.
-    needs: [plan, build]
-    if: needs.plan.outputs.publish == 'true' && (github.event_name == 'push' || inputs.tag != '')
+  pypi:
+    # Trusted publishing: pypi.org trusts this workflow file in the `pypi` environment, so no token. No source tree, no Rust and no secret here. After the
+    # GitHub release, so a version on PyPI is a whole release's (an upload can never be made again under the same version).
+    name: PyPI
+    needs: [plan, release]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: pypi
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: wheels-*
@@ -376,34 +861,494 @@ jobs:
           packages-dir: wheels/
           skip-existing: true
 
-  publish-crates:
-    # crates.io, when the CARGO_REGISTRY_TOKEN secret is set. No id-token here; the token is in the environment
-    # of the steps that need it, not of the whole job (nor of the Rust toolchain's action).
-    needs: [plan, build]
-    if: needs.plan.outputs.publish == 'true' && (github.event_name == 'push' || inputs.tag != '')
+  pypi-dry-run:
+    # A rehearsal's PyPI: the three wheels, their names and versions, PyPI's own checks (twine check --strict), and that the version is not on PyPI; nothing
+    # is uploaded (TestPyPI is public too). Trusted publishing itself (the token PyPI gives this workflow in the `pypi` environment) runs only on a tag.
+    name: PyPI (dry run)
+    needs: [plan, release]
+    if: needs.plan.outputs.publish != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
-      - name: Is the token set?
-        id: token
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheels-*
+          path: wheels
+          merge-multiple: true
+      - name: What would be uploaded
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: echo "set=$([ -n "$CARGO_REGISTRY_TOKEN" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          want=$(printf 'glyd-%s-py3-none-%s.whl\n' "$VERSION" macosx_11_0_arm64 "$VERSION" manylinux_2_28_aarch64 "$VERSION" manylinux_2_28_x86_64)
+          [ "$(ls wheels)" = "$want" ] || { echo "::error::the wheels are not: $want"; ls wheels; exit 1; }
+          python -m pip install --quiet "twine==7.0.0"
+          python -m twine check --strict wheels/*.whl
+          if curl -fsS -o /dev/null "https://pypi.org/pypi/glyd/$VERSION/json"; then echo "::error::glyd $VERSION is on PyPI already"; exit 1; fi
+          echo "a release would upload, by trusted publishing (pypi.org: this repository, release.yml, environment pypi):"
+          ls -l wheels
+
+  docker:
+    # The images, from the release's own files (docker/Dockerfile, docker/fetch.sh: each list's Sigstore signature and each tarball's sha256 checked), each on a
+    # machine of its architecture (no emulation), and run there (docker/check.sh: --version, a file through glyd and back, doctor and serve with no GPU). A
+    # release pushes VERSION[-cpu]-ARCH, which docker-tags joins; a rehearsal builds them from this run's files and pushes nothing.
+    name: Image ${{ matrix.target }} ${{ matrix.arch }}
+    needs: [plan, release]
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [gpu, cpu]
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      V: ${{ needs.plan.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.token.outputs.set == 'true'
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: docker
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.plan.outputs.publish != 'true'
+        with:
+          pattern: "{tarballs-*,engine-bundle-*,signatures,engine-signatures}"
+          path: rel
+          merge-multiple: true
+      - name: Build and run (the release's tarballs, their signatures and sha256 checked)
+        env:
+          GLYD_RELEASE_DIR: ${{ needs.plan.outputs.publish != 'true' && format('{0}/rel', github.workspace) || '' }}
+          GLYD_VERIFY_REF: ${{ github.ref }}
+        run: bash docker/check.sh "$TARGET" "$V" glyd-image
+      - name: Push VERSION[-cpu]-ARCH
+        if: needs.plan.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${OWNER,,}/glyd"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          suffix=""; [ "$TARGET" = cpu ] && suffix="-cpu"
+          docker tag glyd-image "$image:$V$suffix-$ARCH"
+          docker push "$image:$V$suffix-$ARCH"
+          docker logout ghcr.io
+
+  docker-tags:
+    # VERSION (and latest) over the amd64 and arm64 images of the engine; VERSION-cpu (and cpu) over the compression program's; latest and cpu only where this
+    # is the newest release. Then each tag pulled and run as a user runs it.
+    name: Image tags
+    needs: [plan, docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      V: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      OWNER: ${{ github.repository_owner }}
+      PUBLISH: ${{ needs.plan.outputs.publish }}
+    steps:
+      - name: Multi-arch tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${OWNER,,}/glyd"
+          if [ "$PUBLISH" != true ]; then
+            echo "a rehearsal pushes nothing. A release would run, for \"\" and \"-cpu\":"
+            echo "  docker buildx imagetools create -t $image:$V[-cpu] [-t $image:latest|cpu] $image:$V[-cpu]-amd64 $image:$V[-cpu]-arm64"
+            exit 0
+          fi
+          latest=false; [ "$(gh release view -R "$REPO" --json tagName --jq .tagName)" = "$TAG" ] && latest=true
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          for suffix in "" "-cpu"; do
+            tags=(-t "$image:$V$suffix")
+            if [ "$latest" = true ]; then tags+=(-t "$image:$([ -z "$suffix" ] && echo latest || echo cpu)"); fi
+            docker buildx imagetools create "${tags[@]}" "$image:$V$suffix-amd64" "$image:$V$suffix-arm64"
+            docker buildx imagetools inspect "$image:$V$suffix"
+          done
+          docker logout ghcr.io
+          for suffix in "" "-cpu"; do docker run --rm "$image:$V$suffix" --version; done
+
+  release-files:
+    # Formula/glyd.rb (cargo xtask bump-formula: every sha256 from the file its url names) and the winget manifests of the Windows zip (scripts/winget_manifest.sh,
+    # from SHA256SUMS-engine, its signature checked; scripts/check_winget.sh), regenerated from the release's files and checked, kept as the artifact
+    # `release-files` with a patch of them. scripts/release.sh files opens the pull request of them (signed off by the person who runs it; this repository does not
+    # let GitHub Actions open one, and its CI would not run on one it opened), and scripts/release.sh tap puts the formula in the tap. A rehearsal makes them from
+    # this run's files (the Intel Mac's source tarball from git archive: GitHub's own archive of a tag has its own sha256).
+    name: Formula and winget manifests
+    needs: [plan, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      V: ${{ needs.plan.outputs.version }}
+      PUBLISH: ${{ needs.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        if: steps.token.outputs.set == 'true'
         with:
-          toolchain: stable
-      - name: crates.io
-        if: steps.token.outputs.set == 'true'
+          toolchain: "1.97.1"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.plan.outputs.publish != 'true'
+        with:
+          pattern: "{tarballs-*,engine-bundle-*,engine-signatures}"
+          path: ${{ runner.temp }}/rel
+          merge-multiple: true
+      - name: Regenerate and check
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          REL: ${{ runner.temp }}/rel
         run: |
-          cargo publish -p glyd || echo "glyd: already published or refused"
-          sleep 60
-          cargo publish -p glyd-store || echo "glyd-store: already published or refused"
+          set -euo pipefail
+          gh=https://github.com/$GITHUB_REPOSITORY
+          if [ "$PUBLISH" = true ]; then
+            cargo xtask bump-formula "$V"
+            sh scripts/winget_manifest.sh "$V" winget | tee "$RUNNER_TEMP/winget.log"
+            sh scripts/check_winget.sh "$V" winget
+          else
+            # (the formula's urls at this run's files: bump-formula puts the version in them and takes each sha256 from the file; then the urls go back)
+            old=$(sed -n 's/^  version "\(.*\)"$/\1/p' Formula/glyd.rb)
+            git archive --prefix="Glyd-$V/" HEAD | gzip -n > "$REL/source-v$V.tar.gz"
+            sed -i -e "s#$gh/releases/download/v$old/#file://$REL/#" -e "s#$gh/archive/refs/tags/v$old.tar.gz#file://$REL/source-v$old.tar.gz#" Formula/glyd.rb
+            cargo xtask bump-formula "$V"
+            sed -i -e "s#file://$REL/source-v$V.tar.gz#$gh/archive/refs/tags/v$V.tar.gz#" -e "s#file://$REL/#$gh/releases/download/v$V/#" Formula/glyd.rb
+            ! grep -n 'file://' Formula/glyd.rb || { echo "::error::the formula still names this run's files"; exit 1; }
+            export GLYD_RELEASE_URL="file://$REL" GLYD_VERIFY_IDENTITY="$gh/.github/workflows/release-gpu.yml@$GITHUB_REF"
+            sh scripts/winget_manifest.sh "$V" winget | tee "$RUNNER_TEMP/winget.log"
+            sh scripts/check_winget.sh "$V" winget
+          fi
+          grep -q 'signature checked' "$RUNNER_TEMP/winget.log" || { echo "::error::SHA256SUMS-engine's signature was not checked"; exit 1; }
+          grep -q "^  version \"$V\"$" Formula/glyd.rb || { echo "::error::Formula/glyd.rb does not say version $V"; exit 1; }
+          if command -v ruby > /dev/null; then ruby -c Formula/glyd.rb; fi
+          git add -N "winget/manifests/g/Glyd/Glyd/$V"
+          mkdir -p "$RUNNER_TEMP/files"
+          git diff -- Formula winget > "$RUNNER_TEMP/files/release-files.patch"
+          git diff --stat -- Formula winget
+          cp --parents Formula/glyd.rb "$RUNNER_TEMP/files/"
+          cp -r --parents "winget/manifests/g/Glyd/Glyd/$V" "$RUNNER_TEMP/files/"
+          if [ "$PUBLISH" != true ]; then echo "a rehearsal proposes nothing: a release's files go to a pull request by scripts/release.sh files $V, and the formula to the tap by scripts/release.sh tap $V"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: ${{ runner.temp }}/files
+          if-no-files-found: error
+
+  install:
+    # The release installed as a user installs it, on a fresh machine of each platform: pip install glyd==VERSION with Python 3.8 and 3.14 (the program's wheel),
+    # then scripts/install.sh (the release's tarball, its sha256 and signature checked). Each time: the version, a file through glyd and back, and what glyd run
+    # says with no GPU. A release's from PyPI and the GitHub release, right after they have it; a rehearsal's from this run's files (pip from a folder,
+    # install.sh with GLYD_RELEASE_URL=file:// and the signer at this run's ref); by hand (-f task=install-check) a published release's.
+    name: Install ${{ matrix.name }}
+    needs: [plan, release, pypi, pypi-dry-run]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.plan.outputs.task == 'install-check' || needs.release.result == 'success' && (needs.pypi.result == 'success' || needs.pypi-dry-run.result == 'success')) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, name: linux-x86_64}  # (ubuntu-latest is Ubuntu 26.04, which setup-python has no 3.8 for)
+          - {os: ubuntu-24.04-arm, name: linux-aarch64}
+          - {os: macos-latest, name: macos-arm64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      V: ${{ needs.plan.outputs.version }}
+      SEMVER: ${{ needs.plan.outputs.semver }}
+      LOCAL: ${{ needs.plan.outputs.task == 'release' && needs.plan.outputs.publish != 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: py38
+        with:
+          python-version: "3.8"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: py314
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.LOCAL == 'true'
+        with:
+          pattern: "{tarballs-*,wheels-*,signatures}"
+          path: ${{ runner.temp }}/rel
+          merge-multiple: true
+      - name: "pip install glyd==VERSION (Python 3.8 and 3.14)"
+        env:
+          PYS: ${{ steps.py38.outputs.python-path }} ${{ steps.py314.outputs.python-path }}
+          REL: ${{ runner.temp }}/rel
+        run: |
+          set -euo pipefail
+          for py in $PYS; do
+            "$py" -m venv "$RUNNER_TEMP/venv" --clear
+            pip=("$RUNNER_TEMP/venv/bin/python" -m pip install --quiet --no-cache-dir)
+            if [ "$LOCAL" = true ]; then "${pip[@]}" --no-index --find-links "$REL" "glyd==$V"
+            else
+              # (PyPI's index can lag the upload by minutes)
+              ok=0; for i in $(seq 1 20); do "${pip[@]}" "glyd==$V" && { ok=1; break; }; echo "glyd==$V not installable from PyPI yet ($i/20)"; sleep 30; done
+              [ "$ok" = 1 ] || { echo "::error::glyd==$V never became installable from PyPI"; exit 1; }
+            fi
+            g=$RUNNER_TEMP/venv/bin/glyd
+            "$g" --version | head -3
+            "$g" --version | grep -qx "glyd $SEMVER" || { echo "::error::glyd --version (Python $("$py" -V)) does not say $SEMVER"; exit 1; }
+            printf 'glyd install check %.0s' $(seq 1 500) > a.txt
+            "$g" --max a.txt -o a.glyd && "$g" -d a.glyd -o b.txt && cmp a.txt b.txt
+            # (the engine is not in the wheel: glyd run says how to get it)
+            rc=0; out=$("$g" run Qwen/Qwen3.8-27B 2>&1) || rc=$?
+            [ "$rc" = 127 ] && grep -qE 'not installed here.*getglyd.com/install.sh' <<< "$out" || { echo "$out" | head -4; echo "::error::glyd run (exit $rc) did not say how to get the engine"; exit 1; }
+            echo "pip, $("$py" -V): glyd $SEMVER, a round trip, glyd run says what it needs"
+          done
+      - name: sh scripts/install.sh
+        env:
+          REL: ${{ runner.temp }}/rel
+          SIGNER: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$LOCAL" = true ]; then export GLYD_VERSION="$V" GLYD_RELEASE_URL="file://$REL" GLYD_VERIFY_IDENTITY="$SIGNER"; fi
+          sh scripts/install.sh 2>&1 | tee install.log
+          grep -q 'Signature of .* checked' install.log || { echo "::error::install.sh checked no signature"; exit 1; }
+          grep -qE 'needs Linux with an NVIDIA GPU|the CPU backend' install.log || { echo "::error::install.sh did not say what glyd run needs"; exit 1; }
+          export PATH="$HOME/.local/bin:$PATH"
+          glyd --version | head -3
+          glyd --version | grep -qx "glyd $SEMVER" || { echo "::error::glyd --version does not say $SEMVER"; exit 1; }
+          printf 'glyd install check %.0s' $(seq 1 500) > a.txt
+          glyd --max a.txt -o a.glyd && glyd -d a.glyd -o b.txt && cmp a.txt b.txt
+          # (a 27B model: with no engine here glyd run says how to get it; a Mac's glyd has the engine, whose CPU backend refuses a model larger than the machine's memory)
+          out=$(glyd run Qwen/Qwen3.8-27B 2>&1) && { echo "::error::glyd run succeeded with no GPU"; exit 1; } || true
+          echo "$out" | head -4
+          grep -qE "needs Linux( or Windows)? with an NVIDIA GPU|not installed here|does not fit this (machine|computer's memory)" <<< "$out" || { echo "::error::glyd run did not say what it needs"; exit 1; }
+          echo "install.sh: glyd $SEMVER, a round trip, glyd run says what it needs"
+
+  install-gpu:
+    # The Rust-only install on the GPU machine (GPU_RUNNER), as a user with an NVIDIA GPU runs it: scripts/install.sh with its defaults, which installs the
+    # compression program and Glyd's engine (sha256 and signature checked) and no Python, then glyd run of a small recent model to a first answer. In a fresh
+    # container of the CUDA image, with the Hub cache of the GPU jobs, no background service and a cap on its memory. A rehearsal installs this run's files (the
+    # engine's tarball by GLYD_ENGINE_TARBALL: its signature was checked by the release job). It only installs and runs: it makes nothing that is published.
+    name: Install on the GPU machine (first answer)
+    needs: [plan, release, pypi, pypi-dry-run]
+    if: ${{ !cancelled() && vars.GPU_RUNNER != '' && needs.plan.result == 'success' && (needs.plan.outputs.task == 'install-check' || needs.release.result == 'success' && (needs.pypi.result == 'success' || needs.pypi-dry-run.result == 'success')) }}
+    runs-on: ${{ fromJSON(vars.GPU_RUNNER) }}
+    timeout-minutes: 90
+    container:
+      image: nvidia/cuda:13.0.3-devel-ubuntu24.04
+      options: --gpus all -v glyd-ci-cache:/cache --memory=28g --memory-swap=28g
+    permissions:
+      contents: read
+    env:
+      V: ${{ needs.plan.outputs.version }}
+      SEMVER: ${{ needs.plan.outputs.semver }}
+      LOCAL: ${{ needs.plan.outputs.task == 'release' && needs.plan.outputs.publish != 'true' }}
+      HF_HOME: /cache/hf
+      GLYD_NO_SERVICE: "1"
+      MODEL: ibm-granite/granite-4.2-3b:kestrel
+    steps:
+      - name: Tools (a clean Ubuntu has curl; this image has not)
+        run: |
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates git > /dev/null
+          nvidia-smi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.LOCAL == 'true'
+        with:
+          pattern: "{tarballs-linux-x86_64,engine-bundle-linux-x86_64,signatures}"
+          path: rel
+          merge-multiple: true
+      - name: sh scripts/install.sh
+        env:
+          SIGNER: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$LOCAL" = true ]; then
+            export GLYD_VERSION="$V" GLYD_RELEASE_URL="file://$PWD/rel" GLYD_VERIFY_IDENTITY="$SIGNER" GLYD_ENGINE_TARBALL="$PWD/rel/glyd-engine-v$V-linux-x86_64.tar.gz"
+          fi
+          sh scripts/install.sh 2>&1 | tee install.log
+          grep -q "Glyd's engine (Rust, no Python" install.log || { echo "::error::install.sh did not take the Rust-only path"; exit 1; }
+          export PATH="$HOME/.local/bin:$PATH"
+          [ ! -e "$HOME/.local/share/uv" ] && ! command -v uv > /dev/null || { echo "::error::the Rust-only install put uv or Python tools in"; exit 1; }
+          glyd --version | grep -qx "glyd $SEMVER" || { glyd --version; echo "::error::glyd --version does not say $SEMVER"; exit 1; }
+          command -v glyd-engine > /dev/null || { echo "::error::no glyd-engine beside glyd"; exit 1; }
+      - name: glyd run, a first answer from the engine
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          out=$(glyd run "$MODEL" --prompt "What is 17 + 25? Answer with the number only." --no-think)
+          echo "$out"
+          grep -q 42 <<< "$out" || { echo "::error::no 42 in the answer"; exit 1; }
+          echo "the GPU machine: glyd $SEMVER installed, $MODEL answered"
+      - name: The workspace back to the runner's user
+        if: always()
+        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP" 2> /dev/null || echo 1000:1000)" "$GITHUB_WORKSPACE" || true
+
+  install-brew:
+    # Homebrew: brew install surya-koritala/glyd/glyd, from the tap, on Linux and macOS. By hand only (-f task=install-check), after the tap has the release's
+    # formula (scripts/release.sh tap): the tap is not this repository, and the release's run cannot update it.
+    name: Install by Homebrew ${{ matrix.os }}
+    needs: plan
+    if: needs.plan.outputs.task == 'install-check'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      V: ${{ needs.plan.outputs.version }}
+      SEMVER: ${{ needs.plan.outputs.semver }}
+    steps:
+      - uses: Homebrew/actions/setup-homebrew@b4c226ae32acab42c7c2c0745ad224a1e9958022 # 2026.11.30.1
+      - name: brew tap and install
+        run: |
+          set -euo pipefail
+          brew tap surya-koritala/glyd
+          # (Homebrew 6 loads a third-party tap's formula only once it is trusted, as a user does; an older Homebrew has no brew trust)
+          if brew trust --help > /dev/null 2>&1; then brew trust --formula surya-koritala/glyd/glyd; fi
+          got=$(brew info --json=v2 surya-koritala/glyd/glyd | jq -r '.formulae[0].versions.stable')
+          [ "$got" = "$V" ] || { echo "::error::the tap's formula is $got, not $V: scripts/release.sh tap $V puts it there"; exit 1; }
+          brew install surya-koritala/glyd/glyd
+      - name: glyd --version, a round trip, glyd doctor
+        run: |
+          set -euo pipefail
+          glyd --version | head -2
+          [ "$(glyd --version | head -1)" = "glyd $SEMVER" ] || { echo "::error::glyd --version does not say $SEMVER"; exit 1; }
+          printf 'glyd install check %.0s' $(seq 1 500) > a.txt
+          glyd --max a.txt -o a.glyd && glyd -d a.glyd -o b.txt && cmp a.txt b.txt
+          rc=0; out=$(glyd doctor 2>&1) || rc=$?
+          echo "$out" | head -4
+          if [ "$RUNNER_OS" = macOS ] && grep -q '^engine: linked' <<< "$(glyd --version)"; then
+            # (the Mac's release tarball has the engine linked: doctor says the CPU backend runs the models, exit 0)
+            [ "$rc" = 0 ] && grep -q 'models run on the CPU backend' <<< "$out" || { echo "::error::glyd doctor (exit $rc) did not say the CPU backend runs the models"; exit 1; }
+          else
+            # (the compression program alone: doctor says where the engine is and how to get it, exit 127)
+            [ "$rc" = 127 ] && grep -qE 'not installed here.*https://getglyd.com/install.sh' <<< "$out" || { echo "::error::glyd doctor (exit $rc) did not say how to get the engine"; exit 1; }
+          fi
+          echo "brew: glyd $SEMVER, a round trip, glyd doctor ok"
+
+  site:
+    # The site, rebuilt on main with the guide of every v* tag, this one's at /guide/vX.Y.Z/: a run of ci.yml by hand on main (task=site), since a tag's run may not
+    # deploy to the github-pages environment. A rehearsal checks that ci.yml on main takes the task, and starts nothing.
+    name: The site (this release's guide)
+    needs: [plan, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+        run: |
+          set -euo pipefail
+          cmd=(gh workflow run ci.yml -R "$REPO" --ref main -f task=site)
+          # (ci.yml on main has a by-hand input `task`: the site's build and deploy is one of them)
+          has=$(gh api "repos/$REPO/contents/.github/workflows/ci.yml?ref=main" --jq .content | base64 -d \
+            | awk '/^  workflow_dispatch:/ { d = 1; next } d && /^  [a-z]/ { exit } d && /^      task:/ { print "yes"; exit }')
+          if [ "$has" != yes ]; then
+            msg="ci.yml on main has no by-hand task=site yet: this release's guide is published by the next push to main that changes the site"
+            if [ "$PUBLISH" = true ]; then echo "::error::$msg"; exit 1; fi
+            echo "::warning::$msg"; exit 0
+          fi
+          if [ "$PUBLISH" = true ]; then "${cmd[@]}"; echo "started: ${cmd[*]}"; else echo "a rehearsal starts nothing; a release would run: ${cmd[*]}"; fi
+
+  consumer-bench:
+    # The consumer benchmarks (P20): the ref's engine against llama.cpp (and Ollama where the machine has it) on the project's GPU, by the one harness
+    # (scripts/consumer_bench.sh: benchmarks/consumer/matrix.tsv's rows of the GPU's memory tier, every engine on the same GPU; docs/bench.md). The results, with
+    # each run's command lines and server logs and the comparison page (README.md), are this run's artifact; a pull request puts them under
+    # benchmarks/consumer/vX.Y.Z/. By hand only (-f task=consumer-bench), where GPU_RUNNER names the machine.
+    name: Consumer bench
+    needs: plan
+    if: needs.plan.outputs.task == 'consumer-bench' && vars.GPU_RUNNER != ''
+    runs-on: ${{ fromJSON(vars.GPU_RUNNER) }}
+    timeout-minutes: 300
+    container:
+      image: nvidia/cuda:13.0.3-devel-ubuntu24.04
+      options: --gpus all -v glyd-ci-cache:/cache --memory=28g --memory-swap=28g
+    permissions:
+      contents: read
+    env:
+      HF_HOME: /cache/hf
+      GLYD_CACHE: /cache/glyd
+      CARGO_HOME: /cache/cargo
+      RUSTUP_HOME: /cache/rustup
+      CARGO_TARGET_DIR: /cache/target-sm${{ vars.GPU_RUNNER_ARCHS || '89' }}
+      GLYD_ENGINE_ARCHS: ${{ vars.GPU_RUNNER_ARCHS || '89' }}
+      NVCC: /usr/local/cuda/bin/nvcc
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      ENGINES: glyd llama.cpp ollama
+      TIER: ""
+      GGUF_DIR: /cache/gguf     # (the GGUF files of the matrix's rows, MODELNAME-QUANT.gguf; a row without one is listed as not run)
+      CONVERT: "0"              # (the rows' missing GGUF files are not made here: scripts/consumer_bench.sh with CONVERT=1 on the machine makes them)
+      LLAMA_SERVER_DIR: /cache/llama.cpp-build
+    steps:
+      - name: Tools
+        run: |
+          # (the package servers are sometimes out of reach from this machine for a minute: five tries, half a minute apart)
+          n=0
+          until apt-get update -qq -o Acquire::Retries=3 && apt-get install -y -qq --no-install-recommends build-essential cmake pkg-config curl git ca-certificates python3 python3-venv > /dev/null; do
+            n=$((n + 1))
+            if [ "$n" -ge 5 ]; then echo "the package servers were out of reach five times" >&2; exit 1; fi
+            sleep 30
+          done
+          [ -x "$CARGO_HOME/bin/cargo" ] || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          nvidia-smi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The checkout's files get the times their content last changed
+        run: cargo xtask ci-restore-mtimes "/cache/mtimes-sm${GLYD_ENGINE_ARCHS}.json"
+      - name: Build the engine and the GPU library
+        run: bash scripts/ci_gpu_build.sh
+      - name: Measure every engine on this GPU
+        run: |
+          export GLYD_ENGINE="$CARGO_TARGET_DIR/release/glyd-engine" WORK="$LLAMA_SERVER_DIR"
+          mkdir -p "$GGUF_DIR"
+          bash scripts/consumer_bench.sh "consumer-${GITHUB_REF_NAME//\//-}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: consumer-bench
+          path: |
+            consumer-*/*.json
+            consumer-*/*.cmd
+            consumer-*/*.log
+            consumer-*/*.skip
+            consumer-*/*.other-level
+            consumer-*/README.md
+          if-no-files-found: ignore
+      - name: The workspace back to the runner's user
+        if: always()
+        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP" 2> /dev/null || echo 1000:1000)" "$GITHUB_WORKSPACE" || true

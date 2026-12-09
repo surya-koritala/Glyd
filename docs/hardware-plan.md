@@ -218,8 +218,8 @@ These need a machine the owner buys or borrows. The issue ([#219](https://github
   tests join it with S9 ([#213](https://github.com/surya-koritala/Glyd/issues/213)).
 - `ci.yml`'s GPU tests on glyd-pc (and the AWS L4 runners): pushes to main that touch `glyd-engine/`, `gpu/`, `glyd-gpu/` or the lockfile, and pull requests from this
   repository labeled `gpu` (never a fork). One GPU architecture (sm_89), one small model.
-- `ci.yml`'s kernels job (the full run, and a change of the kernels) compiles the kernels for sm_80 to sm_120 with no GPU; `starlings-ci.yml` and `install-check.yml`
-  (weekly, no GPU).
+- `ci.yml`'s kernels job (the full run, and a change of the kernels) compiles the kernels for sm_80 to sm_120 with no GPU; `starlings-ci.yml`, and `release.yml`'s install
+  check (a release's, no GPU).
 
 **Manual release gates** (a person starts them, on the release candidate, before the tag):
 

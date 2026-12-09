@@ -3,8 +3,8 @@
 # (exit 1), or why GitHub could not be read (exit 2). A run counts when its job `Full tier` passed (the gate, the three systems in the release build, the
 # minimum Rust, the recorded plans, the release build's tests, the kernels' compile) and it is a run of the commit itself, a push's, a timer's or one by
 # hand, or a run by hand on main that names the commit (gh workflow run ci.yml --ref main -f commit=COMMIT: its title is "CI of COMMIT (by hand)", and no
-# push stops it). A pull request's run tests a merge with main, as a merge queue's does: they never count. Read by scripts/release_ready.sh, release.yml and
-# release-gpu.yml; needs gh, signed in or with GH_TOKEN.
+# push stops it). A pull request's run tests a merge with main, as a merge queue's does: they never count. Read by scripts/release_ready.sh and release.yml;
+# needs gh, signed in or with GH_TOKEN.
 #
 #   ci-passed.sh COMMIT [REPO]      (COMMIT: 40 hex digits; REPO: default GITHUB_REPOSITORY, else surya-koritala/Glyd)
 set -euo pipefail

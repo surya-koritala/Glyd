@@ -1,417 +1,32 @@
-name: Release (GPU and engine)
+name: Sign the engine's files
 
-# Glyd's engine. On a pushed v* tag: build the engine (glyd with the engine linked: the release build of the Rust program, with its CUDA 13 and CUDA 12
-# kernels) for Linux (x86_64 and aarch64: glibc 2.28) and Windows x86_64, check it, pack it into the release's tarballs and zip, sign them and attach
-# them to the GitHub release that release.yml makes. Nothing of it goes to PyPI: since v0.36.0 there is no glyd-gpu package, and the PyPI package glyd
-# (release.yml) is the compression program alone.
+# A piece of the release pipeline (.github/workflows/release.yml calls it; it starts on nothing of its own): provenance, an SBOM and keyless Sigstore
+# signatures of the engine's files (.github/actions/sign-release): the Linux tarballs and the Windows zip that release.yml built in the same run, and their
+# list SHA256SUMS-engine. It builds nothing and runs pinned actions on the files as they are.
 #
-# Run by hand (gh workflow run release-gpu.yml --ref BRANCH): the same builds and checks of that branch (or of a tag that is not v*), kept as the
-# run's artifacts. Only a v* tag is attached to a release, pushed or run by hand on the tag (--ref vX.Y.Z). The plan job decides what is built: a tag must exist,
-# be on main or a release-X.Y.Z branch, the version files must say its version (cargo xtask bump-version --check TAG), and CI (ci.yml)
-# must have succeeded on its exact commit in a push or a run by hand (a pull request's run tests a merge, not the commit); every later
-# job builds the commit it names. Tag a commit after its CI passed (scripts/release_ready.sh VERSION says), an rc too: tag a main
-# commit whose own CI run passed. A tag whose commit has no passed run fails here: run CI on the tag (gh workflow run ci.yml --ref
-# vX.Y.Z), then re-run this run (gh run rerun RUN). In an emergency only, a run by hand on the tag with -f untested_ok=true releases
-# it without CI's success, and says so in a warning; that releases on one person's say-so, as a pushed tag always could.
-#
-# Permissions: read everywhere (`plan` also reads the Actions runs, actions: read, in a step that runs nothing of the tag's tree; `attach-engine`
-# writes to the release). `sign-engine` (id-token and attestations: write) runs only the sign-release action on the engine bundles as built
-# (provenance, SBOM and Sigstore signatures: docs/verify-releases.md). Every action is a commit, with its version in the comment.
+# Why it is a file of its own, under this name: a Sigstore certificate names the workflow file whose job signed, at the run's ref
+# (.../.github/workflows/release-gpu.yml@refs/tags/vX.Y.Z), and every released verifier of the engine's files checks exactly that name: scripts/install.sh,
+# `glyd update` of every release from 0.37.0 on, docker/fetch.sh, scripts/winget_manifest.sh and docs/verify-releases.md. The engine was built and signed by
+# a workflow of this name until the release became one pipeline; signing it here keeps every one of them working, old programs included. (The compression
+# program's files are signed by release.yml's own `sign` job, as before.)
 on:
-  push:
-    tags: ["v*"]
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      untested_ok:
-        description: "Emergencies only, run on a tag (--ref vX.Y.Z): release it although CI has not succeeded on its commit"
-        type: boolean
-        required: false
-        default: false
+      sha:
+        description: The commit the files were built from (the SBOM reads its lock files)
+        type: string
+        required: true
+      label:
+        description: The release's tag (vX.Y.Z), or a rehearsal's version label, for the SBOM's name
+        type: string
+        required: true
 
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
-defaults:
-  run:
-    shell: bash
-
 jobs:
-  plan:
-    # What this run builds (a commit, not a ref: a tag can move between jobs), and whether it is a release's.
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read # CI's runs on the tag's commit
-    outputs:
-      sha: ${{ steps.plan.outputs.sha }}
-      tag: ${{ steps.plan.outputs.tag }}
-      label: ${{ steps.plan.outputs.label }}
-      version: ${{ steps.plan.outputs.version }}
-      publish: ${{ steps.plan.outputs.publish }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0 # every branch and tag: which branches hold the tag's commit
-          persist-credentials: false
-      # (cargo xtask bump-version --check below: the repository's own tasks, the standard library only, built here in seconds)
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: "1.97.1"
-      - name: Plan
-        id: plan
-        env:
-          EVENT: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
-        run: |
-          set -euo pipefail
-          fail() { printf '::error::%s\n' "$*"; exit 1; }
-          case "$EVENT" in
-            push) tag="$REF_NAME" ;;
-            workflow_dispatch) tag=""; if [ "$REF_TYPE" = tag ] && [[ "$REF_NAME" == v* ]]; then tag="$REF_NAME"; fi ;;
-            *) fail "release-gpu.yml does not run on $EVENT" ;;
-          esac
-          if [ -z "$tag" ]; then
-            # by hand: this ref as it stands, nothing published
-            sha="$GITHUB_SHA"; label="dev-${GITHUB_SHA:0:7}"; publish=false
-            cargo xtask bump-version --check
-          else
-            [[ "$tag" =~ ^v[0-9][0-9A-Za-z._-]*$ ]] || fail "$(printf '%q' "$tag") is not a v* version tag"
-            git rev-parse -q --verify "refs/tags/$tag^{commit}" > /dev/null || fail "$tag is not a tag of this repository"
-            sha=$(git rev-parse "refs/tags/$tag^{commit}")
-            on=$(git branch -r --contains "$sha" --format='%(refname:short)' | grep -E '^origin/(main|release-[0-9].*)$' || true)
-            [ -n "$on" ] || fail "$tag is at $sha, which is on neither main nor a release-* branch"
-            echo "$tag is $sha, on: $(echo "$on" | tr '\n' ' ')"
-            git checkout -q --detach "$sha"
-            cargo xtask bump-version --check "$tag"
-            label="$tag"; publish=true
-          fi
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "$sha is not a commit"
-          # (the release's version in Python's spelling, 0.36.0rc1, as install.sh and install.ps1 name the files: the version files agree, checked above)
-          version=$(cargo xtask bump-version --py "$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)")
-          {
-            echo "sha=$sha"
-            echo "tag=$tag"
-            echo "label=$label"
-            echo "version=$version"
-            echo "publish=$publish"
-          } >> "$GITHUB_OUTPUT"
-          cat "$GITHUB_OUTPUT"
-      - name: CI passed on the commit
-        # A push's, the nightly's or a by-hand run of ci.yml tests the commit itself with the slow tier (or a run by hand on main that names it, -f commit=SHA); a pull
-        # request's run tests its merge with main, and it and a merge queue's run only the fast gate, so they do not count. (.github/scripts/ci-passed.sh, as this
-        # workflow's commit has it: the tag's tree may be older than the script.)
-        if: steps.plan.outputs.publish == 'true'
-        env:
-          SHA: ${{ steps.plan.outputs.sha }}
-          TAG: ${{ steps.plan.outputs.tag }}
-          UNTESTED_OK: ${{ github.event.inputs.untested_ok }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          fail() { printf '::error::%s\n' "$*"; exit 1; }
-          if [ "$UNTESTED_OK" = true ]; then
-            echo "::warning::untested_ok: $TAG ($SHA) is released without CI's success on its commit"; exit 0
-          fi
-          git show "$GITHUB_SHA:.github/scripts/ci-passed.sh" > "$RUNNER_TEMP/ci-passed.sh" || fail "this workflow's commit has no .github/scripts/ci-passed.sh"
-          rc=0; last=$(bash "$RUNNER_TEMP/ci-passed.sh" "$SHA" "$GITHUB_REPOSITORY") || rc=$?
-          [ "$rc" != 2 ] || fail "cannot read CI's (ci.yml) runs on $SHA: $last"
-          if [ "$rc" != 0 ]; then
-            fail "CI (ci.yml) has not succeeded on $SHA, $TAG's commit, in a push or a run by hand (its latest run: ${last:-none}). Run it in full by hand, which no push stops: gh workflow run ci.yml --ref main -f commit=$SHA; once it has passed, re-run this run: gh run rerun $GITHUB_RUN_ID. In an emergency only, run this workflow by hand on the tag (--ref $TAG) with -f untested_ok=true"
-          fi
-          echo "CI (ci.yml) succeeded on $SHA"
-
-  engine:
-    # Glyd's own engine, glyd-engine (Rust, glyd-engine/): its release build (--no-default-features: none of a development build's commands or tuning variables
-    # is compiled in), once for each Linux architecture, with CUDA 13's nvcc for its kernels (GLYD_ENGINE_RELEASE=1: machine code for sm_80, 86, 89, 90a, 100 and
-    # 120) and stripped, on Rocky Linux 8 (glibc 2.28), with the build machine's paths remapped (the cargo and rustup homes). It opens the
-    # CUDA driver at run time; nothing else is linked. Checked here: its glibc, its libraries, and that it is stripped. Rust 1.98.1 by
-    # rustup (the toolchain's own files are checked by rustup against Rust's signed hashes).
-    needs: plan
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-latest, name: linux-x86_64}
-          - {os: ubuntu-24.04-arm, name: linux-aarch64}
-    runs-on: ${{ matrix.name == 'linux-x86_64' && vars.CI_RUNNER && !startsWith(github.ref, 'refs/tags/') && fromJSON(vars.CI_RUNNER) || matrix.os }}  # (a release candidate's x86_64 Linux on glyd-pc where CI_RUNNER is set: the owner's PC, not GitHub's 2-core runners. A v* tag, which is signed and published,
-    # builds only on GitHub's fresh runners: the PC also runs pull requests' CI, Dependabot's included, and keeps state between jobs. aarch64 stays on GitHub's arm runners)
-    container:
-      image: nvidia/cuda:13.0.3-devel-rockylinux8
-      # (on glyd-pc a cap on the container's memory, swap included, and its cores, as kernels.yml has: ptxas cannot take the machine)
-      options: ${{ matrix.name == 'linux-x86_64' && vars.CI_RUNNER && !startsWith(github.ref, 'refs/tags/') && '--memory=12g --memory-swap=12g --cpus=8' || '' }}
-    env:
-      GLYD_ENGINE_RELEASE: "1"
-      GLYD_ENGINE_NVCC_THREADS: "2"
-      GLYD_SOURCE_COMMIT: ${{ github.sha }}
-      CARGO_PROFILE_RELEASE_STRIP: symbols
-      RUST_VERSION: "1.98.1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.sha }}
-          persist-credentials: false
-      - id: memo
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
-        with:
-          path: .fatbin
-          key: engine-fatbin-${{ matrix.name }}-cuda13.0.3-12.9-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/hip.h', 'gpu/warp_emu.h', 'gpu/glyd_gpu_kernels.h') }}-v1
-      - name: Build
-        run: |
-          set -e
-          dnf install -y -q --disablerepo="cuda*" --setopt=install_weak_deps=False gcc-toolset-13-gcc-c++ gcc-toolset-13-binutils curl ca-certificates
-          source /opt/rh/gcc-toolset-13/enable
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
-          source "$HOME/.cargo/env"
-          # CUDA 12.9's nvcc beside CUDA 13's (the cuda repository of the image): the engine's kernels are built a second time, not compressed, for drivers that report CUDA 12
-          # (NVCC12: build.rs; the binary loads the one the driver's version asks for)
-          dnf install -y -q --setopt=install_weak_deps=False cuda-nvcc-12-9 cuda-cudart-devel-12-9
-          export NVCC12=/usr/local/cuda-12.9/bin/nvcc
-          rustc --version; nvcc --version | tail -2; "$NVCC12" --version | tail -2
-          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo --remap-path-prefix=$HOME/.rustup=rustup"
-          # (the engine's compiled kernels from the Actions cache where they did not change; a tag compiles them)
-          case "$GITHUB_REF" in refs/tags/*) ;; *) export GLYD_ENGINE_FATBIN_CACHE="$PWD/.fatbin" ;; esac
-          time cargo build --release --locked -p glyd-engine --no-default-features
-          mkdir engine && cp target/release/glyd-engine engine/
-          # glyd, the one program: the compression program with this engine linked (its `engine` feature takes the engine's library without its development
-          # commands, the build just made, so cargo builds only glyd's own code now). The tarball (engine-bundle) holds it, and glyd-engine as a link to it.
-          time cargo build --release --locked -p glyd --features engine --bin glyd
-          cp target/release/glyd engine/
-      - name: Check (glibc 2.28, the system's libraries only; stripped)
-        run: |
-          set -e
-          source /opt/rh/gcc-toolset-13/enable
-          for f in engine/glyd-engine engine/glyd; do
-            needed=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | sort | tr '\n' ' ')
-            top() { objdump -T "$f" | grep -oE "$1_[0-9]+(\.[0-9]+)*" | sed "s/$1_//" | sort -uV | tail -1; }
-            echo "$f: $(stat -c %s "$f") bytes; needs $needed; GLIBC up to $(top GLIBC)"
-            [ "$(printf '%s\n' "$(top GLIBC)" 2.28 | sort -V | tail -1)" = 2.28 ] || { echo "$f needs GLIBC $(top GLIBC), past 2.28"; exit 1; }
-            ! readelf -S "$f" | grep -qE '\.symtab|\.debug' || { echo "$f is not stripped"; exit 1; }
-          done
-          cd engine && sha256sum glyd-engine glyd > glyd-engine.sha256 && cat glyd-engine.sha256
-      - if: ${{ !startsWith(github.ref, 'refs/tags/') && steps.memo.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
-        with:
-          path: .fatbin
-          key: engine-fatbin-${{ matrix.name }}-cuda13.0.3-12.9-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/hip.h', 'gpu/warp_emu.h', 'gpu/glyd_gpu_kernels.h') }}-v1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: glyd-engine-${{ matrix.name }}
-          path: |
-            engine/glyd-engine
-            engine/glyd
-            engine/glyd-engine.sha256
-          if-no-files-found: error
-      - name: The workspace back to the runner's user (the container wrote it as root; the PC's next job cleans it as that user)
-        if: always() && runner.environment == 'self-hosted'
-        # (the temp folder too: the runner cleans it as its user before the next job, and leaves it where it cannot)
-        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-
-  engine-bundle:
-    # Glyd's engine, a tarball for each Linux architecture: what install.sh puts beside the compression program on Linux with an NVIDIA GPU, with
-    # no Python (GLY-353). Its GPU kernels are in the program, which loads no GPU library (R17): none ships beside it, and the step below fails
-    # where the tarball holds one or the program links one. The very program the engine job built and checked (its sha256 checked again here);
-    # RELEASING.md's step attaches the tarballs and their sha256 to the public repository's release.
-    needs: [plan, engine]
-    runs-on: ${{ matrix.name == 'linux-x86_64' && vars.CI_RUNNER && !startsWith(github.ref, 'refs/tags/') && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {name: linux-x86_64}
-          - {name: linux-aarch64}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: glyd-engine-${{ matrix.name }}
-          path: engine
-      - name: The tarball (glyd with the engine linked, glyd-engine as a link to it, LICENSE; no GPU library) and its sha256
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-          NAME: ${{ matrix.name }}
-        run: |
-          set -euo pipefail
-          (cd engine && sha256sum -c glyd-engine.sha256)
-          # (the program links no GPU library: it opens the driver and cuBLAS by their system names, and its kernels are its own)
-          if ldd engine/glyd | grep -i libglyd_gpu; then echo "glyd links Glyd's GPU library, which the engine no longer loads" >&2; exit 1; fi
-          d="glyd-engine-v$VERSION-$NAME"
-          mkdir -p "out/$d"
-          cp engine/glyd "out/$d/"
-          cp glyd-engine/LICENSE "out/$d/LICENSE"
-          chmod +x "out/$d/glyd"
-          # (the engine's old command: this program under that name, which it takes for the engine's command line; install.sh and ibis/tools/install.sh copy it)
-          ln -s glyd "out/$d/glyd-engine"
-          tar -C out --owner=0 --group=0 -czf "out/$d.tar.gz" "$d"
-          (cd out && sha256sum "$d.tar.gz" > "$d.tar.gz.sha256" && cat "$d.tar.gz.sha256" && tar -tzvf "$d.tar.gz")
-          if tar -tzf "out/$d.tar.gz" | grep -i libglyd_gpu; then echo "the tarball holds a GPU library, which the engine no longer loads" >&2; exit 1; fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: engine-bundle-${{ matrix.name }}
-          path: |
-            out/*.tar.gz
-            out/*.tar.gz.sha256
-          if-no-files-found: error
-
-  # Windows x86_64: glyd.exe (the compression program with Glyd's engine linked, the `engine` feature), built with CUDA 13.0.3's nvcc and CUDA 12.9.1's (NVCC12: the kernels a
-  # driver of CUDA 12 loads), in two jobs: engine-windows-exe builds glyd.exe, and engine-windows checks it, zips it and installs the zip. No GPU library ships: the engine's
-  # kernels are in the program, which loads none (R17). The CUDA toolkits are NVIDIA's network installers, checked against the sha256 written here, with the compiler and the
-  # runtime only (.github/scripts/cuda-windows.ps1); nothing of the toolkit ships (the engine opens nvcuda.dll). Built here, not run: no runner has a GPU. The zip and its sha256 are attached to the release by attach-engine when they succeeded; a failure
-  # here does not hold the Linux bundles back. A run that is not a tag takes a DLL, or the engine's compiled kernels, from the Actions cache where their sources did not change
-  # (keyed by them); a tag builds everything fresh, so a release's files are its own run's.
-  # (windows-2022: its Visual Studio 2022 is the host compiler CUDA 13.0 and 12.9 list; windows-latest has Visual Studio 2026, whose STL asks for CUDA 13.4 or newer)
-  engine-windows-exe:
-    needs: plan
-    runs-on: windows-2022
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      GLYD_ENGINE_RELEASE: "1"
-      GLYD_ENGINE_NVCC_THREADS: "2"
-      RUST_VERSION: "1.98.1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.sha }}
-          persist-credentials: false
-      - id: memo
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
-        with:
-          path: .fatbin
-          key: engine-fatbin-windows-cuda13.0.3-12.9.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/hip.h', 'gpu/warp_emu.h', 'gpu/glyd_gpu_kernels.h') }}-v1
-      - name: The CUDA toolkits (13.0.3 and 12.9.1; the compiler and the runtime)
-        run: |
-          ./.github/scripts/cuda-windows.ps1 -Version 13.0.3 -Sha256 6b544a8cfea2ca18cc816dacda92064dcf821a201b35185e6c14ca17ccbc026f
-          ./.github/scripts/cuda-windows.ps1 -Version 12.9.1 -Sha256 de45c336ab4e9825018b546357dc9de5ded9f89c4f5200ef52b8eeac3b1b4072
-      - name: Build glyd.exe (MSVC's environment, both nvcc, the engine linked in)
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && set" | ForEach-Object { if ($_ -match '^(.*?)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] } }
-          # (the runner's Visual Studio can be newer than the one a CUDA release lists: the build is checked by what it makes, not by nvcc's list)
-          $env:NVCC_APPEND_FLAGS = '-allow-unsupported-compiler'
-          $cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA'
-          $nvcc13 = "$cuda\v13.0\bin\nvcc.exe"; $nvcc12 = "$cuda\v12.9\bin\nvcc.exe"
-          & $nvcc13 --version | Select-Object -Last 2; & $nvcc12 --version | Select-Object -Last 2
-          rustup toolchain install $env:RUST_VERSION --profile minimal --no-self-update
-          rustup default $env:RUST_VERSION
-          $env:NVCC = $nvcc13; $env:NVCC12 = $nvcc12
-          $env:GLYD_SOURCE_COMMIT = '${{ needs.plan.outputs.sha }}'
-          # (the engine's kernels from the cache where they did not change; a tag compiles them)
-          if (-not '${{ github.ref }}'.StartsWith('refs/tags/')) { $env:GLYD_ENGINE_FATBIN_CACHE = Join-Path $PWD '.fatbin' }
-          cargo build --release --locked -p glyd --features engine --bin glyd
-          if ($LASTEXITCODE) { throw 'cargo build glyd failed' }
-          Get-ChildItem target\release\glyd.exe | Select-Object FullName, Length
-      - if: ${{ !startsWith(github.ref, 'refs/tags/') && steps.memo.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
-        with:
-          path: .fatbin
-          key: engine-fatbin-windows-cuda13.0.3-12.9.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/hip.h', 'gpu/warp_emu.h', 'gpu/glyd_gpu_kernels.h') }}-v1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: glyd-exe-windows
-          path: target/release/glyd.exe
-          if-no-files-found: error
-
-  engine-windows:
-    needs: [plan, engine-windows-exe]
-    runs-on: windows-2022
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: glyd-exe-windows
-          path: target/release
-      - name: Check (the program starts; the system's DLLs alone) and the zip
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = 'target\release\glyd.exe'
-          & $exe --version
-          if ($LASTEXITCODE) { throw 'glyd.exe does not start' }
-          # imports: the system's DLLs only (the C runtime is linked in: .cargo/config.toml)
-          # (dumpbin of the Visual Studio vswhere finds, the 64-bit host's: Visual Studio 2022 lives under Program Files, not Program Files (x86))
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1).FullName
-          if (-not $dumpbin) { throw "dumpbin.exe not found under $vs" }
-          $deps = & $dumpbin /dependents $exe | Select-String -Pattern '\.dll' | ForEach-Object { $_.Line.Trim().ToLower() }
-          $deps
-          $other = $deps | Where-Object { $_ -notmatch '^(kernel32|user32|advapi32|ws2_32|bcrypt|ntdll|userenv|shell32|ole32|oleaut32|crypt32|secur32|ncrypt|msvcrt|api-ms-win-.*|iphlpapi|dbghelp|gdi32|winmm|setupapi|cfgmgr32|rpcrt4|shlwapi|version|wintrust|ucrtbase|normaliz|psapi|propsys|mswsock|dnsapi|netapi32|bcryptprimitives|cabinet)\.dll$' }
-          if ($other) { throw "glyd.exe imports more than the system's DLLs: $other" }
-          $d = "glyd-engine-v$($env:VERSION)-windows-x86_64"
-          New-Item -ItemType Directory -Force "out\$d" | Out-Null
-          Copy-Item $exe "out\$d\glyd.exe"; Copy-Item $exe "out\$d\glyd-engine.exe"
-          Copy-Item glyd-engine\LICENSE "out\$d\LICENSE"
-          Compress-Archive -Path "out\$d" -DestinationPath "out\$d.zip"
-          $h = (Get-FileHash "out\$d.zip" -Algorithm SHA256).Hash.ToLower()
-          "$h  $d.zip" | Set-Content -NoNewline "out\$d.zip.sha256"
-          Get-Content "out\$d.zip.sha256"; Get-ChildItem out | Select-Object Name, Length
-          # the installer (scripts/install.ps1) on this zip, from a folder (GLYD_RELEASE_URL): it installs, and `glyd doctor` on a runner with no GPU says so in words
-          # (first, PowerShell's own parser on the whole script: a parse error stops it before anything runs, on every path; v0.38.0's did)
-          $tokens = $null; $errs = $null
-          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts\install.ps1).Path, [ref]$tokens, [ref]$errs) | Out-Null
-          if ($errs.Count) { $errs | ForEach-Object { Write-Host "scripts\install.ps1:$($_.Extent.StartLineNumber): $($_.Message)" }; throw 'scripts\install.ps1 does not parse' }
-          $env:GLYD_VERSION = $env:VERSION; $env:GLYD_RELEASE_URL = (Resolve-Path out).Path; $env:GLYD_HOME = Join-Path $PWD 'install-test'; $env:GLYD_NO_PATH = '1'
-          & .\scripts\install.ps1
-          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'LICENSE-engine') {
-            if (-not (Test-Path (Join-Path $env:GLYD_HOME $f))) { throw "the installer did not put $f in $env:GLYD_HOME" }
-          }
-          $v = & (Join-Path $env:GLYD_HOME 'glyd.exe') --version | Out-String
-          if ($v -notmatch [regex]::Escape($env:VERSION)) { throw "the installed glyd says: $v" }
-          $doctor = & (Join-Path $env:GLYD_HOME 'glyd.exe') doctor 2>&1 | Out-String
-          $doctor
-          if ($doctor -notmatch 'NVIDIA|GPU') { throw 'glyd doctor says nothing of the GPU' }
-          # and -Uninstall takes out what the install put in
-          & .\scripts\install.ps1 -Uninstall
-          foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'LICENSE-engine') {
-            if (Test-Path (Join-Path $env:GLYD_HOME $f)) { throw "install.ps1 -Uninstall left $f in $env:GLYD_HOME" }
-          }
-          # (doctor exits 1 here, rightly: this runner has no GPU. The step's result is the checks above, not doctor's exit code, which pwsh would return)
-          exit 0
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: engine-bundle-windows-x86_64
-          path: |
-            out/*.zip
-            out/*.zip.sha256
-          if-no-files-found: error
-
-  sign-engine:
-    # Provenance, an SBOM and keyless signatures of the engine bundles that attach-engine puts on the release (.github/actions/sign-release): the one job with id-token: write;
-    # it builds nothing and runs pinned actions on the bundles as they are. docs/verify-releases.md says how to check them.
-    # (on every run, a build-only dispatch included: that is the dry run of the signing, whose files are the run's artifacts)
-    # The Windows zip (engine-windows, artifact engine-bundle-windows-x86_64) is signed with them where that job succeeded; its failure does not stop the Linux bundles'.
-    needs: [plan, engine-bundle, engine-windows]
-    if: ${{ always() && needs.engine-bundle.result == 'success' }}
+  sign:
+    name: Sign the engine's files
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -421,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.sha }}
+          ref: ${{ inputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -432,7 +47,7 @@ jobs:
         with:
           dir: bundles
           sums: SHA256SUMS-engine
-          sbom: glyd-engine-${{ needs.plan.outputs.label }}.spdx.json
+          sbom: glyd-engine-${{ inputs.label }}.spdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engine-signatures
@@ -440,37 +55,4 @@ jobs:
             bundles/SHA256SUMS-engine
             bundles/*.sigstore.json
             bundles/*.spdx.json
-
-  attach-engine:
-    # The engine bundles (engine-bundle: glyd with the engine linked, glyd-engine as a link to it, LICENSE, a tarball for each Linux architecture, and its sha256) attached to this
-    # repository's GitHub release of the tag: what install.sh and ibis/tools/install.sh download on Linux with an NVIDIA GPU. release.yml makes the release
-    # (its attach job); this job waits up to 30 minutes for it, then uploads, replacing assets of the same name.
-    # The Windows zip (engine-windows: glyd.exe; attested and signed like the tarballs, but not code-signed: P13) goes up with them where that job succeeded; its failure does not hold the Linux bundles back.
-    needs: [plan, engine-bundle, sign-engine, engine-windows]
-    if: ${{ always() && needs.plan.outputs.publish == 'true' && startsWith(github.ref, 'refs/tags/v') && needs.engine-bundle.result == 'success' && needs.sign-engine.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: engine-bundle-*
-          path: bundles
-          merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: engine-signatures
-          path: bundles
-      - name: Upload to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.plan.outputs.tag }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          ls -l bundles
-          (cd bundles && for f in *.tar.gz *.zip; do [ ! -e "$f" ] || sha256sum -c "$f.sha256"; done)  # (no zip where the Windows build failed: the pattern stays itself, which is not an error)
-          for i in $(seq 1 60); do gh release view "$TAG" -R "$REPO" > /dev/null 2>&1 && break; echo "waiting for release $TAG ($i)"; sleep 30; done
-          gh release upload "$TAG" -R "$REPO" --clobber bundles/*.tar.gz bundles/*.tar.gz.sha256 bundles/SHA256SUMS-engine bundles/*.sigstore.json bundles/*.spdx.json
-          if ls bundles/*.zip > /dev/null 2>&1; then gh release upload "$TAG" -R "$REPO" --clobber bundles/*.zip bundles/*.zip.sha256; fi
+          if-no-files-found: error
