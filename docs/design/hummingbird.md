@@ -6,7 +6,9 @@ release has it. Today it exists for Nemotron 3 Super alone (`src/moe_hb.rs`, `sr
 description builder maps (Kimi-K3, DeepSeek-V4, GLM-5.3-Flash, Muse Spark, Qwen3.5/3.8 MoE), with the calibration in the engine.
 Written 2026-11-21 against main ca0b6a4b.
 
-Status (2026-11-26): built for the families above: the calibration is `calibrate-experts` (`src/hb_usage.rs`), the packer `pack MODEL OUT --layout hummingbird --usage FILE` (`src/hb_pack.rs`) and the block `src/moe_hbg.rs`; `docs/design/runtime.md` and `glyd-engine/REFERENCE.md` describe what runs. The "Today" and "exists for Nemotron 3 Super alone" lines below are those of 2026-11-21.
+Status (2026-11-26): built for the families above: the calibration is `calibrate-experts` (`src/hb_usage.rs`), the packer `pack MODEL OUT --layout hummingbird --usage FILE` (`src/hb_pack.rs`) and the block `src/moe_hbg.rs`; `docs/design/runtime.md` and `glyd-engine/REFERENCE.md` describe what runs. The "Today" and "exists for Nemotron 3 Super alone" lines below are those of 2026-11-21. Qwen4 (2026-12): its loader
+(`dynamic::qwen4x::load_stage_hb`) reads the directory too, and the corpus pass runs a model whose lossless weights a card does not hold at a block level,
+its experts in that level's expert cache (`calibrate-experts --level wren --places N`).
 
 ## What a hummingbird expert is
 
@@ -106,7 +108,9 @@ the quality bar's question (#235): Nemotron 3 Super shipped with it (+10.3% perp
 ## The directory
 
 `glyd.json` of format `glyd-hbg/1`, level `hummingbird`, with an `experts` record: the recipe, the rounding, the usage file's tokens and
-hash, and each MoE layer's block, file, width, rotation block, sizes, experts' bits, bytes and sha256. It is not a glyd-v7 directory:
+hash, and each MoE layer's block, decoder layer, file, width, rotation block, sizes, experts' bits, bytes and sha256. The decoder layer is the
+feed-forward blocks before the layer's (a layer is its mixer's block and its feed-forward's, and an n-gram embedding's where it has one: Qwen4's), and
+the loaders find a layer's experts by it; a record without it (a directory packed before it was recorded) is read as the block over 2. It is not a glyd-v7 directory:
 glyd-v7 readers take every matrix as packed at a level, and here everything but the experts is the release's.
 
 - the release's tensors but the routed experts, copied with their names and dtypes (BF16, F32, F8_E4M3 and its scales, MXFP4's U8

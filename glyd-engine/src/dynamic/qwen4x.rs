@@ -57,9 +57,13 @@ pub fn experts_at(layout: Option<Layout>) -> Layout {
 /// The dynamic route's stage loader of the family (`split::loader`: the gated residuals' streams): stage `st` (the whole model on one GPU, or its layers
 /// `st.layers` of a model split across GPUs: src/dynamic/split.rs), its experts all on its GPU at the level `o.layout` names (`load_stage`); with `caching`
 /// (the hummingbird level's plan, `plan::sizing::codes_plan`), the codes pack beside its weights (`DIR/pack`) or `--pack`'s (`codes_of`) in the expert cache's places,
-/// `caching.places` a layer, its misses as `caching.offload` says (`load_cached_stage`). A caching that asks for layers' matrices in the computer's memory is
-/// refused in words: the family's stay on the GPU.
+/// `caching.places` a layer, its misses as `caching.offload` says (`load_cached_stage`). A hummingbird directory (src/hb_pack.rs: Qwen4's, packed by
+/// `pack --layout hummingbird --usage`) is read by the generic block (`load_stage_hb`), its experts on the GPU or in the cache as `caching` says. A caching
+/// that asks for layers' matrices in the computer's memory is refused in words: the family's stay on the GPU.
 pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&crate::hbg_store::HbCaching>) -> Result<Dyn> {
+    if let Some(hb) = crate::hb_pack::HbDir::open(dir)? {
+        return load_stage_hb(dir, m, o, &hb, st, caching);
+    }
     let Some(c) = caching else { return load_stage(dir, m, o, experts_at(o.layout), st, None) };
     if c.dense > 0 {
         return err(format!(
@@ -80,6 +84,59 @@ pub fn stage(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, caching: Option<&
         None => Caching { places: Some(c.places), offload: c.offload, ..Caching::new(&pack, PackMode::of(&pack, false), 1) },
     };
     load_cached_stage(dir, m, o, &k, st)
+}
+
+/// Stage `st` of a hummingbird directory of the family (src/hb_pack.rs: each layer's routed experts codebook rows of 2 or 3 bits by their use, in files of their
+/// own; every other tensor the release's, read as the release is): its layers' matrices lossless at `o.layout` (penguin's tiered or 12-bit layout), each
+/// layer's experts the Moe kind's block over the directory's rows (`experts::held`, src/moe_hbg.rs) with the release's router, shared expert and activation,
+/// every expert on the GPU, or in the expert cache as `caching` says (src/hbg_store.rs: `caching.places` a layer on the GPU, the misses copied in or computed
+/// by the host, the experts the computer's memory does not hold read from the layer's expert file). Its draft head is not loaded. A caching that asks for
+/// layers' matrices in the computer's memory, and a lossy layout of the rest, are refused in words.
+pub fn load_stage_hb(
+    dir: &Path,
+    m: &ModelConfig,
+    o: &Opts,
+    hb: &crate::hb_pack::HbDir,
+    st: Stage,
+    caching: Option<&crate::hbg_store::HbCaching>,
+) -> Result<Dyn> {
+    if let Some(k) = caching.filter(|k| k.dense > 0) {
+        return err(format!(
+            "{FAMILY}: its layers' matrices stay on the GPU beside its expert cache ({} layers of them in the computer's memory are asked)",
+            k.dense
+        ));
+    }
+    let level = o.layout.unwrap_or(Layout::Tiered);
+    if !matches!(level, Layout::Tiered | Layout::Twelve) {
+        return err(format!(
+            "{}: a hummingbird directory's weights besides its experts are the release's, held lossless: {} is asked of them",
+            dir.display(),
+            level.name()
+        ));
+    }
+    let d = lowered_of(dir, m, o.ctx + o.chunk + 16)?.staged(&st);
+    let (kinds, _) = crate::runtime::describe::describe_dir_of(dir, m)?;
+    let store = caching.map(crate::hbg_store::store_for);
+    let held = super::experts::Held {
+        hb: Some(hb),
+        cache: caching.zip(store.as_ref()),
+        ordinal: o.device,
+        f8: None,
+        dense: None,
+        codebooks: None,
+        codes: None,
+        stored: None,
+    };
+    let hidden = kinds.desc.hidden;
+    let blocks = |ck: &Checkpoint, _: Layout| -> Result<Vec<Box<dyn MoeBlock>>> {
+        super::experts::of_ffn_layers(&kinds, st.layers)
+            .map(|(ix, m, roles)| {
+                crate::status::STATUS.beat(); // (a layer's expert file takes a moment to read)
+                super::experts::block(m, roles, hidden, ck, level, (ix, &held))
+            })
+            .collect()
+    };
+    Dyn::new_placed(dir, m, d, None, st, o, &blocks, &super::Placing::default())
 }
 
 /// The one-GPU route's loader of the family (src/dynamic/split.rs `one_gpu`: Qwen4's lossy levels, from the release): the whole model with its matrices at
@@ -155,6 +212,13 @@ pub fn load_drafting(dir: &Path, o: &Opts, level: Layout, k: usize) -> Result<Dy
 pub fn load_stage(dir: &Path, m: &ModelConfig, o: &Opts, level: Layout, st: impl Into<Option<Stage>>, draft: Option<usize>) -> Result<Dyn> {
     let c = m.read_with(dir, crate::qwen4x::ConfigQx::of)?;
     let st = st.into().unwrap_or(Stage::whole(c.layers));
+    // (a hummingbird directory: its experts the directory's, every one on the GPU, the rest lossless (`load_stage_hb`); no draft head beside them)
+    if let Some(hb) = crate::hb_pack::HbDir::open(dir)? {
+        if draft.is_some() {
+            return err(format!("{FAMILY}: a hummingbird directory runs without its draft head ({})", dir.display()));
+        }
+        return load_stage_hb(dir, m, o, &hb, st, None);
+    }
     let d = lowered_of(dir, m, o.ctx + o.chunk + 16)?.staged(&st);
     // (what the GPU would hold of the stage: its layers' experts at the level (lossless: two bytes a weight at most) and their table of n-grams as saved where
     // it is on the GPU (`ModelDesc::host`: the release's is on the host); past that, `load_cached`)
