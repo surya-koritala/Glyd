@@ -11,9 +11,9 @@ name: CI
 # the CPU pack, the release signing, the winget manifests, Ibis, the fuzz targets that read the changed parsers, Starlings, and the real-GPU tests (a pull
 # request labeled `gpu`, a push to main that changes the engine). `Fast gate` passes when each of these passed or was skipped by design.
 #
-# THE FULL RUN: every two hours when main has changed since its last full run, nightly, by hand (gh workflow run ci.yml --ref main [-f commit=<a commit>], which
-# no push stops: a release's commit is tested so right after its pull request merges), and on a pull request labeled `full-ci` (label it before a push: adding
-# it starts no run). The gate; Windows x86_64, Linux aarch64 and macOS arm64 once each in the release build (what ships: compile and unit tests, no kernels, no
+# THE FULL RUN: every two hours when main has changed since its last full run, nightly (once a night: of three timers, the first that GitHub runs), by hand
+# (gh workflow run ci.yml --ref main [-f commit=<a commit>], which no push stops: a release's commit is tested so right after its pull request merges), and on a
+# pull request labeled `full-ci` (label it before a push: adding it starts no run). The gate; Windows x86_64, Linux aarch64 and macOS arm64 once each in the release build (what ships: compile and unit tests, no kernels, no
 # GPU), from the run's start beside the gate (their machines are not the gate's); after the gate Minimum Rust version and the engine's release-build tests on
 # Linux; the recorded plans, the kernels' compile for every architecture (nvcc 13) and for AMD (HIP), the site, the signing check and Ibis; nightly also every
 # fuzz target for ten minutes and the check of the new releases on the Hub. `Full tier` passes when all of it did; a release needs a run whose `Full tier`
@@ -54,8 +54,11 @@ on:
   schedule:
     # (every two hours but at 4: the full run when main has changed since its last one)
     - cron: '23 0,2,6,8,10,12,14,16,18,20,22 * * *'
-    # (nightly: the full run, every fuzz target, the new releases on the Hub)
+    # (nightly: the full run, every fuzz target, the new releases on the Hub; three timers, as GitHub drops or delays one now and then: the first of the
+    # night's runs does it, a later one only when no run of the night has, and otherwise is a two-hourly timer's)
     - cron: '47 4 * * *'
+    - cron: '41 5 * * *'
+    - cron: '53 7 * * *'
   workflow_dispatch:
     inputs:
       task:
@@ -114,7 +117,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      # (the two-hourly timer reads whether main's head has had its full run)
+      # (the timers read whether main's head has had its full run, and whether the night has had its nightly)
       actions: read
     outputs:
       checks: ${{ steps.diff.outputs.checks }}
@@ -202,9 +205,33 @@ jobs:
             workflow_dispatch) full=true; diff=false ;;
             schedule)
               diff=false
-              if [ "$CRON" = '47 4 * * *' ]; then
-                full=true; nightly=true
-              else
+              case "$CRON" in
+                '47 4 * * *' | '41 5 * * *' | '53 7 * * *')
+                  # The nightly: three timers (GitHub's schedule dropped 04:47 on 2026-12-09 and ran it 9 to 12 hours late on 2026-12-05 to 08). A night
+                  # is the 24 hours from 04:00 UTC; its timers' first run does the nightly, and a later one only when no run of the night has: no schedule
+                  # run of the night (not cancelled) has the nightly's own jobs, the new releases or the fuzz's rolling issue, run or running. A run of the
+                  # night created before this one that has not decided yet is waited for (3 minutes at most); when the runs cannot be read, the nightly.
+                  since="$(TZ=UTC+4 date +%F)T04:00:00Z"
+                  jobs_jq='(.jobs | map(select(.name == "What this run checks")) | .[0]) as $c | (.jobs | map(select(.name == "The new releases on the Hub (what loads)" or .name == "Nightly fuzz result (the rolling issue)"))) as $n | if $c == null or $c.status != "completed" or ($n | length) == 0 then "undecided" elif ($n | map(select(.conclusion != "skipped")) | length) > 0 then "ran" else "not" end'
+                  for try in 1 2 3 4 5 6 7 8 9 10; do
+                    state=not
+                    runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=schedule&per_page=50" --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID and .created_at >= \"$since\" and .conclusion != \"cancelled\") | .id") || { state=unread; break; }
+                    for id in $runs; do
+                      s=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" --jq "$jobs_jq") || { state=unread; break 2; }
+                      echo "the night from $since: run $id $s"
+                      if [ "$s" = ran ]; then state=ran; break 2; fi
+                      if [ "$s" = undecided ] && [ "$id" -lt "$GITHUB_RUN_ID" ]; then state=pending; fi
+                    done
+                    { [ "$state" = pending ] && [ "$try" -lt 10 ]; } || break
+                    sleep 20
+                  done
+                  if [ "$state" = ran ]; then
+                    echo "the night from $since has had its nightly: this run is a two-hourly timer's"
+                  else
+                    full=true; nightly=true
+                  fi ;;
+              esac
+              if [ "$nightly" = false ]; then
                 # (every two hours: the full run when main's head has had none, a run of a timer or a full run by hand on it (titled CI) that was not
                 # cancelled; when the runs cannot be read, the full run)
                 n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=50" --jq "[.workflow_runs[] | select((.event == \"schedule\" or .event == \"workflow_dispatch\") and .id != $GITHUB_RUN_ID and .conclusion != \"cancelled\" and .display_title == \"CI\")] | length") || n=0

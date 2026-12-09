@@ -36,7 +36,9 @@ each only where a change touches its files; and `mac-route` on a full run (secon
 ## The AWS runners
 
 `runners.yml`'s scaler job (`.github/scripts/aws/runners.sh`, a pass a minute) starts a machine for each job queued for a pool and the machine ends itself
-after 10 minutes with no job, or 6 hours after it starts; spot first, on-demand where there is no spot. Pools: `aws-linux-x64`, `aws-ci-cpu` (label `ci-cpu`)
+after 10 minutes with no job, or 6 hours after it starts; spot first, on-demand where there is no spot. The scaler is one loop: each run passes for 25
+minutes and starts the next; a timer every 30 minutes (a seconds-long job on GitHub's runner, `Runners (is the scaler on)`) starts it again where it stopped,
+and otherwise ends at once. Pools: `aws-linux-x64`, `aws-ci-cpu` (label `ci-cpu`)
 and `aws-linux-arm64` (Ubuntu 24.04, the project's image with main built) and `aws-windows-x64` (Windows Server 2022 with Visual Studio's C++ build tools,
 Git, LLVM and rustup). A `ci-cpu` job gets a machine only after it has waited `AWS_OVERFLOW_AFTER` seconds, so the PC, which costs nothing, takes it first.
 The scaler counts what the AWS account spends (`AWS_CI_LEDGER`) and sets `AWS_CI` to `capped` near the caps (`AWS_CAP_MONTH` for all of the project's AWS

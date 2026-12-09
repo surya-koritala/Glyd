@@ -45,8 +45,9 @@ other file, and any trigger of another file that a pull request or a push would 
   main), the container images, the CPU pack, the release signing, the winget manifests, Ibis, the fuzz targets that read a changed parser (a minute each),
   Starlings; on a push to main that changes the engine, the GPU tests. A pull request that changes only docs or benchmarks skips the builds and reports in
   seconds; an ordinary one in under 10 minutes.
-- **The timers** (UTC): at 23 minutes past every even hour but 4 the full run when main has changed since its last one; nightly at 04:47 the full run, every fuzz
-  target for ten minutes and the check of the new releases on the Hub (the issue "New releases: what loads").
+- **The timers** (UTC): at 23 minutes past every even hour but 4 the full run when main has changed since its last one; nightly the full run, every fuzz
+  target for ten minutes and the check of the new releases on the Hub (the issue "New releases: what loads"), from three timers (04:47, 05:41 and 07:53, as
+  GitHub drops or delays a timer now and then): the first of them that GitHub runs does it, and the later ones are two-hourly timers' runs.
 - **The full run** (the timers, `gh workflow run ci.yml --ref main [-f commit=<commit>]`, which no push stops, and a pull request labeled `full-ci`): the
   gate; Windows x86_64, Linux aarch64 and macOS arm64 once each in the release build (compile and unit tests), from the run's start; after the gate Minimum
   Rust version (1.89) and the engine's release-build tests; the recorded plans, both kernel compiles, the site, the signing check and Ibis. `Full tier`
