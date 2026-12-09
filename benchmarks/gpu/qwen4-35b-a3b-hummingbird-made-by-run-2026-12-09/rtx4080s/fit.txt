@@ -1,0 +1,14 @@
+Qwen/Qwen4-35B-A3B: Qwen4MoeForConditionalGeneration (MoE, 56.4B parameters (20.5B of them tables a token reads a few rows of), 4.7B active; up to 1048576 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (682 measured here)
+RAM: 46.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: hummingbird (5.5 bits) · experts in RAM, a 10.8 GiB cache on the GPU (~92% of expert reads), the CPU computes the rest · 8192 tokens of context · ~19 tokens/s (17-21)
+  hummingbird level, 8192 tokens of context: 10.8 GiB of weights on the GPU, 0.2 GiB of cache (keys and values in bf16), 3.0 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free; stages from layer [0] on GPUs [0], 179 experts a layer of 256 on the GPUs, 11.0 GiB in the computer's memory, its tables read by rows (39.1 GiB) from the checkpoint's files; experts: 179 places a layer of 256 on the GPU, 11.0 GiB in the computer's memory (1.6 GiB more there for the server's own), 0.0 GiB on the disk
+  speeds: class prior: sm89's 6 records (error of one predicted from the others: -9% to +11%)
+  hummingbird   61.0 GiB     8192 ctx  ~  19 tok/s  experts in RAM, a 10.8 GiB cache on the GPU (~92% of expert reads), the CPU computes the rest  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+The computer's memory (46.0 GiB in all, 46.0 GiB free; 6.0 GiB kept for the system and other programs: --host-margin GIB sets it):
+  hummingbird  11.0 GiB of experts and 1.6 GiB the server's own: 33.4 GiB left of 46.0 GiB free, 27.4 GiB over the margin
+Load mode auto: the GPU's weights read past the page cache; 11.0 GiB locked in the computer's memory (11.0 GiB of it pinned by the driver), 39.1 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  hummingbird  not measured
+note: the first run of Qwen4-35B-A3B at the hummingbird level makes its hummingbird directory here, once (about 8 minutes): it counts its experts' use over 32768 tokens of text with the release at kestrel, 102 of its 256 experts a layer on the GPU and the rest copied in from the computer's memory (about 5 minutes), then codes each expert at 2 or 3 bits by its use and copies the rest (about 3 minutes), 61.1 GB on the disk in the engine's cache

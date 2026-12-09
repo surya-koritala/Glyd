@@ -1,0 +1,34 @@
+Qwen4-35B-A3B at the hummingbird level: its directory is made here first, once (about 9 minutes): it counts its experts' use over 32768 tokens of text with the release at kestrel, 176 of its 256 experts a layer on the GPU and the rest copied in from the computer's memory (about 5 minutes), then codes each expert at 2 or 3 bits by its use and copies the rest (about 4 minutes), 61.1 GB on the disk in the engine's cache.
+Making Qwen4-35B-A3B's hummingbird level here, once: /w/home/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-hb
+images: up to 1048576 pixels each (1024 tokens)
+Counting its experts' use over 32768 tokens of text: loaded at kestrel, 176 of its 256 experts a layer on the GPU and the rest copied in from the computer's memory in 8m04s.
+  4096 of 32768 tokens counted (8m23s).
+  8192 of 32768 tokens counted (8m41s).
+  12270 of 32768 tokens counted (8m59s).
+  16366 of 32768 tokens counted (9m15s).
+  20029 of 32768 tokens counted (9m29s).
+  23384 of 32768 tokens counted (9m42s).
+  26405 of 32768 tokens counted (9m54s).
+  27999 of 32768 tokens counted (10m01s).
+  28691 of 32768 tokens counted (10m03s).
+  30416 of 32768 tokens counted (10m08s).
+  32267 of 32768 tokens counted (10m14s).
+  32768 of 32768 tokens counted (10m16s).
+Counted 40 layers' experts in 10m21s.
+Packing Qwen4-35B-A3B's experts by their use: 10% (6.2 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 20% (12.7 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 30% (18.6 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 40% (24.8 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 50% (30.7 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 60% (36.8 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 70% (42.9 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 80% (49.1 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 90% (55.1 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 100% (61.1 GB of 61.1 GB)
+Made in 31m36s: the count 10m21s, the pack 21m14s (61.1 GB).
+Qwen4-35B-A3B (Qwen4): about 14.2 GiB on the GPU at the hummingbird level (the routed experts a few bits each, packed by their use, the rest the release's weights exactly); layers 0..40 on GPU 0 (NVIDIA L4).
+Plan: hummingbird level, 8192 tokens of context for each of 4 users: 14.2 GiB of weights on the GPU, 1.7 GiB of cache (keys and values in bf16), 3.3 GiB for the engine's work, 0.8 GiB kept free; 19.9 GiB of the NVIDIA L4's 21.9 GiB free; stages from layer [0] on GPUs [0], its tables read by rows (39.1 GiB) from the checkpoint's files.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 33m50s: Qwen4-35B-A3B on the NVIDIA L4, 14.2 GiB of weights, 8192 tokens of context.
+Up to 4 users at once.
+Qwen/Qwen4-35B-A3B:hummingbird is served at http://127.0.0.1:8131: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.

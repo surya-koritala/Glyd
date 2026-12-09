@@ -1,0 +1,6 @@
+Qwen4-35B-A3B (Qwen4): about 14.2 GiB on the GPU at the hummingbird level (the routed experts a few bits each, packed by their use, the rest the release's weights exactly); layers 0..40 on GPU 0 (NVIDIA L4).
+Plan: hummingbird level, 8192 tokens of context for each of 4 users: 14.2 GiB of weights on the GPU, 1.7 GiB of cache (keys and values in bf16), 3.3 GiB for the engine's work, 0.8 GiB kept free; 19.9 GiB of the NVIDIA L4's 21.9 GiB free; stages from layer [0] on GPUs [0], its tables read by rows (39.1 GiB) from the checkpoint's files.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 2m08s: Qwen4-35B-A3B on the NVIDIA L4, 14.2 GiB of weights, 8192 tokens of context.
+Up to 4 users at once.
+Qwen/Qwen4-35B-A3B:hummingbird is served at http://127.0.0.1:8131: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.

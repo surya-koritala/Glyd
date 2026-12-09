@@ -7629,16 +7629,18 @@ pub mod sizing {
     }
 
     /// The release bytes a second the corpus pass loads at its level (the release read and its experts packed at the block level as the loader packs them):
-    /// Qwen4's release (113.7 GB) at kestrel on an RTX 4080 SUPER and a Ryzen 9 7950X3D, 69 to 86 s a start (2026-12-08).
-    pub const HB_LOAD_BYTES_S: f64 = 1.5e9;
-    /// The corpus tokens a second the pass counts, its experts in a block level's expert cache on one 16 GB GPU: Qwen4's release at kestrel on an RTX
-    /// 4080 SUPER (measured with this estimate's first run; documents of 4,096 tokens in chunks of 256).
-    pub const HB_PASS_TOKENS_S: f64 = 150.0;
+    /// Qwen4's release (113.7 GB) at kestrel on an RTX 4080 SUPER and a Ryzen 9 7950X3D, the pass of its first `serve` at hummingbird: 66 s (2026-12-09).
+    /// An L4 machine of 16 vCPUs reading a network disk took 8 min 4 s: this is that machine's figure, not every machine's.
+    pub const HB_LOAD_BYTES_S: f64 = 1.72e9;
+    /// The corpus tokens a second the pass counts, its experts in a block level's expert cache on one 16 GB GPU: Qwen4's release at kestrel, 97 of 256
+    /// experts a layer on the RTX 4080 SUPER, 32,768 tokens in 38 s (documents of 4,096 tokens in chunks of 256); an L4 with 176 places counted 248 a second.
+    pub const HB_PASS_TOKENS_S: f64 = 850.0;
     /// The routed experts' weights a thread codes a second (read, rotated, rounded to the row's codebook: src/hb_codec.rs): Qwen4's 10,240 experts of 3 x
     /// 2,048 x 512 in 94 s on 24 threads of a Ryzen 9 7950X3D (2026-12-09).
     pub const HB_CODE_WEIGHTS_S: f64 = 14.3e6;
-    /// The release's other tensors copied a second: Qwen4's 49.22 GB in 107 s on that machine's NVMe disk (2026-12-09).
-    pub const HB_COPY_BYTES_S: f64 = 0.46e9;
+    /// The release's other tensors copied a second: Qwen4's 49.22 GB on that machine's NVMe disk, 107 s in the pack's first run and about 185 s in the
+    /// first `serve`'s, its CPU shared with CI's jobs (2026-12-09).
+    pub const HB_COPY_BYTES_S: f64 = 0.35e9;
 
     /// What the first run of the release `model` at the hummingbird level does on a machine of the GPUs `devs` (`t` the one with the most free memory)
     /// and `cores` cores, as `fit` says it before that run (`hb_make_words`): the corpus pass's plan (`corpus_plan`), about how long it and the pack take
