@@ -1281,8 +1281,9 @@ jobs:
           set -euo pipefail
           cmd=(gh workflow run ci.yml -R "$REPO" --ref main -f task=site)
           # (ci.yml on main has a by-hand input `task`: the site's build and deploy is one of them)
-          has=$(gh api "repos/$REPO/contents/.github/workflows/ci.yml?ref=main" --jq .content | base64 -d \
-            | awk '/^  workflow_dispatch:/ { d = 1; next } d && /^  [a-z]/ { exit } d && /^      task:/ { print "yes"; exit }')
+          # (the file read whole first: awk stops at the input, and a writer still writing into the pipe would fail the step)
+          ci=$(gh api "repos/$REPO/contents/.github/workflows/ci.yml?ref=main" --jq .content | base64 -d)
+          has=$(awk '/^  workflow_dispatch:/ { d = 1; next } d && /^  [a-z]/ { exit } d && /^      task:/ { print "yes"; exit }' <<< "$ci")
           if [ "$has" != yes ]; then
             msg="ci.yml on main has no by-hand task=site yet: this release's guide is published by the next push to main that changes the site"
             if [ "$PUBLISH" = true ]; then echo "::error::$msg"; exit 1; fi
