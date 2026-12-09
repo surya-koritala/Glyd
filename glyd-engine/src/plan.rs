@@ -4167,7 +4167,8 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
                 "note: the hummingbird level is a codes pack of the experts beside the weights (DIR/pack): the pre-packed glyd/{}-hummingbird's (ibis/tools/download.sh); --pack precise, best or fast plans each\n",
                 f.name
             );
-        } else {
+        } else if !matches!(crate::hb_pack::HbDir::open(std::path::Path::new(model)), Ok(Some(_))) {
+            // (said of a release: a hummingbird directory is that pack already)
             s += &format!(
                 "note: the hummingbird level is packed ahead: the pre-packed glyd/{}-hummingbird, or glyd-engine calibrate-experts MODEL usage.json (--level wren --places N where the GPU does not hold the model lossless), then glyd-engine pack MODEL DIR --layout hummingbird --usage usage.json\n",
                 f.name
