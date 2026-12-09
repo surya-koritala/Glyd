@@ -1,16 +1,8 @@
 name: CPU pack
 # A Hugging Face bf16 checkpoint checked against the engine's description of it (glyd-engine intake: its headers read by ranges, no weights) and,
 # with mode=pack, downloaded, packed on the CPU by glyd-engine pack (the plan made from the model's description) and verified by glyd-gpu verify
-# (.github/actions/cpu-pack). No secrets.
+# (.github/actions/cpu-pack). No secrets. By hand; a pull request that changes the intake, the pack or the save is checked by ci.yml (job cpu-pack, plan mode).
 on:
-  pull_request:
-    paths:
-      - 'glyd-engine/src/intake.rs'
-      - 'glyd-engine/src/pack.rs'
-      - 'glyd-gpu/src/save.rs'
-      - 'glyd-gpu/src/bin/glyd-gpu.rs'
-      - '.github/actions/cpu-pack/**'
-      - '.github/workflows/cpu-pack.yml'
   workflow_dispatch:
     inputs:
       model:

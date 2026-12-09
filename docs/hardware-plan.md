@@ -54,7 +54,7 @@ Gate: A tag on main produces every release artifact; on a clean Linux machine wi
 
 | Run | Devices | Covered by | Started by | Hours | Rate | Cost |
 | :--- | :--- | :--- | :--- | ---: | :--- | ---: |
-| GPU CI on every main push that touches the engine or GPU code | RTX 4080 SUPER (sm_89) | glyd-pc | `gpu.yml`, automatic | 0.5 | owned | $0 |
+| GPU CI on every main push that touches the engine or GPU code | RTX 4080 SUPER (sm_89) | glyd-pc | `ci.yml`'s GPU tests, automatic | 0.5 | owned | $0 |
 | GPU CI on an L4 | L4 24 GB (sm_89) | AWS g6.xlarge | `gpu-cloud.yml`, by hand | 1 | AWS $0.8048/h | $0.80 |
 | GPU CI on an A10G | A10G 24 GB (sm_86) | AWS g5.xlarge | `gpu-cloud.yml`, by hand | 1 | AWS $1.006/h | $1.01 |
 | GPU CI on an L40S | L40S 48 GB (sm_89) | AWS g6e.xlarge | `gpu-cloud.yml`, by hand | 1 | AWS $1.861/h | $1.86 |
@@ -216,9 +216,9 @@ These need a machine the owner buys or borrows. The issue ([#219](https://github
 
 - `ci.yml` on every pull request and push to main: build, tests, lints, the engine's host tests. Windows and macOS compile and unit
   tests join it with S9 ([#213](https://github.com/surya-koritala/Glyd/issues/213)).
-- `gpu.yml` on glyd-pc: pushes to main that touch `glyd-engine/`, `gpu/`, `glyd-gpu/` or the lockfile, and pull requests from this
+- `ci.yml`'s GPU tests on glyd-pc (and the AWS L4 runners): pushes to main that touch `glyd-engine/`, `gpu/`, `glyd-gpu/` or the lockfile, and pull requests from this
   repository labeled `gpu` (never a fork). One GPU architecture (sm_89), one small model.
-- `ci.yml`'s kernels job (on main, nightly and with the `full-ci` label) compiles the kernels for sm_80 to sm_120 with no GPU; `starlings-ci.yml`, `tree.yml`, `dco.yml` and `install-check.yml`
+- `ci.yml`'s kernels job (the full run, and a change of the kernels) compiles the kernels for sm_80 to sm_120 with no GPU; `starlings-ci.yml` and `install-check.yml`
   (weekly, no GPU).
 
 **Manual release gates** (a person starts them, on the release candidate, before the tag):

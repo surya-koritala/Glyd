@@ -1,44 +1,51 @@
 name: CI
 
-# The tests that need no GPU, in two tiers. The FAST GATE, on every pull request and every push to main: the paths changed (`changes`), Build & Test,
-# Lint, Versions agree, the glyd-gpu crate, the engine's Linux x86_64 tests (two parts side by side and the ignored tests that hold a rule) and the
-# workflow files' lint; `Fast gate` passes when each passed or was skipped. The SLOW TIER, on every push to main, nightly, by hand (gh workflow run ci.yml
-# --ref BRANCH) and on a pull request labeled `full-ci` (label it before a push: adding the label starts no run): Windows x86_64, Linux aarch64 and macOS
-# arm64 (compiled and unit-tested, no kernels, no GPU; the engine's release build too), Minimum Rust version, the engine's recorded plans (one test of
-# minutes), the engine's release build on Linux, HIP kernels compile, the engine's kernels compile (nvcc) and Starlings. On a pull request without the
-# label, three of them still run, as `changes` says: Windows where it changes code that differs between systems (the `platforms` label, a manifest, cfg
-# on a system), the recorded plans where it changes the planner or its fixtures, Starlings where it changes starlings/. On main the slow jobs but those
-# three start after the gate passed, and a newer push to main stops the older run's slow jobs (job concurrency below), never its gate. A failure on main
-# opens or updates one issue, "Main: slow checks failing" (.github/scripts/main-checks.sh): the gate's at once, naming the last two merges (pull requests
-# need not be up to date with main, so two that passed apart can fail together); the slow tier's with the commits since the last green run; the next green
-# run closes it. A pull request's run says, without failing, when main's last gate failed. The release's builds, the PyPI wheel among them, and their
-# publishing are release.yml's and release-gpu.yml's; they need a run of this workflow that succeeded on the release's commit, which only a run with the
-# slow tier is (scripts/release_ready.sh). A newer push to a pull request stops its older run.
-# The Rust jobs build with `--profile ci` (Cargo.toml: the release build's code without fat LTO). On GitHub's machines they keep their build in Swatinem/rust-cache, saved from
-# main's runs; on the PC (CI_RUNNER) in a build directory of the runner's own (.github/actions/pc-job), so GitHub's 10 GB cache holds the Windows, macOS and arm builds; on
-# an AWS Linux runner started from the project's CI image (.github/scripts/aws/image-linux.sh, rebuilt nightly by aws-image.yml) the image's build of main for the job (pc-job).
-# The PC's jobs go, where CI_POOL_RUNNER names a label the PC's CPU runners and the AWS aws-ci-cpu runners share (ci-cpu), to whichever is free: the scaler starts an AWS
-# machine for one only when it has waited 2 minutes, so the PC (free) stays first; Minimum Rust version is one of them (a build: not for the small jobs' pool). The jobs that are not the PC's run on the project's own runners on AWS
-# where a pool's variable names them (LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER: a label list) and AWS_CI is `on` (.github/workflows/aws-runners.yml starts a machine for each queued job and sets AWS_CI to `capped` near its spending cap); on GitHub's
-# runners otherwise, and always for a fork's pull request. macOS runs on main, nightly and by hand, not on a pull request without full-ci: on the owner's Mac where
-# MACOS_RUNNER names its labels and it is online when the gate has passed (mac-route), on GitHub's macOS otherwise.
-# A run on main or by hand is a group of its own: its gate always runs to the end; on a push, its slow jobs until a newer push's reach theirs. A run by hand is
-# never stopped by a push (its jobs' groups are its run id): a release's commit is tested so, by name, right after the release's pull request merges:
-# gh workflow run ci.yml --ref main -f commit=<the merge commit> (its title is "CI of <commit> (by hand)", which scripts/release_ready.sh and the release
-# workflows accept as a run on that commit: .github/scripts/ci-passed.sh). The nightly run and a run by hand always run to the end.
-# The check to require on main is `CI result` (the last job): it passes when every job above succeeded or was skipped, which is what a pull request that changes only docs gets.
+# The one workflow a pull request, a push to main and every timer start: each starts one run of it, and nothing else (the other workflow files start only
+# on a version tag or by hand, or keep the runners: .github/scripts/check-one-ci.sh holds it). Two levels, chosen by the `changes` job:
+#
+# THE GATE, on every pull request, merge-queue entry and push to main (never cancelled on main): `Checks` (formatting, clippy, the dependency policy, the
+# versions, the tree's size, every commit's sign-off and the workflow files, each a step of its own; the required checks `Tree size` and `signoff` report two of
+# them), Build & Test, the glyd-gpu crate and the engine's Linux x86_64 tests (development build, three parts side by side); and where a change touches their
+# files: the recorded plans, the kernels' compile (nvcc and HIP), the installers, the site (deployed from main), the container images, the CPU pack, the release
+# signing, the winget manifests, Ibis, the fuzz targets that read the changed parsers, Starlings, and the real-GPU tests (a pull request labeled `gpu`, a push to
+# main that changes the engine). `Fast gate` passes when each of these passed or was skipped.
+#
+# THE FULL RUN: every two hours when main has changed since its last full run, nightly, by hand (gh workflow run ci.yml --ref main -f commit=<a commit>, which no
+# push stops: a release's commit is tested so right after its pull request merges), and on a pull request labeled `full-ci` (label it before a push: adding
+# it starts no run). The gate, then Windows x86_64, Linux aarch64 and macOS arm64 once each in the release build (what ships: compile and unit tests, no kernels,
+# no GPU), Minimum Rust version, the recorded plans, the engine's release-build tests on Linux, the kernels' compile for every architecture (nvcc 13) and for AMD
+# (HIP), the site, the signing check and Ibis; nightly also every fuzz target for ten minutes and the check of the new releases on the Hub. `Full tier` passes
+# when all of it did; a release needs a run whose `Full tier` passed on its commit (.github/scripts/ci-passed.sh, scripts/release_ready.sh). A pull request
+# labeled `platforms` runs the three systems' job without the rest.
+#
+# A pull request no longer proves before it merges (unless labeled full-ci): Windows, macOS and aarch64 Linux, the release build's tests, the minimum Rust
+# version and the recorded plans outside the planner's files. A failure there is found on main within two hours, and always before a release: a failed gate on
+# main, or a failed full run of main, opens or updates the one issue "Main: slow checks failing" (.github/scripts/main-checks.sh), and the next full run that
+# passes closes it. A pull request's run says, without failing, when main's last gate failed.
+#
+# Where the jobs run: the PC's jobs (CI_POOL_RUNNER: the PC's CPU runners, and an AWS machine started for one that waited 2 minutes; CI_RUNNER without it), the
+# seconds-long jobs on the PC's light runners (LIGHT_RUNNER) or the AWS x86_64 pool (LINUX_X64_RUNNER), aarch64 Linux and Windows on their AWS pools
+# (LINUX_ARM64_RUNNER, WINDOWS_RUNNER, while AWS_CI is `on`: .github/workflows/aws-runners.yml), macOS on the owner's Mac where MACOS_RUNNER names it and it is
+# online when the gate has passed (mac-route), the GPU tests on GPU_TEST_RUNNER's machines; GitHub's runners otherwise, and always for a fork's pull request.
+# The Rust jobs build with `--profile ci` (Cargo.toml: the release build's code without fat LTO); on GitHub's machines they keep their build in
+# Swatinem/rust-cache, saved from main's runs; on the PC and the Mac in a build directory of the runner's own, on an AWS runner of the project's image the
+# image's build of main (.github/actions/pc-job).
+# The check to require on main is `CI result` (with `Tree size` and `signoff`): it passes when every job that ran passed, which is what a pull request that
+# changes only docs gets in seconds.
 run-name: ${{ inputs.commit && format('CI of {0} (by hand)', inputs.commit) || '' }}
 on:
+  # (every push to main, whatever it changes: the `changes` job decides, and a run that touches only docs reports in seconds)
   push:
     branches: [main]
-    paths-ignore: ['**.md', 'docs/**', 'benchmarks/**', 'research/**', 'ibis/**', 'starlings/**', 'cards/**', 'tools/**']
-  # (no paths-ignore here: a required check must report on every pull request, so the `changes` job decides and the jobs it gates are skipped; `CI result` is the one check to require)
+  # (no paths filter: a required check must report on every pull request)
   pull_request:
     branches: [main]
   # (the merge queue: each queued pull request is tested on top of main and the pull requests ahead of it, before it lands)
   merge_group:
-  # (nightly: everything, the Windows and macOS jobs included, which a pull request runs only when it touches code that differs between systems)
   schedule:
+    # (every two hours but at 4: the full run when main has changed since its last one)
+    - cron: '23 0,2,6,8,10,12,14,16,18,20,22 * * *'
+    # (nightly: the full run, every fuzz target, the new releases on the Hub)
     - cron: '47 4 * * *'
   workflow_dispatch:
     inputs:
@@ -50,13 +57,286 @@ on:
 permissions:
   contents: read
 
+# A pull request's older run is cancelled by its newer one; any other run is a group of its own (its run id): no push stops a run of main, a timer's or one
+# by hand.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
+  # What this run does: a pull request's, a merge-queue entry's and a push's gate by the paths they change (a skipped job counts as passed for a required
+  # check, which a path filter on the whole workflow would not); a full run everything but the checks of files that only a pull request changes.
+  changes:
+    name: What this run checks
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (LIGHT_RUNNER: a kept small runner on the PC, so a seconds-long check waits for no machine; else the AWS pool; never for a fork)
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # (the two-hourly timer reads whether main's head has had its full run)
+      actions: read
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+      versions: ${{ steps.diff.outputs.versions }}
+      workflows: ${{ steps.diff.outputs.workflows }}
+      installers: ${{ steps.diff.outputs.installers }}
+      plans: ${{ steps.diff.outputs.plans }}
+      kernels: ${{ steps.diff.outputs.kernels }}
+      site: ${{ steps.diff.outputs.site }}
+      docker: ${{ steps.diff.outputs.docker }}
+      cpupack: ${{ steps.diff.outputs.cpupack }}
+      sign: ${{ steps.diff.outputs.sign }}
+      winget: ${{ steps.diff.outputs.winget }}
+      ibis: ${{ steps.diff.outputs.ibis }}
+      fuzz: ${{ steps.diff.outputs.fuzz }}
+      starlings: ${{ steps.diff.outputs.starlings }}
+      gpu: ${{ steps.diff.outputs.gpu }}
+      platforms: ${{ steps.diff.outputs.platforms }}
+      full: ${{ steps.diff.outputs.full }}
+      nightly: ${{ steps.diff.outputs.nightly }}
+    steps:
+      # (every job checks out the commit a run by hand names, `commit`, or the event's own where it names none)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+          fetch-depth: 2
+      - id: diff
+        env:
+          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
+          BEFORE: ${{ github.event.before }}
+          PLATFORMS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'platforms') }}
+          FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          GPU_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'gpu') && github.event.pull_request.head.repo.full_name == github.repository }}
+          COMMIT: ${{ inputs.commit }}
+          CRON: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # (a run by hand that names a commit names the whole of it: the run's title says it, and the release's check reads the title, .github/scripts/ci-passed.sh)
+          if [ -n "$COMMIT" ] && { ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$(git rev-parse HEAD)" != "$COMMIT" ]; }; then
+            echo "::error::commit: name the whole commit, 40 hex digits as git rev-parse gives them"; exit 1
+          fi
+          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; echo "$1=$2"; }
+          full=false; nightly=false; diff=true
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) [ "$FULL_LABEL" = true ] && full=true ;;
+            workflow_dispatch) full=true; diff=false ;;
+            schedule)
+              diff=false
+              if [ "$CRON" = '47 4 * * *' ]; then
+                full=true; nightly=true
+              else
+                # (every two hours: the full run when main's head has had none, a run of a timer or by hand on it that was not cancelled; when the runs cannot be
+                # read, the full run)
+                n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=50" --jq "[.workflow_runs[] | select((.event == \"schedule\" or .event == \"workflow_dispatch\") and .id != $GITHUB_RUN_ID and .conclusion != \"cancelled\" and (.display_title | startswith(\"CI of \") | not))] | length") || n=0
+                if [ "$n" = 0 ]; then full=true; else echo "main at ${GITHUB_SHA:0:10} has had its full run: this run checks nothing"; fi
+              fi ;;
+          esac
+          out full "$full"; out nightly "$nightly"
+          if [ "$diff" = false ]; then
+            # (a full run: everything but the checks of files that only a pull request changes; a timer's run with nothing new: nothing)
+            for k in code versions workflows installers plans kernels site sign ibis; do out "$k" "$full"; done
+            for k in docker cpupack winget starlings gpu; do out "$k" false; done
+            out fuzz "$nightly"; out platforms "$full"
+            exit 0
+          fi
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              # (the pull request's merge commit against its first parent, the base)
+              base=HEAD^1 ;;
+            merge_group)
+              # (the queue's commit against the main it is built on: what this entry and the ones ahead of it change)
+              git fetch --no-tags --depth=1 origin "$QUEUE_BASE"
+              base="$QUEUE_BASE" ;;
+            *)
+              # (a push: what it brought, against main before it; its parent where that is not there to read)
+              base=HEAD^1
+              if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] && git fetch -q --no-tags --depth=1 origin "$BEFORE" 2> /dev/null; then base=$BEFORE; fi ;;
+          esac
+          git diff --no-renames --name-only "$base" HEAD > "$RUNNER_TEMP/changed"
+          cat "$RUNNER_TEMP/changed"
+          has() { grep -Eq "$1" "$RUNNER_TEMP/changed"; }
+          code=false
+          while IFS= read -r f; do
+            case "$f" in
+              .github/workflows/ci.yml) code=true ;;
+              *.md | docs/* | benchmarks/* | research/* | ibis/* | starlings/* | cards/* | tools/* | docker/* | winget/* | .github/workflows/*) ;;
+              *) code=true ;;
+            esac
+          done < "$RUNNER_TEMP/changed"
+          out code "$code"
+          # (the Versions agree step also runs the route tables' check, xtask's tests: gpu/route_tables.h against its record in benchmarks/gpu/autotune-2026-10-06)
+          if [ "$code" = true ] || has '^benchmarks/gpu/autotune-2026-10-06/'; then out versions true; else out versions false; fi
+          # (a workflow file, an action or a script of theirs: actionlint, the fork guard and the one-workflow rule read them all)
+          if has '^\.github/'; then out workflows true; else out workflows false; fi
+          # (the installers, read by their shells' own parsers: a script that does not parse fails before it runs anything)
+          if has '^scripts/install\.(sh|ps1)$|^\.github/workflows/ci\.yml$'; then out installers true; else out installers false; fi
+          # The recorded plans (plan::tests::the_plans_are_the_recorded_ones): where it changes the planner, its sizing or the fixtures the test reads (the
+          # recorded plans, the releases' headers, the configurations).
+          if has '^glyd-engine/(src/(plan|sizes|costs|machine)\.rs|tests/fixtures/(plans_p2a\.json|headers/|qwen35_configs\.json|gemma4_12b_config\.json|glm5_next_config\.json|qwen4x_config\.json|glm_moe_dsa_config\.json))'; then out plans true; else out plans false; fi
+          # (the kernels' compile, nvcc for every architecture and HIP: where the kernels, their headers or their build change)
+          if has '^(glyd-engine/kernels/|glyd-engine/build\.rs$|gpu/|xtask/src/kernel_regs\.rs$|scripts/ci_hipcc_cache\.sh$)'; then out kernels true; else out kernels false; fi
+          # (the site: the guide, what its generators read, the generators and the fit calculator; built on a pull request, deployed from main)
+          if has '^(docs/|benchmarks/gates/|glyd-engine/tests/fixtures/headers/)|^glyd-engine/(src/(support|levels|machine|kvcal|plan|calculator)\.rs|src/runtime/(config|describe)\.rs|Cargo\.toml|models\.json)$|^benchmarks/gpu/rtx4080s-serve-probe-2026-10-19/README\.md$|^research/tp-8xa100-2026-10-22/README\.md$|^starlings/docs/service-adapter\.md$|^xtask/src/(gen_models|gen_reference|gate_docs|gen_fit_models)\.rs$|^scripts/(build_site|build_pages|build_fitcalc)\.sh$|^scripts/fitcalc_check\.mjs$'; then out site true; else out site false; fi
+          # (Ibis and Starlings, where they change: on a pull request and on main)
+          if has '^ibis/'; then out ibis true; else out ibis false; fi
+          if has '^starlings/'; then out starlings true; else out starlings false; fi
+          # The checks of files a pull request changes, not repeated on main: the container images (built from the latest release's files), the CPU pack
+          # (a release's checkpoint against the engine's description of it), the release signing, the winget manifests, the fuzz targets that read a changed parser.
+          pr=false; [ "$GITHUB_EVENT_NAME" != push ] && pr=true
+          if [ "$pr" = true ] && has '^docker/'; then out docker true; else out docker false; fi
+          if [ "$pr" = true ] && has '^(glyd-engine/src/(intake|pack)\.rs|glyd-gpu/src/save\.rs|glyd-gpu/src/bin/glyd-gpu\.rs|\.github/actions/cpu-pack/)'; then out cpupack true; else out cpupack false; fi
+          if [ "$pr" = true ] && has '^\.github/actions/sign-release/'; then out sign true; else out sign false; fi
+          if [ "$pr" = true ] && has '^(winget/|scripts/winget_manifest\.sh$|scripts/check_winget\.sh$)'; then out winget true; else out winget false; fi
+          if [ "$pr" = true ] && [ -n "$(grep -v '\.md$' "$RUNNER_TEMP/changed" | bash .github/scripts/fuzz-targets.sh)" ]; then out fuzz true; else out fuzz false; fi
+          # The GPU tests: a same-repository pull request labeled `gpu` (label it before a push), a push to main that changes the engine, the kernels, the GPU
+          # library or what builds and runs them. (A path rule on pull requests would start them for most pull requests: one 13 to 18 minute job each on one GPU.)
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) out gpu "$GPU_LABEL" ;;
+            push) if has '^(glyd-engine/|gpu/|glyd-gpu/|Cargo\.lock$|scripts/ci_gpu_build\.sh$|xtask/src/ci_[^/]*\.rs$|\.github/workflows/gpu-tests\.yml$|tests/clients/)'; then out gpu true; else out gpu false; fi ;;
+            *) out gpu false ;;
+          esac
+          # (the three systems' job without the rest of the full run: a pull request labeled `platforms`)
+          if [ "$full" = true ] || [ "$PLATFORMS_LABEL" = true ]; then out platforms true; else out platforms false; fi
+
+  # The checks that read the tree, each a step of its own that says what failed, and each run even when one before it failed: rustfmt, clippy with warnings
+  # denied (both feature sets of the engine; Clippy's findings from before the baseline are allowed by name in Cargo.toml's [workspace.lints.clippy]) and the
+  # WebAssembly build of the guide's fit calculator, the dependency policy (deny.toml), the versions, the tree's size, every commit's sign-off, and the
+  # workflow files. A change of Rust code runs it on the PC's runners (it builds); any other on a light runner. `Tree size` and `signoff` report two of its steps.
+  check:
+    name: Checks (format, lint, dependencies, versions, tree, sign-off, workflows)
+    needs: changes
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.outputs.code == 'true' && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || needs.changes.outputs.code != 'true' && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER))) || 'ubuntu-latest' }}  # (never the project's runners for a fork)
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+    outputs:
+      tree: ${{ steps.tree.outcome }}
+      signoff: ${{ steps.signoff.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+          # (a pull request's or a queue entry's every commit, for their sign-off)
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '0' || '1' }}
+      - id: job
+        uses: ./.github/actions/pc-job
+        with:
+          keep-target: lint
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97.1"
+          components: clippy, rustfmt
+          # (the guide's fit calculator: the engine built for WebAssembly, checked below)
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
+        if: needs.changes.outputs.code == 'true' && (runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true'))
+        with:
+          shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Formatting (rustfmt)
+        id: fmt
+        if: needs.changes.outputs.code == 'true'
+        run: cargo fmt --all -- --check
+      # (the guide's fit calculator is the engine's library built for WebAssembly, scripts/build_fitcalc.sh: a change the target does not build stops here, not
+      # on the site's build after it is merged)
+      - name: Lint (clippy, both feature sets of the engine, and the WebAssembly build)
+        id: clippy
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p glyd-engine --no-default-features --all-targets -- -D warnings
+          cargo check -p glyd-engine --lib --no-default-features --target wasm32-unknown-unknown
+      - name: Dependency policy (cargo-deny)
+        id: deny
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz -o "$RUNNER_TEMP/cargo-deny.tar.gz"
+          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny" --locked check
+      # One version in Cargo's spelling (0.27.0-rc.1) and Python's (0.27.0rc1), in every file that has it; and the route tables: gpu/route_tables.h against its
+      # record, compiled by g++ where there is one (xtask/src/route_tables.rs)
+      - name: Versions agree
+        id: versions
+        if: ${{ !cancelled() && needs.changes.outputs.versions == 'true' }}
+        run: |
+          cargo xtask bump-version --check
+          cargo test --locked -p xtask
+          bash scripts/check_install_verify.sh
+      # (the source tree stays source: no large data files; cargo xtask checks the gate pages and the guide's generated pages)
+      - name: Tree size
+        id: tree
+        if: ${{ !cancelled() }}
+        run: bash scripts/check_tree.sh
+      # Every commit of a pull request (or of a queue entry) carries a Signed-off-by trailer, certifying the Developer Certificate of Origin (DCO).
+      - name: Every commit signed off
+        id: signoff
+        if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          missing=$(git log --format='%H %s%n%b' --no-merges "$BASE..$HEAD" \
+            | awk '/^[0-9a-f]{40} /{if(h!="" && !ok) print h; h=$1; ok=0} /^Signed-off-by: /{ok=1} END{if(h!="" && !ok) print h}')
+          if [ -n "$missing" ]; then
+            echo "::error::commits without Signed-off-by (git commit -s; see DCO and CONTRIBUTING.md):"
+            echo "$missing"
+            exit 1
+          fi
+          echo "every commit of $BASE..$HEAD is signed off"
+      # The workflow files: one workflow for pull requests, pushes and timers (.github/scripts/check-one-ci.sh); a job that a pull request can start goes to a
+      # self-hosted runner only behind the fork guard (.github/scripts/check-runs-on.sh); the runner scaler's own test; their syntax and expressions (actionlint,
+      # pinned and checked). A broken file in .github/workflows breaks the workflow that has it, and nothing else notices.
+      - name: Workflow files (one workflow, the fork guard, the scaler's test, actionlint)
+        id: workflows
+        if: ${{ !cancelled() && needs.changes.outputs.workflows == 'true' }}
+        run: |
+          bash .github/scripts/check-one-ci.sh
+          bash .github/scripts/check-runs-on.sh
+          bash .github/scripts/aws/runners.sh selftest
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          # (the syntax and the expressions; the shell and Python style checks of the scripts inside are off)
+          "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes= -color
+
+  # The required check `Tree size`: the tree step of `check`, on every run, whatever it changes.
+  tree:
+    name: Tree size
+    needs: check
+    if: always()
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
+    timeout-minutes: 5
+    steps:
+      - env:
+          TREE: ${{ needs.check.outputs.tree }}
+        run: |
+          [ "$TREE" = success ] || { echo "::error::the tree's check did not pass (${TREE:-not run}): see the job Checks, step Tree size"; exit 1; }
+          echo "the tree's check passed"
+
+  # The required check `signoff`: the sign-off step of `check` (a pull request's and a queue entry's commits; nothing to check on main).
+  signoff:
+    name: signoff
+    needs: check
+    if: always()
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
+    timeout-minutes: 5
+    steps:
+      - env:
+          SIGNOFF: ${{ needs.check.outputs.signoff }}
+          CHECK: ${{ needs.check.result }}
+        run: |
+          case "$SIGNOFF" in
+            success) echo "every commit is signed off" ;;
+            skipped) [ "$CHECK" != skipped ] || { echo "::error::the checks did not run"; exit 1; }; echo "no commits of a pull request to check" ;;
+            *) echo "::error::a commit is not signed off, or the check did not run (${SIGNOFF:-not run}): see the job Checks, step Every commit signed off"; exit 1 ;;
+          esac
+
   # The codec and store (the root crate and glyd-store): their tests, the regression floors, the C ABI and a CLI round trip.
-  # Its name is the required check on main.
+  # The gate's.
   codec:
     name: Build & Test
     needs: changes
@@ -101,618 +381,6 @@ jobs:
           cargo build --profile ci -p glyd --bin glyd
           head -c 3000000 corpus/dickens > /tmp/sample.bin
           GLYD_BIN=target/ci/glyd scripts/verify_roundtrip.sh /tmp/sample.bin
-
-  # Which of the platform jobs a change needs: a pull request that touches no Rust code (workflows other than this one, scripts, Python, benchmarks) skips them.
-  # A skipped job counts as passed for a required check, which a path filter on the whole workflow would not. A push to main and a manual run always build.
-  changes:
-    name: Rust code changed
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (LIGHT_RUNNER: a kept small runner on the PC, so a seconds-long check waits for no machine; else the AWS pool; never for a fork)
-    timeout-minutes: 5
-    outputs:
-      code: ${{ steps.diff.outputs.code }}
-      versions: ${{ steps.diff.outputs.versions }}
-      platforms: ${{ steps.diff.outputs.platforms }}
-      rust: ${{ steps.diff.outputs.rust }}
-      starlings: ${{ steps.diff.outputs.starlings }}
-      workflows: ${{ steps.diff.outputs.workflows }}
-      slow: ${{ steps.diff.outputs.slow }}
-      plans: ${{ steps.diff.outputs.plans }}
-      installers: ${{ steps.diff.outputs.installers }}
-    steps:
-      # (every job checks out the commit a run by hand names, `commit`, or the event's own where it names none)
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.commit }}
-          fetch-depth: 2
-      - id: diff
-        env:
-          QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
-          PLATFORMS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'platforms') }}
-          FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
-          COMMIT: ${{ inputs.commit }}
-        run: |
-          # (a run by hand that names a commit names the whole of it: the run's title says it, and the release's check reads the title, .github/scripts/ci-passed.sh)
-          if [ -n "$COMMIT" ] && { ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$(git rev-parse HEAD)" != "$COMMIT" ]; }; then
-            echo "::error::commit: name the whole commit, 40 hex digits as git rev-parse gives them"; exit 1
-          fi
-          # (the slow tier: a push, the nightly run, a run by hand, and a pull request labeled full-ci, which runs every job as main does)
-          event="$GITHUB_EVENT_NAME"
-          [ "$event" = pull_request ] && [ "$FULL_LABEL" = true ] && event=full-ci
-          case "$event" in
-            pull_request)
-              # (the pull request's merge commit against its first parent, the base)
-              base=HEAD^1
-              git diff --no-renames --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed" ;;
-            merge_group)
-              # (the queue's commit against the main it is built on: what this entry and the ones ahead of it change)
-              git fetch --no-tags --depth=1 origin "$QUEUE_BASE"
-              base="$QUEUE_BASE"
-              git diff --no-renames --name-only "$QUEUE_BASE" HEAD > "$RUNNER_TEMP/changed" ;;
-            *)
-              {
-                echo "code=true"
-                echo "versions=true"
-                echo "rust=true"
-                echo "platforms=true"
-                echo "starlings=true"
-                echo "workflows=true"
-                echo "slow=true"
-                echo "plans=true"
-                echo "installers=true"
-              } >> "$GITHUB_OUTPUT"
-              exit 0 ;;
-          esac
-          echo "slow=false" >> "$GITHUB_OUTPUT"
-          cat "$RUNNER_TEMP/changed"
-          code=false
-          while IFS= read -r f; do
-            case "$f" in
-              .github/workflows/ci.yml) code=true ;;
-              *.md | docs/* | benchmarks/* | research/* | ibis/* | starlings/* | cards/* | tools/* | docker/* | winget/* | .github/workflows/*) ;;
-              *) code=true ;;
-            esac
-          done < "$RUNNER_TEMP/changed"
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-          # (the installers, read by their shells' own parsers: a script that does not parse fails before it runs anything)
-          if grep -Eq '^scripts/install\.(sh|ps1)$|^\.github/workflows/ci\.yml$' "$RUNNER_TEMP/changed"; then echo "installers=true" >> "$GITHUB_OUTPUT"; else echo "installers=false" >> "$GITHUB_OUTPUT"; fi
-          # (a workflow file or an action: actionlint reads them all)
-          if grep -Eq '^\.github/(workflows|actions)/' "$RUNNER_TEMP/changed"; then echo "workflows=true" >> "$GITHUB_OUTPUT"; else echo "workflows=false" >> "$GITHUB_OUTPUT"; fi
-          # (the Versions agree job also runs the route tables' check, xtask's tests: gpu/route_tables.h against its record in benchmarks/gpu/autotune-2026-10-06)
-          if [ "$code" = true ] || grep -Eq '^benchmarks/gpu/autotune-2026-10-06/' "$RUNNER_TEMP/changed"; then
-            echo "versions=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "versions=false" >> "$GITHUB_OUTPUT"
-          fi
-          # Windows and macOS: a pull request runs them when it carries the `platforms` label, changes a build script or the checkout rules, or changes
-          # Rust lines within 15 of code for one system (cfg on windows, unix or target_os, or std::os::unix/windows). The rest is the same on every system and is tested on Linux;
-          # main and the nightly run build everything, and a failure there opens an issue.
-          platforms=false
-          [ "$PLATFORMS_LABEL" = true ] && platforms=true
-          # (a manifest, the lock file, the toolchain file or this workflow no longer start them: every version bump and dependency update paid about 45 minutes of
-          # Windows for it; main's run after the merge and the release check build them on every system, and a failure there opens the rolling issue)
-          if grep -Eq '(^|/)build\.rs$|^\.gitattributes$|^src/mmap' "$RUNNER_TEMP/changed"; then
-            platforms=true
-          fi
-          if git diff --no-renames -U15 "$base" HEAD -- '*.rs' | grep -E '^[ +-]' | grep -Eq 'cfg\(.*(windows|unix|target_os)|cfg!\(.*(windows|unix|target_os)|std::os::(unix|windows)'; then
-            platforms=true
-          fi
-          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
-          if grep -Eq '^(Cargo\.(toml|lock)|rust-toolchain\.toml|rustfmt\.toml|src/|glyd-(store|gpu|engine)/|third_party/|include/|tests/|examples/|\.github/workflows/ci\.yml|\.github/actions/)' "$RUNNER_TEMP/changed"; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "rust=false" >> "$GITHUB_OUTPUT"
-          fi
-          # Starlings on a pull request: where it changes starlings/ (what every member of the workspace shares, the lock file, the toolchain, the dependency
-          # policy, is the slow tier's for Starlings; Lint checks the workspace's dependency policy).
-          if grep -Eq '^starlings/' "$RUNNER_TEMP/changed"; then
-            echo "starlings=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "starlings=false" >> "$GITHUB_OUTPUT"
-          fi
-          # The recorded plans (plan::tests::the_plans_are_the_recorded_ones) on a pull request: where it changes the planner, its sizing or the fixtures the
-          # test reads (the recorded plans, the releases' headers, the configurations).
-          if grep -Eq '^glyd-engine/(src/(plan|sizes|costs|machine)\.rs|tests/fixtures/(plans_p2a\.json|headers/|qwen35_configs\.json|gemma4_12b_config\.json|glm5_next_config\.json|qwen4x_config\.json|glm_moe_dsa_config\.json))' "$RUNNER_TEMP/changed"; then
-            echo "plans=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "plans=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  # The codec, the store, glyd-gpu's host code and the engine without its kernels (no nvcc: the CUDA paths report that the build has none), built and unit-tested
-  # on the systems the engine does not run on, so that a change that stops them compiling or linking is caught before a release is planned. Windows here: the slow
-  # tier's, and a pull request's where `changes` says it changes code that differs between systems (platforms). On the AWS pool its variable names (matrix.pool)
-  # while AWS_CI is `on`, never for a fork; GitHub's machines otherwise; the target directory and the registry are cached by Cargo.lock.
-  # aarch64 Linux and macOS are platform-slow below: the slow tier only.
-  platform:
-    name: ${{ matrix.name }}
-    needs: changes
-    if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.platforms == 'true'
-    runs-on: ${{ matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}
-    timeout-minutes: 90
-    # (on a push to main a slow job: a newer push's run stops this one's; a pull request's, the nightly's and a run by hand's are groups of their own)
-    concurrency:
-      group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-${{ matrix.name }}
-      cancel-in-progress: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows x86_64 compile & test (codec, store, CLI)
-            os: windows-latest
-            pool: WINDOWS_RUNNER
-            part: codec
-          - name: Windows x86_64 compile & test (engine)
-            os: windows-latest
-            pool: WINDOWS_RUNNER
-            part: engine
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.commit }}
-      # (on an AWS arm64 runner of the CI image, target/ is the image's build of this job; elsewhere nothing)
-      - id: job
-        uses: ./.github/actions/pc-job
-        with:
-          keep-target: platform-${{ matrix.part }}
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines, and an AWS runner without the CI image's build)
-        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
-        with:
-          shared-key: platform-${{ matrix.os }}-${{ matrix.part }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build the CLI and the store
-        if: matrix.part == 'codec'
-        shell: bash
-        run: cargo build --profile ci -p glyd --bin glyd && cargo build --profile ci -p glyd-store
-      - name: Unit tests of the codec, the store and glyd-gpu
-        if: matrix.part == 'codec'
-        timeout-minutes: 15
-        shell: bash
-        run: cargo test --profile ci -p glyd -p glyd-store -p glyd-gpu --lib --bins
-      - name: CLI round trip
-        if: matrix.part == 'codec'
-        shell: bash
-        run: |
-          exe=""; [ "$RUNNER_OS" = Windows ] && exe=.exe
-          cat Cargo.lock Cargo.lock src/*.rs > "$RUNNER_TEMP/in.bin"
-          for level in -1 -9 ""; do
-            target/ci/glyd$exe $level -c "$RUNNER_TEMP/in.bin" -o "$RUNNER_TEMP/in.glyd"
-            target/ci/glyd$exe -d "$RUNNER_TEMP/in.glyd" -o "$RUNNER_TEMP/out.bin"
-            cmp "$RUNNER_TEMP/in.bin" "$RUNNER_TEMP/out.bin"
-          done
-      - name: The engine's tests (the development build)
-        if: matrix.part == 'engine'
-        timeout-minutes: 75  # (on Windows the build and the tests passed 50 minutes on 2026-12-08: the 2,026 tests alone took 2,134 s)
-        shell: bash
-        run: cargo test --profile ci -p glyd-engine
-      - name: The engine program runs
-        if: matrix.part != 'codec'
-        shell: bash
-        run: |
-          exe=""; [ "$RUNNER_OS" = Windows ] && exe=.exe
-          target/ci/glyd-engine$exe --version
-      # The CPU backend where there is no GPU (src/runtime/cpu.rs): three cases' random models through its step, each row to the bit of the layer kinds'
-      # reference's fixture (the plain dense kind's within transformers' bound), then a servable random model answering `run --prompt` as a user runs it
-      # on a Mac (no --device: no GPU is found). Seconds.
-      - name: The CPU backend runs a model (no GPU)
-        if: matrix.part == 'engine' && runner.os == 'macOS'
-        timeout-minutes: 5
-        shell: bash
-        run: |
-          set -e
-          target/ci/glyd-engine logitscheck dense lfm3 qwen35 --cpu-backend
-          target/ci/glyd-engine logitsmodel qwen35 "$RUNNER_TEMP/tiny" --servable
-          # (--host-margin 1: a hosted Mac has a few GiB free, under the 6 GiB a plan keeps for the system by default. A random model's reply is random
-          # characters and may be none, its end token first: exit 1 with "The model sent no answer"; a refusal (3) or a crash is not that)
-          rc=0; target/ci/glyd-engine run "$RUNNER_TEMP/tiny" --host-margin 1 --no-think --prompt "Say hi" --max-tokens 8 2> "$RUNNER_TEMP/run.err" || rc=$?
-          cat "$RUNNER_TEMP/run.err"
-          [ "$rc" = 0 ] || { [ "$rc" = 1 ] && grep -q "The model sent no answer" "$RUNNER_TEMP/run.err"; } || { echo "run exited $rc"; exit 1; }
-          grep -q "on the CPU" "$RUNNER_TEMP/run.err" || { echo "run did not say it runs on the CPU backend"; exit 1; }
-
-  # Where the macOS jobs run, decided when the gate has passed, just before they are queued: the owner's Mac (a self-hosted runner as his own user, a
-  # low-priority service) where the repository variable MACOS_RUNNER names its labels (["self-hosted","glyd-mac"]), a runner with those labels is online and
-  # the run is not a fork's; GitHub's macOS otherwise, and always when the variable is unset. A Mac that is asleep or off is offline, and its jobs go to GitHub's.
-  # (The runners are listed with GH_RUNNER_TOKEN, which may read them; the workflow's own token cannot. This step never fails: anything it cannot tell is GitHub's.)
-  mac-route:
-    name: Where the macOS jobs run
-    needs: [changes, gate]
-    if: needs.changes.outputs.slow == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
-    timeout-minutes: 5
-    outputs:
-      runs-on: ${{ steps.route.outputs.runs-on }}
-    steps:
-      - id: route
-        env:
-          LABELS: ${{ vars.MACOS_RUNNER }}
-          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-          GH_TOKEN: ${{ vars.MACOS_RUNNER && secrets.GH_RUNNER_TOKEN || '' }}
-        run: |
-          to='"macos-latest"'
-          if [ -z "$LABELS" ]; then why="MACOS_RUNNER is not set"
-          elif [ "$FORK" != false ]; then why="a fork's pull request"
-          elif ! want=$(jq -ce 'select(type == "array" and length > 0 and all(.[]; type == "string"))' <<< "$LABELS" 2> /dev/null); then why="MACOS_RUNNER is not a list of labels"
-          elif [ -z "$GH_TOKEN" ]; then why="no token that may list the runners in this run"
-          elif ! list=$(curl -fsS --max-time 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100"); then why="the runners could not be listed"
-          else
-            up=$(jq -r --argjson want "$want" '[.runners[] | select(.status == "online" and (($want | map(ascii_downcase)) - [.labels[].name | ascii_downcase] | length) == 0)
-              | .name + (if .busy then " (busy: the jobs wait for it)" else "" end)] | join(", ")' <<< "$list" 2> /dev/null) || up=""
-            if [ -n "$up" ]; then to=$want; why="online: $up"; else why="no runner with those labels is online"; fi
-          fi
-          echo "the macOS jobs run on $to ($why)"
-          echo "runs-on=$to" >> "$GITHUB_OUTPUT"
-
-  # The same on aarch64 Linux (the architecture of GH200, GB200, DGX Spark and Jetson: the arm runners have no GPU, so this is the build and the host-side tests, not
-  # a run on a GPU; machine.rs's ARCHS_BUILT) and on macOS arm64 (the owner's Mac or GitHub's macOS machines, as mac-route says): the slow tier only, after the gate.
-  # GitHub's macOS machines are few: a pull request's jobs waited for one until they were cancelled, so a pull request runs them only with full-ci. A failure on
-  # main goes to the rolling issue (main-slow). On the owner's Mac pc-job gives the job its own home, caches and temp folder and a kept target/ (no rust-cache).
-  platform-slow:
-    name: ${{ matrix.name }}
-    needs: [changes, gate, mac-route]
-    if: needs.changes.outputs.slow == 'true'
-    runs-on: ${{ matrix.mac && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.mac-route.outputs.runs-on && fromJSON(needs.mac-route.outputs.runs-on) || matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # (as platform; macOS as mac-route says, never the Mac for a fork)
-    timeout-minutes: 60
-    concurrency:  # (as platform)
-      group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-${{ matrix.name }}
-      cancel-in-progress: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux aarch64 compile & test (codec, store, CLI)
-            os: ubuntu-24.04-arm
-            pool: LINUX_ARM64_RUNNER
-            part: codec
-          - name: Linux aarch64 compile & test (engine)
-            os: ubuntu-24.04-arm
-            pool: LINUX_ARM64_RUNNER
-            part: engine
-          - name: macOS arm64 compile & test (codec, store, CLI)
-            os: macos-latest
-            mac: true
-            part: codec
-          - name: macOS arm64 compile & test (engine)
-            os: macos-latest
-            mac: true
-            part: engine
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.commit }}
-      # (the owner's Mac: the job's own home, caches and temp folder, and target/ kept from job to job; an AWS arm64 runner of the CI image: the image's build)
-      - id: job
-        uses: ./.github/actions/pc-job
-        with:
-          keep-target: platform-${{ matrix.part }}
-      # (the job runs as the owner's own user: it stops here, before anything reads or writes, if its home is still his)
-      - name: The job's own home (the owner's Mac)
-        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
-        run: bash .github/scripts/own-home.sh
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines, and an AWS runner without the CI image's build: on the Mac target/ is kept by pc-job, on the image it is the image's)
-        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
-        with:
-          shared-key: platform-${{ matrix.os }}-${{ matrix.part }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build the CLI and the store
-        if: matrix.part == 'codec'
-        run: cargo build --profile ci -p glyd --bin glyd && cargo build --profile ci -p glyd-store
-      - name: Unit tests of the codec, the store and glyd-gpu
-        if: matrix.part == 'codec'
-        timeout-minutes: 15
-        run: cargo test --profile ci -p glyd -p glyd-store -p glyd-gpu --lib --bins
-      - name: CLI round trip
-        if: matrix.part == 'codec'
-        run: |
-          cat Cargo.lock Cargo.lock src/*.rs > "$RUNNER_TEMP/in.bin"
-          for level in -1 -9 ""; do
-            target/ci/glyd $level -c "$RUNNER_TEMP/in.bin" -o "$RUNNER_TEMP/in.glyd"
-            target/ci/glyd -d "$RUNNER_TEMP/in.glyd" -o "$RUNNER_TEMP/out.bin"
-            cmp "$RUNNER_TEMP/in.bin" "$RUNNER_TEMP/out.bin"
-          done
-      # (the build of the tests and then the tests: a hosted macOS machine took 7.5 minutes to build them and over 12 to run 1,236 of the 1,256 unit tests)
-      - name: The engine's tests (the development build)
-        if: matrix.part == 'engine'
-        timeout-minutes: 50
-        run: cargo test --profile ci -p glyd-engine
-      - name: The engine program runs
-        if: matrix.part == 'engine'
-        run: target/ci/glyd-engine --version
-
-  # The engine's release build (--no-default-features) on Windows, aarch64 Linux and macOS (as mac-route says): the slow tier only, after the gate (its development
-  # build above, and Lint's clippy of the release build, are the same code but for the development features); a failure on main goes to the rolling issue (main-slow).
-  platform-release:
-    name: ${{ matrix.name }}
-    needs: [changes, gate, mac-route]
-    if: needs.changes.outputs.slow == 'true'
-    runs-on: ${{ matrix.mac && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.mac-route.outputs.runs-on && fromJSON(needs.mac-route.outputs.runs-on) || matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # (as platform-slow)
-    timeout-minutes: 45
-    concurrency:  # (as platform)
-      group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-${{ matrix.name }}
-      cancel-in-progress: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows x86_64 compile & test (engine, release build)
-            os: windows-latest
-            pool: WINDOWS_RUNNER
-          - name: Linux aarch64 compile & test (engine, release build)
-            os: ubuntu-24.04-arm
-            pool: LINUX_ARM64_RUNNER
-          - name: macOS arm64 compile & test (engine, release build)
-            os: macos-latest
-            mac: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.commit }}
-      # (on an AWS arm64 runner of the CI image, target/ is the image's build of this job; on the owner's Mac the job's own home and a kept target/, as platform-slow)
-      - id: job
-        uses: ./.github/actions/pc-job
-        with:
-          keep-target: platform-engine-release
-      - name: The job's own home (the owner's Mac)
-        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
-        shell: bash
-        run: bash .github/scripts/own-home.sh
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines, and an AWS runner without the CI image's build; not on the Mac, whose target/ pc-job keeps)
-        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
-        with:
-          shared-key: platform-${{ matrix.os }}-engine-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # (20 minutes held until the suite passed 1,600 tests: a hosted Windows machine now takes about that long, and the step timed out on four of fourteen merges)
-      - name: The engine's tests (the release build)
-        timeout-minutes: 45
-        shell: bash
-        run: cargo test --profile ci -p glyd-engine --no-default-features
-      - name: The engine program runs
-        shell: bash
-        run: |
-          exe=""; [ "$RUNNER_OS" = Windows ] && exe=.exe
-          target/ci/glyd-engine$exe --version
-
-  # The Rust workspace on its minimum Rust (rust-version in every manifest): what compiles on 1.89 and no newer. The slow tier, after the gate.
-  msrv:
-    name: Minimum Rust version
-    needs: [changes, gate]
-    if: needs.changes.outputs.slow == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (a build: the PC's jobs' route, as below; never for a fork)
-    timeout-minutes: 20
-    concurrency:  # (as platform)
-      group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-msrv
-      cancel-in-progress: true
-    env:
-      # (rust-toolchain.toml pins the toolchain of the other jobs; this one asks for the minimum)
-      RUSTUP_TOOLCHAIN: "1.89.0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.commit }}
-      - id: job
-        uses: ./.github/actions/pc-job
-        with:
-          keep-target: msrv
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: "1.89.0"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
-        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
-        with:
-          shared-key: msrv
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # (Starlings' crates declare rust-version 1.97.1, the pinned toolchain: the other jobs build them)
-      - run: cargo check --workspace --exclude 'starlings-*' --all-targets
-
-  # The AMD build of the engine's kernels (GLYD_HIP=1: kernels/engine.cu by hipcc for RDNA 3 and 4, and the engine's Rust under cfg glyd_hip), compiled and not run:
-  # GitHub's machines have no AMD GPU, and ROCm's compiler from AMD's apt repository is all the build needs. The slow tier, after the gate.
-  hip:
-    name: HIP kernels compile (AMD)
-    needs: [changes, gate]
-    if: needs.changes.outputs.slow == 'true'
-    # (GitHub's: the job installs ROCm with sudo, and a job on the project's own runners has no sudo)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    concurrency:  # (as platform)
-      group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-hip
-      cancel-in-progress: true
-    env:
-      GLYD_HIP: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.commit }}
-      # A compile that passed is remembered by the content of everything it reads: the same files again (a rerun, a push that changed nothing the AMD build reads) skip
-      # the install and the build, and the job passes. (A cache of hipcc's output through cargo did not work: cargo rebuilt the engine's crate, and hipcc, whatever the file times.)
-      - id: memo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
-        with:
-          path: ${{ runner.temp }}/hip-compiled
-          key: hip-compiled-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'glyd-engine/Cargo.toml', 'glyd-engine/src/**', 'glyd-gpu/**', 'gpu/hip.h', 'gpu/glyd_gpu_kernels.h', 'Cargo.lock', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
-      # hipcc's bundle of code objects, by the content of what it compiles (the kernels, their HIP header, the build script that says how): a change to the engine's Rust code
-      # alone builds the crate against the bundle of an earlier compile (scripts/ci_hipcc_cache.sh), with no ROCm install and no kernel compile.
-      - id: bundle
-        if: steps.memo.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
-        with:
-          path: ${{ runner.temp }}/hip-bundle
-          key: hip-bundle-7.2.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/hip.h', 'gpu/glyd_gpu_kernels.h') }}
-      - if: steps.memo.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: "1.97.1"
-      - if: steps.memo.outputs.cache-hit != 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: hip
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: ROCm 7.2.1's HIP compiler
-        if: steps.memo.outputs.cache-hit != 'true' && steps.bundle.outputs.cache-hit != 'true'
-        run: |
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://repo.radeon.com/rocm/rocm.gpg.key -o "$RUNNER_TEMP/rocm.gpg.key"
-          echo "2de99e2354646a90d9903e2a669fc4e36b02c1bbff7075c481e12d7edab2c88b  $RUNNER_TEMP/rocm.gpg.key" | sha256sum --check
-          sudo mkdir -p /etc/apt/keyrings
-          gpg --dearmor < "$RUNNER_TEMP/rocm.gpg.key" | sudo tee /etc/apt/keyrings/rocm.gpg > /dev/null
-          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/7.2.1 noble main" | sudo tee /etc/apt/sources.list.d/rocm.list
-          # (Ubuntu has a hipcc of its own with a higher version number, 5.7: ROCm's packages are preferred)
-          printf 'Package: *\nPin: origin repo.radeon.com\nPin-Priority: 1001\n' | sudo tee /etc/apt/preferences.d/rocm-pin
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends hip-dev rocm-device-libs
-          rocm=$(dirname "$(dirname "$(ls /opt/rocm*/bin/hipcc | head -1)")")
-          echo "ROCM_PATH=$rocm" >> "$GITHUB_ENV"
-          echo "HIPCC=$rocm/bin/hipcc" >> "$GITHUB_ENV"
-          "$rocm/bin/hipcc" --version
-      - if: steps.memo.outputs.cache-hit != 'true'
-        env:
-          HIP_BUNDLE_DIR: ${{ runner.temp }}/hip-bundle
-        run: |
-          export HIP_REAL="${HIPCC:-}"
-          export HIPCC="$PWD/scripts/ci_hipcc_cache.sh"
-          cargo build --profile ci -p glyd-engine
-      - if: steps.memo.outputs.cache-hit != 'true'
-        run: mkdir -p "$RUNNER_TEMP/hip-compiled" && date -u > "$RUNNER_TEMP/hip-compiled/at"
-
-  # The engine's CUDA kernels as a development build has them (kernels/engine.cu, and Qwen3.5's in kernels/qwen35.cu) compiled by nvcc 13 for every architecture a build
-  # takes, with no GPU: a kernel that does not compile never reaches one, and a kernel past 64 registers a thread must name its block size (cargo xtask kernel-regs). ptxas's
-  # registers and spills of Qwen3.5's kernels on sm_89 are in the log. The slow tier, after the gate (a pull request labeled `gpu` builds the kernels for sm_89 in GPU).
-  kernels:
-    name: The engine's kernels compile (nvcc 13, no GPU)
-    needs: [changes, gate]
-    if: needs.changes.outputs.slow == 'true'
-    runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}  # (its own container on either; never the PC for a fork's pull request)
-    timeout-minutes: 40
-    concurrency:  # (as platform)
-      group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-kernels
-      cancel-in-progress: true
-    container:
-      image: nvidia/cuda:13.0.3-devel-rockylinux8
-      # (a cap on the container's memory, swap included, so that ptxas cannot take the whole machine where this runs on glyd-pc: a global out-of-memory took it down on Nov 20)
-      options: --memory=28g --memory-swap=28g
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.commit }}
-      # A compile that passed is remembered by the content of the kernels: a rerun, or a push that changed none of them, skips nvcc.
-      - id: memo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
-        with:
-          path: /tmp/kernels-compiled
-          key: kernels-compiled-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/*.cu', 'gpu/*.h', 'xtask/src/kernel_regs.rs') }}
-      - name: nvcc for sm_80, 86, 89, 90a, 100 and 120
-        if: steps.memo.outputs.cache-hit != 'true'
-        env:
-          # (nvcc processes at once besides sm_89's: 3 on GitHub's 4 cores; 2 on the owner's PC, which has other jobs' work and benchmarks to leave room for)
-          NVCC_JOBS: ${{ runner.environment == 'self-hosted' && '2' || '3' }}
-        run: |
-          set -e
-          dnf install -y -q --disablerepo="cuda*" --setopt=install_weak_deps=False gcc-toolset-13-gcc-c++ gcc-toolset-13-binutils curl ca-certificates
-          source /opt/rh/gcc-toolset-13/enable
-          # (Rust for the register check below, cargo xtask kernel-regs: the standard library only, built in seconds; the toolchain rust-toolchain.toml pins)
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.97.1
-          source "$HOME/.cargo/env"
-          cd glyd-engine/kernels
-          # (the six architectures at once, one nvcc each: the runner has the cores for it, and it took the sum of them one after the other)
-          nvcc -cubin -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_89 -Xptxas -v -o /tmp/engine_89.cubin engine.cu > /tmp/ptxas.txt 2>&1 &
-          p89=$!
-          printf '%s\n' 80 86 90a 100 120 | xargs -P "$NVCC_JOBS" -I{} sh -c 'nvcc -cubin -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_{} -Xptxas -v -o /tmp/engine_{}.cubin engine.cu > /tmp/ptxas_{}.txt 2>&1 || { cat /tmp/ptxas_{}.txt; exit 1; }'
-          wait "$p89" || { cat /tmp/ptxas.txt; exit 1; }
-          # A kernel past 64 registers a thread names its block size, on every architecture: a 1,024-thread launch of one that doesn't fails
-          # ("too many resources requested for launch"). sm_120's compiler gave g4_add_norm 80 (sm_89's 53), and an RTX 5060 Ti could not run Gemma 4.
-          for a in 89 80 86 90a 100 120; do f=/tmp/ptxas_$a.txt; [ "$a" = 89 ] && f=/tmp/ptxas.txt; echo "sm_$a:"; cargo xtask kernel-regs "$f" . || bad=1; done
-          [ -z "$bad" ]
-          grep -A3 -E "entry function '(rmsnorm1p|rmsnorm1p_add|q35_prep|attn256|attn256_split|attn256_merge|conv_silu|gdn_recurrent|gdn_chunk|gated_norm|small_linear)'" /tmp/ptxas.txt || true
-          mkdir -p /tmp/kernels-compiled && date -u > /tmp/kernels-compiled/at
-      - name: The workspace back to the runner's user (the container wrote it as root; the PC's next job cleans it as that user)
-        if: always() && runner.environment == 'self-hosted'
-        # (the temp folder too: the runner cleans it as its user before the next job, and leaves it where it cannot)
-        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-
-  # rustfmt, clippy with warnings denied (both feature sets of the engine), and the dependency policy (deny.toml).
-  # Clippy's findings from before the baseline are allowed by name in Cargo.toml's [workspace.lints.clippy].
-  lint:
-    name: Lint
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as below)
-    timeout-minutes: 30
-    env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.commit }}
-      - id: job
-        uses: ./.github/actions/pc-job
-        with:
-          keep-target: lint
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: "1.97.1"
-          components: clippy, rustfmt
-          # (the guide's fit calculator: the engine built for WebAssembly, checked below)
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
-        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
-        with:
-          shared-key: lint
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy -p glyd-engine --no-default-features --all-targets -- -D warnings
-      # (the guide's fit calculator is the engine's library built for WebAssembly, scripts/build_fitcalc.sh: a change the target does not build stops here, not on the
-      # Pages build after it is merged)
-      - run: cargo check -p glyd-engine --lib --no-default-features --target wasm32-unknown-unknown
-      - name: Dependency policy
-        run: |
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
-            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz -o "$RUNNER_TEMP/cargo-deny.tar.gz"
-          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny" --locked check
-
-  versions:
-    name: Versions agree
-    needs: changes
-    if: needs.changes.outputs.versions == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (CI_RUNNER '["self-hosted","glyd-pc"]': the owner's PC, never for a fork's pull request; unset: GitHub's)
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.commit }}
-      - uses: ./.github/actions/pc-job
-        with:
-          keep-target: xtask
-      # (cargo xtask: the repository's own tasks, the standard library only, built here in seconds)
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: "1.97.1"
-      # One version in Cargo's spelling (0.27.0-rc.1) and Python's (0.27.0rc1), in every file that has it
-      - run: |
-          cargo xtask bump-version --check
-          cargo test --locked -p xtask  # (and the route tables: gpu/route_tables.h against its record, compiled by g++ where there is one; xtask/src/route_tables.rs)
-          bash scripts/check_install_verify.sh
 
   rust:
     name: The Rust glyd-gpu crate
@@ -815,7 +483,7 @@ jobs:
         run: cargo test --profile ci -p glyd --features engine --test cli_linked_engine
 
   # The engine's one test of minutes, alone: plan::tests::the_plans_are_the_recorded_ones (every recorded release planned on the machines that bound it, against
-  # glyd-engine/tests/fixtures/plans_p2a.json). The slow tier's, and a pull request's where it changes the planner, its sizing or the fixtures the test reads
+  # glyd-engine/tests/fixtures/plans_p2a.json). The full run's, and the gate's where a change touches the planner, its sizing or the fixtures the test reads
   # (`changes`: plans); side by side with the gate, not after it.
   plans:
     name: The Rust engine (the recorded plans)
@@ -823,9 +491,6 @@ jobs:
     if: needs.changes.outputs.plans == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as above)
     timeout-minutes: 45
-    concurrency:  # (as platform)
-      group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-plans
-      cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -848,39 +513,652 @@ jobs:
         timeout-minutes: 40
         run: cargo test --profile ci -p glyd-engine --lib -- --exact plan::tests::the_plans_are_the_recorded_ones
 
-  # The engine's release build (--no-default-features), in a job of its own so that the two builds of the crate run side by side. The slow tier, after the gate
-  # (Lint's clippy compiles the release build's tests on every pull request).
-  engine-release:
-    name: The Rust engine, release build (tests)
-    needs: [changes, gate]
-    if: needs.changes.outputs.slow == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as above)
-    timeout-minutes: 45
-    concurrency:  # (as platform)
-      group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-engine-release
-      cancel-in-progress: true
+  # The engine's CUDA kernels as a development build has them (kernels/engine.cu, and Qwen3.5's in kernels/qwen35.cu) compiled by nvcc 13 for every architecture a build
+  # takes, with no GPU: a kernel that does not compile never reaches one, and a kernel past 64 registers a thread must name its block size (cargo xtask kernel-regs). ptxas's
+  # registers and spills of Qwen3.5's kernels on sm_89 are in the log. The full run's, and the gate's where a change touches the kernels (the GPU job builds sm_89's).
+  kernels:
+    name: The engine's kernels compile (nvcc 13, no GPU)
+    needs: changes
+    if: needs.changes.outputs.kernels == 'true'
+    runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}  # (its own container on either; never the PC for a fork's pull request)
+    timeout-minutes: 40
+    container:
+      image: nvidia/cuda:13.0.3-devel-rockylinux8
+      # (a cap on the container's memory, swap included, so that ptxas cannot take the whole machine where this runs on glyd-pc: a global out-of-memory took it down on Nov 20)
+      options: --memory=28g --memory-swap=28g
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ inputs.commit }}
-      - id: job
-        uses: ./.github/actions/pc-job
+      # A compile that passed is remembered by the content of the kernels: a rerun, or a push that changed none of them, skips nvcc.
+      - id: memo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
         with:
-          keep-target: engine-release
+          path: /tmp/kernels-compiled
+          key: kernels-compiled-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/*.cu', 'gpu/*.h', 'xtask/src/kernel_regs.rs') }}
+      - name: nvcc for sm_80, 86, 89, 90a, 100 and 120
+        if: steps.memo.outputs.cache-hit != 'true'
+        env:
+          # (nvcc processes at once besides sm_89's: 3 on GitHub's 4 cores; 2 on the owner's PC, which has other jobs' work and benchmarks to leave room for)
+          NVCC_JOBS: ${{ runner.environment == 'self-hosted' && '2' || '3' }}
+        run: |
+          set -e
+          dnf install -y -q --disablerepo="cuda*" --setopt=install_weak_deps=False gcc-toolset-13-gcc-c++ gcc-toolset-13-binutils curl ca-certificates
+          source /opt/rh/gcc-toolset-13/enable
+          # (Rust for the register check below, cargo xtask kernel-regs: the standard library only, built in seconds; the toolchain rust-toolchain.toml pins)
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.97.1
+          source "$HOME/.cargo/env"
+          cd glyd-engine/kernels
+          # (the six architectures at once, one nvcc each: the runner has the cores for it, and it took the sum of them one after the other)
+          nvcc -cubin -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_89 -Xptxas -v -o /tmp/engine_89.cubin engine.cu > /tmp/ptxas.txt 2>&1 &
+          p89=$!
+          printf '%s\n' 80 86 90a 100 120 | xargs -P "$NVCC_JOBS" -I{} sh -c 'nvcc -cubin -O3 -std=c++17 --expt-relaxed-constexpr -arch=sm_{} -Xptxas -v -o /tmp/engine_{}.cubin engine.cu > /tmp/ptxas_{}.txt 2>&1 || { cat /tmp/ptxas_{}.txt; exit 1; }'
+          wait "$p89" || { cat /tmp/ptxas.txt; exit 1; }
+          # A kernel past 64 registers a thread names its block size, on every architecture: a 1,024-thread launch of one that doesn't fails
+          # ("too many resources requested for launch"). sm_120's compiler gave g4_add_norm 80 (sm_89's 53), and an RTX 5060 Ti could not run Gemma 4.
+          for a in 89 80 86 90a 100 120; do f=/tmp/ptxas_$a.txt; [ "$a" = 89 ] && f=/tmp/ptxas.txt; echo "sm_$a:"; cargo xtask kernel-regs "$f" . || bad=1; done
+          [ -z "$bad" ]
+          grep -A3 -E "entry function '(rmsnorm1p|rmsnorm1p_add|q35_prep|attn256|attn256_split|attn256_merge|conv_silu|gdn_recurrent|gdn_chunk|gated_norm|small_linear)'" /tmp/ptxas.txt || true
+          mkdir -p /tmp/kernels-compiled && date -u > /tmp/kernels-compiled/at
+      - name: The workspace back to the runner's user (the container wrote it as root; the PC's next job cleans it as that user)
+        if: always() && runner.environment == 'self-hosted'
+        # (the temp folder too: the runner cleans it as its user before the next job, and leaves it where it cannot)
+        run: chown -R "$(stat -c %u:%g "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
+  # The AMD build of the engine's kernels (GLYD_HIP=1: kernels/engine.cu by hipcc for RDNA 3 and 4, and the engine's Rust under cfg glyd_hip), compiled and not run:
+  # GitHub's machines have no AMD GPU, and ROCm's compiler from AMD's apt repository is all the build needs. As the kernels' compile: the full run's, and the gate's where a change touches the kernels.
+  hip:
+    name: HIP kernels compile (AMD)
+    needs: changes
+    if: needs.changes.outputs.kernels == 'true'
+    # (GitHub's: the job installs ROCm with sudo, and a job on the project's own runners has no sudo)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GLYD_HIP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      # A compile that passed is remembered by the content of everything it reads: the same files again (a rerun, a push that changed nothing the AMD build reads) skip
+      # the install and the build, and the job passes. (A cache of hipcc's output through cargo did not work: cargo rebuilt the engine's crate, and hipcc, whatever the file times.)
+      - id: memo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: ${{ runner.temp }}/hip-compiled
+          key: hip-compiled-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'glyd-engine/Cargo.toml', 'glyd-engine/src/**', 'glyd-gpu/**', 'gpu/hip.h', 'gpu/glyd_gpu_kernels.h', 'Cargo.lock', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
+      # hipcc's bundle of code objects, by the content of what it compiles (the kernels, their HIP header, the build script that says how): a change to the engine's Rust code
+      # alone builds the crate against the bundle of an earlier compile (scripts/ci_hipcc_cache.sh), with no ROCm install and no kernel compile.
+      - id: bundle
+        if: steps.memo.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: ${{ runner.temp }}/hip-bundle
+          key: hip-bundle-7.2.1-${{ hashFiles('glyd-engine/kernels/**', 'glyd-engine/build.rs', 'gpu/hip.h', 'gpu/glyd_gpu_kernels.h') }}
+      - if: steps.memo.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97.1"
+      - if: steps.memo.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: hip
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: ROCm 7.2.1's HIP compiler
+        if: steps.memo.outputs.cache-hit != 'true' && steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://repo.radeon.com/rocm/rocm.gpg.key -o "$RUNNER_TEMP/rocm.gpg.key"
+          echo "2de99e2354646a90d9903e2a669fc4e36b02c1bbff7075c481e12d7edab2c88b  $RUNNER_TEMP/rocm.gpg.key" | sha256sum --check
+          sudo mkdir -p /etc/apt/keyrings
+          gpg --dearmor < "$RUNNER_TEMP/rocm.gpg.key" | sudo tee /etc/apt/keyrings/rocm.gpg > /dev/null
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/7.2.1 noble main" | sudo tee /etc/apt/sources.list.d/rocm.list
+          # (Ubuntu has a hipcc of its own with a higher version number, 5.7: ROCm's packages are preferred)
+          printf 'Package: *\nPin: origin repo.radeon.com\nPin-Priority: 1001\n' | sudo tee /etc/apt/preferences.d/rocm-pin
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends hip-dev rocm-device-libs
+          rocm=$(dirname "$(dirname "$(ls /opt/rocm*/bin/hipcc | head -1)")")
+          echo "ROCM_PATH=$rocm" >> "$GITHUB_ENV"
+          echo "HIPCC=$rocm/bin/hipcc" >> "$GITHUB_ENV"
+          "$rocm/bin/hipcc" --version
+      - if: steps.memo.outputs.cache-hit != 'true'
+        env:
+          HIP_BUNDLE_DIR: ${{ runner.temp }}/hip-bundle
+        run: |
+          export HIP_REAL="${HIPCC:-}"
+          export HIPCC="$PWD/scripts/ci_hipcc_cache.sh"
+          cargo build --profile ci -p glyd-engine
+      - if: steps.memo.outputs.cache-hit != 'true'
+        run: mkdir -p "$RUNNER_TEMP/hip-compiled" && date -u > "$RUNNER_TEMP/hip-compiled/at"
+
+  # The installers parse: install.ps1 by PowerShell's own parser (pwsh, on GitHub's Linux machine, which has it), install.sh by sh -n. A parse error stops a script
+  # before it runs anything, on every path: v0.38.0's install.ps1 did not parse, and its Windows zip was not released. Where a change touches either, and on a full run.
+  installers:
+    name: Installers parse
+    needs: changes
+    if: needs.changes.outputs.installers == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - name: install.ps1 (PowerShell's parser)
+        shell: pwsh
+        run: |
+          $tokens = $null; $errs = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install.ps1).Path, [ref]$tokens, [ref]$errs) | Out-Null
+          foreach ($e in $errs) { Write-Host "::error file=scripts/install.ps1,line=$($e.Extent.StartLineNumber)::$($e.Message)" }
+          if ($errs.Count) { exit 1 }
+          Write-Host "scripts/install.ps1: no parse errors"
+      - name: install.sh (sh -n)
+        run: |
+          sh -n scripts/install.sh
+          echo "scripts/install.sh: no parse errors"
+
+  # The site: docs/index.html and the pages beside it at the root, and the user guide (docs/guide, mdBook) at /guide/, its models page generated from
+  # glyd-engine/src/support.rs on every build so it cannot drift, and each v* tag's guide at /guide/vX.Y.Z/ (that tag's own text and generator). Built where a
+  # change touches it and on a full run; deployed from main (site-deploy) where the repository variable PAGES_FROM_ACTIONS is 'true' (the Pages source set to
+  # "GitHub Actions"). A release's guide is published by a run of pages.yml by hand on main once the release is out (RELEASING.md).
+  site:
+    name: The site builds (the guide, the fit calculator)
+    needs: changes
+    if: needs.changes.outputs.site == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MDBOOK_VERSION: "0.4.52"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the tags
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.97.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
-        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
+          # (the guide's fit calculator: the engine's planner built for WebAssembly, scripts/build_fitcalc.sh)
+          targets: wasm32-unknown-unknown
+      - name: Install mdBook
+        run: cargo install mdbook --version "$MDBOOK_VERSION" --locked
+      - name: Assemble the site
+        run: |
+          scripts/build_pages.sh "$PWD/_site"
+          find _site -maxdepth 3 | sort | head -60
+      - name: The fit calculator answers as fit does (its planner under Node)
+        run: |
+          test -s _site/guide/fit/glyd_fit.wasm
+          node scripts/fitcalc_check.mjs _site/guide/fit/glyd_fit.wasm _site/guide/fit/models.json
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+        if: github.event_name == 'push' && vars.PAGES_FROM_ACTIONS == 'true'
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: github.event_name == 'push' && vars.PAGES_FROM_ACTIONS == 'true'
         with:
-          shared-key: engine-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --profile ci -p glyd-engine --no-default-features
+          path: _site
+
+  site-deploy:
+    name: The site deployed (main)
+    needs: site
+    if: github.event_name == 'push' && vars.PAGES_FROM_ACTIONS == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # (one deploy at a time, none cancelled: pages.yml's runs by hand share the group)
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  # The container images (docker/): each built from the latest release's own signed files and checked (docker/check.sh), nothing pushed, with a read-only
+  # token. A pull request that changes docker/. (A release's images are built and pushed by docker.yml.)
+  docker:
+    name: Container image ${{ matrix.target }} ${{ matrix.arch }} builds
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [gpu, cpu]
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+          sparse-checkout: docker
+      - name: Build and check (the latest release's tarballs, signature and sha256 checked)
+        env:
+          TARGET: ${{ matrix.target }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          v=$(gh release view -R "$REPO" --json tagName --jq .tagName)
+          bash docker/check.sh "$TARGET" "${v#v}"
+
+  # A Hugging Face bf16 checkpoint checked against the engine's description of it (glyd-engine intake: its headers read by ranges, no weights; .github/actions/cpu-pack),
+  # where a pull request changes the intake, the pack or the GPU library's save. (A pack on the CPU by hand: cpu-pack.yml.)
+  cpu-pack:
+    name: CPU pack (the checkpoint against its description)
+    needs: changes
+    if: needs.changes.outputs.cpupack == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - uses: ./.github/actions/cpu-pack
+        with:
+          model: LiquidAI/LFM3-1.7B
+          revision: f382538cba9c99c6706a608e91c567c7b530b751
+          mode: plan
+          layout: kestrel
+
+  # The release signing action (.github/actions/sign-release) on a test tarball, then the checks docs/verify-releases.md tells a user to run: the cosign
+  # signature of the checksum list, the checksums, the build provenance and the SBOM attestation. Where a pull request changes the action, and on a full run.
+  # It writes real attestations of a test file (from a branch of this repository: never from a fork, which has no token to sign with), which the release
+  # instructions cannot mistake for a release's: they name the release workflows and a v* tag.
+  sign:
+    name: Signing (a test tarball signed and verified)
+    needs: changes
+    if: needs.changes.outputs.sign == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - name: A test tarball
+        run: |
+          mkdir -p out glyd-test
+          echo "glyd signing check $GITHUB_SHA" > glyd-test/README
+          tar -czf out/glyd-test.tar.gz glyd-test
+      - uses: ./.github/actions/sign-release
+        with:
+          dir: out
+          sums: SHA256SUMS
+          sbom: glyd-test.spdx.json
+      - name: Verify as a user would
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c SHA256SUMS
+          for f in glyd-test.tar.gz SHA256SUMS; do
+            cosign verify-blob --bundle "$f.sigstore.json" \
+              --certificate-identity-regexp "^https://github.com/$REPO/\.github/workflows/ci\.yml@" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
+          done
+          gh attestation verify glyd-test.tar.gz --repo "$REPO" --signer-workflow "$REPO/.github/workflows/ci.yml"
+          gh attestation verify glyd-test.tar.gz --repo "$REPO" --signer-workflow "$REPO/.github/workflows/ci.yml" --predicate-type https://spdx.dev/Document/v2.3
+          echo "a tampered file must not verify:"
+          echo x >> glyd-test.tar.gz
+          if cosign verify-blob --bundle glyd-test.tar.gz.sigstore.json --certificate-identity-regexp ".*" --certificate-oidc-issuer https://token.actions.githubusercontent.com glyd-test.tar.gz; then
+            echo "a changed file verified"; exit 1
+          fi
+
+  # The winget manifests of Glyd.Glyd for the version in Cargo.toml, regenerated from that release's own files (scripts/winget_manifest.sh) and checked
+  # (scripts/check_winget.sh); where winget/ holds them they must be the regenerated ones, byte for byte. Where that release is not published yet (a
+  # release's own pull request) there is nothing to check. A pull request that changes the manifests or the two scripts; a release's own: winget.yml.
+  winget:
+    name: Winget manifests (regenerated and checked)
+    needs: changes
+    if: needs.changes.outputs.winget == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Regenerate the manifests from the release's files, and check them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$(printf '%q' "$v") is not a release version"; exit 1; }
+          if ! gh release view "v$v" -R "$REPO" > /dev/null 2>&1; then echo "release v$v is not published yet: there is nothing to check"; exit 0; fi
+          sh scripts/winget_manifest.sh "$v" "$RUNNER_TEMP/regenerated" | tee winget.log
+          grep -q 'signature checked' winget.log || echo "::warning::SHA256SUMS-engine's signature was not checked"
+          sh scripts/check_winget.sh "$v" "$RUNNER_TEMP/regenerated"
+          if [ -d "winget/manifests/g/Glyd/Glyd/$v" ]; then
+            sh scripts/check_winget.sh "$v" winget
+            diff -r "winget/manifests/g/Glyd/Glyd/$v" "$RUNNER_TEMP/regenerated/manifests/g/Glyd/Glyd/$v" \
+              || { echo "::error::winget/ holds manifests of v$v that are not the ones the release's files make: run sh scripts/winget_manifest.sh $v"; exit 1; }
+            echo "winget/ holds the manifests of v$v, and they are the regenerated ones"
+          else
+            echo "::warning::winget/ holds no manifests of v$v: sh scripts/winget_manifest.sh $v makes them"
+          fi
+
+  # Ibis (ibis/): its shell scripts parse and its flowchart renderer's test passes. Where it changes, and on a full run.
+  ibis:
+    name: Ibis (scripts parse, the flowchart renderer)
+    needs: changes
+    if: needs.changes.outputs.ibis == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ibis
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - name: Shell scripts parse
+        run: for f in setup.sh tools/*.sh bench/*.sh; do bash -n "$f"; done
+      - name: Flowchart renderer
+        run: node tests/test_flow.js
+
+  # The parsers that read what a stranger sends (fuzz/: libFuzzer through cargo-fuzz, one target each), fuzzed on GitHub's machines: a minute each on a pull
+  # request for the targets that read a file it changes (.github/scripts/fuzz-targets.sh: json.rs, the fuzz crate and its seeds are all of them), ten minutes
+  # each every night (a job a target, each from its own corpus as the last night kept it). A target's corpus is cached from run to run and cut down to what adds
+  # coverage after a long run. A crash fails its job and is kept as an artifact; a night that fails opens or updates one issue, "Nightly fuzz: failures"
+  # (fuzz-report). The compiler is a pinned nightly (the sanitizers); by hand: fuzz.yml.
+  fuzz-build:
+    name: Fuzz targets build
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NIGHTLY: nightly-2026-07-20
+      CARGO_FUZZ: 0.13.2
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+          # (a pull request: its merge commit and the main it is merged into, which say what the pull request changes)
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          shared-key: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'schedule' }}
+      - name: cargo-fuzz
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        id: tool
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ env.CARGO_FUZZ }}-${{ env.NIGHTLY }}
+      - if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo "+$NIGHTLY" install cargo-fuzz --version "$CARGO_FUZZ" --locked
+      # Every target on the nightly; on a pull request the targets that read a file it changes, all of them when it changes the fuzz crate itself. A target
+      # that is in no row of the script fails here, so that a new one is not forgotten there.
+      - id: list
+        name: The targets
+        run: |
+          bash .github/scripts/fuzz-targets.sh --selftest
+          all=$(cd fuzz && cargo "+$NIGHTLY" fuzz list)
+          for t in $all; do
+            grep -qw "$t" .github/scripts/fuzz-targets.sh || { echo "::error::the fuzz target $t is in no row of .github/scripts/fuzz-targets.sh"; exit 1; }
+          done
+          chosen="$all"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            git diff --no-renames --name-only HEAD^1 HEAD | grep -v '\.md$' | tee "$RUNNER_TEMP/changed" || true
+            want=$(bash .github/scripts/fuzz-targets.sh < "$RUNNER_TEMP/changed")
+            echo "targets of the changed files: ${want:-none known, so all}"
+            if [ -n "$want" ] && [ "$want" != all ]; then
+              chosen=""
+              for t in $all; do
+                case " $want " in *" $t "*) chosen="$chosen$t"$'\n' ;; esac
+              done
+              # (a target the pull request deletes is not in the list: a pull request that has none left fuzzes all)
+              [ -n "$chosen" ] || chosen="$all"
+            fi
+          fi
+          names=$(echo "$chosen" | xargs)
+          echo "fuzzing: $names"
+          echo "targets=$(echo "$names" | tr ' ' '\n' | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+          [ "$names" = "$(echo "$all" | xargs)" ] && echo "everything=true" >> "$GITHUB_OUTPUT" || echo "everything=false" >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          NAMES: ${{ steps.list.outputs.names }}
+          EVERYTHING: ${{ steps.list.outputs.everything }}
+        run: |
+          cd fuzz
+          # (debug assertions and overflow checks on: the default)
+          if [ "$EVERYTHING" = true ]; then
+            cargo "+$NIGHTLY" fuzz build
+          else
+            for t in $NAMES; do cargo "+$NIGHTLY" fuzz build "$t"; done
+          fi
+      - name: Binaries
+        env:
+          NAMES: ${{ steps.list.outputs.names }}
+        run: |
+          mkdir -p bins
+          for t in $NAMES; do cp "fuzz/target/x86_64-unknown-linux-gnu/release/$t" bins/; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-bins
+          path: bins
+          retention-days: 2
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: [changes, fuzz-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.fuzz-build.outputs.targets) }}
+    env:
+      TARGET: ${{ matrix.target }}
+      # a pull request: a minute each; the nightly: ten
+      SECONDS_EACH: ${{ needs.changes.outputs.nightly == 'true' && '600' || '60' }}
+      # the scratch files of the targets that read a path: memory, not the runner's disk
+      TMPDIR: /dev/shm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzz-bins
+          path: bins
+      - name: Corpus
+        id: corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      # (cargo xtask fuzz-seed: the standard library only, built here in seconds with the toolchain rust-toolchain.toml pins)
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97.1"
+      - name: Seeds
+        run: cargo xtask fuzz-seed "$TARGET"
+      - name: Fuzz
+        run: |
+          chmod +x "bins/$TARGET"
+          mkdir -p "fuzz/corpus/$TARGET" "fuzz/artifacts/$TARGET"
+          # the engine's parsers are all bounded: an input past 64 KiB is no more than a longer one of the same kind; 10 s is a hang
+          ASAN_OPTIONS=detect_odr_violation=0:detect_leaks=0 "bins/$TARGET" "fuzz/corpus/$TARGET" \
+            -artifact_prefix="fuzz/artifacts/$TARGET/" -max_total_time="$SECONDS_EACH" -timeout=10 -rss_limit_mb=3072 -max_len=65536 -print_final_stats=1
+      - name: Cut the corpus down
+        if: success() && needs.changes.outputs.nightly == 'true'
+        run: |
+          mkdir -p merged
+          ASAN_OPTIONS=detect_odr_violation=0:detect_leaks=0 "bins/$TARGET" -merge=1 merged "fuzz/corpus/$TARGET" -max_len=65536
+          rm -rf "fuzz/corpus/$TARGET"; mv merged "fuzz/corpus/$TARGET"
+      - name: Keep the corpus
+        if: always() && needs.changes.outputs.nightly == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      - name: Crash
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+
+  # The nightly's one rolling issue: a night that failed (a target that crashed, or a build that broke) opens "Nightly fuzz: failures", or adds the night to it,
+  # naming the targets that failed and linking the run and the crash artifacts; the first clean night after closes it. The input of a crash stays in the artifact:
+  # a public issue is no place for the bytes of a crash that is not fixed yet. A cancelled night changes nothing.
+  fuzz-report:
+    name: Nightly fuzz result (the rolling issue)
+    needs: [changes, fuzz-build, fuzz]
+    if: always() && needs.changes.outputs.nightly == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
+          BUILT: ${{ needs.fuzz-build.result }}
+          FUZZED: ${{ needs.fuzz.result }}
+          NIGHTLY: nightly-2026-07-20
+        run: |
+          title="Nightly fuzz: failures"
+          night=$(date -u +%F)
+          open=$(gh issue list --state open --label fuzz-crash --search "\"$title\" in:title" --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ "$BUILT" = success ] && [ "$FUZZED" = success ]; then
+            if [ -n "$open" ]; then
+              gh issue close "$open" --comment "The nightly fuzz run of $night is clean: $RUN_URL. Closing this; a failure on a later night opens it again."
+            fi
+            exit 0
+          fi
+          if [ "$BUILT" = cancelled ] || [ "$FUZZED" = cancelled ]; then echo "the run was cancelled: nothing to report"; exit 0; fi
+          failed=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" --paginate --jq '.jobs[] | select(.conclusion == "failure" and (.name | startswith("Fuzz ")) and (.name | startswith("Fuzz targets") | not)) | .name | sub("^Fuzz "; "")')
+          crashes=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?per_page=100" --paginate --jq '.artifacts[] | select(.name | startswith("crash-")) | "\(.name) \(.id)"')
+          {
+            echo "The nightly fuzz run of $night failed: $RUN_URL"
+            echo
+            if [ "$BUILT" != success ]; then
+              echo "The targets did not build (the job \"Fuzz targets build\" of the run)."
+            elif [ -z "$failed" ]; then
+              echo "A job of the run failed without a target's name: see the run."
+            else
+              echo "Targets that failed:"
+              for t in $failed; do
+                id=$(echo "$crashes" | awk -v n="crash-$t" '$1 == n { print $2 }')
+                if [ -n "$id" ]; then
+                  echo "- \`$t\`: the input is the run's artifact \`crash-$t\` ($RUN_URL/artifacts/$id)"
+                else
+                  echo "- \`$t\`: no input was kept (the job ended before one was written): see its log in the run"
+                fi
+              done
+              echo
+              echo "Replay an input: \`cd fuzz && cargo +$NIGHTLY fuzz run TARGET FILE\`."
+            fi
+          } > "$RUNNER_TEMP/body.md"
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh label create fuzz-crash --color B60205 --description "A fuzz target crashed" 2>/dev/null || true
+            gh issue create --title "$title" --label fuzz-crash --label "area: security" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+  # Nightly: every model the organisations of .github/release-orgs.txt (the ones that released the families README.md names) created on the Hugging Face Hub
+  # in the last two days, taken in by `glyd-engine intake` (its config.json and its safetensors' headers, read by HTTP ranges: no weights), each said recognised
+  # by its own builder, recognised generically, or refused with what kept it from being recognised (scripts/new_releases.sh). The result is the job's summary
+  # and the body of one issue, "New releases: what loads", which each night writes anew. No pull request, no file changed.
+  new-releases:
+    name: The new releases on the Hub (what loads)
+    needs: changes
+    if: needs.changes.outputs.nightly == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: 1.97.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: new-releases
+      - name: "Build the engine's development commands (no GPU kernels: intake reads files alone)"
+        run: cargo build --locked -p glyd-engine --bin glyd-engine
+      - name: Take in what was released
+        run: |
+          bash scripts/new_releases.sh target/debug/glyd-engine 2 "$RUNNER_TEMP/releases.md"
+          cat "$RUNNER_TEMP/releases.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: 'The issue "New releases: what loads", written anew'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="New releases: what loads"
+          {
+            echo "The daily check of new releases ($RUN): what each one the organisations of \`.github/release-orgs.txt\` put on the Hub loads as, by \`glyd-engine intake\` on main."
+            echo "\"Recognised generically\" is a model no builder takes whose files are of the class the engine reads from them: it runs, and says it has not been checked against a reference."
+            echo
+            cat "$RUNNER_TEMP/releases.md"
+          } | head -c 60000 > "$RUNNER_TEMP/body.md"
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create --title "$title" --label "area: models" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+  # The GPU tests (.github/workflows/gpu-tests.yml, in this run): the engine and the GPU library built for the runner's GPU, the kernel checks that need no model,
+  # a small model end to end and every family's logits against its stored reference, on a machine of the pool GPU_TEST_RUNNER names (the project's GPU and the AWS
+  # L4 runners; GPU_RUNNER where it is unset). A same-repository pull request labeled `gpu`, and a push to main that changes the engine; by hand: gpu.yml.
+  # A newer push to main stops the older push's GPU tests (one GPU machine), never the gate.
+  gpu:
+    name: GPU
+    needs: changes
+    if: needs.changes.outputs.gpu == 'true' && vars.GPU_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: ci-gpu-${{ github.event_name == 'push' && 'main' || github.run_id }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/gpu-tests.yml
+    with:
+      runner: ${{ vars.GPU_TEST_RUNNER || vars.GPU_RUNNER }}
+      archs: ${{ vars.GPU_RUNNER_ARCHS || '89' }}
 
   # Starlings (starlings/crates, members of this workspace; edition 2024, rustfmt defaults from starlings/rustfmt.toml): formatting (its fuzz crate too), clippy, the tests on Linux x86_64 and the
-  # dependency policy of the whole workspace and of the fuzz crate. The slow tier's, and a pull request's where it changes starlings/. Every OS, the Windows partitions and the daemon lifecycle
+  # dependency policy of the whole workspace and of the fuzz crate. The gate's where a change touches starlings/ (a pull request's or main's). Every OS, the Windows partitions and the daemon lifecycle
   # run nightly and on a pull request labeled full-ci (starlings-ci.yml).
   starlings:
     name: Starlings (tests, lint, dependency policy)
@@ -888,9 +1166,6 @@ jobs:
     if: needs.changes.outputs.starlings == 'true'
     runs-on: ${{ vars.CI_RUNNER && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER) || 'ubuntu-latest' }}  # (as above)
     timeout-minutes: 20
-    concurrency:  # (as platform)
-      group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-starlings
-      cancel-in-progress: true
     env:
       RUSTFLAGS: -D warnings
       RUSTDOCFLAGS: -D warnings
@@ -954,106 +1229,245 @@ jobs:
           cargo test -p starlings-cli --all-features --test daemon catalog_service_ --locked -- --nocapture
           cargo test -p starlings-cli --all-features --test daemon pipeline_fake_engine --locked -- --nocapture
 
-  # The workflow files parse and their expressions are right (actionlint, pinned and checked): a broken file in .github/workflows breaks the workflow that has it, and
-  # nothing else notices (the GPU workflows do not run on a pull request without their label). Runs when a workflow or action changes, and on main.
-  workflows:
-    name: Workflow files (actionlint)
-    needs: changes
-    if: needs.changes.outputs.workflows == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (LIGHT_RUNNER: a kept small runner on the PC, so a seconds-long check waits for no machine; else the AWS pool; never for a fork)
+  # Where the macOS jobs run, decided when the gate has passed, just before they are queued: the owner's Mac (a self-hosted runner as his own user, a
+  # low-priority service) where the repository variable MACOS_RUNNER names its labels (["self-hosted","glyd-mac"]), a runner with those labels is online and
+  # the run is not a fork's; GitHub's macOS otherwise, and always when the variable is unset. A Mac that is asleep or off is offline, and its jobs go to GitHub's.
+  # (The runners are listed with GH_RUNNER_TOKEN, which may read them; the workflow's own token cannot. This step never fails: anything it cannot tell is GitHub's.)
+  mac-route:
+    name: Where the macOS jobs run
+    needs: [changes, gate]
+    if: needs.changes.outputs.platforms == 'true'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
+    outputs:
+      runs-on: ${{ steps.route.outputs.runs-on }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.commit }}
-      # (a job that a pull request can start may go to a self-hosted runner only behind the fork guard: .github/scripts/check-runs-on.sh)
-      - name: No self-hosted runner for a fork's pull request
+      - id: route
+        env:
+          LABELS: ${{ vars.MACOS_RUNNER }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          GH_TOKEN: ${{ vars.MACOS_RUNNER && secrets.GH_RUNNER_TOKEN || '' }}
         run: |
-          bash .github/scripts/check-runs-on.sh
-          bash .github/scripts/aws/runners.sh selftest
-      - run: |
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
-          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
-          # (the syntax and the expressions; the shell and Python style checks of the scripts inside are off)
-          "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes= -color
+          to='"macos-latest"'
+          if [ -z "$LABELS" ]; then why="MACOS_RUNNER is not set"
+          elif [ "$FORK" != false ]; then why="a fork's pull request"
+          elif ! want=$(jq -ce 'select(type == "array" and length > 0 and all(.[]; type == "string"))' <<< "$LABELS" 2> /dev/null); then why="MACOS_RUNNER is not a list of labels"
+          elif [ -z "$GH_TOKEN" ]; then why="no token that may list the runners in this run"
+          elif ! list=$(curl -fsS --max-time 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100"); then why="the runners could not be listed"
+          else
+            up=$(jq -r --argjson want "$want" '[.runners[] | select(.status == "online" and (($want | map(ascii_downcase)) - [.labels[].name | ascii_downcase] | length) == 0)
+              | .name + (if .busy then " (busy: the jobs wait for it)" else "" end)] | join(", ")' <<< "$list" 2> /dev/null) || up=""
+            if [ -n "$up" ]; then to=$want; why="online: $up"; else why="no runner with those labels is online"; fi
+          fi
+          echo "the macOS jobs run on $to ($why)"
+          echo "runs-on=$to" >> "$GITHUB_OUTPUT"
 
-  # The installers parse: install.ps1 by PowerShell's own parser (pwsh, on GitHub's Linux machine, which has it), install.sh by sh -n. A parse error stops a script
-  # before it runs anything, on every path: v0.38.0's install.ps1 did not parse, and its Windows zip was not released. Where a change touches either, and on main.
-  installers:
-    name: Installers parse
-    needs: changes
-    if: needs.changes.outputs.installers == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  # The systems the gate does not build on, once each, in the release build (what ships: the engine with --no-default-features, the program and the store):
+  # compiled and unit-tested, no kernels (no nvcc: the CUDA paths report that the build has none), no GPU. Windows x86_64 on the AWS Windows pool where
+  # WINDOWS_RUNNER names it (the jobs there are not run as an administrator: the one test that needs it says so and skips); aarch64 Linux (the architecture of
+  # GH200, GB200, DGX Spark and Jetson; machine.rs's ARCHS_BUILT) on the AWS arm64 pool where LINUX_ARM64_RUNNER names it; macOS arm64 where mac-route says
+  # (the owner's Mac, or GitHub's macOS). The full run's, after the gate; a pull request's only with full-ci or `platforms`.
+  platform:
+    name: ${{ matrix.name }}
+    needs: [changes, gate, mac-route]
+    if: needs.changes.outputs.platforms == 'true'
+    runs-on: ${{ matrix.mac && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.mac-route.outputs.runs-on && fromJSON(needs.mac-route.outputs.runs-on) || matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # (macOS as mac-route says, the pools while AWS_CI is on; never the project's machines for a fork)
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x86_64 (release build)
+            os: windows-latest
+            pool: WINDOWS_RUNNER
+          - name: Linux aarch64 (release build)
+            os: ubuntu-24.04-arm
+            pool: LINUX_ARM64_RUNNER
+          - name: macOS arm64 (release build)
+            os: macos-latest
+            mac: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ inputs.commit }}
-      - name: install.ps1 (PowerShell's parser)
-        shell: pwsh
+      # (the owner's Mac: the job's own home, caches and temp folder, and target/ kept from job to job; an AWS arm64 runner of the CI image: the image's build)
+      - id: job
+        uses: ./.github/actions/pc-job
+        with:
+          keep-target: platform-engine-release
+      # (the job runs as the owner's own user there: it stops here, before anything reads or writes, if its home is still his)
+      - name: The job's own home (the owner's Mac)
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/own-home.sh
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # (GitHub's machines, and an AWS runner without the CI image's build; not on the Mac, whose target/ pc-job keeps)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
+        with:
+          shared-key: platform-${{ matrix.os }}-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the program and the store
+        shell: bash
+        run: cargo build --profile ci -p glyd --bin glyd && cargo build --profile ci -p glyd-store
+      - name: Unit tests of the codec, the store and glyd-gpu
+        timeout-minutes: 15
+        shell: bash
+        run: cargo test --profile ci -p glyd -p glyd-store -p glyd-gpu --lib --bins
+      - name: Program round trip
+        shell: bash
         run: |
-          $tokens = $null; $errs = $null
-          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install.ps1).Path, [ref]$tokens, [ref]$errs) | Out-Null
-          foreach ($e in $errs) { Write-Host "::error file=scripts/install.ps1,line=$($e.Extent.StartLineNumber)::$($e.Message)" }
-          if ($errs.Count) { exit 1 }
-          Write-Host "scripts/install.ps1: no parse errors"
-      - name: install.sh (sh -n)
+          exe=""; [ "$RUNNER_OS" = Windows ] && exe=.exe
+          cat Cargo.lock Cargo.lock src/*.rs > "$RUNNER_TEMP/in.bin"
+          for level in -1 -9 ""; do
+            target/ci/glyd$exe $level -c "$RUNNER_TEMP/in.bin" -o "$RUNNER_TEMP/in.glyd"
+            target/ci/glyd$exe -d "$RUNNER_TEMP/in.glyd" -o "$RUNNER_TEMP/out.bin"
+            cmp "$RUNNER_TEMP/in.bin" "$RUNNER_TEMP/out.bin"
+          done
+      # (on Windows the development build and its tests passed 50 minutes on GitHub's runner on 2026-12-08, the 2,026 tests alone 2,134 s; 29 minutes on the
+      # AWS pool's c7i.2xlarge)
+      - name: The engine's tests (the release build)
+        timeout-minutes: 70
+        shell: bash
+        run: cargo test --profile ci -p glyd-engine --no-default-features
+      - name: The engine program runs
+        shell: bash
         run: |
-          sh -n scripts/install.sh
-          echo "scripts/install.sh: no parse errors"
+          exe=""; [ "$RUNNER_OS" = Windows ] && exe=.exe
+          target/ci/glyd-engine$exe --version
+
+  # The Rust workspace on its minimum Rust (rust-version in every manifest): what compiles on 1.89 and no newer. The full run's, after the gate.
+  msrv:
+    name: Minimum Rust version
+    needs: [changes, gate]
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (a build: the PC's jobs' route, as below; never for a fork)
+    timeout-minutes: 20
+    env:
+      # (rust-toolchain.toml pins the toolchain of the other jobs; this one asks for the minimum)
+      RUSTUP_TOOLCHAIN: "1.89.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - id: job
+        uses: ./.github/actions/pc-job
+        with:
+          keep-target: msrv
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.89.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
+        with:
+          shared-key: msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # (Starlings' crates declare rust-version 1.97.1, the pinned toolchain: the other jobs build them)
+      - run: cargo check --workspace --exclude 'starlings-*' --all-targets
+
+  # The engine's release build (--no-default-features), in a job of its own so that the two builds of the crate run side by side. The full run's, after the gate
+  # (Checks' clippy compiles the release build's tests on every pull request).
+  engine-release:
+    name: The Rust engine, release build (tests)
+    needs: [changes, gate]
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as above)
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit }}
+      - id: job
+        uses: ./.github/actions/pc-job
+        with:
+          keep-target: engine-release
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # (GitHub's machines, and an AWS runner without the CI image's build: on the PC target/ is kept by pc-job, on the image it is the image's)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
+        with:
+          shared-key: engine-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --profile ci -p glyd-engine --no-default-features
 
   # The fast gate: passes when every job of the gate succeeded or was skipped (a pull request that changes only docs skips the heavy ones, so it reports in
-  # seconds). On main the slow jobs but Windows, the recorded plans and Starlings wait for it, so the gate's jobs get the runners first.
+  # seconds). On a full run the recorded plans and the kernels' compile are in it; the three systems, Minimum Rust version and the release build wait for it.
   gate:
     name: Fast gate
     if: always()
-    needs: [changes, codec, lint, versions, rust, engine, workflows, installers]
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (LIGHT_RUNNER: a kept small runner on the PC, so a seconds-long check waits for no machine; else the AWS pool; never for a fork)
+    needs: [changes, check, codec, rust, engine, plans, kernels, hip, installers, site, docker, cpu-pack, sign, winget, ibis, fuzz-build, fuzz, starlings, gpu]
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
       - env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          CHANGES: ${{ needs.changes.result }}
+          RESULTS: ${{ needs.changes.result }} ${{ needs.check.result }} ${{ needs.codec.result }} ${{ needs.rust.result }} ${{ needs.engine.result }} ${{ needs.plans.result }} ${{ needs.kernels.result }} ${{ needs.hip.result }} ${{ needs.installers.result }} ${{ needs.site.result }} ${{ needs.docker.result }} ${{ needs.cpu-pack.result }} ${{ needs.sign.result }} ${{ needs.winget.result }} ${{ needs.ibis.result }} ${{ needs.fuzz-build.result }} ${{ needs.fuzz.result }} ${{ needs.starlings.result }}
+          GPU: ${{ needs.gpu.result }}
         run: |
-          echo "the gate's jobs: $RESULTS"
+          echo "the gate's jobs: $RESULTS; the GPU tests: $GPU"
+          [ "$CHANGES" = success ] || { echo "::error::the job that decides what this run checks did not pass ($CHANGES)"; exit 1; }
           case " $RESULTS " in
             *" failure "*|*" cancelled "*) echo "::error::a job of the fast gate failed or was cancelled"; exit 1 ;;
           esac
+          # (a push's GPU tests that a newer push to main stopped: the newer push's count)
+          case "$GPU" in
+            failure) echo "::error::the GPU tests failed"; exit 1 ;;
+            cancelled) [ "$GITHUB_EVENT_NAME" = push ] && echo "::notice::the GPU tests were stopped by a newer push to main" || { echo "::error::the GPU tests were cancelled"; exit 1; } ;;
+          esac
 
-  # The one check to require on main: it waits for the fast gate and every slow job, and passes when the gate passed and each slow job succeeded or was skipped
-  # (on a pull request the slow ones are skipped but those `changes` asks for). A slow job of a push to main that a newer push stopped does not fail it: the
-  # newest run's is the one that counts (and the run is not a success, which a release needs).
+  # The full run's result: passes when the gate and every job of the full run passed. A release needs a run of main whose `Full tier` passed on its commit
+  # (.github/scripts/ci-passed.sh); a failure on main opens or updates the rolling issue (main-full).
+  full:
+    name: Full tier
+    if: always() && needs.changes.outputs.full == 'true'
+    needs: [changes, gate, mac-route, platform, msrv, plans, engine-release, kernels, hip]
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ needs.gate.result }} ${{ needs.mac-route.result }} ${{ needs.platform.result }} ${{ needs.msrv.result }} ${{ needs.plans.result }} ${{ needs.engine-release.result }} ${{ needs.kernels.result }} ${{ needs.hip.result }}
+        run: |
+          echo "the gate, the macOS route, the three systems, Minimum Rust version, the recorded plans, the release build, nvcc and HIP: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "::error::the full run did not pass: a job ended $r"; exit 1; }
+          done
+          echo "the full run passed"
+
+  # The one check to require on main: passes when the gate passed and every other job that ran succeeded (a pull request that changes only docs gets it in
+  # seconds).
   result:
     name: CI result
     if: always()
-    needs: [gate, plans, platform, mac-route, platform-slow, platform-release, msrv, hip, kernels, engine-release, starlings]
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (LIGHT_RUNNER: a kept small runner on the PC, so a seconds-long check waits for no machine; else the AWS pool; never for a fork)
+    needs: [changes, gate, tree, signoff, full, mac-route, platform, msrv, engine-release, new-releases, main-state]
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     steps:
       - env:
           GATE: ${{ needs.gate.result }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          echo "the fast gate: $GATE; the gate and the slow jobs: $RESULTS"
+          echo "the fast gate: $GATE; every job it waits for: $RESULTS"
           [ "$GATE" = success ] || { echo "::error::the fast gate did not pass ($GATE)"; exit 1; }
           case " $RESULTS " in
             *" failure "*) echo "::error::a job failed"; exit 1 ;;
-            *" cancelled "*)
-              if [ "$GITHUB_EVENT_NAME" = push ]; then
-                echo "::notice::a slow job was stopped by a newer push to main (its run is not a success; the newest run's slow jobs count)"
-              else
-                echo "::error::a job was cancelled"; exit 1
-              fi ;;
+            *" cancelled "*) echo "::error::a job was cancelled"; exit 1 ;;
           esac
 
-  # On main (a push, the nightly run, a run by hand that names no other commit), the one rolling issue "Main: slow checks failing" (.github/scripts/main-checks.sh): when the fast gate failed,
-  # at once, with the failing jobs and the two latest merges (each passed its own gate; pull requests need not be up to date with main, so two can break it together).
+  # On a push to main whose fast gate failed: the one rolling issue "Main: slow checks failing" (.github/scripts/main-checks.sh), at once, with the failing
+  # jobs and the two latest merges (each passed its own gate; pull requests need not be up to date with main, so two can break it together).
   main-gate:
     name: Main's fast gate failed (the rolling issue)
     needs: gate
-    if: ${{ !cancelled() && needs.gate.result == 'failure' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event_name != 'merge_group' && !inputs.commit }}
+    if: ${{ !cancelled() && needs.gate.result == 'failure' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1072,12 +1486,12 @@ jobs:
           SHA: ${{ github.sha }}
         run: bash .github/scripts/main-checks.sh gate
 
-  # ... and when the slow tier ended: a failed slow job adds to the issue (or opens it) with the commits since main's last green run; a run whose gate and slow
-  # jobs all passed closes it. Slow jobs a newer push stopped say nothing.
-  main-slow:
-    name: Main's slow checks (the rolling issue)
-    needs: [gate, plans, platform, mac-route, platform-slow, platform-release, msrv, hip, kernels, engine-release, starlings]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event_name != 'merge_group' && !inputs.commit }}
+  # ... and when a full run of main ended (a timer's, or one by hand on main that names no other commit): a failure adds to the issue (or opens it) with the
+  # commits since main's last full run that passed; a full run that passed closes it.
+  main-full:
+    name: Main's full run (the rolling issue)
+    needs: [changes, gate, full]
+    if: ${{ !cancelled() && needs.changes.outputs.full == 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && !inputs.commit }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1094,9 +1508,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           SHA: ${{ github.sha }}
-          GATE: ${{ needs.gate.result }}
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: bash .github/scripts/main-checks.sh slow
+          FULL: ${{ needs.full.result }}
+        run: bash .github/scripts/main-checks.sh full
 
   # On a pull request: when main's last finished fast gate failed, a warning on this run naming the commit main is red since and the issue; never a failure.
   main-state:

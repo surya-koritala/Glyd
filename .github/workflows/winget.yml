@@ -7,14 +7,9 @@ name: Winget manifests
 #
 # "The last release" is the version in Cargo.toml (the bump is made for a release); where that release is not published yet, which is a release's own pull request, there is
 # nothing to check and the job says so. A release that is published is checked at its own version, and the last one weekly (the release's files can change after
-# the fact); by hand for any version. A pull request runs it when the manifests, the two scripts or this file change. Read-only, no secret but the repository's own token.
+# the fact); by hand for any version. A pull request that changes the manifests or the two scripts is checked by ci.yml (job winget). Read-only, no secret but the
+# repository's own token.
 on:
-  pull_request:
-    paths:
-      - "winget/**"
-      - "scripts/winget_manifest.sh"
-      - "scripts/check_winget.sh"
-      - ".github/workflows/winget.yml"
   release:
     types: [published]
   schedule:
@@ -31,8 +26,8 @@ permissions:
 
 concurrency:
   group: winget-${{ github.event_name }}-${{ github.event.release.tag_name || github.event.inputs.version || github.ref }}
-  # (a pull request's older run is cancelled by its newer push; a release's, a by-hand run's and the weekly one are never cancelled)
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # (a release's, a by-hand run's and the weekly one are never cancelled)
+  cancel-in-progress: false
 
 jobs:
   check:
