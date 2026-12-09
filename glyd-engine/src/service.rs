@@ -1516,10 +1516,13 @@ impl Fit {
 }
 
 /// `glyd fit MODEL` on this computer (`plan::planned`, the plan `glyd run` loads): the level chosen, or the refusal `run` would give. The pull of the model
-/// is not refused for it.
+/// is not refused for it. The look at the GPUs it takes holds a context on each, let go after it: the service runs nothing on a GPU itself, and a model
+/// it unloads gives all of the GPU's memory back (it kept 186 MiB of an L4's after the first pull).
 pub fn fit_here(model: &str) -> Fit {
     let a = Args::from(["fit".to_string(), model.to_string()]);
-    match crate::plan::planned(&a) {
+    let planned = crate::plan::planned(&a);
+    crate::dev::Dev::release_looks();
+    match planned {
         Ok(p) => match (&p.refusal, &p.plan.chosen) {
             (None, Some(c)) => Fit {
                 fits: Some(true),
