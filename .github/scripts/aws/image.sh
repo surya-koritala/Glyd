@@ -3,7 +3,7 @@
 # at every boot installed once, and main built for each kind of job) and stops itself; the image is made from the stopped machine; a machine is started
 # from the image as a runner is (runner-linux.sh, given no job: it must reach "ready"; its runner program refuses the configuration and the machine
 # ends); then the pool's variable (AWS_LINUX_X64_AMI, AWS_LINUX_ARM64_AMI) names the image, and the family's images but the newest two and the one in use are removed with
-# their snapshots. Run by .github/workflows/aws-image.yml nightly and by hand; by hand too (the AWS profile and gh login of the shell).
+# their snapshots. Run by .github/workflows/runners.yml (its image job) nightly and by hand; by hand too (the AWS profile and gh login of the shell).
 #
 #   image.sh build x64|arm64     the whole of it (COMMIT: the commit of main to build, main's newest by default; SET_VARIABLE=0: the variable is left as it
 #                                is; FORCE=1: build even when the newest image is of main's newest commit and under a week old)
@@ -30,6 +30,8 @@ trap 'if [ -n "$BUILDER" ] && [ "$(state "$BUILDER" 2> /dev/null)" != terminated
 say() { echo "aws-image: $(date -u +%H:%M:%S) $*" >&2; }
 die() { say "$*"; exit 1; }
 gha() { if [ -n "${GH_ADMIN_TOKEN:-}" ]; then GH_TOKEN=$GH_ADMIN_TOKEN gh "$@"; else gh "$@"; fi; }
+# a repository variable through the REST API (`gh variable get` is not in every gh: the PC's 2.46 has none); its error on stderr
+getvar() { gha api "repos/$REPO/actions/variables/$1" --jq .value; }
 
 arch_ok() { case ${1:-} in x64 | arm64) ;; *) die "arch is x64 or arm64" ;; esac; }
 family() { echo "glyd-ci-linux-$1"; }
@@ -110,7 +112,8 @@ trial() { # ami arch
 prune() { # arch
   local var inuse n=0 id created commit snaps
   var=$(variable "$1")
-  inuse=$(gha variable get "$var" -R "$REPO" 2> /dev/null || echo "")
+  # (the image in use is never removed: when the variable cannot be read, nothing is; not set, none is in use)
+  inuse=$(getvar "$var" 2> "$work/var.err") || { grep -q 'HTTP 404' "$work/var.err" || die "$var not read ($(tail -1 "$work/var.err")): no image removed"; inuse=""; }
   while read -r id created commit; do
     [ -n "$id" ] || continue
     n=$((n + 1))
@@ -178,7 +181,7 @@ build() { # arch
   secs=$(trial "$ami" "$arch") || die "image $ami failed its trial; the variable is left as it is"
   say "trial: ready ${secs} s after its start"
   if [ "${SET_VARIABLE:-1}" = 1 ]; then
-    say "$(variable "$arch"): $(gha variable get "$(variable "$arch")" -R "$REPO" 2> /dev/null || echo unset) -> $ami"
+    say "$(variable "$arch"): $(getvar "$(variable "$arch")" || echo unset) -> $ami"
     if [ "${DRY_RUN:-0}" != 1 ]; then gha variable set "$(variable "$arch")" -R "$REPO" --body "$ami" > /dev/null; fi
     prune "$arch"
   fi
@@ -189,6 +192,6 @@ case "${1:-}" in
   build) arch_ok "${2:-}"; build "$2" ;;
   trial) [ -n "${2:-}" ] || die "trial AMI ARCH"; arch_ok "${3:-}"; trial "$2" "$3" ;;
   prune) arch_ok "${2:-}"; prune "$2" ;;
-  list) for a in x64 arm64; do echo "$(family "$a") ($(variable "$a")=$(gha variable get "$(variable "$a")" -R "$REPO" 2> /dev/null || echo unset)):"; images "$a" | sed 's/^/  /'; done ;;
+  list) for a in x64 arm64; do echo "$(family "$a") ($(variable "$a")=$(getvar "$(variable "$a")" 2> /dev/null || echo unset)):"; images "$a" | sed 's/^/  /'; done ;;
   *) sed -n '2,18p' "$0"; exit 2 ;;
 esac
