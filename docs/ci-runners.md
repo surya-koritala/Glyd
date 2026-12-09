@@ -27,7 +27,7 @@ low-priority service with `CARGO_BUILD_JOBS=4` and `RUST_TEST_THREADS=4`) when t
 (`["self-hosted","glyd-mac"]`), a runner with those labels is online when the gate has passed, and the run is not a fork's pull request; otherwise on GitHub's
 `macos-latest`. `ci.yml`'s `mac-route` job decides, with the secret `GH_RUNNER_TOKEN` (the workflow's own token cannot list runners); deleting the
 variable sends the jobs back to GitHub's at the next run. A job there gets its own home, tool cache, cache and temp folder under the runner's temp folder and
-a PATH without the folders under his home (`.github/actions/pc-job`), its first step after that stops it if `HOME` is still his
+a PATH of the system's folders alone, a fixed list (`.github/actions/pc-job`), its first step after that stops it if `HOME` is still his
 (`.github/scripts/own-home.sh`), and target/ is kept per kind of job outside the checkout (`_work/_glyd-target/{main|pr}/NAME`, started over past 15 GB;
 three kinds, so at most 90 GB). A Mac that goes to sleep after the route was decided leaves its jobs queued until it wakes (GitHub cancels a queued job after
 24 hours); on main a newer push's run cancels them.

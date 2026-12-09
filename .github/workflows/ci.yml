@@ -115,7 +115,12 @@ jobs:
           if [ -n "$COMMIT" ] && { ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$(git rev-parse HEAD)" != "$COMMIT" ]; }; then
             echo "::error::commit: name the whole commit, 40 hex digits as git rev-parse gives them"; exit 1
           fi
-          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; echo "$1=$2"; }
+          # (a full run checks all that a full run of main does, whatever it changes: a pull request labeled full-ci too)
+          out() {
+            local v=$2
+            case " code versions workflows installers plans kernels site sign ibis " in *" $1 "*) [ "${full:-false}" = true ] && v=true ;; esac
+            echo "$1=$v" >> "$GITHUB_OUTPUT"; echo "$1=$v"
+          }
           full=false; nightly=false; diff=true
           case "$GITHUB_EVENT_NAME" in
             pull_request) [ "$FULL_LABEL" = true ] && full=true ;;

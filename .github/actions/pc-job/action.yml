@@ -2,7 +2,7 @@ name: A clean job on the PC and the Mac, a warm one on AWS
 description: >-
   On the owner's PC and his Mac (self-hosted runners whose names do not start with aws-), this job's own home, tool cache, cache and temp folder, which the
   runner removes when the job ends: GitHub's machines start every job clean, and a job here must not see another's Pythons, packages or files in the
-  machine's home. On the Mac, whose runner runs as the owner's own user, also the job's own Rust homes and a PATH without the folders under his home.
+  machine's home. On the Mac, whose runner runs as the owner's own user, also the job's own Rust homes and a PATH of the system's folders alone.
   On the project's AWS Linux runners (one job a machine) the image's own home, toolchains and cargo registry, and the image's build of keep-target.
 inputs:
   keep-target:
@@ -35,18 +35,12 @@ runs:
           echo "XDG_CACHE_HOME=$RUNNER_TEMP/job-cache"
           echo "TMPDIR=$RUNNER_TEMP/job-tmp"
           if [ "$RUNNER_OS" = macOS ]; then
-            # (the owner's Mac: the runner runs as his user, so the Rust homes are the job's and PATH keeps no folder under his home (his rustup and tools):
-            # the toolchain step installs rustup in the job's home. The cargo jobs and test threads are the runner service's own, set for a machine he works on.)
+            # (the owner's Mac: the runner runs as his user, so the Rust homes are the job's and PATH is the system's folders alone, a fixed list, nothing
+            # of his (his rustup and tools): the toolchain step installs rustup in the job's home. The cargo jobs and test threads are the runner service's
+            # own, set for a machine he works on.)
             echo "CARGO_HOME=$RUNNER_TEMP/job-home/.cargo"
             echo "RUSTUP_HOME=$RUNNER_TEMP/job-home/.rustup"
-            path=""
-            old_ifs=$IFS; IFS=:
-            set -f
-            for d in $PATH; do
-              case "$d" in "" | "$HOME" | "$HOME"/*) ;; *) path="${path:+$path:}$d" ;; esac
-            done
-            set +f; IFS=$old_ifs
-            echo "PATH=$path"
+            echo "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
           else
             # (the PC has 32 threads, other work (GPU jobs, benchmarks) and 60 GB: a job's builds and tests take a quarter of it, not every core)
             echo "CARGO_BUILD_JOBS=8"
