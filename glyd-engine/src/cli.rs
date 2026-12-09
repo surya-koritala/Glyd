@@ -2587,9 +2587,14 @@ fn hb_dir_for(model: &str, name: &str, family: &str, ui: Option<&RefCell<Ui>>) -
         crate::plan::sizing::set_pack(&pack);
         return Ok(d);
     }
-    let is_hb = |d: &Path| matches!(crate::hb_pack::HbDir::open(d), Ok(Some(_)));
+    let is_hb = |d: &Path| matches!(crate::hb_pack::HbDir::open(d), Ok(Some(_))) && !crate::hb_pack::is_planned(d);
     if Path::new(model).join("glyd.json").exists() && is_hb(Path::new(model)) {
         return Ok(PathBuf::from(model));
+    }
+    // (a release whose hummingbird directory a run makes: the one made here before (src/store.rs `hummingbird`))
+    let made_here = crate::support::row_named(family).is_some_and(|r| r.hummingbird_made_here());
+    if let Some(d) = Source::find(model).ok().and_then(|s| store::hb_made(&s)).filter(|_| made_here) {
+        return Ok(d);
     }
     let repo = packed_repo(model, "hummingbird");
     let held = |r: &str| Source::find(r).ok().map(|s| s.dir).filter(|d| is_hb(d));
@@ -2604,12 +2609,58 @@ fn hb_dir_for(model: &str, name: &str, family: &str, ui: Option<&RefCell<Ui>>) -
             }
         }
     }
+    // (none here, none published: made here from the release by a run (`make_hb`); `preflight` sizes the directory it would make (`plan::sizing::hb_planned`))
+    if made_here {
+        return match ui {
+            Some(ui) => make_hb(model, name, ui),
+            None => crate::plan::sizing::hb_planned(model)?.map(|(d, _)| d).ok_or_else(|| {
+                Refusal::unsupported(
+                    format!("{name} ({family}) at the hummingbird level is made by its first run from the release, whose files' headers cannot be read now"),
+                    "Check the network connection and run this again",
+                )
+            }),
+        };
+    }
     Err(Refusal::unsupported(
         format!("{name} ({family}) at the hummingbird level is packed ahead, from a count of each expert's use, and there is no pre-packed {repo}"),
         format!(
             "Pack it: glyd-engine calibrate-experts {model} usage.json (--level wren --places N where the GPU does not hold the model lossless), then glyd-engine pack {model} DIR --layout hummingbird --usage usage.json, and run DIR"
         ),
     ))
+}
+
+/// The release MODEL's hummingbird directory made here, once (src/store.rs `hummingbird`), where its row's runs make it (`Support::hummingbird_made_here`):
+/// the release downloaded where it is not here (the disks checked first for it and the directory), the corpus pass planned on this machine's GPUs
+/// (`plan::sizing::corpus_plan`: every expert on them, or a block level's expert cache of some places a layer), what it takes said before it starts
+/// (`plan::sizing::hb_make_words`), then the pass and the pack, each step's lines as it goes.
+fn make_hb(model: &str, name: &str, ui: &RefCell<Ui>) -> Done<PathBuf> {
+    let source = match Source::find(model) {
+        Ok(s) => s,
+        Err(_) => {
+            let (hub, remote, wanted) = store::hub_plan_as(model, ui, true)?;
+            // (the download and the directory made of it, against the disks before anything is fetched: the directory's bytes from the release's headers)
+            let dir_bytes = crate::plan::sizing::hb_planned(model)?
+                .and_then(|(d, _)| crate::hb_pack::HbDir::open(&d).ok().flatten().map(|hb| (d, hb)))
+                .map_or(0, |(d, hb)| hb.experts_bytes() + crate::sizes::Table::from_dir(&d).map_or(0, |t| t.rows.iter().map(|r| r.bytes).sum()));
+            first_run_checks(name, dir_bytes, Layout::Hummingbird, None, hub.missing(&remote, &wanted))?;
+            store::download(&hub, &remote, &wanted, model, ui)?;
+            Source::find(model).map_err(cannot)?
+        }
+    };
+    let c = model_config(model)?;
+    let (gpus, first) = dynamic_gpus()?;
+    let targets: Vec<Target> = gpus.iter().map(target).collect();
+    let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let m = crate::plan::sizing::hb_make(model, &c, &targets, &target(&first), &crate::dynamic::tp::reach, cores)?
+        .ok_or_else(|| cannot(format!("{name}: its files' headers cannot be read to plan its hummingbird directory")))?;
+    ui.borrow_mut().line(&format!("{}.", capitalized(&crate::plan::sizing::hb_make_words(name, &m))));
+    store::hummingbird(&source, model, &m.pass, m.bytes, ui)
+}
+
+/// `s` with its first letter a capital.
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
 }
 
 /// A hummingbird directory (src/hb_pack.rs) asked at a block level of the one-GPU route (Qwen4's kestrel, linnet or wren): refused in words, for its routed
@@ -2697,6 +2748,10 @@ fn check_dynamic(a: &Args, model: &str, family: &str, layout: Layout, ui: &RefCe
             let targets: Vec<Target> = gpus.iter().map(target).collect();
             // (the plan `run` loads, or the refusal it gives, with Kimi-K3's expert cache where the GPUs do not hold its experts)
             let p = plan_in(a, &name, family, dir, &c, hb, &targets)?;
+            // (a release's hummingbird directory its first run makes: planned by the one it would make, and said so)
+            if crate::hb_pack::is_planned(dir) {
+                return Ok(format!("{}; its hummingbird directory is made by its first run at that level (glyd fit says how)", dynamic_line(&name, family, &p)));
+            }
             return Ok(dynamic_line(&name, family, &p));
         }
         None => {

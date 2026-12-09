@@ -86,9 +86,11 @@ pub enum Family {
     /// Qwen4 (`qwen4_moe`, its text model `qwen4_moe_text`): the preview's layers and tower under the release's class (`runtime::describe` `qwen4x`),
     /// the same loader (src/dynamic/qwen4x.rs). Penguin on the dynamic route, every expert on the GPUs (one, or its layers cut over several); the lossy
     /// levels on one GPU, from the release, the experts in the computer's memory at the level's block layout and places of them on the GPU where the
-    /// GPU does not hold them (src/dynamic/split.rs `one_gpu`, `dynamic::qwen4x::stage_held`). Hummingbird on the dynamic route from a directory packed
-    /// ahead (`calibrate-experts`, then `pack --layout hummingbird --usage`: src/hb_pack.rs), its experts on the GPUs or in the expert cache of every
-    /// family's hummingbird directory (src/hbg_store.rs, `dynamic::qwen4x::load_stage_hb`); no such directory is published.
+    /// GPU does not hold them (src/dynamic/split.rs `one_gpu`, `dynamic::qwen4x::stage_held`). Hummingbird on the dynamic route from its hummingbird
+    /// directory (src/hb_pack.rs), which the first run at that level makes from the release (src/store.rs `hummingbird`: the corpus pass at a block level,
+    /// then the pack; `Support::hummingbird_made_here`) or the two commands of a development build pack ahead (`calibrate-experts`, then `pack --layout
+    /// hummingbird --usage`), its experts on the GPUs or in the expert cache of every family's hummingbird directory (src/hbg_store.rs,
+    /// `dynamic::qwen4x::load_stage_hb`); no such directory is published.
     Qwen4,
     /// The families whose description is the whole of them: layers of one attention and one feed-forward (a gated MLP or a mixture of experts) that the dense
     /// lowering takes as described (`dynamic::lower::dense`), with no reader, loader or sizing of their own. Domyn Edge, Granite Swash and Mellum 2 are the
@@ -606,7 +608,8 @@ pub static TABLE: [Support; 18] = [
         family: Family::Qwen4,
         name: "Qwen4",
         levels: PENGUIN_LOSSY_HB,
-        hummingbird_packed_only: true,
+        // (its hummingbird directory made by the first run at that level: `hummingbird_made_here`)
+        hummingbird_packed_only: false,
         default_ctx: Some(DEFAULT_CTX),
         max_ctx: None,
         // (penguin's layers cut over the GPUs as the dynamic route cuts them: src/dynamic/qwen4x.rs `stage`, every expert on the GPUs; a hummingbird
@@ -771,6 +774,15 @@ impl Support {
     /// every family's format (src/hb_pack.rs), sized and loaded as penguin is (`plan::sizing::size`, `dynamic::split::loader`).
     pub fn hummingbird_dynamic(&self) -> bool {
         self.route.sizing == Sizing::OneGpu && self.allows("hummingbird") && self.split_levels.contains(&"hummingbird")
+    }
+
+    /// Whether `run`/`serve`/`prepare` of a release at the hummingbird level make its hummingbird directory themselves where none is here (src/store.rs
+    /// `hummingbird`: the corpus pass on this machine's GPUs, every expert on them or a block level's expert cache of some places a layer, then the pack),
+    /// and `fit` plans the level by that directory before it is made (`plan::sizing::hb_planned`): a row whose hummingbird level is the dynamic route's
+    /// directory and whose block levels load on one GPU with their experts in an expert cache (Qwen4's: `hummingbird_dynamic`). The dynamic route's own
+    /// rows (Kimi-K3, DeepSeek-V4, GLM-5.3-Flash, Muse Spark) are packed ahead by the two commands of a development build.
+    pub fn hummingbird_made_here(&self) -> bool {
+        self.hummingbird_dynamic()
     }
 
     /// The levels this build runs this family at, for `model`.
@@ -1009,8 +1021,10 @@ mod tests {
         }
         let q = row(Family::Qwen4);
         assert!(q.split_levels == ["penguin", "hummingbird"] && q.route.sizing == Sizing::OneGpu);
-        assert!(q.experts_in_ram_levels == ["kestrel", "linnet", "wren", "hummingbird"] && q.hummingbird_packed_only);
+        assert!(q.experts_in_ram_levels == ["kestrel", "linnet", "wren", "hummingbird"] && !q.hummingbird_packed_only);
         assert!(q.hummingbird_dynamic() && !q.hummingbird_one_gpu() && !row(Family::NemotronH).hummingbird_dynamic());
+        // (its hummingbird directory made by the first run at that level; the dynamic route's own rows packed ahead, Qwen3.8-Flash-Next's codes pack downloaded)
+        assert!(q.hummingbird_made_here() && !row(Family::Kimi).hummingbird_made_here() && !row(Family::FlashNext).hummingbird_made_here());
         assert!(q.lossy.is_some_and(|l| l.kind == Kind::Qwen35 && !l.lossless_experts) && q.saves.is_none() && !q.drafts);
         assert_eq!(crate::dynamic::split::family(q4), Some("Qwen4"), "its penguin opened by the dynamic route from its release's directory");
         let g = fixture("gemma4_12b_config.json");

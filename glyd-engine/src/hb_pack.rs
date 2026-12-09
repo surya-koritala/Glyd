@@ -212,6 +212,11 @@ fn expert_f32(ck: &Checkpoint, x: &Experts, e: usize, scales: &BTreeMap<String, 
 
 /// Every release tensor the experts of `layers` are (with their scales, and MXFP4's packed names): what the copy leaves out.
 fn expert_tensors(ck: &Checkpoint, layers: &[MoeLayer], scales: &BTreeMap<String, String>) -> BTreeSet<String> {
+    expert_names(ck.names(), layers, scales)
+}
+
+/// `expert_tensors` of a release's tensors by name (`names`: its checkpoint's, or a table of its files' headers before they are here).
+fn expert_names<'a>(names: impl Iterator<Item = &'a str>, layers: &[MoeLayer], scales: &BTreeMap<String, String>) -> BTreeSet<String> {
     let mut modules = BTreeSet::new();
     let mut whole = BTreeSet::new();
     for l in layers {
@@ -232,7 +237,7 @@ fn expert_tensors(ck: &Checkpoint, layers: &[MoeLayer], scales: &BTreeMap<String
             }
         }
     }
-    ck.names()
+    names
         .filter(|n| whole.contains(*n) || modules.range(..=n.to_string()).next_back().is_some_and(|m| n.starts_with(m.as_str())))
         .map(str::to_string)
         .collect()
@@ -392,10 +397,15 @@ fn copy_files(src: &Path, dir: &Path) -> Result<usize> {
 /// `model` (a mixture of experts the description builder maps, as released) at the hummingbird level into `out`, each expert's bits from
 /// `usage` (the corpus pass's counts), on `threads` threads. A directory already holding a pack is left as it is.
 pub fn run(model: &str, out: &Path, threads: usize, usage: &Path) -> Result<()> {
+    run_with(model, out, threads, usage, &|l| eprintln!("{l}"))
+}
+
+/// `run`, its lines (a layer coded, the pack's sum) said through `say`: `glyd run MODEL:hummingbird` shows a bar of the bytes written instead.
+pub fn run_with(model: &str, out: &Path, threads: usize, usage: &Path, say: &(dyn Fn(&str) + Sync)) -> Result<()> {
     let t0 = Instant::now();
     let source = io(glyd_gpu::save::Source::find(model))?;
     if out.join("glyd.json").exists() {
-        eprintln!("{}: already packed, keeping its files", out.display());
+        say(&format!("{}: already packed, keeping its files", out.display()));
         return Ok(());
     }
     // (the release as its index holds it: a layer's experts a tensor an expert's matrix, or stacked in one tensor, each expert's rows of it read alone)
@@ -443,7 +453,7 @@ pub fn run(model: &str, out: &Path, threads: usize, usage: &Path) -> Result<()> 
             ("bytes".into(), Value::from(bytes)),
             ("sha256".into(), Value::from(sha.as_str())),
         ]));
-        eprintln!("block {}: {} experts of {} x {} coded ({:.0} s)", l.block, l.experts, rows.width, rows.inter, t0.elapsed().as_secs_f64());
+        say(&format!("block {}: {} experts of {} x {} coded ({:.0} s)", l.block, l.experts, rows.width, rows.inter, t0.elapsed().as_secs_f64()));
     }
     let skip = expert_tensors(&ck, &layers, &d.scales);
     let (copied, copied_bytes) = copy_rest(&ck, &tmp, &skip)?;
@@ -480,13 +490,105 @@ pub fn run(model: &str, out: &Path, threads: usize, usage: &Path) -> Result<()> 
         io(std::fs::remove_dir(out)).map_err(|e| Error(format!("{}: {} (it should be empty or absent)", out.display(), e.msg)))?;
     }
     io(std::fs::rename(&tmp, out))?;
-    eprintln!(
+    say(&format!(
         "{FORMAT} at the hummingbird level: {} MoE layers ({twos} experts at 2 bits, {threes} at 3), {copied} other tensors copied ({:.2} GB), {files} files ({:.1} s)",
         layers.len(),
         copied_bytes as f64 / 1e9,
         t0.elapsed().as_secs_f64()
-    );
+    ));
     Ok(())
+}
+
+/// The planning directory of the hummingbird directory `pack --layout hummingbird --usage` makes of a release whose config.json is `config`, whose
+/// generation_config.json is `generation` (where it has one) and whose tensors are `table` (src/sizes.rs: its files' headers, here or read from the Hub by
+/// ranges before anything is downloaded): what `fit` plans the release's hummingbird level by before its directory is made (`plan::sizing::hb_planned`).
+/// It holds the release's config files, its tensors but the routed experts (`sizes::GGUF_TENSORS`: no weights, as a GGUF's planning directory has none),
+/// and a `glyd.json` of each MoE layer's record as the packer writes it, its experts' bits the recipe's share at 3 bits (hb40: a layer's 40% most used;
+/// which ones, the corpus pass says, and the bytes are the same), marked `planned`. Made under `root` once a release (keyed by the config and the table).
+pub fn plan_dir(config: &str, generation: Option<&str>, table: &crate::sizes::Table, label: &str, root: &Path) -> Result<PathBuf> {
+    let c = ModelConfig::parse(config)?;
+    let d = crate::runtime::describe::describe_config(&c)?;
+    let layers = moe_layers(&d)?;
+    if layers.is_empty() {
+        return err(format!("{label}: no mixture of experts: the hummingbird level is for the experts of one"));
+    }
+    let routed = expert_names(table.rows.iter().map(|r| r.name.as_str()), &layers, &d.scales);
+    let row = |n: &str| table.rows.iter().find(|r| r.name == n);
+    let mut recs = Vec::new();
+    for l in &layers {
+        // (the experts' width and neurons from their second matrix's shape, [width, inter] an expert or [experts, width, inter] stacked: FP4 two a byte,
+        // as `read_f32` reads it, and compressed-tensors' MXFP4 by its packed name)
+        let first = match &l.down {
+            Experts::Each(v) => v.first().and_then(|e| e.first()).cloned(),
+            Experts::Stacked(n) => Some(n.clone()),
+        };
+        let packed = first.as_deref().and_then(|n| n.strip_suffix(".weight")).map(|b| format!("{b}.weight_packed"));
+        let (shape, per) = match (first.as_deref().and_then(row), packed.as_deref().and_then(row)) {
+            (Some(r), _) => (r.shape.clone(), if matches!(r.dtype.as_str(), "I8" | "U8") { 2 } else { 1 }),
+            (None, Some(r)) => (r.shape.clone(), 2),
+            _ => return err(format!("{label}: block {}: its experts' second matrix is not among the release's tensors", l.block)),
+        };
+        let [.., width, inter] = shape[..] else { return err(format!("{label}: block {}: its experts' second matrix is of shape {shape:?}", l.block)) };
+        let (width, inter) = (width as usize, inter as usize * per);
+        let rot = block_of(width)
+            .ok_or_else(|| Error(format!("{label}: block {}: experts of width {width}: hummingbird's rotation takes widths in runs of {}", l.block, hb_codec::MIN_BLOCK)))?;
+        let bits = bits_by_use(&vec![0; l.experts], HB40_PERCENT);
+        recs.push(Value::Object(vec![
+            ("block".into(), Value::from(l.block as u64)),
+            ("layer".into(), Value::from(l.layer as u64)),
+            ("file".into(), Value::from(format!("experts-{:04}.safetensors", l.block).as_str())),
+            ("width".into(), Value::from(width as u64)),
+            ("rot".into(), Value::from(rot as u64)),
+            ("inter".into(), Value::from(inter as u64)),
+            ("gated".into(), Value::Bool(l.gated)),
+            ("expert_bits".into(), Value::Array(bits.iter().map(|&b| Value::from(b as u64)).collect())),
+        ]));
+    }
+    let rest = crate::sizes::Table { rows: table.rows.iter().filter(|r| !routed.contains(&r.name)).cloned().collect() };
+    let manifest = Value::Object(vec![
+        ("format".into(), Value::from(FORMAT)),
+        ("level".into(), Value::from("hummingbird")),
+        ("planned".into(), Value::Bool(true)),
+        (
+            "experts".into(),
+            Value::Object(vec![
+                ("format".into(), Value::from(FORMAT)),
+                ("recipe".into(), Value::from("hb40")),
+                ("rounding".into(), Value::from("nearest")),
+                ("layers".into(), Value::Array(recs)),
+            ]),
+        ),
+    ]);
+    let mut h = Sha256::new();
+    h.update(config.as_bytes());
+    for r in &table.rows {
+        h.update(format!("{} {} {:?} {}\n", r.name, r.dtype, r.shape, r.bytes).as_bytes());
+    }
+    let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let stem: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c } else { '_' }).collect();
+    let dir = root.join(format!("{stem}-{key}"));
+    if dir.join("glyd.json").exists() {
+        return Ok(dir);
+    }
+    let tmp = root.join(format!(".tmp-{}-{stem}-{key}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    io(std::fs::create_dir_all(&tmp))?;
+    io(std::fs::write(tmp.join("config.json"), config))?;
+    if let Some(g) = generation {
+        io(std::fs::write(tmp.join("generation_config.json"), g))?;
+    }
+    rest.write(&tmp.join(crate::sizes::GGUF_TENSORS));
+    io(std::fs::write(tmp.join("glyd.json"), json::to_compact(&manifest)))?;
+    if std::fs::rename(&tmp, &dir).is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    Ok(dir)
+}
+
+/// Whether `dir`'s glyd.json is a planning directory's (`plan_dir`): a hummingbird directory's records with no experts' files, which `fit` plans by and
+/// nothing loads.
+pub fn is_planned(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("glyd.json")).ok().and_then(|t| json::parse(&t).ok()).is_some_and(|m| m.get("planned").and_then(Value::as_bool) == Some(true))
 }
 
 /// A hummingbird directory of this format opened: its MoE layers' records.
@@ -734,6 +836,41 @@ pub(crate) mod tests {
         assert!(HbDir::experts_for(Some(&hb), first, true).err().expect("refused").msg.contains("every layer across GPUs"));
         assert!(HbDir::experts_for(Some(&hb), 0, false).err().expect("refused").msg.contains("no experts for decoder layer 0"));
         assert!(HbDir::open(&src).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The planning directory of a release's hummingbird directory (`plan_dir`, what `fit` plans the level by before a run makes it) is that directory as the
+    /// packer makes it, but for which of a layer's experts are at 3 bits: the same records (block, decoder layer, width, rotation, neurons, gate), the same
+    /// share at 3 bits, the same experts' bytes, and the same tensors besides the experts, from the release's table alone (no weights read). A made directory
+    /// is not a planning one.
+    #[test]
+    fn the_planning_directory_is_the_packed_one_but_for_which_experts_are_at_three_bits() {
+        let dir = std::env::temp_dir().join(format!("glyd-hbplan-{}", std::process::id()));
+        let src = dir.join("src");
+        let d = release(&src, "glm53flash_model");
+        let up = dir.join("usage.json");
+        std::fs::write(&up, usage_for(&d, 7).to_json()).unwrap();
+        let out = dir.join("out");
+        run(src.to_str().unwrap(), &out, 2, &up).unwrap();
+        let config = std::fs::read_to_string(src.join("config.json")).unwrap();
+        let table = crate::sizes::Table::from_dir(&src).unwrap();
+        let planned = plan_dir(&config, None, &table, "tiny", &dir.join("plan")).unwrap();
+        assert_eq!(plan_dir(&config, None, &table, "tiny", &dir.join("plan")).unwrap(), planned, "made once");
+        let (made, plan) = (HbDir::open(&out).unwrap().unwrap(), HbDir::open(&planned).unwrap().unwrap());
+        assert_eq!(made.layers.len(), plan.layers.len());
+        for (m, p) in made.layers.iter().zip(&plan.layers) {
+            assert_eq!((m.block, m.layer, m.width, m.rot, m.inter, m.gated), (p.block, p.layer, p.width, p.rot, p.inter, p.gated));
+            let threes = |r: &LayerRec| r.bits.iter().filter(|&&b| b == 3).count();
+            assert_eq!((threes(m), m.bits.len()), (threes(p), p.bits.len()), "block {}", m.block);
+        }
+        assert_eq!(made.experts_bytes(), plan.experts_bytes());
+        let rows = |d: &Path| {
+            let mut v: Vec<(String, u64)> = crate::sizes::Table::from_dir(d).unwrap().rows.into_iter().map(|r| (r.name, r.bytes)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(rows(&out), rows(&planned), "the release's tensors but its routed experts");
+        assert!(is_planned(&planned) && !is_planned(&out) && !is_planned(&src));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
