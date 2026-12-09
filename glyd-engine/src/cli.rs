@@ -2750,7 +2750,10 @@ fn check_dynamic(a: &Args, model: &str, family: &str, layout: Layout, ui: &RefCe
             let p = plan_in(a, &name, family, dir, &c, hb, &targets)?;
             // (a release's hummingbird directory its first run makes: planned by the one it would make, and said so)
             if crate::hb_pack::is_planned(dir) {
-                return Ok(format!("{}; its hummingbird directory is made by its first run at that level (glyd fit says how)", dynamic_line(&name, family, &p)));
+                return Ok(format!(
+                    "{}; its hummingbird directory is made by its first run at that level (glyd fit says how)",
+                    dynamic_line(&name, family, &p)
+                ));
             }
             return Ok(dynamic_line(&name, family, &p));
         }

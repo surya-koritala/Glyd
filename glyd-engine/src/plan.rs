@@ -4228,7 +4228,9 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
                 });
             }
             Ok(None) => {}
-            Err(r) => s += &format!("note: the first run of {} at the hummingbird level makes its hummingbird directory here, and cannot: {}\n", f.name, r.what),
+            Err(r) => {
+                s += &format!("note: the first run of {} at the hummingbird level makes its hummingbird directory here, and cannot: {}\n", f.name, r.what)
+            }
         }
     }
     Ok(FitReport { json: v, text: s, refusal: f.refusal })
@@ -7642,14 +7644,7 @@ pub mod sizing {
     /// and `cores` cores, as `fit` says it before that run (`hb_make_words`): the corpus pass's plan (`corpus_plan`), about how long it and the pack take
     /// (from the release's bytes, its routed experts' weights and the rates measured on Qwen4's release above: a rough figure, said as one), and the
     /// directory's bytes (`hb_planned`'s planning directory: the release's tensors but the routed experts, and the experts at the recipe's bits).
-    pub(crate) fn hb_make(
-        model: &str,
-        c: &ModelConfig,
-        devs: &[Target],
-        t: &Target,
-        reach: &dyn Fn(&[i32]) -> bool,
-        cores: usize,
-    ) -> Done<Option<HbMake>> {
+    pub(crate) fn hb_make(model: &str, c: &ModelConfig, devs: &[Target], t: &Target, reach: &dyn Fn(&[i32]) -> bool, cores: usize) -> Done<Option<HbMake>> {
         let Some((dir, false)) = hb_planned(model)? else { return Ok(None) };
         let pass = corpus_plan(model, c, devs, t, reach)?;
         let hb = crate::hb_pack::HbDir::open(&dir).map_err(cannot)?.ok_or_else(|| cannot(format!("{}: no planning directory", dir.display())))?;

@@ -237,10 +237,7 @@ fn expert_names<'a>(names: impl Iterator<Item = &'a str>, layers: &[MoeLayer], s
             }
         }
     }
-    names
-        .filter(|n| whole.contains(*n) || modules.range(..=n.to_string()).next_back().is_some_and(|m| n.starts_with(m.as_str())))
-        .map(str::to_string)
-        .collect()
+    names.filter(|n| whole.contains(*n) || modules.range(..=n.to_string()).next_back().is_some_and(|m| n.starts_with(m.as_str()))).map(str::to_string).collect()
 }
 
 /// A layer's experts coded on `threads` threads: each expert's two matrices read, rotated by the layer's signs and rounded at its bits.
@@ -530,8 +527,9 @@ pub fn plan_dir(config: &str, generation: Option<&str>, table: &crate::sizes::Ta
         };
         let [.., width, inter] = shape[..] else { return err(format!("{label}: block {}: its experts' second matrix is of shape {shape:?}", l.block)) };
         let (width, inter) = (width as usize, inter as usize * per);
-        let rot = block_of(width)
-            .ok_or_else(|| Error(format!("{label}: block {}: experts of width {width}: hummingbird's rotation takes widths in runs of {}", l.block, hb_codec::MIN_BLOCK)))?;
+        let rot = block_of(width).ok_or_else(|| {
+            Error(format!("{label}: block {}: experts of width {width}: hummingbird's rotation takes widths in runs of {}", l.block, hb_codec::MIN_BLOCK))
+        })?;
         let bits = bits_by_use(&vec![0; l.experts], HB40_PERCENT);
         recs.push(Value::Object(vec![
             ("block".into(), Value::from(l.block as u64)),
@@ -588,7 +586,10 @@ pub fn plan_dir(config: &str, generation: Option<&str>, table: &crate::sizes::Ta
 /// Whether `dir`'s glyd.json is a planning directory's (`plan_dir`): a hummingbird directory's records with no experts' files, which `fit` plans by and
 /// nothing loads.
 pub fn is_planned(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("glyd.json")).ok().and_then(|t| json::parse(&t).ok()).is_some_and(|m| m.get("planned").and_then(Value::as_bool) == Some(true))
+    std::fs::read_to_string(dir.join("glyd.json"))
+        .ok()
+        .and_then(|t| json::parse(&t).ok())
+        .is_some_and(|m| m.get("planned").and_then(Value::as_bool) == Some(true))
 }
 
 /// A hummingbird directory of this format opened: its MoE layers' records.

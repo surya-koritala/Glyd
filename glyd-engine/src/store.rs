@@ -465,9 +465,7 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
         crate::hb_usage::Pass::Loaded { secs } => {
             ui.borrow_mut().line(&format!("Counting its experts' use over {} tokens of text: loaded {} in {}.", pass.tokens, pass.words, fmt_time(secs)))
         }
-        crate::hb_usage::Pass::Counted { ran, tokens, secs } => {
-            ui.borrow_mut().line(&format!("  {ran} of {tokens} tokens counted ({}).", fmt_time(secs)))
-        }
+        crate::hb_usage::Pass::Counted { ran, tokens, secs } => ui.borrow_mut().line(&format!("  {ran} of {tokens} tokens counted ({}).", fmt_time(secs))),
     });
     crate::os::trim_heap();
     let counted = match counted {
