@@ -3818,7 +3818,11 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     let probed = a.flag("machine").is_none();
     if let Some((options, refusals)) = exact_options(a, model, &config, level, fam, &sh, &machine, users, probed, ask.positions()) {
         let max_ctx = context.unwrap_or(fam.default_ctx.unwrap_or(TARGET_CTX).min(sh.max_ctx)).min(fam.max_ctx.unwrap_or(usize::MAX));
-        p.chosen = choose(&options, max_ctx);
+        // (the hummingbird level of a release whose directory its first run makes, not made yet, is taken where it is named alone: a run with no level named
+        // does not start the corpus pass and the pack of its own accord)
+        let unmade = level.is_none() && sizing::hb_unmade(model, fam);
+        let pick: Vec<Candidate> = options.iter().filter(|o| !(unmade && o.level == "hummingbird")).cloned().collect();
+        p.chosen = choose(&pick, max_ctx);
         p.options = options;
         p.notes.retain(|n| !n.starts_with("nothing fits"));
         if p.chosen.is_none() {
@@ -4207,6 +4211,26 @@ pub fn fit_report(a: &crate::args::Args) -> Result<FitReport, crate::ui::Refusal
                 "note: the hummingbird level is packed ahead: the pre-packed glyd/{}-hummingbird, or glyd-engine calibrate-experts MODEL usage.json (--level wren --places N where the GPU does not hold the model lossless), then glyd-engine pack MODEL DIR --layout hummingbird --usage usage.json\n",
                 f.name
             );
+        }
+    }
+    // (a release at hummingbird whose directory its first run makes: what that run does, and about how long it takes, on this machine)
+    if p.chosen.as_ref().is_some_and(|c| c.level == "hummingbird") && sizing::hb_unmade(model, f.family) {
+        let made = crate::cli::model_config(model).and_then(|c| {
+            let (_, target, devs, reach) = sizing_inputs(&f.machine, a.flag("machine").is_none()).ok_or_else(|| crate::ui::Refusal::new("no GPU", ""))?;
+            sizing::hb_make(model, &c, &devs, &target, &*reach, f.machine.cores)
+        });
+        match made {
+            Ok(Some(m)) => {
+                s += &format!("note: {}\n", sizing::hb_make_words(&f.name, &m));
+                v["hummingbird_make"] = serde_json::json!({
+                    "pass_level": m.pass.at.layout.map_or("penguin", crate::levels::name_of), "pass_places": m.pass.at.places, "pass_tokens": m.pass.tokens,
+                    "pass_seconds": m.pass_secs.round(), "pack_seconds": m.pack_secs.round(), "bytes": m.bytes,
+                });
+            }
+            Ok(None) => {}
+            Err(r) => {
+                s += &format!("note: the first run of {} at the hummingbird level makes its hummingbird directory here, and cannot: {}\n", f.name, r.what)
+            }
         }
     }
     Ok(FitReport { json: v, text: s, refusal: f.refusal })
@@ -5367,6 +5391,16 @@ pub mod sizing {
                 // its hummingbird level there too where the row says so (`Support::hummingbird_dynamic`: a hummingbird directory, sized as penguin is with its
                 // experts the directory's))
                 if (layout == Layout::Tiered && row.split_levels.contains(&"penguin")) || (layout == Layout::Hummingbird && row.hummingbird_dynamic()) {
+                    // (the release at hummingbird: the directory its first run makes, or made, sized as it is (`hb_planned`))
+                    if layout == Layout::Hummingbird && hb_release(model, row) {
+                        return match hb_planned(model)? {
+                            Some((dir, _)) => size_hb_dir(a, &name, &dir, c, row.name, devs, reach).map(Some),
+                            None => {
+                                lowered(&name, c, LOSSY_MIN_CTX + DYN_CHUNK + 16)?;
+                                Ok(None)
+                            }
+                        };
+                    }
                     return size_local_dynamic(a, model, c, row.name, devs, reach);
                 }
                 // (a hummingbird directory at a block level: refused, its experts being packed at hummingbird alone)
@@ -5416,6 +5450,8 @@ pub mod sizing {
             Sizing::OneGpu => match levels::layout_of(level) {
                 None => Ok(None),
                 Some(Layout::Tiered) if row.split_levels.contains(&"penguin") => dynamic(),
+                // (a release loads as the hummingbird directory its first run at that level makes: `Support::hummingbird_made_here`)
+                Some(Layout::Hummingbird) if row.hummingbird_dynamic() && hb_release(model, row) => dynamic().map(|l| l.map(|_| "hummingbird")),
                 Some(Layout::Hummingbird) if row.hummingbird_dynamic() => dynamic(),
                 Some(layout) if hb_dir_lossy(&name, model, layout).is_some() => Err(hb_dir_lossy(&name, model, layout).expect("refused above")),
                 Some(layout) => level_of(a, model, &name, layout_for(model, layout), c, None, None, None).map(|_| Some(level)),
@@ -7502,6 +7538,154 @@ pub mod sizing {
             format!("{name} is a hummingbird directory: its routed experts are packed at the hummingbird level, the one level it runs at"),
             format!("glyd run {}", model.split_once(':').map_or(model, |m| m.0)),
         ))
+    }
+
+    /// Whether `model` is a release whose hummingbird directory a run makes (`Support::hummingbird_made_here` of its row `row`), not such a directory itself.
+    pub(crate) fn hb_release(model: &str, row: &Support) -> bool {
+        row.hummingbird_made_here() && dynamic_level(local_dir(levels::split_tag(model).0).as_deref()).0.is_none()
+    }
+
+    /// The directory `fit` plans the hummingbird level of the release `model` by (`hb_release`): the one a run made here (`store::hb_made`), else the
+    /// planning directory of the one it would make (`hb_pack::plan_dir`, from the release's files' headers, here or the Hub's by ranges, in the cache's
+    /// `hb-plan/`); with whether it is made. None where the headers cannot be had (the planner's estimate stands).
+    pub(crate) fn hb_planned(model: &str) -> Done<Option<(PathBuf, bool)>> {
+        let name = levels::split_tag(model).0;
+        if let Some(d) = Source::find(name).ok().and_then(|s| store::hb_made(&s)) {
+            return Ok(Some((d, true)));
+        }
+        let Some(table) = crate::sizes::Table::find(name) else { return Ok(None) };
+        let text = crate::cli::config_text(name)?;
+        let generation = local_dir(name).and_then(|d| std::fs::read_to_string(d.join("generation_config.json")).ok());
+        let root = store::cache_root().join("hb-plan");
+        let dir = crate::hb_pack::plan_dir(&text, generation.as_deref(), &table, &short_name(name), &root).map_err(cannot)?;
+        Ok(Some((dir, false)))
+    }
+
+    /// Whether `model` is a release whose hummingbird directory a run makes (`hb_release`) and has not made here (`store::hb_made`).
+    pub(crate) fn hb_unmade(model: &str, row: &Support) -> bool {
+        hb_release(model, row) && Source::find(levels::split_tag(model).0).ok().and_then(|s| store::hb_made(&s)).is_none()
+    }
+
+    /// `size_dynamic` of a hummingbird directory `dir` (made, or a planning directory: `hb_planned`) as the model `name`, of config `c` (the release's).
+    fn size_hb_dir(a: &Args, name: &str, dir: &Path, c: &ModelConfig, family: &'static str, devs: &[Target], reach: &dyn Fn(&[i32]) -> bool) -> Done<LoadPlan> {
+        let table = crate::sizes::Table::from_dir(dir).map_err(cannot)?;
+        let host = devs.first().and_then(|t| t.host);
+        size_dynamic(a, name, &table, Some(dir), c, family, devs, host, reach)
+    }
+
+    /// How a run counts the release `model`'s experts' use (its config `c`, parsed once) on the GPUs `devs` (`t` the one with the most free memory) before it
+    /// packs its hummingbird directory (src/store.rs `hummingbird`): at penguin where its plan holds every expert on the GPUs, else at the first block level of
+    /// its row whose plan loads, every expert on the GPU or in that level's expert cache of the plan's places a layer (Qwen4's release on a 16 GB card:
+    /// kestrel, the rest copied in from the computer's memory as each pass asks for them). The plans are `size`'s, as `fit` prints them; where none loads,
+    /// the refusal says the pass needs one, and the first level's reason.
+    pub(crate) fn corpus_plan(model: &str, c: &ModelConfig, devs: &[Target], t: &Target, reach: &dyn Fn(&[i32]) -> bool) -> Done<crate::hb_usage::Plan> {
+        let name = short_name(model);
+        let row = crate::support::row(crate::support::family_in(c, &name)?);
+        let release = levels::split_tag(model).0;
+        // (one sequence at the row's context: the pass's documents are 4,096 tokens, whatever the run that makes it asks for itself)
+        let a = Args::from(["fit".to_string(), release.to_string()]);
+        let a = &a;
+        let tokens = crate::hb_usage::TOKENS;
+        let gpus = |n: usize| if n == 1 { "the GPU" } else { "the GPUs" };
+        let mut first = None;
+        for level in ["penguin", "kestrel", "linnet", "wren"].into_iter().filter(|l| row.allows(l)) {
+            let lp = match size(a, release, c, level, devs, t, reach, 1) {
+                Ok(Some(lp)) => lp,
+                Ok(None) => continue,
+                Err(r) => {
+                    first.get_or_insert(r);
+                    continue;
+                }
+            };
+            let layout = levels::layout_of(level).filter(|l| *l != Layout::Tiered);
+            let sp = lp.spread.as_ref();
+            let (cuts, devices) = sp.filter(|s| !s.devices.is_empty()).map_or((Vec::new(), vec![t.ordinal]), |s| (s.cuts.clone(), s.devices.clone()));
+            let at = |places| crate::hb_usage::At { layout, places };
+            let plan = |at, words: String| crate::hb_usage::Plan { at, devices: devices.clone(), cuts: cuts.clone(), tokens, words };
+            // (the pass loads as the run's loaders load: no layer across GPUs, no dense layer in the computer's memory)
+            if sp.is_some_and(|s| s.across || s.dense > 0) {
+                continue;
+            }
+            let in_ram = lp.experts.is_some() || sp.is_some_and(|s| s.host_bytes > 0);
+            if !in_ram {
+                // (every expert on the GPUs: one, or the layers cut over several)
+                return Ok(plan(at(None), format!("at {level}, every expert on {}", gpus(devices.len()))));
+            }
+            // (a block level on one GPU, its experts in the expert cache's places: the plan's)
+            let places = lp.experts.map(|k| (k.slots, k.experts)).or_else(|| sp.map(|s| (s.places.iter().min().copied().unwrap_or(0), s.experts_per_layer)));
+            if let (Some((k, n)), Some(_), true) = (places, layout, cuts.is_empty() && devices.len() == 1) {
+                let words = format!("at {level}, {k} of its {n} experts a layer on the GPU and the rest copied in from the computer's memory");
+                return Ok(plan(at(Some(k)), words));
+            }
+        }
+        Err(Refusal::unsupported(
+            format!(
+                "{name}'s hummingbird directory is made from a count of its experts' use, a pass of the release with every expert on this machine's GPUs or a block \
+                 level's expert cache on one, and no level of it loads so here{}",
+                first.map_or(String::new(), |r| format!(" ({})", r.what))
+            ),
+            format!("Pack it on a machine that runs it: glyd-engine calibrate-experts {release} usage.json, then glyd-engine pack {release} DIR --layout hummingbird --usage usage.json, and run DIR"),
+        ))
+    }
+
+    /// The release bytes a second the corpus pass loads at its level (the release read and its experts packed at the block level as the loader packs them):
+    /// Qwen4's release (113.7 GB) at kestrel on an RTX 4080 SUPER and a Ryzen 9 7950X3D, the pass of its first `serve` at hummingbird: 66 s (2026-12-09).
+    /// An L4 machine of 16 vCPUs reading a network disk took 8 min 4 s: this is that machine's figure, not every machine's.
+    pub const HB_LOAD_BYTES_S: f64 = 1.72e9;
+    /// The corpus tokens a second the pass counts, its experts in a block level's expert cache on one 16 GB GPU: Qwen4's release at kestrel, 97 of 256
+    /// experts a layer on the RTX 4080 SUPER, 32,768 tokens in 38 s (documents of 4,096 tokens in chunks of 256); an L4 with 176 places counted 248 a second.
+    pub const HB_PASS_TOKENS_S: f64 = 850.0;
+    /// The routed experts' weights a thread codes a second (read, rotated, rounded to the row's codebook: src/hb_codec.rs): Qwen4's 10,240 experts of 3 x
+    /// 2,048 x 512 in 94 s on 24 threads of a Ryzen 9 7950X3D (2026-12-09).
+    pub const HB_CODE_WEIGHTS_S: f64 = 14.3e6;
+    /// The release's other tensors copied a second: Qwen4's 49.22 GB on that machine's NVMe disk, 107 s in the pack's first run and about 185 s in the
+    /// first `serve`'s, its CPU shared with CI's jobs (2026-12-09).
+    pub const HB_COPY_BYTES_S: f64 = 0.35e9;
+
+    /// What the first run of the release `model` at the hummingbird level does on a machine of the GPUs `devs` (`t` the one with the most free memory)
+    /// and `cores` cores, as `fit` says it before that run (`hb_make_words`): the corpus pass's plan (`corpus_plan`), about how long it and the pack take
+    /// (from the release's bytes, its routed experts' weights and the rates measured on Qwen4's release above: a rough figure, said as one), and the
+    /// directory's bytes (`hb_planned`'s planning directory: the release's tensors but the routed experts, and the experts at the recipe's bits).
+    pub(crate) fn hb_make(model: &str, c: &ModelConfig, devs: &[Target], t: &Target, reach: &dyn Fn(&[i32]) -> bool, cores: usize) -> Done<Option<HbMake>> {
+        let Some((dir, false)) = hb_planned(model)? else { return Ok(None) };
+        let pass = corpus_plan(model, c, devs, t, reach)?;
+        let hb = crate::hb_pack::HbDir::open(&dir).map_err(cannot)?.ok_or_else(|| cannot(format!("{}: no planning directory", dir.display())))?;
+        let rest: u64 = crate::sizes::Table::from_dir(&dir).map_err(cannot)?.rows.iter().map(|r| r.bytes).sum();
+        let release: u64 = crate::sizes::Table::find(levels::split_tag(model).0).map_or(0, |t| t.rows.iter().map(|r| r.bytes).sum());
+        let weights: f64 = hb.layers.iter().map(|r| (r.bits.len() * (if r.gated { 3 } else { 2 }) * r.inter * r.width) as f64).sum();
+        let pass_secs = release as f64 / HB_LOAD_BYTES_S + pass.tokens as f64 / HB_PASS_TOKENS_S;
+        let pack_secs = weights / (HB_CODE_WEIGHTS_S * cores.max(1) as f64) + rest as f64 / HB_COPY_BYTES_S;
+        Ok(Some(HbMake { pass, pass_secs, pack_secs, bytes: rest + hb.experts_bytes() }))
+    }
+
+    /// What making a release's hummingbird directory here takes (`hb_make`).
+    #[derive(Clone, Debug)]
+    pub struct HbMake {
+        pub pass: crate::hb_usage::Plan,
+        pub pass_secs: f64,
+        pub pack_secs: f64,
+        pub bytes: u64,
+    }
+
+    /// `fit`'s words for `hb_make`'s figures, of the release `name`: what its first run at the hummingbird level does.
+    pub fn hb_make_words(name: &str, m: &HbMake) -> String {
+        format!("the first run of {name} at the hummingbird level makes its hummingbird directory here, once {}", hb_make_steps(m))
+    }
+
+    /// The steps of making a hummingbird directory, and about how long each takes (`hb_make`): what `fit` says before the first run and that run says as
+    /// it starts.
+    pub fn hb_make_steps(m: &HbMake) -> String {
+        let mins = |s: f64| (s / 60.0).round().max(1.0);
+        format!(
+            "(about {:.0} minutes): it counts its experts' use over {} tokens of text with the release {} (about {:.0} minutes), then codes each expert at 2 \
+             or 3 bits by its use and copies the rest (about {:.0} minutes), {} on the disk in the engine's cache",
+            mins(m.pass_secs + m.pack_secs),
+            m.pass.tokens,
+            m.pass.words,
+            mins(m.pass_secs),
+            mins(m.pack_secs),
+            crate::ui::gb(m.bytes)
+        )
     }
 
     /// The level a model of the dynamic route loads as from `dir` (its files here, where they are), whatever level is asked: a hummingbird directory's
@@ -11594,6 +11778,38 @@ mod tests {
         assert!(said.is_some_and(|b| (3.0..7.0).contains(&b)), "{said:?} bits a weight: {}", f.text);
         let r = fit("rtx4080s", Some("kestrel")).map(|f| f.text).unwrap_or_else(|r| r.what);
         assert!(r.contains("is a hummingbird directory"), "{r}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// The Qwen4 release asked at hummingbird where no directory of it is made (its recorded headers in a model directory): `fit` plans the level by the
+    /// directory its first run makes (`sizing::hb_planned`: the release's tensors but its routed experts, each layer's experts at the recipe's bits), the
+    /// experts in the computer's memory with places of them on the 16 GB card, and says what that run does: the corpus pass at kestrel with that plan's
+    /// places, then the pack, about how long each takes and the directory's bytes. It planned penguin, the release as stored, and refused it there. With no
+    /// level named it is kestrel, as before: a run does not start the pass of its own accord.
+    #[test]
+    fn a_qwen4_release_at_hummingbird_is_planned_by_the_directory_its_first_run_makes() {
+        let (config, table) = recorded_release("Qwen4-35B-A3B");
+        let dir = model_dir("qwen4-hb-make", "Qwen4-35B-A3B", &config);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let model = format!("{}:hummingbird", dir.display());
+        let f = fit_report(&args(&["fit", &model, "--machine", "rtx4080s"])).unwrap_or_else(|r| panic!("{}", r.what));
+        let j = &f.json;
+        assert_eq!((j["family"].as_str(), j["level"].as_str()), (Some("Qwen4"), Some("hummingbird")), "{}", f.text);
+        assert!(j["experts"]["ram_bytes"].as_u64().or(j["experts"]["host_bytes"].as_u64()).is_some_and(|b| b > 8 << 30), "{}", f.text);
+        assert!(j["gpu_total_bytes"].as_u64().unwrap() <= 16 << 30, "{}", f.text);
+        let m = &j["hummingbird_make"];
+        assert_eq!((m["pass_level"].as_str(), m["pass_tokens"].as_u64()), (Some("kestrel"), Some(32768)), "{}", f.text);
+        assert!(m["pass_places"].as_u64().is_some_and(|p| p > 0 && p < 256), "{}", f.text);
+        // (the directory packed from the release on the PC was 57 GB)
+        assert!(m["bytes"].as_u64().is_some_and(|b| (50e9..65e9).contains(&(b as f64))), "{}", f.text);
+        assert!(m["pass_seconds"].as_f64().is_some_and(|s| s > 60.0) && m["pack_seconds"].as_f64().is_some_and(|s| s > 60.0), "{}", f.text);
+        assert!(f.text.contains("makes its hummingbird directory here, once (about") && f.text.contains("with the release at kestrel, "), "{}", f.text);
+        // (a planning directory is no directory a run loads)
+        let (plan_dir, made) = sizing::hb_planned(dir.to_str().unwrap()).unwrap().unwrap();
+        assert!(!made && crate::hb_pack::is_planned(&plan_dir));
+        // (no level named: kestrel, as before)
+        let un = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap();
+        assert_eq!(un.plan.chosen.as_ref().map(|c| c.level), Some("kestrel"), "{:?}", un.plan.options.iter().map(|o| o.level).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 

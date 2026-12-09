@@ -146,16 +146,60 @@ pub fn run(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32], cut
 /// every expert on the GPUs (None: penguin's lossless); with `places`, on one GPU by the one-GPU route's loader of the lossy levels (`split::one_gpu`), each
 /// layer's experts in the expert cache of that many places a layer, every expert in the computer's memory at the level and each miss copied into a place
 /// (Qwen4's release on a 16 GB card at wren). The router's choices are read from the layer's scratch either way.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct At {
     pub layout: Option<crate::weights::Layout>,
     pub places: Option<usize>,
+}
+
+/// How a run makes the corpus pass of a release before it packs the release's hummingbird directory (`store::hummingbird`, planned by
+/// `plan::sizing::corpus_plan`): the level and places the pass runs it at (`At`), the GPUs and the cuts between them, the tokens, and the words that say it
+/// ("at kestrel, 146 of its 256 experts a layer on the GPU").
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    pub at: At,
+    pub devices: Vec<i32>,
+    pub cuts: Vec<usize>,
+    pub tokens: u64,
+    pub words: String,
 }
 
 /// `run`; `synthetic`: documents of token ids drawn over the vocabulary in place of the corpus (a random test model, which has no tokenizer: its counts are a
 /// test's, not a recipe's); `at`: the level and the experts' places the pass runs the model at (`At`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_with(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32], cuts: &[usize], ctx: usize, synthetic: bool, at: At) -> Result<()> {
+    let say = |p: Pass| {
+        if let Pass::Counted { ran, secs, .. } = p {
+            eprintln!("{}: {ran} tokens counted ({secs:.0} s)", out.display());
+        }
+    };
+    let t0 = std::time::Instant::now();
+    let usage = run_watched(model, out, tokens, devices, cuts, ctx, synthetic, at, &mut { say })?;
+    eprintln!("{}: {} MoE layers counted over {} tokens of the corpus ({:.0} s)", out.display(), usage.layers.len(), usage.tokens, t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Where a pass is, for a watcher (`run_watched`): the model loaded (in `secs` from the start), then each document's tokens counted (`ran` of `tokens`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pass {
+    Loaded { secs: f64 },
+    Counted { ran: u64, tokens: u64, secs: f64 },
+}
+
+/// `run_with`, `watch` told where the pass is as it goes (`Pass`): `glyd run MODEL:hummingbird` says it in lines as it makes the directory. The counts
+/// written to `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_watched(
+    model: &str,
+    out: &std::path::Path,
+    tokens: u64,
+    devices: &[i32],
+    cuts: &[usize],
+    ctx: usize,
+    synthetic: bool,
+    at: At,
+    watch: &mut dyn FnMut(Pass),
+) -> Result<Usage> {
     let t0 = std::time::Instant::now();
     let dir = io(glyd_gpu::save::Source::find(model))?.dir;
     let cfg = crate::runtime::config::ModelConfig::load(&dir)?;
@@ -213,6 +257,7 @@ pub fn run_with(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32]
             crate::dynamic::split::Run::One((one.load)(&dir, &cfg, &l)?)
         }
     };
+    watch(Pass::Loaded { secs: t0.elapsed().as_secs_f64() });
     start();
     let mut ran = 0u64;
     let pass = (|| -> Result<()> {
@@ -227,6 +272,7 @@ pub fn run_with(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32]
             e.reset()?;
             e.prefill(&ids[..take]).map_err(|x| Error(format!("{name}: {}", x.msg)))?;
             ran += take as u64;
+            watch(Pass::Counted { ran, tokens, secs: t0.elapsed().as_secs_f64() });
         }
         Ok(())
     })();
@@ -247,8 +293,7 @@ pub fn run_with(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32]
     }
     let usage = usage_of(&d, &counts, model, ran)?;
     io(std::fs::write(out, usage.to_json()))?;
-    eprintln!("{}: {} MoE layers counted over {ran} tokens of the corpus ({:.0} s)", out.display(), usage.layers.len(), t0.elapsed().as_secs_f64());
-    Ok(())
+    Ok(usage)
 }
 
 #[cfg(test)]

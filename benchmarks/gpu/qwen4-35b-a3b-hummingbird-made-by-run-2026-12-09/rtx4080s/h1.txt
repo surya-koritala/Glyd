@@ -1,0 +1,34 @@
+start h1: ready=1 after 408.212763182 s
+12481 MiB
+Mem:              60          33          20          11          19          27
+reply in 1.785569254 s: "content":"Paris"
+Qwen4-35B-A3B at the hummingbird level: its directory is made here first, once (about 8 minutes): it counts its experts' use over 32768 tokens of text with the release at kestrel, 97 of its 256 experts a layer on the GPU and the rest copied in from the computer's memory (about 5 minutes), then codes each expert at 2 or 3 bits by its use and copies the rest (about 3 minutes), 61.1 GB on the disk in the engine's cache.
+Making Qwen4-35B-A3B's hummingbird level here, once: /w/home/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-hb
+Counting its experts' use over 32768 tokens of text: loaded at kestrel, 97 of its 256 experts a layer on the GPU and the rest copied in from the computer's memory in 1m06s.
+  4096 of 32768 tokens counted (1m11s).
+  8192 of 32768 tokens counted (1m15s).
+  12270 of 32768 tokens counted (1m19s).
+  16366 of 32768 tokens counted (1m24s).
+  20029 of 32768 tokens counted (1m27s).
+  23384 of 32768 tokens counted (1m31s).
+  26405 of 32768 tokens counted (1m34s).
+  27999 of 32768 tokens counted (1m37s).
+  28691 of 32768 tokens counted (1m38s).
+  30416 of 32768 tokens counted (1m41s).
+  32267 of 32768 tokens counted (1m44s).
+  32768 of 32768 tokens counted (1m44s).
+Counted 40 layers' experts in 1m49s.
+Packing Qwen4-35B-A3B's experts by their use: 10% (6.2 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 20% (12.6 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 30% (19.0 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 40% (25.0 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 50% (30.6 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 60% (37.3 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 70% (43.1 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 80% (49.3 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 90% (55.1 GB of 61.1 GB)
+Packing Qwen4-35B-A3B's experts by their use: 100% (61.1 GB of 61.1 GB)
+Made in 6m05s: the count 1m49s, the pack 4m16s (61.1 GB).
+Qwen4-35B-A3B (Qwen4): about 8.3 GiB on the GPU at the hummingbird level (the routed experts a few bits each, packed by their use, the rest the release's weights exactly); layers 0..40 on GPU 0 (NVIDIA GeForce RTX 4080 SUPER).
+Plan: hummingbird level, 8192 tokens of context for each of 4 users: 8.3 GiB of weights on the GPU, 1.7 GiB of cache (keys and values in bf16), 2.9 GiB for the engine's work, 0.8 GiB kept free; 13.7 GiB of the NVIDIA GeForce RTX 4080 SUPER's 13.7 GiB free; stages from layer [0] on GPUs [0], 120 experts a layer of 256 on the GPUs, 11.0 GiB in the computer's memory, its tables read by rows (39.1 GiB) from the checkpoint's files; experts: 120 places a layer of 256 on the GPU, 11.0 GiB in the computer's memory (1.6 GiB more there for the server's own), 0.0 GiB on the disk.
+Ready in 6m46s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 8.3 GiB of weights, 8192 tokens of context.

@@ -1,0 +1,12 @@
+Qwen/Qwen4-35B-A3B: Qwen4MoeForConditionalGeneration (MoE, 56.4B parameters (20.5B of them tables a token reads a few rows of), 4.7B active; up to 1048576 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 45.9 GiB free · 16 cores · backend: CUDA (driver CUDA 13.5)
+Plan: hummingbird (3.6 bits) · GPU 0 (NVIDIA L4) · 8192 tokens of context · ~8 tokens/s (7-9) · prompts ~706 tokens/s
+  hummingbird level, 8192 tokens of context: 14.2 GiB of weights on the GPU, 0.2 GiB of cache (keys and values in bf16), 3.3 GiB for the engine's work, 0.8 GiB kept free; 18.5 GiB of the NVIDIA L4's 21.9 GiB free; stages from layer [0] on GPUs [0], its tables read by rows (39.1 GiB) from the checkpoint's files
+  speeds: class prior: sm89's 6 records (error of one predicted from the others: -9% to +11%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  hummingbird   53.3 GiB     8192 ctx  ~   8 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read past the page cache; 0 KiB locked in the computer's memory, 39.1 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  hummingbird  not measured
+note: the first run of Qwen4-35B-A3B at the hummingbird level makes its hummingbird directory here, once (about 9 minutes): it counts its experts' use over 32768 tokens of text with the release at kestrel, 176 of its 256 experts a layer on the GPU and the rest copied in from the computer's memory (about 5 minutes), then codes each expert at 2 or 3 bits by its use and copies the rest (about 4 minutes), 61.1 GB on the disk in the engine's cache

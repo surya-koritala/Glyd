@@ -1,0 +1,12 @@
+Qwen/Qwen4-35B-A3B: Qwen4MoeForConditionalGeneration (MoE, 56.4B parameters (20.5B of them tables a token reads a few rows of), 4.7B active; up to 1048576 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 46.0 GiB free · 16 cores · backend: CUDA (driver CUDA 13.5)
+Plan: hummingbird (3.6 bits) · GPU 0 (NVIDIA L4) · 8192 tokens of context · ~42 tokens/s (37-46) · prompts ~192 tokens/s
+  hummingbird level, 8192 tokens of context: 14.2 GiB of weights on the GPU, 0.2 GiB of cache (keys and values in bf16), 3.3 GiB for the engine's work, 0.8 GiB kept free; 18.5 GiB of the NVIDIA L4's 21.9 GiB free; stages from layer [0] on GPUs [0], its tables read by rows (39.1 GiB) from the checkpoint's files
+  speeds: measured: 1 replies of this model at this level on this GPU
+  hummingbird   53.3 GiB     8192 ctx  ~  42 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read past the page cache; 0 KiB locked in the computer's memory, 39.1 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  hummingbird  not measured
+note: loaded here before at 8192 tokens of context, the GPU lost 14.9 GiB (a different plan now: 17.7 GiB planned now)

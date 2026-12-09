@@ -1,0 +1,14 @@
+Qwen/Qwen4-35B-A3B: Qwen4MoeForConditionalGeneration (MoE, 56.4B parameters (20.5B of them tables a token reads a few rows of), 4.7B active; up to 1048576 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.1 GiB free of 15.6 GiB · 736 GB/s (682 measured here)
+RAM: 45.0 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: hummingbird (5.3 bits) · experts in RAM, a 10.1 GiB cache on the GPU (~90% of expert reads), the CPU computes the rest · 8192 tokens of context · ~65 tokens/s (58-71)
+  hummingbird level, 8192 tokens of context: 10.1 GiB of weights on the GPU, 0.2 GiB of cache (keys and values in bf16), 3.0 GiB for the engine's work, 0.8 GiB kept free; 14.0 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.1 GiB free; stages from layer [0] on GPUs [0], 162 experts a layer of 256 on the GPUs, 11.0 GiB in the computer's memory, its tables read by rows (39.1 GiB) from the checkpoint's files; experts: 162 places a layer of 256 on the GPU, 11.0 GiB in the computer's memory (1.6 GiB more there for the server's own), 0.0 GiB on the disk
+  speeds: measured: 1 replies of this model at this level on this GPU
+  hummingbird   60.2 GiB     8192 ctx  ~  65 tok/s  experts in RAM, a 10.1 GiB cache on the GPU (~90% of expert reads), the CPU computes the rest  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+The computer's memory (46.0 GiB in all, 45.0 GiB free; 6.0 GiB kept for the system and other programs: --host-margin GIB sets it):
+  hummingbird  11.0 GiB of experts and 1.6 GiB the server's own: 32.4 GiB left of 45.0 GiB free, 26.4 GiB over the margin
+Load mode auto: the GPU's weights read past the page cache; 11.0 GiB locked in the computer's memory (11.0 GiB of it pinned by the driver), 39.1 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  hummingbird  not measured
+note: loaded here before at 8192 tokens of context, the GPU lost 9.2 GiB (a different plan now: 13.3 GiB planned now)
