@@ -1,0 +1,26 @@
+{
+ "id": "chatcmpl-2",
+ "object": "chat.completion",
+ "created": 1796776184,
+ "model": "/w/q4hb",
+ "system_fingerprint": "glyd-0.38.2-05b69d73",
+ "choices": [
+  {
+   "index": 0,
+   "message": {
+    "role": "assistant",
+    "content": "Paris"
+   },
+   "logprobs": null,
+   "finish_reason": "stop"
+  }
+ ],
+ "usage": {
+  "prompt_tokens": 35,
+  "completion_tokens": 2,
+  "total_tokens": 37,
+  "completion_tokens_details": {
+   "reasoning_tokens": 0
+  }
+ }
+}
