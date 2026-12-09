@@ -11803,8 +11803,8 @@ mod tests {
         assert!(m["pass_seconds"].as_f64().is_some_and(|s| s > 60.0) && m["pack_seconds"].as_f64().is_some_and(|s| s > 60.0), "{}", f.text);
         assert!(f.text.contains("makes its hummingbird directory here, once (about") && f.text.contains("with the release at kestrel, "), "{}", f.text);
         // (a planning directory is no directory a run loads)
-        let (planned, made) = sizing::hb_planned(dir.to_str().unwrap()).unwrap().unwrap();
-        assert!(!made && crate::hb_pack::is_planned(&planned));
+        let (plan_dir, made) = sizing::hb_planned(dir.to_str().unwrap()).unwrap().unwrap();
+        assert!(!made && crate::hb_pack::is_planned(&plan_dir));
         // (no level named: kestrel, as before)
         let un = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap();
         assert_eq!(un.plan.chosen.as_ref().map(|c| c.level), Some("kestrel"), "{:?}", un.plan.options.iter().map(|o| o.level).collect::<Vec<_>>());
