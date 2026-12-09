@@ -1950,9 +1950,12 @@ pub fn one_gpu(d: &crate::runtime::describe::Described) -> Result<OneGpu> {
                     need_words: false,
                 },
                 // (the gated residuals' streams, Qwen4's: the whole model, its experts in the expert cache the plan gives where its GPU does not hold them)
-                Lowering::GatedStreams => {
-                    OneGpu { load: |dir, m, l| super::qwen4x::stage_held(dir, m, &l.o, l.caching(), l.saved), drafts: false, kept: KeptIn::Cache, need_words: false }
-                }
+                Lowering::GatedStreams => OneGpu {
+                    load: |dir, m, l| super::qwen4x::stage_held(dir, m, &l.o, l.caching(), l.saved),
+                    drafts: false,
+                    kept: KeptIn::Cache,
+                    need_words: false,
+                },
                 Lowering::GatedDelta => OneGpu {
                     load: |dir, m, l| super::qwen35::stage(dir, m, &l.o, Stage::whole(super::qwen35::ends(dir, m)?.0), l.caching()),
                     drafts: false,

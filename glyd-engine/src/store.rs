@@ -461,9 +461,8 @@ pub fn save_experts(
     let t0 = std::time::Instant::now();
     let mut bar = Bar::new(&format!("Packing {name}'s experts"), expect);
     let result = std::thread::scope(|s| {
-        let work = s.spawn(|| {
-            crate::dynamic::experts::save_experts(&source.dir, config, layout, &tmp, (&source.repo, source.revision.as_deref()), &|_, _, _| {})
-        });
+        let work =
+            s.spawn(|| crate::dynamic::experts::save_experts(&source.dir, config, layout, &tmp, (&source.repo, source.revision.as_deref()), &|_, _, _| {}));
         while !work.is_finished() {
             bar.update(&mut ui.borrow_mut(), dir_bytes(&tmp), false);
             std::thread::sleep(std::time::Duration::from_millis(250));

@@ -464,7 +464,17 @@ impl SavedExperts {
             }
             let (db, sb) = crate::moe::expert_strides(s.tag, s.rows, s.cols)?;
             if d.len() as u64 != db * s.experts as u64 || sc.len() as u64 != sb * s.experts as u64 {
-                return err(format!("{}: the {what} matrices are {} and {} bytes, where {} experts of {} x {} take {} and {}", path.display(), d.len(), sc.len(), s.experts, s.rows, s.cols, db * s.experts as u64, sb * s.experts as u64));
+                return err(format!(
+                    "{}: the {what} matrices are {} and {} bytes, where {} experts of {} x {} take {} and {}",
+                    path.display(),
+                    d.len(),
+                    sc.len(),
+                    s.experts,
+                    s.rows,
+                    s.cols,
+                    db * s.experts as u64,
+                    sb * s.experts as u64
+                ));
             }
         }
         Ok(Some((ju, jd)))
@@ -484,7 +494,14 @@ impl SavedExperts {
 /// each expert's packs joined, a relu squared expert's second matrices in the row layout) and saved into `out`, a file a block of experts, its glyd.json
 /// last (`SavedExperts`); `said` is told each block saved and the bytes written so far. The model's draft head's experts are not saved (the one-GPU route
 /// loads none). What `store::save_experts` makes once into the cache.
-pub fn save_experts(release: &std::path::Path, m: &crate::runtime::config::ModelConfig, level: Layout, out: &std::path::Path, source: (&str, Option<&str>), said: &dyn Fn(usize, usize, u64)) -> Result<u64> {
+pub fn save_experts(
+    release: &std::path::Path,
+    m: &crate::runtime::config::ModelConfig,
+    level: Layout,
+    out: &std::path::Path,
+    source: (&str, Option<&str>),
+    said: &dyn Fn(usize, usize, u64),
+) -> Result<u64> {
     if !matches!(level, Layout::Int6 | Layout::Int5 | Layout::Int4) {
         return err(format!("the experts are saved at kestrel, linnet or wren: {} is asked", level.name()));
     }
@@ -538,10 +555,7 @@ pub fn save_experts(release: &std::path::Path, m: &crate::runtime::config::Model
         ("format".into(), Value::from(EXPERTS_FORMAT)),
         ("level".into(), Value::from(crate::levels::name_of(level))),
         ("layout".into(), Value::from(level.name())),
-        (
-            "source".into(),
-            Value::Object(vec![("repo".into(), Value::from(source.0)), ("revision".into(), source.1.map_or(Value::Null, Value::from))]),
-        ),
+        ("source".into(), Value::Object(vec![("repo".into(), Value::from(source.0)), ("revision".into(), source.1.map_or(Value::Null, Value::from))])),
         ("blocks".into(), Value::Array(recs)),
     ]);
     std::fs::write(out.join("glyd.json"), glyd_gpu::json::to_compact(&manifest)).map_err(|e| Error(format!("{}: {e}", out.display())))?;
