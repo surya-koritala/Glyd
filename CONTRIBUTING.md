@@ -51,7 +51,8 @@ On every pull request and push to main (`.github/workflows/`):
   until main is fixed. Fixing main comes first. A newer push to main stops the older run's slow jobs, never its gate; a release needs a run with the
   slow tier that passed on its commit (`scripts/release_ready.sh`). The Linux and Windows jobs run on self-hosted runners (the owner's PC, and the
   project's own machines on AWS, started for each queued job), on GitHub's runners when those are off or for a fork's pull request; macOS on
-  GitHub's (`docs/ci-runners.md`). Main is protected: `CI result`, `Tree size` and `signoff` must pass, and the rules apply to admins too (no
+  the owner's Mac where `MACOS_RUNNER` is set and it is online, else on GitHub's (`docs/ci-runners.md`). A release's commit gets the full run by hand,
+  which no push stops: `gh workflow run ci.yml --ref main -f commit=<commit>`. Main is protected: `CI result`, `Tree size` and `signoff` must pass, and the rules apply to admins too (no
   `--admin` bypass). (`ci.yml`, `tree.yml` and `dco.yml` also run for a GitHub merge queue, `merge_group`, as a pull request does.)
 - Only when their paths change: `starlings-ci.yml` (the full matrix, macOS and Windows included: nightly, by hand, and on a pull request labeled `full-ci`; the Linux run of a pull request or push is a job of `ci.yml`), `ibis-ci.yml`, `cpu-pack.yml`, `fuzz.yml` (a minute of each fuzz target that reads a parser the pull request changes, which `.github/scripts/fuzz-targets.sh` says; every target runs every night, and a night that fails opens or updates the one issue "Nightly fuzz: failures"; not a required check).
 - Always: `tree.yml` (no large data files, `scripts/check_tree.sh`) and `dco.yml` (sign-off on every commit).

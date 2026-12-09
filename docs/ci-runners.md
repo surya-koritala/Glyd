@@ -1,8 +1,8 @@
 # CI runners
 
-CI here runs on self-hosted runners for Linux and Windows (the owner's PC `glyd-pc`, and the project's own machines on AWS) and on GitHub's free runners
-(`ubuntu-latest`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-latest`, `macos-latest`), which cost nothing for a public repository. macOS runs on GitHub's
-runners, on main, nightly and by hand, not on a pull request. **Never use a larger, paid or GPU-hosted GitHub runner label**
+CI here runs on self-hosted runners for Linux and Windows (the owner's PC `glyd-pc`, and the project's own machines on AWS), for macOS on the owner's Mac
+(below), and on GitHub's free runners (`ubuntu-latest`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-latest`, `macos-latest`), which cost nothing for a public
+repository. macOS runs on main, nightly, by hand and on a pull request labeled `full-ci`, not on other pull requests. **Never use a larger, paid or GPU-hosted GitHub runner label**
 (anything with cores, xlarge or GPU in its name), and add no workflow to a private repository. Keep the Actions caches under the repository's 10 GB:
 rust-cache keys carry the lock file's hash, so every `Cargo.lock` change adds a copy of each job's cache (about 2 GB in all); delete the old ones
 (`gh api -X DELETE repos/OWNER/REPO/actions/caches/ID`, older duplicates of a key and caches of merged pull requests first) before evictions slow the runs.
@@ -19,6 +19,18 @@ project's AWS use, `AWS_CAP_CI_MONTH` and `AWS_CAP_DAY` for CI's machines): new 
 again there. Where `CI_POOL_RUNNER` names the label the PC's CPU runners and the AWS x86_64 runners share (`["self-hosted","ci-cpu"]`), the PC's jobs go to
 whichever is free, and an AWS machine is started for one only after it has waited 2 minutes. A spot machine taken back by AWS fails the job it was
 running: run that job again.
+
+## The owner's Mac
+
+The macOS jobs run on the owner's Mac (a self-hosted runner, `glyd-mac-1`, labels `self-hosted`, `macOS`, `ARM64`, `glyd-mac`; it runs as his own user, as a
+low-priority service with `CARGO_BUILD_JOBS=4` and `RUST_TEST_THREADS=4`) when the repository variable `MACOS_RUNNER` names its labels
+(`["self-hosted","glyd-mac"]`), a runner with those labels is online when the gate has passed, and the run is not a fork's pull request; otherwise on GitHub's
+`macos-latest`. `ci.yml`'s `mac-route` job decides, with the secret `GH_RUNNER_TOKEN` (the workflow's own token cannot list runners); deleting the
+variable sends the jobs back to GitHub's at the next run. A job there gets its own home, tool cache, cache and temp folder under the runner's temp folder and
+a PATH of the system's folders alone, a fixed list (`.github/actions/pc-job`), its first step after that stops it if `HOME` is still his
+(`.github/scripts/own-home.sh`), and target/ is kept per kind of job outside the checkout (`_work/_glyd-target/{main|pr}/NAME`, started over past 15 GB;
+three kinds, so at most 90 GB). A Mac that goes to sleep after the route was decided leaves its jobs queued until it wakes (GitHub cancels a queued job after
+24 hours); on main a newer push's run cancels them.
 
 ## Merging
 
