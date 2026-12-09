@@ -294,14 +294,23 @@ fn the_release_signs_each_file_under_the_name_every_verifier_checks() {
     assert!(fetch.contains("signed_list SHA256SUMS release.yml\n") && fetch.contains("signed_list SHA256SUMS-engine release-gpu.yml\n"), "docker/fetch.sh");
     assert!(script("winget_manifest.sh").contains("$REPO/.github/workflows/release-gpu.yml@refs/tags/v$v"), "winget_manifest.sh");
     let update = read("src/bin/glyd/update.rs");
-    assert!(update.contains(r#"sums: "SHA256SUMS", workflow: "release.yml""#) && update.contains(r#"sums: "SHA256SUMS-engine", workflow: "release-gpu.yml""#), "glyd update");
+    assert!(
+        update.contains(r#"sums: "SHA256SUMS", workflow: "release.yml""#) && update.contains(r#"sums: "SHA256SUMS-engine", workflow: "release-gpu.yml""#),
+        "glyd update"
+    );
     // the signers
     let release = read(".github/workflows/release.yml");
     let gpu = read(".github/workflows/release-gpu.yml");
     let signs = |text: &str, sums: &str| text.contains("uses: ./.github/actions/sign-release") && text.contains(&format!("sums: {sums}\n"));
-    assert!(signs(&release, "SHA256SUMS") && !release.contains("sums: SHA256SUMS-engine"), "release.yml signs SHA256SUMS itself, and the engine's list only through release-gpu.yml");
+    assert!(
+        signs(&release, "SHA256SUMS") && !release.contains("sums: SHA256SUMS-engine"),
+        "release.yml signs SHA256SUMS itself, and the engine's list only through release-gpu.yml"
+    );
     assert!(release.contains("uses: ./.github/workflows/release-gpu.yml\n"), "release.yml calls release-gpu.yml");
     assert!(signs(&gpu, "SHA256SUMS-engine") && gpu.contains("pattern: engine-bundle-*"), "release-gpu.yml signs the engine's tarballs and zip and their list");
     let on = gpu.split("\non:\n").nth(1).and_then(|rest| rest.split("\n\n").next()).expect("release-gpu.yml's on:");
-    assert!(on.trim_start().starts_with("workflow_call:") && !on.contains("push") && !on.contains("workflow_dispatch"), "release-gpu.yml starts on nothing of its own: {on}");
+    assert!(
+        on.trim_start().starts_with("workflow_call:") && !on.contains("push") && !on.contains("workflow_dispatch"),
+        "release-gpu.yml starts on nothing of its own: {on}"
+    );
 }
