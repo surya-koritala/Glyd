@@ -2,11 +2,9 @@ name: GPU bench
 
 # The speed of the engine on the project's self-hosted GPU machine, held to the last result of main on the same GPU: `glyd-engine bench` (glyd-engine/src/bench.rs, docs/bench.md) puts the gate's loads on
 # `glyd-engine serve` and `bench --compare` fails the run where a metric is worse than the noise band (the measured spread of the runs, and of earlier sessions where the volume has them).
-# Every night on main, and by hand: never on a pull request (a speed measurement holds the one GPU runner for 45 minutes and no pull request needs it to merge). A night on main that passes becomes the
-# baseline; a run by hand on another ref is compared and records nothing. Runs only where the repository variable GPU_RUNNER names the machine.
+# By hand only (speed work comes after 1.0; a measurement holds the one GPU runner for 45 minutes). A run on main that passes becomes the baseline; a run by
+# hand on another ref is compared and records nothing. Runs only where the repository variable GPU_RUNNER names the machine.
 on:
-  schedule:
-    - cron: '37 5 * * *'
   workflow_dispatch:
     inputs:
       model:

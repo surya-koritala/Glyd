@@ -43,7 +43,7 @@ The identity is exact: the workflow (`release.yml`; `release-gpu.yml` for the en
 
 Or verify the list once and check the files against it: `cosign verify-blob` the same way on `SHA256SUMS` (and `SHA256SUMS-engine`), then `sha256sum -c SHA256SUMS --ignore-missing`.
 
-A file that was changed, or built by anything else, fails both: `.github/workflows/sign-check.yml` runs these commands on a test file, including a changed one that must fail.
+A file that was changed, or built by anything else, fails both: CI (`.github/workflows/ci.yml`, job `sign`) runs these commands on a test file, including a changed one that must fail.
 
 ## install.sh checks it for you
 

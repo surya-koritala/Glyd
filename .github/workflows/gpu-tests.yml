@@ -1,7 +1,7 @@
 name: GPU tests (reusable)
 
 # The engine and the GPU library built for the runner's GPU, the kernel checks that need no model, a small model end to end, and every family's logits against its stored reference.
-# Called by gpu.yml (the self-hosted GPU machine) and gpu-cloud.yml (an ephemeral cloud GPU instance).
+# Called by ci.yml (a pull request labeled gpu, a push to main that changes the engine), gpu.yml (by hand) and gpu-cloud.yml (an ephemeral cloud GPU instance).
 on:
   workflow_call:
     inputs:

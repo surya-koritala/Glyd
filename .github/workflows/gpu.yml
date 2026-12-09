@@ -1,14 +1,8 @@
 name: GPU
 
-# GPU tests on the project's self-hosted GPU machine, or on any machine of the pool GPU_TEST_RUNNER names. Runs only where the repository variable GPU_RUNNER names it (a JSON label list,
-# e.g. '["self-hosted","linux","gpu"]'), and never for a pull request from a fork: on main, by hand, or on a same-repository pull
-# request labeled "gpu".
+# The GPU tests (gpu-tests.yml) by hand, on a machine of the pool GPU_TEST_RUNNER names (GPU_RUNNER where it is unset): gh workflow run gpu.yml -f model=ORG/NAME:LEVEL.
+# A pull request labeled `gpu` and a push to main that changes the engine run them in ci.yml. Runs only where the repository variable GPU_RUNNER is set.
 on:
-  push:
-    branches: [main]
-    paths: ['glyd-engine/**', 'gpu/**', 'glyd-gpu/**', 'Cargo.lock', 'scripts/ci_gpu_build.sh', 'xtask/src/ci_*.rs', '.github/workflows/gpu*.yml', 'tests/clients/**']
-  pull_request:
-    types: [labeled, synchronize]
   workflow_dispatch:
     inputs:
       model:
@@ -18,18 +12,14 @@ on:
 permissions:
   contents: read
 
-# Per pull request: a newer push to a pull request cancels its own older run, never another pull request's (they wait for the one GPU runner). Adding a label other than
-# `gpu` starts a run that does nothing (the job's `if` is false); it gets a group of its own so that it does not cancel the pull request's run that is on the GPU.
+# (one at a time for a ref; a newer run by hand on it stops the older one)
 concurrency:
-  group: gpu-${{ (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'gpu') && (github.event.pull_request.number || github.ref) || format('skip-{0}', github.run_id) }}
+  group: gpu-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   self-hosted:
-    if: >-
-      vars.GPU_RUNNER != '' && (github.event_name != 'pull_request' ||
-      (contains(github.event.pull_request.labels.*.name, 'gpu') && github.event.pull_request.head.repo.full_name == github.repository
-      && (github.event.action != 'labeled' || github.event.label.name == 'gpu')))
+    if: vars.GPU_RUNNER != ''
     uses: ./.github/workflows/gpu-tests.yml
     with:
       # (the tests go to any machine of the pool where GPU_TEST_RUNNER names one: the project's machine and a cloud GPU runner beside it; the

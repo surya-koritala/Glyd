@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Main's state, for ci.yml's two tiers (the fast gate on every pull request and push; the slow tier on main, nightly, by hand and with full-ci):
+# Main's state, for ci.yml's two levels (the gate on every pull request and push; the full run every two hours when main changed, nightly, by hand and with
+# full-ci):
 #
-#   main-checks.sh gate    on main, when the run's fast gate failed: opens the one issue "Main: slow checks failing", or adds to it, with the
-#                          failing jobs and the two latest merges (each passed its own gate; pull requests need not be up to date with main).
-#   main-checks.sh slow    on main, when the run's slow jobs ended: a failure opens or adds to that issue with the commits since main's last green
-#                          run; a run whose gate and slow jobs all passed closes it; slow jobs a newer push stopped say nothing.
+#   main-checks.sh gate    on a push to main whose gate failed: opens the one issue "Main: slow checks failing", or adds to it, with the failing jobs and
+#                          the two latest merges (each passed its own gate; pull requests need not be up to date with main).
+#   main-checks.sh full    on main, when a full run ended: a failure opens or adds to that issue with the commits since main's last full run that passed;
+#                          a full run that passed closes it.
 #   main-checks.sh state   on a pull request: when main's last finished fast gate failed, a warning naming the commit main is red since and the
 #                          issue. Never fails.
 #
-# Environment: GH_TOKEN, GH_REPO (owner/name); gate and slow: RUN_ID, SHA; slow: GATE (the gate job's result) and RESULTS (the results of the jobs
-# it waits for, the gate's among them, spaces between). DRY_RUN=1 prints what it would do to the issue and changes nothing.
+# Environment: GH_TOKEN, GH_REPO (owner/name); gate and full: RUN_ID, SHA; full: FULL (the result of the run's `Full tier` job). DRY_RUN=1 prints what it
+# would do to the issue and changes nothing.
 # By hand, reading only: GH_REPO=surya-koritala/Glyd bash .github/scripts/main-checks.sh state
 set -uo pipefail
 
@@ -39,7 +40,8 @@ post() {
   local open
   open=$(open_issue | cut -d' ' -f1)
   if [ "${DRY_RUN:-}" = 1 ]; then
-    echo "DRY_RUN: would ${open:+add to issue #$open}${open:-open \"$title\"}:"; cat "$1"; return 0
+    if [ -n "$open" ]; then echo "DRY_RUN: would add to issue #$open:"; else echo "DRY_RUN: would open \"$title\":"; fi
+    cat "$1"; return 0
   fi
   if [ -n "$open" ]; then
     gh issue comment "$open" --repo "$GH_REPO" --body-file "$1"
@@ -50,6 +52,19 @@ post() {
 }
 
 run_url() { echo "$server/$GH_REPO/actions/runs/$RUN_ID"; }
+
+# the commit of main's newest run whose `Full tier` job passed (a timer's or one by hand on main that names no other commit), or nothing
+last_full() {
+  local id sha
+  gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&per_page=30" \
+    --jq '.workflow_runs[] | select((.event == "schedule" or .event == "workflow_dispatch") and (.display_title | startswith("CI of ") | not)) | "\(.id) \(.head_sha)"' |
+    while read -r id sha; do
+      [ "$id" != "$RUN_ID" ] || continue
+      if [ "$(gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" --jq '[.jobs[] | select(.name == "Full tier" and .conclusion == "success")] | length')" -gt 0 ]; then
+        echo "$sha"; break
+      fi
+    done
+}
 
 case "${1:-}" in
   gate)
@@ -64,34 +79,24 @@ case "${1:-}" in
       echo "The two latest merges (each passed its own gate; pull requests need not be up to date with main, so two that passed apart can fail together):"
       echo "$merges"
       echo
-      echo "Fixing main comes first. This issue closes on the next run of main whose fast gate and slow checks all pass."
+      echo "Fixing main comes first. This issue closes on the next full run of main that passes."
     } > "$tmp/body.md"
     post "$tmp/body.md"
     ;;
 
-  slow)
-    if [ "$GATE" != success ]; then echo "the fast gate did not pass ($GATE): the gate's own job reported it"; exit 0; fi
-    case " $RESULTS " in
-      *" failure "*) ;;
-      *" cancelled "*)
-        # (a newer push to main stops the older run's slow jobs: the newest run says)
-        newest=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=1" --jq '.workflow_runs[0].id // empty') || newest=""
-        if [ "${GITHUB_EVENT_NAME:-push}" = push ] && [ -n "$newest" ] && [ "$newest" != "$RUN_ID" ]; then
-          echo "slow jobs of this run were stopped by a newer push to main (run $newest): nothing to report"; exit 0
-        fi ;;
-      *)
-        open=$(open_issue | cut -d' ' -f1)
-        if [ -z "$open" ]; then echo "main's fast gate and slow checks passed at ${SHA:0:10}; no issue is open"; exit 0; fi
-        if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would close issue #$open"; exit 0; fi
-        gh issue close "$open" --repo "$GH_REPO" --comment "Main's fast gate and slow checks all passed at ${SHA:0:10}: $(run_url). Closing; a failure on main opens it again."
-        exit 0 ;;
-    esac
+  full)
+    if [ "$FULL" = success ]; then
+      open=$(open_issue | cut -d' ' -f1)
+      if [ -z "$open" ]; then echo "main's full run passed at ${SHA:0:10}; no issue is open"; exit 0; fi
+      if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would close issue #$open"; exit 0; fi
+      gh issue close "$open" --repo "$GH_REPO" --comment "Main's full run passed at ${SHA:0:10}: $(run_url). Closing; a failure on main opens it again."
+      exit 0
+    fi
+    if [ "$FULL" = cancelled ]; then echo "the full run was cancelled: nothing to report"; exit 0; fi
     failed=$(failed_jobs) || failed="(the run's jobs could not be read: see the run)"
-    # main's last run of this workflow that passed whole (a push, the nightly run or a run by hand: a pull request's tests a merge)
-    last=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=50" \
-      --jq '[.workflow_runs[] | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")][0].head_sha // empty') || last=""
+    last=$(last_full) || last=""
     {
-      echo "A slow check failed on main at ${SHA:0:10}: $(run_url)"
+      echo "Main's full run failed at ${SHA:0:10}: $(run_url)"
       echo
       echo "Jobs that failed:"
       echo "${failed:-"(see the run)"}"
@@ -99,14 +104,14 @@ case "${1:-}" in
       if [ -n "$last" ]; then
         gh api "repos/$GH_REPO/compare/$last...$SHA" --jq '.commits' | commit_lines > "$tmp/commits" || : > "$tmp/commits"
         n=$(wc -l < "$tmp/commits" | tr -d ' ')
-        echo "The commits since main's last green run (${last:0:10}): $n"
+        echo "The commits since main's last full run that passed (${last:0:10}): $n"
         tail -n 40 "$tmp/commits"
         [ "$n" -gt 40 ] && echo "(the last 40 of $n)"
       else
-        echo "No green run of main was found among its last 50 that passed."
+        echo "No full run of main that passed was found among its last 30."
       fi
       echo
-      echo "A pull request does not run these checks unless it is labeled full-ci (or, for Windows, the recorded plans and Starlings, unless it changes them). This issue closes on the next run of main whose fast gate and slow checks all pass."
+      echo "A pull request does not run these checks unless it is labeled full-ci (or, for the recorded plans, the kernels and Starlings, unless it changes them). This issue closes on the next full run of main that passes."
     } > "$tmp/body.md"
     post "$tmp/body.md"
     ;;
@@ -136,5 +141,5 @@ case "${1:-}" in
     exit 0
     ;;
 
-  *) sed -n '2,15p' "$0"; exit 2 ;;
+  *) sed -n '2,16p' "$0"; exit 2 ;;
 esac

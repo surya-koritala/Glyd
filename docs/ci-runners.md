@@ -2,7 +2,7 @@
 
 CI here runs on self-hosted runners for Linux and Windows (the owner's PC `glyd-pc`, and the project's own machines on AWS), for macOS on the owner's Mac
 (below), and on GitHub's free runners (`ubuntu-latest`, `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-latest`, `macos-latest`), which cost nothing for a public
-repository. macOS runs on main, nightly, by hand and on a pull request labeled `full-ci`, not on other pull requests. **Never use a larger, paid or GPU-hosted GitHub runner label**
+repository. macOS runs in the full run (every two hours when main changed, nightly, by hand) and on a pull request labeled `full-ci` or `platforms`, not on other pull requests. **Never use a larger, paid or GPU-hosted GitHub runner label**
 (anything with cores, xlarge or GPU in its name), and add no workflow to a private repository. Keep the Actions caches under the repository's 10 GB:
 rust-cache keys carry the lock file's hash, so every `Cargo.lock` change adds a copy of each job's cache (about 2 GB in all); delete the old ones
 (`gh api -X DELETE repos/OWNER/REPO/actions/caches/ID`, older duplicates of a key and caches of merged pull requests first) before evictions slow the runs.
@@ -36,18 +36,18 @@ three kinds, so at most 90 GB). A Mac that goes to sleep after the route was dec
 
 Main is protected: `CI result`, `Tree size` and `signoff` are required, for admins too: `--admin` bypasses nothing. The branch need not be up to date. Merge with
 `gh pr merge <N> --merge --auto` (it merges when the required checks pass); do not run `gh pr update-branch` first, which only starts another CI run. If main breaks
-after a merge, fixing it comes first. GitHub's merge queue needs an organization-owned repository, so there is none; `ci.yml`, `tree.yml` and `dco.yml` already run for
+after a merge, fixing it comes first. GitHub's merge queue needs an organization-owned repository, so there is none; `ci.yml` (with `Tree size` and `signoff`) already runs for
 `merge_group`, to be ready if the repository moves to one. The GPU workflows do not run for it (they are not required, and glyd-pc runs one job at a time).
 
 ## What can land on glyd-pc
 
 | Workflow | Jobs | Routed by | Container |
 |---|---|---|---|
-| `gpu.yml` (calls `gpu-tests.yml`) | the GPU tests | `vars.GPU_RUNNER` (`["self-hosted","linux","gpu"]`) | CUDA devel image, `--gpus all`, memory capped |
+| `ci.yml`'s `gpu` and `gpu.yml` by hand (both call `gpu-tests.yml`) | the GPU tests | `vars.GPU_TEST_RUNNER`, else `vars.GPU_RUNNER` (`["self-hosted","linux","gpu"]`) | CUDA devel image, `--gpus all`, memory capped |
 | `gpu-bench.yml` | the engine's benchmark gate | `vars.GPU_RUNNER` | the same, capped |
-| `ci.yml` | the Linux jobs (`codec`, `lint`, `versions`, `rust`, `engine`, `plans`, `engine-release`, `starlings`) | `vars.CI_RUNNER`, same-repository pull requests and pushes only (never a fork); unset: GitHub's | none (they run on the host: `.github/actions/pc-job` gives each its own home and limits cargo to 8 jobs) |
+| `ci.yml` | the Linux jobs (`check`, `codec`, `rust`, `engine`, `plans`, `engine-release`, `msrv`, `starlings`) | `vars.CI_RUNNER`, same-repository pull requests and pushes only (never a fork); unset: GitHub's | none (they run on the host: `.github/actions/pc-job` gives each its own home and limits cargo to 8 jobs) |
 | `starlings-ci.yml` | Linux x86_64 core jobs | `vars.CI_RUNNER`, same guard | none (`CARGO_BUILD_JOBS=8`) |
-| `ci.yml`'s `kernels` (the slow tier: main, nightly, by hand, `full-ci`) | nvcc compile of the engine's kernels | `vars.CI_RUNNER`, same guard | CUDA 13.0.3 devel image, `--memory=28g --memory-swap=28g`, nvcc processes limited to 2 |
+| `ci.yml`'s `kernels` (the full run, and a change of the kernels) | nvcc compile of the engine's kernels | `vars.CI_RUNNER`, same guard | CUDA 13.0.3 devel image, `--memory=28g --memory-swap=28g`, nvcc processes limited to 2 |
 
 Everything else (`gpu-check-bundle.yml`, `release*.yml`, `python.yml`, the CUDA 12.8 release jobs, Windows, macOS, arm64) runs on GitHub's machines and cannot
 land on glyd-pc. `CI_RUNNER` is not set today, so the first three rows' Linux jobs are on GitHub's runners; only `GPU_RUNNER` points at glyd-pc.

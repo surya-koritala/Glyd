@@ -9,7 +9,7 @@ name: Docker images
 #
 # When: after the release workflow of the engine (release-gpu.yml) finishes for a pushed v* tag, once the release has both SHA-256 lists (it waits up to 30
 # minutes for release.yml's); by hand for a release that exists (gh workflow run docker.yml -f version=0.37.0 -f push=true; push=false builds and checks
-# only); and on a pull request that changes the image's files: build and check only, of the latest release, nothing pushed.
+# only). A pull request that changes the image's files is checked by ci.yml (job docker: built from the latest release's files, nothing pushed).
 #
 # Permissions: read, and packages: write in `build` and `merge`, which push, with the repository's own GITHUB_TOKEN (no other secret). A pull request runs
 # `check` alone, read-only: build and push run only on workflow_run and workflow_dispatch, which run the default branch's files. Every action is a commit.
@@ -28,18 +28,14 @@ on:
         type: boolean
         required: false
         default: false
-  pull_request:
-    paths:
-      - "docker/**"
-      - ".github/workflows/docker.yml"
 
 permissions:
   contents: read
 
 concurrency:
   group: docker-${{ github.event_name }}-${{ github.event.workflow_run.head_branch || github.event.inputs.version || github.ref }}
-  # (a pull request's older run is cancelled by its newer push; a release's image build and a by-hand run are never cancelled)
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # (a release's image build and a by-hand run are never cancelled)
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -74,7 +70,6 @@ jobs:
           case "$EVENT" in
             workflow_run) v=${RUN_TAG#v}; push=true ;;
             workflow_dispatch) v=${INPUT_VERSION#v}; push=$INPUT_PUSH ;;
-            pull_request) v=${newest#v}; push=false ;;
             *) fail "docker.yml does not run on $EVENT" ;;
           esac
           [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.]*$ ]] || fail "$(printf '%q' "$v") is not a release version"
@@ -95,35 +90,10 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
 
-  check:
-    # A pull request: each image built from the latest release's files and checked (docker/check.sh), with a read-only token; nothing is pushed.
-    needs: plan
-    if: github.event_name == 'pull_request'
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [gpu, cpu]
-        arch: [amd64, arm64]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: docker
-      - name: Build and check (the release's tarballs, signature and sha256 checked)
-        env:
-          V: ${{ needs.plan.outputs.version }}
-          TARGET: ${{ matrix.target }}
-        run: bash docker/check.sh "$TARGET" "$V"
-
   build:
     # A release (or a run by hand): one image of one architecture, built from the release's files and checked as above, then (push) pushed under
     # VERSION[-cpu]-ARCH, which `merge` joins. The default branch's files only (workflow_run and workflow_dispatch run them).
     needs: plan
-    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:

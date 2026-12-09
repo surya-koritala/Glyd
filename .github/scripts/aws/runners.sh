@@ -3,7 +3,8 @@
 # or 6 hours after it starts. Run by .github/workflows/aws-runners.yml; by hand too (it then uses the AWS profile and gh login of the shell).
 #
 #   runners.sh tick             one pass: count the spend, set AWS_CI, start runners for queued jobs, tidy up
-#   runners.sh loop [SECONDS]   a pass a minute while a run is in progress, for at most SECONDS (default 540); one pass when nothing runs
+#   runners.sh loop [SECONDS]   a pass a minute while a run is in progress, for at most SECONDS (default 540); one pass when nothing runs (AWS_LOOP_IDLE=1:
+#                               a pass a minute for SECONDS whatever runs)
 #   runners.sh launch POOL      start one runner of POOL now (the spend cap still applies)
 #   runners.sh status           the pools, their runners and machines, and the spend
 #   runners.sh selftest         the fork filter and the cap on made-up data (no AWS, no GitHub)
@@ -188,7 +189,7 @@ caps_text() { local a ci cid; read -r a ci cid <<< "$1"; echo "\$$a this month o
 
 # Jobs queued for a pool, in the runs in progress of the workflows that have pool jobs and of this repository's own code (never a fork's pull request:
 # a second guard beside the workflows' own): run id, pool label, seconds queued
-WATCH=${AWS_WATCH:-".github/workflows/ci.yml .github/workflows/tree.yml .github/workflows/dco.yml"}
+WATCH=${AWS_WATCH:-".github/workflows/ci.yml"}
 own_runs() { # runs JSON on stdin -> "<id> <updated_at>" of the watched workflows' runs of this repository's own code
   jq -r --arg w " $WATCH " --arg repo "$REPO" '.workflow_runs[]
     | select(. as $r | $w | contains(" " + $r.path + " "))
@@ -431,7 +432,7 @@ case "${1:-tick}" in
     end=$((NOW + ${2:-540}))
     while :; do
       FINAL=0 tick || true
-      [ "$(cat "$work/active" 2> /dev/null || echo 0)" -gt 0 ] || break
+      [ "${AWS_LOOP_IDLE:-0}" = 1 ] || [ "$(cat "$work/active" 2> /dev/null || echo 0)" -gt 0 ] || break
       [ $(($(date +%s) + 60)) -lt "$end" ] || break
       sleep 60
       NOW=$(date +%s)
