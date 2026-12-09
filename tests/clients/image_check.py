@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north DIR --servable`), and the
 refusal of an image by a model that reads text alone. The models' words are random characters: what is checked is what a client can rely on whatever
 the weights write. Each picture is made here and sent as a data: URL, so nothing is fetched.
 

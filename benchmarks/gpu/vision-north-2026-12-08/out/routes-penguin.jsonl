@@ -1,0 +1,3 @@
+{"api":"openai","prompt_tokens":218,"text":"The picture contains a red circle, a blue square, and a green triangle."}
+{"api":"anthropic","prompt_tokens":218,"text":"The picture contains a red circle, a blue square, and a green triangle."}
+{"api":"ollama","prompt_tokens":218,"text":"The picture contains a red circle, a blue square, and a green triangle."}

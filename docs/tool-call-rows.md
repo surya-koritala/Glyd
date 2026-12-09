@@ -25,7 +25,11 @@ A call has one of these shapes:
   `param` and `param_end` around a parameter. `typing` says how a value is read: by the tool's schema (`Typing::Schema`, where the key ends at
   `key_end`; `trim` takes one new line off each end of the value), or by a flag the parameter carries (`Typing::Flag`, DSML's `string="true|false"`).
   `one_per_block` is true where each block holds one function, as XML's does. It is false where one block holds the reply's calls, as DSML's and
-  ATEM's do.
+  ATEM's do. `bare` is true where the functions stand in the reply with no block around them, each a block of its own whose marks are the
+  function's (MiniCPM5's `<function name="NAME"><param name="KEY">VALUE</param></function>`). `wrap` holds the marks a text value is written
+  between where its characters would else be read as markup (MiniCPM5's `<![CDATA[` and `]]>`); a value wholly between them is what they hold.
+  A value whose schema is not text is read as JSON, else as a Python literal (`['a', 'b']`, `{'k': True}`), as vLLM's `ast.literal_eval` does,
+  else as text.
 - `Shape::Pairs`: each block holds one call, its name the text before its first key, then keys and values between their marks (GLM's). A call of keys
   and values is sent whole when its block closes.
 - `Shape::Func`: each block holds one call written as a function with its arguments in a syntax of the family's own, not JSON: Gemma 4's
@@ -33,6 +37,40 @@ A call has one of these shapes:
   text). The family's reader reads such a call and passes it on as a JSON one, so a row of this shape is only the family's `raw` row: the markup as
   the model writes it, which a forced call's opening and the call's grammar are made from (`glyd-engine/src/constrain/func.rs` writes a tool's JSON
   schema in the syntax).
+
+## The families' rows
+
+Each family whose chat template the tests hold, the row that serves it (a written row of the table, a row derived from its template, or a turn
+markup's reader), its calls' marks as its model writes them, its thinking's marks, and what the row derived from its template is beside the written
+one. The table is made from the rows by a test and checked against them, so it changes when a row does.
+
+<!-- generated from the rows (families::every_template_is_derived_or_its_difference_listed; GLYD_WRITE_DOCS=1 writes it) -->
+
+| Family | Row | Its calls | Its thinking | From its template |
+| :--- | :--- | :--- | :--- | :--- |
+| Qwen3 | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | `<think>` ... `</think>` | the written row |
+| Qwen3.5 | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
+| Qwen3.8 | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
+| Qwen4 | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
+| Qwen3.8-2.4T-A95B | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
+| Nemotron 3 | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
+| LFM3-VL | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
+| GLM-5.3-Flash | `glm` | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | the written row |
+| GLM-5.3 | `glm` | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | the written row |
+| DeepSeek-V4 | `dsml` | `<｜DSML｜tool_calls>` `<｜DSML｜invoke name="` NAME`">` ... `</｜DSML｜invoke>` `</｜DSML｜tool_calls>` | `<think>` ... `</think>` | the written row |
+| DeepSeek-V4.1 | `dsml` | `<｜DSML｜ calls>` `<｜DSML｜ invoke name="` NAME`">` ... `</｜DSML｜ invoke>` `</｜DSML｜ calls>` | `<think>` ... `</think>` | the written row |
+| DeepSeek-V4.1 (first) | `dsml` | `<｜DSML｜ calls>` `<｜DSML｜ invoke name="` NAME`">` ... `</｜DSML｜ invoke>` `</｜DSML｜ calls>` | `<think>` ... `</think>` | the written row |
+| Ergo | `ergo` | `<ctrl3>` JSON of `name` and `arguments` `<ctrl4>` | `<ctrl1>` ... `<ctrl2>` | differs in reasoning |
+| Granite Vision | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | none | differs in gap |
+| MiniCPM-V | `xml` | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | the written row |
+| MiniCPM5 | derived | `<function name="` NAME`">` ... `</function>` (no block around it); a text between `<![CDATA[` and `]]>` | `<think>` ... `</think>` | serves it |
+| Inkling | `inkling` (turn markup) | its blocks (a turn markup) | `<\|content_thinking\|>` ... `<\|end_message\|>` | differs in reasoning, call, sep |
+| Inkling 2 | `inkling` (turn markup) | its blocks (a turn markup) | `<\|content_thinking\|>` ... `<\|end_message\|>` | none |
+| Gemma 4 | `gemma` (turn markup) | `<\|tool_call>` `call:`NAME{...} `<tool_call\|>` | `<\|channel>` ... `<channel\|>` | none |
+| Muse | `atem` (turn markup) | `<atem:function_calls>` `<atem:invoke name="` NAME`">` ... `</atem:invoke>` `</atem:function_calls>` | `self<\|message\|>` ... `<\|eom\|>` | none |
+| Kimi-K3 | `xtml` (turn markup) | `<\|open\|>tools<\|sep\|>` `<\|open\|>call tool="` NAME`" index="1"<\|sep\|>` ... `<\|close\|>call<\|sep\|>` `<\|close\|>tools<\|sep\|>` | `<\|open\|>think<\|sep\|>` ... `<\|close\|>think<\|sep\|>` | none |
+| North | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | none | none |
+<!-- end of the generated table -->
 
 ## Steps
 
@@ -73,7 +111,9 @@ A template that no row of the table fits gets a row derived from it (`Chat::deri
 template's markup. The server renders a conversation with a call in the assistant's turn and the same conversation without it. The difference is the
 call as the template writes it. The probe's function name, its text and integer parameters and their values set apart the marks. The shape follows
 from them: a JSON object between marks; functions of parameters, their values typed by the schema or by a flag that differs between the text and the
-integer; or keys and values. A second call tells whether a block holds one call. The thinking's marks are those around a probe thinking, else the
+integer; functions with no block around them, where one mark comes before the name and each of two calls opens at it; or keys and values. A second
+call tells whether a block holds one call. A third render, with a text value that holds a new line, a `<` and a `&`, finds the marks a template
+writes around such a value (`wrap`). The thinking's marks are those around a probe thinking, else the
 mark the generation prompt ends with.
 
 `/v1/glyd/info` says `tool_calls.row: "derived"` for such a row. A template that writes no call the server can read gets no row, and a request with

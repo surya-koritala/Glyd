@@ -2597,11 +2597,14 @@ pub fn cohere2_moe_draw(out: &Path, seed: u64) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/cohere2_moe_tiny_manifest.json"), out, seed, true, "Cohere2 MoE model")
 }
 
-/// North's small model, its text model alone (four layers 512 wide, each a parallel block: one LayerNorm with no bias, the attention and the gated MLP of
+/// North's small model: its text model (four layers 512 wide, each a parallel block: one LayerNorm with no bias, the attention and the gated MLP of
 /// 1024 on its output, both added; 4 query and 2 key-value heads of 128, no biases; the first three layers windowed to 8 positions with their own and turned
 /// by M-RoPE of sections 24, 20 and 20 at base 50,000, which a text's tokens turn by as the plain rotary, pairs (i, i + 64); the last full with no positions;
-/// the head the embedding, its logits times 0.25; a vocabulary of 4096). Its config is the release's wrapper with a vision tower's keys (a small one's), whose
-/// tensors it has none of: the description leaves the tower, and the model reads no images. The family's case, no release's.
+/// the head the embedding, its logits times 0.25; a vocabulary of 4096), and after its tensors, which are the ones they were, a small vision tower of the
+/// release's kind (the Qwen-VL tower: patches of 16 x 16 pixels two frames deep, a table of 8 x 8 places, three blocks 128 wide of 2 heads and an MLP of
+/// 256, the merger into the text's 512, and two deepstack mergers after the first two blocks, whose rows are added after the text's layers 0 and 1:
+/// widths the executor's products take). Its config is the release's wrapper with those sizes. The family's case, no release's: its logits case is of
+/// text.
 pub fn north_random(out: &Path) -> Result<()> {
     manifest_random(include_str!("../tests/fixtures/north_tiny_manifest.json"), out, NORTH_SEED, true, "North model")
 }
@@ -3849,7 +3852,17 @@ fn manifest_random(manifest: &str, out: &Path, seed: u64, dense_norms: bool, wha
             || name == "model.image_newline";
         // (a layer's norms an index each, LongCat-Flash's `input_layernorm.0.weight`, are norms too)
         let indexed_norm = ["_layernorm.0.weight", "_layernorm.1.weight"].iter().any(|k| name.ends_with(k));
-        let vals: Vec<f32> = if name.contains(".dash_router.") && name.ends_with("_norm.weight") {
+        // (the Qwen-VL tower's, under `model.visual.` (North's): its blocks' LayerNorms' weights about 1 and every bias a tenth, as the tiles' tower's;
+        // its patch product stored as a 3-D convolution, each about its inputs' count's root. Its matrices are any matrix's)
+        let visual = name.starts_with("model.visual.") && shape.len() != 2;
+        let vals: Vec<f32> = if visual && (name.ends_with("norm1.weight") || name.ends_with("norm2.weight") || name.ends_with("norm.weight")) {
+            (0..n).map(|_| (u01() + 0.5) as f32).collect()
+        } else if visual && name.ends_with(".bias") {
+            (0..n).map(|_| (gauss(&mut u01) * 0.1) as f32).collect()
+        } else if visual && shape.len() == 5 {
+            let inputs = shape[1..].iter().product::<u64>() as usize;
+            (0..n).map(|_| (gauss(&mut u01) / (inputs as f64).sqrt()) as f32).collect()
+        } else if name.contains(".dash_router.") && name.ends_with("_norm.weight") {
             // (DASH's router's norms are times one plus their weight, trained about 0: a tenth either way)
             (0..n).map(|_| ((u01() - 0.5) * 0.2) as f32).collect()
         } else if name.ends_with(".sparse_indexer_k_norm.weight") {
@@ -6014,10 +6027,10 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" => return write_seeing_files(dir, base),
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "north" => return write_seeing_files(dir, base),
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, north), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -6026,10 +6039,10 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
     Ok(())
 }
 
-/// A small model that reads images (`lfm3-vl`, `granite-vision`, `minicpm-v`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
+/// A small model that reads images (`lfm3-vl`, `granite-vision`, `minicpm-v`, `north`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
 /// image token, and the marks around it, are the tokens config.json names by id, and `processor_config.json` with the image processor's settings of
-/// the small tower (LFM3-VL's: the release's bounds and steps with the tower's patches; Granite Vision's: the tile processor's with the config's
-/// grids and tile). With them `serve` reads an image part of a chat, and `towercheck` an image file.
+/// the small tower (LFM3-VL's and North's: the release's bounds and steps with the tower's patches; Granite Vision's: the tile processor's with the
+/// config's grids and tile). With them `serve` reads an image part of a chat, and `towercheck` an image file.
 pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
     let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", dir.display())));
     let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(format!("{}: {e}", dir.join("config.json").display())))?;
@@ -6037,13 +6050,32 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
     let id = |k: &str| c.get(k).and_then(Value::as_u64).map(|x| x as usize).ok_or_else(|| Error(format!("{case}: config.json has no {k}")));
     let tower = |k: &str| c.get("vision_config").and_then(|v| v.get(k)).cloned().ok_or_else(|| Error(format!("{case}: vision_config has no {k}")));
     let halves = json!([0.5, 0.5, 0.5]);
+    let whole = || -> Result<Value> {
+        Ok(json!({"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true, "image_mean": halves, "image_std": halves,
+            "merge_size": tower("spatial_merge_size")?, "patch_size": tower("patch_size")?, "temporal_patch_size": tower("temporal_patch_size")?,
+            "resample": 3, "rescale_factor": 1.0 / 255.0, "size": {"longest_edge": 16_777_216, "shortest_edge": 65536}}))
+    };
     let (template, marks, processor) = match case {
+        // (North's: the release's template writes an image part as its marks and its pad; its turns' marks tokens of their own too)
+        "north" => (
+            include_str!("../tests/fixtures/chat_north.jinja"),
+            vec![
+                ("<|START_OF_TURN_TOKEN|>", 4000),
+                ("<|END_OF_TURN_TOKEN|>", 4001),
+                ("<|USER_TOKEN|>", 4002),
+                ("<|CHATBOT_TOKEN|>", 4003),
+                ("<|SYSTEM_TOKEN|>", 4004),
+                ("<|VISION_START|>", id("vision_start_token_id")?),
+                ("<|VISION_END|>", id("vision_end_token_id")?),
+                ("<|IMAGE_PAD|>", id("image_token_id")?),
+                ("<|VIDEO_PAD|>", id("video_token_id")?),
+            ],
+            whole()?,
+        ),
         "lfm3-vl" => (
             include_str!("../tests/fixtures/chat_lfm3_vl.jinja"),
             vec![("<|vision_start|>", id("vision_start_token_id")?), ("<|vision_end|>", id("vision_end_token_id")?), ("<|image|>", id("image_token_id")?)],
-            json!({"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true, "image_mean": halves, "image_std": halves,
-                "merge_size": tower("spatial_merge_size")?, "patch_size": tower("patch_size")?, "temporal_patch_size": tower("temporal_patch_size")?,
-                "resample": 3, "rescale_factor": 1.0 / 255.0, "size": {"longest_edge": 16_777_216, "shortest_edge": 65536}}),
+            whole()?,
         ),
         "granite-vision" => {
             let side = tower("image_size")?;

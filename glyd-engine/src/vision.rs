@@ -1,4 +1,4 @@
-//! Images for a model whose description has a vision tower (`runtime::kinds::VisionDesc`, the Qwen-VL vision transformer: Qwen3.8-Flash-Next's): the processor's
+//! Images for a model whose description has a vision tower (`runtime::kinds::VisionDesc`, the Qwen-VL vision transformer: Qwen3.8-Flash-Next's, North's): the processor's
 //! preprocessing (transformers' Qwen2VLImageProcessor as the checkpoint's preprocessor_config.json sets it) and the tower on the GPU, our own implementation of
 //! their math. An image (PNG or JPEG, from a data: URL or http(s)) is decoded to RGB (src/pixels.rs: PIL's pixels), resized so that each side is a multiple of a
 //! block of patches and its pixels within the bounds (bicubic, antialiased, a pass a side in 8-bit steps, as torchvision resizes uint8 images), normalized
@@ -6,7 +6,8 @@
 //! pixels again). The tower (`Tower`, by the description): the patches' product (the 3D convolution) and bias, the learned position table resampled (bilinear,
 //! corners aligned) to the image's grid; its blocks of LayerNorm, attention (a 2D rotary of the patch's row and column, over every patch of the image) and an
 //! MLP; the merger (LayerNorm, a block's patches as one row, two products with a GELU between) into one row of the text's width a block: the image's tokens in
-//! the text (kernels/vision.cu beside the engine's dense products). In the text the image's tokens take M-RoPE positions (`positions`). The CPU reference of the
+//! the text (kernels/vision.cu beside the engine's dense products); with deepstack mergers (North's), each one's rows besides, from the rows after a block of
+//! its own (a block's patches as one row, its LayerNorm, two products). In the text the image's tokens take M-RoPE positions (`positions`). The CPU reference of the
 //! tower is src/runtime/reference/vision.rs. The preprocessing of the towers of stages (`kinds::TowerDesc`, src/tower.rs) is here too: the whole image in
 //! blocks (LFM3-VL's), tiles (Granite Vision's: `TileGrid`), a thumbnail and slices (MiniCPM-V 4.7's: `SliceGrid`, its places in the text with their
 //! marks, its canvas positions `canvas_positions`).
@@ -344,7 +345,7 @@ impl Prep {
     /// lowers the top bound (the processor's 16.8 M pixels are 16,384 tokens an image).
     pub fn load(dir: &Path, v: &VisionDesc, max_pixels: Option<usize>) -> Result<Prep> {
         let cut = crate::runtime::kinds::Patches { channels: v.channels, patch: v.patch, frames: v.frames, merge: v.merge };
-        Prep::load_cut(dir, &cut, v.image_token, crate::tools::IMAGE_PLACE, max_pixels)
+        Prep::load_cut(dir, &cut, v.image_token, v.place, max_pixels)
     }
 
     /// `load` for a tower of stages: its patches' cut and its splice's token and place.
@@ -1321,6 +1322,16 @@ fn weight_bytes(v: &VisionDesc) -> usize {
     2 * b.max(m).max(e) + (64 << 10)
 }
 
+/// A deepstack merger's weights' buffer (`VisionDesc::deep`; none where the tower has no such merger): its norm of a block's row and its two products, each
+/// tensor's start at a multiple of 256 bytes.
+fn deep_weight_bytes(v: &VisionDesc) -> usize {
+    let (_, m, _) = widths(v);
+    match v.deep.is_empty() {
+        true => 0,
+        false => 2 * (3 * m + m * m + v.out * m + v.out) + (64 << 10),
+    }
+}
+
 impl Tower {
     /// Whether this engine's tower runs `v`: heads of up to 80 channels (a multiple of 8), every product's widths multiples of 128, an MLP of GELU (tanh or erf),
     /// RGB patches; else why not, in words.
@@ -1361,6 +1372,20 @@ impl Tower {
         .into_iter()
         .map(|(r, s)| Ok((r.to_string(), roles.tensor(None, r)?.to_string(), s)))
         .collect::<Result<_>>()?;
+        // (each deepstack merger's: its norm of a block's row, its two products)
+        for k in 0..v.deep.len() {
+            for (r, s) in [
+                ("norm", vec![m]),
+                ("norm_bias", vec![m]),
+                ("up", vec![m, m]),
+                ("up_bias", vec![m]),
+                ("down", vec![v.out as u64, m]),
+                ("down_bias", vec![v.out as u64]),
+            ] {
+                let role = format!("deep{k}_{r}");
+                want.push((role.clone(), roles.tensor(None, &role)?.to_string(), s));
+            }
+        }
         for l in 0..v.blocks {
             for (r, s) in [
                 ("norm1", vec![h]),
@@ -1409,7 +1434,9 @@ impl Tower {
     pub fn bytes(v: &VisionDesc, patches: usize) -> usize {
         let (pad, _, wide) = widths(v);
         let _ = pad;
-        weight_bytes(v) + patches * (2 * (2 * v.hidden.max(v.out) + wide + 3 * v.heads * MAX_HEAD) + 40) + (1 << 20)
+        // (a deepstack merger's rows: a row of the text's width a block of patches, each merger's)
+        let deep = v.deep.len() * patches.div_ceil(v.merge * v.merge) * v.out * 2;
+        weight_bytes(v) + deep_weight_bytes(v) + deep + patches * (2 * (2 * v.hidden.max(v.out) + wide + 3 * v.heads * MAX_HEAD) + 40) + (1 << 20)
     }
 
     /// Tensor `n`'s bytes copied to `dst` on the stream (from the mapped file: the copy has read them when it returns).
@@ -1418,7 +1445,7 @@ impl Tower {
         copy_h2d_async(dst, (m.ptr as *const u8).add(*off) as *const _, *bytes, dev.stream)
     }
 
-    /// The image's rows for the text: bf16 [tokens, out], its blocks in order.
+    /// The image's rows for the text: bf16 [sets, tokens, out] (`VisionDesc::sets`: the merger's, then each deepstack merger's), its blocks in order.
     pub fn run(&self, dev: &Dev, kern: &Kern, img: &Image) -> Result<Vec<u16>> {
         self.run_seen(dev, kern, img, None)
     }
@@ -1438,6 +1465,12 @@ impl Tower {
         let (x, h) = (Buf::new(n * hid.max(v.out) * 2)?, Buf::new(n * hid * 2)?);
         let big = Buf::new(n * wide * 2)?;
         let qkv: Vec<Buf> = (0..3).map(|_| Buf::new(heads * n * MAX_HEAD * 2)).collect::<Result<_>>()?;
+        // (the deepstack mergers' weights, one merger's at a time, and their rows: a set a merger)
+        let tokens = n / (mg * mg);
+        let (dwb, dout) = match v.deep.is_empty() {
+            true => (None, None),
+            false => (Some(Buf::new(deep_weight_bytes(v))?), Some(Buf::new(v.deep.len() * tokens * v.out * 2)?)),
+        };
         // the patches' grid: each patch's (row, column) for the rotary, its 4 taps into the position table and their weights (the reference's, in fp32)
         let axis = |i: usize, size: usize| -> ([usize; 2], [f32; 2]) {
             let src = i as f32 * (side - 1) as f32 / (size - 1).max(1) as f32;
@@ -1551,6 +1584,28 @@ impl Tower {
                 kern.gemm_fill(s, big.ptr, f2w, h.ptr, ni, ci, pad as i32)?;
                 launch!(self.k.bias, grid(elems(n, hid)), [256, 1, 1], s; h.ptr, f2b, x.ptr, ci, 0i32, n as i64 * hi)?;
                 look(l + 1)?;
+                // (a deepstack merger after this block: each block of patches' rows as one row, its LayerNorm, fc1, GELU (erf), fc2, into its set)
+                if let (Some(k), Some(dw), Some(dout)) = (v.deep.iter().position(|&at| at == l), dwb.as_ref(), dout.as_ref()) {
+                    let mut at = 0u64;
+                    let mut take = |elems: usize| {
+                        let p = dw.ptr + at;
+                        at += (elems * 2).next_multiple_of(256) as u64;
+                        p
+                    };
+                    let (nw_, nb_, w1, b1, w2, b2) = (take(mw), take(mw), take(mw * mw), take(mw), take(v.out * mw), take(v.out));
+                    if at as usize > dw.bytes {
+                        return err("the deepstack merger's weights' buffer is too small");
+                    }
+                    for (dst, t) in [(nw_, "norm"), (nb_, "norm_bias"), (w1, "up"), (b1, "up_bias"), (w2, "down"), (b2, "down_bias")] {
+                        self.put(dev, dst, &format!("deep{k}_{t}"))?;
+                    }
+                    let (mwi, oi, y) = (mw as i32, v.out as i32, dout.ptr + (k * tokens * v.out * 2) as u64);
+                    launch!(self.k.ln, [tokens as u32, 1, 1], [256, 1, 1], s; x.ptr, nw_, nb_, h.ptr, mwi, v.eps)?;
+                    kern.gemm_fill(s, h.ptr, w1, big.ptr, tokens as i32, mwi, mwi)?;
+                    launch!(self.k.bias, grid(elems(tokens, mw)), [256, 1, 1], s; big.ptr, b1, 0u64, mwi, 2i32, elems(tokens, mw))?;
+                    kern.gemm_fill(s, big.ptr, w2, y, tokens as i32, oi, mwi)?;
+                    launch!(self.k.bias, grid(elems(tokens, v.out)), [256, 1, 1], s; y, b2, 0u64, oi, 0i32, elems(tokens, v.out))?;
+                }
             }
             // the merger: ln, a block's patches as one row, fc1, GELU (erf), fc2
             let m = n / (mg * mg);
@@ -1577,8 +1632,12 @@ impl Tower {
             launch!(self.k.bias, grid(elems(m, v.out)), [256, 1, 1], s; x.ptr, b2, 0u64, oi, 0i32, elems(m, v.out))?;
         }
         dev.sync()?;
-        let mut out = vec![0u16; img.tokens() * v.out];
-        x.read(0, &mut out)?;
+        let mut out = vec![0u16; v.sets() * img.tokens() * v.out];
+        let (main, deep) = out.split_at_mut(img.tokens() * v.out);
+        x.read(0, main)?;
+        if let Some(d) = dout.as_ref() {
+            d.read(0, deep)?;
+        }
         Ok(out)
     }
 }

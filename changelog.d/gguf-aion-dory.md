@@ -1,2 +1,0 @@
-- GGUF files of Aion and Dory run: their metadata becomes the release's config and their tensors the release's (Aion 1.0 Instruct's BF16 file and Dory 1.0's own Q5_K_M file read whole). A Dory GGUF runs its recurrent loops as many times as the file says, as llama.cpp does. GGUF files with the `tekken` or `pixtral` pre-tokenizer are read.
-- A GGUF of Inkling 2, Hy4, Ergo, A.X-K2, ERNIE 5.5 or AliceAI is refused naming its family and saying its GGUF form is not read yet, where it was refused as an architecture of no family; a Qwen4 GGUF's refusal names Qwen4.

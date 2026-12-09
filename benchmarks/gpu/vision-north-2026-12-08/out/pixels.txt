@@ -1,0 +1,8 @@
+img/shapes.png: transformers 5.18.0 CohereCompassImageProcessor: grid [1, 24, 32], pixel_values [768, 1536]; the engine's grid [1, 24, 32], 1179648 values
+largest difference 0.001930; values the same as the processor's rounded to bf16: 1179648 of 1179648
+img/photo.jpg: transformers 5.18.0 CohereCompassImageProcessor: grid [1, 42, 64], pixel_values [2688, 1536]; the engine's grid [1, 42, 64], 4128768 values
+largest difference 0.001930; values the same as the processor's rounded to bf16: 4128768 of 4128768
+img/tall.png: transformers 5.18.0 CohereCompassImageProcessor: grid [1, 56, 18], pixel_values [1008, 1536]; the engine's grid [1, 56, 18], 1548288 values
+largest difference 0.001930; values the same as the processor's rounded to bf16: 1548288 of 1548288
+img/shapes-photo.jpg: transformers 5.18.0 CohereCompassImageProcessor: grid [1, 54, 72], pixel_values [3888, 1536]; the engine's grid [1, 54, 72], 5971968 values
+largest difference 0.001930; values the same as the processor's rounded to bf16: 5971968 of 5971968

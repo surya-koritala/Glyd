@@ -134,8 +134,10 @@ fn bpe(g: &Gguf, pieces: &[&str], ty: &dyn Fn(usize) -> u64, merges: &[Value]) -
     };
     let mut vocab = Vec::with_capacity(pieces.len());
     for (i, p) in pieces.iter().enumerate() {
-        // (control and user-defined tokens are the added tokens', the unused ones, the padding up to the embedding's size, and the unknown ones are not in the vocabulary)
-        if !matches!(ty(i), CONTROL | USER | UNUSED | UNKNOWN) {
+        // (control and user-defined tokens are in the vocabulary as well as the added tokens, as a release's tokenizer.json has them: an added token that is not in
+        // the vocabulary is given the next id after it, not its own, which moves every such token of a vocabulary whose control tokens come first (Tekken's,
+        // Dory's: `<|im_start|>` 10 read as 130082). The unused ones, the padding up to the embedding's size, and the unknown ones are not in it)
+        if !matches!(ty(i), UNUSED | UNKNOWN) {
             vocab.push((p.to_string(), n(i)));
         }
     }

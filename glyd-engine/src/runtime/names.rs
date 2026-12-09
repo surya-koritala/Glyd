@@ -1115,6 +1115,16 @@ pub mod part {
         ("down", "mlp.linear_fc2.weight"),
         ("down_bias", "mlp.linear_fc2.bias"),
     ];
+    /// A deepstack merger of the tower (`kinds::VisionDesc::deep`), under `model.visual.deepstack_merger_list.{k}`: its roles are the tower's own, each
+    /// named `deep{k}_` and this list's.
+    pub const VISION_DEEP: Roles = &[
+        ("norm", "norm.weight"),
+        ("norm_bias", "norm.bias"),
+        ("up", "linear_fc1.weight"),
+        ("up_bias", "linear_fc1.bias"),
+        ("down", "linear_fc2.weight"),
+        ("down_bias", "linear_fc2.bias"),
+    ];
     /// Where the tower's tensors are.
     pub const VISION_AT: &str = "model.visual";
 

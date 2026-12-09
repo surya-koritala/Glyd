@@ -7152,10 +7152,12 @@ fn cohere2_moe_reads_its_config_as_its_readers_do() {
 /// block of the parallel rule on a LayerNorm at 1e-5 times its weight with no bias and the gated SiLU MLP of 6,144 on its normed input, with no norm of its
 /// own: 16 query heads over 8 of 128, no biases, no q or k norm; three sliding layers windowed to 4,096 positions with their own and turned by M-RoPE of
 /// sections 24, 20 and 20 at base 50,000, the pairs (i, i + 64), to a full one with no positions; the final norm the same LayerNorm; the head the embedding,
-/// its logits times 0.25. Its 226 tensors are read at the checkpoint's shapes, and the checkpoint is read whole but the vision tower (its 351 tensors under
-/// `model.visual.`, the deepstack mergers among them), left by name. No tower is described: the model reads no images. Its family is one of described layers.
+/// its logits times 0.25. Its vision tower is the Qwen-VL kind (27 blocks of 16 heads over 1,152, an MLP of 4,304 with the GELU (tanh), patches of 16
+/// pixels two frames deep, a table of 48 x 48 places, the merger into the text's 2,048) with three deepstack mergers after blocks 8, 16 and 24, an
+/// image the release's template's place of `<|IMAGE_PAD|>` (255031). Its 577 tensors are read at the checkpoint's shapes, the tower's 351 among them
+/// (each deepstack merger's six). Its family is one of described layers.
 #[test]
-fn north_describes_its_text_model_as_parallel_blocks_and_leaves_its_tower() {
+fn north_describes_its_text_model_as_parallel_blocks_and_its_tower() {
     use super::kinds::*;
     let h = fixture("headers/North-Micro-Vision-Instruct.json");
     let text = h["config"].as_str().unwrap();
@@ -7166,7 +7168,13 @@ fn north_describes_its_text_model_as_parallel_blocks_and_leaves_its_tower() {
         (d.embed.as_str(), d.final_norm.as_str(), d.head.as_deref()),
         ("model.language_model.embed_tokens.weight", "model.language_model.norm.weight", None)
     );
-    assert!(d.desc.vision.is_none() && d.vision.is_none() && d.desc.mtp.is_empty() && d.scales.is_empty());
+    assert!(d.desc.mtp.is_empty() && d.scales.is_empty() && d.tower.is_none());
+    let v = d.desc.vision.as_ref().expect("its tower");
+    assert_eq!(
+        (v.blocks, v.hidden, v.heads, v.inter, v.act, v.patch, v.frames, v.merge, v.out, v.table, v.theta, v.image_token),
+        (27, 1152, 16, 4304, Act::GeluTanh, 16, 2, 2, 2048, 48, 10_000.0, 255_031)
+    );
+    assert_eq!((v.deep.as_slice(), v.place, v.sets()), (&[8usize, 16, 24][..], super::describe::NORTH_IMAGE_PLACE, 4));
     let rope = Rope { mrope: Some([24, 20, 20]), ..Rope::plain(50_000.0, 128) };
     for l in 0..28 {
         let (a, f) = (&d.desc.blocks[2 * l], &d.desc.blocks[2 * l + 1]);
@@ -7186,25 +7194,26 @@ fn north_describes_its_text_model_as_parallel_blocks_and_leaves_its_tower() {
     assert_eq!(d.blocks[1].iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["gate", "up", "down"]);
     let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
     let have = header_names(&h);
-    assert_eq!((d.names().len(), have.len()), (226, 577));
+    assert_eq!((d.names().len(), have.len()), (577, 577));
     for n in d.names() {
         let r = table.rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}: not in the checkpoint"));
         assert_eq!(d.shapes.get(&n), Some(&r.shape.iter().map(|&x| x as usize).collect::<Vec<_>>()), "{n}");
     }
     d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
-    let names = d.names();
-    let left: Vec<&String> = have.iter().filter(|n| !names.contains(*n)).collect();
-    assert!(left.len() == 351 && left.iter().all(|n| n.starts_with("model.visual.")), "{left:?}");
-    assert_eq!(left.iter().filter(|n| n.contains(".deepstack_merger_list.")).count(), 18);
+    let tower: Vec<String> = d.names().into_iter().filter(|n| n.starts_with("model.visual.")).collect();
+    assert_eq!((tower.len(), tower.iter().filter(|n| n.contains(".deepstack_merger_list.")).count()), (351, 18));
+    assert!(d.unread.iter().all(|p| !p.starts_with("model.visual")), "{:?}", d.unread);
     assert_eq!(crate::runtime::config::ModelConfig::parse(text).unwrap().family(), Some(crate::support::Family::Layers));
 }
 
-/// A small config of North's wrapper: heads of 128 (2 over 1), a text model 256 wide, and `keys` over its text config.
+/// A small config of North's wrapper: heads of 128 (2 over 1), a text model 256 wide, a tower of two blocks 32 wide with a deepstack merger after its
+/// first, and `keys` over its text config.
 fn north_tiny(keys: serde_json::Value) -> serde_json::Value {
     let mut c = serde_json::json!({
         "architectures": ["CohereCompassForConditionalGeneration"], "model_type": "cohere_compass", "image_token_id": 60, "video_token_id": 61,
         "vision_start_token_id": 62, "vision_end_token_id": 63, "tie_word_embeddings": true, "fusion_config": {"patch_embeddings": true},
-        "vision_config": {"hidden_size": 32, "model_type": "cohere_compass_vision", "deepstack_visual_indexes": [0]},
+        "vision_config": {"hidden_size": 32, "model_type": "cohere_compass_vision", "deepstack_visual_indexes": [0], "depth": 2, "num_heads": 2,
+            "intermediate_size": 64, "patch_size": 2, "num_position_embeddings": 16, "out_hidden_size": 256},
         "text_config": {"model_type": "cohere_compass_text", "hidden_size": 256, "num_hidden_layers": 4, "vocab_size": 64, "num_attention_heads": 2,
             "num_key_value_heads": 1, "head_dim": 128, "intermediate_size": 512, "sliding_window": 8, "pooling": null, "score_shift_a": null,
             "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
@@ -7220,7 +7229,8 @@ fn north_tiny(keys: serde_json::Value) -> serde_json::Value {
 /// a dangling `rope_theta` beside the types' entries read by neither and dropped; as many key-value heads as query heads where unsaid; and what it does
 /// not take is refused in words that name it: a rotary of another type or of part of the head, a layer type with no entry, sections that are not the
 /// head's angles, a score shift, biases, a head width other than the class's, a key no code reads, a top key of the wrapper no code reads, and another text
-/// model under the wrapper.
+/// model under the wrapper. Its tower's deepstack mergers are read after blocks of the tower, in order, fewer than the text's layers, and its rotary's
+/// sections must be said interleaved in each type's entry that turns; else refused in words.
 #[test]
 fn north_reads_its_config_as_its_readers_do() {
     use super::kinds::*;
@@ -7229,11 +7239,17 @@ fn north_reads_its_config_as_its_readers_do() {
         other => panic!("{other:?}"),
     };
     let base = describe(&north_tiny(serde_json::json!({}))).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!(base.desc.vision.as_ref().map(|v| (v.deep.clone(), v.sets(), v.table, v.image_token)), Some((vec![0], 2, 4, 60)));
+    let mergers: Vec<String> = base.vision.as_ref().unwrap().own.iter().map(|(r, _)| r.clone()).filter(|r| r.starts_with("deep")).collect();
+    assert_eq!(mergers, ["deep0_norm", "deep0_norm_bias", "deep0_up", "deep0_up_bias", "deep0_down", "deep0_down_bias"]);
+    assert_eq!(base.shapes.get("model.visual.deepstack_merger_list.0.linear_fc1.weight"), Some(&vec![128, 128]));
     let rope = Rope { mrope: Some([24, 20, 20]), ..Rope::plain(50_000.0, 128) };
     assert_eq!((rope_of(&base, 0), rope_of(&base, 3)), ((Some(8), Some(rope.clone())), (None, None)));
     assert_eq!((base.desc.final_norm.eps, base.desc.head.scale, base.desc.final_norm.kind), (1e-5, 1.0, NormKind::Layer));
     let mut unsaid = north_tiny(serde_json::json!({"rope_parameters": {"full_attention": {"rope_type": "default", "rope_theta": 10000}}}));
     unsaid["text_config"].as_object_mut().unwrap().remove("layer_types");
+    // (its text model alone: a tower beside a rotary whose sections are not said interleaved is refused, below)
+    unsaid.as_object_mut().unwrap().remove("vision_config");
     let d = describe(&unsaid).unwrap_or_else(|e| panic!("{}", e.msg));
     assert!((0..4).all(|l| rope_of(&d, l) == (None, Some(Rope { mrope: Some([24, 20, 20]), ..Rope::plain(10_000.0, 128) }))));
     let dangling =
@@ -7265,6 +7281,16 @@ fn north_reads_its_config_as_its_readers_do() {
     let mut top = north_tiny(serde_json::json!({}));
     top["zz_top"] = 1.into();
     refused(top, "cohere_compass: config key zz_top is not understood");
+    for deep in [serde_json::json!([2]), serde_json::json!([1, 0]), serde_json::json!([0, 0, 1, 1])] {
+        let mut c = north_tiny(serde_json::json!({}));
+        c["vision_config"]["deepstack_visual_indexes"] = deep.clone();
+        refused(c, "deepstack_visual_indexes");
+    }
+    refused(
+        north_tiny(serde_json::json!({"rope_parameters": {"sliding_attention": {"rope_type": "default", "rope_theta": 50000, "mrope_section": [24, 20, 20]},
+            "full_attention": null}})),
+        "does not turn as interleaved M-RoPE sections",
+    );
     let mut other = north_tiny(serde_json::json!({}));
     other["text_config"]["model_type"] = "cohere2".into();
     refused(other, "where its text_config is a cohere_compass_text model");

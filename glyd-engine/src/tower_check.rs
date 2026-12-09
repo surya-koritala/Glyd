@@ -9,7 +9,9 @@
 //! is a stage, held on the engine's own rows of the layer it reads at a layer's bound; the whole tower is every projector's rows before they are
 //! packed for the text; the patches written are every tile's, the base tile first. A tower of slices (MiniCPM-V 4.7's): each crop's patches through
 //! the stages one crop after another, the window merge a layer of its own; the patches written are every crop's, the thumbnail first, and the
-//! grid's file names the crops and the image's tokens in the text.
+//! grid's file names the crops and the image's tokens in the text. A model whose tower is the Qwen-VL kind (`runtime::kinds::VisionDesc`, North's)
+//! is held by the vision check's case (`vision_check::tower_case`): the patch stage, each block, the merger and each deepstack merger, on the engine's
+//! own input at the same bounds.
 
 use crate::args::Args;
 use crate::dev::Dev;
@@ -61,6 +63,29 @@ pub fn run(a: &Args) -> Result<()> {
     let pixels = a.flag("pixels").map(|v| v.parse::<usize>().map_err(|_| Error(format!("--pixels {v}: a number")))).transpose()?;
     let out = a.flag("out").map(Path::new);
     let (d, label) = crate::runtime::describe::describe_dir(dir)?;
+    // (the Qwen-VL tower kind, North's (`kinds::VisionDesc`): its patch stage, each block, the merger and each deepstack merger held as stages by the
+    // vision check's case, `vision_check::tower_case`)
+    if let (None, Some(v), Some(roles)) = (d.tower.as_ref(), d.desc.vision.as_ref(), d.vision.as_ref()) {
+        if a.has("patches") {
+            let out = out.ok_or_else(|| Error("towercheck --patches=1: --out D".into()))?;
+            let prep = Prep::load(dir, v, pixels.or(Some(1 << 20)))?;
+            std::fs::create_dir_all(out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
+            for path in &images {
+                let img = prep.image(&std::fs::read(path).map_err(|e| Error(format!("{path}: {e}")))?)?;
+                let name = Path::new(path).file_stem().map_or("image".into(), |s| s.to_string_lossy().to_string());
+                let bytes: Vec<u8> = img.patches.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(out.join(format!("{name}.patches.bf16")), bytes).map_err(|e| Error(e.to_string()))?;
+                std::fs::write(out.join(format!("{name}.json")), grid_json(&img)).map_err(|e| Error(e.to_string()))?;
+                println!("{path}: {} x {} patches, {} tokens", img.gh, img.gw, img.tokens());
+            }
+            return Ok(());
+        }
+        if !crate::vision_check::tower_case(&label, dir, v, roles, &images, out)? {
+            return err("towercheck: a stage past its bound");
+        }
+        println!("PASS towercheck");
+        return Ok(());
+    }
     let (Some(t), Some(roles)) = (d.tower.as_ref(), d.vision.as_ref()) else { return err(format!("{label}: no vision tower of stages")) };
     // (--patches=1: the preprocessing alone, each image's patches and grid written, no GPU)
     if a.has("patches") {

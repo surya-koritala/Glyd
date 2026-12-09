@@ -8,10 +8,10 @@
 //! its release Hunyuan's family of the dynamic route), Mistral Large (`mistral_large4_text`: a row of its own, its release read by the latent route's
 //! loader by the scales' names its description gives), MiniMax M3 (`minimax_m3_vl`: a family of described layers, its release read by the dense loader
 //! in its stored forms), Cosmos3-Edge (`cosmos3_edge`: a family of described layers, its text model alone, its checkpoint's shards in folders), Command A+
-//! (`cohere2_moe`: a family of described layers, its layers parallel blocks), North (`cohere_compass`: a family of described layers, its text model alone,
-//! parallel blocks on LayerNorms), and the Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3). Weight maps name the released tensors,
-//! through the tables of their naming convention (`names`); a format detail such as Kimi-K3's MXFP4 experts (`.weight_packed` for
-//! `.weight`) is the loader's. The config comes parsed once (`config::ModelConfig`).
+//! (`cohere2_moe`: a family of described layers, its layers parallel blocks), North (`cohere_compass`: a family of described layers, parallel blocks
+//! on LayerNorms, with the Qwen-VL vision tower and its deepstack mergers), and the Llama-style standard architectures (Llama, Mistral, Qwen2, Qwen3).
+//! Weight maps name the released tensors, through the tables of their naming convention (`names`); a format detail such as Kimi-K3's MXFP4 experts
+//! (`.weight_packed` for `.weight`) is the loader's. The config comes parsed once (`config::ModelConfig`).
 //!
 //! A config key the builder does not know fails with the key named; keys that cannot change the math (ids, dtypes, training settings)
 //! are listed in `INERT`. A decoder layer is two blocks: the mixer's, then the feed-forward's (a Nemotron layer is one block: its
@@ -6972,9 +6972,12 @@ fn alpamayo2(c: &ModelConfig) -> Result<Described> {
 ///    `rope_type` beside the types' entries is the release's dangling key, which transformers drops and vLLM never reads;
 ///  - the logits times `logit_scale` (unsaid: 1); the head the embedding unless `tie_word_embeddings` says not (true as released).
 /// `score_shift_a` and `score_shift_b` must be null: no reader reads them. `pooling` is the sequence classifier's choice of rows (bos, eos, mean), nothing of
-/// the language model: not read. Left unread, by name: the vision tower (`vision_config`: Qwen3-VL's, its patch embedding, blocks and merger, and the
-/// deepstack mergers whose outputs the release adds to the text residual of an image's tokens after layers 8, 16 and 24), how it fuses its patches
-/// (`fusion_config`) and the image and video tokens; the description has no tower, so a prompt with an image is refused by name.
+/// the language model: not read. The vision tower (`vision_config`) is Qwen3-VL's (`qwen_vl_tower`: the Qwen-VL tower kind, `kinds::VisionDesc`, its
+/// patch product, position table, blocks and merger under `model.visual`), with its deepstack mergers: the merger's rows are the image's tokens'
+/// embeddings (`image_token_id`, written as the release's chat template writes an image part), and merger k's, reading the rows after the tower's
+/// block `deepstack_visual_indexes[k]` (8, 16 and 24 as released), are added to the residual at the image's tokens after the text model's layer k
+/// (transformers' and vLLM's `_deepstack_process` after layers 0, 1 and 2). An image's tokens take M-RoPE positions (`vision::positions`): the
+/// sliding layers turn by them, the full ones by none. `fusion_config` (`patch_embeddings`) is read by no reader of the family; video is not read.
 fn cohere_compass(c: &ModelConfig) -> Result<Described> {
     let (top, mt, tc, prefix) = (c.model_type.as_str(), c.text_type.as_str(), &c.text, c.prefix());
     if !c.nested || mt != "cohere_compass_text" {
@@ -7123,8 +7126,12 @@ fn cohere_compass(c: &ModelConfig) -> Result<Described> {
         shapes.insert(h.clone(), vec![vocab, d]);
     }
     out.shapes = shapes;
-    Ok(out)
+    // (the tower, with its deepstack mergers)
+    qwen_vl_tower(out, c, true, NORTH_IMAGE_PLACE)
 }
+
+/// An image's place in North's text, as the release's chat template writes an image part.
+pub const NORTH_IMAGE_PLACE: &str = "<|VISION_START|><|IMAGE_PAD|><|VISION_END|>";
 
 /// MiniMax M3 (the wrapper `minimax_m3_vl`, MiniMaxM3SparseForConditionalGeneration, whose `text_config` names no model type of its own): a pre-norm decoder
 /// of one grouped-query attention and, a layer, a dense gated MLP or a mixture of experts, read as the release's own serving code reads its config (SGLang's
@@ -8584,7 +8591,14 @@ fn qwen4x(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool
 /// tensor's shape; its tensors then read, no longer a part left. `d` as it is where the config has no tower, or is the language model alone
 /// (`language_model_only`). The tower's tokens take M-RoPE positions in the text: the text's rotary must have interleaved sections. A tower with
 /// deepstack layers (its features added into the text's layers too) is refused, and so is a key the builder does not know.
-fn with_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
+fn with_tower(d: Described, c: &ModelConfig) -> Result<Described> {
+    qwen_vl_tower(d, c, false, crate::runtime::kinds::QWEN_IMAGE_PLACE)
+}
+
+/// `with_tower`, of a family whose tower may have deepstack mergers (`deep`: Qwen3-VL's, North's: `deepstack_visual_indexes`, the blocks after which
+/// each reads, in order; at most as many as the text model has layers after its first, set k's rows added after the text's layer k - 1) and whose
+/// chat template writes an image part as `place`.
+fn qwen_vl_tower(mut d: Described, c: &ModelConfig, deep_ok: bool, place: &'static str) -> Result<Described> {
     let Some(v) = c.top.get("vision_config").filter(|v| !v.is_null()) else { return Ok(d) };
     if c.top.get("language_model_only").and_then(Value::as_bool) == Some(true) {
         return Ok(d);
@@ -8596,11 +8610,21 @@ fn with_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     let (channels, patch) = (k.opt_usize("in_channels")?.unwrap_or(3), k.usize("patch_size")?);
     let (frames, merge) = (k.opt_usize("temporal_patch_size")?.unwrap_or(2), k.opt_usize("spatial_merge_size")?.unwrap_or(2));
     let (out, positions) = (k.usize("out_hidden_size")?, k.usize("num_position_embeddings")?);
-    match k.raw("deepstack_visual_indexes") {
-        None => {}
-        Some(Value::Array(a)) if a.is_empty() => {}
+    let deep: Vec<usize> = match k.raw("deepstack_visual_indexes") {
+        None => Vec::new(),
+        Some(Value::Array(a)) if a.is_empty() => Vec::new(),
+        Some(Value::Array(a)) if deep_ok => {
+            let at: Vec<usize> = a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect();
+            let layers = d.desc.blocks.len() / 2;
+            if at.len() != a.len() || at.windows(2).any(|w| w[0] >= w[1]) || at.iter().any(|&b| b >= blocks) || at.len() >= layers {
+                return err(format!(
+                    "vision_config: deepstack_visual_indexes {a:?}: blocks of the tower's {blocks} in order, and fewer than the text's {layers} layers"
+                ));
+            }
+            at
+        }
         Some(x) => return err(format!("vision_config: deepstack_visual_indexes {x}: a tower whose features go into the text's layers too is not supported")),
-    }
+    };
     // (transformers' newer configs say the tower's rotary: the axial one, its theta; the release's says none, the default's 10,000)
     let theta = match k.raw("rope_parameters") {
         None => 10_000.0,
@@ -8635,7 +8659,18 @@ fn with_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
     };
     // (the image's tokens take M-RoPE positions: the text's rotary has sections, interleaved)
     let rope = d.desc.blocks.iter().find_map(|b| if let Body::Mixer(Mixer::Attention(a)) = &b.body { a.rope.clone() } else { None }).or(d.desc.rope.clone());
-    let interleaved = ["rope_parameters", "rope_scaling"].iter().find_map(|r| c.text.get(*r)?.get("mrope_interleaved")?.as_bool()) == Some(true);
+    // (the flag at the rotary's top, or, where the rotary is a layer type's (North's `rope_parameters` keyed by type), in every type's entry that turns)
+    let said = |o: &Value| o.get("mrope_interleaved").and_then(Value::as_bool);
+    let interleaved = match ["rope_parameters", "rope_scaling"].iter().find_map(|r| c.text.get(*r).and_then(said)) {
+        Some(x) => x,
+        None => match c.text.get("rope_parameters").and_then(Value::as_object) {
+            Some(by_type) if deep_ok => {
+                let turning: Vec<&Value> = by_type.values().filter(|e| e.is_object()).collect();
+                !turning.is_empty() && turning.iter().all(|e| said(e) == Some(true))
+            }
+            _ => false,
+        },
+    };
     if !rope.as_ref().is_some_and(|r| r.mrope.is_some()) || !interleaved {
         return err(format!("vision_config: a tower whose tokens' positions the text's rotary ({rope:?}) does not turn as interleaved M-RoPE sections"));
     }
@@ -8682,8 +8717,29 @@ fn with_tower(mut d: Described, c: &ModelConfig) -> Result<Described> {
             r
         })
         .collect();
+    // (each deepstack merger's roles, the tower's own: `deep{k}_` and the merger's role)
+    let mut own = own;
+    for k in 0..deep.len() {
+        let r: Vec<(String, Source)> = names::roles(part::VISION_DEEP, &format!("{at}.deepstack_merger_list.{k}"), 0, all)
+            .into_iter()
+            .map(|(role, s)| (format!("deep{k}_{role}"), s))
+            .collect();
+        let shape = |role: &str, s: Vec<usize>| (format!("deep{k}_{role}"), s);
+        let want = [
+            shape("norm", vec![m]),
+            shape("norm_bias", vec![m]),
+            shape("up", vec![m, m]),
+            shape("up_bias", vec![m]),
+            shape("down", vec![out, m]),
+            shape("down_bias", vec![out]),
+        ];
+        let want: Vec<(&str, Vec<usize>)> = want.iter().map(|(r, s)| (r.as_str(), s.clone())).collect();
+        shape_roles(&mut shapes, &r, &want);
+        own.extend(r);
+    }
     d.shapes = shapes;
-    d.desc.vision = Some(VisionDesc { blocks, hidden, heads, inter, act, channels, patch, frames, merge, out, table, theta, eps: 1e-6, image_token });
+    d.desc.vision =
+        Some(VisionDesc { blocks, hidden, heads, inter, act, channels, patch, frames, merge, out, table, theta, eps: 1e-6, image_token, deep, place });
     d.vision = Some(VisionRoles { own, blocks: roles });
     d.unread.retain(|p| p != &format!("{at}."));
     Ok(d)

@@ -803,7 +803,7 @@ pub(crate) struct AttnArgs {
     pub sink: u64,
     /// Row t's table at tab + t tstride entries (a step's rows that decode, each its sequence's: `rows::RowTabs`); 0: one table for every row.
     pub tstride: i64,
-    /// Two bits an angle: the position of `rpos` its M-RoPE section turns by.
+    /// The M-RoPE's interleaved sections (kernels/attn.cu `mrope_ax`): 3 sections[1] in the low 16 bits, 3 sections[2] in the next 16.
     pub rax: u64,
     /// The masks of the blocks each row's key-value heads attend to (`AttnOp::kept`), row t's head j at (t nk + j) `pwords` words; 0: every position.
     pub pick: u64,

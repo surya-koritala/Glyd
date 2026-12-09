@@ -193,8 +193,10 @@ fn f32s(v: &[u16]) -> Vec<f32> {
 const PRODUCT_BOUND: f32 = 1e-2;
 const BLOCK_BOUND: f32 = 2e-2;
 
-/// One tower held to its reference on `images`: true where every stage is within its bound.
-fn tower_case(what: &str, dir: &Path, v: &VisionDesc, roles: &VisionRoles, images: &[String], out: Option<&Path>) -> Result<bool> {
+/// One tower held to its reference on `images`: true where every stage is within its bound (`towercheck` runs it on a model whose tower is this kind).
+/// A deepstack merger (`VisionDesc::deep`) is a stage too, held on the engine's own rows of the block it reads at a product's bound; the whole tower
+/// is every set's rows.
+pub(crate) fn tower_case(what: &str, dir: &Path, v: &VisionDesc, roles: &VisionRoles, images: &[String], out: Option<&Path>) -> Result<bool> {
     let dev = Dev::new(0)?;
     let kern = Kern::load(&dev)?;
     let tower = Tower::open(dir, v, roles, &dev)?;
@@ -207,19 +209,20 @@ fn tower_case(what: &str, dir: &Path, v: &VisionDesc, roles: &VisionRoles, image
         patch: v.patch,
         merge: v.merge,
         frames: v.frames,
-        place: crate::tools::IMAGE_PLACE,
+        place: v.place,
         tiles: None,
         slices: None,
     };
     println!(
-        "{what}: {} blocks of {} heads of {} ({}), {} neurons, a table of {} a side, rows of {}",
+        "{what}: {} blocks of {} heads of {} ({}), {} neurons, a table of {} a side, rows of {}{}",
         v.blocks,
         v.heads,
         v.head_dim(),
         v.hidden,
         v.inter,
         v.table,
-        v.out
+        v.out,
+        if v.deep.is_empty() { String::new() } else { format!(", deepstack mergers after blocks {:?}", v.deep) }
     );
     let mut ok = true;
     for path in images {
@@ -244,6 +247,8 @@ fn tower_case(what: &str, dir: &Path, v: &VisionDesc, roles: &VisionRoles, image
         let ref_ms = t1.elapsed().as_secs_f64() * 1e3;
         // each stage on the engine's own input
         let mut worst = (0f32, String::new());
+        // (each stage's figure, said after the image's line)
+        let mut each: Vec<String> = Vec::new();
         let mut judge = |name: String, x: f32, bound: f32| {
             if x > bound {
                 ok = false;
@@ -252,15 +257,24 @@ fn tower_case(what: &str, dir: &Path, v: &VisionDesc, roles: &VisionRoles, image
             if x / bound > worst.0 {
                 worst = (x / bound, format!("{name} {x:.3e} (bound {bound:.0e})"));
             }
+            each.push(format!("{name} {x:.2e}"));
         };
         judge("the patches' product and positions".into(), far(&stages[0], &once.embedded), PRODUCT_BOUND);
         for l in 0..v.blocks {
             let want = reference.block_at(l, &f32s(&stages[l]), img.gh, img.gw, Rounding::Once)?;
             judge(format!("block {l}"), far(&stages[l + 1], &want), BLOCK_BOUND);
         }
-        judge("the merger".into(), far(&rows, &reference.merge_at(&f32s(&stages[v.blocks]), Rounding::Once)), PRODUCT_BOUND);
-        let (whole, floor) = (far(&rows, &once.out), far_f(&once.out, &f.out));
-        let bits = rows.iter().zip(&once.out).filter(|(&g, &w)| g == bf(w)).count();
+        let per = img.tokens() * v.out;
+        judge("the merger".into(), far(&rows[..per], &reference.merge_at(&f32s(&stages[v.blocks]), Rounding::Once)), PRODUCT_BOUND);
+        for (k, &at) in v.deep.iter().enumerate() {
+            let want = reference.deep_at(k, &f32s(&stages[at + 1]), Rounding::Once)?;
+            judge(format!("deepstack merger {k} (after block {at})"), far(&rows[(k + 1) * per..(k + 2) * per], &want), PRODUCT_BOUND);
+        }
+        let (once_all, f_all): (Vec<f32>, Vec<f32>) =
+            (once.out.iter().chain(once.deep.iter().flatten()).copied().collect(), f.out.iter().chain(f.deep.iter().flatten()).copied().collect());
+        let (whole, floor) = (far(&rows, &once_all), far_f(&once_all, &f_all));
+        let each = std::mem::take(&mut each);
+        let bits = rows.iter().zip(&once_all).filter(|(&g, &w)| g == bf(w)).count();
         println!(
             "{what} {path}: {} x {} patches, {} tokens; each stage on the engine's own input within its bound, the nearest {:.2} of it ({}); the whole tower {whole:.3e} from the reference ({bits} of {} values the same bits), the reference's own noise floor (its rounding points against f32) {floor:.3e}; the tower {gpu_ms:.0} ms, the reference {ref_ms:.0} ms",
             img.gh,
@@ -270,6 +284,7 @@ fn tower_case(what: &str, dir: &Path, v: &VisionDesc, roles: &VisionRoles, image
             worst.1,
             rows.len()
         );
+        println!("  each stage: {}", each.join(", "));
         if let Some(out) = out {
             let name = Path::new(path).file_stem().map_or("image".into(), |s| s.to_string_lossy().to_string());
             let bytes_of = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -292,7 +307,7 @@ fn tower(a: &Args) -> Result<()> {
     let (v, roles) = crate::vision::described(dir)?.ok_or_else(|| Error(format!("{}: no vision tower", dir.display())))?;
     let first = tower_case("the release's tower", dir, &v, &roles, &images, a.flag("out").map(Path::new))?;
     // (a tower of other shapes: four heads of 64, three blocks, 640 neurons, a table of 16 a side, rows of 512, the MLP's GELU erf's: no shape of the kernels' is the release's alone)
-    let v2 = VisionDesc { blocks: 3, hidden: 256, heads: 4, inter: 640, act: Act::Gelu, table: 16, out: 512, image_token: 0, ..v.clone() };
+    let v2 = VisionDesc { blocks: 3, hidden: 256, heads: 4, inter: 640, act: Act::Gelu, table: 16, out: 512, image_token: 0, deep: Vec::new(), ..v.clone() };
     let tmp = std::env::temp_dir().join(format!("glyd-visioncheck-{}", std::process::id()));
     io(std::fs::create_dir_all(&tmp), &tmp)?;
     let at = crate::runtime::names::part::VISION_AT;
