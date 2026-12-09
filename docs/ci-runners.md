@@ -9,14 +9,17 @@ rust-cache keys carry the lock file's hash, so every `Cargo.lock` change adds a 
 
 ## The AWS runners
 
-`aws-runners.yml` (`.github/scripts/aws/runners.sh`) starts a machine for each job queued for a pool and the machine ends itself after 10 minutes with no
-job, or 6 hours after it starts; spot first, on-demand where there is no spot. Pools: `aws-linux-x64` and `aws-linux-arm64` (Ubuntu 24.04) and
+`runners.yml`'s scaler job (`.github/scripts/aws/runners.sh`, a pass a minute) starts a machine for each job queued for a pool and the machine ends itself
+after 10 minutes with no job, or 6 hours after it starts; spot first, on-demand where there is no spot. Pools: `aws-linux-x64` and `aws-linux-arm64` (Ubuntu 24.04) and
 `aws-windows-x64` (Windows Server 2022 with Visual Studio's C++ build tools, Git, LLVM and rustup). A job goes to a pool when the pool's repository
 variable names it (`LINUX_X64_RUNNER`, `LINUX_ARM64_RUNNER`, `WINDOWS_RUNNER`, a label list such as `["self-hosted","aws-linux-x64"]`), `AWS_CI` is `on`
 and the run is not a fork's pull request; otherwise it runs on GitHub's runner as before. Deleting a pool's variable sends its jobs back to GitHub's
 runners at the next run. The scaler counts what the AWS account spends (`AWS_CI_LEDGER`) and sets `AWS_CI` to `capped` near the caps (`AWS_CAP_MONTH` for all of the
 project's AWS use, `AWS_CAP_CI_MONTH` and `AWS_CAP_DAY` for CI's machines): new jobs then go to GitHub's runners, and a job already waiting for a pool that will get no machine is cancelled and run
-again there. Where `CI_POOL_RUNNER` names the label the PC's CPU runners and the AWS x86_64 runners share (`["self-hosted","ci-cpu"]`), the PC's jobs go to
+again there. The ledger counts every running machine by its `Project` tag, and each day also takes Cost Explorer's figure for the account and for
+`Project=glyd-ci` when that is higher; a scaler pass that cannot read the ledger writes nothing, and each write keeps the higher of each day's counts, so the
+month's figure only grows. `runners.yml`'s image job builds the Linux runners' image every night (`.github/scripts/aws/image.sh`). Where
+`CI_POOL_RUNNER` names the label the PC's CPU runners and the AWS x86_64 runners share (`["self-hosted","ci-cpu"]`), the PC's jobs go to
 whichever is free, and an AWS machine is started for one only after it has waited 2 minutes. A spot machine taken back by AWS fails the job it was
 running: run that job again.
 
@@ -29,8 +32,10 @@ low-priority service with `CARGO_BUILD_JOBS=4` and `RUST_TEST_THREADS=4`) when t
 variable sends the jobs back to GitHub's at the next run. A job there gets its own home, tool cache, cache and temp folder under the runner's temp folder and
 a PATH of the system's folders alone, a fixed list (`.github/actions/pc-job`), its first step after that stops it if `HOME` is still his
 (`.github/scripts/own-home.sh`), and target/ is kept per kind of job outside the checkout (`_work/_glyd-target/{main|pr}/NAME`, started over past 15 GB;
-three kinds, so at most 90 GB). A Mac that goes to sleep after the route was decided leaves its jobs queued until it wakes (GitHub cancels a queued job after
-24 hours); on main a newer push's run cancels them.
+three kinds, so at most 90 GB). A Mac that goes to sleep after the route was decided leaves its job queued: when it has waited 10 minutes and nothing
+else of the run is queued or running (but `Full tier` and `CI result`, which wait for it), the scaler adds the run's id to the repository variable `MACOS_FALLBACK` (run ids, space-separated,
+the last 20), cancels the run and, once it has ended, runs its failed jobs again; the macOS job of a run listed there goes to GitHub's `macos-latest`. A
+run is moved once.
 
 ## Merging
 

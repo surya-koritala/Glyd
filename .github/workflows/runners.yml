@@ -1,0 +1,153 @@
+name: Runners
+
+# The project's own machines; not CI: no pull request or push starts this file. Two jobs, chosen by the event:
+#
+# scale: the scaler of the CI runner pools on AWS (.github/scripts/aws/runners.sh): a machine is started for each job queued for a pool (aws-linux-x64,
+# aws-ci-cpu (the PC's overflow, label ci-cpu), aws-linux-arm64, aws-windows-x64) and ends itself when idle; the spend of the whole AWS account is counted
+# (the ledger AWS_CI_LEDGER), and near the cap AWS_CI turns to `capped`, which sends new jobs to GitHub's runners; a run whose macOS job has waited 10
+# minutes for the owner's Mac is moved to GitHub's macOS (MACOS_FALLBACK). One loop that never stops: a pass a minute for 25 minutes (the AWS role's
+# session is 30), then it starts itself again; the 5-minute timer starts it where it stopped (GitHub's schedule can be many minutes late), and so does a
+# run by hand (job: scaler; dry-run decides and prints, and changes nothing). Off until the repository variable AWS_SCALER is `on`. It runs on the PC's
+# `scaler` runner (SCALER_RUNNER, a label list; GitHub's ubuntu-latest when unset), which nothing else uses.
+#
+# image: every night (and by hand, job: image) the image of the Linux CI runners (.github/scripts/aws/image.sh): a machine builds main for each kind of
+# job that runs there, with what runner-linux.sh would otherwise install at every boot, and the image is made from it; a machine started from the image
+# must reach "ready" as a runner would; then AWS_LINUX_X64_AMI (AWS_LINUX_ARM64_AMI) names it and older images but the last two are removed. A job on a
+# runner of the image builds only what changed since main's commit in the image (.github/actions/pc-job, .github/scripts/aws/warm-target.sh). Nothing
+# is built when the newest image is of main's newest commit and under a week old. Only once AWS_IMAGE_NIGHTLY is `on`, and not while AWS_CI is `capped`.
+# On GitHub's runner, not the PC's `scaler` runner: the job mostly waits for the build machine, about 45 minutes, and the scaler, which needs that one
+# runner every minute, would wait behind it. Rollback: set AWS_LINUX_X64_AMI to Canonical's Ubuntu 24.04 image, and AWS_LINUX_ARM64_AMI to its arm64 one
+# (runner-linux.sh installs everything at boot there, as before).
+#
+# Both assume the AWS role AWS_ROLE_ARN through GitHub's OIDC (the role trusts this repository's main branch only, whatever the workflow's file name), in
+# AWS_REGION. Configuration (repository variables): AWS_SUBNET_IDS, AWS_SG_ID, AWS_LINUX_X64_AMI, AWS_LINUX_ARM64_AMI, AWS_WINDOWS_AMI, AWS_CAP_MONTH
+# (1500, the account), AWS_CAP_CI_MONTH (1200, CI's share), AWS_CAP_DAY (60, CI's day), AWS_OVERFLOW_AFTER (seconds a PC job waits before an AWS machine
+# is started for it: 120), AWS_SPOT_MAX (CI's spot machines at most: 3), AWS_MAX_MACHINES (CPU machines at once: 12), AWS_MAX_POOL (of one pool: 8),
+# AWS_CI_CPU_TYPE (the PC's overflow pool's instance type: c7i.2xlarge), AWS_MARKETS ("spot on-demand", or "on-demand"); secret GH_RUNNER_TOKEN
+# (Administration and Variables, read and write, on this repository: it registers and removes the runners, reads the ledger and writes AWS_CI,
+# AWS_CI_LEDGER, MACOS_FALLBACK and the image variables).
+on:
+  schedule:
+    - cron: '*/5 * * * *'   # the scaler
+    - cron: '23 2 * * *'    # the image
+  workflow_dispatch:
+    inputs:
+      job:
+        description: What to run
+        type: choice
+        options: [scaler, image]
+        default: scaler
+      dry-run:
+        description: "scaler: decide and print, change nothing"
+        type: boolean
+        default: false
+      force:
+        description: "image: build even when the newest image is of main's newest commit"
+        type: boolean
+        default: false
+      set-variable:
+        description: "image: point AWS_LINUX_X64_AMI (AWS_LINUX_ARM64_AMI) at the new image (and remove the old ones)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# One scaler at a time: a request that comes while one runs waits, and a newer request replaces it (the group's name is the one the scaler had before
+# this file, so that one running then and one of this file never overlap). The image has a group of its own: a night's build never holds up the scaler.
+concurrency:
+  group: ${{ (github.event.schedule == '23 2 * * *' || inputs.job == 'image') && 'aws-image' || 'aws-runners' }}
+  cancel-in-progress: false
+
+jobs:
+  scale:
+    name: Scale the AWS runner pools
+    if: vars.AWS_SCALER == 'on' && (github.event.schedule == '*/5 * * * *' || (github.event_name == 'workflow_dispatch' && inputs.job == 'scaler'))
+    runs-on: ${{ vars.SCALER_RUNNER && fromJSON(vars.SCALER_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      # (a run whose pool gets no machine, or whose macOS job the Mac does not take, is cancelled and its failed jobs run again; the next loop is started)
+      actions: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/aws
+      # (reads only: the token lists the runners (Administration) and reads a variable (Variables); without both the scaler cannot work, so it stops here)
+      - name: The runner token can read the runners and the variables
+        env:
+          GH_TOKEN: ${{ secrets.GH_RUNNER_TOKEN }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runners?per_page=1" --jq '"runners: \(.total_count)"' || { echo "::error::GH_RUNNER_TOKEN cannot list the runners (Administration: read and write)"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/variables/AWS_REGION" --jq '"variables: read"' || { echo "::error::GH_RUNNER_TOKEN cannot read variables (Variables: read and write)"; exit 1; }
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-duration-seconds: 1800
+      - name: Start runners for queued jobs, count the spend
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ADMIN_TOKEN: ${{ secrets.GH_RUNNER_TOKEN }}
+          AWS_SUBNET_IDS: ${{ vars.AWS_SUBNET_IDS }}
+          AWS_SG_ID: ${{ vars.AWS_SG_ID }}
+          AWS_LINUX_X64_AMI: ${{ vars.AWS_LINUX_X64_AMI }}
+          AWS_LINUX_ARM64_AMI: ${{ vars.AWS_LINUX_ARM64_AMI }}
+          AWS_WINDOWS_AMI: ${{ vars.AWS_WINDOWS_AMI }}
+          AWS_CAP_MONTH: ${{ vars.AWS_CAP_MONTH }}
+          AWS_CAP_CI_MONTH: ${{ vars.AWS_CAP_CI_MONTH }}
+          AWS_CAP_DAY: ${{ vars.AWS_CAP_DAY }}
+          AWS_OVERFLOW_AFTER: ${{ vars.AWS_OVERFLOW_AFTER }}
+          AWS_SPOT_MAX: ${{ vars.AWS_SPOT_MAX }}
+          AWS_MAX_MACHINES: ${{ vars.AWS_MAX_MACHINES }}
+          AWS_MAX_POOL: ${{ vars.AWS_MAX_POOL }}
+          AWS_CI_CPU_TYPE: ${{ vars.AWS_CI_CPU_TYPE }}
+          AWS_MARKETS: ${{ vars.AWS_MARKETS }}
+          DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
+          # (a pass a minute even when nothing runs, so that a job queued for a pool gets its machine within a minute)
+          AWS_LOOP_IDLE: "1"
+        run: bash .github/scripts/aws/runners.sh loop 1500
+      # (the schedule alone left jobs waiting 25 minutes for a pass: the loop starts itself again at its end, whatever runs; a run that is waiting for this
+      # one's group already is the next, and a second request replaces it)
+      - name: Start the next loop
+        if: ${{ always() && !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run runners.yml --repo "$GITHUB_REPOSITORY" --ref main -f job=scaler
+
+  image:
+    name: Linux ${{ matrix.arch }} image
+    if: >-
+      vars.AWS_IMAGE_NIGHTLY == 'on' && vars.AWS_CI != 'capped' && github.ref == 'refs/heads/main'
+      && (github.event.schedule == '23 2 * * *' || (github.event_name == 'workflow_dispatch' && inputs.job == 'image'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/aws
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-duration-seconds: 14400
+      - name: Build, try and publish the image
+        env:
+          GH_ADMIN_TOKEN: ${{ secrets.GH_RUNNER_TOKEN }}
+          AWS_SUBNET_IDS: ${{ vars.AWS_SUBNET_IDS }}
+          AWS_SG_ID: ${{ vars.AWS_SG_ID }}
+          COMMIT: ${{ github.sha }}
+          FORCE: ${{ inputs.force && '1' || '0' }}
+          SET_VARIABLE: ${{ (github.event_name == 'schedule' || inputs.set-variable) && '1' || '0' }}
+          ARCH: ${{ matrix.arch }}
+        run: bash .github/scripts/aws/image.sh build "$ARCH"
