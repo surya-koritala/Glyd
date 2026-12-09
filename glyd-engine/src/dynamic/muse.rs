@@ -57,6 +57,7 @@ pub fn load_stage_hb(dir: &Path, m: &ModelConfig, o: &Opts, st: Stage, hc: Optio
         codebooks: None,
         codes: None,
         stored: None,
+        saved: None,
     };
     let hidden = kinds.desc.hidden;
     // (the experts lossless in the tiered layout, whatever the level of the rest)

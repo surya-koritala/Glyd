@@ -411,6 +411,81 @@ fn pack_in(
     Ok(dir)
 }
 
+/// Where `source`'s routed experts at the block level `layout` are saved (`save_experts`), where they are: the cache's copy of the release at that layout.
+pub fn experts_saved(source: &Source, layout: Layout) -> Option<PathBuf> {
+    let dir = packed_dir(source, layout);
+    matches!(crate::dynamic::experts::SavedExperts::open(&dir), Ok(Some(_))).then_some(dir)
+}
+
+/// `source`'s routed experts at the block level `layout` packed once from the release into the cache (`experts_saved`, `dynamic::experts::save_experts`), for a
+/// row that saves no level and whose loader packs each matrix as it loads (Qwen4's: its n-gram table is read by rows from the release's files, so no save of
+/// the whole model is made): each later start reads them from there in place of packing them again (69 to 86 s a start of Qwen4's release on an RTX 4080
+/// SUPER). `expect`: about the bytes they take. Where the disk has no room for them, said, and None: the run packs them as it loads, as before.
+pub fn save_experts(
+    source: &Source,
+    model: &str,
+    config: &crate::runtime::config::ModelConfig,
+    layout: Layout,
+    expect: u64,
+    ui: &RefCell<Ui>,
+) -> Done<Option<PathBuf>> {
+    let root = packed_root();
+    std::fs::create_dir_all(&root)
+        .map_err(|e| Refusal::unsupported(format!("{}: {e}", root.display()), "Check that the folder can be written, or set GLYD_CACHE to another"))?;
+    if let Some(d) = experts_saved(source, layout) {
+        return Ok(Some(d));
+    }
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let level = crate::levels::name_of(layout);
+    if let Some(free) = hub::disk_free(&root) {
+        if free < expect + (1 << 30) {
+            ui.borrow_mut().line(&format!(
+                "{name}'s experts at {level} are packed as it loads, at every start: the disk holding {} has {} left, and saving them once takes about {}.",
+                root.display(),
+                gb(free),
+                gb(expect)
+            ));
+            return Ok(None);
+        }
+    }
+    // one process makes it at a time
+    let lock = std::fs::File::create(root.join(".lock")).map_err(cannot)?;
+    lock.lock().map_err(cannot)?;
+    if let Some(d) = experts_saved(source, layout) {
+        return Ok(Some(d));
+    }
+    let dir = packed_dir(source, layout);
+    ui.borrow_mut().line(&format!("Packing {name}'s experts for this GPU ({level}), once; every later start reads them from there: {}", dir.display()));
+    remove_stale(&root, ".packing-");
+    let tmp = root.join(format!(".packing-{}", std::process::id()));
+    let t0 = std::time::Instant::now();
+    let mut bar = Bar::new(&format!("Packing {name}'s experts"), expect);
+    let result = std::thread::scope(|s| {
+        let work =
+            s.spawn(|| crate::dynamic::experts::save_experts(&source.dir, config, layout, &tmp, (&source.repo, source.revision.as_deref()), &|_, _, _| {}));
+        while !work.is_finished() {
+            bar.update(&mut ui.borrow_mut(), dir_bytes(&tmp), false);
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        work.join().unwrap_or_else(|_| err("the packing thread panicked"))
+    });
+    let bytes = match result {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(cannot(format!("packing {model}'s experts at {level} stopped: {}", e.msg)));
+        }
+    };
+    bar.update(&mut ui.borrow_mut(), expect, true);
+    if dir.exists() {
+        replace_old(&dir, &tmp).map_err(cannot)?;
+    } else {
+        std::fs::rename(&tmp, &dir).map_err(cannot)?;
+    }
+    ui.borrow_mut().line(&format!("Packed in {} ({}).", fmt_time(t0.elapsed().as_secs_f64()), gb(bytes)));
+    Ok(Some(dir))
+}
+
 /// The nearest folder of `path` that exists (a disk is asked about that one).
 pub fn existing_ancestor(path: &Path) -> PathBuf {
     let mut p = path.to_path_buf();
