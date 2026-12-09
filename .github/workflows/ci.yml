@@ -1241,7 +1241,8 @@ jobs:
   mac-route:
     name: Where the macOS jobs run
     needs: [changes, gate]
-    if: needs.changes.outputs.platforms == 'true'
+    # (the gate's own result: a job's implicit success() also counts the gate's skipped jobs, the checks of files this run did not change)
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.changes.outputs.platforms == 'true' }}
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
     timeout-minutes: 5
     outputs:
@@ -1276,7 +1277,7 @@ jobs:
   platform:
     name: ${{ matrix.name }}
     needs: [changes, gate, mac-route]
-    if: needs.changes.outputs.platforms == 'true'
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.mac-route.result == 'success' && needs.changes.outputs.platforms == 'true' }}  # (as mac-route)
     runs-on: ${{ matrix.mac && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.mac-route.outputs.runs-on && fromJSON(needs.mac-route.outputs.runs-on) || matrix.pool == 'WINDOWS_RUNNER' && github.head_ref == 'ci-one' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","aws-windows-x64"]') || matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # TEMPORARY Windows; (macOS as mac-route says, the pools while AWS_CI is on; never the project's machines for a fork)
     timeout-minutes: 90
     strategy:
@@ -1349,7 +1350,7 @@ jobs:
   msrv:
     name: Minimum Rust version
     needs: [changes, gate]
-    if: needs.changes.outputs.full == 'true'
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.changes.outputs.full == 'true' }}  # (as mac-route)
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (a build: the PC's jobs' route, as below; never for a fork)
     timeout-minutes: 20
     env:
@@ -1381,7 +1382,7 @@ jobs:
   engine-release:
     name: The Rust engine, release build (tests)
     needs: [changes, gate]
-    if: needs.changes.outputs.full == 'true'
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.changes.outputs.full == 'true' }}  # (as mac-route)
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.CI_POOL_RUNNER && fromJSON(vars.CI_POOL_RUNNER) || vars.CI_RUNNER && fromJSON(vars.CI_RUNNER)) || 'ubuntu-latest' }}  # (as above)
     timeout-minutes: 45
     steps:
