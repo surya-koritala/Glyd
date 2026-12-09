@@ -1552,10 +1552,13 @@ jobs:
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines, and an AWS runner without the CI image's build; not on the Mac, whose target/ pc-job keeps)
+        # (GitHub's machines, and an AWS runner without the CI image's build; not on the Mac, whose target/ pc-job keeps. Not cargo's bin/: the AWS Windows
+        # runner, not an administrator, cannot make the links rustup's bin/ holds, and a cache that had them left it with no cargo ("cargo: command not
+        # found", the first full run of #910): the toolchain step puts them there anyway)
         if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: platform-${{ matrix.os }}-release
+          cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build the program and the store
         shell: bash
