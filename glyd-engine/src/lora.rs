@@ -289,6 +289,13 @@ pub fn read_dir(name: &str, source: &str, dir: &Path) -> std::result::Result<Ada
 
 /// Where `source` is: a directory that holds an adapter, else a Hub id whose adapter files are downloaded (or found in the cache) now. Err: neither, in words.
 pub fn find(source: &str) -> std::result::Result<PathBuf, String> {
+    find_in(source, &crate::hub::hub_cache(), crate::hub::offline())
+}
+
+/// `find`, with the Hub's cache `cache`: offline (`--offline`, HF_HUB_OFFLINE: as `glyd service` starts a variant's server without `--allow-pull`), a
+/// Hub id is its snapshot in that cache that holds both files (`cached`), and nothing is asked of the network. Before, the Hub was asked offline too and
+/// the adapter refused though it was in the cache (a variant made with `ADAPTER ORG/NAME`, served by the service: the audit of 2026-12-09).
+fn find_in(source: &str, cache: &Path, offline: bool) -> std::result::Result<PathBuf, String> {
     let p = Path::new(source);
     if p.is_dir() {
         return Ok(p.to_path_buf());
@@ -298,6 +305,9 @@ pub fn find(source: &str) -> std::result::Result<PathBuf, String> {
         return Err(format!("{source}: no such directory, and not a Hub id (ORG/NAME)"));
     }
     let (repo, rev) = source.split_once('@').map_or((source, "main"), |(r, v)| (r, v));
+    if offline {
+        return cached(cache, repo, rev).ok_or_else(|| format!("{source}: {}", crate::hub::offline_refusal(repo).0));
+    }
     let hub = crate::hub::Hub::from_env();
     let remote = hub.list(repo, rev).map_err(|e| format!("{source}: {e}"))?;
     let wanted: Vec<crate::hub::Entry> = remote.files.iter().filter(|e| e.path == CONFIG || e.path == WEIGHTS).cloned().collect();
@@ -307,7 +317,33 @@ pub fn find(source: &str) -> std::result::Result<PathBuf, String> {
     if !wanted.iter().any(|e| e.path == WEIGHTS) {
         return Err(format!("{source}: the repo has no {WEIGHTS} (a pickle's adapter_model.bin is not read)"));
     }
-    hub.fetch(&remote, &wanted, &|_, _| {}).map_err(|e| format!("{source}: {e}"))
+    let dir = hub.fetch(&remote, &wanted, &|_, _| {}).map_err(|e| format!("{source}: {e}"))?;
+    // (the commit recorded under the name asked, `refs/main`, as a model's download records it: an offline lookup by the name finds the snapshot)
+    hub.pin(&remote).map_err(|e| format!("{source}: {e}"))?;
+    Ok(dir)
+}
+
+/// The snapshot of the Hub id `repo` at `rev` (a name the cache's refs hold, as `main`, or a commit) in the Hub's cache `cache` that holds an adapter's
+/// two files, as a download left them; else None. `main` where the refs do not hold it (a download by an earlier Glyd, which recorded no name) is the
+/// repo's one snapshot that holds both files, where there is exactly one.
+fn cached(cache: &Path, repo: &str, rev: &str) -> Option<PathBuf> {
+    let folder = crate::hub::repo_folder(cache, repo);
+    let holds = |snap: &Path| [CONFIG, WEIGHTS].iter().all(|f| snap.join(f).is_file());
+    if let Ok(commit) = std::fs::read_to_string(folder.join("refs").join(rev)) {
+        return Some(folder.join("snapshots").join(commit.trim())).filter(|s| holds(s));
+    }
+    let named = folder.join("snapshots").join(rev);
+    if holds(&named) {
+        return Some(named);
+    }
+    if rev != "main" {
+        return None;
+    }
+    let mut all = std::fs::read_dir(folder.join("snapshots")).ok()?.flatten().map(|e| e.path()).filter(|s| holds(s));
+    match (all.next(), all.next()) {
+        (Some(one), None) => Some(one),
+        _ => None,
+    }
 }
 
 /// The adapters `--lora` asks for, read: each one's directory found (downloaded where it is a Hub id) and held to plain LoRA. Two of one name are refused.
@@ -665,6 +701,38 @@ mod tests {
         *s ^= *s >> 7;
         *s ^= *s << 17;
         (*s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    }
+
+    /// Offline, an adapter given by its Hub id is its snapshot in the Hub's cache where a download left it (`refs/main` naming the snapshot), or named by a
+    /// commit; one that is not there, or a snapshot without its weights, is refused in words, and nothing is asked of the network. Before, `find` asked
+    /// the Hub offline and refused an adapter that was in the cache: `glyd service`'s server of a variant made with `ADAPTER ORG/NAME` did not start.
+    #[test]
+    fn an_adapter_by_its_hub_id_is_found_in_the_cache_offline() {
+        let cache = std::env::temp_dir().join(format!("glyd-lora-cache-{}", std::process::id()));
+        let (repo, commit) = (crate::hub::repo_folder(&cache, "org/adapter"), "c".repeat(40));
+        let snap = repo.join("snapshots").join(&commit);
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs").join("main"), &commit).unwrap();
+        std::fs::write(snap.join(CONFIG), "{}").unwrap();
+        std::fs::write(snap.join(WEIGHTS), "").unwrap();
+        assert_eq!(find_in("org/adapter", &cache, true), Ok(snap.clone()));
+        assert_eq!(find_in(&format!("org/adapter@{commit}"), &cache, true), Ok(snap.clone()));
+        let e = find_in("org/other", &cache, true).unwrap_err();
+        assert!(e.starts_with("org/other: ") && e.contains("offline"), "{e}");
+        // (a download by an earlier Glyd recorded no `refs/main`: the repo's one snapshot that holds both files is `main`'s; another name is not it)
+        std::fs::remove_file(repo.join("refs").join("main")).unwrap();
+        assert_eq!(find_in("org/adapter", &cache, true), Ok(snap.clone()));
+        assert!(find_in("org/adapter@v2", &cache, true).is_err());
+        let second = repo.join("snapshots").join("d".repeat(40));
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join(CONFIG), "{}").unwrap();
+        std::fs::write(second.join(WEIGHTS), "").unwrap();
+        assert!(find_in("org/adapter", &cache, true).is_err(), "two snapshots and no name: not told which");
+        std::fs::remove_dir_all(&second).unwrap();
+        std::fs::remove_file(snap.join(WEIGHTS)).unwrap();
+        assert!(find_in("org/adapter", &cache, true).is_err(), "a snapshot without the weights");
+        std::fs::remove_dir_all(&cache).unwrap();
     }
 
     /// The adapted product's CPU reference against the merged product: y = bf16(x W^T) with s B (A x) added on the module's columns (the update unmerged, as

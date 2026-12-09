@@ -2313,6 +2313,11 @@ pub(crate) fn no_gpu_here() -> bool {
 /// chat template and sampling defaults, its vocabulary, the line that says it is ready, and what /v1/glyd/info says of it served as `served`.
 #[allow(clippy::type_complexity)]
 fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(Box<dyn Gen>, Tok, Option<Chat>, Params, usize, String, Option<server::Info>)> {
+    // (the CPU backend runs no LoRA adapter: `--lora`, and a variant's ADAPTER, which comes as one, are refused in words before anything is read; left
+    // out, a request that named the adapter ran the model without it and nothing said so)
+    if a.flags.iter().any(|(k, _)| k == "lora") {
+        return Err(Refusal::unsupported(CPU_NO_ADAPTERS, "Serve the adapters on an NVIDIA GPU: glyd serve MODEL --lora NAME=PATH"));
+    }
     let (t0, started) = (Instant::now(), crate::monitor::clock());
     let model = a.need(1, "MODEL")?.to_string();
     let name = short_name(&model);
@@ -2397,6 +2402,9 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
 
 /// What a refusal of a model on the CPU backend says to do instead.
 const ANOTHER_ON_CPU: &str = "Run another model on the CPU, or this one on an NVIDIA GPU";
+
+/// `--lora` on the CPU backend, refused (`load_cpu`).
+const CPU_NO_ADAPTERS: &str = "--lora: the CPU backend runs no LoRA adapter yet (a request that named one would run the model without it)";
 
 /// An embedding model's pooling, as its release's files say it (src/embed.rs): kept in the model's context, where `serve` answers `/v1/embeddings` and
 /// Ollama's `/api/embed` with it and refuses a request for text; refused where nothing is served (`run`, which writes text). The release's own files are
@@ -3162,12 +3170,13 @@ fn supports_check(tagged: &str, lossy: bool) -> Done<()> {
     // (a level is asked by a tag or --lossy; the lossless one has no layout, so a tag's presence says it)
     let asked = (model.len() != tagged.len() || layout.is_some()).then(|| layout.map_or("penguin", level_name));
     let name = short_name(model);
-    let text = config_text(model)?;
+    config_text(model)?;
     if v7_layout(model)?.is_some() || levels::repo_level(model).is_some() {
         return Ok(());
     }
-    // (config.json parsed once)
-    let c = crate::support::parsed(&text, &name)?;
+    // (config.json parsed once, with its files' tensors where no builder takes it: a model `fit` and `run` read from its files is one the engine runs,
+    // `runtime::generic`; read from its config alone it was refused, "no description of it")
+    let c = model_config(model)?;
     crate::support::family_in(&c, &name)?;
     if let Some(level) = asked {
         crate::support::check_in(&c, model, &name, level)?;
@@ -4342,6 +4351,35 @@ mod tests {
         assert_eq!(config_text(q.to_str().unwrap()).unwrap(), DENSE);
         std::fs::remove_dir_all(&q).unwrap();
         std::fs::remove_dir_all(&l).unwrap();
+    }
+
+    /// A model no builder takes, read from its files (`runtime::generic`), is one the engine runs: `supports` says so (exit 0), as `fit` plans it and
+    /// `run` runs it. Before, `supports` read its config.json alone and refused it, exit 3, "no description of it" (alea-r4-3B-A0.7B-Base in the
+    /// audit of 2026-12-09, which `run` answered).
+    #[cfg(feature = "dev")]
+    #[test]
+    fn supports_says_a_model_read_from_its_files_runs() {
+        let dir = std::env::temp_dir().join(format!("glyd-engine-cli-supports-generic-{}", std::process::id()));
+        crate::logits::random_model("dense-generic", &dir).unwrap_or_else(|e| panic!("{}", e.msg));
+        let model = dir.to_str().unwrap();
+        let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(crate::runtime::generic::no_builder(&crate::runtime::config::ModelConfig::parse(&text).unwrap()), "no builder takes the case");
+        assert_eq!(supports(&args(&["supports", model])), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The CPU backend runs no LoRA adapter: `serve --device cpu --lora` (and a variant's ADAPTER, which comes as `--lora`) is refused in words before
+    /// anything is read. Before, the adapter was left out: `/v1/models` listed none and a request naming it ran the model without it, nothing said
+    /// (Granite 4.2 3B in the audit of 2026-12-09).
+    #[test]
+    fn the_cpu_backend_refuses_lora_adapters() {
+        let ui = RefCell::new(Ui::silent());
+        let a = args(&["serve", "/nonexistent/model", "--device", "cpu", "--lora", "a=/nonexistent/adapter"]);
+        let r = load_cpu(&a, Layout::Tiered, "m", &ui).err().expect("refused");
+        assert!(r.what == CPU_NO_ADAPTERS && r.code == 3, "{r}");
+        // (without --lora the same arguments reach the model, which is not there)
+        let r = load_cpu(&args(&["serve", "/nonexistent/model", "--device", "cpu"]), Layout::Tiered, "m", &ui).err().expect("no model");
+        assert!(r.what != CPU_NO_ADAPTERS, "{r}");
     }
 
     /// A level is the tag after the model's last ':' when that is all ASCII letters, in any case, and it comes off; --lossy is kestrel; a name that is no level, and --lossy with another level, are
