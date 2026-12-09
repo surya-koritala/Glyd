@@ -103,6 +103,9 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 
 - The host tier's experts and dense layers are pinned by the driver (page-locked) in every mode. What `lock` locks besides is the files mapped for the host's reads:
   the tables read by rows (the embedding's and the n-gram tables of a model that keeps them on the host) and the experts of a layer a codes pack leaves mapped.
+  The pinned weights stay resident under memory pressure in every mode. The system does not count them in `VmLck` (they are the process's shared memory,
+  `RssShmem`), and the lock limit does not bound them. Measured on an L4 with a 30B mixture at kestrel, 22.2 GiB of experts on the host: `ulimit -l` 64 KiB
+  loaded and served as no limit does (benchmarks/gpu/l4-load-modes-nemotron-3.5-lightning-2026-12-09).
 - `lock` reads the system's limit of locked memory first (RLIMIT_MEMLOCK, `ulimit -l`; on macOS also `sysctl vm.user_wire_limit`; on Linux none where the process has
   CAP_IPC_LOCK; on Windows the working set is raised for each lock). A range the limit does not hold, or that the system refuses, stays mapped, and the start says
   so with the limit and what to run to raise it (`ulimit -l unlimited` in the shell that starts glyd; the line `* - memlock unlimited` in /etc/security/limits.conf
