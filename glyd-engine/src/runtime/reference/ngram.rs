@@ -122,7 +122,7 @@ impl NumpyRng {
     }
 }
 
-fn is_prime(v: u64) -> bool {
+pub(crate) fn is_prime(v: u64) -> bool {
     if v < 2 {
         return false;
     }

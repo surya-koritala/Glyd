@@ -45,7 +45,8 @@ The model can be the file, any part of a split file, a directory of GGUF files o
 else F32, F16, then the quantized one nearest the release (Q8_0, Q6_K, Q5_K_M, Q4_K_M ...); `MODEL:Q4_K_M` names one by its quantization, as
 llama.cpp and Ollama do. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
 layout, dense and with experts), Llama and Mistral's dense decoders, Gemma 4, Granite, Domyn Edge, Mellum, Aion, Dory, Nanbeige, Ricursive, Beam,
-Flint, Kolibri, LFM, Cohere (its mixture of experts), MiniMax, Muse Glimmer, GLM-5.3, GLM-5.3-Flash, Ling and Nemotron 3 (its mixture of experts). The
+Flint, Kolibri, LFM, Cohere (its mixture of experts), MiniMax, Muse Glimmer, GLM-5.3, GLM-5.3-Flash, Ling, Nemotron 3 (its mixture of experts) and
+Qwen 4 (Qwen3.8-Flash-Next and Qwen4). The
 file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's converter changed undone
 (a latent attention's product it stores as two tensors is joined back), so the engine describes and runs the file as it does the release. Where
 the converter stored a decay as -exp(A_log) or exp(A_log) (the Qwen3.5 layout, GLM-5.3-Flash, Ling, Nemotron 3), that tensor is read back within an
@@ -54,9 +55,12 @@ reads from GGUF: byte-level BPE with a pre-tokenizer it knows, or SentencePiece.
 
 Dory's GGUF runs its recurrent loops as many times as the file says (its maker's file says 4, the release's config 2), as llama.cpp does.
 
+A Qwen 4 GGUF's n-gram table is split back into the release's 128 shards and its hash constants are read from the metadata; the file's draft
+layer is not run (the model runs without its own drafter), and its vision tower is a file of its own that is not read.
+
 A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark and Mistral Large's GGUFs hold values the converter changed past
-undoing; the GGUF forms of Inkling 2, Hy4, Qwen3.8 Flash-Next and Qwen4, Ergo, A.X-K2, ERNIE 5.5 and AliceAI are refused by name as not read yet.
-Run their Hugging Face checkpoints instead.
+undoing; the GGUF forms of Inkling 2, Hy4, Ergo, A.X-K2, ERNIE 5.5 and AliceAI are refused by name as not read yet, each saying what is missing.
+MiniCPM5's mixture of experts is refused by name: the engine does not run that family. Run their Hugging Face checkpoints instead.
 
 ### Quantized GGUF files
 

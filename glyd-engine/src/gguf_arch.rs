@@ -112,6 +112,21 @@ pub enum Get {
     /// Per layer, the name of the layer's character in a text of one character a layer, as many as the layers (Dory's `layer_pattern`: `S` a sliding
     /// attention, `*` a full one, `-` an MLP). A character with no name here is refused.
     Chars(&'static str, &'static [(char, &'static str)]),
+    /// A list of counts, each one more (layers the converter writes from 0, where the release counts them from 1).
+    OneBased(&'static str),
+    /// The count `a` times the length of the list `b` (Qwen4's n-gram embedding's width: a table's row times the tables).
+    TimesLen(&'static str, &'static str),
+    /// A value by a text of the file's metadata (a whole key, not the architecture's): the JSON text of the first value it is, else of `or` (the class of a
+    /// family two releases of which the converter writes under one architecture, told apart by their tokenizer's name).
+    Text(&'static str, &'static [(&'static str, &'static str)], &'static str),
+    /// Qwen 4's hashed n-gram embedding, as config keys merged into the object at the path: `ngram_vocab_size_base` and
+    /// `make_ngram_vocab_size_divisible_by`, which the file does not hold, from what it does: its tables' sizes `sizes` (the primes from the base on),
+    /// their offsets `offsets`, the hash's multipliers `mults` and the stored table `table`'s rows. Any base past the prime before the first table's size
+    /// makes the same tables: the roundest is taken (the releases' 10,000,000 and 20,000,000), and the largest power of two the rows are a multiple of
+    /// as the padding, which makes the same rows (Qwen4's 512; Qwen3.8-Flash-Next's 128, whose rows are a multiple of 512 too); one n-gram layer, tables
+    /// of consecutive primes, offsets their running sums and the multipliers of the class's seed (1234, which no file holds) are checked, and refused
+    /// otherwise.
+    Ngram { sizes: &'static str, offsets: &'static str, mults: &'static str, table: &'static str },
 }
 
 /// What the converter did to a stored tensor's rows or values, undone.
@@ -134,9 +149,14 @@ pub enum Op {
     /// the rows (the output product).
     VHeads { qk: bool, head: bool, cols: bool },
     /// One of the stored tensors a release's tensor of heads is cut into (the latent attention's kv_b product, which the converter stores as k_b and v_b):
-    /// stored [heads, rows, cols], or `turned` [heads, cols, rows] (each head's turned), its rows a head the config key `rows`'s. The release's tensor is
-    /// each head's rows of every part in turn, the parts in the order the row lists them, each under the one release name.
-    Join { rows: &'static str, turned: bool },
+    /// stored [heads, rows, cols], or `turned` [heads, cols, rows] (each head's turned), its rows a head the product of the config keys `rows` (as a
+    /// split's part's: numbers and keys). The release's tensor is each head's rows of every part in turn, the parts in the order the row lists them, each
+    /// under the one release name. A part stored [rows, cols] is one head (Qwen 4's indexer's one product of queries and keys, which the converter stores
+    /// as two).
+    Join { rows: &'static [&'static str], turned: bool },
+    /// The stored table is the release's shards (`{S}` in the release's name), as many as the config key `parts` says, each an equal run of its rows, in
+    /// order; `{L}` in the name is the one layer of the config's one-based list `layer` (Qwen 4's n-gram table, which the converter joins into one).
+    Shards { parts: &'static str, layer: &'static str },
     /// The name applies at the layers that have the stored tensor `blk.N.<suffix>`, and a later entry of the stored name at the others (one stored name
     /// that is two of the release's by the layer's kind: Ling's attention output, `dense` at its latent attention's layers and `o_proj` at the others).
     With(&'static str),
@@ -168,6 +188,9 @@ pub struct Row {
     pub tensors: &'static [Names],
     /// Stored names that mean a form of the family the engine does not run, and why.
     pub refuse: &'static [(&'static str, &'static str)],
+    /// The release's int64 tensors the converter writes as lists of the metadata (Qwen 4's hash constants, which a tensor of the file could not hold
+    /// exactly): the metadata key (the architecture's), the release's name, and the config's one-based list of layers whose one layer is `{L}` in it.
+    pub ints: &'static [(&'static str, &'static str, &'static str)],
 }
 
 /// Config keys and where they are read from.
@@ -352,6 +375,7 @@ pub const ROWS: &[Row] = &[
         splits: &[],
         tensors: &[LLAMA_LAYER, DENSE_NORMS, QWEN3_QK],
         refuse: &[],
+        ints: &[],
     },
     // Llama and Mistral's dense decoders (`llama`: llama.cpp writes both so): the queries' and keys' rows turned for its rotary, the rest as released. A
     // Mistral release's sliding window is not in the file (the converter does not write it), nor the parameters of Llama 3's rope scaling.
@@ -375,6 +399,7 @@ pub const ROWS: &[Row] = &[
             ("rope_freqs.weight", "a rope scaled as Llama 3's is (rope_freqs.weight), whose parameters the file does not hold"),
             ("blk.{L}.ffn_gate_exps.weight", "a mixture of experts of the Mixtral kind, which is not a family of the engine"),
         ],
+        ints: &[],
     },
     // Gemma 4 (dense): the release's tensors, nothing changed (Gemma 4's norms are not stored as 1 + w); the converter makes the full layers' table of
     // rotary frequencies, which gives their rotated share.
@@ -438,6 +463,7 @@ pub const ROWS: &[Row] = &[
             ],
         ],
         refuse: &[("blk.{L}.ffn_gate_inp.weight", "Gemma 4's mixture of experts (26B-A4B), which the engine does not run")],
+        ints: &[],
     },
     // The Qwen3.5 layout, dense (Qwen3.8's dense releases): the draft layer the converter counts with the layers is left, as the description leaves it.
     Row {
@@ -457,6 +483,7 @@ pub const ROWS: &[Row] = &[
             ],
         ],
         refuse: &[],
+        ints: &[],
     },
     // The Qwen3.5 layout with experts (Qwen3.8's releases with experts): the experts stacked a layer, a tensor an expert again.
     Row {
@@ -489,6 +516,7 @@ pub const ROWS: &[Row] = &[
             ],
         ],
         refuse: &[],
+        ints: &[],
     },
     // Granite, dense (`granite`: Granite 4.1 and 4.2): Llama's layer, the queries' and keys' rows turned as Llama's, and the family's four scales, each read
     // from the file where it holds one (the converter writes a scale that is not 0; one the file does not say is the configuration class's, 1). The
@@ -503,6 +531,7 @@ pub const ROWS: &[Row] = &[
         splits: &[],
         tensors: &[LLAMA_LAYER, DENSE_NORMS, LLAMA_QK],
         refuse: &[],
+        ints: &[],
     },
     // Granite Swash with experts (`granite_swa` with routers): the queries' and keys' rows turned as Llama's, the experts and the shared MLP as released
     // (stacked, the shared MLP's gate and up products one tensor under the converter's "up" name). Before the dense row, which has the same architecture.
@@ -536,6 +565,7 @@ pub const ROWS: &[Row] = &[
             ],
         ],
         refuse: &[],
+        ints: &[],
     },
     // Granite Swash (dense): Llama's layer with attention sinks and the family's scales.
     Row {
@@ -548,6 +578,7 @@ pub const ROWS: &[Row] = &[
         splits: &[],
         tensors: &[LLAMA_LAYER, DENSE_NORMS, LLAMA_QK, GRANITE_SINKS],
         refuse: &[],
+        ints: &[],
     },
     // Domyn Edge: a norm before and after each part, its layers of two sorts (rotary and windowed, or neither and whole), their head widths, as released.
     Row {
@@ -593,6 +624,7 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.ffn_down.weight", "model.layers.{L}.feedforward.down_proj.weight", &[]),
         ]],
         refuse: &[],
+        ints: &[],
     },
     // Mellum: sliding and full layers with a mixture of experts each (the converter cannot write a dense layer), the experts stacked; its draft layers,
     // which the converter counts with the layers, left as the description leaves them.
@@ -648,6 +680,7 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.ffn_down_exps.weight", "model.layers.{L}.mlp.experts.{E}.down_proj.weight", &[Op::Experts]),
         ]],
         refuse: &[],
+        ints: &[],
     },
     // Aion: Qwen3's attention (the rows as released, q and k normed a head) and a gated MLP in every layer; sliding and full layers, YaRN on the full ones
     // and the plain rotary on the sliding ones, each at its own base.
@@ -681,6 +714,7 @@ pub const ROWS: &[Row] = &[
         splits: &[],
         tensors: &[LLAMA_LAYER, DENSE_NORMS, QWEN3_QK],
         refuse: &[],
+        ints: &[],
     },
     // Dory: the release's tensors under GGUF names, nothing changed; a block is an attention or an MLP, numbered as the release numbers them, and the
     // residual's rate a block, one stored name, is the attention's or the MLP's by the block's kind. The recurrent loops are the file's count, which the
@@ -741,6 +775,7 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.ffn_up_scale.weight", "backbone.layers.{L}.mixer.suv_up", &[]),
         ]],
         refuse: &[],
+        ints: &[],
     },
     // Nanbeige: Llama's layer (its queries' and keys' rows turned) and the passes over the layers.
     Row {
@@ -756,6 +791,7 @@ pub const ROWS: &[Row] = &[
         splits: &[],
         tensors: &[LLAMA_LAYER, DENSE_NORMS, LLAMA_QK],
         refuse: &[],
+        ints: &[],
     },
     // Ricursive: a norm before and after each part, sliding layers with the rotary and full ones without, the output gate and the value residual where the
     // file has their tensors (the converter writes no key for them).
@@ -803,6 +839,7 @@ pub const ROWS: &[Row] = &[
             ],
         ],
         refuse: &[],
+        ints: &[],
     },
     // Beam: a norm before and after each part, sliding layers with the rotary and full ones with none (llama.cpp writes the sliding layers' rotary for both),
     // the output gate with its bias, its leading dense layers and its experts (stacked, chosen in groups, their routers f32 as released).
@@ -861,6 +898,7 @@ pub const ROWS: &[Row] = &[
             EXPERTS,
         ],
         refuse: &[],
+        ints: &[],
     },
     // Flint: Qwen's layer with attention sinks, sliding layers, layers with no rotary, its leading dense layers and its experts (stacked) with a shared
     // expert, sigmoid-routed.
@@ -924,6 +962,7 @@ pub const ROWS: &[Row] = &[
             EXPERTS,
         ],
         refuse: &[],
+        ints: &[],
     },
     // Kolibri: a norm after each part besides the one before it, sliding layers, its experts (stacked) with a shared expert, sigmoid-routed with a choice
     // bias.
@@ -976,6 +1015,7 @@ pub const ROWS: &[Row] = &[
             EXPERTS,
         ],
         refuse: &[],
+        ints: &[],
     },
     // LFM3: layers of short convolutions and of attention (sliding or full, gated), a norm after each part besides the one before it, the final norm under
     // the release's name of it; the converter makes the full layers' table of rotary frequencies, which gives their rotated share.
@@ -1037,6 +1077,7 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.ffn_down.weight", "model.layers.{L}.feed_forward.w2.weight", &[]),
         ]],
         refuse: &[],
+        ints: &[],
     },
     // Cohere's mixture of experts (`cohere2moe`: North Mini Code): a parallel block, sliding and full layers, a dense prefix of its own width, then the
     // experts (stacked) with the shared ones where the file has them. The converter writes the prefix's width as the feed-forward's and the experts' as
@@ -1095,6 +1136,7 @@ pub const ROWS: &[Row] = &[
             EXPERTS,
         ],
         refuse: &[],
+        ints: &[],
     },
     // MiniMax M3 (`minimax-m3`): the text model of the release's wrapper, its norms stored as 1 + w, per-head norms of the queries and keys, its leading
     // dense layers and its experts (stacked, with a choice bias and a shared expert), and the indexer of its sparse layers, which chooses blocks and adds
@@ -1172,6 +1214,7 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.ffn_down_shexp.weight", "language_model.model.layers.{L}.block_sparse_moe.shared_experts.down_proj.weight", &[]),
         ]],
         refuse: &[],
+        ints: &[],
     },
     // Muse Glimmer (`muse-glimmer`): the text model of the release's wrapper. A norm before and after each part, the four stored as 1 + w; sliding layers,
     // which turn positions, and full ones, which have none (llama.cpp turns the sliding layers and no others, by the one base the file gives); the
@@ -1229,6 +1272,7 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.ffn_down.weight", "model.language_model.layers.{L}.mlp.down_proj.weight", &[]),
         ]],
         refuse: &[],
+        ints: &[],
     },
     // GLM-5.3 (`glm-dsa`): DeepSeek's latent attention with an indexer (its own a layer, or the picks of the layer before), the leading dense layers, the
     // experts (stacked; sigmoid-routed with a choice bias; a shared expert), and the draft layer, which the description reads as a draft head of the
@@ -1288,8 +1332,8 @@ pub const ROWS: &[Row] = &[
                 ("blk.{L}.attn_q_b.weight", "model.layers.{L}.self_attn.q_b_proj.weight", &[]),
                 ("blk.{L}.attn_kv_a_mqa.weight", "model.layers.{L}.self_attn.kv_a_proj_with_mqa.weight", &[]),
                 ("blk.{L}.attn_kv_a_norm.weight", "model.layers.{L}.self_attn.kv_a_layernorm.weight", &[]),
-                ("blk.{L}.attn_k_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: "qk_nope_head_dim", turned: true }]),
-                ("blk.{L}.attn_v_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: "v_head_dim", turned: false }]),
+                ("blk.{L}.attn_k_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: &["qk_nope_head_dim"], turned: true }]),
+                ("blk.{L}.attn_v_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: &["v_head_dim"], turned: false }]),
                 ("blk.{L}.indexer.attn_q_b.weight", "model.layers.{L}.self_attn.indexer.wq_b.weight", &[]),
                 ("blk.{L}.indexer.attn_k.weight", "model.layers.{L}.self_attn.indexer.wk.weight", &[]),
                 ("blk.{L}.indexer.k_norm.weight", "model.layers.{L}.self_attn.indexer.k_norm.weight", &[]),
@@ -1308,6 +1352,7 @@ pub const ROWS: &[Row] = &[
             EXPERTS,
         ],
         refuse: &[],
+        ints: &[],
     },
     // GLM-5.3-Flash (`glm5-next`): the text model of the release's wrapper on residual streams (hyper-connections, their mixes a block), its
     // layers the Kimi delta attention or a latent attention with no rotary and an indexer over pools of keys, the leading dense layers and the experts
@@ -1399,8 +1444,12 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.attn_q_b.weight", "model.language_model.layers.{L}.self_attn.q_b_proj.weight", &[]),
             ("blk.{L}.attn_kv_a_mqa.weight", "model.language_model.layers.{L}.self_attn.kv_a_proj_with_mqa.weight", &[]),
             ("blk.{L}.attn_kv_a_norm.weight", "model.language_model.layers.{L}.self_attn.kv_a_layernorm.weight", &[]),
-            ("blk.{L}.attn_k_b.weight", "model.language_model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: "qk_nope_head_dim", turned: true }]),
-            ("blk.{L}.attn_v_b.weight", "model.language_model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: "v_head_dim", turned: false }]),
+            (
+                "blk.{L}.attn_k_b.weight",
+                "model.language_model.layers.{L}.self_attn.kv_b_proj.weight",
+                &[Op::Join { rows: &["qk_nope_head_dim"], turned: true }],
+            ),
+            ("blk.{L}.attn_v_b.weight", "model.language_model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: &["v_head_dim"], turned: false }]),
             ("blk.{L}.indexer.attn_q_b.weight", "model.language_model.layers.{L}.self_attn.indexer.wq_b.weight", &[]),
             ("blk.{L}.indexer.attn_k.weight", "model.language_model.layers.{L}.self_attn.indexer.wk.weight", &[]),
             ("blk.{L}.indexer.k_norm.weight", "model.language_model.layers.{L}.self_attn.indexer.k_norm.weight", &[]),
@@ -1421,6 +1470,7 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.ffn_down_shexp.weight", "model.language_model.layers.{L}.mlp.shared_experts.down_proj.weight", &[]),
         ]],
         refuse: &[],
+        ints: &[],
     },
     // Ling (`bailingmoe3`): the text model alone (`bailing_hybrid`), groups of layers of the Kimi delta attention each closed by a latent attention with
     // a head-wise output gate, the leading dense layers and the experts (stacked; sigmoid-routed in groups with a choice bias; a shared MLP; a limit a
@@ -1501,8 +1551,8 @@ pub const ROWS: &[Row] = &[
                 ("blk.{L}.attn_q_b.weight", "model.layers.{L}.attention.q_b_proj.weight", &[]),
                 ("blk.{L}.attn_kv_a_mqa.weight", "model.layers.{L}.attention.kv_a_proj_with_mqa.weight", &[]),
                 ("blk.{L}.attn_kv_a_norm.weight", "model.layers.{L}.attention.kv_a_layernorm.weight", &[]),
-                ("blk.{L}.attn_k_b.weight", "model.layers.{L}.attention.kv_b_proj.weight", &[Op::Join { rows: "qk_nope_head_dim", turned: true }]),
-                ("blk.{L}.attn_v_b.weight", "model.layers.{L}.attention.kv_b_proj.weight", &[Op::Join { rows: "v_head_dim", turned: false }]),
+                ("blk.{L}.attn_k_b.weight", "model.layers.{L}.attention.kv_b_proj.weight", &[Op::Join { rows: &["qk_nope_head_dim"], turned: true }]),
+                ("blk.{L}.attn_v_b.weight", "model.layers.{L}.attention.kv_b_proj.weight", &[Op::Join { rows: &["v_head_dim"], turned: false }]),
                 ("blk.{L}.ffn_gate.weight", "model.layers.{L}.mlp.gate_proj.weight", &[]),
                 ("blk.{L}.ffn_up.weight", "model.layers.{L}.mlp.up_proj.weight", &[]),
                 ("blk.{L}.ffn_down.weight", "model.layers.{L}.mlp.down_proj.weight", &[]),
@@ -1519,6 +1569,7 @@ pub const ROWS: &[Row] = &[
             EXPERTS,
         ],
         refuse: &[],
+        ints: &[],
     },
     // Nemotron 3 (`nemotron_h_moe`): layers of Mamba-2, of attention with no positions, and of experts (relu2, not gated; sigmoid-routed with a choice
     // bias; a shared expert; a latent projection around them where the release has one). The converter writes the layers' kinds as their KV heads and
@@ -1589,6 +1640,170 @@ pub const ROWS: &[Row] = &[
             ("blk.{L}.ffn_down_shexp.weight", "backbone.layers.{L}.mixer.shared_experts.down_proj.weight", &[]),
         ]],
         refuse: &[],
+        ints: &[],
+    },
+    // Qwen 4 (`qwen4exp`: Qwen3.8-Flash-Next, the preview, and Qwen4, the release, under one architecture, told apart by the name of their tokenizer the
+    // converter writes, `qwen4` for Qwen4's): the Qwen3.5 layout's Gated DeltaNet and gated attention with an indexer, every block in gated residuals over
+    // streams in place of its norm, the experts stacked, and the hashed n-gram embedding before one layer. Undone: the norms stored as 1 + w, the value
+    // heads tiled and A_log as -exp(A_log) (Qwen3.5's), the indexer's one product of queries and keys stored as two (joined back), the experts' gate and up
+    // products stored as two (joined back, each expert's gate rows then its up rows), each residual's mixing product merged with its injection
+    // ([down | inject], split back), and the n-gram table's shards joined into one (split back into the release's 128, a number the file does not hold
+    // but both releases have) with its hash constants, int64 tensors of the release, as lists of the metadata. The base and padding of the n-gram tables
+    // are not in the file: `Get::Ngram` takes them from the tables' sizes and checks them. The draft layer the converter counts with the layers is left
+    // (its front's two products are stored as one, by their columns).
+    Row {
+        archs: &["qwen4exp"],
+        when: None,
+        family: "Qwen 4",
+        architecture: "Qwen4ExpForConditionalGeneration",
+        model_type: "qwen4_exp",
+        keys: &[&[
+            (
+                "architectures",
+                Get::Text("tokenizer.ggml.pre", &[("qwen4", "[\"Qwen4MoeForConditionalGeneration\"]")], "[\"Qwen4ExpForConditionalGeneration\"]"),
+            ),
+            ("model_type", Get::Text("tokenizer.ggml.pre", &[("qwen4", "\"qwen4_moe\"")], "\"qwen4_exp\"")),
+            ("tie_word_embeddings", Get::Tied),
+            ("text_config.model_type", Get::Text("tokenizer.ggml.pre", &[("qwen4", "\"qwen4_moe_text\"")], "\"qwen4_exp_text\"")),
+            ("text_config.hidden_size", Get::U("embedding_length")),
+            ("text_config.num_hidden_layers", Get::Less("block_count", "nextn_predict_layers")),
+            ("text_config.vocab_size", Get::Vocab),
+            ("text_config.tie_word_embeddings", Get::Tied),
+            ("text_config.rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+            ("text_config.num_attention_heads", Get::U("attention.head_count")),
+            ("text_config.num_key_value_heads", Get::U("attention.head_count_kv")),
+            ("text_config.head_dim", Get::U("attention.key_length")),
+            ("text_config.max_position_embeddings", Get::U("context_length")),
+            ("text_config.full_attention_interval", Get::Uo("full_attention_interval")),
+            ("text_config.layer_types", Get::Kinds("attention.recurrent_layers", "linear_attention", "full_attention")),
+            ("text_config.linear_conv_kernel_dim", Get::U("ssm.conv_kernel")),
+            ("text_config.linear_key_head_dim", Get::U("ssm.state_size")),
+            ("text_config.linear_num_key_heads", Get::U("ssm.group_count")),
+            ("text_config.linear_num_value_heads", Get::U("ssm.time_step_rank")),
+            ("text_config.linear_value_head_dim", Get::Div("ssm.inner_size", "ssm.time_step_rank")),
+            ("text_config.rope_parameters.rope_type", Get::Lit("\"default\"")),
+            ("text_config.rope_parameters.rope_theta", Get::F("rope.freq_base")),
+            ("text_config.rope_parameters.partial_rotary_factor", Get::Ratio("rope.dimension_count", "attention.key_length")),
+            ("text_config.rope_parameters.mrope_section", Get::Three("rope.dimension_sections")),
+            ("text_config.rope_parameters.mrope_interleaved", Get::Lit("true")),
+            ("text_config.rope_parameters", Get::Scaling),
+            ("text_config.attention_bias", Get::Lit("false")),
+            ("text_config.hidden_act", Get::Lit("\"silu\"")),
+            ("text_config.output_gate_type", Get::Lit("\"sigmoid\"")),
+            ("text_config.mamba_ssm_dtype", Get::Lit("\"float32\"")),
+            ("text_config.num_experts", Get::U("expert_count")),
+            ("text_config.num_experts_per_tok", Get::U("expert_used_count")),
+            ("text_config.moe_intermediate_size", Get::U("expert_feed_forward_length")),
+            ("text_config.shared_expert_intermediate_size", Get::Uo("expert_shared_feed_forward_length")),
+            ("text_config.hc_count", Get::U("hyper_connection.count")),
+            ("text_config.hc_lowrank", Get::U("hyper_connection.low_rank")),
+            ("text_config.indexer_n_heads", Get::U("attention.indexer.head_count")),
+            ("text_config.indexer_kv_heads", Get::Lit("1")),
+            ("text_config.indexer_head_dim", Get::U("attention.indexer.key_length")),
+            ("text_config.indexer_budget", Get::U("attention.indexer.top_k")),
+            ("text_config.indexer_compress_ratio", Get::Max("attention.compress_ratios")),
+            ("text_config.ple_layer_ids", Get::OneBased("ple.layers")),
+            ("text_config.ngram_size", Get::U("ple.ngram_size")),
+            ("text_config.heads_per_ngram", Get::U("ple.heads_per_ngram")),
+            ("text_config.ple_conv_kernel_size", Get::U("ple.conv_kernel")),
+            ("text_config.ple_embed_dim", Get::TimesLen("embedding_length_per_layer_input", "ple.head_vocab_sizes")),
+            ("text_config.eos_token_id", Get::U("ple.eos_token_id")),
+            ("text_config.split_ngram_parts", Get::Lit("128")),
+            (
+                "text_config",
+                Get::Ngram { sizes: "ple.head_vocab_sizes", offsets: "ple.head_offsets", mults: "ple.layer_multipliers", table: "per_layer_token_embd.weight" },
+            ),
+        ]],
+        splits: &[
+            (
+                "blk.{L}.attn_qkv_gate.weight",
+                &[
+                    ("blk.{L}.attn_qkv.weight", &["2", "linear_num_key_heads", "linear_key_head_dim", "+", "linear_num_value_heads", "linear_value_head_dim"]),
+                    ("blk.{L}.attn_gate.weight", &[]),
+                ],
+            ),
+            ("blk.{L}.ssm_beta_alpha.weight", &[("blk.{L}.ssm_beta.weight", &["linear_num_value_heads"]), ("blk.{L}.ssm_alpha.weight", &[])]),
+            ("blk.{L}.hc_attn_down_inject.weight", &[("blk.{L}.hc_attn_down.weight", &["hc_lowrank"]), ("blk.{L}.hc_attn_inject.weight", &[])]),
+            ("blk.{L}.hc_ffn_down_inject.weight", &[("blk.{L}.hc_ffn_down.weight", &["hc_lowrank"]), ("blk.{L}.hc_ffn_inject.weight", &[])]),
+        ],
+        tensors: &[&[
+            ("token_embd.weight", "model.language_model.embed_tokens.weight", &[]),
+            ("output.weight", "lm_head.weight", &[]),
+            ("output_hc_norm.weight", "model.language_model.hyper_connection_mixer.hc_norm.weight", &[Op::LessOne]),
+            ("output_hc_down.weight", "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", &[]),
+            ("output_hc_up.weight", "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", &[]),
+            ("blk.{L}.hc_attn_norm.weight", "model.language_model.layers.{L}.attn_hyper_connection.hc_norm.weight", &[Op::LessOne]),
+            ("blk.{L}.hc_attn_down.weight", "model.language_model.layers.{L}.attn_hyper_connection.input_mix_weight_down.weight", &[]),
+            ("blk.{L}.hc_attn_up.weight", "model.language_model.layers.{L}.attn_hyper_connection.input_mix_weight_up.weight", &[]),
+            ("blk.{L}.hc_attn_inject.weight", "model.language_model.layers.{L}.attn_hyper_connection.block_inject_weight.weight", &[]),
+            ("blk.{L}.hc_ffn_norm.weight", "model.language_model.layers.{L}.mlp_hyper_connection.hc_norm.weight", &[Op::LessOne]),
+            ("blk.{L}.hc_ffn_down.weight", "model.language_model.layers.{L}.mlp_hyper_connection.input_mix_weight_down.weight", &[]),
+            ("blk.{L}.hc_ffn_up.weight", "model.language_model.layers.{L}.mlp_hyper_connection.input_mix_weight_up.weight", &[]),
+            ("blk.{L}.hc_ffn_inject.weight", "model.language_model.layers.{L}.mlp_hyper_connection.block_inject_weight.weight", &[]),
+            ("blk.{L}.attn_q.weight", "model.language_model.layers.{L}.self_attn.q_proj.weight", &[]),
+            ("blk.{L}.attn_k.weight", "model.language_model.layers.{L}.self_attn.k_proj.weight", &[]),
+            ("blk.{L}.attn_v.weight", "model.language_model.layers.{L}.self_attn.v_proj.weight", &[]),
+            ("blk.{L}.attn_output.weight", "model.language_model.layers.{L}.self_attn.o_proj.weight", &[]),
+            ("blk.{L}.attn_q_norm.weight", "model.language_model.layers.{L}.self_attn.q_norm.weight", &[Op::LessOne]),
+            ("blk.{L}.attn_k_norm.weight", "model.language_model.layers.{L}.self_attn.k_norm.weight", &[Op::LessOne]),
+            (
+                "blk.{L}.indexer.q_proj.weight",
+                "model.language_model.layers.{L}.self_attn.indexer.index_qk_proj.weight",
+                &[Op::Join { rows: &["indexer_n_heads", "indexer_head_dim"], turned: false }],
+            ),
+            (
+                "blk.{L}.indexer.k_proj.weight",
+                "model.language_model.layers.{L}.self_attn.indexer.index_qk_proj.weight",
+                &[Op::Join { rows: &["indexer_kv_heads", "indexer_head_dim"], turned: false }],
+            ),
+            ("blk.{L}.indexer.q_norm.weight", "model.language_model.layers.{L}.self_attn.indexer.q_layernorm.weight", &[Op::LessOne]),
+            ("blk.{L}.indexer.k_norm.weight", "model.language_model.layers.{L}.self_attn.indexer.k_layernorm.weight", &[Op::LessOne]),
+            ("blk.{L}.attn_qkv.weight", "model.language_model.layers.{L}.linear_attn.in_proj_qkv.weight", &[Op::VHeads { qk: true, head: true, cols: false }]),
+            ("blk.{L}.attn_gate.weight", "model.language_model.layers.{L}.linear_attn.in_proj_z.weight", &[Op::VHeads { qk: false, head: true, cols: false }]),
+            ("blk.{L}.ssm_beta.weight", "model.language_model.layers.{L}.linear_attn.in_proj_b.weight", &[Op::VHeads { qk: false, head: false, cols: false }]),
+            ("blk.{L}.ssm_alpha.weight", "model.language_model.layers.{L}.linear_attn.in_proj_a.weight", &[Op::VHeads { qk: false, head: false, cols: false }]),
+            ("blk.{L}.ssm_conv1d.weight", "model.language_model.layers.{L}.linear_attn.conv1d.weight", &[Op::VHeads { qk: true, head: true, cols: false }]),
+            ("blk.{L}.ssm_a", "model.language_model.layers.{L}.linear_attn.A_log", &[Op::VHeads { qk: false, head: false, cols: false }, Op::LogNeg]),
+            ("blk.{L}.ssm_dt.bias", "model.language_model.layers.{L}.linear_attn.dt_bias", &[Op::VHeads { qk: false, head: false, cols: false }]),
+            ("blk.{L}.ssm_norm.weight", "model.language_model.layers.{L}.linear_attn.norm.weight", &[]),
+            ("blk.{L}.ssm_out.weight", "model.language_model.layers.{L}.linear_attn.out_proj.weight", &[Op::VHeads { qk: false, head: true, cols: true }]),
+            ("blk.{L}.ffn_gate_inp.weight", "model.language_model.layers.{L}.mlp.gate.weight", &[]),
+            (
+                "blk.{L}.ffn_gate_exps.weight",
+                "model.language_model.layers.{L}.mlp.experts.gate_up_proj",
+                &[Op::Join { rows: &["moe_intermediate_size"], turned: false }],
+            ),
+            (
+                "blk.{L}.ffn_up_exps.weight",
+                "model.language_model.layers.{L}.mlp.experts.gate_up_proj",
+                &[Op::Join { rows: &["moe_intermediate_size"], turned: false }],
+            ),
+            ("blk.{L}.ffn_down_exps.weight", "model.language_model.layers.{L}.mlp.experts.down_proj", &[]),
+            ("blk.{L}.ffn_gate_inp_shexp.weight", "model.language_model.layers.{L}.mlp.shared_expert_gate.weight", &[]),
+            ("blk.{L}.ffn_gate_shexp.weight", "model.language_model.layers.{L}.mlp.shared_expert.gate_proj.weight", &[]),
+            ("blk.{L}.ffn_up_shexp.weight", "model.language_model.layers.{L}.mlp.shared_expert.up_proj.weight", &[]),
+            ("blk.{L}.ffn_down_shexp.weight", "model.language_model.layers.{L}.mlp.shared_expert.down_proj.weight", &[]),
+            ("blk.{L}.ple_norm_query.weight", "model.language_model.layers.{L}.ple.norm_query.weight", &[Op::LessOne]),
+            ("blk.{L}.ple_key.weight", "model.language_model.layers.{L}.ple.key_proj.weight", &[]),
+            ("blk.{L}.ple_value.weight", "model.language_model.layers.{L}.ple.value_proj.weight", &[]),
+            ("blk.{L}.ple_norm_key.weight", "model.language_model.layers.{L}.ple.norm_key.weight", &[Op::LessOne]),
+            ("blk.{L}.ple_norm_conv.weight", "model.language_model.layers.{L}.ple.norm_conv.weight", &[Op::LessOne]),
+            ("blk.{L}.ple_conv1d.weight", "model.language_model.layers.{L}.ple.conv1d.weight", &[]),
+            (
+                "per_layer_token_embd.weight",
+                "model.language_model.layers.{L}.ple.ple_embedding.ngram_embedding.shard_{S}.weight",
+                &[Op::Shards { parts: "split_ngram_parts", layer: "ple_layer_ids" }],
+            ),
+        ]],
+        refuse: &[
+            ("per_layer_token_embd.scale", "an FP8 n-gram table with one scale for the whole table, which no reader of a table read by rows takes"),
+            ("blk.{L}.ffn_gate_up_exps.weight", "the experts' gate and up products as one, which this reading does not take yet"),
+        ],
+        ints: &[
+            ("ple.layer_multipliers", "model.language_model.layers.{L}.ple.ple_embedding.layer_multipliers", "ple_layer_ids"),
+            ("ple.head_vocab_sizes", "model.language_model.layers.{L}.ple.ple_embedding.ngram_heads_vocab_sizes", "ple_layer_ids"),
+            ("ple.head_offsets", "model.language_model.layers.{L}.ple.ple_embedding.ngram_heads_offsets", "ple_layer_ids"),
+        ],
     },
 ];
 
@@ -1611,14 +1826,6 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
         "Mistral Large",
         "the converter reads Mistral's own checkpoint layout, not the release's Hugging Face one, and stores the rotary's lerope alpha as exp(-alpha)",
     ),
-    // (a family whose GGUF form the converter defines and the table does not make a release of yet: the n-gram embedding's shards, one stored table, and
-    // its hash constants, int64 tensors of the release, which the reading does not make of the metadata)
-    (
-        &["qwen4exp"],
-        "Qwen3.8 Flash-Next and Qwen4",
-        "the converter joins the shards of the n-gram embedding into one table with its scale multiplied in, moves the hash constants, which are \
-         tensors of the release, into the metadata, and splits the indexer's one product of queries and keys in two",
-    ),
     (
         &["nemotron_h"],
         "Nemotron-H",
@@ -1640,14 +1847,25 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
     (
         &["inkling2", "inkling2_loop"],
         "Inkling 2",
-        "its GGUF form is not mapped yet (the converter decodes the release's FP8 and FP4 experts, reorders their gate and up rows, flips the \
-         convolutions, and writes the relative attention and the attention residual under keys of its own)",
+        "its GGUF form is not mapped yet: the converter decodes the release's FP8 and FP4 experts to floats and puts each expert's interleaved gate and up \
+         rows into two halves, flips and turns the short convolutions' weights, turns the relative-position product, moves each attention-residual query \
+         to the block after its own, and for Inkling 2 Loop stacks the cross-pass queries a core layer; a row that undoes these, and a description of the \
+         experts as floats under the release's names, are missing",
     ),
     (
         &["hy_v4", "hyv4", "hy_v4_flash"],
         "Hy4",
-        "its GGUF form is not mapped yet (the latent attention's kv_b stored as two products, the residual streams, the indexer, and Hy4 Flash's \
-         n-gram memory)",
+        "its GGUF form is not mapped yet: the latent attention's kv_b stored as two products, the residual streams' mixing (hc fn, base and scale), the \
+         indexer and its compressor at the layers the file lists, the experts' gate and up stored apart, and Hy4 Flash's n-gram memory (its tables, \
+         token map and hash constants as metadata); the Hub's hyv4 files are written by the maker's own converter, and hy_v4_flash is not an \
+         architecture of the llama.cpp converter this reading follows, so what either changes is said by no source at hand",
+    ),
+    // (a recent family the engine does not run, whose GGUF form is on the Hub: said by name)
+    (
+        &["minicpm5_moe"],
+        "MiniCPM5's mixture of experts",
+        "the engine does not run this family from its release either: no description builder takes its gated attention, its leading dense layer and its \
+         experts routed by a sigmoid beside a shared one",
     ),
     (&["ergo"], "Ergo", "its GGUF form is not mapped yet"),
     (&["axk2"], "A.X-K2", "its GGUF form is not mapped yet"),
@@ -1998,6 +2216,26 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     Some(Value::Array(list?))
                 }
             },
+            Get::OneBased(k) => match key(k) {
+                None => None,
+                Some(v) => {
+                    let list = counts(v).ok_or_else(|| Refusal::new(format!("{arch}.{k}: not a list of counts"), ""))?;
+                    let one = |x: u64| x.checked_add(1).map(Value::from).ok_or_else(|| Refusal::new(format!("{arch}.{k}: a layer of {x}"), ""));
+                    Some(Value::Array(list.into_iter().map(one).collect::<Done<_>>()?))
+                }
+            },
+            Get::TimesLen(a, b) => match (u(a)?, key(b).and_then(M::as_array)) {
+                (Some(x), Some(list)) => {
+                    Some(Value::from(x.checked_mul(list.len() as u64).ok_or_else(|| Refusal::new(format!("{arch}.{a} {x} overflows"), ""))?))
+                }
+                _ => None,
+            },
+            Get::Text(k, values, or) => {
+                let t = g.str(k);
+                let text = values.iter().find(|(v, _)| Some(*v) == t).map_or(or, |(_, j)| *j);
+                Some(serde_json::from_str(text).map_err(|e| Refusal::new(format!("{path}: {e}"), ""))?)
+            }
+            Get::Ngram { sizes, offsets, mults, table } => Some(ngram_keys(g, arch, &Value::Object(cfg.clone()), [sizes, offsets, mults, table])?),
             Get::Floats(k) => match key(k) {
                 Some(M::Array(a)) => Some(Value::Array(
                     a.iter()
@@ -2063,6 +2301,70 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
 }
 
 /// `v` at `path` (keys joined by dots) in `cfg`, the objects on the way made; an object merged into one there.
+/// Qwen 4's n-gram embedding's two keys the file does not hold (`Get::Ngram`): the base its tables' sizes are the primes past, and the padding of its
+/// rows, from the sizes, offsets and multipliers the file holds as lists (`keys`: theirs, then the stored table's name), checked against them.
+fn ngram_keys(g: &Gguf, arch: &str, cfg: &Value, keys: [&str; 4]) -> Done<Value> {
+    use crate::runtime::reference::ngram;
+    let [sizes, offsets, mults, table] = keys;
+    let bad =
+        |what: String| Refusal::unsupported(format!("the GGUF's n-gram embedding: {what}"), "Run the model's Hugging Face checkpoint (safetensors) instead");
+    let list = |k: &str| g.get(&format!("{arch}.{k}")).and_then(counts).ok_or_else(|| no(arch, k));
+    let (sizes, offsets, mults) = (list(sizes)?, list(offsets)?, list(mults)?);
+    let tc = cfg.get("text_config").unwrap_or(cfg);
+    let layers = tc.get("ple_layer_ids").and_then(Value::as_array).map_or(0, Vec::len);
+    if layers != 1 {
+        return Err(bad(format!("{layers} layers of it, where the converter writes one table")));
+    }
+    let (order, per, vocab) = (cfg_u(cfg, "ngram_size")? as usize, cfg_u(cfg, "heads_per_ngram")? as usize, cfg_u(cfg, "vocab_size")? as usize);
+    let tables = order.checked_sub(1).and_then(|o| o.checked_mul(per)).filter(|&t| t > 0 && t <= 4096 && order <= 64);
+    if tables.is_none_or(|t| sizes.len() != t || offsets.len() != t) || mults.len() != order {
+        return Err(bad(format!(
+            "{} tables, {} offsets and {} multipliers, for n-grams up to {order} of {per} tables each",
+            sizes.len(),
+            offsets.len(),
+            mults.len()
+        )));
+    }
+    // (any base past the prime before the first table's size makes the same tables; the roundest is the release's)
+    let first = sizes[0];
+    if !(3..=1 << 40).contains(&first) || !ngram::is_prime(first) {
+        return Err(bad(format!("a first table of {first} rows, not a prime of the tables' kind")));
+    }
+    let prev = (2..first).rev().find(|&p| ngram::is_prime(p)).unwrap_or(1);
+    let base = (0..=12u32).rev().map(|k| 10u64.pow(k)).find_map(|m| Some((prev + 1).div_ceil(m) * m).filter(|&b| b <= first)).unwrap_or(first);
+    let n = crate::runtime::kinds::Ngram {
+        order,
+        heads: per,
+        dim: 0,
+        base,
+        vocab,
+        seed: 1234,
+        index: 0,
+        eos: 0,
+        streams: 0,
+        conv: 0,
+        dilation: order,
+        norm: crate::runtime::kinds::Norm::rms_plus_one(1e-6),
+        form: crate::runtime::kinds::NgramForm::Segmented,
+        table: crate::runtime::kinds::TableAt::Host,
+    };
+    let (want_sizes, want_offsets) = ngram::tables(&n);
+    if want_sizes != sizes || want_offsets != offsets {
+        return Err(bad(format!("tables of {sizes:?} rows at {offsets:?}, not the consecutive primes from {first} and their running sums")));
+    }
+    if ngram::multipliers(&n).map_err(|e| bad(e.msg))? != mults {
+        return Err(bad("hash multipliers that are not those of the class's seed (1234), and the file does not hold the seed it was made with".to_string()));
+    }
+    // (the rows: the sizes summed, padded to a multiple of the largest power of two that the stored table's rows are a multiple of)
+    let rows = g.tensor(table).and_then(|t| t.shape().first().copied()).ok_or_else(|| bad(format!("no {table}")))?;
+    let sum: u64 = sizes.iter().sum();
+    let pad = 1u64 << rows.trailing_zeros().min(40);
+    if rows < sum || rows - sum >= pad {
+        return Err(bad(format!("{table} has {rows} rows, where its tables have {sum}: not those rows padded to a power of two")));
+    }
+    Ok(serde_json::json!({ "ngram_vocab_size_base": base, "make_ngram_vocab_size_divisible_by": pad }))
+}
+
 fn put(cfg: &mut Map<String, Value>, path: &str, v: Value) {
     let mut at = cfg;
     let mut parts = path.split('.').peekable();
@@ -2158,6 +2460,8 @@ pub struct Out {
     pub values: Values,
     /// Where the file stores it as parts of its heads (`Op::Join`): the parts, in order (`src` is the first's); empty for one stored tensor's rows.
     pub join: Vec<Piece>,
+    /// Where it is a list of the file's metadata (`Row::ints`): its int64 values, written as they are (`src` names no tensor of it).
+    pub ints: Option<Vec<i64>>,
 }
 
 impl Out {
@@ -2343,23 +2647,45 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, read: &std::collections::BTreeSet<
             let mut col_step = None;
             let mut steps = v.steps;
             let mut experts: Option<u64> = None;
+            let mut shards: Option<(u64, u64)> = None;
             let mut conv = false;
             for op in ops {
                 let rows = view_rows(&v.shape);
                 match *op {
+                    Op::Shards { parts, layer } => {
+                        let n = cfg_u(cfg, parts)?;
+                        let at: Vec<u64> = cfg
+                            .get(layer)
+                            .or_else(|| cfg.get("text_config")?.get(layer))
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                            .unwrap_or_default();
+                        let (&[l], 2) = (&at[..], v.shape.len()) else {
+                            return Err(Refusal::new(format!("{}: {:?}, the table of one layer, where the config's {layer} is {at:?}", v.name, v.shape), ""));
+                        };
+                        if n == 0 || n > 1 << 16 || rows % n != 0 || l == 0 {
+                            return Err(Refusal::new(format!("{}: its {rows} rows are not {n} shards of the layer {l} (one-based)", v.name), ""));
+                        }
+                        shards = Some((n, l - 1));
+                    }
                     Op::LessOne => values = Values::LessOne,
                     Op::LogNeg => values = Values::LogNeg,
                     Op::Log => values = Values::Log,
                     Op::With(_) => {}
                     Op::Conv => conv = true,
                     Op::Join { rows: key, turned } => {
-                        let [h, a, b] = v.shape[..] else {
-                            return Err(Refusal::new(format!("{}: {:?}, where a part of a tensor of heads is [heads, rows, columns]", v.name, v.shape), ""));
+                        // (a part of a split is not joined: the join reads its stored tensor whole)
+                        let (h, a, b) = match v.shape[..] {
+                            [h, a, b] if steps.is_empty() => (h, a, b),
+                            [a, b] if steps.is_empty() && !turned => (1, a, b),
+                            _ => {
+                                return Err(Refusal::new(format!("{}: {:?}, where a part of a tensor of heads is [heads, rows, columns]", v.name, v.shape), ""))
+                            }
                         };
                         let (r, c) = if turned { (b, a) } else { (a, b) };
-                        let want = cfg_u(cfg, key)?;
+                        let want = rows_of(cfg, key)?;
                         if r != want {
-                            return Err(Refusal::new(format!("{}: {:?}, a head's rows not {key} {want}", v.name, v.shape), ""));
+                            return Err(Refusal::new(format!("{}: {:?}, a head's rows not {} {want}", v.name, v.shape, key.join(" ")), ""));
                         }
                         let e = joins.entry(name.clone()).or_insert((hf, Vec::new()));
                         e.1.push((at, Piece { src: v.src, rows: r, turned }, h, c));
@@ -2400,11 +2726,21 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, read: &std::collections::BTreeSet<
             if ops.iter().any(|op| matches!(op, Op::Join { .. })) {
                 continue;
             }
+            if let Some((n, l)) = shards {
+                let per = view_rows(&v.shape) / n;
+                for x in 0..n {
+                    let mut s = steps.clone();
+                    s.push(Step::Expert { rows: per, e: x });
+                    let name = name.replace("{L}", &l.to_string()).replace("{S}", &x.to_string());
+                    out.push(Out { name, shape: vec![per, cols], src: v.src, rows: per, cols, steps: s, col_step, values, join: Vec::new(), ints: None });
+                }
+                continue;
+            }
             match experts {
                 None => {
                     let rows = view_rows(&v.shape);
                     let shape = if conv { vec![rows, 1, cols] } else { v.shape.clone() };
-                    out.push(Out { name, shape, src: v.src, rows, cols, steps, col_step, values, join: Vec::new() });
+                    out.push(Out { name, shape, src: v.src, rows, cols, steps, col_step, values, join: Vec::new(), ints: None });
                 }
                 Some(e) => {
                     if !name.contains("{E}") {
@@ -2416,7 +2752,7 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, read: &std::collections::BTreeSet<
                         let mut s = steps.clone();
                         s.push(Step::Expert { rows, e: x });
                         let name = name.replace("{E}", &x.to_string());
-                        out.push(Out { name, shape: shape.clone(), src: v.src, rows, cols, steps: s, col_step, values, join: Vec::new() });
+                        out.push(Out { name, shape: shape.clone(), src: v.src, rows, cols, steps: s, col_step, values, join: Vec::new(), ints: None });
                     }
                 }
             }
@@ -2437,7 +2773,52 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, read: &std::collections::BTreeSet<
         let per = parts.iter().try_fold(0u64, |a, p| a.checked_add(p.1.rows));
         let rows = per.and_then(|p| p.checked_mul(heads)).ok_or_else(|| Refusal::new(format!("{name}: its rows overflow"), ""))?;
         let join: Vec<Piece> = parts.iter().map(|p| p.1).collect();
-        out.push(Out { name, shape: vec![rows, cols], src: join[0].src, rows, cols, steps: Vec::new(), col_step: None, values: Values::Stored, join });
+        out.push(Out {
+            name,
+            shape: vec![rows, cols],
+            src: join[0].src,
+            rows,
+            cols,
+            steps: Vec::new(),
+            col_step: None,
+            values: Values::Stored,
+            join,
+            ints: None,
+        });
+    }
+    // the release's int64 tensors the file holds as lists of its metadata, each in its one layer of the config's list
+    for (key, hf, layer) in row.ints {
+        let list = g.get(&format!("{arch}.{key}")).ok_or_else(|| no(arch, key))?;
+        let ints: Vec<i64> = list
+            .as_array()
+            .filter(|a| a.len() <= 1 << 16)
+            .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|u| i64::try_from(u).ok()).or(if let M::I(i) = x { Some(*i) } else { None })).collect())
+            .ok_or_else(|| Refusal::new(format!("{arch}.{key}: not a list of int64 values"), ""))?;
+        let at: Vec<u64> = cfg
+            .get(layer)
+            .or_else(|| cfg.get("text_config")?.get(layer))
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        let &[l] = &at[..] else {
+            return Err(Refusal::new(format!("{arch}.{key}: one layer's, where the config's {layer} is {at:?}"), ""));
+        };
+        if l == 0 {
+            return Err(Refusal::new(format!("{arch}.{key}: the layer 0 of a one-based list ({layer})"), ""));
+        }
+        let n = ints.len() as u64;
+        out.push(Out {
+            name: hf.replace("{L}", &(l - 1).to_string()),
+            shape: vec![n],
+            src: 0,
+            rows: n,
+            cols: 1,
+            steps: Vec::new(),
+            col_step: None,
+            values: Values::Stored,
+            join: Vec::new(),
+            ints: Some(ints),
+        });
     }
     Ok(out)
 }
@@ -2481,6 +2862,7 @@ mod tests {
         F32s(Vec<f32>),
         Bools(Vec<bool>),
         Ints(Vec<i32>),
+        U64s(Vec<u64>),
         Strs(Vec<String>),
     }
 
@@ -2515,6 +2897,10 @@ mod tests {
                 }
                 Meta::Ints(v) => {
                     b.extend(9u32.to_le_bytes().into_iter().chain(5u32.to_le_bytes()).chain((v.len() as u64).to_le_bytes()));
+                    b.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+                }
+                Meta::U64s(v) => {
+                    b.extend(9u32.to_le_bytes().into_iter().chain(10u32.to_le_bytes()).chain((v.len() as u64).to_le_bytes()));
                     b.extend(v.iter().flat_map(|x| x.to_le_bytes()));
                 }
                 Meta::Strs(v) => {
@@ -2612,6 +2998,8 @@ mod tests {
         shape: Vec<u64>,
         wide: bool,
         v: Vec<f32>,
+        /// An int64 tensor's values (`v` empty).
+        ints: Option<Vec<i64>>,
     }
 
     /// The value at `path`; the older keys of a rope (`rope_theta`, `rope_scaling`) where the config has them in `rope_parameters`, as the converter reads
@@ -2665,6 +3053,15 @@ mod tests {
             Some(Meta::Bools(v)) => v.clone(),
             _ => Vec::new(),
         };
+        // (the texts outside the architecture's keys a value is told by: `Get::Text`)
+        let mut text: BTreeMap<String, String> = BTreeMap::new();
+        // (the release's int64 tensors the converter writes as lists of the metadata: `Row::ints`)
+        for (key, hf, layer) in row.ints {
+            let l = at(cfg, &format!("text_config.{layer}")).or(at(cfg, layer)).and_then(Value::as_array).map(|a| a[0].as_u64().unwrap() - 1);
+            if let Some(t) = l.and_then(|l| ts.get(&hf.replace("{L}", &l.to_string()))) {
+                m.insert(key.to_string(), Meta::U64s(t.ints.as_ref().unwrap().iter().map(|&x| x as u64).collect()));
+            }
+        }
         // (two passes: a value at the layers of a kind needs the kinds)
         for pass in 0..2 {
             for (path, get) in &keys {
@@ -2750,6 +3147,29 @@ mod tests {
                         if let Some(a) = v.and_then(Value::as_array) {
                             let of = |x: &Value| names.iter().find(|(_, n)| x.as_str() == Some(n)).unwrap_or_else(|| panic!("{path}: {x}")).0;
                             m.insert(k.into(), Meta::Str(a.iter().map(of).collect()));
+                        }
+                    }
+                    (Get::OneBased(k), 0) => {
+                        if let Some(a) = v.and_then(Value::as_array) {
+                            m.insert(k.into(), Meta::Ints(a.iter().map(|x| x.as_i64().unwrap() as i32 - 1).collect()));
+                        }
+                    }
+                    (Get::TimesLen(a, b), 1) => {
+                        if let (Some(x), Some(Meta::U64s(list))) = (v.and_then(Value::as_u64), m.get(b)) {
+                            let n = list.len() as u64;
+                            assert_eq!(x % n, 0, "{path}: {x} is not a whole number of {n}");
+                            m.insert(a.into(), Meta::U32((x / n) as u32));
+                        }
+                    }
+                    (Get::Text(k, values, _), 0) => {
+                        // (the text the converter writes that the value is told by: the tokenizer's name)
+                        if let Some((t, _)) = values.iter().find(|(_, j)| v == Some(&serde_json::from_str::<Value>(j).unwrap())) {
+                            text.insert(k.to_string(), t.to_string());
+                        }
+                    }
+                    (Get::Max(k), 0) => {
+                        if let Some(x) = v.and_then(Value::as_u64) {
+                            m.entry(k.into()).or_insert(Meta::U32(x as u32));
                         }
                     }
                     (Get::Named(k, names), 0) => {
@@ -2894,7 +3314,7 @@ mod tests {
         let tokens: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
         meta.extend([
             ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
-            ("tokenizer.ggml.pre".into(), Meta::Str("qwen2".into())),
+            ("tokenizer.ggml.pre".into(), Meta::Str(text.get("tokenizer.ggml.pre").cloned().unwrap_or("qwen2".into()))),
             ("tokenizer.ggml.tokens".into(), Meta::Strs(tokens)),
             ("tokenizer.ggml.merges".into(), Meta::Strs(Vec::new())),
             ("tokenizer.ggml.eos_token_id".into(), Meta::U32(1)),
@@ -2922,17 +3342,19 @@ mod tests {
             let per_layer = gp.contains("{L}");
             // a part of a tensor of heads: its rows of each head, after the parts the row lists before it ([heads, rows, cols], or each head turned)
             if let Some(&Op::Join { rows: key, turned }) = ops.iter().find(|o| matches!(o, Op::Join { .. })) {
-                let joined: Vec<(&str, &str)> = names
+                let joined: Vec<(&str, &[&str])> = names
                     .iter()
                     .filter(|(_, x, _)| x == hf)
                     .filter_map(|(p, _, o)| o.iter().find_map(|op| if let Op::Join { rows, .. } = op { Some((*p, *rows)) } else { None }))
                     .collect();
-                let parts: Vec<&str> = joined.iter().map(|(_, k)| *k).collect();
+                let rows = |k: &[&str]| rows_of(cfg, k).unwrap() as usize;
+                let parts: Vec<usize> = joined.iter().map(|(_, k)| rows(k)).collect();
                 let mine = joined.iter().position(|(p, _)| p == gp).unwrap();
-                let (off, r, per) = (parts[..mine].iter().map(|k| cu(cfg, k)).sum::<usize>(), cu(cfg, key), parts.iter().map(|k| cu(cfg, k)).sum::<usize>());
+                let (off, r, per) = (parts[..mine].iter().sum::<usize>(), rows(key), parts.iter().sum::<usize>());
                 for l in 0..if per_layer { span } else { 1 } {
                     let Some(t) = ts.get(&hf_of(hf, l, None)) else { continue };
-                    let (heads, cols) = (t.shape[0] as usize / per, t.shape[1] as usize);
+                    let cols = *t.shape.last().unwrap() as usize;
+                    let heads = t.v.len() / cols / per;
                     let mut v = vec![0.0; heads * r * cols];
                     for h in 0..heads {
                         for x in 0..r {
@@ -2942,9 +3364,27 @@ mod tests {
                             }
                         }
                     }
-                    let shape = if turned { vec![heads as u64, cols as u64, r as u64] } else { vec![heads as u64, r as u64, cols as u64] };
+                    // (a part of one head of a matrix the release holds as one: [rows, cols], as the converter writes it)
+                    let shape = match (turned, heads, t.shape.len()) {
+                        (false, 1, 2) => vec![r as u64, cols as u64],
+                        (true, ..) => vec![heads as u64, cols as u64, r as u64],
+                        _ => vec![heads as u64, r as u64, cols as u64],
+                    };
                     out.insert(gp.replace("{L}", &l.to_string()), (shape, v));
                 }
+                continue;
+            }
+            // a table the release holds in shards, one layer's: its shards' rows in turn
+            if let Some(&Op::Shards { layer, .. }) = ops.iter().find(|o| matches!(o, Op::Shards { .. })) {
+                let at = at(cfg, &format!("text_config.{layer}")).or(at(cfg, layer)).and_then(Value::as_array).map(|a| a[0].as_u64().unwrap() as usize - 1);
+                let Some(l) = at else { continue };
+                let shard = |x: usize| ts.get(&hf.replace("{L}", &l.to_string()).replace("{S}", &x.to_string()));
+                let stack: Vec<&T> = (0..).map_while(shard).collect();
+                if stack.is_empty() {
+                    continue;
+                }
+                let rows: u64 = stack.iter().map(|t| t.shape[0]).sum();
+                out.insert(gp.to_string(), (vec![rows, stack[0].shape[1]], stack.iter().flat_map(|t| t.v.iter().copied()).collect()));
                 continue;
             }
             for l in 0..if per_layer { span } else { 1 } {
@@ -2975,7 +3415,7 @@ mod tests {
                         Op::LogNeg => v.iter_mut().for_each(|x| *x = -(x.exp())),
                         Op::Log => v.iter_mut().for_each(|x| *x = x.exp()),
                         Op::Conv => shape = vec![1, shape[0], 1, *shape.last().unwrap()],
-                        Op::Experts | Op::With(_) | Op::Join { .. } => {}
+                        Op::Experts | Op::With(_) | Op::Join { .. } | Op::Shards { .. } => {}
                         Op::Rope(k) => v = rope_forward(&v, rows, cols, cu(cfg, k)),
                         Op::VHeads { qk, head, cols: on_cols } => {
                             let (k, nv) = (cu(cfg, "linear_num_key_heads"), cu(cfg, "linear_num_value_heads"));
@@ -3054,6 +3494,24 @@ mod tests {
 
     /// A random release of `cfg`: every tensor its description reads, at the description's shape, bf16 values (the names in `wide` f32 values that are no
     /// bf16 values, as a release keeps some vectors).
+    /// The int64 values of a release's n-gram hash constant `name` (Qwen 4's: `ple_embedding.layer_multipliers`, `ngram_heads_vocab_sizes`,
+    /// `ngram_heads_offsets`), from the first n-gram block of the description `d`.
+    fn ngram_ints(d: &crate::runtime::describe::Described, name: &str) -> Option<Vec<i64>> {
+        use crate::runtime::reference::ngram;
+        let n = d.desc.blocks.iter().find_map(|b| if let crate::runtime::kinds::Body::Ngram(n) = &b.body { Some(n) } else { None })?;
+        let (sizes, offsets) = ngram::tables(n);
+        let v: Vec<u64> = if name.ends_with(".layer_multipliers") {
+            ngram::multipliers(n).ok()?
+        } else if name.ends_with(".ngram_heads_vocab_sizes") {
+            sizes
+        } else if name.ends_with(".ngram_heads_offsets") {
+            offsets
+        } else {
+            return None;
+        };
+        Some(v.into_iter().map(|x| x as i64).collect())
+    }
+
     fn release(cfg: &Value, wide: &[&str], seed: u64) -> BTreeMap<String, T> {
         release_with(cfg, wide, seed, &|_| None)
     }
@@ -3088,7 +3546,13 @@ mod tests {
                     }
                 })
                 .collect();
-            out.insert(n, T { shape, wide: is_wide, v });
+            // (the n-gram embedding's hash constants, int64 tensors of the release: what its description's kind makes of its parameters)
+            if let Some(ints) = ngram_ints(&d, &n) {
+                assert_eq!(ints.len() as u64, count as u64, "{n}");
+                out.insert(n, T { shape, wide: false, v: Vec::new(), ints: Some(ints) });
+                continue;
+            }
+            out.insert(n, T { shape, wide: is_wide, v, ints: None });
         }
         out
     }
@@ -3100,6 +3564,9 @@ mod tests {
         let bytes: Vec<(String, &str, Vec<u64>, Vec<u8>)> = ts
             .iter()
             .map(|(n, t)| {
+                if let Some(ints) = &t.ints {
+                    return (n.clone(), "I64", t.shape.clone(), ints.iter().flat_map(|x| x.to_le_bytes()).collect());
+                }
                 let b: Vec<u8> =
                     if t.wide { t.v.iter().flat_map(|x| x.to_le_bytes()).collect() } else { t.v.iter().flat_map(|x| bf16(*x).to_le_bytes()).collect() };
                 (n.clone(), if t.wide { "F32" } else { "BF16" }, t.shape.clone(), b)
@@ -3163,10 +3630,29 @@ mod tests {
 
     /// `round_trip`, its release's tensors whose shape the description does not give at the shapes `more` gives.
     fn round_trip_with(arch: &str, cfg: Value, wide: &[&str], fuse: &[&str], draft: bool, more: &dyn Fn(&str) -> Option<Vec<u64>>) {
+        round_trip_at(arch, cfg, wide, fuse, draft, more, false)
+    }
+
+    /// `round_trip_with`; `exact_logs`: the release's decays (A_log) each a value the converter's -exp and the reading's logarithm give back as it is, so
+    /// that the two models' tensors are the same bit for bit and their logits must be too (a model whose logits move past the bound for a decay within an
+    /// ulp: a router's near tie).
+    fn round_trip_at(arch: &str, cfg: Value, wide: &[&str], fuse: &[&str], draft: bool, more: &dyn Fn(&str) -> Option<Vec<u64>>, exact_logs: bool) {
         let mt = cfg["model_type"].as_str().unwrap_or_default().to_string();
-        let row = ROWS.iter().find(|r| r.archs.contains(&arch) && r.model_type == mt).unwrap_or_else(|| panic!("no row of {arch} for {mt}"));
+        // (the row of the architecture, of the release's model type where several rows share it)
+        let of = |r: &&Row| r.archs.contains(&arch);
+        let row =
+            ROWS.iter().find(|r| of(r) && (r.model_type == mt || ROWS.iter().filter(of).count() == 1)).unwrap_or_else(|| panic!("no row of {arch} for {mt}"));
         let dir = temp(arch);
-        let ts = release_with(&cfg, wide, 0x5eed_0000 + arch.len() as u64, more);
+        let mut ts = release_with(&cfg, wide, 0x5eed_0000 + arch.len() as u64, more);
+        if exact_logs {
+            for (_, t) in ts.iter_mut().filter(|(n, t)| n.ends_with("A_log") && t.wide) {
+                for x in t.v.iter_mut() {
+                    for _ in 0..4 {
+                        *x = ((-(-(x.exp()))) as f64).ln() as f32;
+                    }
+                }
+            }
+        }
         write_release(&dir.join("release"), &cfg, &ts);
         let (meta, tensors) = convert(row, &cfg, &ts, fuse, draft);
         let file = dir.join(format!("{arch}-BF16.gguf"));
@@ -3213,6 +3699,12 @@ mod tests {
         for (n, t) in &ts {
             let (_, info) = ck.get(n).unwrap();
             assert_eq!(info.shape, t.shape, "{arch}: {n}");
+            if let Some(ints) = &t.ints {
+                assert_eq!(info.dtype, "I64", "{arch}: {n}");
+                let got: Vec<i64> = ck.read(n).unwrap().chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+                assert_eq!(&got, ints, "{arch}: {n}");
+                continue;
+            }
             assert_eq!(info.dtype, if t.wide { "F32" } else { "BF16" }, "{arch}: {n}");
             let (_, got) = crate::formats::tensor(&ck, n).unwrap();
             if n.ends_with("A_log") {
@@ -3226,11 +3718,12 @@ mod tests {
         }
         // the logits
         let (x, y) = (logits(&dir.join("release")), logits(&out));
-        if near == 0 {
+        if near == 0 || exact_logs {
             assert!(x == y, "{arch}: the logits differ");
         } else {
             let worst = x.iter().flatten().zip(y.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(worst < 1e-4, "{arch}: the logits differ by {worst}");
+            let top = x.iter().flatten().map(|a| a.abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-4, "{arch}: the logits differ by {worst} (the largest {top})");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3304,6 +3797,32 @@ mod tests {
         round_trip("qwen35moe", cfg.clone(), &wide, &["blk.{L}.ffn_gate_up_exps.weight"], false);
         cfg["mtp_num_hidden_layers"] = 1.into();
         round_trip("qwen35moe", cfg, &wide, &["blk.{L}.attn_qkv_gate.weight", "blk.{L}.ssm_beta_alpha.weight"], true);
+    }
+
+    /// Qwen 4's GGUF (`qwen4exp`) of a small random model of Qwen3.8-Flash-Next's tiny shape, under the preview's class and the release's (Qwen4's, told by
+    /// the tokenizer's name the converter writes): its n-gram table one tensor of the shards' rows and its hash constants lists of the metadata, the
+    /// indexer's product and the experts' gate and up products stored as two each, the norms as 1 + w; then with the residuals' mixing and injection
+    /// merged and the linear attention's products merged, as the converter merges them for a 16-bit checkpoint. The base and padding of the n-gram tables
+    /// are read back from the tables (the release's base, 1,000; a padding of 512 where the release says 128, the same rows). The decays are values the
+    /// converter's -exp and the reading's logarithm give back as they are (`round_trip_at`'s `exact_logs`), and the logits are then the same bit for bit:
+    /// with a decay read back within an ulp, this tiny model's logits move by up to 7e-3 at a largest logit of 9.3, past the other rows' bound of 1e-4.
+    #[test]
+    fn a_qwen4_gguf_is_its_release() {
+        let mut cfg = manifest("qwen4x");
+        // (the indexed layers as the converter reads them, and as the releases' configs spell them: `full_attention`)
+        for t in cfg["text_config"]["layer_types"].as_array_mut().unwrap() {
+            if t == "indexed_attention" {
+                *t = "full_attention".into();
+            }
+        }
+        let wide = ["A_log"];
+        round_trip_at("qwen4exp", cfg.clone(), &wide, &[], false, &|_| None, true);
+        cfg["architectures"] = serde_json::json!(["Qwen4MoeForConditionalGeneration"]);
+        cfg["model_type"] = "qwen4_moe".into();
+        cfg["text_config"]["model_type"] = "qwen4_moe_text".into();
+        let merged =
+            ["blk.{L}.attn_qkv_gate.weight", "blk.{L}.ssm_beta_alpha.weight", "blk.{L}.hc_attn_down_inject.weight", "blk.{L}.hc_ffn_down_inject.weight"];
+        round_trip_at("qwen4exp", cfg, &wide, &merged, false, &|_| None, true);
     }
 
     /// A tiny random model's config (tests/fixtures/NAME_tiny_manifest.json: a release's config cut down).
@@ -3383,6 +3902,82 @@ mod tests {
             assert_eq!(c["n_recurrent_loops"], 2);
             c["n_recurrent_loops"] = 4.into();
         });
+    }
+
+    /// A released Qwen 4 GGUF's recorded header against its release's config (`cfg`) and tensors (`release`, name and shape): the file's description is
+    /// the release's text model's without its draft head (the file holds no tower, which is a file of its own, and its draft layer is left), it runs under
+    /// the release's row of the support table, and its tensors are the release's text model's, name for name at their shapes.
+    fn a_recorded_qwen4_gguf_is_its_release(gguf: &str, mut cfg: Value, release: BTreeMap<String, Vec<u64>>) {
+        let (g, record) = recorded_gguf_with(gguf);
+        let (row, mine, outs) = crate::gguf::read(&g, &|t| Gguf::recorded_values(&record, &t.name)).unwrap_or_else(|e| panic!("{gguf}: {}", e.what));
+        assert_eq!(row.family, "Qwen 4", "{gguf}");
+        let o = cfg.as_object_mut().unwrap();
+        o.remove("vision_config");
+        let tc = o["text_config"].as_object_mut().unwrap();
+        for k in ["mtp", "mtp_num_hidden_layers"] {
+            tc.remove(k);
+        }
+        let (a, b) =
+            (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{gguf}: {}", e.msg)));
+        assert!(text(&b) == text(&a), "{gguf}: the GGUF's description is not the release's:\n{mine:#}");
+        assert_eq!(
+            crate::support::family(&mine.to_string(), "m").map_err(|r| r.what),
+            crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what),
+            "{gguf}"
+        );
+        let want: BTreeMap<String, Vec<u64>> = release.into_iter().filter(|(n, _)| !n.starts_with("mtp.") && !n.starts_with("model.visual.")).collect();
+        let got: BTreeMap<String, Vec<u64>> = outs.iter().map(|o| (o.name.clone(), o.shape.clone())).collect();
+        assert_eq!(got.len(), want.len(), "{gguf}: the tensors");
+        assert_eq!(got, want, "{gguf}: the tensors");
+    }
+
+    /// Qwen4's GGUF in BF16 (its three parts recorded as one table), against the release's header: 912 tensors of the file, 539 groups of the release.
+    #[test]
+    fn the_released_qwen4_gguf_is_its_release() {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Qwen4-35B-A3B.json");
+        let h: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let cfg: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        let release = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap()).rows.into_iter().map(|r| (r.name, r.shape)).collect();
+        a_recorded_qwen4_gguf_is_its_release("Qwen4-35B-A3B-BF16", cfg, release);
+    }
+
+    /// Qwen3.8-Flash-Next's GGUF in BF16 (its eight parts recorded as one table; the file holds no draft layer, which is a file of its own), against the
+    /// release's config and tensor list.
+    #[test]
+    fn the_released_qwen38_flash_next_gguf_is_its_release() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("qwen4x_config.json")).unwrap()).unwrap();
+        let t: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("qwen4x_tensors.json")).unwrap()).unwrap();
+        let release = t["tensors"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(n, v)| (n.clone(), v[1].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect()))
+            .collect();
+        a_recorded_qwen4_gguf_is_its_release("Qwen3.8-Flash-Next-BF16", cfg, release);
+    }
+
+    /// The real GGUF headers of recent families the engine does not read from GGUF (tests/fixtures/gguf/refused: Inkling 2 Mini's, Hy4 Flash's and the
+    /// Hy4 preview's, MiniCPM5's mixture of experts'): each parses and is described, and is refused with its family named and what is missing.
+    #[test]
+    fn released_ggufs_of_families_not_read_are_refused_by_name() {
+        for (name, arch, family, what) in [
+            ("Inkling-2-Mini-BF16", "inkling2_loop", "Inkling 2", "interleaved gate and up"),
+            ("Hy4-flash-Q4_K_M", "hy_v4_flash", "Hy4", "n-gram memory"),
+            ("Hy4-preview-Q4_K_M", "hyv4", "Hy4", "kv_b stored as two products"),
+            ("MiniCPM5-15B-A2.5B-Q4_K_M", "minicpm5_moe", "MiniCPM5's mixture of experts", "does not run this family"),
+        ] {
+            let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/gguf/refused/{name}.json"));
+            let g = Gguf::from_record(&serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let d = g.description().unwrap();
+            assert!(d.arch == arch && d.layers.is_some() && d.hidden.is_some(), "{name}: {d:?}");
+            let e = crate::gguf::read(&g, &|_| None).err().unwrap_or_else(|| panic!("{name}: read"));
+            assert!(
+                e.code == crate::ui::CANNOT && e.what.contains(&format!("GGUF architecture {arch} ({family})")) && e.what.contains(what),
+                "{name}: {}",
+                e.what
+            );
+        }
     }
 
     /// A released file's sampling defaults are the model's, as a release's generation_config.json's are: LFM3's recorded header gives a temperature of
@@ -3769,6 +4364,7 @@ mod tests {
             col_step: None,
             values: Values::Stored,
             join: Vec::new(),
+            ints: None,
         };
         assert_eq!((0..6).map(|i| o.row(i)).collect::<Vec<_>>(), vec![24, 25, 26, 27, 28, 29]);
         assert_eq!(o.contiguous(), Some(24));

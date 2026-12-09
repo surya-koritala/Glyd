@@ -136,10 +136,11 @@ impl Table {
             .iter()
             .map(|o| Row {
                 name: o.name.clone(),
-                // (a run holds every tensor of the file as bf16 but a few vectors: src/gguf.rs `materialize`)
-                dtype: "BF16".to_string(),
+                // (a run holds every tensor of the file as bf16 but a few vectors, and the lists of its metadata the release holds as int64: src/gguf.rs
+                // `materialize`)
+                dtype: if o.ints.is_some() { "I64" } else { "BF16" }.to_string(),
                 shape: o.shape.clone(),
-                bytes: o.rows * o.cols * 2,
+                bytes: o.rows * o.cols * if o.ints.is_some() { 8 } else { 2 },
             })
             .collect();
         rows.sort_by(|a, b| a.name.cmp(&b.name));
