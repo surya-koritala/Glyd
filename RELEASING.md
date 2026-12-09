@@ -43,6 +43,7 @@ hummingbird. The steps marked "packed model" below are for such a release only.
    release (`## Unreleased` or `## vX.Y.Z (Unreleased)` becomes `## vX.Y.Z` with the date; where the changelog has neither, as a release
    leaves it, the heading is put before the last release's), with every `changelog.d/*.md` entry put under it and the files removed.
    PR to main, CI green.
+   Right after it merges, start CI's full run on the merge commit by hand, which no later push stops: `gh workflow run ci.yml --ref main -f commit=<the merge commit>`.
 2. `scripts/release_ready.sh X.Y.Z` on the merge commit, then tag `vX.Y.Z` there, push the tag, and right away
    `gh release create vX.Y.Z --verify-tag --notes-file notes.md` (notes below): both workflows upload to that release.
 3. The tag runs both release workflows from this source:

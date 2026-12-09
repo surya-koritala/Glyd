@@ -1,14 +1,16 @@
-name: A clean job on the PC, a warm one on AWS
+name: A clean job on the PC and the Mac, a warm one on AWS
 description: >-
-  On the owner's PC (a self-hosted runner whose name does not start with aws-), this job's own home, tool cache, cache and temp folder, which the runner
-  removes when the job ends: GitHub's machines start every job clean, and a job here must not see another's Pythons, packages or files in the PC's home.
+  On the owner's PC and his Mac (self-hosted runners whose names do not start with aws-), this job's own home, tool cache, cache and temp folder, which the
+  runner removes when the job ends: GitHub's machines start every job clean, and a job here must not see another's Pythons, packages or files in the
+  machine's home. On the Mac, whose runner runs as the owner's own user, also the job's own Rust homes and a PATH without the folders under his home.
   On the project's AWS Linux runners (one job a machine) the image's own home, toolchains and cargo registry, and the image's build of keep-target.
 inputs:
   keep-target:
     description: >-
-      A name (codec, lint, engine, ...): on the PC the job's target/ is this runner's build directory of that name, kept from job to job (a runner runs one job at a time), so a
+      A name (codec, lint, engine, ...): on the PC and the Mac the job's target/ is this runner's build directory of that name, kept from job to job (a runner runs one job at a time), so a
       build here starts from the last one instead of from GitHub's cache. One name for each kind of build, as their flags differ. Main's runs and the pull requests'
-      keep separate directories (a pull request's build never reaches a run on main); a Dependabot pull request keeps none; a fork's pull request never runs on the PC.
+      keep separate directories (a pull request's build never reaches a run on main; a run by hand that names a commit keeps the pull requests'); a Dependabot pull
+      request keeps none; a fork's pull request never runs on the PC or the Mac.
       On an AWS Linux runner started from the project's CI image, target/ is the image's build of that name: main at the image's commit, built with the job's
       commands (.github/scripts/aws/image-linux.sh), and the checkout's unchanged files are given the times they were built with (.github/scripts/aws/warm-target.sh).
       Empty: target/ is the checkout's own.
@@ -32,9 +34,24 @@ runs:
           echo "AGENT_TOOLSDIRECTORY=$RUNNER_TEMP/job-toolcache"
           echo "XDG_CACHE_HOME=$RUNNER_TEMP/job-cache"
           echo "TMPDIR=$RUNNER_TEMP/job-tmp"
-          # (the PC has 32 threads, other work (GPU jobs, benchmarks) and 60 GB: a job's builds and tests take a quarter of it, not every core)
-          echo "CARGO_BUILD_JOBS=8"
-          echo "RUST_TEST_THREADS=8"
+          if [ "$RUNNER_OS" = macOS ]; then
+            # (the owner's Mac: the runner runs as his user, so the Rust homes are the job's and PATH keeps no folder under his home (his rustup and tools):
+            # the toolchain step installs rustup in the job's home. The cargo jobs and test threads are the runner service's own, set for a machine he works on.)
+            echo "CARGO_HOME=$RUNNER_TEMP/job-home/.cargo"
+            echo "RUSTUP_HOME=$RUNNER_TEMP/job-home/.rustup"
+            path=""
+            old_ifs=$IFS; IFS=:
+            set -f
+            for d in $PATH; do
+              case "$d" in "" | "$HOME" | "$HOME"/*) ;; *) path="${path:+$path:}$d" ;; esac
+            done
+            set +f; IFS=$old_ifs
+            echo "PATH=$path"
+          else
+            # (the PC has 32 threads, other work (GPU jobs, benchmarks) and 60 GB: a job's builds and tests take a quarter of it, not every core)
+            echo "CARGO_BUILD_JOBS=8"
+            echo "RUST_TEST_THREADS=8"
+          fi
         } >> "$GITHUB_ENV"
     # (not on an AWS runner, which ends after its job: there target/ is the image's build (below) or the checkout's own, never a link to a kept
     # directory, which made cargo fail when a restored cache held it, "target: Not a directory")
@@ -44,18 +61,19 @@ runs:
         NAME: ${{ inputs.keep-target }}
         EVENT: ${{ github.event_name }}
         ACTOR: ${{ github.actor }}
+        COMMIT: ${{ github.event.inputs.commit }}
       run: |
         # (main's runs and the pull requests' keep separate directories, so nothing a pull request's build leaves can be in a run on main; a Dependabot
-        # pull request, whose new dependencies' build scripts run in its build, keeps none)
+        # pull request, whose new dependencies' build scripts run in its build, keeps none; a run by hand that names a commit, which need not be main's, is a pull request's)
         if [ "$ACTOR" = "dependabot[bot]" ]; then echo "a Dependabot run builds in its checkout's own target/"; exit 0; fi
         case "$EVENT" in
           pull_request|pull_request_target|merge_group) scope=pr ;;
-          *) if [ "$GITHUB_REF" = refs/heads/main ]; then scope=main; else scope=pr; fi ;;
+          *) if [ "$GITHUB_REF" = refs/heads/main ] && [ -z "$COMMIT" ]; then scope=main; else scope=pr; fi ;;
         esac
-        # (outside the checkout, which git clean empties; past 15 GB it starts over and the next build makes what it needs)
+        # (outside the checkout, which git clean empties; past 15 GB it starts over and the next build makes what it needs. du -sk: GNU's and BSD's du alike)
         keep="$(dirname "$RUNNER_WORKSPACE")/_glyd-target/$scope/$NAME"
         mkdir -p "$keep"
-        if [ "$(du -s --block-size=1G "$keep" | cut -f1)" -gt 15 ]; then rm -rf "$keep"; mkdir -p "$keep"; fi
+        if [ "$(du -sk "$keep" | cut -f1)" -gt $((15 * 1024 * 1024)) ]; then rm -rf "$keep"; mkdir -p "$keep"; fi
         rm -rf target && ln -s "$keep" target
         echo "target/ is $keep ($(du -sh "$keep" | cut -f1))"
     - id: warm

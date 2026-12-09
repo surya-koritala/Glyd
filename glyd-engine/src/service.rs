@@ -4985,10 +4985,31 @@ pub(crate) mod tests {
         assert!(!args.iter().any(|a| a == "/RU" || a == "HIGHEST"), "no other account, no elevation");
     }
 
+    /// Whether this process runs elevated, with an administrator's full rights: `whoami /groups` lists the token's integrity level as a SID, high
+    /// (S-1-16-12288) or system (S-1-16-16384) when elevated, medium for a standard user or an administrator's unelevated window.
+    #[cfg(windows)]
+    fn elevated() -> bool {
+        std::process::Command::new("whoami").arg("/groups").output().is_ok_and(|o| {
+            let groups = String::from_utf8_lossy(&o.stdout);
+            groups.contains("S-1-16-12288") || groups.contains("S-1-16-16384")
+        })
+    }
+
     /// On a Windows runner: the task is made, found and removed by the same calls `glyd service install` and `uninstall` make (it is never run: the program here is the test's).
+    /// `schtasks /Create /SC ONLOGON` needs an administrator: where this process is not elevated (the project's own Windows runners) the test says so and
+    /// skips; it runs where it is (GitHub's Windows runners). Whether a person's own account hits the same limit is issue #904.
     #[cfg(windows)]
     #[test]
     fn the_windows_task_is_made_found_and_removed() {
+        if !elevated() {
+            use std::io::Write;
+            // (to the console itself: libtest keeps what a passing test prints with println! to itself)
+            let _ = writeln!(
+                std::io::stderr(),
+                "\nservice::tests::the_windows_task_is_made_found_and_removed: SKIPPED, this process is not elevated (schtasks /Create /SC ONLOGON needs an administrator; #904)"
+            );
+            return;
+        }
         let name = format!("GlydServiceTest{}", std::process::id());
         let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
         assert!(!task_exists(&name));

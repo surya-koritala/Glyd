@@ -103,8 +103,9 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
       - name: CI passed on the commit
-        # A push's, the nightly's or a by-hand run of ci.yml tests the commit itself with the slow tier; a pull request's run tests its merge with main, and it and a
-        # merge queue's run only the fast gate, so they do not count.
+        # A push's, the nightly's or a by-hand run of ci.yml tests the commit itself with the slow tier (or a run by hand on main that names it, -f commit=SHA); a pull
+        # request's run tests its merge with main, and it and a merge queue's run only the fast gate, so they do not count. (.github/scripts/ci-passed.sh, as this
+        # workflow's commit has it: the tag's tree may be older than the script.)
         if: steps.plan.outputs.publish == 'true'
         env:
           SHA: ${{ steps.plan.outputs.sha }}
@@ -117,12 +118,11 @@ jobs:
           if [ "$UNTESTED_OK" = true ]; then
             echo "::warning::untested_ok: $TAG ($SHA) is released without CI's success on its commit"; exit 0
           fi
-          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA"
-          passed=$(gh api "$runs&status=success&per_page=100" --jq '[.workflow_runs[] | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")] | length') \
-            || fail "cannot read CI's (ci.yml) runs on $SHA"
-          if ! [[ "$passed" =~ ^[1-9][0-9]*$ ]]; then
-            last=$(gh api "$runs&per_page=1" --jq '.workflow_runs[0] // empty | "\(.event) \(.status) \(.conclusion // "-") \(.html_url)"') || last="unreadable"
-            fail "CI (ci.yml) has not succeeded on $SHA, $TAG's commit, in a push or a run by hand (its latest run: ${last:-none}). Run it on the tag: gh workflow run ci.yml --ref $TAG; once it has passed, re-run this run: gh run rerun $GITHUB_RUN_ID. In an emergency only, run this workflow by hand on the tag (--ref $TAG) with -f untested_ok=true"
+          git show "$GITHUB_SHA:.github/scripts/ci-passed.sh" > "$RUNNER_TEMP/ci-passed.sh" || fail "this workflow's commit has no .github/scripts/ci-passed.sh"
+          rc=0; last=$(bash "$RUNNER_TEMP/ci-passed.sh" "$SHA" "$GITHUB_REPOSITORY") || rc=$?
+          [ "$rc" != 2 ] || fail "cannot read CI's (ci.yml) runs on $SHA: $last"
+          if [ "$rc" != 0 ]; then
+            fail "CI (ci.yml) has not succeeded on $SHA, $TAG's commit, in a push or a run by hand (its latest run: ${last:-none}). Run it in full by hand, which no push stops: gh workflow run ci.yml --ref main -f commit=$SHA; once it has passed, re-run this run: gh run rerun $GITHUB_RUN_ID. In an emergency only, run this workflow by hand on the tag (--ref $TAG) with -f untested_ok=true"
           fi
           echo "CI (ci.yml) succeeded on $SHA"
 

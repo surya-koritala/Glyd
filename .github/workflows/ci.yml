@@ -20,10 +20,14 @@ name: CI
 # The PC's jobs go, where CI_POOL_RUNNER names a label the PC's CPU runners and the AWS aws-ci-cpu runners share (ci-cpu), to whichever is free: the scaler starts an AWS
 # machine for one only when it has waited 2 minutes, so the PC (free) stays first; Minimum Rust version is one of them (a build: not for the small jobs' pool). The jobs that are not the PC's run on the project's own runners on AWS
 # where a pool's variable names them (LINUX_X64_RUNNER, LINUX_ARM64_RUNNER, WINDOWS_RUNNER: a label list) and AWS_CI is `on` (.github/workflows/aws-runners.yml starts a machine for each queued job and sets AWS_CI to `capped` near its spending cap); on GitHub's
-# runners otherwise, and always for a fork's pull request. macOS runs on main, nightly and by hand, not on a pull request without full-ci.
-# A run on main or by hand is a group of its own: its gate always runs to the end; on a push, its slow jobs until a newer push's reach theirs (a release's
-# commit whose run was stopped so: gh workflow run ci.yml --ref <the release's tag or commit>). The nightly run and a run by hand always run to the end.
+# runners otherwise, and always for a fork's pull request. macOS runs on main, nightly and by hand, not on a pull request without full-ci: on the owner's Mac where
+# MACOS_RUNNER names its labels and it is online when the gate has passed (mac-route), on GitHub's macOS otherwise.
+# A run on main or by hand is a group of its own: its gate always runs to the end; on a push, its slow jobs until a newer push's reach theirs. A run by hand is
+# never stopped by a push (its jobs' groups are its run id): a release's commit is tested so, by name, right after the release's pull request merges:
+# gh workflow run ci.yml --ref main -f commit=<the merge commit> (its title is "CI of <commit> (by hand)", which scripts/release_ready.sh and the release
+# workflows accept as a run on that commit: .github/scripts/ci-passed.sh). The nightly run and a run by hand always run to the end.
 # The check to require on main is `CI result` (the last job): it passes when every job above succeeded or was skipped, which is what a pull request that changes only docs gets.
+run-name: ${{ inputs.commit && format('CI of {0} (by hand)', inputs.commit) || '' }}
 on:
   push:
     branches: [main]
@@ -37,6 +41,11 @@ on:
   schedule:
     - cron: '47 4 * * *'
   workflow_dispatch:
+    inputs:
+      commit:
+        description: "A commit to test in full (40 hex digits; a release's merge commit), on the ref's workflow: no push stops the run. Empty: the ref's own commit"
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -61,6 +70,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       - id: job
         uses: ./.github/actions/pc-job
         with:
@@ -109,16 +119,23 @@ jobs:
       plans: ${{ steps.diff.outputs.plans }}
       installers: ${{ steps.diff.outputs.installers }}
     steps:
+      # (every job checks out the commit a run by hand names, `commit`, or the event's own where it names none)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
           fetch-depth: 2
       - id: diff
         env:
           QUEUE_BASE: ${{ github.event.merge_group.base_sha }}
           PLATFORMS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'platforms') }}
           FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          COMMIT: ${{ inputs.commit }}
         run: |
+          # (a run by hand that names a commit names the whole of it: the run's title says it, and the release's check reads the title, .github/scripts/ci-passed.sh)
+          if [ -n "$COMMIT" ] && { ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$(git rev-parse HEAD)" != "$COMMIT" ]; }; then
+            echo "::error::commit: name the whole commit, 40 hex digits as git rev-parse gives them"; exit 1
+          fi
           # (the slow tier: a push, the nightly run, a run by hand, and a pull request labeled full-ci, which runs every job as main does)
           event="$GITHUB_EVENT_NAME"
           [ "$event" = pull_request ] && [ "$FULL_LABEL" = true ] && event=full-ci
@@ -232,6 +249,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       # (on an AWS arm64 runner of the CI image, target/ is the image's build of this job; elsewhere nothing)
       - id: job
         uses: ./.github/actions/pc-job
@@ -295,14 +313,49 @@ jobs:
           [ "$rc" = 0 ] || { [ "$rc" = 1 ] && grep -q "The model sent no answer" "$RUNNER_TEMP/run.err"; } || { echo "run exited $rc"; exit 1; }
           grep -q "on the CPU" "$RUNNER_TEMP/run.err" || { echo "run did not say it runs on the CPU backend"; exit 1; }
 
-  # The same on aarch64 Linux (the architecture of GH200, GB200, DGX Spark and Jetson: the arm runners have no GPU, so this is the build and the host-side tests, not
-  # a run on a GPU; machine.rs's ARCHS_BUILT) and on macOS arm64 (GitHub's macOS machines): the slow tier only, after the gate. GitHub's macOS machines are few: a pull
-  # request's jobs waited for one until they were cancelled, so a pull request runs them only with full-ci. A failure on main goes to the rolling issue (main-slow).
-  platform-slow:
-    name: ${{ matrix.name }}
+  # Where the macOS jobs run, decided when the gate has passed, just before they are queued: the owner's Mac (a self-hosted runner as his own user, a
+  # low-priority service) where the repository variable MACOS_RUNNER names its labels (["self-hosted","glyd-mac"]), a runner with those labels is online and
+  # the run is not a fork's; GitHub's macOS otherwise, and always when the variable is unset. A Mac that is asleep or off is offline, and its jobs go to GitHub's.
+  # (The runners are listed with GH_RUNNER_TOKEN, which may read them; the workflow's own token cannot. This step never fails: anything it cannot tell is GitHub's.)
+  mac-route:
+    name: Where the macOS jobs run
     needs: [changes, gate]
     if: needs.changes.outputs.slow == 'true'
-    runs-on: ${{ matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # (as platform)
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (as changes)
+    timeout-minutes: 5
+    outputs:
+      runs-on: ${{ steps.route.outputs.runs-on }}
+    steps:
+      - id: route
+        env:
+          LABELS: ${{ vars.MACOS_RUNNER }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          GH_TOKEN: ${{ vars.MACOS_RUNNER && secrets.GH_RUNNER_TOKEN || '' }}
+        run: |
+          to='"macos-latest"'
+          if [ -z "$LABELS" ]; then why="MACOS_RUNNER is not set"
+          elif [ "$FORK" != false ]; then why="a fork's pull request"
+          elif ! want=$(jq -ce 'select(type == "array" and length > 0 and all(.[]; type == "string"))' <<< "$LABELS" 2> /dev/null); then why="MACOS_RUNNER is not a list of labels"
+          elif [ -z "$GH_TOKEN" ]; then why="no token that may list the runners in this run"
+          elif ! list=$(curl -fsS --max-time 20 --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100"); then why="the runners could not be listed"
+          else
+            up=$(jq -r --argjson want "$want" '[.runners[] | select(.status == "online" and (($want | map(ascii_downcase)) - [.labels[].name | ascii_downcase] | length) == 0)
+              | .name + (if .busy then " (busy: the jobs wait for it)" else "" end)] | join(", ")' <<< "$list" 2> /dev/null) || up=""
+            if [ -n "$up" ]; then to=$want; why="online: $up"; else why="no runner with those labels is online"; fi
+          fi
+          echo "the macOS jobs run on $to ($why)"
+          echo "runs-on=$to" >> "$GITHUB_OUTPUT"
+
+  # The same on aarch64 Linux (the architecture of GH200, GB200, DGX Spark and Jetson: the arm runners have no GPU, so this is the build and the host-side tests, not
+  # a run on a GPU; machine.rs's ARCHS_BUILT) and on macOS arm64 (the owner's Mac or GitHub's macOS machines, as mac-route says): the slow tier only, after the gate.
+  # GitHub's macOS machines are few: a pull request's jobs waited for one until they were cancelled, so a pull request runs them only with full-ci. A failure on
+  # main goes to the rolling issue (main-slow). On the owner's Mac pc-job gives the job its own home, caches and temp folder and a kept target/ (no rust-cache).
+  platform-slow:
+    name: ${{ matrix.name }}
+    needs: [changes, gate, mac-route]
+    if: needs.changes.outputs.slow == 'true'
+    runs-on: ${{ matrix.mac && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.mac-route.outputs.runs-on && fromJSON(needs.mac-route.outputs.runs-on) || matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # (as platform; macOS as mac-route says, never the Mac for a fork)
     timeout-minutes: 60
     concurrency:  # (as platform)
       group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-${{ matrix.name }}
@@ -321,18 +374,32 @@ jobs:
             part: engine
           - name: macOS arm64 compile & test (codec, store, CLI)
             os: macos-latest
+            mac: true
             part: codec
           - name: macOS arm64 compile & test (engine)
             os: macos-latest
+            mac: true
             part: engine
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
+      # (the owner's Mac: the job's own home, caches and temp folder, and target/ kept from job to job; an AWS arm64 runner of the CI image: the image's build)
+      - id: job
+        uses: ./.github/actions/pc-job
+        with:
+          keep-target: platform-${{ matrix.part }}
+      # (the job runs as the owner's own user: it stops here, before anything reads or writes, if its home is still his)
+      - name: The job's own home (the owner's Mac)
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: bash .github/scripts/own-home.sh
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # (GitHub's machines, and an AWS runner without the CI image's build: on the Mac target/ is kept by pc-job, on the image it is the image's)
+        if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: platform-${{ matrix.os }}-${{ matrix.part }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -361,13 +428,13 @@ jobs:
         if: matrix.part == 'engine'
         run: target/ci/glyd-engine --version
 
-  # The engine's release build (--no-default-features) on Windows, aarch64 Linux and macOS: the slow tier only, after the gate (its development build above, and
-  # Lint's clippy of the release build, are the same code but for the development features); a failure on main goes to the rolling issue (main-slow).
+  # The engine's release build (--no-default-features) on Windows, aarch64 Linux and macOS (as mac-route says): the slow tier only, after the gate (its development
+  # build above, and Lint's clippy of the release build, are the same code but for the development features); a failure on main goes to the rolling issue (main-slow).
   platform-release:
     name: ${{ matrix.name }}
-    needs: [changes, gate]
+    needs: [changes, gate, mac-route]
     if: needs.changes.outputs.slow == 'true'
-    runs-on: ${{ matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # (as platform)
+    runs-on: ${{ matrix.mac && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && needs.mac-route.outputs.runs-on && fromJSON(needs.mac-route.outputs.runs-on) || matrix.pool && vars[matrix.pool] && vars.AWS_CI == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars[matrix.pool]) || matrix.os }}  # (as platform-slow)
     timeout-minutes: 45
     concurrency:  # (as platform)
       group: ci-slow-${{ github.event_name == 'push' && 'main' || github.run_id }}-${{ matrix.name }}
@@ -384,20 +451,26 @@ jobs:
             pool: LINUX_ARM64_RUNNER
           - name: macOS arm64 compile & test (engine, release build)
             os: macos-latest
+            mac: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # (on an AWS arm64 runner of the CI image, target/ is the image's build of this job; elsewhere nothing)
+          ref: ${{ inputs.commit }}
+      # (on an AWS arm64 runner of the CI image, target/ is the image's build of this job; on the owner's Mac the job's own home and a kept target/, as platform-slow)
       - id: job
         uses: ./.github/actions/pc-job
         with:
           keep-target: platform-engine-release
+      - name: The job's own home (the owner's Mac)
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        shell: bash
+        run: bash .github/scripts/own-home.sh
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        # (GitHub's machines, and an AWS runner without the CI image's build)
+        # (GitHub's machines, and an AWS runner without the CI image's build; not on the Mac, whose target/ pc-job keeps)
         if: runner.environment == 'github-hosted' || (startsWith(runner.name, 'aws-') && steps.job.outputs.warm != 'true')
         with:
           shared-key: platform-${{ matrix.os }}-engine-release
@@ -430,6 +503,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       - id: job
         uses: ./.github/actions/pc-job
         with:
@@ -464,6 +538,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       # A compile that passed is remembered by the content of everything it reads: the same files again (a rerun, a push that changed nothing the AMD build reads) skip
       # the install and the build, and the job passes. (A cache of hipcc's output through cargo did not work: cargo rebuilt the engine's crate, and hipcc, whatever the file times.)
       - id: memo
@@ -534,6 +609,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       # A compile that passed is remembered by the content of the kernels: a rerun, or a push that changed none of them, skips nvcc.
       - id: memo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v5, Node 24
@@ -583,6 +659,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       - id: job
         uses: ./.github/actions/pc-job
         with:
@@ -623,6 +700,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       - uses: ./.github/actions/pc-job
         with:
           keep-target: xtask
@@ -646,6 +724,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       - id: job
         uses: ./.github/actions/pc-job
         with:
@@ -686,6 +765,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       - uses: ./.github/actions/pc-job
         with:
           keep-target: engine
@@ -750,6 +830,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       - id: job
         uses: ./.github/actions/pc-job
         with:
@@ -782,6 +863,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       - id: job
         uses: ./.github/actions/pc-job
         with:
@@ -819,6 +901,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       - uses: ./.github/actions/pc-job
       - name: Private home and temp folder on the PC
         if: runner.environment == 'self-hosted'
@@ -883,6 +966,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       # (a job that a pull request can start may go to a self-hosted runner only behind the fork guard: .github/scripts/check-runs-on.sh)
       - name: No self-hosted runner for a fork's pull request
         run: |
@@ -907,6 +991,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.commit }}
       - name: install.ps1 (PowerShell's parser)
         shell: pwsh
         run: |
@@ -943,7 +1028,7 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [gate, plans, platform, platform-slow, platform-release, msrv, hip, kernels, engine-release, starlings]
+    needs: [gate, plans, platform, mac-route, platform-slow, platform-release, msrv, hip, kernels, engine-release, starlings]
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.LIGHT_RUNNER && fromJSON(vars.LIGHT_RUNNER) || vars.LINUX_X64_RUNNER && vars.AWS_CI == 'on' && fromJSON(vars.LINUX_X64_RUNNER)) || 'ubuntu-latest' }}  # (LIGHT_RUNNER: a kept small runner on the PC, so a seconds-long check waits for no machine; else the AWS pool; never for a fork)
     timeout-minutes: 5
     steps:
@@ -963,12 +1048,12 @@ jobs:
               fi ;;
           esac
 
-  # On main (a push, the nightly run, a run by hand), the one rolling issue "Main: slow checks failing" (.github/scripts/main-checks.sh): when the fast gate failed,
+  # On main (a push, the nightly run, a run by hand that names no other commit), the one rolling issue "Main: slow checks failing" (.github/scripts/main-checks.sh): when the fast gate failed,
   # at once, with the failing jobs and the two latest merges (each passed its own gate; pull requests need not be up to date with main, so two can break it together).
   main-gate:
     name: Main's fast gate failed (the rolling issue)
     needs: gate
-    if: ${{ !cancelled() && needs.gate.result == 'failure' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+    if: ${{ !cancelled() && needs.gate.result == 'failure' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event_name != 'merge_group' && !inputs.commit }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -991,8 +1076,8 @@ jobs:
   # jobs all passed closes it. Slow jobs a newer push stopped say nothing.
   main-slow:
     name: Main's slow checks (the rolling issue)
-    needs: [gate, plans, platform, platform-slow, platform-release, msrv, hip, kernels, engine-release, starlings]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+    needs: [gate, plans, platform, mac-route, platform-slow, platform-release, msrv, hip, kernels, engine-release, starlings]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.event_name != 'merge_group' && !inputs.commit }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
