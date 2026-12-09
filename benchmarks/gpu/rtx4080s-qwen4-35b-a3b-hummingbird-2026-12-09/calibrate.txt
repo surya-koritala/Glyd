@@ -1,0 +1,5 @@
+(glyd-engine calibrate-experts Qwen/Qwen4-35B-A3B /w/q4-usage.json --level wren --context 4096, on one NVIDIA L4 (24 GB), 2026-12-08 23:53 to 00:04 UTC;
+the last lines of its output, as the run printed them)
+images: up to 1048576 pixels each (1024 tokens)
+/w/q4-usage.json: 40 MoE layers counted over 32768 tokens of the corpus (652 s)
+calibrate exit 0 in 653 s

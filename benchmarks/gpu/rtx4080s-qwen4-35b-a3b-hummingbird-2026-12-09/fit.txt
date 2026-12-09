@@ -1,0 +1,21 @@
+/w/q4hb: Qwen4MoeForConditionalGeneration (MoE, 24.2B parameters (20.5B of them tables a token reads a few rows of), 3.7B active; up to 1048576 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.8 GiB free of 15.6 GiB · 736 GB/s (682 measured here)
+RAM: 45.9 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: hummingbird (21.7 bits) · experts in RAM, a 10.8 GiB cache on the GPU (~92% of expert reads), the CPU computes the rest · 8192 tokens of context · ~19 tokens/s (17-21)
+  hummingbird level, 8192 tokens of context: 10.8 GiB of weights on the GPU, 0.2 GiB of cache (keys and values in bf16), 3.0 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free; stages from layer [0] on GPUs [0], 179 experts a layer of 256 on the GPUs, 11.0 GiB in the computer's memory, its tables read by rows (39.1 GiB) from the checkpoint's files; experts: 179 places a layer of 256 on the GPU, 11.0 GiB in the computer's memory (1.6 GiB more there for the server's own), 0.0 GiB on the disk
+  speeds: class prior: sm89's 6 records (error of one predicted from the others: -9% to +11%)
+  hummingbird   61.0 GiB     8192 ctx  ~  19 tok/s  experts in RAM, a 10.8 GiB cache on the GPU (~92% of expert reads), the CPU computes the rest  <- chosen
+  kestrel        0.0 GiB  does not fit: q4hb is a hummingbird directory: its routed experts are packed at the hummingbird level, the one level it runs at
+  linnet         0.0 GiB  does not fit: q4hb is a hummingbird directory: its routed experts are packed at the hummingbird level, the one level it runs at
+  wren           0.0 GiB  does not fit: q4hb is a hummingbird directory: its routed experts are packed at the hummingbird level, the one level it runs at
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+The computer's memory (46.0 GiB in all, 45.9 GiB free; 6.0 GiB kept for the system and other programs: --host-margin GIB sets it):
+  hummingbird  11.0 GiB of experts and 1.6 GiB the server's own: 33.3 GiB left of 45.9 GiB free, 27.3 GiB over the margin
+Load mode auto: the GPU's weights read past the page cache; 11.0 GiB locked in the computer's memory (11.0 GiB of it pinned by the driver), 39.1 GiB left in the page cache.
+No level was named: q4hb runs at the hummingbird level, which is lossy (its experts at 2-4 bits, not the release's weights bit for bit): the first of its levels that loads on this machine. Name a level to hold it: /w/q4hb:hummingbird
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  hummingbird  not measured
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+note: the hummingbird level is packed ahead: the pre-packed glyd/q4hb-hummingbird, or glyd-engine calibrate-experts MODEL usage.json (--level wren --places N where the GPU does not hold the model lossless), then glyd-engine pack MODEL DIR --layout hummingbird --usage usage.json

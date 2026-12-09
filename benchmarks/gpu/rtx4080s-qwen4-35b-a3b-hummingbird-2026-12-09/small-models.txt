@@ -1,0 +1,23 @@
+(the small models' checks on one NVIDIA L4 (sm_89), 2026-12-08 23:35 to 23:50 UTC, the build of this branch at 05eb4463 for the second part; the lines
+of their output that say an outcome)
+
+== levelcheck deepseek-v4 muse kimi glm qwen4 --level hummingbird (the build before the description's fix: Qwen4's directory did not load)
+PASS deepseek-v4  hummingbird  14 rows: KL from penguin mean 9.37e-3 (at most 1.9e-1), max 1.46e-2 (at most 2.6e-1)
+PASS muse         hummingbird  14 rows: KL from penguin mean 1.17e-2 (at most 4.2e-2), max 1.72e-2 (at most 5.4e-2)
+PASS kimi         hummingbird  14 rows: KL from penguin mean 6.15e-3 (at most 2.9e-2), max 9.87e-3 (at most 5.8e-2)
+PASS glm          hummingbird  14 rows: KL from penguin mean 3.33e-3 (at most 5.8e-2), max 6.04e-3 (at most 9.6e-2)
+FAIL qwen4        hummingbird does not load: /w/t/lc/qwen4-hummingbird/config.json: Qwen4: no shape said of experts_down
+
+== logitscheck qwen4 qwen4x
+PASS qwen4x               penguin   14 rows: bits-equal 0, KL mean 4.14e-5 max 3.52e-4 (verdict on the engine's own choices)
+PASS qwen4                penguin   14 rows: bits-equal 0, KL mean 1.10e-5 max 4.84e-5
+
+== the small Qwen4's corpus pass at wren, every expert on the GPU, then with 2 places a layer in the expert cache (synthetic documents, 2,048 tokens)
+SAME COUNTS resident and cached
+
+== with the fix (05eb4463): levelcheck qwen4 --level hummingbird
+PASS qwen4        hummingbird  14 rows: KL from penguin mean 2.42e-4 (at most 1.0e0), max 5.62e-4 (at most 1.0e0)
+
+== tiercheck of the small Qwen4's hummingbird directory, every expert on the GPU against the expert cache in copy mode
+/w/t/q4hb: 10240 logits of 5 positions, resident against the expert cache (15 places a layer, Copy): 0 differ, the largest by 0e0, the least cosine 1.000000
+/w/t/q4hb: 10240 logits of 5 positions, resident against the expert cache (2 places a layer, Copy): 0 differ, the largest by 0e0, the least cosine 1.000000
