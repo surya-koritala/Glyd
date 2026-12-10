@@ -2615,6 +2615,8 @@ fn drive(i: usize, h: Handle, mut c: Choice, tok: &Tok, pace: Pace, out: Sender<
 }
 
 /// The fields of a chat delta: the thinking (as `reasoning_content`, and `reasoning` as vLLM 0.30 names it), the answer, and the tool calls begun or continued (a call's function with its id, or more of its arguments).
+/// A call is one entry of `tool_calls` in a delta, as OpenAI and vLLM stream it: its start (the id and the name) and the arguments that came with it in the same delta are one entry, not
+/// two of the same index (#1006: LlamaIndex reads the first entry of a delta's `tool_calls` and drops the rest, so a delta of the start and a `{` lost the `{`).
 fn delta_fields(d: &Delta) -> String {
     let mut f = Vec::new();
     if !d.reasoning.is_empty() {
@@ -2623,19 +2625,37 @@ fn delta_fields(d: &Delta) -> String {
     if !d.content.is_empty() {
         f.push(format!("\"content\":{}", jstr(&d.content)));
     }
-    if !d.calls.is_empty() {
-        let calls: Vec<String> = d
-            .calls
+    // (each call's entry: its index, its id and name where it begins here, and its arguments here, joined)
+    let mut calls: Vec<(usize, Option<(&str, &str)>, Option<String>)> = Vec::new();
+    for c in &d.calls {
+        let (index, start, args) = match c {
+            ToolEv::Start { index, id, name } => (*index, Some((id.as_str(), name.as_str())), None),
+            ToolEv::Args { index, args } => (*index, None, Some(args.as_str())),
+            ToolEv::Content(_) => continue,
+        };
+        match (calls.last_mut(), args) {
+            // (more arguments of the call the last entry is: joined to it)
+            (Some((i, _, more)), Some(a)) if *i == index => more.get_or_insert_with(String::new).push_str(a),
+            _ => calls.push((index, start, args.map(str::to_string))),
+        }
+    }
+    if !calls.is_empty() {
+        let entries: Vec<String> = calls
             .iter()
-            .filter_map(|c| match c {
-                ToolEv::Start { index, id, name } => {
-                    Some(format!("{{\"index\":{index},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{}}}}}", jstr(id), jstr(name)))
+            .map(|(index, start, args)| {
+                let mut function = Vec::new();
+                let mut e = format!("{{\"index\":{index}");
+                if let Some((id, name)) = start {
+                    e.push_str(&format!(",\"id\":{},\"type\":\"function\"", jstr(id)));
+                    function.push(format!("\"name\":{}", jstr(name)));
                 }
-                ToolEv::Args { index, args } => Some(format!("{{\"index\":{index},\"function\":{{\"arguments\":{}}}}}", jstr(args))),
-                ToolEv::Content(_) => None,
+                if let Some(a) = args {
+                    function.push(format!("\"arguments\":{}", jstr(a)));
+                }
+                format!("{e},\"function\":{{{}}}}}", function.join(","))
             })
             .collect();
-        f.push(format!("\"tool_calls\":[{}]", calls.join(",")));
+        f.push(format!("\"tool_calls\":[{}]", entries.join(",")));
     }
     f.join(",")
 }
@@ -8468,6 +8488,30 @@ pub(crate) mod tests {
     }
 
     /// OpenAI's error form: `{"error": {"message", "type", "param", "code"}}` with the status a client keys on, for what the server itself refuses as for what a request does; a streamed reply's chunks carry `usage: null` where the usage is asked for.
+    /// #1006: a streamed delta's tool calls are one entry for each call, as OpenAI and vLLM stream them: a call's start and the arguments that came in the same
+    /// delta are one entry (LlamaIndex reads the first entry of a delta's `tool_calls` alone, and lost the `{` that was a second entry of the same index); two
+    /// calls are two entries; more arguments alone are an entry of the index alone.
+    #[test]
+    fn a_deltas_call_is_one_entry() {
+        let start = |index: usize, name: &str| ToolEv::Start { index, id: format!("chatcmpl-tool-{index}"), name: name.into() };
+        let args = |index: usize, a: &str| ToolEv::Args { index, args: a.into() };
+        let d = Delta {
+            calls: vec![start(0, "get_weather"), args(0, "{"), args(0, "\"city\": \"Paris\""), args(0, "}"), start(1, "get_time")],
+            ..Delta::default()
+        };
+        assert_eq!(
+            delta_fields(&d),
+            r#""tool_calls":[{"index":0,"id":"chatcmpl-tool-0","type":"function","function":{"name":"get_weather","arguments":"{\"city\": \"Paris\"}"}},{"index":1,"id":"chatcmpl-tool-1","type":"function","function":{"name":"get_time"}}]"#
+        );
+        let d = Delta { content: "Sure.".into(), calls: vec![args(1, "{}")], ..Delta::default() };
+        assert_eq!(delta_fields(&d), r#""content":"Sure.","tool_calls":[{"index":1,"function":{"arguments":"{}"}}]"#);
+        // (each entry of a delta's calls is of another index, so the first entry is the whole of what the delta says of its call)
+        let d = Delta { calls: vec![args(0, "}"), start(1, "get_time"), args(1, "{")], ..Delta::default() };
+        let v = json::parse(&format!("{{{}}}", delta_fields(&d))).unwrap();
+        let indexes: Vec<f64> = v.get("tool_calls").and_then(Value::as_array).unwrap().iter().map(|e| f64_of(e.get("index").unwrap())).collect();
+        assert_eq!(indexes, [0.0, 1.0]);
+    }
+
     #[test]
     fn errors_and_streams_as_openai_writes_them() {
         let addr = serve_fake_with(Fake::new(64, 32), None, 2, false, Some("k"), &[]);
