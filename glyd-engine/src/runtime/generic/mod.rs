@@ -630,6 +630,27 @@ mod tests {
         assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("norm_topk_prob")));
     }
 
+    /// The factors a config names are the description's: the embedding's, each part's output's, the scores' and the logits'; one it does not name is
+    /// none, and said so.
+    #[test]
+    fn the_factors_are_the_configs() {
+        let (mut cfg, t) = small(true, true);
+        cfg["embedding_multiplier"] = serde_json::json!(12.0);
+        cfg["residual_multiplier"] = serde_json::json!(0.25);
+        cfg["attention_multiplier"] = serde_json::json!(0.015625);
+        let FromFiles::Recognised(r) = read(&cfg, &t) else { panic!("{:?}", read(&cfg, &t)) };
+        let d = &r.described.desc;
+        assert_eq!((d.embed.scale, d.head.scale), (12.0, 1.0));
+        assert!(d.blocks.iter().all(|b| b.residual == Residual::AddScaled(0.25)));
+        let Body::Mixer(Mixer::Attention(a)) = &d.blocks[0].body else { panic!() };
+        assert_eq!(a.scale, 0.015625);
+        assert!(r.taken.iter().any(|t| t.contains("(logits_scaling)")) && !r.taken.iter().any(|t| t.contains("1 / sqrt(head width)")), "{:?}", r.taken);
+        cfg["logits_scaling"] = serde_json::json!(4.0);
+        assert_eq!(read(&cfg, &t).described().unwrap().desc.head.scale, 0.25);
+        cfg["logits_scaling"] = serde_json::json!(0.0);
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("logits_scaling = 0")));
+    }
+
     /// A layer's tensors are found by `layers.N.` at a name's start or after a dot, and not inside another word.
     #[test]
     fn a_layer_is_found_by_its_number() {
