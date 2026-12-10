@@ -1804,39 +1804,28 @@ fn resolve_in(
     local(&snap, path)
 }
 
-/// `glyd pull REPO` of a quantized checkpoint (see `resolve`): the repo downloaded and decoded into its 16-bit directory, so that a run starts from it,
-/// and what was made said, as lossy as the checkpoint. Some(exit status) where REPO is one (0 once made; a refusal's code where it is refused before
-/// anything is downloaded: a stored form the engine does not decode, or a model it does not run), None for another model, which `pull` downloads as it
-/// does any.
-pub fn pull(repo: &str) -> Option<i32> {
-    pull_in(repo, &crate::store::cache_root(), &Hub::from_env)
+/// `glyd pull REPO` of a quantized checkpoint (see `resolve`): the repo downloaded and decoded into its 16-bit directory, so that a run starts from it.
+/// Some(the line that says what was made, as lossy as the checkpoint) where REPO is one, None for another model, which `pull` downloads as it does any;
+/// Err: a refusal before anything is downloaded (a stored form the engine does not decode, or a model it does not run).
+pub fn pull(repo: &str, log: &dyn Fn(&str)) -> Done<Option<String>> {
+    pull_in(repo, log, &crate::store::cache_root(), &Hub::from_env)
 }
 
 /// `pull` with the engine's cache `cache` and the Hub `hub`.
-fn pull_in(repo: &str, cache: &Path, hub: &dyn Fn() -> Hub) -> Option<i32> {
-    let log = |s: &str| eprintln!("{s}");
+fn pull_in(repo: &str, log: &dyn Fn(&str), cache: &Path, hub: &dyn Fn() -> Hub) -> Done<Option<String>> {
     // (the model the decoded directory is, held to what the engine runs before a byte of the weights comes down)
     let check = |text: &str, name: &str| -> Done<()> {
         let config = json::parse(text).map_err(|e| Refusal::new(format!("{name}: config.json: {e}"), ""))?;
         crate::cli::supported(name, &config_made(&config))
     };
-    match resolve_in(repo, &log, false, &check, cache, hub) {
-        Ok(Some(dir)) => {
-            let at = split_level(&dir).0.to_string();
-            let what = of(&at).unwrap_or_default();
-            println!(
-                "Pulled {repo}: its quantized weights ({what}) decoded into {} ({:.1} GB of bf16 weights), which glyd run and glyd serve read: as lossy as the checkpoint",
-                crate::os::tilde(Path::new(&at)),
-                std::fs::metadata(Path::new(&at).join("model.safetensors")).map_or(0.0, |m| m.len() as f64 / 1e9)
-            );
-            Some(0)
-        }
-        Ok(None) => None,
-        Err(r) => {
-            Ui::new().refuse(&r);
-            Some(r.code)
-        }
-    }
+    let Some(dir) = resolve_in(repo, log, false, &check, cache, hub)? else { return Ok(None) };
+    let at = Path::new(split_level(&dir).0);
+    Ok(Some(format!(
+        "Pulled {repo}: its quantized weights ({}) decoded into {} ({:.1} GB of bf16 weights), which glyd run and glyd serve read: as lossy as the checkpoint",
+        of(&at.to_string_lossy()).unwrap_or_default(),
+        crate::os::tilde(at),
+        std::fs::metadata(at.join("model.safetensors")).map_or(0.0, |m| m.len() as f64 / 1e9)
+    )))
 }
 
 /// `glyd-engine run|serve|prepare|verify|fit|supports|preflight|costs MODEL` with MODEL a quantized checkpoint (see `resolve`): MODEL replaced by its
@@ -2676,16 +2665,20 @@ mod tests {
             let (m, _, hub_dir) = crate::hub::tests::mock_with(files);
             let cache = dir.join(format!("cache-{mt}"));
             let hub = || Hub::new(&format!("http://127.0.0.1:{}", m.port), Some("secret".to_string()), hub_dir.clone(), 1024, 4);
-            let code = pull_in("org/model", &cache, &hub);
+            let got = pull_in("org/model", &|_| {}, &cache, &hub);
             let asked: Vec<String> = m.log.lock().unwrap().iter().map(|(p, ..)| p.clone()).collect();
             let weights_asked = asked.iter().any(|p| p.ends_with("/model.safetensors"));
             if ok {
-                assert_eq!(code, Some(0), "{asked:?}");
+                let line = got.unwrap_or_else(|r| panic!("{}: {asked:?}", r.what)).unwrap();
+                assert!(
+                    line.starts_with("Pulled org/model: its quantized weights (AWQ INT4 (1 matrices))") && line.ends_with("as lossy as the checkpoint"),
+                    "{line}"
+                );
                 let made = std::fs::read_dir(cache.join("quantized/models--org--model")).unwrap().flatten().next().unwrap().path();
                 assert_eq!(of(&made.to_string_lossy()).as_deref(), Some("AWQ INT4 (1 matrices)"));
                 assert!(made.join("model.safetensors").exists() && weights_asked);
             } else {
-                assert!(code.is_some_and(|c| c != 0), "{code:?}");
+                assert!(got.as_ref().is_err_and(|r| r.code != 0), "{:?}", got.map_err(|r| r.what));
                 assert!(!weights_asked, "the weights were asked for: {asked:?}");
                 assert!(!cache.join("quantized").exists());
             }

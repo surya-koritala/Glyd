@@ -58,8 +58,9 @@ A model that describes but that no row runs says so: a family a description is t
 
 ## When no builder is needed: a model recognised from its files
 
-A model type no builder takes is read from its files before it is refused (`glyd-engine/src/runtime/generic.rs`): its `config.json` and its
-safetensors' headers, by structure, never by the type's name. The class it takes is the large regular one: a pre-norm decoder (a norm before
+A model type no builder takes is read from its files before it is refused (`glyd-engine/src/runtime/generic/`, a recogniser for each layer
+kind the engine has: docs/kind-recognisers.md says how a family is added that way): its `config.json` and its safetensors' headers, by
+structure, never by the type's name. The class it takes is the large regular one: a pre-norm decoder (a norm before
 each part, or before and after it), every norm an RMS norm with a weight; an attention of `q_proj`, `k_proj`, `v_proj` and `o_proj` (their biases,
 queries and keys normed a head, a sink a head where the checkpoint has them), heads and widths held to the products' rows, the rotary from
 `rope_parameters` (one, or one a layer type) or `rope_theta` and `rope_scaling`, windows from `layer_types` and `sliding_window`; a gated MLP, an
@@ -79,9 +80,9 @@ its files runs in the row of the described layers, and says so wherever it runs 
 checked against a reference. No more than the release's weights is claimed of it, and it gets no row in the README: a family has a row when a
 builder of its own, held to its reference, runs it.
 
-The test `the_generic_reading_against_every_written_builder` (in that file) runs the reading on every fixture the tests hold, with the type's
-names taken out of its config, and compares its description with the written builder's, part by part: each fixture's outcome (equal, the part
-that differs and why, or the first reason it is refused) is in a table there. Two cases of the logits checks, `dense-generic` and
+The test `the_generic_reading_against_every_written_builder` (in `runtime/generic/mod.rs`) runs the reading on every fixture the tests hold, with
+the type's names taken out of its config, and compares its description with the written builder's, part by part: each fixture's outcome (equal,
+the part that differs and why, or the first reason it is refused) is the `.generic` file beside the fixture. Two cases of the logits checks, `dense-generic` and
 `mellum-generic`, are written builders' cases with their type names taken out: the GPU job's kindcheck holds them to the CPU reference, and
 their CPU reference is their builders' cases' to the bit.
 
