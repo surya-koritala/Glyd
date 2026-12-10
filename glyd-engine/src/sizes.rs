@@ -705,7 +705,8 @@ pub(crate) mod tests {
 
     /// Records the headers of the recent models by ranges from the Hub (the files' headers and the small files; no weights) into tests/fixtures/headers:
     /// `GLYD_RECORD_HEADERS=1 cargo test -p glyd-engine --lib -- --ignored record_header_fixtures` (or GLYD_RECORD_HEADERS=REPO,REPO: those of the list alone).
-    /// Recorded and committed so far: eleven of the twelve repos listed below (Nemotron 3.5 Lightning, the Nemotron-H layout's release whose config says
+    /// Recorded and committed so far: twelve of the thirteen repos listed below (MiniCPM5-2B's MLX release at 4 bits, the plain dense kind in MLX's
+    /// affine form, which `quantized` decodes; Nemotron 3.5 Lightning, the Nemotron-H layout's release whose config says
     /// `mtp_layers_block_type`; gemma-4-12B-it, Kimi-K3, DeepSeek-V4-Flash-0731, Qwen3.8-27B, and
     /// DeepSeek-V4.1-Flash-1017, the family's newest release, whose config, index and inference code are the first DeepSeek-V4.1-Flash's byte for byte;
     /// #333's Kimi-K3.1-Pro and Qwen3.8-2.4T-A95B; and GLM-5.3 and DeepSeek-V4-Flash's and DeepSeek-V4-Pro's DSpark drafters). Muse Spark's repo is gated: its header is
@@ -734,6 +735,7 @@ pub(crate) mod tests {
             "deepseek-ai/DeepSeek-V4-Flash-DSpark",
             "deepseek-ai/DeepSeek-V4-Pro-DSpark",
             "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+            "mlx-community/MiniCPM5-2B-mlx-4Bit",
         ] {
             if !only.is_empty() && !only.contains(&repo) {
                 continue;
