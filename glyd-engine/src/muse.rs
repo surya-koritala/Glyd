@@ -94,15 +94,15 @@ pub fn number(text: &Map<String, Value>, key: &str, label: &str) -> Result<f32> 
     Ok(v as f32)
 }
 
-/// A Muse Spark config's `quantization_config` (the top level's, or its text model's) refused in words that name the format: the engine reads the release's
-/// bf16 weights (its routers fp32), and a quantized checkpoint's experts (ModelOpt's NVFP4: codes, block scales and a global scale beside each matrix) would
-/// otherwise be half read.
+/// A Muse Spark config's `quantization_config` (the top level's, or its text model's) refused in words that name the format: the description reads the
+/// release's bf16 weights (its routers fp32). ModelOpt's NVFP4 release (its routed experts' codes, run scales and global scales beside each stack) reaches
+/// it decoded: `glyd run` and `serve` make a bf16 copy of it first (src/quantized.rs), whose config says no quantization.
 pub fn quantized(top: &Map<String, Value>, text: &Map<String, Value>, label: &str) -> Result<()> {
     let Some(q) = top.get("quantization_config").or(text.get("quantization_config")).filter(|q| !q.is_null()) else { return Ok(()) };
     let word = |k: &str| q.get(k).and_then(Value::as_str);
     let format = [word("quant_method"), word("quant_algo")].into_iter().flatten().collect::<Vec<_>>().join(" ");
     err(format!(
-        "{label}: a Muse Spark checkpoint quantized as {}: this engine reads Muse Spark's bf16 release (its quantization_config is not read)",
+        "{label}: a Muse Spark checkpoint quantized as {}: the description reads Muse Spark's bf16 release (its quantization_config is not read); `glyd run` and `serve` decode ModelOpt's NVFP4 release to bf16 first",
         if format.is_empty() { q.to_string() } else { format }
     ))
 }
