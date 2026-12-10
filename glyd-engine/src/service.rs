@@ -2749,6 +2749,9 @@ pub fn ps(a: &Args) -> i32 {
             ),
             Err(_) => eprintln!("glyd ps: the service is not running on port {port}. glyd service install starts it at login (glyd service runs it here)."),
         }
+        if let Some(l) = crate::update_check::staged_line() {
+            eprintln!("{l}");
+        }
         return 1;
     }
     let (code, body) = match get(("127.0.0.1", port), "/v1/glyd/service", service_key(a).as_deref(), Duration::from_secs(3)) {
@@ -2778,6 +2781,10 @@ pub fn ps(a: &Args) -> i32 {
         secs(v.get("keep_alive_secs")).unwrap_or("never".into()),
         v["max_loaded"]
     );
+    // (a release downloaded and checked beside this install, which glyd update puts in place: src/update_check.rs)
+    if let Some(l) = crate::update_check::staged_line() {
+        println!("{l}");
+    }
     if models.is_empty() {
         println!("No model is loaded: the first request that names one loads it.");
         return 0;

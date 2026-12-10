@@ -5,12 +5,14 @@
 //! It is off with `GLYD_NO_UPDATE_CHECK=1` or `update_check = false` in the config file's `[global]` (docs/config.md), and it is never made where nothing may
 //! be asked of the network (`--offline`, GLYD_OFFLINE, HF_HUB_OFFLINE, which the service sets for the servers it starts), nor in a CI job (`CI` is set). It never holds
 //! a start up for more than two seconds, and whatever goes wrong with it (no network, a page that is not as expected, a stamp that cannot be written) is not
-//! said. Nothing is downloaded or changed: `glyd update` does that (src/bin/glyd/update.rs), and says the command of the package manager where one installed
-//! this glyd.
+//! said. Where a newer release is out and this glyd is install.sh's or install.ps1's, `glyd update --download` is started in the background
+//! (src/bin/glyd/update.rs): the release is downloaded and checked into a staging folder beside the install, going on from where a download that was cut off
+//! stopped, and nothing of the install changes; `glyd update` puts it in place, and `glyd ps` says it is staged. `GLYD_NO_UPDATE_DOWNLOAD=1` keeps the notice
+//! and stops the download. A package manager's glyd is told the command of its manager by `glyd update`.
 
 use crate::args::Args;
 use std::cmp::Ordering;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Where the newest release is: the address it sends to ends in `/releases/tag/vX.Y.Z`.
@@ -84,7 +86,7 @@ pub fn latest(url: &str, bound: Duration) -> Option<String> {
     rx.recv_timeout(bound).ok().flatten()
 }
 
-/// The notice, where one is due: `Some(the line)` when no reason of the environment stops the look (`reason_not`), the config file does not (`config_off`, read
+/// The newer release, where a notice is due: `Some(its version)` when no reason of the environment stops the look (`reason_not`), the config file does not (`config_off`, read
 /// only here), the last look was a day ago or more (`stamp`: the seconds of the last, in the file at `stamp_path`, written before this one is taken: tried, hit or miss,
 /// not again for a day), and `look` finds a release later than `installed`. `look` is not called otherwise.
 pub fn check(
@@ -103,10 +105,93 @@ pub fn check(
         let _ = std::fs::create_dir_all(d);
     }
     let _ = std::fs::write(stamp_path, now.to_string());
-    let latest = look().filter(|l| newer(l, installed))?;
-    Some(format!(
-        "glyd {latest} is out (this is {installed}): glyd update moves to it. To stop looking: GLYD_NO_UPDATE_CHECK=1, or update_check = false in the config file."
-    ))
+    look().filter(|l| newer(l, installed))
+}
+
+/// The notice of release `latest` (this program is `installed`), in a line; where the release is being downloaded in the background, it says so.
+pub fn line(latest: &str, installed: &str, downloading: bool) -> String {
+    let what = if downloading {
+        "it is downloaded and checked in the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops that), and glyd update puts it in place in one step"
+    } else {
+        "glyd update moves to it"
+    };
+    format!("glyd {latest} is out (this is {installed}): {what}. To stop looking: GLYD_NO_UPDATE_CHECK=1, or update_check = false in the config file.")
+}
+
+/// The folder this program is installed in, where install.sh or install.ps1 installed it (as `glyd update` finds it, src/bin/glyd/update.rs `detect`: `glyd`
+/// in the `cli` folder of a `glyd` folder, or `glyd.exe` with LICENSE-engine beside it): the folder `glyd update` replaces, beside which it stages a release.
+pub fn install_dir(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let script = name(exe) == "glyd" && name(dir) == "cli" && dir.parent().is_some_and(|g| name(g) == "glyd");
+    let windows = name(exe) == "glyd.exe" && dir.join("LICENSE-engine").is_file();
+    (script || windows).then(|| dir.to_path_buf())
+}
+
+/// The release `glyd update --download` staged beside the install `dir`, ready to be put in place: the version in the file `staged` of the folder `.NAME.update`
+/// beside it, whose new folder holds the program `exe` (src/bin/glyd/update.rs, `staging_of` and `staged`).
+pub fn staged_in(dir: &Path, exe: &str) -> Option<String> {
+    let w = dir.with_file_name(format!(".{}.update", dir.file_name()?.to_string_lossy()));
+    let v = std::fs::read_to_string(w.join("staged")).ok()?.trim().to_string();
+    (parse(&v).is_some() && w.join(format!("v{v}")).join("new").join(exe).is_file()).then_some(v)
+}
+
+/// This program's path, its links resolved.
+fn this_program() -> Option<PathBuf> {
+    std::env::current_exe().ok().map(|p| p.canonicalize().unwrap_or(p))
+}
+
+/// The line `glyd ps` says where a release later than this program is staged beside its install.
+pub fn staged_line() -> Option<String> {
+    let exe = this_program()?;
+    let v = staged_in(&install_dir(&exe)?, &exe.file_name()?.to_string_lossy())?;
+    let this = env!("CARGO_PKG_VERSION");
+    newer(&v, this).then(|| format!("An update is staged: glyd {v} is downloaded and checked (this is {this}); glyd update puts it in place, in one step."))
+}
+
+/// `glyd update --download LATEST` started in the background, where this program is an install of install.sh's or install.ps1's (a package manager's glyd is
+/// updated by its manager), that release is not staged already, and GLYD_NO_UPDATE_DOWNLOAD is not set: the release is downloaded and checked into the
+/// staging folder beside the install (a download that was cut off goes on from where it stopped), its words in `update.log` of the cache folder, and nothing
+/// of the install changes; it goes on when this program ends. Whether it was started.
+fn download_in_background(latest: &str, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    if set(env, "GLYD_NO_UPDATE_DOWNLOAD") {
+        return false;
+    }
+    let Some(exe) = this_program() else { return false };
+    let Some(dir) = install_dir(&exe) else { return false };
+    if staged_in(&dir, &exe.file_name().unwrap_or_default().to_string_lossy()).as_deref() == Some(latest) {
+        return false;
+    }
+    let log = crate::store::cache_root().join("update.log");
+    if let Some(d) = log.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let Ok(out) = std::fs::File::create(&log) else { return false };
+    let Ok(err) = out.try_clone() else { return false };
+    let mut c = std::process::Command::new(&exe);
+    c.args(["update", "--download", latest]).stdin(std::process::Stdio::null()).stdout(out).stderr(err);
+    // (a process group of its own: the terminal's Ctrl-C and hang-up are this program's, not the download's)
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    // (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: no console, and not the console's Ctrl-C)
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0000_0008 | 0x0000_0200);
+    }
+    match c.spawn() {
+        Ok(mut child) => {
+            // (waited for on a thread of its own, so that it leaves nothing behind where it ends before this program does)
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// The notice for `glyd run` and `glyd serve` of the arguments `a`, said on the standard error: the check with this computer's environment, config file, clock and cache.
@@ -117,8 +202,9 @@ pub fn notice(a: &Args) {
     let config_off = || crate::config::File::load(a, &env).is_ok_and(|f| f.update_check == Some(false));
     let stamp = crate::store::cache_root().join("update.checked");
     let found = check(&env, crate::net::offline(), &config_off, &stamp, now, env!("CARGO_PKG_VERSION"), &|| latest(LATEST, BOUND));
-    if let Some(line) = found {
-        eprintln!("{line}");
+    if let Some(v) = found {
+        let downloading = download_in_background(&v, &env);
+        eprintln!("{}", line(&v, env!("CARGO_PKG_VERSION"), downloading));
     }
 }
 
@@ -193,7 +279,8 @@ mod tests {
         }
         assert_eq!((calls.get(), stamp.exists()), (0, false), "nothing was asked, nothing kept");
         // a first look finds a later release: the line, once; the stamp is the time of the look
-        let line = on(Some("0.38.0"), 1_000_000, &[], None, false).expect("a later release is a line");
+        let found = on(Some("0.38.0"), 1_000_000, &[], None, false).expect("a later release is a notice");
+        let line = super::line(&found, "0.37.0", false);
         assert!(line.starts_with("glyd 0.38.0 is out (this is 0.37.0)") && line.contains("glyd update") && !line.contains('\n'), "{line}");
         assert!(line.contains("GLYD_NO_UPDATE_CHECK=1") && line.contains("update_check = false"), "it says how to stop it: {line}");
         assert_eq!((calls.get(), std::fs::read_to_string(&stamp).unwrap()), (1, "1000000".to_string()));
@@ -228,6 +315,39 @@ mod tests {
         );
         assert_eq!(read.get(), 0, "the file is not read inside the day");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An install of install.sh's or install.ps1's is found by its layout, and the release staged beside it by the staging folder's `staged` file and the
+    /// program in its new folder; the notice says the download where one was started; a program that is no installer's starts none.
+    #[test]
+    fn an_installers_folder_and_the_release_staged_beside_it_are_found() {
+        let d = scratch("staged");
+        let cli = d.join("share/glyd/cli");
+        std::fs::create_dir_all(&cli).unwrap();
+        assert_eq!(install_dir(&cli.join("glyd")), Some(cli.clone()));
+        assert_eq!(install_dir(&d.join("target/release/glyd")), None);
+        assert_eq!(install_dir(&d.join("share/glyd/bin/glyd")), None);
+        let win = d.join("Glyd");
+        std::fs::create_dir_all(&win).unwrap();
+        assert_eq!(install_dir(&win.join("glyd.exe")), None, "no LICENSE-engine beside it: no installer's");
+        std::fs::write(win.join("LICENSE-engine"), "").unwrap();
+        assert_eq!(install_dir(&win.join("glyd.exe")), Some(win.clone()));
+        let w = d.join("share/glyd/.cli.update");
+        assert_eq!(staged_in(&cli, "glyd"), None);
+        std::fs::create_dir_all(w.join("v0.40.0/new")).unwrap();
+        std::fs::write(w.join("staged"), "0.40.0\n").unwrap();
+        assert_eq!(staged_in(&cli, "glyd"), None, "no program in its new folder: not staged");
+        std::fs::write(w.join("v0.40.0/new/glyd"), "").unwrap();
+        assert_eq!(staged_in(&cli, "glyd").as_deref(), Some("0.40.0"));
+        std::fs::write(w.join("staged"), "not a version").unwrap();
+        assert_eq!(staged_in(&cli, "glyd"), None);
+        let l = line("0.40.0", "0.39.0", true);
+        assert!(l.starts_with("glyd 0.40.0 is out (this is 0.39.0): it is downloaded and checked in the background") && !l.contains('\n'), "{l}");
+        assert!(l.contains("GLYD_NO_UPDATE_DOWNLOAD=1") && l.contains("glyd update puts it in place") && l.contains("GLYD_NO_UPDATE_CHECK=1"), "{l}");
+        // (this test's program is no installer's: no download is started, nor where it is switched off)
+        assert!(!download_in_background("0.40.0", &env_of(&[])));
+        assert!(!download_in_background("0.40.0", &env_of(&[("GLYD_NO_UPDATE_DOWNLOAD", "1")])));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The release is found where `releases/latest` sends (a redirect to `.../releases/tag/vX.Y.Z`), and a server that does not answer, one that answers with

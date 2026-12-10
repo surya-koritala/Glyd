@@ -79,7 +79,7 @@ aws ec2 authorize-security-group-ingress --group-id "$SG" --protocol tcp --port 
 USERDATA='#!/bin/bash
 for i in 1 2 3; do apt-get update -y && break; sleep 20; done
 apt-get install -y build-essential clang curl git unzip xz-utils pkg-config
-apt-get install -y zstd lz4 bc python3
+apt-get install -y zstd lz4 bc
 cd /tmp && curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o awscli.zip && unzip -q awscli.zip && ./aws/install
 sudo -u ubuntu bash -c "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
 touch /home/ubuntu/READY

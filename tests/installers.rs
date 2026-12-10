@@ -110,14 +110,29 @@ fn install_ps1_uninstall_takes_out_what_the_installer_put_in_and_never_the_model
     assert_eq!(ours, written, "the uninstall's list is what the install writes");
     assert!(ours.iter().all(|f| !f.contains(['*', '?', '\\', '/'])), "a name, not a pattern or a path: {ours:?}");
 
-    // every removal is of one name in the install folder (`$p` is made from it alone) or of the folder itself, once it is empty; none is recursive or by pattern
+    // every removal is of one name in the install folder (`$p` is made from it alone) or of the folder itself, once it is empty, or of one of glyd update's two
+    // folders beside it (`$d`); none is by pattern, and only glyd update's folders are removed by tree
     let removals: Vec<&str> = body.lines().filter(|l| l.contains("Remove-Item")).collect();
     assert!(!removals.is_empty());
     for l in &removals {
-        assert!(l.contains("-LiteralPath $p") || l.contains("-LiteralPath $Home_"), "a removal of something else: {l}");
-        assert!(!l.contains("-Recurse") && !l.contains('*') && !l.contains("-Path "), "a recursive or pattern removal: {l}");
+        assert!(l.contains("-LiteralPath $p") || l.contains("-LiteralPath $Home_") || l.contains("-LiteralPath $d"), "a removal of something else: {l}");
+        assert!(!l.contains('*') && !l.contains("-Path "), "a pattern removal: {l}");
+        assert!(!l.contains("-Recurse") || l.contains("-LiteralPath $d"), "a recursive removal of something not glyd update's: {l}");
     }
-    assert!(!body.contains("-Recurse") && !body.contains("-Include") && !body.contains("-Exclude"), "nothing is removed by tree or by pattern");
+    assert!(body.matches("-Recurse").count() == 1 && !body.contains("-Include") && !body.contains("-Exclude"), "one removal by tree, none by pattern");
+    // (glyd update's folders: NAME.previous and .NAME.update beside the install folder, each taken out only where it holds the file glyd update puts there:
+    // src/bin/glyd/update.rs, previous_of with glyd.exe, staging_of with its lock)
+    let updates = body.lines().find(|l| l.trim_start().starts_with("$updates =")).expect("glyd update's folders");
+    assert_eq!(
+        updates.trim(),
+        "$updates = @{ (Join-Path $beside \"$leaf.previous\") = 'glyd.exe'; (Join-Path $beside \".$leaf.update\") = 'lock' }",
+        "{updates}"
+    );
+    assert!(body.contains("$leaf = Split-Path -Leaf $Home_.TrimEnd('\\')") && body.contains("$beside = Split-Path -Parent $Home_.TrimEnd('\\')"));
+    assert!(body.contains("if (-not (Test-Path -LiteralPath (Join-Path $d $updates[$d]))) { continue }"), "each only where its file is");
+    let update_rs = include_str!("../src/bin/glyd/update.rs");
+    assert!(update_rs.contains("format!(\"{}.previous\", base_of(dir))") && update_rs.contains("format!(\".{}.update\", base_of(dir))"), "update.rs's names");
+    assert!(update_rs.contains("w.join(\"lock\")") && update_rs.contains("[\"glyd.exe\", \"glyd-engine.exe\", \"LICENSE-engine\""), "update.rs's files");
     for other in ["Remove-ItemProperty", "rmdir", "[IO.", "[System.IO", "Clear-Content", "Set-Content", "Out-File", "Move-Item", "Rename-Item"] {
         assert!(!body.contains(other), "{other} in the uninstall");
     }

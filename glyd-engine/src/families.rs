@@ -916,6 +916,8 @@ enum Derived {
     /// A family whose turns its reader reads: the row derived from its template is its calls' markup as the model writes them (`Row::raw`: a call's name before its
     /// block and again in it), what a forced call's opening and the call's grammar are made from (Inkling's).
     Raw,
+    /// No row reads its calls: the derivation refuses it, and a request with tools is refused for it, both in a sentence that holds these words.
+    Unread(&'static str),
 }
 
 /// Every family with a template fixture (each `tests/fixtures/chat_*` file, and the two the engine writes itself, Kimi-K3's and DeepSeek-V4's): a row derived from its
@@ -935,9 +937,17 @@ enum Derived {
 ///   row derived from its template serves it (`Only`; `minicpm5`). Its thinking is read (`<think>` ... `</think>`, added tokens of its own that are not special).
 /// - North: its template writes no tool call, no tool's answer and no list of tools (it reads text and images), so nothing is derived; it names no
 ///   tools, so a request with tools is served by the hermes row as any such template's.
-/// - A tool's answer between marks of no one name is given by the nearest marks (Ergo's, Nemotron 3's, Inkling's, Kimi-K3's; Qwen4's, a turn of the tool's own
-///   with no `<tool_response>` in it); a list of tools with no marks of
-///   one name around a tool has none (DeepSeek-V4's and V4.1's, in the system prompt's text; Muse's, a list of recipients; Inkling's, a block of JSON).
+/// - The families of #549 (their releases' templates: `the_releases_templates_render_as_transformers_renders_them`): Ling 3's calls are GLM's pairs (`Row::glm`);
+///   Domyn Edge's and Step's the XML of Qwen3.5 (`Row::xml`); Flint's GLM's pairs with no new lines, its thinking `<think>` ... `</think>` with no mark of the
+///   generation prompt to derive it from, which the served row reads (`Only`); Cosmos3's and Alpamayo 2's (one template) the XML with a new line before the
+///   call (a gap, `Only`); Beam's a message to the function, `<|start|>assistant to=NAME<|channel|>analysis <|constrain|>xml<|message|>`, its parameters
+///   `<rfl:parameter name="KEY">` ... `</rfl:parameter>`, ended by `<|call|>`, which the derived row reads (`Only`; its thinking, the analysis channel, is not
+///   split); Mellum 2's hermes JSON, its template writing no thinking, which the hermes row reads where a reply has it (`Differs` in reasoning); Muse Glimmer's
+///   ATEM, as Muse's. AliceAI's (the template its base release ships for fine-tuning) are `[TOOL_CALL_START]NAME`, a new line and the arguments' JSON with no
+///   mark after them, which no row reads (`Unread`): a request with tools is refused for it in words.
+/// - A tool's answer between marks of no one name is given by the nearest marks (Ergo's, Nemotron 3's, Inkling's, Kimi-K3's, Beam's; Qwen4's, a turn of the
+///   tool's own with no `<tool_response>` in it); a list of tools with no marks of one name around a tool has none (DeepSeek-V4's and V4.1's, in the system
+///   prompt's text; Muse's and Muse Glimmer's, a list of recipients; Inkling's, a block of JSON; Beam's, TypeScript declarations; AliceAI's, a line each).
 #[test]
 fn every_template_is_derived_or_its_difference_listed() {
     use Derived::*;
@@ -999,6 +1009,22 @@ fn every_template_is_derived_or_its_difference_listed() {
         ),
         ("Kimi-K3", "", crate::chat::KIMI_CHAT.to_string(), Refused("no marks between"), Some(("<|sep|>", "<|close|>")), Some(("```json", "```"))),
         ("North", "chat_north.jinja", file("chat_north.jinja"), Refused("writes no tool call"), None, None),
+        ("Ling 3", "chat_ling3.jinja", file("chat_ling3.jinja"), Same(Row::glm), tr, tools),
+        ("Flint", "chat_flint.jinja", file("chat_flint.jinja"), Only, tr, tools),
+        ("Beam", "chat_beam.jinja", file("chat_beam.jinja"), Only, Some(("<|message|>", "<|end|>")), None),
+        ("Domyn Edge", "chat_domyn_edge.jinja", file("chat_domyn_edge.jinja"), Same(Row::xml), tr, tools),
+        ("AliceAI", "chat_aliceai.jinja", file("chat_aliceai.jinja"), Unread("ends a call's last value in another way"), None, None),
+        (
+            "Muse Glimmer",
+            "chat_muse_glimmer.jinja",
+            file("chat_muse_glimmer.jinja"),
+            Refused("no marks between"),
+            Some(("<tool_output name=\"{name}\">", "</tool_output>")),
+            None,
+        ),
+        ("Cosmos3, Alpamayo 2", "chat_cosmos3.jinja", file("chat_cosmos3.jinja"), Only, tr, Some(("<function>", "</function>"))),
+        ("Step", "chat_step5.jinja", file("chat_step5.jinja"), Same(Row::xml), tr, tools),
+        ("Mellum 2", "chat_mellum2.jinja", file("chat_mellum2.jinja"), Differs(&["reasoning"]), tr, tools),
     ];
     // (every template fixture has its line)
     for f in std::fs::read_dir(&dir).unwrap() {
@@ -1014,7 +1040,10 @@ fn every_template_is_derived_or_its_difference_listed() {
         let written = chat.row();
         guide.push(guide_line(family, &chat, &want));
         assert_eq!(written.derived, matches!(want, Only | Same(_)), "{family}: the derived row serves it, or a written one where it says more");
-        assert_eq!(chat.tools_refused(), None, "{family}: every family's template is served tool calls");
+        match want {
+            Unread(words) => assert!(chat.tools_refused().is_some_and(|why| why.contains(words)), "{family}: {:?}", chat.tools_refused()),
+            _ => assert_eq!(chat.tools_refused(), None, "{family}: every family's template but the listed ones is served tool calls"),
+        }
         let think = Some(("<think>".to_string(), "</think>".to_string()));
         match (chat.derive_row(), &want) {
             (Ok(d), Only) => assert_eq!((&d.call, &d.sep, &d.gap), (&written.call, &written.sep, &written.gap), "{family}"),
@@ -1036,7 +1065,7 @@ fn every_template_is_derived_or_its_difference_listed() {
                 assert_eq!((&raw.call, &raw.sep, &raw.gap, written.forces()), (&d.call, &d.sep, &d.gap, None), "{family}");
                 assert!(matches!(&d.call, tools::Shape::Json { head, compact: true, .. } if !head.is_empty()), "{family}: {d:?}");
             }
-            (Err(why), Refused(words)) => assert!(why.contains(words), "{family}: {why}"),
+            (Err(why), Refused(words) | Unread(words)) => assert!(why.contains(words), "{family}: {why}"),
             (got, _) => panic!("{family}: {got:?}"),
         }
         assert_eq!(chat.derive_tool_result(), pair(result), "{family}: a tool's answer");
@@ -1059,6 +1088,120 @@ fn every_template_is_derived_or_its_difference_listed() {
         std::fs::write(&path, &made).unwrap();
     }
     assert!(made == doc, "docs/tool-call-rows.md's table of rows is not the families' rows: run this test with GLYD_WRITE_DOCS=1 to write it\n{table}");
+}
+
+/// The chat templates recorded for the families of #549, each from the newest release's own files on the Hub (`chat_ling3.jinja`: inclusionAI/Ling-3.2-flash,
+/// 2026-12-07, its chat_template.jinja, which the engine reads before tokenizer_config.json's copy, whose `enable_thinking` defaults to false;
+/// `chat_flint.jinja`: RecursiveSI/flint-v1.1, 2026-12-02; `chat_beam.jinja`: reflection/Beam-1.0-501B-A23B, 2026-10-07; `chat_domyn_edge.jinja`:
+/// domyn/Domyn-Edge-Teacher-IF-delooped, 2026-11-30; `chat_aliceai.jinja`: yandex/AliceAI-Foundation-80B-A3B-Base, 2026-09-12, the template it ships beside
+/// its fine-tuning script, finetune/chat_template.jinja, which a fine-tune of it writes; `chat_muse_glimmer.jinja`: meta-models/Muse-Glimmer-30B, 2026-08-09;
+/// `chat_cosmos3.jinja`: nvidia/Cosmos3-Edge, 2026-07-01, byte for byte Cosmos3-Edge-FP8's (2026-09-14) and Alpamayo 2's, Alpamayo2-Edge (2026-08-12) and
+/// Alpamayo2-Edge-Robotics (2026-11-30); `chat_step5.jinja`: stepfun-ai/Step-5-Preview, 2026-09-20, as its NVFP4 release's; `chat_mellum2.jinja`:
+/// JetBrains/Mellum2.1-12B-A2.5B-Instruct, 2026-11-13). Granite Swash's releases and Unlimited-OCR-2 ship no chat template.
+///
+/// Each is rendered by the engine on the fixture conversations (a call with tools and a system message; two calls, their answers and an answer after them;
+/// a system message; several turns, one with its thinking; one message), with and without the generation prompt and with `enable_thinking` false, from the
+/// requests as a client sends them (`tools::template_messages`), with its release's special tokens: each text is the one
+/// `tests/fixtures/template_renderings.json` records, byte for byte. The record was made once, outside the engine and its CI, by Python's jinja2 (3.1.2) in
+/// the environment transformers' `apply_chat_template` builds (trim_blocks, lstrip_blocks, loop controls, its `tojson` with `ensure_ascii=False`,
+/// `raise_exception`, `strftime_now` at this test's clock, `{% generation %}` written through), from the messages as vLLM makes them of the same requests
+/// (an assistant's arguments parsed to an object, its reasoning under `reasoning` and `reasoning_content`) and as transformers then aliases them
+/// (`thinking`).
+#[test]
+fn the_releases_templates_render_as_transformers_renders_them() {
+    let rec = parse(include_str!("../tests/fixtures/template_renderings.json"));
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures");
+    let conversations = rec.get("conversations").unwrap();
+    let cases = rec.get("cases").and_then(Value::as_array).unwrap();
+    let Some(Value::Object(templates)) = rec.get("templates") else { panic!("no templates") };
+    assert_eq!(templates.len(), 9);
+    // (the engine's tests' clock: 2026-10-05 14:30:00 UTC, which the record's `strftime_now` reads too)
+    let clock: std::sync::Arc<dyn Fn() -> crate::chat::Civil + Send + Sync> = std::sync::Arc::new(|| crate::chat::Civil::from_unix(1_791_210_600, 0));
+    for (fixture, t) in templates {
+        let src = std::fs::read_to_string(dir.join(fixture)).unwrap();
+        let Some(Value::Object(toks)) = t.get("tokens") else { panic!("{fixture}: no tokens") };
+        let tokens = toks
+            .iter()
+            .map(|(k, v)| {
+                let k = ["bos_token", "eos_token", "pad_token", "unk_token"].into_iter().find(|n| *n == k.as_str()).unwrap_or_else(|| panic!("{fixture}: {k}"));
+                (k, v.as_str().unwrap().to_string())
+            })
+            .collect();
+        let chat = Chat::with_clock(&src, clock.clone()).unwrap().with_tokens(tokens);
+        let texts = t.get("texts").and_then(Value::as_array).unwrap();
+        assert_eq!(texts.len(), cases.len(), "{fixture}");
+        for (case, want) in cases.iter().zip(texts) {
+            let case = case.as_array().unwrap();
+            let (conv, gen) = (case[0].as_str().unwrap(), case[1].as_bool().unwrap());
+            let req = conversations.get(conv).unwrap();
+            let mut o = Options::new(gen);
+            o.tools = req.get("tools").and_then(Value::as_array).map(<[Value]>::to_vec);
+            if let Value::Object(kw) = &case[2] {
+                o.kwargs = kw.clone();
+            }
+            let got = chat.render_json(&Value::Array(tools::template_messages(req).unwrap()), &o);
+            match (got, want) {
+                (Ok(got), Value::String(want)) => assert!(&got == want, "{fixture}, {case:?}:\n{got}\n-- the record --\n{want}"),
+                (Err(e), Value::Object(_)) => {
+                    let words = want.get("error").and_then(Value::as_str).unwrap();
+                    assert!(e.msg.contains(words), "{fixture}, {case:?}: {}", e.msg);
+                }
+                (got, want) => panic!("{fixture}, {case:?}: {got:?}, the record {want:?}"),
+            }
+        }
+    }
+}
+
+/// The calls and the thinking of the families of #549, as their releases' templates write them (`the_releases_templates_render_as_transformers_renders_them`):
+/// each call is cut from the conversation the template renders and read back by the row the template is served, whole and in pieces of several sizes, and
+/// the thinking is split as the row splits it. Ling 3's and Flint's calls are GLM's pairs, Domyn Edge's, Cosmos3's (Alpamayo 2's) and Step's the XML of
+/// Qwen3.5, Mellum 2's hermes JSON (its template writes no thinking), Beam's a message to the function with `rfl:parameter` blocks (its analysis channel is not
+/// split as thinking), Muse Glimmer's ATEM through Muse's reader. AliceAI's are read by no row: a request with tools is refused for its template.
+#[test]
+fn the_releases_calls_and_thinking_read_back() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures");
+    let file = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+    // (family, fixture, a call's first and last marks, its thinking's marks where its template writes them)
+    let think = Some(("<think>", "</think>"));
+    for (family, fixture, open, close, thought) in [
+        ("Ling 3", "chat_ling3.jinja", "<tool_call>", "</tool_call>", think),
+        ("Flint", "chat_flint.jinja", "<tool_call>", "</tool_call>", think),
+        ("Domyn Edge", "chat_domyn_edge.jinja", "<tool_call>", "</tool_call>", think),
+        ("Cosmos3, Alpamayo 2", "chat_cosmos3.jinja", "<tool_call>", "</tool_call>", think),
+        ("Step", "chat_step5.jinja", "<tool_call>", "</tool_call>", think),
+        ("Mellum 2", "chat_mellum2.jinja", "<tool_call>", "</tool_call>", None),
+        ("Beam", "chat_beam.jinja", "assistant to=", "<|call|>", None),
+    ] {
+        let src = file(fixture);
+        let chat = Chat::from_template(&src).unwrap();
+        assert!(chat.tools_refused().is_none(), "{family}: {:?}", chat.tools_refused());
+        let t = rendered(&src, vec![]);
+        round_trip(cut(&t, open, close), chat.row());
+        if let Some((o, c)) = thought {
+            assert_eq!(chat.row().reasoning, Some((o.to_string(), c.to_string())), "{family}");
+            reasoning(cut(&t, o, c), None, false);
+        }
+    }
+    // (Muse Glimmer: the call as the model writes the message, read through Muse's reader and parsed as ATEM; the thinking, a message to itself)
+    let src = file("chat_muse_glimmer.jinja");
+    let chat = Chat::from_template(&src).unwrap();
+    assert!(chat.is_muse() && chat.row().name == "atem" && chat.row().turn == Some(tools::Turn::Muse));
+    let t = rendered(&src, vec![]);
+    let msg = cut(&t, "<|start|>assistant to=plan_trip<|message|>", "</atem:function_calls>");
+    for n in [1, 3, 8, 1000] {
+        let mut m = Turned::new(Turns::muse(), false, false);
+        let chars: Vec<char> = msg.chars().collect();
+        let mut read: String = chars.chunks(n).map(|c| m.feed(&c.iter().collect::<String>())).collect();
+        read.push_str(&m.finish());
+        assert!(read.starts_with("<atem:function_calls>"), "{read:?}");
+        round_trip(&read, chat.row());
+    }
+    reasoning(cut(&t, "<|start|>assistant to=self<|message|>", "<|eom|>"), Some(|| Box::new(Turned::new(Turns::muse(), false, false))), false);
+    // (AliceAI: the call its template writes, which no row reads)
+    let src = file("chat_aliceai.jinja");
+    let t = rendered(&src, vec![]);
+    assert!(t.contains("[TOOL_CALL_START]plan_trip\n{\"city\":\"Zürich\""), "{t}");
+    assert!(Chat::from_template(&src).unwrap().tools_refused().is_some_and(|why| why.contains("cannot be read")));
 }
 
 /// The marks the guide's generated table of rows stands between.
@@ -1088,12 +1231,17 @@ fn guide_line(family: &str, chat: &Chat, want: &Derived) -> String {
         tools::Shape::Tagged(t) => t.wrap.as_ref().map_or(String::new(), |(a, b)| format!("; a text between {} and {}", code(a), code(b))),
         _ => String::new(),
     };
-    let calls = if row.forces().is_some() { "its blocks (a turn markup)".to_string() } else { format!("{calls}{wrap}") };
+    let calls = match want {
+        Derived::Unread(_) => "not read: a request with tools is refused".to_string(),
+        _ if row.forces().is_some() => "its blocks (a turn markup)".to_string(),
+        _ => format!("{calls}{wrap}"),
+    };
     let thinking = row.reasoning.as_ref().map_or("none".to_string(), |(o, c)| format!("{} ... {}", code(o), code(c)));
-    let name = match (row.derived, row.turn) {
-        (true, _) => "derived".to_string(),
-        (false, Some(_)) => format!("`{}` (turn markup)", row.name),
-        (false, None) => format!("`{}`", row.name),
+    let name = match (row.derived, row.turn, want) {
+        (_, _, Derived::Unread(_)) => "none".to_string(),
+        (true, _, _) => "derived".to_string(),
+        (false, Some(_), _) => format!("`{}` (turn markup)", row.name),
+        (false, None, _) => format!("`{}`", row.name),
     };
     let derived = match want {
         Derived::Same(w) => format!("serves it, the `{}` row", w().name),
@@ -1101,6 +1249,7 @@ fn guide_line(family: &str, chat: &Chat, want: &Derived) -> String {
         Derived::Refused(_) => "none".to_string(),
         Derived::Only => "serves it".to_string(),
         Derived::Raw => "its calls' markup (`raw`)".to_string(),
+        Derived::Unread(_) => "none".to_string(),
     };
     format!("| {family} | {name} | {calls} | {thinking} | {derived} |")
 }
