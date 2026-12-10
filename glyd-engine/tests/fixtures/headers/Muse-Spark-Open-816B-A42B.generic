@@ -1,0 +1,2 @@
+outcome: refused: config keys final_logit_softcapping, layer_rope_the
+why: a soft-capped head, an output multiplier, gated residuals and experts in a latent: the family's own keys

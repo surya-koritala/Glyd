@@ -23,10 +23,10 @@ pub enum Family {
     /// Intern-S2-Mobius (`interns2_mobius_text`, the text model of `interns2_mobius`) is in this row by its description: the same layers, each with
     /// its own gated shared expert, and its routers and routed experts in banks beside the layers, each read by several of them. The layout's loader runs
     /// a bank held once (its later readers' blocks their shared experts alone: `dynamic::experts::Reader`, `dynamic::MoeOp::bank`), every expert of it
-    /// on the GPU of its readers: the planner counts each bank once, in its first reader's layer, keeps a bank and its readers in one stage
-    /// (`plan::sizing::stage_starts`) and keeps none in the expert cache, so the release runs at penguin on a GPU that holds it whole; at the lossy levels a
-    /// save holds each bank's experts a pack an expert, each expert's rows cut from the bank's stacks (`pack::walk`, read back as `Described::as_saved`
-    /// names them), every expert on the GPU.
+    /// on the GPU of its readers or, where the GPU does not hold them, in the expert cache as one layer of it (the holder's places and host tier, which
+    /// every reader's call goes through): the planner counts each bank once, in its first reader's layer, on the GPU and in the cache alike, and keeps a
+    /// bank and its readers in one stage (`plan::sizing::stage_starts`); at the lossy levels a save holds each bank's experts a pack an expert, each
+    /// expert's rows cut from the bank's stacks (`pack::walk`, read back as `Described::as_saved` names them), on the GPU or in the expert cache.
     /// MiniCPM-V (`minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr`: MiniCPM-V 4.6 and 4.7, MiniCPM-OCR) is in this row by its wrapper's model type, its text model
     /// alone: the Qwen3.5 layout, dense or with experts, under `model.language_model.`, read as that layout is. Its vision tower and the merger into the
     /// text model's width are left by name: it reads no images.
@@ -696,6 +696,84 @@ pub fn row(family: Family) -> &'static Support {
     TABLE.iter().find(|s| s.family == family).expect("every family has a row")
 }
 
+/// Whether a family's GGUF files load (#557), each family as README.md's table names it: the GGUF architectures the engine reads for it (each a row
+/// of `gguf_arch::ROWS`) and those it refuses by name (`gguf_arch::REFUSED`, each refusal with its reason). A family with neither has no GGUF form the
+/// engine maps: a file of it is refused as an architecture of no family. The guide shows the column (docs/guide/src/first-run.md, `gguf_table`).
+#[derive(Clone, Copy, Debug)]
+pub struct GgufForms {
+    pub family: &'static str,
+    pub reads: &'static [&'static str],
+    pub refused: &'static [&'static str],
+}
+
+const fn gguf(family: &'static str, reads: &'static [&'static str], refused: &'static [&'static str]) -> GgufForms {
+    GgufForms { family, reads, refused }
+}
+
+/// The GGUF column, in README.md's order.
+pub static GGUF: [GgufForms; 38] = [
+    gguf("Gemma", &["gemma4"], &[]),
+    gguf("Qwen", &["qwen3", "qwen35", "qwen35moe", "qwen4exp"], &[]),
+    gguf("Llama", &["llama"], &[]),
+    gguf("Mistral", &["llama"], &["mistral-large4"]),
+    gguf("Nemotron", &["nemotron_h_moe"], &["nemotron_h"]),
+    gguf("Kimi", &[], &["kimi-k3", "kimi-k31"]),
+    gguf("GLM", &["glm-dsa", "glm5-next"], &[]),
+    gguf("DeepSeek", &[], &["deepseek4", "deepseek41"]),
+    gguf("Muse", &["muse-glimmer"], &["muse-spark"]),
+    gguf("Domyn Edge", &["domynedge"], &[]),
+    gguf("Granite", &["granite", "granite_swa"], &[]),
+    gguf("Mellum", &["mellum"], &[]),
+    gguf("Aion", &["aion"], &[]),
+    gguf("LFM", &["lfm3"], &[]),
+    gguf("MiMo", &[], &["mimo2"]),
+    gguf("MiniMax", &["minimax-m3"], &[]),
+    gguf("ERNIE", &[], &["ernie5_5"]),
+    gguf("Hunyuan", &[], &["hy_v4", "hyv4", "hy_v4_flash"]),
+    gguf("Ling", &["bailingmoe3"], &[]),
+    gguf("Flint", &["flint"], &[]),
+    gguf("Cosmos", &[], &[]),
+    gguf("Cohere", &["cohere2moe"], &[]),
+    gguf("Kolibri", &["kolibri1"], &[]),
+    gguf("Beam", &["beam"], &[]),
+    gguf("A.X", &[], &["axk2"]),
+    gguf("AliceAI", &["alice_ai"], &["aliceai"]),
+    gguf("Ricursive", &["ricursive"], &[]),
+    gguf("Nanbeige", &["nanbeige"], &[]),
+    gguf("Dory", &["dory"], &[]),
+    gguf("LongCat", &[], &[]),
+    gguf("Inkling", &["inkling2", "inkling2_loop"], &[]),
+    gguf("dots", &[], &["dots3note"]),
+    gguf("MiniCPM", &[], &["minicpm5_moe"]),
+    gguf("Alpamayo", &[], &[]),
+    gguf("Ergo", &[], &["ergo"]),
+    gguf("Intern", &[], &[]),
+    gguf("Unlimited OCR", &[], &[]),
+    gguf("Step", &[], &[]),
+];
+
+impl GgufForms {
+    /// The column's words for the family: the architectures read, those refused, or none mapped.
+    pub fn says(&self) -> String {
+        let list = |a: &[&str]| a.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", ");
+        match (self.reads, self.refused) {
+            ([], []) => "no GGUF form mapped".to_string(),
+            (r, []) => format!("read: {}", list(r)),
+            ([], f) => format!("refused: {}", list(f)),
+            (r, f) => format!("read: {}; refused: {}", list(r), list(f)),
+        }
+    }
+}
+
+/// The GGUF column as the guide's table: a family a line, what of its GGUF files loads.
+pub fn gguf_table() -> String {
+    let mut t = String::from("| Family | GGUF architectures |\n| :--- | :--- |\n");
+    for g in &GGUF {
+        t.push_str(&format!("| {} | {} |\n", g.family, g.says()));
+    }
+    t
+}
+
 /// The row by the name the table gives it (`Support::name`: "Kimi-K3", "Gemma 4").
 pub fn row_named(name: &str) -> Option<&'static Support> {
     TABLE.iter().find(|s| s.name == name)
@@ -882,6 +960,33 @@ pub fn machine(m: &Machine) -> Option<Refusal> {
 
 #[cfg(test)]
 mod tests {
+    /// The GGUF column (`GGUF`) says, for every family README.md's table lists and in its order, what of its GGUF files loads, and agrees with the
+    /// reading's table: every architecture a row of `gguf_arch::ROWS` reads is read by a family here, every one `gguf_arch::REFUSED` refuses is refused
+    /// by one, and nothing else is named. The guide shows the column as it is.
+    #[test]
+    fn the_gguf_column_says_for_every_family_what_loads() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        let (_, after) = readme.split_once("| Family | Levels |").unwrap();
+        let listed: Vec<&str> =
+            after.lines().skip(2).take_while(|l| l.starts_with('|')).filter_map(|l| l.split('|').nth(1)).map(str::trim).filter(|n| !n.is_empty()).collect();
+        assert_eq!(GGUF.iter().map(|g| g.family).collect::<Vec<_>>(), listed, "the GGUF column's families are README.md's, in its order");
+        let rows: std::collections::BTreeSet<&str> = crate::gguf_arch::ROWS.iter().flat_map(|r| r.archs.iter().copied()).collect();
+        let refused: std::collections::BTreeSet<&str> = crate::gguf_arch::REFUSED.iter().flat_map(|r| r.0.iter().copied()).collect();
+        let reads: std::collections::BTreeSet<&str> = GGUF.iter().flat_map(|g| g.reads.iter().copied()).collect();
+        let refuses: std::collections::BTreeSet<&str> = GGUF.iter().flat_map(|g| g.refused.iter().copied()).collect();
+        assert_eq!(reads, rows, "the architectures read: the reading's rows");
+        assert_eq!(refuses, refused, "the architectures refused by name: the reading's refusals");
+        for g in &GGUF {
+            for a in g.refused {
+                let e = crate::gguf_arch::row(a).err().unwrap_or_else(|| panic!("{}: {a} is read", g.family));
+                assert!(e.what.contains(&format!("GGUF architecture {a} (")), "{}: {a}: {}", g.family, e.what);
+            }
+        }
+        let guide = std::fs::read_to_string(root.join("docs/guide/src/first-run.md")).unwrap();
+        assert!(guide.contains(&gguf_table()), "docs/guide/src/first-run.md shows the GGUF column as it is:\n{}", gguf_table());
+    }
+
     use super::*;
     use glyd_gpu::json::{self, Value};
 
@@ -930,6 +1035,9 @@ mod tests {
         let text = kolibri.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "k").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Kolibri-1", "Kolibri-1", l).is_ok()));
+        // (the Hub renamed the repository Bienenelfe-1 in December 2026, its config.json, files and header the same: the row is by model type, never by the
+        // repository's name, so the old id and the new are the one row, and the Hub's redirect from the old id to the new one reaches the same files)
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Bienenelfe-1", "Bienenelfe-1", l).is_ok()));
         // (Ripple by its model type, Ricursive's: a family of described layers too)
         let ripple: Value = json::parse(&fixture("headers/Ripple-65B-Preview.json")).unwrap();
         let text = ripple.get("config").and_then(Value::as_str).unwrap();

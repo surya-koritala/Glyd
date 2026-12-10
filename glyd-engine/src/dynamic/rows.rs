@@ -1148,7 +1148,9 @@ impl Dyn {
     /// states, marks and block 0 take, `SeqRoom::pool_budget`), else, a development check's (`free_sized`), as the GPU's free memory leaves (`keep` of it kept); a sliding group no more than every user's window
     /// and a chunk, the full groups the rest. Each ring's room in kc and vc is then its group's blocks; the sequences' tables name every entry block 0 until they grow. A group
     /// is the rings of one window and one ratio: compressed entries' (`Ring::ratio`) are blocks of BLOCK entries, which cover BLOCK `ratio` tokens.
-    fn page(&mut self, users: usize) -> Result<()> {
+    /// `resize`: the pools made again while the engine serves (`resize_cache_of`), at that share of the plan's bytes, as much of it as the GPU's free memory
+    /// leaves and never less than one sequence's whole context in every group: never refused, the plan having been held at the start.
+    fn page(&mut self, users: usize, resize: Option<f64>) -> Result<()> {
         let rings = &self.big.d.rings;
         let held: Vec<bool> = self.ring_cap.iter().map(|&c| c > 0).collect();
         let (group, windows) = ring_groups(rings, &held);
@@ -1187,11 +1189,13 @@ impl Dyn {
             // sequences' states (`add_seqs`) are made after the pools, of what the GPU then has. A GPU that has less free than that refuses the plan, which promised
             // more than this engine holds; `serve --with`'s first model takes its share of it at most)
             Some((_, kv)) => {
+                let kv = resize.map_or(kv, |share| (kv as f64 * share) as u64);
                 let sr = SeqRoom::of(&self.big.d, self.ctx, self.chunk);
                 let b = sr.pool_budget(users, kv, once as u64);
-                let later = (users - 1) * self.states.iter().map(|s| s.bytes).sum::<usize>();
+                // (made again while it serves: the later sequences' states are made already, and what is free now holds them out)
+                let later = if resize.is_some() { 0 } else { (users - 1) * self.states.iter().map(|s| s.bytes).sum::<usize>() };
                 let zero: usize = sr.block.iter().sum::<u64>() as usize;
-                if self.share >= 1.0 && b + zero + later > room {
+                if resize.is_none() && self.share >= 1.0 && b + zero + later > room {
                     return err(format!(
                         "the plan gives the pools of {users} sequences {:.1} MiB, and the GPU has {:.1} MiB free for them beside their states: the plan holds more than the GPU",
                         (b + zero) as f64 / (1u64 << 20) as f64,
@@ -1200,7 +1204,8 @@ impl Dyn {
                 }
                 b.min(room.saturating_sub(later + zero))
             }
-            None if free_sized() => room,
+            // (a development check's engine, sized from the free memory: made again at that share of it)
+            None if free_sized() => resize.map_or(room, |share| (room as f64 * share) as usize),
             None => return unplanned(&format!("the pools of {users} sequences' keys and values")),
         };
         // as many tokens' blocks in every group (a block of a group is its `covers` tokens of every layer in it), the sliding groups capped and what they leave to the full ones
@@ -1208,8 +1213,11 @@ impl Dyn {
         let mut blocks = pool_blocks(budget, &per, &covers, &keep, &most, &least);
         // (a plan's pools hold one sequence's context in every group: a sliding group's window and a chunk and the block it straddles, a full group's every token. A
         // plan that gives less promised more than its pools hold)
-        if let Some((_, kv)) = self.planned {
-            let need = |g: usize| if keep[g].is_some() { least[g] } else { self.ctx.div_ceil(covers[g]) };
+        let need = |g: usize| if keep[g].is_some() { least[g] } else { self.ctx.div_ceil(covers[g]) };
+        if resize.is_some() {
+            // (made smaller while it serves: one sequence's whole context at the least, as the plan held at the start)
+            blocks.iter_mut().enumerate().for_each(|(g, b)| *b = (*b).max(need(g)));
+        } else if let Some((_, kv)) = self.planned {
             if let Some(g) = (0..blocks.len()).find(|&g| blocks[g] < need(g)) {
                 return err(format!(
                     "the plan gives the keys, values and states of {users} sequences {:.1} MiB, where their pools hold {} blocks of {} tokens of a group whose one sequence takes {}",
@@ -1268,6 +1276,54 @@ impl Dyn {
             self.capture_graph()?;
         }
         Ok(())
+    }
+
+    /// The bytes the pools of keys and values hold now: bf16 pools and 12-bit pages with what they spend once.
+    fn cache_bytes(&self) -> u64 {
+        (self.kc.bytes + self.vc.bytes + self.lossless.as_ref().map_or(0, |lx| lx.bytes)) as u64
+    }
+
+    /// `ModelStep::resize_cache` (#247): the pools of keys and values made again at `share` of what the plan gives them, as much of it as the GPU's free memory
+    /// leaves and never less than one sequence's whole context in every group (`page`), so that memory another program took is given back to the GPU while it
+    /// holds it, and taken again once it is free. Asked only while no sequence holds a block (the scheduler sent them back to wait, and emptied the slots):
+    /// what the copies to the host still owe of the old pools is copied first and the swap's copies are waited for; the blocks the old pools held by name
+    /// are let go (told as removed to the cache's events), not copied to the host tier; the decode steps' graphs and pieces are captured again over the new
+    /// pools. The bytes the pools then hold. Where the GPU has no memory for the new pools (another program took what the old gave back first) the engine is
+    /// left with none, and nothing may run on it until a later call makes them (`Sched::remake`).
+    pub(crate) fn resize_cache_of(&mut self, share: f64) -> Result<u64> {
+        if self.cache_full.is_none() {
+            return err("this engine's keys and values are not in pools made for serving: they are not made another size");
+        }
+        self.dev.make_current()?;
+        self.dev.sync()?;
+        self.swap_sync()?;
+        // (no pools where the last making of them found no memory: made now, nothing of the old to copy or tell)
+        if self.paged.is_some() {
+            self.host_out()?;
+        }
+        let gone = self.paged.as_ref().map_or_else(Vec::new, |pg| pg.pages.names_held());
+        let hosted = self.host_kv.is_some();
+        // (the old pools given back before the new are made, so that what they held counts as free: the 12-bit pages and the tables here, the bf16 pools in `page`)
+        (self.lossless, self.paged) = (None, None);
+        let users = self.seqs.len().max(1);
+        self.page(users, Some(share.clamp(0.0, 1.0)))?;
+        let pg = self.paged.as_mut().expect("made by page");
+        pg.pages.host_keep(hosted);
+        pg.pages.gone_too(gone);
+        // (each other sequence's own graph of the one-row step read the old pools: captured again over the new, as `add_seqs` captured it; the selected
+        // one's `page` captured again)
+        let back = self.seq;
+        for i in 0..self.seqs.len() {
+            if let Some(s) = self.seqs[i].as_mut().filter(|s| i != back && s.graph.is_some()) {
+                s.graph = None;
+                self.select(i)?;
+                self.capture_graph()?;
+                self.select(back)?;
+            }
+        }
+        self.capture_rows()?;
+        self.capture_pieces()?;
+        Ok(self.cache_bytes())
     }
 
     /// The tables of a pass's decode rows (`RowTabs`) for `users` sequences, the `groups` groups `group` makes of the rings, tables of `tlen` entries: None where no
@@ -1936,9 +1992,11 @@ impl Dyn {
                 self.mark_room(users)?;
                 self.snap_room()?;
             }
-            self.page(users)?;
+            self.page(users, None)?;
+            self.cache_full = Some(self.cache_bytes());
             self.add_seqs(users - 1)?;
-            // (the host's swap area for the sequences sent back for room: as the plan sizes it, from what the computer has free now that the experts' host tier is in it)
+            // (the room in the host store for the images of the sequences sent back for room: as the plan sizes it, from what the computer has free now that the
+            // experts' host tier is in it)
             self.swap_room(crate::plan::swap_area(self.swap_backs() as u64, crate::offload::host_memory()) as usize)?;
             self.make_lanes()?;
             self.reserve_draw_rooms()?;
@@ -3025,6 +3083,15 @@ impl ModelStep for Dyn {
     fn make_current(&mut self) -> Result<()> {
         self.dev.make_current()
     }
+    fn cache_size(&self) -> Option<(u64, u64)> {
+        self.cache_full.filter(|_| self.paged.is_some()).map(|full| (self.cache_bytes(), full))
+    }
+    fn resize_cache(&mut self, share: f64) -> Result<u64> {
+        self.resize_cache_of(share)
+    }
+    fn gpu_free(&self) -> Option<u64> {
+        self.dev.mem_info().ok().map(|(free, _)| free as u64)
+    }
     fn others_hold(&self) -> Option<u64> {
         // (the engine's buffers on this GPU's context: a model across GPUs is not a step of this kind)
         let (free, total) = self.dev.mem_info().ok()?;
@@ -3419,21 +3486,25 @@ impl ModelStep for Dyn {
         }
         Ok(true)
     }
-    /// Paged sequences are swapped to the host's area and back (src/dynamic/swap.rs), every family's the same way: their blocks in every group and their states.
+    /// Paged sequences are swapped to the host store and back (src/dynamic/swap.rs, src/kv_host.rs), every family's the same way: their blocks in every group and
+    /// their states, as an image the store holds in memory this engine makes it (pinned, mapped into the device's addresses).
+    fn swap_memory(&self) -> Option<(u64, crate::kv_host::Maker)> {
+        self.swap_memory_of()
+    }
     fn swap_cost(&self, slot: i32) -> Option<(usize, f64)> {
         self.swap_cost_of(slot as usize)
     }
-    fn swap_out(&mut self, slot: i32) -> Result<Option<u64>> {
-        self.swap_out_of(slot as usize)
+    fn swap_out(&mut self, slot: i32, host: &mut crate::kv_host::HostPages) -> Result<Option<u64>> {
+        self.swap_out_of(slot as usize, host)
     }
-    fn swap_in(&mut self, slot: i32, ticket: u64, upto: usize) -> Result<Option<usize>> {
-        self.swap_in_of(slot as usize, ticket, upto)
+    fn swap_in(&mut self, slot: i32, ticket: u64, upto: usize, host: &mut crate::kv_host::HostPages) -> Result<Option<usize>> {
+        self.swap_in_of(slot as usize, ticket, upto, host)
     }
-    fn swap_ready(&mut self, slot: i32, wait: bool) -> Result<bool> {
-        self.swap_ready_of(slot as usize, wait)
+    fn swap_ready(&mut self, slot: i32, wait: bool, host: &mut crate::kv_host::HostPages) -> Result<bool> {
+        self.swap_ready_of(slot as usize, wait, host)
     }
-    fn swap_drop(&mut self, ticket: u64) {
-        self.swap_drop_of(ticket)
+    fn swap_drop(&mut self, ticket: u64, host: &mut crate::kv_host::HostPages) {
+        self.swap_drop_of(ticket, host)
     }
     /// The host tier of KV pages (#569, src/dynamic/kvhost.rs): where the keys and values are paged, a named block the pools let go is copied to the host first, every
     /// group's rings of it as they hold it (bf16 pages as their bytes, 12-bit pages as their images) and a recurrent model's states where the pool keeps them at

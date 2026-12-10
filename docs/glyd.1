@@ -17,97 +17,301 @@ Chat with a model in the terminal and at one URL.
 .br
 MODEL is a short name (granite4.2, qwen3.8:27b), a Hub id (ORG/NAME), a directory or a GGUF file. LEVEL is penguin (lossless), kestrel, linnet, wren or hummingbird; with none, the first that loads on this computer, said in a line where it is a lossy one. \-\-prompt TEXT answers once and exits: within 2,048 tokens (\-\-max\-tokens N), of which the thinking of a model that thinks takes at most half (\-\-reasoning\-budget N: that many, \-1 no bound; \-\-no\-think: none). Where the service is running the chat goes through it.
 .br
-Flags: \-\-context N, \-\-device WHERE, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-host\-memory GIB, \-\-exact\-replies, \-\-offline, \-\-no\-think, \-\-reasoning\-budget N, \-\-chat\-template FILE, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-yes, \-\-status\-file FILE
+Flags:
 .br
-\-\-prompt TEXT: answer TEXT once and exit (\-p TEXT is the same); with none, a prompt piped in is answered once
+\-\-chat\-template FILE
 .br
-\-\-max\-tokens N: the most tokens of that answer (2,048, and never more than the context has left after the prompt)
+\-\-context N
 .br
-\-\-image FILE: an image read with the prompt, before its text, by a model that reads images (once for each image)
+\-\-device WHERE
+.br
+\-\-devices LIST
+.br
+\-\-exact\-replies
+.br
+\-\-frequency\-penalty X
+.br
+\-\-host ADDRESS
+.br
+\-\-host\-margin GIB
+.br
+\-\-host\-memory GIB
+.br
+\-\-load\-mode MODE
+.br
+\-\-min\-p X
+.br
+\-\-no\-think
+.br
+\-\-offline
+.br
+\-\-port N
+.br
+\-\-presence\-penalty X
+.br
+\-\-reasoning\-budget N
+.br
+\-\-repetition\-penalty X
+.br
+\-\-samplers LIST
+.br
+\-\-status\-file FILE
+.br
+\-\-temperature X
+.br
+\-\-top\-k N
+.br
+\-\-top\-p X
+.br
+\-\-yes
 .br
 \-\-chat: a chat where the standard input is not a terminal: its lines are the turns, not one prompt
 .br
-\-\-lossy: the kestrel level, as MODEL:kestrel names it
-.br
-\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
-.br
-\-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
+\-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two)
 .br
 \-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
 .br
 \-\-draft\-tokens N: the tokens the draft model proposes a round (8)
 .br
-\-\-no\-draft: no speculative decoding where the model has a draft model
-.br
 \-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
-.br
-\-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two)
-.br
-\-\-image\-pixels N: the most pixels an image is resized to, for a model that reads images
 .br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
 .br
-Flags of development builds and scripts: \-\-offload\-mode MODE, \-\-offload\-window N, \-\-offload\-promote N, \-\-cpu\-pin, \-\-device\-plan
+\-\-image FILE: an image read with the prompt, before its text, by a model that reads images (once for each image)
+.br
+\-\-image\-pixels N: the most pixels an image is resized to, for a model that reads images
+.br
+\-\-lossy: the kestrel level, as MODEL:kestrel names it
+.br
+\-\-max\-tokens N: the most tokens of that answer (2,048, and never more than the context has left after the prompt)
+.br
+\-\-no\-draft: no speculative decoding where the model has a draft model
+.br
+\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
+.br
+\-\-prompt TEXT: answer TEXT once and exit (\-p TEXT is the same); with none, a prompt piped in is answered once
+.br
+\-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
+.br
+Flags of development builds and scripts: \-\-cpu\-pin, \-\-device\-plan, \-\-offload\-mode MODE, \-\-offload\-promote N, \-\-offload\-window N
 .TP
 .B glyd serve MODEL[:LEVEL]
 The OpenAI\-compatible API and the chat page.
 .br
 Also the Anthropic and Ollama request shapes (docs/serve\-api.md). GLYD_API_KEY, in the environment, guards /v1. Every flag under Flags below has an environment variable (GLYD_ and its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.
 .br
-Flags: \-\-context N, \-\-users N, \-\-device WHERE, \-\-devices LIST, \-\-port N, \-\-host ADDRESS, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-scheduling\-policy POLICY, \-\-first\-token\-target X, \-\-kv\-free\-floor X, \-\-wait\-cap SECS, \-\-priority\-scheduling\-preemption\-threshold N, \-\-admission\-order ORDER, \-\-admission\-aging SECS, \-\-key\-policy JSON, \-\-long\-prefill\-token\-threshold\-adaptive, \-\-max\-long\-partial\-prefills N, \-\-responses\-store N, \-\-responses\-store\-bytes N, \-\-responses\-store\-ttl TIME, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-api\-key KEY, \-\-ollama\-port N, \-\-drain\-timeout SECS, \-\-access\-log, \-\-status\-file FILE, \-\-host\-memory GIB, \-\-host\-margin GIB, \-\-exact\-replies, \-\-lora NAME=PATH, \-\-load\-mode MODE, \-\-kv\-host\-memory GIB, \-\-yes, \-\-offline
+Flags:
 .br
-\-\-with MODEL: a second model served beside the first in this process, on \-\-with\-port (else the first free port after the first model's)
+\-\-access\-log
 .br
-\-\-with\-port N: the port of \-\-with's model
+\-\-admission\-aging SECS
 .br
-\-\-page DIR: the chat page in DIR (its chat.html and the files in its web/) in place of the built\-in one
+\-\-admission\-order ORDER
 .br
-\-\-lossy: the kestrel level, as MODEL:kestrel names it
+\-\-allowed\-hosts LIST
 .br
-\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
+\-\-allowed\-media\-domains LIST
 .br
-\-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
+\-\-allowed\-origins LIST
+.br
+\-\-api\-key KEY
+.br
+\-\-batch\-wait\-timeout\-ms N
+.br
+\-\-chat\-template FILE
+.br
+\-\-chat\-template\-kwargs JSON
+.br
+\-\-config FILE
+.br
+\-\-context N
+.br
+\-\-device WHERE
+.br
+\-\-devices LIST
+.br
+\-\-drain\-timeout SECS
+.br
+\-\-enable\-force\-include\-usage
+.br
+\-\-exact\-replies
+.br
+\-\-fingerprint\-mode MODE
+.br
+\-\-fingerprint\-value TEXT
+.br
+\-\-first\-token\-target X
+.br
+\-\-frequency\-penalty X
+.br
+\-\-host ADDRESS
+.br
+\-\-host\-margin GIB
+.br
+\-\-host\-memory GIB
+.br
+\-\-image\-fetch\-timeout SECS
+.br
+\-\-insecure\-no\-auth
+.br
+\-\-key\-policy JSON
+.br
+\-\-kv\-free\-floor X
+.br
+\-\-kv\-host\-memory GIB
+.br
+\-\-limit\-mm\-per\-prompt JSON
+.br
+\-\-load\-mode MODE
+.br
+\-\-long\-prefill\-token\-threshold N
+.br
+\-\-long\-prefill\-token\-threshold\-adaptive
+.br
+\-\-lora NAME=PATH
+.br
+\-\-max\-body\-bytes N
+.br
+\-\-max\-concurrent\-requests N
+.br
+\-\-max\-image\-fetch\-size N
+.br
+\-\-max\-in\-flight N
+.br
+\-\-max\-logprobs N
+.br
+\-\-max\-long\-partial\-prefills N
+.br
+\-\-max\-num\-active\-seqs N
+.br
+\-\-max\-queued\-requests N
+.br
+\-\-max\-queued\-tokens N
+.br
+\-\-media\-allow\-private\-urls
+.br
+\-\-min\-p X
+.br
+\-\-no\-think
+.br
+\-\-offline
+.br
+\-\-ollama\-port N
+.br
+\-\-port N
+.br
+\-\-prefill\-schedule\-interval N
+.br
+\-\-presence\-penalty X
+.br
+\-\-priority\-scheduling\-preemption\-threshold N
+.br
+\-\-reasoning\-budget N
+.br
+\-\-reasoning\-budget\-message TEXT
+.br
+\-\-reasoning\-effort\-map JSON
+.br
+\-\-repetition\-penalty X
+.br
+\-\-responses\-store N
+.br
+\-\-responses\-store\-bytes N
+.br
+\-\-responses\-store\-ttl TIME
+.br
+\-\-return\-tokens\-as\-token\-ids
+.br
+\-\-running\-timeout SECS
+.br
+\-\-samplers LIST
+.br
+\-\-scheduling\-policy POLICY
+.br
+\-\-sse\-keep\-alive\-interval SECS
+.br
+\-\-status\-file FILE
+.br
+\-\-stream\-interval N
+.br
+\-\-temperature X
+.br
+\-\-tool\-strict LEVEL
+.br
+\-\-top\-k N
+.br
+\-\-top\-p X
+.br
+\-\-users N
+.br
+\-\-wait\-cap SECS
+.br
+\-\-waiting\-timeout SECS
+.br
+\-\-yes
+.br
+\-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two)
 .br
 \-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
 .br
 \-\-draft\-tokens N: the tokens the draft model proposes a round (8)
 .br
-\-\-no\-draft: no speculative decoding where the model has a draft model
-.br
 \-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
-.br
-\-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two)
-.br
-\-\-image\-pixels N: the most pixels an image is resized to, for a model that reads images
 .br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
 .br
-Flags of development builds and scripts: \-\-offload\-mode MODE, \-\-offload\-window N, \-\-offload\-promote N, \-\-cpu\-pin, \-\-device\-plan
+\-\-image\-pixels N: the most pixels an image is resized to, for a model that reads images
+.br
+\-\-lossy: the kestrel level, as MODEL:kestrel names it
+.br
+\-\-no\-draft: no speculative decoding where the model has a draft model
+.br
+\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
+.br
+\-\-page DIR: the chat page in DIR (its chat.html and the files in its web/) in place of the built\-in one
+.br
+\-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
+.br
+\-\-with MODEL: a second model served beside the first in this process, on \-\-with\-port (else the first free port after the first model's)
+.br
+\-\-with\-port N: the port of \-\-with's model
+.br
+Flags of development builds and scripts: \-\-cpu\-pin, \-\-device\-plan, \-\-offload\-mode MODE, \-\-offload\-promote N, \-\-offload\-window N
 .TP
 .B glyd pull MODEL[:LEVEL]
 Download a model by name or Hub id.
 .br
-The level's pre\-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel; a gated model says where to accept its licence and to run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate\-networks.md.
+The level's pre\-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel. The model's license is said in one line, as the Hub states it (or that it states none), with the model card's link; its LICENSE, use policy and NOTICE files are downloaded with it and kept beside what glyd makes of it. A model your token may download is one glyd runs; a gated one it cannot reach is refused, saying to accept its terms on its page and run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate\-networks.md.
 .br
-Flags: \-\-offline
+Flags:
 .br
-\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
+\-\-offline
 .br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
+.br
+\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
 .TP
 .B glyd ls
 The models downloaded, with their level and size on disk.
 .br
-A model's 16\-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes.
+A model's 16\-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. \-\-license adds each model's license as its downloaded model card states it (\- where no card of it is here: glyd pull fetches it); \-\-json gives it always.
 .br
-Flags: \-\-json, \-\-all
+Flags:
+.br
+\-\-all
+.br
+\-\-json
+.br
+\-\-license
 .TP
 .B glyd rm MODEL[:LEVEL]
 Take a model out of the cache, and what was made from it.
 .br
-A name with no level takes every level of the model, and what glyd made from it: the copies decoded from its GGUF files or quantized weights, its packed copies, saved experts and hummingbird directory, whether or not its files are still in the Hub's cache. REPO:Q4_K_M takes one of a GGUF repo's files and its copies. A file the Hub cache's shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes out the copies decoded from that file (the file stays), and a name glyd ls lists under what was made for models that are not downloaded (gguf/STEM\-KEY) that copy. No other model's files are touched.
+A name with no level takes every level of the model, and what glyd made from it: the copies decoded from its GGUF files or quantized weights, its packed copies, saved experts and hummingbird directory (each with the release's license files kept in it), whether or not its files are still in the Hub's cache. REPO:Q4_K_M takes one of a GGUF repo's files and its copies. A file the Hub cache's shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes out the copies decoded from that file (the file stays), and a name glyd ls lists under what was made for models that are not downloaded (gguf/STEM\-KEY) that copy. No other model's files are touched.
 .br
-Flags: \-\-offline
+Flags:
+.br
+\-\-offline
 .TP
 .B glyd create NAME \-f MODELFILE
 Make a variant: a base model with a system prompt, sampling defaults, a template, a context, a LoRA adapter.
@@ -131,21 +335,185 @@ What the background service holds, and when each model unloads.
 .br
 
 .br
-Flags: \-\-json, \-\-port N, \-\-config FILE
+Flags:
+.br
+\-\-config FILE
+.br
+\-\-json
+.br
+\-\-port N
 .TP
 .B glyd stop MODEL | \-\-all
 Unload a model from the service now.
 .br
 The service stays. glyd service stop ends the service itself.
 .br
-Flags: \-\-all, \-\-port N, \-\-config FILE
+Flags:
+.br
+\-\-all
+.br
+\-\-config FILE
+.br
+\-\-port N
 .TP
 .B glyd service [install | uninstall | status | stop | pin MODEL | unpin MODEL]
 The background service: models load on request and unload when idle.
 .br
 With no word it runs in the foreground; install makes it a user unit started at login (systemd, launchd; on Windows a scheduled task of the user's, at logon). docs/service.md. The config file (docs/config.md) sets these flags and has a section for each model. pin MODEL keeps a model loaded once it is loaded, and unpin MODEL lets it go again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's secret pulls (with \-\-allow\-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change; with \-\-allow\-unsigned\-local an Ollama client on this computer (ollama pull, ollama rm) needs no secret.
 .br
-Flags: \-\-port N, \-\-host ADDRESS, \-\-keep\-alive TIME, \-\-max\-loaded N, \-\-models\-memory\-margin N, \-\-stop\-timeout SECS, \-\-no\-models\-autoload, \-\-max\-queue N, \-\-busy\-timeout SECS, \-\-context N, \-\-users N, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-exact\-replies, \-\-kv\-host\-memory GIB, \-\-config FILE, \-\-chat\-template FILE, \-\-chat\-template\-kwargs JSON, \-\-reasoning\-effort\-map JSON, \-\-no\-think, \-\-reasoning\-budget N, \-\-reasoning\-budget\-message TEXT, \-\-tool\-strict LEVEL, \-\-temperature X, \-\-top\-p X, \-\-top\-k N, \-\-min\-p X, \-\-repetition\-penalty X, \-\-presence\-penalty X, \-\-frequency\-penalty X, \-\-samplers LIST, \-\-max\-logprobs N, \-\-return\-tokens\-as\-token\-ids, \-\-stream\-interval N, \-\-enable\-force\-include\-usage, \-\-sse\-keep\-alive\-interval SECS, \-\-fingerprint\-mode MODE, \-\-fingerprint\-value TEXT, \-\-allowed\-media\-domains LIST, \-\-media\-allow\-private\-urls, \-\-limit\-mm\-per\-prompt JSON, \-\-image\-fetch\-timeout SECS, \-\-max\-image\-fetch\-size N, \-\-max\-in\-flight N, \-\-max\-concurrent\-requests N, \-\-max\-queued\-requests N, \-\-max\-queued\-tokens N, \-\-waiting\-timeout SECS, \-\-running\-timeout SECS, \-\-max\-body\-bytes N, \-\-max\-num\-active\-seqs N, \-\-long\-prefill\-token\-threshold N, \-\-prefill\-schedule\-interval N, \-\-batch\-wait\-timeout\-ms N, \-\-scheduling\-policy POLICY, \-\-first\-token\-target X, \-\-kv\-free\-floor X, \-\-wait\-cap SECS, \-\-priority\-scheduling\-preemption\-threshold N, \-\-admission\-order ORDER, \-\-admission\-aging SECS, \-\-key\-policy JSON, \-\-long\-prefill\-token\-threshold\-adaptive, \-\-max\-long\-partial\-prefills N, \-\-responses\-store N, \-\-responses\-store\-bytes N, \-\-responses\-store\-ttl TIME, \-\-allowed\-origins LIST, \-\-allowed\-hosts LIST, \-\-insecure\-no\-auth, \-\-allow\-pull, \-\-allow\-remote\-manage, \-\-allow\-unsigned\-local, \-\-drain\-timeout SECS, \-\-offline, \-\-json
+Flags:
+.br
+\-\-admission\-aging SECS
+.br
+\-\-admission\-order ORDER
+.br
+\-\-allow\-pull
+.br
+\-\-allow\-remote\-manage
+.br
+\-\-allow\-unsigned\-local
+.br
+\-\-allowed\-hosts LIST
+.br
+\-\-allowed\-media\-domains LIST
+.br
+\-\-allowed\-origins LIST
+.br
+\-\-batch\-wait\-timeout\-ms N
+.br
+\-\-busy\-timeout SECS
+.br
+\-\-chat\-template FILE
+.br
+\-\-chat\-template\-kwargs JSON
+.br
+\-\-config FILE
+.br
+\-\-context N
+.br
+\-\-drain\-timeout SECS
+.br
+\-\-enable\-force\-include\-usage
+.br
+\-\-exact\-replies
+.br
+\-\-fingerprint\-mode MODE
+.br
+\-\-fingerprint\-value TEXT
+.br
+\-\-first\-token\-target X
+.br
+\-\-frequency\-penalty X
+.br
+\-\-host ADDRESS
+.br
+\-\-host\-margin GIB
+.br
+\-\-image\-fetch\-timeout SECS
+.br
+\-\-insecure\-no\-auth
+.br
+\-\-json
+.br
+\-\-keep\-alive TIME
+.br
+\-\-key\-policy JSON
+.br
+\-\-kv\-free\-floor X
+.br
+\-\-kv\-host\-memory GIB
+.br
+\-\-limit\-mm\-per\-prompt JSON
+.br
+\-\-load\-mode MODE
+.br
+\-\-long\-prefill\-token\-threshold N
+.br
+\-\-long\-prefill\-token\-threshold\-adaptive
+.br
+\-\-max\-body\-bytes N
+.br
+\-\-max\-concurrent\-requests N
+.br
+\-\-max\-image\-fetch\-size N
+.br
+\-\-max\-in\-flight N
+.br
+\-\-max\-loaded N
+.br
+\-\-max\-logprobs N
+.br
+\-\-max\-long\-partial\-prefills N
+.br
+\-\-max\-num\-active\-seqs N
+.br
+\-\-max\-queue N
+.br
+\-\-max\-queued\-requests N
+.br
+\-\-max\-queued\-tokens N
+.br
+\-\-media\-allow\-private\-urls
+.br
+\-\-min\-p X
+.br
+\-\-models\-memory\-margin N
+.br
+\-\-no\-models\-autoload
+.br
+\-\-no\-think
+.br
+\-\-offline
+.br
+\-\-port N
+.br
+\-\-prefill\-schedule\-interval N
+.br
+\-\-presence\-penalty X
+.br
+\-\-priority\-scheduling\-preemption\-threshold N
+.br
+\-\-reasoning\-budget N
+.br
+\-\-reasoning\-budget\-message TEXT
+.br
+\-\-reasoning\-effort\-map JSON
+.br
+\-\-repetition\-penalty X
+.br
+\-\-responses\-store N
+.br
+\-\-responses\-store\-bytes N
+.br
+\-\-responses\-store\-ttl TIME
+.br
+\-\-return\-tokens\-as\-token\-ids
+.br
+\-\-running\-timeout SECS
+.br
+\-\-samplers LIST
+.br
+\-\-scheduling\-policy POLICY
+.br
+\-\-sse\-keep\-alive\-interval SECS
+.br
+\-\-stop\-timeout SECS
+.br
+\-\-stream\-interval N
+.br
+\-\-temperature X
+.br
+\-\-tool\-strict LEVEL
+.br
+\-\-top\-k N
+.br
+\-\-top\-p X
+.br
+\-\-users N
+.br
+\-\-wait\-cap SECS
+.br
+\-\-waiting\-timeout SECS
 .br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
 .br
@@ -156,7 +524,11 @@ The settings glyd serve and glyd service would start with, and where each comes 
 .br
 show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the command's own). path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).
 .br
-Flags: \-\-config FILE, \-\-json
+Flags:
+.br
+\-\-config FILE
+.br
+\-\-json
 .TP
 .B glyd completion bash | zsh | fish | powershell
 A shell's completion script for glyd, made from the table of commands and flags.
@@ -168,50 +540,86 @@ What a run would do on this computer, before anything is downloaded.
 .br
 The level, where the weights go, the context and the predicted tokens a second. \-\-machine plans for another computer.
 .br
-Flags: \-\-context N, \-\-users N, \-\-device WHERE, \-\-devices LIST, \-\-machine NAME|FILE, \-\-load\-mode MODE, \-\-host\-margin GIB, \-\-host\-memory GIB, \-\-kv\-host\-memory GIB, \-\-json, \-\-offline
+Flags:
 .br
-\-\-lossy: the kestrel level, as MODEL:kestrel names it
+\-\-context N
 .br
-\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
+\-\-device WHERE
 .br
-\-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
+\-\-devices LIST
+.br
+\-\-host\-margin GIB
+.br
+\-\-host\-memory GIB
+.br
+\-\-json
+.br
+\-\-kv\-host\-memory GIB
+.br
+\-\-load\-mode MODE
+.br
+\-\-machine NAME|FILE
+.br
+\-\-offline
+.br
+\-\-users N
 .br
 \-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
-.br
-\-\-no\-draft: no speculative decoding where the model has a draft model
 .br
 \-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
 .br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
+.br
+\-\-lossy: the kestrel level, as MODEL:kestrel names it
+.br
+\-\-no\-draft: no speculative decoding where the model has a draft model
+.br
+\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
+.br
+\-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
 .TP
 .B glyd doctor [\-\-bundle [FILE]] [\-\-no\-logs] [\-\-report [MODEL ...]]
 What this computer has for running models, each check with the line that fixes it.
 .br
 \-\-bundle writes the same as one file to attach to an issue. \-\-report prints a short report to share in public: the computer's lines, the models named and the latest crash record (glyd run, serve or service ended by a panic or an engine error: written in the state folder, the last 5 kept, GLYD_NO_CRASH_RECORD=1 turns it off), with no folder, token, prompt or other model's name; it is sent nowhere.
 .br
-Flags: \-\-machine NAME|FILE, \-\-json, \-\-offline
+Flags:
+.br
+\-\-json
+.br
+\-\-machine NAME|FILE
+.br
+\-\-offline
 .br
 \-\-bundle [FILE]: the same as one file to attach to an issue (glyd\-doctor\-DATE.json where no FILE is named)
 .br
-\-\-report: a short report to share in public: the computer's lines, the MODELs named after it and the latest crash record
-.br
 \-\-no\-logs: the bundle without the service's logs
+.br
+\-\-report: a short report to share in public: the computer's lines, the MODELs named after it and the latest crash record
 .TP
 .B glyd names [update]
 The model names (granite4.2, qwen3.8:27b, ...) and their Hub repos; update fetches the latest release's.
 .br
 A name that is not known is looked up once a day in the latest release's manifest (GLYD_NO_REFRESH=1 stops that); the fetched file is checked against the sha256 the release lists.
 .br
-Flags: \-\-json, \-\-offline
+Flags:
+.br
+\-\-json
+.br
+\-\-offline
 .TP
-.B glyd update [VERSION] [\-\-check]
+.B glyd update [VERSION] [\-\-check | \-\-download]
 Move this glyd to the latest release, or to the one named (to go back).
 .br
-For a glyd that install.sh or install.ps1 installed: the release's files for this system, each checked against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), put in place in one step; models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed and what is newest and changes nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve look for a newer release when they start, at most once a day, and say in one line where one is out; GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops that, and it is never made offline, where CI is set, or for more than two seconds.
+For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), and put in place in one step; the build it replaces is kept (going back to it downloads nothing), and the background service is restarted on the new build when it answers no request. Models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed, what is staged and what is newest, and changes nothing; \-\-download downloads and checks the release and stops there (glyd update then puts it in place with no download, offline too). Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update \-\-download in the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged.
 .br
-Flags: \-\-offline
+Flags:
 .br
-\-\-check: say what is installed and what is newest, and change nothing
+\-\-offline
+.br
+\-\-check: say what is installed, what is staged and what is newest, and change nothing
+.br
+\-\-download: download and check the release into the staging folder, and change nothing of the install
 .TP
 .B glyd login
 Save a Hugging Face token (for a gated model).
@@ -223,108 +631,146 @@ Whether the engine runs a model, from its config alone.
 .br
 Exit 0 it does, 3 it does not.
 .br
-Flags: \-\-json, \-\-offline
+Flags:
 .br
-\-\-lossy: the kestrel level, as MODEL:kestrel names it
+\-\-json
+.br
+\-\-offline
 .br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
+.br
+\-\-lossy: the kestrel level, as MODEL:kestrel names it
 .TP
 .B glyd preflight [MODEL[:LEVEL]]
 Whether the engine will certainly run a model on this computer, before a download.
 .br
 Exit 0 it will, 3 it will not (and why), 1 that could not be told.
 .br
-Flags: \-\-context N, \-\-device WHERE, \-\-devices LIST, \-\-host\-margin GIB, \-\-host\-memory GIB, \-\-json, \-\-offline
+Flags:
 .br
-\-\-costs: the model's cost profile as JSON, as glyd costs prints it, with its flags
+\-\-context N
 .br
-\-\-lossy: the kestrel level, as MODEL:kestrel names it
+\-\-device WHERE
 .br
-\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
+\-\-devices LIST
 .br
-\-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
+\-\-host\-margin GIB
 .br
-\-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
+\-\-host\-memory GIB
 .br
-\-\-no\-draft: no speculative decoding where the model has a draft model
+\-\-json
 .br
-\-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
-.br
-\-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
-.br
-\-\-prompt N: the prompt's tokens of the workload (1,024)
-.br
-\-\-new N: the tokens of the reply (256)
+\-\-offline
 .br
 \-\-chunk N: the prompt's tokens read in one step (2,048)
 .br
-\-\-load: the model loaded from its directory: the engine's own allocation beside the profile
+\-\-costs: the model's cost profile as JSON, as glyd costs prints it, with its flags
 .br
-\-\-predict: the decode speed predicted from this computer's tiers (as glyd rates measures them: briefly here, where \-\-rates names no file)
+\-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
 .br
-\-\-rates FILE: the tiers to predict with, as glyd rates writes them
-.br
-\-\-placement NAME: where the prediction puts the weights (docs/cost\-profile.md): vram, experts_ram_cpu, experts_ssd_cpu, ...
+\-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
 .br
 \-\-gpu\-experts X: the share of the experts the GPU's cache has places for (1)
 .br
+\-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
+.br
 \-\-hit X: the share of a token's expert reads the cache has (that of \-\-gpu\-experts)
+.br
+\-\-load: the model loaded from its directory: the engine's own allocation beside the profile
+.br
+\-\-lossy: the kestrel level, as MODEL:kestrel names it
+.br
+\-\-new N: the tokens of the reply (256)
+.br
+\-\-no\-draft: no speculative decoding where the model has a draft model
+.br
+\-\-no\-gpu: the GPU is not asked anything: from the files alone, where the GPU is busy or absent
+.br
+\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
+.br
+\-\-placement NAME: where the prediction puts the weights (docs/cost\-profile.md): vram, experts_ram_cpu, experts_ssd_cpu, ...
+.br
+\-\-predict: the decode speed predicted from this computer's tiers (as glyd rates measures them: briefly here, where \-\-rates names no file)
+.br
+\-\-prompt N: the prompt's tokens of the workload (1,024)
 .br
 \-\-ram\-experts X: the share of the experts the computer's memory holds, the rest on the disk (1)
 .br
-\-\-no\-gpu: the GPU is not asked anything: from the files alone, where the GPU is busy or absent
+\-\-rates FILE: the tiers to predict with, as glyd rates writes them
+.br
+\-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
 .TP
 .B glyd prepare MODEL[:LEVEL]
 Download a model and pack it for this GPU.
 .br
 Any model the engine runs, at the level glyd run would load it at (the one given, else the one that fits this computer).
 .br
-Flags: \-\-context N, \-\-device WHERE, \-\-devices LIST, \-\-host\-margin GIB, \-\-host\-memory GIB, \-\-exact\-replies, \-\-yes, \-\-offline
+Flags:
 .br
-\-\-lossy: the kestrel level, as MODEL:kestrel names it
+\-\-context N
 .br
-\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
+\-\-device WHERE
 .br
-\-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
+\-\-devices LIST
+.br
+\-\-exact\-replies
+.br
+\-\-host\-margin GIB
+.br
+\-\-host\-memory GIB
+.br
+\-\-offline
+.br
+\-\-yes
 .br
 \-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
-.br
-\-\-no\-draft: no speculative decoding where the model has a draft model
 .br
 \-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
 .br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
+.br
+\-\-lossy: the kestrel level, as MODEL:kestrel names it
+.br
+\-\-no\-draft: no speculative decoding where the model has a draft model
+.br
+\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
+.br
+\-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
 .TP
 .B glyd costs MODEL[:LEVEL] [\-\-predict]
 A model's cost profile and predicted decode speed.
 .br
 docs/cost\-profile.md.
 .br
-Flags: \-\-context N, \-\-offline
+Flags:
 .br
-\-\-prompt N: the prompt's tokens of the workload (1,024)
+\-\-context N
 .br
-\-\-new N: the tokens of the reply (256)
+\-\-offline
 .br
 \-\-chunk N: the prompt's tokens read in one step (2,048)
 .br
-\-\-load: the model loaded from its directory: the engine's own allocation beside the profile
-.br
-\-\-predict: the decode speed predicted from this computer's tiers (as glyd rates measures them: briefly here, where \-\-rates names no file)
-.br
-\-\-rates FILE: the tiers to predict with, as glyd rates writes them
-.br
-\-\-placement NAME: where the prediction puts the weights (docs/cost\-profile.md): vram, experts_ram_cpu, experts_ssd_cpu, ...
-.br
 \-\-gpu\-experts X: the share of the experts the GPU's cache has places for (1)
+.br
+\-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
 .br
 \-\-hit X: the share of a token's expert reads the cache has (that of \-\-gpu\-experts)
 .br
-\-\-ram\-experts X: the share of the experts the computer's memory holds, the rest on the disk (1)
+\-\-load: the model loaded from its directory: the engine's own allocation beside the profile
+.br
+\-\-new N: the tokens of the reply (256)
 .br
 \-\-no\-gpu: the GPU is not asked anything: from the files alone, where the GPU is busy or absent
 .br
-\-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
+\-\-placement NAME: where the prediction puts the weights (docs/cost\-profile.md): vram, experts_ram_cpu, experts_ssd_cpu, ...
+.br
+\-\-predict: the decode speed predicted from this computer's tiers (as glyd rates measures them: briefly here, where \-\-rates names no file)
+.br
+\-\-prompt N: the prompt's tokens of the workload (1,024)
+.br
+\-\-ram\-experts X: the share of the experts the computer's memory holds, the rest on the disk (1)
+.br
+\-\-rates FILE: the tiers to predict with, as glyd rates writes them
 .TP
 .B glyd rates [\-\-dir DIR]
 This computer's memory tiers, measured.
@@ -335,102 +781,120 @@ The GPU's memory, the link to it, the main memory and the disk under DIR.
 .br
 \-\-mib N: the MiB of the buffer each tier is read over (512)
 .br
-\-\-reps N: the passes over it (10)
-.br
 \-\-no\-gpu: the GPU is not asked anything: from the files alone, where the GPU is busy or absent
+.br
+\-\-reps N: the passes over it (10)
 .TP
 .B glyd bench MODEL[:LEVEL] [\-\-suite gate|bar|full]
 The benchmark harness: fixed prompts at fixed concurrencies, the speed as JSON.
 .br
 docs/bench.md. \-\-compare BASE CAND is the regression gate; \-\-bar is the speed bar of a GPU.
 .br
-Flags: \-\-context N, \-\-users N, \-\-machine NAME|FILE, \-\-port N, \-\-host\-memory GIB, \-\-json
+Flags:
 .br
-\-\-suite NAME: the loads: gate (the default), bar, full, occupancy, ... (docs/bench.md)
+\-\-context N
 .br
-\-\-loads LIST: the loads by hand: KIND:USERS, as short:1,4k:8
+\-\-host\-memory GIB
 .br
-\-\-runs N: the rounds of each load (5)
+\-\-json
 .br
-\-\-warmup N: the rounds run first and not counted (1)
+\-\-machine NAME|FILE
 .br
-\-\-max\-tokens N: the tokens of each reply (128)
+\-\-port N
+.br
+\-\-users N
 .br
 \-\-against URL: measure a server that is running, in place of one the bench starts
 .br
-\-\-model NAME: the model's name in the requests to \-\-against's server
+\-\-bandwidth\-gbs X: the GPU's memory bandwidth where the bench's table has no figure for it
 .br
-\-\-engine NAME: the engine \-\-against's server is, for the record (glyd for the server the bench starts)
-.br
-\-\-label TEXT: a label kept in the result
-.br
-\-\-source REPO: the model the weights came from, for the record
+\-\-bar: A B: the speed bar of a GPU, from two results
 .br
 \-\-bits B: the bits a weight of the level, for the record
 .br
-\-\-params B: the model's parameters, in billions, for the record
+\-\-cc M.m: with \-\-bar, the GPU's compute capability where the result does not say it
 .br
-\-\-weights\-gib GIB: the weights' size where the server does not say it
+\-\-compare: BASE CAND: the regression gate, CAND's results against BASE's
 .br
-\-\-bandwidth\-gbs X: the GPU's memory bandwidth where the bench's table has no figure for it
-.br
-\-\-quiet: no line for each round
+\-\-engine NAME: the engine \-\-against's server is, for the record (glyd for the server the bench starts)
 .br
 \-\-eval SUITE: a quality suite run with the loads (gsm8k, gsm8k:N)
+.br
+\-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
+.br
+\-\-family NAME: with \-\-bar, the model's family where the result does not say it
+.br
+\-\-floor X: with \-\-compare, the least share of a change that is not noise (0.003)
+.br
+\-\-gpu\-name NAME: with \-\-bar, the GPU's name where the result does not say it
+.br
+\-\-history DIR: with \-\-compare, earlier results on the same GPU and model, for the spread from one session to another
+.br
+\-\-kl\-max X: with \-\-compare and \-\-quality, the largest mean KL that passes (0.005)
+.br
+\-\-label TEXT: a label kept in the result
+.br
+\-\-loads LIST: the loads by hand: KIND:USERS, as short:1,4k:8
+.br
+\-\-max\-tokens N: the tokens of each reply (128)
+.br
+\-\-model NAME: the model's name in the requests to \-\-against's server
+.br
+\-\-no\-draft: no speculative decoding where the model has a draft model
+.br
+\-\-noise X: with \-\-bar, the share of a speed that is noise (0.03)
+.br
+\-\-out FILE: where the result is written (else the standard output)
+.br
+\-\-params B: the model's parameters, in billions, for the record
 .br
 \-\-quality: the next\-token distribution after 48 prefixes of one text, kept in the result
 .br
 \-\-quality\-ref FILE: a result whose distribution the KL is taken against
 .br
-\-\-out FILE: where the result is written (else the standard output)
-.br
-\-\-compare: BASE CAND: the regression gate, CAND's results against BASE's
-.br
-\-\-synthetic X: with \-\-compare, CAND's speeds scaled by X first: the gate's own check
-.br
-\-\-history DIR: with \-\-compare, earlier results on the same GPU and model, for the spread from one session to another
-.br
-\-\-z X: with \-\-compare, the deviations of the spread that are noise (3)
-.br
-\-\-floor X: with \-\-compare, the least share of a change that is not noise (0.003)
-.br
-\-\-kl\-max X: with \-\-compare and \-\-quality, the largest mean KL that passes (0.005)
-.br
-\-\-bar: A B: the speed bar of a GPU, from two results
-.br
-\-\-noise X: with \-\-bar, the share of a speed that is noise (0.03)
-.br
-\-\-gpu\-name NAME: with \-\-bar, the GPU's name where the result does not say it
-.br
-\-\-cc M.m: with \-\-bar, the GPU's compute capability where the result does not say it
-.br
-\-\-family NAME: with \-\-bar, the model's family where the result does not say it
+\-\-quiet: no line for each round
 .br
 \-\-released DATE: with \-\-bar, the model's release date where the result does not say it
 .br
+\-\-report DIR: the results in DIR as one table
+.br
+\-\-runs N: the rounds of each load (5)
+.br
+\-\-source REPO: the model the weights came from, for the record
+.br
 \-\-stale\-ok: with \-\-bar, results of a model released more than 6 months ago are taken
 .br
-\-\-report DIR: the results in DIR as one table
+\-\-suite NAME: the loads: gate (the default), bar, full, occupancy, ... (docs/bench.md)
+.br
+\-\-synthetic X: with \-\-compare, CAND's speeds scaled by X first: the gate's own check
 .br
 \-\-title TEXT: the title of \-\-report's table
 .br
-\-\-no\-draft: no speculative decoding where the model has a draft model
+\-\-warmup N: the rounds run first and not counted (1)
 .br
-\-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
+\-\-weights\-gib GIB: the weights' size where the server does not say it
+.br
+\-\-z X: with \-\-compare, the deviations of the spread that are noise (3)
 .TP
 .B glyd connect [TOOL]
 What to give a program so that it talks to the server on this computer.
 .br
 Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed.
 .br
-Flags: \-\-host ADDRESS, \-\-port N
+Flags:
+.br
+\-\-host ADDRESS
+.br
+\-\-port N
 .TP
 .B glyd verify MODEL | PATH
 Check a model's packed weights bit for bit.
 .br
 A model name is the engine's; a file or directory of packed weights is glyd\-gpu's.
 .br
-Flags: \-\-offline
+Flags:
+.br
+\-\-offline
 .TP
 .B glyd pack MODEL OUT
 A model's weights for Glyd's GPU layouts, packed on the CPU (glyd\-gpu's).
@@ -444,218 +908,17 @@ Today that is the starlings program.
 .SH SHARED FLAGS
 The same flag means the same wherever a command takes it.
 .TP
-.B \-\-context N
-the context window in tokens
-.TP
-.B \-\-users N
-how many users the server holds at once
-.TP
-.B \-\-devices LIST
-the GPUs to use, as the driver numbers them (0,1)
-.TP
-.B \-\-device WHERE
-where the model runs: gpu, or cpu (the CPU backend: the release's weights as stored, correct and slow); not given, a GPU where one is found, else the CPU
-.TP
-.B \-\-machine NAME|FILE
-plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on
-.TP
-.B \-\-json
-the answer as JSON on the standard output, for a program to read
-.TP
-.B \-\-port N
-the port (a port in use is an error, not a move, where it is the service's)
-.TP
-.B \-\-host ADDRESS
-the address to listen on (127.0.0.1 unless said; another address opens it to the network)
-.TP
-.B \-\-all
-everything, not only what is downloaded or loaded
-.TP
-.B \-\-keep\-alive TIME
-how long an idle model stays loaded: 90s, 5m, 2h, 0, never
-.TP
-.B \-\-max\-loaded N
-how many models the service holds at once
-.TP
-.B \-\-models\-memory\-margin N
-the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)
-.TP
-.B \-\-stop\-timeout SECS
-how long an unloaded model's program is given to end on its own (it drains) before it is killed (llama.cpp's router's); 0: killed at once
-.TP
-.B \-\-no\-models\-autoload
-a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads
-.TP
-.B \-\-max\-queue N
-the most requests that wait for their model, to be loaded or for room (Ollama's OLLAMA_MAX_QUEUE): the next is answered 503 at once
-.TP
-.B \-\-busy\-timeout SECS
-a model busy with one request this long is ended, its requests' answers cut, and loaded again by the next request (LocalAI's watchdog); 0: never
-.TP
-.B \-\-config FILE
-the config file to read in place of the default one (docs/config.md); none reads no file
-.TP
-.B \-\-chat\-template FILE
-a chat template file (Jinja) in place of the model's own, or for a model that has none
-.TP
-.B \-\-chat\-template\-kwargs JSON
-default arguments for the chat template, a JSON object ({"enable_thinking": false}); a request's chat_template_kwargs go over them key by key
-.TP
-.B \-\-reasoning\-effort\-map JSON
-what the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({"xhigh": "high"}) or template arguments ({"low": {"enable_thinking": false}})
-.TP
-.B \-\-no\-think
-thinking off unless a request turns it on (the default argument enable_thinking false)
-.TP
-.B \-\-reasoning\-budget N
-the most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, \-1 for no bound
-.TP
-.B \-\-reasoning\-budget\-message TEXT
-a text put in before the mark that closes the thinking where a budget ends it (llama.cpp's flag): the model reads it as its own words, as "Let me answer now."
-.TP
-.B \-\-tool\-strict LEVEL
-how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)
-.TP
-.B \-\-temperature X
-the default sampling temperature of a request that names none
-.TP
-.B \-\-top\-p X
-the default top_p of a request that names none
-.TP
-.B \-\-top\-k N
-the default top_k of a request that names none (0: no cut)
-.TP
-.B \-\-min\-p X
-the default min_p of a request that names none
-.TP
-.B \-\-repetition\-penalty X
-the default repetition_penalty of a request that names none
-.TP
-.B \-\-presence\-penalty X
-the default presence_penalty of a request that names none
-.TP
-.B \-\-frequency\-penalty X
-the default frequency_penalty of a request that names none
-.TP
-.B \-\-samplers LIST
-the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last)
-.TP
-.B \-\-max\-logprobs N
-the most likeliest tokens a request's log\-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; \-1, the whole vocabulary, is not served
-.TP
-.B \-\-return\-tokens\-as\-token\-ids
-every log\-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id
-.TP
-.B \-\-stream\-interval N
-the tokens a streamed reply's delta carries where its request names no stream_interval (vLLM's flag): the first token's at once, then one delta for each N
-.TP
-.B \-\-enable\-force\-include\-usage
-every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)
-.TP
-.B \-\-sse\-keep\-alive\-interval SECS
-the seconds of a chat or completions stream's silence after which an SSE comment (: waiting) goes out, while it waits, its prompt is read or between tokens (vLLM's flag); 0: none
-.TP
-.B \-\-fingerprint\-mode MODE
-what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (\-\-fingerprint\-value), none (null)
-.TP
-.B \-\-fingerprint\-value TEXT
-the system_fingerprint of every reply, with \-\-fingerprint\-mode custom (vLLM's flag)
-.TP
-.B \-\-allowed\-media\-domains LIST
-the hosts an image URL in a request may name, each hop of its redirects too (vLLM's flag); a data: URL is any request's
-.TP
-.B \-\-media\-allow\-private\-urls
-fetch image URLs whose host is this computer or its network (llama.cpp's flag): any client of the API then reaches them through the server
-.TP
-.B \-\-limit\-mm\-per\-prompt JSON
-the most images a prompt may carry, as vLLM's flag gives it: {"image": 4}
-.TP
-.B \-\-image\-fetch\-timeout SECS
-the most seconds an image URL's fetch may take, its redirects with it
-.TP
-.B \-\-max\-image\-fetch\-size N
-the most bytes an image may be, fetched or in a data: URL (TGI's flag)
-.TP
-.B \-\-max\-in\-flight N
-the most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry\-After
-.TP
-.B \-\-max\-concurrent\-requests N
-the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits
-.TP
-.B \-\-max\-queued\-requests N
-the most sequences waiting for their turn (SGLang's flag): a request for a reply that finds that many waiting is answered 503, `The request queue is full.`
-.TP
-.B \-\-max\-queued\-tokens N
-the most prompt tokens waiting to run before their first tokens (vLLM's flag, a bound of the time to a first token): a request for a reply that finds that many is answered 503
-.TP
-.B \-\-waiting\-timeout SECS
-a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none
-.TP
-.B \-\-running\-timeout SECS
-a sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none
-.TP
-.B \-\-max\-num\-active\-seqs N
-the most sequences let in to run at once, below \-\-users, which sizes the step (vLLM's flag): the others wait their turn
-.TP
-.B \-\-long\-prefill\-token\-threshold N
-the most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none
-.TP
-.B \-\-prefill\-schedule\-interval N
-prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token
-.TP
-.B \-\-batch\-wait\-timeout\-ms N
-new requests are let in to run once as many wait as there are places, or once the first has waited this many milliseconds (TensorRT\-LLM's flag); 0: none
-.TP
-.B \-\-scheduling\-policy POLICY
-the order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first
-.TP
-.B \-\-first\-token\-target X
-a time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with \-\-max\-queued\-tokens the lower; past it 503
-.TP
-.B \-\-kv\-free\-floor X
-a share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry\-After
-.TP
-.B \-\-wait\-cap SECS
-a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT\-LLM's waiting_queue_max_wait_s)
-.TP
-.B \-\-priority\-scheduling\-preemption\-threshold N
-with \-\-scheduling\-policy priority, a request that finds no place has the least preferred running one sent back for it (to go on later, its stream whole) where its priority is lower by more than N (SGLang's flag)
-.TP
-.B \-\-admission\-order ORDER
-the order within a priority, over the first 64 waiting requests: fcfs, as they come; lpm, the most prompt tokens found in the KV cache first; shortest\-prefill\-first, the fewest prompt tokens not found there first (SGLang's policies)
+.B \-\-access\-log
+a line on the standard error for each request answered: where it came from, its method and path (no query, header or body), its status, its time and its id
 .TP
 .B \-\-admission\-aging SECS
 with an \-\-admission\-order other than fcfs, a request that has waited this long goes before the ones the order put ahead of it
 .TP
-.B \-\-key\-policy JSON
-rules of the API keys, each named by 16 or more hex digits of its SHA\-256 (printf %s KEY | sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin
+.B \-\-admission\-order ORDER
+the order within a priority, over the first 64 waiting requests: fcfs, as they come; lpm, the most prompt tokens found in the KV cache first; shortest\-prefill\-first, the fewest prompt tokens not found there first (SGLang's policies)
 .TP
-.B \-\-long\-prefill\-token\-threshold\-adaptive
-with \-\-long\-prefill\-token\-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag)
-.TP
-.B \-\-max\-long\-partial\-prefills N
-the most prompts longer than \-\-long\-prefill\-token\-threshold read in one step: a shorter one goes beside them, the next long one waits (vLLM's flag)
-.TP
-.B \-\-responses\-store N
-the most finished responses the Responses API keeps in memory for previous_response_id and GET /v1/responses/ID, the one used longest ago going first; 0: none
-.TP
-.B \-\-responses\-store\-bytes N
-the most bytes of text the kept responses hold, the one used longest ago going first
-.TP
-.B \-\-responses\-store\-ttl TIME
-how long a kept response stays once it is not used: 90s, 30m, 2h, never
-.TP
-.B \-\-max\-body\-bytes N
-the most bytes a request's body may be, as it comes and once inflated (TGI's \-\-payload\-limit): past it 413
-.TP
-.B \-\-allowed\-origins LIST
-the pages whose scripts may call the API (CORS answers for exactly these origins)
-.TP
-.B \-\-allowed\-hosts LIST
-names the Host header may be, beside this computer's own
-.TP
-.B \-\-insecure\-no\-auth
-serve an address that is not this computer's own with no API key
+.B \-\-all
+everything, not only what is downloaded or loaded
 .TP
 .B \-\-allow\-pull
 the service fetches a model from the Hub when a request that carries the account's secret asks (POST /api/pull): a Hub model by name, never a path
@@ -666,44 +929,248 @@ the service takes a request that pulls, deletes, loads or unloads a model, or st
 .B \-\-allow\-unsigned\-local
 the service takes Ollama's own requests that pull, delete, create or copy a model (an unmodified Ollama client's) from this computer's own address without the account's secret, as Ollama does; from another address they carry it still
 .TP
+.B \-\-allowed\-hosts LIST
+names the Host header may be, beside this computer's own
+.TP
+.B \-\-allowed\-media\-domains LIST
+the hosts an image URL in a request may name, each hop of its redirects too (vLLM's flag); a data: URL is any request's
+.TP
+.B \-\-allowed\-origins LIST
+the pages whose scripts may call the API (CORS answers for exactly these origins)
+.TP
 .B \-\-api\-key KEY
 the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)
 .TP
-.B \-\-ollama\-port N
-also listen on this port, where it is free (Ollama's own is 11434)
+.B \-\-batch\-wait\-timeout\-ms N
+new requests are let in to run once as many wait as there are places, or once the first has waited this many milliseconds (TensorRT\-LLM's flag); 0: none
+.TP
+.B \-\-busy\-timeout SECS
+a model busy with one request this long is ended, its requests' answers cut, and loaded again by the next request (LocalAI's watchdog); 0: never
+.TP
+.B \-\-chat\-template FILE
+a chat template file (Jinja) in place of the model's own, or for a model that has none
+.TP
+.B \-\-chat\-template\-kwargs JSON
+default arguments for the chat template, a JSON object ({"enable_thinking": false}); a request's chat_template_kwargs go over them key by key
+.TP
+.B \-\-config FILE
+the config file to read in place of the default one (docs/config.md); none reads no file
+.TP
+.B \-\-context N
+the context window in tokens
+.TP
+.B \-\-device WHERE
+where the model runs: gpu, or cpu (the CPU backend: the release's weights as stored, correct and slow); not given, a GPU where one is found, else the CPU
+.TP
+.B \-\-devices LIST
+the GPUs to use, as the driver numbers them (0,1)
 .TP
 .B \-\-drain\-timeout SECS
 how long a SIGTERM waits for the requests in flight
 .TP
-.B \-\-access\-log
-a line on the standard error for each request answered: where it came from, its method and path (no query, header or body), its status, its time and its id
-.TP
-.B \-\-status\-file FILE
-a file the start writes its state to: ready, or the reason of a refusal
-.TP
-.B \-\-host\-memory GIB
-the computer's memory a mixture of experts may use for its experts
-.TP
-.B \-\-host\-margin GIB
-the computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things
+.B \-\-enable\-force\-include\-usage
+every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)
 .TP
 .B \-\-exact\-replies
 a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve\-api.md)
 .TP
-.B \-\-lora NAME=PATH
-a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)
+.B \-\-fingerprint\-mode MODE
+what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (\-\-fingerprint\-value), none (null)
 .TP
-.B \-\-load\-mode MODE
-how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct
+.B \-\-fingerprint\-value TEXT
+the system_fingerprint of every reply, with \-\-fingerprint\-mode custom (vLLM's flag)
+.TP
+.B \-\-first\-token\-target X
+a time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with \-\-max\-queued\-tokens the lower; past it 503
+.TP
+.B \-\-frequency\-penalty X
+the default frequency_penalty of a request that names none
+.TP
+.B \-\-host ADDRESS
+the address to listen on (127.0.0.1 unless said; another address opens it to the network)
+.TP
+.B \-\-host\-margin GIB
+the computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things
+.TP
+.B \-\-host\-memory GIB
+the computer's memory a mixture of experts may use for its experts
+.TP
+.B \-\-image\-fetch\-timeout SECS
+the most seconds an image URL's fetch may take, its redirects with it
+.TP
+.B \-\-insecure\-no\-auth
+serve an address that is not this computer's own with no API key
+.TP
+.B \-\-json
+the answer as JSON on the standard output, for a program to read
+.TP
+.B \-\-keep\-alive TIME
+how long an idle model stays loaded: 90s, 5m, 2h, 0, never
+.TP
+.B \-\-key\-policy JSON
+rules of the API keys, each named by 16 or more hex digits of its SHA\-256 (printf %s KEY | sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin
+.TP
+.B \-\-kv\-free\-floor X
+a share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry\-After
 .TP
 .B \-\-kv\-host\-memory GIB
 the computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off)
 .TP
-.B \-\-yes
-take the steps a level that does not load as asked needs, without asking
+.B \-\-license
+each model's license as its Hugging Face model card states it
+.TP
+.B \-\-limit\-mm\-per\-prompt JSON
+the most images a prompt may carry, as vLLM's flag gives it: {"image": 4}
+.TP
+.B \-\-load\-mode MODE
+how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct
+.TP
+.B \-\-long\-prefill\-token\-threshold N
+the most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none
+.TP
+.B \-\-long\-prefill\-token\-threshold\-adaptive
+with \-\-long\-prefill\-token\-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag)
+.TP
+.B \-\-lora NAME=PATH
+a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)
+.TP
+.B \-\-machine NAME|FILE
+plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on
+.TP
+.B \-\-max\-body\-bytes N
+the most bytes a request's body may be, as it comes and once inflated (TGI's \-\-payload\-limit): past it 413
+.TP
+.B \-\-max\-concurrent\-requests N
+the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits
+.TP
+.B \-\-max\-image\-fetch\-size N
+the most bytes an image may be, fetched or in a data: URL (TGI's flag)
+.TP
+.B \-\-max\-in\-flight N
+the most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry\-After
+.TP
+.B \-\-max\-loaded N
+how many models the service holds at once
+.TP
+.B \-\-max\-logprobs N
+the most likeliest tokens a request's log\-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; \-1, the whole vocabulary, is not served
+.TP
+.B \-\-max\-long\-partial\-prefills N
+the most prompts longer than \-\-long\-prefill\-token\-threshold read in one step: a shorter one goes beside them, the next long one waits (vLLM's flag)
+.TP
+.B \-\-max\-num\-active\-seqs N
+the most sequences let in to run at once, below \-\-users, which sizes the step (vLLM's flag): the others wait their turn
+.TP
+.B \-\-max\-queue N
+the most requests that wait for their model, to be loaded or for room (Ollama's OLLAMA_MAX_QUEUE): the next is answered 503 at once
+.TP
+.B \-\-max\-queued\-requests N
+the most sequences waiting for their turn (SGLang's flag): a request for a reply that finds that many waiting is answered 503, `The request queue is full.`
+.TP
+.B \-\-max\-queued\-tokens N
+the most prompt tokens waiting to run before their first tokens (vLLM's flag, a bound of the time to a first token): a request for a reply that finds that many is answered 503
+.TP
+.B \-\-media\-allow\-private\-urls
+fetch image URLs whose host is this computer or its network (llama.cpp's flag): any client of the API then reaches them through the server
+.TP
+.B \-\-min\-p X
+the default min_p of a request that names none
+.TP
+.B \-\-models\-memory\-margin N
+the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)
+.TP
+.B \-\-no\-models\-autoload
+a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads
+.TP
+.B \-\-no\-think
+thinking off unless a request turns it on (the default argument enable_thinking false)
 .TP
 .B \-\-offline
 ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where (HF_HUB_OFFLINE=1 says the same)
+.TP
+.B \-\-ollama\-port N
+also listen on this port, where it is free (Ollama's own is 11434)
+.TP
+.B \-\-port N
+the port (a port in use is an error, not a move, where it is the service's)
+.TP
+.B \-\-prefill\-schedule\-interval N
+prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token
+.TP
+.B \-\-presence\-penalty X
+the default presence_penalty of a request that names none
+.TP
+.B \-\-priority\-scheduling\-preemption\-threshold N
+with \-\-scheduling\-policy priority, a request that finds no place has the least preferred running one sent back for it (to go on later, its stream whole) where its priority is lower by more than N (SGLang's flag)
+.TP
+.B \-\-reasoning\-budget N
+the most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, \-1 for no bound
+.TP
+.B \-\-reasoning\-budget\-message TEXT
+a text put in before the mark that closes the thinking where a budget ends it (llama.cpp's flag): the model reads it as its own words, as "Let me answer now."
+.TP
+.B \-\-reasoning\-effort\-map JSON
+what the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({"xhigh": "high"}) or template arguments ({"low": {"enable_thinking": false}})
+.TP
+.B \-\-repetition\-penalty X
+the default repetition_penalty of a request that names none
+.TP
+.B \-\-responses\-store N
+the most finished responses the Responses API keeps in memory for previous_response_id and GET /v1/responses/ID, the one used longest ago going first; 0: none
+.TP
+.B \-\-responses\-store\-bytes N
+the most bytes of text the kept responses hold, the one used longest ago going first
+.TP
+.B \-\-responses\-store\-ttl TIME
+how long a kept response stays once it is not used: 90s, 30m, 2h, never
+.TP
+.B \-\-return\-tokens\-as\-token\-ids
+every log\-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id
+.TP
+.B \-\-running\-timeout SECS
+a sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none
+.TP
+.B \-\-samplers LIST
+the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last)
+.TP
+.B \-\-scheduling\-policy POLICY
+the order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first
+.TP
+.B \-\-sse\-keep\-alive\-interval SECS
+the seconds of a chat or completions stream's silence after which an SSE comment (: waiting) goes out, while it waits, its prompt is read or between tokens (vLLM's flag); 0: none
+.TP
+.B \-\-status\-file FILE
+a file the start writes its state to: ready, or the reason of a refusal
+.TP
+.B \-\-stop\-timeout SECS
+how long an unloaded model's program is given to end on its own (it drains) before it is killed (llama.cpp's router's); 0: killed at once
+.TP
+.B \-\-stream\-interval N
+the tokens a streamed reply's delta carries where its request names no stream_interval (vLLM's flag): the first token's at once, then one delta for each N
+.TP
+.B \-\-temperature X
+the default sampling temperature of a request that names none
+.TP
+.B \-\-tool\-strict LEVEL
+how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)
+.TP
+.B \-\-top\-k N
+the default top_k of a request that names none (0: no cut)
+.TP
+.B \-\-top\-p X
+the default top_p of a request that names none
+.TP
+.B \-\-users N
+how many users the server holds at once
+.TP
+.B \-\-wait\-cap SECS
+a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT\-LLM's waiting_queue_max_wait_s)
+.TP
+.B \-\-waiting\-timeout SECS
+a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none
+.TP
+.B \-\-yes
+take the steps a level that does not load as asked needs, without asking
 .SH EXIT STATUS
 .TP
 .B 0
@@ -730,6 +1197,9 @@ The service's port, for glyd ps, stop and run.
 .TP
 .B GLYD_NO_UPDATE_CHECK
 1 stops glyd run and glyd serve from looking for a newer release when they start (update_check = false in the config file does too).
+.TP
+.B GLYD_NO_UPDATE_DOWNLOAD
+1 stops glyd run and glyd serve from downloading a newer release in the background when they find one (the notice is still said; glyd update downloads it).
 .TP
 .B GLYD_NO_CRASH_RECORD
 1 stops glyd run, serve and service from writing a record of a crash (a panic, or an engine error nothing can go on after) in the state folder. A record is sent nowhere; glyd doctor \-\-report includes the latest.

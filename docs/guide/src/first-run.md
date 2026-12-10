@@ -45,8 +45,8 @@ The model can be the file, any part of a split file, a directory of GGUF files o
 else F32, F16, then the quantized one nearest the release (Q8_0, Q6_K, Q5_K_M, Q4_K_M ...); `MODEL:Q4_K_M` names one by its quantization, as
 llama.cpp and Ollama do. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
 layout, dense and with experts), Llama and Mistral's dense decoders, Gemma 4, Granite, Domyn Edge, Mellum, Aion, Dory, Nanbeige, Ricursive, Beam,
-Flint, Kolibri, LFM, Cohere (its mixture of experts), MiniMax, Muse Glimmer, GLM-5.3, GLM-5.3-Flash, Ling, Nemotron 3 (its mixture of experts) and
-Qwen 4 (Qwen3.8-Flash-Next and Qwen4). The
+Flint, Kolibri, LFM, Cohere (its mixture of experts), MiniMax, Muse Glimmer, GLM-5.3, GLM-5.3-Flash, Ling, Nemotron 3 (its mixture of experts),
+Qwen 4 (Qwen3.8-Flash-Next and Qwen4), Inkling 2 (both sizes, Inkling 2 Loop's looped layers included) and AliceAI. The
 file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's converter changed undone
 (a latent attention's product it stores as two tensors is joined back), so the engine describes and runs the file as it does the release. Where
 the converter stored a decay as -exp(A_log) or exp(A_log) (the Qwen3.5 layout, GLM-5.3-Flash, Ling, Nemotron 3), that tensor is read back within an
@@ -58,9 +58,57 @@ Dory's GGUF runs its recurrent loops as many times as the file says (its maker's
 A Qwen 4 GGUF's n-gram table is split back into the release's 128 shards and its hash constants are read from the metadata; the file's draft
 layer is not run (the model runs without its own drafter), and its vision tower is a file of its own that is not read.
 
+An Inkling 2 GGUF holds the floats the converter decoded from the release's FP8 and FP4 experts (in a BF16 file each rounded to bf16), so it runs as
+a bf16 copy of the release does; its draft layers and its vision tower are not in the file.
+
 A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark and Mistral Large's GGUFs hold values the converter changed past
-undoing; the GGUF forms of Inkling 2, Hy4, Ergo, A.X-K2, ERNIE 5.5 and AliceAI are refused by name as not read yet, each saying what is missing.
+undoing; the GGUF forms of Hy4, Ergo, A.X-K2 and ERNIE 5.5 are refused by name as not read yet, each saying what is missing, and AliceAI's
+files written under the name `aliceai` (another converter's) as not holding the release's tensors.
 MiniCPM5's mixture of experts is refused by name: the engine does not run that family. Run their Hugging Face checkpoints instead.
+
+Each family's GGUF files, by the architecture name the file gives (`general.architecture`): read, refused by name with the reason, or no GGUF
+form mapped (such a file is refused as an architecture of no family).
+
+| Family | GGUF architectures |
+| :--- | :--- |
+| Gemma | read: `gemma4` |
+| Qwen | read: `qwen3`, `qwen35`, `qwen35moe`, `qwen4exp` |
+| Llama | read: `llama` |
+| Mistral | read: `llama`; refused: `mistral-large4` |
+| Nemotron | read: `nemotron_h_moe`; refused: `nemotron_h` |
+| Kimi | refused: `kimi-k3`, `kimi-k31` |
+| GLM | read: `glm-dsa`, `glm5-next` |
+| DeepSeek | refused: `deepseek4`, `deepseek41` |
+| Muse | read: `muse-glimmer`; refused: `muse-spark` |
+| Domyn Edge | read: `domynedge` |
+| Granite | read: `granite`, `granite_swa` |
+| Mellum | read: `mellum` |
+| Aion | read: `aion` |
+| LFM | read: `lfm3` |
+| MiMo | refused: `mimo2` |
+| MiniMax | read: `minimax-m3` |
+| ERNIE | refused: `ernie5_5` |
+| Hunyuan | refused: `hy_v4`, `hyv4`, `hy_v4_flash` |
+| Ling | read: `bailingmoe3` |
+| Flint | read: `flint` |
+| Cosmos | no GGUF form mapped |
+| Cohere | read: `cohere2moe` |
+| Kolibri | read: `kolibri1` |
+| Beam | read: `beam` |
+| A.X | refused: `axk2` |
+| AliceAI | read: `alice_ai`; refused: `aliceai` |
+| Ricursive | read: `ricursive` |
+| Nanbeige | read: `nanbeige` |
+| Dory | read: `dory` |
+| LongCat | no GGUF form mapped |
+| Inkling | read: `inkling2`, `inkling2_loop` |
+| dots | refused: `dots3note` |
+| MiniCPM | refused: `minicpm5_moe` |
+| Alpamayo | no GGUF form mapped |
+| Ergo | refused: `ergo` |
+| Intern | no GGUF form mapped |
+| Unlimited OCR | no GGUF form mapped |
+| Step | no GGUF form mapped |
 
 ### Quantized GGUF files
 
@@ -84,7 +132,7 @@ llama.cpp computes from the same blocks, and held as bf16, rounded to the neares
 ### Quantized safetensors checkpoints
 
 A Hugging Face checkpoint whose `config.json` has a `quantization_config` of one of these stored forms runs too, given by its repo or its
-directory:
+directory, and so does an MLX checkpoint (mlx-lm's, as the Hub's MLX repos hold them) whose `config.json` has MLX's `quantization` block:
 
 | Stored form | `quant_method` | What is read |
 | :--- | :--- | :--- |
@@ -92,9 +140,18 @@ directory:
 | GPTQ, 2, 4 or 8 bits (AutoGPTQ, GPTQModel; `gptq` and `gptq_v2`) | `gptq` | `qweight`, `qzeros`, `scales`, `g_idx` where there is one |
 | ModelOpt NVFP4 | `modelopt` (`quant_algo` NVFP4) | `weight` (codes), `weight_scale`, `weight_scale_2` |
 | compressed-tensors integer weights, `pack-quantized`, 2, 4 or 8 bits | `compressed-tensors` | `weight_packed`, `weight_scale`, `weight_zero_point`, `weight_g_idx` |
+| MLX affine, 1 to 6 or 8 bits, groups of 32, 64 or 128 (mlx-lm) | none: the `quantization` block (`group_size`, `bits`, `mode` affine, and a module's own setting) | `weight` (32-bit words of codes), `scales`, `biases` |
+| bitsandbytes 4-bit, NF4 or FP4, with or without double quantization (transformers' `load_in_4bit`, unsloth's `-bnb-4bit` repos) | `bitsandbytes` | `weight` (codes), `weight.absmax`, `weight.quant_map`, `weight.nested_absmax`, `weight.nested_quant_map`, `weight.quant_state.bitsandbytes__nf4` |
+| bitsandbytes 8-bit (`load_in_8bit`, LLM.int8) | `bitsandbytes` | `weight` (8-bit codes), `SCB` |
 
 Each matrix is decoded to the values the format's own readers compute from its codes, scales and zero points (in the order of `g_idx`
-where the checkpoint has one) and held as bf16, rounded to the nearest; the model then loads as a 16-bit one does. As with a GGUF file:
+where the checkpoint has one; an MLX weight is `scale * code + bias` of its group, a row's codes one little-endian stream of bits) and held as
+bf16, rounded to the nearest; the model then loads as a 16-bit one does. An MLX checkpoint's embedding and head are stored so too and are
+decoded as the other matrices are; a module the block gives its own bits (the mixed recipes, 8 bits for the embedding and some projections)
+is read at those. A bitsandbytes 4-bit weight is its code's value in the 16 of `quant_map` times its block's maximum (itself decoded from a
+byte where the checkpoint quantizes the maxima too); the matrix's shape and blocks are in its `quant_state`, which `fit` of a repo that is not
+downloaded reads by a small range request. The modules a bitsandbytes config leaves in 16 bits (the head, routers, towers) are kept as
+they are. As with a GGUF file:
 
 - The weights are the checkpoint's quantized ones: the model is as lossy as the checkpoint is, and no command calls it lossless. `run`,
   `serve` and `fit` say so when they read it; `fit`'s quality lines and `/v1/glyd/info` (`model.checkpoint_quantized`, `level.lossless`)
@@ -102,8 +159,10 @@ where the checkpoint has one) and held as bf16, rounded to the nearest; the mode
 - Memory and speed are a 16-bit model's at the level it runs at: nothing runs from the packed integers on the GPU yet. The first run
   decodes the checkpoint into a directory of the cache (`$GLYD_CACHE/quantized/`, 2 bytes a weight).
 - Refused, by name: AWQ at other than 4 bits, in another layout than GEMM, or without zero points; GPTQ at 3 bits or in the Marlin
-  layout; compressed-tensors' other integer forms, quantized activations, sparsity and transforms. Float forms other than ModelOpt NVFP4
-  (FP8, MXFP4, compressed-tensors' NVFP4) are the engine's other readers' to load or refuse.
+  layout; compressed-tensors' other integer forms, quantized activations, sparsity and transforms; MLX's other modes (`mxfp4`, `mxfp8`,
+  `nvfp4`), its experts stacked as mlx-lm's switch layers and mlx-vlm's names of a vision-language release (`language_model.model.`),
+  which are not mapped to the release's names yet; bitsandbytes' 4-bit codes stored in another type than bytes. Float forms other than ModelOpt NVFP4 (FP8, MXFP4, compressed-tensors' NVFP4) are
+  the engine's other readers' to load or refuse.
 
 ## doctor
 

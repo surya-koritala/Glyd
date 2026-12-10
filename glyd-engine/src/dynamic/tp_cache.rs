@@ -325,6 +325,9 @@ impl Leader {
             crate::cpu_fp4::Act::Situ { beta: host.act.0, linear: host.act.1 },
             self.off.threads,
             self.off.pin,
+            // (the host's own order: across GPUs a pair's sums are each GPU's slice's, added as the GPUs add them, which the host does not replay; never run on
+            // several GPUs)
+            None,
         )?;
         let us = t0.elapsed().as_secs_f64() * 1e6;
         self.costs.computed(crate::cpu_fp4::by_expert(&pairs).len(), mine.len(), us);

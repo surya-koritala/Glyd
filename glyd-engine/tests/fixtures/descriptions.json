@@ -231,6 +231,14 @@
     "plan": "734633de4db01699",
     "family": "Layers"
   },
+  "headers/Cosmos3-Edge-NF4-bnb.json": {
+    "blocks": 56,
+    "tensors": 227,
+    "kinds": "b2de212f88d2a58c",
+    "weights": "ef00a111f6d41bb1",
+    "plan": "0dca3f86e8f1245a",
+    "family": "Layers"
+  },
   "headers/Cosmos3-Edge.json": {
     "blocks": 56,
     "tensors": 227,
@@ -310,6 +318,14 @@
     "weights": "96a36a6cd6dd70d3",
     "plan": "9d1fc03778fac2ba",
     "family": "Layers"
+  },
+  "headers/GLM-5.3-Flash.json": {
+    "blocks": 90,
+    "tensors": 74001,
+    "kinds": "1842d14bae5bee9e",
+    "weights": "2b72f317d2b16789",
+    "plan": "05af9ef5b1a5ec2a",
+    "family": "Glm"
   },
   "headers/GLM-5.3.json": {
     "blocks": 156,
@@ -407,6 +423,14 @@
     "plan": "c5774f57179d71a1",
     "family": "Layers"
   },
+  "headers/Ling-3.2-air-yarn.json": {
+    "blocks": 84,
+    "tensors": 127131,
+    "kinds": "8e1b488bcae01935",
+    "weights": "18dfad69171b7fdb",
+    "plan": "03d3237e670e8a1c",
+    "family": "Ling"
+  },
   "headers/Ling-3.2-air.json": {
     "blocks": 84,
     "tensors": 127131,
@@ -471,6 +495,14 @@
     "plan": "c15cd36daad813ea",
     "family": "Qwen35"
   },
+  "headers/MiniCPM5-2B-mlx-4Bit.json": {
+    "blocks": 84,
+    "tensors": 381,
+    "kinds": "980a7a09095c1f72",
+    "weights": "d7dfafdb28a31826",
+    "plan": "080c9adc2b1efeb5",
+    "family": "Qwen3"
+  },
   "headers/MiniMax-M3.1-Flash.json": {
     "blocks": 120,
     "tensors": 67221,
@@ -497,9 +529,9 @@
   },
   "headers/Muse-Spark-Open-816B-A42B.json": {
     "blocks": 124,
-    "tensors": 1928,
-    "kinds": "f9889eaff1d9f120",
-    "weights": "30bb1b117a71fba0",
+    "tensors": 2000,
+    "kinds": "5439b8723203deca",
+    "weights": "37b0e6eb7071f81c",
     "plan": "fd15606c3a0dbfff",
     "family": "Muse"
   },
@@ -543,6 +575,14 @@
     "plan": "6770121e19128043",
     "family": "Layers"
   },
+  "headers/Nemotron-3.5-Rerank-1B-BF16.json": {
+    "blocks": 32,
+    "tensors": 146,
+    "kinds": "9cc0003e7d73c1ee",
+    "weights": "6fde8446b2ba3e64",
+    "plan": "ffef67a10522ba8c",
+    "family": "Qwen3"
+  },
   "headers/North-Micro-Vision-Instruct.json": {
     "blocks": 56,
     "tensors": 577,
@@ -574,6 +614,14 @@
     "weights": "8220db925f51857e",
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
+  },
+  "headers/Qwen3.8-Flash-Next.json": {
+    "blocks": 97,
+    "tensors": 1658,
+    "kinds": "16b6aa55df57947c",
+    "weights": "752d76fa3cdc0164",
+    "plan": "f9d4f83870b03b00",
+    "family": "FlashNext"
   },
   "headers/Qwen4-35B-A3B.json": {
     "blocks": 81,

@@ -26,16 +26,18 @@ in the same run (`gh run rerun RUN --failed`); nothing before it is done again.
 1. **plan**: the tag is on main or a `release-*` branch, spelled `vX.Y.Z` (an rc `vX.Y.ZrcN`), its version files say it, and CI's full
    run passed on its commit (`.github/scripts/ci-passed.sh`).
 2. **build**: the compression program, its libraries and the PyPI wheels (Linux x86_64 and aarch64 at glibc 2.28, macOS arm64), the
-   engine (Linux x86_64 and aarch64, CUDA 13 and 12 kernels) and the Windows x86_64 zip; each checked where it was built, the wheels and
-   the zip installed.
+   engine (Linux x86_64 and aarch64, CUDA 13 and 12 kernels) and the Windows x86_64 zip; each checked where it was built, the zip
+   installed, and the wheels by `cargo xtask wheel-check` (what PyPI takes, RECORD's digests, the program against the wheel's tag), with
+   no Python.
 3. **sign**: provenance, an SBOM and Sigstore signatures; the compression program's by `release.yml`, the engine's by `release-gpu.yml`
    (a piece of the same run, kept under the name every released verifier checks; docs/verify-releases.md).
 4. **release**: the 29 files checked (names, sha256, signatures as the installers check them) and attached to the release page, which
    is published once every file is there.
 5. **pypi**, **docker**: `glyd` to PyPI by trusted publishing; the images built from the release's own files, run, pushed and tagged.
 6. **release-files**: `Formula/glyd.rb` and the winget manifests regenerated from the release's files, as the run's artifact.
-7. **install**: the release installed as users install it (pip with Python 3.8 and 3.14, install.sh on Linux x86_64, aarch64 and
-   macOS, and a first answer on the GPU machine).
+7. **install**: the release installed as users install it (pip install and uninstall with Python 3.8 and 3.14, install.sh on Linux
+   x86_64, aarch64 and macOS, and a first answer on the GPU machine). The only Python a release runs is the PyPI channel's own: pip here,
+   and PyPA's publishing action in **pypi**.
 8. **site**: `gh workflow run ci.yml --ref main -f task=site`, which publishes the tag's guide at `/guide/vX.Y.Z/`.
 
 It runs on GitHub's machines only: its files are signed and published, and the project's own machines keep state between jobs and run
@@ -65,14 +67,17 @@ deploy.
    `gh run watch` follows it. A draft made by hand keeps its notes; without one, the pipeline makes it with the CHANGELOG's section.
 4. When the run's `release-files` job has passed: `scripts/release.sh files X.Y.Z` opens the pull request of `Formula/glyd.rb` and
    `winget/manifests/g/Glyd/Glyd/X.Y.Z/` (from the run's artifact, signed off by you, auto-merge on), and `scripts/release.sh tap X.Y.Z`
-   puts the formula in the tap. Then `scripts/release.sh check X.Y.Z`: the install check by hand, Homebrew included
-   (`gh workflow run release.yml --ref main -f task=install-check -f tag=vX.Y.Z`).
+   puts the formula in the tap (the tap's clone is given this clone's `user.name` and `user.email`). Then
+   `scripts/release.sh check X.Y.Z`: the install check by hand, Homebrew included (`gh workflow run release.yml --ref main -f task=install-check
+   -f tag=vX.Y.Z`), its run asked after every 3 minutes until it ends.
 5. winget: once the files' pull request has merged, a pull request to microsoft/winget-pkgs that adds that folder as it is
    (`wingetcreate submit winget/manifests/g/Glyd/Glyd/X.Y.Z`, or a fork and a pull request by hand).
-6. getglyd.com: the owner puts the tag's `scripts/install.sh` and `scripts/install.ps1` at the site's root (content type `text/plain`,
-   `Cache-Control: no-cache`) and invalidates `/install.sh` and `/install.ps1` in its CDN; then
-   `curl -fsSL https://getglyd.com/install.sh | cmp - <(git show vX.Y.Z:scripts/install.sh)`, and the same for `install.ps1`.
-   The site repository's pull request (release data, post) is the owner's to approve.
+6. getglyd.com: a pull request to the site's repository, which the owner approves (its own RELEASING.md has the steps): the tag's
+   `scripts/install.sh` and `scripts/install.ps1` copied into its `public/` byte for byte, the release data and the post set to X.Y.Z.
+   The site's deploy puts them at its root (content type `text/plain`, `Cache-Control: no-cache`). Not a copy into the bucket by hand: each
+   deploy writes what the repository holds over the bucket and removes an installer it does not hold, so a hand copy lasts until the next one.
+   Once the pull request has merged and deployed: `curl -fsSL https://getglyd.com/install.sh | cmp - <(git show vX.Y.Z:scripts/install.sh)`,
+   and the same for `install.ps1`.
 7. Post (r/LocalLLaMA etc.) only after 1-6 are live and a clean install works.
 
 The consumer benchmarks are by hand, never part of a release: `gh workflow run release.yml --ref main -f task=consumer-bench`.

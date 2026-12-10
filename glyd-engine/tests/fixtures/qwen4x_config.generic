@@ -1,0 +1,2 @@
+outcome: refused: config keys full_attention_interval, hc_count
+why: Gated DeltaNet layers, gated residual streams and the hashed n-gram embedding

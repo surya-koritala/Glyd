@@ -91,6 +91,9 @@ pub struct Described {
     /// A vision tower of described stages (`kinds::TowerDesc`), where the description reads one: its roles are `vision`'s (its own and its projector's,
     /// then each layer's by its mixer).
     pub tower: Option<crate::runtime::kinds::TowerDesc>,
+    /// An audio tower (`kinds::AudioDesc`), where the description reads one, and its roles (its own, then each stage's by stage: `VisionRoles::blocks`
+    /// is a stage's own roles and its blocks', `b{j}.` before a block's).
+    pub audio: Option<(crate::runtime::kinds::AudioDesc, VisionRoles)>,
     /// Looped depth (`kinds::Looped`): the run of `desc.blocks` (and of `blocks`, their roles) that runs more than once over the same tensors, where the
     /// model has one. The blocks and the weight map name each block once; `order` is what runs.
     pub looped: Option<crate::runtime::kinds::Looped>,
@@ -154,6 +157,11 @@ impl Described {
             }
         }
         if let Some(v) = &self.vision {
+            for (_, src) in v.own.iter().chain(v.blocks.iter().flatten()) {
+                s.extend(src.names());
+            }
+        }
+        if let Some((_, v)) = &self.audio {
             for (_, src) in v.own.iter().chain(v.blocks.iter().flatten()) {
                 s.extend(src.names());
             }
@@ -725,7 +733,8 @@ fn shape_roles(shapes: &mut std::collections::BTreeMap<String, Vec<usize>>, r: &
 }
 
 /// The model types the `llama` builder reads: the pre-norm dense decoders of one attention and one gated MLP a layer. Ministral 3's (`ministral3`) is read
-/// alone, as its embedding releases have it (Nemotron 3 Embed's Ministral3Model): `ministral3_rope`.
+/// as its retrieval releases have it, which read both ways: alone (Nemotron 3 Embed's Ministral3Model) or inside Mistral 3's wrapper, its text model alone
+/// (Nemotron 3.5 Rerank's): `ministral3_rope`.
 pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "ministral3"];
 
 /// Why a Ministral 3 that writes text is not read (`ministral3` with `is_causal` true or unsaid).
@@ -887,13 +896,14 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
     if c.text_type == "mistral_large4_text" {
         return mistral_large4(c);
     }
-    // (Ministral 3 is read alone, as its embedding releases have it, and not inside Mistral 3's vision-language wrapper)
+    // (Ministral 3 inside Mistral 3's vision-language wrapper: its retrieval releases', which read both ways (Nemotron 3.5 Rerank's and Embed's), the text
+    // model alone, its tower, projector and score head left by name; one that writes text is refused as Ministral 3 alone is)
     if c.nested && c.text_type == "ministral3" {
-        return err(format!(
-            "{}: Ministral 3 inside its vision-language wrapper is not read yet (its vision tower and projector, and a text model that writes text): \
-             it is read alone, as an embedding release has it (Ministral3Model)",
-            c.model_type
-        ));
+        if c.model_type != "mistral3" {
+            return err(format!("{}: Ministral 3 inside a wrapper other than Mistral 3's (mistral3) is not read", c.model_type));
+        }
+        let tied_top = c.top.get("tie_word_embeddings").and_then(|v| v.as_bool());
+        return llama_in(tc, prefix, "ministral3", tied_top, &names::MISTRAL3_RETRIEVAL);
     }
     match c.model_type.as_str() {
         "muse_spark" => return muse(c),
@@ -1026,6 +1036,7 @@ fn finish(k: &Keys, desc: ModelDesc, cv: &Convention, prefix: &str, blocks: Vec<
         mtp: Vec::new(),
         vision: None,
         tower: None,
+        audio: None,
         looped: None,
     })
 }
@@ -10793,6 +10804,48 @@ const LING_FP8: &[&str] = &[
     "experts_down",
 ];
 
+/// The wrapper's own `rope_scaling`, which the release's config.json gained on 2026-12-07 (the repository's "YaRN rope scaling for 1M context") beside a
+/// wrapper `max_position_embeddings` four times the text model's: `{"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 262144,
+/// "partial_rotary_factor": 0.5, "rope_theta": 6000000}`. No reader of the text model applies it. The release's rotary is built from the text config (the
+/// text model is made from `config.text_config`, whose own `rope_scaling` is null), vLLM's from the text config's `rope_parameters`, SGLang's from the
+/// same with the type set to the default, and the GGUF converter takes the text config's keys over the wrapper's. The description therefore keeps the
+/// plain rotary and the text model's own 262,144 positions (`ModelConfig::shared` reads the text model's `max_position_embeddings` over the wrapper's).
+/// Only this form is set aside, and only where it agrees with the text model (yarn, a factor past 1, the text model's positions and base, the wrapper's
+/// positions their product); any other `rope_scaling` here is refused by name, as the text model's own is.
+fn ling_wrapper_rope(c: &ModelConfig) -> Result<()> {
+    let Some(v) = c.top.get("rope_scaling").filter(|v| !v.is_null()) else { return Ok(()) };
+    let bad = |why: String| -> Result<()> { err(format!("{}: rope_scaling = {v} is not supported: {why}", c.model_type)) };
+    let Some(m) = v.as_object() else { return bad("it is not an object".into()) };
+    const KEYS: [&str; 6] = ["rope_type", "type", "factor", "original_max_position_embeddings", "partial_rotary_factor", "rope_theta"];
+    if let Some(k) = m.keys().find(|k| !KEYS.contains(&k.as_str())) {
+        return bad(format!("its key {k} is not one of the wrapper's YaRN extension ({})", KEYS.join(", ")));
+    }
+    if m.get("rope_type").or_else(|| m.get("type")) != Some(&Value::from("yarn")) {
+        return bad("only yarn is set aside here".into());
+    }
+    let factor = match m.get("factor").and_then(Value::as_f64) {
+        Some(f) if f.is_finite() && f > 1.0 => f,
+        _ => return bad("its factor is not a number past 1".into()),
+    };
+    let Some(original) = m.get("original_max_position_embeddings").and_then(Value::as_u64) else {
+        return bad("no original_max_position_embeddings".into());
+    };
+    if let Some(t) = c.text.get("max_position_embeddings").and_then(Value::as_u64).filter(|t| *t != original) {
+        return bad(format!("its original_max_position_embeddings is not the text model's {t} positions"));
+    }
+    if let (Some(a), Some(b)) = (m.get("rope_theta").and_then(Value::as_f64), c.text.get("rope_theta").and_then(Value::as_f64)) {
+        if a != b {
+            return bad(format!("its rope_theta {a} is not the text model's {b}"));
+        }
+    }
+    if let Some(p) = c.top.get("max_position_embeddings") {
+        if p.as_f64() != Some(original as f64 * factor) {
+            return bad(format!("the wrapper's max_position_embeddings {p} is not its original_max_position_embeddings times its factor"));
+        }
+    }
+    Ok(())
+}
+
 /// Ling 3 (`bailing_hybrid`, the text model of BailingMoeV3VLForConditionalGeneration, `bailing_moe_v3_vl`): a pre-norm decoder on a plain residual whose
 /// layers are of two sorts of mixer and, a layer, a gated SiLU MLP or a mixture of experts, read as the release's own modelling code reads its config
 /// (`modeling_bailing_moe_v3_vl.py`), with vLLM's, SGLang's, llama.cpp's and transformers' readings beside it.
@@ -10815,6 +10868,7 @@ const LING_FP8: &[&str] = &[
 ///    angles turn by the row's (even angles) and the column's (odd ones) and the last t by the temporal one. A text token's three positions are one,
 ///    so the text model's rotary is the plain one; the description names no sections (`Rope::mrope` is the interleaved layout of another family) and
 ///    leaves the vision tower and its projector unread (`names::LING`; `vision_config`).
+///  - the wrapper's own `rope_scaling` (YaRN, for 1M context) is read and set aside: no reader of the text model applies it (`ling_wrapper_rope`).
 ///  - the first `first_k_dense_replace` layers' feed-forward is a gated MLP of `intermediate_size`; the others `num_experts` of
 ///    `moe_intermediate_size`: the sigmoid of the router's fp32 logits, the choice among the scores plus `expert_bias`, inside the best `topk_group` of
 ///    `n_group` groups (a group's score the sum of its two best), the best `num_experts_per_tok` kept, their own scores divided by their sum (not with
@@ -10836,7 +10890,8 @@ const LING_FP8: &[&str] = &[
 fn ling(c: &ModelConfig) -> Result<Described> {
     let (mt, tc, prefix) = ("bailing_hybrid", &c.text, "model.");
     if c.nested {
-        top_keys(&c.top, &c.model_type, &["text_config", "vision_config", "quantization_config", "tie_word_embeddings", "norm_query_embeds"])?;
+        top_keys(&c.top, &c.model_type, &["text_config", "vision_config", "quantization_config", "tie_word_embeddings", "norm_query_embeds", "rope_scaling"])?;
+        ling_wrapper_rope(c)?;
         // (a key no code of the release reads; only what the release says of it is taken)
         if let Some(v) = c.top.get("norm_query_embeds").filter(|v| !v.is_null() && **v != Value::Bool(false)) {
             return err(format!("{}: norm_query_embeds = {v} is not supported (only false)", c.model_type));
@@ -11768,7 +11823,88 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         vision: None,
         rope: None,
     };
-    muse_tower(finish(&k, desc, &names::MUSE, prefix, roles, 0)?, c)
+    muse_audio(muse_tower(finish(&k, desc, &names::MUSE, prefix, roles, 0)?, c)?, c)
+}
+
+/// Muse Spark's audio tower (`kinds::AudioDesc`; transformers' `MuseSparkAudioModel` and `MuseSparkModel.get_audio_features`) added to its description `d`:
+/// `num_hidden_layers` stages, stage k folding `patch_sizes[k]` rows into one, a product into `hidden_sizes[k]` and its norm, then `depths[k]` blocks of a
+/// depthwise causal convolution of `conv_kernel_size` taps, a norm and an MLP of `mlp_ratio` times the width with `hidden_act`; the norm, the projection
+/// into `out_hidden_size` (the text's width) and its norm; every RMS norm at `rms_norm_eps`. The waveform is the class's processor's: 24,000 samples a
+/// second, mono. A clip's tokens (`audio_token_id`) go between the tokenizer's `<|soft_audio_start|>` and `<|soft_audio_end|>`, as the processor puts
+/// them, at their places in the sequence. Refused in words: lists of other lengths than the stages', a projection that is not the text's width, an
+/// activation other than a GELU. `d` as it is where the config says no audio tower.
+fn muse_audio(mut d: Described, c: &ModelConfig) -> Result<Described> {
+    use crate::runtime::kinds::{AudioDesc, AudioStage};
+    let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let Some(v) = top("audio_config") else { return Ok(d) };
+    let Value::Object(v) = v else { return err(format!("audio_config {v}: not an object")) };
+    let k = Keys::new(v, "audio_config");
+    let _ = (k.raw("model_type"), k.raw("initializer_range"));
+    let counts_of = |key: &str, default: &[usize]| -> Result<Vec<usize>> {
+        match k.raw(key) {
+            None => Ok(default.to_vec()),
+            Some(Value::Array(a)) => {
+                a.iter().map(|x| x.as_u64().map(|n| n as usize).ok_or_else(|| Error(format!("audio_config: {key} {x}: not a count")))).collect()
+            }
+            Some(x) => err(format!("audio_config: {key} {x}: not a list")),
+        }
+    };
+    let (patches, widths, depths) =
+        (counts_of("patch_sizes", &[16, 6, 5, 4])?, counts_of("hidden_sizes", &[256, 512, 1024, 2048])?, counts_of("depths", &[2, 2, 2, 2])?);
+    let n = k.opt_usize("num_hidden_layers")?.unwrap_or(4);
+    let ratio = k.opt_f64("mlp_ratio")?.unwrap_or(4.0);
+    let kernel = k.opt_usize("conv_kernel_size")?.unwrap_or(7);
+    let act_ = act(k.str("hidden_act")?.unwrap_or("gelu"))?;
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-6) as f32;
+    let out = k.opt_usize("out_hidden_size")?.unwrap_or(8192);
+    k.finish()?;
+    if patches.len() != n || widths.len() != n || depths.len() != n || n == 0 || kernel == 0 || patches.contains(&0) || widths.contains(&0) {
+        return err(format!("audio_config: {n} stages and patch_sizes {patches:?}, hidden_sizes {widths:?}, depths {depths:?}: one of each a stage"));
+    }
+    if out != d.desc.hidden || !matches!(act_, Act::Gelu | Act::GeluTanh) {
+        return err(format!("audio_config: out_hidden_size {out} and {act_:?}, where the text's width is {} and the tower's MLP takes a GELU", d.desc.hidden));
+    }
+    let audio_token = match top("audio_token_id").map_or(Some(200_038), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("audio_token_id {t:?}: a clip's token must be one of the vocabulary's {} tokens", d.desc.vocab)),
+    };
+    let stages: Vec<AudioStage> =
+        (0..n).map(|s| AudioStage { patch: patches[s], width: widths[s], depth: depths[s], kernel, inter: (widths[s] as f64 * ratio) as usize }).collect();
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let own = names::roles(part::MUSE_AUDIO, part::MUSE_AUDIO_AT, 0, all);
+    let last = widths[n - 1];
+    shape_roles(&mut shapes, &own, &[("norm", vec![last]), ("proj", vec![out, last]), ("proj_bias", vec![out]), ("post_norm", vec![out])]);
+    let mut blocks = Vec::with_capacity(n);
+    for (s, st) in stages.iter().enumerate() {
+        let at = format!("{}.layers.{s}", part::MUSE_AUDIO_AT);
+        let mut r = names::roles(part::MUSE_AUDIO_STAGE, &at, 0, all);
+        let before = if s == 0 { 1 } else { widths[s - 1] };
+        shape_roles(&mut shapes, &r, &[("patch", vec![st.width, before * st.patch]), ("patch_bias", vec![st.width]), ("patch_norm", vec![st.width])]);
+        for j in 0..st.depth {
+            let b = names::roles(part::MUSE_AUDIO_BLOCK, &format!("{at}.conv_blocks.{j}"), 0, all);
+            let w = st.width;
+            shape_roles(
+                &mut shapes,
+                &b,
+                &[
+                    ("conv", vec![w, 1, kernel]),
+                    ("conv_bias", vec![w]),
+                    ("norm", vec![w]),
+                    ("up", vec![st.inter, w]),
+                    ("up_bias", vec![st.inter]),
+                    ("down", vec![w, st.inter]),
+                    ("down_bias", vec![w]),
+                ],
+            );
+            r.extend(b.into_iter().map(|(role, src)| (format!("b{j}.{role}"), src)));
+        }
+        blocks.push(r);
+    }
+    d.shapes = shapes;
+    let desc = AudioDesc { stages, eps, act: act_, out, rate: 24_000, audio_token, place: "<|audio|>", marks: ["<|soft_audio_start|>", "<|soft_audio_end|>"] };
+    d.audio = Some((desc, VisionRoles { own, blocks }));
+    d.unread.retain(|u| u != "model.audio_tower.");
+    Ok(d)
 }
 
 /// Muse Spark's vision tower, its adapter and its projection (`kinds::TowerDesc`; transformers' `MuseSparkVisionModel`, which is Muse Glimmer's class, and

@@ -76,6 +76,15 @@ one. The table is made from the rows by a test and checked against them, so it c
 | Muse Spark | `atem` (turn markup) | `<atem:function_calls>` `<atem:invoke name="` NAME`">` ... `</atem:invoke>` `</atem:function_calls>` | `self<\|message\|>` ... `<\|eom\|>` | none |
 | Kimi-K3 | `xtml` (turn markup) | `<\|open\|>tools<\|sep\|>` `<\|open\|>call tool="` NAME`" index="1"<\|sep\|>` ... `<\|close\|>call<\|sep\|>` `<\|close\|>tools<\|sep\|>` | `<\|open\|>think<\|sep\|>` ... `<\|close\|>think<\|sep\|>` | none |
 | North | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | none | none |
+| Ling 3 | derived | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | serves it, the `glm` row |
+| Flint | derived | `<tool_call>` NAME `<arg_key>` ... `<arg_value>` ... `</tool_call>` | `<think>` ... `</think>` | serves it |
+| Beam | derived | `assistant to=` NAME`<\|channel\|>analysis <\|constrain\|>xml<\|message\|>` ... `<\|call\|>` (no block around it) | none | serves it |
+| Domyn Edge | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
+| AliceAI | none | not read: a request with tools is refused | none | none |
+| Muse Glimmer | `atem` (turn markup) | `<atem:function_calls>` `<atem:invoke name="` NAME`">` ... `</atem:invoke>` `</atem:function_calls>` | `self<\|message\|>` ... `<\|eom\|>` | none |
+| Cosmos3, Alpamayo 2 | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it |
+| Step | derived | `<tool_call>` `<function=` NAME`>` ... `</function>` `</tool_call>` | `<think>` ... `</think>` | serves it, the `xml` row |
+| Mellum 2 | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | `<think>` ... `</think>` | differs in reasoning |
 <!-- end of the generated table -->
 
 ## Steps
@@ -116,7 +125,8 @@ template), which a forced call's opening and the call's grammar are made from. K
 call, and a call's arguments either typed tags or one tag of raw JSON. No row of the table reads that without loss: a function's name ends at a fixed
 mark (Kimi-K3's `" index="N"<|sep|>` changes with each call), a name and a key are read as written (Kimi-K3 escapes `"` and `&` in them), and a call
 has one form of its parameters. So its reader is a tag parser of its own (`xtml::Xtml`); its calls' grammar is made from a row of its tags
-(`Row::kimi_tags`, which writes each call's index as 1).
+(`Row::kimi_tags`, which writes each call's index as 1). It is the one family whose replies are read outside the table, and it stays so: a row
+shape for an attribute that changes from call to call, escaped names and keys and two forms of the arguments would serve this family alone.
 
 ## Rows derived from a template
 
@@ -143,6 +153,10 @@ The marks around a tool's answer and around a tool of the list of tools are take
 the template is rendered with the tool's answer and without, with the list and without, and the marks around the probe's answer or the probe tool's
 definition in the difference are the pair of marks of one name nearest it (`<tool_response>` and `</tool_response>`, Gemma 4's `<|tool_response>` and
 `<tool_response|>`); for an answer with no such pair, the nearest marks on each side; for a list written as a fenced block of JSON, the fence.
+The opening of such a pair of one name ends a reply to a request with tools where the model writes it in its answer (`Chat::reply_ends`), unless the
+template writes it in an assistant's turn (Gemma 4's `<|tool_response>`, which its model writes after its calls) or the user's next turn begins with it:
+a model that writes a tool's answer or the list of tools is writing what its client gives it. The reply is the answer before the mark, with its calls
+(`families::a_reply_ends_where_it_writes_a_tools_answer` holds it on the families' templates).
 
 `families::every_template_is_derived_or_its_difference_listed` derives a row, the answer's marks and the list's marks from every template under
 `glyd-engine/tests/fixtures/` (and the two the engine writes, Kimi-K3's and DeepSeek-V4's), and holds each to the written row or to the difference listed

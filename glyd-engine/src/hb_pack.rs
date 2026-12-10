@@ -288,11 +288,11 @@ fn code_layer(ck: &Checkpoint, l: &MoeLayer, scales: &BTreeMap<String, String>, 
     Ok(LayerRows { block: l.block, width: w, rot, inter, gated: l.gated, signs: s, experts })
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn sha256_file(p: &Path) -> Result<String> {
+pub(crate) fn sha256_file(p: &Path) -> Result<String> {
     use std::io::Read;
     let mut f = io(std::fs::File::open(p))?;
     let mut h = Sha256::new();
@@ -332,7 +332,7 @@ fn write_layer(dir: &Path, l: &LayerRows) -> Result<(String, u64, String)> {
 }
 
 /// The release's tensors but `skip` copied byte for byte into `dir`'s shards, with an index. Returns the tensors and bytes copied.
-fn copy_rest(ck: &Checkpoint, dir: &Path, skip: &BTreeSet<String>) -> Result<(usize, u64)> {
+pub(crate) fn copy_rest(ck: &Checkpoint, dir: &Path, skip: &BTreeSet<String>) -> Result<(usize, u64)> {
     let names: Vec<String> = ck.names().filter(|n| !skip.contains(*n)).map(str::to_string).collect();
     let mut shards: Vec<Vec<String>> = vec![Vec::new()];
     let mut size = 0u64;
@@ -371,7 +371,7 @@ fn copy_rest(ck: &Checkpoint, dir: &Path, skip: &BTreeSet<String>) -> Result<(us
 /// The release's other files (config, tokenizer, templates: every file of its directory that holds no weights and is no index, and those of its folders, such
 /// as the chat template a release whose chat format is code keeps in one: `chat::COMPAT_TEMPLATE`, Qwen4's) copied, each to its place. Hidden entries
 /// (a download's own records) are left.
-fn copy_files(src: &Path, dir: &Path) -> Result<usize> {
+pub(crate) fn copy_files(src: &Path, dir: &Path) -> Result<usize> {
     let mut n = 0;
     for e in io(std::fs::read_dir(src))? {
         let p = io(e)?.path();
@@ -408,8 +408,9 @@ pub fn run_with(model: &str, out: &Path, threads: usize, usage: &Path, say: &(dy
     // (the release as its index holds it: a layer's experts a tensor an expert's matrix, or stacked in one tensor, each expert's rows of it read alone)
     let (d, _) = describe_dir_of(&source.dir, &ModelConfig::load(&source.dir)?)?;
     let layers = moe_layers(&d)?;
+    // (a dense model: its products coded, by the statistics of its corpus pass: src/hb_dense.rs)
     if layers.is_empty() {
-        return err(format!("{model}: no mixture of experts: the hummingbird level is for the experts of one"));
+        return crate::hb_dense::pack(model, out, threads, usage, say);
     }
     let use_text = io(std::fs::read_to_string(usage))?;
     let used = Usage::parse(&use_text)?;
@@ -618,6 +619,10 @@ impl HbDir {
         let Ok(text) = std::fs::read_to_string(dir.join("glyd.json")) else { return Ok(None) };
         let m = json::parse(&text).map_err(|e| Error(format!("{}: glyd.json: {e}", dir.display())))?;
         if m.get("format").and_then(Value::as_str) != Some(FORMAT) {
+            return Ok(None);
+        }
+        // (a dense model's directory, its products coded and no experts: src/hb_dense.rs `DenseDir`)
+        if m.get("experts").is_none() && m.get("dense").is_some() {
             return Ok(None);
         }
         let x = m

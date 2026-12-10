@@ -1,0 +1,2 @@
+outcome: refused: config keys logit_scale, score_shift_a
+why: Cohere's parallel blocks and a logit scale

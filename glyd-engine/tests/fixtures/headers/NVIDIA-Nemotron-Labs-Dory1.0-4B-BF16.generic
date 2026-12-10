@@ -1,0 +1,2 @@
+outcome: refused: config keys ngpt_alpha_init, attention_output_gate_logit_scale_init
+why: nGPT's normalized residual and a looped middle: the family's own keys

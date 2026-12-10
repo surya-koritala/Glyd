@@ -502,28 +502,32 @@ pub fn table(cards: &[Value]) -> String {
         }
         v
     });
-    let mut s = format!("| engine | level or format | bits a weight | KL from lossless | top-1 | {} | held to | verdict |\n", tasks.join(" | "));
-    s += &format!("| :-- | :-- | --: | --: | --: | {}| :-- | :-- |\n", "--: | ".repeat(tasks.len()));
+    // (each line a cell a column: the header's, the alignments' and every card's, so that the Markdown renders as a table)
+    let line = |cells: Vec<String>| format!("| {} |\n", cells.join(" | "));
+    let mut s = line(
+        ["engine", "level or format", "bits a weight", "KL from lossless", "top-1"]
+            .into_iter()
+            .map(String::from)
+            .chain(tasks.iter().cloned())
+            .chain(["held to".into(), "verdict".into()])
+            .collect(),
+    );
+    s += &line([":--", ":--", "--:", "--:", "--:"].into_iter().chain(tasks.iter().map(|_| "--:")).chain([":--", ":--"]).map(String::from).collect());
     for c in cs {
-        let t: Vec<String> = tasks
-            .iter()
-            .map(|k| {
-                let t = &c["tasks"][k];
-                let n = t["n"].as_f64().unwrap_or(0.0);
-                t["candidate"].as_f64().map_or("-".into(), |x| format!("{:.0}/{n:.0} ({:.0})", x * n, t["reference"].as_f64().unwrap_or(0.0) * n))
-            })
-            .collect();
-        s += &format!(
-            "| {} | {} | {} | {} | {:.1}% | {} | {} | {} |\n",
-            c["engine"].as_str().filter(|e| !e.is_empty()).unwrap_or("?"),
-            c["level"].as_str().unwrap_or("?"),
+        let t = tasks.iter().map(|k| {
+            let t = &c["tasks"][k];
+            let n = t["n"].as_f64().unwrap_or(0.0);
+            t["candidate"].as_f64().map_or("-".into(), |x| format!("{:.0}/{n:.0} ({:.0})", x * n, t["reference"].as_f64().unwrap_or(0.0) * n))
+        });
+        let head = [
+            c["engine"].as_str().filter(|e| !e.is_empty()).unwrap_or("?").to_string(),
+            c["level"].as_str().unwrap_or("?").to_string(),
             c["bits"].as_f64().map_or("?".into(), |b| format!("{b:.2}")),
             c["kl"]["mean"].as_f64().map_or("-".into(), |m| format!("{m:.4}")),
-            c["kl"]["top1"].as_f64().unwrap_or(0.0) * 100.0,
-            t.join(" | "),
-            c["bar"]["level"].as_str().unwrap_or("?"),
-            c["verdict"].as_str().unwrap_or("?")
-        );
+            format!("{:.1}%", c["kl"]["top1"].as_f64().unwrap_or(0.0) * 100.0),
+        ];
+        let tail = [c["bar"]["level"].as_str().unwrap_or("?").to_string(), c["verdict"].as_str().unwrap_or("?").to_string()];
+        s += &line(head.into_iter().chain(t).chain(tail).collect());
     }
     s + "\n(tasks: right answers, the lossless level's in brackets)\n"
 }
@@ -841,6 +845,11 @@ mod tests {
         let t = table(&[a, b]);
         let (q6, wren) = (t.find("| llama.cpp | Q6_K | 6.56 |").unwrap(), t.find("| glyd | wren | 4.53 |").unwrap());
         assert!(q6 < wren && t.contains("34/40 (36)") && t.contains("| kestrel | publish |"), "{t}");
+        // (a cell a column on every line, the alignments' too: else the Markdown is no table)
+        let cells = |l: &str| l.trim().trim_matches('|').split('|').count();
+        let lines: Vec<&str> = t.lines().filter(|l| l.starts_with('|')).collect();
+        assert!(lines.len() == 4 && lines.iter().all(|l| cells(l) == cells(lines[0])), "{t}");
+        assert!(lines[1].starts_with("| :-- | :-- | --: |") && !lines[1].contains("| |"), "{t}");
     }
 
     /// The suite against a server as any engine's is measured (--against): the real handler and scheduler over the made-up model. Every text's prefixes have

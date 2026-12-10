@@ -368,9 +368,18 @@ enum Comp {
 /// reads a tower of stages from the files for each image and holds none of it on the GPU between images: a save keeps its tensors, and they are no part
 /// of the model's resident bytes.
 fn tower(name: &str) -> bool {
-    ["visual.", "vision_tower.", "multi_modal_projector.", "layerwise_projectors.", "spatial_projectors.", "vision_adapter.", "vision_projection."]
-        .iter()
-        .any(|p| name.contains(p))
+    [
+        "visual.",
+        "vision_tower.",
+        "multi_modal_projector.",
+        "layerwise_projectors.",
+        "spatial_projectors.",
+        "vision_adapter.",
+        "vision_projection.",
+        "audio_tower.",
+    ]
+    .iter()
+    .any(|p| name.contains(p))
         || name.starts_with("model.merger.")
         || name == "model.image_newline"
 }
@@ -1707,7 +1716,8 @@ mod tests {
                 (_, Err(e)) => panic!("{name}: {}", e.msg),
             }
         }
-        // (and the plain dense kind, which no fixture config is: a Llama layout's)
+        // (and the plain dense kind of a Llama layout, beside the fixture configs of the kind: Ministral 3 inside Mistral 3's wrapper, and MiniCPM5's MLX
+        // release decoded)
         let plain = serde_json::json!({"architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_size": 256, "intermediate_size": 512,
             "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 1024, "rms_norm_eps": 1e-5,
             "rope_theta": 10000.0, "max_position_embeddings": 4096, "hidden_act": "silu", "tie_word_embeddings": false});
@@ -1716,7 +1726,7 @@ mod tests {
             (model.family, model.layers.len(), model.layers[0].kind, model.layers[0].kv_per_token),
             ("plain dense", 2, Some(LayerKind::FullAttention), 512)
         );
-        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["Gemma 4", "Nemotron-H", "Qwen3.5", "Qwen4", "described layers"]);
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["Gemma 4", "Nemotron-H", "Qwen3.5", "Qwen4", "described layers", "plain dense"]);
         let h: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Kimi-K3.json")).unwrap())
                 .unwrap();

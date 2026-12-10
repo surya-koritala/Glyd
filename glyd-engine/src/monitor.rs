@@ -1,32 +1,38 @@
-//! The numbers of the chat page's Monitor tab (`GET /v1/glyd/status`): what the engine is doing (loading, reading a prompt, writing, idle), the last request's numbers and the last 30 requests, and the computer's
-//! numbers once a second (the GPU's through nvidia-smi, the CPU's, the RAM's and the disk's through /proc) with the last two minutes of each. The engine's thread and the requests' threads write it, the page reads it.
+//! The live numbers of the chat pages (`GET /v1/glyd/status`, on every server: the built-in page's Stats, Ibis's Monitor): what the engine is doing (loading,
+//! writing, idle) with the requests running and waiting, the tokens written a second, and the computer's numbers once a second (the GPU's through
+//! nvidia-smi, the CPU's, the RAM's and the disk's through /proc) with the last two minutes of each. The numbers are sampled only while a page reads them: the
+//! first read starts the sampling, and it stops a minute after the last, so a server nobody watches runs no nvidia-smi.
 
+use crate::runtime::context::Context;
 use crate::server::jstr;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEYS: [&str; 8] = ["gpu_load", "vram_used", "gpu_temp", "power", "cpu", "ram_used", "disk_read", "tok_s"];
+
+/// How long the sampling goes on after the last read, in seconds.
+const WATCHED: f64 = 60.0;
 
 #[derive(Default)]
 struct Mon {
     mode: String,
     ctx: usize,
+    /// The engine's state as the last read found it, since when, and the tokens written when it began writing.
     state: &'static str,
     since: f64,
-    prompt_tokens: usize,
-    reused: usize,
-    made: usize,
-    writing_since: f64,
+    made_from: u64,
     live_tok_s: f64,
-    /// The last request's engine numbers and the GPU's places (JSON objects), the last 30 requests (newest first).
-    stats: String,
+    /// The GPU's places for experts (a JSON object), where a load made them.
     places: String,
-    requests: VecDeque<String>,
     /// The computer's numbers now, the ones that do not change (JSON fields), and two minutes of each of KEYS.
     now: Vec<Option<f64>>,
     fixed: String,
     hist: Vec<VecDeque<Option<f64>>>,
+    /// When a page last read the numbers, and whether the sampling runs.
+    read: f64,
+    sampling: bool,
 }
 
 static MON: Mutex<Option<Mon>> = Mutex::new(None);
@@ -40,43 +46,16 @@ fn with<T>(f: impl FnOnce(&mut Mon) -> T) -> T {
     f(g.get_or_insert_with(|| Mon {
         state: "loading",
         since: clock(),
-        stats: "{}".into(),
         places: "null".into(),
         now: vec![None; KEYS.len()],
         hist: vec![VecDeque::new(); KEYS.len()],
-        fixed: String::new(),
         ..Mon::default()
     }))
 }
 
-/// Whether a server keeps these numbers (`start` was called).
-pub fn on() -> bool {
-    MON.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| !m.mode.is_empty())
-}
-
-/// The server is up (the model loading): its mode and context, and the computer's numbers from now on.
+/// The server's mode (a level, or a mode of Ibis's packs) and its context, as the pages say them.
 pub fn start(mode: &str, ctx: usize) {
     with(|m| (m.mode, m.ctx) = (mode.to_string(), ctx));
-    std::thread::spawn(|| {
-        let mut prev = Machine::default();
-        loop {
-            let (now, fixed) = prev.sample();
-            with(|m| {
-                for (i, k) in KEYS.iter().enumerate() {
-                    let v = if *k == "tok_s" { Some(m.live_tok_s) } else { now[i] };
-                    m.now[i] = v;
-                    m.hist[i].push_back(v);
-                    if m.hist[i].len() > 120 {
-                        m.hist[i].pop_front();
-                    }
-                }
-                if !fixed.is_empty() {
-                    m.fixed = fixed;
-                }
-            });
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-    });
 }
 
 /// The GPU's places for experts as the load made them (GB, a layer).
@@ -84,77 +63,81 @@ pub fn places(gb: f64, per_layer: usize) {
     with(|m| m.places = format!("{{\"gb\":{gb:.2},\"per_layer\":{per_layer}}}"));
 }
 
-/// The model is loaded and waits for requests.
-pub fn ready() {
-    with(|m| (m.state, m.since) = ("idle", clock()));
-}
-
-/// A request begins: `prompt` tokens, `reused` of them the engine's state holds already.
-pub fn begin(prompt: usize, reused: usize) {
-    with(|m| (m.state, m.since, m.prompt_tokens, m.reused, m.made, m.live_tok_s) = ("reading", clock(), prompt, reused, 0, 0.0));
-}
-
-/// `n` more tokens written.
-pub fn wrote(n: usize) {
-    with(|m| {
-        let t = clock();
-        if m.state == "reading" {
-            (m.state, m.writing_since) = ("writing", t);
+/// Samples the computer and the tokens written once a second, for as long as a page reads them (`WATCHED`).
+fn sample(rt: Arc<Context>) {
+    let mut machine = Machine::default();
+    let mut last = (rt.figures.tokens_out(), clock());
+    loop {
+        let (now, fixed) = machine.sample();
+        let (out, t) = (rt.figures.tokens_out(), clock());
+        let rate = (out.saturating_sub(last.0) as f64 / (t - last.1).max(1e-3) * 10.0).round() / 10.0;
+        last = (out, t);
+        let more = with(|m| {
+            m.live_tok_s = rate;
+            for (i, k) in KEYS.iter().enumerate() {
+                let v = if *k == "tok_s" { Some(rate) } else { now[i] };
+                m.now[i] = v;
+                m.hist[i].push_back(v);
+                if m.hist[i].len() > 120 {
+                    m.hist[i].pop_front();
+                }
+            }
+            if !fixed.is_empty() {
+                m.fixed = fixed;
+            }
+            m.sampling = t - m.read < WATCHED;
+            m.sampling
+        });
+        if !more {
+            return;
         }
-        m.made += n;
-        m.live_tok_s = (m.made as f64 / (t - m.writing_since).max(1e-3) * 10.0).round() / 10.0;
-    });
-}
-
-/// A request ended: `stats`, its engine numbers (the fields of a JSON object), and its row of the requests' table.
-pub fn end(stats: &str, row: &str) {
-    with(|m| {
-        m.stats = format!("{{{stats}}}");
-        push(m, format!("{{\"t\":{:.0},\"status\":\"done\",{row}}}", clock()));
-    });
-}
-
-pub fn failed(prompt: usize, why: &str) {
-    with(|m| {
-        push(m, format!("{{\"t\":{:.0},\"status\":\"error\",\"prompt\":{prompt},\"error\":{}}}", clock(), jstr(&why.chars().take(200).collect::<String>())))
-    });
-}
-
-fn push(m: &mut Mon, row: String) {
-    m.requests.push_front(row);
-    m.requests.truncate(30);
-    (m.state, m.since, m.live_tok_s) = ("idle", clock(), 0.0);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 fn num(x: Option<f64>) -> String {
     x.map_or("null".into(), |v| format!("{v}"))
 }
 
-/// The status as the page reads it.
-pub fn json(name: &str) -> String {
+/// The status as the pages read it, for the model `name` served in `rt` with a context of `window` tokens; `loading` while its model loads. A read starts
+/// the sampling where it is not running.
+pub fn json(name: &str, window: usize, loading: bool, rt: &Arc<Context>) -> String {
+    let (running, waiting) = (rt.sched[5].load(Relaxed), rt.sched[6].load(Relaxed));
+    let out = rt.figures.tokens_out();
     with(|m| {
         let t = clock();
+        m.read = t;
+        if !m.sampling {
+            m.sampling = true;
+            let rt = rt.clone();
+            std::thread::spawn(move || sample(rt));
+        }
+        let state = if loading {
+            "loading"
+        } else if running > 0 {
+            "writing"
+        } else {
+            "idle"
+        };
+        if state != m.state {
+            (m.state, m.since) = (state, t);
+            m.made_from = out;
+        }
         let secs = ((t - m.since) * 10.0).round() / 10.0;
-        // (a prompt's progress guessed from the time it has taken: about 4,200 tokens a second)
-        let progress = if m.state == "reading" { (secs * 4200.0 / (m.prompt_tokens.saturating_sub(m.reused)).max(1) as f64).min(0.99) } else { 0.0 };
+        let made = if state == "writing" { out.saturating_sub(m.made_from) } else { 0 };
         let now: Vec<String> = KEYS.iter().zip(&m.now).map(|(k, v)| format!("\"{k}\":{}", num(*v))).collect();
         let fixed = if m.fixed.is_empty() { String::new() } else { format!("{},", m.fixed) };
         let hist: Vec<String> =
             KEYS.iter().zip(&m.hist).map(|(k, h)| format!("\"{k}\":[{}]", h.iter().map(|v| num(*v)).collect::<Vec<_>>().join(","))).collect();
+        let mode = if m.mode.is_empty() { "null".to_string() } else { jstr(&m.mode) };
         format!(
-            "{{\"gpu_pressure\":{},\"model\":{},\"mode\":{},\"ctx\":{},\"engine\":{{\"state\":\"{}\",\"seconds\":{secs},\"progress\":{progress:.3},\"prompt_tokens\":{},\"made\":{}}},\"waiting\":0,\"stats\":{},\"places\":{},\"machine\":{{{fixed}{}}},\"history\":{{{}}},\"requests\":[{}],\"live_tok_s\":{}}}",
-            crate::runtime::context::Context::current().pressure().json(),
+            "{{\"gpu_pressure\":{},\"model\":{},\"mode\":{mode},\"ctx\":{},\"engine\":{{\"state\":\"{state}\",\"seconds\":{secs},\"progress\":0,\"prompt_tokens\":0,\"made\":{made}}},\"running\":{running},\"waiting\":{waiting},\"stats\":{{}},\"places\":{},\"machine\":{{{fixed}{}}},\"history\":{{{}}},\"requests\":[],\"live_tok_s\":{}}}",
+            rt.pressure().json(),
             jstr(name),
-            jstr(&m.mode),
-            m.ctx,
-            m.state,
-            m.prompt_tokens,
-            m.made,
-            m.stats,
+            if m.ctx > 0 { m.ctx } else { window },
             m.places,
             now.join(","),
             hist.join(","),
-            m.requests.iter().cloned().collect::<Vec<_>>().join(","),
             m.live_tok_s
         )
     })
@@ -233,16 +216,27 @@ impl Machine {
 
 #[cfg(test)]
 mod tests {
+    use crate::runtime::context::Context;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// Every server's status (not only one given a page): loading while the model loads, then writing while requests run (with those running and
+    /// waiting) and idle when none does, the tokens written a second and two minutes of each number.
     #[test]
-    fn the_status_is_json_with_what_the_page_reads() {
-        super::start("fast", 1000);
-        super::begin(100, 10);
-        super::wrote(3);
-        super::ready();
-        super::end("\"prompt_tokens\":100", "\"prompt\":100,\"output\":3");
-        let v = glyd_gpu::json::parse(&super::json("m")).unwrap();
-        assert_eq!(v.get("engine").and_then(|e| e.get("state")).and_then(|s| s.as_str()), Some("idle"));
-        assert_eq!(v.get("requests").and_then(|r| r.as_array()).map(|r| r.len()), Some(1));
-        assert!(v.get("history").and_then(|h| h.get("tok_s")).is_some());
+    fn the_status_says_the_state_and_the_requests_running_and_waiting() {
+        let rt = Context::new();
+        let read = |loading: bool| glyd_gpu::json::parse(&super::json("m", 1000, loading, &rt)).unwrap();
+        let state = |v: &glyd_gpu::json::Value| v.get("engine").and_then(|e| e.get("state")).and_then(|s| s.as_str()).map(str::to_string);
+        assert_eq!(state(&read(true)).as_deref(), Some("loading"));
+        rt.sched[5].store(2, Relaxed);
+        rt.sched[6].store(1, Relaxed);
+        let v = read(false);
+        assert_eq!(state(&v).as_deref(), Some("writing"));
+        assert_eq!((v.get("running").and_then(|n| n.as_u64()), v.get("waiting").and_then(|n| n.as_u64())), (Some(2), Some(1)));
+        rt.sched[5].store(0, Relaxed);
+        rt.sched[6].store(0, Relaxed);
+        let v = read(false);
+        assert_eq!(state(&v).as_deref(), Some("idle"));
+        assert_eq!(v.get("model").and_then(|s| s.as_str()), Some("m"));
+        assert!(v.get("history").and_then(|h| h.get("tok_s")).is_some() && v.get("machine").is_some() && v.get("live_tok_s").is_some(), "{v:?}");
     }
 }

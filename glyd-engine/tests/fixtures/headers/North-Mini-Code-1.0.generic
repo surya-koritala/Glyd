@@ -1,0 +1,2 @@
+outcome: refused: config keys expert_selection_fn, first_k_dense_replace
+why: Cohere's parallel blocks and experts averaged with a shared one

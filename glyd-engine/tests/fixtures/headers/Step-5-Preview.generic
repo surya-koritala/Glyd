@@ -1,0 +1,2 @@
+outcome: refused: config keys sparse_config, att_impl_type
+why: attention groups of its own and a sparse indexer

@@ -5,8 +5,14 @@
 //! pages are taken for others (`sched::Sched::host_tier`) and takes a prompt's run of them back where the copy costs less than its recompute (`pays`, at the rates
 //! this run's own copies and prompt passes have gone at: `Rates`). On shared
 //! pages the scheduler takes the pages back itself; the description executor, whose pools take its named blocks for others inside it, copies each to the host
-//! as it goes and back into its pools for a start that finds it here (src/dynamic/kvhost.rs: `ModelStep::host_spilled`, `host_reach`, `adopt_host`). Preemption by
-//! swap (#328), sleep (#451) and the offload tiers of #202 are to keep their pages here too: a block that must not go while a sequence waits on it is pinned (`pin`).
+//! as it goes and back into its pools for a start that finds it here (src/dynamic/kvhost.rs: `ModelStep::host_spilled`, `host_reach`, `adopt_host`).
+//!
+//! The store is the one interface to KV pages off the GPU, and holds them in two forms within one byte limit. Blocks by name (above: `put`, `take`, `run`,
+//! `resume`, `remove`), what a block that must not go while a sequence waits on it is pinned among (`pin`); and a sequence's image (`hold`, `let_go`): a run of
+//! the store's own memory, made by the step as the GPU's copies need it (pinned and mapped into the device's addresses: `Maker`), that a sequence sent back for
+//! room is copied into whole, its blocks, its 12-bit pages' images and its recurrent states at its current place, and copied back from (src/dynamic/swap.rs,
+//! #328). An image is kept whatever room is wanted until it is let go: the blocks by name give it their room, the least recently used first. Sleep (#451) is
+//! every sequence held so, and the offload tiers of #202 are blocks by name: both are to call these, and no other place holds KV pages on the host.
 //!
 //! Eviction is by bytes: a block is taken out only where no block after it is held (a leaf of the chains the store holds), so a start that several conversations share
 //! (a system prompt) stays while any of them is held and is touched with each, and a chain goes from its end back: the tails of old answers go first. Among the
@@ -78,8 +84,103 @@ pub struct HostStats {
     pub declined: u64,
 }
 
-/// The host tier's blocks by name, within `limit` bytes.
+/// The bytes a segment of the store's memory for images is made in (more where one image is larger: it has a segment of its own), and the alignment of an image
+/// in it (the copy kernel's 16-byte words; a step lays its parts out at this alignment from the image's start).
+pub const SEGMENT: usize = 256 << 20;
+pub const ALIGN: usize = 256;
+
+/// A segment of the store's memory for images: `bytes` at `ptr`, which the GPU's copies read and write directly (pinned and mapped into the device's addresses,
+/// as the step makes it), or plain memory (a test's step). It is the store's until the store drops it.
+pub struct Seg {
+    pub ptr: *mut u8,
+    pub bytes: usize,
+    _own: Box<dyn std::any::Any>,
+}
+
+impl Seg {
+    /// The segment of `bytes` at `ptr` that `own` holds (dropped with the segment).
+    pub fn new(ptr: *mut u8, bytes: usize, own: Box<dyn std::any::Any>) -> Seg {
+        Seg { ptr, bytes, _own: own }
+    }
+
+    /// A segment of plain memory, zeroed: a step's that copies with the host's own hands (a test's).
+    pub fn plain(bytes: usize) -> Seg {
+        let mut v = vec![0u8; bytes].into_boxed_slice();
+        let ptr = v.as_mut_ptr();
+        Seg { ptr, bytes, _own: Box::new(v) }
+    }
+}
+
+/// How a step has the store's segments made (`sched::ModelStep::swap_memory`): `bytes` of memory, None where the computer cannot give them now.
+pub type Maker = Box<dyn FnMut(usize) -> Option<Seg>>;
+
+/// A sequence's image as the store holds it (`HostPages::hold`): its number, the host address of its bytes (where the GPU's copies read and write it), and
+/// how many there are (a multiple of ALIGN). The bytes are the store's until it is let go (`HostPages::let_go`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hold {
+    pub id: u64,
+    pub ptr: u64,
+    pub bytes: usize,
+}
+
+/// The free ranges of the segments, (segment, offset, bytes) in order: first fit, and a range given back joined to its neighbours (never across segments).
+#[derive(Default)]
+struct Ranges(Vec<(usize, usize, usize)>);
+
+impl Ranges {
+    fn take(&mut self, len: usize) -> Option<(usize, usize)> {
+        let i = self.0.iter().position(|r| r.2 >= len)?;
+        let (seg, off, have) = self.0[i];
+        if have == len {
+            self.0.remove(i);
+        } else {
+            self.0[i] = (seg, off + len, have - len);
+        }
+        Some((seg, off))
+    }
+
+    fn give(&mut self, seg: usize, off: usize, len: usize) {
+        let i = self.0.partition_point(|r| (r.0, r.1) < (seg, off));
+        self.0.insert(i, (seg, off, len));
+        if i + 1 < self.0.len() && self.0[i + 1].0 == seg && off + len == self.0[i + 1].1 {
+            self.0[i].2 += self.0.remove(i + 1).2;
+        }
+        if i > 0 && self.0[i - 1].0 == seg && self.0[i - 1].1 + self.0[i - 1].2 == off {
+            self.0[i - 1].2 += self.0.remove(i).2;
+        }
+    }
+}
+
+/// The store's memory for images: its segments (None: one given back), their free ranges, the bytes made, and each image held by its number (segment, offset,
+/// bytes), with how segments are made and how large.
+#[derive(Default)]
+struct Images {
+    segs: Vec<Option<Seg>>,
+    ranges: Ranges,
+    made: u64,
+    held: HashMap<u64, (usize, usize, usize)>,
+    next: u64,
+    segment: usize,
+    make: Option<Maker>,
+    /// The share of the limit the plan gave images (what the limit was raised by).
+    room: u64,
+}
+
+impl Images {
+    /// A segment that holds no image, given back to the computer: its bytes. None: every segment holds one.
+    fn give_back_one(&mut self) -> Option<u64> {
+        let i = self.segs.iter().enumerate().position(|(i, s)| s.as_ref().is_some_and(|s| self.ranges.0.contains(&(i, 0, s.bytes))))?;
+        let s = self.segs[i].take().expect("found");
+        self.ranges.0.retain(|r| r.0 != i);
+        self.made -= s.bytes as u64;
+        Some(s.bytes as u64)
+    }
+}
+
+/// The store: blocks by name within the tier's limit, and sequences' images, all within one limit.
 pub struct HostPages {
+    /// The whole store's bytes, and the share of them blocks by name may hold (the tier's: `--kv-host-memory`).
+    whole: u64,
     limit: u64,
     held: u64,
     map: HashMap<u128, Entry>,
@@ -87,21 +188,124 @@ pub struct HostPages {
     kids: HashMap<u128, u32>,
     clock: u64,
     removed: Vec<u128>,
+    images: Images,
     pub stats: HostStats,
 }
 
 impl HostPages {
+    /// A store of blocks by name within `limit` bytes, and no room for images.
     pub fn new(limit: u64) -> HostPages {
-        HostPages { limit, held: 0, map: HashMap::new(), kids: HashMap::new(), clock: 0, removed: Vec::new(), stats: HostStats::default() }
+        HostPages {
+            whole: limit,
+            limit,
+            held: 0,
+            map: HashMap::new(),
+            kids: HashMap::new(),
+            clock: 0,
+            removed: Vec::new(),
+            images: Images::default(),
+            stats: HostStats::default(),
+        }
     }
 
+    /// The store with `room` bytes more for sequences' images (the plan's: `plan::swap_area`), in segments of `segment` bytes that `make` makes as they are
+    /// wanted. An image may take more than `room` where blocks by name give theirs up.
+    pub fn with_images(mut self, room: u64, segment: usize, make: Maker) -> HostPages {
+        self.whole += room;
+        self.images.room = room;
+        self.images.segment = segment.max(ALIGN);
+        self.images.make = Some(make);
+        self
+    }
+
+    /// The share of the store blocks by name may hold set to `limit` (the tier on, or off with 0): blocks past it are evicted.
+    pub fn set_named_limit(&mut self, limit: u64) {
+        self.whole = self.whole - self.limit + limit;
+        self.limit = limit;
+        while self.held > self.limit && self.evict_one(None) {}
+    }
+
+    /// The bytes blocks by name may hold (the tier's limit).
     pub fn limit(&self) -> u64 {
         self.limit
     }
 
-    /// The bytes held now (never more than the limit).
+    /// The bytes the whole store may hold: the tier's and the images' room.
+    pub fn whole_limit(&self) -> u64 {
+        self.whole
+    }
+
+    /// The bytes blocks by name hold now (never more than the tier's limit).
     pub fn held(&self) -> u64 {
         self.held
+    }
+
+    /// The images held now, and the bytes of memory the store holds for them (its segments, whether images fill them or not).
+    pub fn images(&self) -> usize {
+        self.images.held.len()
+    }
+
+    pub fn image_bytes(&self) -> u64 {
+        self.images.made
+    }
+
+    /// Whether the store can hold images (a step that swaps gave it memory to: `with_images`).
+    pub fn holds_images(&self) -> bool {
+        self.images.make.is_some()
+    }
+
+    /// Room for an image of `bytes` bytes (rounded up to ALIGN): a free range of the store's memory, else a new segment where the limit leaves room for it, with
+    /// blocks by name evicted for it where the limit does not. None: no room can be made (or the computer gave no memory), and nothing changed but the blocks
+    /// evicted. The image is kept, whatever room is wanted later, until `let_go`.
+    pub fn hold(&mut self, bytes: usize) -> Option<Hold> {
+        let len = bytes.max(1).div_ceil(ALIGN) * ALIGN;
+        let at = match self.images.ranges.take(len) {
+            Some(at) => at,
+            None => {
+                self.images.make.as_ref()?;
+                while self.held + self.images.made + len as u64 > self.whole {
+                    if !self.evict_one(None) {
+                        return None;
+                    }
+                }
+                let size = (self.images.segment.max(len) as u64).min(self.whole - self.held - self.images.made) as usize;
+                let seg = (self.images.make.as_mut().expect("checked"))(size)?;
+                let size = seg.bytes;
+                let i = match self.images.segs.iter().position(Option::is_none) {
+                    Some(i) => i,
+                    None => {
+                        self.images.segs.push(None);
+                        self.images.segs.len() - 1
+                    }
+                };
+                self.images.segs[i] = Some(seg);
+                self.images.made += size as u64;
+                self.images.ranges.give(i, 0, size);
+                self.images.ranges.take(len)?
+            }
+        };
+        self.images.next += 1;
+        let id = self.images.next;
+        self.images.held.insert(id, (at.0, at.1, len));
+        let ptr = self.images.segs[at.0].as_ref().expect("a segment held").ptr as u64 + at.1 as u64;
+        Some(Hold { id, ptr, bytes: len })
+    }
+
+    /// The bytes of image `id`, for a step that copies with the host's own hands (a test's; the GPU's copies write through `Hold::ptr`). None where it is not held.
+    pub fn image(&mut self, id: u64) -> Option<&mut [u8]> {
+        let &(seg, off, len) = self.images.held.get(&id)?;
+        let s = self.images.segs[seg].as_ref()?;
+        assert!(off + len <= s.bytes);
+        // SAFETY: the range is in the segment (taken from its free ranges), which lives while the store holds it; no other image covers these bytes, and the
+        // borrow of the store keeps the image from being let go while the slice lives.
+        Some(unsafe { std::slice::from_raw_parts_mut(s.ptr.add(off), len) })
+    }
+
+    /// The image `id` let go: its range is the store's again. (Its copies must be done: the bytes are given to the next image.)
+    pub fn let_go(&mut self, id: u64) {
+        if let Some((seg, off, len)) = self.images.held.remove(&id) {
+            self.images.ranges.give(seg, off, len);
+        }
     }
 
     pub fn blocks(&self) -> usize {
@@ -134,10 +338,17 @@ impl HostPages {
             self.stats.refused += 1;
             return Err(format!("a block of {size} bytes, where the host tier holds {}", self.limit));
         }
-        while self.held + size > self.limit {
+        // (within the tier's share, and with the images' memory within the whole: a segment no image holds goes back to the computer first)
+        while self.held + size > self.limit || self.held + self.images.made + size > self.whole {
+            if self.held + size <= self.limit && self.images.give_back_one().is_some() {
+                continue;
+            }
             if !self.evict_one(Some(key)) {
                 self.stats.refused += 1;
-                return Err(format!("the host tier's {} bytes are held by blocks that cannot go", self.held));
+                return Err(match self.held + size <= self.limit {
+                    true => format!("the host store's {} bytes for sequences sent back for room are held by them", self.images.made),
+                    false => format!("the host tier's {} bytes are held by blocks that cannot go", self.held),
+                });
             }
         }
         let depth = parent.and_then(|p| self.map.get(&p)).map_or(0, |p| p.depth + 1);
@@ -354,6 +565,9 @@ pub struct Gauges {
     pub waited: AtomicU64,
     pub out_rate: AtomicU64,
     pub back_rate: AtomicU64,
+    /// The sequences sent back for room whose images the store holds, and the bytes of memory it holds for them.
+    pub images: AtomicU64,
+    pub image_bytes: AtomicU64,
     pub off: std::sync::OnceLock<String>,
 }
 
@@ -378,6 +592,8 @@ impl Gauges {
             waited: AtomicU64::new(0),
             out_rate: AtomicU64::new(0),
             back_rate: AtomicU64::new(0),
+            images: AtomicU64::new(0),
+            image_bytes: AtomicU64::new(0),
             off: std::sync::OnceLock::new(),
         }
     }
@@ -392,6 +608,8 @@ impl Gauges {
         self.evicted.store(h.stats.evicted, Relaxed);
         self.refused.store(h.stats.refused, Relaxed);
         self.declined.store(h.stats.declined, Relaxed);
+        self.images.store(h.images() as u64, Relaxed);
+        self.image_bytes.store(h.image_bytes(), Relaxed);
     }
 
     /// The copies' side of the figures.
@@ -412,7 +630,7 @@ impl Gauges {
             return String::new();
         }
         format!(
-            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{},\"declined\":{},\"owed\":{},\"waited\":{},\"out_bytes_per_s\":{},\"back_bytes_per_s\":{}}}",
+            ",\"kv_host\":{{\"state\":\"on\",\"limit_bytes\":{limit},\"held_bytes\":{},\"blocks\":{},\"stored\":{},\"returned\":{},\"evicted\":{},\"refused\":{},\"declined\":{},\"owed\":{},\"waited\":{},\"out_bytes_per_s\":{},\"back_bytes_per_s\":{},\"images\":{},\"image_bytes\":{}}}",
             self.held.load(Relaxed),
             self.blocks.load(Relaxed),
             self.stored.load(Relaxed),
@@ -423,7 +641,9 @@ impl Gauges {
             self.owed.load(Relaxed),
             self.waited.load(Relaxed),
             self.out_rate.load(Relaxed),
-            self.back_rate.load(Relaxed)
+            self.back_rate.load(Relaxed),
+            self.images.load(Relaxed),
+            self.image_bytes.load(Relaxed)
         )
     }
 }
@@ -530,6 +750,99 @@ mod tests {
         }
         assert_eq!((h.run(&mine), h.run(&theirs), h.run(&crate::kv::block_names(crate::kv::block_root(0), &toks))), (4, 0, 0));
         assert_eq!((h.resume(&mine, false), h.resume(&mine, true), h.resume(&mine[2..], true)), (4, 2, 0));
+    }
+
+    /// The ranges of the images' memory: first fit, a range given back joined to its free neighbours in its segment (never across segments), and every byte had again.
+    #[test]
+    fn the_ranges_are_taken_first_fit_and_joined_when_given_back() {
+        let mut r = Ranges::default();
+        r.give(0, 0, 1000);
+        r.give(1, 0, 500);
+        let a = r.take(300).unwrap();
+        let b = r.take(300).unwrap();
+        let c = r.take(400).unwrap();
+        assert_eq!((a, b, c), ((0, 0), (0, 300), (0, 600)));
+        assert_eq!(r.take(600), None);
+        assert_eq!(r.take(500), Some((1, 0)));
+        r.give(0, 300, 300);
+        r.give(0, 0, 300);
+        assert_eq!(r.0, vec![(0, 0, 600)]);
+        r.give(1, 0, 500);
+        r.give(0, 600, 400);
+        assert_eq!(r.0, vec![(0, 0, 1000), (1, 0, 500)], "joined within a segment, not across");
+        assert_eq!(r.take(1000), Some((0, 0)));
+        assert_eq!(r.0, vec![(1, 0, 500)]);
+    }
+
+    /// A store of `named` bytes for blocks by name and `room` for images, in segments of `segment` bytes of plain memory, counting the segments made.
+    fn store(named: u64, room: u64, segment: usize) -> (HostPages, std::rc::Rc<std::cell::Cell<usize>>) {
+        let made = std::rc::Rc::new(std::cell::Cell::new(0));
+        let m = made.clone();
+        let h = HostPages::new(named).with_images(
+            room,
+            segment,
+            Box::new(move |bytes| {
+                m.set(m.get() + 1);
+                Some(Seg::plain(bytes))
+            }),
+        );
+        (h, made)
+    }
+
+    /// #569: one store holds sequences' images beside blocks by name, within one limit. An image takes a range of a segment made as it is wanted (one larger
+    /// than a segment has its own), its bytes are its own until it is let go, and a range let go is taken again before a segment is made; where the images' room
+    /// is spent, blocks by name give theirs (the least recently used first), never past what they hold; blocks by name stay within the tier's share whatever
+    /// the images leave, and a segment no image holds goes back to the computer before a block is evicted for room.
+    #[test]
+    fn one_store_holds_images_beside_blocks_within_one_limit() {
+        let (mut h, made) = store(4 * ALIGN as u64, 8 * ALIGN as u64, 4 * ALIGN);
+        assert!(h.holds_images() && h.whole_limit() == 12 * ALIGN as u64 && h.limit() == 4 * ALIGN as u64);
+        let a = h.hold(ALIGN + 1).unwrap();
+        let b = h.hold(ALIGN).unwrap();
+        assert_eq!((a.bytes, b.bytes, made.get(), h.image_bytes(), h.images()), (2 * ALIGN, ALIGN, 1, 4 * ALIGN as u64, 2));
+        assert_eq!(b.ptr, a.ptr + 2 * ALIGN as u64, "first fit in one segment");
+        // (the bytes are the image's: written, and read back after other images came and went)
+        assert_eq!(h.image(a.id).map(|b| (b.as_ptr() as u64, b.len())), Some((a.ptr, a.bytes)));
+        h.image(a.id).unwrap().iter_mut().enumerate().for_each(|(i, x)| *x = i as u8);
+        h.let_go(b.id);
+        let c = h.hold(ALIGN).unwrap();
+        assert_eq!((c.ptr, made.get()), (b.ptr, 1), "the range let go is taken again");
+        // (an image larger than a segment has one of its own)
+        let big = h.hold(6 * ALIGN).unwrap();
+        assert_eq!((made.get(), h.image_bytes()), (2, 10 * ALIGN as u64));
+        assert!(h.image(a.id).unwrap().iter().enumerate().all(|(i, &x)| x == i as u8) && h.image(b.id).is_none());
+        // blocks by name: within their share, and within what the images leave of the whole
+        for k in 1..=4u128 {
+            h.put(k, None, Part::Prompt, block(ALIGN / 2)).unwrap();
+            h.tick();
+        }
+        assert_eq!((h.blocks(), h.held(), h.held() + h.image_bytes()), (4, 2 * ALIGN as u64, h.whole_limit()));
+        assert!(h.put(5, None, Part::Prompt, block(ALIGN / 2)).unwrap() && !h.contains(1), "the whole is spent: the oldest block goes");
+        h.let_go(big.id);
+        // an image past the images' room: blocks by name give theirs, the oldest first, and no more than it needs
+        let (mut h, _) = store(4 * ALIGN as u64, 2 * ALIGN as u64, 2 * ALIGN);
+        for k in 1..=4u128 {
+            h.put(k, None, Part::Prompt, block(ALIGN)).unwrap();
+            h.tick();
+        }
+        let first = h.hold(2 * ALIGN).unwrap();
+        assert_eq!(h.blocks(), 4, "within the images' room: no block goes");
+        let second = h.hold(2 * ALIGN).unwrap();
+        assert!(!h.contains(1) && !h.contains(2) && h.contains(3) && h.contains(4) && h.held() + h.image_bytes() == h.whole_limit());
+        assert_eq!(h.take_removed(), vec![1, 2]);
+        // a block where the whole is spent: a segment no image holds goes back to the computer first, and no block is evicted for it
+        h.let_go(second.id);
+        h.put(9, None, Part::Prompt, block(ALIGN)).unwrap();
+        assert!(h.contains(3) && h.contains(4) && h.contains(9) && h.image_bytes() == 2 * ALIGN as u64 && h.images() == 1);
+        h.let_go(first.id);
+        // where only images hold the room, no more is made, and nothing an image holds is touched
+        let (mut s, _) = store(0, 2 * ALIGN as u64, 2 * ALIGN);
+        let x = s.hold(2 * ALIGN).unwrap();
+        assert!(s.hold(ALIGN).is_none() && s.images() == 1);
+        s.let_go(x.id);
+        assert!(s.hold(ALIGN).is_some() && s.put(1, None, Part::Prompt, block(1)).is_err(), "no share for blocks by name");
+        // a store with no memory for images holds none
+        assert!(HostPages::new(1 << 20).hold(1).is_none());
     }
 
     /// The copy back is taken where it is priced under `MARGIN` of running its tokens again, at the rates this run's copies and passes have gone at; with no
