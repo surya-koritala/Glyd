@@ -961,7 +961,7 @@ fn render(src: &Source, rel_name: &str, rel: &Release, r: &Report) -> String {
     let verdict = if !nothing.is_empty() || !r.unaligned.is_empty() || !r.missing.is_empty() {
         "these tensors match nothing the tool knows: a row needs what it cannot find (an Op not listed, a tensor joined, split or spread) by hand"
     } else if config_off {
-        "the tensors align, but no choice of the release's keys makes the file's config describe as the release's (the file says other values than the release: its own run follows the file)"
+        "the tensors align, but no choice of the release's keys makes the file's config describe as the release's: the file says other values than the release (its run follows the file), or a key the shared keys write is not the release's (the tool does not try keys away: the row's keys are written by hand)"
     } else if lines.is_empty() && r.made.is_empty() && r.keys.is_empty() {
         "reads with no row"
     } else {
