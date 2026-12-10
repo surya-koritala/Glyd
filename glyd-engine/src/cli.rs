@@ -1511,7 +1511,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         ));
     }
     // (`--page DIR`: a chat page given with the server, its chat.html and the files in its web/, in place of the page built in (Ibis's: ibis/tools); the
-    // computer's live numbers are kept for it, and for a model served as a mode of its published packs (/v1/glyd/status: src/monitor.rs))
+    // pages' live numbers say the level, or the mode of the published packs a model is served as (/v1/glyd/status: src/monitor.rs))
     let mode = crate::plan::sizing::mode_named().map(crate::qwen4x::PackMode::name);
     if let Some(d) = a.flag("page") {
         if !Path::new(d).join("chat.html").exists() {
@@ -1519,10 +1519,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         }
         let _ = server::PAGE_DIR.set(d.into());
     }
-    if mode.is_some() || a.flag("page").is_some() {
-        crate::monitor::start(mode.unwrap_or(level_name(layout)), e.capacity());
-        crate::monitor::ready();
-    }
+    crate::monitor::start(mode.unwrap_or(level_name(layout)), e.capacity());
     // (a mode of the published packs keeps its own server's reading of a request's tools: `tool_choice: "none"` keeps them out of the prompt, and a call
     // required of one tool is a call of that tool, `server::STANDALONE`; ibis/tests/test_agents.py holds both)
     if mode.is_some() {

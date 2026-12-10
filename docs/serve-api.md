@@ -53,9 +53,8 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   of its own (one request at a time across GPUs, as the release did). On one GPU its published packs are `glyd serve`'s own:
   `glyd serve qwen3.8-flash-next` (or `:best`, `:fast`: the modes are tags on the name) downloads the weights outside the experts and that
   mode's pack and serves them at the hummingbird level, as `qwenserve` did.
-- `--page DIR` serves the chat page in `DIR` (its `chat.html`, and the files in its `web/` under `/web/`) in place of the page built in, and
-  keeps the computer's live numbers for it at `GET /v1/glyd/status` (the GPU's load, memory and temperature, the CPU, the RAM). Ibis's
-  page is one: `--page ibis/tools`.
+- `--page DIR` serves the chat page in `DIR` (its `chat.html`, and the files in its `web/` under `/web/`) in place of the page built in. Ibis's
+  page is one: `--page ibis/tools`. Either page reads the live numbers at `GET /v1/glyd/status` (The chat page, below).
 - The chat template is the model's own unless `--chat-template FILE` (`--chat-template-file`, llama.cpp's name, is the same) gives a Jinja file in its place, which
   also gives a model that ships none its template. The file is parsed and rendered once, for a conversation of one user message, before the model loads: one that
   does not parse or render is refused with the file and the line (exit 1). `--chat-template-kwargs JSON` (`--default-chat-template-kwargs`, vLLM's name) sets default
@@ -194,6 +193,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /props` | yes | the same properties in the shape llama.cpp's clients read (see /v1/glyd/info) |
 | `GET /v1/glyd/requests/ID` | yes | how a request stands |
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
+| `GET /v1/glyd/status` | yes | the chat pages' live numbers: what the engine is doing, the requests running and waiting, the tokens written a second, the GPU, CPU and RAM (see The chat page) |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
 | `GET /stats` | no | the scheduler's counts |
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
@@ -248,6 +248,25 @@ for as long as their memory has not been needed for something else; the Qwen3.5 
 states it keeps at every chunk of a prompt, in a pool of fixed size made at load (512 MB by default, boundaries every chunk; a development build's `GLYD_ENGINE_STATE_SNAP_MB` and `GLYD_ENGINE_STATE_EVERY` set them), and so does Nemotron-H with its Mamba-2 states.
 A request that comes while another still runs the start waits for it rather than running the same tokens beside it. `GLYD_ENGINE_KEEP=0` empties a finished request's slot at once, so
 nothing is kept for a conversation's next turn.
+
+## The chat page
+
+`GET /` is a chat page, the one `glyd run` opens: a conversation with the model served, its thinking folded away, and Markdown with tables,
+quotes and lists, drawn as text and never as HTML. A code block has Copy; a finished ` ```mermaid ` flowchart is drawn as a diagram (Diagram and
+Code switch between them); a finished ` ```html ` or ` ```svg ` block has Preview, which runs it in a frame sandboxed to its scripts alone: no
+same origin (it reaches neither the page, its storage nor the server), no network (`connect-src 'none'`, under the page's own policy of inline
+scripts and styles), no forms. A script error in it is said under it, with Ask to fix. Each answer says how long its first words took and its
+tokens a second. Stats shows, once a second while it is open, the tokens written a second, the GPU's load, memory, temperature and power
+(through nvidia-smi), the CPU, the RAM and the disk's reads (through /proc, on Linux), each with its last two minutes, and the requests running
+and waiting.
+
+`GET /v1/glyd/status` (every server; the key guards it as it guards `/v1`) is what the page reads: `engine.state` (`loading`, `writing` while a
+request runs, `idle`) with `engine.seconds` in it and `engine.made` (the tokens written since it began writing), `running`, `waiting`,
+`live_tok_s`, `machine` (`gpu_load` in %, `vram_used` and `vram_total` in MiB, `gpu_temp`, `power` and `power_limit`, `cpu` in %, `ram_used`
+and `ram_total` in GiB, `disk_read` in MB/s, and `gpu`, `pcie`, `cores`; a number the computer does not give is null), `history` (the last
+120 of each, a second apart), `gpu_pressure` (as `memory.pressure` of `/v1/glyd/info`), `mode` (the level, or the mode of Ibis's packs), `ctx`
+and `places` (the experts' places on the GPU, where a load made them). The numbers are sampled only while a page reads them: the first read
+starts the sampling and it stops a minute after the last, so a server no page watches runs no nvidia-smi.
 
 ## Connecting tools
 
@@ -658,8 +677,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   `short_error`: the steps that found no memory, the last one's time and the driver's words; `sent_back`, `ended`: the requests sent back to
   wait for it and those it ended; `holding`: whether fewer requests run together for it now; `words`: all of it as a line (null where
   nothing was ever taken), what `glyd ps` prints under its table, e.g. `GPU memory taken by another process: 6144 MiB since
-  2026-12-06T21:04:10Z`. `/v1/glyd/status`, which a server with `--page` (or a mode of Ibis's packs) answers, has the same object as `gpu_pressure` (a plain `glyd serve`
-  answers it 404: its `/v1/glyd/info` has `memory.pressure`), and `glyd ps --json` as each model's `gpu_pressure`.
+  2026-12-06T21:04:10Z`. `/v1/glyd/status` has the same object as `gpu_pressure`, and `glyd ps --json` as each model's `gpu_pressure`.
 
 ## Requests
 
