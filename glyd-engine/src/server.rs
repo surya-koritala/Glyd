@@ -35,6 +35,8 @@ mod frontend {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }
+/// The fields of /v1/glyd/info and the version each came in (`INFO_VERSION`).
+pub(crate) mod info_fields;
 mod ollama;
 mod rerank;
 /// `GET /api/version`'s answer, which the service gives too (src/service.rs).
@@ -4374,32 +4376,10 @@ pub struct Info {
 /// The version of what /v1/glyd/info, /v1/glyd/requests/ID, /v1/glyd/tokenize and /v1/glyd/detokenize say (docs/serve-api.md).
 pub const API: &str = "glyd-serve/1";
 
-/// The version of /v1/glyd/info's answer within `API` (`info_version`): raised when the answer gains fields, which breaks no client of the fields before. 2: the
-/// fingerprint, the chat template, the capabilities, the modalities, the defaults, the tool calls' reader and the forms of a reply (an answer without the key is 1). 3: the
-/// operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), `operator` among the template's sources, and the
-/// default budget of a reply's thinking (`defaults.reasoning_budget`). 4: the order the samplers run in (`defaults.samplers`). 5: whose row reads the tool calls
-/// (`tool_calls.row`: the table's or one derived from the template), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`).
-/// 6: whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` taken (#576).
-/// 7: how the weights were read and held (`load`: the load mode, its choice, the bytes locked in RAM and pinned, the system's limit of locked memory; #577).
-/// 8: the marks of the calls and the thinking that are special tokens, found by their ids (`tool_calls.by_id`), and the cap on a place's log-probabilities
-/// (`defaults.max_logprobs`). 9: the process's own id (`instance_id`), and the cap on open connections said (`limits.max_connections`). 10: the operator's bounds of
-/// the requests (`limits.max_in_flight`, `max_concurrent_requests`, `max_queued_requests`, `max_queued_tokens`, `waiting_timeout_seconds`, `running_timeout_seconds`).
-/// 11: the order the requests are served in (`limits.scheduling_policy`: `fcfs` or `priority`). 12: the bounds of the Responses API's store of finished
-/// responses (`limits.stored_responses`, `stored_response_bytes`, `stored_response_idle_seconds`). 13: whether replies are exact (`defaults.exact_replies`:
-/// `--exact-replies`). 14: the quantized types of the GGUF file the model was read from (`model.gguf_quantized`; null for another model), whose level is
-/// then not lossless (`level.lossless` false at penguin too). 15: GPU memory other programs took while the model is served, and the steps that found none
-/// (`memory.pressure`).
-/// 16: the stored form of the quantized safetensors checkpoint the model was read from (`model.checkpoint_quantized`: AWQ, GPTQ, ModelOpt NVFP4
-/// or compressed-tensors' packed integers; null for another model), whose level is then not lossless either.
-/// 17: the marks the template writes around a tool's answer and around a tool of the list (`tool_calls.result_marks`, `tool_calls.list_marks`).
-/// 18: whether the model was recognised from its files, no builder taking its type (`model.recognised_from_files`, and the words in `model.note`), whose
-/// level is then not called lossless.
-/// 19: the LoRA adapters served with the model (`adapters`: each one's name, source, rank, alpha, scale, modules and bytes, and which is the default).
-/// 20: the queue's further bounds and orders (#578 to #580: `limits.first_token_target_seconds`, `kv_free_floor`, `wait_cap_seconds`,
-/// `priority_preemption_threshold`, `admission_order`, `admission_aging_seconds`, `key_rules`).
-/// 21: the KV cache's GPU memory as the server made it smaller for memory another program took (#247: `memory.pressure`'s `cache_bytes`,
-/// `cache_planned_bytes`, `cache_given_back_bytes`, `cache_resizes`, `cache_smaller_since`).
-pub const INFO_VERSION: usize = 21;
+/// The version of /v1/glyd/info's answer within `API` (`info_version`): one more for each field the answer gains, which breaks no client of the fields before.
+/// It is counted, not raised by hand: 21, the last version raised so, and one for each field `INFO_FIELDS` (src/server/info_fields.rs) says was added since.
+/// Each field and the version it came in are said there, once, and docs/serve-api.md's table of the fields is made from it.
+pub const INFO_VERSION: usize = info_fields::version();
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -10601,6 +10581,46 @@ pub(crate) mod tests {
         c.read_to_string(&mut raw).unwrap();
         assert!(raw.starts_with("HTTP/1.1 200"), "{path}: {raw}");
         json::parse(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    /// /v1/glyd/info's fields to their second level (and their third in an object the table opens) are the table's (`info_fields::INFO_FIELDS`), each and no other: a field the answer gains is said there, which
+    /// raises `info_version` by one, and a line of the table is a field the answer has. The fields the command gives the server (the model's, its level's, its
+    /// precision's, its device's and the costs: `cli::about`) are a made-up server's in part, and the table's lines of them are not asked of it.
+    #[test]
+    fn the_answer_has_the_fields_of_its_table_and_no_other() {
+        use info_fields::INFO_FIELDS;
+        let template = qwen3_template();
+        let d = whole_get(serve_described(Some(&template)), "/v1/glyd/info");
+        let Value::Object(top) = &d else { panic!("{d:?}") };
+        // (to the second level, and to the third in an object of the second whose fields the table lists: `memory.pressure`)
+        let listed = |p: &str| INFO_FIELDS.iter().any(|(f, _)| f.starts_with(&format!("{p}.")));
+        let mut paths = Vec::new();
+        for (k, v) in top {
+            let Value::Object(inner) = v else {
+                paths.push(k.clone());
+                continue;
+            };
+            for (k2, v2) in inner {
+                let p = format!("{k}.{k2}");
+                if let (Value::Object(third), true) = (v2, listed(&p)) {
+                    paths.extend(third.iter().map(|(k3, _)| format!("{p}.{k3}")));
+                }
+                paths.push(p);
+            }
+        }
+        let unsaid: Vec<&String> = paths.iter().filter(|p| !INFO_FIELDS.iter().any(|(f, _)| f == p)).collect();
+        assert!(
+            unsaid.is_empty(),
+            "fields the answer has and INFO_FIELDS does not: {unsaid:?}. Give each its line (\"PATH\", Added) in INFO_FIELDS (src/server/info_fields.rs), at its \
+             place in the order: that raises info_version, which is not set by hand"
+        );
+        const THE_COMMANDS: [&str; 5] = ["model", "level", "precision", "device", "costs"];
+        let gone: Vec<&str> = INFO_FIELDS
+            .iter()
+            .map(|(f, _)| *f)
+            .filter(|f| !THE_COMMANDS.contains(&f.split('.').next().unwrap_or("")) && !paths.iter().any(|p| p == f))
+            .collect();
+        assert!(gone.is_empty(), "INFO_FIELDS has fields the answer does not: {gone:?}");
     }
 
     /// #574: /v1/glyd/info says how the model is served: the chat template's text and whose it is, what the template can do, the modalities, the defaults, the
