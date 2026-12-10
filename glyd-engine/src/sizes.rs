@@ -734,9 +734,9 @@ pub(crate) mod tests {
 
     /// Records the headers of the recent models by ranges from the Hub (the files' headers and the small files; no weights) into tests/fixtures/headers:
     /// `GLYD_RECORD_HEADERS=1 cargo test -p glyd-engine --lib -- --ignored record_header_fixtures` (or GLYD_RECORD_HEADERS=REPO,REPO: those of the list alone).
-    /// Recorded and committed so far: twenty of the twenty-one repos listed below (MiniCPM5-2B's MLX release at 4 bits, the plain dense kind in MLX's
+    /// Recorded and committed so far: nineteen of the twenty repos listed below (MiniCPM5-2B's MLX release at 4 bits, the plain dense kind in MLX's
     /// affine form, which `quantized` decodes; Cosmos3-Edge's bitsandbytes NF4 release, whose matrices' shapes its quant_states say; a release of
-    /// each of compressed-tensors' other forms, FP8, MXFP8, NVFP4, MXFP4 and 8-bit integers, ModelOpt's NVFP4 and GPTQ, each held as the 16-bit
+    /// each of compressed-tensors' other forms, FP8, MXFP8, NVFP4, MXFP4 and 8-bit integers, and ModelOpt's NVFP4, each held as the 16-bit
     /// directory `quantized` decodes it into; Nemotron 3.5 Lightning, the Nemotron-H layout's release whose config says
     /// `mtp_layers_block_type`; gemma-4-12B-it, Kimi-K3, DeepSeek-V4-Flash-0731, Qwen3.8-27B, and
     /// DeepSeek-V4.1-Flash-1017, the family's newest release, whose config, index and inference code are the first DeepSeek-V4.1-Flash's byte for byte;
@@ -768,13 +768,12 @@ pub(crate) mod tests {
             "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
             "mlx-community/MiniCPM5-2B-mlx-4Bit",
             "ubr-physical-ai/Cosmos3-Edge-NF4-bnb",
-            "Nanbeige/Nanbeige4.2-3B-FP8",
             "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8",
             "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4",
             "PureTensorAI/Aion-1.0-Instruct-2.3B-NVFP4A16",
             "quark75/granite-4.2-3b-MXFP4A16-GPTQ",
             "Beling86/granite-docling-v2-2b-W8A8-INT8",
-            "JW-Hubs/Unlimited-OCR-W4A16-GPTQ",
+            "UntrainedExperts/granite-docling-v2-2b-FP8",
         ] {
             if !only.is_empty() && !only.contains(&repo) {
                 continue;
