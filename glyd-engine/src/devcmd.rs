@@ -5,6 +5,9 @@
 //!                                                             not read or missing, a new family's keys and tensor groups, signs of the layer kinds it needs; --record writes the header fixture
 //!                                                             (MODEL a GGUF file: the row of src/gguf_arch.rs that reads it and the config its metadata makes, or the refusal; --record writes
 //!                                                             its header, metadata and tensor table with no weights, the fixture of tests/fixtures/gguf)
+//!   glyd-engine ggufmap GGUF RELEASE [--revision R] [--rows N]   what a family's GGUF row must say (src/ggufmap.rs): the file's tensors aligned to the release's description and compared
+//!                                                             with the release's by range reads, each as stored or under the change a row undoes, the config's keys looked for in the file's
+//!                                                             metadata; prints the row's exceptions and a verdict (GGUF: a file, or ORG/REPO[@REVISION]/PATH.gguf on the Hub)
 //!   glyd-engine addfamily [ORG/NAME ...] [--revision R] [--case CASE,...]   the mechanical steps of adding a family (src/addfamily.rs, docs/guide/src/adding-a-family.md): each repo
 //!                                                             taken in and its header recorded in tests/fixtures/headers, every fixture config's missing description record written, every case's
 //!                                                             missing reference fixture recorded from its CPU reference (--case: anew), then what is half added, each a sentence (exit 3 where any)
@@ -259,6 +262,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "museref" => glyd_engine::muse_ref::cmd(&a),
         "musecheck" => glyd_engine::muse_ref::check(&a),
         "hubslice" => glyd_engine::hub::slice_cmd(&a),
+        "ggufmap" => glyd_engine::ggufmap::run(&a),
         "intake" => {
             if !glyd_engine::intake::run(&a)? {
                 std::process::exit(3);

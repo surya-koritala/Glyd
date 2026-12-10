@@ -1,0 +1,1 @@
+- A development command for adding a family's GGUF form: `glyd-engine ggufmap GGUF RELEASE` aligns a GGUF file's tensors to the release it was converted from, compares them by range reads of both (nothing is downloaded), and prints the table row's exceptions and whether the file reads with no row, with those exceptions, or has tensors that match nothing it knows.
