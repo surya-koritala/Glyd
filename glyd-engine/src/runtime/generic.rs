@@ -1645,6 +1645,7 @@ mod tests {
         ("headers/LFM3-1.7B.json", "refused: config keys conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take"),
         ("headers/LFM3-VL-2B.json", "refused: config keys conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take"),
         ("headers/Ling-3.2-air.json", "refused: config keys first_k_dense_replace, q_lora_rank", "the Kimi delta attention and the latent attention, mixers the class does not take"),
+        ("headers/Ling-3.2-air-yarn.json", "refused: config keys first_k_dense_replace, q_lora_rank", "the Kimi delta attention and the latent attention, mixers the class does not take (the second header: the wrapper's YaRN extension, which the text model does not read)"),
         ("headers/LongCat-Flash-Chat.json", "refused: config keys ffn_hidden_size, expert_ffn_hidden_size", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/LongCat-Flash-Lite.json", "refused: config keys ffn_hidden_size, expert_ffn_hidden_size", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/Mellum2.1-12B-A2.5B-Instruct.json", "equal", "Qwen3-style attention, a rotary a layer type, and a layer's experts or MLP as mlp_layer_types says: every key the class's"),

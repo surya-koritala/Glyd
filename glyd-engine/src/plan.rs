@@ -2386,12 +2386,12 @@ impl LoadPlan {
     }
 
     /// What a load leaves in the computer's memory under a load mode's choice (#577): the host tier's pinned bytes, page-locked by the driver whatever the
-    /// mode; its mapped tables, locked where the mode locks; and the page cache: the GPU's weights as read where they are not read past it, and the tables
-    /// where they are not locked.
+    /// mode; its mapped tables, locked where the mode locks (`locked` counts these alone: the pinned bytes are `pinned`); and the page cache: the GPU's
+    /// weights as read where they are not read past it, and the tables where they are not locked.
     pub fn host_load(&self, choice: crate::load_mode::Choice) -> crate::load_mode::HostLoad {
         let tables = self.spread.as_ref().map_or(0, |s| s.tables);
         let pinned = self.host_tier() - tables;
-        let locked = pinned + if choice.lock { tables } else { 0 };
+        let locked = if choice.lock { tables } else { 0 };
         // (the weights read for the GPU: all but the host tier's and the disk tier's, which the experts' reads take past the cache in every mode)
         let for_gpu = self.weights.saturating_sub(self.host_tier()).saturating_sub(self.disk_bytes());
         let page_cache = if choice.uncached { 0 } else { for_gpu } + if choice.lock { 0 } else { tables };
@@ -10722,8 +10722,10 @@ mod tests {
         }
     }
 
-    /// #577: the plan counts what each load mode leaves in the computer's memory: the host tier's pinned experts and dense layers are locked in every mode, the
-    /// mapped tables only under lock; the GPU's weights stay in the page cache unless they are read past it (direct, and auto where the plan has a host tier).
+    /// #577: the plan counts what each load mode leaves in the computer's memory: the host tier's pinned experts and dense layers are pinned by the driver in every
+    /// mode and are not counted as locked, the mapped tables are locked under lock alone (`locked_bytes` is what `lock` locks, `pinned_bytes` what the driver pins:
+    /// two numbers, as /v1/glyd/info's `load` has them; `fit --json` put the pinned bytes in `locked_bytes` before); the GPU's weights stay in the page cache
+    /// unless they are read past it (direct, and auto where the plan has a host tier).
     #[test]
     fn the_plan_counts_locked_bytes_and_the_page_cache_by_load_mode() {
         use crate::load_mode::{choose, Mode};
@@ -10755,9 +10757,9 @@ mod tests {
             (l.pinned >> 30, l.locked >> 30, l.page_cache >> 30)
         };
         // (the GPU's weights as read: 100 GiB less the 70 of the host tier)
-        assert_eq!(at(Mode::Mmap), (64, 64, 36));
-        assert_eq!(at(Mode::Lock), (64, 70, 30));
-        assert_eq!(at(Mode::Direct), (64, 64, 6));
+        assert_eq!(at(Mode::Mmap), (64, 0, 36));
+        assert_eq!(at(Mode::Lock), (64, 6, 30));
+        assert_eq!(at(Mode::Direct), (64, 0, 6));
         assert_eq!(at(Mode::Auto), at(Mode::Direct), "auto reads past the cache where the plan has a host tier");
         // a model wholly on the GPU: auto keeps the page cache (a reload reads from memory), and nothing is locked
         let mut gpu = one_gpu_plan(Kind::Qwen3, "linnet");
@@ -10766,6 +10768,14 @@ mod tests {
         assert_eq!((l.pinned, l.locked, l.page_cache, l.choice.uncached), (0, 0, 8 << 30, false));
         assert!(l.text().contains("read through the page cache") && l.text().contains("8.0 GiB left in the page cache"), "{}", l.text());
         assert_eq!(l.json(None)["page_cache_bytes"].as_u64(), Some(8 << 30));
+        // (`fit --json`'s two numbers are the two things, as /v1/glyd/info's are: the pinned bytes are no part of what `lock` locks, in any mode)
+        for m in [Mode::Mmap, Mode::Lock, Mode::Direct, Mode::Auto] {
+            let j = p.host_load(choose(m, p.host_tier())).json(None);
+            let (pinned, locked, lockable) = (j["pinned_bytes"].as_u64().unwrap(), j["locked_bytes"].as_u64().unwrap(), j["lockable_bytes"].as_u64().unwrap());
+            assert_eq!((pinned, lockable, locked), (64 << 30, 6 << 30, if m == Mode::Lock { lockable } else { 0 }), "{m:?}");
+        }
+        let words = p.host_load(choose(Mode::Auto, p.host_tier())).text();
+        assert!(words.contains("64.0 GiB pinned by the driver, 0 KiB locked by the load mode"), "{words}");
     }
 
     /// A recorded header's compact table of tensors (tests/fixtures/headers).
@@ -12037,6 +12047,33 @@ mod tests {
         for (m, p) in &plans[3..] {
             assert!(p.as_ref().is_err_and(|w| w.contains("they take 112.5 GiB")), "{m}: {p:?}");
         }
+    }
+
+    /// Ling-3.2-air after its repository gained the wrapper's YaRN extension (2026-12-07; its second recorded header, `Ling-3.2-air-yarn`, beside the first):
+    /// the same files, so the same plan on every machine as the first header's; and the model's positions stay the text model's 262,144, which the
+    /// wrapper's 1,048,576 beside its YaRN is not (no reader of the text model applies it), so `fit` takes 262,144 tokens of context and refuses more in
+    /// those words. The release was refused here ("rope_scaling not understood") from the day of that change.
+    #[test]
+    fn a_ling_release_with_the_wrappers_yarn_is_planned_as_before_and_keeps_its_positions() {
+        // (the first header's plans, as `a_ling_release_is_planned_from_its_header` holds them)
+        let plans = release_plans("Ling-3.2-air-yarn", &["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s"]);
+        assert_eq!(plans[0].1, Ok(("penguin", None, vec![7, 13, 19, 25, 31, 37], vec![0, 1, 2, 3, 4, 5, 6])), "{plans:?}");
+        for (m, p) in &plans[1..3] {
+            assert_eq!(p, &Ok(("penguin", Some((40, 512, 310, 120_825_446_400)), vec![], vec![0])), "{m}");
+        }
+        for (m, p) in &plans[3..] {
+            assert!(p.as_ref().is_err_and(|w| w.contains("they take 112.5 GiB")), "{m}: {p:?}");
+        }
+        let (text, table) = recorded_release("Ling-3.2-air-yarn");
+        let dir = model_dir("released-ling-yarn", "Ling-3.2-air-yarn", &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let model = dir.to_str().unwrap();
+        assert_eq!(mc(&text).shared.max_position_embeddings, Some(262_144), "the text model's positions, not the wrapper's 1,048,576");
+        let ask = |context: &str| planned(&args(&["fit", model, "--machine", "8xh100", "--context", context])).map(|f| f.plan.options[0].why.clone());
+        let more = ask("500000").err().unwrap_or_else(|| panic!("500,000 tokens of context were taken")).what;
+        assert!(more.contains("takes at most 262144 tokens of context here, and 500000 were asked for"), "{more}");
+        assert!(ask("262144").is_ok_and(|why| why.is_none()), "the text model's own 262,144 are taken");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     /// Intern-S2-Mobius as released, by its recorded header: bf16 but its head (fp32), its routers and routed experts in four banks of 2,560 beside its 40
