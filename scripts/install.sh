@@ -112,7 +112,16 @@ check_first() {
   warn "  Or run it by its path:  $1/glyd $2"
 }
 
-# The compression program, for a machine that has no use for glyd run.
+# What install_cli says it installs for the platform $1: on a Mac the release's glyd, whose engine is linked in (the releases after 0.37.0) and runs
+# models on the CPU backend; elsewhere the compression program, which install_engine follows where the engine is wanted.
+cli_said() {
+  case $1 in
+    macos-*) echo "glyd $GLYD_VERSION for $1, with Glyd's engine linked in where the release has it (after 0.37.0: it runs models on the CPU backend) and the compression commands" ;;
+    *) echo "the compression program, glyd $GLYD_VERSION for $1" ;;
+  esac
+}
+
+# The compression program, for a machine that has no use for glyd run (on a Mac, the release's glyd: cli_said).
 install_cli() {
   case "$os-$arch" in
     Linux-x86_64) plat=linux-x86_64 ;;
@@ -134,7 +143,7 @@ install_cli() {
       esac
     fi
   done
-  say "Installing the compression program, glyd $GLYD_VERSION for $plat (the release's tarball, checked against its sha256)"
+  say "Installing $(cli_said "$plat") (the release's tarball, checked against its sha256)"
   fetch "$url/$name.tar.gz" "$tmp/$name.tar.gz" || die "could not download $url/$name.tar.gz: check the network, and that release $GLYD_VERSION has a $plat tarball."
   fetch "$url/$name.tar.gz.sha256" "$tmp/$name.sha256" || die "could not download the release's checksum ($url/$name.tar.gz.sha256)."
   want=$(cut -d ' ' -f 1 "$tmp/$name.sha256")

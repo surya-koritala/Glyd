@@ -565,7 +565,11 @@ pub(super) fn generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Re
         Ok(v) => v,
         Err(m) => return fail(s, cors, 400, &m),
     };
-    let model = listed_name(&sh.name);
+    // (the reply names the adapter it ran with as its model where the request named one, as chat's reply does (`reply_name`); else the model as Ollama lists it)
+    let model = match super::reply_name(sh, &v) {
+        adapter if adapter != sh.name => adapter.to_string(),
+        _ => listed_name(&sh.name),
+    };
     let shape = Shape { chat, model };
     let stream = v.get("stream").and_then(Value::as_bool) != Some(false);
     // (an empty prompt or no messages loads the model, or with `keep_alive: 0` unloads it: one is always loaded here)
