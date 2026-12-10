@@ -2750,6 +2750,8 @@ fn start_as(sh: &Shared, tx: &Sender<Job>, o: &Value, chat: bool, hide_reasoning
         chat,
         in_thinking: pr.in_thinking,
         stops: r.stop.clone(),
+        // (a reply with tools ends where its answer opens a tool's answer or the list of tools: `Chat::reply_ends`)
+        ends: reading.and(sh.chat.as_ref()).map_or_else(Vec::new, |c| c.reply_ends().to_vec()),
         include_stop: r.include_stop,
         skip_special: r.skip_special
             && reading.is_none()
@@ -2979,6 +2981,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
                 chat,
                 in_thinking: pr.in_thinking,
                 stops: r.stop.clone(),
+                ends: reading.and(sh.chat.as_ref()).map_or_else(Vec::new, |c| c.reply_ends().to_vec()),
                 include_stop: r.include_stop,
                 skip_special: r.skip_special
                     && reading.is_none()
@@ -8714,6 +8717,34 @@ pub(crate) mod tests {
         assert!(st == 400 && body.contains("must not be an empty array"), "{body}");
         let (st, body) = call(addr, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tool_choice\":\"auto\"}");
         assert!(st == 400 && body.contains("`tools` must be set"), "{body}");
+    }
+
+    /// A model that writes a tool's answer after its call, as Qwen3's template writes one (`<tool_response>`), has its reply end there where the request has
+    /// tools (`Chat::reply_ends`): the call before it is read and the one after it is not, whole or streamed, and the finish is the call's; a made-up answer with
+    /// no call before it is not sent. A request with no tools is sent the text as the model wrote it.
+    #[test]
+    fn a_reply_ends_where_the_model_writes_a_tools_answer() {
+        let addr = serve_script(&format!("{CALL}\n<tool_response>\nsunny, 30C\n</tool_response>\n{CALL}"));
+        let (st, body) = call(addr, "/v1/chat/completions", &chat_body(""));
+        assert_eq!(st, 200, "{body}");
+        let d = json::parse(&body).unwrap();
+        let c = at(&d, &["choices", "0"]);
+        assert_eq!((at(c, &["finish_reason"]).as_str(), at(c, &["message", "content"])), (Some("tool_calls"), &Value::Null), "{body}");
+        assert_eq!(at(c, &["message", "tool_calls"]).as_array().map(<[Value]>::len), Some(1), "{body}");
+        let (st, raw) = call(addr, "/v1/chat/completions", &chat_body(",\"stream\":true"));
+        assert_eq!(st, 200, "{raw}");
+        assert!(!raw.contains("\"index\":1") && raw.contains("\"finish_reason\":\"tool_calls\""), "{raw}");
+        // (a made-up answer and no call)
+        let addr = serve_script("<tool_response>\nsunny, 30C\n</tool_response>\nIt is sunny.");
+        let (st, body) = call(addr, "/v1/chat/completions", &chat_body(""));
+        assert_eq!(st, 200, "{body}");
+        let c = at(&json::parse(&body).unwrap(), &["choices", "0"]).clone();
+        assert!(!body.contains("sunny") && at(&c, &["finish_reason"]).as_str() == Some("stop"), "{body}");
+        let plain = r#"{"messages":[{"role":"user","content":"Weather in Paris?"}],"max_tokens":200}"#;
+        let (st, body) = call(addr, "/v1/chat/completions", plain);
+        assert_eq!(st, 200, "{body}");
+        let text = at(&json::parse(&body).unwrap(), &["choices", "0", "message", "content"]).as_str().unwrap_or_default().to_string();
+        assert!(text.contains("<tool_response>\nsunny, 30C") && text.ends_with("It is sunny."), "{text}");
     }
 
     /// A forced call: the reply begins in the prompt with the call's opening and the model writes the rest, which is read as a call (a named function's finish reason is the reply's own, as vLLM's: `stop`; a required one's is
