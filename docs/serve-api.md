@@ -827,8 +827,9 @@ How the model is served, so that a client does not have to guess it (`info_versi
 - `modalities`: what a request may carry (`text`, and `image` where the model reads images) and what a reply is.
 - `defaults`: what a request that sets none gets: the sampling; `max_tokens` null (a chat runs to the context's end; a plain completion stops at
   `completions_max_tokens`); `thinking` null where the template's own default holds, else the operator's (`--no-think`, or `enable_thinking` among the default
-  arguments); `chat_template_kwargs`, the operator's default template arguments as they were given, and `reasoning_effort_map`, the operator's table from a
-  `reasoning_effort` to an effort or to template arguments (both `{}` where none was set: Requests, The chat template's arguments); `reasoning_budget`, the most tokens a reply's thinking may be where the request names
+  arguments); `chat_template_kwargs`, the operator's default template arguments as they were given, and `reasoning_effort_map`, the table from a
+  `reasoning_effort` to an effort or to template arguments that requests are served with: the operator's, then the template's own for a template that refuses
+  some efforts (both `{}` where there is none: Requests, The chat template's arguments); `reasoning_budget`, the most tokens a reply's thinking may be where the request names
   no budget (`--reasoning-budget`; null: no bound); `max_logprobs` (version 8), the most likeliest tokens a place's log-probabilities may list
   (`--max-logprobs`, 20 unless set); `exact_replies` (version 13), whether a request's reply is the same bits alone, beside other requests and going on from the
   cache (`--exact-replies`: Exact replies, below). The context is `limits.context_tokens`.
@@ -1030,8 +1031,27 @@ A chat's prompt is the template's rendering of the messages with the arguments i
 2. what the operator's table gives the request's `reasoning_effort`: `--reasoning-effort-map '{"xhigh": "high", "low": {"enable_thinking": false}}'`. A string
    is the effort the template is told in the request's place (vLLM's map, for a template that knows fewer efforts than clients send); an object is template arguments
    given for that effort, and `reasoning_effort` itself is then not passed. The keys are the efforts a request may name (none, minimal, low, medium, high, xhigh,
-   max); an effort the table does not list reaches the template as it is;
+   max); an effort the table does not list reaches the template as it is, or as the template's own table says (below);
 3. the request's own `chat_template_kwargs`.
+
+A template that takes some efforts and refuses others (Qwen4's takes `xhigh`, `high` and `low`, and its check raises on any other) has a table of its own, which
+needs no flag: the server renders a user's message with thinking on and each effort once, as llama.cpp's server finds a template's levels, and gives each effort
+the template refuses what is nearest. `none` and `minimal` are thinking off with no effort given (llama.cpp turns thinking off for `none` and leaves out an
+effort the template does not take; Glyd's Responses already read `minimal` as `none`); any other is the nearest effort the template takes in the order none,
+minimal, low, medium, high, xhigh, max, the higher of two as near, so a client asking for `medium` is given no less thinking than it asked for. For Qwen4:
+
+| Request's effort | What the template is given | Its effort |
+| :--- | :--- | :--- |
+| `none`, `minimal` | `enable_thinking: false` | `off` |
+| `low` | `reasoning_effort: "low"` | `low` |
+| `medium` | `reasoning_effort: "high"` | `high` |
+| `high` | `reasoning_effort: "high"` | `high` |
+| `xhigh` | `reasoning_effort: "xhigh"` | `xhigh` |
+| `max` | `reasoning_effort: "xhigh"` | `xhigh` |
+
+`--reasoning-effort-map` goes over this table effort by effort (`'{"medium": "low"}'` sends `medium` to `low`; `none` and `minimal` stay thinking off). vLLM
+and SGLang pass every effort to the template as it is (a template that refuses one answers 400 unless the operator gives vLLM a map); llama.cpp turns `none`
+into thinking off and refuses the others the template does not take.
 
 `reasoning_effort` as a string (the request's, or the one the table names) also turns thinking on, or off for `none`, where neither the request's
 `chat_template_kwargs` nor the table's arguments name `enable_thinking`: so a request that asks for an effort thinks on a server started with `--no-think`. The
@@ -1044,8 +1064,9 @@ glyd serve MODEL --chat-template-kwargs '{"enable_thinking": false, "lang": "fr"
 {"messages": [...], "reasoning_effort": "xhigh"}                       enable_thinking true, lang "fr", reasoning_effort "high"
 ```
 
-`/v1/glyd/info` lists what the operator set (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`) and whose the template is
-(`chat_template.source`). The tests: `the_operators_defaults_and_effort_table_reach_the_template`, `the_operators_template_and_defaults_are_said`.
+`/v1/glyd/info` lists what the operator set (`defaults.chat_template_kwargs`), the table requests are served with (`defaults.reasoning_effort_map`: the
+operator's entries, then the template's for the efforts the operator's do not name) and whose the template is (`chat_template.source`). The tests:
+`the_operators_defaults_and_effort_table_reach_the_template`, `the_operators_template_and_defaults_are_said`, `qwen4s_template_is_given_the_nearest_effort_it_takes`.
 
 ### The thinking's budget
 
