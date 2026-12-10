@@ -725,7 +725,7 @@ pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
 }
 
 /// What `ls` says in place of a level of a Hub cache directory `dir` whose config.json names a quantized form the engine decodes
-/// (`quantized::scheme_of`: AWQ, GPTQ, ModelOpt NVFP4, compressed-tensors' integer packs, MLX's affine form): the form, and `lossy`, as `fit`,
+/// (`quantized::scheme_of`: AWQ, GPTQ, ModelOpt NVFP4, compressed-tensors' integer packs, MLX's affine form, bitsandbytes): the form, and `lossy`, as `fit`,
 /// `run`, `serve` and `/v1/glyd/info` say it (`GPTQ INT4, lossy`: the checkpoint's weights are its codes', not the release's). None for another repo.
 fn quantized_level(dir: &Path, repo: &str) -> Option<String> {
     for snap in std::fs::read_dir(dir.join("snapshots")).ok()?.flatten() {

@@ -141,12 +141,17 @@ directory, and so does an MLX checkpoint (mlx-lm's, as the Hub's MLX repos hold 
 | ModelOpt NVFP4 | `modelopt` (`quant_algo` NVFP4) | `weight` (codes), `weight_scale`, `weight_scale_2` |
 | compressed-tensors integer weights, `pack-quantized`, 2, 4 or 8 bits | `compressed-tensors` | `weight_packed`, `weight_scale`, `weight_zero_point`, `weight_g_idx` |
 | MLX affine, 1 to 6 or 8 bits, groups of 32, 64 or 128 (mlx-lm) | none: the `quantization` block (`group_size`, `bits`, `mode` affine, and a module's own setting) | `weight` (32-bit words of codes), `scales`, `biases` |
+| bitsandbytes 4-bit, NF4 or FP4, with or without double quantization (transformers' `load_in_4bit`, unsloth's `-bnb-4bit` repos) | `bitsandbytes` | `weight` (codes), `weight.absmax`, `weight.quant_map`, `weight.nested_absmax`, `weight.nested_quant_map`, `weight.quant_state.bitsandbytes__nf4` |
+| bitsandbytes 8-bit (`load_in_8bit`, LLM.int8) | `bitsandbytes` | `weight` (8-bit codes), `SCB` |
 
 Each matrix is decoded to the values the format's own readers compute from its codes, scales and zero points (in the order of `g_idx`
 where the checkpoint has one; an MLX weight is `scale * code + bias` of its group, a row's codes one little-endian stream of bits) and held as
 bf16, rounded to the nearest; the model then loads as a 16-bit one does. An MLX checkpoint's embedding and head are stored so too and are
 decoded as the other matrices are; a module the block gives its own bits (the mixed recipes, 8 bits for the embedding and some projections)
-is read at those. As with a GGUF file:
+is read at those. A bitsandbytes 4-bit weight is its code's value in the 16 of `quant_map` times its block's maximum (itself decoded from a
+byte where the checkpoint quantizes the maxima too); the matrix's shape and blocks are in its `quant_state`, which `fit` of a repo that is not
+downloaded reads by a small range request. The modules a bitsandbytes config leaves in 16 bits (the head, routers, towers) are kept as
+they are. As with a GGUF file:
 
 - The weights are the checkpoint's quantized ones: the model is as lossy as the checkpoint is, and no command calls it lossless. `run`,
   `serve` and `fit` say so when they read it; `fit`'s quality lines and `/v1/glyd/info` (`model.checkpoint_quantized`, `level.lossless`)
@@ -156,7 +161,7 @@ is read at those. As with a GGUF file:
 - Refused, by name: AWQ at other than 4 bits, in another layout than GEMM, or without zero points; GPTQ at 3 bits or in the Marlin
   layout; compressed-tensors' other integer forms, quantized activations, sparsity and transforms; MLX's other modes (`mxfp4`, `mxfp8`,
   `nvfp4`), its experts stacked as mlx-lm's switch layers and mlx-vlm's names of a vision-language release (`language_model.model.`),
-  which are not mapped to the release's names yet. Float forms other than ModelOpt NVFP4 (FP8, MXFP4, compressed-tensors' NVFP4) are
+  which are not mapped to the release's names yet; bitsandbytes' 4-bit codes stored in another type than bytes. Float forms other than ModelOpt NVFP4 (FP8, MXFP4, compressed-tensors' NVFP4) are
   the engine's other readers' to load or refuse.
 
 ## doctor
