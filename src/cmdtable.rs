@@ -218,6 +218,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("key-policy", "JSON", "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin").model("none").on(&["serve", "service"]),
     Flag::new("kv-free-floor", "X", "a share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry-After").model("none").on(&["serve", "service"]),
     Flag::new("kv-host-memory", "GIB", "the computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off)").model("8 GiB, within what the computer has free after the experts' memory").on(&["serve", "service", "fit"]),
+    Flag::new("license", "", "each model's license as its Hugging Face model card states it").on(&["ls"]),
     Flag::new("limit-mm-per-prompt", "JSON", "the most images a prompt may carry, as vLLM's flag gives it: {\"image\": 4}").model("{\"image\": 16}").on(&["serve", "service"]),
     Flag::new("load-mode", "MODE", "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct").model("auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory").on(&["run", "serve", "service", "fit"]),
     Flag::new("long-prefill-token-threshold", "N", "the most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none").model("0 (none)").on(&["serve", "service"]),
@@ -373,8 +374,11 @@ pub const CMDS: &[Cmd] = &[
         name: "pull",
         args: "MODEL[:LEVEL]",
         summary: "download a model by name or Hub id",
-        detail: "The level's pre-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel; a gated model says where to accept \
-                 its licence and to run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate-networks.md.",
+        detail: "The level's pre-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel. The model's \
+                 license is said in one line, as the Hub states it (or that it states none), with the model card's link; its LICENSE, use policy and NOTICE files are \
+                 downloaded with it and kept beside what glyd makes of it. A model your token may download is one glyd runs; a gated one it cannot reach is refused, \
+                 saying to accept its terms on its page and run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: \
+                 docs/guide/src/corporate-networks.md.",
         flags: &[],
         own: &[
             HF_TOKEN,
@@ -388,7 +392,8 @@ pub const CMDS: &[Cmd] = &[
         detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with \
                  their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ \
                  INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for \
-                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes.",
+                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. --license adds each model's license as its \
+                 downloaded model card states it (- where no card of it is here: glyd pull fetches it); --json gives it always.",
         flags: &[],
         own: &[],
     },
@@ -397,7 +402,8 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL[:LEVEL]",
         summary: "take a model out of the cache, and what was made from it",
         detail: "A name with no level takes every level of the model, and what glyd made from it: the copies decoded from its GGUF files or quantized weights, \
-                 its packed copies, saved experts and hummingbird directory, whether or not its files are still in the Hub's cache. REPO:Q4_K_M takes one of a \
+                 its packed copies, saved experts and hummingbird directory (each with the release's license files kept in it), whether or not its files are \
+                 still in the Hub's cache. REPO:Q4_K_M takes one of a \
                  GGUF repo's files and its copies. A file the Hub cache's shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes \
                  out the copies decoded from that file (the file stays), and a name glyd ls lists under what was made for models that are not downloaded \
                  (gguf/STEM-KEY) that copy. No other model's files are touched.",
@@ -906,6 +912,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("tasks"),
     DevFlag::value("threads"),
     DevFlag::switch("ties"),
+    DevFlag::value("tiles"),
     DevFlag::switch("time"),
     DevFlag::value("times"),
     DevFlag::value("tokens"),

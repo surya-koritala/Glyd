@@ -1,0 +1,16 @@
+release-audio/config.json: an audio tower of 4 stages (patches of [16, 6, 5, 4], widths [256, 512, 1024, 2048]), 1920 samples a token, rows of 8192; 13 steps
+  stage 0's patch stage: 2.427e-3 (bound 1e-2)
+  stage 0's block 0 (the reference's own noise 3.6e-3): 2.146e-3 (bound 2e-2)
+  stage 0's block 1 (the reference's own noise 5.7e-3): 4.425e-3 (bound 2e-2)
+  stage 1's patch stage: 4.673e-3 (bound 1e-2)
+  stage 1's block 0 (the reference's own noise 4.3e-3): 3.571e-3 (bound 2e-2)
+  stage 1's block 1 (the reference's own noise 4.1e-3): 5.952e-3 (bound 2e-2)
+  stage 2's patch stage: 2.688e-3 (bound 1e-2)
+  stage 2's block 0 (the reference's own noise 3.8e-3): 3.497e-3 (bound 2e-2)
+  stage 2's block 1 (the reference's own noise 4.2e-3): 3.333e-3 (bound 2e-2)
+  stage 3's patch stage: 2.283e-3 (bound 1e-2)
+  stage 3's block 0 (the reference's own noise 2.3e-3): 2.024e-3 (bound 2e-2)
+  stage 3's block 1 (the reference's own noise 3.8e-3): 9.766e-4 (bound 2e-2)
+  the projection: 3.030e-3 (bound 1e-2)
+pics/mix.wav: 144000 samples, 75 tokens; each step on the engine's own input within its bound, the nearest 0.47 of it (stage 1's patch stage 4.673e-3 (bound 1e-2)); the whole tower 6.061e-3 from the reference and 6.392e-3 from the reference in f32, the reference's own noise floor 7.073e-3; the tower 10 ms, the reference 13031 ms
+PASS towercheck
