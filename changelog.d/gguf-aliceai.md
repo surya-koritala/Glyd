@@ -1,0 +1,1 @@
+- AliceAI's GGUF files (`alice_ai`, such as robolamp's BF16 and quantized files) are read: the file's metadata becomes the release's config and its tensors the release's (the norms the converter stores as 1 + w read back). Before, they were refused. Files written under the name `aliceai`, another converter's form without the depth mix's norm weights, stay refused, now saying why.

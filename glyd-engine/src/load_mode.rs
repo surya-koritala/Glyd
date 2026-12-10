@@ -240,7 +240,8 @@ pub struct HostLoad {
     pub pinned: u64,
     /// The host tier's mapped bytes (the tables read by rows on the host): what `lock` locks.
     pub lockable: u64,
-    /// What is locked in RAM: the pinned bytes, and the mapped ones where the mode locks.
+    /// What `lock` locks in RAM: the mapped tables, where the mode locks, and nothing else. The pinned bytes are not in it: the driver page-locks those in
+    /// every mode, and the system does not count them as locked (`VmLck`), which is what /v1/glyd/info's `load.locked_bytes` counts too.
     pub locked: u64,
     /// What the load leaves in the page cache: the GPU's weights as read, where they are not read past it, and the mapped host tier where it is not locked.
     pub page_cache: u64,
@@ -250,15 +251,17 @@ impl HostLoad {
     /// The plan's words for it.
     pub fn text(&self) -> String {
         let gpu = if self.choice.uncached { "the GPU's weights read past the page cache" } else { "the GPU's weights read through the page cache" };
-        let mut s = format!("{gpu}; {} locked in the computer's memory", size(self.locked));
-        if self.pinned > 0 {
-            s.push_str(&format!(" ({} of it pinned by the driver)", size(self.pinned)));
-        }
-        s.push_str(&format!(", {} left in the page cache", size(self.page_cache)));
-        s
+        format!(
+            "{gpu}; {} pinned by the driver, {} locked by the load mode, {} left in the page cache",
+            size(self.pinned),
+            size(self.locked),
+            size(self.page_cache)
+        )
     }
 
     /// `fit --json`'s `load`: the mode and the bytes, and this computer's limit of locked memory where the plan is for it (`limit`; null for another machine's).
+    /// `pinned_bytes` is the host tier's experts and dense layers the driver page-locks in every mode, `locked_bytes` what the mode `lock` locks besides (the
+    /// mapped `lockable_bytes`), as /v1/glyd/info's `load` names the same two things.
     pub fn json(&self, limit: Option<&LockLimit>) -> serde_json::Value {
         json!({
             "mode": self.choice.mode.name(), "uncached": self.choice.uncached, "lock": self.choice.lock,

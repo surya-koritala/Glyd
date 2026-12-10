@@ -44,7 +44,8 @@ impl Config {
         Config::of(&ModelConfig::parse(text).map_err(|e| e.context(label))?, label, generation)
     }
 
-    /// What the engine reads of a config.json parsed once (`ModelConfig`): its shared keys typed, `rms_norm_eps` and `rope_theta` its own.
+    /// What the engine reads of a config.json parsed once (`ModelConfig`): its shared keys typed, `rms_norm_eps` and `rope_theta` its own (the text
+    /// model's, then the top level's: a dense text model inside a wrapper, Ministral 3 inside Mistral 3's, has them in its `text_config`).
     pub fn of(c: &ModelConfig, label: &str, generation: Option<&str>) -> Result<Config> {
         let s = &c.shared;
         if !crate::runtime::describe::LLAMA.contains(&c.text_type.as_str()) {
@@ -57,7 +58,8 @@ impl Config {
         }
         let hidden = need(s.hidden_size, "hidden_size")?;
         let head_dim = s.head_dim.unwrap_or(hidden / heads);
-        if c.top.get("rope_scaling").is_some_and(|r| !r.is_null()) {
+        let key = |k: &str| c.text.get(k).filter(|v| !v.is_null()).or_else(|| c.top.get(k));
+        if key("rope_scaling").is_some_and(|r| !r.is_null()) {
             return err(format!("{label}: rope_scaling: not supported yet"));
         }
         let layers = need(s.num_hidden_layers, "num_hidden_layers")?;
@@ -69,10 +71,10 @@ impl Config {
             Some(Width::PerLayer(_)) => return err(format!("{label}: intermediate_size: a width a layer, where Qwen3 has one")),
             None => return err(format!("{label}: no intermediate_size")),
         };
-        let get = |k: &str| c.top.get(k).ok_or_else(|| Error(format!("{label}: no {k}")));
+        let get = |k: &str| key(k).ok_or_else(|| Error(format!("{label}: no {k}")));
         // (transformers 5 writes the base inside `rope_parameters`; of those, only the plain rotary is read here, as a top-level `rope_theta` is)
-        let theta = match c.top.get("rope_parameters").filter(|r| !r.is_null()) {
-            Some(r) if c.top.get("rope_theta").is_none() => match r.get("rope_type").and_then(|t| t.as_str()).unwrap_or("default") {
+        let theta = match key("rope_parameters").filter(|r| !r.is_null()) {
+            Some(r) if key("rope_theta").is_none() => match r.get("rope_type").and_then(|t| t.as_str()).unwrap_or("default") {
                 "default" => r.get("rope_theta").ok_or_else(|| Error(format!("{label}: rope_parameters without its rope_theta")))?,
                 t => return err(format!("{label}: rope_parameters of type {t}: not supported yet")),
             },
@@ -1106,6 +1108,16 @@ mod tests {
             .unwrap_or_else(|e| panic!("round {round}: {e}"));
             assert_eq!(sum, 276);
         }
+    }
+
+    /// A dense text model inside a wrapper, as Nemotron 3.5 Rerank's config holds Ministral 3 inside Mistral 3's: its sizes, its norm's epsilon and its
+    /// rotary are the text model's (the wrapper has no `rms_norm_eps`), its base the top level's `rope_theta` beside the text model's yarn parameters.
+    #[test]
+    fn config_of_a_dense_text_model_inside_a_wrapper() {
+        let h: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/headers/Nemotron-3.5-Rerank-1B-BF16.json")).unwrap();
+        let c = Config::parse(h["config"].as_str().unwrap(), "config.json", None).unwrap_or_else(|e| panic!("{}", e.msg));
+        assert_eq!((c.hidden, c.layers, c.heads, c.kv_heads, c.head_dim, c.inter, c.vocab), (2048, 16, 24, 8, 128, 6144, 131072));
+        assert!(c.tie && c.eps == 1e-5 && c.rope_theta == 1e6 && c.max_pos == 262144, "{c:?}");
     }
 
     #[test]

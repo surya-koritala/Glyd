@@ -666,6 +666,21 @@ impl Pages {
         }
     }
 
+    /// #247: the names of every block the pools hold by name now (the pools are about to be made again: `Dyn::resize_cache_of`).
+    pub fn names_held(&self) -> Vec<u128> {
+        let mut out: Vec<u128> = self.pools.iter().flat_map(|p| p.index.keys().copied()).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// #247: names the pools before these held, told as gone with the next `take_gone` (the cache's events say they were removed).
+    pub fn gone_too(&mut self, keys: Vec<u128>) {
+        if let Some(p) = self.pools.first_mut() {
+            p.gone.extend(keys);
+        }
+    }
+
     /// #569: the host tier is on (`on`): the named blocks the pools take for another use or drop are told as leaving from now on (`take_leaving`); off, not.
     /// Either way it starts with nothing: no block is told and not copied, none is marked as the host's.
     pub fn host_keep(&mut self, on: bool) {

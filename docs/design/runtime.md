@@ -767,16 +767,39 @@ how long the sequences sent back waited for their next token).
 
   So which experts have places, and which pairs the host computes, can change from one run to the next. For example, another
   process's work on the GPU changes it. A reply's bits change with it only where the host's product of an expert is not the GPU's
-  bits. That holds for two cases:
-  - Kimi-K3 at penguin: the host adds a release-format expert's products in another fp32 order than the GPU's MMA. A pair stays
-    within one bf16 last place, so the reply holds at the kind's bound.
-  - Ibis's codes packs, in every mode.
+  bits.
+  - Kimi-K3's and DeepSeek-V4's release-format (MXFP4) experts: the host adds each product's terms in the GPU's order and with
+    its tensor cores' arithmetic (`cpu_fp4.rs`: `GpuOrder`, `rows_gpu`, `mma8`), so a pair is the GPU's to the bit. The order is
+    the step products' (`mma_moe_body`, which every call of the resident layer and of the cache's places takes): K split over
+    blocks by the layer's shape and the GPU's multiprocessors (`moe_splits`), each block's steps in eight warps' runs, the runs
+    added as `warp_sums` adds them, the blocks in order. The arithmetic is mma.sync m16n8k16's on sm_86 and sm_89: a step's
+    sixteen products as two blocks of eight, each block's terms and the accumulator aligned to the largest exponent with 24 bits
+    kept below it (truncated), added exactly, the sum rounded to fp32 toward zero. Probed on an A10 (sm_86, 2,560,000 sums,
+    2026-11-26) and an L4 (sm_89, 2,560,000 sums, 2026-12-10, `mmacheck`; a chain of fused multiply-adds is apart at 1,464,534
+    of them), every sum to the bit; `moecheck` probes 262,144 on CI's GPU. Before the host replays a GPU, it asks that GPU
+    (`gpu_order`): 8,192 sums of random fragments through the step products' own `mma16816` (`fold_mma_probe`), once a process
+    and GPU, at the first such layer's load. Where a sum is apart, or the probe fails, the host keeps its own order (`rows`, a pair
+    within one bf16 last place of the GPU's) and says so in one line. The A100's (sm_80), Hopper's, Blackwell's and AMD's (whose
+    mma is fused multiply-adds, `gpu/warp_emu.h`) are not measured: each is probed where it runs (#841). Kimi-K3 across GPUs
+    (`tp_cache.rs`) keeps the host's own order: a pair's sums there are each GPU's slice's, added as the GPUs add them.
+    The GPU's order costs the host time: a Kimi-K3 expert (6,144 x 3,584 and 3,584 x 3,072) on 8 threads of an L4 machine (AWS
+    g6.2xlarge, `fp4bench`, 2026-12-10) took 3.1 ms a pair in the host's order and 70.7 ms in the GPU's with one pair a call, 3.5
+    and 59.9 ms a pair with 16: 17 to 23 times slower. The planner's measured host time follows it, so the auto and split modes
+    give the host fewer misses (speed: #840).
+  - Ibis's codes packs, in every mode: the host's own order.
 
-  `tiercheck --mode cpu` on an RTX 4080 SUPER (2026-11-26) measured this. Kimi-K3 at penguin: 11,907 of 20,480 logits differ
-  (copy: 0). Every other family with experts gives 0, at penguin and at every lossy layout (Kimi's too): the Qwen3.5 layout,
-  GLM-5.3 in bf16 and FP8, GLM-DSA, DeepSeek-V4 and V4.1, Muse Spark. So:
+  `tiercheck --mode cpu` on an RTX 4080 SUPER (2026-11-26), in the host's own order: Kimi-K3 at penguin, 11,907 of 20,480 logits
+  differ (copy: 0). On an L4 (2026-12-10), the same random model: 11,907 in the host's order (cpu mode; split and auto gave
+  the host no pair there), 0 in the GPU's order in the cpu, split and auto modes. `storecheck --modes cpu,split,auto,auto:device
+  --rows 1,8 --steps 16 --pairs` there, in the host's order: one row's router took another expert at a margin of 1.85e-3 (61,410
+  of 69,632 logits apart, KL up to 4.6e-3, past the kind's bound) in every mode, and with the decode calls planned on the GPU one
+  of 8 sequences parted from the reference's reply. In the GPU's order: no logit apart, every reply the reference's, every pair
+  the GPU's to the bit. Every other family with experts gives 0, at penguin and at every lossy layout (Kimi's too): the Qwen3.5
+  layout, GLM-5.3 in bf16 and FP8, GLM-DSA, DeepSeek-V4 and V4.1, Muse Spark. So:
   - Copy mode is bit-stable run to run for every model.
-  - The cpu, split and auto modes are bit-stable for every model except those two.
+  - The cpu, split and auto modes are bit-stable for every model but Ibis's codes packs, beside a GPU whose sums the host
+    replays (Kimi-K3's and DeepSeek-V4's beside any other keep their earlier bound). `tiercheck` and `storecheck` hold such a
+    run to the resident layer's bits and replies (a difference fails them), and `storecheck --pairs` each pair.
 
   A check that holds one run to another to the bit holds the planner's times (`ExpertStore::hold_costs`,
   `offload::hold_costs_from_now`: no backlog, no measured cost). `usercheck`, the tier checks and `servecheck` do this; a server

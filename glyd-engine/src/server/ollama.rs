@@ -236,9 +236,11 @@ fn model_entry(sh: &Shared, extra: &str) -> String {
 
 /// What the model can do, as `/api/show` says (and the clients read to offer tools, thinking or images): from its template and what the server loaded.
 pub(super) fn capabilities(sh: &Shared) -> Vec<&'static str> {
-    // (an embedding model gives vectors alone)
-    if sh.rt.embedding.get().is_some() {
-        return vec!["embedding"];
+    // (an embedding model gives vectors alone, and a reranker scores alone: no Ollama capability names it, and its clients offer it nothing else)
+    match sh.rt.embedding.get() {
+        Some(e) if e.rank.is_some() => return vec!["rerank"],
+        Some(_) => return vec!["embedding"],
+        None => {}
     }
     let mut c = vec!["completion"];
     if let Some(chat) = sh.chat.as_ref() {

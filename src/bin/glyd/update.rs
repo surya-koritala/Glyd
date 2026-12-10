@@ -750,13 +750,24 @@ mod online {
         std::fs::create_dir_all(w).map_err(|e| format!("could not make {}: {e}", w.display()))?;
         let p = w.join("lock");
         let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        match f.try_lock() {
-            Ok(()) => Ok(Held(f)),
-            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
-                "another glyd update is downloading into {} (glyd run and glyd serve start one in the background when a newer release is out): run this again when it has ended",
-                w.display()
-            )),
-            Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", p.display())),
+        let mut tries = 0;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(Held(f)),
+                // (a lock just let go can be held a moment longer by a program another thread of this process was starting, whose copy of the file ends
+                // at its exec: tried again for up to a second; a download of another glyd update holds it for minutes)
+                Err(std::fs::TryLockError::WouldBlock) if tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(format!(
+                        "another glyd update is downloading into {} (glyd run and glyd serve start one in the background when a newer release is out): run this again when it has ended",
+                        w.display()
+                    ))
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", p.display())),
+            }
         }
     }
 
@@ -1150,9 +1161,20 @@ mod online {
         Ok(())
     }
 
-    /// The version a glyd program says it is (`glyd --version`'s first line).
+    /// The version a glyd program says it is (`glyd --version`'s first line). A program file just written can be busy for a moment (ETXTBSY: another
+    /// thread of this process started a program while the file was open for writing, and the child holds it until its own exec): it is tried again,
+    /// for up to a second, before the program is taken not to start.
     pub fn version_of(exe: &Path) -> Option<Version> {
-        let out = Command::new(exe).arg("--version").output().ok().filter(|o| o.status.success())?;
+        let mut tries = 0;
+        let out = loop {
+            match Command::new(exe).arg("--version").output() {
+                Err(e) if cfg!(unix) && e.raw_os_error() == Some(26) && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                r => break r.ok().filter(|o| o.status.success())?,
+            }
+        };
         let line = String::from_utf8_lossy(&out.stdout).lines().next()?.to_string();
         Version::parse(line.strip_prefix("glyd ")?.split_whitespace().next()?)
     }
@@ -1568,6 +1590,44 @@ mod tests {
         let unit = Service { running_says: None, ..s.clone() };
         let down = |c: &[String]| Some((c[0] != "state", String::new()));
         assert_eq!(restart_when_idle(&unit, &down, &|| Some(0), ms(30), ms(1), &mut |l| said.push(l)), Restarted::NotRunning);
+    }
+
+    /// A program whose file is still open for writing when it is started (ETXTBSY on Linux: a thread of this process forked while another wrote it) is
+    /// tried again until it starts, and its version read; it was said not to start.
+    #[cfg(all(feature = "update", target_os = "linux"))]
+    #[test]
+    fn a_program_busy_for_a_moment_is_tried_again() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let t = Tmp::new("busy");
+        let exe = t.0.join("glyd");
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o755).open(&exe).unwrap();
+        f.write_all(b"#!/bin/sh\necho 'glyd 0.36.2'\n").unwrap();
+        f.flush().unwrap();
+        assert_eq!(std::process::Command::new(&exe).output().unwrap_err().raw_os_error(), Some(26), "a file open for writing is busy");
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(f);
+        });
+        assert_eq!(super::version_of(&exe).map(|v| v.text), Some("0.36.2".to_string()));
+        held.join().unwrap();
+    }
+
+    /// The staging folder's lock let go a moment after it is asked for (as a program another thread was starting can hold it) is taken; one held on is
+    /// refused, saying another update holds it. It was refused at once.
+    #[cfg(feature = "update")]
+    #[test]
+    fn a_lock_let_go_a_moment_later_is_taken() {
+        let t = Tmp::new("lock");
+        let first = super::hold(&t.0).unwrap();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(first);
+        });
+        assert!(super::hold(&t.0).is_ok());
+        held.join().unwrap();
+        let _kept = super::hold(&t.0).unwrap();
+        assert!(super::hold(&t.0).err().unwrap_or_default().contains("another glyd update is downloading"));
     }
 
     #[cfg(feature = "update")]

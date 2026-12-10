@@ -103,6 +103,13 @@ pub const ALPAMAYO: Convention =
 pub const GRANITE_SPEECH: Convention =
     Convention { name: "Granite Speech", head: "language_model.lm_head.weight", unread: &["encoder.", "projector.", "weight", "bias"], ..HF };
 
+/// Mistral 3's (its wrapper `mistral3`) as its retrieval releases have it (Nemotron 3.5 Rerank's, whose text model reads both ways): Hugging Face's, the
+/// text model under `model.language_model.`, its head the embedding; the Pixtral vision tower and its projector into the text model's width, which a text
+/// input does not run, and the score head the release's own class keeps beside them (`language_model.score.`), which the engine does not run: the reranker's
+/// scores are its sentence-transformers Dense module's (src/embed.rs), the same matrix.
+pub const MISTRAL3_RETRIEVAL: Convention =
+    Convention { name: "Mistral 3 (retrieval)", unread: &["model.vision_tower.", "model.multi_modal_projector.", "language_model.score."], ..HF };
+
 /// Granite Docling's (its wrapper `granite_docling`): Hugging Face's, the text model under `model.text_model.`, its head `lm_head` (the embedding, as
 /// released); the vision encoder with its connectors (`model.vision_model.`) and the router that picks a page's connector (`model.density_router.`), which
 /// the text model does not run, and the multi-token-prediction layers (`mtp.`), which the release's class leaves unloaded for serving engines.
@@ -1304,6 +1311,22 @@ pub mod part {
     /// Where the tower's tensors are, and its adapter's.
     pub const MUSE_TOWER_AT: &str = "model.vision_tower";
     pub const MUSE_ADAPTER_AT: &str = "model";
+
+    // ---- Muse Spark's audio tower (`kinds::AudioDesc`), under `model.audio_tower`: its own, a stage's (under `layers.{k}`) and a stage's block's (under
+    // `layers.{k}.conv_blocks.{j}`, its roles `b{j}.` before them)
+    pub const MUSE_AUDIO: Roles = &[("norm", "norm.weight"), ("proj", "proj.weight"), ("proj_bias", "proj.bias"), ("post_norm", "post_proj_norm.weight")];
+    pub const MUSE_AUDIO_STAGE: Roles =
+        &[("patch", "patch_embedder.proj.weight"), ("patch_bias", "patch_embedder.proj.bias"), ("patch_norm", "patch_embedder.norm.weight")];
+    pub const MUSE_AUDIO_BLOCK: Roles = &[
+        ("conv", "conv.weight"),
+        ("conv_bias", "conv.bias"),
+        ("norm", "norm.weight"),
+        ("up", "mlp.fc1.weight"),
+        ("up_bias", "mlp.fc1.bias"),
+        ("down", "mlp.fc2.weight"),
+        ("down_bias", "mlp.fc2.bias"),
+    ];
+    pub const MUSE_AUDIO_AT: &str = "model.audio_tower";
 
     // ---- Gemma 4: sandwich norms and the layer's scalar
     pub const GEMMA_ATTN_OUT: Roles = &[("norm_out", "post_attention_layernorm.weight")];

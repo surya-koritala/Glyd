@@ -526,6 +526,21 @@ pub trait ModelStep {
     fn others_hold(&self) -> Option<u64> {
         None
     }
+    /// The bytes of GPU memory the step's pools of keys and values hold now, and what its plan gave them (`resize_cache` makes them another size). None: they
+    /// cannot be made another size (not in pools a plan sized).
+    fn cache_size(&self) -> Option<(u64, u64)> {
+        None
+    }
+    /// The step's pools of keys and values made again at `share` of what its plan gave them (1.0: all of it), as much of it as the GPU's free memory leaves and
+    /// never less than one sequence's whole context, every block they held let go: asked only while no sequence holds any (`Sched::resize_cache`). The bytes
+    /// they then hold.
+    fn resize_cache(&mut self, _share: f64) -> Result<u64> {
+        Err(Error("this step's cache is not made another size".into()))
+    }
+    /// The GPU's free memory now, in bytes; None where the step cannot say.
+    fn gpu_free(&self) -> Option<u64> {
+        None
+    }
     /// A check's: the routers' choices of the rows run from now on kept by sequence and place (`on`, what was kept before forgotten), or no longer (`row_choices`). A
     /// step with no view of them keeps none.
     fn trace_choices(&mut self, _on: bool) {}
@@ -884,6 +899,15 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn others_hold(&self) -> Option<u64> {
         (**self).others_hold()
+    }
+    fn cache_size(&self) -> Option<(u64, u64)> {
+        (**self).cache_size()
+    }
+    fn resize_cache(&mut self, share: f64) -> Result<u64> {
+        (**self).resize_cache(share)
+    }
+    fn gpu_free(&self) -> Option<u64> {
+        (**self).gpu_free()
     }
     fn trace_choices(&mut self, on: bool) {
         (**self).trace_choices(on)
@@ -1321,6 +1345,12 @@ const MEMORY_CLEAR: std::time::Duration = std::time::Duration::from_secs(10);
 pub const MEMORY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 /// The words a sequence ends with when GPU memory held it back past MEMORY_PATIENCE: answered 503 with `Retry-After`, as a server that is busy.
 pub const MEMORY_TAKEN: &str = "another program has taken the GPU memory this request needs: it waited 30 seconds for the memory to be free; try again later";
+/// The GPU's free memory under which memory another program holds is taken as wanted: the pools of keys and values are made smaller (`Sched::resize_cache`),
+/// to half their share of the plan's bytes at a time, at most once every CACHE_EVERY, down to CACHE_LEAST of them (and never under one sequence's whole
+/// context). A step that finds no memory makes them smaller too (`Sched::squeeze`).
+pub const CACHE_FREE_LOW: u64 = 512 << 20;
+const CACHE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+pub const CACHE_LEAST: f64 = 1.0 / 16.0;
 /// How often the scheduler reads what other programs hold of the GPU (`ModelStep::others_hold`): in its rounds, and while nothing runs (the server's
 /// loop waits this long at most for a job, then reads it: `Sched::read_idle`).
 pub const MEMORY_READ: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1342,6 +1372,21 @@ struct Memory {
     patience: std::time::Duration,
     read_every: std::time::Duration,
     read_at: Option<std::time::Instant>,
+    /// The share of its plan's bytes the cache holds (`Sched::resize_cache`; 1.0: all of them) and when it was last made another size; and the bounds the
+    /// tests make short: how long after one the next smaller one waits, and the memory the cache is made whole again after.
+    share: f64,
+    resized_at: Option<std::time::Instant>,
+    every: std::time::Duration,
+    clear: std::time::Duration,
+    /// A development build's GLYD_ENGINE_RESIZE=A,B: the cache made a quarter of its size at round A and whole again at round B, whatever the memory
+    /// says (a check that replies run on through both are the replies alone: `usercheck`).
+    resize_at: Option<(u64, u64)>,
+    /// The cache was made no smaller by its last smaller share (it holds one sequence's whole context and no less): no smaller one is asked until it is
+    /// made whole again.
+    floor: bool,
+    /// The pools were given back and another program took their memory before they were made again (`Sched::remake`): the share they are made at once
+    /// there is memory, every second; nothing is let in meanwhile.
+    unmade: Option<f64>,
 }
 const MAX_SKIPS: u32 = 4;
 const MAX_LONG_SKIPS: u32 = 2;
@@ -1589,7 +1634,23 @@ impl<B: ModelStep> Sched<B> {
             host: None,
             knobs: Knobs::default(),
             rounds: 0,
-            memory: Memory { short: None, wait: MEMORY_WAIT, patience: MEMORY_PATIENCE, read_every: MEMORY_READ, read_at: None },
+            memory: Memory {
+                short: None,
+                wait: MEMORY_WAIT,
+                patience: MEMORY_PATIENCE,
+                read_every: MEMORY_READ,
+                read_at: None,
+                share: 1.0,
+                resized_at: None,
+                every: CACHE_EVERY,
+                clear: MEMORY_CLEAR,
+                resize_at: crate::tune!("GLYD_ENGINE_RESIZE").and_then(|v| {
+                    let (a, b) = v.split_once(',')?;
+                    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+                }),
+                floor: false,
+                unmade: None,
+            },
             fair: Fair::default(),
             labels: Vec::new(),
         }
@@ -2201,6 +2262,11 @@ impl<B: ModelStep> Sched<B> {
         // (the step's GPU current on this thread, whatever looked at another GPU since the last round)
         self.be.make_current()?;
         self.read_memory();
+        match self.memory.resize_at {
+            Some((a, _)) if self.rounds == a => self.resize_cache(0.25),
+            Some((_, b)) if self.rounds == b => self.resize_cache(1.0),
+            _ => {}
+        }
         self.reap()?;
         self.join_loaded(false)?;
         let came = self.stats.prompt;
@@ -2308,6 +2374,35 @@ impl<B: ModelStep> Sched<B> {
     /// MEMORY_PATIENCE ends with MEMORY_TAKEN (answered 503 with `Retry-After`). The server goes on serving; `Context::pressure` says what happened.
     pub fn squeeze(&mut self, err: &crate::ffi::Error) {
         let _ = self.be.make_current();
+        let now = std::time::Instant::now();
+        let cap = self.memory.short.map_or(usize::MAX, |s| s.cap).min((self.active.len() + self.loading.len()).div_ceil(2)).max(1);
+        let wait = self.memory.short.map_or(self.memory.wait, |s| (s.wait * 2).min(MEMORY_WAIT_MOST));
+        let short = Short { last: now, until: now + wait, wait, cap };
+        self.memory.short = Some(short);
+        let (sent, ended) = self.send_back(Some(now));
+        eprintln!(
+            "glyd: a step found no GPU memory ({err}): another program may have taken it. {sent} requests sent back to wait, {ended} ended; at most {} run together until it is free",
+            short.cap
+        );
+        let t = crate::monitor::clock();
+        self.rt.press(|p| {
+            p.shorts += 1;
+            p.short_at = Some(t);
+            p.short_error = Some(err.msg.clone());
+            p.sent_back += sent;
+            p.ended += ended;
+            p.holding = true;
+        });
+        // (and the cache made smaller, where it can be: the memory the step did not find is the GPU's again)
+        self.shrink_cache();
+        self.flush();
+        self.gauges();
+    }
+
+    /// Every sequence that runs (or is being copied back) sent back to wait, first in its place, to run again from its tokens (its stream goes on whole, as one
+    /// sent back for room does), the step in flight given up and every slot emptied. `short`: for a step that found no GPU memory at that time (`squeeze`): a
+    /// sequence memory has held back for longer than MEMORY_PATIENCE ends with MEMORY_TAKEN instead. The sequences sent back and those ended.
+    fn send_back(&mut self, short: Option<std::time::Instant>) -> (u64, u64) {
         if self.flight.take().is_some() {
             self.be.abandon();
         }
@@ -2317,23 +2412,20 @@ impl<B: ModelStep> Sched<B> {
         }
         let back: Vec<Seq> = self.active.drain(..).chain(self.loading.drain(..)).collect();
         self.empty_all();
-        let now = std::time::Instant::now();
-        let wait = self.memory.short.map_or(self.memory.wait, |s| (s.wait * 2).min(MEMORY_WAIT_MOST));
-        let cap = self.memory.short.map_or(usize::MAX, |s| s.cap).min(back.len().div_ceil(2)).max(1);
-        let short = Short { last: now, until: now + wait, wait, cap };
-        self.memory.short = Some(short);
         let (mut sent, mut ended) = (0u64, 0u64);
         for mut s in back {
             if let Some(t) = s.swapped.take() {
                 self.be.swap_drop(t, &mut self.store);
             }
-            let first = *s.short.get_or_insert(now);
-            if now.duration_since(first) >= self.memory.patience {
-                ended += 1;
-                self.rt.figures.refused_for(503, "gpu_memory");
-                self.rt.figures.finished("error", s.began, &s.trace, s.generated);
-                self.pending.push((s.out.clone(), Ev::End(Err(Error::of(Kind::Busy, MEMORY_TAKEN)))));
-                continue;
+            if let Some(now) = short {
+                let first = *s.short.get_or_insert(now);
+                if now.duration_since(first) >= self.memory.patience {
+                    ended += 1;
+                    self.rt.figures.refused_for(503, "gpu_memory");
+                    self.rt.figures.finished("error", s.began, &s.trace, s.generated);
+                    self.pending.push((s.out.clone(), Ev::End(Err(Error::of(Kind::Busy, MEMORY_TAKEN)))));
+                    continue;
+                }
             }
             s.pages.clear();
             s.done = 0;
@@ -2348,20 +2440,118 @@ impl<B: ModelStep> Sched<B> {
             let at = self.place(&s, true);
             self.waiting.insert(at, s);
         }
-        eprintln!(
-            "glyd: a step found no GPU memory ({err}): another program may have taken it. {sent} requests sent back to wait, {ended} ended; at most {} run together until it is free",
-            short.cap
-        );
-        let t = crate::monitor::clock();
-        self.rt.press(|p| {
-            p.shorts += 1;
-            p.short_at = Some(t);
-            p.short_error = Some(err.msg.clone());
-            p.sent_back += sent;
-            p.ended += ended;
-            p.holding = true;
-        });
+        (sent, ended)
+    }
+
+    /// The cache made half its share of the plan's bytes (`resize_cache`), down to CACHE_LEAST of them, where the step can make it another size and the last
+    /// smaller share made it smaller.
+    fn shrink_cache(&mut self) {
+        if self.memory.share > CACHE_LEAST && !self.memory.floor && self.memory.unmade.is_none() && self.be.cache_size().is_some() {
+            self.resize_cache((self.memory.share / 2.0).max(CACHE_LEAST));
+        }
+    }
+
+    /// #247: the step's pools of keys and values made again at `share` of the plan's bytes (`ModelStep::resize_cache`): smaller, so that memory another
+    /// program wants is the GPU's again while it holds it; whole again once it gave it back. Every sequence that runs is sent back to wait first and runs again
+    /// from its tokens (`send_back`), and those copied to the host are run again from theirs too (their copies name the old pools' places): their streams go on
+    /// whole. `Context::pressure` says what the cache holds. Where another program takes the memory the old pools gave back before the new are made (their
+    /// allocation finds none), the pools are made once there is memory (`remake`), the requests waiting meanwhile; any other failure is an engine's: every
+    /// sequence ends.
+    fn resize_cache(&mut self, share: f64) {
+        let Some((before, full)) = self.be.cache_size() else { return };
+        let _ = self.be.make_current();
+        let (sent, _) = self.send_back(None);
+        let exact = self.exact;
+        for s in self.waiting.iter_mut() {
+            if let Some(t) = s.swapped.take() {
+                self.be.swap_drop(t, &mut self.store);
+                (s.done, s.published, s.chain, s.head_names, s.prefilling) = (0, 0, block_root(s.salt), None, true);
+                if exact {
+                    Self::replay_of(s);
+                }
+            }
+        }
+        // (the blocks kept by name, and the sequences kept in slots, go with the pools)
+        self.empty_all();
+        let was = self.memory.share;
+        match self.be.resize_cache(share) {
+            Ok(now) => self.resized(share, before, now, full, sent),
+            Err(e) if e.out_of_memory() => {
+                // (what is made again is the share the cache served at, or the smaller one asked)
+                self.memory.unmade = Some(share.min(was));
+                let now = std::time::Instant::now();
+                for s in self.waiting.iter_mut() {
+                    s.short.get_or_insert(now);
+                }
+                eprintln!(
+                    "glyd: the KV cache's memory was taken by another program before it was made again ({e}): it is made once there is memory; requests wait"
+                );
+                let t = crate::monitor::clock();
+                self.rt.press(|p| {
+                    p.shorts += 1;
+                    p.short_at = Some(t);
+                    p.short_error = Some(e.msg.clone());
+                    p.sent_back += sent;
+                    p.holding = true;
+                });
+            }
+            Err(e) => {
+                let e = Error(format!("the KV cache could not be made again at {:.0}% of its plan's memory: {e}", share * 100.0));
+                self.rt.fail(&e.msg);
+                self.fail(&e);
+            }
+        }
         self.flush();
+        self.gauges();
+    }
+
+    /// The cache made at `share` (it holds `now` of the `full` bytes the plan gave it; `before` before), said in the status and the log.
+    fn resized(&mut self, share: f64, before: u64, now: u64, full: u64, sent: u64) {
+        self.memory.floor = share < 1.0 && now >= before;
+        (self.memory.share, self.memory.resized_at, self.memory.unmade) = (share, Some(std::time::Instant::now()), None);
+        let t = crate::monitor::clock();
+        self.rt.press(|p| p.resized(now, full, t));
+        let how = match now.cmp(&before) {
+            std::cmp::Ordering::Less => "was made smaller",
+            std::cmp::Ordering::Greater => "was made larger",
+            std::cmp::Ordering::Equal => "was made again",
+        };
+        eprintln!("glyd: the KV cache {how} at {} MiB of its {} MiB ({sent} requests sent back to wait, run again from their tokens)", now >> 20, full >> 20);
+    }
+
+    /// The pools given back and not made again (`Memory::unmade`): made at their share where there is memory now; else the requests that have waited past
+    /// MEMORY_PATIENCE end with MEMORY_TAKEN (503), as those a step without memory holds back.
+    fn remake(&mut self, share: f64) {
+        let _ = self.be.make_current();
+        match self.be.resize_cache(share) {
+            Ok(now) => {
+                let full = self.rt.pressure().cache_full;
+                self.resized(share, 0, now, full, 0);
+                self.rt.press(|p| p.holding = false);
+            }
+            Err(e) if e.out_of_memory() => {
+                let now = std::time::Instant::now();
+                let patience = self.memory.patience;
+                let mut kept = VecDeque::new();
+                for mut s in std::mem::take(&mut self.waiting) {
+                    if now.duration_since(*s.short.get_or_insert(now)) >= patience {
+                        self.rt.figures.refused_for(503, "gpu_memory");
+                        self.rt.figures.finished("error", s.began, &s.trace, s.generated);
+                        self.pending.push((s.out.clone(), Ev::End(Err(Error::of(Kind::Busy, MEMORY_TAKEN)))));
+                        self.rt.press(|p| p.ended += 1);
+                    } else {
+                        kept.push_back(s);
+                    }
+                }
+                self.waiting = kept;
+                self.flush();
+            }
+            Err(e) => {
+                let e = Error(format!("the KV cache could not be made again at {:.0}% of its plan's memory: {e}", share * 100.0));
+                self.rt.fail(&e.msg);
+                self.fail(&e);
+            }
+        }
         self.gauges();
     }
 
@@ -2401,6 +2591,39 @@ impl<B: ModelStep> Sched<B> {
             if let Some(w) = said {
                 eprintln!("glyd: {w}");
             }
+        }
+        self.weigh_cache(now);
+    }
+
+    /// #247: the cache weighed at each reading of the memory (`read_memory`): made smaller where other programs hold memory past the floor and the GPU has less
+    /// than CACHE_FREE_LOW free (the memory is wanted), half its share at a time and CACHE_EVERY apart; made whole again once they have held none past the
+    /// floor for MEMORY_CLEAR and no step went short meanwhile: at once where nothing runs, else MEMORY_PATIENCE after it was last made smaller (the
+    /// sequences that run are sent back for it, as for a smaller one).
+    fn weigh_cache(&mut self, now: std::time::Instant) {
+        if let Some(share) = self.memory.unmade {
+            self.remake(share);
+            return;
+        }
+        let Some((bytes, full)) = self.be.cache_size() else { return };
+        let mut p = self.rt.pressure();
+        if p.cache_full == 0 {
+            // (what the cache holds said from the first reading on, as the plan made it)
+            self.rt.press(|p| (p.cache_bytes, p.cache_full) = (bytes, full));
+            p = self.rt.pressure();
+        }
+        let since = self.memory.resized_at.map(|t| now.duration_since(t));
+        let wanted = p.since.is_some() && self.be.gpu_free().is_some_and(|f| f < CACHE_FREE_LOW);
+        if wanted {
+            if since.is_none_or(|d| d >= self.memory.every) {
+                self.shrink_cache();
+            }
+            return;
+        }
+        let clock = crate::monitor::clock();
+        let quiet = p.since.is_none() && self.memory.short.is_none() && p.last_seen.is_none_or(|t| clock - t >= self.memory.clear.as_secs_f64());
+        let idle = self.active.is_empty() && self.loading.is_empty();
+        if self.memory.share < 1.0 && quiet && since.is_some_and(|d| d >= self.memory.clear && (idle || d >= self.memory.patience)) {
+            self.resize_cache(1.0);
         }
     }
 
@@ -2548,6 +2771,10 @@ impl<B: ModelStep> Sched<B> {
     /// The places are `users`, or the operator's fewer (`Knobs::max_active`); true where the sequences that have not run were held for the batch wait (`Knobs::batch_wait`).
     fn admit(&mut self) -> Result<bool> {
         let mut cap = self.knobs.max_active.map_or(self.users, |m| m.clamp(1, self.users));
+        if self.memory.unmade.is_some() {
+            // (the cache's pools are not made: nothing runs until they are, `remake`)
+            return Ok(!self.waiting.is_empty());
+        }
         if let Some(short) = self.memory.short {
             // (GPU memory another program took: nothing is let in for a while after a step found none, and fewer run together until the squeeze is over)
             if std::time::Instant::now() < short.until {
@@ -5372,6 +5599,100 @@ pub(crate) mod tests {
         assert!(s.memory.short.is_none() && !rt.pressure().holding);
     }
 
+    /// #247: another program takes GPU memory and leaves the GPU short while four requests run: the cache is made half its size (the memory goes back to the GPU),
+    /// the requests are sent back and run again from their tokens, every reply whole; the status says what the cache gave back. A step that then finds no
+    /// memory makes it smaller again. Once the program has given its memory back the cache is made whole, and the next request is served. Before, the cache
+    /// kept every byte of its plan whatever another program wanted.
+    #[test]
+    fn the_cache_gives_memory_back_while_another_program_wants_it_and_takes_it_again_after() {
+        use crate::runtime::context::Context;
+        let rt = Context::new();
+        let (others, free) = (Arc::new(std::sync::atomic::AtomicU64::new(700 << 20)), Arc::new(std::sync::atomic::AtomicU64::new(8 << 30)));
+        let mut f = SlotFake::new(4, 512, 16);
+        (f.budget, f.cache_full, f.others, f.free) = (Some(2048), Some(2048), Some(others.clone()), Some(free.clone()));
+        let mut s = Sched::new(f, 4).in_context(rt.clone());
+        (s.memory.read_every, s.memory.wait, s.memory.every, s.memory.clear, s.memory.patience) = (
+            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(3600),
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3600),
+        );
+        let prompts: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 80, 20)).collect();
+        let rxs: Vec<_> = prompts.iter().map(|p| add(&mut s, p.clone(), 30).0).collect();
+        for _ in 0..4 {
+            s.tick().unwrap();
+        }
+        // another program takes 6 GiB and leaves 100 MiB free: the cache is made half its size at the next reading, the four sent back
+        others.store((700 << 20) + (6 << 30), Relaxed);
+        free.store(100 << 20, Relaxed);
+        s.tick().unwrap();
+        assert_eq!(s.be.resizes, [0.5]);
+        assert_eq!(s.be.budget, Some(1024));
+        let p = rt.pressure();
+        assert_eq!((p.cache_bytes, p.cache_full, p.resizes), (1024 << 20, 2048 << 20, 1), "{p:?}");
+        assert!(
+            p.smaller_since.is_some() && p.words().unwrap().contains("the KV cache gave 1024 MiB of its 2048 MiB back to the GPU since"),
+            "{:?}",
+            p.words()
+        );
+        assert!(p.json().contains("\"cache_given_back_bytes\":1073741824"), "{}", p.json());
+        // (not again before CACHE_EVERY, though the GPU is still short: 100 MiB and the 1024 given back are free)
+        run_squeezed(&mut s);
+        assert_eq!(s.be.resizes, [0.5]);
+        for (p, rx) in prompts.iter().zip(&rxs) {
+            assert_eq!(collect(rx), (reference(p, 30), Finish::Length), "no gap and no repeat");
+        }
+        // a step that finds no memory: the cache is made smaller again
+        let next = s.be.steps.len() + 2;
+        s.be.no_memory = next..next + 1;
+        let p2 = prompt(90, 20);
+        let rx = add(&mut s, p2.clone(), 10).0;
+        run_squeezed(&mut s);
+        assert_eq!(collect(&rx), (reference(&p2, 10), Finish::Length));
+        assert_eq!((s.be.resizes.clone(), s.be.budget), (vec![0.5, 0.25], Some(512)));
+        // the program gives its memory back: the cache is whole again at the next reading (nothing runs), and serves
+        others.store(700 << 20, Relaxed);
+        free.store(8 << 30, Relaxed);
+        s.memory.short = None;
+        s.tick().unwrap();
+        assert_eq!((s.be.resizes.clone(), s.be.budget), (vec![0.5, 0.25, 1.0], Some(2048)));
+        let p = rt.pressure();
+        assert!(
+            p.smaller_since.is_none() && p.words().unwrap().contains("the KV cache was made smaller (down to 512 MiB) and holds its 2048 MiB again since"),
+            "{:?}",
+            p.words()
+        );
+        let p3 = prompt(95, 20);
+        let rx = add(&mut s, p3.clone(), 10).0;
+        run_squeezed(&mut s);
+        assert_eq!(collect(&rx), (reference(&p3, 10), Finish::Length));
+        assert_eq!(s.be.resizes.len(), 3, "nothing made another size without a reason");
+        // the program wants the memory again, and takes what the old rooms give back before the new are made: nothing fails; the requests wait and the
+        // rooms are made once there is memory, at the next readings
+        others.store((700 << 20) + (6 << 30), Relaxed);
+        free.store(100 << 20, Relaxed);
+        s.memory.every = std::time::Duration::ZERO;
+        s.be.resize_fails = 2;
+        let p4 = prompt(97, 20);
+        let rx = add(&mut s, p4.clone(), 10).0;
+        s.tick().unwrap();
+        assert!(s.memory.unmade.is_some() && s.be.unmade, "the rooms are not made: {:?}", s.memory.unmade);
+        s.tick().unwrap();
+        assert!(s.memory.unmade.is_some() && s.active.is_empty(), "nothing runs while they are not");
+        run_squeezed(&mut s);
+        assert_eq!(collect(&rx), (reference(&p4, 10), Finish::Length), "it waited and ran whole");
+        assert!(s.memory.unmade.is_none() && !s.be.unmade && rt.failed.lock().unwrap().is_none());
+        // and one that waits past MEMORY_PATIENCE for rooms that are never made ends with 503's words, the server serving on
+        (s.be.resize_fails, s.be.budget) = (usize::MAX, Some(2048));
+        (s.memory.share, s.memory.floor, s.memory.patience) = (1.0, false, std::time::Duration::ZERO);
+        let rx = add(&mut s, prompt(99, 20), 10).0;
+        for _ in 0..4 {
+            s.tick().unwrap();
+        }
+        assert_eq!(outcome(&rx).1, Err(MEMORY_TAKEN.to_string()));
+    }
+
     #[test]
     fn a_prompt_that_begins_as_an_earlier_one_finds_its_pages() {
         let mut s = Sched::new(Fake::new(32, 64), 4);
@@ -6745,6 +7066,16 @@ pub(crate) mod tests {
         /// A step that holds replies exact (`ModelStep::exact`): a prompt pass may read no token past the prompt of the request its slot runs (what a sequence wrote
         /// is read a step each when it runs again), which every pass is checked for.
         pub exact: bool,
+        /// #247, as the executor's pools under memory pressure: what other programs hold of the GPU and what is free on it (shared, a test changes them; what
+        /// the rooms give back is free too), the `budget` the plan gives the rooms where it can be made another size (`resize_cache`: a MiB a token, as bytes),
+        /// and each share it was made at.
+        pub others: Option<Arc<std::sync::atomic::AtomicU64>>,
+        pub free: Option<Arc<std::sync::atomic::AtomicU64>>,
+        pub cache_full: Option<usize>,
+        pub resizes: Vec<f64>,
+        /// The next makings of the rooms that find no memory (another program took what the old rooms gave back), and whether the rooms are unmade now.
+        pub resize_fails: usize,
+        pub unmade: bool,
     }
 
     impl SlotFake {
@@ -6822,6 +7153,12 @@ pub(crate) mod tests {
                 drawn_rounds: 0,
                 quiet: false,
                 exact: false,
+                others: None,
+                free: None,
+                cache_full: None,
+                resizes: Vec::new(),
+                resize_fails: 0,
+                unmade: false,
             }
         }
         /// A step that holds replies exact: the tokens of a prompt pass in `slot` are within the prompt the scheduler told the slot last (`prompt_len`).
@@ -7105,6 +7442,33 @@ pub(crate) mod tests {
         }
         fn swap_cost(&self, slot: i32) -> Option<(usize, f64)> {
             (self.host_room > 0 && !self.rooms[slot as usize].is_empty()).then(|| (self.rooms[slot as usize].len() * self.token_bytes, self.link))
+        }
+        fn others_hold(&self) -> Option<u64> {
+            self.others.as_ref().map(|o| o.load(Relaxed))
+        }
+        fn gpu_free(&self) -> Option<u64> {
+            let given = self.cache_full.map_or(0, |full| full.saturating_sub(self.budget.unwrap_or(full)) as u64) << 20;
+            self.free.as_ref().map(|f| f.load(Relaxed) + given)
+        }
+        fn cache_size(&self) -> Option<(u64, u64)> {
+            let full = self.cache_full.filter(|_| !self.unmade)?;
+            Some(((self.budget.unwrap_or(full) as u64) << 20, (full as u64) << 20))
+        }
+        fn resize_cache(&mut self, share: f64) -> Result<u64> {
+            let full = self.cache_full.ok_or_else(|| Error("no plan".into()))?;
+            if let Some(s) = (0..self.rooms.len()).find(|&s| !self.rooms[s].is_empty() || self.held[s] > 0) {
+                return Err(Error(format!("the cache made again while slot {s} holds {} tokens", self.rooms[s].len())));
+            }
+            if self.resize_fails > 0 {
+                (self.resize_fails, self.unmade) = (self.resize_fails - 1, true);
+                return Err(Error::of(Kind::OutOfMemory, "cuMemAlloc of 1280 MiB (143 MiB of the GPU's 22614 MiB free): out of memory (2)"));
+            }
+            self.unmade = false;
+            // (one sequence's whole window at the least, as the executor's pools)
+            let b = ((full as f64 * share) as usize / PAGE * PAGE).max(self.window).min(full);
+            (self.budget, self.named) = (Some(b), Default::default());
+            self.resizes.push(share);
+            Ok((b as u64) << 20)
         }
         fn swap_out(&mut self, slot: i32, host: &mut crate::kv_host::HostPages) -> Result<Option<u64>> {
             let s = slot as usize;
