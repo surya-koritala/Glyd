@@ -497,13 +497,15 @@ pub fn run_with(model: &str, out: &Path, threads: usize, usage: &Path, say: &(dy
     Ok(())
 }
 
-/// The planning directory of the hummingbird directory `pack --layout hummingbird --usage` makes of a release whose config.json is `config`, whose
-/// generation_config.json is `generation` (where it has one) and whose tensors are `table` (src/sizes.rs: its files' headers, here or read from the Hub by
-/// ranges before anything is downloaded): what `fit` plans the release's hummingbird level by before its directory is made (`plan::sizing::hb_planned`).
-/// It holds the release's config files, its tensors but the routed experts (`sizes::GGUF_TENSORS`: no weights, as a GGUF's planning directory has none),
-/// and a `glyd.json` of each MoE layer's record as the packer writes it, its experts' bits the recipe's share at 3 bits (hb40: a layer's 40% most used;
-/// which ones, the corpus pass says, and the bytes are the same), marked `planned`. Made under `root` once a release (keyed by the config and the table).
-pub fn plan_dir(config: &str, generation: Option<&str>, table: &crate::sizes::Table, label: &str, root: &Path) -> Result<PathBuf> {
+/// The planning directory of the hummingbird directory `pack --layout hummingbird --usage` makes of a release whose config.json is `config` and whose
+/// tensors are `table` (src/sizes.rs: its files' headers, here or read from the Hub by ranges before anything is downloaded, or given: the guide's
+/// calculator's): what `fit` plans the release's hummingbird level by before its directory is made (`plan::sizing::hb_planned`). It holds the release's
+/// config.json, its tensors but the routed experts (no weights), and a `glyd.json` of each MoE layer's record as the packer writes it, its experts' bits the
+/// recipe's share at 3 bits (hb40: a layer's 40% most used; which ones, the corpus pass says, and the bytes are the same), marked `planned`. Held in this
+/// process's memory, never written (#449: the calculator's WebAssembly writes no file, and `fit` wrote one in the cache for each release it planned so),
+/// once a release (keyed by the config and the table), at a path that names no directory on a disk (`PLANNED_ROOT`): `HbDir::open`, `is_planned`,
+/// `planned_file` and `sizes::Table::from_dir` read it there.
+pub fn plan_dir(config: &str, table: &crate::sizes::Table, label: &str) -> Result<PathBuf> {
     let c = ModelConfig::parse(config)?;
     let d = crate::runtime::describe::describe_config(&c)?;
     let layers = moe_layers(&d)?;
@@ -565,32 +567,53 @@ pub fn plan_dir(config: &str, generation: Option<&str>, table: &crate::sizes::Ta
     }
     let key: String = h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect();
     let stem: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c } else { '_' }).collect();
-    let dir = root.join(format!("{stem}-{key}"));
-    if dir.join("glyd.json").exists() {
-        return Ok(dir);
-    }
-    let tmp = root.join(format!(".tmp-{}-{stem}-{key}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    io(std::fs::create_dir_all(&tmp))?;
-    io(std::fs::write(tmp.join("config.json"), config))?;
-    if let Some(g) = generation {
-        io(std::fs::write(tmp.join("generation_config.json"), g))?;
-    }
-    rest.write(&tmp.join(crate::sizes::GGUF_TENSORS));
-    io(std::fs::write(tmp.join("glyd.json"), json::to_compact(&manifest)))?;
-    if std::fs::rename(&tmp, &dir).is_err() {
-        let _ = std::fs::remove_dir_all(&tmp);
+    let dir = Path::new(PLANNED_ROOT).join(format!("{stem}-{key}"));
+    let mut held = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.iter().any(|p| p.dir == dir) {
+        held.push(Planned { dir: dir.clone(), config: config.to_string(), manifest: json::to_compact(&manifest), rest });
     }
     Ok(dir)
 }
 
+/// Where the planning directories `plan_dir` holds in memory are (`Path::new(PLANNED_ROOT).join(...)`): a relative path no command makes.
+pub const PLANNED_ROOT: &str = "(planned in memory)";
+
+/// A planning directory held in memory (`plan_dir`): its path, its config.json, its glyd.json and its tensors but the routed experts.
+struct Planned {
+    dir: PathBuf,
+    config: String,
+    manifest: String,
+    rest: crate::sizes::Table,
+}
+
+/// The planning directories this process made (`plan_dir`), each once.
+static PLANNED: std::sync::Mutex<Vec<Planned>> = std::sync::Mutex::new(Vec::new());
+
+/// The text of the file `name` (config.json, glyd.json) of the planning directory `dir` held in memory (`plan_dir`); None where `dir` is not one.
+pub fn planned_file(dir: &Path, name: &str) -> Option<String> {
+    let held = PLANNED.lock().unwrap_or_else(|e| e.into_inner());
+    let p = held.iter().find(|p| p.dir == dir)?;
+    match name {
+        "config.json" => Some(p.config.clone()),
+        "glyd.json" => Some(p.manifest.clone()),
+        _ => None,
+    }
+}
+
+/// The tensors of the planning directory `dir` held in memory (`plan_dir`): the release's but its routed experts; None where `dir` is not one.
+pub fn planned_table(dir: &Path) -> Option<crate::sizes::Table> {
+    PLANNED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.dir == dir).map(|p| p.rest.clone())
+}
+
+/// `dir`'s glyd.json: a planning directory's held in memory (`planned_file`), else the file's.
+fn manifest_text(dir: &Path) -> Option<String> {
+    planned_file(dir, "glyd.json").or_else(|| std::fs::read_to_string(dir.join("glyd.json")).ok())
+}
+
 /// Whether `dir`'s glyd.json is a planning directory's (`plan_dir`): a hummingbird directory's records with no experts' files, which `fit` plans by and
-/// nothing loads.
+/// nothing loads (one held in memory, or one an earlier `fit` wrote in the cache).
 pub fn is_planned(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("glyd.json"))
-        .ok()
-        .and_then(|t| json::parse(&t).ok())
-        .is_some_and(|m| m.get("planned").and_then(Value::as_bool) == Some(true))
+    manifest_text(dir).and_then(|t| json::parse(&t).ok()).is_some_and(|m| m.get("planned").and_then(Value::as_bool) == Some(true))
 }
 
 /// A hummingbird directory of this format opened: its MoE layers' records.
@@ -616,7 +639,7 @@ pub struct LayerRec {
 impl HbDir {
     /// `dir` where it is a hummingbird directory of this format, else None.
     pub fn open(dir: &Path) -> Result<Option<HbDir>> {
-        let Ok(text) = std::fs::read_to_string(dir.join("glyd.json")) else { return Ok(None) };
+        let Some(text) = manifest_text(dir) else { return Ok(None) };
         let m = json::parse(&text).map_err(|e| Error(format!("{}: glyd.json: {e}", dir.display())))?;
         if m.get("format").and_then(Value::as_str) != Some(FORMAT) {
             return Ok(None);
@@ -860,8 +883,11 @@ pub(crate) mod tests {
         run(src.to_str().unwrap(), &out, 2, &up).unwrap();
         let config = std::fs::read_to_string(src.join("config.json")).unwrap();
         let table = crate::sizes::Table::from_dir(&src).unwrap();
-        let planned = plan_dir(&config, None, &table, "tiny", &dir.join("plan")).unwrap();
-        assert_eq!(plan_dir(&config, None, &table, "tiny", &dir.join("plan")).unwrap(), planned, "made once");
+        let planned = plan_dir(&config, &table, "tiny").unwrap();
+        assert_eq!(plan_dir(&config, &table, "tiny").unwrap(), planned, "made once");
+        // (held in memory: nothing written, here or anywhere)
+        assert!(!planned.exists() && !dir.join("plan").exists() && planned.starts_with(PLANNED_ROOT), "{}", planned.display());
+        assert_eq!(planned_file(&planned, "config.json").as_deref(), Some(config.as_str()));
         let (made, plan) = (HbDir::open(&out).unwrap().unwrap(), HbDir::open(&planned).unwrap().unwrap());
         assert_eq!(made.layers.len(), plan.layers.len());
         for (m, p) in made.layers.iter().zip(&plan.layers) {
