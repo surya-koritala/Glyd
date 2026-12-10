@@ -374,6 +374,85 @@ const EXPERTS: Names = &[
 const GATING: &[(u64, &str)] = &[(1, "softmax"), (2, "sigmoid")];
 
 /// The families whose GGUF form the engine reads.
+/// AliceAI's keys: the Kimi delta attention's heads (`ssm.*`, `kda.head_dim`), the gated attention's, the experts', the depth mix's groups
+/// (`attn_res.block_size`); its draft layer, which the converter counts with the layers, counted apart.
+const ALICE_KEYS: Keys = &[
+    ("hidden_size", Get::U("embedding_length")),
+    ("num_hidden_layers", Get::Less("block_count", "nextn_predict_layers")),
+    ("vocab_size", Get::Vocab),
+    ("tie_word_embeddings", Get::Tied),
+    ("rms_norm_eps", Get::F("attention.layer_norm_rms_epsilon")),
+    ("max_position_embeddings", Get::U("context_length")),
+    ("num_attention_heads", Get::U("attention.head_count")),
+    ("num_key_value_heads", Get::U("attention.head_count_kv")),
+    ("head_dim", Get::U("attention.key_length")),
+    ("rope_theta", Get::F("rope.freq_base")),
+    ("partial_rotary_factor", Get::Ratio("rope.dimension_count", "attention.key_length")),
+    ("hidden_act", Get::Lit("\"silu\"")),
+    ("layer_types", Get::Kinds("attention.recurrent_layers", "linear_attention", "full_attention")),
+    ("block_attn_res_block_size", Get::U("attn_res.block_size")),
+    ("linear_conv_kernel_dim", Get::U("ssm.conv_kernel")),
+    ("linear_key_head_dim", Get::U("ssm.state_size")),
+    ("linear_num_key_heads", Get::U("ssm.group_count")),
+    ("linear_value_head_dim", Get::U("kda.head_dim")),
+    ("linear_num_value_heads", Get::Div("ssm.inner_size", "kda.head_dim")),
+    ("kda_allow_negative_eigenvalues", Get::Lit("false")),
+    ("number_of_conv_states", Get::Lit("3")),
+    ("num_experts", Get::U("expert_count")),
+    ("num_experts_per_tok", Get::U("expert_used_count")),
+    ("moe_intermediate_size", Get::U("expert_feed_forward_length")),
+    ("shared_expert_intermediate_size", Get::U("expert_shared_feed_forward_length")),
+    ("router_score_function", Get::Named("expert_gating_func", GATING)),
+    ("router_bias_correction", Get::Has("exp_probs_b")),
+    ("mtp_num_hidden_layers", Get::Uo("nextn_predict_layers")),
+];
+
+/// AliceAI's tensors: the release's names, the norms before each part, the attention's queries' and keys' and the final norm stored as 1 + w; the depth
+/// mix's scores and the shared expert's gate as vectors (the release's [1, hidden]: the description's shape), the delta attention's convolutions squeezed,
+/// the router and its choice bias under names with no suffix.
+const ALICE_TENSORS: Names = &[
+    ("token_embd.weight", "model.embed_tokens.weight", &[]),
+    ("output.weight", "lm_head.weight", &[]),
+    ("output_norm.weight", "model.norm.weight", &[Op::LessOne]),
+    ("output_res_norm.weight", "model.attnres_final.res_norm_weight", &[]),
+    ("output_res_score.weight", "model.attnres_final.res_proj.weight", &[]),
+    ("blk.{L}.attn_norm.weight", "model.layers.{L}.input_layernorm.weight", &[Op::LessOne]),
+    ("blk.{L}.ffn_norm.weight", "model.layers.{L}.post_attention_layernorm.weight", &[Op::LessOne]),
+    ("blk.{L}.attn_res_norm.weight", "model.layers.{L}.attn_res_norm_weight", &[]),
+    ("blk.{L}.attn_res_score.weight", "model.layers.{L}.attn_res_proj.weight", &[]),
+    ("blk.{L}.ffn_res_norm.weight", "model.layers.{L}.mlp_res_norm_weight", &[]),
+    ("blk.{L}.ffn_res_score.weight", "model.layers.{L}.mlp_res_proj.weight", &[]),
+    ("blk.{L}.ssm_q.weight", "model.layers.{L}.linear_attn.q_proj.weight", &[]),
+    ("blk.{L}.ssm_k.weight", "model.layers.{L}.linear_attn.k_proj.weight", &[]),
+    ("blk.{L}.ssm_v.weight", "model.layers.{L}.linear_attn.v_proj.weight", &[]),
+    ("blk.{L}.ssm_o.weight", "model.layers.{L}.linear_attn.o_proj.weight", &[]),
+    ("blk.{L}.ssm_conv1d_q.weight", "model.layers.{L}.linear_attn.q_conv1d.weight", &[Op::Conv]),
+    ("blk.{L}.ssm_conv1d_k.weight", "model.layers.{L}.linear_attn.k_conv1d.weight", &[Op::Conv]),
+    ("blk.{L}.ssm_conv1d_v.weight", "model.layers.{L}.linear_attn.v_conv1d.weight", &[Op::Conv]),
+    ("blk.{L}.ssm_b.weight", "model.layers.{L}.linear_attn.b_proj.weight", &[]),
+    ("blk.{L}.ssm_f_a.weight", "model.layers.{L}.linear_attn.f_a_proj.weight", &[]),
+    ("blk.{L}.ssm_f_b.weight", "model.layers.{L}.linear_attn.f_b_proj.weight", &[]),
+    ("blk.{L}.ssm_g_a.weight", "model.layers.{L}.linear_attn.g_a_proj.weight", &[]),
+    ("blk.{L}.ssm_g_b.weight", "model.layers.{L}.linear_attn.g_b_proj.weight", &[]),
+    ("blk.{L}.ssm_a_log_bias.weight", "model.layers.{L}.linear_attn.a_log_bias", &[]),
+    ("blk.{L}.ssm_dt_bias.weight", "model.layers.{L}.linear_attn.dt_bias", &[]),
+    ("blk.{L}.ssm_out_norm.weight", "model.layers.{L}.linear_attn.o_norm.weight", &[]),
+    ("blk.{L}.attn_q.weight", "model.layers.{L}.self_attn.q_proj.weight", &[]),
+    ("blk.{L}.attn_k.weight", "model.layers.{L}.self_attn.k_proj.weight", &[]),
+    ("blk.{L}.attn_v.weight", "model.layers.{L}.self_attn.v_proj.weight", &[]),
+    ("blk.{L}.attn_output.weight", "model.layers.{L}.self_attn.o_proj.weight", &[]),
+    ("blk.{L}.attn_q_norm.weight", "model.layers.{L}.self_attn.q_norm.weight", &[Op::LessOne]),
+    ("blk.{L}.attn_k_norm.weight", "model.layers.{L}.self_attn.k_norm.weight", &[Op::LessOne]),
+    ("blk.{L}.ffn_gate_inp", "model.layers.{L}.mlp.gate.weight", &[]),
+    ("blk.{L}.exp_probs_b", "model.layers.{L}.mlp.gate.e_score_correction_bias", &[]),
+    ("blk.{L}.ffn_gate_up_exps.weight", "model.layers.{L}.mlp.experts.gate_up_proj", &[]),
+    ("blk.{L}.ffn_down_exps.weight", "model.layers.{L}.mlp.experts.down_proj", &[]),
+    ("blk.{L}.ffn_gate_shexp.weight", "model.layers.{L}.mlp.shared_expert.gate_proj.weight", &[]),
+    ("blk.{L}.ffn_up_shexp.weight", "model.layers.{L}.mlp.shared_expert.up_proj.weight", &[]),
+    ("blk.{L}.ffn_down_shexp.weight", "model.layers.{L}.mlp.shared_expert.down_proj.weight", &[]),
+    ("blk.{L}.ffn_gate_inp_shexp.weight", "model.layers.{L}.mlp.shared_expert_gate.weight", &[]),
+];
+
 /// Inkling 2's keys, both sizes' (nested under the release's `text_config`): its heads, KV heads and head widths of its full layers and of its sliding
 /// ones (each layer's in a list, by the sliding pattern), its sliding layers as a list of them, its relative-position logits, clips and log scaling,
 /// its short convolutions' taps, the depth mix's groups, its experts' width, route scale and soft-caps. The keys every release has that the file does
@@ -1932,6 +2011,18 @@ pub const ROWS: &[Row] = &[
         ],
     },
     Row {
+        archs: &["alice_ai"],
+        when: None,
+        family: "AliceAI",
+        architecture: "AliceAIForCausalLM",
+        model_type: "alice_ai",
+        keys: &[ALICE_KEYS],
+        splits: &[],
+        tensors: &[ALICE_TENSORS],
+        refuse: &[],
+        ints: &[],
+    },
+    Row {
         archs: &["inkling2"],
         when: None,
         family: "Inkling 2",
@@ -2033,11 +2124,11 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
          Q3_K blocks",
     ),
     (
-        &["alice_ai", "aliceai"],
+        &["aliceai"],
         "AliceAI",
-        "its GGUF form is not mapped yet: no row reads its names (the depth mix's scores stored as vectors where the release has [1, hidden] \
-         products, the router and its choice bias under names of no suffix, the delta attention's convolutions squeezed), which two converters \
-         write under two architecture names",
+        "this converter's form (not the `alice_ai` one, which is read) holds no weights of the depth mix's norms (`attn_res_norm`, `ffn_res_norm`, \
+         `output_res_norm`), which the release has, and joins the delta attention's three convolutions into one: it does not hold the release's \
+         tensors",
     ),
 ];
 
@@ -4278,6 +4369,34 @@ mod tests {
             .map(|(n, v)| (n.clone(), v[1].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect()))
             .collect();
         a_recorded_qwen4_gguf_is_its_release("Qwen3.8-Flash-Next-BF16", cfg, release);
+    }
+
+    /// AliceAI (`alice_ai`), round the converter and back: the norms before each part, the attention's queries' and keys' and the final norm stored as
+    /// 1 + w, the depth mix's scores and the shared expert's gate as vectors, the delta attention's convolutions squeezed.
+    #[test]
+    fn an_aliceai_gguf_is_its_release() {
+        round_trip("alice_ai", manifest("alice"), &[], &[], false);
+    }
+
+    /// robolamp's AliceAI Foundation 80B-A3B Base GGUF in BF16 (its four parts recorded as one table), against the release's header: the config the
+    /// file makes describes as the release's (its draft layer counted, as the file counts it), it runs under the same support row, and its tensors are
+    /// the release's but for the draft layer's (`mtp.`), which the description leaves by name and the reading does not write.
+    #[test]
+    fn the_released_aliceai_gguf_is_its_release() {
+        let (g, record) = recorded_gguf_with("AliceAI-Foundation-80B-A3B-Base-BF16");
+        let (row, mine, outs) = crate::gguf::read(&g, &|t| Gguf::recorded_values(&record, &t.name)).unwrap_or_else(|e| panic!("{}", e.what));
+        assert_eq!(row.family, "AliceAI");
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/AliceAI-Foundation-80B-A3B-Base.json");
+        let h: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let cfg: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        let (a, b) = (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{}", e.msg)));
+        assert!(text(&b) == text(&a), "the GGUF's description is not the release's:\n{mine:#}");
+        assert_eq!(crate::support::family(&mine.to_string(), "m").map_err(|r| r.what), crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what));
+        let release = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+        let want: BTreeMap<String, Vec<u64>> = release.rows.iter().filter(|r| !r.name.starts_with("mtp.")).map(|r| (r.name.clone(), r.shape.clone())).collect();
+        let got: BTreeMap<String, Vec<u64>> = outs.iter().map(|o| (o.name.clone(), o.shape.clone())).collect();
+        assert_eq!(got.len(), 1287, "the file's 1,307 tensors, the draft layer's 20 left");
+        assert_eq!(got, want, "the tensors");
     }
 
     /// The tensors Inkling 2's release keeps in f32 (a model of `cfg`): its depth mix's queries, the loop's cross-pass queries and the choice biases.

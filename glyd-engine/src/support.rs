@@ -737,7 +737,7 @@ pub static GGUF: [GgufForms; 38] = [
     gguf("Kolibri", &["kolibri1"], &[]),
     gguf("Beam", &["beam"], &[]),
     gguf("A.X", &[], &["axk2"]),
-    gguf("AliceAI", &[], &["alice_ai", "aliceai"]),
+    gguf("AliceAI", &["alice_ai"], &["aliceai"]),
     gguf("Ricursive", &["ricursive"], &[]),
     gguf("Nanbeige", &["nanbeige"], &[]),
     gguf("Dory", &["dory"], &[]),

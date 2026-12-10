@@ -46,7 +46,7 @@ else F32, F16, then the quantized one nearest the release (Q8_0, Q6_K, Q5_K_M, Q
 llama.cpp and Ollama do. The families read from GGUF are Qwen (Qwen3 and the Qwen3.5
 layout, dense and with experts), Llama and Mistral's dense decoders, Gemma 4, Granite, Domyn Edge, Mellum, Aion, Dory, Nanbeige, Ricursive, Beam,
 Flint, Kolibri, LFM, Cohere (its mixture of experts), MiniMax, Muse Glimmer, GLM-5.3, GLM-5.3-Flash, Ling, Nemotron 3 (its mixture of experts),
-Qwen 4 (Qwen3.8-Flash-Next and Qwen4) and Inkling 2 (both sizes, Inkling 2 Loop's looped layers included). The
+Qwen 4 (Qwen3.8-Flash-Next and Qwen4), Inkling 2 (both sizes, Inkling 2 Loop's looped layers included) and AliceAI. The
 file's metadata becomes the config.json of the family's release and its tensors the release's tensors, what llama.cpp's converter changed undone
 (a latent attention's product it stores as two tensors is joined back), so the engine describes and runs the file as it does the release. Where
 the converter stored a decay as -exp(A_log) or exp(A_log) (the Qwen3.5 layout, GLM-5.3-Flash, Ling, Nemotron 3), that tensor is read back within an
@@ -62,7 +62,8 @@ An Inkling 2 GGUF holds the floats the converter decoded from the release's FP8 
 a bf16 copy of the release does; its draft layers and its vision tower are not in the file.
 
 A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark and Mistral Large's GGUFs hold values the converter changed past
-undoing; the GGUF forms of Hy4, Ergo, A.X-K2, ERNIE 5.5 and AliceAI are refused by name as not read yet, each saying what is missing.
+undoing; the GGUF forms of Hy4, Ergo, A.X-K2 and ERNIE 5.5 are refused by name as not read yet, each saying what is missing, and AliceAI's
+files written under the name `aliceai` (another converter's) as not holding the release's tensors.
 MiniCPM5's mixture of experts is refused by name: the engine does not run that family. Run their Hugging Face checkpoints instead.
 
 Each family's GGUF files, by the architecture name the file gives (`general.architecture`): read, refused by name with the reason, or no GGUF
@@ -95,7 +96,7 @@ form mapped (such a file is refused as an architecture of no family).
 | Kolibri | read: `kolibri1` |
 | Beam | read: `beam` |
 | A.X | refused: `axk2` |
-| AliceAI | refused: `alice_ai`, `aliceai` |
+| AliceAI | read: `alice_ai`; refused: `aliceai` |
 | Ricursive | read: `ricursive` |
 | Nanbeige | read: `nanbeige` |
 | Dory | read: `dory` |
