@@ -1,2 +1,2 @@
-outcome: refused: config keys kv_channels, loop_loss_weights, num_loops, skip_loop_final_norm, embd_pdrop, resid_pdrop
-why: looped depth (num_loops) and training's dropout: its layers are the class's, the loop is in no tensor
+outcome: refused: tensors stored as other than bf16, f16 or f32
+why: Nanbeige 4.3's FP8 release in square blocks, a stored form its family's builder reads; its layers and loop are read as the bf16 release's

@@ -9,6 +9,7 @@
 //!  - the frame (`frame`): the embedding `embed_tokens`, the final norm, and the head `lm_head` (none: tied to the embedding), its numbers the config's;
 //!  - the factors (`factors`): the embedding's, each part's output's, the scores' and the logits' factors where the config names them (Granite's
 //!    `embedding_multiplier`, `residual_multiplier`, `attention_multiplier`, `logits_scaling`);
+//!  - the looped depth (`looped`): the whole stack of layers run `num_loops` times, the final norm between passes unless `skip_loop_final_norm`;
 //!  - the norms (`norms`): pre-norm layers (a norm before each part, or a norm before and after it), every norm an RMS norm with a weight;
 //!  - the attention (`attention`): a module of `q_proj`, `k_proj`, `v_proj` and `o_proj` (their biases where the checkpoint has them), queries and keys
 //!    normed a head where it has `q_norm` and `k_norm` of a head's width, a learned sink a head where it has `sinks`; the heads, key-value heads and head
@@ -31,6 +32,7 @@ mod attention;
 mod experts;
 mod factors;
 mod frame;
+mod looped;
 mod mlp;
 mod norms;
 
@@ -70,7 +72,7 @@ pub struct Recogniser {
 
 /// The recognisers the reading is composed of: the frame, then the kinds of a layer's parts in the order a layer's tensors are looked through.
 pub const RECOGNISERS: &[&Recogniser] =
-    &[&frame::RECOGNISER, &factors::RECOGNISER, &norms::RECOGNISER, &attention::RECOGNISER, &experts::RECOGNISER, &mlp::RECOGNISER];
+    &[&frame::RECOGNISER, &factors::RECOGNISER, &looped::RECOGNISER, &norms::RECOGNISER, &attention::RECOGNISER, &experts::RECOGNISER, &mlp::RECOGNISER];
 
 /// Whether some recogniser reads the config key `k`.
 fn read_by_some_kind(k: &str) -> bool {
@@ -339,11 +341,12 @@ impl Reading<'_> {
         let mlp_said = self.mlp_options();
         self.frame_options();
         let factors = self.factors();
+        let looped = self.looped(2 * layers);
         let feeds: Vec<Option<&Feed>> = layout.iter().map(|x| x.2.as_ref()).collect();
         self.experts_keys(&feeds);
         let moe_said = self.moe(&feeds);
         let any_moe = feeds.iter().flatten().any(|f| matches!(f, Feed::Moe { .. }));
-        let (Some(eps), Some(act), Some(opts), Some(factors)) = (eps, act, opts, factors) else { return None };
+        let (Some(eps), Some(act), Some(opts), Some(factors), Ok(looped)) = (eps, act, opts, factors, looped) else { return None };
         let (mut blocks, mut roles) = (Vec::new(), Vec::new());
         let mut first: Option<attention::Shape> = None;
         for (l, (n, a, fd)) in layout.into_iter().enumerate() {
@@ -417,7 +420,7 @@ impl Reading<'_> {
             vision: None,
             tower: None,
             audio: None,
-            looped: None,
+            looped,
         })
     }
 
@@ -651,6 +654,32 @@ mod tests {
         assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("logits_scaling = 0")));
     }
 
+    /// A looped depth is the config's: the whole stack run `num_loops` times, the final norm between the passes unless `skip_loop_final_norm`; where the
+    /// config does not say which, or says the passes share their keys and values, it is refused.
+    #[test]
+    fn a_looped_depth_is_read_from_its_keys() {
+        let (mut cfg, t) = small(true, false);
+        cfg["num_loops"] = serde_json::json!(3);
+        cfg["skip_loop_final_norm"] = serde_json::json!(true);
+        cfg["loop_loss_weights"] = serde_json::json!([0.5, 1.0]);
+        let FromFiles::Recognised(r) = read(&cfg, &t) else { panic!("{:?}", read(&cfg, &t)) };
+        assert_eq!(r.described.looped, Some(Looped::whole(4, 3, Between::AsIs)));
+        assert!(r.taken.iter().any(|t| t.contains("each pass's attention keeps keys and values of its own")));
+        cfg["skip_loop_final_norm"] = serde_json::json!(false);
+        assert_eq!(read(&cfg, &t).described().unwrap().looped, Some(Looped::whole(4, 3, Between::FinalNorm)));
+        cfg["loop_loss_weights"] = serde_json::json!([1.0]);
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("1 loop_loss_weights beside num_loops = 3")));
+        cfg["loop_loss_weights"] = serde_json::json!([]);
+        cfg.as_object_mut().unwrap().remove("skip_loop_final_norm");
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("skip_loop_final_norm: whether the final norm runs")));
+        cfg["skip_loop_final_norm"] = serde_json::json!(false);
+        cfg["loop_share_kv"] = serde_json::json!(true);
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("loop_share_kv = true")));
+        cfg["loop_share_kv"] = serde_json::json!(false);
+        cfg["num_loops"] = serde_json::json!(1);
+        assert_eq!(read(&cfg, &t).described().unwrap().looped, None);
+    }
+
     /// A layer's tensors are found by `layers.N.` at a name's start or after a dot, and not inside another word.
     #[test]
     fn a_layer_is_found_by_its_number() {
@@ -742,7 +771,7 @@ mod tests {
             ("the model's rotary", w.desc.rope != g.desc.rope),
             ("the draft layers", w.desc.mtp != g.desc.mtp || w.mtp_layers != g.mtp_layers),
             ("the vision tower", w.desc.vision != g.desc.vision || w.tower.is_some()),
-            ("the looped depth", w.looped.is_some()),
+            ("the looped depth", w.looped != g.looped),
             (
                 "the weight map",
                 (&w.embed, &w.final_norm, &w.head, &w.blocks, &w.extra, &w.scales) != (&g.embed, &g.final_norm, &g.head, &g.blocks, &g.extra, &g.scales),
@@ -875,7 +904,7 @@ mod tests {
         for (name, part, keys) in [
             ("headers/granite-4.2-3b.json", "block 0's kind", factors::RECOGNISER.keys),
             ("manifest/granite_tiny_manifest.json", "block 0's kind", factors::RECOGNISER.keys),
-            ("headers/Nanbeige4.2-3B.json", "the looped depth", &[][..]),
+            ("headers/Nanbeige4.2-3B.json", "the looped depth", looped::RECOGNISER.keys),
         ] {
             let (_, cfg, t, _) = files.iter().find(|f| f.0 == name).unwrap();
             let t = t.as_ref().unwrap();
@@ -883,10 +912,14 @@ mod tests {
             let mut renamed = nameless(cfg);
             let text = renamed.get_mut("text_config").filter(|v| v.is_object()).is_some();
             let m = if text { renamed["text_config"].as_object_mut().unwrap() } else { renamed.as_object_mut().unwrap() };
+            let mut n = 0;
             for k in keys {
-                let v = m.remove(*k).unwrap_or_else(|| panic!("{name}: no {k}"));
-                m.insert(format!("unread_{k}"), v);
+                if let Some(v) = m.remove(*k) {
+                    m.insert(format!("unread_{k}"), v);
+                    n += 1;
+                }
             }
+            assert!(n > 0, "{name}: none of {keys:?}");
             let c = ModelConfig::from_value(&renamed).unwrap();
             assert!(matches!(recognise(&c, t), FromFiles::Refused(_)), "{name}");
             let FromFiles::Recognised(g) = recognise_with(&c, t, false) else { panic!("{name}: {:?}", recognise_with(&c, t, false)) };
