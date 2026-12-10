@@ -721,7 +721,7 @@ impl Dyn {
             cand: super::mla::CandAt::default(),
         };
         self.idx_pick(x, &at)?;
-        self.trace_row_picked(p, l, x, &at, (n, 0), true)?;
+        self.trace_row_picked(p, l, x, &at, (n, 0), (true, 0))?;
         self.mark("indexer: picks")
     }
 
@@ -750,7 +750,7 @@ impl Dyn {
             cand: super::mla::CandAt::default(),
         };
         self.idx_pick(x, &at)?;
-        self.trace_row_picked(p, l, x, &at, (rows, 0), true)?;
+        self.trace_row_picked(p, l, x, &at, (rows, 0), (true, 0))?;
         self.mark("indexer: picks")
     }
 
