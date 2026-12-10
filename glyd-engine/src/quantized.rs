@@ -611,7 +611,10 @@ pub fn scheme_of(config: &J, hf_quant: Option<&J>, label: &str) -> Done<Option<S
                 forms |= match (typ.as_str(), bits, f.as_str()) {
                     ("int", 2 | 4 | 8, "pack-quantized") => {
                         if int_bits.is_some_and(|b| b != bits) {
-                            return Err(refused(label, "compressed-tensors packed integer groups of different bits, where the engine decodes a checkpoint of one"));
+                            return Err(refused(
+                                label,
+                                "compressed-tensors packed integer groups of different bits, where the engine decodes a checkpoint of one",
+                            ));
                         }
                         int_bits = Some(bits);
                         CT_PACK
@@ -925,11 +928,21 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
                     }
                     (false, "F8_E4M3" | "I8", "F32" | "BF16" | "F16", [n, k]) => {
                         if scale_grid(*n, *k, sshape, s.group_size as u64).is_none() {
-                            return Err(bad(x, format!("{dtype} values of shape {shape:?} with scales of {sshape:?}, a scale of no tensor, channel, group or block")));
+                            return Err(bad(
+                                x,
+                                format!("{dtype} values of shape {shape:?} with scales of {sshape:?}, a scale of no tensor, channel, group or block"),
+                            ));
                         }
                         (vec![*n, *k], From::CtScaled)
                     }
-                    _ => return Err(bad(x, format!("{name} ({dtype}, {shape:?}) beside scales of {sd} {sshape:?}, which is none of compressed-tensors' forms the engine decodes"))),
+                    _ => {
+                        return Err(bad(
+                            x,
+                            format!(
+                                "{name} ({dtype}, {shape:?}) beside scales of {sd} {sshape:?}, which is none of compressed-tensors' forms the engine decodes"
+                            ),
+                        ))
+                    }
                 }
             }
         };
@@ -1175,7 +1188,8 @@ pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32
         }
         (From::CtScaled, _) => {
             let (d, shape) = dtype(2).ok_or_else(|| bad("no weight_scale".to_string()))?;
-            let [sr, sc, br, bc] = scale_grid(n as u64, k as u64, &shape, s.group_size as u64).ok_or_else(|| bad(format!("scales of shape {shape:?}")))?.map(|v| v as usize);
+            let [sr, sc, br, bc] =
+                scale_grid(n as u64, k as u64, &shape, s.group_size as u64).ok_or_else(|| bad(format!("scales of shape {shape:?}")))?.map(|v| v as usize);
             let sv = floats(&d, &read(2)?).ok_or_else(|| bad(format!("scales stored as {d}")))?;
             if sv.len() != sr * sc {
                 return Err(bad(format!("{} scales for a grid of {sr} x {sc}", sv.len())));
@@ -1493,7 +1507,14 @@ fn resolve_checked(model: &str, log: &dyn Fn(&str), plan: bool, check: &dyn Fn(&
 }
 
 /// `resolve_checked` with the engine's cache `cache` and the Hub `hub` (the environment's, or a test's).
-fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, check: &dyn Fn(&str, &str) -> Done<()>, cache: &Path, hub: &dyn Fn() -> Hub) -> Done<Option<String>> {
+fn resolve_in(
+    model: &str,
+    log: &dyn Fn(&str),
+    plan: bool,
+    check: &dyn Fn(&str, &str) -> Done<()>,
+    cache: &Path,
+    hub: &dyn Fn() -> Hub,
+) -> Done<Option<String>> {
     let (path, level) = split_level(model);
     let local = |dir: &Path, label: &str| -> Done<Option<String>> {
         let made = if plan {
@@ -2207,7 +2228,8 @@ mod tests {
         let ck = Checkpoint::open(&made).unwrap();
         let names: Vec<&str> = ck.names().collect();
         assert_eq!(names, ["m.a.weight", "m.b.weight", "m.c.weight", "m.d.weight", "m.e.weight", "m.f.weight", "m.norm.weight"]);
-        let got = |n: &str| -> Vec<f32> { ck.read(n).unwrap().chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect() };
+        let got =
+            |n: &str| -> Vec<f32> { ck.read(n).unwrap().chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect() };
         assert_eq!(got("m.a.weight"), [0.5, 1.0, 2.0, -4.0]);
         assert_eq!(got("m.b.weight"), [vec![2.0; 32], vec![0.5; 32]].concat());
         assert_eq!(got("m.c.weight"), [4.0, -6.0, 1.25, 0.5]);
