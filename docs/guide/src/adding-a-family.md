@@ -209,9 +209,17 @@ refused, naming the stored tensors nothing aligned, the description's tensors no
 
 To add a family's GGUF:
 
-1. `glyd-engine intake FILE.gguf` reads the file (a file of its header alone will do: the header's bytes, the rest of the file's length
-   zeros) and says whether it is read, or what did not align.
-2. Where something did not, write the family's row with those exceptions only: never a key or a name the base already gives.
+1. `glyd-engine ggufmap ORG/REPO/FILE.gguf RELEASE` (or a file on disk) finds the row's exceptions: it aligns the file's tensors to the
+   release's description as the reading does, compares each with the release's tensor by range reads of both files (nothing is
+   downloaded): as stored, or as a norm stored as 1 + w, a decay stored as exp or -exp, rows turned for the rotary, a matrix stored turned
+   or with its rows reversed, an expert's gate and up rows in two halves; and it finds the fewest config keys that make the file's
+   config describe as the release's, each read from the file's own metadata where it holds the value. It prints the row's exceptions as
+   the table's data and a verdict: the file reads with no row, reads with these exceptions, or has tensors that match nothing it knows
+   (a tensor joined from parts, split or spread over layers, a change no `Op` undoes: written by hand, or refused with the reason). A block
+   type the engine does not decode is said as such: its tensors are mapped by name and shape, their values not compared.
+2. Paste the exceptions as the family's row (its family name and a comment for each); never a key or a name the base already gives.
+   `glyd-engine intake FILE.gguf` then reads the file (a file of its header alone will do: the header's bytes, the rest of the file's
+   length zeros) and says whether it is read, or what did not align.
 3. Record the header (`glyd-engine intake FILE.gguf --record glyd-engine/tests/fixtures/gguf`), with its `.generic` file, and hold it to the
    release's recorded header (`a_recorded_gguf_is_its_release` in `gguf_arch.rs`); add a round trip of the family's small model
    (`round_trip`), and a line of the support table's GGUF column (`support::GGUF`).

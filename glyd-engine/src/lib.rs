@@ -91,6 +91,7 @@ pub mod gemma4;
 pub mod gguf;
 pub mod gguf_arch;
 pub mod gguf_base;
+pub mod ggufmap;
 pub mod gguf_pre;
 pub mod gguf_quant;
 pub mod gguf_tok;
