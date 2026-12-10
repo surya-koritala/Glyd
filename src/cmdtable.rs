@@ -372,9 +372,11 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "pull",
-        args: "MODEL[:LEVEL]",
+        args: "MODEL[:LEVEL | :QUANT]",
         summary: "download a model by name or Hub id",
-        detail: "The level's pre-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel. The model's \
+        detail: "The level's pre-packed repo where there is one, else the release's own weights, which the first run packs. A repo of GGUF files (ORG/NAME-GGUF:Q4_K_M, \
+                 or with no quantization named the file glyd run takes) and a quantized checkpoint (AWQ, GPTQ, bitsandbytes, MLX, compressed-tensors, ModelOpt NVFP4) \
+                 are downloaded and decoded into the 16-bit copy glyd run reads, as its first run would, said as lossy as the file. Downloads resume and run in parallel. The model's \
                  license is said in one line, as the Hub states it (or that it states none), with the model card's link; its LICENSE, use policy and NOTICE files are \
                  downloaded with it and kept beside what glyd makes of it. A model your token may download is one glyd runs; a gated one it cannot reach is refused, \
                  saying to accept its terms on its page and run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: \

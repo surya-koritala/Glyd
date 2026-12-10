@@ -1487,9 +1487,13 @@ fn hub_headers(hub: &Hub, remote: &hub::Remote, parts: &[hub::Entry]) -> Done<(G
 /// is taken where none is named). Some(the directory, with MODEL's `:level` kept), or None where MODEL is not one of these. `plan`: for a
 /// planning command (`plan_dir`): the directory has the config alone, and a repo that is not downloaded is read by its files' headers, not downloaded.
 pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<String>> {
+    resolve_in(model, log, plan, &crate::store::cache_root(), &Hub::from_env)
+}
+
+/// `resolve` with the engine's cache `cache` and the Hub `hub` (the environment's, or a test's).
+fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub: &dyn Fn() -> Hub) -> Done<Option<String>> {
     let (path, level) = split_level(model);
     let (path, want) = if Path::new(path).exists() { (path, None) } else { split_quant(path) };
-    let cache = crate::store::cache_root();
     let made = |p: &Path| -> Done<Option<String>> {
         let dir = if plan {
             let f = File::open(p)?;
@@ -1539,7 +1543,7 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
         return Ok(None);
     }
     // not downloaded: the Hub's listing says whether it is GGUF files (a Hub that does not answer is the usual path's to report)
-    let hub = Hub::from_env();
+    let hub = hub();
     let Ok(remote) = hub.list(path, "main") else { return Ok(None) };
     let has = |ext: &str| remote.files.iter().any(|e| e.path.ends_with(ext));
     if has(".safetensors") || !has(".gguf") {
@@ -1564,11 +1568,12 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
         sampling_said(&g).iter().for_each(|l| log(l));
         return Ok(Some(format!("{}{level}", dir.display())));
     }
-    log(&format!(
-        "glyd: {path} is GGUF files: downloading {pick}{} ({:.1} GB)",
-        if wanted.len() > 1 { format!(" and its {} parts", wanted.len() - 1) } else { String::new() },
-        wanted.iter().map(|e| e.size).sum::<u64>() as f64 / 1e9
-    ));
+    // (what is to come down: none where the file is in the Hub's cache already, which a second pull or run finds)
+    let parts = if wanted.len() > 1 { format!(" and its {} parts", wanted.len() - 1) } else { String::new() };
+    match hub.missing(&remote, &wanted) {
+        0 => log(&format!("glyd: {path} is GGUF files: {pick}{parts} downloaded already")),
+        need => log(&format!("glyd: {path} is GGUF files: downloading {pick}{parts} ({:.1} GB)", need as f64 / 1e9)),
+    }
     // (the repo's model card and license files with the parts: #243)
     let wanted: Vec<hub::Entry> = wanted.into_iter().chain(hub::card_files(&remote)).collect();
     let last = std::cell::Cell::new(std::time::Instant::now());
@@ -1585,6 +1590,31 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
         })?;
     log(&crate::license::line(path, &remote.license, hub.endpoint()));
     made(&snap.join(pick))
+}
+
+/// `glyd pull MODEL` of a GGUF (see `resolve`; a repo by either name, `ORG/NAME-GGUF:Q4_K_M` or `ORG/NAME-GGUF`): what `glyd run` does with it before it
+/// loads, the same file chosen, downloaded with its parts and the repo's card and license files, and decoded into the same 16-bit directory. Some(the
+/// line that says what was made, as lossy as the file where it is quantized) where MODEL is a GGUF, None for another model; Err: the run's refusal.
+pub fn pull(model: &str, log: &dyn Fn(&str)) -> Done<Option<String>> {
+    pull_in(model, log, &crate::store::cache_root(), &Hub::from_env)
+}
+
+/// `pull` with the engine's cache `cache` and the Hub `hub`.
+fn pull_in(model: &str, log: &dyn Fn(&str), cache: &Path, hub: &dyn Fn() -> Hub) -> Done<Option<String>> {
+    let Some(dir) = resolve_in(model, log, false, cache, hub)? else { return Ok(None) };
+    let dir = Path::new(split_level(&dir).0);
+    let file = json::parse(&std::fs::read_to_string(dir.join(SOURCE)).unwrap_or_default())
+        .ok()
+        .and_then(|v| v.get("file").and_then(J::as_str).map(str::to_string))
+        .unwrap_or_else(|| "its GGUF file".into());
+    let gb = std::fs::metadata(dir.join("model.safetensors")).map_or(0.0, |m| m.len() as f64 / 1e9);
+    let (name, at) = (split_level(model).0, crate::os::tilde(dir));
+    Ok(Some(match quantized_of(&dir.to_string_lossy()) {
+        Some(types) => {
+            format!("Pulled {name}: {file} ({types}) decoded into {at} ({gb:.1} GB of bf16 weights), which glyd run and glyd serve read: as lossy as the file")
+        }
+        None => format!("Pulled {name}: {file} read into {at} ({gb:.1} GB of bf16 weights), which glyd run and glyd serve read"),
+    }))
 }
 
 /// `glyd-engine run|serve|prepare|verify|fit|supports|preflight|costs MODEL` with MODEL a GGUF (see `resolve`): MODEL replaced by its directory (a planning command's has the config alone). Some(exit
@@ -2846,6 +2876,78 @@ mod tests {
         // (a checkpoint directory with a GGUF beside its safetensors is the checkpoint)
         assert_eq!(resolve(dir.to_str().unwrap(), &|_| {}, false).unwrap(), None);
         assert_eq!(resolve("not/a/repo/at/all", &|_| {}, false).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1008: `glyd pull` of a repo of GGUF files does what `glyd run` does with it, under either of its names: `ORG/NAME-GGUF:QUANT` downloads that file
+    /// with the repo's card and license files (nothing else) and decodes it into the directory a run reads, which records its repo, the license and how
+    /// lossy it is said; `ORG/NAME-GGUF` takes the file a run takes (the 16-bit one first). A quantization the repo does not have is refused in words
+    /// before anything is downloaded, and a repo of safetensors is not one (`pull` downloads it as it does any). Before, `pull` refused both names.
+    #[test]
+    fn pull_of_a_gguf_repo_downloads_and_decodes_what_run_does() {
+        use crate::gguf_quant as q;
+        let dir = temp("pull");
+        let quantized = tiny_model(1, 256, &|name, x| {
+            if name == "blk.0.attn_v.weight" {
+                let (values, size) = q::block(q::Q8_0).unwrap();
+                (q::Q8_0, block_bytes(1, x.len() / values, size, &[0]))
+            } else {
+                (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect())
+            }
+        })
+        .remove(0);
+        let files = vec![
+            ("tiny-Q8_0.gguf".to_string(), quantized),
+            ("tiny-BF16.gguf".to_string(), tiny_qwen3(BF16, F32)),
+            ("README.md".to_string(), b"---\nlicense: apache-2.0\n---\n".to_vec()),
+            ("LICENSE".to_string(), b"the terms".to_vec()),
+            ("parser.py".to_string(), b"print()".to_vec()),
+        ];
+        let (m, _, hub_dir) = crate::hub::tests::mock_with(files);
+        *m.about.lock().unwrap() = r#","cardData":{"license":"apache-2.0"}"#.to_string();
+        let hub = || Hub::new(&format!("http://127.0.0.1:{}", m.port), None, hub_dir.clone(), 1024, 4);
+        let cache = dir.join("cache");
+        let said = std::cell::RefCell::new(Vec::<String>::new());
+        let log = |l: &str| said.borrow_mut().push(l.to_string());
+        let stored = || -> Vec<String> { m.log.lock().unwrap().iter().filter_map(|(p, ..)| p.strip_prefix("/store/").map(str::to_string)).collect() };
+        // `ORG/NAME-GGUF:QUANT`: that file, decoded
+        let line = pull_in("org/model:Q8_0", &log, &cache, &hub).unwrap_or_else(|r| panic!("{}", r.what)).unwrap();
+        let mut got = stored();
+        got.sort();
+        got.dedup();
+        assert_eq!(got, ["LICENSE", "README.md", "tiny-Q8_0.gguf"]);
+        assert!(line.starts_with("Pulled org/model:Q8_0: tiny-Q8_0.gguf (Q8_0 (1 tensors)) decoded into ") && line.ends_with("as lossy as the file"), "{line}");
+        let license = format!("License: apache-2.0. Model card: http://127.0.0.1:{}/org/model", m.port);
+        assert!(said.borrow().contains(&license), "{said:?}");
+        assert!(said.borrow().iter().any(|l| l.contains("holds quantized weights: Q8_0 (1 tensors)") && l.contains("as lossy as the")), "{said:?}");
+        let copies = |c: &Path| -> Vec<PathBuf> { std::fs::read_dir(c.join("gguf")).unwrap().flatten().map(|e| e.path()).collect() };
+        let [copy] = &copies(&cache)[..] else { panic!("{:?}", copies(&cache)) };
+        assert_eq!(quantized_of(&copy.to_string_lossy()).as_deref(), Some("Q8_0 (1 tensors)"));
+        let record = json::parse(&std::fs::read_to_string(copy.join(SOURCE)).unwrap()).unwrap();
+        assert_eq!(record.get("repo").and_then(J::as_str), Some("org/model"));
+        assert!(copy.join("model.safetensors").exists() && copy.join("LICENSE").exists());
+        // the same again: nothing more is downloaded, the copy is the same
+        let n = stored().len();
+        assert_eq!(pull_in("org/model:Q8_0", &log, &cache, &hub).unwrap().unwrap(), line);
+        assert_eq!(stored().len(), n);
+        assert!(said.borrow().iter().any(|l| l.ends_with("is GGUF files: tiny-Q8_0.gguf downloaded already")), "{said:?}");
+        // `ORG/NAME-GGUF`: the file a run takes, the 16-bit one
+        let line = pull_in("org/model", &log, &cache, &hub).unwrap().unwrap();
+        assert!(line.starts_with("Pulled org/model: tiny-BF16.gguf read into ") && !line.contains("lossy"), "{line}");
+        assert!(stored().iter().any(|p| p == "tiny-BF16.gguf") && !stored().iter().any(|p| p == "parser.py"));
+        assert_eq!(copies(&cache).len(), 2);
+        // a quantization the repo does not have: refused, nothing downloaded
+        let n = stored().len();
+        let e = pull_in("org/model:Q4_K_M", &log, &cache, &hub).unwrap_err();
+        assert!(e.what.contains("none of the GGUF files here is Q4_K_M") && e.fix.contains("MODEL:Q4_K_M"), "{}", e.what);
+        assert_eq!(stored().len(), n);
+        let _ = std::fs::remove_dir_all(&hub_dir);
+        // a repo of safetensors: not a GGUF's to pull
+        let (m, _, hub_dir) = crate::hub::tests::mock_with(vec![("config.json".to_string(), b"{}".to_vec()), ("model.safetensors".to_string(), vec![0; 64])]);
+        let hub = || Hub::new(&format!("http://127.0.0.1:{}", m.port), None, hub_dir.clone(), 1024, 4);
+        assert_eq!(pull_in("org/model", &log, &cache, &hub).unwrap(), None);
+        assert!(!m.log.lock().unwrap().iter().any(|(p, ..)| p.starts_with("/store/")));
+        let _ = std::fs::remove_dir_all(&hub_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
