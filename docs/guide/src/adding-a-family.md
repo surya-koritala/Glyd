@@ -189,6 +189,36 @@ The GPU job runs `glyd-engine kindcheck` (every case's layer kinds, block by blo
 kindcheck lines are `ok` and its logits line is `PASS` within its bound. `glyd run ORG/NAME` on one card is the family's first run on a
 release: the plan `glyd fit` prints is the one that loads.
 
+## A family's GGUF files
+
+A GGUF file is read through what every architecture shares (`glyd-engine/src/gguf_base.rs`), aligned to the family's own description:
+
+- the config: llama.cpp's standard metadata keys (`{arch}.embedding_length`, `{arch}.attention.head_count`, `{arch}.expert_count`, ...)
+  are written under the config keys releases commonly give them; a config key the family's description says it does not understand is
+  taken out again, and the release's model type is the architecture's name where no row says another;
+- the tensors: llama.cpp's standard names (`token_embd.weight`, `blk.N.attn_q.weight`, `blk.N.ffn_gate_exps.weight`, ...) each list the
+  names releases give that tensor (`self_attn.q_proj.weight`, `attention.wq.weight`, ...); a stored tensor is the description's tensor at
+  its layer that is the first of them the description has. A stored name no table has is the description's one tensor at its layer of the
+  same shape that nothing else gave, where there is exactly one.
+
+A family's row (`ROWS` in `glyd-engine/src/gguf_arch.rs`) holds only what its converter does otherwise: a config key the release names
+differently, or that the file does not hold (`Get`: a value every release has, a list made of the file's per-layer keys), and a stored
+tensor whose name no table has or whose values the converter changed (`Op`: rows turned for the rotary, a norm stored as 1 + w, a matrix
+stored turned, a convolution's taps reversed, the experts' gate and up rows in two halves, a tensor joined from parts or split). A family
+whose converter writes nothing but the standard keys and names needs no row. A file whose architecture has no row and does not align is
+refused, naming the stored tensors nothing aligned, the description's tensors nothing gave, and the metadata keys nothing reads.
+
+To add a family's GGUF:
+
+1. `glyd-engine intake FILE.gguf` reads the file (a file of its header alone will do: the header's bytes, the rest of the file's length
+   zeros) and says whether it is read, or what did not align.
+2. Where something did not, write the family's row with those exceptions only: never a key or a name the base already gives.
+3. Record the header (`glyd-engine intake FILE.gguf --record glyd-engine/tests/fixtures/gguf`), with its `.generic` file, and hold it to the
+   release's recorded header (`a_recorded_gguf_is_its_release` in `gguf_arch.rs`); add a round trip of the family's small model
+   (`round_trip`), and a line of the support table's GGUF column (`support::GGUF`).
+4. Compare the file's tensors with the release's by range reads, the tokenizer made of the file with the release's on a few texts, and its
+   chat template with the release's.
+
 ## Lessons
 
 Each was learned by a failed GPU or CI run.
