@@ -51,7 +51,8 @@ echo "dataset: $n_files files, $raw_bytes bytes; instance $INSTANCE ($THREADS th
 mkdir -p "$WORK"
 if stat -c%s /dev/null >/dev/null 2>&1; then STATSZ='-c%s'; else STATSZ='-f%z'; fi
 if command -v sha256sum >/dev/null; then sha() { sha256sum "$1" | cut -d' ' -f1; }; else sha() { shasum -a 256 "$1" | cut -d' ' -f1; }; fi
-now() { python3 -c 'import time; print(time.time())'; }
+# (the wall clock in seconds with its fraction: bash 5's EPOCHREALTIME, else Perl's)
+now() { if [ -n "${EPOCHREALTIME:-}" ]; then echo "${EPOCHREALTIME/,/.}"; else perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; fi; }
 MANIFEST="$WORK/orig.sha256"; : > "$MANIFEST"
 for f in "${files[@]}"; do echo "$(sha "$f")  $(basename "$f")" >> "$MANIFEST"; done
 

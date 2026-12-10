@@ -21,6 +21,7 @@
 //!     cargo xtask fuzz-seed [TARGET...]                    # fuzz/corpus's seeds (fuzz_seed.rs)
 //!     cargo xtask starlings-candidate DIR                  # a private native Starlings candidate checked, not run (starlings_candidate.rs)
 //!     cargo xtask corrupt IN OUT SEED                      # one mutation of a file, the round trip's corruption checks (corrupt.rs)
+//!     cargo xtask csv-jsonl IN.csv OUT.jsonl NAME,...      # CSV rows as JSON lines, the telemetry sets' twins (csv_jsonl.rs)
 //!
 //! A task prints what it did, or says what is wrong on stderr and exits 1 (2: the command line was not understood).
 
@@ -31,6 +32,7 @@ mod ci_doctor_check;
 mod ci_plan_check;
 mod ci_restore_mtimes;
 mod corrupt;
+mod csv_jsonl;
 mod cpu_pack;
 mod fuzz_seed;
 mod gate_docs;
@@ -96,7 +98,8 @@ const TASKS: &str = "tasks:
   kernel-regs PTXAS_OUTPUT KERNELS_DIR
   fuzz-seed [TARGET...]
   starlings-candidate DIR
-  corrupt IN OUT SEED";
+  corrupt IN OUT SEED
+  csv-jsonl IN.csv OUT.jsonl NAME,NAME,...";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -123,6 +126,7 @@ fn main() {
         Some("fuzz-seed") => fuzz_seed::main(&repo(), &args[1..], &mut out),
         Some("starlings-candidate") => starlings_candidate::main(&args[1..], &mut out),
         Some("corrupt") => corrupt::main(&args[1..]),
+        Some("csv-jsonl") => csv_jsonl::main(&args[1..], &mut out),
         Some("-h" | "--help") | None => {
             println!("usage: cargo xtask TASK ...\n{TASKS}");
             return;
