@@ -1645,11 +1645,6 @@ mod tests {
             "refused: config keys final_logit_softcapping, layer_rope_the",
             "a soft-capped head, an output multiplier, gated residuals and experts in a latent: the family's own keys",
         ),
-        (
-            "headers/Muse-Spark-Open-816B-A42B-NVFP4.json",
-            "no builder: muse_spark_text: a Muse Spark checkpoint quantiz",
-            "ModelOpt's NVFP4 release, which run and serve decode to bf16 before the description reads it (src/quantized.rs)",
-        ),
         ("headers/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16.json", "refused: config keys vit_hidden_size, downsample_ratio", "the Nemotron omni wrapper (llm_config, a vision tower) over Mamba-2 layers"),
         ("headers/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json", "refused: config keys chunk_size, conv_kernel", "Mamba-2 layers (hybrid_override_pattern), a mixer the class does not take"),
         ("headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json", "refused: config keys vit_hidden_size, downsample_ratio", "the Nemotron omni wrapper (llm_config, a vision tower) over Mamba-2 layers"),

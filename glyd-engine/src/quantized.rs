@@ -1455,18 +1455,20 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Muse Spark's NVFP4 release (its recorded header, `meta-models/Muse-Spark-Open-816B-A42B-NVFP4`'s files) is read as its bf16 release: ModelOpt's
+    /// Muse Spark's NVFP4 release (its recorded header, tests/fixtures/quantized: `meta-models/Muse-Spark-Open-816B-A42B-NVFP4`'s files) is read as its bf16 release: ModelOpt's
     /// NVFP4 by its config; its 120 stacks of routed experts (layers 1 to 60, `gate_up_proj` with the gate's and the up's rows each by a global scale of
     /// its own, and `down_proj`) made bf16 stacks; its other tensors (the first and last layers' experts, every attention, the routers, the towers) kept.
     /// The tensors made are the bf16 release's (its recorded header), name for name and shape for shape, and the config made describes as the bf16
     /// release's does: the description, its roles and its shapes the same.
     #[test]
     fn muse_sparks_nvfp4_release_is_its_bf16_release() {
-        let header = |name: &str| -> serde_json::Value {
-            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers").join(name);
+        let header = |path: &str| -> serde_json::Value {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(path);
             serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
         };
-        let (nv, bf) = (header("Muse-Spark-Open-816B-A42B-NVFP4.json"), header("Muse-Spark-Open-816B-A42B.json"));
+        // (the NVFP4 release's header is kept apart from the headers every one of which describes as it is: its description refuses it as released,
+        // and this reading makes the copy that describes)
+        let (nv, bf) = (header("quantized/Muse-Spark-Open-816B-A42B-NVFP4.json"), header("headers/Muse-Spark-Open-816B-A42B.json"));
         let table = |h: &serde_json::Value| crate::sizes::Table::expand(&crate::sizes::groups_of(h).unwrap());
         let config = json::parse(nv["config"].as_str().unwrap()).unwrap();
         let s = scheme_of(&config, None, "m").unwrap().unwrap();
