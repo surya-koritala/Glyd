@@ -121,6 +121,18 @@ fn the_help_the_man_page_and_the_flag_refusals_are_made_from_the_command_table()
     let o = run(&g, &["ls", "--machine", "h100"], &d, &[]);
     assert_eq!(o.status.code(), Some(1));
     assert!(text(&o.stderr).contains("fit, doctor, bench"), "{}", text(&o.stderr));
+    // every flag of another command, as the command's own name says it once (it was `glyd: glyd run: ...`), before anything is downloaded or started
+    for (words, says) in [
+        (&["fit", "ibm-granite/granite-4.2-3b", "--port", "8000"][..], "glyd fit: --port is not a flag of this command ("),
+        (&["run", "ibm-granite/granite-4.2-3b", "--users", "4", "--prompt", "hi"][..], "glyd run: --users is not a flag of this command ("),
+        (&["pull", "ibm-granite/granite-4.2-3b", "--context", "4096"][..], "glyd pull: --context is not a flag of this command ("),
+        (&["ls", "--lora", "a=b"][..], "glyd ls: --lora is not a flag of this command ("),
+    ] {
+        let o = run(&g, words, &d, &[("GLYD_OFFLINE", "1")]);
+        assert_eq!(o.status.code(), Some(1), "{words:?}: {}", text(&o.stderr));
+        assert!(text(&o.stderr).starts_with(says) && text(&o.stderr).contains("Those that take it: "), "{words:?}: {}", text(&o.stderr));
+        assert!(text(&o.stdout).is_empty(), "{words:?}");
+    }
     // a flag that nothing reads is refused by every command before anything starts, with the nearest flag: exit 1, as the guide's table of exit codes says
     for c in ["run", "serve", "service", "fit", "prepare", "pull", "ls", "doctor"] {
         let o = run(&g, &[c, "granite4.2:3b", "--exact-reply"], &d, &[]);

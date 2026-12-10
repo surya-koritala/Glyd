@@ -1157,9 +1157,23 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
         source.push(("quantized".into(), J::String(types.clone())));
         log(&quantized_said(&file, types));
     }
+    // (the Hub repo of a file in the Hub's cache, kept beside: `glyd rm REPO` and `glyd ls` know the copy by it once the repo's files are gone. It is not
+    // part of what makes the copy the file's own: a copy made before it was kept is the file's still, and is given it)
+    let repo = crate::models::repo_of_path(path);
+    let recorded = match &repo {
+        Some(r) => json::to_python(&J::Object(source.iter().cloned().chain([("repo".into(), J::String(r.clone()))]).collect()), 2),
+        None => json::to_python(&J::Object(source.clone()), 2),
+    };
     let source = json::to_python(&J::Object(source), 2);
+    let bare = |t: &str| match json::parse(t) {
+        Ok(J::Object(o)) => Some(o.into_iter().filter(|(k, _)| k != "repo").collect::<Vec<_>>()),
+        _ => None,
+    };
     if dir.join("model.safetensors").exists() && dir.join("config.json").exists() {
-        if std::fs::read_to_string(dir.join(SOURCE)).is_ok_and(|t| t == source) {
+        if let Some(t) = std::fs::read_to_string(dir.join(SOURCE)).ok().filter(|t| bare(t).is_some() && bare(t) == bare(&source)) {
+            if repo.is_some() && t != recorded {
+                let _ = std::fs::write(dir.join(SOURCE), &recorded);
+            }
             return Ok(dir);
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1195,7 +1209,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
         ] {
             std::fs::write(tmp.join(name), text).map_err(io)?;
         }
-        std::fs::write(tmp.join(SOURCE), &source).map_err(io)?;
+        std::fs::write(tmp.join(SOURCE), &recorded).map_err(io)?;
         write_safetensors(&f, &outs, &tmp.join("model.safetensors"), lossy.is_some())
     })();
     if let Err(e) = made {
@@ -1295,7 +1309,7 @@ fn choose<'a>(names: &[&'a str], want: Option<&str>) -> Done<&'a str> {
 
 /// `MODEL:QUANT`'s model and its quantization (`ORG/NAME-GGUF:Q4_K_M`, a directory the same: llama.cpp's and Ollama's way to name one file of several),
 /// apart; a model with none is itself.
-fn split_quant(model: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_quant(model: &str) -> (&str, Option<&str>) {
     match model.rsplit_once(':') {
         Some((m, q)) if !m.is_empty() && is_quant(&q.to_ascii_lowercase()) => (m, Some(q)),
         _ => (model, None),
@@ -1956,6 +1970,39 @@ mod tests {
         assert_eq!(chat.render(&[crate::chat::Message::new("user", "hi")], false, None).unwrap(), "<|im_start|>user\nhi<|im_end|>\n");
         // a second call finds the directory
         assert_eq!(materialize(&file, &dir.join("cache"), &|_| {}).unwrap(), out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #917: a copy of a file of the Hub's cache records the file's repo in its `gguf-source.json`, so that `glyd rm REPO` and `glyd ls` know it once the
+    /// repo's files are gone; a copy made before (no repo in its record) is still the file's own, kept and given its repo, not decoded again. A file
+    /// elsewhere records none.
+    #[test]
+    fn a_copy_records_the_hub_repo_of_its_file() {
+        let dir = temp("repo-record");
+        let snap = dir.join("hub/models--nvidia--Tiny-GGUF/snapshots/0123abcd");
+        std::fs::create_dir_all(&snap).unwrap();
+        let file = snap.join("tiny-BF16.gguf");
+        std::fs::write(&file, tiny_qwen3(BF16, F32)).unwrap();
+        let out = materialize(&file, &dir.join("cache"), &|_| {}).unwrap();
+        let record = |d: &Path| json::parse(&std::fs::read_to_string(d.join(SOURCE)).unwrap()).unwrap();
+        assert_eq!(record(&out).get("repo").and_then(J::as_str), Some("nvidia/Tiny-GGUF"));
+        assert_eq!(record(&out).get("file").and_then(J::as_str), Some("tiny-BF16.gguf"));
+        // (a copy made by an earlier glyd: its record without the repo)
+        let old: Vec<(String, J)> = match record(&out) {
+            J::Object(o) => o.into_iter().filter(|(k, _)| k != "repo").collect(),
+            _ => unreachable!(),
+        };
+        std::fs::write(out.join(SOURCE), json::to_python(&J::Object(old), 2)).unwrap();
+        std::fs::write(out.join("marker"), b"kept").unwrap();
+        assert_eq!(materialize(&file, &dir.join("cache"), &|_| {}).unwrap(), out);
+        assert!(out.join("marker").exists(), "the earlier copy is kept, not decoded again");
+        assert_eq!(record(&out).get("repo").and_then(J::as_str), Some("nvidia/Tiny-GGUF"));
+        // a file that is not in the Hub's cache
+        let mine = dir.join("mine/tiny-BF16.gguf");
+        std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        std::fs::copy(&file, &mine).unwrap();
+        let out = materialize(&mine, &dir.join("cache2"), &|_| {}).unwrap();
+        assert_eq!(record(&out).get("repo"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

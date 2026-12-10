@@ -25,11 +25,23 @@ pub struct Flag {
     pub scope: Scope,
     /// What holds where nothing sets it, in words (for `glyd config show` and the file's page).
     pub default: &'static str,
+    /// A flag of development builds and of scripts: taken, and listed apart in the help and the man page (no completion offers it).
+    pub dev: bool,
 }
 
 impl Flag {
     const fn new(name: &'static str, value: &'static str, text: &'static str) -> Flag {
-        Flag { name, value, text, also: &[], scope: Scope::None, default: "" }
+        Flag { name, value, text, also: &[], scope: Scope::None, default: "", dev: false }
+    }
+
+    /// A flag of development builds and scripts (`dev`).
+    const fn dev(self) -> Flag {
+        Flag { dev: true, ..self }
+    }
+
+    /// Whether the flag is `name`, under its name or another it is taken by.
+    pub fn is(&self, name: &str) -> bool {
+        self.name == name || self.also.contains(&name)
     }
 
     const fn also(self, also: &'static [&'static str]) -> Flag {
@@ -132,6 +144,22 @@ pub struct Cmd {
     pub detail: &'static str,
     /// The shared flags it takes (names in `FLAGS`).
     pub flags: &'static [&'static str],
+    /// Its own flags, which `FLAGS` does not have (the config file and the environment set none of them), each said as this command reads it. A flag that is
+    /// neither here nor in `flags` is refused (`refuse_flag`).
+    pub own: &'static [Flag],
+}
+
+impl Cmd {
+    /// Every flag the command takes: the shared ones it names, then its own.
+    pub fn all_flags(&self) -> impl Iterator<Item = &'static Flag> {
+        let (shared, own) = (self.flags, self.own);
+        shared.iter().filter_map(|n| flag(n)).chain(own.iter())
+    }
+
+    /// Whether the command takes the flag `name` (under any of the flag's names).
+    pub fn takes(&self, name: &str) -> bool {
+        self.all_flags().any(|f| f.is(name))
+    }
 }
 
 pub const FLAGS: &[Flag] = &[
@@ -479,6 +507,44 @@ pub const FLAGS: &[Flag] = &[
     .global("off"),
 ];
 
+// The flags that are a few commands' own (`Cmd::own`), said once here.
+const LOSSY: Flag = Flag::new("lossy", "", "the kestrel level, as MODEL:kestrel names it");
+const PACK: Flag =
+    Flag::new("pack", "MODE|DIR", "the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory");
+const SPLIT: Flag =
+    Flag::new("split", "CUTS", "the layers a model is cut at to run over several GPUs, --devices naming the GPU of each part (docs/guide/src/multi-gpu.md)");
+const DRAFT: Flag = Flag::new("draft", "DIR", "a draft model's directory for speculative decoding, in place of the one found beside the model");
+const DRAFT_TOKENS: Flag = Flag::new("draft-tokens", "N", "the tokens the draft model proposes a round (8)");
+const NO_DRAFT: Flag = Flag::new("no-draft", "", "no speculative decoding where the model has a draft model");
+const EXPERT_CACHE: Flag =
+    Flag::new("expert-cache", "GIB", "the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds");
+const CPU_THREADS: Flag = Flag::new("cpu-threads", "N", "the threads that compute the experts the computer's memory holds (its cores less two)");
+const IMAGE_PIXELS: Flag = Flag::new("image-pixels", "N", "the most pixels an image is resized to, for a model that reads images");
+const HF_TOKEN: Flag = Flag::new(
+    "hf-token",
+    "TOKEN",
+    "a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)",
+);
+const OFFLOAD_MODE: Flag = Flag::new("offload-mode", "MODE", "how a miss of the expert cache is served: copy, cpu, split or auto").dev();
+const OFFLOAD_WINDOW: Flag = Flag::new("offload-window", "N", "the calls within which a second miss of an expert is worth a place in the cache (16)").dev();
+const OFFLOAD_PROMOTE: Flag = Flag::new("offload-promote", "N", "the places a call starts copying in behind it at most (4)").dev();
+const CPU_PIN: Flag = Flag::new("cpu-pin", "", "each thread of --cpu-threads on a core of its own").dev();
+const DEVICE_PLAN: Flag = Flag::new("device-plan", "", "the expert cache's plan made on the GPU").dev();
+const NO_GPU: Flag = Flag::new("no-gpu", "", "the GPU is not asked anything: from the files alone, where the GPU is busy or absent");
+// (`costs`, and `preflight --costs`: the workload the profile is made for, and the prediction's inputs)
+const COST_PROMPT: Flag = Flag::new("prompt", "N", "the prompt's tokens of the workload (1,024)");
+const COST_NEW: Flag = Flag::new("new", "N", "the tokens of the reply (256)");
+const COST_CHUNK: Flag = Flag::new("chunk", "N", "the prompt's tokens read in one step (2,048)");
+const COST_LOAD: Flag = Flag::new("load", "", "the model loaded from its directory: the engine's own allocation beside the profile");
+const COST_PREDICT: Flag =
+    Flag::new("predict", "", "the decode speed predicted from this computer's tiers (as glyd rates measures them: briefly here, where --rates names no file)");
+const COST_RATES: Flag = Flag::new("rates", "FILE", "the tiers to predict with, as glyd rates writes them");
+const COST_PLACEMENT: Flag =
+    Flag::new("placement", "NAME", "where the prediction puts the weights (docs/cost-profile.md): vram, experts_ram_cpu, experts_ssd_cpu, ...");
+const COST_GPU_EXPERTS: Flag = Flag::new("gpu-experts", "X", "the share of the experts the GPU's cache has places for (1)");
+const COST_HIT: Flag = Flag::new("hit", "X", "the share of a token's expert reads the cache has (that of --gpu-experts)");
+const COST_RAM_EXPERTS: Flag = Flag::new("ram-experts", "X", "the share of the experts the computer's memory holds, the rest on the disk (1)");
+
 pub const CMDS: &[Cmd] = &[
     Cmd {
         name: "run",
@@ -488,14 +554,35 @@ pub const CMDS: &[Cmd] = &[
                  said in a line where it is a lossy one. \
                  --prompt TEXT answers once and exits: within 2,048 tokens (--max-tokens N), of which the thinking of a model that thinks takes at most half \
                  (--reasoning-budget N: that many, -1 no bound; --no-think: none). Where the service is running the chat goes through it.",
-        flags: &["context", "users", "device", "devices", "port", "host", "load-mode", "host-margin", "exact-replies", "offline"],
+        flags: &["context", "device", "devices", "port", "host", "load-mode", "host-margin", "host-memory", "exact-replies", "offline", "no-think", "reasoning-budget", "chat-template", "temperature", "top-p", "top-k", "min-p", "repetition-penalty", "presence-penalty", "frequency-penalty", "samplers", "yes", "status-file"],
+        own: &[
+            Flag::new("prompt", "TEXT", "answer TEXT once and exit (-p TEXT is the same); with none, a prompt piped in is answered once"),
+            Flag::new("max-tokens", "N", "the most tokens of that answer (2,048, and never more than the context has left after the prompt)"),
+            Flag::new("image", "FILE", "an image read with the prompt, before its text, by a model that reads images (once for each image)"),
+            Flag::new("chat", "", "a chat where the standard input is not a terminal: its lines are the turns, not one prompt"),
+            LOSSY,
+            PACK,
+            SPLIT,
+            DRAFT,
+            DRAFT_TOKENS,
+            NO_DRAFT,
+            EXPERT_CACHE,
+            CPU_THREADS,
+            IMAGE_PIXELS,
+            HF_TOKEN,
+            OFFLOAD_MODE,
+            OFFLOAD_WINDOW,
+            OFFLOAD_PROMOTE,
+            CPU_PIN,
+            DEVICE_PLAN,
+        ],
     },
     Cmd {
         name: "serve",
         args: "MODEL[:LEVEL]",
         summary: "the OpenAI-compatible API and the chat page",
-        detail: "Also the Anthropic and Ollama request shapes (docs/serve-api.md). GLYD_API_KEY, in the environment, guards /v1. Every flag below has an environment variable (GLYD_ and \
-                 its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.",
+        detail: "Also the Anthropic and Ollama request shapes (docs/serve-api.md). GLYD_API_KEY, in the environment, guards /v1. Every flag under Flags below has an environment variable \
+                 (GLYD_ and its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.",
         flags: &[
             "context",
             "users",
@@ -572,6 +659,26 @@ pub const CMDS: &[Cmd] = &[
             "yes",
             "offline",
         ],
+        own: &[
+            Flag::new("with", "MODEL", "a second model served beside the first in this process, on --with-port (else the first free port after the first model's)"),
+            Flag::new("with-port", "N", "the port of --with's model"),
+            Flag::new("page", "DIR", "the chat page in DIR (its chat.html and the files in its web/) in place of the built-in one"),
+            LOSSY,
+            PACK,
+            SPLIT,
+            DRAFT,
+            DRAFT_TOKENS,
+            NO_DRAFT,
+            EXPERT_CACHE,
+            CPU_THREADS,
+            IMAGE_PIXELS,
+            HF_TOKEN,
+            OFFLOAD_MODE,
+            OFFLOAD_WINDOW,
+            OFFLOAD_PROMOTE,
+            CPU_PIN,
+            DEVICE_PLAN,
+        ],
     },
     Cmd {
         name: "pull",
@@ -580,23 +687,29 @@ pub const CMDS: &[Cmd] = &[
         detail: "The level's pre-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel; a gated model says where to accept \
                  its licence and to run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate-networks.md.",
         flags: &["offline"],
+        own: &[PACK, HF_TOKEN],
     },
     Cmd {
         name: "ls",
         args: "",
         summary: "the models downloaded, with their level and size on disk",
-        detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size. The packed copies made for this GPU \
-                 are totalled below.",
+        detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with \
+                 their base model. The packed copies made for this GPU are totalled below, and what was made for models that are not downloaded (their Hub files \
+                 gone) is listed by the name glyd rm takes.",
         flags: &["json", "all"],
+        own: &[],
     },
     Cmd {
         name: "rm",
         args: "MODEL[:LEVEL]",
-        summary: "take a model out of the cache, and its packed copies",
-        detail: "A name with no level takes every level of the model, and the copies decoded from its GGUF files or quantized weights. A file the Hub cache's \
-                 shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes out the copies decoded from that file (the file stays). \
-                 No other model's files are touched.",
-        flags: &[],
+        summary: "take a model out of the cache, and what was made from it",
+        detail: "A name with no level takes every level of the model, and what glyd made from it: the copies decoded from its GGUF files or quantized weights, \
+                 its packed copies, saved experts and hummingbird directory, whether or not its files are still in the Hub's cache. REPO:Q4_K_M takes one of a \
+                 GGUF repo's files and its copies. A file the Hub cache's shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes \
+                 out the copies decoded from that file (the file stays), and a name glyd ls lists under what was made for models that are not downloaded \
+                 (gguf/STEM-KEY) that copy. No other model's files are touched.",
+        flags: &["offline"],
+        own: &[],
     },
     Cmd {
         name: "create",
@@ -606,23 +719,28 @@ pub const CMDS: &[Cmd] = &[
                  a GGUF adapter and a parameter Glyd has no field for are refused, named). A variant holds no weights; glyd serve NAME serves its base with its settings \
                  (its adapter under its name), and the service serves two variants of one base on one load. glyd rm NAME takes it out.",
         flags: &[],
+        own: &[Flag::new("file", "MODELFILE", "the Modelfile (-f MODELFILE is the same)")],
     },
-    Cmd { name: "cp", args: "SOURCE DEST", summary: "copy a variant, or give a model a second name, as a variant", detail: "", flags: &[] },
+    Cmd { name: "cp", args: "SOURCE DEST", summary: "copy a variant, or give a model a second name, as a variant", detail: "", flags: &[],
+        own: &[] },
     Cmd {
         name: "show",
         args: "NAME",
         summary: "a variant's Modelfile, or what a model's name stands for",
         detail: "",
         flags: &[],
+        own: &[],
     },
     Cmd {
         name: "ps",
         args: "",
         summary: "what the background service holds, and when each model unloads",
         detail: "",
-        flags: &["json", "port"],
+        flags: &["json", "port", "config"],
+        own: &[],
     },
-    Cmd { name: "stop", args: "MODEL | --all", summary: "unload a model from the service now", detail: "The service stays. glyd service stop ends the service itself.", flags: &["all", "port"] },
+    Cmd { name: "stop", args: "MODEL | --all", summary: "unload a model from the service now", detail: "The service stays. glyd service stop ends the service itself.", flags: &["all", "port", "config"],
+        own: &[] },
     Cmd {
         name: "service",
         args: "[install | uninstall | status | stop | pin MODEL | unpin MODEL]",
@@ -707,8 +825,10 @@ pub const CMDS: &[Cmd] = &[
             "allow-remote-manage",
             "allow-unsigned-local",
             "drain-timeout",
+            "offline",
             "json",
         ],
+        own: &[HF_TOKEN, Flag::new("background", "", "no console window of its own (the scheduled task of Windows starts it so)").dev()],
     },
     Cmd {
         name: "config",
@@ -717,6 +837,7 @@ pub const CMDS: &[Cmd] = &[
         detail: "show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the \
                  command's own). path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).",
         flags: &["config", "json"],
+        own: &[],
     },
     Cmd {
         name: "completion",
@@ -725,27 +846,35 @@ pub const CMDS: &[Cmd] = &[
         detail: "bash: source <(glyd completion bash). zsh: glyd completion zsh > a file named _glyd in a directory of $fpath. fish: glyd completion fish > \
                  ~/.config/fish/completions/glyd.fish. PowerShell: glyd completion powershell | Out-String | Invoke-Expression.",
         flags: &[],
+        own: &[],
     },
     Cmd {
         name: "fit",
         args: "MODEL[:LEVEL]",
         summary: "what a run would do on this computer, before anything is downloaded",
         detail: "The level, where the weights go, the context and the predicted tokens a second. --machine plans for another computer.",
-        flags: &["context", "users", "device", "devices", "machine", "load-mode", "host-margin", "json"],
+        flags: &["context", "users", "device", "devices", "machine", "load-mode", "host-margin", "host-memory", "kv-host-memory", "json", "offline"],
+        own: &[LOSSY, PACK, SPLIT, DRAFT, NO_DRAFT, EXPERT_CACHE, HF_TOKEN],
     },
     Cmd {
         name: "doctor",
         args: "[--bundle [FILE]] [--no-logs] [--report [MODEL ...]]",
         summary: "what this computer has for running models, each check with the line that fixes it",
         detail: "--bundle writes the same as one file to attach to an issue. --report prints a short report to share in public: the computer's lines, the models named and the latest crash record (glyd run, serve or service ended by a panic or an engine error: written in the state folder, the last 5 kept, GLYD_NO_CRASH_RECORD=1 turns it off), with no folder, token, prompt or other model's name; it is sent nowhere.",
-        flags: &["machine", "json"],
+        flags: &["machine", "json", "offline"],
+        own: &[
+            Flag::new("bundle", "[FILE]", "the same as one file to attach to an issue (glyd-doctor-DATE.json where no FILE is named)"),
+            Flag::new("report", "", "a short report to share in public: the computer's lines, the MODELs named after it and the latest crash record"),
+            Flag::new("no-logs", "", "the bundle without the service's logs"),
+        ],
     },
     Cmd {
         name: "names",
         args: "[update]",
         summary: "the model names (granite4.2, qwen3.8:27b, ...) and their Hub repos; update fetches the latest release's",
         detail: "A name that is not known is looked up once a day in the latest release's manifest (GLYD_NO_REFRESH=1 stops that); the fetched file is checked against the sha256 the release lists.",
-        flags: &["json"],
+        flags: &["json", "offline"],
+        own: &[],
     },
     Cmd {
         name: "update",
@@ -757,46 +886,131 @@ pub const CMDS: &[Cmd] = &[
                  nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve \
                  look for a newer release when they start, at most once a day, and say in one line where one is out; GLYD_NO_UPDATE_CHECK=1 or update_check = false \
                  in the config file stops that, and it is never made offline, where CI is set, or for more than two seconds.",
-        flags: &[],
+        flags: &["offline"],
+        own: &[Flag::new("check", "", "say what is installed and what is newest, and change nothing")],
     },
-    Cmd { name: "login", args: "", summary: "save a Hugging Face token (for a gated model)", detail: "The token is kept in the Hub client's own file.", flags: &[] },
+    Cmd { name: "login", args: "", summary: "save a Hugging Face token (for a gated model)", detail: "The token is kept in the Hub client's own file.", flags: &[],
+        own: &[] },
     Cmd {
         name: "supports",
         args: "MODEL",
         summary: "whether the engine runs a model, from its config alone",
         detail: "Exit 0 it does, 3 it does not.",
-        flags: &["json"],
+        flags: &["json", "offline"],
+        own: &[LOSSY, HF_TOKEN],
     },
     Cmd {
         name: "preflight",
         args: "[MODEL[:LEVEL]]",
         summary: "whether the engine will certainly run a model on this computer, before a download",
         detail: "Exit 0 it will, 3 it will not (and why), 1 that could not be told.",
-        flags: &["context", "users", "json"],
+        flags: &["context", "device", "devices", "host-margin", "host-memory", "json", "offline"],
+        own: &[
+            Flag::new("costs", "", "the model's cost profile as JSON, as glyd costs prints it, with its flags"),
+            LOSSY,
+            PACK,
+            SPLIT,
+            DRAFT,
+            NO_DRAFT,
+            EXPERT_CACHE,
+            HF_TOKEN,
+            COST_PROMPT,
+            COST_NEW,
+            COST_CHUNK,
+            COST_LOAD,
+            COST_PREDICT,
+            COST_RATES,
+            COST_PLACEMENT,
+            COST_GPU_EXPERTS,
+            COST_HIT,
+            COST_RAM_EXPERTS,
+            NO_GPU,
+        ],
     },
-    Cmd { name: "prepare", args: "MODEL[:LEVEL]", summary: "download a model and pack it for this GPU", detail: "Any model the engine runs, at the level glyd run would load it at (the one given, else the one that fits this computer).", flags: &["context", "host-margin"] },
-    Cmd { name: "costs", args: "MODEL[:LEVEL] [--predict]", summary: "a model's cost profile and predicted decode speed", detail: "docs/cost-profile.md.", flags: &["context"] },
-    Cmd { name: "rates", args: "[--dir DIR]", summary: "this computer's memory tiers, measured", detail: "The GPU's memory, the link to it, the main memory and the disk under DIR.", flags: &[] },
+    Cmd { name: "prepare", args: "MODEL[:LEVEL]", summary: "download a model and pack it for this GPU", detail: "Any model the engine runs, at the level glyd run would load it at (the one given, else the one that fits this computer).", flags: &["context", "device", "devices", "host-margin", "host-memory", "exact-replies", "yes", "offline"],
+        own: &[LOSSY, PACK, SPLIT, DRAFT, NO_DRAFT, EXPERT_CACHE, HF_TOKEN] },
+    Cmd { name: "costs", args: "MODEL[:LEVEL] [--predict]", summary: "a model's cost profile and predicted decode speed", detail: "docs/cost-profile.md.", flags: &["context", "offline"],
+        own: &[
+            COST_PROMPT,
+            COST_NEW,
+            COST_CHUNK,
+            COST_LOAD,
+            COST_PREDICT,
+            COST_RATES,
+            COST_PLACEMENT,
+            COST_GPU_EXPERTS,
+            COST_HIT,
+            COST_RAM_EXPERTS,
+            NO_GPU,
+            HF_TOKEN,
+        ] },
+    Cmd { name: "rates", args: "[--dir DIR]", summary: "this computer's memory tiers, measured", detail: "The GPU's memory, the link to it, the main memory and the disk under DIR.", flags: &[],
+        own: &[
+            Flag::new("dir", "DIR", "a directory whose disk is measured too, and with a packed model in it the engine's own product"),
+            Flag::new("mib", "N", "the MiB of the buffer each tier is read over (512)"),
+            Flag::new("reps", "N", "the passes over it (10)"),
+            NO_GPU,
+        ] },
     Cmd {
         name: "bench",
         args: "MODEL[:LEVEL] [--suite gate|bar|full]",
         summary: "the benchmark harness: fixed prompts at fixed concurrencies, the speed as JSON",
         detail: "docs/bench.md. --compare BASE CAND is the regression gate; --bar is the speed bar of a GPU.",
-        flags: &["context", "users", "machine", "json"],
+        flags: &["context", "users", "machine", "port", "host-memory", "json"],
+        own: &[
+            Flag::new("suite", "NAME", "the loads: gate (the default), bar, full, occupancy, ... (docs/bench.md)"),
+            Flag::new("loads", "LIST", "the loads by hand: KIND:USERS, as short:1,4k:8"),
+            Flag::new("runs", "N", "the rounds of each load (5)"),
+            Flag::new("warmup", "N", "the rounds run first and not counted (1)"),
+            Flag::new("max-tokens", "N", "the tokens of each reply (128)"),
+            Flag::new("against", "URL", "measure a server that is running, in place of one the bench starts"),
+            Flag::new("model", "NAME", "the model's name in the requests to --against's server"),
+            Flag::new("engine", "NAME", "the engine --against's server is, for the record (glyd for the server the bench starts)"),
+            Flag::new("label", "TEXT", "a label kept in the result"),
+            Flag::new("source", "REPO", "the model the weights came from, for the record"),
+            Flag::new("bits", "B", "the bits a weight of the level, for the record"),
+            Flag::new("params", "B", "the model's parameters, in billions, for the record"),
+            Flag::new("weights-gib", "GIB", "the weights' size where the server does not say it"),
+            Flag::new("bandwidth-gbs", "X", "the GPU's memory bandwidth where the bench's table has no figure for it"),
+            Flag::new("quiet", "", "no line for each round"),
+            Flag::new("eval", "SUITE", "a quality suite run with the loads (gsm8k, gsm8k:N)"),
+            Flag::new("quality", "", "the next-token distribution after 48 prefixes of one text, kept in the result"),
+            Flag::new("quality-ref", "FILE", "a result whose distribution the KL is taken against"),
+            Flag::new("out", "FILE", "where the result is written (else the standard output)"),
+            Flag::new("compare", "", "BASE CAND: the regression gate, CAND's results against BASE's"),
+            Flag::new("synthetic", "X", "with --compare, CAND's speeds scaled by X first: the gate's own check"),
+            Flag::new("history", "DIR", "with --compare, earlier results on the same GPU and model, for the spread from one session to another"),
+            Flag::new("z", "X", "with --compare, the deviations of the spread that are noise (3)"),
+            Flag::new("floor", "X", "with --compare, the least share of a change that is not noise (0.003)"),
+            Flag::new("kl-max", "X", "with --compare and --quality, the largest mean KL that passes (0.005)"),
+            Flag::new("bar", "", "A B: the speed bar of a GPU, from two results"),
+            Flag::new("noise", "X", "with --bar, the share of a speed that is noise (0.03)"),
+            Flag::new("gpu-name", "NAME", "with --bar, the GPU's name where the result does not say it"),
+            Flag::new("cc", "M.m", "with --bar, the GPU's compute capability where the result does not say it"),
+            Flag::new("family", "NAME", "with --bar, the model's family where the result does not say it"),
+            Flag::new("released", "DATE", "with --bar, the model's release date where the result does not say it"),
+            Flag::new("stale-ok", "", "with --bar, results of a model released more than 6 months ago are taken"),
+            Flag::new("report", "DIR", "the results in DIR as one table"),
+            Flag::new("title", "TEXT", "the title of --report's table"),
+            NO_DRAFT,
+            EXPERT_CACHE,
+        ],
     },
     Cmd {
         name: "connect",
         args: "[TOOL]",
         summary: "what to give a program so that it talks to the server on this computer",
         detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed.",
-        flags: &[],
+        flags: &["host", "port"],
+        own: &[],
     },
     Cmd {
         name: "verify",
         args: "MODEL | PATH",
         summary: "check a model's packed weights bit for bit",
         detail: "A model name is the engine's; a file or directory of packed weights is glyd-gpu's.",
-        flags: &[],
+        flags: &["offline"],
+        own: &[],
     },
     Cmd {
         name: "pack",
@@ -804,6 +1018,7 @@ pub const CMDS: &[Cmd] = &[
         summary: "a model's weights for Glyd's GPU layouts, packed on the CPU (glyd-gpu's)",
         detail: "The glyd-gpu program's command, which the release's install does not include: cargo install --git https://github.com/surya-koritala/Glyd glyd-gpu. glyd itself packs a model for this computer's GPU (glyd prepare MODEL, or its first glyd run).",
         flags: &[],
+        own: &[],
     },
     Cmd {
         name: "cluster",
@@ -811,6 +1026,7 @@ pub const CMDS: &[Cmd] = &[
         summary: "one model across computers (not yet: ROADMAP.md, M4)",
         detail: "Today that is the starlings program.",
         flags: &[],
+        own: &[],
     },
 ];
 
@@ -844,19 +1060,25 @@ pub fn overview() -> String {
     s
 }
 
-/// `glyd help COMMAND`: the command's synopsis, what it does and the shared flags it takes, each said as everywhere else.
+/// `glyd help COMMAND`: the command's synopsis, what it does and the flags it takes, each said as everywhere else: the shared ones, then its own, then those of
+/// development builds and scripts.
 pub fn help(name: &str) -> Option<String> {
     let c = cmd(name)?;
     let mut s = format!("Usage: glyd {} {}\n\n{}.\n", c.name, c.args, capital(c.summary));
     if !c.detail.is_empty() {
         s.push_str(&format!("\n{}\n", c.detail));
     }
-    if !c.flags.is_empty() {
-        s.push_str("\nFlags:\n");
-        // (a column as wide as the command's longest flag needs: no flag runs into its words)
-        let w = c.flags.iter().filter_map(|n| flag(n)).map(|f| flag_usage(f).len() + 2).max().unwrap_or(0).max(24);
-        for n in c.flags {
-            if let Some(f) = flag(n) {
+    // (a column as wide as the command's longest flag needs: no flag runs into its words)
+    let w = c.all_flags().map(|f| flag_usage(f).len() + 2).max().unwrap_or(0).max(24);
+    let shared: Vec<&Flag> = c.flags.iter().filter_map(|n| flag(n)).collect();
+    let own: Vec<&Flag> = c.own.iter().filter(|f| !f.dev).collect();
+    let dev: Vec<&Flag> = c.own.iter().filter(|f| f.dev).collect();
+    for (title, list) in
+        [("Flags", &shared), (if shared.is_empty() { "Flags" } else { "Its own flags" }, &own), ("Flags of development builds and scripts", &dev)]
+    {
+        if !list.is_empty() {
+            s.push_str(&format!("\n{title}:\n"));
+            for f in list.iter() {
                 s.push_str(&format!("    {:<w$}{}\n", flag_usage(f), f.text));
             }
         }
@@ -870,21 +1092,24 @@ fn capital(s: &str) -> String {
     c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
 }
 
-/// The shared flags that `given` has and `command` does not take: the refusal says so and names the commands that do. Only `--json` and `--machine` are asked about (the others
-/// are read by more of the engine's own commands than the table lists); a command that is not in the table is not asked.
-pub fn refuse_flag(command: &str, given: &[&str]) -> Option<String> {
+/// The first flag of `given` that `command` does not take (`Cmd::takes`: the table's shared flags it names and its own), refused in words that name the
+/// commands that take it, as `prog` says it (`glyd run: --users is not a flag of this command ...`). A flag that no command of the table takes is a development
+/// command's. A command that is not in the table is not asked.
+pub fn refuse_flag(prog: &str, command: &str, given: &[&str]) -> Option<String> {
     let c = cmd(command)?;
-    for f in ["json", "machine"] {
-        if given.contains(&f) && !c.flags.contains(&f) {
-            let takes: Vec<&str> = CMDS.iter().filter(|o| o.flags.contains(&f)).map(|o| o.name).collect();
-            return Some(format!(
-                "glyd {command}: --{f} is not a flag of this command ({}). Those that take it: {}",
-                flag(f).map_or("", |x| x.text),
-                takes.join(", ")
-            ));
-        }
-    }
-    None
+    let f = *given.iter().find(|f| !f.is_empty() && !c.takes(f))?;
+    let takes: Vec<&Cmd> = CMDS.iter().filter(|o| o.takes(f)).collect();
+    // (what the flag does: the shared row's words, else those of the first command that takes it)
+    let what = FLAGS.iter().find(|x| x.is(f)).or_else(|| takes.first().and_then(|o| o.all_flags().find(|x| x.is(f)))).map(|x| x.text);
+    Some(match (what, takes.is_empty()) {
+        (Some(what), false) => format!(
+            "{prog} {command}: --{f} is not a flag of this command ({what}). Those that take it: {}. {prog} help {command} lists this command's flags",
+            takes.iter().map(|o| o.name).collect::<Vec<_>>().join(", ")
+        ),
+        _ => format!(
+            "{prog} {command}: --{f} is not a flag of this command, nor of any other that {prog} --help lists (a development command's). {prog} help {command} lists this command's flags"
+        ),
+    })
 }
 
 /// The words a command takes after its name that are not a model or a file (`glyd service install`), for the completion scripts.
@@ -910,7 +1135,7 @@ fn first_words() -> Vec<(&'static str, &'static str)> {
 /// `glyd completion SHELL`: the shell's completion script for glyd, made from the table (the commands with their summaries, each command's flags, the words some take
 /// after their name); a file's name is completed where nothing else is. None for a shell that is not one of `SHELLS`.
 pub fn completion(shell: &str) -> Option<String> {
-    let flags = |c: &Cmd| -> Vec<&'static Flag> { c.flags.iter().filter_map(|n| flag(n)).collect() };
+    let flags = |c: &Cmd| -> Vec<&'static Flag> { c.all_flags().filter(|f| !f.dev).collect() };
     let note = "generated by `glyd completion SHELL` from the table of commands and flags (src/cmdtable.rs): do not edit";
     let mut s = String::new();
     match shell {
@@ -1235,6 +1460,14 @@ pub fn man() -> String {
             let list: Vec<String> = c.flags.iter().filter_map(|n| flag(n)).map(flag_usage).collect();
             s.push_str(&format!(".br\nFlags: {}\n", roff(&list.join(", "))));
         }
+        // (its own flags, each with what it does there: the section of shared flags below has the others)
+        for f in c.own.iter().filter(|f| !f.dev) {
+            s.push_str(&format!(".br\n{}: {}\n", roff(&flag_usage(f)), roff(f.text)));
+        }
+        let dev: Vec<String> = c.own.iter().filter(|f| f.dev).map(flag_usage).collect();
+        if !dev.is_empty() {
+            s.push_str(&format!(".br\nFlags of development builds and scripts: {}\n", roff(&dev.join(", "))));
+        }
     }
     s.push_str(".SH SHARED FLAGS\nThe same flag means the same wherever a command takes it.\n");
     for f in FLAGS {
@@ -1263,6 +1496,14 @@ mod tests {
             for f in c.flags {
                 assert!(flag(f).is_some(), "{}: --{f} is not in FLAGS", c.name);
             }
+            // (a command's own flag is no shared one under another row, and no command takes a name twice)
+            for f in c.own {
+                assert!(!FLAGS.iter().any(|x| x.is(f.name) || f.also.iter().any(|a| x.is(a))), "{}: --{} is a shared flag: name it in flags", c.name, f.name);
+            }
+            let names: Vec<&str> = c.all_flags().flat_map(|f| std::iter::once(f.name).chain(f.also.iter().copied())).collect();
+            for n in &names {
+                assert_eq!(names.iter().filter(|x| *x == n).count(), 1, "{}: --{n} twice", c.name);
+            }
             assert_eq!(CMDS.iter().filter(|o| o.name == c.name).count(), 1, "{}", c.name);
             assert!(!c.summary.is_empty() && !c.summary.ends_with('.'), "{}", c.name);
         }
@@ -1271,18 +1512,37 @@ mod tests {
         }
     }
 
+    /// A flag of another command is refused, naming the commands that take it (`fit --port`, `run --users`, `pull --context` and `ls --lora` were taken and did
+    /// nothing), and the program's name is said once.
     #[test]
-    fn a_command_that_does_not_take_json_or_machine_refuses_it_and_names_those_that_do() {
-        let e = refuse_flag("run", &["json"]).unwrap();
-        assert!(e.contains("glyd run: --json is not a flag"), "{e}");
+    fn a_command_refuses_the_flags_of_other_commands_and_names_those_that_take_them() {
+        let e = refuse_flag("glyd", "run", &["json"]).unwrap();
+        assert!(e.starts_with("glyd run: --json is not a flag of this command ("), "{e}");
         for takes in ["ls", "ps", "service", "fit", "doctor", "names", "supports", "preflight", "bench"] {
             assert!(e.contains(takes), "{takes}: {e}");
         }
-        assert!(refuse_flag("ps", &["machine"]).unwrap().contains("fit, doctor, bench"));
-        assert_eq!(refuse_flag("fit", &["json", "machine", "context"]), None);
-        assert_eq!(refuse_flag("bench", &["json", "machine"]), None);
-        assert_eq!(refuse_flag("microbench", &["json"]), None, "a command that is not in the table is not asked");
-        assert_eq!(refuse_flag("run", &["context", "port"]), None);
+        assert!(refuse_flag("glyd", "ps", &["machine"]).unwrap().contains("Those that take it: fit, doctor, bench."));
+        for (command, f, takes) in [
+            ("fit", "port", "run, serve, ps, stop, service, bench, connect"),
+            ("run", "users", "serve, service, fit, bench"),
+            ("pull", "context", "run, serve, service, fit, preflight, prepare, costs, bench"),
+            ("ls", "lora", "serve"),
+            ("serve", "prompt", "run, preflight, costs"),
+        ] {
+            let e = refuse_flag("glyd", command, &[f]).unwrap_or_default();
+            assert!(e.starts_with(&format!("glyd {command}: --{f} is not a flag of this command (")), "{e}");
+            assert!(e.contains(&format!("Those that take it: {takes}. glyd help {command} lists")), "{command} --{f}: {e}");
+        }
+        // (a flag no command of the table takes: a development command's)
+        assert!(refuse_flag("glyd-engine", "serve", &["steps"])
+            .unwrap()
+            .starts_with("glyd-engine serve: --steps is not a flag of this command, nor of any other"));
+        // (a flag under its other name, and the flags a command takes)
+        assert_eq!(refuse_flag("glyd", "run", &["ctx", "temp", "prompt", "max-tokens", "image", "no-think"]), None);
+        assert_eq!(refuse_flag("glyd", "fit", &["json", "machine", "context", "users"]), None);
+        assert_eq!(refuse_flag("glyd", "bench", &["json", "machine"]), None);
+        assert_eq!(refuse_flag("glyd", "microbench", &["json"]), None, "a command that is not in the table is not asked");
+        assert_eq!(refuse_flag("glyd", "ls", &[""]), None, "a lone -- is no flag");
     }
 
     #[test]
@@ -1298,7 +1558,7 @@ mod tests {
         assert!(help("nothing").is_none());
         // (a long flag still has a space before what it means, and the variable every flag of serve has is in the same table)
         let s = help("serve").unwrap();
-        let w = cmd("serve").unwrap().flags.iter().filter_map(|n| flag(n)).map(|f| flag_usage(f).len() + 2).max().unwrap();
+        let w = cmd("serve").unwrap().all_flags().map(|f| flag_usage(f).len() + 2).max().unwrap();
         let col = |usage: &str, text: &str| format!("    {usage:<w$}{text}");
         assert!(
             s.contains(&col("--return-tokens-as-token-ids", "every log-probability"))
@@ -1441,7 +1701,7 @@ mod tests {
         for c in CMDS {
             assert!(m.contains(&format!(".B glyd {}", roff(&format!("{} {}", c.name, c.args).trim_end()))), "{}", c.name);
         }
-        for f in FLAGS {
+        for f in FLAGS.iter().chain(CMDS.iter().flat_map(|c| c.own)) {
             assert!(m.contains(&roff(&flag_usage(f))), "{}", f.name);
         }
         assert!(m.contains(".SH EXIT STATUS"));
