@@ -221,6 +221,8 @@ enum Found {
     Near(f64, f64),
     /// Not compared: the stored type, or the release's stored form, is not decoded here.
     Unread(String),
+    /// The same values under a change no `Op` undoes yet (each expert of a stack turned), the stored type's rounding allowed.
+    NoOp(&'static str),
     /// No change the tool knows makes them equal.
     Nothing,
 }
@@ -464,31 +466,65 @@ fn map(src: &Source, rel: &Release, rows: u64) -> Result<Report> {
         // (shapes the same but for dimensions of 1: a convolution the converter stores [C, K] for the release's [C, 1, K], a [1, H] stored as [H])
         let squeezed = |s: &[u64]| s.iter().copied().filter(|&d| d != 1).collect::<Vec<u64>>();
         let fits = |s: &Vec<u64>| -> Vec<&String> { open.iter().copied().filter(|n| shape_of(n).is_some_and(|x| squeezed(&x) == squeezed(s))).collect() };
-        let (as_stored, as_turned) = (fits(&shape), if shape.len() == 2 { fits(&turned) } else { Vec::new() });
-        let (f, ops, by) = match (&as_stored[..], &as_turned[..]) {
-            // (a convolution's [C, 1, K]: the converter's squeeze undone)
-            ([n], _) if shape_of(n).is_some_and(|x| x.len() == 3 && x[1] == 1 && shape.len() == 2) => (Some((*n).clone()), vec![Op::Conv], "shape"),
-            ([n], _) => (Some((*n).clone()), vec![], "shape"),
-            (_, [n]) => (Some((*n).clone()), vec![Op::Turn { flip: false }], "shape turned"),
-            // (several of the shape: the one whose first rows are the stored ones, as they are or within the stored type's rounding)
-            (many, _) if many.len() > 1 => {
+        // (a stack's experts each turned: [E, a, b] stored for the release's [E, b, a])
+        let each_turned: Vec<u64> = match shape[..] {
+            [e, x, y] => vec![e, y, x],
+            _ => Vec::new(),
+        };
+        let mut cands: Vec<(String, Vec<Op>, &'static str, u8)> = Vec::new();
+        for n in fits(&shape) {
+            let conv = shape_of(n).is_some_and(|x| x.len() == 3 && x[1] == 1 && shape.len() == 2);
+            cands.push((n.clone(), if conv { vec![Op::Conv] } else { vec![] }, "shape", 0));
+        }
+        if shape.len() == 2 && turned != shape {
+            for n in fits(&turned) {
+                cands.push((n.clone(), vec![Op::Turn { flip: false }], "shape turned", 1));
+            }
+        }
+        if !each_turned.is_empty() && each_turned != shape {
+            for n in fits(&each_turned) {
+                cands.push((n.clone(), vec![], "shape, each expert turned", 2));
+            }
+        }
+        // (one candidate: it; several: the one whose values are the stored ones under its change, read as the corner of k by k of the first rows)
+        let (f, ops, by) = match &cands[..] {
+            [(n, ops, by, _)] => (Some(n.clone()), ops.clone(), *by),
+            [] => (None, vec![], ""),
+            many => {
                 let quantized = crate::gguf_quant::block(st.ty).is_some();
-                let k = rows.min(shape.iter().product::<u64>() / shape.last().copied().unwrap_or(1).max(1)).max(1);
-                let mine = src.rows(st, 0, k).ok();
-                let hits: Vec<&String> = many
+                let scols = st.dims.first().copied().unwrap_or(1);
+                let k = rows.max(2);
+                let mine = src.rows(st, 0, k.min(st.elements() / scols)).ok();
+                let hits: Vec<&(String, Vec<Op>, &'static str, u8)> = many
                     .iter()
-                    .copied()
-                    .filter(|n| match (&mine, rel.rows(n, 0, k)) {
-                        (Some(a), Ok(b)) => matches!(compare(a, &b, quantized), Found::Same { .. } | Found::Near(..)),
-                        _ => false,
+                    .filter(|(n, _, _, how)| {
+                        let Some(rs) = shape_of(n) else { return false };
+                        let rcols = rs.last().copied().unwrap_or(1).max(1);
+                        let (Some(a), Ok(b)) = (&mine, rel.rows(n, 0, k.min(rs.iter().product::<u64>() / rcols))) else { return false };
+                        let (g, r): (Vec<f32>, Vec<f32>) = match how {
+                            0 => (a.clone(), b.clone()),
+                            // (turned: the stored rows' first columns are the release's first rows)
+                            _ => {
+                                let n = k.min(scols).min(rcols).min((a.len() as u64) / scols).min((b.len() as u64) / rcols);
+                                let mut g = Vec::new();
+                                let mut r = Vec::new();
+                                for i in 0..n {
+                                    for j in 0..n {
+                                        g.push(a[(j * scols + i) as usize]);
+                                        r.push(b[(i * rcols + j) as usize]);
+                                    }
+                                }
+                                (g, r)
+                            }
+                        };
+                        matches!(compare(&g, &r, quantized), Found::Same { .. } | Found::Near(..))
                     })
                     .collect();
                 match hits[..] {
-                    [n] => (Some(n.clone()), vec![], "shape and values"),
+                    [(n, ops, by, _)] => (Some(n.clone()), ops.clone(), if *by == "shape" { "shape and values" } else { *by }),
                     _ => (None, vec![], ""),
                 }
             }
-            _ => (None, vec![], ""),
         };
         match f {
             Some(n) => {
@@ -761,6 +797,22 @@ fn judge(src: &Source, rel: &Release, cfg: &Value, rows: u64, p: &mut Pair) {
                 }
             }
         }
+        // (each expert of a stack turned: the corner of k by k of the first expert)
+        if st.dims.len() == 3 && rshape.len() == 3 && st.dims[0] == rshape[1] && st.dims[1] == rshape[2] {
+            let (sc, n) = (scols, k.min(scols).min(rcols));
+            if let (Ok(a), Ok(b)) = (src.rows(st, 0, n), rel.rows(&rname, 0, n)) {
+                let (mut gc, mut rc) = (Vec::new(), Vec::new());
+                for i in 0..n {
+                    for j in 0..n {
+                        gc.push(a[(j * sc + i) as usize]);
+                        rc.push(b[(i * rcols + j) as usize]);
+                    }
+                }
+                if matches!(compare(&gc, &rc, quantized), Found::Same { .. } | Found::Near(..)) {
+                    tried.push((p.ops.clone(), Found::NoOp("each expert of the stack turned, which no Op undoes yet")));
+                }
+            }
+        }
         // (an expert's gate and up rows in two halves, where the release interleaves them)
         if p.release.contains("gate_up") || p.stored.contains("gate_up") {
             let half = rrows / 2;
@@ -773,7 +825,11 @@ fn judge(src: &Source, rel: &Release, cfg: &Value, rows: u64, p: &mut Pair) {
                 tried.push((vec![Op::Interleave("moe_intermediate_size")], compare(&inter, r, quantized)));
             }
         }
-        let best = tried.iter().find(|(_, f)| matches!(f, Found::Same { .. })).or_else(|| tried.iter().find(|(_, f)| matches!(f, Found::Near(..))));
+        let best = tried
+            .iter()
+            .find(|(_, f)| matches!(f, Found::Same { .. }))
+            .or_else(|| tried.iter().find(|(_, f)| matches!(f, Found::Near(..))))
+            .or_else(|| tried.iter().find(|(_, f)| matches!(f, Found::NoOp(_))));
         match best {
             Some((ops, f)) => {
                 let mut ops = ops.clone();
@@ -819,7 +875,7 @@ fn render(src: &Source, rel_name: &str, rel: &Release, r: &Report) -> String {
     let same = r.pairs.iter().filter(|p| matches!(p.found, Found::Same { .. })).count();
     let near = r.pairs.iter().filter(|p| matches!(p.found, Found::Near(..))).count();
     let unread = r.pairs.iter().filter(|p| matches!(p.found, Found::Unread(_))).count();
-    let nothing: Vec<&Pair> = r.pairs.iter().filter(|p| p.found == Found::Nothing).collect();
+    let nothing: Vec<&Pair> = r.pairs.iter().filter(|p| matches!(p.found, Found::Nothing | Found::NoOp(_))).collect();
     o += &format!(
         "tensors: {} aligned ({} by the shared names), {same} the release's bit for bit, {near} within their quantized type's rounding, {unread} not compared, {} matching nothing; {} aligned to nothing\n",
         r.pairs.len(),
@@ -861,9 +917,9 @@ fn render(src: &Source, rel_name: &str, rel: &Release, r: &Report) -> String {
     o += "        ]],\n        refuse: &[],\n        ints: &[],\n    },\n";
     // what the tool could not say
     if !nothing.is_empty() {
-        o += &format!("\nStored tensors that match their release tensor under no change the tool knows ({}):\n", nothing.len());
+        o += &format!("\nStored tensors that match their release tensor under no change the tool can write ({}):\n", nothing.len());
         for p in nothing.iter().take(40) {
-            o += &format!("    {} -> {}\n", p.stored, p.release);
+            o += &format!("    {} -> {}: {}\n", p.stored, p.release, describe_found(&p.found));
         }
     }
     if !r.unaligned.is_empty() {
@@ -902,6 +958,7 @@ fn describe_found(f: &Found) -> String {
         Found::Same { rounded: true } => "equal, the release's rounded to bf16".into(),
         Found::Near(e, c) => format!("within its type's rounding: relative error {e:.3}, correlation {c:.4}"),
         Found::Unread(w) => format!("not compared: {w}"),
+        Found::NoOp(w) => format!("equal under a change: {w}"),
         Found::Nothing => "matches nothing".into(),
     }
 }
