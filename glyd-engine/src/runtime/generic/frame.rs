@@ -1,6 +1,7 @@
 //! The frame's recogniser: what is around the layers. The embedding of tokens (`PREFIXembed_tokens.weight` [vocab, hidden], whose prefix is the text
 //! model's), the final norm at the text model's top, and the head (`lm_head.weight` [vocab, hidden], or none where it is the embedding), held to the
-//! config's numbers; the stored form (the release's floats); draft layers and a decoder's causal reading, which the reading does not take.
+//! config's numbers; the stored form (the release's floats); draft layers and a decoder's causal reading, which the reading does not take; training's
+//! dropout, set aside.
 
 use super::{Reading, Recogniser};
 use serde_json::Value;
@@ -19,6 +20,8 @@ pub(super) const RECOGNISER: Recogniser = Recogniser {
         "mtp_num_hidden_layers",
         "quantization_config",
         "is_causal",
+        "embd_pdrop",
+        "resid_pdrop",
     ],
     takes: &[],
 };
@@ -130,5 +133,11 @@ impl Reading<'_> {
             self.only(key, &Value::from(0), "draft layers, which this reading does not take");
         }
         self.only("is_causal", &Value::Bool(true), "every token reads the tokens after it too: an encoder, which this reading of decoders does not take");
+        // (training's dropout, which no reader applies at inference: a probability, set aside)
+        for key in ["embd_pdrop", "resid_pdrop"] {
+            if let Some(v) = self.k.raw(key).filter(|v| !v.as_f64().is_some_and(|p| (0.0..=1.0).contains(&p))) {
+                self.no.push(format!("{key} = {v}: not a dropout's probability from 0 to 1"));
+            }
+        }
     }
 }

@@ -16,6 +16,7 @@ pub(super) const RECOGNISER: Recogniser = Recogniser {
         "num_attention_heads",
         "num_key_value_heads",
         "head_dim",
+        "kv_channels",
         "attention_bias",
         "use_qk_norm",
         "rope_parameters",
@@ -116,6 +117,12 @@ impl Reading<'_> {
                 return None;
             }
         };
+        // (Megatron's name of the head width, which a config may restate: held to it)
+        match self.k.opt_usize("kv_channels") {
+            Ok(Some(c)) if c != hd => self.no.push(format!("kv_channels = {c} beside heads of {hd}: the head width said twice, differently")),
+            Err(e) => self.no.push(e.msg),
+            _ => {}
+        }
         Some(Numbers { heads, kv, hd })
     }
 
