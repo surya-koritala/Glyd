@@ -17,6 +17,8 @@
 //! | ModelOpt NVFP4 | `X.weight` U8 [N, K/2], `X.weight_scale` F8_E4M3 [N, K/16], `X.weight_scale_2` F32 | `e2m1(code) * (e4m3(scale) * scale_2)` |
 //! | compressed-tensors `pack-quantized` (2, 4 or 8 bits) | `X.weight_packed` I32 [N, K/pack], `X.weight_scale` [N, G], `X.weight_zero_point` I32 [N/pack, G], `X.weight_shape`, `X.weight_g_idx` | `((u - 2^(bits-1)) - zp[n, g]) * s[n, g]` |
 //! | MLX affine (mlx-lm; 1 to 6 or 8 bits, groups of 32, 64 or 128) | `X.weight` U32 [N, K * bits / 32], `X.scales` [N, G], `X.biases` [N, G] | `s[n, g] * q + b[n, g]` |
+//! | bitsandbytes 4-bit (NF4 or FP4, blocks of B, double quantization) | `X.weight` U8 [N K / 2, 1], `X.weight.absmax` (F32, or U8 codes), `X.weight.quant_map` F32 [16], `X.weight.nested_absmax`, `X.weight.nested_quant_map` F32 [256], `X.weight.quant_state.bitsandbytes__nf4` | `quant_map[code] * absmax[j / B]` |
+//! | bitsandbytes 8-bit (LLM.int8) | `X.weight` I8 [N, K], `X.SCB` F32 [N], `X.weight_format` | `q * SCB[n] / 127` |
 //!
 //! AWQ packs a word's eight codes along N out of order: the codes at a word's nibbles 0 to 7 are the columns 0, 2, 4, 6, 1, 3, 5, 7 of its eight, so
 //! column j of a word is at nibble `[0, 4, 1, 5, 2, 6, 3, 7][j]`; its zero points are packed the same way. GPTQ packs code k of a column at bits
@@ -31,10 +33,21 @@
 //! f32, rounded to bf16 once. The embedding and the head are stored so too, and are decoded as the other matrices are. Its checkpoint's names are the
 //! release's (mlx-lm saves a text model under transformers' names).
 //!
+//! bitsandbytes' 4-bit form is what transformers saves of a model loaded with `load_in_4bit` (unsloth's `-bnb-4bit` releases): a matrix flattened in
+//! row order, two codes a byte, element 2b in the byte's HIGH four bits and 2b + 1 in its low ones (the other way round from MXFP4's), each code an index
+//! into the 16 values of `quant_map` (NF4's normal-float levels, or FP4's), times the absolute maximum of its block of B elements (64). With double
+//! quantization the block maxima are themselves bytes: an index into the 256 values of `nested_quant_map`, times `nested_absmax` of its run of 256
+//! (the product rounded to f32 alone), plus `nested_offset`. The matrix's shape, B, the run and the offset are not in the file's header: they are in
+//! the JSON of `X.weight.quant_state.bitsandbytes__nf4` (a U8 tensor), which is read where the tensors are listed (`bnb_shapes`), so that the codes are
+//! seen as [N, K / 2] by everything after. Each product is in f32, a subnormal one flushed to zero as bitsandbytes' kernels do, then rounded to bf16
+//! once. The 8-bit form (`load_in_8bit`) keeps the matrix as I8 with a scale a row: `q * SCB[n]`, times 1/127 as f32 (transformers' order). The
+//! modules a config leaves in 16 bits (`llm_int8_skip_modules`: the head, routers, towers) are float tensors and kept as they are.
+//!
 //! Refused, by name: AWQ at other than 4 bits, in another layout than GEMM or without zero points; GPTQ at 3 bits or in the Marlin layout;
 //! compressed-tensors' other integer forms, quantized activations, sparsity and transforms; MLX's other modes (mxfp4, mxfp8, nvfp4), its experts
 //! stacked as mlx-lm's switch layers and mlx-vlm's names of a vision-language release (`language_model.model.`), which are not mapped to the release's;
-//! and any tensor left over that is not a float one.
+//! bitsandbytes' 4-bit codes stored in another type than bytes (`bnb_4bit_quant_storage`) or a module whose quant_state is not read; and any tensor
+//! left over that is not a float one.
 
 use crate::args::Args;
 use crate::gguf::{bf16_nearest, f16_to_f32, split_level};
@@ -260,6 +273,112 @@ pub fn mlx_affine(codes: &[u8], scales: &[f32], biases: &[f32], bits: u32, group
     Ok(out)
 }
 
+/// `a * b` in f32, a subnormal product flushed to a zero of its sign, as bitsandbytes' dequantising kernels compute it (CUDA's `__fmul_rn` under
+/// flush-to-zero).
+fn mul_ftz(a: f32, b: f32) -> f32 {
+    let p = a * b;
+    if p.is_subnormal() {
+        0.0f32.copysign(p)
+    } else {
+        p
+    }
+}
+
+/// bitsandbytes' double quantization of a 4-bit matrix's block maxima: block i's maximum is `code2[q[i]] * nested[i / run]` (rounded to f32 alone)
+/// plus `offset`, `code2` the 256 values of `nested_quant_map`, `nested` the f32 `nested_absmax` a run of `run` blocks.
+pub fn bnb_absmax(q: &[u8], code2: &[f32], nested: &[f32], run: usize, offset: f32) -> Res<Vec<f32>> {
+    if code2.len() != 256 || run == 0 || nested.len() != q.len().div_ceil(run) {
+        return Err(format!(
+            "bitsandbytes block maxima: {} codes in runs of {run}, {} maxima of the runs and a table of {} values (256)",
+            q.len(),
+            nested.len(),
+            code2.len()
+        ));
+    }
+    Ok(q.iter().enumerate().map(|(i, &c)| mul_ftz(code2[c as usize], nested[i / run]) + offset).collect())
+}
+
+/// A bitsandbytes 4-bit matrix [n, k] (NF4 or FP4): its elements in row order two a byte, element 2b in the byte's high four bits and 2b + 1 in its
+/// low ones, each `code[c] * absmax[j / block]`, `code` the 16 values of the checkpoint's `quant_map` and `absmax` a block's maximum (decoded already,
+/// `bnb_absmax`, where the checkpoint quantizes them too).
+pub fn bnb4(codes: &[u8], absmax: &[f32], code: &[f32], block: usize, n: usize, k: usize) -> Res<Vec<f32>> {
+    let len = n * k;
+    if code.len() != 16 || block == 0 || len == 0 || len % 2 != 0 || codes.len() != len / 2 || absmax.len() != len.div_ceil(block) {
+        return Err(format!(
+            "a bitsandbytes 4-bit matrix of {n} x {k} in blocks of {block}: {} bytes of codes, {} block maxima and a table of {} values (16)",
+            codes.len(),
+            absmax.len(),
+            code.len()
+        ));
+    }
+    Ok((0..len)
+        .map(|j| {
+            let b = codes[j / 2];
+            mul_ftz(code[(if j % 2 == 0 { b >> 4 } else { b & 15 }) as usize], absmax[j / block])
+        })
+        .collect())
+}
+
+/// A bitsandbytes 8-bit matrix [n, k] (LLM.int8's, a scale a row): `q * scb[row]`, then times 1/127 as f32, in transformers' order
+/// (`dequantize_bnb_weight`); `q` the I8 codes' bytes.
+pub fn bnb8(q: &[u8], scb: &[f32], n: usize, k: usize) -> Res<Vec<f32>> {
+    if n == 0 || k == 0 || q.len() != n * k || scb.len() != n {
+        return Err(format!("a bitsandbytes 8-bit matrix of {n} x {k}: {} codes and {} row scales", q.len(), scb.len()));
+    }
+    const INV127: f32 = 7.874015718698502e-3;
+    Ok(q.iter().enumerate().map(|(i, &c)| (c as i8 as f32 * scb[i / k]) * INV127).collect())
+}
+
+/// What a bitsandbytes 4-bit matrix's quant_state (the JSON in `X.weight.quant_state.bitsandbytes__nf4`) says: its shape, its blocks, its type and,
+/// where its block maxima are quantized too, their run and offset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BnbState {
+    pub shape: Vec<u64>,
+    pub block: usize,
+    pub quant_type: String,
+    pub nested: Option<(usize, f32)>,
+}
+
+impl BnbState {
+    pub fn parse(bytes: &[u8]) -> Res<BnbState> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "a quant_state that is not text".to_string())?;
+        let v = json::parse(text.trim_end_matches('\0')).map_err(|e| format!("a quant_state that is not JSON ({e})"))?;
+        let shape = v.get("shape").and_then(J::as_u64s).filter(|s| !s.is_empty() && s.iter().all(|d| *d > 0));
+        let block = v.get("blocksize").and_then(J::as_i64).filter(|b| *b > 0);
+        let (Some(shape), Some(block)) = (shape, block) else { return Err(format!("a quant_state with no shape or no blocksize: {text}")) };
+        let quant_type = v.get("quant_type").and_then(J::as_str).unwrap_or("").to_ascii_lowercase();
+        // (the offset is an f32 written as Python writes the f64 of it: read as that f64, then the f32 it is)
+        let offset = v.get("nested_offset").and_then(|x| if let J::Number(s) = x { s.parse::<f64>().ok() } else { None });
+        let nested = match (v.get("nested_blocksize").and_then(J::as_i64), offset) {
+            (Some(r), Some(o)) if r > 0 => Some((r as usize, o as f32)),
+            (None, None) => None,
+            _ => return Err(format!("a quant_state whose nested blocks are half said: {text}")),
+        };
+        Ok(BnbState { shape, block: block as usize, quant_type, nested })
+    }
+}
+
+/// The suffixes of a bitsandbytes 4-bit matrix's quant_state, by its type.
+const BNB_STATES: [&str; 2] = ["weight.quant_state.bitsandbytes__nf4", "weight.quant_state.bitsandbytes__fp4"];
+
+/// The shapes of the matrices a bitsandbytes 4-bit checkpoint stores flat, of the checkpoint's tensors `names` and `state` (the bytes of a tensor, by
+/// name; None where it cannot be read): `X.weight` -> [N, K / 2], its codes seen at the matrix's rows (two codes a byte, a row's bytes in order), as
+/// each module's quant_state says. Every tensor list a quantized checkpoint is read from goes through this (the checkpoint's own, and the Hub's by
+/// ranges: `sizes::Table::from_hub`), so that the stored form's matrices have their shapes before anything plans them. Empty for another checkpoint.
+pub fn bnb_shapes<'a>(names: impl Iterator<Item = &'a str>, state: &dyn Fn(&str) -> Option<Vec<u8>>) -> BTreeMap<String, Vec<u64>> {
+    let mut out = BTreeMap::new();
+    for name in names {
+        let Some(x) = BNB_STATES.iter().find_map(|s| name.strip_suffix(s)) else { continue };
+        let Some(s) = state(name).and_then(|b| BnbState::parse(&b).ok()) else { continue };
+        if let [n, k] = s.shape[..] {
+            if k % 2 == 0 {
+                out.insert(format!("{x}weight"), vec![n, k / 2]);
+            }
+        }
+    }
+    out
+}
+
 // ---- what a config says of its checkpoint's stored form ------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +392,12 @@ pub enum Method {
     Packed,
     /// MLX's affine form (mlx-lm's): a module's bits and group its own where the config's block names it (`Overrides`), else these.
     Mlx,
+    /// bitsandbytes' 4-bit form: NF4 (`nf4`) or FP4, its blocks and double quantization each matrix's quant_state's.
+    Bnb4 {
+        nf4: bool,
+    },
+    /// bitsandbytes' 8-bit form (LLM.int8).
+    Bnb8,
 }
 
 /// A checkpoint's stored form, of its config: the method, the bits of a code and the inputs of a group (GPTQ's, where a matrix has no g_idx; 0 where
@@ -293,6 +418,8 @@ impl Scheme {
             Method::Nvfp4 => "ModelOpt NVFP4".to_string(),
             Method::Packed => format!("compressed-tensors pack-quantized INT{}", self.bits),
             Method::Mlx => format!("MLX affine INT{} (groups of {})", self.bits, self.group_size),
+            Method::Bnb4 { nf4 } => format!("bitsandbytes {}", if nf4 { "NF4" } else { "FP4" }),
+            Method::Bnb8 => "bitsandbytes INT8".to_string(),
         }
     }
 }
@@ -387,6 +514,26 @@ pub fn scheme_of(config: &J, hf_quant: Option<&J>, label: &str) -> Done<Option<S
             }
             Ok(Some(Scheme { method: Method::Awq, bits: 4, group_size: int(&["group_size", "q_group_size"]).filter(|g| *g > 0).unwrap_or(0) as usize }))
         }
+        "bitsandbytes" => {
+            // (transformers writes each switch twice, the second as `_load_in_4bit`)
+            let on = |k: &str| [k.to_string(), format!("_{k}")].iter().any(|k| q.get(k).and_then(J::as_bool) == Some(true));
+            if on("load_in_8bit") {
+                return Ok(Some(Scheme { method: Method::Bnb8, bits: 8, group_size: 0 }));
+            }
+            if !on("load_in_4bit") {
+                return Err(refused(label, "bitsandbytes with neither load_in_4bit nor load_in_8bit, which says no stored form"));
+            }
+            let storage = word("bnb_4bit_quant_storage").unwrap_or_else(|| "uint8".into());
+            if storage != "uint8" {
+                return Err(refused(label, format!("bitsandbytes' 4-bit codes stored as {storage}, where the engine decodes them stored as bytes (uint8)")));
+            }
+            // (transformers' default type is fp4; each matrix's quant_state says its own, which the decoding holds to this)
+            match word("bnb_4bit_quant_type").unwrap_or_else(|| "fp4".into()).as_str() {
+                "nf4" => Ok(Some(Scheme { method: Method::Bnb4 { nf4: true }, bits: 4, group_size: 0 })),
+                "fp4" => Ok(Some(Scheme { method: Method::Bnb4 { nf4: false }, bits: 4, group_size: 0 })),
+                t => Err(refused(label, format!("bitsandbytes' 4-bit type {t}, where the engine decodes nf4 and fp4"))),
+            }
+        }
         "gptq" => {
             let bits = int(&["bits"]).unwrap_or(4);
             let format = word("checkpoint_format").or_else(|| word("format")).unwrap_or_else(|| "gptq".into());
@@ -469,6 +616,9 @@ pub enum From {
         bits: u32,
         group: usize,
     },
+    /// A bitsandbytes 4-bit matrix (its quant_state the one of `BNB_STATES` beside it), and an 8-bit one.
+    Bnb4,
+    Bnb8,
 }
 
 /// One tensor of the directory made: its name, its shape and where its values come from.
@@ -486,6 +636,16 @@ fn suffixes(m: Method) -> &'static [&'static str] {
         Method::Nvfp4 => &["weight", "weight_scale", "weight_scale_2", "input_scale"],
         Method::Packed => &["weight_packed", "weight_scale", "weight_zero_point", "weight_shape", "weight_g_idx"],
         Method::Mlx => &["weight", "scales", "biases"],
+        Method::Bnb4 { .. } => &[
+            "weight",
+            "weight.absmax",
+            "weight.quant_map",
+            "weight.nested_absmax",
+            "weight.nested_quant_map",
+            BNB_STATES[0],
+            BNB_STATES[1],
+        ],
+        Method::Bnb8 => &["weight", "SCB", "weight_format"],
     }
 }
 
@@ -603,6 +763,36 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
                 }
                 (vec![n, k], From::Mlx { bits, group })
             }
+            Method::Bnb4 { nf4 } => {
+                // (a module whose weight is not bytes beside a quant_state is not a quantized one: a norm's, a module llm_int8_skip_modules leaves)
+                let Some(state) = [5, 6].into_iter().find(|i| t.contains_key(&beside(*i))) else { continue };
+                if dtype != "U8" {
+                    continue;
+                }
+                if (state == 5) != nf4 {
+                    return Err(bad(x, format!("a matrix stored as {} in a checkpoint whose config says {}", ["nf4", "fp4"][state - 5], s.name())));
+                }
+                let (Some(("F32", [16])), Some((ad, [blocks]))) = (dims(&beside(2)), dims(&beside(1))) else {
+                    return Err(bad(x, "a bitsandbytes 4-bit module without its quant_map (F32 [16]) and its block maxima (absmax)".to_string()));
+                };
+                if ad == "U8" && (dims(&beside(3)).is_none() || dims(&beside(4)).is_none()) {
+                    return Err(bad(x, "block maxima quantized (U8) without their nested_absmax and nested_quant_map".to_string()));
+                }
+                // (the codes seen at the matrix's rows, [N, K / 2], as its quant_state says: `bnb_shapes`; stored flat, [N K / 2, 1], where it was not read)
+                let [n, half] = shape[..] else { return Err(bad(x, format!("bitsandbytes codes of shape {shape:?}"))) };
+                if half == 1 || *blocks == 0 {
+                    return Err(bad(x, format!("bitsandbytes codes stored flat ({shape:?}) whose matrix's shape, in its quant_state, was not read")));
+                }
+                (vec![n, half * 2], From::Bnb4)
+            }
+            Method::Bnb8 => {
+                let (true, Some((_, [sn]))) = (dtype == "I8", dims(&beside(1))) else { continue };
+                let [n, k] = shape[..] else { return Err(bad(x, format!("bitsandbytes 8-bit codes of shape {shape:?}"))) };
+                if *sn != n {
+                    return Err(bad(x, format!("bitsandbytes 8-bit codes of shape {shape:?} with {sn} row scales (SCB)")));
+                }
+                (vec![n, k], From::Bnb8)
+            }
         };
         used.extend((0..sfx.len()).map(beside).filter(|n| t.contains_key(n)));
         out.push(Out { name: format!("{x}.weight"), shape, from });
@@ -616,9 +806,18 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
         }
         let stray = ["qweight", "qzeros", "weight_packed", "weight_scale", "weight_scale_2", "weight_zero_point", "weight_global_scale"]
             .iter()
-            .chain(if s.method == Method::Mlx { &["scales", "biases"][..] } else { &[] })
+            .chain(match s.method {
+                Method::Mlx => &["scales", "biases"][..],
+                Method::Bnb4 { .. } | Method::Bnb8 => {
+                    &["absmax", "quant_map", "nested_absmax", "nested_quant_map", "bitsandbytes__nf4", "bitsandbytes__fp4", "SCB", "weight_format"][..]
+                }
+                _ => &[],
+            })
             .any(|s| name.strip_suffix(s).is_some_and(|x| x.ends_with('.')))
-            || (s.method == Method::Mlx && dtype == "U32");
+            || (s.method == Method::Mlx && dtype == "U32")
+            // (a matrix's codes left with none of their form's tensors beside them)
+            || (matches!(s.method, Method::Bnb4 { .. }) && dtype == "U8" && name.ends_with(".weight"))
+            || (s.method == Method::Bnb8 && dtype == "I8" && name.ends_with(".weight"));
         if stray || !matches!(dtype.as_str(), "BF16" | "F16" | "F32" | "F64" | "I64" | "I32" | "I16" | "I8" | "U8" | "BOOL") {
             return Err(refused(
                 label,
@@ -634,12 +833,13 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
     Ok(Some(out))
 }
 
-/// The config.json of the 16-bit directory an MLX checkpoint whose config is `config` is decoded into (`config_made`: without its quantization block);
-/// None for a config that is not an MLX checkpoint's, or one refused. The fixture configs of the recorded MLX releases are held as it (src/addfamily.rs).
-pub fn mlx_made_config(config: &serde_json::Value) -> Option<serde_json::Value> {
+/// The config.json of the 16-bit directory a quantized checkpoint whose config is `config` is decoded into (`config_made`: without its quantization);
+/// None for a config that names none of this module's stored forms, or one refused. The fixture configs of the recorded quantized releases (MLX's,
+/// bitsandbytes') are held as it (src/addfamily.rs).
+pub fn made_config(config: &serde_json::Value) -> Option<serde_json::Value> {
     let c = json::parse(&config.to_string()).ok()?;
-    let s = scheme_of(&c, None, "config.json").ok()??;
-    (s.method == Method::Mlx).then(|| serde_json::from_str(&config_made(&c)).ok()).flatten()
+    scheme_of(&c, None, "config.json").ok()??;
+    serde_json::from_str(&config_made(&c)).ok()
 }
 
 /// The 16-bit directory a checkpoint whose config is `config` and whose tensors are `t` is decoded into: its config (`config_made`: no quantization) and
@@ -797,6 +997,21 @@ pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32
             packed(&Packed { packed: &codes, scale: &sc, zero: zero.as_deref(), g_idx: idx.as_deref(), bits: s.bits, n, k, groups }).map_err(bad)
         }
         (From::Mlx { bits, group }, _) => mlx_affine(&read(0)?, &scales(1)?, &scales(2)?, *bits, *group, n, k).map_err(bad),
+        (From::Bnb4, _) => {
+            let i = if dtype(5).is_some() { 5 } else { 6 };
+            let st = BnbState::parse(&read(i)?).map_err(bad)?;
+            if st.shape != [n as u64, k as u64] {
+                return Err(bad(format!("a quant_state of shape {:?} for a matrix of [{n}, {k}]", st.shape)));
+            }
+            let code = scales(2)?;
+            let absmax = match (dtype(1), st.nested) {
+                (Some((d, _)), Some((run, offset))) if d == "U8" => bnb_absmax(&read(1)?, &scales(4)?, &scales(3)?, run, offset).map_err(bad)?,
+                (Some((d, _)), None) if d != "U8" => scales(1)?,
+                (d, nested) => return Err(bad(format!("block maxima of {:?} with a quant_state whose nested blocks are {nested:?}", d.map(|d| d.0)))),
+            };
+            bnb4(&read(0)?, &absmax, &code, st.block, n, k).map_err(bad)
+        }
+        (From::Bnb8, _) => bnb8(&read(0)?, &scales(1)?, n, k).map_err(bad),
         _ => Err(bad("not a quantized matrix".to_string())),
     }
 }
@@ -804,8 +1019,15 @@ pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32
 // ---- the directory made -----------------------------------------------------------------------------------------------------------------------------------
 
 /// A checkpoint's tensors by its files' headers.
+/// A checkpoint's tensors by its files' headers, a bitsandbytes 4-bit matrix's codes at its matrix's rows (`bnb_shapes`: its quant_state read).
 fn tensors_of(ck: &Checkpoint) -> Tensors {
-    ck.files.iter().flat_map(|f| f.tensors.iter().map(|(n, t)| (n.clone(), (t.dtype.clone(), t.shape.clone())))).collect()
+    let mut t: Tensors = ck.files.iter().flat_map(|f| f.tensors.iter().map(|(n, t)| (n.clone(), (t.dtype.clone(), t.shape.clone())))).collect();
+    for (name, shape) in bnb_shapes(t.keys().map(String::as_str), &|n| ck.read(n).ok()) {
+        if let Some(e) = t.get_mut(&name) {
+            e.1 = shape;
+        }
+    }
+    t
 }
 
 /// The config.json of the directory made: the checkpoint's without its `quantization_config` (its text model's too), its dtype bfloat16.
@@ -1109,7 +1331,7 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
     let hub = Hub::from_env();
     let Ok(remote) = hub.list(path, "main") else { return Ok(None) };
     // (a quantized checkpoint's codes are integers or bytes: a repo the Hub counts none of is not one)
-    if !remote.dtypes.is_empty() && !remote.dtypes.iter().any(|(d, n)| matches!(d.as_str(), "I32" | "U8" | "U32") && *n > 0) {
+    if !remote.dtypes.is_empty() && !remote.dtypes.iter().any(|(d, n)| matches!(d.as_str(), "I32" | "U8" | "U32" | "I8") && *n > 0) {
         return Ok(None);
     }
     let has = |f: &str| remote.files.iter().any(|e| e.path == f);
@@ -1679,5 +1901,169 @@ mod tests {
         assert!(said.borrow()[0].contains("MLX affine INT4") && said.borrow()[0].contains("as lossy as the checkpoint"), "{:?}", said.borrow());
         assert_eq!(of(&dir.to_string_lossy()).as_deref(), Some("MLX affine INT4 (groups of 64) (296 matrices)"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// NF4's 16 levels, as bitsandbytes' quant_map stores them.
+    const NF4: [f32; 16] = [
+        -1.0,
+        -0.6961928009986877,
+        -0.5250730514526367,
+        -0.39491748809814453,
+        -0.28444138169288635,
+        -0.18477343022823334,
+        -0.09105003625154495,
+        0.0,
+        0.07958029955625534,
+        0.16093020141124725,
+        0.24611230194568634,
+        0.33791524171829224,
+        0.44070982933044434,
+        0.5626170039176941,
+        0.7229568362236023,
+        1.0,
+    ];
+
+    /// bitsandbytes' 4-bit form against a matrix worked by hand. The bytes 0B F7 are the codes 0, 11, 15, 7 (each byte's HIGH four bits first); with
+    /// blocks of two, block maxima quantized (codes 3 and 200 into a table where they are 0.75 and 0.25, times 2, plus 0.5: maxima 2 and 1), the
+    /// weights are -1 x 2, 0.33791524 x 2, 1 x 1 and 0 x 1. A product too small for an f32's normal range is flushed to zero. The 8-bit form: codes
+    /// 127, -127, 64 and 0 with row scales 2 and 0.5 are 2, -2, 0.2519685 (32 / 127) and 0.
+    #[test]
+    fn bitsandbytes_is_the_hand_computed_matrix() {
+        let mut code2 = vec![0f32; 256];
+        (code2[3], code2[200]) = (0.75, 0.25);
+        let absmax = bnb_absmax(&[3, 200], &code2, &[2.0], 256, 0.5).unwrap();
+        assert_eq!(absmax, [2.0, 1.0]);
+        let w = bnb4(&[0x0B, 0xF7], &absmax, &NF4, 2, 1, 4).unwrap();
+        assert_eq!(w, [-2.0, 0.6758304834365845, 1.0, 0.0]);
+        // (the same codes as a 2 x 2 matrix: element order is the rows' in turn)
+        assert_eq!(bnb4(&[0x0B, 0xF7], &absmax, &NF4, 2, 2, 2).unwrap(), w);
+        let mut tiny = NF4;
+        tiny[1] = 1e-30;
+        assert_eq!(bnb4(&[0x11], &[1e-10], &tiny, 64, 1, 2).unwrap(), [0.0, 0.0], "a subnormal product is flushed");
+        assert!(bnb4(&[0x0B], &absmax, &NF4, 2, 1, 4).unwrap_err().contains("1 bytes of codes"));
+        assert!(bnb_absmax(&[3, 200], &code2[..16], &[2.0], 256, 0.5).is_err(), "a nested table of 16");
+        let w = bnb8(&[127, 129, 64, 0], &[2.0, 0.5], 2, 2).unwrap();
+        for (got, want) in w.iter().zip([2.0f32, -2.0, 0.2519685, 0.0]) {
+            assert!((got - want).abs() < 1e-7, "{w:?}");
+        }
+        assert!(bnb8(&[1, 2, 3], &[1.0], 1, 4).is_err());
+    }
+
+    /// The bitsandbytes stored form a config names (transformers' BitsAndBytesConfig as saved): NF4 or FP4, the 8-bit form; refused by name 4-bit codes
+    /// stored in another type and a config that says neither size.
+    #[test]
+    fn a_bitsandbytes_config_names_its_form() {
+        let ok = |q: &str| scheme_of(&cfg(q), None, "m").unwrap_or_else(|r| panic!("{q}: {}", r.what)).unwrap();
+        let nf4 = r#"{"_load_in_4bit": true, "_load_in_8bit": false, "bnb_4bit_compute_dtype": "bfloat16", "bnb_4bit_quant_storage": "uint8",
+            "bnb_4bit_quant_type": "nf4", "bnb_4bit_use_double_quant": true, "llm_int8_skip_modules": ["model.visual"], "load_in_4bit": true,
+            "load_in_8bit": false, "quant_method": "bitsandbytes"}"#;
+        assert_eq!((ok(nf4).method, ok(nf4).name()), (Method::Bnb4 { nf4: true }, "bitsandbytes NF4".to_string()));
+        assert_eq!(ok(r#"{"quant_method": "bitsandbytes", "load_in_4bit": true}"#).name(), "bitsandbytes FP4");
+        assert_eq!(ok(r#"{"quant_method": "bitsandbytes", "load_in_8bit": true, "llm_int8_threshold": 6.0}"#).method, Method::Bnb8);
+        let no = |q: &str| scheme_of(&cfg(q), None, "m").unwrap_err().what;
+        assert!(no(r#"{"quant_method": "bitsandbytes", "load_in_4bit": true, "bnb_4bit_quant_storage": "bfloat16"}"#).contains("stored as bfloat16"));
+        assert!(no(r#"{"quant_method": "bitsandbytes"}"#).contains("neither load_in_4bit nor load_in_8bit"));
+    }
+
+    /// A bitsandbytes 4-bit matrix's quant_state (its JSON as transformers saves it) gives the matrix's shape, its blocks and its double
+    /// quantization; the codes stored flat are seen at the matrix's rows (`bnb_shapes`), and only where the state is read.
+    #[test]
+    fn a_quant_state_says_the_matrix_and_its_blocks() {
+        let blob = br#"{"quant_type": "nf4", "blocksize": 64, "dtype": "bfloat16", "shape": [2048, 9216], "nested_blocksize": 256, "nested_dtype": "float32", "nested_offset": 0.05469508469104767}"#;
+        let s = BnbState::parse(blob).unwrap();
+        assert_eq!(s, BnbState { shape: vec![2048, 9216], block: 64, quant_type: "nf4".into(), nested: Some((256, 0.054695085)) });
+        assert_eq!(BnbState::parse(br#"{"quant_type": "fp4", "blocksize": 64, "shape": [8, 8]}"#).unwrap().nested, None);
+        assert!(BnbState::parse(br#"{"quant_type": "nf4", "blocksize": 64}"#).is_err());
+        let names = ["a.weight", "a.weight.quant_state.bitsandbytes__nf4", "b.weight", "b.weight.quant_state.bitsandbytes__fp4", "c.weight"];
+        let shapes = bnb_shapes(names.into_iter(), &|n| n.starts_with("a.").then(|| blob.to_vec()));
+        assert_eq!(shapes.into_iter().collect::<Vec<_>>(), [("a.weight".to_string(), vec![2048, 4608])]);
+    }
+
+    /// Cosmos3-Edge's bitsandbytes NF4 release (its recorded header, tests/fixtures/headers: `ubr-physical-ai/Cosmos3-Edge-NF4-bnb`, 2026-09-11, the
+    /// shapes its quant_states say read with it): NF4 by its config, its 169 quantized matrices (the six products of each of the 28 layers, and the head) each
+    /// one matrix of the release's shape, every tensor the directory made holds under the release's name and at the release's shape
+    /// (`nvidia/Cosmos3-Edge`'s recorded header); the description made of it is the release's (its record in tests/fixtures/descriptions.json is the
+    /// release's, digest for digest).
+    #[test]
+    fn cosmos3_edges_nf4_release_decodes_to_the_releases_matrices() {
+        let header = |f: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers").join(f)).unwrap()).unwrap()
+        };
+        let (h, bf) = (header("Cosmos3-Edge-NF4-bnb.json"), header("Cosmos3-Edge.json"));
+        let table = |h: &serde_json::Value| crate::sizes::Table::expand(&crate::sizes::groups_of(h).unwrap());
+        let t: Tensors = table(&h).rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
+        let c = json::parse(h["config"].as_str().unwrap()).unwrap();
+        let s = scheme_of(&c, None, "m").unwrap().unwrap();
+        assert_eq!(s.method, Method::Bnb4 { nf4: true });
+        let o = outs(&s, &t, "m").unwrap().unwrap();
+        assert_eq!(held(&s, &o), "bitsandbytes NF4 (169 matrices)");
+        let released: BTreeMap<String, Vec<u64>> = table(&bf).rows.into_iter().map(|r| (r.name, r.shape)).collect();
+        for x in o.iter().filter(|x| !x.name.starts_with("model.visual") && !x.name.starts_with("model.projector")) {
+            assert_eq!(released.get(&x.name), Some(&x.shape), "{}", x.name);
+        }
+        let (made, t16) = decoded(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap(), &t).unwrap();
+        let have: std::collections::BTreeSet<String> = t16.into_keys().collect();
+        let d = crate::runtime::describe::describe(&made).unwrap_or_else(|e| panic!("{}", e.msg));
+        d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    }
+
+    /// A bitsandbytes NF4 checkpoint with double quantization in a directory (the codes stored flat, [N K / 2, 1], its quant_state's JSON beside them;
+    /// a module left in bf16 and a norm), made a 16-bit one: the matrix its decoded values rounded to bf16 at [N, K], everything else as it was, no
+    /// tensor of the form left; the directory says what it was made of. A module whose quant_state is gone is refused, not copied as bytes.
+    #[test]
+    fn a_bitsandbytes_directory_is_made_a_16_bit_one() {
+        let root = std::env::temp_dir().join(format!("glyd-bnb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let (n, k, block) = (4usize, 64usize, 64usize);
+        let mut r = Rng(5);
+        let codes: Vec<u8> = (0..n * k / 2).map(|_| r.next(256) as u8).collect();
+        let q: Vec<u8> = (0..n * k / block).map(|_| r.next(256) as u8).collect();
+        let code2: Vec<f32> = (0..256).map(|i| (i as f32 - 128.0) / 128.0).collect();
+        let (nested, offset) = ([0.03125f32], 0.0625f32);
+        let le = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let state = format!(
+            r#"{{"quant_type": "nf4", "blocksize": {block}, "dtype": "bfloat16", "shape": [{n}, {k}], "nested_blocksize": 256, "nested_dtype": "float32", "nested_offset": {offset}}}"#
+        );
+        let x = "m.layers.0.mlp.up_proj.weight";
+        let base: Vec<(String, &str, Vec<u64>, Vec<u8>)> = vec![
+            ("m.layers.0.norm.weight".into(), "BF16", vec![k as u64], vec![0x80, 0x3f].repeat(k)),
+            ("m.visual.proj.weight".into(), "BF16", vec![2, 2], vec![0x80, 0x3f].repeat(4)),
+            (x.into(), "U8", vec![(n * k / 2) as u64, 1], codes.clone()),
+            (format!("{x}.absmax"), "U8", vec![q.len() as u64], q.clone()),
+            (format!("{x}.nested_absmax"), "F32", vec![1], le(&nested)),
+            (format!("{x}.nested_quant_map"), "F32", vec![256], le(&code2)),
+            (format!("{x}.quant_map"), "F32", vec![16], le(&NF4)),
+            (format!("{x}.quant_state.bitsandbytes__nf4"), "U8", vec![state.len() as u64], state.as_bytes().to_vec()),
+        ];
+        let write = |path: &Path, t: &[(String, &str, Vec<u64>, Vec<u8>)]| {
+            write_st(path, &t.iter().map(|(a, b, c, d)| (a.as_str(), *b, c.clone(), d.clone())).collect::<Vec<_>>())
+        };
+        write(&src.join("model.safetensors"), &base);
+        let config = r#"{"model_type": "llama", "torch_dtype": "bfloat16", "quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": true,
+            "bnb_4bit_quant_type": "nf4", "bnb_4bit_use_double_quant": true, "llm_int8_skip_modules": ["m.visual"]}}"#;
+        std::fs::write(src.join("config.json"), config).unwrap();
+        let made = materialize(&src, "src", &root.join("cache"), &|_| {}).unwrap().unwrap();
+        let ck = Checkpoint::open(&made).unwrap();
+        assert_eq!(ck.names().collect::<Vec<_>>(), ["m.layers.0.mlp.up_proj.weight", "m.layers.0.norm.weight", "m.visual.proj.weight"]);
+        assert_eq!(ck.get(x).unwrap().1.shape, vec![n as u64, k as u64]);
+        let absmax = bnb_absmax(&q, &code2, &nested, 256, offset).unwrap();
+        let want = bnb4(&codes, &absmax, &NF4, block, n, k).unwrap();
+        let got: Vec<u16> = ck.read(x).unwrap().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(got, want.iter().map(|v| bf16_nearest(*v)).collect::<Vec<_>>());
+        assert_eq!(of(&made.to_string_lossy()).as_deref(), Some("bitsandbytes NF4 (1 matrices)"));
+        // (a second module whose quant_state is gone: its bytes are not taken for weights)
+        let lost = root.join("lost");
+        std::fs::create_dir_all(&lost).unwrap();
+        std::fs::write(lost.join("config.json"), config).unwrap();
+        let y = "m.layers.0.mlp.down_proj.weight";
+        let mut all = base.clone();
+        all.push((y.into(), "U8", vec![(n * k / 2) as u64, 1], codes));
+        all.push((format!("{y}.quant_map"), "F32", vec![16], le(&NF4)));
+        write(&lost.join("model.safetensors"), &all);
+        let e = materialize(&lost, "lost", &root.join("cache"), &|_| {}).unwrap_err().what;
+        assert!(e.contains("is of another stored form than bitsandbytes NF4"), "{e}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

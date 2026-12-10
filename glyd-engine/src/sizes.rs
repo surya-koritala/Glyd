@@ -167,12 +167,17 @@ impl Table {
         eprintln!("Reading the file headers of {} by ranges (nothing of the weights is downloaded)...", remote.repo);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let found: std::sync::Mutex<Vec<Result<Vec<Row>, String>>> = std::sync::Mutex::new(Vec::new());
+        // (a bitsandbytes 4-bit matrix's quant_state, a small tensor whose JSON says the matrix's shape: its shard and its bytes in the file, read below)
+        let states: std::sync::Mutex<Vec<(String, usize, u64, u64)>> = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|s| {
             for _ in 0..shards.len().min(16) {
                 s.spawn(|| loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(e) = shards.get(i) else { break };
-                    let r = hub.header(remote, e).map_err(|err| format!("{}: {err}", e.path)).map(|(h, _)| {
+                    let r = hub.header(remote, e).map_err(|err| format!("{}: {err}", e.path)).map(|(h, data)| {
+                        if let Ok(mut st) = states.lock() {
+                            st.extend(h.iter().filter(|t| t.0.contains(".quant_state.bitsandbytes__")).map(|t| (t.0.clone(), i, data + t.3, data + t.4)));
+                        }
                         h.into_iter().map(|(name, dtype, shape, a, b)| Row { name, dtype, shape, bytes: b.saturating_sub(a) }).collect::<Vec<Row>>()
                     });
                     if let Ok(mut f) = found.lock() {
@@ -184,6 +189,30 @@ impl Table {
         let mut rows = Vec::new();
         for r in found.into_inner().map_err(|e| e.to_string())? {
             rows.extend(r?);
+        }
+        // (the matrices bitsandbytes stores flat seen at their rows, as each quant_state says: `quantized::bnb_shapes`)
+        let states = states.into_inner().map_err(|e| e.to_string())?;
+        if !states.is_empty() {
+            let read: std::sync::Mutex<BTreeMap<String, Vec<u8>>> = std::sync::Mutex::new(BTreeMap::new());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..states.len().min(16) {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((name, shard, a, b)) = states.get(i) else { break };
+                        if let (Ok(bytes), Ok(mut r)) = (hub.range(remote, &shards[*shard], *a, *b), read.lock()) {
+                            r.insert(name.clone(), bytes);
+                        }
+                    });
+                }
+            });
+            let read = read.into_inner().map_err(|e| e.to_string())?;
+            let shapes = crate::quantized::bnb_shapes(states.iter().map(|s| s.0.as_str()), &|n| read.get(n).cloned());
+            for r in rows.iter_mut() {
+                if let Some(shape) = shapes.get(&r.name) {
+                    r.shape = shape.clone();
+                }
+            }
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         let t = Table { rows };
@@ -705,8 +734,8 @@ pub(crate) mod tests {
 
     /// Records the headers of the recent models by ranges from the Hub (the files' headers and the small files; no weights) into tests/fixtures/headers:
     /// `GLYD_RECORD_HEADERS=1 cargo test -p glyd-engine --lib -- --ignored record_header_fixtures` (or GLYD_RECORD_HEADERS=REPO,REPO: those of the list alone).
-    /// Recorded and committed so far: twelve of the thirteen repos listed below (MiniCPM5-2B's MLX release at 4 bits, the plain dense kind in MLX's
-    /// affine form, which `quantized` decodes; Nemotron 3.5 Lightning, the Nemotron-H layout's release whose config says
+    /// Recorded and committed so far: thirteen of the fourteen repos listed below (MiniCPM5-2B's MLX release at 4 bits, the plain dense kind in MLX's
+    /// affine form, which `quantized` decodes; Cosmos3-Edge's bitsandbytes NF4 release, whose matrices' shapes its quant_states say; Nemotron 3.5 Lightning, the Nemotron-H layout's release whose config says
     /// `mtp_layers_block_type`; gemma-4-12B-it, Kimi-K3, DeepSeek-V4-Flash-0731, Qwen3.8-27B, and
     /// DeepSeek-V4.1-Flash-1017, the family's newest release, whose config, index and inference code are the first DeepSeek-V4.1-Flash's byte for byte;
     /// #333's Kimi-K3.1-Pro and Qwen3.8-2.4T-A95B; and GLM-5.3 and DeepSeek-V4-Flash's and DeepSeek-V4-Pro's DSpark drafters). Muse Spark's repo is gated: its header is
@@ -736,6 +765,7 @@ pub(crate) mod tests {
             "deepseek-ai/DeepSeek-V4-Pro-DSpark",
             "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
             "mlx-community/MiniCPM5-2B-mlx-4Bit",
+            "ubr-physical-ai/Cosmos3-Edge-NF4-bnb",
         ] {
             if !only.is_empty() && !only.contains(&repo) {
                 continue;
