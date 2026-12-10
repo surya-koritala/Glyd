@@ -65,6 +65,50 @@ A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark 
 undoing; the GGUF forms of Hy4, Ergo, A.X-K2, ERNIE 5.5 and AliceAI are refused by name as not read yet, each saying what is missing.
 MiniCPM5's mixture of experts is refused by name: the engine does not run that family. Run their Hugging Face checkpoints instead.
 
+Each family's GGUF files, by the architecture name the file gives (`general.architecture`): read, refused by name with the reason, or no GGUF
+form mapped (such a file is refused as an architecture of no family).
+
+| Family | GGUF architectures |
+| :--- | :--- |
+| Gemma | read: `gemma4` |
+| Qwen | read: `qwen3`, `qwen35`, `qwen35moe`, `qwen4exp` |
+| Llama | read: `llama` |
+| Mistral | read: `llama`; refused: `mistral-large4` |
+| Nemotron | read: `nemotron_h_moe`; refused: `nemotron_h` |
+| Kimi | refused: `kimi-k3`, `kimi-k31` |
+| GLM | read: `glm-dsa`, `glm5-next` |
+| DeepSeek | refused: `deepseek4`, `deepseek41` |
+| Muse | read: `muse-glimmer`; refused: `muse-spark` |
+| Domyn Edge | read: `domynedge` |
+| Granite | read: `granite`, `granite_swa` |
+| Mellum | read: `mellum` |
+| Aion | read: `aion` |
+| LFM | read: `lfm3` |
+| MiMo | refused: `mimo2` |
+| MiniMax | read: `minimax-m3` |
+| ERNIE | refused: `ernie5_5` |
+| Hunyuan | refused: `hy_v4`, `hyv4`, `hy_v4_flash` |
+| Ling | read: `bailingmoe3` |
+| Flint | read: `flint` |
+| Cosmos | no GGUF form mapped |
+| Cohere | read: `cohere2moe` |
+| Kolibri | read: `kolibri1` |
+| Beam | read: `beam` |
+| A.X | refused: `axk2` |
+| AliceAI | refused: `alice_ai`, `aliceai` |
+| Ricursive | read: `ricursive` |
+| Nanbeige | read: `nanbeige` |
+| Dory | read: `dory` |
+| LongCat | no GGUF form mapped |
+| Inkling | read: `inkling2`, `inkling2_loop` |
+| dots | refused: `dots3note` |
+| MiniCPM | refused: `minicpm5_moe` |
+| Alpamayo | no GGUF form mapped |
+| Ergo | refused: `ergo` |
+| Intern | no GGUF form mapped |
+| Unlimited OCR | no GGUF form mapped |
+| Step | no GGUF form mapped |
+
 ### Quantized GGUF files
 
 A quantized file (Q4_K_M, Q5_K_M, Q6_K, Q8_0, Q4_0 ...) of those families runs too. Each tensor is read by its own type (a Q4_K_M file mixes
