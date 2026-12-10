@@ -1144,7 +1144,8 @@ curl -s http://127.0.0.1:8238/version
 `adapter_model.safetensors` (as PEFT's `save_pretrained` writes them), or REPO its Hub id (`ORG/NAME`, its two files downloaded into the Hub cache as
 the server starts). Give `--lora` once for each adapter; they are served together, on one load of the model. A request runs with an adapter where its
 `model` is the adapter's NAME, as vLLM's `--lora-modules` adapters are selected; any other `model` runs on the model itself. `/v1/models` lists each
-adapter after the model, with the model as its `parent` and its directory as `root`, and a reply's `model` (chat and completions) is the adapter's name.
+adapter after the model, with the model as its `parent` and its directory as `root`, and a reply's `model` is the adapter's name on every API (chat and
+completions, Anthropic's Messages, the Responses API, Ollama's `/api/chat` and `/api/generate`).
 A variant made with an Ollama Modelfile's `ADAPTER` line (`glyd create NAME -f Modelfile`, docs/service.md) is served by `glyd serve NAME` with its
 adapter under the variant's name, and every request to that server runs with it, as Ollama runs a model made with `ADAPTER`; `glyd service` serves it
 on a server of its own, where a request that names the variant runs with it.

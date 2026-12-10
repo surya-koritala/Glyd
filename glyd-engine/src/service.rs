@@ -2638,7 +2638,7 @@ pub fn run(a: &Args) -> i32 {
     eprintln!(
         "glyd service: listening on http://{bound} (models load on request, unload after {} idle, up to {max_loaded} held; log of each: {})",
         keep_alive.map_or("never".to_string(), human),
-        log_dir().display()
+        crate::os::tilde(&log_dir())
     );
     if allow_pull || remote {
         eprintln!(

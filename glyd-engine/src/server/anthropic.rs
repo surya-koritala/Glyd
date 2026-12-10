@@ -366,7 +366,8 @@ pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     };
     tracked.seq(&h.abort);
     let (abort, found, made) = (h.abort.clone(), h.cached.clone(), h.created.clone());
-    let (name, n_in) = (jstr(&sh.name), prompt_tokens);
+    // (the message names the adapter it ran with as its model, as chat's reply does: `reply_name`)
+    let (name, n_in) = (jstr(super::reply_name(sh, &v)), prompt_tokens);
     // (what was dropped from the prompt to fit, where the request asked for that: in the message)
     let cut = super::overflow::Truncated::field(truncated);
     let (out_tx, out_rx) = std::sync::mpsc::channel::<Out>();

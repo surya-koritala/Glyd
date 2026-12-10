@@ -848,7 +848,7 @@ pub fn check_in(c: &ModelConfig, model: &str, name: &str, level: &str) -> Result
 /// the same conditions as `machine::gpu_refusal`, and the vendors this build has no backend for. A machine with no GPU is
 /// none: the CPU backend runs there (src/runtime/cpu.rs), and its plan says whether the model fits the computer's memory.
 pub fn machine(m: &Machine) -> Option<Refusal> {
-    let d = m.devices.iter().max_by_key(|d| (d.free, std::cmp::Reverse(d.name.len())))?;
+    let d = crate::plan::first_most(&m.devices, |d| (d.free, std::cmp::Reverse(d.name.len())))?;
     match d.vendor {
         Vendor::Amd => {
             return Some(Refusal::unsupported(
