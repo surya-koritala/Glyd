@@ -21,6 +21,7 @@
 //! | compressed-tensors `pack-quantized` (2, 4 or 8 bits) | `X.weight_packed` I32 [N, K/pack], `X.weight_scale` [N, G], `X.weight_zero_point` I32 [N/pack, G], `X.weight_shape`, `X.weight_g_idx` | `((u - 2^(bits-1)) - zp[n, g]) * s[n, g]` |
 //! | compressed-tensors FP8 (`float-quantized`) or 8-bit integers (`int-quantized`) | `X.weight` F8_E4M3 or I8 [N, K], `X.weight_scale` [] / [N, 1] / [N, G] / [N/B, K/B], `X.weight_zero_point` | `(q - zp) * s` of the element's tensor, channel, group or block |
 //! | compressed-tensors MXFP8 (`mxfp8-quantized`) | `X.weight` F8_E4M3 [N, K], `X.weight_scale` U8 [N, K/32] | `e4m3(q) * 2^(s - 127)` |
+//! | ModelOpt FP8 (`quant_algo` FP8) | `X.weight` F8_E4M3 [N, K], `X.weight_scale` F32 [], `X.input_scale`, ModelOpt's own `X.weight_quantizer._amax` and the rest | `e4m3(q) * s`, as compressed-tensors' FP8 of a scale a tensor |
 //! | compressed-tensors NVFP4 (`nvfp4-pack-quantized`) | `X.weight_packed` U8 [N, K/2], `X.weight_scale` F8_E4M3 [N, K/16], `X.weight_global_scale` F32 | `e2m1(code) * e4m3(s) / global` (`formats::nvfp4`) |
 //! | compressed-tensors MXFP4 (`mxfp4-pack-quantized`) | `X.weight_packed` U8 [N, K/2], `X.weight_scale` U8 [N, K/32] | `e2m1(code) * 2^(s - 127)` (`formats::mxfp4`) |
 //! | MLX affine (mlx-lm; 1 to 6 or 8 bits, groups of 32, 64 or 128) | `X.weight` U32 [N, K * bits / 32], `X.scales` [N, G], `X.biases` [N, G] | `s[n, g] * q + b[n, g]` |
@@ -415,6 +416,10 @@ pub enum Method {
     Ct {
         forms: u8,
     },
+    /// ModelOpt's FP8 (`quant_algo` FP8): each matrix in E4M3 with one fp32 scale (`X.weight_scale`), its activations' static scale beside it
+    /// (`X.input_scale`, not applied) and ModelOpt's own state of the quantizers (`X.weight_quantizer._amax` and the like, not read): decoded as
+    /// compressed-tensors' FP8 of a scale a tensor is (`From::CtScaled`), the same `e4m3(q) * s` (#990: Cosmos3-Edge's FP8 release).
+    ModelOptFp8,
 }
 
 /// compressed-tensors' forms, as `Method::Ct` holds them: packed integers, 8-bit integers, FP8, MXFP8, NVFP4, MXFP4.
@@ -441,6 +446,7 @@ impl Scheme {
             Method::Awq => format!("AWQ INT{}", self.bits),
             Method::Gptq { .. } => format!("GPTQ INT{}", self.bits),
             Method::Nvfp4 => "ModelOpt NVFP4".to_string(),
+            Method::ModelOptFp8 => "ModelOpt FP8".to_string(),
             Method::Packed => format!("compressed-tensors pack-quantized INT{}", self.bits),
             Method::Mlx => format!("MLX affine INT{} (groups of {})", self.bits, self.group_size),
             Method::Bnb4 { nf4 } => format!("bitsandbytes {}", if nf4 { "NF4" } else { "FP4" }),
@@ -508,9 +514,10 @@ fn quantization(config: &J) -> Option<&J> {
 /// None for a checkpoint that is not quantized or is of another method (which the engine's other readers load or refuse); a refusal, naming what is
 /// not read, for a variant of these four the decoders do not cover.
 pub fn scheme_of(config: &J, hf_quant: Option<&J>, label: &str) -> Done<Option<Scheme>> {
-    let legacy = hf_quant.and_then(|h| h.get("quantization")).filter(|_| {
-        hf_quant.and_then(|h| h.get("producer")).and_then(|p| p.get("name")).and_then(J::as_str).is_some_and(|n| n.eq_ignore_ascii_case("modelopt"))
-    });
+    let modelopt = hf_quant.and_then(|h| h.get("producer")).and_then(|p| p.get("name")).and_then(J::as_str).is_some_and(|n| n.eq_ignore_ascii_case("modelopt"));
+    // (ModelOpt's hf_quant_config.json: its older form's `quantization` block, or the block itself at its top (ModelOpt 0.44's, `quant_algo` there:
+    // Cosmos3-Edge's FP8 release, whose config.json names no quantization))
+    let legacy = hf_quant.filter(|_| modelopt).and_then(|h| h.get("quantization").or_else(|| h.get("quant_algo").map(|_| h)));
     // (MLX's own block: mlx-lm writes it as `quantization`, and again as a `quantization_config` that names no method)
     if let Some(q) = mlx_block(config) {
         if let Some(why) = mlx_mode_refused(q) {
@@ -583,8 +590,13 @@ pub fn scheme_of(config: &J, hf_quant: Option<&J>, label: &str) -> Done<Option<S
         }
         "modelopt" => {
             let algo = q.get("quant_algo").and_then(J::as_str).unwrap_or("").to_ascii_uppercase();
-            // (ModelOpt's other algorithms, FP8 and the mixed ones, are the engine's other readers' to load or refuse)
-            Ok(matches!(algo.as_str(), "NVFP4" | "W4A16_NVFP4").then_some(Scheme { method: Method::Nvfp4, bits: 4, group_size: 16 }))
+            // (FP8 is a scale a tensor, which `outs` holds each matrix to; ModelOpt's other algorithms, FP8 a channel or a block and the mixed ones, are
+            // the engine's other readers' to load or refuse)
+            Ok(match algo.as_str() {
+                "NVFP4" | "W4A16_NVFP4" => Some(Scheme { method: Method::Nvfp4, bits: 4, group_size: 16 }),
+                "FP8" => Some(Scheme { method: Method::ModelOptFp8, bits: 8, group_size: 0 }),
+                _ => None,
+            })
         }
         "compressed-tensors" => {
             let groups: Vec<&J> = q.get("config_groups").and_then(J::as_object).map(|g| g.iter().map(|(_, v)| v).collect()).unwrap_or_default();
@@ -733,6 +745,23 @@ fn suffixes(m: Method) -> &'static [&'static str] {
             "input_global_scale",
             "input_zero_point",
         ],
+        // (compressed-tensors' at the same places, then ModelOpt's state of a module's quantizers)
+        Method::ModelOptFp8 => &[
+            "weight",
+            "weight_packed",
+            "weight_scale",
+            "weight_global_scale",
+            "weight_zero_point",
+            "weight_shape",
+            "weight_g_idx",
+            "input_scale",
+            "input_global_scale",
+            "input_zero_point",
+            "weight_quantizer._amax",
+            "weight_quantizer._scale",
+            "input_quantizer._amax",
+            "input_quantizer._scale",
+        ],
     }
 }
 
@@ -789,6 +818,8 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
         // (compressed-tensors' other forms keep a module's codes as `X.weight` or, packed, `X.weight_packed`)
         let x = match s.method {
             Method::Ct { .. } => name.strip_suffix(".weight_packed").or_else(|| name.strip_suffix(".weight")),
+            // (a scale a tensor beside each matrix's E4M3 values: a module whose weight is not stored so is not a quantized one)
+            Method::ModelOptFp8 => name.strip_suffix(".weight").filter(|_| dtype == "F8_E4M3"),
             _ => name.strip_suffix(sfx[0]).and_then(|x| x.strip_suffix('.')),
         };
         let Some(x) = x else { continue };
@@ -911,6 +942,15 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
                 }
                 (vec![n, k], From::Bnb8)
             }
+            Method::ModelOptFp8 => {
+                let (Some((sd, sshape)), [n, k]) = (dims(&beside(2)), &shape[..]) else {
+                    return Err(bad(x, format!("FP8 values of shape {shape:?} without their weight_scale beside them")));
+                };
+                if !matches!(sd, "F32" | "BF16" | "F16") || !matches!(sshape, [] | [1]) {
+                    return Err(bad(x, format!("FP8 values of shape {shape:?} with scales of {sd} {sshape:?}, where ModelOpt's FP8 is a scale a tensor")));
+                }
+                (vec![*n, *k], From::CtScaled)
+            }
             Method::Ct { .. } => {
                 // (a module with no weight_scale beside its weight is not a quantized one: a norm's, a module the config leaves out)
                 let Some((sd, sshape)) = dims(&beside(2)) else { continue };
@@ -1023,7 +1063,13 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
             continue;
         }
         // (compressed-tensors' scales of a quantized KV cache, its kv_cache_scheme: the engine's cache is its own, in bf16)
-        if matches!(s.method, Method::Ct { .. } | Method::Packed) && [".k_scale", ".v_scale", ".q_scale"].iter().any(|x| name.ends_with(x)) {
+        if matches!(s.method, Method::Ct { .. } | Method::Packed | Method::ModelOptFp8)
+            && [".k_scale", ".v_scale", ".q_scale"].iter().any(|x| name.ends_with(x))
+        {
+            continue;
+        }
+        // (ModelOpt's state of the quantizers of a module it left in 16 bits, or of an attention's products: not weights)
+        if s.method == Method::ModelOptFp8 && name.contains("_quantizer.") {
             continue;
         }
         let stray = ["qweight", "qzeros", "weight_packed", "weight_scale", "weight_scale_2", "weight_zero_point", "weight_global_scale"]
@@ -1033,7 +1079,7 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
                 Method::Bnb4 { .. } | Method::Bnb8 => {
                     &["absmax", "quant_map", "nested_absmax", "nested_quant_map", "bitsandbytes__nf4", "bitsandbytes__fp4", "SCB", "weight_format"][..]
                 }
-                Method::Ct { .. } => &["input_scale", "input_global_scale", "input_zero_point"][..],
+                Method::Ct { .. } | Method::ModelOptFp8 => &["input_scale", "input_global_scale", "input_zero_point"][..],
                 _ => &[],
             })
             .any(|s| name.strip_suffix(s).is_some_and(|x| x.ends_with('.')))
@@ -1070,8 +1116,22 @@ pub fn made_config(config: &serde_json::Value) -> Option<serde_json::Value> {
 /// None for another checkpoint, and for one refused. What a recorded header of such a checkpoint is held to by the descriptions' tests: what the engine
 /// loads.
 pub fn decoded(config: &serde_json::Value, t: &Tensors) -> Option<(serde_json::Value, Tensors)> {
+    decoded_with(config, None, t)
+}
+
+/// `decoded` of a recorded header (`sizes::header_record`: its config.json, and its hf_quant_config.json where the release has one, which names
+/// ModelOpt's form where its config.json does not).
+pub fn decoded_record(record: &serde_json::Value, t: &Tensors) -> Option<(serde_json::Value, Tensors)> {
+    let config: serde_json::Value = serde_json::from_str(record["config"].as_str()?).ok()?;
+    let hf: Option<serde_json::Value> = record["hf_quant_config"].as_str().and_then(|h| serde_json::from_str(h).ok());
+    decoded_with(&config, hf.as_ref(), t)
+}
+
+/// `decoded`, ModelOpt's hf_quant_config.json beside the config where there is one (`hf_quant`).
+pub fn decoded_with(config: &serde_json::Value, hf_quant: Option<&serde_json::Value>, t: &Tensors) -> Option<(serde_json::Value, Tensors)> {
     let c = json::parse(&config.to_string()).ok()?;
-    let s = scheme_of(&c, None, "config.json").ok()??;
+    let hf = hf_quant.and_then(|h| json::parse(&h.to_string()).ok());
+    let s = scheme_of(&c, hf.as_ref(), "config.json").ok()??;
     let o = outs_with(&s, t, "config.json", &mlx_overrides(&c)).ok()??;
     let made = serde_json::from_str(&config_made(&c)).ok()?;
     Some((made, o.into_iter().map(|o| (o.name.clone(), if o.from == From::Copy { t[&o.name].clone() } else { ("BF16".to_string(), o.shape) })).collect()))
@@ -1714,7 +1774,12 @@ fn resolve_in(
         return Ok(dir.map(|d| format!("{}{level}", d.display())));
     }
     check(&text, path)?;
-    let wanted = hub::wanted(&remote);
+    // (the shards in folders a root index names, where it names any, that hold a tensor the description reads, as the download of a release takes
+    // them (src/store.rs `folder_shards`): Cosmos3-Edge-FP8's text model in `transformer/`, which `wanted` alone, the files at the top, left out)
+    let wanted = match hub.folder_index(&remote) {
+        Ok(Some(index)) => hub::wanted_reading(&remote, &crate::store::folder_shards(&remote, &index, Some(&text)).unwrap_or_default()),
+        _ => hub::wanted(&remote),
+    };
     let need = hub.missing(&remote, &wanted);
     if need > 0 {
         log(&format!("glyd: {path} is a quantized checkpoint: downloading it ({:.1} GB)", need as f64 / 1e9));
@@ -1943,7 +2008,8 @@ mod tests {
     }
 
     /// The stored form a config names: AWQ as AutoAWQ and GPTQModel write it, GPTQ's two formats, compressed-tensors' integer groups, ModelOpt's NVFP4
-    /// (its config's, or its older hf_quant_config.json's); refused by name the variants not decoded; None for another method (FP8, MXFP4).
+    /// and FP8 (its config's, or its hf_quant_config.json's, the older form's `quantization` block or ModelOpt 0.44's flat one); refused by name the
+    /// variants not decoded; None for another method (a block's FP8, MXFP4), and for ModelOpt's FP8 a channel.
     #[test]
     fn the_config_names_the_form_or_a_refusal() {
         let ok = |q: &str| scheme_of(&cfg(q), None, "m").unwrap_or_else(|r| panic!("{q}: {}", r.what));
@@ -1983,12 +2049,24 @@ mod tests {
         let mxfp4 = ok(&ct(r#"{"num_bits": 4, "type": "float", "group_size": 32}"#, "").replace("pack-quantized", "mxfp4-pack-quantized")).unwrap();
         assert_eq!((mxfp4.method, mxfp4.name()), (Method::Ct { forms: CT_MXFP4 }, "compressed-tensors MXFP4".to_string()));
         assert_eq!(ok(r#"{"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16}"#).unwrap().method, Method::Nvfp4);
-        assert_eq!(ok(r#"{"quant_method": "modelopt", "quant_algo": "FP8"}"#), None);
+        // (#990: ModelOpt's FP8, a scale a tensor, decoded; its other FP8 algorithms the other readers')
+        assert_eq!(
+            ok(r#"{"quant_method": "modelopt", "quant_algo": "FP8"}"#).map(|s| (s.method, s.name())),
+            Some((Method::ModelOptFp8, "ModelOpt FP8".into()))
+        );
+        assert_eq!(ok(r#"{"quant_method": "modelopt", "quant_algo": "FP8_PER_CHANNEL_PER_TOKEN"}"#), None);
         assert_eq!(ok(r#"{"quant_method": "fp8", "weight_block_size": [128, 128]}"#), None);
         let legacy = json::parse(r#"{"producer": {"name": "modelopt"}, "quantization": {"quant_algo": "NVFP4", "group_size": 16}}"#).unwrap();
         let plain = json::parse(r#"{"model_type": "llama"}"#).unwrap();
         assert_eq!(scheme_of(&plain, Some(&legacy), "m").unwrap().map(|s| s.method), Some(Method::Nvfp4));
         assert_eq!(scheme_of(&plain, None, "m").unwrap(), None);
+        // (ModelOpt 0.44's hf_quant_config.json: the block at its top, beside the config.json of the bf16 release; another producer's is not read)
+        let flat =
+            json::parse(r#"{"producer": {"name": "modelopt", "version": "0.44.0"}, "quant_method": "modelopt", "quant_algo": "FP8", "quant_type": "FP8_FP8"}"#)
+                .unwrap();
+        assert_eq!(scheme_of(&plain, Some(&flat), "m").unwrap().map(|s| s.method), Some(Method::ModelOptFp8));
+        let other = json::parse(r#"{"producer": {"name": "other"}, "quant_method": "modelopt", "quant_algo": "FP8"}"#).unwrap();
+        assert_eq!(scheme_of(&plain, Some(&other), "m").unwrap(), None);
     }
 
     /// A checkpoint's tensors as the directory made holds them: each AWQ module's three tensors one matrix `X.weight` [outputs, inputs], every other
@@ -2615,6 +2693,37 @@ mod tests {
     /// 2026-11-20), Dory's MXFP8 and NVFP4 (`nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8` and `-NVFP4`, 2026-10-16), Granite 4.2's MXFP4
     /// (`quark75/granite-4.2-3b-MXFP4A16-GPTQ`, 2026-09-24), Granite Docling's FP8 a channel (`UntrainedExperts/granite-docling-v2-2b-FP8`,
     /// 2026-12-05) and 8-bit integers (`Beling86/granite-docling-v2-2b-W8A8-INT8`, 2026-12-09, its activations quantized too: not applied).
+    /// #990: Cosmos3-Edge's FP8 release (its recorded header: ModelOpt 0.44's FP8, a scale a tensor, its form named by its hf_quant_config.json alone) is
+    /// planned as the 16-bit directory it decodes into, as lossy as the file: `fit` names the form and its 336 matrices and calls no level lossless, and
+    /// its load decodes each matrix (`e4m3(q) * s`, the reading of compressed-tensors' FP8 of a scale a tensor). It was planned as the release's lossless
+    /// penguin, and its load refused the first FP8 matrix (no `weight_block_size` for its scales).
+    #[test]
+    fn a_modelopt_fp8_release_is_planned_as_lossy_as_its_file() {
+        let h: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Cosmos3-Edge-FP8.json")).unwrap())
+                .unwrap();
+        let t: Tensors = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap()).rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
+        let (config, hf) = (h["config"].as_str().unwrap(), h["hf_quant_config"].as_str());
+        let root = std::env::temp_dir().join(format!("glyd-modelopt-fp8-{}", std::process::id()));
+        let said = std::cell::RefCell::new(Vec::<String>::new());
+        let log = |l: &str| said.borrow_mut().push(l.to_string());
+        // (its config.json alone names no form: what `fit` planned, the release's weights as stored)
+        assert_eq!(plan_dir(config, None, None, &t, "nvidia/Cosmos3-Edge-FP8", &root, &log).unwrap(), None);
+        let dir = plan_dir(config, hf, None, &t, "nvidia/Cosmos3-Edge-FP8", &root, &log).unwrap().expect("a form it decodes");
+        assert!(said.borrow().iter().any(|l| l.contains("holds quantized weights: ModelOpt FP8 (336 matrices)")), "{:?}", said.borrow());
+        let words = ["fit", dir.to_str().unwrap(), "--machine", "l4"].map(String::from);
+        let f = crate::plan::fit_report(&crate::args::Args::from(words)).unwrap_or_else(|r| panic!("{}", r.what));
+        assert!(f.refusal.is_none() && f.json["level"] == "penguin", "{}", f.text);
+        assert_eq!(f.json["quality"]["penguin"]["lossless"], false, "{}", f.text);
+        assert!(
+            f.text.contains("every weight is the quantized checkpoint's (ModelOpt FP8 (336 matrices)), decoded and held as bf16: as lossy as the checkpoint"),
+            "{}",
+            f.text
+        );
+        assert!(!f.text.contains("lossless: every weight is the release's"), "{}", f.text);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_release_of_each_form_decodes_to_its_bf16_release() {
         let header = |f: &str| -> serde_json::Value {
@@ -2628,11 +2737,14 @@ mod tests {
             ("granite-4.2-3b-MXFP4A16-GPTQ.json", "granite-4.2-3b.json", "compressed-tensors MXFP4", 280),
             ("granite-docling-v2-2b-FP8.json", "granite-docling-v2-2b.json", "compressed-tensors FP8", 168),
             ("granite-docling-v2-2b-W8A8-INT8.json", "granite-docling-v2-2b.json", "compressed-tensors INT8", 330),
+            // (#990: its form named by its hf_quant_config.json alone, the record's; its products of both streams (q, k, v, out, up, down), 12 a layer)
+            ("Cosmos3-Edge-FP8.json", "Cosmos3-Edge.json", "ModelOpt FP8", 336),
         ] {
             let (h, b) = (header(q), header(bf));
             let t: Tensors = table(&h).rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
             let c = json::parse(h["config"].as_str().unwrap()).unwrap();
-            let s = scheme_of(&c, None, q).unwrap_or_else(|r| panic!("{q}: {}", r.what)).unwrap_or_else(|| panic!("{q}: no form"));
+            let hf = h["hf_quant_config"].as_str().map(|t| json::parse(t).unwrap());
+            let s = scheme_of(&c, hf.as_ref(), q).unwrap_or_else(|r| panic!("{q}: {}", r.what)).unwrap_or_else(|| panic!("{q}: no form"));
             assert_eq!(s.name(), form, "{q}");
             let o = outs(&s, &t, q).unwrap_or_else(|r| panic!("{q}: {}", r.what)).unwrap();
             assert_eq!(o.iter().filter(|x| x.from != From::Copy).count(), matrices, "{q}");
@@ -2640,7 +2752,7 @@ mod tests {
             for x in o.iter().filter(|x| x.from != From::Copy) {
                 assert_eq!(released.get(&x.name), Some(&x.shape), "{q}: {}", x.name);
             }
-            let (made, t16) = decoded(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap(), &t).unwrap();
+            let (made, t16) = decoded_record(&h, &t).unwrap();
             let have: std::collections::BTreeSet<String> = t16.into_keys().collect();
             let d = crate::runtime::describe::describe_held(&made, &have).unwrap_or_else(|e| panic!("{q}: {}", e.msg));
             let rel: serde_json::Value = serde_json::from_str(b["config"].as_str().unwrap()).unwrap();

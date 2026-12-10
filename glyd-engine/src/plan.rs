@@ -12089,9 +12089,8 @@ mod tests {
             .collect();
         let (text, table) = (v["config"].as_str().unwrap().to_string(), crate::sizes::Table::expand(&groups));
         // (a release the engine decodes to 16 bits at load, an MLX one: the directory it is decoded into, its config and its tensors in bf16)
-        let config: serde_json::Value = serde_json::from_str(&text).unwrap();
         let stored: crate::quantized::Tensors = table.rows.iter().map(|r| (r.name.clone(), (r.dtype.clone(), r.shape.clone()))).collect();
-        match crate::quantized::decoded(&config, &stored) {
+        match crate::quantized::decoded_record(&v, &stored) {
             Some((made, t)) => {
                 let rows = t
                     .into_iter()
