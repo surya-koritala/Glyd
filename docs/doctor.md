@@ -65,9 +65,10 @@ container's or a `taskset`'s limit lowers the number. What the system does not s
 The GPU the engine would use: its name, its compute capability, its free and total memory and the CUDA version its driver
 runs. With several GPUs it is the one with the most free memory.
 
-Where there is no GPU at all (no NVIDIA driver is loaded, or it shows no GPU: a Mac, a machine without one) the line says
+Where there is no GPU at all (no NVIDIA driver is loaded, or it shows no GPU: a machine without one) the line says
 `none found:` and that models run on the CPU backend here: a note, not counted, since `glyd run` and `glyd serve` work there
-(correct and slow; see `backend CPU`). A problem (counted) when the line says `none usable:` and the reason: a driver that is
+(correct and slow; see `backend CPU`). On a Mac the line is a note too and says the same: models run on the CPU backend, and
+the Apple GPU's backend (Metal) is planned; there is nothing to install. A problem (counted) when the line says `none usable:` and the reason: a driver that is
 there and fails to read the GPU. Fix: check `nvidia-smi`; install a current NVIDIA driver; in a container give it the GPU
 (`--gpus all`); an empty `CUDA_VISIBLE_DEVICES` hides every GPU.
 

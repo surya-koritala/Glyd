@@ -76,8 +76,9 @@ docker run --gpus all -p 8000:8000 -e GLYD_API_KEY=KEY -v glyd-cache:/home/glyd/
 ```
 
 `ghcr.io/surya-koritala/glyd` (tags `X.Y.Z` and `latest`) is `glyd` with the engine, for Linux x86_64 and aarch64, on NVIDIA's CUDA base image
-with cuBLAS. The host needs the NVIDIA driver (535 or newer) and the NVIDIA Container Toolkit, which `--gpus all` uses. `ghcr.io/surya-koritala/glyd:cpu`
-(`X.Y.Z-cpu`) is the compression program alone, on Debian. Both are made from the release's own files, not from source: the build checks the
+with cuBLAS. The host needs the NVIDIA driver (535 or newer) and the NVIDIA Container Toolkit, which `--gpus all` uses; started without
+`--gpus`, the same image runs models on the CPU backend (correct and slow). `ghcr.io/surya-koritala/glyd:cpu`
+(`X.Y.Z-cpu`) is the compression program alone, on Debian: its `glyd run` and `glyd doctor` name the engine's image, with and without `--gpus all`. Both are made from the release's own files, not from source: the build checks the
 Sigstore signature of the release's `SHA256SUMS` and `SHA256SUMS-engine` and each tarball's sha256 against them, as the release script does
 (`docker/Dockerfile`).
 
