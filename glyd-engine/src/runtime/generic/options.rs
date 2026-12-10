@@ -51,8 +51,14 @@ pub const OPTIONS: &[(&str, &str, &str)] = &[
     (
         "draft_layers",
         "\"unread\"",
-        "the draft layers the config counts (`mtp_num_hidden_layers`, `num_nextn_predict_layers`), under `mtp.` or after the layers, left unread as the \
-         family's own text model leaves them",
+        "the draft layers the config counts (`mtp_num_hidden_layers`, `num_nextn_predict_layers`, `num_mtp_layers`), under `mtp.` or after the layers, \
+         left unread as the family's own text model leaves them",
+    ),
+    (
+        "tied_head",
+        "\"embedding\" | \"own\"",
+        "the head where the config ties it to the embedding and the checkpoint holds `lm_head` too: the embedding (`lm_head` a copy, left unread), or \
+         its own matrix",
     ),
     (
         "unread",
@@ -111,6 +117,13 @@ pub enum Draft {
     Unread,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum TiedHead {
+    Embedding,
+    Own,
+}
+
 /// A family's options file, or the options of a config (the files that name its types, together).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +138,7 @@ pub struct Options {
     pub router_renorm: Option<Said<bool>>,
     pub rotary: Option<Said<Rotary>>,
     pub draft_layers: Option<Said<Draft>>,
+    pub tied_head: Option<Said<TiedHead>>,
     pub unread: Option<Said<Vec<String>>>,
     /// The files these options are from.
     #[serde(skip)]
@@ -171,7 +185,7 @@ impl Options {
                 }
             )*};
         }
-        each!(norm_weight, attention_gate, linear_gate, linear_rounding, router_renorm, rotary, draft_layers, unread);
+        each!(norm_weight, attention_gate, linear_gate, linear_rounding, router_renorm, rotary, draft_layers, tied_head, unread);
         self.model_types.extend(o.model_types.iter().cloned());
         self.files.extend(o.files.iter().copied());
         Ok(())
@@ -216,7 +230,7 @@ impl Options {
                 }
             )*};
         }
-        each!(norm_weight, attention_gate, linear_gate, linear_rounding, router_renorm, rotary, draft_layers, unread);
+        each!(norm_weight, attention_gate, linear_gate, linear_rounding, router_renorm, rotary, draft_layers, tied_head, unread);
         v
     }
 

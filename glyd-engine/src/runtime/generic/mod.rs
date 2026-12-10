@@ -689,7 +689,36 @@ mod tests {
         assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("no head")));
         let (mut cfg, t) = small(true, false);
         cfg["tie_word_embeddings"] = serde_json::json!(true);
-        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("the readers differ")));
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("the readers differ") && l.contains("(tied_head, glyd-engine/families/)")));
+        // (the family's options file says which: the embedding, its copy left unread; or the head its own matrix)
+        let c = ModelConfig::from_value(&cfg).unwrap();
+        let said = |is| options::Options { tied_head: Some(options::Said { is, source: String::new() }), ..Default::default() };
+        let FromFiles::Recognised(r) = recognise_as(&c, &t, &said(options::TiedHead::Embedding)) else { panic!() };
+        assert!(r.described.desc.head.tied && r.described.head.is_none() && r.described.unread == ["lm_head.weight"]);
+        assert!(!r.described.shapes.contains_key("lm_head.weight"));
+        let FromFiles::Recognised(r) = recognise_as(&c, &t, &said(options::TiedHead::Own)) else { panic!() };
+        assert!(!r.described.desc.head.tied && r.described.head.as_deref() == Some("lm_head.weight"));
+    }
+
+    /// Draft layers are left unread where the family's options file says so: under `mtp.` or after the layers, counted by the keys the engine counts
+    /// them by (`mtp_num_hidden_layers`, `num_nextn_predict_layers`) and not by a family's own (`num_mtp_layers`); refused where it does not say so.
+    #[test]
+    fn draft_layers_are_left_unread_where_the_options_say() {
+        let (mut cfg, mut t) = small(true, false);
+        for (n, s) in [("mtp.fc.weight", vec![64, 128]), ("model.layers.2.mlp.up_proj.weight", vec![96, 64])] {
+            t.insert(n.into(), ("BF16".into(), s));
+        }
+        let o = options::Options { draft_layers: Some(options::Said { is: options::Draft::Unread, source: String::new() }), ..Default::default() };
+        for (key, counted) in [("mtp_num_hidden_layers", 1), ("num_nextn_predict_layers", 1), ("num_mtp_layers", 0)] {
+            let mut cfg = cfg.clone();
+            cfg[key] = serde_json::json!(1);
+            let no = refused(read(&cfg, &t));
+            assert!(no.iter().any(|l| l.starts_with(&format!("{key} = 1: draft layers")) && l.contains("(draft_layers, ")), "{key}: {no:?}");
+            let FromFiles::Recognised(r) = recognise_as(&ModelConfig::from_value(&cfg).unwrap(), &t, &o) else { panic!("{key}") };
+            assert_eq!((r.described.mtp_layers, &r.described.unread[..]), (counted, &["mtp.".to_string(), "model.layers.2.".to_string()][..]), "{key}");
+        }
+        cfg["mtp_num_hidden_layers"] = serde_json::json!(0);
+        assert!(refused(recognise_as(&ModelConfig::from_value(&cfg).unwrap(), &t, &o)).iter().any(|l| l.starts_with("unrecognised: mtp.fc.weight")));
     }
 
     /// A mixture of experts with a shared expert and its gate: the router's options the config's, every expert's matrices read.

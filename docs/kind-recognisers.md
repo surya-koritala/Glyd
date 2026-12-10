@@ -99,10 +99,11 @@ choices of their own, gives each a source with its lines, and names types no oth
 | `router_renorm` | `true`, `false` | whether the chosen experts' weights are divided by their sum, where `norm_topk_prob` is unsaid |
 | `rotary` | `{ partial = a share, turns = "first" \| "proportional" }` | the share of a head the rotary turns where `partial_rotary_factor` is unsaid; where a rotary of the default type turns a share below one, which channels turn (the first share of the head at exponents over it, or the whole head paired and the first share of its pairs turned at exponents over the whole head) |
 | `draft_layers` | `"unread"` | the draft layers the config counts, under `mtp.` or after the layers, left unread as the family's text model leaves them |
+| `tied_head` | `"embedding"`, `"own"` | the head where the config ties it and the checkpoint holds `lm_head` too: the embedding (`lm_head` a copy, left unread), or its own matrix |
 | `unread` | prefixes | a wrapper's parts the text model does not run (a vision tower, its merger), left unread |
 
 The files today: `qwen3_5.toml` (Qwen3.5, 3.6, 3.8), `qwen3_5_vl.toml` (its wrapper's tower), `minicpm_v.toml` (MiniCPM-OCR's and
-MiniCPM-V 4.6's tower).
+MiniCPM-V 4.6's tower), `granite_docling.toml` (Granite Docling's draft layers, tower and tied head).
 
 ## The score
 
@@ -114,6 +115,7 @@ The fixtures the comparison reads (165 expectation files: recorded headers, smal
 | the factors (Granite's multipliers) | 17 | 138 | 10 |
 | looped depth | 20 | 135 | 10 |
 | Gated DeltaNet, the gate in the queries, options files (Qwen3.5 layout) | 30 | 125 | 10 |
+| Granite Docling's options (draft layers under `num_mtp_layers`, the tied head's copy, the tower) | 35 | 120 | 10 |
 
 ## What the files do not settle
 
@@ -132,5 +134,5 @@ from its reference code) still has to say:
 | DeepSeek V4, ERNIE 5.5 | compressed attention | ERNIE's activation (SiTU) and residual streams; DeepSeek V4's releases are FP8 and integer blocks, its builder's to read |
 | Granite MoE (GraniteMoeShared) | experts | a router over the chosen logits, under its own names, with no `norm_topk_prob` |
 
-Draft layers (`mtp_num_hidden_layers`, `num_nextn_predict_layers` above 0) are left unread where the family's options file says so
+Draft layers (`mtp_num_hidden_layers`, `num_nextn_predict_layers`, or a family's own `num_mtp_layers`, above 0) are left unread where the family's options file says so
 (`draft_layers`), and refused elsewhere: the reading runs none.
