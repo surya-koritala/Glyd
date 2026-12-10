@@ -64,3 +64,22 @@ The fixtures the comparison reads (165 expectation files: recorded headers, smal
 | the first recognisers (attention, MLP, experts) | 8 | 147 | 10 |
 | the factors (Granite's multipliers) | 17 | 138 | 10 |
 | looped depth | 20 | 135 | 10 |
+
+## What the files do not settle
+
+The kinds below are the engine's, and their recognisers are left unwritten for now: in their fixtures, something the files do not settle
+stops the reading, so a recogniser would gain fewer than three of them (none, for most). Each is what a person (or the family's own builder,
+from its reference code) still has to say:
+
+| Families | Kind | Not settled by the files |
+| --- | --- | --- |
+| Qwen3.5, 3.6, 3.8; MiniCPM-V 4.7, MiniCPM-OCR, Intern-S2-Mobius | Gated DeltaNet | every RMS norm multiplies by one plus its weight (zero-centred); no key or shape says so |
+| Nemotron 3, 3.5 | Mamba-2 | the attention layers use no positions, while the config says `rope_theta` and `partial_rotary_factor` |
+| LFM3 | short convolutions | the full layers' rotary, `rope_type` "default" with `partial_rotary_factor` 0.5, is three different functions in three readers; `hidden_act` is unsaid |
+| GLM-5.3, GLM-MoE-DSA | latent attention with an indexer | the indexer's scoring and its rotary's pairing are its code's; its key norm is a LayerNorm with a bias; experts chosen in groups with a choice bias |
+| AliceAI, Kimi K3, Ling 3 | Kimi's delta attention | a depth mix of the family's own keys; whether the chosen experts' weights are renormalized (`norm_topk_prob` unsaid) |
+| DeepSeek V4, ERNIE 5.5 | compressed attention | ERNIE's activation (SiTU) and residual streams; DeepSeek V4's releases are FP8 and integer blocks, its builder's to read |
+| Granite MoE (GraniteMoeShared) | experts | a router over the chosen logits, under its own names, with no `norm_topk_prob` |
+
+Draft layers (`mtp_num_hidden_layers`, `num_nextn_predict_layers` or `num_mtp_layers` above 0) are refused in every family: the reading takes
+none.
