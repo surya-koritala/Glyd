@@ -1,0 +1,2 @@
+outcome: refused: config keys model_max_length, unpadded_vocab_size
+why: the config Inkling 2's GGUF row makes of the file's metadata: relative-position logits, short convolutions, an L2 clip and looped layers, the family's own keys, as the release's header is

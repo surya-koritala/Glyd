@@ -194,8 +194,8 @@ Each was learned by a failed GPU or CI run.
 
 - A test that uses a development build's modules (`logits`, `kindcheck`, the random models) takes `#[cfg(feature = "dev")]`: the release
   build's tests run too.
-- A flag read with `has()` alone is a switch: it goes in both `SWITCHES` lists of `src/args.rs` (the development build's and the release
-  build's), or the word after it is taken as its value.
+- A flag read with `has()` alone is a switch, or the word after it is taken as its value: in the command table (`src/cmdtable.rs`) its value
+  is `""`, or its line of `DEV_COMMAND_FLAGS` is `DevFlag::switch` (the test `every_flag_the_sources_read_is_known` says the line to add).
 - A new field of a description prints only where it is set, so that the descriptions recorded before it are unchanged.
 - A `#[repr(C)]` argument struct a kernel mirrors has a test of its size and offsets; a new field goes at its end, and zero in it means
   what the kernel did before.

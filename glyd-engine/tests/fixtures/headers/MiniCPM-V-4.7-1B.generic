@@ -1,0 +1,2 @@
+outcome: refused: config keys attn_output_gate, full_attention_interval
+why: Gated DeltaNet layers (linear_*), a mixer the class does not take

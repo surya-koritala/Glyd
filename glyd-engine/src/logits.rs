@@ -8536,17 +8536,43 @@ mod tests {
         m: Vec<crate::runtime::reference::model::RefModel>,
         out: Vec<Vec<f32>>,
         seen: std::collections::HashMap<(usize, usize), Vec<crate::dynamic::RowRoute>>,
+        /// The blocks whose indexers' picks each row's history keeps, as the executor keeps them (`Dyn::trace_row_picked`): each block, and its executor
+        /// layer's `PickLayer` (`picking`; none: no picks kept).
+        picking: Vec<(usize, PickLayer)>,
     }
 
     impl RefStep {
         fn new(dir: &Path, slots: usize) -> RefStep {
-            RefStep { m: (0..slots).map(|_| ref_model(dir).unwrap()).collect(), out: Vec::new(), seen: Default::default() }
+            RefStep { m: (0..slots).map(|_| ref_model(dir).unwrap()).collect(), out: Vec::new(), seen: Default::default(), picking: Vec::new() }
+        }
+        /// Each row's indexers' picks kept too, by the layers of the model lowered for the executor here (`pick_layers` of `split::lowered_of`): a row's
+        /// record the whole pools its query's own pick holds and the pools' scores (NaN where the indexer kept every entry and scored none), as the executor's.
+        fn picking(mut self, dir: &Path) -> RefStep {
+            let d = crate::dynamic::split::lowered_of(&crate::runtime::config::ModelConfig::load(dir).unwrap(), 4096).unwrap();
+            let (layers, indexed, held) = (pick_layers(&d), ref_indexed_blocks(&self.m[0]), ref_held_picks(&self.m[0]));
+            assert_eq!(layers.len(), held.len(), "the executor's layers that keep their picks against the description's blocks with an indexer of their own");
+            self.picking = held.iter().map(|&k| indexed[k].0).zip(layers).collect();
+            self
         }
         fn run(&mut self, slot: usize, pos: usize, token: u32) -> crate::sched::Sample {
             use crate::dynamic::{Choice, ChoiceFrom, ChoiceKind};
+            use crate::runtime::reference::{comp::CompState, mla::LatentCache, SeqState};
             let m = &mut self.m[slot];
             let blocks = ref_moe_blocks(m);
             blocks.iter().for_each(|&b| m.layers[b].routed = Some(Vec::new()));
+            // (each indexer's state of the sequence keeps its queries' choices, as `ref_pass`'s)
+            for &(b, _) in &self.picking {
+                let comp = matches!(m.layers[b].block.body, crate::runtime::kinds::Body::Mixer(crate::runtime::kinds::Mixer::Compressed(_)));
+                match m.layers[b]
+                    .seqs
+                    .entry(0)
+                    .or_insert_with(|| if comp { SeqState::Comp(CompState::default()) } else { SeqState::Mla(LatentCache::default()) })
+                {
+                    SeqState::Mla(c) => c.picked = Some(Vec::new()),
+                    SeqState::Comp(c) => c.picked = Some(Vec::new()),
+                    _ => panic!("block {b}: no indexer's state"),
+                }
+            }
             let l = m.forward(&[token], pos as u32).unwrap().pop().unwrap();
             let route = |b: usize, r: crate::runtime::reference::ffn::Routed| {
                 std::rc::Rc::new(Choice {
@@ -8556,7 +8582,18 @@ mod tests {
                     from: ChoiceFrom::Scores(Vec::new()),
                 })
             };
-            let routes = blocks.iter().map(|&b| route(b, m.layers[b].routed.take().unwrap().remove(0))).collect();
+            let mut routes: Vec<crate::dynamic::RowRoute> = blocks.iter().map(|&b| route(b, m.layers[b].routed.take().unwrap().remove(0))).collect();
+            for &(b, pl) in &self.picking {
+                let r = match m.layers[b].seqs.get_mut(&0) {
+                    Some(SeqState::Mla(c)) => c.picked.take().and_then(|mut v| v.pop()),
+                    Some(SeqState::Comp(c)) => c.picked.take().and_then(|mut v| v.pop()),
+                    _ => None,
+                }
+                .unwrap_or_else(|| panic!("block {b}: no pick of position {pos}"));
+                let score = if r.score.is_empty() { vec![f32::NAN; pl.whole(pos).0] } else { r.score.clone() };
+                let chosen = pl.pools(pos, &r.own).into_iter().map(|q| q as i64).collect();
+                routes.push(std::rc::Rc::new(Choice { layer: pl.layer, kind: ChoiceKind::Pick, chosen, from: ChoiceFrom::Scores(score) }));
+            }
             self.seen.insert((slot, pos), routes);
             let best = Row::from_logits(&l).unwrap();
             self.out.push(l);
@@ -8635,7 +8672,7 @@ mod tests {
         let mut m = ref_model(&d.0).unwrap();
         let moe = ref_moe_blocks(&m);
         assert!(!moe.is_empty());
-        let held = |m: &mut crate::runtime::reference::model::RefModel, s: &[Served]| held_to_ref(m, s, &moe, true, &KIND_BOUND, None).unwrap();
+        let held = |m: &mut crate::runtime::reference::model::RefModel, s: &[Served]| held_to_ref(m, s, &moe, &[], true, &KIND_BOUND, None).unwrap();
         let h = held(&mut m, &served);
         assert!(
             h.fails.is_empty() && h.v.ok && h.v.identical == 16 && h.v.rows == 16 && h.passes == prompts.iter().map(|p| p.len() + 3).sum::<usize>(),
@@ -8676,6 +8713,76 @@ mod tests {
         assert!(f.fails.iter().any(|x| x.contains("not near ties")), "{:?}", f.fails);
         let unseen = held(&mut m, &other(&|h: &mut Hist| h[1].clear()));
         assert!(unseen.fails.iter().any(|x| x.contains("not seen")) && !unseen.fails.iter().any(|x| x.contains("not near ties")), "{:?}", unseen.fails);
+    }
+
+    /// usercheck --ref on the engine's own indexers' picks as well as its experts' choices, on a step that is the reference itself and keeps each row's picks
+    /// in its history as the executor does (`RefStep::picking`: the whole pools, by the layers of the model lowered for the executor, with their scores):
+    /// GLM-5.3-Flash's layout (pools of 4 tokens and the open pool's after them) and GLM-5.3's (a token a pool; its last two layers' indexers shared). The
+    /// reference takes the picks and every row is its own run's, bit for bit, none apart. A pick that is not the best by the scores (sequence 3's pool its
+    /// indexer ranks highest, at the position where that is furthest from the last, swapped for the last) fails as an indexer that differs, whatever the
+    /// logits after it, which the reference taking it would hold; and a position whose picks were not seen fails.
+    #[test]
+    fn rows_served_at_once_are_held_on_the_engines_picks() {
+        use crate::dynamic::{Choice, ChoiceFrom, ChoiceKind};
+        let reply = crate::sched::Reply {
+            params: crate::sampler::Params { temperature: 0.0, ..Default::default() },
+            max_new: 4,
+            ignore_eos: true,
+            logprobs: None,
+            stop_ids: Vec::new(),
+            progress: false,
+            adapter: 0,
+        };
+        for case in ["glm", "glm-dsa"] {
+            let d = Made::new(case, "picks");
+            let prompts: Vec<Vec<u32>> = (0..4).map(|k| token_list(14 + 6 * k, 2048, 5 * k + 1)).collect();
+            let mut step = RefStep::new(&d.0, 4).picking(&d.0);
+            let picks: Vec<PickLayer> = step.picking.iter().map(|x| x.1).collect();
+            assert!(!picks.is_empty(), "{case}: indexers of their own");
+            let (served, fails) = served_at_once(&mut step, 4, &prompts, &reply, true, true, None).unwrap();
+            assert!(fails.is_empty(), "{case}: {fails:?}");
+            let mut m = ref_model(&d.0).unwrap();
+            let moe = ref_moe_blocks(&m);
+            let held = |m: &mut crate::runtime::reference::model::RefModel, s: &[Served]| held_to_ref(m, s, &moe, &picks, true, &KIND_BOUND, None).unwrap();
+            let rows: usize = served.iter().map(|s| s.rows.len()).sum();
+            let h = held(&mut m, &served);
+            assert!(h.fails.is_empty() && h.v.ok && h.v.identical == rows && rows == 16, "{case}: {:?}", h.fails);
+            let copy = || served.iter().map(|x| Served { prompt: x.prompt.clone(), tokens: x.tokens.clone(), rows: x.rows.clone() }).collect::<Vec<Served>>();
+            // (sequence 3's pick furthest from its scores' last pool: its best kept pool swapped for that one)
+            let mut wrong = copy();
+            let last = wrong[3].rows.len() - 1;
+            let hist = wrong[3].rows[last].1.as_mut().unwrap();
+            let mut best: Option<(f32, usize, usize, Vec<i64>)> = None;
+            for (pos, cs) in hist.iter().enumerate() {
+                for (i, c) in cs.iter().enumerate().filter(|(_, c)| c.kind == ChoiceKind::Pick) {
+                    let ChoiceFrom::Scores(sc) = &c.from else { continue };
+                    let out: Vec<usize> = (0..sc.len()).filter(|q| !c.chosen.contains(&(*q as i64))).collect();
+                    let (Some(&top), Some(&low)) =
+                        (c.chosen.iter().max_by(|a, b| sc[**a as usize].total_cmp(&sc[**b as usize])), out.iter().min_by(|a, b| sc[**a].total_cmp(&sc[**b])))
+                    else {
+                        continue;
+                    };
+                    let gap = (sc[top as usize] - sc[low]) / sc.iter().fold(0f32, |m, x| m.max(x.abs()));
+                    if gap.is_finite() && best.as_ref().is_none_or(|b| gap > b.0) {
+                        let mut v: Vec<i64> = c.chosen.iter().copied().filter(|&q| q != top).chain([low as i64]).collect();
+                        v.sort_unstable();
+                        best = Some((gap, pos, i, v));
+                    }
+                }
+            }
+            let (gap, pos, i, chosen) = best.unwrap_or_else(|| panic!("{case}: no pick among more pools than it keeps"));
+            assert!(gap >= crate::dynamic::kindcheck::NEAR, "{case}: the swap is {gap:.2e} from the pick by its scores");
+            let c = (*hist[pos][i]).clone();
+            hist[pos][i] = std::rc::Rc::new(Choice { chosen, ..c });
+            let f = held(&mut m, &wrong);
+            assert!(f.fails.iter().any(|x| x.contains("picks apart do not follow the engine's own scores")), "{case}: {:?}", f.fails);
+            // (a position of sequence 2 whose picks were not seen)
+            let mut unseen = copy();
+            let last = unseen[2].rows.len() - 1;
+            unseen[2].rows[last].1.as_mut().unwrap()[1].retain(|c| c.kind != ChoiceKind::Pick);
+            let u = held(&mut m, &unseen);
+            assert!(u.fails.iter().any(|x| x.contains("picks at") && x.contains("not seen")), "{case}: {:?}", u.fails);
+        }
     }
 
     /// A reference model cleared and run again (`ref_pass`) is a fresh load's run: after other sequences on it, a sequence's every row and every routing
@@ -8750,7 +8857,7 @@ mod tests {
         }
         let from_file = judge_ref_rows(&served, &want, &at, &KIND_BOUND, None);
         let mut m = ref_model(&d.0).unwrap();
-        let in_place = held_to_ref(&mut m, &served, &[], false, &KIND_BOUND, None).unwrap();
+        let in_place = held_to_ref(&mut m, &served, &[], &[], false, &KIND_BOUND, None).unwrap();
         assert!(from_file.fails.is_empty() && from_file.v.ok && from_file.v.identical == 12);
         assert_eq!(
             (from_file.v.max_kl, from_file.v.mean_kl, from_file.worst, from_file.v.identical),
@@ -12801,21 +12908,27 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         for (mode, name) in [(SwapMode::Always, "swap always"), (SwapMode::ByCost, "swap by cost"), (SwapMode::Never, "recompute only")] {
             s.set_swapping(mode);
             let (back, swapped) = (s.stats.preempted, s.stats.swapped);
+            // (the pauses of this mode's sequences sent back for room, each to its next token)
+            let (paused, paused_ns) = (s.stats.paused, s.stats.paused_ns);
+            s.stats.paused_most_ns = 0;
             if let Some(r) = s.rows.as_mut() {
                 r.clear();
             }
             let (got, first, gap, wall) = timed(&mut s, &prompts)?;
             let got_rows: Vec<Seen> = got.iter().cloned().zip(seen_rows(&s)).collect();
             let (back, swapped) = (s.stats.preempted - back, s.stats.swapped - swapped);
+            let (paused, paused_ns) = (s.stats.paused - paused, s.stats.paused_ns - paused_ns);
             let same = got.iter().zip(&reference).filter(|(a, b)| a == b).count();
             println!(
-                "{name}: {same} of {} replies the reply alone; {back} sequences sent back for room, {swapped} of them swapped; first token {:.1} ms on average ({:.1} at most), {:.2} ms between tokens on average ({:.2} at most); {:.3} s in all",
+                "{name}: {same} of {} replies the reply alone; {back} sequences sent back for room, {swapped} of them swapped; first token {:.1} ms on average ({:.1} at most), {:.2} ms between tokens on average ({:.2} at most); {:.3} s in all; paused to the next token: {paused}, {:.2} ms on average, {:.2} ms the longest",
                 prompts.len(),
                 mean(&first),
                 most(&first),
                 mean(&gap),
                 most(&gap),
-                wall
+                wall,
+                if paused > 0 { paused_ns as f64 / paused as f64 / 1e6 } else { 0.0 },
+                s.stats.paused_most_ns as f64 / 1e6
             );
             if back == 0 {
                 println!("FAIL {name}: a page budget of GLYD_ENGINE_PAGES sent no sequence back");
@@ -12948,6 +13061,8 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     fails += !held_to_plan("after the runs")? as usize;
     // (the sampler's candidates the step makes on the GPU (src/dynamic/rows.rs `Cands`), against its rows' logits)
     let swapped = s.stats.swapped;
+    // (and how long the sequences sent back for room waited, to their next token: a regression in a preempted request's pause shows here)
+    let pauses = (s.stats.paused, s.stats.paused_ns, s.stats.paused_most_ns);
     // (the scheduler's decode steps of one row in every run above)
     let one_steps = s.context().sched[19].load(std::sync::atomic::Ordering::Relaxed);
     s.stop_rows();
@@ -13086,6 +13201,12 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (the bytes over the link, each way)
         let (out, back) = e.swap_moved();
         println!("swaps: {swapped} sequences, {:.1} MiB copied out and {:.1} MiB back", out as f64 / (1 << 20) as f64, back as f64 / (1 << 20) as f64);
+        let (n, ns, most) = pauses;
+        println!(
+            "pauses of the sequences sent back for room, to their next token: {n}, {:.2} ms on average, {:.2} ms the longest",
+            if n > 0 { ns as f64 / n as f64 / 1e6 } else { 0.0 },
+            most as f64 / 1e6
+        );
     }
     let Some((_, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let (rows, bad) = cands_check(step, &prompts)?;
@@ -13107,14 +13228,16 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
 /// reference's row's inputs, and is held to it:
 ///   - at the lossless level, at the kind's bound (`KIND_BOUND`, `logitscheck`'s rule: `compare_rows`), or at `GRID_TIMES` of the reference's rows' own
 ///     grid floor where that is wider (`grid_bound`: a release, whose logits are large; the line before the rows says which), on the run's own choices: where the description routes
-///     to experts the passes trace each row's choices (eager), the reference runs again taking them, and at each choice apart from the reference's own its
-///     router (fp32) is run on the engine's own input row there: the engine's choice, or one within `kindcheck::NEAR` of it by its ranks, or the row fails
-///     (`held_on_choices`' rule). A row whose choices were not seen fails;
+///     to experts or has indexers of their own the passes trace each row's choices (eager), the reference runs again taking them (`held_to_ref`), and at each
+///     router's choice apart from the reference's own its router (fp32) is run on the engine's own input row there: the engine's choice, or one within
+///     `kindcheck::NEAR` of it by its ranks, or the row fails (`held_on_choices`' rule); at each indexer's pick apart, the reference's choice may not be
+///     better than the engine's by `NEAR` or more on the engine's own scores of the pools, or the row fails. A row whose choices were not seen fails;
 ///   - at a lossy level, at its threshold from the lossless one (`level_bound`), the reference on its own choices, as `levelcheck` holds a level.
 /// The reference's tokens and rows are made here, or read from FILE (`--ref-from`: recorded on any computer by `usercheck --ref --record FILE`, `users_record`;
 /// the same bits, so the same verdict to the digit; a file of other weights, level, case, prompts, length or reference version FAILS in words). Every row is
-/// held, none sampled: the last line says how many, the worst row's KL and where. `--floor`: the draw's own floor beside each sequence (`draw_floor`). A model
-/// whose description has indexers of their own: the reference makes its own picks (it does not take an engine's), and the line says so.
+/// held, none sampled: the last line says how many, the worst row's KL and where. `--floor`: the draw's own floor beside each sequence (`draw_floor`). An
+/// indexer whose picks the engine's histories do not hold (one that picks a list a head, Ibis's), and every indexer at a lossy level: the reference makes its
+/// own picks, and a line says so.
 #[allow(clippy::too_many_arguments)]
 fn users_ref(
     e: &mut Dyn,
@@ -13133,7 +13256,9 @@ fn users_ref(
     // their choices, which the passes then trace)
     let moe: Vec<usize> =
         e.desc().layers.iter().enumerate().filter(|(_, ops)| ops.iter().any(|op| matches!(op, crate::dynamic::Op::Moe(_)))).map(|x| x.0).collect();
-    let taking = level == "penguin" && !moe.is_empty();
+    // (and the layers whose indexers pick for themselves and keep each row's picks, in order: the description's blocks of those kinds, in order)
+    let picks = pick_layers(e.desc());
+    let taking = level == "penguin" && (!moe.is_empty() || !picks.is_empty());
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     // (the reference's tokens and rows: read from the file, or made here; the reference itself kept where it is to take the engine's choices)
     let (f, mut model) = match file {
@@ -13203,6 +13328,8 @@ fn users_ref(
             (f, Some(m))
         }
     };
+    // (the model's routers, for the floor's words on a choice the two runs make apart: none where they cannot be read)
+    let routers = if floor && !moe.is_empty() { Routers::load(from, e).ok() } else { None };
     let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if k < users {
         return err(format!("the step holds {k} sequences at once, where {users} are asked: they would not all be served at once"));
@@ -13221,7 +13348,19 @@ fn users_ref(
         bound
     };
     let (served, mut fails) = served_at_once(step, k, prompts, reply, taking, true, Some(&given))?;
-    let floors = floor_beside(floor, step, k, prompts, reply, (taking, !moe.is_empty()), Some(&given), &served, &bound, &mut fails)?;
+    let floors = floor_beside(
+        floor,
+        step,
+        k,
+        prompts,
+        reply,
+        (taking, !moe.is_empty() || !picks.is_empty()),
+        Some(&given),
+        &served,
+        &bound,
+        routers.as_ref(),
+        &mut fails,
+    )?;
     // (the engine's own best token against the token given: where it is the reference's at every row, the engine would have chosen the same tokens)
     let own: usize =
         served.iter().zip(&given).map(|(s, g)| s.rows.iter().zip(g).filter(|(r, &t)| Row::from_logits(&r.0).is_ok_and(|x| x.ids[0] == t)).count()).sum();
@@ -13230,8 +13369,16 @@ fn users_ref(
     let h = match (taking, model.as_mut()) {
         // (on the engine's own choices: the reference again, taking them)
         (true, Some(m)) => {
-            let h = held_to_ref(m, &served, &moe, taking, &bound, floors.as_deref())?;
-            println!("the reference again, taking the engine's choices of experts: {} token passes", h.passes);
+            let h = held_to_ref(m, &served, &moe, &picks, taking, &bound, floors.as_deref())?;
+            println!(
+                "the reference again, taking the engine's {}: {} token passes",
+                match (moe.is_empty(), picks.is_empty()) {
+                    (false, false) => "choices of experts and its indexers' picks",
+                    (false, true) => "choices of experts",
+                    _ => "indexers' picks",
+                },
+                h.passes
+            );
             h
         }
         (true, None) => return err("a file's rows are not held on the engine's own choices (`recordable`)"),
@@ -13273,6 +13420,7 @@ fn floor_beside(
     forced: Option<&[Vec<u32>]>,
     served: &[Served],
     bound: &Bound,
+    routers: Option<&Routers>,
     fails: &mut Vec<String>,
 ) -> Result<Option<Vec<Vec<Option<f64>>>>> {
     if !floor {
@@ -13294,6 +13442,21 @@ fn floor_beside(
         })
         .collect::<Result<_>>()?;
     let (ok, kl) = draw_floor(&alone, base, bound)?;
+    // (where the two runs part at a choice: the first one, its position, layer and kind, and how near a tie it is on each run's own input (`first_apart`;
+    // a router's by `routers`, the model's own, where they could be read): what the rows after it are not judged for)
+    let mut parted = 0;
+    for (i, (a, b)) in alone.iter().zip(base).enumerate() {
+        let (Some(Some(ha)), Some(Some(hb))) = (a.rows.last().map(|r| r.1.as_ref()), b.rows.last().map(|r| r.1.as_ref())) else { continue };
+        if let (Some(f), _) = first_apart(routers, ha, hb)? {
+            parted += 1;
+            if parted <= 6 {
+                println!("  sequence {i} parts at a choice alone and at once, {}: {}", if f.near() { "a near tie" } else { "NOT a near tie" }, f.words());
+            }
+        }
+    }
+    if parted > 6 {
+        println!("  ({parted} sequences part at a choice; the first six above)");
+    }
     if !ok {
         fails.push("the draw's floor is past a tenth of the bound: the rows cannot tell a fault from the GPU's own rounding".to_string());
     }
@@ -13693,6 +13856,77 @@ pub(crate) fn served_at_once(
     Ok((prompts.iter().zip(tokens).zip(by.into_values()).map(|((p, t), r)| Served { prompt: p.clone(), tokens: t, rows: r }).collect(), fails))
 }
 
+/// An executor layer whose indexer picks for itself and keeps each row's pick in the row's history (`dynamic::Choice` of the kind `Pick`,
+/// `Dyn::trace_row_picked`: the whole pools it picked), and how those pools are the entries its query reads (kernels/mla.cu `idx_pick`): a pool is
+/// `ratio` tokens where `expand` (a latent attention's pools; its tokens where `ratio` is 1), else one entry (a compressed attention's); the open pool's
+/// tokens follow the pools where `tail`; the query's own pool is kept whatever it scores where `own`; and the window of the row's last `window` tokens
+/// follows them, read whatever is picked (none of the pick's).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PickLayer {
+    pub layer: usize,
+    pub ratio: usize,
+    pub expand: bool,
+    pub tail: bool,
+    pub own: bool,
+    pub window: usize,
+}
+
+impl PickLayer {
+    fn of(layer: usize, x: &crate::dynamic::IdxPick, window: usize) -> PickLayer {
+        PickLayer { layer, ratio: x.ratio.max(1), expand: x.expand, tail: x.tail, own: x.own, window }
+    }
+
+    /// The whole pools the query at `pos` picks among (`idx_pick`'s), and the open pool's tokens after its picks, the window's left out.
+    fn whole(&self, pos: usize) -> (usize, usize) {
+        let front = pos + 1 - self.window.min(pos + 1);
+        let (whole, open) = if self.own { (pos / self.ratio, pos % self.ratio + 1) } else { (front / self.ratio, front % self.ratio) };
+        (whole, if self.tail { open } else { 0 })
+    }
+
+    /// The entries the query at `pos` reads for its pools `chosen` (the reference's choice of that query, which reads the window after them itself): each
+    /// pool's, in order, then the open pool's tokens.
+    fn entries(&self, pos: usize, chosen: &[i64]) -> Vec<usize> {
+        let (ex, (whole, open)) = (if self.expand { self.ratio } else { 1 }, self.whole(pos));
+        let mut v: Vec<usize> = chosen.iter().map(|&q| q as usize).flat_map(|q| q * ex..(q + 1) * ex).collect();
+        v.extend(whole * ex..whole * ex + open);
+        v
+    }
+
+    /// The pools of the query at `pos` that `entries` (another choice of that query, the reference's) holds: those of its whole pools it reads an entry of.
+    fn pools(&self, pos: usize, entries: &[usize]) -> Vec<usize> {
+        let (ex, (whole, _)) = (if self.expand { self.ratio } else { 1 }, self.whole(pos));
+        let mut v: Vec<usize> = entries.iter().map(|&e| e / ex).filter(|&q| q < whole).collect();
+        (v.sort_unstable(), v.dedup());
+        v
+    }
+}
+
+/// The executor's layers whose indexers keep each row's pick in its history, in order (`PickLayer`): each latent attention's own indexer (`Op::Mla`'s) and each
+/// compressed attention's pick of its compressor's entries (`Op::IdxPick` of `IdxKeys::Entries`). The reference's blocks of those two kinds with an indexer of their
+/// own are in the same order (`ref_indexed_blocks`); an indexer that picks a list a head, or Ibis's, keeps none (its reference makes its own picks).
+pub(crate) fn pick_layers(d: &crate::dynamic::ModelDesc) -> Vec<PickLayer> {
+    use crate::dynamic::{IdxKeys, Op};
+    d.layers
+        .iter()
+        .enumerate()
+        .filter_map(|(l, ops)| {
+            ops.iter().find_map(|op| match op {
+                Op::Mla(a) => a.indexer.as_ref().map(|ix| PickLayer::of(l, &ix.pick, a.parts.window)),
+                Op::IdxPick(x) if matches!(x.keys, IdxKeys::Entries(_)) => Some(PickLayer::of(l, x, 0)),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+/// The reference's indexed blocks (`ref_indexed_blocks`, by place) whose picks an executor's row histories hold (`pick_layers`): a latent attention's own
+/// indexer and a compressed attention's, in order.
+fn ref_held_picks(m: &crate::runtime::reference::model::RefModel) -> Vec<usize> {
+    use crate::runtime::kinds::{Body, Mixer};
+    let indexed = ref_indexed_blocks(m);
+    (0..indexed.len()).filter(|&k| matches!(m.layers[indexed[k].0].block.body, Body::Mixer(Mixer::Mla(_) | Mixer::Compressed(_)))).collect()
+}
+
 /// What `held_to_ref` found: the rows against the reference's (`compare_rows`: every row of every sequence, in order), the worst row (sequence, row), the
 /// token passes the reference ran, and what fails.
 pub(crate) struct RefHeld {
@@ -13704,17 +13938,26 @@ pub(crate) struct RefHeld {
 
 /// Each sequence `served` held to the reference `m`, row by row, within `bound`: the reference runs the sequence's prompt and the tokens the engine chose, a
 /// token at a time from a fresh state (`ref_pass`), and its rows from the prompt's last position on are compared with the engine's, all of them together
-/// (`compare_rows`: `logitscheck`'s rule). Where `taking` the reference takes the engine's choices of experts (each row's history; `moe`: the engine's
-/// layers of the description's blocks of experts, in order), a position whose choice was not seen fails, and so does each choice apart from the reference's
-/// own whose margin by the reference's router on the engine's own input row is `kindcheck::NEAR` or more (`held_on_choices`' rule). A line a sequence.
+/// (`compare_rows`: `logitscheck`'s rule). Where `taking` the reference takes the engine's choices (each row's history): its routers' experts (`moe`: the
+/// engine's layers of the description's blocks of experts, in order) and its indexers' picks (`picks`: the engine's layers whose indexers keep them,
+/// `pick_layers`, in the order of the reference's blocks of those kinds, `ref_held_picks`). A position whose choice was not seen fails. So does each
+/// router's choice apart from the reference's own whose margin by the reference's router on the engine's own input row is `kindcheck::NEAR` or more
+/// (`held_on_choices`' rule), and each indexer's pick apart from the reference's own where the reference's choice is better by `NEAR` or more on the
+/// engine's own scores of the pools (the indexer on the engine's own input, the scores the row's history holds: `ffn::margin_between` on them): a pick that does
+/// not follow its own scores is a fault and not a tie, whatever the logits after it, which the reference taking it holds. How far apart the two are by the
+/// reference's scores on its own input is printed, as information (`mla::Picked::margin_between`): that input carries the earlier layers' roundings. An
+/// indexer whose picks the histories do not hold (one that picks a list a head, Ibis's) makes its own picks, and a line says so. A line a sequence.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn held_to_ref(
     m: &mut crate::runtime::reference::model::RefModel,
     served: &[Served],
     moe: &[usize],
+    picks: &[PickLayer],
     taking: bool,
     bound: &Bound,
     floors: Option<&[Vec<Option<f64>>]>,
 ) -> Result<RefHeld> {
+    use crate::dynamic::kindcheck::NEAR;
     use crate::dynamic::{ChoiceFrom, ChoiceKind};
     use crate::runtime::kinds::{Body, Ffn};
     use crate::runtime::reference::ffn::{margin_between, route_of};
@@ -13722,13 +13965,24 @@ pub(crate) fn held_to_ref(
     if taking && blocks.len() != moe.len() {
         return err(format!("{} blocks of experts in the description, {} layers of the executor's with experts", blocks.len(), moe.len()));
     }
+    // (the reference's indexed blocks, and those of them whose picks the histories hold: the engine's layers `picks`, in order)
+    let (indexed, held) = (ref_indexed_blocks(m), ref_held_picks(m));
+    if taking && held.len() != picks.len() {
+        return err(format!(
+            "{} blocks with an indexer of their own in the description, {} layers of the executor's that keep their picks",
+            held.len(),
+            picks.len()
+        ));
+    }
     let (mut want, mut at): (Vec<Row>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
     let (mut passes, mut unseen, mut apart_n, mut far) = (0usize, 0usize, 0usize, Vec::new());
+    let (mut picks_unseen, mut picks_apart, mut picks_near, mut picks_far) = (0usize, 0usize, 0usize, Vec::new());
     for (i, sv) in served.iter().enumerate() {
         let fed: Vec<u32> = sv.prompt.iter().chain(&sv.tokens[..sv.tokens.len().saturating_sub(1)]).copied().collect();
         // (the engine's choices, each block's at each position fed: the history of the sequence's last row)
         let hist = sv.rows.last().and_then(|r| r.1.clone()).unwrap_or_default();
-        let chosen = |pos: usize, layer: usize| hist.get(pos).and_then(|cs| cs.iter().find(|c| c.layer == layer && c.kind == ChoiceKind::Route).cloned());
+        let found = |pos: usize, layer: usize, kind: ChoiceKind| hist.get(pos).and_then(|cs| cs.iter().find(|c| c.layer == layer && c.kind == kind).cloned());
+        let chosen = |pos: usize, layer: usize| found(pos, layer, ChoiceKind::Route);
         let take: Option<Choices> = taking.then(|| {
             moe.iter()
                 .map(|&l| {
@@ -13744,7 +13998,26 @@ pub(crate) fn held_to_ref(
                 })
                 .collect()
         });
-        let run = ref_pass(m, &fed, sv.prompt.len().saturating_sub(1), take.as_deref(), None)?;
+        // (the engine's picks, each held indexer's at each position fed, as the entries its query read (None: not seen); an indexer whose picks are not
+        // held, none: the reference's own)
+        let engine_picks: Vec<Vec<Option<Vec<usize>>>> = if taking {
+            held.iter()
+                .zip(picks)
+                .map(|(_, pl)| (0..fed.len()).map(|pos| found(pos, pl.layer, ChoiceKind::Pick).map(|c| pl.entries(pos, &c.chosen))).collect())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        picks_unseen += engine_picks.iter().flatten().filter(|e| e.is_none()).count();
+        let given: Option<Vec<Vec<Vec<usize>>>> = taking.then(|| {
+            (0..indexed.len())
+                .map(|k| match held.iter().position(|&h| h == k) {
+                    Some(j) => engine_picks[j].iter().map(|e| e.clone().unwrap_or_default()).collect(),
+                    None => Vec::new(),
+                })
+                .collect()
+        });
+        let run = ref_pass(m, &fed, sv.prompt.len().saturating_sub(1), take.as_deref(), given.as_deref())?;
         passes += fed.len();
         // (each choice apart from the reference's own: the reference's router on the engine's own input row there; a position not seen is counted above)
         for d in take.as_ref().map(|t| apart(&run, t)).unwrap_or_default().into_iter().filter(|d| !d.engine.is_empty()) {
@@ -13761,11 +14034,47 @@ pub(crate) fn held_to_ref(
                 }
                 _ => f32::NAN,
             };
-            if margin.is_nan() || margin >= crate::dynamic::kindcheck::NEAR {
+            if margin.is_nan() || margin >= NEAR {
                 far.push(format!(
                     "sequence {i}, position {}, block of experts {}: the engine took {:?} where the reference takes {:?}, margin {margin:.2e} on the engine's input: a router that differs",
                     d.token, d.layer, d.engine, d.reference
                 ));
+            }
+        }
+        // (each pick apart from the reference's own (the reference's after the engine's earlier choices): how far the reference's choice is above the engine's by
+        // the engine's own scores the row's history holds (the indexer on the engine's own input: a pick that does not follow them is a fault, as a router's
+        // choice is that the reference's router does not take on the engine's input), and by the reference's scores of the pools on its own input (information:
+        // that input carries the earlier layers' roundings, which move a pool's score past `NEAR` of the largest; GLM-5.3's random model 5e-2, an L4, 2026-12-10))
+        for (j, (&k, pl)) in held.iter().zip(picks).enumerate() {
+            let Some(engine) = engine_picks.get(j) else { break };
+            for (pos, r) in run.picked.get(k).map_or(&[][..], Vec::as_slice).iter().enumerate() {
+                let Some(Some(e)) = engine.get(pos) else { continue };
+                if r.own == *e {
+                    continue;
+                }
+                picks_apart += 1;
+                let theirs = match found(pos, pl.layer, ChoiceKind::Pick).map(|c| c.from.clone()) {
+                    Some(ChoiceFrom::Scores(s)) => {
+                        let (mine, other) = (pl.pools(pos, e), pl.pools(pos, &r.own));
+                        if mine.iter().chain(&other).all(|&q| q < s.len()) {
+                            margin_between(&s, &other, &mine)
+                        } else {
+                            f32::NAN
+                        }
+                    }
+                    _ => f32::NAN,
+                };
+                let ours = r.margin_between(e);
+                picks_near += (ours.abs() < NEAR) as usize;
+                if theirs.is_nan() || theirs >= NEAR {
+                    let only = |a: &[usize], b: &[usize]| pl.pools(pos, &a.iter().copied().filter(|x| !b.contains(x)).collect::<Vec<usize>>());
+                    picks_far.push(format!(
+                        "sequence {i}, position {pos}, indexer {j} (layer {}): the engine took pools {:?} where the reference takes {:?}, the reference's {theirs:.2e} above the engine's by the engine's own scores ({ours:.2e} by the reference's on its own input, information): an indexer that differs",
+                        pl.layer,
+                        only(e, &r.own),
+                        only(&r.own, e)
+                    ));
+                }
             }
         }
         if run.rows.len() != sv.rows.len() {
@@ -13791,9 +14100,24 @@ pub(crate) fn held_to_ref(
                 "the engine's choices at {unseen} positions of blocks of experts were not seen: those rows are not held on the run's own choices"
             ));
         }
+        if !held.is_empty() {
+            println!(
+                "on the engine's own picks: {picks_apart} of them apart from the reference's own, {} the reference's choice better by {NEAR:e} or more on the engine's own scores; {picks_unseen} not seen ({picks_near} within {NEAR:e} by the reference's scores on its own input, information)",
+                picks_far.len()
+            );
+            picks_far.iter().take(8).for_each(|f| println!("  {f}"));
+            if !picks_far.is_empty() {
+                fails.push(format!("{} picks apart do not follow the engine's own scores", picks_far.len()));
+            }
+            if picks_unseen > 0 {
+                fails.push(format!(
+                    "the engine's picks at {picks_unseen} positions of indexers were not seen: those rows are not held on the run's own choices"
+                ));
+            }
+        }
     }
-    if !ref_indexed_blocks(m).is_empty() {
-        println!("the description has indexers of their own: the reference makes its own picks (it does not take the engine's), so a pick taken the other way at a near tie is not told apart from a fault");
+    if indexed.len() > held.len() || (!taking && !indexed.is_empty()) {
+        println!("the description has indexers whose picks the engine's histories do not hold (or the reference runs on its own choices): the reference makes their picks itself, so a pick taken the other way at a near tie is not told apart from a fault");
     }
     let mut h = judge_ref_rows(served, &want, &at, bound, floors);
     fails.append(&mut h.fails);

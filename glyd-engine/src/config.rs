@@ -310,7 +310,7 @@ pub fn resolve_with(a: &Args, file: File, env: &dyn Fn(&str) -> Option<String>, 
         *p = m.clone();
     }
     let mut settings = Vec::new();
-    for f in cmd.flags.iter().filter_map(|n| cmdtable::flag(n)).filter(|f| !matches!(f.name, "config" | "json")) {
+    for f in cmd.shared().filter(|f| !matches!(f.name, "config" | "json")) {
         let switch = f.kind() == Kind::Switch;
         if let Some(name) = std::iter::once(f.name).chain(f.also.iter().copied()).find(|n| a.has(n)) {
             settings.push(Setting { flag: f, value: a.flag(name).map(str::to_string), source: Source::Flag });
@@ -701,7 +701,7 @@ context = 4096
             (Kind::Switch, cmdtable::Scope::Model, "GLYD_EXACT_REPLIES".to_string(), "exact_replies".to_string())
         );
         for c in ["serve", "run", "service"] {
-            assert!(cmdtable::cmd(c).unwrap().flags.contains(&"exact-replies"), "{c}");
+            assert!(cmdtable::cmd(c).unwrap().shared().any(|f| f.name == "exact-replies"), "{c}");
         }
     }
 

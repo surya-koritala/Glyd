@@ -1,0 +1,2 @@
+outcome: refused: config keys attention_output_gate, dense_intermediate_size
+why: norms of one plus their weight (use_gemma_norm) and an output gate: the family's own keys

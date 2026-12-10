@@ -737,10 +737,15 @@ states. The blocks given back keep the part that reads them as a fence (`Pages::
 free block without one, a swapped sequence's first entries first, and the step that takes one waits for that part alone
 (`Dyn::fence_wait`); the slot's states are filled when the slot is used again, after the copy. Back: the copy runs on its own stream
 beside the other sequences' steps, and the sequence joins them when it is done. The choice (`Sched::swap_pays`): swap where 2 x bytes / link rate (measured
-on the swaps, `plan::LINK_GBS` before) is less than the sequence's tokens / the measured prompt-pass rate. The area: `plan::swap_area`,
-`SWAP_SHARE` = 2 x the GPU cache it backs (SGLang's `hicache_ratio` default), within the computer's free memory less `HOST_MARGIN`, read
-after the expert store's host tier is pinned; a sequence it has no room for is recomputed. Swapped, a sequence's cache is the same bit for
-bit: with prompts one a pass every reply under preemption is the reply alone (`usercheck` with `GLYD_ENGINE_PAGES`).
+on the swaps, `plan::LINK_GBS` before) is less than the sequence's tokens / the measured prompt-pass rate. Where the copy goes (#569): an image
+the host store holds (`kv_host::HostPages::hold`, the ticket its number), the same store as the host tier's blocks by name, within one limit:
+the images' room is `plan::swap_area`, `SWAP_SHARE` = 2 x the GPU cache it backs (SGLang's `hicache_ratio` default), within the computer's
+free memory less `HOST_MARGIN`, read after the expert store's host tier is pinned; the store makes it in segments of pinned mapped memory as
+images need them (`ModelStep::swap_memory`), an image takes the tier's blocks' room where its own is spent (they go, the least recently used
+first), a segment no image holds goes back to the computer before a block is evicted for room, and an image is let go once its copy back is
+done or its sequence runs again from its tokens. A sequence the store has no room for is recomputed. Swapped, a sequence's cache is the same
+bit for bit: with prompts one a pass every reply under preemption is the reply alone (`usercheck` with `GLYD_ENGINE_PAGES`, which also prints
+how long the sequences sent back waited for their next token).
 
 ## 6. Expert tiering for every MoE
 

@@ -1,0 +1,2 @@
+outcome: refused: config keys attention_output_gate, attn_gate_fused
+why: the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take

@@ -17,6 +17,9 @@ pub struct Cfg {
     /// The prompt ended inside the thinking (a template that opens `<think>` itself).
     pub in_thinking: bool,
     pub stops: Vec<String>,
+    /// Marks that end a reply where the model writes them in its answer, not its thinking (`Chat::reply_ends`: the openings of a tool's answer and of the list
+    /// of tools, where the request has tools): the reply is the answer before the mark, its calls read, ended as the model's own end would end it (no stop string is said to have matched).
+    pub ends: Vec<String>,
     /// The stop string that ends the reply stays in its text; the text leaves out the special tokens.
     pub include_stop: bool,
     pub skip_special: bool,
@@ -126,6 +129,8 @@ pub struct Choice {
     cfg: Cfg,
     stream: Stream,
     stops: Stops,
+    /// The answer held back where it may begin one of `Cfg::ends`, and cut where one is found.
+    ends: Stops,
     split: Splitter,
     pending: Vec<Lp>,
     /// Everything shown so far, by part (what a reply that is not streamed is made of).
@@ -161,6 +166,7 @@ impl Choice {
         let mut c = Choice {
             stream,
             stops: Stops::new(&stops).including(cfg.include_stop),
+            ends: Stops::new(&cfg.ends.iter().map(|s| hide(s)).collect::<Vec<String>>()),
             split: match &cfg.marks {
                 Some((open, close)) => Splitter::with_marks(cfg.in_thinking, &hide(open), &hide(close)),
                 None => Splitter::new(cfg.in_thinking),
@@ -215,7 +221,7 @@ impl Choice {
 
     /// Whether a stop string was found: the sequence is to be ended, what follows the string is not shown.
     pub fn stopped(&self) -> bool {
-        self.stops.hit
+        self.stops.hit || self.ends.hit
     }
 
     fn route(&mut self, text: &str, d: &mut Delta) {
@@ -243,19 +249,27 @@ impl Choice {
                     d.reasoning.push_str(&t);
                 }
             }
-            Part::Content => match self.tool.as_mut() {
-                Some(ts) => {
-                    for ev in ts.feed(t) {
-                        self.tool_event(ev, d);
-                    }
+            Part::Content => {
+                let t = self.ends.feed(t);
+                self.answer(&t, d);
+            }
+        }
+    }
+
+    /// Text of the answer, past the marks that end it: through the tool parser where calls are read, else as it is.
+    fn answer(&mut self, t: &str, d: &mut Delta) {
+        match self.tool.as_mut() {
+            Some(ts) => {
+                for ev in ts.feed(t) {
+                    self.tool_event(ev, d);
                 }
-                None => {
-                    let shown = self.shown(t);
-                    self.said.push_str(t);
-                    self.content.push_str(&shown);
-                    d.content.push_str(&shown);
-                }
-            },
+            }
+            None => {
+                let shown = self.shown(t);
+                self.said.push_str(t);
+                self.content.push_str(&shown);
+                d.content.push_str(&shown);
+            }
         }
     }
 
@@ -286,6 +300,11 @@ impl Choice {
         if self.cfg.chat {
             for (part, t) in self.split.finish() {
                 self.show(part, &t, &mut d);
+            }
+            // (what was held where it might have begun a mark that ends the reply, and did not)
+            let held = self.ends.flush();
+            if !held.is_empty() {
+                self.answer(&held, &mut d);
             }
         }
         if let Some(mut ts) = self.tool.take() {

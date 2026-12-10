@@ -2710,8 +2710,18 @@ impl Dyn {
     /// (`at.scores`, `at.emax` a row). A row's picks and scores are read as far as its pick wrote them: its count of picks and the scores of its whole pools; the
     /// rooms past them hold nothing a pick wrote. A row with no more whole pools than a pick takes has every one of them and no scores where the scores are fp32's
     /// (kernels/mla.cu `idx_score` computes none there; the release's arithmetic, `idx_score_bf16`, writes every row's): its record says so, and a choice apart
-    /// there is no near tie.
-    fn trace_row_picked(&self, p: &Part, l: usize, x: &mla::IdxPick, at: &mla::PickAt, (rows, first): (usize, usize), tokens: bool) -> Result<()> {
+    /// there is no near tie. The whole pools are those the pick chose among (kernels/mla.cu `idx_pick`'s): beside a window of the row's last `win` tokens (a latent
+    /// attention's, `MlaParts::window`; 0: none) those before it, and where the pick keeps the query's own entry whatever it scores (`IdxPick::own`) those before that
+    /// entry; the open pool's tokens and the window's are picks of no pool.
+    fn trace_row_picked(
+        &self,
+        p: &Part,
+        l: usize,
+        x: &mla::IdxPick,
+        at: &mla::PickAt,
+        (rows, first): (usize, usize),
+        (tokens, win): (bool, usize),
+    ) -> Result<()> {
         if !std::ptr::eq(p, &self.big) || self.row_routes.borrow().is_none() {
             return Ok(());
         }
@@ -2726,7 +2736,8 @@ impl Dyn {
         let scored = |whole: usize| !matches!(x.score, mla::IdxScore::F32 { .. }) || whole > x.top_k;
         let mut read = Vec::with_capacity(n);
         for (i, &(_, pos)) in tags.iter().enumerate() {
-            let whole = ((pos + 1) / ratio).min(at.emax);
+            let front = pos + 1 - win.min(pos + 1);
+            let whole = (if x.own { pos / ratio } else { front / ratio }).min(at.emax);
             let taken = (cnt[i].max(0) as usize).min(at.sk);
             let (mut sel, mut sc) = (vec![0i32; taken], vec![0f32; whole]);
             // SAFETY: row i's picks as far as its count and its whole pools' scores, of the pick's room (`sk` picks and `emax` scores a row), into host memory of
@@ -4282,7 +4293,7 @@ impl Dyn {
                 }
                 Ok(())
             }
-            Op::Mla(ref a) => self.mla(p, a, n, pos.0),
+            Op::Mla(ref a) => self.mla(p, l, a, n, pos.0),
             Op::HeadMix { u, v, heads, rank, width, hpg } => self.head_mix(p, (u, v), (heads, rank, width, hpg), n),
             Op::SigmoidGate { x, g, width } => self.sigmoid_gate(p, x, g, width, n),
             Op::NormGate { x, down, up, rank } => self.norm_gate(p, x, (down, up), rank, n),

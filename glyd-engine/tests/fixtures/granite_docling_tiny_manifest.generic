@@ -1,0 +1,2 @@
+outcome: refused: config keys num_mtp_layers, embedding_multiplier
+why: Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them

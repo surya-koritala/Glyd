@@ -1,0 +1,2 @@
+outcome: refused: config keys _ring_window, aux_loss_alpha
+why: the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take

@@ -1,0 +1,2 @@
+outcome: refused: config keys final_logit_softcapping, first_k_dense_replace
+why: the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take
