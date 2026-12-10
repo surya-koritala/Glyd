@@ -14,45 +14,31 @@
 //! is used again, after the copy (`Dyn::empty`). Back: the copy runs beside the other sequences' steps, into blocks no one else holds, and the sequence steps once it is
 //! done (`ModelStep::swap_ready`). (A development build's GLYD_ENGINE_SWAP_HOLD=1: the next step waits for the whole copy out; usercheck compares the two.)
 //!
-//! The area is pinned as it is needed, in segments, up to what the plan gives it (`plan::swap_area`: twice the GPU cache it backs, within what the computer has free
-//! after the expert store's host tier). A sequence the area has no room for is run again from its tokens, as before.
+//! The images are the host store's (src/kv_host.rs, #569): each sequence's copy is an image the store holds (`HostPages::hold`) in its memory, pinned and mapped
+//! as this engine makes it (`Dyn::swap_memory`), in segments as it is needed, within the room the plan gives the images (`plan::swap_area`: twice the GPU cache
+//! they back, within what the computer has free after the expert store's host tier) and what the store's blocks by name leave of its one limit: they give
+//! theirs up for an image. The image is let go once its copy back is done, or its sequence runs again from its tokens. A sequence the store has no room for is
+//! run again from its tokens, as before.
 
 use super::pages::BLOCK;
 use super::Dyn;
 use crate::dev::{copy_d2h_async, copy_h2d_async, Ev, Pinned, Side};
 use crate::ffi::{Error, Result, Stream};
+use crate::kv_host::{Hold, HostPages, Maker, Seg, ALIGN};
 use std::collections::{HashMap, VecDeque};
 
-/// The bytes a segment of the area is pinned in (more where one sequence's copy is larger), and the alignment of each part of a copy in it (the copy kernel's 16-byte words).
-const SEGMENT: usize = 256 << 20;
-const ALIGN: usize = 256;
+/// The host address of `off` bytes into the image `at`.
+fn addr(at: Hold, off: usize) -> u64 {
+    at.ptr + off as u64
+}
 
-/// The free ranges of the area's segments, (segment, offset, bytes) in order: first fit, and a range given back joined to its neighbours.
-#[derive(Default)]
-struct Ranges(Vec<(usize, usize, usize)>);
-
-impl Ranges {
-    fn take(&mut self, len: usize) -> Option<(usize, usize)> {
-        let i = self.0.iter().position(|r| r.2 >= len)?;
-        let (seg, off, have) = self.0[i];
-        if have == len {
-            self.0.remove(i);
-        } else {
-            self.0[i] = (seg, off + len, have - len);
-        }
-        Some((seg, off))
-    }
-
-    fn give(&mut self, seg: usize, off: usize, len: usize) {
-        let i = self.0.partition_point(|r| (r.0, r.1) < (seg, off));
-        self.0.insert(i, (seg, off, len));
-        if i + 1 < self.0.len() && self.0[i + 1].0 == seg && off + len == self.0[i + 1].1 {
-            self.0[i].2 += self.0.remove(i + 1).2;
-        }
-        if i > 0 && self.0[i - 1].0 == seg && self.0[i - 1].1 + self.0[i - 1].2 == off {
-            self.0[i - 1].2 += self.0.remove(i).2;
-        }
-    }
+/// The image `at`'s bytes as `T`s from `off` on, `n` of them, to write a copy's lists in or read what a copy wrote.
+fn slice<'a, T: crate::dev::Plain>(at: Hold, off: usize, n: usize) -> &'a mut [T] {
+    let len = n * std::mem::size_of::<T>();
+    assert!(off + len <= at.bytes && (at.ptr as usize + off).is_multiple_of(std::mem::align_of::<T>()));
+    // SAFETY: the bytes are the store's, held for this image until it is let go (after its copies are done and its lists read), in range and aligned for T
+    // (the image's parts are ALIGN apart, its start ALIGN-aligned in a page-aligned segment); T takes any bytes, and no other image covers them.
+    unsafe { std::slice::from_raw_parts_mut((at.ptr as usize + off) as *mut T, n) }
 }
 
 /// Where the parts of a sequence's copy are, as offsets from its start: each group's blocks (int32, the library's save and load read them), the copy kernel's items, each
@@ -73,10 +59,10 @@ struct Layout {
     fixed: usize,
 }
 
-/// A sequence swapped out: its range in the area, its tokens, the table entries and floors it held (`Pages::held_entries`), its mark, its layout, and events before and after
-/// the copy out.
+/// A sequence swapped out: its image in the store, its tokens, the table entries and floors it held (`Pages::held_entries`), its mark, its layout, and events before and
+/// after the copy out.
 struct Image {
-    at: (usize, usize, usize),
+    at: Hold,
     n: usize,
     entries: Vec<Vec<usize>>,
     floor: Vec<usize>,
@@ -86,25 +72,24 @@ struct Image {
     out: Ev,
 }
 
-/// A copy back in flight: the slot, its range in the area, events before and after it, and its bytes.
+/// A copy back in flight: the slot, its image in the store, events before and after it, and its bytes.
 struct Loading {
     slot: usize,
-    at: (usize, usize, usize),
+    at: Hold,
     began: Ev,
     done: Ev,
     moved: usize,
 }
 
-/// The swap area and its copies. (The stream is dropped first: its drop waits for the copies, which read and write the segments.)
+/// The swap's copies. (Its drop waits for them: they read and write the store's memory, which the scheduler drops after the engine.)
 pub(super) struct Swap {
     side: Side,
-    segs: Vec<Pinned>,
-    ranges: Ranges,
-    /// The most bytes the segments may take (`plan::swap_area`).
-    cap: usize,
+    /// The room the plan gives the images in the store (`plan::swap_area`).
+    room: usize,
     images: HashMap<u64, Image>,
-    next: u64,
     loading: Vec<Loading>,
+    /// Images whose copy back was waited for where the store was not at hand (a slot emptied while it was copied back): let go at the next call that has it.
+    freed: Vec<u64>,
     /// The parts of the copies out not yet seen done, in the order they run: each one's fence (2 ticket, then 2 ticket + 1) and the event after it.
     outs: VecDeque<(u64, Ev)>,
     /// The slots swapped out whose states are not emptied yet (the copy's second part reads them), and that part's fence.
@@ -117,15 +102,13 @@ pub(super) struct Swap {
 }
 
 impl Swap {
-    pub(super) fn new(cap: usize) -> Result<Swap> {
+    pub(super) fn new(room: usize) -> Result<Swap> {
         Ok(Swap {
             side: Side::new()?,
-            segs: Vec::new(),
-            ranges: Ranges::default(),
-            cap,
+            room,
             images: HashMap::new(),
-            next: 0,
             loading: Vec::new(),
+            freed: Vec::new(),
             outs: VecDeque::new(),
             unsettled: Vec::new(),
             bytes: 0.0,
@@ -166,46 +149,21 @@ impl Swap {
         }
     }
 
-    /// A range of `len` bytes in the area: a free one, else a new segment where the plan's size and the computer's free memory leave room for it. None: no room.
-    fn alloc(&mut self, len: usize) -> Option<(usize, usize, usize)> {
-        let len = len.div_ceil(ALIGN) * ALIGN;
-        if let Some((seg, off)) = self.ranges.take(len) {
-            return Some((seg, off, len));
-        }
-        let made: usize = self.segs.iter().map(|s| s.bytes).sum();
-        let size = SEGMENT.max(len).min(self.cap.saturating_sub(made));
-        let free = crate::offload::host_memory().map_or(u64::MAX, |h| h.saturating_sub(crate::plan::host_margin()));
-        if size < len || size as u64 > free {
-            return None;
-        }
-        let seg = Pinned::mapped(size).ok()?;
-        self.segs.push(seg);
-        self.ranges.give(self.segs.len() - 1, 0, size);
-        self.ranges.take(len).map(|(seg, off)| (seg, off, len))
-    }
-
-    /// The host address of `off` bytes into the range `at`.
-    fn host(&self, at: (usize, usize, usize), off: usize) -> u64 {
-        self.segs[at.0].ptr as u64 + (at.1 + off) as u64
-    }
-
-    /// The range `at`'s bytes as `T`s from `off` on, `n` of them, to write a copy's lists in.
-    fn slice<T: crate::dev::Plain>(&mut self, at: (usize, usize, usize), off: usize, n: usize) -> &mut [T] {
-        let all = self.segs[at.0].as_slice_mut::<u8>();
-        let bytes = &mut all[at.1 + off..at.1 + off + n * std::mem::size_of::<T>()];
-        assert!((bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()));
-        // SAFETY: the bytes are aligned for T (the area's parts are ALIGN apart, its segments page-aligned) and hold n of them; T takes any bytes.
-        unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr() as *mut T, n) }
-    }
-
-    /// The copy back into `slot` waited for and its range given back, where one is in flight (`release` of a slot being copied back).
+    /// The copy back into `slot` waited for, where one is in flight (`release` of a slot being copied back): its image let go at the next call that has the store.
     fn settle(&mut self, slot: usize) -> Result<()> {
         if let Some(i) = self.loading.iter().position(|l| l.slot == slot) {
             let l = self.loading.remove(i);
             l.done.wait_host()?;
-            self.ranges.give(l.at.0, l.at.1, l.at.2);
+            self.freed.push(l.at.id);
         }
         Ok(())
+    }
+
+    /// The images `settle` left let go in the store.
+    fn let_go_freed(&mut self, host: &mut HostPages) {
+        for id in self.freed.drain(..) {
+            host.let_go(id);
+        }
     }
 
     /// Its stream waited for: every copy out and back issued has landed.
@@ -216,19 +174,40 @@ impl Swap {
 
 impl Drop for Swap {
     fn drop(&mut self) {
-        // (the copies in flight read and write the segments: done before the segments go)
+        // (the copies in flight read and write the store's memory: done before it goes)
         let _ = self.side.sync();
     }
 }
 
+/// How the store's memory for this engine's images is made: pinned host memory mapped into the device's addresses (the copy kernel and the library's 12-bit
+/// save and load read and write it with no staging buffer on the GPU), where the computer has it free less what is kept for the system.
+fn pinned_maker() -> Maker {
+    Box::new(|bytes| {
+        let free = crate::offload::host_memory().map_or(u64::MAX, |h| h.saturating_sub(crate::plan::host_margin()));
+        if bytes as u64 > free {
+            return None;
+        }
+        let p = Pinned::mapped(bytes).ok()?;
+        let (ptr, n) = (p.ptr as *mut u8, p.bytes);
+        Some(Seg::new(ptr, n, Box::new(p)))
+    })
+}
+
 impl Dyn {
-    /// The swap area for these sequences, of `cap` bytes at most (`serve_rows`, once the pools are made); none where the keys and values are not paged.
-    pub(super) fn swap_room(&mut self, cap: usize) -> Result<()> {
-        self.swap = match self.paged.is_some() && cap > 0 {
-            true => Some(Swap::new(cap)?),
+    /// The swap's copies for these sequences, their images given `room` bytes in the store (`serve_rows`, once the pools are made); none where the keys and values
+    /// are not paged.
+    pub(super) fn swap_room(&mut self, room: usize) -> Result<()> {
+        self.swap = match self.paged.is_some() && room > 0 {
+            true => Some(Swap::new(room)?),
             false => None,
         };
         Ok(())
+    }
+
+    /// `ModelStep::swap_memory`: the room the plan gives this engine's images in the store, and how its memory is made.
+    pub(super) fn swap_memory_of(&self) -> Option<(u64, Maker)> {
+        let sw = self.swap.as_ref().filter(|_| self.paged.is_some())?;
+        Some((sw.room as u64, pinned_maker()))
     }
 
     /// The GPU cache the swap area backs: the pools of keys and values (bf16 and 12-bit pages) and every sequence's states.
@@ -306,14 +285,15 @@ impl Dyn {
         Some((self.swap_layout(&counts, self.mark_of(slot) > 0).moved, self.swap.as_ref()?.rate()))
     }
 
-    /// `ModelStep::swap_out`.
-    pub(super) fn swap_out_of(&mut self, slot: usize) -> Result<Option<u64>> {
+    /// `ModelStep::swap_out`: the ticket is the image's number in the store.
+    pub(super) fn swap_out_of(&mut self, slot: usize, host: &mut HostPages) -> Result<Option<u64>> {
         let n = self.seq_n(slot);
         if !self.swaps() || n == 0 {
             return Ok(None);
         }
         let mut sw = self.swap.take().expect("swaps");
-        let r = self.swap_out_with(&mut sw, slot, n);
+        sw.let_go_freed(host);
+        let r = self.swap_out_with(&mut sw, slot, n, host);
         self.swap = Some(sw);
         if matches!(r, Ok(Some(_))) {
             // (what this step's growths promised it of the 12-bit pools goes with it)
@@ -322,12 +302,12 @@ impl Dyn {
         r
     }
 
-    fn swap_out_with(&mut self, sw: &mut Swap, slot: usize, n: usize) -> Result<Option<u64>> {
+    fn swap_out_with(&mut self, sw: &mut Swap, slot: usize, n: usize, host: &mut HostPages) -> Result<Option<u64>> {
         let (entries, floor) = self.paged.as_ref().expect("paged").pages.held_entries(slot, n);
         let counts: Vec<usize> = entries.iter().map(Vec::len).collect();
         let mark = self.mark_of(slot);
         let lay = self.swap_layout(&counts, mark > 0);
-        let Some(at) = sw.alloc(lay.total) else { return Ok(None) };
+        let Some(at) = host.hold(lay.total) else { return Ok(None) };
         // (the steps that wrote the sequence are done: the copy reads what they left, and its tables are written below)
         self.dev.sync()?;
         let s = sw.side.stream;
@@ -335,7 +315,7 @@ impl Dyn {
         for (g, e) in entries.iter().enumerate() {
             let tab = pg.pages.table(slot, g);
             let blocks: Vec<i32> = e.iter().map(|&b| tab[b] as i32).collect();
-            sw.slice::<i32>(at, lay.blocks[g], blocks.len()).copy_from_slice(&blocks);
+            slice::<i32>(at, lay.blocks[g], blocks.len()).copy_from_slice(&blocks);
         }
         // (the first part: the first `head` blocks of each group, those a decode step of every sequence takes first)
         let head = self.seqs.len().max(1);
@@ -346,12 +326,12 @@ impl Dyn {
             for (g, sole) in pg.pages.sole_unnamed(slot).into_iter().enumerate() {
                 let (a, b): (Vec<_>, Vec<_>) = sole.into_iter().partition(|(e, _)| entries[g].binary_search(e).is_ok_and(|j| j < head));
                 let list: Vec<i32> = a.iter().chain(&b).map(|x| x.1 as i32).collect();
-                sw.slice::<i32>(at, lay.rel[g], list.len()).copy_from_slice(&list);
+                slice::<i32>(at, lay.rel[g], list.len()).copy_from_slice(&list);
                 rel[g] = (a.len(), b.len());
             }
         }
-        let (items, first) = self.swap_items(sw, at, &lay, &entries, slot, true, head);
-        sw.slice::<u64>(at, lay.items, items.len()).copy_from_slice(&items);
+        let (items, first) = self.swap_items(at, &lay, &entries, slot, true, head);
+        slice::<u64>(at, lay.items, items.len()).copy_from_slice(&items);
         let (began, mid, end, out) = (Ev::new()?, Ev::untimed()?, Ev::untimed()?, Ev::new()?);
         began.record(s)?;
         // SAFETY: the items list the blocks of the pools and the area's range for them (the layout's, `per` bytes each, 16-byte multiples and aligned); the range is the
@@ -359,7 +339,7 @@ impl Dyn {
         unsafe {
             for (part, (i0, i1)) in [(0, first), (first, lay.nitems)].into_iter().enumerate() {
                 if i1 > i0 {
-                    self.kern.swap_copy(s, sw.host(at, lay.items + 24 * i0), i1 - i0, ((i1 - i0) as u32).min(4 * self.dev.sms.max(1) as u32))?;
+                    self.kern.swap_copy(s, addr(at, lay.items + 24 * i0), i1 - i0, ((i1 - i0) as u32).min(4 * self.dev.sms.max(1) as u32))?;
                 }
                 if let Some(lx) = &self.lossless {
                     for (r, rp) in lx.rings.iter().enumerate() {
@@ -367,7 +347,7 @@ impl Dyn {
                         let (g, h) = (rp.group, head.min(counts[rp.group]));
                         let (j0, j1) = if part == 0 { (0, h) } else { (h, counts[g]) };
                         if j1 > j0 {
-                            let (pages, out, moved) = (sw.host(at, lay.blocks[g] + 4 * j0), sw.host(at, im + j0 * per), sw.host(at, mv + 4 * j0));
+                            let (pages, out, moved) = (addr(at, lay.blocks[g] + 4 * j0), addr(at, im + j0 * per), addr(at, mv + 4 * j0));
                             self.lib.kv_save(&rp.geom, rp.pool.ptr, rp.blocks as i64, pages, (j1 - j0) as i64, rp.layer, out, moved, s)?;
                         }
                         let (r0, rn) = if part == 0 { (0, rel[g].0) } else { (rel[g].0, rel[g].1) };
@@ -376,7 +356,7 @@ impl Dyn {
                                 &rp.geom,
                                 rp.pool.ptr,
                                 rp.blocks as i64,
-                                sw.host(at, lay.rel[g] + 4 * r0),
+                                addr(at, lay.rel[g] + 4 * r0),
                                 rn as i64,
                                 rp.layer,
                                 lx.status[g].ptr,
@@ -391,15 +371,16 @@ impl Dyn {
             }
             let states = self.part_of(slot, 0, 0, 0)?.states;
             for (i, &src) in states.iter().enumerate() {
-                copy_d2h_async(sw.host(at, lay.states[i]) as *mut _, src, self.states[i].bytes, s)?;
+                copy_d2h_async(addr(at, lay.states[i]) as *mut _, src, self.states[i].bytes, s)?;
             }
             for (i, &off) in lay.marks.iter().enumerate() {
-                copy_d2h_async(sw.host(at, off) as *mut _, self.snaps[slot][i].ptr, self.states[i].bytes, s)?;
+                copy_d2h_async(addr(at, off) as *mut _, self.snaps[slot][i].ptr, self.states[i].bytes, s)?;
             }
         }
         end.record(s)?;
         out.record(s)?;
-        let ticket = sw.next + 1;
+        // (the image's number, which grows with each image the store holds: the fences are in the order the copies run)
+        let ticket = at.id;
         let (f0, f1) = (2 * ticket, 2 * ticket + 1);
         if crate::tune!("GLYD_ENGINE_SWAP_HOLD").is_some_and(|v| v == "1") {
             // (the next step waits for the whole copy)
@@ -418,32 +399,20 @@ impl Dyn {
             Err(_) => 0,
         });
         self.upload_tables(slot)?;
-        sw.next = ticket;
         sw.images.insert(ticket, Image { at, n, entries, floor, mark, lay, began, out });
         Ok(Some(ticket))
     }
 
     /// The copy kernel's items for sequence `slot`'s bf16 rings: each block of `entries` (the slot's blocks now) to or from its place in the range `at`, keys then values;
     /// those of the first `head` entries of each group first, and how many those are.
-    fn swap_items(&self, sw: &Swap, at: (usize, usize, usize), lay: &Layout, entries: &[Vec<usize>], slot: usize, out: bool, head: usize) -> (Vec<u64>, usize) {
-        let (first, rest) =
-            (self.swap_items_of(sw, at, lay, entries, slot, out, 0..head), self.swap_items_of(sw, at, lay, entries, slot, out, head..usize::MAX));
+    fn swap_items(&self, at: Hold, lay: &Layout, entries: &[Vec<usize>], slot: usize, out: bool, head: usize) -> (Vec<u64>, usize) {
+        let (first, rest) = (self.swap_items_of(at, lay, entries, slot, out, 0..head), self.swap_items_of(at, lay, entries, slot, out, head..usize::MAX));
         let n = first.len() / 3;
         (first.into_iter().chain(rest).collect(), n)
     }
 
     /// `swap_items` of the entries `part` of each group (by their place in its list).
-    #[allow(clippy::too_many_arguments)]
-    fn swap_items_of(
-        &self,
-        sw: &Swap,
-        at: (usize, usize, usize),
-        lay: &Layout,
-        entries: &[Vec<usize>],
-        slot: usize,
-        out: bool,
-        part: std::ops::Range<usize>,
-    ) -> Vec<u64> {
+    fn swap_items_of(&self, at: Hold, lay: &Layout, entries: &[Vec<usize>], slot: usize, out: bool, part: std::ops::Range<usize>) -> Vec<u64> {
         let pg = self.paged.as_ref().expect("paged");
         let mut items = Vec::with_capacity(3 * lay.nitems);
         for (r, ring) in lay.rings.iter().enumerate() {
@@ -459,7 +428,7 @@ impl Dyn {
                 // (an entry with no block, which a copy back's growth gave back, names block 0, that no step reads: its bytes go there, as many items as the layout counted)
                 for (j, &b) in entries[g].iter().enumerate().take(part.end).skip(part.start) {
                     let dev = base + (tab[b] as usize * per) as u64;
-                    let h = sw.host(at, host + j * per);
+                    let h = addr(at, host + j * per);
                     items.extend(if out { [dev, h, per as u64] } else { [h, dev, per as u64] });
                 }
             }
@@ -468,8 +437,9 @@ impl Dyn {
     }
 
     /// `ModelStep::swap_in`: the copy of `ticket` back into the empty slot `slot`, with room for its first `upto` tokens; None where the pools have no room now.
-    pub(super) fn swap_in_of(&mut self, slot: usize, ticket: u64, upto: usize) -> Result<Option<usize>> {
+    pub(super) fn swap_in_of(&mut self, slot: usize, ticket: u64, upto: usize, host: &mut HostPages) -> Result<Option<usize>> {
         let Some(mut sw) = self.swap.take() else { return Err(Error(format!("ticket {ticket}: this engine swaps nothing"))) };
+        sw.let_go_freed(host);
         let r = self.swap_in_with(&mut sw, slot, ticket, upto);
         self.swap = Some(sw);
         r
@@ -485,7 +455,7 @@ impl Dyn {
         // (12-bit pages: a slab for each raw page and a chunk for each a page holds, beside what the step's growths have promised, the pools read with nothing in flight
         // on this stream (`pages::Ledger`); else not now)
         let (at, rings, entries) = (img.at, img.lay.rings.clone(), img.entries.clone());
-        let load = self.load_need(sw, at, &rings, &entries);
+        let load = self.load_need(at, &rings, &entries);
         let Some(img) = sw.images.get(&ticket) else { return Err(Error(format!("ticket {ticket}: no sequence is swapped by it"))) };
         if let Some((slabs, chunks)) = load.as_ref() {
             let mut ledger = std::mem::take(&mut self.lossless.as_mut().expect("12-bit pages").ledger);
@@ -512,7 +482,7 @@ impl Dyn {
         // (and the slot's states, where it was swapped out itself and not used since: this copy writes them, after that copy)
         sw.unsettled.retain(|u| u.0 != slot);
         let img = sw.images.remove(&ticket).expect("found above");
-        let moved = Self::exact(self.lossless.as_ref(), sw, img.at, &img.lay, &img.entries);
+        let moved = Self::exact(self.lossless.as_ref(), img.at, &img.lay, &img.entries);
         sw.count(moved, &img.began, &img.out);
         sw.moved.0 += moved;
         let (at, lay) = (img.at, &img.lay);
@@ -522,10 +492,10 @@ impl Dyn {
             // (an entry the growth above gave back, which no pass reads again: no block, and its page is not loaded. Block 0 is every such entry's: pages loaded
             // into it together each gave its slab back, once in the pool's bitmap and once each in its count, and the pool then had fewer slabs than its count said)
             let blocks: Vec<i32> = e.iter().map(|&b| if tab[b] == 0 { -1 } else { tab[b] as i32 }).collect();
-            sw.slice::<i32>(at, lay.blocks[g], blocks.len()).copy_from_slice(&blocks);
+            slice::<i32>(at, lay.blocks[g], blocks.len()).copy_from_slice(&blocks);
         }
-        let (items, _) = self.swap_items(sw, at, lay, &img.entries, slot, false, usize::MAX);
-        sw.slice::<u64>(at, lay.items, items.len()).copy_from_slice(&items);
+        let (items, _) = self.swap_items(at, lay, &img.entries, slot, false, usize::MAX);
+        slice::<u64>(at, lay.items, items.len()).copy_from_slice(&items);
         let s = sw.side.stream;
         // (the engine's stream may still empty this slot's states, or step others: what it queued before is done first)
         let after = Ev::untimed()?;
@@ -536,14 +506,14 @@ impl Dyn {
         // SAFETY: as `swap_out_with`, the other way; the blocks are the slot's own (`restore`), which no step reads or writes until `swap_ready`.
         unsafe {
             if lay.nitems > 0 {
-                self.kern.swap_copy(s, sw.host(at, lay.items), lay.nitems, (lay.nitems as u32).min(4 * self.dev.sms.max(1) as u32))?;
+                self.kern.swap_copy(s, addr(at, lay.items), lay.nitems, (lay.nitems as u32).min(4 * self.dev.sms.max(1) as u32))?;
             }
             if let Some(lx) = &self.lossless {
                 for (r, rp) in lx.rings.iter().enumerate() {
                     let (Some(rp), Some((im, _, _))) = (rp, lay.rings[r]) else { continue };
                     let (g, n) = (rp.group, img.entries[rp.group].len());
                     if n > 0 {
-                        let (images, dst) = (sw.host(at, im), sw.host(at, lay.blocks[g]));
+                        let (images, dst) = (addr(at, im), addr(at, lay.blocks[g]));
                         self.lib.kv_load(
                             &rp.geom,
                             images,
@@ -561,10 +531,10 @@ impl Dyn {
             }
             let states = self.part_of(slot, 0, 0, 0)?.states;
             for (i, &dst) in states.iter().enumerate() {
-                copy_h2d_async(dst, sw.host(at, lay.states[i]) as *const _, self.states[i].bytes, s)?;
+                copy_h2d_async(dst, addr(at, lay.states[i]) as *const _, self.states[i].bytes, s)?;
             }
             for (i, &off) in lay.marks.iter().enumerate() {
-                copy_h2d_async(self.snaps[slot][i].ptr, sw.host(at, off) as *const _, self.states[i].bytes, s)?;
+                copy_h2d_async(self.snaps[slot][i].ptr, addr(at, off) as *const _, self.states[i].bytes, s)?;
             }
         }
         done.record(s)?;
@@ -578,9 +548,10 @@ impl Dyn {
         Ok(Some(img.n))
     }
 
-    /// `ModelStep::swap_ready`: whether the copy back into `slot` is done (with `wait`, once it is); the engine's stream then waits for it, and its range is given back.
-    pub(super) fn swap_ready_of(&mut self, slot: usize, wait: bool) -> Result<bool> {
+    /// `ModelStep::swap_ready`: whether the copy back into `slot` is done (with `wait`, once it is); the engine's stream then waits for it, and its image is let go.
+    pub(super) fn swap_ready_of(&mut self, slot: usize, wait: bool, host: &mut HostPages) -> Result<bool> {
         let Some(sw) = self.swap.as_mut() else { return Ok(true) };
+        sw.let_go_freed(host);
         let Some(i) = sw.loading.iter().position(|l| l.slot == slot) else { return Ok(true) };
         if wait {
             sw.loading[i].done.wait_host()?;
@@ -590,26 +561,27 @@ impl Dyn {
         let l = sw.loading.remove(i);
         l.done.wait(self.dev.stream)?;
         sw.count(l.moved, &l.began, &l.done);
-        sw.ranges.give(l.at.0, l.at.1, l.at.2);
+        host.let_go(l.at.id);
         Ok(true)
     }
 
     /// `ModelStep::swap_drop`: the copy of `ticket` let go (its copy out finished first).
-    pub(super) fn swap_drop_of(&mut self, ticket: u64) {
+    pub(super) fn swap_drop_of(&mut self, ticket: u64, host: &mut HostPages) {
         let Some(sw) = self.swap.as_mut() else { return };
+        sw.let_go_freed(host);
         if let Some(img) = sw.images.remove(&ticket) {
             let _ = img.out.wait_host();
-            sw.moved.0 += Self::exact(self.lossless.as_ref(), sw, img.at, &img.lay, &img.entries);
-            sw.ranges.give(img.at.0, img.at.1, img.at.2);
+            sw.moved.0 += Self::exact(self.lossless.as_ref(), img.at, &img.lay, &img.entries);
+            host.let_go(img.at.id);
         }
     }
 
     /// The bytes a copy out moved one way, once it is done: the bf16 rings' and the states', and what each 12-bit page's image took (its bytes, its chunks, its slab).
-    fn exact(lx: Option<&super::kvpages::Lossless>, sw: &mut Swap, at: (usize, usize, usize), lay: &Layout, entries: &[Vec<usize>]) -> usize {
+    fn exact(lx: Option<&super::kvpages::Lossless>, at: Hold, lay: &Layout, entries: &[Vec<usize>]) -> usize {
         let mut m = lay.fixed;
         for (r, rp) in lx.iter().flat_map(|x| x.rings.iter().enumerate()) {
             if let (Some(rp), Some((_, mv, _))) = (rp, lay.rings[r]) {
-                m += sw.slice::<u32>(at, mv, entries[rp.group].len()).iter().map(|&b| b as usize).sum::<usize>();
+                m += slice::<u32>(at, mv, entries[rp.group].len()).iter().map(|&b| b as usize).sum::<usize>();
             }
         }
         m
@@ -625,14 +597,14 @@ impl Dyn {
 
     /// The slabs (of each raw pool) and the chunks a copy back's 12-bit pages take as they load, read from their images: a slab for each raw page, a chunk for each
     /// its directory names. None: no 12-bit ring.
-    fn load_need(&self, sw: &mut Swap, at: (usize, usize, usize), rings: &[Option<(usize, usize, usize)>], entries: &[Vec<usize>]) -> Option<(Vec<i64>, i64)> {
+    fn load_need(&self, at: Hold, rings: &[Option<(usize, usize, usize)>], entries: &[Vec<usize>]) -> Option<(Vec<i64>, i64)> {
         let lx = self.lossless.as_ref()?;
         let (mut slabs, mut chunks) = (vec![0i64; lx.raw_pools.len()], 0i64);
         for (r, rp) in lx.rings.iter().enumerate() {
             let (Some(rp), Some((im, _, per)), Some(c)) = (rp, rings[r], lx.ring_raw[r]) else { continue };
             let hp = rp.shape.heads * rp.shape.channels / 128;
             for j in 0..entries[rp.group].len() {
-                let w = sw.slice::<u32>(at, im + j * per + 16 * hp, 17);
+                let w = slice::<u32>(at, im + j * per + 16 * hp, 17);
                 if w[0] & (1 << 30) != 0 {
                     continue;
                 }
@@ -689,32 +661,5 @@ impl Dyn {
     #[cfg(feature = "dev")]
     pub(crate) fn swap_moved(&self) -> (usize, usize) {
         self.swap.as_ref().map_or((0, 0), |sw| sw.moved)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Ranges;
-
-    /// The area's ranges: first fit, a range given back joined to its free neighbours in its segment (never across segments), and every byte had again.
-    #[test]
-    fn the_areas_ranges_are_taken_first_fit_and_joined_when_given_back() {
-        let mut r = Ranges::default();
-        r.give(0, 0, 1000);
-        r.give(1, 0, 500);
-        let a = r.take(300).unwrap();
-        let b = r.take(300).unwrap();
-        let c = r.take(400).unwrap();
-        assert_eq!((a, b, c), ((0, 0), (0, 300), (0, 600)));
-        assert_eq!(r.take(600), None);
-        assert_eq!(r.take(500), Some((1, 0)));
-        r.give(0, 300, 300);
-        r.give(0, 0, 300);
-        assert_eq!(r.0, vec![(0, 0, 600)]);
-        r.give(1, 0, 500);
-        r.give(0, 600, 400);
-        assert_eq!(r.0, vec![(0, 0, 1000), (1, 0, 500)], "joined within a segment, not across");
-        assert_eq!(r.take(1000), Some((0, 0)));
-        assert_eq!(r.0, vec![(1, 0, 500)]);
     }
 }

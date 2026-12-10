@@ -1,0 +1,2 @@
+outcome: refused: config keys bitwise_backward_align, compressed_indexer_candidate_topk
+why: the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take

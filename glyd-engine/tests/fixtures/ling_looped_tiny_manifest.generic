@@ -1,0 +1,2 @@
+outcome: no files
+why: the fixture lists no tensors, and its builder gives no shape for every tensor it reads

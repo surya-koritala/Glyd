@@ -1,0 +1,2 @@
+outcome: equal
+why: Qwen3-style attention (q and k normed a head), a rotary a layer type (yarn on the full layers, a window on the sliding ones), a gated MLP: every key the class's

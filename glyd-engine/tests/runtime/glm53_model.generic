@@ -1,0 +1,2 @@
+outcome: refused: config keys first_k_dense_replace, index_head_dim
+why: the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take

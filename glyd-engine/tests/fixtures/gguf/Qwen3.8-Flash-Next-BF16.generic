@@ -1,0 +1,2 @@
+outcome: refused: config keys make_ngram_vocab_size_divisible_by, full_attention_interval
+why: the config Qwen 4's GGUF row makes of the file's metadata: Gated DeltaNet layers, residual streams, an indexer and the hashed n-gram embedding, kinds the class does not take, as the release's header is

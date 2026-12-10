@@ -1313,8 +1313,9 @@ impl Dyn {
     /// the attention takes at a time, the absorbed queries, the indexer's pick or every position, the attention over the latents and the values; the gate and o.
     /// A pass's first rows that decode, a token of a sequence each (`Dyn::lead`), take each of these at once, each row through its own block tables (`rows::RowTabs`):
     /// each row's kernels and sums are its own sequence's pass's on its one token (the attention cut into runs as a decode row's is, `FEW` rows a launch). Not where the
-    /// latents' ring is in 12-bit pages: each sequence's pages are unpacked into the one staging ring by itself.
-    pub(super) unsafe fn mla(&self, p: &Part, a: &MlaOp, n: usize, pos: u64) -> Result<()> {
+    /// latents' ring is in 12-bit pages: each sequence's pages are unpacked into the one staging ring by itself. Layer `l`'s: each row's pick is kept where a check
+    /// traces each row's choices (`trace_row_picked`).
+    pub(super) unsafe fn mla(&self, p: &Part, l: usize, a: &MlaOp, n: usize, pos: u64) -> Result<()> {
         let r = self.mla.as_ref().ok_or_else(|| Error("a latent attention in a model loaded without its buffers".into()))?;
         let (s, k) = (self.dev.stream, &self.km);
         let (nh, kr, ks, qw, nr) = (a.heads, a.kv_rank, a.kv_rank + a.rope, a.nope + a.rope, n as u32);
@@ -1552,6 +1553,8 @@ impl Dyn {
                         cand: CandAt::default(),
                     };
                     self.idx_pick_in(&ix.pick, &at, a.parts.window)?;
+                    // (the scores' room holds this block of rows alone: each block's picks kept before the next)
+                    self.trace_row_picked(p, l, &ix.pick, &at, (n, r0), (true, a.parts.window))?;
                     sel_at
                 }
                 None if a.lent.is_some() => sel_at,

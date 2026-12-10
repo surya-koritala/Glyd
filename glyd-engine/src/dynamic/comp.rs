@@ -97,7 +97,7 @@ impl Dyn {
                     };
                     self.idx_pick(x, &at)?;
                     // (the scores' room holds this run of rows alone: each run's picks kept before the next)
-                    self.trace_row_picked(p, l, x, &at, (n, r0), false)?;
+                    self.trace_row_picked(p, l, x, &at, (n, r0), (false, 0))?;
                 }
                 self.mark("indexer: picks")
             }
@@ -239,7 +239,7 @@ impl Dyn {
                         },
                     };
                     self.idx_pick(x, &at)?;
-                    self.trace_row_picked(p, l, x, &at, (rows, r0), false)?;
+                    self.trace_row_picked(p, l, x, &at, (rows, r0), (false, 0))?;
                 }
                 self.mark("indexer: picks")
             }

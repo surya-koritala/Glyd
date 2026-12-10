@@ -1,0 +1,2 @@
+outcome: refused: no attention of q, k, v and o products (q_proj) (layers 0-27)
+why: the attention under diffusers' names (to_q, to_k, to_v, to_out), which no attention of the class has

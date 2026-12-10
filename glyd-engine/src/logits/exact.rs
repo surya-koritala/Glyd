@@ -540,6 +540,26 @@ pub fn users(a: &crate::args::Args) -> Result<()> {
                 println!("FAIL no sequence was sent back with swapping off");
                 fails += 1;
             }
+            // (and every one sent back swapped to the host store and copied back: it goes on from its cache as it was, bit for bit)
+            s.set_swapping(SwapMode::Always);
+            let (swapped, paused, paused_ns) = (s.stats.swapped, s.stats.paused, s.stats.paused_ns);
+            s.stats.paused_most_ns = 0;
+            fails += held(
+                &format!("{how}, at once with sequences sent back swapped to the host and back"),
+                &alone,
+                &ask(&mut s, &prompts, 0, base + 31, drawn)?,
+                Some(false),
+            );
+            let (swapped, paused, paused_ns) = (s.stats.swapped - swapped, s.stats.paused - paused, s.stats.paused_ns - paused_ns);
+            println!(
+                "     {swapped} sequences swapped; paused to their next token: {paused}, {:.2} ms on average, {:.2} ms the longest",
+                if paused > 0 { paused_ns as f64 / paused as f64 / 1e6 } else { 0.0 },
+                s.stats.paused_most_ns as f64 / 1e6
+            );
+            if swapped == 0 {
+                println!("FAIL no sequence was swapped with swapping always");
+                fails += 1;
+            }
             s.set_swapping(SwapMode::ByCost);
         }
     }

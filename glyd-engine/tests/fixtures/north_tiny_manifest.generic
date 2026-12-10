@@ -1,0 +1,2 @@
+outcome: refused: config keys logit_scale, pooling
+why: Cohere's parallel blocks and a logit scale
