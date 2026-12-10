@@ -4394,7 +4394,9 @@ pub const API: &str = "glyd-serve/1";
 /// 19: the LoRA adapters served with the model (`adapters`: each one's name, source, rank, alpha, scale, modules and bytes, and which is the default).
 /// 20: the queue's further bounds and orders (#578 to #580: `limits.first_token_target_seconds`, `kv_free_floor`, `wait_cap_seconds`,
 /// `priority_preemption_threshold`, `admission_order`, `admission_aging_seconds`, `key_rules`).
-pub const INFO_VERSION: usize = 20;
+/// 21: the KV cache's GPU memory as the server made it smaller for memory another program took (#247: `memory.pressure`'s `cache_bytes`,
+/// `cache_planned_bytes`, `cache_given_back_bytes`, `cache_resizes`, `cache_smaller_since`).
+pub const INFO_VERSION: usize = 21;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];

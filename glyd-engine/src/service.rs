@@ -521,6 +521,65 @@ pub trait Handle: Send {
 /// How a model is loaded: the real one starts `glyd serve`; a test's starts a stand-in. (Not a `runtime::Backend`, which is a vendor's layer kinds: docs/design/runtime.md, decision 1.)
 pub trait Launcher: Send + Sync {
     fn start(&self, spec: &Spec) -> Result<Box<dyn Handle>, String>;
+    /// What `spec`'s server would take of the GPU, before it is loaded, were `room` bytes of the GPU's memory free: the plan its `glyd serve` would make,
+    /// made by `glyd fit` in a short-lived program that allocates nothing (llama.cpp's router measures a model the same way before its first load). None:
+    /// no plan (a family the planner only estimates, a computer with no GPU, a stand-in that has none).
+    fn plan(&self, _spec: &Spec, _room: u64) -> Option<Need> {
+        None
+    }
+}
+
+/// What a model's server plans to take of the GPU before it is loaded (`Launcher::plan`): the bytes (the plan's GPU memory less the share the planner keeps
+/// free, which the service's margin stands for) and the context the plan gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Need {
+    pub bytes: u64,
+    pub context: usize,
+}
+
+/// The variable a `glyd fit` the service starts (`Launcher::plan`) reads: the bytes of GPU memory to plan for on the GPU with the most free (more than is free
+/// now where the service will unload idle models first). Read by `plan::Machine::probe`; nothing else sets it.
+pub const PLAN_ROOM: &str = "GLYD_PLAN_ROOM";
+
+/// The flags of a model's own (`Own::flags`) that `glyd fit` takes too: what its plan depends on.
+const PLAN_FLAGS: &[&str] = &["context", "users", "device", "devices", "load-mode", "host-margin", "host-memory", "kv-host-memory"];
+
+/// The need `glyd fit --json` says (`Launcher::plan`): the plan's GPU memory less its reserve, and its context; None where the plan has no figure of the GPU's memory
+/// (the planner's estimate of a family no loader sizes, or nothing fits).
+pub fn need_of_fit(json: &str) -> Option<Need> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let total = v["gpu_total_bytes"].as_u64()?;
+    let context = v["context"].as_u64()? as usize;
+    Some(Need { bytes: total.saturating_sub(v["reserve_bytes"].as_u64().unwrap_or(0)), context })
+}
+
+/// Whether a load's failure is for want of GPU memory (the worker's words, or the driver's): a load a smaller context may fit. A plan's ladder that needs
+/// the operator's word (dense layers or experts in the computer's memory, a lower level) is one: each of its steps is for memory the GPU does not have.
+pub fn for_memory(why: &str) -> bool {
+    let w = why.to_lowercase();
+    ["out of memory", "does not fit", "nothing fits", "holds more than the gpu", "gpu has", "gpu memory", "the steps above, which need your word"]
+        .iter()
+        .any(|k| w.contains(k))
+}
+
+/// The shortest context a load is stepped down to after it failed for memory (`Pool::acquire`): the planner's own least (`plan::MIN_CTX`).
+pub const STEP_DOWN_LEAST: usize = crate::plan::MIN_CTX;
+/// The most times a load that failed for memory is tried again at half the context.
+pub const STEP_DOWNS: usize = 3;
+/// The context a load that failed for memory is stepped down from where no plan said one and the model's flags give none: the planner's aim.
+pub const STEP_DOWN_FROM: usize = crate::plan::TARGET_CTX;
+
+/// `spec` with its server's context set to `ctx` (over any its flags give).
+pub fn with_context(spec: &Spec, ctx: usize) -> Spec {
+    let mut s = spec.clone();
+    s.own.flags.retain(|(f, _)| f != "context");
+    s.own.flags.push(("context".to_string(), Some(ctx.to_string())));
+    s
+}
+
+/// The context `spec`'s flags give its server, where they give one.
+pub fn context_of(spec: &Spec) -> Option<usize> {
+    spec.own.flags.iter().rev().find(|(f, _)| f == "context").and_then(|(_, v)| v.as_deref()?.trim().parse().ok())
 }
 
 /// The flags of `glyd service` that are each model's `glyd serve`'s: the table's flags that `serve` takes and a model's section of the config file may set (the
@@ -557,6 +616,57 @@ impl Processes {
             w.extend(v.clone());
         }
         w
+    }
+
+    /// The words after `glyd` that plan a model's server as `glyd serve` would (`Launcher::plan`): `fit MODEL --json`, the users a server runs (its flags',
+    /// else `serve`'s 4), and the model's own flags that `fit` takes.
+    pub fn fit_words(spec: &Spec) -> Vec<String> {
+        let model = spec.serve.as_deref().unwrap_or(&spec.arg);
+        let mut w: Vec<String> = ["fit", model, "--json"].map(String::from).to_vec();
+        if !spec.own.flags.iter().any(|(f, _)| f == "users") {
+            w.extend(["--users".to_string(), "4".to_string()]);
+        }
+        for (flag, v) in spec.own.flags.iter().filter(|(f, _)| PLAN_FLAGS.contains(&f.as_str())) {
+            w.push(format!("--{flag}"));
+            w.extend(v.clone());
+        }
+        w
+    }
+}
+
+/// How long a plan made before a load may take (`Processes::plan`): past it the load goes ahead as if there were none.
+const PLAN_TIMEOUT: Duration = Duration::from_secs(60);
+
+impl Processes {
+    fn run_fit(spec: &Spec, room: u64) -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(Processes::fit_words(spec));
+        for f in crate::cmdtable::FLAGS.iter() {
+            cmd.env_remove(f.env());
+        }
+        // (no rates measured on the GPU for it: the memory is what is asked; and nothing downloaded)
+        cmd.env("GLYD_SERVICE", "0").env("GLYD_NO_PROBE", "1").env("HF_HUB_OFFLINE", "1").env(PLAN_ROOM, room.to_string());
+        let mut child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+        let mut out = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = std::io::Read::read_to_string(&mut out, &mut s);
+            s
+        });
+        let t0 = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if t0.elapsed() < PLAN_TIMEOUT => std::thread::sleep(Duration::from_millis(50)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        reader.join().ok()
     }
 }
 
@@ -670,6 +780,10 @@ impl Launcher for Processes {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
+
+    fn plan(&self, spec: &Spec, room: u64) -> Option<Need> {
+        need_of_fit(Processes::run_fit(spec, room)?.lines().rev().find(|l| l.trim_start().starts_with('{'))?)
+    }
 }
 
 // ---- the status events -------------------------------------------------------------------------------------------------------------------------------------
@@ -723,13 +837,21 @@ struct Entry {
     keep: Option<Option<Duration>>,
     /// The requests it serves now, each by its lease's number with when it began: it has been busy since the oldest's start (`Config::busy_timeout`).
     open: Vec<(u64, Instant)>,
+    /// Where its load failed for want of memory and it loaded at a shorter context (`STEP_DOWNS`): the context it was to have and the one it has.
+    reduced: Option<(usize, usize)>,
+    /// What was free before its load and the pool's moves then (`Pool::moves`), until its first request is done: its footprint is measured again then, once
+    /// what its first request made is in it, where no model loaded or left meanwhile.
+    warm: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
 struct State {
     entries: Vec<Entry>,
-    /// What each model took of the GPU's memory when it loaded, in bytes (kept when it is unloaded: the next load makes room for as much).
+    /// What each model took of the GPU's memory when it loaded, in bytes, measured again once its first request is done (kept when it is unloaded: the next load
+    /// makes room for as much).
     footprints: std::collections::HashMap<String, u64>,
+    /// What each model not loaded before was planned to take before its first load (`Launcher::plan`): room is made for it as for a footprint.
+    planned: std::collections::HashMap<String, Need>,
     /// Models being loaded now: a second request for one waits for the first's load.
     loading: HashSet<String>,
     /// Pins set while the service runs (`glyd service pin`, `/v1/glyd/pin`), by the model's key: over its section's `pin`, for as long as the service runs.
@@ -782,6 +904,10 @@ impl Probe for NvidiaSmi {
 /// The memory a loaded model's GPU must keep free beside it (the driver's and the other programs' share).
 pub const DEFAULT_MARGIN: u64 = 768 << 20;
 
+/// How long the service waits after an unload for the driver to say the memory is free (`Pool::freed`), and how often it looks.
+pub const FREED_WAIT: Duration = Duration::from_secs(10);
+pub const FREED_EVERY: Duration = Duration::from_millis(250);
+
 pub struct Config {
     pub keep_alive: Option<Duration>,
     pub max_loaded: usize,
@@ -819,6 +945,8 @@ pub struct Pool {
     started: Instant,
     /// Each change of a model's state is said here (`GET /v1/glyd/events`).
     pub events: Arc<Events>,
+    /// The loads and unloads so far: a footprint measured after a first request is kept only where none came between (`Entry::warm`).
+    moves: std::sync::atomic::AtomicU64,
 }
 
 /// The index of the entry to unload to make room: the least recently used one nothing is using.
@@ -849,7 +977,16 @@ pub enum Keep {
 
 impl Pool {
     pub fn new(launcher: Box<dyn Launcher>, probe: Box<dyn Probe>, cfg: Config) -> Pool {
-        Pool { launcher, probe, state: Mutex::new(State::default()), changed: Condvar::new(), cfg, started: Instant::now(), events: Arc::default() }
+        Pool {
+            launcher,
+            probe,
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            cfg,
+            started: Instant::now(),
+            events: Arc::default(),
+            moves: Default::default(),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -858,6 +995,9 @@ impl Pool {
 
     /// Models that left the pool stopped, each said as an event (`unloaded` for `reason`, or `evicted` to make room for `for_model`).
     fn stop_all(&self, gone: Vec<Entry>, event: &str, more: serde_json::Value) {
+        if !gone.is_empty() {
+            self.moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         for mut e in gone {
             e.handle.stop();
             self.events.emit(event, &e.spec.name, &e.spec.arg, more.clone());
@@ -940,15 +1080,40 @@ impl Pool {
                 }
             }
         }
-        // memory: where this model's footprint is known (it has been loaded before), the least recently used idle models go until it fits beside what is free (and the margin)
-        let free_before = self.probe.free_bytes();
-        if let (Some(need), Some(free)) = (st.footprints.get(&key).copied(), free_before) {
+        // memory: what this model takes, its footprint where it has been loaded before, else what its plan says before its first load (made for the room the idle
+        // models would leave: `Launcher::plan`); the least recently used idle models go until it fits beside what is free (and the margin)
+        let free_now = self.probe.free_bytes();
+        let need = match (st.footprints.get(&key).copied(), free_now) {
+            (Some(b), _) => Some(b),
+            (None, None) => None,
+            (None, Some(free)) => {
+                let idle: u64 =
+                    view(&st).iter().zip(&st.entries).filter(|((_, n), _)| *n == 0).map(|(_, e)| st.footprints.get(&e.spec.arg).copied().unwrap_or(0)).sum();
+                // (the plan is a short program's: asked outside the lock)
+                drop(st);
+                let plan = self.launcher.plan(spec, free + idle);
+                st = self.lock();
+                if let Some(p) = plan {
+                    eprintln!(
+                        "glyd service: {} is planned to take {:.1} GiB of the GPU at {} tokens of context before its first load",
+                        spec.name,
+                        p.bytes as f64 / (1u64 << 30) as f64,
+                        p.context
+                    );
+                    st.planned.insert(key.clone(), p);
+                }
+                plan.map(|p| p.bytes)
+            }
+        };
+        let mut gone = 0u64;
+        if let (Some(need), Some(free)) = (need, free_now) {
             let mut projected = free;
             while projected < need + self.cfg.margin {
                 let view = view(&st);
                 let Some(i) = victim(&view) else { break };
                 let e = st.entries.remove(i);
-                projected += st.footprints.get(&e.spec.arg).copied().unwrap_or(0);
+                let size = st.footprints.get(&e.spec.arg).copied().unwrap_or(0);
+                (projected, gone) = (projected + size, gone + size);
                 stopped.push(e);
             }
         }
@@ -956,8 +1121,8 @@ impl Pool {
         let evicted = !stopped.is_empty();
         let room_for = serde_json::json!({"for": spec.name});
         self.stop_all(stopped, "evicted", room_for.clone());
-        // (what is free is read after the models that made room have ended: a footprint is the memory a load took)
-        let mut free_before = if evicted { self.probe.free_bytes() } else { free_before };
+        // (what is free is read after the models that made room have ended and the driver has their memory back: a footprint is the memory a load took)
+        let mut free_before = if evicted { self.freed(free_now, gone) } else { free_now };
         let t0 = Instant::now();
         self.events.emit("loading", &spec.name, &key, serde_json::json!({}));
         let mut result = self.launcher.start(spec);
@@ -972,15 +1137,47 @@ impl Pool {
                 out
             };
             if !idle.is_empty() {
+                let size: u64 = {
+                    let st = self.lock();
+                    idle.iter().map(|e| st.footprints.get(&e.spec.arg).copied().unwrap_or(0)).sum()
+                };
+                let before = self.probe.free_bytes();
                 self.stop_all(idle, "evicted", room_for);
-                free_before = self.probe.free_bytes(); // (the footprint is what the load that worked took)
+                free_before = self.freed(before, size); // (the footprint is what the load that worked took)
                 result = self.launcher.start(spec);
+            }
+        }
+        // (a load that still fails for want of memory: tried again at half the context, down to the planner's least, as an automatic context is stepped
+        // down; `glyd ps` says so)
+        let mut reduced = None;
+        if result.as_ref().err().is_some_and(|why| for_memory(why)) {
+            let planned = self.lock().planned.get(&key).map(|p| p.context);
+            let from = context_of(spec).or(planned).unwrap_or(STEP_DOWN_FROM);
+            let mut ctx = from;
+            for _ in 0..STEP_DOWNS {
+                let next = (ctx / 2).max(STEP_DOWN_LEAST);
+                if next >= ctx {
+                    break;
+                }
+                ctx = next;
+                eprintln!("glyd service: {} did not load for want of GPU memory: tried again with a context of {ctx} tokens", spec.name);
+                free_before = self.probe.free_bytes();
+                result = self.launcher.start(&with_context(spec, ctx));
+                match &result {
+                    Ok(_) => {
+                        reduced = Some((from, ctx));
+                        break;
+                    }
+                    Err(why) if !for_memory(why) => break,
+                    Err(_) => {}
+                }
             }
         }
         let free_after = self.probe.free_bytes();
         let mut st = self.lock();
         st.loading.remove(&key);
         st.pending -= 1;
+        let moves = self.moves.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let out = match result {
             Ok(handle) => {
                 let port = handle.port();
@@ -992,6 +1189,7 @@ impl Pool {
                 }
                 st.leases += 1;
                 let id = st.leases;
+                let warm = free_before.map(|b| (b, moves));
                 st.entries.push(Entry {
                     spec: spec.clone(),
                     handle,
@@ -1001,9 +1199,17 @@ impl Pool {
                     requests: 0,
                     keep: None,
                     open: vec![(id, now)],
+                    reduced,
+                    warm,
                 });
                 let gpu = st.footprints.get(&key).copied();
-                self.events.emit("ready", &spec.name, &key, serde_json::json!({"load_secs": t0.elapsed().as_secs_f64(), "gpu_bytes": gpu}));
+                let ctx = reduced.map(|(from, to)| serde_json::json!({"from": from, "to": to}));
+                self.events.emit(
+                    "ready",
+                    &spec.name,
+                    &key,
+                    serde_json::json!({"load_secs": t0.elapsed().as_secs_f64(), "gpu_bytes": gpu, "context_reduced": ctx}),
+                );
                 Ok(Lease { port, key, id })
             }
             Err(why) => {
@@ -1013,6 +1219,22 @@ impl Pool {
         };
         self.changed.notify_all();
         out
+    }
+
+    /// What is free on the GPU once the driver has the memory of the models just unloaded back (`gone` bytes of footprints, `before` free before they were):
+    /// read every FREED_EVERY until three quarters of it is free again, for FREED_WAIT at most (Ollama waits for a runner's memory the same way). A process
+    /// that has ended has not always given its memory back yet, and a load measured or planned before it has would see less than is there.
+    fn freed(&self, before: Option<u64>, gone: u64) -> Option<u64> {
+        let Some(before) = before else { return self.probe.free_bytes() };
+        let want = before + gone / 4 * 3;
+        let t0 = Instant::now();
+        loop {
+            let now = self.probe.free_bytes();
+            if now.is_none_or(|f| f >= want) || t0.elapsed() >= FREED_WAIT {
+                return now;
+            }
+            std::thread::sleep(FREED_EVERY);
+        }
     }
 
     /// Every loaded model of the repos `repos` unloaded, and none of them loaded again until `let_in` (their files are being deleted). Err, and nothing changes,
@@ -1058,15 +1280,23 @@ impl Pool {
     /// `release`, with what the request said of its model's keep-alive (`Keep`): it holds for the model from now on, until a request says another. A model a
     /// request with a keep-alive of 0 leaves idle is unloaded at once (a pinned one stays).
     pub fn release_with(&self, lease: Lease, keep: Keep) {
+        let mut warm = None;
         let gone = {
             let mut st = self.lock();
             let mut gone = None;
+            let (moves, loading) = (self.moves.load(std::sync::atomic::Ordering::SeqCst), !st.loading.is_empty());
             if let Some(i) = st.entries.iter().position(|e| e.spec.arg == lease.key) {
                 let e = &mut st.entries[i];
                 e.in_flight = e.in_flight.saturating_sub(1);
                 e.open.retain(|x| x.0 != lease.id);
                 e.last_used = Instant::now();
                 e.requests += 1;
+                // (its first request done: what it holds now, with what that request made, is its footprint, where no model loaded or left since it did)
+                if let Some((before, at)) = e.warm.take() {
+                    if at == moves && !loading {
+                        warm = Some((before, at));
+                    }
+                }
                 match keep {
                     Keep::Leave => {}
                     Keep::Own => e.keep = None,
@@ -1081,7 +1311,20 @@ impl Pool {
             self.changed.notify_all();
             gone
         };
+        if let (Some((before, at)), None) = (warm, &gone) {
+            self.remeasure(&lease.key, before, at);
+        }
         self.stop_all(gone.into_iter().collect(), "unloaded", serde_json::json!({"reason": "keep_alive"}));
+    }
+
+    /// The footprint of the model `key` measured again after its first request (`Entry::warm`): what was free before its load less what is free now, kept where
+    /// no model loaded or left meanwhile (`Pool::moves` still `at`).
+    fn remeasure(&self, key: &str, before: u64, at: u64) {
+        let Some(now) = self.probe.free_bytes() else { return };
+        let mut st = self.lock();
+        if self.moves.load(std::sync::atomic::Ordering::SeqCst) == at && st.loading.is_empty() && before > now {
+            st.footprints.insert(key.to_string(), before - now);
+        }
     }
 
     /// How long a loaded model stays when idle (None: no end): what its last request set (`keep_alive`), else its section of the config file's, else the service's.
@@ -1198,6 +1441,7 @@ impl Pool {
                     "unload_in_secs": unload_in.map(|d| d.as_secs()),
                     "expires_at": unload_in.map(|d| crate::server::rfc3339(now_secs() + d.as_secs())),
                     "gpu_pressure": pressure.get(&e.spec.arg),
+                    "context_reduced": e.reduced.map(|(from, to)| serde_json::json!({"from": from, "to": to})),
                 })
             })
             .collect();
@@ -2808,13 +3052,22 @@ pub fn ps(a: &Args) -> i32 {
             }
         );
     }
-    // (GPU memory another program took while a model is served, as its server says it)
+    // (GPU memory another program took while a model is served, as its server says it; and a model loaded at a shorter context than it was to have)
     for m in &models {
         if let Some(w) = m["gpu_pressure"]["words"].as_str() {
             println!("{}: {w}", m["name"].as_str().unwrap_or(""));
         }
+        if let Some(w) = reduced_words(&m["context_reduced"]) {
+            println!("{}: {w}", m["name"].as_str().unwrap_or(""));
+        }
     }
     0
+}
+
+/// What `glyd ps` says of a model loaded at a shorter context than it was to have (the status's `context_reduced`): None where it was not.
+pub fn reduced_words(v: &serde_json::Value) -> Option<String> {
+    let (from, to) = (v["from"].as_u64()?, v["to"].as_u64()?);
+    Some(format!("context reduced from {from} to {to} tokens: its load at {from} found too little GPU memory"))
 }
 
 /// `glyd stop MODEL | --all [--port N]`: the model unloaded now (the service stays).
@@ -4986,6 +5239,34 @@ pub(crate) mod tests {
         free: std::sync::atomic::AtomicU64,
         sizes: Vec<(&'static str, u64)>,
         failed_loads: AtomicUsize,
+        /// Bytes a model takes more at the planner's aim of context (STEP_DOWN_FROM), in proportion at another (its keys and values): what `--context` changes.
+        kv: Vec<(&'static str, u64)>,
+        /// Whether the launcher plans a model before its load (`Launcher::plan`), and the plans asked for: the model and the room.
+        plans: bool,
+        asked: Mutex<Vec<(String, u64)>>,
+        /// How long a stopped model's memory takes to be free again (the driver's lag after a process ends).
+        lag: Duration,
+    }
+
+    impl Gpu {
+        fn new(total: u64, sizes: &[(&'static str, u64)]) -> Gpu {
+            Gpu {
+                free: total.into(),
+                sizes: sizes.to_vec(),
+                failed_loads: AtomicUsize::new(0),
+                kv: Vec::new(),
+                plans: false,
+                asked: Mutex::default(),
+                lag: Duration::ZERO,
+            }
+        }
+
+        /// What `spec`'s load takes: its size, and its keys and values at its context.
+        fn size_of(&self, spec: &Spec) -> u64 {
+            let base = self.sizes.iter().find(|(n, _)| *n == spec.arg).map_or(0, |(_, b)| *b);
+            let kv = self.kv.iter().find(|(n, _)| *n == spec.arg).map_or(0, |(_, b)| *b);
+            base + kv * context_of(spec).unwrap_or(STEP_DOWN_FROM) as u64 / STEP_DOWN_FROM as u64
+        }
     }
 
     impl Probe for Arc<Gpu> {
@@ -5015,7 +5296,16 @@ pub(crate) mod tests {
         }
         fn stop(&mut self) {
             if std::mem::replace(&mut self.held, false) {
-                self.gpu.free.fetch_add(self.size, Ordering::SeqCst);
+                let (gpu, size) = (self.gpu.clone(), self.size);
+                if gpu.lag.is_zero() {
+                    gpu.free.fetch_add(size, Ordering::SeqCst);
+                } else {
+                    // (the driver has the memory back a while after the process ended)
+                    std::thread::spawn(move || {
+                        std::thread::sleep(gpu.lag);
+                        gpu.free.fetch_add(size, Ordering::SeqCst);
+                    });
+                }
             }
             self.inner.stop();
         }
@@ -5023,7 +5313,7 @@ pub(crate) mod tests {
 
     impl Launcher for OnGpu {
         fn start(&self, spec: &Spec) -> Result<Box<dyn Handle>, String> {
-            let size = self.gpu.sizes.iter().find(|(n, _)| *n == spec.arg).map_or(0, |(_, b)| *b);
+            let size = self.gpu.size_of(spec);
             if self.gpu.free.load(Ordering::SeqCst) < size {
                 self.gpu.failed_loads.fetch_add(1, Ordering::SeqCst);
                 return Err("out of memory".into());
@@ -5031,10 +5321,18 @@ pub(crate) mod tests {
             self.gpu.free.fetch_sub(size, Ordering::SeqCst);
             Ok(Box::new(Held { inner: self.inner.start(spec)?, gpu: self.gpu.clone(), size, held: true }))
         }
+        fn plan(&self, spec: &Spec, room: u64) -> Option<Need> {
+            self.gpu.asked.lock().unwrap().push((spec.arg.clone(), room));
+            self.gpu.plans.then(|| Need { bytes: self.gpu.size_of(spec), context: context_of(spec).unwrap_or(STEP_DOWN_FROM) })
+        }
     }
 
     fn gpu_pool(total: u64, sizes: &[(&'static str, u64)], max: usize) -> (Pool, Arc<Gpu>) {
-        let gpu = Arc::new(Gpu { free: total.into(), sizes: sizes.to_vec(), failed_loads: AtomicUsize::new(0) });
+        gpu_pool_on(Gpu::new(total, sizes), max)
+    }
+
+    fn gpu_pool_on(gpu: Gpu, max: usize) -> (Pool, Arc<Gpu>) {
+        let gpu = Arc::new(gpu);
         let pool = Pool::new(
             Box::new(OnGpu { inner: Fakes::new(), gpu: gpu.clone() }),
             Box::new(gpu.clone()),
@@ -5080,6 +5378,108 @@ pub(crate) mod tests {
         assert_eq!(gpu.free.load(Ordering::SeqCst), 2);
         p.shutdown();
         assert_eq!(gpu.free.load(Ordering::SeqCst), 10);
+    }
+
+    /// #247: the three-model case on one GPU. A model's need is known from its plan before its first load (`Launcher::plan`, made for the room the idle models
+    /// would leave): the least recently used idle model makes room before the load, no load fails for want of memory, and the model in use stays. Before, a
+    /// model's footprint was learned at its first load, which failed first.
+    #[test]
+    fn a_models_need_is_planned_before_its_first_load_and_the_idle_model_makes_room_while_the_busy_one_stays() {
+        let (p, gpu) = gpu_pool_on(Gpu { plans: true, ..Gpu::new(10, &[("a/a", 4), ("a/b", 4), ("a/c", 4)]) }, 16);
+        let busy = p.acquire(&spec("a/a")).unwrap();
+        let l = p.acquire(&spec("a/b")).unwrap();
+        p.release(l);
+        let c = p.acquire(&spec("a/c")).unwrap();
+        assert_eq!(gpu.failed_loads.load(Ordering::SeqCst), 0, "no load failed: c's need was known before it loaded");
+        assert_eq!(p.loaded(), ["a/a", "a/c"], "b, idle, went; a, in use, stayed");
+        // (c's plan was made for what is free and what the idle b holds: 2 and 4)
+        assert!(gpu.asked.lock().unwrap().contains(&("a/c".to_string(), 6)), "{:?}", gpu.asked.lock().unwrap());
+        assert_eq!(p.lock().planned.get("a/c").map(|n| n.bytes), Some(4));
+        p.release(c);
+        p.release(busy);
+        p.shutdown();
+        assert_eq!(gpu.free.load(Ordering::SeqCst), 10);
+    }
+
+    /// #247: a model that ended has not always given its memory back yet; the load after an unload waits (FREED_WAIT at most) until the driver says the
+    /// memory is free, as Ollama waits for a runner's. Before, the retry was made at once and failed for the same want of memory.
+    #[test]
+    fn after_an_unload_the_next_load_waits_until_the_memory_is_free() {
+        let (p, gpu) = gpu_pool_on(Gpu { lag: Duration::from_millis(300), ..Gpu::new(10, &[("a/a", 6), ("a/b", 6)]) }, 16);
+        let l = p.acquire(&spec("a/a")).unwrap();
+        p.release(l);
+        // (b has no footprint and no plan: its load fails, a goes, and the retry waits for a's memory)
+        let t0 = Instant::now();
+        let l = p.acquire(&spec("a/b")).unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(250), "{:?}", t0.elapsed());
+        assert_eq!(p.loaded(), ["a/b"]);
+        assert_eq!(gpu.failed_loads.load(Ordering::SeqCst), 1);
+        p.release(l);
+        // and a model whose need is known: room made before its load, the load after the memory is back
+        let l = p.acquire(&spec("a/a")).unwrap();
+        assert_eq!((p.loaded(), gpu.failed_loads.load(Ordering::SeqCst)), (vec!["a/a".to_string()], 1));
+        p.release(l);
+        p.shutdown();
+    }
+
+    /// #247: a load that fails for want of memory, with nothing idle to unload, is tried again at half its context, down to the planner's least; `glyd ps`
+    /// and the status say the context was reduced, from what to what. Before, it was refused 503.
+    #[test]
+    fn a_load_that_fails_for_memory_is_tried_at_a_shorter_context_and_ps_says_so() {
+        let gpu = Gpu { plans: true, kv: vec![("a/b", 8)], ..Gpu::new(10, &[("a/a", 4), ("a/b", 2)]) };
+        let (p, gpu) = gpu_pool_on(gpu, 16);
+        let busy = p.acquire(&spec("a/a")).unwrap();
+        let l = p.acquire(&spec("a/b")).expect("b loads at a shorter context");
+        assert_eq!(p.loaded(), ["a/a", "a/b"]);
+        assert_eq!(gpu.free.load(Ordering::SeqCst), 0, "b at 16384 tokens: 2 and 4 of keys and values");
+        let st: serde_json::Value = serde_json::from_str(&p.status_json(1)).unwrap();
+        let b = &st["models"][1];
+        assert_eq!(b["context_reduced"], serde_json::json!({"from": 32768, "to": 16384}), "{b}");
+        assert_eq!(st["models"][0]["context_reduced"], serde_json::Value::Null);
+        assert_eq!(reduced_words(&b["context_reduced"]).unwrap(), "context reduced from 32768 to 16384 tokens: its load at 32768 found too little GPU memory");
+        p.release(l);
+        p.release(busy);
+        // a failure that is not for memory is not stepped down
+        assert!(for_memory("out of memory") && for_memory("gemma does not fit this GPU: it needs about 14.2 GiB") && !for_memory("no such file"));
+        assert!(for_memory("glyd: LFM3-1.7B loads at the penguin level on this machine only with the steps above, which need your word."));
+        p.shutdown();
+    }
+
+    /// #247: a model's footprint is measured again once its first request is done, with what that request made on the GPU in it, where no model loaded or
+    /// left meanwhile. Before, the footprint was the load's alone.
+    #[test]
+    fn the_footprint_is_measured_again_after_the_first_request() {
+        let (p, gpu) = gpu_pool(10, &[("a/a", 4), ("a/b", 2)], 16);
+        let l = p.acquire(&spec("a/a")).unwrap();
+        gpu.free.fetch_sub(1, Ordering::SeqCst); // (its first request's warm-up took 1 more)
+        p.release(l);
+        assert_eq!(p.lock().footprints.get("a/a"), Some(&5));
+        // a second model's first request, with a third loaded meanwhile: not measured again (the free memory is not its alone)
+        let l = p.acquire(&spec("a/b")).unwrap();
+        gpu.free.fetch_sub(1, Ordering::SeqCst);
+        let other = p.acquire(&spec("a/c")).unwrap();
+        p.release(l);
+        assert_eq!(p.lock().footprints.get("a/b"), Some(&2));
+        p.release(other);
+        p.shutdown();
+    }
+
+    /// The words `glyd fit` is run with to plan a model before its load (`Processes::fit_words`): the model, the users a server runs, and its own flags that
+    /// plan; and what its JSON gives (`need_of_fit`).
+    #[test]
+    fn a_plan_before_a_load_is_fits_with_the_models_own_flags() {
+        let mut s = spec("a/x");
+        s.own.flags = vec![("context".into(), Some("8192".into())), ("chat-template".into(), Some("t.jinja".into())), ("device".into(), Some("1".into()))];
+        assert_eq!(Processes::fit_words(&s), ["fit", "a/x", "--json", "--users", "4", "--context", "8192", "--device", "1"]);
+        s.own.flags.push(("users".into(), Some("2".into())));
+        assert_eq!(Processes::fit_words(&s)[3..], ["--context", "8192", "--device", "1", "--users", "2"]);
+        assert_eq!(context_of(&s), Some(8192));
+        assert_eq!(context_of(&with_context(&s, 4096)), Some(4096));
+        assert_eq!(
+            need_of_fit(r#"{"schema":"glyd-plan/1","context":16384,"gpu_total_bytes":9000,"reserve_bytes":1000}"#),
+            Some(Need { bytes: 8000, context: 16384 })
+        );
+        assert_eq!(need_of_fit(r#"{"plan":null}"#), None);
     }
 
     #[test]
