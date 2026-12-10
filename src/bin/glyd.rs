@@ -133,7 +133,7 @@ fn no_engine(cmd: &str) -> String {
 /// the engine is the engine's image, not the release script.
 fn no_engine_in(cmd: &str, image: Option<&str>) -> String {
     let why = if cfg!(target_os = "linux") && image == Some("cpu") {
-        "Glyd's engine is not installed here: this is the image of the compression program alone (ghcr.io/surya-koritala/glyd:cpu). The engine is in the image ghcr.io/surya-koritala/glyd: docker run --rm --gpus all ghcr.io/surya-koritala/glyd doctor"
+        "Glyd's engine is not installed here: this is the image of the compression program alone (ghcr.io/surya-koritala/glyd:cpu). The engine is in the image ghcr.io/surya-koritala/glyd, which runs models on the CPU backend without a GPU (correct and slow): docker run --rm ghcr.io/surya-koritala/glyd doctor; and on an NVIDIA GPU given to it: docker run --rm --gpus all ghcr.io/surya-koritala/glyd doctor"
     } else if cfg!(target_os = "linux") {
         "Glyd's engine is not installed here: this glyd has the compression commands alone (as the PyPI package's has), and there is no glyd-engine beside it or on PATH. On Linux (an NVIDIA GPU, or the CPU backend where there is none): curl -LsSf https://getglyd.com/install.sh | sh"
     } else if cfg!(windows) {
@@ -990,6 +990,8 @@ mod tests {
         assert!(said.starts_with("glyd doctor: "), "{said}");
         if cfg!(target_os = "linux") {
             assert!(said.contains("not installed here") && said.contains("docker run --rm --gpus all ghcr.io/surya-koritala/glyd doctor"), "{said}");
+            // (the engine's image runs models without a GPU too, on the CPU backend: what someone who pulled the cpu image likely wanted)
+            assert!(said.contains("CPU backend without a GPU") && said.contains("docker run --rm ghcr.io/surya-koritala/glyd doctor"), "{said}");
             assert!(!said.contains("install.sh"), "{said}");
         }
         assert_eq!(no_engine_in("run", None), no_engine_in("run", Some("other")));

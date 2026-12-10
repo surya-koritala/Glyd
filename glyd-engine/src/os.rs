@@ -72,6 +72,21 @@ pub fn home() -> std::ffi::OsString {
     std::env::var_os("HOME").unwrap_or_default()
 }
 
+/// `p` as a line a user reads says it: a path under the home folder with `~` for that folder (`~/.cache/glyd/engine`), so that a line pasted into an issue
+/// does not carry the home folder's path (the account's name); another path as it is.
+pub fn tilde(p: &std::path::Path) -> String {
+    tilde_in(p, std::path::Path::new(&home()))
+}
+
+/// `tilde` with the home folder given.
+pub fn tilde_in(p: &std::path::Path, home: &std::path::Path) -> String {
+    match p.strip_prefix(home) {
+        Ok(rest) if home.components().count() > 1 && rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) if home.components().count() > 1 => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        _ => p.display().to_string(),
+    }
+}
+
 /// A file whose ranges are written out of order made sparse first, where the system needs that (Windows: NTFS zero-fills up to each write
 /// past the written end of a file that is not sparse, one write at a time: 8 downloaders made 46 MB/s of a link curl gets 290 from); nothing on Unix.
 pub fn sparse(f: &std::fs::File) {
