@@ -2071,6 +2071,98 @@ fn qwen4x_cb_engine(dir: &Path, level: &str) -> Result<Box<dyn Run>> {
     boxed(qwen4x_cb_load(dir, &dyn_opts(level_layout(level)?)))
 }
 
+/// Ibis's modes (`PackMode`) and their logits cases: each mode's random model (`qwen4x_mode_random`) through the expert cache as `glyd run
+/// qwen3.8-flash-next:MODE` loads it (`qwen4x_mode_engine`), held to the CPU reference of the layer kinds.
+pub const MODE_CASES: [(crate::qwen4x::PackMode, &str); 3] =
+    [(crate::qwen4x::PackMode::Precise, "qwen4x-precise"), (crate::qwen4x::PackMode::Best, "qwen4x-best"), (crate::qwen4x::PackMode::Fast, "qwen4x-fast")];
+
+/// The level of a mode's always-on matrices (`Form::of_mode`): kestrel for precise and best (six bits), wren for fast (four bits; the attention blocks' own
+/// matrices and the LM head at five).
+pub fn mode_level(mode: crate::qwen4x::PackMode) -> &'static str {
+    crate::levels::name_of(crate::dynamic::qwen4x::Form::of_mode(mode, Path::new("")).layout)
+}
+
+/// A mode's random model: `qwen4x_codes_random` in the form of the mode's newest published pack (precise-v2, best-v2, fast: `PackMode::folders`), every matrix
+/// of the model's own on the grid of the layout the mode holds it at (`on_layout_grid`: six bits for precise and best; four for fast, five for the attention
+/// blocks' own matrices and the LM head), so that the mode's packing of them is exact and the CPU reference, reading the checkpoint's bf16 values, reads the
+/// weights the mode multiplies by. The routed experts are the pack's (their weights in the checkpoint, fp32), the shared expert on the int8 grid the codes
+/// block holds it on: both exact as `qwen4x_codes_random` makes them.
+pub fn qwen4x_mode_random(out: &Path, mode: crate::qwen4x::PackMode) -> Result<()> {
+    codes_model(out, codes_form(mode.folders()[0])?, false)?;
+    let form = crate::dynamic::qwen4x::Form::of_mode(mode, &out.join("pack"));
+    on_layout_grid(out, form.layout, form.hi)?;
+    Ok(())
+}
+
+/// The codes either side of zero a block layout's run of 32 takes (`glyd_gpu::pack`'s six, five and four bits), or the refusal.
+fn layout_codes(l: Layout) -> Result<f32> {
+    match l {
+        Layout::Int6 => Ok(31.0),
+        Layout::Int5 => Ok(15.0),
+        Layout::Int4 => Ok(7.0),
+        other => err(format!("{other:?}: no grid of a block layout (six, five or four bits)")),
+    }
+}
+
+/// Every bf16 matrix of the checkpoint in `dir` (two dimensions, columns a multiple of 32) but the shared expert's (the codes block holds it as int8 rows) put
+/// on the grid of the layout that holds it: the attention blocks' own matrices and the LM head (`Described::attention_and_head`, what `Placing::hi` takes) of
+/// `hi` where given, every other of `layout`. On a layout's grid each run of 32 along a row is its codes (-q to q) times a power of two, the run's largest
+/// magnitude q of them: the layout's fit (`glyd_gpu::pack::pack_int6`'s, a scale of amax / q the least squared error, zero) takes that scale and those codes,
+/// so the packed matrix decodes to the stored one bit for bit. Each run's codes are its weights over the power of two at or above its largest / q, rounded
+/// half to even, the largest made q. How many matrices it wrote.
+pub fn on_layout_grid(dir: &Path, layout: Layout, hi: Option<Layout>) -> Result<usize> {
+    let q = layout_codes(layout)?;
+    let q_hi = hi.map(layout_codes).transpose()?.unwrap_or(q);
+    let m = crate::runtime::config::ModelConfig::load(dir)?;
+    let hi_names = crate::runtime::describe::describe_dir_of(dir, &m)?.0.attention_and_head();
+    rewrite_tensors(dir, &|name, dtype, shape, b| {
+        if dtype != "BF16" || shape.len() != 2 || shape[1] % 32 != 0 || name.contains(".shared_expert.") {
+            return Ok(None);
+        }
+        let q = if hi_names.contains(name) { q_hi } else { q };
+        let mut out = Vec::with_capacity(b.len());
+        for run in b.chunks_exact(64) {
+            let w: Vec<f32> = run.chunks_exact(2).map(|x| f32::from_bits((u16::from_le_bytes([x[0], x[1]]) as u32) << 16)).collect();
+            let peak = (0..32).fold(0, |p, i| if w[i].abs() > w[p].abs() { i } else { p });
+            let amax = w[peak].abs();
+            if amax == 0.0 {
+                out.extend_from_slice(run);
+                continue;
+            }
+            // (the power of two at or above amax / q, from its bits: no function of the system's library, so every computer draws the same model)
+            let t = (amax / q).to_bits();
+            let s = f32::from_bits(if t & 0x007f_ffff == 0 { t } else { (t & 0x7f80_0000) + 0x0080_0000 });
+            for (i, &x) in w.iter().enumerate() {
+                // (a code of 0 is +0, as the layout decodes it: not the -0 a small negative weight rounds to)
+                let c = if i == peak { q.copysign(x) } else { (x / s).round_ties_even().clamp(-q, q) + 0.0 };
+                // (at most 31 times a power of two: exact in bf16)
+                out.extend_from_slice(&(((c * s).to_bits() >> 16) as u16).to_le_bytes());
+            }
+        }
+        Ok(Some((name.to_string(), dtype.to_string(), shape.to_vec(), out)))
+    })
+}
+
+/// A mode's case's engine: the mode's random model as `glyd run qwen3.8-flash-next:MODE` loads the published pack (`Form::of_mode`: its always-on matrices'
+/// layout and the second layout of the attention blocks' own and the LM head; the mode's sidecar where its pack has one, which the random pack has not) at the
+/// mode's level (`mode_level`), or with every matrix lossless at penguin (the mode's experts alone); through the expert cache in `QWEN4X_CB_PLACES` places a
+/// layer with the host computing its misses, as `qwen4x-cb`. None of a call's pairs is left out (`skip_rank` 0, as best serves): the mode's skipping of a
+/// missed pair the rows rank last (precise 1, fast 3) is a drop the reference of the kinds does not make, held by its own tests (offload.rs `the_tail_skip`,
+/// qwen4x.rs `a_packs_mode_takes_its_sidecar_and_skipping`).
+fn qwen4x_mode_engine(dir: &Path, level: &str, mode: crate::qwen4x::PackMode) -> Result<Box<dyn Run>> {
+    use crate::dynamic::qwen4x::{load_cached, Caching, Form};
+    let pack = dir.join("pack");
+    let mut form = Form::of_mode(mode, &pack);
+    if level == "penguin" {
+        form.hi = None;
+    } else if level != mode_level(mode) {
+        return err(format!("{level}: the {} mode's case runs at penguin or at its own level, {}", mode.name(), mode_level(mode)));
+    }
+    let mut k = Caching { places: Some(QWEN4X_CB_PLACES), ..Caching::of_form(&pack, &form, 4) };
+    k.offload.skip_rank = 0;
+    boxed(load_cached(dir, &dyn_opts(level_layout(level)?), &k))
+}
+
 /// `glyd-engine codescheck [FORM..] [--places N] [--tokens N]`: the Moe kind's codes block (src/moe_cb.rs) in each form of a codes pack (`CODES_FORMS`, every one
 /// where none is named: each width alone, an expert's two matrices in two formats, the release's packs' mixes), on the family's random model at the codebook
 /// kernels' widths in that form (`qwen4x_codes_random`), its pack served with none of its pairs skipped. Its experts resident (as many places as a layer keeps:
@@ -5034,6 +5126,37 @@ pub fn cases() -> Vec<Case> {
                 "Qwen3.8-Flash-Next family through the expert cache (hidden 2,560, two-bit codebook experts of 640 neurons from a pack, 3 places of 8 a layer)",
             weights: Weights::Random(qwen4x_cb_random),
             engine: qwen4x_cb_engine,
+            cpu: Some(described_cpu),
+            vocab: 2048,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        // (Ibis's three modes, each as `glyd run qwen3.8-flash-next:MODE` loads its published pack: `MODE_CASES`)
+        Case {
+            id: "qwen4x-precise",
+            family: "Ibis's precise mode (Qwen3.8-Flash-Next family through the expert cache: the precise-v2 pack's experts, three-bit and two-bit trellis rows; the rest at six bits)",
+            weights: Weights::Random(|d| qwen4x_mode_random(d, crate::qwen4x::PackMode::Precise)),
+            engine: |d, l| qwen4x_mode_engine(d, l, crate::qwen4x::PackMode::Precise),
+            cpu: Some(described_cpu),
+            vocab: 2048,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "qwen4x-best",
+            family: "Ibis's best mode (Qwen3.8-Flash-Next family through the expert cache: the best-v2 pack's experts, three-bit and four-bit trellis rows; the rest at six bits)",
+            weights: Weights::Random(|d| qwen4x_mode_random(d, crate::qwen4x::PackMode::Best)),
+            engine: |d, l| qwen4x_mode_engine(d, l, crate::qwen4x::PackMode::Best),
+            cpu: Some(described_cpu),
+            vocab: 2048,
+            on_choices: Some(ref_drive),
+            also: None,
+        },
+        Case {
+            id: "qwen4x-fast",
+            family: "Ibis's fast mode (Qwen3.8-Flash-Next family through the expert cache: the fast pack's experts, two-bit trellis rows; the rest at four bits, the attention blocks' own and the LM head at five)",
+            weights: Weights::Random(|d| qwen4x_mode_random(d, crate::qwen4x::PackMode::Fast)),
+            engine: |d, l| qwen4x_mode_engine(d, l, crate::qwen4x::PackMode::Fast),
             cpu: Some(described_cpu),
             vocab: 2048,
             on_choices: Some(ref_drive),
@@ -9170,6 +9293,69 @@ mod tests {
         let levels = |f: &Fixture| f.bounds.iter().map(|b| (b.level.clone(), format!("{:?}", b.bound))).collect::<Vec<_>>();
         assert_eq!(levels(&moe), levels(&dense));
         assert_eq!(moe.bounds.iter().map(|b| b.level.as_str()).collect::<Vec<_>>(), ["penguin", "kestrel", "linnet", "wren"]);
+    }
+
+    /// Each of Ibis's modes (precise, best, fast: `MODE_CASES`) has its logits case, held by its fixture to the CPU reference of the layer kinds at the kind's
+    /// bound at penguin and at the mode's own level (kestrel, kestrel, wren), on the engine's choices; and the case's random model is what the mode serves:
+    /// the pack's experts in the formats of the mode's newest published pack, in turn over a layer's experts, and every matrix of the model's own (the shared
+    /// expert's aside: the codes block holds it as int8 rows) packed at the layout the mode holds it at (the attention blocks' own and the LM head at fast's
+    /// second, five bits) decoding to the stored matrix bit for bit, so that the reference reads the weights the mode multiplies by.
+    #[test]
+    fn each_mode_of_ibis_is_held_to_a_reference_at_its_level() {
+        use crate::dynamic::qwen4x::Form;
+        use glyd_gpu::pack;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/logits");
+        let back = |l: Layout, w: &[u16], rows: usize, cols: usize| -> Vec<u16> {
+            let mut out = vec![0u16; w.len()];
+            let ok = match l {
+                Layout::Int6 => pack::pack_int6(w, rows, cols).is_some_and(|p| pack::unpack_int6(&p, &mut out)),
+                Layout::Int5 => pack::pack_int5(w, rows, cols).is_some_and(|p| pack::unpack_int5(&p, &mut out)),
+                Layout::Int4 => pack::pack_int4(w, rows, cols).is_some_and(|p| pack::unpack_int4(&p, &mut out)),
+                other => panic!("{other:?}"),
+            };
+            assert!(ok, "{l:?} {rows} x {cols}");
+            out
+        };
+        assert_eq!(MODE_CASES.map(|(m, _)| mode_level(m)), ["kestrel", "kestrel", "wren"]);
+        for (mode, id) in MODE_CASES {
+            let c = find_case(id).unwrap();
+            assert!(c.cpu.is_some() && c.on_choices.is_some(), "{id}");
+            let fx = Fixture::read(&fixtures.join(fixture_name(id, None, "penguin"))).unwrap();
+            let levels: Vec<(&str, Bound)> = fx.bounds.iter().map(|b| (b.level.as_str(), b.bound.clone())).collect();
+            assert_eq!(levels, [("penguin", KIND_BOUND), (mode_level(mode), KIND_BOUND)], "{id}");
+            assert!(fx.gpu.is_none() && fx.provenance.get("source").is_some_and(|s| s.starts_with(KINDS_REF)), "{id}");
+            let dir = std::env::temp_dir().join(format!("glyd-mode-{id}-{}", std::process::id()));
+            let Weights::Random(make) = c.weights else { panic!("{id}: a Hub model") };
+            make(&dir).unwrap();
+            let form = codes_form(mode.folders()[0]).unwrap();
+            let codes = crate::cb_pack::CbPack::open_dims(&dir.join("pack"), 2560, 640).unwrap();
+            for l in 0..2 {
+                let fmts: Vec<(Fmt, Fmt)> = codes.map_layer(l).unwrap().descs.iter().map(|d| (d.up, d.down)).collect();
+                assert_eq!(fmts, (0..8).map(|e| form[e % form.len()]).collect::<Vec<_>>(), "{id}: layer {l}'s experts");
+            }
+            let f = Form::of_mode(mode, &dir.join("pack"));
+            let m = crate::runtime::config::ModelConfig::load(&dir).unwrap();
+            let hi = crate::runtime::describe::describe_dir_of(&dir, &m).unwrap().0.attention_and_head();
+            let ck = glyd_gpu::safetensors::Checkpoint::open(&dir).unwrap();
+            let mut held: BTreeMap<String, usize> = BTreeMap::new();
+            for (name, t) in ck.files.iter().flat_map(|f| f.tensors.iter()) {
+                let (rows, cols) = match t.shape[..] {
+                    [r, c] if t.dtype == "BF16" && r % 64 == 0 && c % 32 == 0 && !name.contains(".shared_expert.") => (r as usize, c as usize),
+                    _ => continue,
+                };
+                let mut w = vec![0u16; rows * cols];
+                ck.read_bf16(name, &mut w).unwrap();
+                let at = if hi.contains(name) { f.hi.unwrap_or(f.layout) } else { f.layout };
+                assert!(back(at, &w, rows, cols) == w, "{id}: {name} is not on {at:?}'s grid");
+                *held.entry(format!("{at:?}")).or_default() += 1;
+            }
+            let want: Vec<String> = [Some(f.layout), f.hi].iter().flatten().map(|l| format!("{l:?}")).collect();
+            assert!(want.iter().all(|l| held.get(l).is_some_and(|&n| n >= 2)) && held.len() == want.len(), "{id}: {held:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // (a matrix off the grid is not held: a bf16 one drawn at random does not decode to itself at six bits)
+        let off: Vec<u16> = (0..64 * 32).map(|i| ((((i * 2654435761usize) >> 7) % 2000) as f32 * 1e-4 - 0.1).to_bits()).map(|b| (b >> 16) as u16).collect();
+        assert!(back(Layout::Int6, &off, 64, 32) != off);
     }
 
     #[test]
