@@ -665,6 +665,7 @@ impl Reading<'_> {
             mtp: Vec::new(),
             vision: None,
             tower: None,
+            audio: None,
             looped: None,
         })
     }

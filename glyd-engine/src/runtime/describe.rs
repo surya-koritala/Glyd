@@ -91,6 +91,9 @@ pub struct Described {
     /// A vision tower of described stages (`kinds::TowerDesc`), where the description reads one: its roles are `vision`'s (its own and its projector's,
     /// then each layer's by its mixer).
     pub tower: Option<crate::runtime::kinds::TowerDesc>,
+    /// An audio tower (`kinds::AudioDesc`), where the description reads one, and its roles (its own, then each stage's by stage: `VisionRoles::blocks`
+    /// is a stage's own roles and its blocks', `b{j}.` before a block's).
+    pub audio: Option<(crate::runtime::kinds::AudioDesc, VisionRoles)>,
     /// Looped depth (`kinds::Looped`): the run of `desc.blocks` (and of `blocks`, their roles) that runs more than once over the same tensors, where the
     /// model has one. The blocks and the weight map name each block once; `order` is what runs.
     pub looped: Option<crate::runtime::kinds::Looped>,
@@ -154,6 +157,11 @@ impl Described {
             }
         }
         if let Some(v) = &self.vision {
+            for (_, src) in v.own.iter().chain(v.blocks.iter().flatten()) {
+                s.extend(src.names());
+            }
+        }
+        if let Some((_, v)) = &self.audio {
             for (_, src) in v.own.iter().chain(v.blocks.iter().flatten()) {
                 s.extend(src.names());
             }
@@ -1026,6 +1034,7 @@ fn finish(k: &Keys, desc: ModelDesc, cv: &Convention, prefix: &str, blocks: Vec<
         mtp: Vec::new(),
         vision: None,
         tower: None,
+        audio: None,
         looped: None,
     })
 }
@@ -11768,7 +11777,88 @@ fn muse(c: &ModelConfig) -> Result<Described> {
         vision: None,
         rope: None,
     };
-    muse_tower(finish(&k, desc, &names::MUSE, prefix, roles, 0)?, c)
+    muse_audio(muse_tower(finish(&k, desc, &names::MUSE, prefix, roles, 0)?, c)?, c)
+}
+
+/// Muse Spark's audio tower (`kinds::AudioDesc`; transformers' `MuseSparkAudioModel` and `MuseSparkModel.get_audio_features`) added to its description `d`:
+/// `num_hidden_layers` stages, stage k folding `patch_sizes[k]` rows into one, a product into `hidden_sizes[k]` and its norm, then `depths[k]` blocks of a
+/// depthwise causal convolution of `conv_kernel_size` taps, a norm and an MLP of `mlp_ratio` times the width with `hidden_act`; the norm, the projection
+/// into `out_hidden_size` (the text's width) and its norm; every RMS norm at `rms_norm_eps`. The waveform is the class's processor's: 24,000 samples a
+/// second, mono. A clip's tokens (`audio_token_id`) go between the tokenizer's `<|soft_audio_start|>` and `<|soft_audio_end|>`, as the processor puts
+/// them, at their places in the sequence. Refused in words: lists of other lengths than the stages', a projection that is not the text's width, an
+/// activation other than a GELU. `d` as it is where the config says no audio tower.
+fn muse_audio(mut d: Described, c: &ModelConfig) -> Result<Described> {
+    use crate::runtime::kinds::{AudioDesc, AudioStage};
+    let top = |key: &str| c.top.get(key).filter(|x| !x.is_null());
+    let Some(v) = top("audio_config") else { return Ok(d) };
+    let Value::Object(v) = v else { return err(format!("audio_config {v}: not an object")) };
+    let k = Keys::new(v, "audio_config");
+    let _ = (k.raw("model_type"), k.raw("initializer_range"));
+    let counts_of = |key: &str, default: &[usize]| -> Result<Vec<usize>> {
+        match k.raw(key) {
+            None => Ok(default.to_vec()),
+            Some(Value::Array(a)) => {
+                a.iter().map(|x| x.as_u64().map(|n| n as usize).ok_or_else(|| Error(format!("audio_config: {key} {x}: not a count")))).collect()
+            }
+            Some(x) => err(format!("audio_config: {key} {x}: not a list")),
+        }
+    };
+    let (patches, widths, depths) =
+        (counts_of("patch_sizes", &[16, 6, 5, 4])?, counts_of("hidden_sizes", &[256, 512, 1024, 2048])?, counts_of("depths", &[2, 2, 2, 2])?);
+    let n = k.opt_usize("num_hidden_layers")?.unwrap_or(4);
+    let ratio = k.opt_f64("mlp_ratio")?.unwrap_or(4.0);
+    let kernel = k.opt_usize("conv_kernel_size")?.unwrap_or(7);
+    let act_ = act(k.str("hidden_act")?.unwrap_or("gelu"))?;
+    let eps = k.opt_f64("rms_norm_eps")?.unwrap_or(1e-6) as f32;
+    let out = k.opt_usize("out_hidden_size")?.unwrap_or(8192);
+    k.finish()?;
+    if patches.len() != n || widths.len() != n || depths.len() != n || n == 0 || kernel == 0 || patches.contains(&0) || widths.contains(&0) {
+        return err(format!("audio_config: {n} stages and patch_sizes {patches:?}, hidden_sizes {widths:?}, depths {depths:?}: one of each a stage"));
+    }
+    if out != d.desc.hidden || !matches!(act_, Act::Gelu | Act::GeluTanh) {
+        return err(format!("audio_config: out_hidden_size {out} and {act_:?}, where the text's width is {} and the tower's MLP takes a GELU", d.desc.hidden));
+    }
+    let audio_token = match top("audio_token_id").map_or(Some(200_038), Value::as_u64) {
+        Some(t) if (t as usize) < d.desc.vocab => t as u32,
+        t => return err(format!("audio_token_id {t:?}: a clip's token must be one of the vocabulary's {} tokens", d.desc.vocab)),
+    };
+    let stages: Vec<AudioStage> =
+        (0..n).map(|s| AudioStage { patch: patches[s], width: widths[s], depth: depths[s], kernel, inter: (widths[s] as f64 * ratio) as usize }).collect();
+    let mut shapes = std::mem::take(&mut d.shapes);
+    let own = names::roles(part::MUSE_AUDIO, part::MUSE_AUDIO_AT, 0, all);
+    let last = widths[n - 1];
+    shape_roles(&mut shapes, &own, &[("norm", vec![last]), ("proj", vec![out, last]), ("proj_bias", vec![out]), ("post_norm", vec![out])]);
+    let mut blocks = Vec::with_capacity(n);
+    for (s, st) in stages.iter().enumerate() {
+        let at = format!("{}.layers.{s}", part::MUSE_AUDIO_AT);
+        let mut r = names::roles(part::MUSE_AUDIO_STAGE, &at, 0, all);
+        let before = if s == 0 { 1 } else { widths[s - 1] };
+        shape_roles(&mut shapes, &r, &[("patch", vec![st.width, before * st.patch]), ("patch_bias", vec![st.width]), ("patch_norm", vec![st.width])]);
+        for j in 0..st.depth {
+            let b = names::roles(part::MUSE_AUDIO_BLOCK, &format!("{at}.conv_blocks.{j}"), 0, all);
+            let w = st.width;
+            shape_roles(
+                &mut shapes,
+                &b,
+                &[
+                    ("conv", vec![w, 1, kernel]),
+                    ("conv_bias", vec![w]),
+                    ("norm", vec![w]),
+                    ("up", vec![st.inter, w]),
+                    ("up_bias", vec![st.inter]),
+                    ("down", vec![w, st.inter]),
+                    ("down_bias", vec![w]),
+                ],
+            );
+            r.extend(b.into_iter().map(|(role, src)| (format!("b{j}.{role}"), src)));
+        }
+        blocks.push(r);
+    }
+    d.shapes = shapes;
+    let desc = AudioDesc { stages, eps, act: act_, out, rate: 24_000, audio_token, place: "<|audio|>", marks: ["<|soft_audio_start|>", "<|soft_audio_end|>"] };
+    d.audio = Some((desc, VisionRoles { own, blocks }));
+    d.unread.retain(|u| u != "model.audio_tower.");
+    Ok(d)
 }
 
 /// Muse Spark's vision tower, its adapter and its projection (`kinds::TowerDesc`; transformers' `MuseSparkVisionModel`, which is Muse Glimmer's class, and
