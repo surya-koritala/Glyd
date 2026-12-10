@@ -636,15 +636,9 @@ fn suffixes(m: Method) -> &'static [&'static str] {
         Method::Nvfp4 => &["weight", "weight_scale", "weight_scale_2", "input_scale"],
         Method::Packed => &["weight_packed", "weight_scale", "weight_zero_point", "weight_shape", "weight_g_idx"],
         Method::Mlx => &["weight", "scales", "biases"],
-        Method::Bnb4 { .. } => &[
-            "weight",
-            "weight.absmax",
-            "weight.quant_map",
-            "weight.nested_absmax",
-            "weight.nested_quant_map",
-            BNB_STATES[0],
-            BNB_STATES[1],
-        ],
+        Method::Bnb4 { .. } => {
+            &["weight", "weight.absmax", "weight.quant_map", "weight.nested_absmax", "weight.nested_quant_map", BNB_STATES[0], BNB_STATES[1]]
+        }
         Method::Bnb8 => &["weight", "SCB", "weight_format"],
     }
 }
