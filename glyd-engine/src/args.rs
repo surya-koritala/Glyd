@@ -431,6 +431,7 @@ pub const KNOWN: &[&str] = &[
     "tasks",
     "threads",
     "ties",
+    "tiles",
     "time",
     "times",
     "title",

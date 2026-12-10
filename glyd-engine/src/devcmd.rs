@@ -21,6 +21,8 @@
 //!                                                             the same logits bits resident and through the expert cache at each level, the same save at each lossy level (src/stacked.rs);
 //!                                                             --load: a model through the cache alone, the process's peak memory against the experts packed
 //!   glyd-engine actcheck   the activations the expert cache's host computes beside the GPU (situ, the release's SiLU), the host's against the GPU kernels' on every bf16 input up to 64 (src/cpu_fp4.rs)
+//!   glyd-engine mmacheck [--tiles 20000] [--seed S]   the tensor cores' sums of GPU 0 (mma.sync m16n8k16, bf16, fp32) against the rule the expert cache's host replays them by
+//!                                                             (src/cpu_fp4.rs mma8): the sums apart, an error where any is
 //!   glyd-engine storebench MODEL [--places 16] [--rows 1,8,32] [--steps 8] [--mode auto] [--device-plan] [--out FILE]   batched decode through the expert cache: each count of rows' step time and layer statistics (bytes read for
 //!                                                             the misses against the distinct missed experts'), FILE's JSON lines for ceiling --stats (src/tiering.rs)
 //!   glyd-engine storecheck MODEL [--places 16] [--rows 1,8,32] [--steps 6] [--prompt 16] [--modes copy,auto:device] [--against resident|copy]   batched decode through the expert cache
@@ -216,6 +218,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "prodcheck" => glyd_engine::dynamic::prodcheck(a),
         "fp4bench" => glyd_engine::cpu_fp4::bench(&a),
         "actcheck" => glyd_engine::cpu_fp4::act_check(&a),
+        "mmacheck" => glyd_engine::cpu_fp4::mma_check(&a),
         "rangecheck" => glyd_engine::dynamic::range::rangecheck(a),
         "codescheck" => glyd_engine::logits::codes_check(a),
         "cb2check" => glyd_engine::cpu_cb::check_pack(Path::new(a.need(1, "PACK_DIR")?), a.num("layer", 3usize)?, a.num("expert", 0usize)?),

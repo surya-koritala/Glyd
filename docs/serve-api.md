@@ -687,9 +687,10 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets, with
   requests still batched and kept prompts still gone on from, for the models it is held for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` does it another way, for every model on one GPU: prompts run one a pass, and a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
   experts' products differ in the last bits at several rows). There is one exception: a model whose expert cache has the host compute
-  some misses (Kimi-K3 at penguin, a Ibis codes pack). There, which pairs the host computes follows the copy link's timing. Such a
-  reply holds within the kind's bound from one run to the next, not to the bit (docs/design/runtime.md, the expert cache's
-  "Run to run").
+  some misses in its own order (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's release-format experts beside a GPU whose tensor
+  cores do not add as an A10's and an L4's do, compute capability 8.6 and 8.9, which a probe at load finds and the server says in
+  a line). There, which pairs the host computes follows the copy link's timing. Such a reply holds within the kind's bound from one
+  run to the next, not to the bit (docs/design/runtime.md, the expert cache's "Run to run").
 - How many likeliest tokens a place's log-probabilities may list (`top_logprobs`, a plain completion's `logprobs`, `prompt_logprobs`): 20 unless the server
   was started with `--max-logprobs N` (vLLM's flag; `max_logprobs` in the config file, `GLYD_MAX_LOGPROBS`), which `/v1/glyd/info` says in
   `defaults.max_logprobs`. A request past it is refused in vLLM's words (`Requested sample logprobs of 30, which is greater than max allowed: 20`), as is
