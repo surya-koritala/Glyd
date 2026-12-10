@@ -422,8 +422,9 @@ mod tests {
         }
     }
 
-    /// Blocks cut from the middle of tensors of released quantized files (LFM3-1.7B's Q4_K_M, Q5_K_M, Q8_0 and Q4_0 files), each with the values llama.cpp's
-    /// own dequantization gave it (the same file rewritten in F32 by llama-quantize; benchmarks/gpu/rtx4080s-gguf-quantized-2026-12-06): the same bits.
+    /// Blocks cut from the middle of tensors of released quantized files (LFM3-1.7B's Q4_K_M, Q5_K_M, Q8_0 and Q4_0 files; Granite 4.2 3B's Q2_K, Q3_K_M,
+    /// Q4_1, Q5_0 and Q5_1 files), each with the values llama.cpp's own dequantization gave it (the same file rewritten in F32 by llama-quantize;
+    /// benchmarks/gpu/rtx4080s-gguf-quantized-2026-12-06 and benchmarks/gpu/m3-verification-2026-12-10/gguf): the same bits, for every type decoded.
     #[test]
     fn blocks_of_released_files_decode_to_llama_cpps_values() {
         let mut seen: Vec<String> = Vec::new();
@@ -438,7 +439,7 @@ mod tests {
             same(&decoded(ty, &bytes("blocks")), &want, &format!("{} of {}, {} from value {}", text("type"), text("file"), text("tensor"), v["first"]));
             seen.push(text("type"));
         }
-        for ty in ["Q4_0", "Q8_0", "Q4_K", "Q5_K", "Q6_K"] {
+        for ty in ["Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"] {
             assert!(seen.iter().any(|s| s == ty), "no block of {ty}");
         }
     }
