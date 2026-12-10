@@ -1,0 +1,47 @@
+Reading the file headers of ibm-granite/granite-4.2-30b by ranges (nothing of the weights is downloaded)...
+ibm-granite/granite-4.2-30b: GraniteForCausalLM (dense, 29.3B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.5 GiB free of 15.6 GiB · 736 GB/s (683 measured here)
+RAM: 38.3 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: hummingbird (3.0 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER) · 8975 tokens of context · ~55 tokens/s (16-55) · prompts ~1277 tokens/s
+  hummingbird level, 8975 tokens of context: 10.3 GiB of weights on the GPU, 2.2 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.5 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.5 GiB free
+  speeds: predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error +3% to +244%)
+  hummingbird   10.3 GiB     8975 ctx  ~  55 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 10.3 GiB left in the page cache.
+The ladder, from hummingbird at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the hummingbird level, 8975 tokens, with
+  1. shorter context: 8975 tokens where 32768 were wanted (no change in speed)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  hummingbird  not measured
+note: the first run of granite-4.2-30b at the hummingbird level makes its hummingbird directory here, once (about 3 minutes): it sums each product's input over 32768 tokens of text with the release at penguin, the matrices of its last 47 layers in the computer's memory (about 1 minutes), then codes each matrix at 2 or 3 bits by how much its error falls with the third and copies the rest (about 1 minutes), 12.0 GB on the disk in the engine's cache
+
+ibm-granite/granite-4.2-30b: GraniteForCausalLM (dense, 29.3B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4080 SUPER · 14.5 GiB free of 15.6 GiB · 736 GB/s (683 measured here)
+RAM: 38.3 GiB free · 32 cores · backend: CUDA (driver CUDA 13.2)
+Plan: wren (4.5 bits) · GPU 0 (NVIDIA GeForce RTX 4080 SUPER), the last 18 layers' matrices (4.2 GiB) in RAM, each copied to the GPU before it runs · 4335 tokens of context · ~5 tokens/s (1-5)
+  wren level, 4335 tokens of context: 11.5 GiB of weights on the GPU, 1.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.5 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.5 GiB free; stages from layer [0] on GPUs [0], the last 18 layers' dense matrices (4.2 GiB) in the computer's memory
+  speeds: predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error +3% to +244%)
+  penguin       36.8 GiB     5801 ctx  ~   1 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER), the last 47 layers' matrices (26.3 GiB) in RAM, each copied to the GPU before it runs
+  kestrel       22.3 GiB     4388 ctx  ~   2 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER), the last 33 layers' matrices (11.2 GiB) in RAM, each copied to the GPU before it runs
+  linnet        18.8 GiB     4530 ctx  ~   3 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER), the last 27 layers' matrices (7.7 GiB) in RAM, each copied to the GPU before it runs
+  wren          15.4 GiB     4335 ctx  ~   5 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER), the last 18 layers' matrices (4.2 GiB) in RAM, each copied to the GPU before it runs  <- chosen
+  hummingbird   10.3 GiB     9111 ctx  ~  55 tok/s  GPU 0 (NVIDIA GeForce RTX 4080 SUPER)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+The computer's memory (60.9 GiB in all, 38.3 GiB free; 6.1 GiB kept for the system and other programs: --host-margin GIB sets it):
+  penguin      26.3 GiB of dense layers and 2.3 GiB the server's own: 9.7 GiB left of 38.3 GiB free, 3.6 GiB over the margin
+  kestrel      11.2 GiB of dense layers and 1.6 GiB the server's own: 25.6 GiB left of 38.3 GiB free, 19.5 GiB over the margin
+  linnet       7.7 GiB of dense layers and 1.4 GiB the server's own: 29.2 GiB left of 38.3 GiB free, 23.1 GiB over the margin
+  wren         4.2 GiB of dense layers and 1.2 GiB the server's own: 32.9 GiB left of 38.3 GiB free, 26.8 GiB over the margin
+Load mode auto: the GPU's weights read past the page cache; 4.2 GiB locked in the computer's memory (4.2 GiB of it pinned by the driver), 0 KiB left in the page cache.
+The ladder, from wren at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 4335 tokens, with
+  1. shorter context: 4335 tokens where 32768 were wanted (no change in speed)
+  2. dense layers in the computer's memory: the last 18 layers' matrices (4.2 GiB) there, each copied to the GPU before it runs (about 88% slower): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+No level was named: granite-4.2-30b runs at the wren level, which is lossy (about 4.5 bits a weight, not the release's weights bit for bit): the first of its levels that loads on this machine. Name a level to hold it: ibm-granite/granite-4.2-30b:wren
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+  hummingbird  not measured
