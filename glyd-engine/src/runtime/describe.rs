@@ -10795,6 +10795,48 @@ const LING_FP8: &[&str] = &[
     "experts_down",
 ];
 
+/// The wrapper's own `rope_scaling`, which the release's config.json gained on 2026-12-07 (the repository's "YaRN rope scaling for 1M context") beside a
+/// wrapper `max_position_embeddings` four times the text model's: `{"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 262144,
+/// "partial_rotary_factor": 0.5, "rope_theta": 6000000}`. No reader of the text model applies it. The release's rotary is built from the text config (the
+/// text model is made from `config.text_config`, whose own `rope_scaling` is null), vLLM's from the text config's `rope_parameters`, SGLang's from the
+/// same with the type set to the default, and the GGUF converter takes the text config's keys over the wrapper's. The description therefore keeps the
+/// plain rotary and the text model's own 262,144 positions (`ModelConfig::shared` reads the text model's `max_position_embeddings` over the wrapper's).
+/// Only this form is set aside, and only where it agrees with the text model (yarn, a factor past 1, the text model's positions and base, the wrapper's
+/// positions their product); any other `rope_scaling` here is refused by name, as the text model's own is.
+fn ling_wrapper_rope(c: &ModelConfig) -> Result<()> {
+    let Some(v) = c.top.get("rope_scaling").filter(|v| !v.is_null()) else { return Ok(()) };
+    let bad = |why: String| -> Result<()> { err(format!("{}: rope_scaling = {v} is not supported: {why}", c.model_type)) };
+    let Some(m) = v.as_object() else { return bad("it is not an object".into()) };
+    const KEYS: [&str; 6] = ["rope_type", "type", "factor", "original_max_position_embeddings", "partial_rotary_factor", "rope_theta"];
+    if let Some(k) = m.keys().find(|k| !KEYS.contains(&k.as_str())) {
+        return bad(format!("its key {k} is not one of the wrapper's YaRN extension ({})", KEYS.join(", ")));
+    }
+    if m.get("rope_type").or_else(|| m.get("type")) != Some(&Value::from("yarn")) {
+        return bad("only yarn is set aside here".into());
+    }
+    let factor = match m.get("factor").and_then(Value::as_f64) {
+        Some(f) if f.is_finite() && f > 1.0 => f,
+        _ => return bad("its factor is not a number past 1".into()),
+    };
+    let Some(original) = m.get("original_max_position_embeddings").and_then(Value::as_u64) else {
+        return bad("no original_max_position_embeddings".into());
+    };
+    if let Some(t) = c.text.get("max_position_embeddings").and_then(Value::as_u64).filter(|t| *t != original) {
+        return bad(format!("its original_max_position_embeddings is not the text model's {t} positions"));
+    }
+    if let (Some(a), Some(b)) = (m.get("rope_theta").and_then(Value::as_f64), c.text.get("rope_theta").and_then(Value::as_f64)) {
+        if a != b {
+            return bad(format!("its rope_theta {a} is not the text model's {b}"));
+        }
+    }
+    if let Some(p) = c.top.get("max_position_embeddings") {
+        if p.as_f64() != Some(original as f64 * factor) {
+            return bad(format!("the wrapper's max_position_embeddings {p} is not its original_max_position_embeddings times its factor"));
+        }
+    }
+    Ok(())
+}
+
 /// Ling 3 (`bailing_hybrid`, the text model of BailingMoeV3VLForConditionalGeneration, `bailing_moe_v3_vl`): a pre-norm decoder on a plain residual whose
 /// layers are of two sorts of mixer and, a layer, a gated SiLU MLP or a mixture of experts, read as the release's own modelling code reads its config
 /// (`modeling_bailing_moe_v3_vl.py`), with vLLM's, SGLang's, llama.cpp's and transformers' readings beside it.
@@ -10817,6 +10859,7 @@ const LING_FP8: &[&str] = &[
 ///    angles turn by the row's (even angles) and the column's (odd ones) and the last t by the temporal one. A text token's three positions are one,
 ///    so the text model's rotary is the plain one; the description names no sections (`Rope::mrope` is the interleaved layout of another family) and
 ///    leaves the vision tower and its projector unread (`names::LING`; `vision_config`).
+///  - the wrapper's own `rope_scaling` (YaRN, for 1M context) is read and set aside: no reader of the text model applies it (`ling_wrapper_rope`).
 ///  - the first `first_k_dense_replace` layers' feed-forward is a gated MLP of `intermediate_size`; the others `num_experts` of
 ///    `moe_intermediate_size`: the sigmoid of the router's fp32 logits, the choice among the scores plus `expert_bias`, inside the best `topk_group` of
 ///    `n_group` groups (a group's score the sum of its two best), the best `num_experts_per_tok` kept, their own scores divided by their sum (not with
@@ -10838,7 +10881,8 @@ const LING_FP8: &[&str] = &[
 fn ling(c: &ModelConfig) -> Result<Described> {
     let (mt, tc, prefix) = ("bailing_hybrid", &c.text, "model.");
     if c.nested {
-        top_keys(&c.top, &c.model_type, &["text_config", "vision_config", "quantization_config", "tie_word_embeddings", "norm_query_embeds"])?;
+        top_keys(&c.top, &c.model_type, &["text_config", "vision_config", "quantization_config", "tie_word_embeddings", "norm_query_embeds", "rope_scaling"])?;
+        ling_wrapper_rope(c)?;
         // (a key no code of the release reads; only what the release says of it is taken)
         if let Some(v) = c.top.get("norm_query_embeds").filter(|v| !v.is_null() && **v != Value::Bool(false)) {
             return err(format!("{}: norm_query_embeds = {v} is not supported (only false)", c.model_type));
