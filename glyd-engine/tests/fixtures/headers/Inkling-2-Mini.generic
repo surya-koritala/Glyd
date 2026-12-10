@@ -1,0 +1,2 @@
+outcome: refused: config keys loop_config, model_max_length
+why: Inkling 2 Mini, its NVFP4 and MXFP8 stacks held as the 16-bit directory they decode into: its loop, relative-position logits, short convolutions and an L2 clip
