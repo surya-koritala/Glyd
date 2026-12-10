@@ -4390,6 +4390,62 @@ fn ling_3_2_air_describes_its_two_mixers_its_experts_and_its_draft_head() {
     assert!(low.mats.iter().flat_map(|it| &it.members).chain(low.small.iter()).flat_map(|s| s.split('|')).all(|n| names.contains(n)));
 }
 
+/// Ling-3.2-air after its repository gained the wrapper's YaRN extension on 2026-12-07 (its second recorded header, beside the first): `rope_scaling` (yarn,
+/// a factor of 4 over the text model's 262,144 positions, its base) and a `max_position_embeddings` of 1,048,576, both at the top level of the wrapper, and
+/// nothing else changed (the same files). The release was refused ("rope_scaling not understood") from then on. The text model reads neither (its rotary is
+/// made from the text config, whose own `rope_scaling` is null), so the description is the first header's, block for block, with the plain rotary; any other
+/// `rope_scaling` at the wrapper is refused by name, and so is the text model's own.
+#[test]
+fn ling_3_2_air_with_the_wrappers_yarn_describes_as_before() {
+    let config = |name: &str| -> serde_json::Value { serde_json::from_str(fixture(name)["config"].as_str().unwrap()).unwrap() };
+    let (was, now) = (config("headers/Ling-3.2-air.json"), config("headers/Ling-3.2-air-yarn.json"));
+    // (the second header is what it says: the wrapper's two keys, and the text model's as they were)
+    assert!(was.get("rope_scaling").is_none() && was.get("max_position_embeddings").is_none());
+    assert_eq!(
+        (now["rope_scaling"]["rope_type"].as_str(), now["rope_scaling"]["factor"].as_f64(), now["max_position_embeddings"].as_u64()),
+        (Some("yarn"), Some(4.0), Some(1_048_576))
+    );
+    assert_eq!(now["text_config"], was["text_config"]);
+    assert_eq!(now["text_config"]["max_position_embeddings"].as_u64(), Some(262_144));
+    let first = describe(&was).unwrap_or_else(|e| panic!("{}", e.msg));
+    let second = describe(&now).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(second.desc.blocks == first.desc.blocks && second.desc.rope == first.desc.rope && second.desc.mtp == first.desc.mtp);
+    assert_eq!((second.names(), &second.shapes, &second.scales), (first.names(), &first.shapes, &first.scales));
+    assert_eq!(second.desc.rope.as_ref().map(|r| r.style), Some(super::kinds::RopeStyle::Interleaved));
+    // (the first release's own config has no such key, an explicit null is none, and the legacy `type` for `rope_type` is the same form)
+    let edited = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut c = now.clone();
+        f(&mut c);
+        describe(&c)
+    };
+    assert!(edited(&|c| c["rope_scaling"] = serde_json::Value::Null).is_ok());
+    assert!(edited(&|c| drop(c.as_object_mut().unwrap().remove("rope_scaling"))).is_ok());
+    assert!(edited(&|c| {
+        let m = c["rope_scaling"].as_object_mut().unwrap();
+        let t = m.remove("rope_type").unwrap();
+        m.insert("type".into(), t);
+    })
+    .is_ok());
+    // (any other form is refused by name, each for its own reason)
+    let refused = |f: &dyn Fn(&mut serde_json::Value), why: &str| {
+        let e = edited(f).err().unwrap_or_else(|| panic!("not refused: {why}")).msg;
+        assert!(e.contains("rope_scaling") && e.contains(why), "{why}: {e}");
+    };
+    refused(&|c| c["rope_scaling"]["rope_type"] = "linear".into(), "only yarn");
+    refused(&|c| c["rope_scaling"]["rope_type"] = "dynamic".into(), "only yarn");
+    refused(&|c| c["rope_scaling"]["factor"] = 1.0.into(), "its factor");
+    refused(&|c| drop(c["rope_scaling"].as_object_mut().unwrap().remove("factor")), "its factor");
+    refused(&|c| c["rope_scaling"]["original_max_position_embeddings"] = 131_072.into(), "original_max_position_embeddings is not the text model's 262144");
+    refused(&|c| drop(c["rope_scaling"].as_object_mut().unwrap().remove("original_max_position_embeddings")), "no original_max_position_embeddings");
+    refused(&|c| c["rope_scaling"]["rope_theta"] = 600_000.into(), "its rope_theta");
+    refused(&|c| c["max_position_embeddings"] = 524_288.into(), "the wrapper's max_position_embeddings");
+    refused(&|c| c["rope_scaling"]["mscale_all_dim"] = 1.0.into(), "its key mscale_all_dim");
+    refused(&|c| c["rope_scaling"] = "yarn".into(), "not an object");
+    // (the text model's own is not set aside: the release's rotary would read it, and this description does not apply it)
+    let own = edited(&|c| c["text_config"]["rope_scaling"] = c["rope_scaling"].clone()).err().unwrap().msg;
+    assert!(own.contains("rope_scaling"), "{own}");
+}
+
 /// A small config of the Ling layout in its wrapper with `keys` over its text config: five layers in groups of two (layers 1 and 3 latent attentions,
 /// and layer 4, past the last whole group), the first layer's feed-forward dense and the others 8 experts in 2 groups; a limit on the activated gate
 /// on the last two layers.
@@ -10396,7 +10452,8 @@ fn a_key_no_reader_defaults_alike_is_refused_where_it_is_left_out() {
 
 /// Nemotron 3 Embed's config (`ministral3`, Ministral3Model, its released keys, 2 layers here): the plain dense kind read alone, its tensors at the base
 /// model's names with no prefix, its head the embedding; the yarn rotary with `apply_yarn_scaling` and the queries' scale by position read; a Ministral 3
-/// that writes text, a scale said twice apart, and Ministral 3 inside its vision-language wrapper are refused by name.
+/// that writes text and a scale said twice apart are refused by name. Inside Mistral 3's vision-language wrapper (Nemotron 3.5 Rerank's), its text model is
+/// read alone, the tower, the projector and the score head left by name.
 #[test]
 fn nemotron_3_embed_is_the_dense_kind_read_both_ways_and_alone() {
     let config = || {
@@ -10425,17 +10482,35 @@ fn nemotron_3_embed_is_the_dense_kind_read_both_ways_and_alone() {
         let e = describe(&c).err().unwrap_or_else(|| panic!("{said}: described"));
         assert!(e.msg.contains(said), "{said}: {}", e.msg);
     };
-    let mut writes = config();
-    writes["is_causal"] = serde_json::json!(true);
-    refused(writes, "as a model that writes text is not read yet");
+    let writes_text = || {
+        let mut c = config();
+        c["is_causal"] = serde_json::json!(true);
+        c
+    };
+    refused(writes_text(), "as a model that writes text is not read yet");
     let mut apart = config();
     apart["llama_4_scaling"]["beta"] = serde_json::json!(0.2);
     refused(apart, "llama_4_scaling");
     let mut mscale = config();
     mscale["rope_parameters"]["mscale"] = serde_json::json!(0.707);
     refused(mscale, "apply_yarn_scaling false");
-    let wrapped = serde_json::json!({"architectures": ["Mistral3Model"], "model_type": "mistral3", "text_config": config(), "vision_config": {}});
-    refused(wrapped, "inside its vision-language wrapper");
+    // (inside Mistral 3's vision-language wrapper, as Nemotron 3.5 Rerank is released: the text model alone under the wrapper's names, the tower, the
+    // projector and the release's score head left by name; one that writes text refused there too, and another wrapper)
+    let wrapped = |text: serde_json::Value| {
+        serde_json::json!({"architectures": ["Mistral3ForSequenceClassification"], "model_type": "mistral3", "text_config": text, "vision_config": {},
+            "is_causal": false, "tie_word_embeddings": true})
+    };
+    let d = describe(&wrapped(config())).unwrap_or_else(|e| panic!("{}", e.msg));
+    let names = d.names();
+    assert!(names.contains("model.language_model.embed_tokens.weight") && names.contains("model.language_model.layers.1.mlp.down_proj.weight"), "{names:?}");
+    assert!(d.head.is_none() && names.iter().all(|n| n.starts_with("model.language_model.")), "{names:?}");
+    for part in ["model.vision_tower.", "model.multi_modal_projector.", "language_model.score."] {
+        assert!(d.unread.iter().any(|u| u == part), "{part}: {:?}", d.unread);
+    }
+    refused(wrapped(writes_text()), "as a model that writes text is not read yet");
+    let mut other = wrapped(config());
+    other["model_type"] = serde_json::json!("pixtral_wrapper");
+    refused(other, "other than Mistral 3's");
 }
 
 /// Muse Spark's vision tower (the release's recorded header): patches of 14 two frames deep, a frame's channels in turn, in blocks of 2 x 2; the patch

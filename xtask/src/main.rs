@@ -22,6 +22,7 @@
 //!     cargo xtask starlings-candidate DIR                  # a private native Starlings candidate checked, not run (starlings_candidate.rs)
 //!     cargo xtask corrupt IN OUT SEED                      # one mutation of a file, the round trip's corruption checks (corrupt.rs)
 //!     cargo xtask csv-jsonl IN.csv OUT.jsonl NAME,...      # CSV rows as JSON lines, the telemetry sets' twins (csv_jsonl.rs)
+//!     cargo xtask day0 add NIGHT.tsv RECORD.tsv --checked DAY | day0 page RECORD.tsv OUT.md   # the day-0 record and its guide table (day0.rs)
 //!
 //! A task prints what it did, or says what is wrong on stderr and exits 1 (2: the command line was not understood).
 
@@ -35,6 +36,7 @@ mod ci_restore_mtimes;
 mod corrupt;
 mod cpu_pack;
 mod csv_jsonl;
+mod day0;
 mod fuzz_seed;
 mod gate_docs;
 mod gen_fit_models;
@@ -100,7 +102,8 @@ const TASKS: &str = "tasks:
   fuzz-seed [TARGET...]
   starlings-candidate DIR
   corrupt IN OUT SEED
-  csv-jsonl IN.csv OUT.jsonl NAME,NAME,...";
+  csv-jsonl IN.csv OUT.jsonl NAME,NAME,...
+  day0 add NIGHT.tsv RECORD.tsv --checked YYYY-MM-DD | day0 page RECORD.tsv|- OUT.md";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -128,6 +131,7 @@ fn main() {
         Some("starlings-candidate") => starlings_candidate::main(&args[1..], &mut out),
         Some("corrupt") => corrupt::main(&args[1..]),
         Some("csv-jsonl") => csv_jsonl::main(&args[1..], &mut out),
+        Some("day0") => day0::main(&args[1..], &mut out),
         Some("-h" | "--help") | None => {
             println!("usage: cargo xtask TASK ...\n{TASKS}");
             return;

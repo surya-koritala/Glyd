@@ -29,7 +29,8 @@ name: CI
 # A pull request no longer proves before it merges (unless labeled full-ci): Windows, macOS and aarch64 Linux, the release build's tests, the minimum Rust
 # version and the recorded plans outside the planner's files. A failure there is found on main within two hours, and always before a release: a failed gate on
 # main, or a failed full run of main, opens or updates the one issue "Main: slow checks failing" (.github/scripts/main-checks.sh), and the next full run that
-# passes closes it. A pull request's run says, without failing, when main's last gate failed.
+# passes closes it (where the GPU job failed on main, once it has also passed there since: a full run does not run it; a failure of the GPU job alone closes on
+# its next pass on main). A pull request's run says, without failing, when main's last gate failed.
 #
 # Where the jobs run (docs/ci-runners.md): where the repository variable CI_RUNNER names the owner's PC, the builds on its CPU runners (label ci-cpu: an AWS
 # machine of the project's image is started for one that waited, while AWS_CI is `on`), the seconds-long jobs on its light runners (ci-light), and Checks and
@@ -1235,7 +1236,8 @@ jobs:
   # Nightly: every model the organisations of .github/release-orgs.txt (the ones that released the families README.md names) created on the Hugging Face Hub
   # in the last two days, taken in by `glyd-engine intake` (its config.json and its safetensors' headers, read by HTTP ranges: no weights), each said recognised
   # by its own builder, recognised generically, or refused with what kept it from being recognised (scripts/new_releases.sh). The result is the job's summary
-  # and the body of one issue, "New releases: what loads", which each night writes anew. No pull request, no file changed.
+  # and the body of one issue, "New releases: what loads", which each night writes anew; and each release's first night goes into the day-0 record, the file
+  # day0.tsv of the branch day0 (cargo xtask day0 add; the guide's page "Day-0 support" is its table, by quarter). No pull request; main is not changed.
   new-releases:
     name: The new releases on the Hub (what loads)
     needs: changes
@@ -1243,7 +1245,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
-      contents: read
+      contents: write # (the branch day0 alone: its record)
       issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1259,7 +1261,7 @@ jobs:
         run: cargo build --locked -p glyd-engine --bin glyd-engine
       - name: Take in what was released
         run: |
-          bash scripts/new_releases.sh target/debug/glyd-engine 2 "$RUNNER_TEMP/releases.md"
+          bash scripts/new_releases.sh target/debug/glyd-engine 2 "$RUNNER_TEMP/releases.md" "$RUNNER_TEMP/night.tsv"
           cat "$RUNNER_TEMP/releases.md" >> "$GITHUB_STEP_SUMMARY"
       - name: 'The issue "New releases: what loads", written anew'
         env:
@@ -1280,6 +1282,26 @@ jobs:
           else
             gh issue create --title "$title" --label "area: models" --body-file "$RUNNER_TEMP/body.md"
           fi
+      # (a release the record has not seen is added with tonight's outcome; one it holds keeps its first night's, so the record is how each loaded on the
+      # night it appeared: the day-0 rate. The branch is made on the first night; nothing on it is a pull request's or runs CI.)
+      - name: The day-0 record (branch day0, file day0.tsv)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          url="https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git"
+          rec="$RUNNER_TEMP/day0"
+          if git ls-remote --exit-code "$url" refs/heads/day0 > /dev/null; then
+            git clone -q --depth 1 --branch day0 "$url" "$rec"
+          else
+            git init -q -b day0 "$rec" && git -C "$rec" remote add origin "$url"
+          fi
+          cargo xtask day0 add "$RUNNER_TEMP/night.tsv" "$rec/day0.tsv" --checked "$(date -u +%F)"
+          git -C "$rec" add day0.tsv
+          if git -C "$rec" diff --cached --quiet; then echo "no release new to the record"; exit 0; fi
+          git -C "$rec" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Day-0 record: the night of $(date -u +%F)"
+          git -C "$rec" push -q origin HEAD:day0
 
   # The GPU tests (.github/workflows/gpu-tests.yml, in this run): the engine and the GPU library built for the runner's GPU (sm_89: the PC's RTX 4080 SUPER and
   # the AWS L4s), the kernel checks that need no model, a small model end to end and every family's logits against its stored reference, on a machine of the pool
@@ -1779,6 +1801,31 @@ jobs:
           SHA: ${{ github.sha }}
           FULL: ${{ needs.full.result }}
         run: bash .github/scripts/main-checks.sh full
+
+  # ... and when the GPU job passed on main (a push's, or task=gpu by hand on main): a full run does not run the GPU job, so an issue whose every report was
+  # the GPU job's failure alone closes here, and one with other failures notes the pass, which the full run's close waits for where the GPU job failed.
+  main-gpu:
+    name: Main's GPU job passed (the rolling issue)
+    needs: [gate, gpu]
+    if: ${{ !cancelled() && needs.gpu.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.task == 'gpu')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          GATE: ${{ needs.gate.result }}
+        run: bash .github/scripts/main-checks.sh gpu
 
   # On a pull request: when main's last finished fast gate failed, a warning on this run naming the commit main is red since and the issue; never a failure
   # (and not a job `CI result` waits for).

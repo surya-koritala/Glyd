@@ -2792,6 +2792,16 @@ impl ExpertStore {
         self.inner.borrow().layers.get(layer).and_then(Option::as_ref).is_some_and(|l| l.dplan.is_some())
     }
 
+    /// The layers the store holds and every expert's own bytes over them (the codes and scales of its matrices, in the computer's memory or, where the disk
+    /// tier holds some, there): what the cache holds against what the planner counts (`CachePlan::layers`, `CachePlan::host_bytes`), one layer for a bank
+    /// several layers read.
+    pub fn held(&self) -> (usize, u64) {
+        let inner = self.inner.borrow();
+        let layers: Vec<&Resident> = inner.layers.iter().flatten().collect();
+        let bytes = layers.iter().map(|l| (0..l.cache.experts()).map(|e| l.packs.iter().map(|p| p.bytes_of(e)).sum::<u64>()).sum::<u64>()).sum();
+        (layers.len(), bytes)
+    }
+
     /// The layers whose decode calls are planned on the GPU.
     pub fn device_layers(&self) -> usize {
         self.inner.borrow().layers.iter().flatten().filter(|l| l.dplan.is_some()).count()
