@@ -132,6 +132,38 @@ pub fn count_on_ref(m: &mut crate::runtime::reference::model::RefModel, docs: &[
     Ok(c)
 }
 
+/// The pass's documents of the model in `dir` (config `cfg`): the built-in calibration corpus (`calib::corpus_docs`) through the model's chat template (`own`:
+/// the family's where the release has none), or, `synthetic`, 16 documents of `ctx` token ids drawn over the vocabulary (a random test model, which has no
+/// tokenizer). Each is (its section, its name, its tokens).
+pub(crate) fn corpus(
+    dir: &std::path::Path,
+    cfg: &crate::runtime::config::ModelConfig,
+    own: Option<&str>,
+    synthetic: bool,
+    ctx: usize,
+) -> Result<Vec<(String, String, Vec<u32>)>> {
+    if synthetic {
+        let vocab = cfg.num("vocab_size").unwrap_or(1000).max(16) as u64;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        return Ok((0..16)
+            .map(|d| {
+                let ids = (0..ctx.max(16))
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        (x % (vocab - 2) + 1) as u32
+                    })
+                    .collect();
+                (String::new(), format!("synthetic {d}"), ids)
+            })
+            .collect());
+    }
+    let tok = crate::tok::Tok::load(dir)?;
+    let chat = crate::chat::Chat::load_or(dir, own)?;
+    crate::calib::corpus_docs(&tok, chat.as_ref())
+}
+
 fn io<T>(r: std::io::Result<T>) -> Result<T> {
     r.map_err(|e| Error(e.to_string()))
 }
@@ -150,6 +182,9 @@ pub fn run(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32], cut
 pub struct At {
     pub layout: Option<crate::weights::Layout>,
     pub places: Option<usize>,
+    /// A dense model's pass (src/hb_dense.rs `pass_watched`): its last layers whose matrices the pass keeps in the computer's memory, as the ladder's step
+    /// does where the GPU does not hold the model at the level (src/dense_ram.rs): 0, none.
+    pub dense: usize,
 }
 
 /// How a run makes the corpus pass of a release before it packs the release's hummingbird directory (`store::hummingbird`, planned by
@@ -174,6 +209,15 @@ pub fn run_with(model: &str, out: &std::path::Path, tokens: u64, devices: &[i32]
         }
     };
     let t0 = std::time::Instant::now();
+    // (a dense model: each product's input summed by column, on one GPU: src/hb_dense.rs)
+    if crate::hb_dense::is_dense(model)? {
+        if !cuts.is_empty() || devices.len() > 1 {
+            return err("a dense model's corpus pass runs on one GPU: no --split");
+        }
+        let st = crate::hb_dense::pass_watched(model, out, tokens, devices.first().copied().unwrap_or(0), ctx, synthetic, at, &mut { say })?;
+        eprintln!("{}: {} products summed over {} tokens of the corpus ({:.0} s)", out.display(), st.mats.len(), st.tokens, t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
     let usage = run_watched(model, out, tokens, devices, cuts, ctx, synthetic, at, &mut { say })?;
     eprintln!("{}: {} MoE layers counted over {} tokens of the corpus ({:.0} s)", out.display(), usage.layers.len(), usage.tokens, t0.elapsed().as_secs_f64());
     Ok(())
@@ -209,32 +253,12 @@ pub fn run_watched(
     }
     let family = crate::dynamic::split::family_in(&cfg)
         .ok_or_else(|| Error(format!("{model}: not a model of the dynamic route (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, Muse Spark, Qwen4)")))?;
-    let docs = if synthetic {
-        let vocab = cfg.num("vocab_size").unwrap_or(1000).max(16) as u64;
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        (0..16)
-            .map(|d| {
-                let ids = (0..ctx.max(16))
-                    .map(|_| {
-                        x ^= x << 13;
-                        x ^= x >> 7;
-                        x ^= x << 17;
-                        (x % (vocab - 2) + 1) as u32
-                    })
-                    .collect();
-                (String::new(), format!("synthetic {d}"), ids)
-            })
-            .collect::<Vec<(String, String, Vec<u32>)>>()
-    } else {
-        let tok = crate::tok::Tok::load(&dir)?;
-        let own = match family {
-            "DeepSeek-V4" => Some(crate::chat::DSV4_CHAT),
-            "Kimi-K3" => Some(crate::chat::KIMI_CHAT),
-            _ => None,
-        };
-        let chat = crate::chat::Chat::load_or(&dir, own)?;
-        crate::calib::corpus_docs(&tok, chat.as_ref())?
+    let own = match family {
+        "DeepSeek-V4" => Some(crate::chat::DSV4_CHAT),
+        "Kimi-K3" => Some(crate::chat::KIMI_CHAT),
+        _ => None,
     };
+    let docs = corpus(&dir, &cfg, own, synthetic, ctx)?;
     // (one sequence a document, prompt passes only; no graph, for the choices are read back after each layer)
     let o = crate::dynamic::Opts { ctx: ctx + 1, chunk: 256, graph: false, device: devices.first().copied().unwrap_or(0), layout: at.layout };
     let mut e = match at.places {
