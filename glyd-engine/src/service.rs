@@ -526,8 +526,7 @@ pub trait Launcher: Send + Sync {
 /// The flags of `glyd service` that are each model's `glyd serve`'s: the table's flags that `serve` takes and a model's section of the config file may set (the
 /// context, the users, the chat template's file and defaults, the sampling defaults), but the keep-alive, which is the service's own.
 pub fn worker_table() -> impl Iterator<Item = &'static crate::cmdtable::Flag> {
-    let serve = crate::cmdtable::cmd("serve").map_or(&[][..], |c| c.flags);
-    crate::cmdtable::file_flags(true).filter(move |f| serve.contains(&f.name))
+    crate::cmdtable::file_flags(true).filter(|f| f.on.contains(&"serve"))
 }
 
 /// The flags of `a` that each model's `glyd serve` is started with (`worker_table`, under any of a flag's names): the flag's name, and its value where it takes one.
@@ -3686,12 +3685,12 @@ pub(crate) mod tests {
                 "0",
                 "--config",
                 "none",
-                "--context",
-                "4096",
                 "--chat-template",
                 "/t/x.jinja",
                 "--chat-template-kwargs",
                 r#"{"lang":"fr"}"#,
+                "--context",
+                "4096",
                 "--no-think"
             ]
         );
@@ -3759,7 +3758,7 @@ pub(crate) mod tests {
         let x = models.own("a/x:wren", &id);
         assert_eq!(
             Processes::words(&Spec { own: x.clone(), ..spec("a/x:wren") })[6..],
-            ["--context", "16384", "--users", "2", "--chat-template-kwargs", r#"{"lang":"fr"}"#, "--temperature", "0.7"]
+            ["--chat-template-kwargs", r#"{"lang":"fr"}"#, "--context", "16384", "--temperature", "0.7", "--users", "2"]
         );
         assert_eq!((x.keep_alive, x.pin), (Some(Some(Duration::from_secs(3600))), true));
         // a model with a section of two keys, and one with none: `[global]`'s for the rest (its keep-alive is the service's own, read at its start)
@@ -3772,7 +3771,8 @@ pub(crate) mod tests {
         // the service's own flag, or its variable, goes over the file for every model
         let fixed = Models { file, fixed: vec![("context".to_string(), Some("4096".to_string()))], keep_alive_fixed: true, variants: None };
         let x = fixed.own("a/x:wren", &id);
-        assert_eq!((x.flags[0].clone(), x.keep_alive, x.pin), (("context".to_string(), Some("4096".to_string())), None, true));
+        let context = x.flags.iter().find(|f| f.0 == "context").cloned();
+        assert_eq!((context, x.keep_alive, x.pin), (Some(("context".to_string(), Some("4096".to_string()))), None, true));
         // a request that names no level is for the level its section gives; one that names a level keeps it
         let have = [models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None }];
         let m = Manifest::load();

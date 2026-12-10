@@ -1,6 +1,9 @@
-//! The commands of `glyd` that are about models, and the flags they share, as one table: `glyd --help`'s command list, `glyd help COMMAND`, the man page (`glyd man`,
-//! docs/glyd.1) and the refusal of a flag a command does not take are all made from it. The engine (glyd-engine/src/entry.rs) includes this file by its path, so the program
-//! that has the engine linked and the one that has not say the same. It has no dependencies.
+//! The commands of `glyd` that are about models, and every flag, as one table: `glyd --help`'s command list, `glyd help COMMAND`, the man page (`glyd man`,
+//! docs/glyd.1), the config file's schema and page, the refusal of a flag a command does not take, and the parser's reading of each flag (glyd-engine/src/args.rs:
+//! a switch or a flag with a value, and the flags nothing reads) are all made from it. Each flag is said once: a flag of several commands in `FLAGS`, with the
+//! commands that take it (`Flag::on`); a command's own in its `own`; a flag of the engine's development commands in `DEV_COMMAND_FLAGS`. Each list is in the
+//! order of the names, so that two changes that each add a flag add different lines. The engine (glyd-engine/src/entry.rs) includes this file by its path, so
+//! the program that has the engine linked and the one that has not say the same. It has no dependencies.
 
 /// Where the config file (docs/config.md) may set a flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,11 +30,18 @@ pub struct Flag {
     pub default: &'static str,
     /// A flag of development builds and of scripts: taken, and listed apart in the help and the man page (no completion offers it).
     pub dev: bool,
+    /// The commands that take it (a flag of `FLAGS`): naming a command here is all it takes for the command to take the flag.
+    pub on: &'static [&'static str],
 }
 
 impl Flag {
     const fn new(name: &'static str, value: &'static str, text: &'static str) -> Flag {
-        Flag { name, value, text, also: &[], scope: Scope::None, default: "", dev: false }
+        Flag { name, value, text, also: &[], scope: Scope::None, default: "", dev: false, on: &[] }
+    }
+
+    /// Taken by these commands (`FLAGS`).
+    const fn on(self, on: &'static [&'static str]) -> Flag {
+        Flag { on, ..self }
     }
 
     /// A flag of development builds and scripts (`dev`).
@@ -142,18 +152,25 @@ pub struct Cmd {
     pub summary: &'static str,
     /// What it says that the summary does not.
     pub detail: &'static str,
-    /// The shared flags it takes (names in `FLAGS`).
+    /// Retired: empty. A shared flag names the commands that take it (`Flag::on`), so that adding one is one line of `FLAGS`. A name here (a branch's of
+    /// before) is still taken, and fails the table's test with what to write in its place.
     pub flags: &'static [&'static str],
-    /// Its own flags, which `FLAGS` does not have (the config file and the environment set none of them), each said as this command reads it. A flag that is
-    /// neither here nor in `flags` is refused (`refuse_flag`).
+    /// Its own flags, which `FLAGS` does not have (the config file and the environment set none of them), each said as this command reads it, in the order of
+    /// their names. A flag that is neither here nor in `FLAGS` for this command is refused (`refuse_flag`).
     pub own: &'static [Flag],
 }
 
 impl Cmd {
-    /// Every flag the command takes: the shared ones it names, then its own.
+    /// The shared flags the command takes, in `FLAGS`' order: those whose `on` names it.
+    pub fn shared(&self) -> impl Iterator<Item = &'static Flag> {
+        let (name, retired) = (self.name, self.flags);
+        FLAGS.iter().filter(move |f| f.on.contains(&name)).chain(retired.iter().filter_map(|n| flag(n)))
+    }
+
+    /// Every flag the command takes: the shared ones, then its own.
     pub fn all_flags(&self) -> impl Iterator<Item = &'static Flag> {
-        let (shared, own) = (self.flags, self.own);
-        shared.iter().filter_map(|n| flag(n)).chain(own.iter())
+        let own = self.own;
+        self.shared().chain(own.iter())
     }
 
     /// Whether the command takes the flag `name` (under any of the flag's names).
@@ -162,349 +179,96 @@ impl Cmd {
     }
 }
 
+/// The flags more than one command takes, or that the config file or the environment sets: each with what it means wherever it is taken and the commands that
+/// take it, in the order of the names.
 pub const FLAGS: &[Flag] = &[
-    Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory"),
-    Flag::new("users", "N", "how many users the server holds at once").model("4"),
-    Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").global("the GPU with the most free memory"),
-    Flag::new(
-        "device",
-        "WHERE",
-        "where the model runs: gpu, or cpu (the CPU backend: the release's weights as stored, correct and slow); not given, a GPU where one is found, else the CPU",
-    ),
-    Flag::new("machine", "NAME|FILE", "plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on"),
-    Flag::new("json", "", "the answer as JSON on the standard output, for a program to read"),
-    Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service"),
-    Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1"),
-    Flag::new("all", "", "everything, not only what is downloaded or loaded"),
-    Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m"),
-    Flag::new("max-loaded", "N", "how many models the service holds at once").global("16 where the GPU's memory can be read, else 2"),
-    Flag::new(
-        "models-memory-margin",
-        "N",
-        "the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)",
-    )
-    .global("768"),
-    Flag::new(
-        "stop-timeout",
-        "SECS",
-        "how long an unloaded model's program is given to end on its own (it drains) before it is killed (llama.cpp's router's); 0: killed at once",
-    )
-    .global("0"),
-    Flag::new(
-        "no-models-autoload",
-        "",
-        "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads",
-    )
-    .global("off: a request loads its model"),
-    Flag::new(
-        "max-queue",
-        "N",
-        "the most requests that wait for their model, to be loaded or for room (Ollama's OLLAMA_MAX_QUEUE): the next is answered 503 at once",
-    )
-    .global("none (Ollama's is 512)"),
-    Flag::new(
-        "busy-timeout",
-        "SECS",
-        "a model busy with one request this long is ended, its requests' answers cut, and loaded again by the next request (LocalAI's watchdog); 0: never",
-    )
-    .global("0 (never)"),
-    Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file"),
-    Flag::new("chat-template", "FILE", "a chat template file (Jinja) in place of the model's own, or for a model that has none")
-        .also(&["chat-template-file"])
-        .model("the model's own template"),
-    Flag::new(
-        "chat-template-kwargs",
-        "JSON",
-        "default arguments for the chat template, a JSON object ({\"enable_thinking\": false}); a request's chat_template_kwargs go over them key by key",
-    )
-    .also(&["default-chat-template-kwargs"])
-    .model("none"),
-    Flag::new(
-        "reasoning-effort-map",
-        "JSON",
-        "what the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({\"xhigh\": \"high\"}) or template arguments ({\"low\": {\"enable_thinking\": false}})",
-    )
-    .model("none"),
-    Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default"),
-    Flag::new("reasoning-budget", "N", "the most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound").model("-1 (no bound)"),
-    Flag::new(
-        "reasoning-budget-message",
-        "TEXT",
-        "a text put in before the mark that closes the thinking where a budget ends it (llama.cpp's flag): the model reads it as its own words, as \"Let me answer now.\"",
-    )
-    .model("none"),
-    Flag::new(
-        "tool-strict",
-        "LEVEL",
-        "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)",
-    )
-    .model("forced"),
-    Flag::new("temperature", "X", "the default sampling temperature of a request that names none").also(&["temp"]).model("the model's generation_config.json, else 1"),
-    Flag::new("top-p", "X", "the default top_p of a request that names none").model("the model's generation_config.json, else 1"),
-    Flag::new("top-k", "N", "the default top_k of a request that names none (0: no cut)").model("the model's generation_config.json, else 0"),
-    Flag::new("min-p", "X", "the default min_p of a request that names none").model("0"),
-    Flag::new("repetition-penalty", "X", "the default repetition_penalty of a request that names none").model("the model's generation_config.json, else 1"),
-    Flag::new("presence-penalty", "X", "the default presence_penalty of a request that names none").model("0"),
-    Flag::new("frequency-penalty", "X", "the default frequency_penalty of a request that names none").model("0"),
-    Flag::new(
-        "samplers",
-        "LIST",
-        "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last)",
-    )
-    .also(&["sampling-seq", "sampler-seq"])
-    .model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc (the preset glyd)"),
-    Flag::new(
-        "max-logprobs",
-        "N",
-        "the most likeliest tokens a request's log-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; -1, the whole vocabulary, is not served",
-    )
-    .model("20"),
-    Flag::new(
-        "return-tokens-as-token-ids",
-        "",
-        "every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id",
-    )
-    .model("off"),
-    Flag::new(
-        "stream-interval",
-        "N",
-        "the tokens a streamed reply's delta carries where its request names no stream_interval (vLLM's flag): the first token's at once, then one delta for each N",
-    )
-    .model("1"),
-    Flag::new(
-        "enable-force-include-usage",
-        "",
-        "every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)",
-    )
-    .model("off"),
-    Flag::new(
-        "sse-keep-alive-interval",
-        "SECS",
-        "the seconds of a chat or completions stream's silence after which an SSE comment (: waiting) goes out, while it waits, its prompt is read or between tokens (vLLM's flag); 0: none",
-    )
-    .model("1"),
-    Flag::new(
-        "fingerprint-mode",
-        "MODE",
-        "what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null)",
-    )
-    .model("full"),
-    Flag::new("fingerprint-value", "TEXT", "the system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag)").model("none"),
-    Flag::new(
-        "allowed-media-domains",
-        "LIST",
-        "the hosts an image URL in a request may name, each hop of its redirects too (vLLM's flag); a data: URL is any request's",
-    )
-    .model("none: any public host"),
-    Flag::new(
-        "media-allow-private-urls",
-        "",
-        "fetch image URLs whose host is this computer or its network (llama.cpp's flag): any client of the API then reaches them through the server",
-    )
-    .model("off: only public addresses are fetched"),
-    Flag::new("limit-mm-per-prompt", "JSON", "the most images a prompt may carry, as vLLM's flag gives it: {\"image\": 4}").model("{\"image\": 16}"),
-    Flag::new("image-fetch-timeout", "SECS", "the most seconds an image URL's fetch may take, its redirects with it").model("30"),
-    Flag::new("max-image-fetch-size", "N", "the most bytes an image may be, fetched or in a data: URL (TGI's flag)").model("67108864 (64 MiB)"),
-    Flag::new(
-        "max-in-flight",
-        "N",
-        "the most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After",
-    )
-    .model("8192"),
-    Flag::new(
-        "max-concurrent-requests",
-        "N",
-        "the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits",
-    )
-    .model("none (TGI's is 128)"),
-    Flag::new(
-        "max-queued-requests",
-        "N",
-        "the most sequences waiting for their turn (SGLang's flag): a request for a reply that finds that many waiting is answered 503, `The request queue is full.`",
-    )
-    .model("none"),
-    Flag::new(
-        "max-queued-tokens",
-        "N",
-        "the most prompt tokens waiting to run before their first tokens (vLLM's flag, a bound of the time to a first token): a request for a reply that finds that many is answered 503",
-    )
-    .also(&["max-num-queued-tokens"])
-    .model("none"),
-    Flag::new(
-        "waiting-timeout",
-        "SECS",
-        "a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none",
-    )
-    .model("0 (none)"),
-    Flag::new(
-        "running-timeout",
-        "SECS",
-        "a sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none",
-    )
-    .model("0 (none)"),
-    Flag::new(
-        "max-num-active-seqs",
-        "N",
-        "the most sequences let in to run at once, below --users, which sizes the step (vLLM's flag): the others wait their turn",
-    )
-    .model("--users"),
-    Flag::new(
-        "long-prefill-token-threshold",
-        "N",
-        "the most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none",
-    )
-    .model("0 (none)"),
-    Flag::new(
-        "prefill-schedule-interval",
-        "N",
-        "prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token",
-    )
-    .model("1 (every round)"),
-    Flag::new(
-        "batch-wait-timeout-ms",
-        "N",
-        "new requests are let in to run once as many wait as there are places, or once the first has waited this many milliseconds (TensorRT-LLM's flag); 0: none",
-    )
-    .model("0 (none)"),
-    Flag::new(
-        "scheduling-policy",
-        "POLICY",
-        "the order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first",
-    )
-    .model("fcfs"),
-    Flag::new(
-        "first-token-target",
-        "X",
-        "a time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with --max-queued-tokens the lower; past it 503",
-    )
-    .model("none"),
-    Flag::new(
-        "kv-free-floor",
-        "X",
-        "a share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry-After",
-    )
-    .model("none"),
-    Flag::new(
-        "wait-cap",
-        "SECS",
-        "a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s)",
-    )
-    .model("none"),
-    Flag::new(
-        "priority-scheduling-preemption-threshold",
-        "N",
-        "with --scheduling-policy priority, a request that finds no place has the least preferred running one sent back for it (to go on later, its stream whole) where its priority is lower by more than N (SGLang's flag)",
-    )
-    .model("none (only for room)"),
-    Flag::new(
-        "admission-order",
-        "ORDER",
-        "the order within a priority, over the first 64 waiting requests: fcfs, as they come; lpm, the most prompt tokens found in the KV cache first; shortest-prefill-first, the fewest prompt tokens not found there first (SGLang's policies)",
-    )
-    .model("fcfs"),
-    Flag::new(
-        "admission-aging",
-        "SECS",
-        "with an --admission-order other than fcfs, a request that has waited this long goes before the ones the order put ahead of it",
-    )
-    .model("10"),
-    Flag::new(
-        "key-policy",
-        "JSON",
-        "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin",
-    )
-    .model("none"),
-    Flag::new(
-        "long-prefill-token-threshold-adaptive",
-        "",
-        "with --long-prefill-token-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag)",
-    )
-    .model("off"),
-    Flag::new(
-        "max-long-partial-prefills",
-        "N",
-        "the most prompts longer than --long-prefill-token-threshold read in one step: a shorter one goes beside them, the next long one waits (vLLM's flag)",
-    )
-    .model("none"),
-    Flag::new(
-        "responses-store",
-        "N",
-        "the most finished responses the Responses API keeps in memory for previous_response_id and GET /v1/responses/ID, the one used longest ago going first; 0: none",
-    )
-    .model("1024"),
-    Flag::new("responses-store-bytes", "N", "the most bytes of text the kept responses hold, the one used longest ago going first").model("268435456 (256 MiB)"),
-    Flag::new("responses-store-ttl", "TIME", "how long a kept response stays once it is not used: 90s, 30m, 2h, never").model("30m"),
-    Flag::new("max-body-bytes", "N", "the most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413")
-        .also(&["payload-limit"])
-        .model("16777216 (16 MiB)"),
-    Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none"),
-    Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none"),
-    Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off"),
-    Flag::new(
-        "allow-pull",
-        "",
-        "the service fetches a model from the Hub when a request that carries the account's secret asks (POST /api/pull): a Hub model by name, never a path",
-    )
-    .global("off"),
-    Flag::new(
-        "allow-remote-manage",
-        "",
-        "the service takes a request that pulls, deletes, loads or unloads a model, or stops it, from an address that is not this computer's own (it still carries the account's secret)",
-    )
-    .global("off"),
-    Flag::new(
-        "allow-unsigned-local",
-        "",
-        "the service takes Ollama's own requests that pull, delete, create or copy a model (an unmodified Ollama client's) from this computer's own address without the account's secret, as Ollama does; from another address they carry it still",
-    )
-    .global("off"),
-    Flag::new("api-key", "KEY", "the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)"),
-    Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none"),
-    Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30"),
-    Flag::new(
-        "access-log",
-        "",
-        "a line on the standard error for each request answered: where it came from, its method and path (no query, header or body), its status, its time and its id",
-    )
-    .global("off"),
-    Flag::new("status-file", "FILE", "a file the start writes its state to: ready, or the reason of a refusal"),
-    Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free"),
-    Flag::new(
-        "host-margin",
-        "GIB",
-        "the computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things",
-    )
-    .global("6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB"),
-    Flag::new(
-        "exact-replies",
-        "",
-        "a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md)",
-    )
-    .model("off"),
-    Flag::new(
-        "lora",
-        "NAME=PATH",
-        "a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)",
-    ),
-    Flag::new(
-        "load-mode",
-        "MODE",
-        "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct",
-    )
-    .model("auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory"),
-    Flag::new(
-        "kv-host-memory",
-        "GIB",
-        "the computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off)",
-    )
-    .model("8 GiB, within what the computer has free after the experts' memory"),
-    Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off"),
-    Flag::new(
-        "offline",
-        "",
-        "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where (HF_HUB_OFFLINE=1 says the same)",
-    )
-    .global("off"),
+    Flag::new("access-log", "", "a line on the standard error for each request answered: where it came from, its method and path (no query, header or body), its status, its time and its id").global("off").on(&["serve"]),
+    Flag::new("admission-aging", "SECS", "with an --admission-order other than fcfs, a request that has waited this long goes before the ones the order put ahead of it").model("10").on(&["serve", "service"]),
+    Flag::new("admission-order", "ORDER", "the order within a priority, over the first 64 waiting requests: fcfs, as they come; lpm, the most prompt tokens found in the KV cache first; shortest-prefill-first, the fewest prompt tokens not found there first (SGLang's policies)").model("fcfs").on(&["serve", "service"]),
+    Flag::new("all", "", "everything, not only what is downloaded or loaded").on(&["ls", "stop"]),
+    Flag::new("allow-pull", "", "the service fetches a model from the Hub when a request that carries the account's secret asks (POST /api/pull): a Hub model by name, never a path").global("off").on(&["service"]),
+    Flag::new("allow-remote-manage", "", "the service takes a request that pulls, deletes, loads or unloads a model, or stops it, from an address that is not this computer's own (it still carries the account's secret)").global("off").on(&["service"]),
+    Flag::new("allow-unsigned-local", "", "the service takes Ollama's own requests that pull, delete, create or copy a model (an unmodified Ollama client's) from this computer's own address without the account's secret, as Ollama does; from another address they carry it still").global("off").on(&["service"]),
+    Flag::new("allowed-hosts", "LIST", "names the Host header may be, beside this computer's own").global("none").on(&["serve", "service"]),
+    Flag::new("allowed-media-domains", "LIST", "the hosts an image URL in a request may name, each hop of its redirects too (vLLM's flag); a data: URL is any request's").model("none: any public host").on(&["serve", "service"]),
+    Flag::new("allowed-origins", "LIST", "the pages whose scripts may call the API (CORS answers for exactly these origins)").global("none").on(&["serve", "service"]),
+    Flag::new("api-key", "KEY", "the API key that guards /v1 (give it as GLYD_API_KEY in the environment: a flag shows in ps)").on(&["serve"]),
+    Flag::new("batch-wait-timeout-ms", "N", "new requests are let in to run once as many wait as there are places, or once the first has waited this many milliseconds (TensorRT-LLM's flag); 0: none").model("0 (none)").on(&["serve", "service"]),
+    Flag::new("busy-timeout", "SECS", "a model busy with one request this long is ended, its requests' answers cut, and loaded again by the next request (LocalAI's watchdog); 0: never").global("0 (never)").on(&["service"]),
+    Flag::new("chat-template", "FILE", "a chat template file (Jinja) in place of the model's own, or for a model that has none").also(&["chat-template-file"]).model("the model's own template").on(&["run", "serve", "service"]),
+    Flag::new("chat-template-kwargs", "JSON", "default arguments for the chat template, a JSON object ({\"enable_thinking\": false}); a request's chat_template_kwargs go over them key by key").also(&["default-chat-template-kwargs"]).model("none").on(&["serve", "service"]),
+    Flag::new("config", "FILE", "the config file to read in place of the default one (docs/config.md); none reads no file").on(&["serve", "ps", "stop", "service", "config"]),
+    Flag::new("context", "N", "the context window in tokens").also(&["ctx"]).model("what fits the GPU's memory").on(&["run", "serve", "service", "fit", "preflight", "prepare", "costs", "bench"]),
+    Flag::new("device", "WHERE", "where the model runs: gpu, or cpu (the CPU backend: the release's weights as stored, correct and slow); not given, a GPU where one is found, else the CPU").on(&["run", "serve", "fit", "preflight", "prepare"]),
+    Flag::new("devices", "LIST", "the GPUs to use, as the driver numbers them (0,1)").global("the GPU with the most free memory").on(&["run", "serve", "fit", "preflight", "prepare"]),
+    Flag::new("drain-timeout", "SECS", "how long a SIGTERM waits for the requests in flight").global("30").on(&["serve", "service"]),
+    Flag::new("enable-force-include-usage", "", "every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)").model("off").on(&["serve", "service"]),
+    Flag::new("exact-replies", "", "a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve-api.md)").model("off").on(&["run", "serve", "service", "prepare"]),
+    Flag::new("fingerprint-mode", "MODE", "what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (--fingerprint-value), none (null)").model("full").on(&["serve", "service"]),
+    Flag::new("fingerprint-value", "TEXT", "the system_fingerprint of every reply, with --fingerprint-mode custom (vLLM's flag)").model("none").on(&["serve", "service"]),
+    Flag::new("first-token-target", "X", "a time to the first token in seconds: the prompt tokens waiting are bounded by what this model's prompts run in that time here (the rate its plan's runs measured on this GPU, then the server's own), with --max-queued-tokens the lower; past it 503").model("none").on(&["serve", "service"]),
+    Flag::new("frequency-penalty", "X", "the default frequency_penalty of a request that names none").model("0").on(&["run", "serve", "service"]),
+    Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1").on(&["run", "serve", "service", "connect"]),
+    Flag::new("host-margin", "GIB", "the computer's memory a plan keeps free for the system and other programs when it holds weights there; more on a computer that runs other things").global("6 GiB, or a tenth of the computer's memory where that is more, at most 16 GiB").on(&["run", "serve", "service", "fit", "preflight", "prepare"]),
+    Flag::new("host-memory", "GIB", "the computer's memory a mixture of experts may use for its experts").global("what the plan finds free").on(&["run", "serve", "fit", "preflight", "prepare", "bench"]),
+    Flag::new("image-fetch-timeout", "SECS", "the most seconds an image URL's fetch may take, its redirects with it").model("30").on(&["serve", "service"]),
+    Flag::new("insecure-no-auth", "", "serve an address that is not this computer's own with no API key").global("off").on(&["serve", "service"]),
+    Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "names", "supports", "preflight", "bench"]),
+    Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m").on(&["service"]),
+    Flag::new("key-policy", "JSON", "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin").model("none").on(&["serve", "service"]),
+    Flag::new("kv-free-floor", "X", "a share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry-After").model("none").on(&["serve", "service"]),
+    Flag::new("kv-host-memory", "GIB", "the computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off)").model("8 GiB, within what the computer has free after the experts' memory").on(&["serve", "service", "fit"]),
+    Flag::new("limit-mm-per-prompt", "JSON", "the most images a prompt may carry, as vLLM's flag gives it: {\"image\": 4}").model("{\"image\": 16}").on(&["serve", "service"]),
+    Flag::new("load-mode", "MODE", "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct").model("auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory").on(&["run", "serve", "service", "fit"]),
+    Flag::new("long-prefill-token-threshold", "N", "the most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none").model("0 (none)").on(&["serve", "service"]),
+    Flag::new("long-prefill-token-threshold-adaptive", "", "with --long-prefill-token-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag)").model("off").on(&["serve", "service"]),
+    Flag::new("lora", "NAME=PATH", "a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)").on(&["serve"]),
+    Flag::new("machine", "NAME|FILE", "plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on").on(&["fit", "doctor", "bench"]),
+    Flag::new("max-body-bytes", "N", "the most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413").also(&["payload-limit"]).model("16777216 (16 MiB)").on(&["serve", "service"]),
+    Flag::new("max-concurrent-requests", "N", "the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits").model("none (TGI's is 128)").on(&["serve", "service"]),
+    Flag::new("max-image-fetch-size", "N", "the most bytes an image may be, fetched or in a data: URL (TGI's flag)").model("67108864 (64 MiB)").on(&["serve", "service"]),
+    Flag::new("max-in-flight", "N", "the most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After").model("8192").on(&["serve", "service"]),
+    Flag::new("max-loaded", "N", "how many models the service holds at once").global("16 where the GPU's memory can be read, else 2").on(&["service"]),
+    Flag::new("max-logprobs", "N", "the most likeliest tokens a request's log-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; -1, the whole vocabulary, is not served").model("20").on(&["serve", "service"]),
+    Flag::new("max-long-partial-prefills", "N", "the most prompts longer than --long-prefill-token-threshold read in one step: a shorter one goes beside them, the next long one waits (vLLM's flag)").model("none").on(&["serve", "service"]),
+    Flag::new("max-num-active-seqs", "N", "the most sequences let in to run at once, below --users, which sizes the step (vLLM's flag): the others wait their turn").model("--users").on(&["serve", "service"]),
+    Flag::new("max-queue", "N", "the most requests that wait for their model, to be loaded or for room (Ollama's OLLAMA_MAX_QUEUE): the next is answered 503 at once").global("none (Ollama's is 512)").on(&["service"]),
+    Flag::new("max-queued-requests", "N", "the most sequences waiting for their turn (SGLang's flag): a request for a reply that finds that many waiting is answered 503, `The request queue is full.`").model("none").on(&["serve", "service"]),
+    Flag::new("max-queued-tokens", "N", "the most prompt tokens waiting to run before their first tokens (vLLM's flag, a bound of the time to a first token): a request for a reply that finds that many is answered 503").also(&["max-num-queued-tokens"]).model("none").on(&["serve", "service"]),
+    Flag::new("media-allow-private-urls", "", "fetch image URLs whose host is this computer or its network (llama.cpp's flag): any client of the API then reaches them through the server").model("off: only public addresses are fetched").on(&["serve", "service"]),
+    Flag::new("min-p", "X", "the default min_p of a request that names none").model("0").on(&["run", "serve", "service"]),
+    Flag::new("models-memory-margin", "N", "the MiB of the GPU's memory a load leaves free beside its model: idle models are unloaded until a model's footprint fits with it (llama.cpp's flag)").global("768").on(&["service"]),
+    Flag::new("no-models-autoload", "", "a request does not load its model: one for a model that is not loaded is refused 400, unless its ?autoload=true says to (llama.cpp's flag); POST /v1/glyd/load loads").global("off: a request loads its model").on(&["service"]),
+    Flag::new("no-think", "", "thinking off unless a request turns it on (the default argument enable_thinking false)").model("the template's own default").on(&["run", "serve", "service"]),
+    Flag::new("offline", "", "ask nothing of the network: a model that is on this computer runs, one that is not is refused with what to copy where (HF_HUB_OFFLINE=1 says the same)").global("off").on(&["run", "serve", "pull", "rm", "service", "fit", "doctor", "names", "update", "supports", "preflight", "prepare", "costs", "verify"]),
+    Flag::new("ollama-port", "N", "also listen on this port, where it is free (Ollama's own is 11434)").global("none").on(&["serve"]),
+    Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service").on(&["run", "serve", "ps", "stop", "service", "bench", "connect"]),
+    Flag::new("prefill-schedule-interval", "N", "prompts run in one round of every N while a sequence decodes, the rounds between decode alone (vLLM's flag): a steadier time between tokens, a later first token").model("1 (every round)").on(&["serve", "service"]),
+    Flag::new("presence-penalty", "X", "the default presence_penalty of a request that names none").model("0").on(&["run", "serve", "service"]),
+    Flag::new("priority-scheduling-preemption-threshold", "N", "with --scheduling-policy priority, a request that finds no place has the least preferred running one sent back for it (to go on later, its stream whole) where its priority is lower by more than N (SGLang's flag)").model("none (only for room)").on(&["serve", "service"]),
+    Flag::new("reasoning-budget", "N", "the most tokens a reply's thinking may be where the request names no budget: 0 for no thinking, -1 for no bound").model("-1 (no bound)").on(&["run", "serve", "service"]),
+    Flag::new("reasoning-budget-message", "TEXT", "a text put in before the mark that closes the thinking where a budget ends it (llama.cpp's flag): the model reads it as its own words, as \"Let me answer now.\"").model("none").on(&["serve", "service"]),
+    Flag::new("reasoning-effort-map", "JSON", "what the template is given for a request's reasoning_effort, a JSON object: an effort in its place ({\"xhigh\": \"high\"}) or template arguments ({\"low\": {\"enable_thinking\": false}})").model("none").on(&["serve", "service"]),
+    Flag::new("repetition-penalty", "X", "the default repetition_penalty of a request that names none").model("the model's generation_config.json, else 1").on(&["run", "serve", "service"]),
+    Flag::new("responses-store", "N", "the most finished responses the Responses API keeps in memory for previous_response_id and GET /v1/responses/ID, the one used longest ago going first; 0: none").model("1024").on(&["serve", "service"]),
+    Flag::new("responses-store-bytes", "N", "the most bytes of text the kept responses hold, the one used longest ago going first").model("268435456 (256 MiB)").on(&["serve", "service"]),
+    Flag::new("responses-store-ttl", "TIME", "how long a kept response stays once it is not used: 90s, 30m, 2h, never").model("30m").on(&["serve", "service"]),
+    Flag::new("return-tokens-as-token-ids", "", "every log-probability answer names its tokens token_id:N where a request does not say (vLLM's flag): a token that is a piece of a character is had back from its id").model("off").on(&["serve", "service"]),
+    Flag::new("running-timeout", "SECS", "a sequence that has run this long since it was first let in is ended 503, `Request running timeout reached.` (SGLang's SGLANG_REQ_RUNNING_TIMEOUT); 0: none").model("0 (none)").on(&["serve", "service"]),
+    Flag::new("samplers", "LIST", "the order the samplers run in for a request that names none: top_n_sigma, top_k, temperature, typical_p, top_p, min_p, xtc, adaptive_p (a sampler left out does not run), llama.cpp's letters (edskypmxta), or a preset: glyd (the default) or llama.cpp (llama.cpp's default order, the temperature last)").also(&["sampling-seq", "sampler-seq"]).model("top_n_sigma,top_k,temperature,typical_p,top_p,min_p,xtc (the preset glyd)").on(&["run", "serve", "service"]),
+    Flag::new("scheduling-policy", "POLICY", "the order the requests are served in (vLLM's flag): fcfs, as they come; priority, by each request's `priority` (the lower number first), then as they come, the least preferred running request giving its room back first").model("fcfs").on(&["serve", "service"]),
+    Flag::new("sse-keep-alive-interval", "SECS", "the seconds of a chat or completions stream's silence after which an SSE comment (: waiting) goes out, while it waits, its prompt is read or between tokens (vLLM's flag); 0: none").model("1").on(&["serve", "service"]),
+    Flag::new("status-file", "FILE", "a file the start writes its state to: ready, or the reason of a refusal").on(&["run", "serve"]),
+    Flag::new("stop-timeout", "SECS", "how long an unloaded model's program is given to end on its own (it drains) before it is killed (llama.cpp's router's); 0: killed at once").global("0").on(&["service"]),
+    Flag::new("stream-interval", "N", "the tokens a streamed reply's delta carries where its request names no stream_interval (vLLM's flag): the first token's at once, then one delta for each N").model("1").on(&["serve", "service"]),
+    Flag::new("temperature", "X", "the default sampling temperature of a request that names none").also(&["temp"]).model("the model's generation_config.json, else 1").on(&["run", "serve", "service"]),
+    Flag::new("tool-strict", "LEVEL", "how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)").model("forced").on(&["serve", "service"]),
+    Flag::new("top-k", "N", "the default top_k of a request that names none (0: no cut)").model("the model's generation_config.json, else 0").on(&["run", "serve", "service"]),
+    Flag::new("top-p", "X", "the default top_p of a request that names none").model("the model's generation_config.json, else 1").on(&["run", "serve", "service"]),
+    Flag::new("users", "N", "how many users the server holds at once").model("4").on(&["serve", "service", "fit", "bench"]),
+    Flag::new("wait-cap", "SECS", "a request that has waited this long is let in next, before every request that has not, whatever its priority, its key or the order (TensorRT-LLM's waiting_queue_max_wait_s)").model("none").on(&["serve", "service"]),
+    Flag::new("waiting-timeout", "SECS", "a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none").model("0 (none)").on(&["serve", "service"]),
+    Flag::new("yes", "", "take the steps a level that does not load as asked needs, without asking").global("off").on(&["run", "serve", "prepare"]),
 ];
 
 // The flags that are a few commands' own (`Cmd::own`), said once here.
@@ -554,27 +318,27 @@ pub const CMDS: &[Cmd] = &[
                  said in a line where it is a lossy one. \
                  --prompt TEXT answers once and exits: within 2,048 tokens (--max-tokens N), of which the thinking of a model that thinks takes at most half \
                  (--reasoning-budget N: that many, -1 no bound; --no-think: none). Where the service is running the chat goes through it.",
-        flags: &["context", "device", "devices", "port", "host", "load-mode", "host-margin", "host-memory", "exact-replies", "offline", "no-think", "reasoning-budget", "chat-template", "temperature", "top-p", "top-k", "min-p", "repetition-penalty", "presence-penalty", "frequency-penalty", "samplers", "yes", "status-file"],
+        flags: &[],
         own: &[
-            Flag::new("prompt", "TEXT", "answer TEXT once and exit (-p TEXT is the same); with none, a prompt piped in is answered once"),
-            Flag::new("max-tokens", "N", "the most tokens of that answer (2,048, and never more than the context has left after the prompt)"),
-            Flag::new("image", "FILE", "an image read with the prompt, before its text, by a model that reads images (once for each image)"),
             Flag::new("chat", "", "a chat where the standard input is not a terminal: its lines are the turns, not one prompt"),
-            LOSSY,
-            PACK,
-            SPLIT,
+            CPU_PIN,
+            CPU_THREADS,
+            DEVICE_PLAN,
             DRAFT,
             DRAFT_TOKENS,
-            NO_DRAFT,
             EXPERT_CACHE,
-            CPU_THREADS,
-            IMAGE_PIXELS,
             HF_TOKEN,
+            Flag::new("image", "FILE", "an image read with the prompt, before its text, by a model that reads images (once for each image)"),
+            IMAGE_PIXELS,
+            LOSSY,
+            Flag::new("max-tokens", "N", "the most tokens of that answer (2,048, and never more than the context has left after the prompt)"),
+            NO_DRAFT,
             OFFLOAD_MODE,
-            OFFLOAD_WINDOW,
             OFFLOAD_PROMOTE,
-            CPU_PIN,
-            DEVICE_PLAN,
+            OFFLOAD_WINDOW,
+            PACK,
+            Flag::new("prompt", "TEXT", "answer TEXT once and exit (-p TEXT is the same); with none, a prompt piped in is answered once"),
+            SPLIT,
         ],
     },
     Cmd {
@@ -583,101 +347,26 @@ pub const CMDS: &[Cmd] = &[
         summary: "the OpenAI-compatible API and the chat page",
         detail: "Also the Anthropic and Ollama request shapes (docs/serve-api.md). GLYD_API_KEY, in the environment, guards /v1. Every flag under Flags below has an environment variable \
                  (GLYD_ and its name) and the config file sets most of them (docs/config.md): a flag goes over the environment, the environment over the file.",
-        flags: &[
-            "context",
-            "users",
-            "device",
-            "devices",
-            "port",
-            "host",
-            "config",
-            "chat-template",
-            "chat-template-kwargs",
-            "reasoning-effort-map",
-            "no-think",
-            "reasoning-budget",
-            "reasoning-budget-message",
-            "tool-strict",
-            "temperature",
-            "top-p",
-            "top-k",
-            "min-p",
-            "repetition-penalty",
-            "presence-penalty",
-            "frequency-penalty",
-            "samplers",
-            "max-logprobs",
-            "return-tokens-as-token-ids",
-            "stream-interval",
-            "enable-force-include-usage",
-            "sse-keep-alive-interval",
-            "fingerprint-mode",
-            "fingerprint-value",
-            "allowed-media-domains",
-            "media-allow-private-urls",
-            "limit-mm-per-prompt",
-            "image-fetch-timeout",
-            "max-image-fetch-size",
-            "max-in-flight",
-            "max-concurrent-requests",
-            "max-queued-requests",
-            "max-queued-tokens",
-            "waiting-timeout",
-            "running-timeout",
-            "max-body-bytes",
-            "max-num-active-seqs",
-            "long-prefill-token-threshold",
-            "prefill-schedule-interval",
-            "batch-wait-timeout-ms",
-            "scheduling-policy",
-            "first-token-target",
-            "kv-free-floor",
-            "wait-cap",
-            "priority-scheduling-preemption-threshold",
-            "admission-order",
-            "admission-aging",
-            "key-policy",
-            "long-prefill-token-threshold-adaptive",
-            "max-long-partial-prefills",
-            "responses-store",
-            "responses-store-bytes",
-            "responses-store-ttl",
-            "allowed-origins",
-            "allowed-hosts",
-            "insecure-no-auth",
-            "api-key",
-            "ollama-port",
-            "drain-timeout",
-            "access-log",
-            "status-file",
-            "host-memory",
-            "host-margin",
-            "exact-replies",
-            "lora",
-            "load-mode",
-            "kv-host-memory",
-            "yes",
-            "offline",
-        ],
+        flags: &[],
         own: &[
-            Flag::new("with", "MODEL", "a second model served beside the first in this process, on --with-port (else the first free port after the first model's)"),
-            Flag::new("with-port", "N", "the port of --with's model"),
-            Flag::new("page", "DIR", "the chat page in DIR (its chat.html and the files in its web/) in place of the built-in one"),
-            LOSSY,
-            PACK,
-            SPLIT,
+            CPU_PIN,
+            CPU_THREADS,
+            DEVICE_PLAN,
             DRAFT,
             DRAFT_TOKENS,
-            NO_DRAFT,
             EXPERT_CACHE,
-            CPU_THREADS,
-            IMAGE_PIXELS,
             HF_TOKEN,
+            IMAGE_PIXELS,
+            LOSSY,
+            NO_DRAFT,
             OFFLOAD_MODE,
-            OFFLOAD_WINDOW,
             OFFLOAD_PROMOTE,
-            CPU_PIN,
-            DEVICE_PLAN,
+            OFFLOAD_WINDOW,
+            PACK,
+            Flag::new("page", "DIR", "the chat page in DIR (its chat.html and the files in its web/) in place of the built-in one"),
+            SPLIT,
+            Flag::new("with", "MODEL", "a second model served beside the first in this process, on --with-port (else the first free port after the first model's)"),
+            Flag::new("with-port", "N", "the port of --with's model"),
         ],
     },
     Cmd {
@@ -686,8 +375,11 @@ pub const CMDS: &[Cmd] = &[
         summary: "download a model by name or Hub id",
         detail: "The level's pre-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel; a gated model says where to accept \
                  its licence and to run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate-networks.md.",
-        flags: &["offline"],
-        own: &[PACK, HF_TOKEN],
+        flags: &[],
+        own: &[
+            HF_TOKEN,
+            PACK,
+        ],
     },
     Cmd {
         name: "ls",
@@ -697,7 +389,7 @@ pub const CMDS: &[Cmd] = &[
                  their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ \
                  INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for \
                  models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes.",
-        flags: &["json", "all"],
+        flags: &[],
         own: &[],
     },
     Cmd {
@@ -709,7 +401,7 @@ pub const CMDS: &[Cmd] = &[
                  GGUF repo's files and its copies. A file the Hub cache's shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes \
                  out the copies decoded from that file (the file stays), and a name glyd ls lists under what was made for models that are not downloaded \
                  (gguf/STEM-KEY) that copy. No other model's files are touched.",
-        flags: &["offline"],
+        flags: &[],
         own: &[],
     },
     Cmd {
@@ -720,7 +412,9 @@ pub const CMDS: &[Cmd] = &[
                  a GGUF adapter and a parameter Glyd has no field for are refused, named). A variant holds no weights; glyd serve NAME serves its base with its settings \
                  (its adapter under its name), and the service serves two variants of one base on one load. glyd rm NAME takes it out.",
         flags: &[],
-        own: &[Flag::new("file", "MODELFILE", "the Modelfile (-f MODELFILE is the same)")],
+        own: &[
+            Flag::new("file", "MODELFILE", "the Modelfile (-f MODELFILE is the same)"),
+        ],
     },
     Cmd { name: "cp", args: "SOURCE DEST", summary: "copy a variant, or give a model a second name, as a variant", detail: "", flags: &[],
         own: &[] },
@@ -737,10 +431,10 @@ pub const CMDS: &[Cmd] = &[
         args: "",
         summary: "what the background service holds, and when each model unloads",
         detail: "",
-        flags: &["json", "port", "config"],
+        flags: &[],
         own: &[],
     },
-    Cmd { name: "stop", args: "MODEL | --all", summary: "unload a model from the service now", detail: "The service stays. glyd service stop ends the service itself.", flags: &["all", "port", "config"],
+    Cmd { name: "stop", args: "MODEL | --all", summary: "unload a model from the service now", detail: "The service stays. glyd service stop ends the service itself.", flags: &[],
         own: &[] },
     Cmd {
         name: "service",
@@ -751,85 +445,11 @@ pub const CMDS: &[Cmd] = &[
                  again, while the service runs. A request's keep_alive (Ollama's field) sets how long its model stays loaded. Over HTTP a request that carries the account's \
                  secret pulls (with --allow-pull), deletes, loads and unloads a model, and GET /v1/glyd/events follows every change; with --allow-unsigned-local an \
                  Ollama client on this computer (ollama pull, ollama rm) needs no secret.",
-        flags: &[
-            "port",
-            "host",
-            "keep-alive",
-            "max-loaded",
-            "models-memory-margin",
-            "stop-timeout",
-            "no-models-autoload",
-            "max-queue",
-            "busy-timeout",
-            "context",
-            "users",
-            "load-mode",
-            "host-margin",
-            "exact-replies",
-            "kv-host-memory",
-            "config",
-            "chat-template",
-            "chat-template-kwargs",
-            "reasoning-effort-map",
-            "no-think",
-            "reasoning-budget",
-            "reasoning-budget-message",
-            "tool-strict",
-            "temperature",
-            "top-p",
-            "top-k",
-            "min-p",
-            "repetition-penalty",
-            "presence-penalty",
-            "frequency-penalty",
-            "samplers",
-            "max-logprobs",
-            "return-tokens-as-token-ids",
-            "stream-interval",
-            "enable-force-include-usage",
-            "sse-keep-alive-interval",
-            "fingerprint-mode",
-            "fingerprint-value",
-            "allowed-media-domains",
-            "media-allow-private-urls",
-            "limit-mm-per-prompt",
-            "image-fetch-timeout",
-            "max-image-fetch-size",
-            "max-in-flight",
-            "max-concurrent-requests",
-            "max-queued-requests",
-            "max-queued-tokens",
-            "waiting-timeout",
-            "running-timeout",
-            "max-body-bytes",
-            "max-num-active-seqs",
-            "long-prefill-token-threshold",
-            "prefill-schedule-interval",
-            "batch-wait-timeout-ms",
-            "scheduling-policy",
-            "first-token-target",
-            "kv-free-floor",
-            "wait-cap",
-            "priority-scheduling-preemption-threshold",
-            "admission-order",
-            "admission-aging",
-            "key-policy",
-            "long-prefill-token-threshold-adaptive",
-            "max-long-partial-prefills",
-            "responses-store",
-            "responses-store-bytes",
-            "responses-store-ttl",
-            "allowed-origins",
-            "allowed-hosts",
-            "insecure-no-auth",
-            "allow-pull",
-            "allow-remote-manage",
-            "allow-unsigned-local",
-            "drain-timeout",
-            "offline",
-            "json",
+        flags: &[],
+        own: &[
+            Flag::new("background", "", "no console window of its own (the scheduled task of Windows starts it so)").dev(),
+            HF_TOKEN,
         ],
-        own: &[HF_TOKEN, Flag::new("background", "", "no console window of its own (the scheduled task of Windows starts it so)").dev()],
     },
     Cmd {
         name: "config",
@@ -837,7 +457,7 @@ pub const CMDS: &[Cmd] = &[
         summary: "the settings glyd serve and glyd service would start with, and where each comes from",
         detail: "show prints the merged settings: for each, its value and whether a flag, the environment, the config file or the default gives it (flags after the words are read as the \
                  command's own). path prints where the config file is looked for, schema the file's JSON schema (docs/config.schema.json), page its page (docs/config.md).",
-        flags: &["config", "json"],
+        flags: &[],
         own: &[],
     },
     Cmd {
@@ -854,19 +474,27 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL[:LEVEL]",
         summary: "what a run would do on this computer, before anything is downloaded",
         detail: "The level, where the weights go, the context and the predicted tokens a second. --machine plans for another computer.",
-        flags: &["context", "users", "device", "devices", "machine", "load-mode", "host-margin", "host-memory", "kv-host-memory", "json", "offline"],
-        own: &[LOSSY, PACK, SPLIT, DRAFT, NO_DRAFT, EXPERT_CACHE, HF_TOKEN],
+        flags: &[],
+        own: &[
+            DRAFT,
+            EXPERT_CACHE,
+            HF_TOKEN,
+            LOSSY,
+            NO_DRAFT,
+            PACK,
+            SPLIT,
+        ],
     },
     Cmd {
         name: "doctor",
         args: "[--bundle [FILE]] [--no-logs] [--report [MODEL ...]]",
         summary: "what this computer has for running models, each check with the line that fixes it",
         detail: "--bundle writes the same as one file to attach to an issue. --report prints a short report to share in public: the computer's lines, the models named and the latest crash record (glyd run, serve or service ended by a panic or an engine error: written in the state folder, the last 5 kept, GLYD_NO_CRASH_RECORD=1 turns it off), with no folder, token, prompt or other model's name; it is sent nowhere.",
-        flags: &["machine", "json", "offline"],
+        flags: &[],
         own: &[
             Flag::new("bundle", "[FILE]", "the same as one file to attach to an issue (glyd-doctor-DATE.json where no FILE is named)"),
-            Flag::new("report", "", "a short report to share in public: the computer's lines, the MODELs named after it and the latest crash record"),
             Flag::new("no-logs", "", "the bundle without the service's logs"),
+            Flag::new("report", "", "a short report to share in public: the computer's lines, the MODELs named after it and the latest crash record"),
         ],
     },
     Cmd {
@@ -874,7 +502,7 @@ pub const CMDS: &[Cmd] = &[
         args: "[update]",
         summary: "the model names (granite4.2, qwen3.8:27b, ...) and their Hub repos; update fetches the latest release's",
         detail: "A name that is not known is looked up once a day in the latest release's manifest (GLYD_NO_REFRESH=1 stops that); the fetched file is checked against the sha256 the release lists.",
-        flags: &["json", "offline"],
+        flags: &[],
         own: &[],
     },
     Cmd {
@@ -891,7 +519,7 @@ pub const CMDS: &[Cmd] = &[
                  and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update --download in \
                  the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, \
                  and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged.",
-        flags: &["offline"],
+        flags: &[],
         own: &[
             Flag::new("check", "", "say what is installed, what is staged and what is newest, and change nothing"),
             Flag::new("download", "", "download and check the release into the staging folder, and change nothing of the install"),
@@ -904,104 +532,115 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL",
         summary: "whether the engine runs a model, from its config alone",
         detail: "Exit 0 it does, 3 it does not.",
-        flags: &["json", "offline"],
-        own: &[LOSSY, HF_TOKEN],
+        flags: &[],
+        own: &[
+            HF_TOKEN,
+            LOSSY,
+        ],
     },
     Cmd {
         name: "preflight",
         args: "[MODEL[:LEVEL]]",
         summary: "whether the engine will certainly run a model on this computer, before a download",
         detail: "Exit 0 it will, 3 it will not (and why), 1 that could not be told.",
-        flags: &["context", "device", "devices", "host-margin", "host-memory", "json", "offline"],
+        flags: &[],
         own: &[
-            Flag::new("costs", "", "the model's cost profile as JSON, as glyd costs prints it, with its flags"),
-            LOSSY,
-            PACK,
-            SPLIT,
-            DRAFT,
-            NO_DRAFT,
-            EXPERT_CACHE,
-            HF_TOKEN,
-            COST_PROMPT,
-            COST_NEW,
             COST_CHUNK,
-            COST_LOAD,
-            COST_PREDICT,
-            COST_RATES,
-            COST_PLACEMENT,
+            Flag::new("costs", "", "the model's cost profile as JSON, as glyd costs prints it, with its flags"),
+            DRAFT,
+            EXPERT_CACHE,
             COST_GPU_EXPERTS,
+            HF_TOKEN,
             COST_HIT,
-            COST_RAM_EXPERTS,
+            COST_LOAD,
+            LOSSY,
+            COST_NEW,
+            NO_DRAFT,
             NO_GPU,
+            PACK,
+            COST_PLACEMENT,
+            COST_PREDICT,
+            COST_PROMPT,
+            COST_RAM_EXPERTS,
+            COST_RATES,
+            SPLIT,
         ],
     },
-    Cmd { name: "prepare", args: "MODEL[:LEVEL]", summary: "download a model and pack it for this GPU", detail: "Any model the engine runs, at the level glyd run would load it at (the one given, else the one that fits this computer).", flags: &["context", "device", "devices", "host-margin", "host-memory", "exact-replies", "yes", "offline"],
-        own: &[LOSSY, PACK, SPLIT, DRAFT, NO_DRAFT, EXPERT_CACHE, HF_TOKEN] },
-    Cmd { name: "costs", args: "MODEL[:LEVEL] [--predict]", summary: "a model's cost profile and predicted decode speed", detail: "docs/cost-profile.md.", flags: &["context", "offline"],
+    Cmd { name: "prepare", args: "MODEL[:LEVEL]", summary: "download a model and pack it for this GPU", detail: "Any model the engine runs, at the level glyd run would load it at (the one given, else the one that fits this computer).", flags: &[],
         own: &[
-            COST_PROMPT,
-            COST_NEW,
-            COST_CHUNK,
-            COST_LOAD,
-            COST_PREDICT,
-            COST_RATES,
-            COST_PLACEMENT,
-            COST_GPU_EXPERTS,
-            COST_HIT,
-            COST_RAM_EXPERTS,
-            NO_GPU,
+            DRAFT,
+            EXPERT_CACHE,
             HF_TOKEN,
+            LOSSY,
+            NO_DRAFT,
+            PACK,
+            SPLIT,
+        ] },
+    Cmd { name: "costs", args: "MODEL[:LEVEL] [--predict]", summary: "a model's cost profile and predicted decode speed", detail: "docs/cost-profile.md.", flags: &[],
+        own: &[
+            COST_CHUNK,
+            COST_GPU_EXPERTS,
+            HF_TOKEN,
+            COST_HIT,
+            COST_LOAD,
+            COST_NEW,
+            NO_GPU,
+            COST_PLACEMENT,
+            COST_PREDICT,
+            COST_PROMPT,
+            COST_RAM_EXPERTS,
+            COST_RATES,
         ] },
     Cmd { name: "rates", args: "[--dir DIR]", summary: "this computer's memory tiers, measured", detail: "The GPU's memory, the link to it, the main memory and the disk under DIR.", flags: &[],
         own: &[
             Flag::new("dir", "DIR", "a directory whose disk is measured too, and with a packed model in it the engine's own product"),
             Flag::new("mib", "N", "the MiB of the buffer each tier is read over (512)"),
-            Flag::new("reps", "N", "the passes over it (10)"),
             NO_GPU,
+            Flag::new("reps", "N", "the passes over it (10)"),
         ] },
     Cmd {
         name: "bench",
         args: "MODEL[:LEVEL] [--suite gate|bar|full]",
         summary: "the benchmark harness: fixed prompts at fixed concurrencies, the speed as JSON",
         detail: "docs/bench.md. --compare BASE CAND is the regression gate; --bar is the speed bar of a GPU.",
-        flags: &["context", "users", "machine", "port", "host-memory", "json"],
+        flags: &[],
         own: &[
-            Flag::new("suite", "NAME", "the loads: gate (the default), bar, full, occupancy, ... (docs/bench.md)"),
-            Flag::new("loads", "LIST", "the loads by hand: KIND:USERS, as short:1,4k:8"),
-            Flag::new("runs", "N", "the rounds of each load (5)"),
-            Flag::new("warmup", "N", "the rounds run first and not counted (1)"),
-            Flag::new("max-tokens", "N", "the tokens of each reply (128)"),
             Flag::new("against", "URL", "measure a server that is running, in place of one the bench starts"),
-            Flag::new("model", "NAME", "the model's name in the requests to --against's server"),
-            Flag::new("engine", "NAME", "the engine --against's server is, for the record (glyd for the server the bench starts)"),
-            Flag::new("label", "TEXT", "a label kept in the result"),
-            Flag::new("source", "REPO", "the model the weights came from, for the record"),
-            Flag::new("bits", "B", "the bits a weight of the level, for the record"),
-            Flag::new("params", "B", "the model's parameters, in billions, for the record"),
-            Flag::new("weights-gib", "GIB", "the weights' size where the server does not say it"),
             Flag::new("bandwidth-gbs", "X", "the GPU's memory bandwidth where the bench's table has no figure for it"),
-            Flag::new("quiet", "", "no line for each round"),
+            Flag::new("bar", "", "A B: the speed bar of a GPU, from two results"),
+            Flag::new("bits", "B", "the bits a weight of the level, for the record"),
+            Flag::new("cc", "M.m", "with --bar, the GPU's compute capability where the result does not say it"),
+            Flag::new("compare", "", "BASE CAND: the regression gate, CAND's results against BASE's"),
+            Flag::new("engine", "NAME", "the engine --against's server is, for the record (glyd for the server the bench starts)"),
             Flag::new("eval", "SUITE", "a quality suite run with the loads (gsm8k, gsm8k:N)"),
+            EXPERT_CACHE,
+            Flag::new("family", "NAME", "with --bar, the model's family where the result does not say it"),
+            Flag::new("floor", "X", "with --compare, the least share of a change that is not noise (0.003)"),
+            Flag::new("gpu-name", "NAME", "with --bar, the GPU's name where the result does not say it"),
+            Flag::new("history", "DIR", "with --compare, earlier results on the same GPU and model, for the spread from one session to another"),
+            Flag::new("kl-max", "X", "with --compare and --quality, the largest mean KL that passes (0.005)"),
+            Flag::new("label", "TEXT", "a label kept in the result"),
+            Flag::new("loads", "LIST", "the loads by hand: KIND:USERS, as short:1,4k:8"),
+            Flag::new("max-tokens", "N", "the tokens of each reply (128)"),
+            Flag::new("model", "NAME", "the model's name in the requests to --against's server"),
+            NO_DRAFT,
+            Flag::new("noise", "X", "with --bar, the share of a speed that is noise (0.03)"),
+            Flag::new("out", "FILE", "where the result is written (else the standard output)"),
+            Flag::new("params", "B", "the model's parameters, in billions, for the record"),
             Flag::new("quality", "", "the next-token distribution after 48 prefixes of one text, kept in the result"),
             Flag::new("quality-ref", "FILE", "a result whose distribution the KL is taken against"),
-            Flag::new("out", "FILE", "where the result is written (else the standard output)"),
-            Flag::new("compare", "", "BASE CAND: the regression gate, CAND's results against BASE's"),
-            Flag::new("synthetic", "X", "with --compare, CAND's speeds scaled by X first: the gate's own check"),
-            Flag::new("history", "DIR", "with --compare, earlier results on the same GPU and model, for the spread from one session to another"),
-            Flag::new("z", "X", "with --compare, the deviations of the spread that are noise (3)"),
-            Flag::new("floor", "X", "with --compare, the least share of a change that is not noise (0.003)"),
-            Flag::new("kl-max", "X", "with --compare and --quality, the largest mean KL that passes (0.005)"),
-            Flag::new("bar", "", "A B: the speed bar of a GPU, from two results"),
-            Flag::new("noise", "X", "with --bar, the share of a speed that is noise (0.03)"),
-            Flag::new("gpu-name", "NAME", "with --bar, the GPU's name where the result does not say it"),
-            Flag::new("cc", "M.m", "with --bar, the GPU's compute capability where the result does not say it"),
-            Flag::new("family", "NAME", "with --bar, the model's family where the result does not say it"),
+            Flag::new("quiet", "", "no line for each round"),
             Flag::new("released", "DATE", "with --bar, the model's release date where the result does not say it"),
-            Flag::new("stale-ok", "", "with --bar, results of a model released more than 6 months ago are taken"),
             Flag::new("report", "DIR", "the results in DIR as one table"),
+            Flag::new("runs", "N", "the rounds of each load (5)"),
+            Flag::new("source", "REPO", "the model the weights came from, for the record"),
+            Flag::new("stale-ok", "", "with --bar, results of a model released more than 6 months ago are taken"),
+            Flag::new("suite", "NAME", "the loads: gate (the default), bar, full, occupancy, ... (docs/bench.md)"),
+            Flag::new("synthetic", "X", "with --compare, CAND's speeds scaled by X first: the gate's own check"),
             Flag::new("title", "TEXT", "the title of --report's table"),
-            NO_DRAFT,
-            EXPERT_CACHE,
+            Flag::new("warmup", "N", "the rounds run first and not counted (1)"),
+            Flag::new("weights-gib", "GIB", "the weights' size where the server does not say it"),
+            Flag::new("z", "X", "with --compare, the deviations of the spread that are noise (3)"),
         ],
     },
     Cmd {
@@ -1009,7 +648,7 @@ pub const CMDS: &[Cmd] = &[
         args: "[TOOL]",
         summary: "what to give a program so that it talks to the server on this computer",
         detail: "Lines to paste for the OpenAI SDKs, Claude Code, Ollama's clients, Open WebUI, Continue and curl; nothing is changed.",
-        flags: &["host", "port"],
+        flags: &[],
         own: &[],
     },
     Cmd {
@@ -1017,7 +656,7 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL | PATH",
         summary: "check a model's packed weights bit for bit",
         detail: "A model name is the engine's; a file or directory of packed weights is glyd-gpu's.",
-        flags: &["offline"],
+        flags: &[],
         own: &[],
     },
     Cmd {
@@ -1040,6 +679,274 @@ pub const CMDS: &[Cmd] = &[
 
 /// Exit statuses, one table for the help and the man page.
 pub const EXIT: &[(&str, &str)] = &[("0", "done"), ("1", "an error"), ("3", "not supported (glyd supports MODEL: the engine does not run it)")];
+
+/// A flag of the engine's development commands (glyd-engine's checks and benches, which `CMDS` does not have): how they read it, a value or a switch, and
+/// the commands among them that read it the other way.
+pub struct DevFlag {
+    pub name: &'static str,
+    /// `--NAME VALUE` (true), or `--NAME` alone, the next word not its value (false).
+    pub value: bool,
+    /// The development commands that read it the other way (`packcheck --engine` is a switch where `bench --engine NAME` names an engine).
+    pub but: &'static [&'static str],
+}
+
+impl DevFlag {
+    const fn value(name: &'static str) -> DevFlag {
+        DevFlag { name, value: true, but: &[] }
+    }
+
+    const fn switch(name: &'static str) -> DevFlag {
+        DevFlag { name, value: false, but: &[] }
+    }
+
+    const fn but(self, but: &'static [&'static str]) -> DevFlag {
+        DevFlag { but, ..self }
+    }
+}
+
+/// Every flag the engine's development commands read that the table's commands do not, each once, in the order of the names; and a flag of the table that a
+/// development command reads otherwise than the table's commands do (`report`: `tiercheck --report` is a switch). glyd-engine's test
+/// `every_flag_the_sources_read_is_known` holds it to the flags the sources read, and says the line to add for one that is not here.
+pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
+    DevFlag::value("a"),
+    DevFlag::value("after"),
+    DevFlag::value("b"),
+    DevFlag::switch("bar").but(&["quality"]),
+    DevFlag::switch("best"),
+    DevFlag::value("bf16-pct"),
+    DevFlag::value("block"),
+    DevFlag::value("blocks"),
+    DevFlag::value("bound"),
+    DevFlag::value("box"),
+    DevFlag::value("buf"),
+    DevFlag::value("busy"),
+    DevFlag::switch("by-layers"),
+    DevFlag::value("calibrate"),
+    DevFlag::switch("card"),
+    DevFlag::value("case"),
+    DevFlag::switch("cb2"),
+    DevFlag::switch("chain"),
+    DevFlag::value("check"),
+    DevFlag::value("choice"),
+    DevFlag::value("chunks"),
+    DevFlag::value("codes"),
+    DevFlag::value("cold"),
+    DevFlag::value("cols"),
+    DevFlag::value("conns"),
+    DevFlag::switch("copy"),
+    DevFlag::value("copytest"),
+    DevFlag::switch("cpu-backend"),
+    DevFlag::value("cpu-dump"),
+    DevFlag::switch("cpu-ref"),
+    DevFlag::value("cut"),
+    DevFlag::value("cuts"),
+    DevFlag::value("date"),
+    DevFlag::switch("decode"),
+    DevFlag::switch("decoded"),
+    DevFlag::value("dense"),
+    DevFlag::value("depth"),
+    DevFlag::value("dirs"),
+    DevFlag::value("dump"),
+    DevFlag::value("eff"),
+    DevFlag::switch("encode"),
+    DevFlag::value("engine").but(&["packcheck"]),
+    DevFlag::value("engines"),
+    DevFlag::value("evals"),
+    DevFlag::value("evals-script"),
+    DevFlag::switch("exact"),
+    DevFlag::value("exchange-us"),
+    DevFlag::switch("expect-apart"),
+    DevFlag::value("expert"),
+    DevFlag::value("experts"),
+    DevFlag::value("factor"),
+    DevFlag::value("fills"),
+    DevFlag::value("fixed-us"),
+    DevFlag::value("fixtures"),
+    DevFlag::value("floor").but(&["storecheck", "usercheck"]),
+    DevFlag::value("fmt"),
+    DevFlag::value("fmts"),
+    DevFlag::switch("fp8").but(&["ceiling"]),
+    DevFlag::value("from"),
+    DevFlag::value("gain"),
+    DevFlag::value("gap-us"),
+    DevFlag::value("gathers"),
+    DevFlag::value("gib"),
+    DevFlag::switch("glm"),
+    DevFlag::value("glyd"),
+    DevFlag::switch("gpu"),
+    DevFlag::value("gpus"),
+    DevFlag::switch("hb"),
+    DevFlag::value("head-rows"),
+    DevFlag::switch("help"),
+    DevFlag::value("hi"),
+    DevFlag::value("home"),
+    DevFlag::switch("huge"),
+    DevFlag::value("ids"),
+    DevFlag::switch("ignore-eos"),
+    DevFlag::switch("join"),
+    DevFlag::value("k"),
+    DevFlag::value("kernel"),
+    DevFlag::switch("kernels"),
+    DevFlag::value("kl"),
+    DevFlag::value("kv"),
+    DevFlag::switch("kv-host"),
+    DevFlag::switch("kv12"),
+    DevFlag::switch("last"),
+    DevFlag::value("latent"),
+    DevFlag::value("layer"),
+    DevFlag::value("layers"),
+    DevFlag::value("layers-every"),
+    DevFlag::value("layout"),
+    DevFlag::value("least"),
+    DevFlag::value("lengths"),
+    DevFlag::value("lens"),
+    DevFlag::value("level"),
+    DevFlag::value("levels"),
+    DevFlag::switch("list-cases"),
+    DevFlag::switch("load").but(&["stackcheck"]),
+    DevFlag::value("logprobs"),
+    DevFlag::value("long"),
+    DevFlag::value("lora").but(&["kindcheck"]),
+    DevFlag::value("m"),
+    DevFlag::value("max"),
+    DevFlag::value("maximum"),
+    DevFlag::value("mb"),
+    DevFlag::value("measured"),
+    DevFlag::value("minimum"),
+    DevFlag::value("mirostat"),
+    DevFlag::value("misses"),
+    DevFlag::switch("mla"),
+    DevFlag::value("mode"),
+    DevFlag::value("models"),
+    DevFlag::value("modes"),
+    DevFlag::value("moe"),
+    DevFlag::value("n"),
+    DevFlag::value("name"),
+    DevFlag::switch("no-check"),
+    DevFlag::switch("no-graph"),
+    DevFlag::switch("no-mla"),
+    DevFlag::switch("no-side"),
+    DevFlag::switch("no-speed"),
+    DevFlag::switch("no-stream"),
+    DevFlag::switch("no-weights"),
+    DevFlag::value("none"),
+    DevFlag::value("note"),
+    DevFlag::switch("one"),
+    DevFlag::value("only"),
+    DevFlag::value("ops"),
+    DevFlag::switch("p2p"),
+    DevFlag::value("pair-ms"),
+    DevFlag::value("pairs"),
+    DevFlag::value("passes"),
+    DevFlag::switch("patches"),
+    DevFlag::switch("peaked"),
+    DevFlag::switch("pin"),
+    DevFlag::value("pixels"),
+    DevFlag::value("places"),
+    DevFlag::switch("plain"),
+    DevFlag::value("plan").but(&["storebench"]),
+    DevFlag::value("pos"),
+    DevFlag::value("positions"),
+    DevFlag::switch("precise"),
+    DevFlag::switch("predict-only"),
+    DevFlag::value("prefill"),
+    DevFlag::value("prefix"),
+    DevFlag::value("prefixes"),
+    DevFlag::value("probe"),
+    DevFlag::switch("prof"),
+    DevFlag::value("prompt-tokens"),
+    DevFlag::value("prompts"),
+    DevFlag::switch("public"),
+    DevFlag::switch("puzzle"),
+    DevFlag::switch("random-tokens"),
+    DevFlag::value("read"),
+    DevFlag::value("reads"),
+    DevFlag::switch("real"),
+    DevFlag::switch("record").but(&["intake", "usercheck"]),
+    DevFlag::value("records"),
+    DevFlag::switch("ref"),
+    DevFlag::value("ref-dir"),
+    DevFlag::value("ref-from"),
+    DevFlag::switch("refuse"),
+    DevFlag::value("refused"),
+    DevFlag::value("repo"),
+    DevFlag::value("report").but(&["tiercheck"]),
+    DevFlag::value("resident"),
+    DevFlag::value("reuse"),
+    DevFlag::value("revision"),
+    DevFlag::switch("rgb"),
+    DevFlag::value("rows"),
+    DevFlag::switch("same"),
+    DevFlag::switch("score").but(&["dsv4gen"]),
+    DevFlag::value("scratch"),
+    DevFlag::value("seed"),
+    DevFlag::switch("sequence").but(&["floortrace"]),
+    DevFlag::switch("servable"),
+    DevFlag::value("serve-mode"),
+    DevFlag::value("sessions"),
+    DevFlag::value("shapes"),
+    DevFlag::value("share"),
+    DevFlag::value("side"),
+    DevFlag::switch("sidecar"),
+    DevFlag::switch("sim"),
+    DevFlag::value("skew"),
+    DevFlag::value("slots"),
+    DevFlag::value("snap"),
+    DevFlag::switch("speed"),
+    DevFlag::switch("stacked"),
+    DevFlag::value("stagger"),
+    DevFlag::value("stats"),
+    DevFlag::value("steps"),
+    DevFlag::value("synthetic").but(&["calibrate-experts"]),
+    DevFlag::value("t0-moe-us"),
+    DevFlag::value("t0-us"),
+    DevFlag::switch("table"),
+    DevFlag::switch("tables"),
+    DevFlag::value("tasks"),
+    DevFlag::value("threads"),
+    DevFlag::switch("ties"),
+    DevFlag::switch("time"),
+    DevFlag::value("times"),
+    DevFlag::value("tokens"),
+    DevFlag::value("top"),
+    DevFlag::value("tp"),
+    DevFlag::value("url"),
+    DevFlag::value("usage"),
+    DevFlag::value("value"),
+    DevFlag::switch("verbose"),
+    DevFlag::switch("version"),
+    DevFlag::value("vocab"),
+    DevFlag::value("wait"),
+    DevFlag::value("warm"),
+    DevFlag::value("widths"),
+    DevFlag::value("worker-exe"),
+    DevFlag::switch("workers"),
+];
+
+/// The line of `DEV_COMMAND_FLAGS` for `name`, where it has one.
+pub fn dev_flag(name: &str) -> Option<&'static DevFlag> {
+    DEV_COMMAND_FLAGS.iter().find(|f| f.name == name)
+}
+
+/// Whether `--name` takes the next word as its value where `command` (the first word; None where there is none) reads it: as the table says for a command
+/// that takes it; else as its line of `DEV_COMMAND_FLAGS` says (the other way for a command it names); else a value, but a switch where every command that
+/// takes it reads it as one.
+pub fn takes_value(command: Option<&str>, name: &str) -> bool {
+    if let Some(f) = command.and_then(cmd).and_then(|c| c.all_flags().find(|f| f.is(name))) {
+        return !f.value.is_empty();
+    }
+    if let Some(d) = dev_flag(name) {
+        return d.value != command.is_some_and(|c| d.but.contains(&c));
+    }
+    let mut taken = FLAGS.iter().chain(CMDS.iter().flat_map(|c| c.own)).filter(|f| f.is(name)).peekable();
+    taken.peek().is_none() || taken.any(|f| !f.value.is_empty())
+}
+
+/// Every name a flag is taken by: the table's flags (with their other names) and the development commands'.
+pub fn every_name() -> impl Iterator<Item = &'static str> {
+    let table = FLAGS.iter().chain(CMDS.iter().flat_map(|c| c.own)).flat_map(|f| std::iter::once(f.name).chain(f.also.iter().copied()));
+    table.chain(DEV_COMMAND_FLAGS.iter().map(|d| d.name))
+}
 
 pub fn cmd(name: &str) -> Option<&'static Cmd> {
     CMDS.iter().find(|c| c.name == name)
@@ -1078,7 +985,7 @@ pub fn help(name: &str) -> Option<String> {
     }
     // (a column as wide as the command's longest flag needs: no flag runs into its words)
     let w = c.all_flags().map(|f| flag_usage(f).len() + 2).max().unwrap_or(0).max(24);
-    let shared: Vec<&Flag> = c.flags.iter().filter_map(|n| flag(n)).collect();
+    let shared: Vec<&Flag> = c.shared().collect();
     let own: Vec<&Flag> = c.own.iter().filter(|f| !f.dev).collect();
     let dev: Vec<&Flag> = c.own.iter().filter(|f| f.dev).collect();
     for (title, list) in
@@ -1346,7 +1253,7 @@ pub fn config_page() -> String {
         s.push_str(&format!("| `{}` | {} | {} |\n", f.key(), kind_words(f.kind()), cell(&capital(f.text))));
     }
     s.push_str("\n## Flags that the file does not set\n\nThese are a command line's or the environment's alone.\n\n| Flag | Environment | What |\n| :--- | :--- | :--- |\n");
-    let taken = |f: &Flag| ["serve", "service"].iter().any(|c| cmd(c).is_some_and(|c| c.flags.contains(&f.name)));
+    let taken = |f: &Flag| ["serve", "service"].iter().any(|c| f.on.contains(c));
     for f in FLAGS.iter().filter(|f| f.scope == Scope::None && taken(f) && f.name != "json") {
         s.push_str(&format!("| `{}` | `{}` | {} |\n", flag_usage(f), f.env(), cell(&capital(f.text))));
     }
@@ -1464,9 +1371,13 @@ pub fn man() -> String {
             roff(&capital(c.summary)) + ".",
             roff(c.detail)
         ));
-        if !c.flags.is_empty() {
-            let list: Vec<String> = c.flags.iter().filter_map(|n| flag(n)).map(flag_usage).collect();
-            s.push_str(&format!(".br\nFlags: {}\n", roff(&list.join(", "))));
+        // (each on a line of its own: a flag added touches one line)
+        let shared: Vec<String> = c.shared().map(flag_usage).collect();
+        if !shared.is_empty() {
+            s.push_str(".br\nFlags:\n");
+            for f in shared {
+                s.push_str(&format!(".br\n{}\n", roff(&f)));
+            }
         }
         // (its own flags, each with what it does there: the section of shared flags below has the others)
         for f in c.own.iter().filter(|f| !f.dev) {
@@ -1501,13 +1412,21 @@ mod tests {
 
     #[test]
     fn every_flag_a_command_names_is_in_the_table_and_no_command_is_twice() {
-        for c in CMDS {
-            for f in c.flags {
-                assert!(flag(f).is_some(), "{}: --{f} is not in FLAGS", c.name);
+        for f in FLAGS {
+            assert!(!f.on.is_empty(), "--{}: no command takes it (.on)", f.name);
+            for c in f.on {
+                assert!(cmd(c).is_some(), "--{}: .on names {c}, which is no command of the table", f.name);
             }
+        }
+        for c in CMDS {
             // (a command's own flag is no shared one under another row, and no command takes a name twice)
             for f in c.own {
-                assert!(!FLAGS.iter().any(|x| x.is(f.name) || f.also.iter().any(|a| x.is(a))), "{}: --{} is a shared flag: name it in flags", c.name, f.name);
+                assert!(
+                    !FLAGS.iter().any(|x| x.is(f.name) || f.also.iter().any(|a| x.is(a))),
+                    "{}: --{} is a shared flag: name the command in its .on",
+                    c.name,
+                    f.name
+                );
             }
             let names: Vec<&str> = c.all_flags().flat_map(|f| std::iter::once(f.name).chain(f.also.iter().copied())).collect();
             for n in &names {
@@ -1519,6 +1438,41 @@ mod tests {
         for f in FLAGS {
             assert_eq!(FLAGS.iter().filter(|o| o.name == f.name).count(), 1, "{}", f.name);
         }
+    }
+
+    /// Each list of flags is in the order of the names (`FLAGS`, each command's own, `DEV_COMMAND_FLAGS`), each name once, so that two changes that each add a
+    /// flag add different lines; a line of `DEV_COMMAND_FLAGS` names development commands, not the table's, and a flag of the table it reads otherwise.
+    #[test]
+    fn every_list_of_flags_is_in_the_order_of_the_names() {
+        let ordered = |what: &str, names: Vec<&str>| {
+            for w in names.windows(2) {
+                assert!(w[0] < w[1], "{what}: --{} before --{}: each list of flags is in the order of the names, each once", w[0], w[1]);
+            }
+        };
+        ordered("FLAGS", FLAGS.iter().map(|f| f.name).collect());
+        for c in CMDS {
+            ordered(&format!("{}'s own", c.name), c.own.iter().map(|f| f.name).collect());
+        }
+        ordered("DEV_COMMAND_FLAGS", DEV_COMMAND_FLAGS.iter().map(|d| d.name).collect());
+        for d in DEV_COMMAND_FLAGS {
+            for c in d.but {
+                assert!(cmd(c).is_none(), "--{}: .but names {c}, a command of the table, which reads the flag as its entry says", d.name);
+            }
+        }
+    }
+
+    /// `Cmd::flags` is retired: a shared flag names its commands (`Flag::on`). A name there, a branch's of before, fails here with what to write in its place.
+    #[test]
+    fn no_command_lists_its_shared_flags_by_hand() {
+        let old: Vec<String> = CMDS
+            .iter()
+            .flat_map(|c| {
+                c.flags.iter().map(move |n| {
+                    format!("{}'s flags names --{n}: take it out of the list and add \"{}\" to .on(&[...]) on --{n}'s entry in FLAGS", c.name, c.name)
+                })
+            })
+            .collect();
+        assert!(old.is_empty(), "{}", old.join("\n"));
     }
 
     /// A flag of another command is refused, naming the commands that take it (`fit --port`, `run --users`, `pull --context` and `ls --lora` were taken and did
