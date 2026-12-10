@@ -1114,8 +1114,7 @@ mod tests {
     /// rotary are the text model's (the wrapper has no `rms_norm_eps`), its base the top level's `rope_theta` beside the text model's yarn parameters.
     #[test]
     fn config_of_a_dense_text_model_inside_a_wrapper() {
-        let h: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/headers/Nemotron-3.5-Rerank-1B-BF16.json")).unwrap();
+        let h: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/headers/Nemotron-3.5-Rerank-1B-BF16.json")).unwrap();
         let c = Config::parse(h["config"].as_str().unwrap(), "config.json", None).unwrap_or_else(|e| panic!("{}", e.msg));
         assert_eq!((c.hidden, c.layers, c.heads, c.kv_heads, c.head_dim, c.inter, c.vocab), (2048, 16, 24, 8, 128, 6144, 131072));
         assert!(c.tie && c.eps == 1e-5 && c.rope_theta == 1e6 && c.max_pos == 262144, "{c:?}");
