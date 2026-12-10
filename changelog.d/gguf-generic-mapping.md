@@ -1,0 +1,1 @@
+- GGUF files are read from llama.cpp's standard metadata keys and tensor names, aligned to the family's own description, so a family whose converter writes only those needs no table row of its own; the 29 families' rows now hold only their exceptions. A file whose architecture has no row and does not align is refused naming the tensors and metadata keys that did not.
