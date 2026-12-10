@@ -75,7 +75,9 @@ llama.cpp computes from the same blocks, and held as bf16, rounded to the neares
 - Memory and speed are a 16-bit model's at the level it runs at, not the file's: a Q4_K_M file of a 1.7B model is 1.1 GB on disk and 2.2 GiB
   on the GPU at penguin. A lossy level (`FILE.gguf:kestrel`) packs the decoded values further. The first run decodes the file into a
   directory of the cache (`$GLYD_CACHE/gguf/`, 2 bytes a weight), and later runs find it there. `glyd ls` shows that copy under its
-  repo, and `glyd rm REPO` (or `glyd rm FILE.gguf` for a file of your own, which stays) takes it out with its packed copies.
+  repo, and `glyd rm REPO` (`glyd rm REPO:Q4_K_M` for one of its files, or `glyd rm FILE.gguf` for a file of your own, which stays) takes it
+  out with its packed copies. The copy records its repo, so `glyd rm REPO` finds it after the repo's files are gone from the Hub's cache too;
+  `glyd ls` lists what is left of models that are not downloaded under the name `glyd rm` takes.
 - A file with a type that is not decoded (the IQ types, the ternary ones, MXFP4, NVFP4) is refused, naming the types it holds.
 - Where the release is on the Hub, its own weights are the better choice: the same memory, and lossless.
 
