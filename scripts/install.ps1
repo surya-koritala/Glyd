@@ -40,6 +40,16 @@ function Uninstall-Glyd {
             catch { $stuck += $p }
         }
     }
+    # (and glyd update's two folders beside the install folder, made by it and holding its files alone: NAME.previous, the build an update replaced, with its
+    # glyd.exe; .NAME.update, its staging folder, with its lock file. Each is taken out whole only where it holds that file)
+    $leaf = Split-Path -Leaf $Home_.TrimEnd('\')
+    $beside = Split-Path -Parent $Home_.TrimEnd('\')
+    $updates = @{ (Join-Path $beside "$leaf.previous") = 'glyd.exe'; (Join-Path $beside ".$leaf.update") = 'lock' }
+    foreach ($d in $updates.Keys) {
+        if (-not (Test-Path -LiteralPath (Join-Path $d $updates[$d]))) { continue }
+        try { Remove-Item -Recurse -Force -LiteralPath $d; $gone += $d }
+        catch { $stuck += $d }
+    }
     $entries = @(([Environment]::GetEnvironmentVariable('Path', 'User')) -split ';' | Where-Object { $_ })
     $rest = @($entries | Where-Object { $_.TrimEnd('\') -ne $Home_.TrimEnd('\') })
     if ($rest.Count -ne $entries.Count) {
