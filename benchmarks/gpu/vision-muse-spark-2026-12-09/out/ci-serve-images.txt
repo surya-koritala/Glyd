@@ -1,0 +1,28 @@
+== muse
+TMP/muse/config.json: a tower of 3 layers over 384 (attention over windows, attention over the image, attention over windows), rows of 1024; 17 steps
+  the patch stage: 3.185e-3 (bound 1e-2)
+  layer 0 (attention over windows; the reference's own noise 5.6e-3): 4.630e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 5.4e-3): 8.621e-3 (bound 2e-2)
+  layer 2 (attention over windows; the reference's own noise 5.1e-3): 3.472e-3 (bound 2e-2)
+  the projector: 5.814e-3 (bound 1e-2)
+TMP/img/wide.png: 16 x 22 patches, 88 tokens; each stage on the engine's own input within its bound, the nearest 0.58 of it (the projector 5.814e-3 (bound 1e-2)); the whole tower 1.012e-2 from the reference (18732 of 90112 values the same bits) and 8.873e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 8.863e-3; the tower 3 ms, the reference 250 ms
+  the patch stage: 1.712e-3 (bound 1e-2)
+  layer 0 (attention over windows; the reference's own noise 6.3e-3): 5.025e-3 (bound 2e-2)
+  layer 1 (attention over the image; the reference's own noise 5.5e-3): 6.696e-3 (bound 2e-2)
+  layer 2 (attention over windows; the reference's own noise 5.0e-3): 3.846e-3 (bound 2e-2)
+  the projector: 2.762e-3 (bound 1e-2)
+TMP/img/tall.png: 30 x 10 patches, 75 tokens; each stage on the engine's own input within its bound, the nearest 0.33 of it (layer 1 (attention over the image; the reference's own noise 5.5e-3) 6.696e-3 (bound 2e-2)); the whole tower 1.105e-2 from the reference (16278 of 76800 values the same bits) and 8.860e-3 from the reference in f32, the reference's own noise floor (its rounding points against f32) 9.580e-3; the tower 3 ms, the reference 214 ms
+PASS towercheck
+an image's tokens by its size and the model's settings: {'wide': 88, 'tall': 75, 'other': 88, 'large': 252}
+PASS the_model_says_it_reads_images
+PASS an_image_is_its_tokens_in_the_prompt
+PASS the_same_request_twice_is_the_same_reply
+PASS a_large_image_is_its_tokens
+PASS two_images_in_a_message
+PASS an_image_in_a_later_turn
+PASS a_stream_with_an_image
+PASS the_anthropic_image_block
+PASS ollamas_images
+PASS bytes_that_are_no_image_are_refused_in_words
+all passed
+ok   muse with --exact-replies: refused at the start, in words

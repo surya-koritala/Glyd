@@ -364,10 +364,13 @@ enum Comp {
 }
 
 /// Whether a tensor is a vision tower's or its projector's, by its name: the Qwen-VL tower's (`visual.`) and a tower of stages' (LFM3-VL's, Granite
-/// Vision's, MiniCPM-V's: `vision_tower.`, their projectors and merger, Granite Vision's newline row). The engine reads a tower of stages from the files
-/// for each image and holds none of it on the GPU between images: a save keeps its tensors, and they are no part of the model's resident bytes.
+/// Vision's, MiniCPM-V's: `vision_tower.`, their projectors and merger, Granite Vision's newline row; Muse Spark's adapter and projection). The engine
+/// reads a tower of stages from the files for each image and holds none of it on the GPU between images: a save keeps its tensors, and they are no part
+/// of the model's resident bytes.
 fn tower(name: &str) -> bool {
-    ["visual.", "vision_tower.", "multi_modal_projector.", "layerwise_projectors.", "spatial_projectors."].iter().any(|p| name.contains(p))
+    ["visual.", "vision_tower.", "multi_modal_projector.", "layerwise_projectors.", "spatial_projectors.", "vision_adapter.", "vision_projection."]
+        .iter()
+        .any(|p| name.contains(p))
         || name.starts_with("model.merger.")
         || name == "model.image_newline"
 }

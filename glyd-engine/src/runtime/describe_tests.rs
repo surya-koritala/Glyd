@@ -10432,17 +10432,18 @@ fn nemotron_3_embed_is_the_dense_kind_read_both_ways_and_alone() {
     refused(wrapped, "inside its vision-language wrapper");
 }
 
-/// Muse Spark's vision tower (the release's config.json): patches of 14 two frames deep, a frame's channels in turn, in blocks of 2 x 2; the patch
+/// Muse Spark's vision tower (the release's recorded header): patches of 14 two frames deep, a frame's channels in turn, in blocks of 2 x 2; the patch
 /// product with no bias and the table of 32 x 32 resampled, then `ln_pre`; 50 layers of 16 heads of 96 and 8,960 neurons, each fourth and the last over
 /// the image and the rest over windows of 32 x 32 patches, the axial rotary at 10,000; the adapter (`ln_post`, blocks of 2 x 2 interleaved, 4,096
 /// neurons, a GELU after each of its two products) and the projection into the text's 8,192; the image's tokens between the marks the tokenizer
-/// names, at their places in the sequence. Its 809 tensors are the release's names (as its index lists them: the tower's six, 16 a layer, the
-/// adapter's two and the projection), and the kernels take it. Refused in words: a table that is not square, a rotary that is not axial, a layer of
+/// names, at their places in the sequence. Its 809 tensors are the release's, by name and shape (the tower's six, 16 a layer, the adapter's two and
+/// the projection), and the kernels take it. Refused in words: a table that is not square, a rotary that is not axial, a layer of
 /// another type, merged rows other than the tower's width in blocks. A config with no vision_config is the text model alone, its tower left by name.
 #[test]
 fn muse_spark_describes_its_tower_of_windows() {
     use super::kinds::{Act, Adapter, ImagePositions, PatchEmbed, Patches, Splice, TowerLayer, TowerMixer, TowerOut};
-    let base = fixture("muse_spark_config.json");
+    let h = fixture("headers/Muse-Spark-Open-816B-A42B.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
     let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
     let t = d.tower.as_ref().expect("its tower");
     assert_eq!(
@@ -10499,6 +10500,14 @@ fn muse_spark_describes_its_tower_of_windows() {
         })
         .collect();
     assert_eq!((named.len(), &named), (809, &released));
+    // (every tower tensor the description reads is the release's at its shape, as its header records them)
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let rows: Vec<_> = table.rows.iter().filter(|r| released.contains(&r.name)).collect();
+    assert_eq!(rows.len(), 809);
+    for r in rows {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert_eq!((d.shapes.get(&r.name), r.dtype.as_str()), (Some(&want), "BF16"), "{}", r.name);
+    }
     for (name, shape) in [
         ("model.vision_tower.patch_embedder.patch_embedding.weight", vec![1536, 1176]),
         ("model.vision_tower.patch_embedder.position_embedding_table.weight", vec![1024, 1536]),

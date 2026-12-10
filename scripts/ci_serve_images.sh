@@ -64,7 +64,10 @@ for c in lfm3-vl granite-vision minicpm-v north muse; do
         echo "$c: serve --exact-replies did not end with an error"
         exit 1
     fi
-    grep -q "exact replies (--exact-replies) are not held for this model: it reads images" "$tmp/exact-$c.log" \
+    # (Muse Spark's model has experts, which the flag refuses first)
+    why="it reads images"
+    [ "$c" = muse ] && why="it has experts"
+    grep -q "exact replies (--exact-replies) are not held for this model: $why" "$tmp/exact-$c.log" \
         || { echo "$c: serve --exact-replies did not say why it is refused"; tail -20 "$tmp/exact-$c.log"; exit 1; }
     echo "ok   $c with --exact-replies: refused at the start, in words"
 done

@@ -573,7 +573,7 @@ impl Prep {
             || num("patch_size").is_some_and(|x| x != cut.patch)
             || num("merge_size").is_some_and(|x| x != cut.merge)
             || num("temporal_patch_size").is_some_and(|x| x != cut.frames)
-            || num("resample").is_some_and(|r| r != 1)
+            || pc.get("resample").and_then(Value::as_u64).is_some_and(|r| r != 1)
             || !halves("image_mean")
             || !halves("image_std")
             || off
