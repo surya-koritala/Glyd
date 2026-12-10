@@ -2,14 +2,15 @@
 # CI runner pools on AWS (us-east-1): a machine is started for each job queued for a pool; it runs that one job and ends, or ends after 10 minutes with no job,
 # or 6 hours after it starts. Run by .github/workflows/runners.yml (its scaler job); by hand too (it then uses the AWS profile and gh login of the shell).
 #
-#   runners.sh tick             one pass: count the spend, set AWS_CI, start runners for queued jobs, move a sleeping Mac's job, tidy up
+#   runners.sh tick             one pass: count the spend, set AWS_CI, start runners for queued jobs, move a sleeping Mac's job, run again a job whose
+#                               spot machine AWS took back, tidy up
 #   runners.sh loop [SECONDS]   a pass a minute while a run is in progress, for at most SECONDS (default 540); one pass when nothing runs (AWS_LOOP_IDLE=1:
 #                               a pass a minute for SECONDS whatever runs)
 #   runners.sh launch POOL      start one runner of POOL now (the spend cap still applies)
 #   runners.sh status           the pools, their runners and machines, and the spend
-#   runners.sh selftest         the fork filter, the cap, the ledger's reads and writes, the count of queued jobs and the Mac's move, on made-up
-#                               data (no AWS, no GitHub)
-#   DRY_RUN=1 ...               decide and print, change nothing (no machine started or ended, no variable written, no run cancelled)
+#   runners.sh selftest         the fork filter, the cap, the ledger's reads and writes, the count of queued jobs, the Mac's move and the job run again
+#                               after AWS took back its spot machine, on made-up data (no AWS, no GitHub)
+#   DRY_RUN=1 ...               decide and print, change nothing (no machine started or ended, no variable written, no run cancelled or run again)
 #
 # Pools (the label a job asks for: runs-on ["self-hosted","<label>"]):
 #   aws-linux-x64    c7i.2xlarge  image.sh's CI image   runner-linux.sh  the seconds-long Linux jobs (the PC's light runners carry the label too)
@@ -50,6 +51,12 @@
 # job has waited MAC_WAIT seconds (600) with no runner, and nothing else of the run queued or running but that job's dependents (`Full tier`,
 # `CI result`), is added to the repository variable MACOS_FALLBACK (run ids, space-separated, the last 20), cancelled, and its failed jobs are run again
 # once it has ended: the macOS job of a run listed there goes to GitHub's macOS (ci.yml reads the variable again for the re-run). A run is moved once.
+#
+# A spot machine that AWS takes back mid-job (its spot request's status `instance-terminated-no-capacity`; the machine ends with the reason
+# Server.SpotInstanceTermination) ends its job as "the self-hosted runner lost communication with the server": the job that ran on it is recorded in the
+# ledger (`reclaimed`, the last 20) and, once its run has ended with that job failed, run again (GitHub's re-run of a job: the job and the jobs that
+# need it, `CI result` among them); while the job run again waits for a machine, its pool's machines are started on-demand. A run's job is run again so
+# once (by its name): lost a second time, it stays failed.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=${GITHUB_REPOSITORY:-surya-koritala/Glyd}
@@ -61,7 +68,7 @@ MAX_CPU=${AWS_MAX_MACHINES:-12}
 MAX_POOL=${AWS_MAX_POOL:-8}
 IDLE_MIN=${IDLE_MIN:-10}
 OVERFLOW_AFTER=${AWS_OVERFLOW_AFTER:-120}
-MARKETS=${AWS_MARKETS:-spot on-demand}  # ("on-demand" alone: no spot machine, which AWS may take back mid-job)
+MARKETS=${AWS_MARKETS:-spot on-demand}  # ("on-demand" alone: no spot machine, which AWS may take back mid-job; a job lost so runs again on-demand: reclaim)
 # (the account's spot quota for these types is 32 vCPU, shared with the project's other machines: CI holds at most AWS_SPOT_MAX spot machines, 3 = 24 vCPU)
 SPOT_MAX=${AWS_SPOT_MAX:-3}
 LEDGER_VAR=${AWS_LEDGER_VAR:-AWS_CI_LEDGER}  # (another name for a test: a made-up ledger beside the real one)
@@ -258,7 +265,8 @@ own_runs() { # runs JSON on stdin -> "<id> <updated_at>" of the watched workflow
     | "\(.id) \(.updated_at)"'
 }
 # The runs, then each run's jobs: $work/alljobs has a line a job (tab-separated: run id, job id, status, queued since, its runner or `-` before one has
-# taken it, labels joined by commas, name), $work/queued a line a job queued for a pool with no runner yet ("<run> <label> <seconds queued>").
+# taken it, labels joined by commas, name, the run's attempt, its conclusion or `-`), $work/queued a line a job queued for a pool with no runner yet
+# ("<run> <label> <seconds queued>").
 queued_jobs() {
   local s run at f i
   # (GitHub answers 502 now and then: three tries, and a pass that still cannot list the runs starts and cancels nothing)
@@ -279,7 +287,7 @@ queued_jobs() {
   # could not be read has none this pass.
   mkdir -p "$work/jobs"
   echo '.jobs[] | [.run_id, .id, .status, ((.created_at // "1970-01-01T00:00:00Z") | fromdateiso8601),
-    (if (.runner_name // "") == "" then "-" else .runner_name end), (.labels | join(",")), .name] | @tsv' > "$work/jobs.jq"
+    (if (.runner_name // "") == "" then "-" else .runner_name end), (.labels | join(",")), .name, (.run_attempt // 1), (.conclusion // "-")] | @tsv' > "$work/jobs.jq"
   while read -r run at; do
     f="$work/jobs/$run"
     if [ -s "$f" ] && [ "$(sed -n '1s/^# \([^ ]*\) .*$/\1/p' "$f")" = "$at" ] && [ $((NOW - $(sed -n '1s/^# [^ ]* //p' "$f"))) -lt 180 ] \
@@ -341,6 +349,82 @@ mac_fallback() { # ledger file
   done < "$work/mac-stuck"
 }
 
+# The pools' spot machines that AWS took back (it lists an ended machine for about an hour): "<runner> <pool> <instance>"
+taken_back() {
+  aws ec2 describe-instances --filters Name=tag:Project,Values=glyd-ci Name=tag-key,Values=Pool Name=instance-lifecycle,Values=spot \
+      Name=instance-state-name,Values=shutting-down,terminated --output json \
+    | jq -r '.Reservations[].Instances[] | select((.StateReason.Code // "") == "Server.SpotInstanceTermination")
+        | (reduce (.Tags // [])[] as $x ({}; .[$x.Key] = $x.Value)) as $t
+        | select(($t.Runner // "") != "" and ($t.Pool // "") != "") | "\($t.Runner) \($t.Pool) \(.InstanceId)"'
+}
+# A job whose spot machine AWS took back mid-job: recorded in the ledger (.reclaimed, the last 20) when its machine is found ended so; once its run has
+# ended with the job failed, the job is run again (and the jobs that need it); while the job run again waits for a machine of its pool (an hour at most),
+# the pool's machines start on-demand ($work/ondemand, read by `markets`). A run's job (by its name) is run again so once.
+reclaim() { # ledger file
+  local L=$1 runner pool iid run job attempt name i n at st ra concl fate label
+  : > "$work/ondemand"
+  if ! taken_back > "$work/taken" 2> "$work/taken.err"; then
+    say "AWS did not list the machines it took back: $(tail -1 "$work/taken.err" | cut -c1-200)"; : > "$work/taken"
+  fi
+  while read -r runner pool iid; do
+    read -r run job attempt <<< "$(awk -F'\t' -v r="$runner" '$5 == r { print $1, $2, $8; exit }' "$work/alljobs")"
+    [ -n "$run" ] || continue
+    name=$(awk -F'\t' -v r="$runner" '$5 == r { print $7; exit }' "$work/alljobs")
+    if jq -e --argjson r "$run" --arg n "$name" '.reclaimed // [] | any(.run == $r and .name == $n)' "$L" > /dev/null; then continue; fi
+    say "run $run: AWS took back the spot machine of its job \"$name\" ($runner, $iid): the job runs again on an on-demand machine once the run has ended"
+    jq --argjson r "$run" --argjson j "$job" --argjson a "${attempt:-1}" --arg n "$name" --arg p "$pool" --arg rn "$runner" --arg i "$iid" --argjson now "$NOW" \
+      '.reclaimed = ((.reclaimed // []) + [{run: $r, job: $j, attempt: $a, name: $n, pool: $p, runner: $rn, instance: $i, at: $now}] | .[-20:])' "$L" > "$L.new" \
+      && mv "$L.new" "$L"
+  done < "$work/taken"
+  # each job recorded and not yet settled: once its run has ended (GitHub runs a job again only then), run again where it failed
+  n=$(jq '.reclaimed // [] | length' "$L")
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    fate=""
+    if ! jq -e --argjson i "$i" '.reclaimed[$i] | has("done")' "$L" > /dev/null \
+        && read -r run job attempt at <<< "$(jq -r --argjson i "$i" '.reclaimed[$i] | "\(.run) \(.job) \(.attempt) \(.at)"' "$L")" \
+        && gh api "repos/$REPO/actions/runs/$run" > "$work/run.json" 2> /dev/null; then
+      name=$(jq -r --argjson i "$i" '.reclaimed[$i].name' "$L")
+      read -r st ra <<< "$(jq -r '"\(.status) \(.run_attempt // 1)"' "$work/run.json")"
+      if [ "$ra" != "$attempt" ]; then
+        fate="run again with the run (attempt $ra)"
+      elif [ "$st" != completed ]; then
+        [ $((NOW - at)) -lt 86400 ] || fate="not run again: its run did not end in a day"
+      else
+        concl=$(gh api "repos/$REPO/actions/jobs/$job" 2> /dev/null | jq -r '.conclusion // ""') || concl=""
+        if [ -z "$concl" ]; then
+          :
+        elif [ "$concl" != failure ]; then
+          fate="not run again: the job ended $concl"
+        elif jq -e --argjson r "$run" '.rerun // [] | index($r) != null' "$L" > /dev/null; then
+          fate="run again with the run's failed jobs"
+        elif [ "$DRY" = 1 ]; then
+          say "(dry run) would run job $job (\"$name\") of run $run again, its pool's machine on-demand"
+        elif gh api -X POST "repos/$REPO/actions/jobs/$job/rerun" > /dev/null; then
+          fate="run again"; say "run $run: its job \"$name\", whose spot machine AWS took back, runs again on an on-demand machine"
+        else
+          fate="not run again: GitHub refused"; say "run $run: job $job (\"$name\") not run again: GitHub refused"
+        fi
+      fi
+    fi
+    if [ -n "$fate" ]; then
+      jq --argjson i "$i" --arg f "$fate" --argjson now "$NOW" \
+        '.reclaimed[$i].done = $f | if ($f | startswith("run again")) then .reclaimed[$i].rerun_at = $now else . end' "$L" > "$L.new" && mv "$L.new" "$L"
+    fi
+    i=$((i + 1))
+  done
+  # the pools whose machines start on-demand this pass: a job run again here in the last hour is queued for one
+  jq -r --argjson now "$NOW" '.reclaimed // [] | .[] | select(.rerun_at != null and $now - .rerun_at < 3600) | "\(.run) \(.pool)"' "$L" \
+    | while read -r run pool; do
+        case $pool in aws-ci-cpu) label=ci-cpu ;; *) label=$pool ;; esac
+        if awk -v r="$run" -v l="$label" '$1 == r && $2 == l { f = 1 } END { exit !f }' "$work/queued"; then echo "$pool"; fi
+      done | sort -u > "$work/ondemand"
+}
+# The markets a machine of the pool is tried in, in order: on-demand alone while a job run again after AWS took back its spot machine waits for the pool
+markets() { # pool
+  if grep -qx -- "$1" "$work/ondemand" 2> /dev/null; then echo on-demand; else echo "$MARKETS"; fi
+}
+
 # One runner, registered just in time for one job: its name and one-use configuration (and its id, to remove it if no machine starts)
 jit_config() { # pool name -> JSON
   local wf=_work
@@ -352,10 +436,11 @@ jit_config() { # pool name -> JSON
 }
 
 launch() { # pool -> instance id on stdout; 1 when no subnet would take it; 2 when the account's vCPU quota is full (not a failure: wait)
-  local pool=$1 type ami os ud src name rid market subnet id disk quota=0
-  type=$(pool_type "$pool"); ami=$(pool_ami "$pool"); os=$(pool_os "$pool")
+  local pool=$1 type ami os ud src name rid market mk subnet id disk quota=0
+  type=$(pool_type "$pool"); ami=$(pool_ami "$pool"); os=$(pool_os "$pool"); mk=$(markets "$pool")
   if [ -z "$ami" ] || [ -z "$SUBNETS" ] || [ -z "$SG" ]; then say "$pool: no image, subnets or security group configured"; return 1; fi
-  if [ "$DRY" = 1 ]; then say "(dry run) would start $type for $pool"; echo dry-run; return 0; fi
+  [ "$mk" = "$MARKETS" ] || say "$pool: on-demand: a job run again after AWS took back its spot machine waits for this pool"
+  if [ "$DRY" = 1 ]; then say "(dry run) would start $type for $pool ($mk)"; echo dry-run; return 0; fi
   name="$pool-$(openssl rand -hex 4)"
   jit_config "$pool" "$name" > "$work/jit.json"
   rid=$(jq -r .runner.id "$work/jit.json")
@@ -365,7 +450,7 @@ launch() { # pool -> instance id on stdout; 1 when no subnet would take it; 2 wh
   awk -v jitfile="$work/jit.txt" 'BEGIN { getline jit < jitfile } { gsub(/__JIT__/, jit); print }' "$src" \
     | sed -e "s|__NAME__|$name|g" -e "s|__IDLE_MIN__|$IDLE_MIN|g" -e "s|__HARD_MIN__|$HARD_MIN|g" > "$ud"
   rm -f "$work/jit.json" "$work/jit.txt"
-  for market in $MARKETS; do
+  for market in $mk; do
     local opts=()
     quota=0
     if [ "$market" = spot ]; then
@@ -435,8 +520,10 @@ tick() {
   # demand and supply
   if queued_jobs; then
     mac_fallback "$L"
+    reclaim "$L"
   else
     say "GitHub did not list the runs: nothing started or cancelled this pass"; : > "$work/queued"; : > "$work/alljobs"; echo 1 > "$work/active"
+    : > "$work/ondemand"
   fi
   # (without the list of runners nothing is started or ended this pass: an empty list would read as every machine done)
   if ! gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.name) \(.status) \(.busy)"' > "$work/runners"; then
@@ -616,15 +703,20 @@ case "${1:-tick}" in
       case "$*" in
         *"runs?status=queued"*) echo '{"workflow_runs": []}' ;;
         *"runs?status=in_progress"*) cat "$fx/runs.json" ;;
+        "api -X POST repos/owner/repo/actions/jobs/"*) echo "job ${4#repos/owner/repo/actions/jobs/}" >> "$fx/calls" ;;
         "api -X POST "*) echo "${4##*/runs/}" >> "$fx/calls" ;;
+        # (a run's status and attempt, $fx/run-ID.json; a job's conclusion, $fx/job-ID.json)
+        "api repos/owner/repo/actions/runs/"*) cat "$fx/run-${2##*/}.json" ;;
+        "api repos/owner/repo/actions/jobs/"*) cat "$fx/job-${2##*/}.json" ;;
         *) bad "gh $*" ;;
       esac
     }
     runs() { jq -n --arg ids "$*" '{workflow_runs: [$ids | split(" ")[] | {id: tonumber, path: ".github/workflows/ci.yml", event: "push",
       updated_at: "2026-12-09T01:07:00Z", head_repository: {full_name: "owner/repo", fork: false}}]}' > "$fx/runs.json"; }
-    job() { # run id status seconds-queued runner labels name
+    job() { # run id status seconds-queued runner labels name [the run's attempt]
       jq -nc --argjson r "$1" --argjson i "$2" --arg s "$3" --arg c "$(jq -nr --argjson t "$((NOW - $4))" '$t | todate')" --arg rn "$5" --arg l "$6" --arg n "$7" \
-        '{run_id: $r, id: $i, status: $s, created_at: $c, runner_name: (if $rn == "" then null else $rn end), labels: ($l | split(",")), name: $n}'
+        --argjson a "${8:-1}" '{run_id: $r, id: $i, status: $s, created_at: $c, runner_name: (if $rn == "" then null else $rn end), labels: ($l | split(",")),
+          name: $n, run_attempt: $a}'
     }
     jobs() { jq -s '{total_count: length, jobs: .}' > "$fx/jobs/$1.json"; }
     export JOBS_FROM="$fx/jobs"
@@ -686,14 +778,70 @@ case "${1:-tick}" in
       || bad "run 100 not cancelled to run again: calls '$(cat "$fx/calls")', ledger $(cat "$work/l.json")"
     mac_fallback "$work/l.json" 2> /dev/null
     [ "$(cat "$fx/calls")" = "100/cancel" ] || bad "a run moved off the Mac once was cancelled again"
+
+    # The spot machine taken back (2026-12-09: the Windows job's machine ended `instance-terminated-no-capacity` and the job failed as "the self-hosted
+    # runner lost communication"): run 300's Windows job ran on aws-windows-x64-s1, which AWS took back; run 301's on aws-windows-x64-s2, which ended
+    # itself. Recorded while the run goes on, not run again before it ends; run again once it has ended with the job failed; its pool's next machine
+    # on-demand while the job waits, another pool's spot first; lost again, not run again (once).
+    MARKETS="spot on-demand"
+    aws() { case "$*" in *"Name=instance-lifecycle,Values=spot"*) cat "$fx/taken.json" ;; *) bad "aws $*" ;; esac; }
+    taken() { # runner ... (each a spot machine AWS took back; aws-windows-x64-s2 ended itself)
+      jq -n --arg r "$*" '{Reservations: [{Instances: ([$r | split(" ")[] | {InstanceId: ("i-" + .), StateReason: {Code: "Server.SpotInstanceTermination"},
+        Tags: [{Key: "Pool", Value: "aws-windows-x64"}, {Key: "Runner", Value: .}]}] + [{InstanceId: "i-s2", StateReason: {Code: "Client.InstanceInitiatedShutdown"},
+        Tags: [{Key: "Pool", Value: "aws-windows-x64"}, {Key: "Runner", Value: "aws-windows-x64-s2"}]}])}]}' > "$fx/taken.json"
+    }
+    taken aws-windows-x64-s1
+    runs 300 301; : > "$fx/calls"; echo '{}' > "$work/l.json"
+    { job 300 3001 in_progress 900 aws-windows-x64-s1 self-hosted,aws-windows-x64 "Windows x86_64 (release build)"
+      job 300 3002 queued 30 "" self-hosted,ci-light "CI result"; } | jobs 300
+    { job 301 3011 in_progress 900 aws-windows-x64-s2 self-hosted,aws-windows-x64 "Windows x86_64 (release build)"; } | jobs 301
+    # (the job has failed already, its run goes on: GitHub runs a job again only once its run has ended)
+    echo '{"status": "in_progress", "run_attempt": 1}' > "$fx/run-300.json"; echo '{"conclusion": "failure"}' > "$fx/job-3001.json"
+    queued_jobs 2> "$work/selftest.err" || bad "the jobs were not listed: $(cat "$work/selftest.err")"
+    reclaim "$work/l.json" 2> /dev/null
+    jq -e '.reclaimed | length == 1 and .[0].run == 300 and .[0].job == 3001 and .[0].pool == "aws-windows-x64" and (.[0] | has("done") | not)' "$work/l.json" > /dev/null \
+      || bad "the job whose spot machine was taken back not recorded (or another with it): $(jq -c .reclaimed "$work/l.json")"
+    [ ! -s "$fx/calls" ] || bad "a job run again before its run ended: $(cat "$fx/calls")"
+    echo '{"status": "completed", "run_attempt": 1}' > "$fx/run-300.json"
+    reclaim "$work/l.json" 2> /dev/null
+    [ "$(cat "$fx/calls")" = "job 3001/rerun" ] && jq -e '.reclaimed | length == 1 and .[0].done == "run again" and .[0].rerun_at != null' "$work/l.json" > /dev/null \
+      || bad "the failed job of an ended run not run again once: calls '$(cat "$fx/calls")', $(jq -c .reclaimed "$work/l.json")"
+    # (the job run again waits for a machine: its pool's starts on-demand, the others' spot first)
+    rm -f "$work/jobs/"*
+    { job 300 3003 queued 30 "" self-hosted,aws-windows-x64 "Windows x86_64 (release build)" 2; } | jobs 300
+    echo '{"status": "in_progress", "run_attempt": 2}' > "$fx/run-300.json"
+    queued_jobs 2> "$work/selftest.err" || bad "the jobs were not listed: $(cat "$work/selftest.err")"
+    reclaim "$work/l.json" 2> /dev/null
+    [ "$(markets aws-windows-x64)" = on-demand ] && [ "$(markets aws-linux-x64)" = "spot on-demand" ] \
+      || bad "markets while the job run again waits: windows '$(markets aws-windows-x64)', linux '$(markets aws-linux-x64)'"
+    # (its machine taken back too: left failed)
+    rm -f "$work/jobs/"*; taken aws-windows-x64-s1 aws-windows-x64-s3
+    { job 300 3004 in_progress 600 aws-windows-x64-s3 self-hosted,aws-windows-x64 "Windows x86_64 (release build)" 2; } | jobs 300
+    echo '{"status": "completed", "run_attempt": 2}' > "$fx/run-300.json"; echo '{"conclusion": "failure"}' > "$fx/job-3004.json"
+    queued_jobs 2> "$work/selftest.err" || bad "the jobs were not listed: $(cat "$work/selftest.err")"
+    reclaim "$work/l.json" 2> /dev/null; reclaim "$work/l.json" 2> /dev/null
+    [ "$(cat "$fx/calls")" = "job 3001/rerun" ] && [ "$(jq '.reclaimed | length' "$work/l.json")" = 1 ] && [ "$(markets aws-windows-x64)" = "spot on-demand" ] \
+      || bad "a job lost twice was run again twice: calls '$(cat "$fx/calls")', $(jq -c .reclaimed "$work/l.json")"
+    # (a run run again by other means before its job was settled, by hand or with its failed jobs: not run again here)
+    echo '{}' > "$work/l.json"; : > "$fx/calls"; rm -f "$work/jobs/"*; taken aws-windows-x64-s1
+    { job 300 3001 in_progress 900 aws-windows-x64-s1 self-hosted,aws-windows-x64 "Windows x86_64 (release build)"; } | jobs 300
+    echo '{"status": "in_progress", "run_attempt": 1}' > "$fx/run-300.json"
+    queued_jobs 2> "$work/selftest.err" || bad "the jobs were not listed: $(cat "$work/selftest.err")"
+    reclaim "$work/l.json" 2> /dev/null
+    echo '{"status": "completed", "run_attempt": 2}' > "$fx/run-300.json"
+    reclaim "$work/l.json" 2> /dev/null
+    [ ! -s "$fx/calls" ] && jq -e '.reclaimed[0].done | startswith("run again with the run")' "$work/l.json" > /dev/null \
+      || bad "a run run again by other means had its job run again too: calls '$(cat "$fx/calls")', $(jq -c .reclaimed "$work/l.json")"
     say "selftest: a fork's pull request is not served; a launch is refused \$0.20 under CI's day cap and near Glyd's month cap; Starlings is not counted;" \
       "a ledger not read is never written, one read keeps each day's higher count; a taken job is not counted as queued; a run whose macOS job waited" \
-      "10 minutes is listed in MACOS_FALLBACK, cancelled and run again, once" ;;
+      "10 minutes is listed in MACOS_FALLBACK, cancelled and run again, once; a job whose spot machine AWS took back is recorded, run again once its run" \
+      "has ended, on an on-demand machine, once" ;;
   status)
     L="$work/ledger.json"
     load_ledger "$L" || echo '{}' > "$L"
     echo "AWS_CI=$(getvar AWS_CI || echo unset)  spend: $(caps_text "$(spend "$L")")"
     jq -r '"ledger: last pass \(.tick // 0 | todate), state \(.state // "-") \(.why // "")"' "$L"
+    jq -r '.reclaimed // [] | .[] | "taken back: run \(.run)'"'"'s \(.name) (\(.runner), \(.instance)) at \(.at | todate): \(.done // "waits for its run to end")"' "$L"
     aws ec2 describe-instances --filters Name=tag:Project,Values=glyd-ci Name=instance-state-name,Values=pending,running,stopping,shutting-down \
       --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,LaunchTime,Tags[?Key==`Pool`]|[0].Value,Tags[?Key==`Market`]|[0].Value]' --output text
     gha api "repos/$REPO/actions/runners?per_page=100" --jq '.runners[] | select(.name | startswith("aws-")) | "\(.name) \(.status) busy=\(.busy)"' ;;
