@@ -3,13 +3,13 @@
 # or 6 hours after it starts. Run by .github/workflows/runners.yml (its scaler job); by hand too (it then uses the AWS profile and gh login of the shell).
 #
 #   runners.sh tick             one pass: count the spend, set AWS_CI, start runners for queued jobs, move a sleeping Mac's job, run again a job whose
-#                               spot machine AWS took back, tidy up
+#                               spot machine AWS took back, run again the failed jobs of a run whose every failure died with its runner, tidy up
 #   runners.sh loop [SECONDS]   a pass a minute while a run is in progress, for at most SECONDS (default 540); one pass when nothing runs (AWS_LOOP_IDLE=1:
 #                               a pass a minute for SECONDS whatever runs)
 #   runners.sh launch POOL      start one runner of POOL now (the spend cap still applies)
 #   runners.sh status           the pools, their runners and machines, and the spend
-#   runners.sh selftest         the fork filter, the cap, the ledger's reads and writes, the count of queued jobs, the Mac's move and the job run again
-#                               after AWS took back its spot machine, on made-up data (no AWS, no GitHub)
+#   runners.sh selftest         the fork filter, the cap, the ledger's reads and writes, the count of queued jobs, the Mac's move, the job run again
+#                               after AWS took back its spot machine and the run whose jobs died with their runners, on made-up data (no AWS, no GitHub)
 #   DRY_RUN=1 ...               decide and print, change nothing (no machine started or ended, no variable written, no run cancelled or run again)
 #
 # Pools (the label a job asks for: runs-on ["self-hosted","<label>"]):
@@ -57,8 +57,15 @@
 # ledger (`reclaimed`, the last 20) and, once its run has ended with that job failed, run again (GitHub's re-run of a job: the job and the jobs that
 # need it, `CI result` among them); while the job run again waits for a machine, its pool's machines are started on-demand. A run's job is run again so
 # once (by its name): lost a second time, it stays failed.
+#
+# A job that died with its runner (any machine that shut down or went under it mid-job: .github/scripts/runner-lost.sh) fails though its work did not: a
+# run of ci.yml that ended failed in the last hour, at its first attempt, every failed job of it (the result jobs apart) dead so, has its failed jobs run
+# again once (the ledger's `lost`, the last 30 runs looked at). The rolling issue "Main: slow checks failing" is not opened for such a run
+# (.github/scripts/main-checks.sh).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../runner-lost.sh
+. "$here/../runner-lost.sh"
 REPO=${GITHUB_REPOSITORY:-surya-koritala/Glyd}
 export AWS_DEFAULT_REGION=${AWS_REGION:-us-east-1}
 CAP_MONTH=${AWS_CAP_MONTH:-600}
@@ -420,6 +427,38 @@ reclaim() { # ledger file
         if awk -v r="$run" -v l="$label" '$1 == r && $2 == l { f = 1 } END { exit !f }' "$work/queued"; then echo "$pool"; fi
       done | sort -u > "$work/ondemand"
 }
+# A run whose every failed job died with its runner: its failed jobs run again, once (see the head of this file). Looked at every 3 minutes at most (the
+# workflow's token makes 1,000 requests an hour); each run once, by the ledger's `lost`.
+lost() { # ledger file
+  local L=$1 run ids id fate all
+  [ $((NOW - $(jq -r '.lost_at // 0' "$L"))) -ge 180 ] || return 0
+  jq --argjson now "$NOW" '.lost_at = $now' "$L" > "$L.new" && mv "$L.new" "$L"
+  gh api "repos/$REPO/actions/workflows/ci.yml/runs?status=failure&per_page=20" > "$work/failed-runs.json" 2> /dev/null || return 0
+  jq -r --argjson now "$NOW" '.workflow_runs[] | select((.run_attempt // 1) == 1 and $now - (.updated_at | fromdateiso8601) < 3600) | .id' \
+    "$work/failed-runs.json" > "$work/failed-runs" || return 0
+  while read -r run; do
+    if jq -e --argjson r "$run" '.lost // [] | any(.run == $r)' "$L" > /dev/null; then continue; fi
+    ids=$(gh api "repos/$REPO/actions/runs/$run/jobs?filter=latest&per_page=100" \
+      --jq '.jobs[] | select(.conclusion == "failure" and .name != "Fast gate" and .name != "Full tier" and .name != "CI result") | .id' 2> /dev/null) || continue
+    all=0
+    if [ -n "$ids" ]; then
+      all=1
+      for id in $ids; do died_with_runner "$REPO" "$id" || { all=0; break; }; done
+    fi
+    if [ "$all" = 0 ]; then
+      fate="left: a job failed of itself"
+    elif [ "$DRY" = 1 ]; then
+      say "(dry run) would run the failed jobs of run $run again: each died with its runner"; continue
+    elif gh api -X POST "repos/$REPO/actions/runs/$run/rerun-failed-jobs" > /dev/null; then
+      fate="run again"; say "run $run: every job that failed died with its runner (a machine shut down or taken back mid-job): its failed jobs run again"
+    else
+      fate="not run again: GitHub refused"; say "run $run: its failed jobs, which died with their runners, not run again: GitHub refused"
+    fi
+    jq --argjson r "$run" --arg f "$fate" --argjson now "$NOW" '.lost = ((.lost // []) + [{run: $r, fate: $f, at: $now}] | .[-30:])' "$L" > "$L.new" \
+      && mv "$L.new" "$L"
+  done < "$work/failed-runs"
+}
+
 # The markets a machine of the pool is tried in, in order: on-demand alone while a job run again after AWS took back its spot machine waits for the pool
 markets() { # pool
   if grep -qx -- "$1" "$work/ondemand" 2> /dev/null; then echo on-demand; else echo "$MARKETS"; fi
@@ -521,6 +560,7 @@ tick() {
   if queued_jobs; then
     mac_fallback "$L"
     reclaim "$L"
+    lost "$L"
   else
     say "GitHub did not list the runs: nothing started or cancelled this pass"; : > "$work/queued"; : > "$work/alljobs"; echo 1 > "$work/active"
     : > "$work/ondemand"
@@ -705,8 +745,13 @@ case "${1:-tick}" in
         *"runs?status=in_progress"*) cat "$fx/runs.json" ;;
         "api -X POST repos/owner/repo/actions/jobs/"*) echo "job ${4#repos/owner/repo/actions/jobs/}" >> "$fx/calls" ;;
         "api -X POST "*) echo "${4##*/runs/}" >> "$fx/calls" ;;
+        # (a run's failed jobs' ids, $fx/failed-RUN; a job's annotations, $fx/ann-ID; the failed runs, $fx/failed-runs.json)
+        *"workflows/ci.yml/runs?status=failure"*) cat "$fx/failed-runs.json" ;;
+        "api repos/owner/repo/actions/runs/"*"/jobs?filter=latest"*) r=${2#repos/owner/repo/actions/runs/}; cat "$fx/failed-${r%%/*}" ;;
+        "api repos/owner/repo/check-runs/"*) r=${2#repos/owner/repo/check-runs/}; cat "$fx/ann-${r%%/*}" 2> /dev/null ;;
         # (a run's status and attempt, $fx/run-ID.json; a job's conclusion, $fx/job-ID.json)
         "api repos/owner/repo/actions/runs/"*) cat "$fx/run-${2##*/}.json" ;;
+        "api repos/owner/repo/actions/jobs/"*/logs) cat "$fx/log-$(basename "$(dirname "$2")")" 2> /dev/null ;;
         "api repos/owner/repo/actions/jobs/"*) cat "$fx/job-${2##*/}.json" ;;
         *) bad "gh $*" ;;
       esac
@@ -832,10 +877,28 @@ case "${1:-tick}" in
     reclaim "$work/l.json" 2> /dev/null
     [ ! -s "$fx/calls" ] && jq -e '.reclaimed[0].done | startswith("run again with the run")' "$work/l.json" > /dev/null \
       || bad "a run run again by other means had its job run again too: calls '$(cat "$fx/calls")', $(jq -c .reclaimed "$work/l.json")"
+
+    # The jobs that died with their runners (2026-12-10: tests-b's machine shut down mid-job, "The runner has received a shutdown signal", and main was
+    # marked red): run 400, its one failed job dead so (its log says), has its failed jobs run again; run 401, one dead and one failed of itself, and
+    # run 402, at its second attempt, are not; run 403, its machine lost (the annotation says), is; each once.
+    jq -n --argjson t "$NOW" '{workflow_runs: [
+      {id: 400, run_attempt: 1, updated_at: ($t - 60 | todate)}, {id: 401, run_attempt: 1, updated_at: ($t - 60 | todate)},
+      {id: 402, run_attempt: 2, updated_at: ($t - 60 | todate)}, {id: 403, run_attempt: 1, updated_at: ($t - 120 | todate)},
+      {id: 404, run_attempt: 1, updated_at: ($t - 7200 | todate)}]}' > "$fx/failed-runs.json"
+    printf '4001\n' > "$fx/failed-400"; printf '4011\n4012\n' > "$fx/failed-401"; printf '4021\n' > "$fx/failed-402"; printf '4031\n' > "$fx/failed-403"
+    for j in 4001 4011 4021; do echo "##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped" > "$fx/log-$j"; done
+    echo "tests failed" > "$fx/log-4012"; echo "The self-hosted runner: aws-ci-cpu-1 lost communication with the server." > "$fx/ann-4031"
+    : > "$fx/calls"; echo '{}' > "$work/l.json"
+    lost "$work/l.json" 2> /dev/null
+    [ "$(sort "$fx/calls" | tr '\n' ' ')" = "400/rerun-failed-jobs 403/rerun-failed-jobs " ] \
+      && jq -e '[.lost[] | "\(.run) \(.fate)"] == ["400 run again", "401 left: a job failed of itself", "403 run again"]' "$work/l.json" > /dev/null \
+      || bad "the runs whose jobs died with their runners: calls '$(cat "$fx/calls")', $(jq -c .lost "$work/l.json")"
+    NOW=$((NOW + 200)); lost "$work/l.json" 2> /dev/null
+    [ "$(wc -l < "$fx/calls" | tr -d ' ')" = 2 ] || bad "a run whose jobs died with their runners was run again twice: $(cat "$fx/calls")"
     say "selftest: a fork's pull request is not served; a launch is refused \$0.20 under CI's day cap and near Glyd's month cap; Starlings is not counted;" \
       "a ledger not read is never written, one read keeps each day's higher count; a taken job is not counted as queued; a run whose macOS job waited" \
       "10 minutes is listed in MACOS_FALLBACK, cancelled and run again, once; a job whose spot machine AWS took back is recorded, run again once its run" \
-      "has ended, on an on-demand machine, once" ;;
+      "has ended, on an on-demand machine, once; a run whose every failed job died with its runner has its failed jobs run again, once" ;;
   status)
     L="$work/ledger.json"
     load_ledger "$L" || echo '{}' > "$L"
