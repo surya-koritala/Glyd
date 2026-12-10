@@ -183,7 +183,7 @@ Gate: A pinned per-GPU list (the smallest checkpoint of each family that the pla
 
 [Milestone](https://github.com/surya-koritala/Glyd/milestone/4) · [Epic #122](https://github.com/surya-koritala/Glyd/issues/122)
 
-Flagship consumer/prosumer NVIDIA launch: the model families released in the last six months, by layer kind; canonical GGUF quant kernels; quantized safetensors releases as stored; universal Hummingbird; long context (>40K); Ibis folded into `glyd run`; live VRAM pressure adaptation; pack pipeline with license/quality rules; native installers on every channel; no Python on any path (done in v0.36.0); the server features local tools expect; the local coding-agent launch kit (`P25`); and the interactive `plan.rs` web GPU fit calculator (`P26`). v0.36.0 and v0.36.1 are released from this milestone; the open items below are what is left of it.
+Flagship consumer/prosumer NVIDIA launch: the model families released in the last six months, by layer kind; canonical GGUF quant kernels; quantized safetensors releases as stored; universal Hummingbird; long context (>40K); Ibis folded into `glyd run`; live VRAM pressure adaptation; pack pipeline with license/quality rules; native installers on every channel; no Python on any path (done in v0.36.0); the server features local tools expect; the local coding-agent launch kit (`P25`); and the interactive `plan.rs` web GPU fit calculator (`P26`). v0.36.0 to v0.39.0 are released from this milestone; the open items below are what is left of it.
 
 **Why here / Agent rules:** Narrowed from the original 30-issue M3 (Vision, Embeddings, Batched LoRA, general Spec Decode, and macOS builds moved to M5a) so Glyd ships a killer consumer + local coding-agent release fast. For GGUF (`F3b`, #177), prioritize native fast kernels for canonical quants (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `Q4_0`, `MXFP4`) — do not block M3 on ~25 exotic IQ/K variants. GPU checks run on one 16 GB card (an RTX 4080 SUPER).
 
@@ -218,10 +218,10 @@ Flagship consumer/prosumer NVIDIA launch: the model families released in the las
 - [x] K9 A role read from a range of rows of a tensor ([#632](https://github.com/surya-koritala/Glyd/issues/632))
 - [x] Run the described families on the executor and in the planner ([#641](https://github.com/surya-koritala/Glyd/issues/641))
 - [ ] Hummingbird and RAM offload for dense models: a dense model larger than the card runs ([#636](https://github.com/surya-koritala/Glyd/issues/636))
-- [ ] A routine for adding a model family: one intake command, one page, plain kinds first ([#617](https://github.com/surya-koritala/Glyd/issues/617))
+- [x] A routine for adding a model family: one intake command, one page, plain kinds first ([#617](https://github.com/surya-koritala/Glyd/issues/617))
 - [ ] GGUF architectures: metadata to a model description for every family the runtime serves ([#557](https://github.com/surya-koritala/Glyd/issues/557))
 - [ ] One table-driven tool-call and reasoning parser ([#558](https://github.com/surya-koritala/Glyd/issues/558))
-- [ ] Derive tool-call and reasoning markers from the chat template ([#559](https://github.com/surya-koritala/Glyd/issues/559))
+- [x] Derive tool-call and reasoning markers from the chat template ([#559](https://github.com/surya-koritala/Glyd/issues/559))
 - [x] Grammar-held tool calls for every family and a server strict level ([#560](https://github.com/surya-koritala/Glyd/issues/560))
 - [x] Tokenize and detokenize endpoints with token ids ([#561](https://github.com/surya-koritala/Glyd/issues/561))
 - [x] Context overflow policy: truncate old turns, optional shift ([#562](https://github.com/surya-koritala/Glyd/issues/562))
@@ -239,14 +239,14 @@ Flagship consumer/prosumer NVIDIA launch: the model families released in the las
 - [x] Server properties in /v1/glyd/info ([#574](https://github.com/surya-koritala/Glyd/issues/574))
 - [x] system_fingerprint and /version ([#575](https://github.com/surya-koritala/Glyd/issues/575))
 - [x] prompt_logprobs and token-id rendering ([#576](https://github.com/surya-koritala/Glyd/issues/576))
-- [ ] Load modes: lock weights in RAM, drop the page-cache copy ([#577](https://github.com/surya-koritala/Glyd/issues/577))
+- [x] Load modes: lock weights in RAM, drop the page-cache copy ([#577](https://github.com/surya-koritala/Glyd/issues/577))
 - [ ] Agent frameworks and tool calls through the API ([#282](https://github.com/surya-koritala/Glyd/issues/282))
 - [x] R17 One kernel build: fold the GPU library into the engine ([#238](https://github.com/surya-koritala/Glyd/issues/238))
 - [x] R10 Pack-format compatibility suite ([#231](https://github.com/surya-koritala/Glyd/issues/231))
 - [x] R4f Lossless KV for head dims 256 and 512 and MLA latents ([#332](https://github.com/surya-koritala/Glyd/issues/332))
 - [x] R12 Expert tiering for every MoE, and dense layers in RAM ([#232](https://github.com/surya-koritala/Glyd/issues/232))
 - [x] F1l Qwen3.8 dense at the lossless level on the engine, batched ([#331](https://github.com/surya-koritala/Glyd/issues/331))
-- [ ] F1m Recent releases not yet loaded: GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro, DeepSeek-V4.1, DSpark drafters ([#333](https://github.com/surya-koritala/Glyd/issues/333))
+- [x] F1m Recent releases not yet loaded: GLM-5.3, Qwen3.8-2.4T-A95B, Kimi-K3.1-Pro, DeepSeek-V4.1, DSpark drafters ([#333](https://github.com/surya-koritala/Glyd/issues/333))
 - [x] R3d Ibis's model (Qwen3.8-Flash-Next) on the shared executor ([#140](https://github.com/surya-koritala/Glyd/issues/140))
 - [x] R14 A quality bar for lossy levels ([#235](https://github.com/surya-koritala/Glyd/issues/235))
 - [x] Lossy levels load through one table, not a family check in the command line ([#604](https://github.com/surya-koritala/Glyd/issues/604))
@@ -259,10 +259,13 @@ Flagship consumer/prosumer NVIDIA launch: the model families released in the las
 - [ ] KV cache default: bf16 pages, or 12-bit lossless pages where the plan finds them no bigger? ([#611](https://github.com/surya-koritala/Glyd/issues/611))
 - [x] Kimi family: the latent attention's norm epsilon, 1e-6 or 1e-5 ([#613](https://github.com/surya-koritala/Glyd/issues/613))
 - [ ] Muse Spark family: the vision and audio towers, NVFP4 checkpoints, and the logits head's precision ([#615](https://github.com/surya-koritala/Glyd/issues/615))
-- [ ] Described families with experts at the lossless level (Mellum at penguin) ([#648](https://github.com/surya-koritala/Glyd/issues/648))
+- [x] Described families with experts at the lossless level (Mellum at penguin) ([#648](https://github.com/surya-koritala/Glyd/issues/648))
 - [x] glyd fit plans a description the executor does not lower, by the config's estimate ([#680](https://github.com/surya-koritala/Glyd/issues/680))
-- [ ] Qwen4 (qwen4_moe): the release of the Qwen 4 preview's layers ([#838](https://github.com/surya-koritala/Glyd/issues/838))
+- [x] Qwen4 (qwen4_moe): the release of the Qwen 4 preview's layers ([#838](https://github.com/surya-koritala/Glyd/issues/838))
 - [ ] Verification owed: reference comparisons from M3 features ([#842](https://github.com/surya-koritala/Glyd/issues/842))
+- [ ] Audit 2026-12-09: nine lines that say the wrong thing ([#919](https://github.com/surya-koritala/Glyd/issues/919))
+
+Checked against main on 2026-12-10: 32 of the milestone's 98 issues are open, the epic among them; the latest comments on each say what is done and what is left, or the question it waits on. What the closed ones did not meet is tracked in [#840](https://github.com/surya-koritala/Glyd/issues/840) (speed, size and measurement; Optimization), [#841](https://github.com/surya-koritala/Glyd/issues/841) (runs on hardware the project does not have; Later) and [#842](https://github.com/surya-koritala/Glyd/issues/842) (checks owed on released models; here). Waiting on the owner: #180, #223, #243, #249, #253, #448, #563, #610 and #611. The audit's bug issues (#854 to #857, #860, #863 to #867, #917, #918) are closed and not listed above.
 
 Re-scoped on 2026-11-25 (owner's decision): F1f (#171), F1g (#172), F1i (#244), F1j (#245) and F1k (#246) closed, and F1c (#168) narrowed to the remaining Gemma 4 sizes. Families are taken by layer kind and by family, with a release in the last six months; the kinds the closed issues share with recent families stay covered by the kind issues K1 to K8 (#549 to #556), #178, #232 and #333. F1c (#168) was closed later as not planned. Consumer Blackwell FP4/FP8 (V7a, #254), the draft heads' taps (#612) and the consumer benchmarks (P20, #242) are listed under [Optimization](#optimization-performance-across-families).
 
