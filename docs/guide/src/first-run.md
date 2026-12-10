@@ -140,6 +140,8 @@ directory, and so does an MLX checkpoint (mlx-lm's, as the Hub's MLX repos hold 
 | GPTQ, 2, 4 or 8 bits (AutoGPTQ, GPTQModel; `gptq` and `gptq_v2`) | `gptq` | `qweight`, `qzeros`, `scales`, `g_idx` where there is one |
 | ModelOpt NVFP4 | `modelopt` (`quant_algo` NVFP4) | `weight` (codes), `weight_scale`, `weight_scale_2` |
 | compressed-tensors integer weights, `pack-quantized`, 2, 4 or 8 bits | `compressed-tensors` | `weight_packed`, `weight_scale`, `weight_zero_point`, `weight_g_idx` |
+| compressed-tensors FP8 (`float-quantized`; a scale a tensor, a channel, a group or a block), 8-bit integers (`int-quantized`), MXFP8 (`mxfp8-quantized`) | `compressed-tensors` | `weight` (8-bit values), `weight_scale`, `weight_zero_point` where there is one |
+| compressed-tensors NVFP4 (`nvfp4-pack-quantized`) and MXFP4 (`mxfp4-pack-quantized`) | `compressed-tensors` | `weight_packed` (two codes a byte), `weight_scale`, `weight_global_scale` (NVFP4) |
 | MLX affine, 1 to 6 or 8 bits, groups of 32, 64 or 128 (mlx-lm) | none: the `quantization` block (`group_size`, `bits`, `mode` affine, and a module's own setting) | `weight` (32-bit words of codes), `scales`, `biases` |
 | bitsandbytes 4-bit, NF4 or FP4, with or without double quantization (transformers' `load_in_4bit`, unsloth's `-bnb-4bit` repos) | `bitsandbytes` | `weight` (codes), `weight.absmax`, `weight.quant_map`, `weight.nested_absmax`, `weight.nested_quant_map`, `weight.quant_state.bitsandbytes__nf4` |
 | bitsandbytes 8-bit (`load_in_8bit`, LLM.int8) | `bitsandbytes` | `weight` (8-bit codes), `SCB` |
@@ -151,7 +153,10 @@ decoded as the other matrices are; a module the block gives its own bits (the mi
 is read at those. A bitsandbytes 4-bit weight is its code's value in the 16 of `quant_map` times its block's maximum (itself decoded from a
 byte where the checkpoint quantizes the maxima too); the matrix's shape and blocks are in its `quant_state`, which `fit` of a repo that is not
 downloaded reads by a small range request. The modules a bitsandbytes config leaves in 16 bits (the head, routers, towers) are kept as
-they are. As with a GGUF file:
+they are. A compressed-tensors checkpoint may hold several of its forms at once (each module is read by its own tensors), and its quantized
+activations (`input_activations`) are not applied: the weights are the checkpoint's, the activations run in bf16, as a weight-only reading of
+it does; a float form that a family's own reader takes as released (Kimi-K3's MXFP4 experts) stays that reader's. `glyd pull` of any of these
+repos downloads it and decodes it into the cache at once, so the first run starts from the decoded directory. As with a GGUF file:
 
 - The weights are the checkpoint's quantized ones: the model is as lossy as the checkpoint is, and no command calls it lossless. `run`,
   `serve` and `fit` say so when they read it; `fit`'s quality lines and `/v1/glyd/info` (`model.checkpoint_quantized`, `level.lossless`)
@@ -159,10 +164,10 @@ they are. As with a GGUF file:
 - Memory and speed are a 16-bit model's at the level it runs at: nothing runs from the packed integers on the GPU yet. The first run
   decodes the checkpoint into a directory of the cache (`$GLYD_CACHE/quantized/`, 2 bytes a weight).
 - Refused, by name: AWQ at other than 4 bits, in another layout than GEMM, or without zero points; GPTQ at 3 bits or in the Marlin
-  layout; compressed-tensors' other integer forms, quantized activations, sparsity and transforms; MLX's other modes (`mxfp4`, `mxfp8`,
+  layout; compressed-tensors' other forms (integers other than 8 bits unpacked, blocks that are not square), sparsity and transforms; MLX's other modes (`mxfp4`, `mxfp8`,
   `nvfp4`), its experts stacked as mlx-lm's switch layers and mlx-vlm's names of a vision-language release (`language_model.model.`),
-  which are not mapped to the release's names yet; bitsandbytes' 4-bit codes stored in another type than bytes. Float forms other than ModelOpt NVFP4 (FP8, MXFP4, compressed-tensors' NVFP4) are
-  the engine's other readers' to load or refuse.
+  which are not mapped to the release's names yet; bitsandbytes' 4-bit codes stored in another type than bytes. Other float forms (a release's own FP8 with block scales, MXFP4 under
+  its own names) are the engine's other readers' to load or refuse.
 
 ## doctor
 

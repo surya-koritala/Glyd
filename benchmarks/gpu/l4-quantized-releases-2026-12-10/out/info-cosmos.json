@@ -1,0 +1,29 @@
+{
+  "info_version": 20,
+  "model": {
+    "id": "ubr-physical-ai/Cosmos3-Edge-NF4-bnb:penguin",
+    "repo": null,
+    "revision": null,
+    "source": {
+      "repo": "ubr-physical-ai/Cosmos3-Edge-NF4-bnb",
+      "revision": null
+    },
+    "made_by": "glyd 0.39.0",
+    "gguf_quantized": null,
+    "checkpoint_quantized": "bitsandbytes NF4 (169 matrices)",
+    "recognised_from_files": false,
+    "note": null
+  },
+  "level": {
+    "requested": "penguin",
+    "effective": "penguin",
+    "lossless": false
+  },
+  "precision": {
+    "weights": "penguin level: the weights of a quantized checkpoint (bitsandbytes NF4 (169 matrices)), each matrix decoded to the values its format's readers compute and held as bf16: as lossy as the checkpoint, not the release's weights",
+    "activations": "bf16",
+    "sums": "fp32",
+    "kv": "bf16",
+    "state": "none"
+  }
+}

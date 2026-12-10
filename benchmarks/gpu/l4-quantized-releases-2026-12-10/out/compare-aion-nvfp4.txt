@@ -1,0 +1,9 @@
+prompt	prompt_tokens	prompt_ids_same	tokens_a	tokens_b	first_diff	places_compared	best_same	max_abs_dlogprob	at_place	a_margin_at_diff	b_margin_at_diff	a_lp_of_b_choice	b_lp_of_a_choice
+c-short	5	yes	64	64	26	27	26/27	0.6874108788763422	5	0.3125	0.1875	-1.8962541693571033	-1.8943593781838963
+c-code	13	yes	64	64	none	64	64/64	2.244005481416636	55	-	-	-	-
+c-list	15	yes	64	64	none	64	64/64	1.3748546880558195	13	-	-	-	-
+c-long	1641	yes	64	64	10	11	10/11	0.9682338580151502	10	0.1875	0.1875	-2.432491859644072	-3.2132257176592223
+chat-short	53	yes	2	2	none	2	2/2	1.240145984211786	0	-	-	-	-
+chat-system	57	yes	28	28	none	28	28/28	1.8720862112798429	27	-	-	-	-
+chat-turns	62	yes	13	13	none	13	13/13	1.3678935456671404	0	-	-	-	-
+chat-long	1685	yes	64	64	9	10	9/10	1.1869661460302723	3	0.9375	0.0625	-2.214421965151253	-1.5393655659255927

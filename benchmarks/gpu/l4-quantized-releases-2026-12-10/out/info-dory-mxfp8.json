@@ -1,0 +1,29 @@
+{
+  "info_version": 20,
+  "model": {
+    "id": "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8:penguin",
+    "repo": null,
+    "revision": null,
+    "source": {
+      "repo": "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8",
+      "revision": null
+    },
+    "made_by": "glyd 0.39.0",
+    "gguf_quantized": null,
+    "checkpoint_quantized": "compressed-tensors MXFP8 (288 matrices)",
+    "recognised_from_files": false,
+    "note": null
+  },
+  "level": {
+    "requested": "penguin",
+    "effective": "penguin",
+    "lossless": false
+  },
+  "precision": {
+    "weights": "penguin level: the weights of a quantized checkpoint (compressed-tensors MXFP8 (288 matrices)), each matrix decoded to the values its format's readers compute and held as bf16: as lossy as the checkpoint, not the release's weights",
+    "activations": "bf16",
+    "sums": "fp32",
+    "kv": "bf16",
+    "state": "none"
+  }
+}
