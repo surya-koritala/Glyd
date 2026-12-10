@@ -8,6 +8,12 @@ for adding one, and for meeting a new release of a family that is already here. 
 It needs a development build of the engine (`cargo build -p glyd-engine`; the commands below are not in a release), run in its own
 checkout: the commands write the tree's fixtures.
 
+What to add is found each night by the check of new releases (`scripts/new_releases.sh`, the issue "New releases: what loads"). It takes
+in every model the families' organisations put on the Hub in the last two days; it takes in again, at the Hub's commit, every recorded
+release (below) whose files moved since its header was recorded, and says whether its `config.json` or its tensors changed and whether it
+still describes; and it lists the model folders that transformers' newest release, and its main branch, add, each with whether a builder
+takes a model type of that name. The recorded headers themselves are held to their descriptions on every merge (section 5).
+
 ## The routine
 
 ```bash
