@@ -387,6 +387,10 @@ pub fn resolve_args(a: &mut Args) -> Result<(), String> {
         return Ok(());
     }
     let Some(arg) = a.pos.get(1).cloned() else { return Ok(()) };
+    // (`rm` of a directory of the engine's cache by the name `ls` shows it, `gguf/STEM-KEY` or a pack's: no model's name)
+    if a.pos[0] == "rm" && !arg.contains(':') && names_made(&arg) {
+        return Ok(());
+    }
     // (`verify PATH` and `rm`'s Hub ids are taken as they are: only a name the manifest has changes)
     match resolve_refreshing(&arg) {
         Ok(Some(mut r)) => {
@@ -656,6 +660,24 @@ fn dir_of_repo(repo: &str) -> String {
     format!("models--{}", repo.replace('/', "--"))
 }
 
+/// The repo a file of the Hub's cache is of (`.../models--ORG--NAME/snapshots/REV/FILE`: ORG/NAME); None for a file elsewhere.
+pub fn repo_of_path(p: &Path) -> Option<String> {
+    let snapshots = p.ancestors().find(|a| a.file_name().is_some_and(|n| n == "snapshots"))?;
+    repo_of_dir(&snapshots.parent()?.file_name()?.to_string_lossy())
+}
+
+/// The base model of a PEFT LoRA adapter's repo in the Hub's cache (`dir`: its snapshots hold `adapter_config.json` and no `config.json`), as its config
+/// names it (empty where it names none); None for a model's repo.
+fn adapter_base(dir: &Path) -> Option<String> {
+    let snaps: Vec<PathBuf> = std::fs::read_dir(dir.join("snapshots")).ok()?.flatten().map(|e| e.path()).collect();
+    if snaps.iter().any(|s| s.join("config.json").exists()) {
+        return None;
+    }
+    let config = snaps.iter().find_map(|s| std::fs::read_to_string(s.join(crate::lora::CONFIG)).ok())?;
+    let v: serde_json::Value = serde_json::from_str(&config).unwrap_or_default();
+    Some(v["base_model_name_or_path"].as_str().unwrap_or_default().to_string())
+}
+
 /// A repo's level, and the manifest name of the model it is a copy of (a pre-packed repo is its model's, at its level).
 fn describe(repo: &str, m: &Manifest) -> (String, Option<String>) {
     if let Some(l) = levels::repo_level(repo) {
@@ -804,8 +826,14 @@ fn gguf_files(dir: &Path) -> Vec<(String, u64)> {
     }
     let mut found = Vec::new();
     walk(&dir.join("snapshots"), &mut found);
+    gguf_names(&found)
+}
+
+/// GGUF files (their paths and sizes: a repo's in the Hub's cache, or as the Hub lists them) as `gguf::materialize` records them: each file's name and
+/// size, and a split's as `PREFIX.gguf (N parts)`, its parts' sizes added up, where all its parts are there.
+fn gguf_names(found: &[(PathBuf, u64)]) -> Vec<(String, u64)> {
     let mut out: Vec<(String, u64)> = Vec::new();
-    for (p, n) in &found {
+    for (p, n) in found {
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let one = match crate::gguf::split_of(&name) {
             Some((prefix, _, m)) => {
@@ -841,15 +869,20 @@ fn gguf_copies(root: &Path, files: &[(String, u64)]) -> Vec<(PathBuf, u64)> {
         if e.file_name().to_string_lossy().starts_with('.') || !e.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let Some(v) = std::fs::read_to_string(e.path().join("gguf-source.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
-            continue;
-        };
-        let (file, size) = (v["file"].as_str().unwrap_or_default(), v["size"].as_u64().unwrap_or(u64::MAX));
-        if files.iter().any(|(f, n)| f == file && *n == size) {
+        let Some((file, size, _)) = gguf_record(&e.path()) else { continue };
+        if files.iter().any(|(f, n)| *f == file && *n == size) {
             out.push((e.path(), dir_bytes(&e.path())));
         }
     }
     out
+}
+
+/// What a decoded copy's `gguf-source.json` says it was decoded from: the GGUF file's name and size, and its Hub repo where the copy records one (a copy
+/// made of a file of the Hub's cache by a glyd later than 0.38: `gguf::materialize`).
+fn gguf_record(copy: &Path) -> Option<(String, u64, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(copy.join("gguf-source.json")).ok()?).ok()?;
+    let repo = v["repo"].as_str().filter(|r| store::looks_like_repo(r)).map(str::to_string);
+    Some((v["file"].as_str()?.to_string(), v["size"].as_u64().unwrap_or(u64::MAX), repo))
 }
 
 /// The copies decoded from repo `repo`'s files (`dir`: its directory in the Hub's cache, read while it is there) under the engine's cache `root`
@@ -903,6 +936,135 @@ fn all_copies(root: &Path) -> Vec<(PathBuf, u64)> {
     out.into_iter().map(|p| (p.clone(), dir_bytes(&p))).collect()
 }
 
+/// What `Made::what` says of a decoded copy.
+const DECODED: &str = "decoded copy";
+
+/// A directory Glyd made in its cache for a model: a 16-bit copy decoded from its GGUF files or quantized weights, a packed copy, its experts saved once
+/// (`store::save_experts`) or its hummingbird directory (`store::hummingbird`), and what it was made from. `made_in` finds them whether or not the model's
+/// files are still in the Hub's cache.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Made {
+    pub dir: PathBuf,
+    pub bytes: u64,
+    /// `decoded copy`, `packed copy`, `saved experts` or `hummingbird directory`.
+    pub what: &'static str,
+    /// The word `glyd rm` takes it out by and `ls` lists it under: the Hub repo it was made from (a pack of a decoded copy: the copy's), where that is known;
+    /// else a decoded copy's place in the cache (`gguf/STEM-KEY`: a copy made before copies recorded their repo) or a pack's own name.
+    pub name: String,
+    /// Whether `name` is a Hub repo.
+    pub of_repo: bool,
+    /// The GGUF file a decoded copy (or the copy a pack was made of) was decoded from.
+    pub file: Option<String>,
+    /// Of a pack: the decoded copy it was made of (a directory of the engine's cache, there or not).
+    pub copy: Option<PathBuf>,
+    /// Of a pack of a directory of this computer's: that directory.
+    pub path: Option<PathBuf>,
+}
+
+impl Made {
+    fn decoded(&self) -> bool {
+        self.what == DECODED
+    }
+}
+
+/// A pack's name (`store::packed_name`) without its layout (`-mma`, `-i5`, `-hb`, `-a`); None for a name that does not end with one.
+fn without_layout(name: &str) -> Option<&str> {
+    let (rest, lay) = name.rsplit_once('-')?;
+    (lay == "a" || levels::layout_of(lay).is_some()).then_some(rest)
+}
+
+/// The decoded copy a pack's name says it was made of (`store::packed_name` of a directory: the copy's folder and its own, `gguf--STEM-KEY-mma`,
+/// `models--ORG--NAME--KEY-mma`), as its place in the engine's cache (`gguf/STEM-KEY`, `quantized/models--ORG--NAME/KEY`).
+fn copy_of_packed(name: &str) -> Option<String> {
+    let base = without_layout(name)?;
+    if let Some(rest) = base.strip_prefix("gguf--").or_else(|| base.strip_prefix("quantized--")) {
+        let folder = if base.starts_with("gguf--") { "gguf" } else { "quantized" };
+        return Some(format!("{folder}/{rest}"));
+    }
+    let (folder, key) = base.strip_prefix("models--").and(base.rsplit_once("--"))?;
+    repo_of_dir(folder).map(|_| format!("quantized/{folder}/{key}"))
+}
+
+/// The Hub repo a pack's name says it was made from (`ORG--NAME`, the revision's first eight characters, the layout: `store::packed_name`).
+fn repo_of_packed(name: &str) -> Option<String> {
+    let base = without_layout(name)?;
+    let base = match base.rsplit_once('-') {
+        Some((rest, rev)) if rev.len() == 8 && rev.bytes().all(|b| b.is_ascii_hexdigit()) => rest,
+        _ => base,
+    };
+    let (org, model) = base.split_once("--")?;
+    let repo = format!("{org}/{model}");
+    (!model.contains("--") && store::looks_like_repo(&repo)).then_some(repo)
+}
+
+/// Every directory Glyd made under its cache `root` for a model (`store::cache_root`: the decoded copies in `gguf/` and `quantized/`) and in `packed_root`
+/// (`engine/`: packs, saved experts, hummingbird directories), each with what it was made from: a decoded copy's record (`gguf-source.json`'s repo, a
+/// quantized checkpoint's folder `models--ORG--NAME`), a pack's own (`glyd.json`'s source), else its name.
+pub fn made_in(root: &Path, packed_root: &Path) -> Vec<Made> {
+    let copies: Vec<Made> = all_copies(root)
+        .into_iter()
+        .map(|(dir, bytes)| {
+            let folder = dir.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let (repo, file) = match gguf_record(&dir) {
+                Some((file, _, repo)) => (repo, Some(file)),
+                None => (repo_of_dir(&folder), None),
+            };
+            Made {
+                name: repo.clone().unwrap_or_else(|| copy_name(root, &dir)),
+                of_repo: repo.is_some(),
+                dir,
+                bytes,
+                what: DECODED,
+                file,
+                copy: None,
+                path: None,
+            }
+        })
+        .collect();
+    let mut out = copies.clone();
+    for e in std::fs::read_dir(packed_root).into_iter().flatten().flatten() {
+        let own = e.file_name().to_string_lossy().into_owned();
+        if own.starts_with('.') || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir = e.path();
+        let v: Option<serde_json::Value> = std::fs::read_to_string(dir.join("glyd.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let what = match v.as_ref().and_then(|v| v["format"].as_str()) {
+            Some(crate::dynamic::experts::EXPERTS_FORMAT) => "saved experts",
+            Some(crate::hb_pack::FORMAT) => "hummingbird directory",
+            _ => "packed copy",
+        };
+        let source = v.as_ref().and_then(|v| v["source"]["repo"].as_str()).map(str::to_string);
+        // (its decoded copy: by its record, else by its name, the copy's folder and its own)
+        let of_copy = copies.iter().find(|c| {
+            source.as_deref().is_some_and(|s| Path::new(s) == c.dir) || {
+                let folder = c.dir.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                is_packed_of(&own, &format!("{folder}/{}", c.dir.file_name().unwrap_or_default().to_string_lossy()))
+            }
+        });
+        let blank = Made { dir: PathBuf::new(), bytes: 0, what, name: own.clone(), of_repo: false, file: None, copy: None, path: None };
+        // (made of a copy that is gone: named by the copy's place, a quantized checkpoint's by its repo, which its folder says)
+        let gone = |c: PathBuf| -> Made {
+            let rel = copy_name(root, &c);
+            let repo = rel.strip_prefix("quantized/").and_then(|r| r.split('/').next()).and_then(repo_of_dir);
+            Made { name: repo.clone().unwrap_or(rel), of_repo: repo.is_some(), copy: Some(c), ..blank.clone() }
+        };
+        let from = match (of_copy, source) {
+            (Some(c), _) => Made { copy: Some(c.dir.clone()), ..c.clone() },
+            (None, Some(s)) if Path::new(&s).is_absolute() && Path::new(&s).starts_with(root) => gone(PathBuf::from(s)),
+            (None, Some(s)) if Path::new(&s).is_absolute() => Made { path: Some(PathBuf::from(s)), ..blank.clone() },
+            (None, Some(s)) if store::looks_like_repo(&s) => Made { name: s, of_repo: true, ..blank.clone() },
+            _ => match (copy_of_packed(&own), repo_of_packed(&own)) {
+                (Some(rel), _) => gone(root.join(rel)),
+                (None, Some(r)) => Made { name: r, of_repo: true, ..blank.clone() },
+                (None, None) => blank.clone(),
+            },
+        };
+        out.push(Made { bytes: dir_bytes(&dir), dir, what, ..from });
+    }
+    out
+}
+
 // ---- the commands --------------------------------------------------------------------------------------------------------------------------------------------
 
 /// Bytes as a person reads a size on disk: GiB from one GiB, else MiB.
@@ -923,15 +1085,73 @@ pub fn ls(a: &Args) -> i32 {
     ls_in(a, &Manifest::load(), &crate::hub::hub_cache(), &store::packed_root())
 }
 
+/// What `ls` lists: the models in the Hub's cache, each with its decoded copies; the LoRA adapters apart (each with the base its config names); and what the
+/// engine's cache holds for models that are not downloaded, by the name `glyd rm` takes.
+struct Listing {
+    local: Vec<Local>,
+    copies: Vec<Vec<(PathBuf, u64)>>,
+    adapters: Vec<(Local, String)>,
+    left: Vec<(String, Vec<Made>)>,
+}
+
+/// `ls`'s listing of the Hub's cache `cache` and the engine's cache (`packed` and beside it).
+fn listing(m: &Manifest, cache: &Path, packed: &Path) -> Listing {
+    let root = packed.parent().unwrap_or(packed);
+    // (a LoRA adapter's repo is no model at a level: listed apart, with the base model its config names)
+    let (mut local, mut adapters) = (Vec::new(), Vec::new());
+    for l in scan(cache, m) {
+        match adapter_base(&cache.join(dir_of_repo(&l.repo))) {
+            Some(b) => adapters.push((l, b)),
+            None => local.push(l),
+        }
+    }
+    let made = made_in(root, packed);
+    // (each model's decoded copies, under it: those the names and sizes of its files find, and those that record its repo)
+    let copies: Vec<Vec<(PathBuf, u64)>> = local
+        .iter()
+        .map(|l| {
+            let mut c = decoded_copies(&cache.join(dir_of_repo(&l.repo)), &l.repo, root);
+            for x in made.iter().filter(|x| x.decoded() && x.of_repo && x.name == l.repo) {
+                if !c.iter().any(|(p, _)| *p == x.dir) {
+                    c.push((x.dir.clone(), x.bytes));
+                }
+            }
+            c.sort();
+            c
+        })
+        .collect();
+    let claimed = |p: &Path| copies.iter().flatten().any(|(q, _)| q == p);
+    let here = |r: &str| local.iter().chain(adapters.iter().map(|(l, _)| l)).any(|l| l.repo == r);
+    // (what was made for a model that is not downloaded: a copy no model here claims or a pack of one, a pack of a repo that is not in the Hub's cache or
+    // of a directory that is gone), each under the name glyd rm takes
+    let mut left: Vec<(String, Vec<Made>)> = Vec::new();
+    for x in made.iter().filter(|x| match (&x.copy, &x.path) {
+        _ if x.decoded() => !claimed(&x.dir),
+        (Some(c), _) => !claimed(c),
+        (None, Some(p)) => !p.exists(),
+        (None, None) => x.of_repo && !here(&x.name),
+    }) {
+        match left.iter_mut().find(|g| g.0 == x.name) {
+            Some(g) => g.1.push(x.clone()),
+            None => left.push((x.name.clone(), vec![x.clone()])),
+        }
+    }
+    left.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    for g in &mut left {
+        g.1.sort_by_key(|x| (!x.decoded(), x.dir.clone()));
+    }
+    Listing { local, copies, adapters, left }
+}
+
 /// `ls` over the Hub's cache `cache` and the packed copies in `packed` (the copies decoded from GGUF files and quantized checkpoints are beside them, in
-/// the engine's cache: `store::cache_root`).
+/// the engine's cache: `store::cache_root`). What the engine's cache holds for a model that is not downloaded (its Hub files taken out by `huggingface-cli
+/// delete-cache`, another install or by hand) is listed apart, by the name `glyd rm` takes it out by.
 fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
     let (m, cache, packed) = (m, cache.to_path_buf(), packed.to_path_buf());
-    let local = scan(&cache, m);
-    // (each model's decoded copies, under it; those no model here claims, totalled)
     let root = packed.parent().unwrap_or(&packed).to_path_buf();
-    let copies: Vec<Vec<(PathBuf, u64)>> = local.iter().map(|l| decoded_copies(&cache.join(dir_of_repo(&l.repo)), &l.repo, &root)).collect();
-    let unclaimed: u64 = all_copies(&root).iter().filter(|(p, _)| !copies.iter().flatten().any(|(q, _)| q == p)).map(|(_, n)| n).sum();
+    let Listing { local, copies, adapters, left: groups } = listing(m, &cache, &packed);
+    let left: Vec<&Made> = groups.iter().flat_map(|g| &g.1).collect();
+    let unclaimed: u64 = left.iter().filter(|x| x.decoded()).map(|x| x.bytes).sum();
     let variants = crate::variant::list_in(&crate::variant::dir(), m);
     let packed_bytes: u64 = std::fs::read_dir(&packed)
         .map_or(0, |rd| rd.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).map(|e| dir_bytes(&e.path())).sum());
@@ -961,6 +1181,15 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
                 )
             })
             .collect();
+        // (a LoRA adapter: no level, the base model its config names)
+        items.extend(adapters.iter().map(|(l, base)| {
+            format!(
+                "{{\"name\":null,\"repo\":{},\"level\":null,\"adapter\":true,\"base\":{},\"bytes\":{},\"downloaded\":true}}",
+                json_str(&l.repo),
+                json_str(base),
+                l.bytes
+            )
+        }));
         items.extend(
             missing
                 .iter()
@@ -968,9 +1197,26 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
         );
         // (a variant: a name over a model, with no weights of its own)
         items.extend(variants.iter().map(|v| format!("{{\"name\":{},\"variant\":true,\"from\":{},\"bytes\":0}}", json_str(&v.name), json_str(&v.from))));
+        let left_json: Vec<String> = groups
+            .iter()
+            .map(|(name, xs)| {
+                let dirs: Vec<String> = xs
+                    .iter()
+                    .map(|x| format!("{{\"what\":{},\"dir\":{},\"bytes\":{}}}", json_str(x.what), json_str(&x.dir.to_string_lossy()), x.bytes))
+                    .collect();
+                format!(
+                    "{{\"name\":{},\"repo\":{},\"bytes\":{},\"dirs\":[{}]}}",
+                    json_str(name),
+                    if xs[0].of_repo { json_str(name) } else { "null".into() },
+                    xs.iter().map(|x| x.bytes).sum::<u64>(),
+                    dirs.join(",")
+                )
+            })
+            .collect();
         println!(
-            "{{\"models\":[{}],\"packed_bytes\":{packed_bytes},\"unclaimed_decoded_bytes\":{unclaimed},\"cache\":{},\"packed\":{}}}",
+            "{{\"models\":[{}],\"packed_bytes\":{packed_bytes},\"unclaimed_decoded_bytes\":{unclaimed},\"left\":[{}],\"cache\":{},\"packed\":{}}}",
             items.join(","),
+            left_json.join(","),
             json_str(&cache.to_string_lossy()),
             json_str(&packed.to_string_lossy())
         );
@@ -984,17 +1230,46 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
         }
         println!();
     }
-    // (what the engine's cache holds besides: the packed copies, and decoded copies no model here claims)
+    // (the LoRA adapters downloaded, apart from the models)
+    let adapter_lines = || {
+        if !adapters.is_empty() {
+            let w = adapters.iter().map(|(l, _)| l.repo.len()).max().unwrap_or(0).max("LORA ADAPTER".len());
+            println!("\n{:<w$}  {:>10}  BASE MODEL", "LORA ADAPTER", "SIZE");
+            for (l, base) in &adapters {
+                println!("{:<w$}  {:>10}  {}", l.repo, size(l.bytes), if base.is_empty() { "-" } else { base });
+            }
+        }
+    };
+    // (what the engine's cache holds besides: the packed copies, and what was made for models that are not downloaded, each under the name glyd rm takes)
     let rest = || {
         if packed_bytes > 0 {
             println!("\nPacked for this GPU: {} in {}", size(packed_bytes), packed.display());
         }
-        if unclaimed > 0 {
-            println!("Decoded copies of models not in the Hub's cache: {} in {} (its gguf and quantized folders)", size(unclaimed), root.display());
+        if !groups.is_empty() {
+            let total: u64 = left.iter().map(|x| x.bytes).sum();
+            println!("\nMade for models that are not downloaded: {} in {} (glyd rm NAME takes one out)", size(total), root.display());
+            // (a directory's line under its name, its size under the name's)
+            let w = groups.iter().map(|g| g.0.len()).max().unwrap_or(4).max(4 + "hummingbird directory".len());
+            let inner = w - 4;
+            println!("{:<w$}  {:>10}", "NAME", "SIZE");
+            for (name, xs) in &groups {
+                // (where it is no repo: the file a copy was decoded from, or the directory a pack was made of)
+                let from = match (xs.iter().find_map(|x| x.file.as_deref()), xs.iter().find_map(|x| x.path.as_deref())) {
+                    _ if xs[0].of_repo => String::new(),
+                    (Some(f), _) => format!("  (decoded from {f})"),
+                    (None, Some(p)) => format!("  (made of {}, which is gone)", p.display()),
+                    _ => String::new(),
+                };
+                println!("{name:<w$}  {:>10}{from}", size(xs.iter().map(|x| x.bytes).sum()));
+                for x in xs {
+                    println!("    {:<inner$}  {:>10}  {}", x.what, size(x.bytes), copy_name(&root, &x.dir));
+                }
+            }
         }
     };
     if local.is_empty() && missing.is_empty() {
         println!("No models downloaded ({}). glyd pull NAME downloads one (glyd ls --all: the names).", cache.display());
+        adapter_lines();
         rest();
         return 0;
     }
@@ -1010,6 +1285,7 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
     for (n, r) in &missing {
         println!("{:<w$}  {:<11}  {:>10}  {r}", n, "-", "not pulled");
     }
+    adapter_lines();
     rest();
     0
 }
@@ -1048,21 +1324,35 @@ pub fn pull(a: &Args) -> i32 {
     crate::cli::fetch(&b)
 }
 
-/// `glyd rm NAME[:LEVEL] | ORG/NAME`: the model's copies out of the Hub's cache and the packed copies made from them. A name with no level takes every level of the model.
+/// `glyd rm NAME[:LEVEL] | ORG/NAME[:LEVEL | :QUANT] | PLACE`: the model's copies out of the Hub's cache, and what Glyd made from them in its own (packs, decoded
+/// copies, saved experts, hummingbird directories), whether or not the Hub's files are still there. A name with no level takes every level of the model.
 pub fn rm(a: &Args) -> i32 {
-    rm_in(a, &Manifest::load(), &crate::hub::hub_cache(), &store::packed_root())
+    rm_in(a, &Manifest::load(), &crate::hub::hub_cache(), &store::packed_root(), &hub_gguf_files)
 }
 
-/// `rm` over the Hub's cache `cache` and the packed copies in `packed_root`.
-fn rm_in(a: &Args, m: &Manifest, cache: &Path, packed_root: &Path) -> i32 {
+/// The GGUF files of `repo` as the Hub lists them now, by their names and sizes as `gguf::materialize` records them; None offline, or where the Hub does not
+/// answer. (`rm` asks it only for a repo that is not in the Hub's cache while copies that record no repo are kept.)
+fn hub_gguf_files(repo: &str) -> Option<Vec<(String, u64)>> {
+    if crate::hub::offline() {
+        return None;
+    }
+    let remote = crate::hub::Hub::from_env().list(repo, "main").ok()?;
+    let found: Vec<(PathBuf, u64)> =
+        remote.files.iter().filter(|e| e.path.to_ascii_lowercase().ends_with(".gguf")).map(|e| (PathBuf::from(&e.path), e.size)).collect();
+    Some(gguf_names(&found))
+}
+
+/// `rm` over the Hub's cache `cache` and the packed copies in `packed_root`; `listed`: a repo's GGUF files as the Hub lists them (`hub_gguf_files`).
+fn rm_in(a: &Args, m: &Manifest, cache: &Path, packed_root: &Path, listed: &dyn Fn(&str) -> Option<Vec<(String, u64)>>) -> i32 {
     let Ok(arg) = a.need(1, "MODEL") else { return 1 };
-    match remove_in(arg, m, cache, packed_root) {
+    match remove_with(arg, m, cache, packed_root, listed) {
         Ok(gone) => {
             for g in &gone {
-                match (&g.packed, &g.decoded) {
-                    (Some(dir), _) => println!("Removed the packed copy {dir} ({})", size(g.bytes)),
-                    (None, Some(dir)) => println!("Removed the decoded copy {dir} ({})", size(g.bytes)),
-                    (None, None) => println!("Removed {} ({})", g.repo, size(g.bytes)),
+                match (&g.packed, &g.decoded, &g.file) {
+                    (Some(dir), _, _) => println!("Removed the {} {dir} ({})", g.what, size(g.bytes)),
+                    (None, Some(dir), _) => println!("Removed the decoded copy {dir} ({})", size(g.bytes)),
+                    (None, None, Some(file)) => println!("Removed {file} of {} from the Hub's cache ({})", g.repo, size(g.bytes)),
+                    (None, None, None) => println!("Removed {} ({})", g.repo, size(g.bytes)),
                 }
                 if g.shared_left.0 > 0 {
                     println!(
@@ -1084,16 +1374,26 @@ fn rm_in(a: &Args, m: &Manifest, cache: &Path, packed_root: &Path) -> i32 {
     }
 }
 
-/// What `remove_in` took out: a repo's directory in the Hub's cache, a packed copy made from it (`packed`: its directory's name), or a copy decoded from
-/// its GGUF files or quantized weights (`decoded`: its place in the engine's cache, `gguf/STEM-KEY`), and the bytes it held.
+/// What `remove_in` took out: a repo's directory in the Hub's cache, or a file of it (`file`: `rm REPO:Q4_K_M`'s GGUF file), a directory made from it in the
+/// engine's cache (`packed`: a pack's, its saved experts' or its hummingbird directory's name, which `what` says), or a copy decoded from its GGUF files or
+/// quantized weights (`decoded`: its place in the engine's cache, `gguf/STEM-KEY`), and the bytes it held.
 #[derive(Debug, PartialEq)]
 pub struct Removed {
     pub repo: String,
     pub packed: Option<String>,
     pub decoded: Option<String>,
+    pub file: Option<String>,
+    /// What `packed` is: `packed copy`, `saved experts` or `hummingbird directory`.
+    pub what: &'static str,
     pub bytes: u64,
     /// Of a repo's directory: the files of the Hub cache's shared blob store it linked to that another repo links to too, left there (their count and bytes).
     pub shared_left: (usize, u64),
+}
+
+impl Removed {
+    fn repo(repo: &str, bytes: u64, shared_left: (usize, u64)) -> Removed {
+        Removed { repo: repo.to_string(), packed: None, decoded: None, file: None, what: "", bytes, shared_left }
+    }
 }
 
 /// The repos `remove_in` takes out for `repo` at `tag` (a level, or none): the one named at its level (penguin: the release's own; another: its pre-packed repo),
@@ -1115,10 +1415,45 @@ pub fn repos_of(repo: &str, tag: Option<&str>) -> Result<Vec<String>, String> {
     })
 }
 
-/// A model's copies taken out of the Hub's cache `cache` and the packed copies in `packed_root` (`arg`: a Hub id, with `:LEVEL` for one level of it): only the
-/// directories of the cache that `scan` finds for the repos `repos_of` names, and the packed copies of them, each by its name in its root (never a path made of
-/// `arg`). Err: why nothing was taken out, in words.
+/// Whether the made directory `m` is at the place `word` (as `ls` shows it): a decoded copy's place (`gguf/STEM-KEY`) or its folder's name, a pack's own
+/// name, or the copy a pack was made of by either.
+fn at(word: &str, m: &Made, root: &Path) -> bool {
+    let place = |d: &Path| !d.as_os_str().is_empty() && (copy_name(root, d) == word || d.file_name().is_some_and(|n| n == word));
+    place(&m.dir) || m.copy.as_deref().is_some_and(place)
+}
+
+/// Whether `word` names a directory of the engine's cache as `ls` lists it (`rm`'s word that is no model's name).
+pub fn names_made(word: &str) -> bool {
+    let packed = store::packed_root();
+    names_made_in(packed.parent().unwrap_or(&packed), &packed, word)
+}
+
+fn names_made_in(root: &Path, packed: &Path, word: &str) -> bool {
+    !word.is_empty() && made_in(root, packed).iter().any(|m| m.name == word || at(word, m, root))
+}
+
+/// A model's copies taken out of the Hub's cache `cache` and what Glyd made from them in the engine's cache (`packed_root` and beside it), without asking the
+/// Hub (`remove_with`).
 pub fn remove_in(arg: &str, m: &Manifest, cache: &Path, packed_root: &Path) -> Result<Vec<Removed>, String> {
+    remove_with(arg, m, cache, packed_root, &|_| None)
+}
+
+/// A model's copies taken out of the Hub's cache `cache` and the engine's cache (`packed_root` and beside it), `arg` being
+/// - a Hub id, with `:LEVEL` for one level of it or `:QUANT` (`:Q4_K_M`) for one of its GGUF files: the directories of the Hub's cache that `scan` finds for the
+///   repos `repos_of` names (or that file of it), and every directory made from them: the packs, saved experts and hummingbird directories by their names
+///   and records, the decoded copies by the names and sizes of the repo's files where they are there, by the repo they record, and by the files `listed`
+///   gives where the repo is gone and a copy records none;
+/// - a place in the engine's cache as `ls` shows it (`gguf/STEM-KEY`, a pack's name): that directory, and the packs of a copy;
+/// - a GGUF file of this computer's: the copies decoded from it and their packs (the file stays).
+///
+/// Only directories `scan` and `made_in` find are taken out, never a path made of `arg`. Err: why nothing was taken out, in words.
+pub fn remove_with(
+    arg: &str,
+    m: &Manifest,
+    cache: &Path,
+    packed_root: &Path,
+    listed: &dyn Fn(&str) -> Option<Vec<(String, u64)>>,
+) -> Result<Vec<Removed>, String> {
     // (the copies decoded from GGUF files and quantized checkpoints are beside the packed copies, in the engine's cache: `store::cache_root`)
     let root = packed_root.parent().unwrap_or(packed_root);
     // a GGUF file of this computer's: its decoded copies and their packs (the file is the user's, and stays)
@@ -1130,41 +1465,164 @@ pub fn remove_in(arg: &str, m: &Manifest, cache: &Path, packed_root: &Path) -> R
         }
         return Ok(gone);
     }
-    let (repo, tag) = levels::split_tag(arg);
+    let made = made_in(root, packed_root);
+    let mut gone = Vec::new();
+    let (bare, quant) = crate::gguf::split_quant(arg);
+    // a place in the engine's cache, as ls shows it: that directory (a decoded copy with its packs)
+    if !store::looks_like_repo(levels::split_tag(bare).0) || made.iter().any(|x| at(arg, x, root)) {
+        let here: Vec<&Made> = made.iter().filter(|x| at(arg, x, root)).collect();
+        if here.is_empty() {
+            return Err(format!("{arg}: a model name, a Hub id (ORG/NAME) or a name glyd ls shows; glyd ls shows what is downloaded"));
+        }
+        let of = here[0].name.clone();
+        remove_copies(&of, here.iter().filter(|x| x.decoded()).map(|x| (x.dir.clone(), x.bytes)).collect(), root, packed_root, &mut gone);
+        remove_made(&of, here.iter().filter(|x| !x.decoded()).copied(), packed_root, &mut gone);
+        return Ok(gone);
+    }
+    // a Hub id, with a level or one of its GGUF files' quantizations
+    let (repo, tag) = if quant.is_some() { (bare, None) } else { levels::split_tag(arg) };
+    let quant = quant.map(str::to_ascii_lowercase);
+    let of_quant = |file: Option<&str>| quant.as_deref().is_none_or(|q| file.and_then(crate::gguf::quant_of).as_deref() == Some(q));
     let repos = repos_of(repo, tag.as_deref())?;
     let local = scan(cache, m);
-    let mut gone = Vec::new();
+    let mut unattributed = 0;
     for r in &repos {
         let dir = cache.join(dir_of_repo(r));
-        // (what was decoded from its files, found while they are there, `decoded_copies`; and the shared blob store's files its links name)
-        let (copies, shared) = (decoded_copies(&dir, r, root), shared_blobs(&dir, cache));
+        // (what was decoded from its files, found by their names and sizes while they are there, `decoded_copies`, or by the repo it records; and the shared blob
+        // store's files its links name)
+        let mut copies: Vec<(PathBuf, u64)> = decoded_copies(&dir, r, root);
+        for x in made.iter().filter(|x| x.decoded() && x.of_repo && x.name == *r) {
+            if !copies.iter().any(|(p, _)| *p == x.dir) {
+                copies.push((x.dir.clone(), x.bytes));
+            }
+        }
+        // (where the repo is gone, a copy that records no repo is its by the Hub's list of its files, where the Hub answers)
+        let unrecorded: Vec<&Made> = made.iter().filter(|x| x.decoded() && !x.of_repo && x.file.is_some()).collect();
+        if !dir.exists() && !unrecorded.is_empty() && !r.starts_with("glyd/") {
+            match listed(r) {
+                Some(files) => {
+                    for (p, n) in gguf_copies(root, &files) {
+                        if !copies.iter().any(|(q, _)| *q == p) {
+                            copies.push((p, n));
+                        }
+                    }
+                }
+                None => unattributed = unrecorded.len(),
+            }
+        }
+        copies.retain(|(p, _)| of_quant(gguf_record(p).map(|g| g.0).as_deref()));
+        let shared = shared_blobs(&dir, cache);
         // (only a directory of the Hub's cache for this very repo: never a path made of the argument)
         if let Some(l) = local.iter().find(|l| &l.repo == r).filter(|_| dir.parent() == Some(cache)) {
-            std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            // (a file of the shared store another repo still links to stays: its bytes are not freed)
-            let (freed, left) = drop_shared(cache, &shared);
-            let own = l.bytes.saturating_sub(shared.iter().map(|(_, n)| n).sum::<u64>());
-            gone.push(Removed { repo: r.clone(), packed: None, decoded: None, bytes: own + freed, shared_left: left });
+            match &quant {
+                None => {
+                    std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                    // (a file of the shared store another repo still links to stays: its bytes are not freed)
+                    let (freed, left) = drop_shared(cache, &shared);
+                    let own = l.bytes.saturating_sub(shared.iter().map(|(_, n)| n).sum::<u64>());
+                    gone.push(Removed::repo(r, own + freed, left));
+                }
+                Some(q) => drop_quant(cache, &dir, r, q, &mut gone)?,
+            }
         }
-        for (p, bytes) in packed_of(packed_root, r) {
-            if p.parent() == Some(packed_root) && std::fs::remove_dir_all(&p).is_ok() {
-                gone.push(Removed {
-                    repo: r.clone(),
-                    packed: Some(p.file_name().unwrap_or_default().to_string_lossy().into_owned()),
-                    decoded: None,
-                    bytes,
-                    shared_left: (0, 0),
-                });
+        // (the packs, saved experts and hummingbird directories made from the repo: by their names, and by what they record; a quantization's: its copies')
+        let mut packs: Vec<Made> = Vec::new();
+        if quant.is_none() {
+            for (p, bytes) in packed_of(packed_root, r) {
+                let what = made.iter().find(|x| x.dir == p).map_or("packed copy", |x| x.what);
+                packs.push(Made { dir: p, bytes, what, name: r.clone(), of_repo: true, file: None, copy: None, path: None });
+            }
+        }
+        for x in made.iter().filter(|x| !x.decoded() && x.of_repo && x.name == *r && of_quant(x.file.as_deref())) {
+            if !packs.iter().any(|p| p.dir == x.dir) {
+                packs.push(x.clone());
             }
         }
         remove_copies(r, copies, root, packed_root, &mut gone);
+        remove_made(r, packs.iter(), packed_root, &mut gone);
         // (a quantized checkpoint's folder of copies, empty now)
         let _ = std::fs::remove_dir(root.join("quantized").join(dir_of_repo(r)));
     }
     if gone.is_empty() {
-        return Err(format!("{arg} is not downloaded (glyd ls shows what is)"));
+        let unrecorded = if unattributed > 0 {
+            format!(
+                ". {unattributed} decoded cop{} in the engine's cache record{} no repo: glyd ls lists {} by {} place, which glyd rm takes",
+                if unattributed == 1 { "y" } else { "ies" },
+                if unattributed == 1 { "s" } else { "" },
+                if unattributed == 1 { "it" } else { "them" },
+                if unattributed == 1 { "its" } else { "their" }
+            )
+        } else {
+            String::new()
+        };
+        return Err(format!("{arg} is not downloaded, and nothing made from it is kept (glyd ls shows what is){unrecorded}"));
     }
     Ok(gone)
+}
+
+/// The GGUF files of quantization `quant` (lowercase, `q4_k_m`) of the repo `repo` (its directory `dir` in the Hub's cache `cache`) taken out:
+/// their links in every snapshot, and the files they link to where no other link names them (a file of the shared blob store where no other repo's does). Where
+/// no GGUF file is left, the repo's directory goes too.
+fn drop_quant(cache: &Path, dir: &Path, repo: &str, quant: &str, gone: &mut Vec<Removed>) -> Result<(), String> {
+    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                walk(&e.path(), out);
+            } else {
+                out.push(e.path());
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&dir.join("snapshots"), &mut files);
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let ours: Vec<&PathBuf> = files
+        .iter()
+        .filter(|p| {
+            name(p).to_ascii_lowercase().ends_with(".gguf") && !name(p).starts_with("mmproj") && crate::gguf::quant_of(&name(p)).as_deref() == Some(quant)
+        })
+        .collect();
+    if ours.is_empty() {
+        return Ok(());
+    }
+    let sized: Vec<(PathBuf, u64)> = ours.iter().map(|p| ((*p).clone(), std::fs::metadata(p).map_or(0, |m| m.len()))).collect();
+    let targets: Vec<(PathBuf, u64)> = sized.iter().filter_map(|(p, n)| std::fs::canonicalize(p).ok().map(|t| (t, *n))).collect();
+    for p in &ours {
+        std::fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    // (a blob of the repo's own that no link left names; the shared store's, where no repo's does)
+    let own = std::fs::canonicalize(dir.join("blobs")).ok();
+    let mut left = Vec::new();
+    if let Some(o) = &own {
+        links_into(&dir.join("snapshots"), o, &mut left);
+    }
+    let here = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut freed = 0u64;
+    let mut shared = Vec::new();
+    for (t, n) in &targets {
+        if own.as_ref().is_some_and(|o| t.starts_with(o)) {
+            if !left.iter().any(|(q, _)| q == t) && std::fs::remove_file(t).is_ok() {
+                freed += n;
+            }
+        } else if !t.starts_with(&here) {
+            shared.push((t.clone(), *n));
+        } else {
+            // (a file of the snapshot itself, no link)
+            freed += n;
+        }
+    }
+    let (from_store, kept) = drop_shared(cache, &shared);
+    let names: Vec<String> = gguf_names(&sized).into_iter().map(|(f, _)| f).collect();
+    gone.push(Removed { file: Some(names.join(", ")), ..Removed::repo(repo, freed + from_store, kept) });
+    // (no GGUF file left: the rest of the repo's directory, its README and config, goes with it)
+    if gguf_files(dir).is_empty() {
+        let shared = shared_blobs(dir, cache);
+        let rest = dir_bytes(&dir.join("blobs"));
+        std::fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let (freed, left) = drop_shared(cache, &shared);
+        gone.push(Removed::repo(repo, rest + freed, left));
+    }
+    Ok(())
 }
 
 /// The decoded copies `copies` (in the engine's cache `root`) taken out, and the packed copies made of each, as `of`'s.
@@ -1176,16 +1634,27 @@ fn remove_copies(of: &str, copies: Vec<(PathBuf, u64)>, root: &Path, packed_root
         for (p, bytes) in packs_of_copy(packed_root, &c) {
             if p.parent() == Some(packed_root) && std::fs::remove_dir_all(&p).is_ok() {
                 gone.push(Removed {
-                    repo: of.to_string(),
                     packed: Some(p.file_name().unwrap_or_default().to_string_lossy().into_owned()),
-                    decoded: None,
-                    bytes,
-                    shared_left: (0, 0),
+                    what: "packed copy",
+                    ..Removed::repo(of, bytes, (0, 0))
                 });
             }
         }
         if std::fs::remove_dir_all(&c).is_ok() {
-            gone.push(Removed { repo: of.to_string(), packed: None, decoded: Some(copy_name(root, &c)), bytes, shared_left: (0, 0) });
+            gone.push(Removed { decoded: Some(copy_name(root, &c)), ..Removed::repo(of, bytes, (0, 0)) });
+        }
+    }
+}
+
+/// The directories of `packed_root` among `made` (packs, saved experts, hummingbird directories) taken out, as `of`'s; one already gone is passed over.
+fn remove_made<'a>(of: &str, made: impl Iterator<Item = &'a Made>, packed_root: &Path, gone: &mut Vec<Removed>) {
+    for x in made {
+        if x.dir.parent() == Some(packed_root) && x.dir.exists() && std::fs::remove_dir_all(&x.dir).is_ok() {
+            gone.push(Removed {
+                packed: Some(x.dir.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+                what: x.what,
+                ..Removed::repo(of, x.bytes, (0, 0))
+            });
         }
     }
 }
@@ -1564,7 +2033,7 @@ mod tests {
             std::fs::create_dir_all(packed.join(d)).unwrap();
             std::fs::write(packed.join(d).join("engine.safetensors"), [0u8; 4]).unwrap();
         }
-        let rm = |v: &[&str]| rm_in(&Args::from(v.iter().map(|s| s.to_string())), &m, &cache, &packed);
+        let rm = |v: &[&str]| rm_in(&Args::from(v.iter().map(|s| s.to_string())), &m, &cache, &packed, &|_| None);
         assert_eq!(rm(&["rm", "Qwen/Qwen3-8B:linnet"]), 0);
         assert!(!cache.join("models--glyd--Qwen3-8B-linnet").exists() && cache.join("models--Qwen--Qwen3-8B").exists());
         assert_eq!(rm(&["rm", "Qwen/Qwen3-8B"]), 0);
@@ -1617,7 +2086,7 @@ mod tests {
         let bytes = |r: &str| got.iter().find(|l| l.repo == r).unwrap().bytes;
         assert_eq!((bytes("nvidia/Embed-1B"), bytes("acme/Other-1B")), (10 + 5000 + 3000, 10 + 5000));
         let gone = remove_in("nvidia/Embed-1B", &m, &cache, &packed).unwrap();
-        assert_eq!(gone, vec![Removed { repo: "nvidia/Embed-1B".into(), packed: None, decoded: None, bytes: 10 + 3000, shared_left: (1, 5000) }]);
+        assert_eq!(gone, vec![Removed::repo("nvidia/Embed-1B", 10 + 3000, (1, 5000))]);
         assert!(!cache.join("blobs/77/77eebb").exists() && !cache.join("blobs/77").exists(), "the file no other repo names, and its folder, went");
         assert!(cache.join("blobs/34/34d1aa").exists(), "the file the other repo names stays");
         let gone = remove_in("acme/Other-1B", &m, &cache, &packed).unwrap();
@@ -1697,6 +2166,155 @@ mod tests {
         assert_eq!(gone.iter().map(|g| (g.decoded.is_some(), g.packed.is_some())).collect::<Vec<_>>(), [(false, true), (true, false)]);
         assert!(file.exists() && !other.exists() && !packed.join("gguf--m-Q4_K_M-ffffffffffff-mma").exists());
         assert!(remove_in(&f, &m, &cache, &packed).unwrap_err().contains("no copy decoded from it"));
+        std::fs::remove_dir_all(cache).ok();
+    }
+
+    /// #917: what Glyd made for a model in its cache (a GGUF's decoded copy and its pack, a quantized checkpoint's, a release's saved experts and its
+    /// hummingbird directory) is listed by `ls` under the name `rm` takes, and taken out by `rm`, once the model's files are gone from the Hub's cache
+    /// (another install that shares it took them out, or `huggingface-cli delete-cache`). Before, `rm REPO` said it was not downloaded, `rm REPO:Q4_K_M`
+    /// and `rm` of the copy's name were refused, and `ls` only counted the copies: 23 GB were left in the audit. A LoRA adapter's repo is listed apart, with
+    /// its base model, not as a model at penguin (#919).
+    #[test]
+    fn what_was_made_for_a_model_whose_hub_files_are_gone_is_listed_and_taken_out() {
+        let m = manifest();
+        let cache = fake_cache("gone", &[("acme/Present-1B", 40)]);
+        let root = cache.join("glyd");
+        let packed = root.join("engine");
+        let write = |p: PathBuf, n: usize| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![3u8; n]).unwrap();
+        };
+        // a GGUF's copy that records its repo (as this glyd makes one), and two made before copies recorded theirs
+        let copy = |name: &str, file: &str, size: u64, repo: Option<&str>| -> PathBuf {
+            let d = root.join("gguf").join(name);
+            write(d.join("model.safetensors"), 1000);
+            let repo = repo.map_or(String::new(), |r| format!(",\n  \"repo\": \"{r}\""));
+            std::fs::write(d.join("gguf-source.json"), format!("{{\n  \"file\": \"{file}\",\n  \"size\": {size},\n  \"files\": \"{size}:1\"{repo}\n}}"))
+                .unwrap();
+            d
+        };
+        let dory = copy("Dory-Q5_K_M-d4373ddb33eb", "Dory-Q5_K_M.gguf", 300, Some("nvidia/Dory-GGUF"));
+        let aion = copy("Aion-Q4_K_M-831d86bca948", "Aion-Q4_K_M.gguf", 200, None);
+        let aion8 = copy("Aion-Q8_0-111111111111", "Aion-Q8_0.gguf", 400, None);
+        let pack = |name: &str, glyd: Option<String>| -> PathBuf {
+            let d = packed.join(name);
+            write(d.join("engine.safetensors"), 100);
+            if let Some(g) = glyd {
+                std::fs::write(d.join("glyd.json"), g).unwrap();
+            }
+            d
+        };
+        let src = |format: &str, repo: &str| Some(format!("{{\"format\":\"{format}\",\"source\":{{\"repo\":{},\"revision\":null}}}}", json_str(repo)));
+        let dory_pack = pack("gguf--Dory-Q5_K_M-d4373ddb33eb-mma", src("glyd-v4", &dory.to_string_lossy()));
+        let aion_pack = pack("gguf--Aion-Q4_K_M-831d86bca948-mma", None);
+        // a release's experts saved once at kestrel (#915), and its hummingbird directory (#923)
+        let experts = pack("Qwen--Qwen4-35B-A3B-0123abcd-i6", src(crate::dynamic::experts::EXPERTS_FORMAT, "Qwen/Qwen4-35B-A3B"));
+        let hb = pack("Qwen--Qwen4-35B-A3B-0123abcd-hb", src(crate::hb_pack::FORMAT, "Qwen/Qwen4-35B-A3B"));
+        // a quantized checkpoint's copy and its pack
+        let qc = root.join("quantized/models--org--q-AWQ/bf258ae18e83");
+        write(qc.join("model.safetensors"), 700);
+        let qc_pack = pack("models--org--q-AWQ--bf258ae18e83-mma", None);
+        // a model that is downloaded, and its pack: neither listed apart nor taken out
+        let present = pack("acme--Present-1B-0123abcd-mma", None);
+        // a LoRA adapter's repo
+        let ad = cache.join(dir_of_repo("someone/translator-lora")).join("snapshots/abc");
+        write(ad.join("adapter_model.safetensors"), 10);
+        std::fs::write(ad.join("adapter_config.json"), r#"{"base_model_name_or_path": "ibm-granite/granite-4.2-3b", "r": 8}"#).unwrap();
+
+        let l = listing(&m, &cache, &packed);
+        assert_eq!(l.local.iter().map(|x| x.repo.as_str()).collect::<Vec<_>>(), ["acme/Present-1B"], "an adapter is no model");
+        assert_eq!(
+            l.adapters.iter().map(|(x, b)| (x.repo.as_str(), b.as_str())).collect::<Vec<_>>(),
+            [("someone/translator-lora", "ibm-granite/granite-4.2-3b")]
+        );
+        let left: Vec<(&str, Vec<&str>)> = l.left.iter().map(|(n, xs)| (n.as_str(), xs.iter().map(|x| x.what).collect())).collect();
+        assert_eq!(
+            left,
+            [
+                ("gguf/Aion-Q4_K_M-831d86bca948", vec!["decoded copy", "packed copy"]),
+                ("gguf/Aion-Q8_0-111111111111", vec!["decoded copy"]),
+                ("nvidia/Dory-GGUF", vec!["decoded copy", "packed copy"]),
+                ("org/q-AWQ", vec!["decoded copy", "packed copy"]),
+                ("Qwen/Qwen4-35B-A3B", vec!["hummingbird directory", "saved experts"]),
+            ]
+        );
+        let dory_bytes = dir_bytes(&dory) + dir_bytes(&dory_pack);
+        assert_eq!(l.left[2].1.iter().map(|x| x.bytes).sum::<u64>(), dory_bytes);
+        assert_eq!(l.left[0].1[0].file.as_deref(), Some("Aion-Q4_K_M.gguf"), "a copy that records no repo is said by its file");
+        assert_eq!(ls_in(&Args::from(["ls".to_string()]), &m, &cache, &packed), 0);
+        assert_eq!(ls_in(&Args::from(["ls".to_string(), "--json".to_string()]), &m, &cache, &packed), 0);
+
+        let rm = |arg: &str, listed: &dyn Fn(&str) -> Option<Vec<(String, u64)>>| remove_with(arg, &m, &cache, &packed, listed);
+        // rm REPO: what records the repo (the copy and its pack), its files gone
+        let gone = remove_in("nvidia/Dory-GGUF", &m, &cache, &packed).unwrap();
+        assert_eq!(
+            gone.iter().map(|g| (g.decoded.as_deref(), g.packed.as_deref(), g.repo.as_str())).collect::<Vec<_>>(),
+            [(None, Some("gguf--Dory-Q5_K_M-d4373ddb33eb-mma"), "nvidia/Dory-GGUF"), (Some("gguf/Dory-Q5_K_M-d4373ddb33eb"), None, "nvidia/Dory-GGUF")]
+        );
+        assert_eq!(gone.iter().map(|g| g.bytes).sum::<u64>(), dory_bytes);
+        assert!(!dory.exists() && !dory_pack.exists());
+        // rm REPO:QUANT of a copy that records no repo: by the Hub's list of the repo's files (their names and sizes); where the Hub is not asked, what to do
+        let listed = |r: &str| (r == "xylo/Aion-GGUF").then(|| vec![("Aion-Q4_K_M.gguf".to_string(), 200), ("Aion-Q8_0.gguf".to_string(), 400)]);
+        let e = rm("xylo/Aion-GGUF:Q4_K_M", &|_| None).unwrap_err();
+        assert!(e.contains("not downloaded") && e.contains("record no repo") && e.contains("glyd ls"), "{e}");
+        let gone = rm("xylo/Aion-GGUF:Q4_K_M", &listed).unwrap();
+        assert_eq!(gone.iter().filter(|g| g.decoded.is_some()).count() + gone.iter().filter(|g| g.packed.is_some()).count(), 2, "{gone:?}");
+        assert!(!aion.exists() && !aion_pack.exists() && aion8.exists(), "the other quantization's copy stays");
+        // a copy by its place, as ls shows it, or by its folder's name
+        assert!(names_made_in(&root, &packed, "Aion-Q8_0-111111111111") && names_made_in(&root, &packed, "gguf/Aion-Q8_0-111111111111"));
+        let gone = rm("Aion-Q8_0-111111111111", &|_| None).unwrap();
+        assert_eq!(gone[0].decoded.as_deref(), Some("gguf/Aion-Q8_0-111111111111"));
+        assert!(!aion8.exists());
+        // the release's saved experts and hummingbird directory; a quantized checkpoint's copy and its pack
+        let gone = rm("Qwen/Qwen4-35B-A3B", &|_| None).unwrap();
+        let mut what: Vec<&str> = gone.iter().map(|g| g.what).collect();
+        what.sort();
+        assert_eq!(what, ["hummingbird directory", "saved experts"]);
+        assert!(!experts.exists() && !hb.exists());
+        let gone = rm("org/q-AWQ", &|_| None).unwrap();
+        assert_eq!(gone.len(), 2, "{gone:?}");
+        assert!(!qc.exists() && !qc_pack.exists());
+        // nothing of a model that is downloaded, nor of anything else
+        assert!(present.exists() && cache.join(dir_of_repo("acme/Present-1B")).exists() && ad.exists());
+        assert!(rm("nvidia/Dory-GGUF", &|_| None).unwrap_err().contains("not downloaded"));
+        assert!(rm("nonsense", &|_| None).is_err() && rm("gguf/nonsense", &|_| None).is_err());
+        assert!(listing(&m, &cache, &packed).left.is_empty());
+        std::fs::remove_dir_all(cache).ok();
+    }
+
+    /// `rm REPO:Q4_K_M` of a GGUF repo in the Hub's cache takes out that quantization's file (its link and its blob, where no other link names it) and the
+    /// copies decoded from it with their packs; the other files stay, and the repo's directory goes with its last GGUF file. Before, it was refused: not a
+    /// Hub id.
+    #[cfg(unix)]
+    #[test]
+    fn rm_of_a_quantization_takes_out_that_gguf_file_and_its_copies() {
+        use std::os::unix::fs::symlink;
+        let m = manifest();
+        let cache = fake_cache("quant", &[]);
+        let root = cache.join("glyd");
+        let packed = root.join("engine");
+        let repo = cache.join(dir_of_repo("org/m-GGUF"));
+        let snap = repo.join("snapshots/abc");
+        std::fs::create_dir_all(repo.join("blobs")).unwrap();
+        std::fs::create_dir_all(&snap).unwrap();
+        for (blob, file, n) in [("b4", "m-Q4_K_M.gguf", 100), ("b8", "m-Q8_0.gguf", 300), ("rd", "README.md", 5)] {
+            std::fs::write(repo.join("blobs").join(blob), vec![1u8; n]).unwrap();
+            symlink(format!("../../blobs/{blob}"), snap.join(file)).unwrap();
+        }
+        let d = root.join("gguf/m-Q4_K_M-0123456789ab");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("model.safetensors"), [0u8; 50]).unwrap();
+        std::fs::write(d.join("gguf-source.json"), "{\"file\": \"m-Q4_K_M.gguf\", \"size\": 100, \"files\": \"100:1\"}").unwrap();
+        std::fs::create_dir_all(packed.join("gguf--m-Q4_K_M-0123456789ab-mma")).unwrap();
+        let gone = remove_in("org/m-GGUF:Q4_K_M", &m, &cache, &packed).unwrap();
+        assert_eq!(gone[0], Removed { file: Some("m-Q4_K_M.gguf".into()), ..Removed::repo("org/m-GGUF", 100, (0, 0)) });
+        assert_eq!(gone.len(), 3, "the file, the copy and its pack: {gone:?}");
+        assert!(!snap.join("m-Q4_K_M.gguf").exists() && !repo.join("blobs/b4").exists() && !d.exists());
+        assert!(snap.join("m-Q8_0.gguf").exists() && repo.join("blobs/b8").exists(), "the other file stays");
+        // the last GGUF file: the repo's directory goes with it
+        let gone = remove_in("org/m-GGUF:q8_0", &m, &cache, &packed).unwrap();
+        assert_eq!(gone.iter().map(|g| (g.file.as_deref(), g.bytes)).collect::<Vec<_>>(), [(Some("m-Q8_0.gguf"), 300), (None, 5)]);
+        assert!(!repo.exists());
         std::fs::remove_dir_all(cache).ok();
     }
 
