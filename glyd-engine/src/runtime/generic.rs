@@ -1620,6 +1620,7 @@ mod tests {
         ("headers/Alpamayo2-Super.json", "refused: tie_word_embeddings is false and the checkpoint holds no lm_h", "the head under the policy's own name (vlm.lm_head)"),
         ("headers/Beam-1.0-501B-A23B.json", "refused: config keys n_group, topk_group", "experts chosen in groups (n_group, topk_group) and a soft-capped head"),
         ("headers/Cosmos3-Edge.json", "refused: no attention of q, k, v and o products (q_proj) (layers 0-27)", "the attention under diffusers' names (to_q, to_k, to_v, to_out), which no attention of the class has"),
+        ("headers/Cosmos3-Edge-NF4-bnb.json", "refused: no attention of q, k, v and o products (q_proj) (layers 0-27)", "Cosmos3-Edge in bitsandbytes' NF4, held as the 16-bit directory it decodes into: the attention under diffusers' names, as the release's"),
         ("headers/Cosmos3-Nano.json", "refused: no attention of q, k, v and o products (q_proj) (layers 0-35)", "the attention under diffusers' names (to_q, to_k, to_v, to_out), which no attention of the class has"),
         ("headers/DeepSeek-V4-Flash-0731.json", "refused: config keys expert_dtype, hc_eps", "compressed attention and residual streams, kinds the class does not take"),
         ("headers/DeepSeek-V4-Flash-DSpark.json", "refused: config keys expert_dtype, hc_eps", "compressed attention and residual streams, kinds the class does not take"),
