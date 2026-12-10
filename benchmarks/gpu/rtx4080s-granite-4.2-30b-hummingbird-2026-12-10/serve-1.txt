@@ -1,0 +1,7 @@
+granite-4.2-30b-hummingbird: about 10.3 GiB on the GPU at the hummingbird level (about 3.0 bits per weight, not lossless), in place of 54.5 GiB of bf16.
+Plan: hummingbird level, 4096 tokens of context for each of 4 users: 10.3 GiB of weights on the GPU, 2.5 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free.
+Ready in 19s: granite-4.2-30b-hummingbird on the NVIDIA GeForce RTX 4080 SUPER, 10.3 GiB of weights, 4096 tokens of context.
+Up to 4 users at once.
+$WORK/granite-4.2-30b-hummingbird is served at http://127.0.0.1:8123: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+glyd: SIGTERM: not taking requests; 0 in flight, waited for up to 30s
+glyd: drained: every request ended

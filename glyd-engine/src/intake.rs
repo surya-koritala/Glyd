@@ -577,7 +577,7 @@ mod tests {
             page.contains("Reads 1070 of its 1083 tensors, by the Granite Vision names; leaves by name model.vision_tower.vision_model.head. (11), "),
             "{page}"
         );
-        assert_eq!(r.levels(), ["penguin", "kestrel", "linnet", "wren"]);
+        assert_eq!(r.levels(), ["penguin", "kestrel", "linnet", "wren", "hummingbird"]);
         assert!(page.contains("Runs: the support table's row \"described layers\"; each level as `glyd fit` and `glyd run` take it"), "{page}");
         assert!(page.contains("\n  penguin      runs\n  kestrel      runs\n  linnet       runs\n  wren         runs\n"), "{page}");
     }
