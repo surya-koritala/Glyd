@@ -167,6 +167,11 @@ impl Figures {
         self.tokens_out.fetch_add(1, Relaxed);
     }
 
+    /// The tokens written to replies since the server started (`glyd_generated_tokens_total`): the chat page's live writing speed is their count a second.
+    pub fn tokens_out(&self) -> u64 {
+        self.tokens_out.load(Relaxed)
+    }
+
     /// A sequence ended (`how`: stop, length, stopped or error) `began` ago.
     pub fn ended(&self, how: &str, began: Instant) {
         if let Some(i) = ENDS.iter().position(|e| *e == how) {

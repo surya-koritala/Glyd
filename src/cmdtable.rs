@@ -176,6 +176,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service"),
     Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1"),
     Flag::new("all", "", "everything, not only what is downloaded or loaded"),
+    Flag::new("license", "", "each model's license as its Hugging Face model card states it"),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m"),
     Flag::new("max-loaded", "N", "how many models the service holds at once").global("16 where the GPU's memory can be read, else 2"),
     Flag::new(
@@ -684,8 +685,11 @@ pub const CMDS: &[Cmd] = &[
         name: "pull",
         args: "MODEL[:LEVEL]",
         summary: "download a model by name or Hub id",
-        detail: "The level's pre-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel; a gated model says where to accept \
-                 its licence and to run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate-networks.md.",
+        detail: "The level's pre-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel. The model's \
+                 license is said in one line, as the Hub states it (or that it states none), with the model card's link; its LICENSE, use policy and NOTICE files are \
+                 downloaded with it and kept beside what glyd makes of it. A model your token may download is one glyd runs; a gated one it cannot reach is refused, \
+                 saying to accept its terms on its page and run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: \
+                 docs/guide/src/corporate-networks.md.",
         flags: &["offline"],
         own: &[PACK, HF_TOKEN],
     },
@@ -696,8 +700,9 @@ pub const CMDS: &[Cmd] = &[
         detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with \
                  their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ \
                  INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for \
-                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes.",
-        flags: &["json", "all"],
+                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. --license adds each model's license as its \
+                 downloaded model card states it (- where no card of it is here: glyd pull fetches it); --json gives it always.",
+        flags: &["json", "all", "license"],
         own: &[],
     },
     Cmd {
@@ -705,7 +710,8 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL[:LEVEL]",
         summary: "take a model out of the cache, and what was made from it",
         detail: "A name with no level takes every level of the model, and what glyd made from it: the copies decoded from its GGUF files or quantized weights, \
-                 its packed copies, saved experts and hummingbird directory, whether or not its files are still in the Hub's cache. REPO:Q4_K_M takes one of a \
+                 its packed copies, saved experts and hummingbird directory (each with the release's license files kept in it), whether or not its files are \
+                 still in the Hub's cache. REPO:Q4_K_M takes one of a \
                  GGUF repo's files and its copies. A file the Hub cache's shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes \
                  out the copies decoded from that file (the file stays), and a name glyd ls lists under what was made for models that are not downloaded \
                  (gguf/STEM-KEY) that copy. No other model's files are touched.",

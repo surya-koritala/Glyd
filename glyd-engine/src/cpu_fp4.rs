@@ -3,7 +3,9 @@
 //! its E2M1 code times its run's power of two (exact in fp32); the sums are fp32, rounded where the GPU's are: the first product to bf16, the activation (situ)
 //! to bf16, and the second product's fp32 sum times the pair's weight, as the GPU's weighted second product writes a pair's row (src/moe.rs `rows_sum`), not rounded
 //! first. The activations' exp and tanh are the GPU kernels' own (`exp_one`, `tanh_one`: kernels/moe.cu's moe_exp and moe_tanh), so a pair is the GPU's to the bit
-//! where the products' sums are.
+//! where the products' sums are. They are: beside a GPU whose tensor cores' sums the host knows (`gpu_order`: sm86's and sm89's, asked of the GPU itself), each
+//! product's terms are added in the GPU's order and with its tensor cores' arithmetic (`rows_gpu`, `mma8`); beside any other, in the host's own order (`rows`),
+//! within a bf16 last place of the GPU's.
 
 use crate::cpu_experts::Kernel;
 use crate::ffi::{err, Result};
@@ -532,12 +534,14 @@ impl Out {
 /// out[p latent ..] = pair p's output with its weight (`act`), fp32 as the GPU's weighted second product keeps a pair's row: the second matrix times the activation of [gate | up], the first matrix times its token's row of z (bf16),
 /// on `threads` threads (the crew of src/cpu_experts.rs; `pin`: its threads each kept to a core). An item of work is a block of 64 rows of an expert's matrix for every pair of
 /// that expert (`by_expert`), so a call reads each expert's bytes from memory once whatever its pairs (the block stays in the core's cache between them); each pair's sums are
-/// the ones it has alone, to the bit.
-pub fn experts(kernel: Kernel, z: &[u16], pairs: &[Fp4Pair], out: &mut [f32], act: Act, threads: usize, pin: bool) -> Result<()> {
-    #[cfg(feature = "dev")]
-    if let Some(gpu) = *SM86.lock().map_err(|_| crate::ffi::Error("the replay's lock".into()))? {
-        return experts_sm86(z, pairs, out, act, gpu);
-    }
+/// the ones it has alone, to the bit. `order`: the GPU's beside it (`gpu_order`), whose order and arithmetic each product's sums take (`rows_gpu`: a pair the GPU's to the
+/// bit); None: the host's own (`rows`, by `kernel`).
+#[allow(clippy::too_many_arguments)]
+pub fn experts(kernel: Kernel, z: &[u16], pairs: &[Fp4Pair], out: &mut [f32], act: Act, threads: usize, pin: bool, order: Option<GpuOrder>) -> Result<()> {
+    let product = |w: &Fp4View, x: &[f32], r0: usize, r1: usize, y: &mut [f32]| match order {
+        Some(o) => rows_gpu(w, x, r0, r1, o, y),
+        None => rows(kernel, w, x, r0, r1, y),
+    };
     let Some(first) = pairs.first() else { return Ok(()) };
     let (two, latent) = (first.expert.up.rows, first.expert.up.cols);
     let inter = two / 2;
@@ -574,7 +578,7 @@ pub fn experts(kernel: Kernel, z: &[u16], pairs: &[Fp4Pair], out: &mut [f32], ac
         for &p in &groups[g] {
             // SAFETY: item (g, b) writes rows 64 b .. 64 b + 64 of the parts of gu of its expert's pairs alone, which are live for the call.
             let y = unsafe { gp.part(p * two + 64 * b, 64) };
-            rows(kernel, &pairs[p].expert.up, &zf[p], 64 * b, 64 * b + 64, y);
+            product(&pairs[p].expert.up, &zf[p], 64 * b, 64 * b + 64, y);
         }
     });
     let mut a = vec![0f32; pairs.len() * inter];
@@ -600,7 +604,7 @@ pub fn experts(kernel: Kernel, z: &[u16], pairs: &[Fp4Pair], out: &mut [f32], ac
         for &p in &groups[g] {
             // SAFETY: item (g, b) writes rows 64 b .. 64 b + 64 of the parts of out of its expert's pairs alone, which are live for the call.
             let y = unsafe { op.part(p * latent + 64 * b, 64) };
-            rows(kernel, &pairs[p].expert.down, &a[p * inter..(p + 1) * inter], 64 * b, 64 * b + 64, y);
+            product(&pairs[p].expert.down, &a[p * inter..(p + 1) * inter], 64 * b, 64 * b + 64, y);
             if let Act::Situ { .. } = act {
                 let w = pairs[p].weight;
                 y.iter_mut().for_each(|v| *v *= w);
@@ -610,21 +614,18 @@ pub fn experts(kernel: Kernel, z: &[u16], pairs: &[Fp4Pair], out: &mut [f32], ac
     Ok(())
 }
 
-/// (development) Where `Some`, `experts` computes each pair in the order of the GPU's step products on an A10's tensor cores (`experts_sm86`), the layer's
-/// experts and the GPU's slots given (glyd-gpu's moe_splits: its multiprocessors, twice on an HBM part): a check's (`moe::PAIRS`), never the product path's.
-#[cfg(feature = "dev")]
-pub(crate) static SM86: std::sync::Mutex<Option<Sm86>> = std::sync::Mutex::new(None);
-
-/// (development) What `experts_sm86` needs of the GPU beside it: the layer's experts and the library's slots (its K split: `splits`).
-#[cfg(feature = "dev")]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Sm86 {
+/// The order a GPU's step products add a row's terms in, which the host replays for its pairs (`rows_gpu`) so that a pair it computes is the GPU's to the bit and a
+/// reply does not turn on which pairs the host took: glyd-gpu's mma_moe_body as every call of the resident layer and of an expert cache's places takes it (its
+/// variants load steps ahead or skip empty tiles; none changes a sum's order), K split over blocks by the layer's shape alone (moe_splits: `experts` the layer's,
+/// `slots` the blocks the GPU holds at once, `fold::moe_slots`), each block's steps in eight runs (its warps), each run's steps one after another through the tensor
+/// cores (`mma8` twice a step), the runs added as warp_sums adds them and the blocks in order. Made only beside a GPU whose tensor cores' sums are `mma8`'s (`gpu_order`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuOrder {
     pub experts: usize,
     pub slots: usize,
 }
 
-#[cfg(feature = "dev")]
-impl Sm86 {
+impl GpuOrder {
     /// The blocks glyd-gpu's step products split a product's K over (moe_splits: by the layer's shape, `rows` an expert, and the slots alone).
     fn splits(&self, rows: usize, k: usize) -> usize {
         let units = (rows / 64 * self.experts).max(1);
@@ -632,111 +633,287 @@ impl Sm86 {
     }
 }
 
-/// (development) The sum of a block of eight products with the accumulator `c` as mma.sync.m16n8k16 (bf16 inputs, fp32 accumulator) makes it on an A10's tensor
-/// cores (sm86; a probe of 2,560,000 random outputs, 2026-11-26, every one to the bit): each term aligned to the largest of their exponents (a product's the sum of
-/// its two factors' exponents, the accumulator's its own), 24 bits kept below that exponent and those under them dropped toward zero, the terms added exactly, and
-/// the sum rounded to fp32 toward zero. `p`: (the product, exact in fp32; its factors' exponents' sum), a zero one left out.
-#[cfg(feature = "dev")]
-fn mma8(c: f32, p: &[(f32, i32)]) -> f32 {
-    let ex = |v: f32| ((v.to_bits() >> 23) & 0xFF).max(1) as i32 - 127;
-    let terms = p.iter().filter(|t| t.0 != 0.0).copied().chain((c != 0.0).then(|| (c, ex(c))));
-    let Some(top) = terms.clone().map(|t| t.1).max() else { return 0.0 };
-    let sum: i64 = terms.map(|(v, _)| (v as f64 * 2f64.powi(24 - top)).trunc() as i64).sum();
+/// A value's exponent as the tensor cores align it: a normal number's own, a subnormal's and zero's the least normal one's (-126).
+fn exponent(v: f32) -> i32 {
+    ((v.to_bits() >> 23) & 0xFF).max(1) as i32 - 127
+}
+
+/// 2^e, for e within f64's normal exponents.
+fn pow2(e: i32) -> f64 {
+    f64::from_bits(((e + 1023) as u64) << 52)
+}
+
+/// The sum of a block of eight products with the accumulator `c` as mma.sync.m16n8k16 (bf16 inputs, fp32 accumulator) makes it on the tensor cores of sm86 and
+/// sm89 (an A10, sm86: a probe of 2,560,000 random outputs, 2026-11-26; an L4, sm89: 2,560,000 sums by `mma_probe`, 2026-12-10; every one to the bit): each term aligned to the largest of
+/// their exponents (a product's the sum of its two factors' exponents, the accumulator's its own), 24 bits kept below that exponent and those under them dropped toward
+/// zero, the terms added exactly, and the sum rounded to fp32 toward zero. `p`: (the product, exact in fp32; its factors' exponents' sum), a zero one left out.
+pub(crate) fn mma8(c: f32, p: &[(f32, i32)]) -> f32 {
+    let mut top = if c != 0.0 { exponent(c) } else { i32::MIN };
+    for &(v, e) in p {
+        if v != 0.0 {
+            top = top.max(e);
+        }
+    }
+    if top == i32::MIN {
+        return 0.0;
+    }
+    // (each term's bits from 2^(top - 24) up, toward zero: `as` truncates; a zero term adds nothing)
+    let s = pow2(24 - top);
+    let mut sum = (c as f64 * s) as i64;
+    for &(v, _) in p {
+        sum += (v as f64 * s) as i64;
+    }
     let (sign, mut m) = (if sum < 0 { -1.0 } else { 1.0 }, sum.unsigned_abs());
     let drop = (64 - m.leading_zeros() as i32 - 24).max(0);
     m = m >> drop << drop;
-    (sign * m as f64 * 2f64.powi(top - 24)) as f32
+    (sign * m as f64 * pow2(top - 24)) as f32
 }
 
-/// (development) Rows of W x as glyd-gpu's step products make them (mma_moe_kernel, no activation, on an A10): K in `splits` blocks, each block's steps in eight runs
-/// (its warps), each run's steps one after another through the tensor cores (`mma8` twice a step: columns 0-7, then 8-15), the runs added as warp_sums adds them
-/// ((w0 + w4) + (w1 + w5)) + (w2 + w6)) + (w3 + w7), the blocks added in order from 0, and the bias's 0 added. `x`: the input row (bf16 values).
-#[cfg(feature = "dev")]
-fn rows_sm86(w: &Fp4View, x: &[f32], gpu: Sm86) -> Vec<f32> {
-    let (ks, rbs) = (w.cols / 16, w.rows / 64);
-    let ex = |v: f32| ((v.to_bits() >> 23) & 0xFF).max(1) as i32 - 127;
-    let splits = gpu.splits(w.rows, w.cols);
-    let mut y = vec![0f32; w.rows];
-    for rb in 0..rbs {
-        // (each step's weights [64 rows, 16 columns], as `block_scalar` reads them, times their run's scale: exact)
-        let steps: Vec<[[f32; 16]; 64]> = (0..ks)
-            .map(|k| {
-                let d = &w.data[(rb * ks + k) * INT4_STEP_BYTES..][..INT4_STEP_BYTES];
-                let mut t = [[0f32; 16]; 64];
-                for l in 0..32 {
-                    let (g, tt) = (l / 4, l % 4);
-                    for q in 0..4 {
-                        let at = 8 * (l + 32 * (q / 2)) + 4 * (q % 2);
-                        let word = u32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]]);
-                        for p4 in 0..4 {
-                            let (n, jh) = ((4 * q + p4) / 2, (4 * q + p4) % 2);
-                            for h in 0..2 {
-                                t[8 * n + g][8 * jh + 2 * tt + h] = E2M1[((word >> (4 * p4 + 16 * h)) & 15) as usize];
-                            }
+/// Rows r0..r1 of W x (whole blocks of 64) as a GPU's step products make them (`GpuOrder`; x the input row's bf16 values): a block's weights decoded as `block_scalar`
+/// reads them, each times its run's scale (exact), then for each row the blocks of K in order, each block's eight runs of steps through `mma8` (a step's columns 0-7,
+/// then 8-15), the runs added ((w0 + w4) + (w1 + w5)) + (w2 + w6)) + (w3 + w7), the blocks from 0 on (0 + the first, where K is split), and the bias's 0 added, as
+/// mma_moe_body writes a row. One thread; 17 to 23 times slower than `rows`' SIMD sums on an L4 machine's 8 threads (`fp4bench`, 2026-12-10).
+fn rows_gpu(w: &Fp4View, x: &[f32], r0: usize, r1: usize, order: GpuOrder, y: &mut [f32]) {
+    assert!(r0 % 64 == 0 && r1 % 64 == 0 && r1 <= w.rows && x.len() >= w.cols && y.len() >= r1 - r0);
+    let ks = w.cols / 16;
+    let splits = order.splits(w.rows, w.cols);
+    let xe: Vec<i32> = x[..w.cols].iter().map(|&v| exponent(v)).collect();
+    // (a block's weights row after row: row r's step s at 16 (r ks + s))
+    let mut wt = vec![0f32; 64 * ks * 16];
+    for rb in r0 / 64..r1 / 64 {
+        for k in 0..ks {
+            let d = &w.data[(rb * ks + k) * INT4_STEP_BYTES..][..INT4_STEP_BYTES];
+            for l in 0..32 {
+                let (g, t) = (l / 4, l % 4);
+                for q in 0..4 {
+                    let at = 8 * (l + 32 * (q / 2)) + 4 * (q % 2);
+                    let word = u32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]]);
+                    for p4 in 0..4 {
+                        let (n, jh) = ((4 * q + p4) / 2, (4 * q + p4) % 2);
+                        for h in 0..2 {
+                            wt[((8 * n + g) * ks + k) * 16 + 8 * jh + 2 * t + h] = E2M1[((word >> (4 * p4 + 16 * h)) & 15) as usize];
                         }
                     }
                 }
-                for (r, row) in t.iter_mut().enumerate() {
-                    let sc = w.scale(rb * 64 + r, k);
-                    row.iter_mut().for_each(|v| *v *= sc);
-                }
-                t
-            })
-            .collect();
+            }
+            for r in 0..64 {
+                let sc = w.scale(rb * 64 + r, k);
+                wt[(r * ks + k) * 16..][..16].iter_mut().for_each(|v| *v *= sc);
+            }
+        }
         for r in 0..64 {
+            let row = &wt[r * ks * 16..(r + 1) * ks * 16];
             let mut a = 0f32;
             for z in 0..splits {
                 let (k0, k1) = (z * ks / splits, (z + 1) * ks / splits);
                 let per = (k1 - k0).div_ceil(8);
-                let mut wsum = [0f32; 8];
-                for (c, ws) in wsum.iter_mut().enumerate() {
+                let mut runs = [0f32; 8];
+                for (c, acc) in runs.iter_mut().enumerate() {
                     let s0 = (k0 + c * per).min(k1);
-                    for s in s0..(s0 + per).min(k1) {
-                        for half in 0..2 {
-                            let p: Vec<(f32, i32)> = (8 * half..8 * half + 8)
-                                .map(|j| {
-                                    let (wv, xv) = (steps[s][r][j], x[16 * s + j]);
-                                    (wv * xv, if wv == 0.0 || xv == 0.0 { 0 } else { ex(wv) + ex(xv) })
-                                })
-                                .collect();
-                            *ws = mma8(*ws, &p);
+                    for col in (16 * s0..16 * (s0 + per).min(k1)).step_by(8) {
+                        let mut p = [(0f32, 0i32); 8];
+                        for (j, t) in p.iter_mut().enumerate() {
+                            let wv = row[col + j];
+                            *t = (wv * x[col + j], exponent(wv) + xe[col + j]);
                         }
+                        *acc = mma8(*acc, &p);
                     }
                 }
-                let part = (((wsum[0] + wsum[4]) + (wsum[1] + wsum[5])) + (wsum[2] + wsum[6])) + (wsum[3] + wsum[7]);
+                let part = (((runs[0] + runs[4]) + (runs[1] + runs[5])) + (runs[2] + runs[6])) + (runs[3] + runs[7]);
                 a = if splits == 1 { part } else { a + part };
             }
-            y[rb * 64 + r] = a + 0.0;
+            y[rb * 64 + r - r0] = a + 0.0;
         }
     }
-    y
 }
 
-/// (development) `experts` with every product in the order of the GPU's step products on an A10 (`rows_sm86`), one thread: the first product's rows rounded to bf16,
-/// the activation as `experts` makes it, the second product's rows, times the weight where `act` puts it there.
-#[cfg(feature = "dev")]
-fn experts_sm86(z: &[u16], pairs: &[Fp4Pair], out: &mut [f32], act: Act, gpu: Sm86) -> Result<()> {
-    let Some(first) = pairs.first() else { return Ok(()) };
-    let (two, latent) = (first.expert.up.rows, first.expert.up.cols);
-    let inter = two / 2;
-    if out.len() != pairs.len() * latent {
-        return err(format!("{} values for the host's sums, where {} pairs of {latent} are wanted", out.len(), pairs.len()));
-    }
-    for (pair, o) in pairs.iter().zip(out.chunks_exact_mut(latent)) {
-        let zf: Vec<f32> = z[pair.token * latent..(pair.token + 1) * latent].iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
-        let gu = rows_sm86(&pair.expert.up, &zf, gpu);
-        let mut h: Vec<f32> = match act {
-            Act::Situ { beta, linear } => (0..inter).map(|i| situ(bf16(gu[i]), bf16(gu[inter + i]), (beta, linear))).collect(),
-            Act::Release { lim, .. } => (0..inter).map(|i| release(bf16(gu[i]), bf16(gu[inter + i]), pair.weight, lim)).collect(),
+/// What `mma_probe` found: the sums compared, those apart from the host's rule (`mma8` twice, as a step product calls mma.sync), those a chain of fused multiply-adds
+/// in the columns' order would have made otherwise (where the probe tells the rule from plain fp32 sums), and the first apart, in words.
+#[derive(Debug, Default)]
+pub struct Probe {
+    pub outputs: usize,
+    pub apart: usize,
+    pub fma_apart: usize,
+    pub first: Option<String>,
+}
+
+/// The tensor cores' sums of the GPU current on this thread against the host's rule (`mma8` twice, k 0-7 then 8-15): `tiles` warps' mma.sync.m16n8k16 of random
+/// fragments (kernels/fold.cu fold_mma_probe, the step products' own mma16816), 128 sums a tile, read back and compared to the bit. The inputs (`seed`): bf16
+/// activations of exponents -8 to 7, and weights as the experts' products take them (an E2M1 code at a power of two from 2^-12 to 2^-1) in even tiles and bf16 of
+/// exponents -10 to 2 in odd ones, every tenth input zero; accumulators of 0, of the products' size, far under it, and near the negated sum (cancellations), so that
+/// the alignment, the truncation and the rounding toward zero each show.
+pub fn mma_probe(tiles: usize, seed: u64) -> Result<Probe> {
+    use crate::dev::{here, sync_stream, Buf};
+    use crate::ffi::Stream;
+    use crate::{kt, launch};
+    let mut s = seed | 1;
+    let mut rnd = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let bf = |b: u16| f32::from_bits((b as u32) << 16);
+    // (a tile's A [16][16], B [16][8] (k, n) as bf16 words and C [16][8] as f32)
+    let mut tiles_in: Vec<([[u16; 16]; 16], [[u16; 8]; 16], [[f32; 8]; 16])> = Vec::with_capacity(tiles);
+    for tile in 0..tiles {
+        let mut a = [[0u16; 16]; 16];
+        let mut b = [[0u16; 8]; 16];
+        let word = |lo: i32, span: u64, r: u64| -> u16 {
+            if r % 10 == 0 {
+                return 0;
+            }
+            let e = (lo + ((r >> 8) % span) as i32 + 127) as u16;
+            (((r >> 4) & 1) as u16) << 15 | e << 7 | ((r >> 16) & 0x7F) as u16
         };
-        if let Act::Release { fp8: b @ 1.., .. } = act {
-            fp8_sim(&mut h, b);
+        for v in a.iter_mut().flatten() {
+            *v = word(-8, 16, rnd());
         }
-        let y = rows_sm86(&pair.expert.down, &h, gpu);
-        match act {
-            Act::Situ { .. } => o.iter_mut().zip(&y).for_each(|(v, &d)| *v = d * pair.weight),
-            Act::Release { .. } => o.copy_from_slice(&y),
+        for v in b.iter_mut().flatten() {
+            let r = rnd();
+            *v = if tile % 2 == 1 {
+                word(-10, 13, r)
+            } else if r % 10 == 0 {
+                0
+            } else {
+                // (an E2M1 code's value, 0.5 to 6 of either sign, at 2^-12 to 2^-1: exact in bf16)
+                let e2 = [0.5f32, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(r >> 8) as usize % 7] * pow2(-12 + ((r >> 16) % 12) as i32) as f32;
+                (bf16(if (r >> 4) & 1 == 1 { -e2 } else { e2 }).to_bits() >> 16) as u16
+            };
         }
+        let mut c = [[0f32; 8]; 16];
+        for (i, row) in c.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                let r = rnd();
+                let sum: f64 = (0..16).map(|k| bf(a[i][k]) as f64 * bf(b[k][j]) as f64).sum();
+                let mant = 1.0 + ((r >> 20) & 0x7F_FFFF) as f32 / (1u32 << 23) as f32;
+                let sign = if (r >> 4) & 1 == 1 { -1.0 } else { 1.0 };
+                *v = match r % 4 {
+                    0 => 0.0,
+                    1 => sign * mant * pow2((sum.abs().max(1e-30).log2().floor() as i32).clamp(-60, 60) + ((r >> 8) % 5) as i32 - 2) as f32,
+                    2 => sign * mant * pow2((sum.abs().max(1e-30).log2().floor() as i32).clamp(-60, 60) - 12 - ((r >> 8) % 10) as i32) as f32,
+                    _ => f32::from_bits((-sum as f32).to_bits() ^ ((r >> 8) & 0xF) as u32),
+                };
+            }
+        }
+        tiles_in.push((a, b, c));
+    }
+    // (lane l = 4 g + t of a tile: a's rows g and g + 8 at columns 2t, 2t + 1 and 2t + 8, 2t + 9; b's column g at rows 2t, 2t + 1 and 2t + 8, 2t + 9; c's rows g
+    // and g + 8 at columns 2t and 2t + 1: the fragments mma.sync.m16n8k16 takes, a word two bf16, the first in its low half)
+    let pair = |lo: u16, hi: u16| lo as u32 | (hi as u32) << 16;
+    let (mut aw, mut bw, mut cw) = (Vec::with_capacity(tiles * 128), Vec::with_capacity(tiles * 64), Vec::with_capacity(tiles * 128));
+    for (a, b, c) in &tiles_in {
+        for l in 0..32 {
+            let (g, t) = (l / 4, l % 4);
+            aw.extend([
+                pair(a[g][2 * t], a[g][2 * t + 1]),
+                pair(a[g + 8][2 * t], a[g + 8][2 * t + 1]),
+                pair(a[g][2 * t + 8], a[g][2 * t + 9]),
+                pair(a[g + 8][2 * t + 8], a[g + 8][2 * t + 9]),
+            ]);
+            bw.extend([pair(b[2 * t][g], b[2 * t + 1][g]), pair(b[2 * t + 8][g], b[2 * t + 9][g])]);
+            cw.extend([c[g][2 * t], c[g][2 * t + 1], c[g + 8][2 * t], c[g + 8][2 * t + 1]]);
+        }
+    }
+    let (da, db, dc) = (Buf::new(aw.len() * 4)?, Buf::new(bw.len() * 4)?, Buf::new(cw.len() * 4)?);
+    da.write(0, &aw)?;
+    db.write(0, &bw)?;
+    dc.write(0, &cw)?;
+    // SAFETY: the buffers hold `tiles` tiles' fragments, as the kernel reads them; the context's legacy stream, waited for below.
+    unsafe { launch!(here::<kt::fold_mma_probe>()?, [tiles.div_ceil(4) as u32, 1, 1], [128, 1, 1], Stream::DEFAULT; da.ptr, db.ptr, dc.ptr, tiles as i32)? };
+    sync_stream(Stream::DEFAULT)?;
+    let mut got = vec![0f32; cw.len()];
+    dc.read(0, &mut got)?;
+    let mut out = Probe::default();
+    for (n, (a, b, c)) in tiles_in.iter().enumerate() {
+        for l in 0..32 {
+            let (g, t) = (l / 4, l % 4);
+            for (q, (i, j)) in [(g, 2 * t), (g, 2 * t + 1), (g + 8, 2 * t), (g + 8, 2 * t + 1)].into_iter().enumerate() {
+                let p: Vec<(f32, i32)> = (0..16)
+                    .map(|k| {
+                        let (x, y) = (bf(a[i][k]), bf(b[k][j]));
+                        (x * y, exponent(x) + exponent(y))
+                    })
+                    .collect();
+                let want = mma8(mma8(c[i][j], &p[..8]), &p[8..]);
+                let fma = (0..16).fold(c[i][j], |v, k| bf(a[i][k]).mul_add(bf(b[k][j]), v));
+                let gpu = got[(n * 32 + l) * 4 + q];
+                out.outputs += 1;
+                out.fma_apart += (fma.to_bits() != gpu.to_bits()) as usize;
+                if want.to_bits() != gpu.to_bits() {
+                    out.apart += 1;
+                    out.first.get_or_insert_with(|| {
+                        format!("tile {n}, row {i}, column {j}: the GPU {gpu:e} ({:#010x}), the rule {want:e} ({:#010x})", gpu.to_bits(), want.to_bits())
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The tiles of the probe a process makes of each GPU before the host replays its order (`gpu_order`): 8,192 sums, a few milliseconds.
+const PROBE_TILES: usize = 64;
+
+/// Each GPU the process asked `gpu_order` of (its number in the driver's list) and whether its tensor cores' sums are `mma8`'s.
+static PROBED: std::sync::Mutex<Vec<(i32, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// The order the GPU current on this thread adds a layer's expert products in (`GpuOrder`, the layer's `experts`), where its tensor cores' sums are `mma8`'s: a
+/// probe of `PROBE_TILES` the first time the process asks of a GPU (`mma_probe`). Where they are not (a GPU class whose rule is another, or AMD's, whose mma is
+/// fused multiply-adds; measured on an A10 and an L4 alone) or the probe fails: None, said once a GPU; the host then adds its products in its own order (`rows`), within a bf16
+/// last place of the GPU's, and a reply in a mode where the host computes pairs (cpu, split, auto) can change from one run to the next.
+pub fn gpu_order(experts: usize) -> Result<Option<GpuOrder>> {
+    use crate::device::{Attr, CudaDevice, Device};
+    // (a development build's GLYD_ENGINE_HOST_ORDER=own: the host's own order beside any GPU, as before it replayed the GPU's; for measuring the two)
+    if crate::tune!("GLYD_ENGINE_HOST_ORDER").is_some_and(|v| v == "own") {
+        return Ok(None);
+    }
+    let dev = CudaDevice::current_device()?;
+    let known = PROBED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.0 == dev).map(|p| p.1);
+    let holds = match known {
+        Some(h) => h,
+        None => {
+            let p = mma_probe(PROBE_TILES, 0x6c79_6467_5f70_7262);
+            let holds = matches!(&p, Ok(p) if p.apart == 0 && p.outputs > 0);
+            if !holds {
+                let cc = (CudaDevice::attribute(dev, Attr::CcMajor).unwrap_or(0), CudaDevice::attribute(dev, Attr::CcMinor).unwrap_or(0));
+                let why = match &p {
+                    Ok(p) => format!("{} of {} sums apart", p.apart, p.outputs),
+                    Err(e) => format!("the probe failed: {e}"),
+                };
+                eprintln!(
+                    "glyd: GPU {dev} ({}, compute capability {}.{}): its tensor cores' sums are not the ones the host replays ({why}); the host adds the experts it computes in its own order, within a bf16 last place of the GPU's, and a reply where the host computes experts can change from one run to the next",
+                    CudaDevice::name(dev).unwrap_or_default(),
+                    cc.0,
+                    cc.1
+                );
+            }
+            PROBED.lock().unwrap_or_else(|e| e.into_inner()).push((dev, holds));
+            holds
+        }
+    };
+    holds.then(|| crate::fold::moe_slots().map(|slots| GpuOrder { experts, slots: slots as usize })).transpose()
+}
+
+/// `mmacheck [--tiles 20000] [--seed S]` (development): the tensor cores' sums of GPU 0 against the host's rule (`mma_probe`, 128 sums a tile), as `gpu_order` asks
+/// before the host replays a GPU's order: the sums apart, and those a plain chain of fused multiply-adds makes otherwise. An error where any is apart.
+#[cfg(feature = "dev")]
+pub fn mma_check(a: &crate::args::Args) -> Result<()> {
+    let dev = crate::dev::Dev::new(0)?;
+    let (tiles, seed) = (a.num("tiles", 20_000usize)?, a.num("seed", 0x2026_1210u64)?);
+    let p = mma_probe(tiles, seed)?;
+    println!(
+        "{} (sm_{}{}): the tensor cores' sums (mma.sync m16n8k16, bf16, fp32) against the host's rule (two blocks of eight products fused with the accumulator, 24 bits below the largest exponent, toward zero): {} of {} sums apart; a chain of fused multiply-adds is apart at {} of them{}",
+        dev.name,
+        dev.cc.0,
+        dev.cc.1,
+        p.apart,
+        p.outputs,
+        p.fma_apart,
+        p.first.as_ref().map_or(String::new(), |f| format!("; the first: {f}"))
+    );
+    if p.apart > 0 {
+        return err(format!("{} of {} of the tensor cores' sums are not the host's rule's", p.apart, p.outputs));
     }
     Ok(())
 }
@@ -802,7 +979,8 @@ pub fn act_check(_a: &crate::args::Args) -> Result<()> {
 
 /// `fp4bench [--pairs 1,3,16] [--threads 8,32,64,0] [--pin] [--reps 20]` (development): Kimi-K3-sized experts (6144 x 3584 and 3584 x 3072, the packed-scale
 /// layout, random) through `experts` on this computer: each call's time for each number of pairs and of threads, the median of `reps` calls one after another
-/// (0 threads: all of them).
+/// (0 threads: all of them), in the host's own order (`rows`) and in a GPU's (`rows_gpu`: Kimi-K3's 896 experts beside a GPU of 58 slots, an L4's; the median of
+/// at most 3 calls).
 #[cfg(feature = "dev")]
 pub fn bench(a: &crate::args::Args) -> Result<()> {
     let list = |k: &str, d: &str| -> Result<Vec<usize>> {
@@ -838,15 +1016,24 @@ pub fn bench(a: &crate::args::Args) -> Result<()> {
                 .map(|i| Fp4Pair { expert: Fp4Expert { up: view(&ups[i], 2 * inter, latent), down: view(&downs[i], latent, inter) }, token: 0, weight: 0.1 })
                 .collect();
             let mut out = vec![0f32; np * latent];
-            let mut us: Vec<f64> = (0..reps)
-                .map(|_| {
-                    let t0 = std::time::Instant::now();
-                    experts(kernel, &z, &pairs, &mut out, Act::Situ { beta: 4.0, linear: 25.0 }, t, pin).map(|_| t0.elapsed().as_secs_f64() * 1e6)
-                })
-                .collect::<Result<_>>()?;
-            us.sort_by(f64::total_cmp);
-            let m = us[us.len() / 2];
-            println!("threads {t:>3} pin {pin}: {np:>2} pairs {m:>8.0} us a call ({:.0} us a pair, {:.1} GB/s)", m / np as f64, (bytes * np) as f64 / m / 1e3);
+            let mut median = |n: usize, order: Option<GpuOrder>| -> Result<f64> {
+                let mut us: Vec<f64> = (0..n.max(1))
+                    .map(|_| {
+                        let t0 = std::time::Instant::now();
+                        experts(kernel, &z, &pairs, &mut out, Act::Situ { beta: 4.0, linear: 25.0 }, t, pin, order).map(|_| t0.elapsed().as_secs_f64() * 1e6)
+                    })
+                    .collect::<Result<_>>()?;
+                us.sort_by(f64::total_cmp);
+                Ok(us[us.len() / 2])
+            };
+            let (m, g) = (median(reps, None)?, median(reps.min(3), Some(GpuOrder { experts: 896, slots: 58 }))?);
+            println!(
+                "threads {t:>3} pin {pin}: {np:>2} pairs {m:>8.0} us a call ({:.0} us a pair, {:.1} GB/s); in a GPU's order {g:>9.0} us ({:.0} us a pair, {:.1}x)",
+                m / np as f64,
+                (bytes * np) as f64 / m / 1e3,
+                g / np as f64,
+                g / m
+            );
         }
     }
     Ok(())
@@ -894,8 +1081,7 @@ mod tests {
     }
 
     /// `mma8`, twice a step as the GPU's step products call it, makes an A10's tensor cores' outputs to the bit: 24 outputs of mma.sync.m16n8k16 (bf16, fp32) read
-    /// back from an A10 (handoff's probe, 2026-11-26), each one that a chain of fused multiply-adds in the columns' order does not make.
-    #[cfg(feature = "dev")]
+    /// back from an A10 (a probe of 2026-11-26), each one that a chain of fused multiply-adds in the columns' order does not make.
     #[test]
     fn the_a10s_tensor_core_sums_are_mma8s() {
         const A10: [([u16; 16], [u16; 16], u32, u32); 24] = [
@@ -1060,6 +1246,91 @@ mod tests {
         }
     }
 
+    /// A row of W x as glyd-gpu's mma_moe_body makes it (ACT 0, no bias, its plan's one hit), written as the kernel is: W as the GPU decodes it (`unpack_fp4`, bf16),
+    /// gridDim.z blocks of K steps (`splits`), a warp's run of `per` steps from k0 + warp per, each step one mma.sync (`mma8` on columns 0-7 then 8-15), warp_sums
+    /// (warps 4-7 put theirs in red, 0-3 add theirs to them) and the four added in order, the parts of a split K added from 0 by the last block, the bias's 0 added.
+    fn kernel_row(w: &[u16], cols: usize, r: usize, x: &[f32], splits: usize) -> f32 {
+        let wf = |c: usize| f32::from_bits((w[r * cols + c] as u32) << 16);
+        let ks = cols / 16;
+        let mut parts = Vec::new();
+        for z in 0..splits {
+            let (k0, k1) = (z * ks / splits, (z + 1) * ks / splits);
+            let per = (k1 - k0 + 7) / 8;
+            let acc: Vec<f32> = (0..8)
+                .map(|warp| {
+                    let s0 = (k0 + warp * per).min(k1);
+                    let mut c = 0f32;
+                    for s in s0..(s0 + per).min(k1) {
+                        for half in 0..2 {
+                            let p: Vec<(f32, i32)> = (0..8)
+                                .map(|j| {
+                                    let col = 16 * s + 8 * half + j;
+                                    (wf(col) * x[col], exponent(wf(col)) + exponent(x[col]))
+                                })
+                                .collect();
+                            c = mma8(c, &p);
+                        }
+                    }
+                    c
+                })
+                .collect();
+            let red: Vec<f32> = (0..4).map(|w| acc[w] + acc[w + 4]).collect();
+            parts.push(red[0] + red[1] + red[2] + red[3]);
+        }
+        let a = if splits == 1 { parts[0] } else { parts.iter().fold(0f32, |a, &p| a + p) };
+        a + 0.0
+    }
+
+    /// The host's pair in a GPU's order (`experts` with a `GpuOrder`) is the pair as the GPU's kernels make it, to the bit: the first product's rows (`kernel_row`, K split
+    /// over three blocks of uneven warps' runs) rounded to bf16, situ, the second product's rows (K in one block, half the warps idle) times the weight; in both FP4 layouts,
+    /// on 1 and 4 threads. The host's own order (`rows`) is another pair's bits.
+    #[test]
+    fn a_pair_in_the_gpus_order_is_the_step_products_bits() {
+        let (latent, inter, experts_n) = (768, 64, 2);
+        let order = GpuOrder { experts: experts_n, slots: 58 };
+        // (58 slots over 2 experts' 2 row blocks: 14 a unit; the first product's 48 steps (K / 256 = 3 blocks); the second's 4 steps, one block)
+        assert_eq!((order.splits(2 * inter, latent), order.splits(latent, inter)), (3, 1));
+        for packed in [true, false] {
+            let (up, down) = (random_pack(2 * inter, latent, packed, 0x51 + packed as u64), random_pack(latent, inter, packed, 0x73 + packed as u64));
+            let ex = Fp4Expert {
+                up: Fp4View { data: &up.data, blocks: &up.blocks, rows: 2 * inter, cols: latent, packed },
+                down: Fp4View { data: &down.data, blocks: &down.blocks, rows: latent, cols: inter, packed },
+            };
+            let (mut wu, mut wd) = (vec![0u16; 2 * inter * latent], vec![0u16; latent * inter]);
+            assert!(glyd_gpu::pack::unpack_fp4(&up, &mut wu) && glyd_gpu::pack::unpack_fp4(&down, &mut wd));
+            // (bf16 inputs of exponents -10 to 3 and every mantissa: sums of more bits than fp32 keeps, whose order shows)
+            let mut r = 0x9e37_79b9_7f4a_7c15u64;
+            let z: Vec<u16> = (0..2 * latent)
+                .map(|_| {
+                    r ^= r << 13;
+                    r ^= r >> 7;
+                    r ^= r << 17;
+                    (((r >> 4) & 1) << 15 | ((117 + (r >> 8) % 14) << 7) | ((r >> 16) & 0x7F)) as u16
+                })
+                .collect();
+            let pairs = [Fp4Pair { expert: ex, token: 1, weight: 0.3125 }, Fp4Pair { expert: ex, token: 0, weight: 0.6875 }];
+            let act = Act::Situ { beta: 4.0, linear: 25.0 };
+            let mut want = vec![0f32; 2 * latent];
+            for (p, pair) in pairs.iter().enumerate() {
+                let x: Vec<f32> = z[pair.token * latent..(pair.token + 1) * latent].iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+                let gu: Vec<f32> = (0..2 * inter).map(|r| bf16(kernel_row(&wu, latent, r, &x, 3))).collect();
+                let h: Vec<f32> = (0..inter).map(|i| situ(gu[i], gu[inter + i], (4.0, 25.0))).collect();
+                for r in 0..latent {
+                    want[p * latent + r] = kernel_row(&wd, inter, r, &h, 1) * pair.weight;
+                }
+            }
+            for threads in [1, 4] {
+                let mut got = vec![0f32; 2 * latent];
+                experts(Kernel::Scalar, &z, &pairs, &mut got, act, threads, false, Some(order)).unwrap();
+                let apart = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(apart, 0, "packed {packed}, {threads} threads: {apart} of {} values apart", got.len());
+            }
+            let mut own = vec![0f32; 2 * latent];
+            experts(Kernel::Scalar, &z, &pairs, &mut own, act, 1, false, None).unwrap();
+            assert!(own.iter().zip(&want).any(|(a, b)| a.to_bits() != b.to_bits()), "packed {packed}: the host's own order made the GPU's bits");
+        }
+    }
+
     /// The time of Kimi-K3's expert (6144 x 3584 and 3584 x 3072) a kernel and a crew take, 16 pairs (`cargo test --release -- --ignored fp4_expert_time --nocapture`).
     #[test]
     #[ignore]
@@ -1088,6 +1359,7 @@ mod tests {
                     Act::Situ { beta: 4.0, linear: 25.0 },
                     t,
                     false,
+                    None,
                 )
                 .unwrap();
                 let s = t0.elapsed().as_secs_f64();
@@ -1144,7 +1416,7 @@ mod tests {
         let pairs = [Fp4Pair { expert: ex, token: 1, weight: 0.25 }, Fp4Pair { expert: ex, token: 0, weight: 0.5 }];
         let act = Act::Situ { beta: 4.0, linear: 25.0 };
         let mut one = vec![0f32; 2 * latent];
-        experts(Kernel::Scalar, &z, &pairs, &mut one, act, 1, false).unwrap();
+        experts(Kernel::Scalar, &z, &pairs, &mut one, act, 1, false, None).unwrap();
         // (by hand, for the first pair: scalar rows of each matrix)
         let zt: Vec<f32> = z[latent..2 * latent].iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
         let mut gu = vec![0f32; 2 * inter];
@@ -1157,12 +1429,12 @@ mod tests {
         // (a sum rounded before its weight is another row: the host's pair is the GPU's only where it rounds where the GPU does)
         assert!(d.iter().any(|&v| bf16(v) * 0.25 != v * 0.25));
         let mut four = vec![0f32; 2 * latent];
-        experts(Kernel::Scalar, &z, &pairs, &mut four, act, 4, false).unwrap();
+        experts(Kernel::Scalar, &z, &pairs, &mut four, act, 4, false, None).unwrap();
         assert_eq!(one, four);
     }
 
     /// A call of eight rows whose pairs share three experts: the pairs are grouped by expert (each expert's bytes read once for its rows, `by_expert`), and every pair's output is the one it has in a call of
-    /// its own, to the bit, with each kernel and with the situ and the release's activations.
+    /// its own, to the bit, with each kernel, in the GPU's order, and with the situ and the release's activations.
     #[test]
     fn pairs_of_one_expert_are_computed_together_and_as_alone() {
         let (latent, inter, rows_n) = (128, 128, 8);
@@ -1187,13 +1459,15 @@ mod tests {
             Act::Release { lim: 10.0, fp8: 32 },
             Act::Release { lim: 10.0, fp8: 0 },
         ] {
-            for k in Kernel::ALL.into_iter().filter(|k| k.runs_here()) {
+            // (each kernel in the host's order, and the GPU's order, which takes none)
+            let ways = Kernel::ALL.into_iter().filter(|k| k.runs_here()).map(|k| (k, None)).chain([(Kernel::Scalar, Some(GpuOrder { experts: 3, slots: 58 }))]);
+            for (k, order) in ways {
                 let mut together = vec![0f32; pairs.len() * latent];
-                experts(k, &z, &pairs, &mut together, act, 3, false).unwrap();
+                experts(k, &z, &pairs, &mut together, act, 3, false, order).unwrap();
                 for (p, pair) in pairs.iter().enumerate() {
                     let mut alone = vec![0f32; latent];
-                    experts(k, &z, std::slice::from_ref(pair), &mut alone, act, 1, false).unwrap();
-                    assert_eq!(&together[p * latent..(p + 1) * latent], &alone[..], "{act:?} {k:?} pair {p}");
+                    experts(k, &z, std::slice::from_ref(pair), &mut alone, act, 1, false, order).unwrap();
+                    assert_eq!(&together[p * latent..(p + 1) * latent], &alone[..], "{act:?} {k:?} {order:?} pair {p}");
                 }
             }
         }
@@ -1250,7 +1524,7 @@ mod tests {
         let z: Vec<u16> = (0..latent).map(|i| (bf16(((i * 7 % 23) as f32 - 11.0) / 8.0).to_bits() >> 16) as u16).collect();
         let (lim, w) = (10.0f32, 0.375f32);
         let mut got = vec![0f32; latent];
-        experts(Kernel::Scalar, &z, &[Fp4Pair { expert: ex, token: 0, weight: w }], &mut got, Act::Release { lim, fp8: 128 }, 1, false).unwrap();
+        experts(Kernel::Scalar, &z, &[Fp4Pair { expert: ex, token: 0, weight: w }], &mut got, Act::Release { lim, fp8: 128 }, 1, false, None).unwrap();
         let zf: Vec<f32> = z.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
         let mut gu = vec![0f32; 2 * inter];
         rows(Kernel::Scalar, &ex.up, &zf, 0, 2 * inter, &mut gu);

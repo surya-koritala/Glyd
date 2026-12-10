@@ -63,6 +63,7 @@ These are exit 3 unless noted. The message says what to do; the usual ones:
 | `port 8000 is in use by another program` (exit 1) | You gave `--port` and something else has it. | Another port, `--port 8001`. Without `--port` the server takes the next free port up to 8020. |
 | `Gemma 4 ... not in this engine yet` | Gemma 4's 26B-A4B and E models are refused. | Gemma 4 12B or 31B. |
 | `the Hugging Face Hub would not show X` (exit 1) | The name is wrong, or the model is gated or private. | Check the name (`ORG/NAME`). For a gated model, accept the licence and run `glyd login`. |
+| `X is a gated model on the Hugging Face Hub` (exit 1) | The Hub gives its files only to an account that has accepted its terms, and your token is not one (or no token is set). | Open the model's page signed in to the Hub and accept its terms (some models' authors grant access by hand: the page says when), then `glyd login` with a read token of that account. |
 
 ## Still stuck
 

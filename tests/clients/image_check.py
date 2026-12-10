@@ -3,7 +3,7 @@
 refusal of an image by a model that reads text alone. The models' words are random characters: what is checked is what a client can rely on whatever
 the weights write. Each picture is made here and sent as a data: URL, so nothing is fetched.
 
-    image_check.py make DIR         the pictures as PNG files in DIR (for `glyd-engine towercheck`)
+    image_check.py make DIR         the pictures as PNG files in DIR (for `glyd-engine towercheck`), and a clip as a WAV file (tone.wav, for an audio tower)
     image_check.py see URL DIR      a served model that reads images, DIR its directory: an image's place in the prompt is as many tokens as its size
                                     and the model's settings make it (worked out here from config.json and processor_config.json, apart from the
                                     engine), the usage counts them, the same request twice is the same reply, two images and an image in a later
@@ -21,6 +21,7 @@ import sys
 import traceback
 import urllib.error
 import urllib.request
+import wave
 import zlib
 from fractions import Fraction
 
@@ -433,6 +434,13 @@ def main():
     if mode == "make" and len(args) == 1:
         for name in ("wide", "tall", "large"):
             open(f"{args[0]}/{name}.png", "wb").write(PICTURES[name])
+        # (a clip for an audio tower: 1.3 s of a rising tone at 24 kHz, mono, 16-bit, not a whole number of tokens)
+        with wave.open(f"{args[0]}/tone.wav", "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            n = 31200
+            w.writeframes(b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * (200 + 600 * i / n) * i / 24000))) for i in range(n)))
         return 0
     if mode == "see" and len(args) == 2:
         see(args[0].rstrip("/"), args[1])
