@@ -2190,6 +2190,32 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Inkling 2 Mini's release (its recorded header, tests/fixtures/headers: `thinkingmachines/Inkling-2-Mini`, 2026-11-17): ModelOpt's NVFP4 by its
+    /// config; its experts in two stored forms, NVFP4 stacks with an amax an expert on layers 0 to 19 and MXFP8 stacks on 20 to 23, each made a bf16
+    /// stack (`w13_weight` [128, 2304, 2304], `w2_weight` [128, 2304, 1152]); the directory made describes as the family's description reads it, every
+    /// tensor it holds read or left by name.
+    #[test]
+    fn inkling2_minis_release_decodes_to_bf16_stacks() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/Inkling-2-Mini.json");
+        let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let t: Tensors = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap()).rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
+        let c = json::parse(h["config"].as_str().unwrap()).unwrap();
+        let s = scheme_of(&c, None, "m").unwrap().unwrap();
+        assert_eq!(s.method, Method::Nvfp4);
+        let o = outs(&s, &t, "m").unwrap().unwrap();
+        let stacks: Vec<&Out> = o.iter().filter(|x| x.from != From::Copy).collect();
+        let (nv, mx) = (stacks.iter().filter(|x| x.from == From::Nvfp4Amax).count(), stacks.iter().filter(|x| x.from == From::Mxfp8Stack).count());
+        assert_eq!((nv, mx), (40, 8));
+        for x in &stacks {
+            let want: &[u64] = if x.name.ends_with("w13_weight") { &[128, 2304, 2304] } else { &[128, 2304, 1152] };
+            assert_eq!(x.shape, want, "{}", x.name);
+        }
+        let (made, t16) = decoded(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap(), &t).unwrap();
+        let have: std::collections::BTreeSet<String> = t16.into_keys().collect();
+        let d = crate::runtime::describe::describe_held(&made, &have).unwrap_or_else(|e| panic!("{}", e.msg));
+        d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    }
+
     /// Muse Spark's NVFP4 release (its recorded header, tests/fixtures/quantized: `meta-models/Muse-Spark-Open-816B-A42B-NVFP4`'s files) is read as its bf16 release: ModelOpt's
     /// NVFP4 by its config; its 120 stacks of routed experts (layers 1 to 60, `gate_up_proj` with the gate's and the up's rows each by a global scale of
     /// its own, and `down_proj`) made bf16 stacks; its other tensors (the first and last layers' experts, every attention, the routers, the towers) kept.
