@@ -1,0 +1,400 @@
+//! The attention's recogniser: a module of `q_proj`, `k_proj`, `v_proj` and `o_proj` (their biases where the checkpoint has them), queries and keys
+//! normed a head where it has `q_norm` and `k_norm` of a head's width, a learned sink a head where it has `sinks`. Its heads, key-value heads and head
+//! width are the config's, held to the products' rows; its rotary is the config's (`rope_parameters`, one or one a layer type, or `rope_theta`,
+//! `rope_scaling` and `partial_rotary_factor`), its windows `sliding_window` on the layers `layer_types` names sliding.
+
+use super::super::describe::{rope, standard_rope};
+use super::super::kinds::*;
+use super::{what_of, Layer, Reading, Recogniser};
+use serde_json::Value;
+
+pub(super) const RECOGNISER: Recogniser = Recogniser {
+    kind: "attention: q, k, v and o products, with their biases, q and k norms a head and sinks where they are there",
+    claims: "LAYER.M.q_proj.weight [heads x head_dim, hidden], LAYER.M.k_proj.weight and v_proj.weight [kv_heads x head_dim, hidden], \
+             LAYER.M.o_proj.weight [hidden, heads x head_dim]; their .bias, LAYER.M.q_norm.weight and k_norm.weight [head_dim], LAYER.M.sinks [heads]",
+    keys: &[
+        "num_attention_heads",
+        "num_key_value_heads",
+        "head_dim",
+        "attention_bias",
+        "use_qk_norm",
+        "rope_parameters",
+        "rope_scaling",
+        "rope_theta",
+        "partial_rotary_factor",
+        "layer_types",
+        "sliding_window",
+        "use_sliding_window",
+        "max_window_layers",
+    ],
+    takes: &[TAKEN_ROTARY, TAKEN_SCALE, TAKEN_WINDOW],
+};
+
+pub(super) const TAKEN_ROTARY: &str =
+    "the rotary's pairs are (i, i + d/2), transformers' rotate_half, as every reader of the Hugging Face layout of these names turns them";
+pub(super) const TAKEN_SCALE: &str =
+    "the scores are scaled by 1 / sqrt(head width), and the embedding, the residuals and the logits by nothing: the config names no other factor";
+pub(super) const TAKEN_WINDOW: &str =
+    "a sliding layer's query sees `sliding_window` positions, its own among them, as the written builders of these keys read them (readers differ by one position)";
+
+/// A layer's attention as its tensors make it: its key-value heads, a value head's width, biases, q and k norms, sinks, and its roles' tensors under the
+/// layer (in the order of `names::part::ATTN`).
+pub(super) struct Attention {
+    kv: usize,
+    v_head: usize,
+    bias: bool,
+    o_bias: bool,
+    qk: bool,
+    sinks: bool,
+    pub roles: Vec<(&'static str, String)>,
+}
+
+/// What every layer's attention must have alike: (key-value heads, a value head's width, biases, an output bias, q and k norms, sinks).
+pub(super) type Shape = (usize, usize, bool, bool, bool, bool);
+
+/// The attention's numbers from the config: its heads, key-value heads and head width.
+pub(super) struct Numbers {
+    pub heads: usize,
+    pub kv: usize,
+    pub hd: usize,
+}
+
+/// The attention's options from the config: each layer's window and rotary, and the keys that restate its tensors.
+pub(super) struct Options {
+    pub windows: Vec<Option<usize>>,
+    pub ropes: Ropes,
+    bias_said: Option<bool>,
+    qk_said: Option<bool>,
+}
+
+/// Each layer's rotary: one for every layer (`uniform`), or one a layer type (`each`, with the full layers' as `full`).
+pub(super) struct Ropes {
+    each: Vec<Rope>,
+    pub full: Option<Rope>,
+    uniform: Option<Rope>,
+}
+
+impl Ropes {
+    pub(super) fn first(&self) -> Option<&Rope> {
+        self.uniform.as_ref().or(self.each.first())
+    }
+}
+
+impl std::ops::Index<usize> for Ropes {
+    type Output = Rope;
+    fn index(&self, l: usize) -> &Rope {
+        self.uniform.as_ref().unwrap_or_else(|| &self.each[l])
+    }
+}
+
+impl Reading<'_> {
+    /// The attention's numbers, held to the products' rows: the head width (`head_dim`, else hidden over heads) and the key-value heads.
+    pub(super) fn attention_numbers(&mut self, d: usize, heads: usize) -> Option<Numbers> {
+        let hd = match self.k.opt_usize("head_dim") {
+            Ok(Some(h)) if h > 0 => h,
+            Ok(Some(_)) => {
+                self.no.push("head_dim: zero".into());
+                return None;
+            }
+            Ok(None) if d % heads == 0 => d / heads,
+            Ok(None) => {
+                self.no.push(format!("head_dim: not said, and hidden_size {d} is not a multiple of {heads} heads"));
+                return None;
+            }
+            Err(e) => {
+                self.no.push(e.msg);
+                return None;
+            }
+        };
+        let kv = match self.k.opt_usize("num_key_value_heads") {
+            Ok(Some(n)) if n > 0 => n,
+            Ok(Some(_)) => {
+                self.no.push("num_key_value_heads: zero".into());
+                return None;
+            }
+            Ok(None) => heads,
+            Err(e) => {
+                self.no.push(e.msg);
+                return None;
+            }
+        };
+        Some(Numbers { heads, kv, hd })
+    }
+
+    /// Layer `l`'s attention, its numbers held to the config's.
+    pub(super) fn attention(&mut self, l: usize, layer: &Layer, d: usize, n: &Numbers) -> Option<Attention> {
+        let (heads, hd, kv_said) = (n.heads, n.hd, n.kv);
+        let modules: Vec<&str> = layer.rest.keys().filter_map(|r| r.strip_suffix(".q_proj.weight")).collect();
+        let m = match modules[..] {
+            [m] => m.to_string(),
+            [] => {
+                self.layer_no(l, "no attention of q, k, v and o products (q_proj)".into());
+                return None;
+            }
+            _ => {
+                self.layer_no(l, format!("several attentions ({})", modules.join(", ")));
+                return None;
+            }
+        };
+        let mat = |r: &str| layer.mat(&format!("{m}.{r}"));
+        let (Some(q), Some(k), Some(v), Some(o)) = (mat("q_proj.weight"), mat("k_proj.weight"), mat("v_proj.weight"), mat("o_proj.weight")) else {
+            self.layer_no(l, format!("{m}: not q_proj, k_proj, v_proj and o_proj matrices"));
+            return None;
+        };
+        if q != (heads * hd, d) {
+            self.layer_no(l, format!("{m}.q_proj: [{}, {}], where {heads} heads of {hd} over a hidden width of {d} make [{}, {d}]", q.0, q.1, heads * hd));
+            return None;
+        }
+        if k.1 != d || k.0 % hd != 0 || k.0 / hd != kv_said || heads % kv_said != 0 {
+            self.layer_no(l, format!("{m}.k_proj: [{}, {}], where {kv_said} key-value heads of {hd} make [{}, {d}]", k.0, k.1, kv_said * hd));
+            return None;
+        }
+        if v.1 != d || v.0 % kv_said != 0 || o != (d, heads * (v.0 / kv_said)) {
+            self.layer_no(l, format!("{m}.v_proj [{}, {}] and o_proj [{}, {}]: not values of {kv_said} heads read back by {heads}", v.0, v.1, o.0, o.1));
+            return None;
+        }
+        let v_head = v.0 / kv_said;
+        let vec_of = |r: &str, n: usize| layer.shape(&format!("{m}.{r}")).map(|s| s == [n]);
+        let mut roles: Vec<(&'static str, String)> = Vec::new();
+        let biases = [vec_of("q_proj.bias", q.0), vec_of("k_proj.bias", k.0), vec_of("v_proj.bias", v.0)];
+        let bias = match biases {
+            [None, None, None] => false,
+            [Some(true), Some(true), Some(true)] => true,
+            _ => {
+                self.layer_no(l, format!("{m}: biases on some of q, k and v, or not of their widths"));
+                return None;
+            }
+        };
+        let o_bias = match vec_of("o_proj.bias", d) {
+            None => false,
+            Some(true) => true,
+            Some(false) => {
+                self.layer_no(l, format!("{m}.o_proj.bias: not of the hidden width"));
+                return None;
+            }
+        };
+        for (role, r, on) in [("q", "q_proj.weight", true), ("q_bias", "q_proj.bias", bias), ("k", "k_proj.weight", true), ("k_bias", "k_proj.bias", bias)]
+            .into_iter()
+            .chain([("v", "v_proj.weight", true), ("v_bias", "v_proj.bias", bias), ("o", "o_proj.weight", true), ("o_bias", "o_proj.bias", o_bias)])
+        {
+            if on {
+                roles.push((role, format!("{m}.{r}")));
+            }
+        }
+        // (queries and keys normed a head: both, each of a head's width)
+        let qk = match (vec_of("q_norm.weight", hd), vec_of("k_norm.weight", hd)) {
+            (None, None) => false,
+            (Some(true), Some(true)) => {
+                roles.push(("q_norm", format!("{m}.q_norm.weight")));
+                roles.push(("k_norm", format!("{m}.k_norm.weight")));
+                true
+            }
+            _ => {
+                self.layer_no(l, format!("{m}: q and k norms not both of a head's width ({hd}): a norm of another span"));
+                return None;
+            }
+        };
+        let sinks = match vec_of("sinks", heads) {
+            None => false,
+            Some(true) => {
+                roles.push(("sinks", format!("{m}.sinks")));
+                true
+            }
+            Some(false) => {
+                self.layer_no(l, format!("{m}.sinks: not one a head"));
+                return None;
+            }
+        };
+        Some(Attention { kv: kv_said, v_head, bias, o_bias, qk, sinks, roles })
+    }
+
+    /// The attention's options: the layer types, each layer's window and rotary, and the keys that restate its tensors (`attention_bias`, `use_qk_norm`).
+    /// None where the windows or the rotary are not settled (said); the restating keys are held to each layer's tensors by `attn`.
+    pub(super) fn attention_options(&mut self, layers: usize, hd: usize) -> Option<Options> {
+        let types = self.layer_types(layers);
+        let windows = self.windows(&types, layers);
+        let ropes = self.ropes(&types, layers, hd);
+        let bias_said = self.flag("attention_bias");
+        let qk_said = self.flag("use_qk_norm");
+        Some(Options { windows: windows?, ropes: ropes?, bias_said, qk_said })
+    }
+
+    /// Layer `l`'s attention as a kind (`Attn`), held to the first layer's and to the keys that restate it (`first`: the first layer's shape).
+    pub(super) fn attn(&mut self, l: usize, a: &Attention, n: &Numbers, o: &Options, first: &mut Option<Shape>, eps: f32) -> Attn {
+        let this = (a.kv, a.v_head, a.bias, a.o_bias, a.qk, a.sinks);
+        if *first.get_or_insert(this) != this {
+            self.layer_no(l, "a layer's attention of other heads, widths, biases or norms than the first layer's: not in the class".into());
+        }
+        if o.bias_said.is_some_and(|b| b != a.bias) {
+            let has = if a.bias { "biases" } else { "none" };
+            self.layer_no(l, format!("attention_bias says {}, and the attention has {has}", !a.bias));
+        }
+        if o.qk_said.is_some_and(|q| q != a.qk) {
+            let has = if a.qk { "q and k norms" } else { "none" };
+            self.layer_no(l, format!("use_qk_norm says {}, and the attention has {has}", !a.qk));
+        }
+        Attn {
+            heads: n.heads,
+            kv_heads: a.kv,
+            head_dim: n.hd,
+            v_head_dim: a.v_head,
+            window: o.windows[l],
+            sinks: a.sinks,
+            rope: Some(o.ropes[l].clone()),
+            q_norm: a.qk.then(|| Norm::rms(eps)),
+            k_norm: a.qk.then(|| Norm::rms(eps)),
+            v_norm: None,
+            gate: None,
+            softcap: None,
+            bias: a.bias,
+            scale: (n.hd as f32).powf(-0.5),
+            k_eq_v: false,
+            indexer: None,
+            rounding: AttnRounding::FlashTable,
+            kv_from: None,
+            v_scale: 1.0,
+            q_pos_scale: None,
+            v_res: false,
+            q_chan: None,
+            gate_scale: None,
+            o_norm: None,
+            rel: None,
+            log_scale: None,
+            conv: None,
+            clip: None,
+            kv_dyn: false,
+            token_sinks: false,
+            kv_in: false,
+            prompt_kept: false,
+        }
+    }
+
+    /// `layer_types`, where the config lists them: each "full_attention" or "sliding_attention".
+    fn layer_types(&mut self, layers: usize) -> Option<Vec<String>> {
+        let v = self.k.raw("layer_types")?;
+        let Some(a) = v.as_array() else {
+            self.no.push(format!("layer_types = {v}: not a list"));
+            return None;
+        };
+        if a.len() != layers {
+            self.no.push(format!("layer_types lists {} layers of {layers}", a.len()));
+            return None;
+        }
+        let mut out = Vec::new();
+        for (l, x) in a.iter().enumerate() {
+            match x.as_str() {
+                Some(s @ ("full_attention" | "sliding_attention")) => out.push(s.to_string()),
+                _ => {
+                    self.no.push(format!("layer_types[{l}] = {x}: a layer of another kind than an attention over the whole context or a window"));
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Each layer's window: none, or `sliding_window` on the layers `layer_types` names sliding. A window the config does not place is refused.
+    fn windows(&mut self, types: &Option<Vec<String>>, layers: usize) -> Option<Vec<Option<usize>>> {
+        let window = match self.k.opt_usize("sliding_window") {
+            Ok(w) => w,
+            Err(e) => {
+                self.no.push(e.msg);
+                return None;
+            }
+        };
+        let on = self.flag("use_sliding_window");
+        // (an earlier class's key that places windows by layer number: read where nothing else places them, and then refused)
+        let max_window_layers = self.k.raw("max_window_layers").is_some();
+        let sliding: Vec<bool> = types.as_ref().map_or(vec![false; layers], |t| t.iter().map(|s| s == "sliding_attention").collect());
+        let any = sliding.iter().any(|s| *s);
+        if on == Some(false) {
+            if any {
+                self.no.push("use_sliding_window is false and layer_types names sliding layers: whether they are windowed, the readers differ".into());
+                return None;
+            }
+            return Some(vec![None; layers]);
+        }
+        match (window, types.is_some(), any) {
+            (_, true, false) | (None, false, _) => Some(vec![None; layers]),
+            (Some(w), true, true) => Some(sliding.iter().map(|s| s.then_some(w)).collect()),
+            (None, true, true) => {
+                self.no.push("layer_types names sliding layers and sliding_window is not said".into());
+                None
+            }
+            (Some(_), false, _) => {
+                let how = if max_window_layers { "no layer_types (max_window_layers is an earlier class's placing)" } else { "no layer_types" };
+                self.no.push(format!("sliding_window is said and {how}: which layers are windowed, the readers differ"));
+                None
+            }
+        }
+    }
+
+    /// Each layer's rotary (`Ropes`), from the config's keys as transformers' config classes make them: one rotary, or one a layer type.
+    fn ropes(&mut self, types: &Option<Vec<String>>, layers: usize, hd: usize) -> Option<Ropes> {
+        let tc = &self.c.text;
+        let given = |key: &str| tc.get(key).filter(|v| !v.is_null());
+        for key in ["rope_parameters", "rope_scaling", "rope_theta", "partial_rotary_factor"] {
+            self.k.raw(key);
+        }
+        let max_pos = self.k.opt_usize("max_position_embeddings").ok().flatten();
+        let what = what_of(self.c).to_string();
+        let params = given("rope_parameters").and_then(Value::as_object).filter(|o| !o.is_empty());
+        let typed = params.is_some_and(|o| o.values().all(Value::is_object));
+        if typed {
+            let o = params.cloned().unwrap_or_default();
+            if let Some(other) = o.keys().find(|t| !matches!(t.as_str(), "full_attention" | "sliding_attention")) {
+                self.no.push(format!("rope_parameters.{other}: not a layer type (full_attention, sliding_attention)"));
+                return None;
+            }
+            if ["rope_scaling", "rope_theta", "partial_rotary_factor"].iter().any(|k| given(k).is_some()) {
+                self.no.push(
+                    "rope_theta, rope_scaling or partial_rotary_factor beside rope_parameters of each layer type: which a layer takes, the readers differ"
+                        .into(),
+                );
+                return None;
+            }
+            let of = |r: &mut Self, ty: &str| -> Option<Rope> {
+                let m = o.get(ty).and_then(Value::as_object)?;
+                match rope(m, hd, max_pos, &format!("{what} rope_parameters.{ty}")) {
+                    Ok(x) => Some(x),
+                    Err(e) => {
+                        r.no.push(e.msg);
+                        None
+                    }
+                }
+            };
+            let (full, sliding) = (of(self, "full_attention"), of(self, "sliding_attention"));
+            let each: Vec<String> = types.clone().unwrap_or_else(|| vec!["full_attention".into(); layers]);
+            let mut v = Vec::new();
+            for (l, ty) in each.iter().enumerate() {
+                match if ty == "full_attention" { &full } else { &sliding } {
+                    Some(r) => v.push(r.clone()),
+                    None => {
+                        self.no.push(format!("layer {l} is {ty} and rope_parameters has no {ty}"));
+                        return None;
+                    }
+                }
+            }
+            return Some(Ropes { each: v, full, uniform: None });
+        }
+        // (one rotary: transformers' standardization of `rope_scaling`, `rope_parameters`, `rope_theta` and `partial_rotary_factor`; its base must be said)
+        let theta_in = |key: &str| given(key).and_then(Value::as_object).and_then(|o| o.get("rope_theta")).filter(|v| !v.is_null()).and_then(Value::as_f64);
+        let thetas: Vec<f64> =
+            [theta_in("rope_scaling"), theta_in("rope_parameters"), given("rope_theta").and_then(Value::as_f64)].into_iter().flatten().collect();
+        if thetas.is_empty() {
+            self.no.push("the rotary's base: the config names none (rope_theta), and the readers' defaults differ".into());
+            return None;
+        }
+        if thetas.windows(2).any(|w| w[0] != w[1]) {
+            self.no.push(format!("the rotary's base is said twice, differently ({thetas:?})"));
+            return None;
+        }
+        match rope(&standard_rope(tc, None), hd, max_pos, &format!("{what} rope")) {
+            Ok(r) => Some(Ropes { each: Vec::new(), full: None, uniform: Some(r) }),
+            Err(e) => {
+                self.no.push(e.msg);
+                None
+            }
+        }
+    }
+}

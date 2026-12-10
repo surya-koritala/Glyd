@@ -1,0 +1,98 @@
+//! The norms' recogniser: a norm before each part of a layer (Llama's layout), or one before and one after each part (the sandwich: Gemma's), every
+//! norm an RMS norm with a weight of the hidden width and no bias, its epsilon `rms_norm_eps`.
+
+use super::{Layer, Reading, Recogniser};
+
+pub(super) const RECOGNISER: Recogniser = Recogniser {
+    kind: "the norms: pre-norm, or a sandwich, RMS norms with a weight",
+    claims: "LAYER.(input_layernorm|pre_attention_layernorm|pre_attention_norm).weight, LAYER.post_attention_layernorm.weight and the sandwich's \
+             LAYER.(pre|post)_(feedforward_layernorm|feedforward_norm|mlp_layernorm).weight, LAYER.post_attention_norm.weight: each [hidden]",
+    keys: &["rms_norm_eps", "layer_norm_eps", "layer_norm_epsilon", "norm_epsilon"],
+    takes: &[TAKEN_NORM],
+};
+
+/// The norms a layer's names place: before the attention, after it (a sandwich), before the feed-forward, after it. `post_attention_layernorm` is the
+/// norm before the feed-forward where the layer has no other (Llama's layout), and the attention's after-norm where it has one before the feed-forward
+/// as well (the sandwich: Gemma's layout).
+const BEFORE_ATTN: &[&str] = &["input_layernorm", "pre_attention_layernorm", "pre_attention_norm"];
+const AFTER_ATTN: &[&str] = &["post_attention_norm"];
+const BEFORE_FFN: &[&str] = &["pre_feedforward_layernorm", "pre_feedforward_norm", "pre_mlp_layernorm"];
+const AFTER_FFN: &[&str] = &["post_feedforward_layernorm", "post_feedforward_norm", "post_mlp_layernorm"];
+
+pub(super) const TAKEN_NORM: &str =
+    "each norm is x / sqrt(mean(x^2) + eps) times its weight (not one plus it), the RMS norm of transformers' Llama-style classes";
+
+/// A layer's norms, each its name under the layer: before the attention, after it, before the feed-forward, after it. A sandwich has all four, a
+/// pre-norm layer the two before.
+pub(super) struct Norms {
+    pub before_attn: String,
+    pub after_attn: Option<String>,
+    pub before_ffn: String,
+    pub after_ffn: Option<String>,
+}
+
+impl Norms {
+    /// The names under the layer, in the order above.
+    pub(super) fn names(&self) -> impl Iterator<Item = &String> {
+        [Some(&self.before_attn), self.after_attn.as_ref(), Some(&self.before_ffn), self.after_ffn.as_ref()].into_iter().flatten()
+    }
+    /// A norm after each part as well as before it.
+    pub(super) fn sandwich(&self) -> bool {
+        self.after_attn.is_some()
+    }
+}
+
+impl Reading<'_> {
+    /// Layer `l`'s norms.
+    pub(super) fn norms(&mut self, l: usize, layer: &Layer, d: usize) -> Option<Norms> {
+        let has = |names: &[&str]| -> Vec<String> { names.iter().map(|n| format!("{n}.weight")).filter(|n| layer.rest.contains_key(n.as_str())).collect() };
+        let (ba, mut aa, mut bf, af) = (has(BEFORE_ATTN), has(AFTER_ATTN), has(BEFORE_FFN), has(AFTER_FFN));
+        let post = has(&["post_attention_layernorm"]);
+        if bf.is_empty() {
+            bf = post;
+        } else {
+            aa.extend(post);
+        }
+        let one = |v: &[String]| (v.len() == 1).then(|| v[0].clone());
+        let all: Vec<&String> = ba.iter().chain(&aa).chain(&bf).chain(&af).collect();
+        for n in &all {
+            if layer.shape(n) != Some(&[d][..]) {
+                self.layer_no(l, format!("{n}: {:?}, where the hidden width is {d}", layer.shape(n).unwrap_or(&[])));
+                return None;
+            }
+        }
+        match (one(&ba), &aa[..], one(&bf), &af[..]) {
+            (Some(a), [], Some(f), []) => Some(Norms { before_attn: a, after_attn: None, before_ffn: f, after_ffn: None }),
+            (Some(a), [x], Some(f), [y]) => Some(Norms { before_attn: a, after_attn: Some(x.clone()), before_ffn: f, after_ffn: Some(y.clone()) }),
+            _ => {
+                let said: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
+                self.layer_no(l, format!("norms {said:?}: not a norm before each part (and one after each, a sandwich)"));
+                None
+            }
+        }
+    }
+
+    /// The norms' epsilon: every norm of the checkpoint an RMS norm with a weight and no bias (`rms_norm_eps`).
+    pub(super) fn eps(&mut self, ls: &[Layer]) -> Option<f32> {
+        let biased = ls.iter().flat_map(|l| l.rest.keys()).any(|r| r.ends_with("norm.bias") || r.ends_with("layernorm.bias"));
+        if biased {
+            self.no.push("norms with a bias (LayerNorm): not in the class this reading takes".into());
+        }
+        for key in ["layer_norm_eps", "layer_norm_epsilon", "norm_epsilon"] {
+            if self.k.raw(key).is_some() {
+                self.no.push(format!("{key}: a LayerNorm's epsilon, where this reading takes RMS norms (rms_norm_eps)"));
+            }
+        }
+        match self.k.opt_f64("rms_norm_eps") {
+            Ok(Some(e)) => Some(e as f32),
+            Ok(None) => {
+                self.no.push("rms_norm_eps: the config does not say the norms' epsilon".into());
+                None
+            }
+            Err(e) => {
+                self.no.push(e.msg);
+                None
+            }
+        }
+    }
+}
