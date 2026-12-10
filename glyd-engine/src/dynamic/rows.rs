@@ -1995,7 +1995,8 @@ impl Dyn {
             self.page(users, None)?;
             self.cache_full = Some(self.cache_bytes());
             self.add_seqs(users - 1)?;
-            // (the host's swap area for the sequences sent back for room: as the plan sizes it, from what the computer has free now that the experts' host tier is in it)
+            // (the room in the host store for the images of the sequences sent back for room: as the plan sizes it, from what the computer has free now that the
+            // experts' host tier is in it)
             self.swap_room(crate::plan::swap_area(self.swap_backs() as u64, crate::offload::host_memory()) as usize)?;
             self.make_lanes()?;
             self.reserve_draw_rooms()?;
@@ -3485,21 +3486,25 @@ impl ModelStep for Dyn {
         }
         Ok(true)
     }
-    /// Paged sequences are swapped to the host's area and back (src/dynamic/swap.rs), every family's the same way: their blocks in every group and their states.
+    /// Paged sequences are swapped to the host store and back (src/dynamic/swap.rs, src/kv_host.rs), every family's the same way: their blocks in every group and
+    /// their states, as an image the store holds in memory this engine makes it (pinned, mapped into the device's addresses).
+    fn swap_memory(&self) -> Option<(u64, crate::kv_host::Maker)> {
+        self.swap_memory_of()
+    }
     fn swap_cost(&self, slot: i32) -> Option<(usize, f64)> {
         self.swap_cost_of(slot as usize)
     }
-    fn swap_out(&mut self, slot: i32) -> Result<Option<u64>> {
-        self.swap_out_of(slot as usize)
+    fn swap_out(&mut self, slot: i32, host: &mut crate::kv_host::HostPages) -> Result<Option<u64>> {
+        self.swap_out_of(slot as usize, host)
     }
-    fn swap_in(&mut self, slot: i32, ticket: u64, upto: usize) -> Result<Option<usize>> {
-        self.swap_in_of(slot as usize, ticket, upto)
+    fn swap_in(&mut self, slot: i32, ticket: u64, upto: usize, host: &mut crate::kv_host::HostPages) -> Result<Option<usize>> {
+        self.swap_in_of(slot as usize, ticket, upto, host)
     }
-    fn swap_ready(&mut self, slot: i32, wait: bool) -> Result<bool> {
-        self.swap_ready_of(slot as usize, wait)
+    fn swap_ready(&mut self, slot: i32, wait: bool, host: &mut crate::kv_host::HostPages) -> Result<bool> {
+        self.swap_ready_of(slot as usize, wait, host)
     }
-    fn swap_drop(&mut self, ticket: u64) {
-        self.swap_drop_of(ticket)
+    fn swap_drop(&mut self, ticket: u64, host: &mut crate::kv_host::HostPages) {
+        self.swap_drop_of(ticket, host)
     }
     /// The host tier of KV pages (#569, src/dynamic/kvhost.rs): where the keys and values are paged, a named block the pools let go is copied to the host first, every
     /// group's rings of it as they hold it (bf16 pages as their bytes, 12-bit pages as their images) and a recurrent model's states where the pool keeps them at
