@@ -3182,8 +3182,10 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
         }
     }
     if store::looks_like_repo(model) && !hub::offline() {
-        return Hub::from_env().text(model, "main", "config.json").map_err(|e| match e {
-            hub::HubError::Denied(_) => store::hub_refusal(model),
+        let hub = Hub::from_env();
+        return hub.text(model, "main", "config.json").map_err(|e| match e {
+            // (a gated model the token cannot reach: said so, and how to get access, #243)
+            hub::HubError::Denied(_) => store::refused(&hub, model, None),
             e => Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection"),
         });
     }
@@ -3426,7 +3428,7 @@ pub fn fetch(a: &Args) -> i32 {
         let model = packed.as_deref().unwrap_or(rest);
         let (hub, remote, wanted) = store::hub_plan_as(model, &ui, dynamic.is_some())?;
         let text = hub.text(model, "main", "config.json").map_err(|e| match e {
-            hub::HubError::Denied(_) => store::hub_refusal(model),
+            hub::HubError::Denied(_) => store::refused(&hub, model, Some(&remote)),
             e => Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection and run this again"),
         })?;
         // (a pre-packed level's model is one the levels' engines run, which the run checks; any other is held to the table here, as `table_check` held its name)
@@ -3434,7 +3436,13 @@ pub fn fetch(a: &Args) -> i32 {
         if packed.is_none() && dynamic.is_none() {
             supported_in(&short_name(model), &c)?;
         }
-        store::download(&hub, &remote, &wanted, model, &ui)
+        let fetched = hub.missing(&remote, &wanted) > 0;
+        store::download(&hub, &remote, &wanted, model, &ui)?;
+        // (the model's license as the Hub states it, with its card's link: said by every pull, and by a download's end where it fetched something, #243)
+        if !fetched {
+            ui.borrow_mut().line(&crate::license::line(&remote.repo, &remote.license, hub.endpoint()));
+        }
+        Ok(())
     })();
     match r {
         Ok(()) => 0,
