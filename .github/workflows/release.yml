@@ -1107,10 +1107,13 @@ jobs:
             # (the engine is not in the wheel: glyd run says how to get it)
             rc=0; out=$("$g" run Qwen/Qwen3.8-27B 2>&1) || rc=$?
             [ "$rc" = 127 ] && grep -qE 'not installed here.*getglyd.com/install.sh' <<< "$out" || { echo "$out" | head -4; echo "::error::glyd run (exit $rc) did not say how to get the engine"; exit 1; }
+            # (glyd doctor says the same: the wheel is the compression program alone, whatever GPU the machine has)
+            rc=0; out=$("$g" doctor 2>&1) || rc=$?
+            [ "$rc" = 127 ] && grep -qE 'not installed here.*getglyd.com/install.sh' <<< "$out" || { echo "$out" | head -4; echo "::error::glyd doctor (exit $rc) did not say how to get the engine"; exit 1; }
             # (and pip takes it out again, by its RECORD)
             "$RUNNER_TEMP/venv/bin/python" -m pip uninstall --yes --quiet glyd
             [ ! -e "$g" ] || { echo "::error::pip uninstall (Python $("$py" -V)) left $g"; exit 1; }
-            echo "pip, $("$py" -V): glyd $SEMVER, a round trip, glyd run says what it needs, pip uninstall takes it out"
+            echo "pip, $("$py" -V): glyd $SEMVER, a round trip, glyd run and glyd doctor say what it needs, pip uninstall takes it out"
           done
       - name: sh scripts/install.sh
         env:
@@ -1131,7 +1134,16 @@ jobs:
           out=$(glyd run Qwen/Qwen3.8-27B 2>&1) && { echo "::error::glyd run succeeded with no GPU"; exit 1; } || true
           echo "$out" | head -4
           grep -qE "needs Linux( or Windows)? with an NVIDIA GPU|not installed here|does not fit this (machine|computer's memory)" <<< "$out" || { echo "::error::glyd run did not say what it needs"; exit 1; }
-          echo "install.sh: glyd $SEMVER, a round trip, glyd run says what it needs"
+          # (glyd doctor against what install.sh chose: on Linux it found no GPU here and installed the compression program, so doctor says the engine is
+          # elsewhere; a Mac's glyd has the engine, and doctor's GPU line says the CPU backend runs the models)
+          rc=0; doc=$(glyd doctor 2>&1) || rc=$?
+          if [ "$RUNNER_OS" = macOS ]; then
+            [ "$rc" = 0 ] && grep -qE '^  GPU +none the engine runs on' <<< "$doc" || { echo "$doc" | head -6; echo "::error::glyd doctor (exit $rc): no GPU line of the CPU backend"; exit 1; }
+          else
+            grep -q '^==> GPU: none answered here (nvidia-smi): installing the compression program' install.log || { echo "::error::install.sh did not say the GPU it found and its choice"; exit 1; }
+            [ "$rc" = 127 ] && grep -q 'not installed here' <<< "$doc" || { echo "$doc" | head -4; echo "::error::glyd doctor (exit $rc) does not match install.sh's choice (the compression program)"; exit 1; }
+          fi
+          echo "install.sh: glyd $SEMVER, a round trip, glyd run says what it needs, glyd doctor as install.sh chose"
 
   install-gpu:
     # The Rust-only install on the GPU machine (GPU_TEST_RUNNER's pool, else GPU_RUNNER), as a user with an NVIDIA GPU runs it: scripts/install.sh with its defaults, which installs the
@@ -1188,6 +1200,13 @@ jobs:
           [ ! -e "$HOME/.local/share/uv" ] && ! command -v uv > /dev/null || { echo "::error::the Rust-only install put uv or Python tools in"; exit 1; }
           glyd --version | grep -qx "glyd $SEMVER" || { glyd --version; echo "::error::glyd --version does not say $SEMVER"; exit 1; }
           command -v glyd-engine > /dev/null || { echo "::error::no glyd-engine beside glyd"; exit 1; }
+          # (the GPU install.sh found and chose the engine for is the one glyd doctor's GPU line names, at the same compute capability)
+          said=$(grep -m1 '^==> GPU: ' install.log) || { echo "::error::install.sh did not say the GPU it found"; exit 1; }
+          grep -q "installing the compression program and Glyd's engine for this GPU" <<< "$said" || { echo "::error::install.sh chose otherwise: $said"; exit 1; }
+          name=$(sed 's/^==> GPU: \([^,:]*\).*/\1/' <<< "$said"); cc=$(sed -n 's/.*compute capability \([0-9.]*\).*/\1/p' <<< "$said")
+          line=$(glyd doctor 2>&1 | grep -m1 -E '^  GPU ') || true
+          grep -qF "$name (compute capability $cc)" <<< "$line" || { echo "::error::glyd doctor's GPU line ($line) is not what install.sh found ($said)"; exit 1; }
+          echo "install.sh found $name (compute capability $cc) and chose the engine; glyd doctor: $line"
       - name: glyd run, a first answer from the engine
         run: |
           set -euo pipefail

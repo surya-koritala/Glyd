@@ -930,6 +930,9 @@ mod tests {
         let text = kolibri.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "k").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Kolibri-1", "Kolibri-1", l).is_ok()));
+        // (the Hub renamed the repository Bienenelfe-1 in December 2026, its config.json, files and header the same: the row is by model type, never by the
+        // repository's name, so the old id and the new are the one row, and the Hub's redirect from the old id to the new one reaches the same files)
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Bienenelfe-1", "Bienenelfe-1", l).is_ok()));
         // (Ripple by its model type, Ricursive's: a family of described layers too)
         let ripple: Value = json::parse(&fixture("headers/Ripple-65B-Preview.json")).unwrap();
         let text = ripple.get("config").and_then(Value::as_str).unwrap();
