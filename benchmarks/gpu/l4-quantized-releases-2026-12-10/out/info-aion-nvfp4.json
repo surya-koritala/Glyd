@@ -1,0 +1,26 @@
+{
+  "info_version": 20,
+  "model": {
+    "id": "PureTensorAI/Aion-1.0-Instruct-2.3B-NVFP4A16:penguin",
+    "repo": null,
+    "revision": null,
+    "source": null,
+    "made_by": null,
+    "gguf_quantized": null,
+    "checkpoint_quantized": "compressed-tensors NVFP4 (196 matrices)",
+    "recognised_from_files": false,
+    "note": null
+  },
+  "level": {
+    "requested": "penguin",
+    "effective": "penguin",
+    "lossless": false
+  },
+  "precision": {
+    "weights": "penguin level: the weights of a quantized checkpoint (compressed-tensors NVFP4 (196 matrices)), each matrix decoded to the values its format's readers compute and held as bf16: as lossy as the checkpoint, not the release's weights",
+    "activations": "bf16",
+    "sums": "fp32",
+    "kv": "bf16",
+    "state": "none"
+  }
+}
