@@ -71,6 +71,8 @@ pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
 }
 
 pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
+    // (the flags as given: what a variant, the environment, the config file and a model's name add below are the command's own)
+    let given: Vec<String> = a.flags.iter().map(|(k, _)| k.clone()).collect();
     // a flag that nothing reads (a slip of the hand, or a flag of a later release) is refused before anything is read or started: `serve MODEL --exact-reply` once
     // served as if the flag were not there. `qwenserve` refuses its own, with what took the place of each flag of its old engine (src/dynamic/qwen4x.rs)
     if let Some(c) = a.pos.first().filter(|c| *c != "qwenserve") {
@@ -114,6 +116,17 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         eprintln!("{prog}: {e}");
         std::process::exit(1);
     }
+    // a flag that the command does not take (--json on glyd run, --port on glyd fit) is refused, with the commands that take it: after the model's name is read, so
+    // that `run MODEL --machine` says which size it took before it refuses, and before a GGUF or a quantized checkpoint is fetched and decoded. `config show COMMAND`
+    // reads the flags after its words as COMMAND's own; --help and --version are every command's
+    if let Some(c) = a.pos.first().map(String::as_str) {
+        let shown = (c == "config" && a.pos.get(1).is_some_and(|w| w == "show")).then(|| a.pos.get(2).and_then(|w| crate::cmdtable::cmd(w))).flatten();
+        let given: Vec<&str> = given.iter().map(String::as_str).filter(|f| !matches!(*f, "help" | "version") && !shown.is_some_and(|s| s.takes(f))).collect();
+        if let Some(why) = crate::cmdtable::refuse_flag(prog, c, &given) {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+    }
     // a model given as a GGUF file (or a Hub repo of GGUF files) is read as a Hugging Face directory (src/gguf.rs)
     if let Some(code) = crate::gguf::resolve_args(&mut a) {
         std::process::exit(code);
@@ -145,15 +158,6 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
         }
         println!("{USAGE}");
         return Ok(());
-    }
-    // a flag that the command does not take (--json on glyd run) is refused, with the commands that take it: after the model's name is read, so that `run MODEL --machine`
-    // says which size it took before it refuses
-    if let Some(c) = cmd {
-        let given: Vec<&str> = a.flags.iter().map(|(k, _)| k.as_str()).collect();
-        if let Some(why) = crate::cmdtable::refuse_flag(c, &given) {
-            eprintln!("{prog}: {why}");
-            std::process::exit(1);
-        }
     }
     // a newer release, said in a line where there is one (at most once a day, never offline or in CI: src/update_check.rs)
     if matches!(cmd, Some("run" | "serve")) {

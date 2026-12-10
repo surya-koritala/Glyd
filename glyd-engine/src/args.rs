@@ -544,10 +544,11 @@ impl Args {
     /// The first flag given that no command reads (`KNOWN`, the switches, the commands' table), with the nearest flag that one does: of the flags the command takes by
     /// the table first, then of all. Near is a third of the name's letters changed, or two.
     pub fn unknown(&self) -> Option<Unknown> {
-        let table = || crate::cmdtable::FLAGS.iter().flat_map(|f| std::iter::once(f.name).chain(f.also.iter().copied()));
+        let names = |f: &'static crate::cmdtable::Flag| std::iter::once(f.name).chain(f.also.iter().copied());
+        let table = || crate::cmdtable::FLAGS.iter().chain(crate::cmdtable::CMDS.iter().flat_map(|c| c.own)).flat_map(names);
         let all = || KNOWN.iter().chain(ALSO_READ).chain(SWITCHES).copied().chain(BY_COMMAND.iter().map(|x| x.1)).chain(table());
         let (flag, _) = self.flags.iter().find(|(k, _)| !k.is_empty() && !all().any(|n| n == k))?;
-        let own = self.pos.first().and_then(|c| crate::cmdtable::cmd(c)).map_or(&[][..], |c| c.flags);
+        let own: Vec<&'static str> = self.pos.first().and_then(|c| crate::cmdtable::cmd(c)).map_or(Vec::new(), |c| c.all_flags().flat_map(names).collect());
         // (`--max_tokens` is `--max-tokens`: the one change a name written with the other mark needs)
         let near = |names: &mut dyn Iterator<Item = &'static str>| {
             names
@@ -555,7 +556,7 @@ impl Args {
                 .filter(|(d, n)| *d <= (flag.len().max(n.len()) / 3).max(2) && *d < n.len())
                 .min_by_key(|(d, _)| *d)
         };
-        let nearest = match (near(&mut own.iter().copied()), near(&mut all())) {
+        let nearest = match (near(&mut own.into_iter()), near(&mut all())) {
             (Some(o), Some(a)) => Some(if o.0 <= a.0 { o.1 } else { a.1 }),
             (o, a) => o.or(a).map(|x| x.1),
         };
@@ -691,12 +692,15 @@ mod tests {
         names
     }
 
+    /// The calls the sources read a flag by (`read_anyhow`).
+    #[cfg(feature = "dev")]
+    const READERS: &[&str] =
+        &[".has(\"", ".flag(\"", ".num(\"", ".either(\"", "num(\"", "list(\"", "size(\"", "secs(\"", "number(&[\"", "count(&[\"", "forfin[\""];
+
     /// The names the sources read a flag by, every way they do: the readers' own calls, the readers a command makes for itself (`num("steps", 4)`, `list("devices")`,
     /// `number(&["temperature", "temp"])`) and the names a loop passes on (`for f in ["ctx", "layout"]`), each name of a call that takes several.
     #[cfg(feature = "dev")]
     fn read_anyhow() -> std::collections::BTreeSet<String> {
-        const CALLS: &[&str] =
-            &[".has(\"", ".flag(\"", ".num(\"", ".either(\"", "num(\"", "list(\"", "size(\"", "secs(\"", "number(&[\"", "count(&[\"", "forfin[\""];
         fn files(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for e in std::fs::read_dir(d).unwrap().flatten() {
                 let p = e.path();
@@ -713,7 +717,7 @@ mod tests {
         for f in all {
             // (no white space: a call the formatter broke over lines is one call, and a loop's words run together)
             let t: String = std::fs::read_to_string(&f).unwrap().chars().filter(|c| !c.is_whitespace()).collect();
-            for call in CALLS {
+            for call in READERS {
                 for (at, _) in t.match_indices(call) {
                     // (a reader a command made is the whole word: `num("`, not `checksum("`)
                     if !call.starts_with('.') && t[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
@@ -747,6 +751,166 @@ mod tests {
         assert!(read.iter().map(String::as_str).eq(KNOWN.iter().copied()), "KNOWN is not the flags the sources read; it is:\n{}", lines.join("\n"));
         // (the names given by hand are flags the reading does not see, and no flag of the table's is a development command's alone)
         assert!(ALSO_READ.iter().all(|n| !read_anyhow().contains(*n)), "{ALSO_READ:?}");
+    }
+
+    /// Every known flag (`KNOWN`, the switches, the table's), given to each command of the table that the engine runs: taken where the table lists it for the
+    /// command, else refused naming exactly the commands that take it (a development command's where none does). `fit --port`, `run --users`, `pull --context`
+    /// and `ls --lora` were taken and did nothing.
+    #[test]
+    fn every_command_refuses_every_flag_it_does_not_take() {
+        use crate::cmdtable::{refuse_flag, CMDS};
+        let table = CMDS.iter().flat_map(|c| c.all_flags()).flat_map(|f| std::iter::once(f.name).chain(f.also.iter().copied()));
+        let known: std::collections::BTreeSet<&str> = KNOWN
+            .iter()
+            .chain(ALSO_READ)
+            .chain(SWITCHES)
+            .copied()
+            .chain(BY_COMMAND.iter().map(|x| x.1))
+            .chain(crate::cmdtable::FLAGS.iter().map(|f| f.name))
+            .chain(table)
+            .collect();
+        let engine: Vec<&crate::cmdtable::Cmd> = CMDS.iter().filter(|c| crate::entry::COMMANDS.contains(&c.name)).collect();
+        assert!(engine.len() >= 24, "{}", engine.len());
+        let (mut taken, mut refused) = (0, 0);
+        for c in engine {
+            for f in &known {
+                let takers: Vec<&str> = CMDS.iter().filter(|o| o.takes(f)).map(|o| o.name).collect();
+                match refuse_flag("glyd", c.name, &[f]) {
+                    None => {
+                        assert!(c.takes(f), "glyd {} --{f}: taken, and the table does not list it", c.name);
+                        taken += 1;
+                    }
+                    Some(e) => {
+                        assert!(!c.takes(f) && e.starts_with(&format!("glyd {}: --{f} is not a flag of this command", c.name)), "glyd {} --{f}: {e}", c.name);
+                        let named =
+                            if takers.is_empty() { "a development command's".to_string() } else { format!("Those that take it: {}. ", takers.join(", ")) };
+                        assert!(e.contains(&named) && !e.contains("glyd: glyd"), "glyd {} --{f}: {e}", c.name);
+                        refused += 1;
+                    }
+                }
+            }
+            // (each flag the command takes is a flag the parser knows, read with a value or as a switch as the table says)
+            for f in c.all_flags().filter(|f| !f.value.starts_with('[')) {
+                for n in std::iter::once(f.name).chain(f.also.iter().copied()) {
+                    let a = Args::from([c.name, "m", &format!("--{n}"), "word"].map(String::from));
+                    assert_eq!(a.unknown(), None, "glyd {} --{n}", c.name);
+                    assert_eq!(a.flag(n), Some(if f.value.is_empty() { "" } else { "word" }), "glyd {} --{n} {}: its value as the table says", c.name, f.value);
+                }
+            }
+        }
+        assert!(taken > 300 && refused > 5000, "{taken} {refused}");
+    }
+
+    /// The flags a command's own code reads are the flags the table says it takes: each file or function below is read for the commands named beside it, and
+    /// every flag it reads is taken by each of them (where one is read for another command, it is named with the reason). A flag that a command reads and the
+    /// table does not list would now be refused.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_flags_a_command_reads_are_the_flags_the_table_lists_for_it() {
+        // (the file, its function or "" for all of it, the commands it is read for, the flags read there that are another command's)
+        const READ_FOR: &[(&str, &str, &[&str], &[&str])] = &[
+            ("doctor.rs", "", &["doctor"], &[]),
+            ("connect.rs", "", &["connect"], &[]),
+            ("costs.rs", "costs_json", &["costs", "preflight"], &[]),
+            ("costs.rs", "tiers_cmd", &["rates"], &[]),
+            ("bench.rs", "", &["bench"], &[]),
+            ("plan.rs", "", &["fit"], &[]),
+            ("load_mode.rs", "", &["run", "serve", "service", "fit"], &[]),
+            ("kv_host.rs", "", &["serve", "service", "fit"], &[]),
+            ("offload.rs", "offload_args", &["run", "serve"], &[]),
+            ("models.rs", "ls_in", &["ls"], &[]),
+            ("models.rs", "names_cmd", &["names"], &[]),
+            ("variant.rs", "create_cmd", &["create"], &[]),
+            ("service.rs", "run", &["service"], &[]),
+            ("service.rs", "service_flags", &["service"], &[]),
+            ("service.rs", "router_options", &["service"], &[]),
+            ("service.rs", "queue_options", &["service"], &[]),
+            ("service.rs", "wait_for_room_of", &["service"], &[]),
+            ("service.rs", "port_of", &["run", "ps", "stop", "service"], &[]),
+            ("service.rs", "ps", &["ps"], &[]),
+            ("service.rs", "stop", &["stop"], &[]),
+            ("service.rs", "attach", &["run"], &[]),
+            ("cli.rs", "run", &["run"], &[]),
+            ("cli.rs", "once_of", &["run"], &[]),
+            ("cli.rs", "status_file", &["run", "serve"], &[]),
+            ("cli.rs", "tagged", &["run", "serve", "prepare"], &[]),
+            // (a machine named is `fit`'s: these plan for the computer they run on)
+            ("cli.rs", "degrade_gate", &["run", "serve", "prepare"], &["machine"]),
+            ("cli.rs", "load_lossy", &["run", "serve"], &[]),
+            ("cli.rs", "open_lossy", &["run", "serve"], &[]),
+            ("cli.rs", "load_cpu", &["run", "serve"], &[]),
+            ("cli.rs", "draft_dir", &["run", "serve", "fit", "prepare", "preflight"], &[]),
+            ("cli.rs", "sampling_defaults", &["run", "serve", "service"], &[]),
+            ("cli.rs", "template_file", &["run", "serve", "service"], &[]),
+            ("cli.rs", "users_of", &["serve", "service", "fit", "bench"], &[]),
+            ("cli.rs", "serve", &["serve"], &[]),
+            ("cli.rs", "serve_two", &["serve"], &[]),
+            ("cli.rs", "serve_lossy", &["serve"], &[]),
+            ("cli.rs", "access_check", &["serve", "service"], &[]),
+            ("cli.rs", "access_notes", &["serve"], &[]),
+            ("cli.rs", "listen_after", &["serve"], &[]),
+            ("cli.rs", "also_on_ollamas_port", &["serve"], &[]),
+            ("cli.rs", "operator_of", &["serve", "service"], &[]),
+            ("cli.rs", "knobs_of", &["serve", "service"], &[]),
+            ("cli.rs", "admission_of", &["serve", "service"], &[]),
+            ("cli.rs", "responses_of", &["serve", "service"], &[]),
+            ("cli.rs", "media_of", &["serve", "service"], &[]),
+            ("cli.rs", "max_logprobs_of", &["serve", "service"], &[]),
+            ("cli.rs", "supports", &["supports"], &[]),
+            ("cli.rs", "preflight", &["preflight"], &[]),
+            ("cli.rs", "check", &["preflight"], &[]),
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut missing = Vec::new();
+        for (file, func, commands, others) in READ_FOR {
+            let text = std::fs::read_to_string(src.join(file)).unwrap();
+            let text = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+            // (the function's lines: from its `fn NAME(` to the next function of the file)
+            let lines: Vec<&str> = text.lines().collect();
+            let is_fn = |l: &str| {
+                l.trim_start().split("fn ").nth(1).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_lowercase()) && !l.trim_start().starts_with("//"))
+            };
+            let named = |l: &str| is_fn(l) && l.split("fn ").nth(1).is_some_and(|r| r.starts_with(&format!("{func}(")) || r.starts_with(&format!("{func}<")));
+            let body: String = if func.is_empty() {
+                text.to_string()
+            } else {
+                // (the one that takes the arguments: a method of the same name is not it)
+                let at = (0..lines.len())
+                    .find(|&i| named(lines[i]) && lines[i..(i + 3).min(lines.len())].iter().any(|l| l.contains("Args")))
+                    .unwrap_or_else(|| panic!("{file}: no fn {func} that takes the arguments"));
+                let end = lines[at + 1..].iter().position(|l| is_fn(l)).map_or(lines.len(), |n| at + 1 + n);
+                lines[at..end].join("\n")
+            };
+            let t: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            let mut read = std::collections::BTreeSet::new();
+            for call in READERS {
+                for (at, _) in t.match_indices(call) {
+                    if !call.starts_with('.') && t[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let mut rest = &t[at + call.len()..];
+                    while let Some((name, after)) = rest.split_once('"') {
+                        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                            break;
+                        }
+                        read.insert(name.to_string());
+                        match after.strip_prefix(",\"") {
+                            Some(next) => rest = next,
+                            None => break,
+                        }
+                    }
+                }
+            }
+            assert!(!read.is_empty() || func.is_empty(), "{file} {func}: reads no flag (a function renamed?)");
+            for f in read.iter().filter(|f| !others.contains(&f.as_str()) && !matches!(f.as_str(), "help" | "version")) {
+                for c in *commands {
+                    if !crate::cmdtable::cmd(c).is_some_and(|c| c.takes(f)) {
+                        missing.push(format!("{c} --{f} ({file} {func})"));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "read and not in the table, so refused:\n{}", missing.join("\n"));
     }
 
     /// A flag nothing reads is found, with the nearest that something does: of the command's own first.
