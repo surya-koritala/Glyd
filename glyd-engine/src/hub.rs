@@ -1154,7 +1154,7 @@ pub(crate) mod tests {
     /// The Hub in miniature, on 127.0.0.1: the listing, `resolve` that redirects to a second host name of the same server ("storage", localhost) which serves ranges. Every request is noted.
     pub(crate) type Log = Arc<Mutex<Vec<(String, Option<String>, bool)>>>;
     pub(crate) struct Mock {
-        port: u16,
+        pub(crate) port: u16,
         pub(crate) log: Log,
         files: Arc<Vec<(String, Vec<u8>)>>,
         corrupt: Arc<Mutex<bool>>,
@@ -1199,9 +1199,12 @@ pub(crate) mod tests {
         };
         let find = |name: &str| mock.files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone());
         if path.starts_with("/api/models/org/model/revision/main") {
+            // (a file named `.parameters` is not the repo's: its text is what the listing says of the safetensors' dtypes, BF16 where there is none)
+            let params = find(".parameters").map_or_else(|| "{\"BF16\":1000}".to_string(), |b| String::from_utf8_lossy(&b).into_owned());
             let sibs: Vec<String> = mock
                 .files
                 .iter()
+                .filter(|(n, _)| n != ".parameters")
                 .map(|(n, b)| {
                     if b.len() > 4000 {
                         format!("{{\"rfilename\":\"{n}\",\"size\":{},\"blobId\":\"ptr{n}\",\"lfs\":{{\"sha256\":\"{}\",\"size\":{}}}}}", 133, sha(b), b.len())
@@ -1210,7 +1213,7 @@ pub(crate) mod tests {
                     }
                 })
                 .collect();
-            let body = format!("{{\"sha\":\"{}\",\"siblings\":[{}],\"safetensors\":{{\"parameters\":{{\"BF16\":1000}}}}}}", "c".repeat(40), sibs.join(","));
+            let body = format!("{{\"sha\":\"{}\",\"siblings\":[{}],\"safetensors\":{{\"parameters\":{params}}}}}", "c".repeat(40), sibs.join(","));
             reply(&mut s, "200 OK", "Content-Type: application/json\r\n", body.as_bytes());
         } else if let Some(name) = path.strip_prefix(&format!("/org/model/resolve/{}/", "c".repeat(40))) {
             // the storage is another host name: localhost, not 127.0.0.1

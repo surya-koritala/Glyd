@@ -398,7 +398,20 @@ pub enum Method {
     },
     /// bitsandbytes' 8-bit form (LLM.int8).
     Bnb8,
+    /// compressed-tensors' other forms, a module's own by its tensors (`forms`, of `CT_*`, the config's groups'): FP8 (a scale a tensor, a channel, a
+    /// group or a block), MXFP8, NVFP4, MXFP4, 8-bit integers, and packed integers of `Scheme::bits` beside them.
+    Ct {
+        forms: u8,
+    },
 }
+
+/// compressed-tensors' forms, as `Method::Ct` holds them: packed integers, 8-bit integers, FP8, MXFP8, NVFP4, MXFP4.
+pub const CT_PACK: u8 = 1;
+pub const CT_INT8: u8 = 2;
+pub const CT_FP8: u8 = 4;
+pub const CT_MXFP8: u8 = 8;
+pub const CT_NVFP4: u8 = 16;
+pub const CT_MXFP4: u8 = 32;
 
 /// A checkpoint's stored form, of its config: the method, the bits of a code and the inputs of a group (GPTQ's, where a matrix has no g_idx; 0 where
 /// the config names none, or one group a matrix).
@@ -420,6 +433,12 @@ impl Scheme {
             Method::Mlx => format!("MLX affine INT{} (groups of {})", self.bits, self.group_size),
             Method::Bnb4 { nf4 } => format!("bitsandbytes {}", if nf4 { "NF4" } else { "FP4" }),
             Method::Bnb8 => "bitsandbytes INT8".to_string(),
+            Method::Ct { forms } => {
+                let pack = format!("INT{}", self.bits);
+                let names = [(CT_NVFP4, "NVFP4"), (CT_MXFP4, "MXFP4"), (CT_MXFP8, "MXFP8"), (CT_FP8, "FP8"), (CT_INT8, "INT8"), (CT_PACK, pack.as_str())];
+                let named: Vec<&str> = names.iter().filter(|(f, _)| forms & f != 0).map(|(_, n)| *n).collect();
+                format!("compressed-tensors {}", named.join(" + "))
+            }
         }
     }
 }
@@ -557,19 +576,10 @@ pub fn scheme_of(config: &J, hf_quant: Option<&J>, label: &str) -> Done<Option<S
         }
         "compressed-tensors" => {
             let groups: Vec<&J> = q.get("config_groups").and_then(J::as_object).map(|g| g.iter().map(|(_, v)| v).collect()).unwrap_or_default();
-            let top = word("format").unwrap_or_default();
-            let format_of = |g: &J| g.get("format").and_then(J::as_str).map_or(top.clone(), str::to_ascii_lowercase);
-            let is_int = |g: &J| g.get("weights").and_then(|w| w.get("type")).and_then(J::as_str).is_none_or(|t| t.eq_ignore_ascii_case("int"));
-            // (the float forms, MXFP4, NVFP4 and FP8, are the engine's other readers' to load or refuse)
-            if groups.is_empty() || !groups.iter().all(|g| is_int(g)) {
+            if groups.is_empty() {
                 return Ok(None);
             }
-            if let Some(f) = groups.iter().map(|g| format_of(g)).find(|f| f != "pack-quantized") {
-                return Err(refused(
-                    label,
-                    format!("compressed-tensors' {f} form of integer weights, where the engine decodes its pack-quantized form (codes packed in 32-bit words)"),
-                ));
-            }
+            let top = word("format").unwrap_or_default();
             let set = |k: &str| q.get(k).is_some_and(|v| !matches!(v, J::Null) && v.as_object().is_none_or(|o| !o.is_empty()));
             for (key, what) in [("sparsity_config", "sparsity"), ("transform_config", "transforms of the weights")] {
                 // (a dense sparsity_config says there is none)
@@ -578,17 +588,59 @@ pub fn scheme_of(config: &J, hf_quant: Option<&J>, label: &str) -> Done<Option<S
                     return Err(refused(label, format!("compressed-tensors with {what} ({key}), which the engine does not read")));
                 }
             }
-            if groups.iter().any(|g| g.get("input_activations").is_some_and(|a| !matches!(a, J::Null))) {
-                return Err(refused(label, "compressed-tensors with quantized activations (input_activations), where the engine runs activations in bf16"));
+            // (each group's form, by its format, its weights' type and bits; the activations' quantization, where a group has one, is the serving engine's
+            // arithmetic, not the weights': the engine runs activations in bf16, as a weight-only reading of the checkpoint does)
+            let (mut forms, mut int_bits, mut block) = (0u8, None, 0usize);
+            for g in &groups {
+                // (the block strategy's square block, which the scales' shape alone does not say where the matrix is not a multiple of it)
+                if let Some(bs) = g.get("weights").and_then(|w| w.get("block_structure")).and_then(J::as_u64s) {
+                    match bs[..] {
+                        [a, b] if a == b && a > 0 => block = a as usize,
+                        _ => return Err(refused(label, format!("compressed-tensors blocks of {bs:?}, where the engine decodes square blocks"))),
+                    }
+                }
+                let f = g.get("format").and_then(J::as_str).map_or(top.clone(), str::to_ascii_lowercase);
+                let w = g.get("weights");
+                let typ = w.and_then(|w| w.get("type")).and_then(J::as_str).unwrap_or("int").to_ascii_lowercase();
+                let bits = w.and_then(|w| w.get("num_bits")).and_then(J::as_i64).unwrap_or(0);
+                forms |= match (typ.as_str(), bits, f.as_str()) {
+                    ("int", 2 | 4 | 8, "pack-quantized") => {
+                        if int_bits.is_some_and(|b| b != bits) {
+                            return Err(refused(label, "compressed-tensors packed integer groups of different bits, where the engine decodes a checkpoint of one"));
+                        }
+                        int_bits = Some(bits);
+                        CT_PACK
+                    }
+                    ("int", b, "pack-quantized") => {
+                        return Err(refused(label, format!("compressed-tensors integer weights at {b} bits, where the engine decodes 2, 4 and 8")))
+                    }
+                    ("int", 8, "int-quantized" | "naive-quantized") => CT_INT8,
+                    ("float", 8, "float-quantized" | "naive-quantized") => CT_FP8,
+                    ("float", 8, "mxfp8-quantized") => CT_MXFP8,
+                    ("float", 4, "nvfp4-pack-quantized") => CT_NVFP4,
+                    ("float", 4, "mxfp4-pack-quantized") => CT_MXFP4,
+                    (t, b, f) => {
+                        return Err(refused(
+                            label,
+                            format!(
+                                "compressed-tensors' {f} form of {t} weights at {b} bits, where the engine decodes packed integers (2, 4, 8 bits), 8-bit \
+                                 integers, FP8, MXFP8, NVFP4 and MXFP4"
+                            ),
+                        ))
+                    }
+                };
             }
-            let bits: Vec<i64> = groups.iter().filter_map(|g| g.get("weights")?.get("num_bits")?.as_i64()).collect();
-            let Some(&b) = bits.first().filter(|b| bits.iter().all(|x| x == *b) && bits.len() == groups.len()) else {
-                return Err(refused(label, "compressed-tensors groups of different bits, where the engine decodes a checkpoint of one"));
-            };
-            if !matches!(b, 2 | 4 | 8) {
-                return Err(refused(label, format!("compressed-tensors integer weights at {b} bits, where the engine decodes 2, 4 and 8")));
+            if forms == CT_PACK {
+                return Ok(Some(Scheme { method: Method::Packed, bits: int_bits.unwrap_or(4) as u32, group_size: 0 }));
             }
-            Ok(Some(Scheme { method: Method::Packed, bits: b as u32, group_size: 0 }))
+            // (a float form a family's description reads as released, Kimi-K3's MXFP4 experts: that reader's, which keeps them as stored)
+            if forms & (CT_FP8 | CT_MXFP8 | CT_NVFP4 | CT_MXFP4) != 0 {
+                let raw: Option<serde_json::Value> = serde_json::from_str(&json::to_compact(config)).ok();
+                if raw.is_some_and(|c| crate::runtime::describe::describe(&c).is_ok()) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(Scheme { method: Method::Ct { forms }, bits: int_bits.unwrap_or(8) as u32, group_size: block }))
         }
         _ => Ok(None),
     }
@@ -619,6 +671,13 @@ pub enum From {
     /// A bitsandbytes 4-bit matrix (its quant_state the one of `BNB_STATES` beside it), and an 8-bit one.
     Bnb4,
     Bnb8,
+    /// compressed-tensors' NVFP4 (`X.weight_packed` U8, E4M3 scales a run of 16, `X.weight_global_scale`), MXFP4 (E8M0 scales a run of 32), MXFP8
+    /// (`X.weight` F8_E4M3, E8M0 scales a run of 32), and FP8 or 8-bit integers with a float scale a tensor, a channel, a group or a block
+    /// (`CtScaled`).
+    CtNvfp4,
+    CtMxfp4,
+    CtMxfp8,
+    CtScaled,
 }
 
 /// One tensor of the directory made: its name, its shape and where its values come from.
@@ -640,7 +699,45 @@ fn suffixes(m: Method) -> &'static [&'static str] {
             &["weight", "weight.absmax", "weight.quant_map", "weight.nested_absmax", "weight.nested_quant_map", BNB_STATES[0], BNB_STATES[1]]
         }
         Method::Bnb8 => &["weight", "SCB", "weight_format"],
+        Method::Ct { .. } => &[
+            "weight",
+            "weight_packed",
+            "weight_scale",
+            "weight_global_scale",
+            "weight_zero_point",
+            "weight_shape",
+            "weight_g_idx",
+            "input_scale",
+            "input_global_scale",
+            "input_zero_point",
+        ],
     }
+}
+
+/// Where element (r, c) of an [n, k] matrix finds its scale, of a scale tensor of `shape`: a tensor's one ([] or [1]), a channel's ([n] or [n, 1]), a
+/// group's ([n, k / g]) or, `block` given (the config's square `block_structure`), a block's ([ceil(n / b), ceil(k / b)], the last ones short): the
+/// scales' rows and columns, and the rows and columns each covers. None for another shape.
+fn scale_grid(n: u64, k: u64, shape: &[u64], block: u64) -> Option<[u64; 4]> {
+    let (sr, sc) = match shape {
+        [] | [1] => (1, 1),
+        [x] if *x == n => (n, 1),
+        [a, b] => (*a, *b),
+        _ => return None,
+    };
+    let blocks = block > 0 && sr != n && n.div_ceil(block) == sr && k.div_ceil(block) == sc;
+    let rows = match sr {
+        1 => n,
+        _ if sr == n => 1,
+        _ if blocks => block,
+        _ => return None,
+    };
+    let cols = match sc {
+        1 => k,
+        _ if blocks => block,
+        _ if k % sc == 0 => k / sc,
+        _ => return None,
+    };
+    Some([sr, sc, rows, cols])
 }
 
 /// The tensors of the directory made of a checkpoint of `s` whose tensors are `t`: a matrix `X.weight` for every quantized module, every other tensor as
@@ -667,7 +764,12 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
     let mut out = Vec::new();
     let mut used: Vec<String> = Vec::new();
     for (name, (dtype, shape)) in t {
-        let Some(x) = name.strip_suffix(sfx[0]).and_then(|x| x.strip_suffix('.')) else { continue };
+        // (compressed-tensors' other forms keep a module's codes as `X.weight` or, packed, `X.weight_packed`)
+        let x = match s.method {
+            Method::Ct { .. } => name.strip_suffix(".weight_packed").or_else(|| name.strip_suffix(".weight")),
+            _ => name.strip_suffix(sfx[0]).and_then(|x| x.strip_suffix('.')),
+        };
+        let Some(x) = x else { continue };
         let beside = |i: usize| format!("{x}.{}", sfx[i]);
         let (shape, from) = match s.method {
             Method::Awq => {
@@ -787,6 +889,44 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
                 }
                 (vec![n, k], From::Bnb8)
             }
+            Method::Ct { .. } => {
+                // (a module with no weight_scale beside its weight is not a quantized one: a norm's, a module the config leaves out)
+                let Some((sd, sshape)) = dims(&beside(2)) else { continue };
+                let packed = name.ends_with(".weight_packed");
+                match (packed, dtype.as_str(), sd, &shape[..]) {
+                    (true, "U8", "F8_E4M3", [n, half]) => {
+                        if sshape != [*n, half / 8] || half % 8 != 0 || dims(&beside(3)).is_none() {
+                            return Err(bad(x, format!("NVFP4 codes of shape {shape:?} with scales of {sshape:?} and no weight_global_scale beside them, or not a run of 16 of a row")));
+                        }
+                        (vec![*n, half * 2], From::CtNvfp4)
+                    }
+                    (true, "U8", "U8", [n, half]) => {
+                        if sshape != [*n, half / 16] || half % 16 != 0 {
+                            return Err(bad(x, format!("MXFP4 codes of shape {shape:?} with scales of {sshape:?}, where a scale is a run of 32 of a row")));
+                        }
+                        (vec![*n, half * 2], From::CtMxfp4)
+                    }
+                    (true, "I32", _, [n, words]) => {
+                        if !matches!(sshape, [sn, _] if sn == n) {
+                            return Err(bad(x, format!("packed codes of shape {shape:?} with scales of {sshape:?}")));
+                        }
+                        (vec![*n, words * (32 / s.bits as u64)], From::Packed)
+                    }
+                    (false, "F8_E4M3", "U8", [n, k]) => {
+                        if sshape != [*n, k / 32] || k % 32 != 0 {
+                            return Err(bad(x, format!("MXFP8 values of shape {shape:?} with scales of {sshape:?}, where a scale is a run of 32 of a row")));
+                        }
+                        (vec![*n, *k], From::CtMxfp8)
+                    }
+                    (false, "F8_E4M3" | "I8", "F32" | "BF16" | "F16", [n, k]) => {
+                        if scale_grid(*n, *k, sshape, s.group_size as u64).is_none() {
+                            return Err(bad(x, format!("{dtype} values of shape {shape:?} with scales of {sshape:?}, a scale of no tensor, channel, group or block")));
+                        }
+                        (vec![*n, *k], From::CtScaled)
+                    }
+                    _ => return Err(bad(x, format!("{name} ({dtype}, {shape:?}) beside scales of {sd} {sshape:?}, which is none of compressed-tensors' forms the engine decodes"))),
+                }
+            }
         };
         used.extend((0..sfx.len()).map(beside).filter(|n| t.contains_key(n)));
         out.push(Out { name: format!("{x}.weight"), shape, from });
@@ -798,6 +938,10 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
         if used.contains(name) {
             continue;
         }
+        // (compressed-tensors' scales of a quantized KV cache, its kv_cache_scheme: the engine's cache is its own, in bf16)
+        if matches!(s.method, Method::Ct { .. } | Method::Packed) && [".k_scale", ".v_scale", ".q_scale"].iter().any(|x| name.ends_with(x)) {
+            continue;
+        }
         let stray = ["qweight", "qzeros", "weight_packed", "weight_scale", "weight_scale_2", "weight_zero_point", "weight_global_scale"]
             .iter()
             .chain(match s.method {
@@ -805,6 +949,7 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
                 Method::Bnb4 { .. } | Method::Bnb8 => {
                     &["absmax", "quant_map", "nested_absmax", "nested_quant_map", "bitsandbytes__nf4", "bitsandbytes__fp4", "SCB", "weight_format"][..]
                 }
+                Method::Ct { .. } => &["input_scale", "input_global_scale", "input_zero_point"][..],
                 _ => &[],
             })
             .any(|s| name.strip_suffix(s).is_some_and(|x| x.ends_with('.')))
@@ -918,7 +1063,8 @@ fn ints(dtype: &str, b: &[u8]) -> Option<Vec<i64>> {
 pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32>> {
     let x = o.name.strip_suffix(".weight").unwrap_or(&o.name);
     let bad = |what: String| refused(label, format!("{x}: {what}"));
-    let sfx = suffixes(s.method);
+    // (compressed-tensors' packed integers read by their own names beside its other forms)
+    let sfx = suffixes(if o.from == From::Packed { Method::Packed } else { s.method });
     let read = |i: usize| ck.read(&format!("{x}.{}", sfx[i])).map_err(|e| Refusal::new(format!("{label}: {e}"), ""));
     let dtype = |i: usize| ck.get(&format!("{x}.{}", sfx[i])).map(|(_, t)| (t.dtype.clone(), t.shape.clone()));
     let scales = |i: usize| -> Done<Vec<f32>> {
@@ -1006,6 +1152,58 @@ pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32
             bnb4(&read(0)?, &absmax, &code, st.block, n, k).map_err(bad)
         }
         (From::Bnb8, _) => bnb8(&read(0)?, &scales(1)?, n, k).map_err(bad),
+        (From::CtNvfp4, _) => {
+            let g = scales(3)?;
+            let [global] = g[..] else { return Err(bad(format!("a weight_global_scale of {} numbers, where it is one", g.len()))) };
+            crate::formats::nvfp4(&read(1)?, &read(2)?, global, n, k).map_err(|e| bad(e.msg))
+        }
+        (From::CtMxfp4, _) => crate::formats::mxfp4(&read(1)?, &read(2)?, n, k).map_err(|e| bad(e.msg)),
+        (From::CtMxfp8, _) => {
+            let (q, sc) = (read(0)?, read(2)?);
+            if q.len() != n * k || sc.len() * 32 != n * k {
+                return Err(bad(format!("{} values and {} scales for an MXFP8 matrix of {n} x {k}", q.len(), sc.len())));
+            }
+            if let Some(i) = sc.iter().position(|&e| e == 255) {
+                return Err(bad(format!("run {i}'s scale is not a number (E8M0 0xff)")));
+            }
+            Ok(q.iter().enumerate().map(|(i, &b)| glyd_gpu::fp8::e4m3(b) * crate::formats::e8m0(sc[i / 32])).collect())
+        }
+        (From::CtScaled, _) => {
+            let (d, shape) = dtype(2).ok_or_else(|| bad("no weight_scale".to_string()))?;
+            let [sr, sc, br, bc] = scale_grid(n as u64, k as u64, &shape, s.group_size as u64).ok_or_else(|| bad(format!("scales of shape {shape:?}")))?.map(|v| v as usize);
+            let sv = floats(&d, &read(2)?).ok_or_else(|| bad(format!("scales stored as {d}")))?;
+            if sv.len() != sr * sc {
+                return Err(bad(format!("{} scales for a grid of {sr} x {sc}", sv.len())));
+            }
+            // (an asymmetric integer scheme's zero points, one a scale: subtracted from the code before the scale, as compressed-tensors does)
+            let zero = match dtype(4) {
+                Some((zd, _)) => {
+                    let z = read(4)?;
+                    let z: Vec<f32> = match zd.as_str() {
+                        "I8" => z.iter().map(|&b| b as i8 as f32).collect(),
+                        _ => ints(&zd, &z).ok_or_else(|| bad(format!("zero points stored as {zd}")))?.into_iter().map(|v| v as f32).collect(),
+                    };
+                    if z.len() != sv.len() {
+                        return Err(bad(format!("{} zero points for {} scales", z.len(), sv.len())));
+                    }
+                    Some(z)
+                }
+                None => None,
+            };
+            let (wd, _) = dtype(0).ok_or_else(|| bad("no weight".to_string()))?;
+            let q = read(0)?;
+            if q.len() != n * k {
+                return Err(bad(format!("{} values for a matrix of {n} x {k}", q.len())));
+            }
+            let value = |b: u8| if wd == "I8" { b as i8 as f32 } else { glyd_gpu::fp8::e4m3(b) };
+            Ok(q.iter()
+                .enumerate()
+                .map(|(i, &b)| {
+                    let at = (i / k / br) * sc + (i % k) / bc;
+                    (value(b) - zero.as_ref().map_or(0.0, |z| z[at])) * sv[at]
+                })
+                .collect())
+        }
         _ => Err(bad("not a quantized matrix".to_string())),
     }
 }
@@ -1281,8 +1479,17 @@ pub fn plan_dir(
 /// None where MODEL is not one of these. `plan`: for a planning command (`plan_dir`): the directory has the config and the tensors' table alone, and a
 /// repo that is not downloaded is read by its files' headers.
 pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<String>> {
+    resolve_checked(model, log, plan, &|_, _| Ok(()))
+}
+
+/// `resolve`, `check` asked of a repo's config.json (its text, and the repo's name) before its checkpoint is downloaded.
+fn resolve_checked(model: &str, log: &dyn Fn(&str), plan: bool, check: &dyn Fn(&str, &str) -> Done<()>) -> Done<Option<String>> {
+    resolve_in(model, log, plan, check, &crate::store::cache_root(), &Hub::from_env)
+}
+
+/// `resolve_checked` with the engine's cache `cache` and the Hub `hub` (the environment's, or a test's).
+fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, check: &dyn Fn(&str, &str) -> Done<()>, cache: &Path, hub: &dyn Fn() -> Hub) -> Done<Option<String>> {
     let (path, level) = split_level(model);
-    let cache = crate::store::cache_root();
     let local = |dir: &Path, label: &str| -> Done<Option<String>> {
         let made = if plan {
             let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else { return Ok(None) };
@@ -1322,10 +1529,10 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
         return Ok(None);
     }
     // not downloaded: the Hub's listing and the repo's config say whether it is one of these (a Hub that does not answer is the usual path's to report)
-    let hub = Hub::from_env();
+    let hub = hub();
     let Ok(remote) = hub.list(path, "main") else { return Ok(None) };
     // (a quantized checkpoint's codes are integers or bytes: a repo the Hub counts none of is not one)
-    if !remote.dtypes.is_empty() && !remote.dtypes.iter().any(|(d, n)| matches!(d.as_str(), "I32" | "U8" | "U32" | "I8") && *n > 0) {
+    if !remote.dtypes.is_empty() && !remote.dtypes.iter().any(|(d, n)| matches!(d.as_str(), "I32" | "U8" | "U32" | "I8" | "F8_E4M3") && *n > 0) {
         return Ok(None);
     }
     let has = |f: &str| remote.files.iter().any(|e| e.path == f);
@@ -1345,6 +1552,7 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
         let dir = plan_dir(&text, hf.as_deref(), fetch("generation_config.json").as_deref(), &tensors, path, &cache.join("quantized-plan"), log)?;
         return Ok(dir.map(|d| format!("{}{level}", d.display())));
     }
+    check(&text, path)?;
     let wanted = hub::wanted(&remote);
     let need = hub.missing(&remote, &wanted);
     if need > 0 {
@@ -1362,6 +1570,41 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
     // (the snapshot named by its revision once every file is in, so that a later run, offline too, finds it)
     hub.pin(&remote).map_err(Refusal::from)?;
     local(&snap, path)
+}
+
+/// `glyd pull REPO` of a quantized checkpoint (see `resolve`): the repo downloaded and decoded into its 16-bit directory, so that a run starts from it,
+/// and what was made said, as lossy as the checkpoint. Some(exit status) where REPO is one (0 once made; a refusal's code where it is refused before
+/// anything is downloaded: a stored form the engine does not decode, or a model it does not run), None for another model, which `pull` downloads as it
+/// does any.
+pub fn pull(repo: &str) -> Option<i32> {
+    pull_in(repo, &crate::store::cache_root(), &Hub::from_env)
+}
+
+/// `pull` with the engine's cache `cache` and the Hub `hub`.
+fn pull_in(repo: &str, cache: &Path, hub: &dyn Fn() -> Hub) -> Option<i32> {
+    let log = |s: &str| eprintln!("{s}");
+    // (the model the decoded directory is, held to what the engine runs before a byte of the weights comes down)
+    let check = |text: &str, name: &str| -> Done<()> {
+        let config = json::parse(text).map_err(|e| Refusal::new(format!("{name}: config.json: {e}"), ""))?;
+        crate::cli::supported(name, &config_made(&config))
+    };
+    match resolve_in(repo, &log, false, &check, cache, hub) {
+        Ok(Some(dir)) => {
+            let at = split_level(&dir).0.to_string();
+            let what = of(&at).unwrap_or_default();
+            println!(
+                "Pulled {repo}: its quantized weights ({what}) decoded into {} ({:.1} GB of bf16 weights), which glyd run and glyd serve read: as lossy as the checkpoint",
+                crate::os::tilde(Path::new(&at)),
+                std::fs::metadata(Path::new(&at).join("model.safetensors")).map_or(0.0, |m| m.len() as f64 / 1e9)
+            );
+            Some(0)
+        }
+        Ok(None) => None,
+        Err(r) => {
+            Ui::new().refuse(&r);
+            Some(r.code)
+        }
+    }
 }
 
 /// `glyd-engine run|serve|prepare|verify|fit|supports|preflight|costs MODEL` with MODEL a quantized checkpoint (see `resolve`): MODEL replaced by its
@@ -1576,8 +1819,13 @@ mod tests {
         assert!(no(&ct(int4, r#", "sparsity_config": {"format": "sparse-24-bitmask"}"#)).contains("sparsity"));
         assert!(no(&ct(r#"{"num_bits": 3, "type": "int"}"#, "")).contains("at 3 bits"));
         assert!(no(&ct(int4, "").replace("pack-quantized", "int-quantized")).contains("int-quantized form"));
-        assert!(no(&ct(int4, "").replace(r#""input_activations": null"#, r#""input_activations": {"num_bits": 8}"#)).contains("quantized activations"));
-        assert_eq!(ok(&ct(r#"{"num_bits": 4, "type": "float", "group_size": 32}"#, "").replace("pack-quantized", "mxfp4-pack-quantized")), None);
+        // (quantized activations are the serving engine's arithmetic: the weights are decoded, the activations run in bf16)
+        assert_eq!(
+            ok(&ct(int4, "").replace(r#""input_activations": null"#, r#""input_activations": {"num_bits": 8}"#)),
+            Some(Scheme { method: Method::Packed, bits: 4, group_size: 0 })
+        );
+        let mxfp4 = ok(&ct(r#"{"num_bits": 4, "type": "float", "group_size": 32}"#, "").replace("pack-quantized", "mxfp4-pack-quantized")).unwrap();
+        assert_eq!((mxfp4.method, mxfp4.name()), (Method::Ct { forms: CT_MXFP4 }, "compressed-tensors MXFP4".to_string()));
         assert_eq!(ok(r#"{"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16}"#).unwrap().method, Method::Nvfp4);
         assert_eq!(ok(r#"{"quant_method": "modelopt", "quant_algo": "FP8"}"#), None);
         assert_eq!(ok(r#"{"quant_method": "fp8", "weight_block_size": [128, 128]}"#), None);
@@ -1895,6 +2143,134 @@ mod tests {
         assert!(said.borrow()[0].contains("MLX affine INT4") && said.borrow()[0].contains("as lossy as the checkpoint"), "{:?}", said.borrow());
         assert_eq!(of(&dir.to_string_lossy()).as_deref(), Some("MLX affine INT4 (groups of 64) (296 matrices)"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// compressed-tensors' other forms against matrices worked by hand, each a module of one checkpoint (its groups of several forms): FP8 E4M3 values
+    /// 1, 2, 0.5, -1 (0x38, 0x40, 0x30, 0xB8) with a scale a row of 0.5 and 4 are 0.5, 1, 2, -4; MXFP8 values of 1 with a run's scale of 2^1 and
+    /// 2^-1 (E8M0 128, 126) are 2 and 0.5; 8-bit integers 10, -10, 3, 0 in groups of two with scales 0.5 and 0.25 and zero points 2 and -2 are 4, -6,
+    /// 1.25, 0.5; FP8 in blocks of 2 over a 3 x 3 matrix (the last block short) take their block's scale; NVFP4 and MXFP4 as the format's readers
+    /// decode them (`formats::nvfp4`, `formats::mxfp4`). The scales of a quantized KV cache and the activations' scales are not kept.
+    #[test]
+    fn compressed_tensors_other_forms_are_the_hand_computed_matrices() {
+        let root = std::env::temp_dir().join(format!("glyd-ct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let le = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut r = Rng(9);
+        let nv_codes: Vec<u8> = (0..2 * 16).map(|_| r.next(256) as u8).collect();
+        let nv_scales: Vec<u8> = vec![0x38, 0x40, 0x30, 0x3c];
+        let mx_codes: Vec<u8> = (0..2 * 16).map(|_| r.next(256) as u8).collect();
+        let mx_scales: Vec<u8> = vec![127, 129];
+        let blocks: Vec<u8> = vec![0x38; 9];
+        let tensors: Vec<(&str, &str, Vec<u64>, Vec<u8>)> = vec![
+            ("m.a.weight", "F8_E4M3", vec![2, 2], vec![0x38, 0x40, 0x30, 0xB8]),
+            ("m.a.weight_scale", "BF16", vec![2, 1], vec![0x00, 0x3f, 0x80, 0x40]),
+            ("m.a.input_scale", "F32", vec![1], le(&[0.25])),
+            ("m.b.weight", "F8_E4M3", vec![2, 32], vec![0x38; 64]),
+            ("m.b.weight_scale", "U8", vec![2, 1], vec![128, 126]),
+            ("m.c.weight", "I8", vec![1, 4], vec![10, 246, 3, 0]),
+            ("m.c.weight_scale", "F32", vec![1, 2], le(&[0.5, 0.25])),
+            ("m.c.weight_zero_point", "I8", vec![1, 2], vec![2, 254]),
+            ("m.d.weight", "F8_E4M3", vec![3, 3], blocks),
+            ("m.d.weight_scale", "F32", vec![2, 2], le(&[1.0, 2.0, 4.0, 8.0])),
+            ("m.e.weight_packed", "U8", vec![2, 16], nv_codes.clone()),
+            ("m.e.weight_scale", "F8_E4M3", vec![2, 2], nv_scales.clone()),
+            ("m.e.weight_global_scale", "F32", vec![1], le(&[4.0])),
+            ("m.f.weight_packed", "U8", vec![2, 16], mx_codes.clone()),
+            ("m.f.weight_scale", "U8", vec![2, 1], mx_scales.clone()),
+            ("m.norm.weight", "BF16", vec![2], vec![0x80, 0x3f, 0x80, 0x3f]),
+            ("m.self_attn.k_scale", "F32", vec![], le(&[1.0])),
+        ];
+        write_st(&src.join("model.safetensors"), &tensors);
+        let group = |f: &str, t: &str, bits: u32, extra: &str| {
+            format!(r#"{{"format": "{f}", "targets": ["Linear"], "input_activations": null, "weights": {{"num_bits": {bits}, "type": "{t}"{extra}}}}}"#)
+        };
+        let config = format!(
+            r#"{{"model_type": "llama", "torch_dtype": "bfloat16", "quantization_config": {{"quant_method": "compressed-tensors", "kv_cache_scheme": {{"num_bits": 8}},
+            "config_groups": {{"g0": {}, "g1": {}, "g2": {}, "g3": {}, "g4": {}}}}}}}"#,
+            group("float-quantized", "float", 8, r#", "strategy": "block", "block_structure": [2, 2]"#),
+            group("mxfp8-quantized", "float", 8, ""),
+            group("int-quantized", "int", 8, ""),
+            group("nvfp4-pack-quantized", "float", 4, ""),
+            group("mxfp4-pack-quantized", "float", 4, "")
+        );
+        std::fs::write(src.join("config.json"), &config).unwrap();
+        let s = scheme_of(&json::parse(&config).unwrap(), None, "m").unwrap().unwrap();
+        assert_eq!(s.name(), "compressed-tensors NVFP4 + MXFP4 + MXFP8 + FP8 + INT8");
+        let made = materialize(&src, "src", &root.join("cache"), &|_| {}).unwrap().unwrap();
+        let ck = Checkpoint::open(&made).unwrap();
+        let names: Vec<&str> = ck.names().collect();
+        assert_eq!(names, ["m.a.weight", "m.b.weight", "m.c.weight", "m.d.weight", "m.e.weight", "m.f.weight", "m.norm.weight"]);
+        let got = |n: &str| -> Vec<f32> { ck.read(n).unwrap().chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect() };
+        assert_eq!(got("m.a.weight"), [0.5, 1.0, 2.0, -4.0]);
+        assert_eq!(got("m.b.weight"), [vec![2.0; 32], vec![0.5; 32]].concat());
+        assert_eq!(got("m.c.weight"), [4.0, -6.0, 1.25, 0.5]);
+        assert_eq!(got("m.d.weight"), [1.0, 1.0, 2.0, 1.0, 1.0, 2.0, 4.0, 4.0, 8.0]);
+        let round = |v: Vec<f32>| v.into_iter().map(|x| f32::from_bits((bf16_nearest(x) as u32) << 16)).collect::<Vec<f32>>();
+        assert_eq!(got("m.e.weight"), round(crate::formats::nvfp4(&nv_codes, &nv_scales, 4.0, 2, 32).unwrap()));
+        assert_eq!(got("m.f.weight"), round(crate::formats::mxfp4(&mx_codes, &mx_scales, 2, 32).unwrap()));
+        assert_eq!(of(&made.to_string_lossy()).as_deref(), Some("compressed-tensors NVFP4 + MXFP4 + MXFP8 + FP8 + INT8 (6 matrices)"));
+        // (a scale grid of no form: three scales for a 2 x 2 matrix)
+        assert_eq!(scale_grid(2, 2, &[3], 0), None);
+        assert_eq!(scale_grid(200, 300, &[2, 3], 128), Some([2, 3, 128, 128]));
+        assert_eq!(scale_grid(200, 300, &[200, 3], 0), Some([200, 3, 1, 100]));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `glyd pull` of a quantized checkpoint on the Hub (the Hub in miniature, `org/model`: an AWQ module of a small Llama-layout model): downloaded
+    /// and decoded into its 16-bit directory in the engine's cache, which a run then reads; the same repo of a model the engine does not run is
+    /// refused from its config, before its weights are asked for. Before, pull downloaded the checkpoint and left it to the run to decode.
+    #[test]
+    fn pull_of_a_quantized_repo_downloads_and_decodes_it() {
+        let (k, n) = (16usize, 8usize);
+        let le32 = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let dir = std::env::temp_dir().join(format!("glyd-pull-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_st(
+            &dir.join("w.safetensors"),
+            &[
+                ("model.layers.0.mlp.up_proj.qweight", "I32", vec![k as u64, 1], le32(&(0..k as u32).map(|i| i.wrapping_mul(2654435761)).collect::<Vec<_>>())),
+                ("model.layers.0.mlp.up_proj.qzeros", "I32", vec![1, 1], le32(&[0x8888_8888])),
+                ("model.layers.0.mlp.up_proj.scales", "F16", vec![1, n as u64], vec![0x00, 0x3c].repeat(n)),
+                ("model.norm.weight", "BF16", vec![16], vec![0x80, 0x3f].repeat(16)),
+            ],
+        );
+        let weights = std::fs::read(dir.join("w.safetensors")).unwrap();
+        let config = |mt: &str| {
+            format!(
+                r#"{{"model_type": "{mt}", "architectures": ["LlamaForCausalLM"], "hidden_size": 16, "intermediate_size": 8, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8, "vocab_size": 64, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+                "max_position_embeddings": 512, "hidden_act": "silu", "tie_word_embeddings": false, "torch_dtype": "float16",
+                "quantization_config": {{"quant_method": "awq", "bits": 4, "group_size": 16, "version": "gemm", "zero_point": true}}}}"#
+            )
+        };
+        for (mt, ok) in [("llama", true), ("no_such_family", false)] {
+            let files = vec![
+                ("config.json".to_string(), config(mt).into_bytes()),
+                ("model.safetensors".to_string(), weights.clone()),
+                (".parameters".to_string(), br#"{"I32": 24, "F16": 8, "BF16": 16}"#.to_vec()),
+            ];
+            let (m, _, hub_dir) = crate::hub::tests::mock_with(files);
+            let cache = dir.join(format!("cache-{mt}"));
+            let hub = || Hub::new(&format!("http://127.0.0.1:{}", m.port), Some("secret".to_string()), hub_dir.clone(), 1024, 4);
+            let code = pull_in("org/model", &cache, &hub);
+            let asked: Vec<String> = m.log.lock().unwrap().iter().map(|(p, ..)| p.clone()).collect();
+            let weights_asked = asked.iter().any(|p| p.ends_with("/model.safetensors"));
+            if ok {
+                assert_eq!(code, Some(0), "{asked:?}");
+                let made = std::fs::read_dir(cache.join("quantized/models--org--model")).unwrap().flatten().next().unwrap().path();
+                assert_eq!(of(&made.to_string_lossy()).as_deref(), Some("AWQ INT4 (1 matrices)"));
+                assert!(made.join("model.safetensors").exists() && weights_asked);
+            } else {
+                assert!(code.is_some_and(|c| c != 0), "{code:?}");
+                assert!(!weights_asked, "the weights were asked for: {asked:?}");
+                assert!(!cache.join("quantized").exists());
+            }
+            let _ = std::fs::remove_dir_all(&hub_dir);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// NF4's 16 levels, as bitsandbytes' quant_map stores them.

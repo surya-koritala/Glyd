@@ -1311,10 +1311,15 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
 }
 
 /// `glyd pull NAME[:LEVEL]`: the model downloaded into the Hub's cache (the level's pre-packed repo where there is one; where there is none the release's own weights, which the first run packs).
+/// A quantized checkpoint is downloaded and decoded into its 16-bit directory (`quantized::pull`).
 pub fn pull(a: &Args) -> i32 {
     let Ok(arg) = a.need(1, "MODEL") else { return 1 };
     // (a short name was made a Hub id by resolve_args; a tag on it is the level)
     let (repo, tag) = levels::split_tag(arg);
+    // (a quantized checkpoint, AWQ, GPTQ, bitsandbytes and the others src/quantized.rs reads: downloaded and decoded into the 16-bit directory a run reads)
+    if let Some(code) = crate::quantized::pull(repo) {
+        return code;
+    }
     let level = tag.as_deref().and_then(levels::by_name).filter(|l| l.layout.is_some());
     let mut b = a.clone();
     // (a mode of the model's published packs, `glyd pull qwen3.8-flash-next:fast`: the weights outside the experts and that mode's pack, nothing else)
