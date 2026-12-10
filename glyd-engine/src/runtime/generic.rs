@@ -1453,7 +1453,17 @@ mod tests {
             let (tensors, header) = match name.strip_prefix("headers/") {
                 Some(f) => {
                     let h: Value = serde_json::from_str(&std::fs::read_to_string(tree.join("tests/fixtures/headers").join(f)).unwrap()).unwrap();
-                    (Some(of_table(&crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap()))), true)
+                    let t = of_table(&crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap()));
+                    // (a checkpoint the engine decodes to 16 bits at load, an MLX release's: the tensors of the directory it is decoded into, whose
+                    // config the fixture's is: `addfamily::fixture_configs`)
+                    let stored: crate::quantized::Tensors =
+                        t.iter().map(|(n, (d, shape))| (n.clone(), (d.clone(), shape.iter().map(|x| *x as u64).collect()))).collect();
+                    let raw: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+                    let t = match crate::quantized::decoded(&raw, &stored) {
+                        Some((_, d)) => d.into_iter().map(|(n, (d, shape))| (n, (d, shape.iter().map(|x| *x as usize).collect()))).collect(),
+                        None => t,
+                    };
+                    (Some(t), true)
                 }
                 None => {
                     let own = super::super::describe::describe(&cfg).ok().filter(|d| d.names().iter().all(|n| d.shapes.contains_key(n)));
@@ -1638,6 +1648,7 @@ mod tests {
         ("headers/MiniCPM-OCR-1.0.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
         ("headers/MiniCPM-V-4.7-1B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
         ("headers/MiniCPM-V-4.7-35B-A3B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
+        ("headers/MiniCPM5-2B-mlx-4Bit.json", "equal", "the plain dense kind (Llama's layout) in MLX's affine form, held as the 16-bit directory it decodes into: every key the class's"),
         ("headers/MiniMax-M3.1-Flash.json", "refused: config keys use_gemma_norm, attention_output_gate", "norms of one plus their weight (use_gemma_norm) and an output gate: the family's own keys"),
         ("headers/Mistral-Large-4-1T-A52B.json", "refused: config keys final_logit_softcapping, first_k_dense_replace", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/Muse-Glimmer-30B.json", "refused: config keys final_logit_softcapping, hidden_activation", "a soft-capped head, an output multiplier, norms of one plus their weight: the family's own keys"),

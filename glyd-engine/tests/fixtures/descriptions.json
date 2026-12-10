@@ -479,6 +479,14 @@
     "plan": "c15cd36daad813ea",
     "family": "Qwen35"
   },
+  "headers/MiniCPM5-2B-mlx-4Bit.json": {
+    "blocks": 84,
+    "tensors": 381,
+    "kinds": "980a7a09095c1f72",
+    "weights": "d7dfafdb28a31826",
+    "plan": "080c9adc2b1efeb5",
+    "family": "Qwen3"
+  },
   "headers/MiniMax-M3.1-Flash.json": {
     "blocks": 120,
     "tensors": 67221,
