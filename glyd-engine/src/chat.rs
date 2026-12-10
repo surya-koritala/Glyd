@@ -26,6 +26,8 @@ pub struct Chat {
     image: std::sync::OnceLock<Option<String>>,
     /// The marks a reply with tools ends at (`reply_ends`), found once.
     ends: std::sync::OnceLock<Vec<String>>,
+    /// What the template is given for each reasoning effort it refuses (`effort_table`), found once.
+    efforts: std::sync::OnceLock<Vec<(String, Json)>>,
 }
 
 /// One turn of a conversation: its role (system, user, assistant) and its text.
@@ -522,6 +524,7 @@ impl Chat {
             typed: std::sync::OnceLock::new(),
             image: std::sync::OnceLock::new(),
             ends: std::sync::OnceLock::new(),
+            efforts: std::sync::OnceLock::new(),
         })
     }
 
@@ -589,6 +592,44 @@ impl Chat {
     /// Why a request with tools is refused for this template (it writes no call the server can read: `tools::Row::of`), None where its calls are read.
     pub fn tools_refused(&self) -> Option<&str> {
         self.row.get_or_init(|| crate::tools::Row::of(self)).1.as_deref()
+    }
+
+    /// What the template is given for each reasoning effort a request may name (`server::EFFORTS`) that the template refuses, where it takes some and refuses
+    /// others (Qwen4's takes xhigh, high and low, and raises on any other): found once, as llama.cpp's server finds a template's levels, by rendering a user's
+    /// message with thinking on and each effort. `none` and `minimal` are thinking off with no effort given (llama.cpp's reading of `none`; Glyd's Responses
+    /// read `minimal` as `none`), where the template turns thinking off by `enable_thinking`; any other effort is the nearest the template takes in the order
+    /// none, minimal, low, medium, high, xhigh, max, the higher of two as near (a client asking for `medium` is given no less). Empty for a template that takes
+    /// every effort, ignores them, or renders none of them. The operator's `--reasoning-effort-map` goes over it effort by effort.
+    pub fn effort_table(&self) -> &[(String, Json)] {
+        self.efforts.get_or_init(|| {
+            use crate::server::EFFORTS;
+            if !self.mentions("reasoning_effort") {
+                return Vec::new();
+            }
+            let one = Json::Array(vec![Json::Object(vec![("role".to_string(), Json::from("user")), ("content".to_string(), Json::from("User message"))])]);
+            let takes = |e: &str| {
+                let kwargs = vec![("enable_thinking".to_string(), Json::Bool(true)), ("reasoning_effort".to_string(), Json::from(e))];
+                self.try_render(&one, &Options { kwargs, ..Options::new(true) }).is_ok()
+            };
+            let taken: Vec<bool> = EFFORTS.iter().map(|e| takes(e)).collect();
+            if taken.iter().all(|&t| t) || !taken.iter().any(|&t| t) {
+                return Vec::new();
+            }
+            let off = self.mentions("enable_thinking");
+            let mut out = Vec::new();
+            for (i, e) in EFFORTS.iter().enumerate().filter(|(i, _)| !taken[*i]) {
+                if off && matches!(*e, "none" | "minimal") {
+                    out.push((e.to_string(), Json::Object(vec![("enable_thinking".to_string(), Json::Bool(false))])));
+                    continue;
+                }
+                // (the nearest effort it takes, the higher where two are as near; none and minimal are not efforts to think at)
+                let near = (2..EFFORTS.len()).filter(|&j| taken[j]).min_by_key(|&j| (j.abs_diff(i), std::cmp::Reverse(j)));
+                if let Some(j) = near {
+                    out.push((e.to_string(), Json::from(EFFORTS[j])));
+                }
+            }
+            out
+        })
     }
 
     /// Whether the template writes Kimi-K3's tag format (its replies are read through `xtml::Xtml`).
