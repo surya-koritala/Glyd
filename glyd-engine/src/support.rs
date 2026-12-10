@@ -891,23 +891,32 @@ pub fn family_in(c: &ModelConfig, name: &str) -> Result<Family, Refusal> {
         }
     }
     let arch = c.arch.as_str();
-    let lacks = || crate::runtime::describe::describe_config(c).ok().and_then(|d| crate::dynamic::split::not_run(&d));
     match c.family() {
         Some(f) => Ok(f),
         None if arch.is_empty() => Err(Refusal::unsupported(
             format!("{name}: its config.json does not say what kind of model it is"),
             "Run a model whose config.json names its architecture, as google/gemma-4-12B-it's does",
         )),
-        // (a model the description builder reads, of no family, whose layers hold a part no loader runs: that part, by its name)
-        None if lacks().is_some() => {
-            Err(Refusal::unsupported(format!("{name} is a {arch} model whose layers hold {}", lacks().unwrap_or_default()), crate::machine::ANOTHER_MODEL))
+        None => {
+            let described = crate::runtime::describe::describe_config(c);
+            // (a model the description builder reads, of no family, whose layers hold a part no loader runs: that part, by its name)
+            if let Some(part) = described.as_ref().ok().and_then(crate::dynamic::split::not_run) {
+                return Err(Refusal::unsupported(format!("{name} is a {arch} model whose layers hold {part}"), crate::machine::ANOTHER_MODEL));
+            }
+            // (what is missing is said, not a list of what runs: the builder's own refusal where one knows the architecture and refuses it for a part it
+            // names (LongCat-Flash-Lite-Sparse's indexer), else that no description of this architecture's layers is written)
+            let why = match described {
+                Err(e) if !no_builder(&e.msg) => e.msg.strip_prefix(&format!("{arch}: ")).map_or(e.msg.clone(), str::to_string),
+                _ => "it has no description of it".to_string(),
+            };
+            Err(Refusal::unsupported(format!("{name} is a {arch} model, which this engine does not support yet: {why}"), crate::machine::ANOTHER_MODEL))
         }
-        // (what is missing is said, not a list of what runs: the description of this architecture's layers)
-        _ => Err(Refusal::unsupported(
-            format!("{name} is a {arch} model, which this engine does not support yet: it has no description of it"),
-            crate::machine::ANOTHER_MODEL,
-        )),
     }
+}
+
+/// Whether a description's refusal is that no builder takes the config's model type (`describe::from_files`' words, and a config that names none).
+fn no_builder(refusal: &str) -> bool {
+    refusal.contains("has no description builder yet") || refusal.contains("names no model_type")
 }
 
 /// The row `run` uses for `cfg_text` at `level`, or its refusal. `model`: the name asked, without its level (`base` in
@@ -1359,9 +1368,17 @@ mod tests {
         let d = crate::runtime::describe::describe(&serde_json::from_str(v).unwrap()).unwrap();
         assert!(crate::dynamic::split::loader(&d).is_ok());
         assert_eq!((crate::dynamic::lower::latent_layer(&d).unwrap(), d.unread.clone()), ((5, Some(1)), vec!["model.mtp.".to_string()]));
-        // (Flash-Lite-Sparse's architecture is no family: its description refuses its indexer)
+        // (Flash-Lite-Sparse's architecture is no family: its description refuses its indexer, and `fit`, `run` and `serve` say that refusal, the
+        // indexer and what is missing named, not the words of an architecture no builder takes)
         let sparse = v.replace("LongcatFlashForCausalLM", "LongcatCausalLM");
-        assert!(family(&sparse, "l").unwrap_err().what.contains("it has no description of it"));
+        let r = family(&sparse, "LongCat-Flash-Lite-Sparse").unwrap_err();
+        let said = format!(
+            "LongCat-Flash-Lite-Sparse is a LongcatCausalLM model, which this engine does not support yet: {}",
+            crate::runtime::describe::LONGCAT_SPARSE_NOT_DESCRIBED
+        );
+        assert_eq!((r.what.as_str(), r.code), (said.as_str(), crate::ui::CANNOT));
+        assert!(r.what.contains("`self_attn.0.indexer`") && r.what.contains("Missing: a layer kind for that choice of keys"), "{r:?}");
+        assert_eq!(crate::cli::supported("LongCat-Flash-Lite-Sparse", &sparse).map(|_| ()).unwrap_err().what, said);
     }
 
     /// What the one-GPU route's lossy levels read of a row besides the description is the row's (`Lossy`): the rows sized on one GPU have it and no other row;
