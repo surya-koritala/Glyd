@@ -1,0 +1,98 @@
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+domyn-ref | domyn-ref-again | 8/8 | 8/8 | 512/512 | 2560 | 0 | 0 | 0 | 0
+domyn-ref-f32 | domyn-ref | 8/8 | 8/8 | 512/512 | 2555 | 0.012368093459284876 | 0.0024919509887695312 | 0.1804952621459961 | 0.2494049072265625
+domyn-ref-f32kv | domyn-ref | 8/8 | 8/8 | 512/512 | 2554 | 0.011381776415717125 | 0.002619504928588867 | 0.1544647216796875 | 0.2134408950805664
+domyn-ref-f32kv | domyn-ref-f32 | 8/8 | 8/8 | 512/512 | 2559 | 0.0030686266903530946 | 0.0008440017700195312 | 0.028245925903320312 | 0.06586456298828125
+domyn-ref | domyn-glyd-ids | 8/8 | 5/8 | 365/368 | 1816 | 0.05940740735719733 | 0.03068976349612118 | 0.43498349524529445 | 0.6599098104438923
+domyn-ref-f32 | domyn-glyd-ids | 8/8 | 5/8 | 365/368 | 1819 | 0.04835383573375115 | 0.030370663091396466 | 0.2712395494807538 | 0.46190508784867745
+domyn-ref-f32kv | domyn-glyd-ids | 8/8 | 5/8 | 365/368 | 1820 | 0.05008279489978595 | 0.030902816030710767 | 0.30159090822289514 | 0.5277696508369587
+domyn-glyd-text | domyn-glyd-ids | 8/8 | 8/8 | 512/512 | 2560 | 0 | 0 | 0 | 0
+
+## domyn-ref (A) against domyn-ref-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       13             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1709           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   44             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-system  45             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-turns   60             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-long    1731           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+
+## domyn-ref-f32 (A) against domyn-ref (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob      at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.007371187210083008  0         -                 -                 -                 -
+c-code       13             yes              64        64        none        64               64/64      0.06594371795654297   4         -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0.2494049072265625    15        -                 -                 -                 -
+c-long       1709           yes              64        64        none        64               64/64      0.19800472259521484   23        -                 -                 -                 -
+chat-short   44             yes              64        64        none        64               64/64      0.04056692123413086   0         -                 -                 -                 -
+chat-system  45             yes              64        64        none        64               64/64      0.06481170654296875   1         -                 -                 -                 -
+chat-turns   60             yes              64        64        none        64               64/64      0.02166438102722168   0         -                 -                 -                 -
+chat-long    1731           yes              64        64        none        64               64/64      0.07993507385253906   0         -                 -                 -                 -
+
+## domyn-ref-f32kv (A) against domyn-ref (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob      at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.007320880889892578  0         -                 -                 -                 -
+c-code       13             yes              64        64        none        64               64/64      0.0629425048828125    4         -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0.2134408950805664    15        -                 -                 -                 -
+c-long       1709           yes              64        64        none        64               64/64      0.1321401596069336    23        -                 -                 -                 -
+chat-short   44             yes              64        64        none        64               64/64      0.04059886932373047   0         -                 -                 -                 -
+chat-system  45             yes              64        64        none        64               64/64      0.059525489807128906  1         -                 -                 -                 -
+chat-turns   60             yes              64        64        none        64               64/64      0.02658367156982422   22        -                 -                 -                 -
+chat-long    1731           yes              64        64        none        64               64/64      0.0874776840209961    0         -                 -                 -                 -
+
+## domyn-ref-f32kv (A) against domyn-ref-f32 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob      at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.005487918853759766  0         -                 -                 -                 -
+c-code       13             yes              64        64        none        64               64/64      0.009243965148925781  6         -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0.035964012145996094  15        -                 -                 -                 -
+c-long       1709           yes              64        64        none        64               64/64      0.06586456298828125   23        -                 -                 -                 -
+chat-short   44             yes              64        64        none        64               64/64      0.008156299591064453  0         -                 -                 -                 -
+chat-system  45             yes              64        64        none        64               64/64      0.012295722961425781  0         -                 -                 -                 -
+chat-turns   60             yes              64        64        none        64               64/64      0.017332077026367188  13        -                 -                 -                 -
+chat-long    1731           yes              64        64        none        64               64/64      0.027480125427246094  6         -                 -                 -                 -
+
+## domyn-ref (A) against domyn-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        5           6                5/6        0.0485013834594179   2         0.07028532028198242  0                 -0.9118394255638123  -0.8736234263767768
+c-code       13             yes              64        64        none        64               64/64      0.19844175831027666  10        -                    -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.5742691654845267   15        -                    -                 -                    -
+c-long       1709           yes              64        64        none        64               64/64      0.6599098104438923   23        -                    -                 -                    -
+chat-short   44             yes              64        64        none        64               64/64      0.20538011467852435  22        -                    -                 -                    -
+chat-system  45             yes              64        64        36          37               36/37      0.15711557825251532  33        0.1558074951171875   0                 -1.3237630128860474  -1.2657644903353784
+chat-turns   60             yes              64        64        4           5                4/5        0.18485114789305968  2         0.0815659761428833   0                 -1.0675604343414307  -0.9964984370033321
+chat-long    1731           yes              64        64        none        64               64/64      0.2179932282939241   1         -                    -                 -                    -
+
+## domyn-ref-f32 (A) against domyn-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        5           6                5/6        0.05301440874323138  2         0.07427167892456055  0                 -0.9135823249816895  -0.8736234263767768
+c-code       13             yes              64        64        none        64               64/64      0.19495703235812822  10        -                    -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.34317725853888525  10        -                    -                 -                    -
+c-long       1709           yes              64        64        none        64               64/64      0.46190508784867745  23        -                    -                 -                    -
+chat-short   44             yes              64        64        none        64               64/64      0.20542112267412982  22        -                    -                 -                    -
+chat-system  45             yes              64        64        36          37               36/37      0.21217098348720853  1         0.16111373901367188  0                 -1.3281855583190918  -1.2657644903353784
+chat-turns   60             yes              64        64        4           5                4/5        0.19739387250243468  2         0.07906723022460938  0                 -1.0662652254104614  -0.9964984370033321
+chat-long    1731           yes              64        64        none        64               64/64      0.22292849288132643  1         -                    -                 -                    -
+
+## domyn-ref-f32kv (A) against domyn-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        5           6                5/6        0.05321718374475726  2         0.07338285446166992  0                 -0.9131380319595337  -0.8736234263767768
+c-code       13             yes              64        64        none        64               64/64      0.1950132991427962   10        -                    -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.36578720765082373  10        -                    -                 -                    -
+c-long       1709           yes              64        64        none        64               64/64      0.5277696508369587   23        -                    -                 -                    -
+chat-short   44             yes              64        64        none        64               64/64      0.20296541130938373  22        -                    -                 -                    -
+chat-system  45             yes              64        64        36          37               36/37      0.20423450582607572  1         0.16209030151367188  0                 -1.328802466392517   -1.2657644903353784
+chat-turns   60             yes              64        64        4           5                4/5        0.1897988102465753   2         0.0796775221824646   0                 -1.0666495561599731  -0.9964984370033321
+chat-long    1731           yes              64        64        none        64               64/64      0.2387451814189241   1         -                    -                 -                    -
+
+## domyn-glyd-text (A) against domyn-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       13             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1709           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   44             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-system  45             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-turns   60             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-long    1731           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -

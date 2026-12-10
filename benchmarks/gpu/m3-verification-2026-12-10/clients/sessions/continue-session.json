@@ -1,0 +1,144 @@
+{
+  "sessionId": "4042ceef-1abb-4c03-ba4e-33511f88096e",
+  "title": "Untitled Session",
+  "workspaceDirectory": "/w/continue",
+  "history": [
+    {
+      "message": {
+        "role": "user",
+        "content": "The file notes.txt in this directory holds a code word. Read notes.txt, then write the code word alone into a new file answer.txt, then tell me the code word."
+      },
+      "contextItems": [],
+      "editorState": "The file notes.txt in this directory holds a code word. Read notes.txt, then write the code word alone into a new file answer.txt, then tell me the code word."
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "toolCalls": [
+          {
+            "id": "chatcmpl-tool-5bacd544bf962ecb",
+            "type": "function",
+            "function": {
+              "name": "Read",
+              "arguments": "{\"filepath\":\"/w/continue/notes.txt\"}"
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 1937,
+          "completion_tokens": 67,
+          "total_tokens": 2004,
+          "completion_tokens_details": {
+            "reasoning_tokens": 36
+          },
+          "model": "glyd",
+          "cost_cents": 0
+        }
+      },
+      "contextItems": [],
+      "toolCallStates": [
+        {
+          "toolCallId": "chatcmpl-tool-5bacd544bf962ecb",
+          "toolCall": {
+            "id": "chatcmpl-tool-5bacd544bf962ecb",
+            "type": "function",
+            "function": {
+              "name": "Read",
+              "arguments": "{\"filepath\":\"/w/continue/notes.txt\"}"
+            }
+          },
+          "status": "done",
+          "parsedArgs": {
+            "filepath": "/w/continue/notes.txt"
+          },
+          "output": [
+            {
+              "content": "Content of /w/continue/notes.txt:\nThe code word is glyd-2409227597.\n",
+              "name": "Tool Result",
+              "description": "Tool execution result"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "toolCalls": [
+          {
+            "id": "chatcmpl-tool-ccefc98d7246e0ec",
+            "type": "function",
+            "function": {
+              "name": "Write",
+              "arguments": "{\"filepath\":\"/w/continue/answer.txt\",\"content\":\"glyd-2409227597\"}"
+            }
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 2010,
+          "completion_tokens": 56,
+          "total_tokens": 2066,
+          "completion_tokens_details": {
+            "reasoning_tokens": 1
+          },
+          "model": "glyd",
+          "cost_cents": 0
+        }
+      },
+      "contextItems": [],
+      "toolCallStates": [
+        {
+          "toolCallId": "chatcmpl-tool-ccefc98d7246e0ec",
+          "toolCall": {
+            "id": "chatcmpl-tool-ccefc98d7246e0ec",
+            "type": "function",
+            "function": {
+              "name": "Write",
+              "arguments": "{\"filepath\":\"/w/continue/answer.txt\",\"content\":\"glyd-2409227597\"}"
+            }
+          },
+          "status": "done",
+          "parsedArgs": {
+            "filepath": "/w/continue/answer.txt",
+            "content": "glyd-2409227597"
+          },
+          "output": [
+            {
+              "content": "Successfully created file: /w/continue/answer.txt",
+              "name": "Tool Result",
+              "description": "Tool execution result"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "message": {
+        "role": "assistant",
+        "content": "glyd-2409227597",
+        "usage": {
+          "prompt_tokens": 2088,
+          "completion_tokens": 15,
+          "total_tokens": 2103,
+          "completion_tokens_details": {
+            "reasoning_tokens": 1
+          },
+          "model": "glyd",
+          "cost_cents": 0
+        }
+      },
+      "contextItems": []
+    }
+  ],
+  "usage": {
+    "totalCost": 0.006311000000000001,
+    "promptTokens": 6035,
+    "completionTokens": 138,
+    "promptTokensDetails": {
+      "cachedTokens": 0,
+      "cacheWriteTokens": 0
+    }
+  }
+}

@@ -1,0 +1,631 @@
+{
+ "schema": "glyd-quality/1",
+ "recorded_unix": 1796893399,
+ "machine": {
+  "gpu": "NVIDIA L4",
+  "driver": "620.70.06",
+  "memory_mib": 23034.0,
+  "max_sm_mhz": 2040.0,
+  "max_mem_mhz": 6251.0,
+  "power_limit_w": 72.0,
+  "compute_capability": "8.9",
+  "cpu": "AMD EPYC 7R13 Processor",
+  "cpu_threads": 8,
+  "os": "linux",
+  "arch": "x86_64"
+ },
+ "model": {
+  "id": "ibm-granite/granite-4.2-3b:wren",
+  "argument": "ibm-granite/granite-4.2-3b:wren",
+  "level": "wren",
+  "bits": 4.53,
+  "engine": "glyd"
+ },
+ "versions": {
+  "glyd_engine": "0.39.0",
+  "git": null,
+  "server": "0.39.0"
+ },
+ "server": {
+  "against": null,
+  "started_by_quality": true
+ },
+ "config": {
+  "texts": [
+   "prose",
+   "code",
+   "howto",
+   "dialogue"
+  ],
+  "prefixes": 48,
+  "top": 20,
+  "seed": 1363947828,
+  "tasks": [
+   [
+    "reasoning",
+    40
+   ],
+   [
+    "code",
+    40
+   ],
+   [
+    "long",
+    8
+   ]
+  ],
+  "long": [
+   "4k",
+   "16k"
+  ]
+ },
+ "next_token": {
+  "prose": {
+   "prefixes": 48,
+   "top": 20
+  },
+  "code": {
+   "prefixes": 48,
+   "top": 20
+  },
+  "howto": {
+   "prefixes": 48,
+   "top": 20
+  },
+  "dialogue": {
+   "prefixes": 48,
+   "top": 20
+  }
+ },
+ "tasks": {
+  "reasoning": {
+   "n": 40,
+   "correct": 39,
+   "accuracy": 0.975,
+   "items": [
+    [
+     "reasoning-0",
+     74,
+     "74",
+     true
+    ],
+    [
+     "reasoning-1",
+     96,
+     "96",
+     true
+    ],
+    [
+     "reasoning-2",
+     131,
+     "131",
+     true
+    ],
+    [
+     "reasoning-3",
+     595,
+     "595",
+     true
+    ],
+    [
+     "reasoning-4",
+     244,
+     "244",
+     true
+    ],
+    [
+     "reasoning-5",
+     5,
+     "5",
+     true
+    ],
+    [
+     "reasoning-6",
+     64,
+     "64",
+     true
+    ],
+    [
+     "reasoning-7",
+     47,
+     "47",
+     true
+    ],
+    [
+     "reasoning-8",
+     442,
+     "442",
+     true
+    ],
+    [
+     "reasoning-9",
+     209,
+     "209",
+     true
+    ],
+    [
+     "reasoning-10",
+     12,
+     "12",
+     true
+    ],
+    [
+     "reasoning-11",
+     27,
+     "27",
+     true
+    ],
+    [
+     "reasoning-12",
+     48,
+     "48",
+     true
+    ],
+    [
+     "reasoning-13",
+     272,
+     "272",
+     true
+    ],
+    [
+     "reasoning-14",
+     429,
+     "429",
+     true
+    ],
+    [
+     "reasoning-15",
+     13,
+     "13",
+     true
+    ],
+    [
+     "reasoning-16",
+     109,
+     "109",
+     true
+    ],
+    [
+     "reasoning-17",
+     71,
+     "71",
+     true
+    ],
+    [
+     "reasoning-18",
+     459,
+     "459",
+     true
+    ],
+    [
+     "reasoning-19",
+     153,
+     "153",
+     true
+    ],
+    [
+     "reasoning-20",
+     64,
+     "64",
+     true
+    ],
+    [
+     "reasoning-21",
+     58,
+     "58",
+     true
+    ],
+    [
+     "reasoning-22",
+     62,
+     "62",
+     true
+    ],
+    [
+     "reasoning-23",
+     160,
+     "8.333",
+     false
+    ],
+    [
+     "reasoning-24",
+     460,
+     "460",
+     true
+    ],
+    [
+     "reasoning-25",
+     52,
+     "52",
+     true
+    ],
+    [
+     "reasoning-26",
+     103,
+     "103",
+     true
+    ],
+    [
+     "reasoning-27",
+     101,
+     "101",
+     true
+    ],
+    [
+     "reasoning-28",
+     150,
+     "150",
+     true
+    ],
+    [
+     "reasoning-29",
+     240,
+     "240",
+     true
+    ],
+    [
+     "reasoning-30",
+     14,
+     "14",
+     true
+    ],
+    [
+     "reasoning-31",
+     101,
+     "101",
+     true
+    ],
+    [
+     "reasoning-32",
+     144,
+     "144",
+     true
+    ],
+    [
+     "reasoning-33",
+     286,
+     "286",
+     true
+    ],
+    [
+     "reasoning-34",
+     492,
+     "492",
+     true
+    ],
+    [
+     "reasoning-35",
+     15,
+     "15",
+     true
+    ],
+    [
+     "reasoning-36",
+     109,
+     "109",
+     true
+    ],
+    [
+     "reasoning-37",
+     118,
+     "118",
+     true
+    ],
+    [
+     "reasoning-38",
+     390,
+     "390",
+     true
+    ],
+    [
+     "reasoning-39",
+     140,
+     "140",
+     true
+    ]
+   ]
+  },
+  "code": {
+   "n": 40,
+   "correct": 19,
+   "accuracy": 0.475,
+   "items": [
+    [
+     "code-0",
+     198,
+     "0",
+     false
+    ],
+    [
+     "code-1",
+     238,
+     "238",
+     true
+    ],
+    [
+     "code-2",
+     13,
+     "5",
+     false
+    ],
+    [
+     "code-3",
+     5,
+     "5",
+     true
+    ],
+    [
+     "code-4",
+     31,
+     "31",
+     true
+    ],
+    [
+     "code-5",
+     33,
+     "0",
+     false
+    ],
+    [
+     "code-6",
+     105,
+     "30",
+     false
+    ],
+    [
+     "code-7",
+     428,
+     "428",
+     true
+    ],
+    [
+     "code-8",
+     8,
+     "16",
+     false
+    ],
+    [
+     "code-9",
+     12,
+     "14",
+     false
+    ],
+    [
+     "code-10",
+     93,
+     "93",
+     true
+    ],
+    [
+     "code-11",
+     27,
+     "371754",
+     false
+    ],
+    [
+     "code-12",
+     42,
+     "24",
+     false
+    ],
+    [
+     "code-13",
+     425,
+     "425",
+     true
+    ],
+    [
+     "code-14",
+     15,
+     "40",
+     false
+    ],
+    [
+     "code-15",
+     6,
+     "7",
+     false
+    ],
+    [
+     "code-16",
+     83,
+     "83",
+     true
+    ],
+    [
+     "code-17",
+     34,
+     "74",
+     false
+    ],
+    [
+     "code-18",
+     165,
+     "3",
+     false
+    ],
+    [
+     "code-19",
+     200,
+     "200",
+     true
+    ],
+    [
+     "code-20",
+     15,
+     "40",
+     false
+    ],
+    [
+     "code-21",
+     6,
+     "6",
+     true
+    ],
+    [
+     "code-22",
+     67,
+     "67",
+     true
+    ],
+    [
+     "code-23",
+     30,
+     "10",
+     false
+    ],
+    [
+     "code-24",
+     105,
+     "4",
+     false
+    ],
+    [
+     "code-25",
+     210,
+     "210",
+     true
+    ],
+    [
+     "code-26",
+     18,
+     "1",
+     false
+    ],
+    [
+     "code-27",
+     5,
+     "5",
+     true
+    ],
+    [
+     "code-28",
+     74,
+     "74",
+     true
+    ],
+    [
+     "code-29",
+     20,
+     "3",
+     false
+    ],
+    [
+     "code-30",
+     45,
+     "1",
+     false
+    ],
+    [
+     "code-31",
+     240,
+     "240",
+     true
+    ],
+    [
+     "code-32",
+     6,
+     "2",
+     false
+    ],
+    [
+     "code-33",
+     7,
+     "7",
+     true
+    ],
+    [
+     "code-34",
+     218,
+     "218",
+     true
+    ],
+    [
+     "code-35",
+     29,
+     "0",
+     false
+    ],
+    [
+     "code-36",
+     125,
+     "0",
+     false
+    ],
+    [
+     "code-37",
+     213,
+     "213",
+     true
+    ],
+    [
+     "code-38",
+     5,
+     "5",
+     true
+    ],
+    [
+     "code-39",
+     6,
+     "6",
+     true
+    ]
+   ]
+  },
+  "long": {
+   "n": 8,
+   "correct": 8,
+   "accuracy": 1.0,
+   "items": [
+    [
+     "long-4k-0",
+     931406,
+     "931406",
+     true
+    ],
+    [
+     "long-4k-1",
+     920374,
+     "920374",
+     true
+    ],
+    [
+     "long-4k-2",
+     561835,
+     "561835",
+     true
+    ],
+    [
+     "long-4k-3",
+     310498,
+     "310498",
+     true
+    ],
+    [
+     "long-16k-0",
+     604245,
+     "604245",
+     true
+    ],
+    [
+     "long-16k-1",
+     725658,
+     "725658",
+     true
+    ],
+    [
+     "long-16k-2",
+     265209,
+     "265209",
+     true
+    ],
+    [
+     "long-16k-3",
+     373873,
+     "373873",
+     true
+    ]
+   ]
+  }
+ }
+}

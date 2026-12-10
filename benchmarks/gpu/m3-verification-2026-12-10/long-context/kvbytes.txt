@@ -1,0 +1,6 @@
+users 1, GLYD_KV=bf16: kv_format bf16 kv_bytes 5637832704 context 131072
+users 1, GLYD_KV=lossless: kv_format bf16 kv_bytes 5637832704 context 131072
+users 1, GLYD_KV=lossless GLYD_KV12_ALWAYS=1: kv_format 12-bit kv_bytes 6021867296 context 131072
+users 2, GLYD_KV=bf16: kv_format bf16 kv_bytes 11274977280 context 131072
+users 2, GLYD_KV=lossless: kv_format 12-bit kv_bytes 10453411616 context 131072
+users 2, GLYD_KV=lossless GLYD_KV12_ALWAYS=1: kv_format 12-bit kv_bytes 10453411616 context 131072

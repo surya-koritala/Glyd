@@ -1,0 +1,38 @@
+LFM3-1.7B-Q4_K_M.gguf: architecture lfm3, 287 tensors
+  Q4_K    136   e.g. blk.0.ffn_gate.weight [2048, 7680]
+  F32     133   e.g. output_norm.weight [2048]
+  Q6_K     18   e.g. token_embd.weight [2048, 128000]
+LFM3-1.7B-Q8_0.gguf: architecture lfm3, 287 tensors
+  Q8_0    154   e.g. token_embd.weight [2048, 128000]
+  F32     133   e.g. output_norm.weight [2048]
+granite-4.2-3b-Q2_K.gguf: architecture granite, 363 tensors
+  Q2_K    161   e.g. token_embd.weight [2560, 100352]
+  F32      81   e.g. output_norm.weight [2560]
+  Q3_K     80   e.g. blk.0.attn_output.weight [2560, 2560]
+  Q4_K     40   e.g. blk.0.attn_v.weight [2560, 512]
+  Q6_K      1   e.g. output.weight [2560, 100352]
+granite-4.2-3b-Q3_K_M.gguf: architecture granite, 363 tensors
+  Q3_K    161   e.g. token_embd.weight [2560, 100352]
+  Q4_K    116   e.g. blk.0.attn_output.weight [2560, 2560]
+  F32      81   e.g. output_norm.weight [2560]
+  Q5_K      4   e.g. blk.0.attn_v.weight [2560, 512]
+  Q6_K      1   e.g. output.weight [2560, 100352]
+granite-4.2-3b-Q4_1.gguf: architecture granite, 363 tensors
+  Q4_1    281   e.g. token_embd.weight [2560, 100352]
+  F32      81   e.g. output_norm.weight [2560]
+  Q6_K      1   e.g. output.weight [2560, 100352]
+granite-4.2-3b-Q4_K_M.gguf: architecture granite, 363 tensors
+  Q4_K    241   e.g. token_embd.weight [2560, 100352]
+  F32      81   e.g. output_norm.weight [2560]
+  Q6_K     41   e.g. output.weight [2560, 100352]
+granite-4.2-3b-Q5_0.gguf: architecture granite, 363 tensors
+  Q5_0    281   e.g. token_embd.weight [2560, 100352]
+  F32      81   e.g. output_norm.weight [2560]
+  Q6_K      1   e.g. output.weight [2560, 100352]
+granite-4.2-3b-Q5_1.gguf: architecture granite, 363 tensors
+  Q5_1    281   e.g. token_embd.weight [2560, 100352]
+  F32      81   e.g. output_norm.weight [2560]
+  Q6_K      1   e.g. output.weight [2560, 100352]
+granite-4.2-3b-Q8_0.gguf: architecture granite, 363 tensors
+  Q8_0    282   e.g. output.weight [2560, 100352]
+  F32      81   e.g. output_norm.weight [2560]

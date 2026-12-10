@@ -1,0 +1,94 @@
+== a-granite
+2026-12-10T08:08:49Z a-granite: serve ibm-granite/granite-4.2-3b --context 131072 --users 1 
+up: 1 after 41 s
+2026-12-10T08:12:53Z end, 244 s; card before the start 0 MiB, most 15610 MiB
+There is no pre-packed download of granite-4.2-3b at the penguin level.
+Plan: penguin level, 131072 tokens of context: 4.6 GiB of weights on the GPU, 10.0 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 16.6 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 39s: granite-4.2-3b on the NVIDIA L4, 4.6 GiB of weights, 131072 tokens of context.
+Up to 1 users at once.
+card: 0 MiB before the start, 15610 MiB at its most (nvidia-smi, every 2 s)
+/v1/glyd/info: {"precision.kv": "bf16", "limits.context_tokens": 131072, "limits.concurrency": 1, "costs.totals.kv_bytes_per_token": 81920, "costs.totals.kv_bytes_at_context": 10737418240, "costs.allocated": {"basis": "measured (the engine's own counters at load)", "weights_bytes": 4924192959, "kv_bytes": 10737418240, "kv_bytes_per_token": 81920, "state_bytes": 0, "working_bytes": 333644832, "engine_bytes": 15995256031, "context_tokens": 131072}, "memory": {"engine_bytes": 5257944843, "weights_bytes": 4924192959, "kv_bytes": 10738728960, "state_bytes": 0, "scratch_bytes": 0, "peak_bytes": 15996673803, "device_total_bytes": 23712694272, "device_free_bytes": 12715229184}}
+/stats: {"prompt_tokens": 206156, "prefix_hit_tokens": null, "preemptions": 0, "swapped": 0, "lost_blocks": 0, "kv_host": {"state": "on", "limit_bytes": 8589934592, "held_bytes": 6171095744, "blocks": 4708, "stored": 4708, "returned": 0, "evicted": 0, "refused": 0, "declined": 0, "owed": 0, "waited": 0, "out_bytes_per_s": 1624261340, "back_bytes_per_s": 2144746498}}
+
+== a-granite-longest
+2026-12-10T08:49:00Z a-granite-longest: serve ibm-granite/granite-4.2-3b --context 131072 --users 1 
+up: 1 after 42 s
+2026-12-10T08:52:05Z end, 185 s; card before the start 0 MiB, most 15610 MiB
+There is no pre-packed download of granite-4.2-3b at the penguin level.
+Plan: penguin level, 131072 tokens of context: 4.6 GiB of weights on the GPU, 10.0 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 16.6 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 39s: granite-4.2-3b on the NVIDIA L4, 4.6 GiB of weights, 131072 tokens of context.
+Up to 1 users at once.
+card: 0 MiB before the start, 15610 MiB at its most (nvidia-smi, every 2 s)
+/v1/glyd/info: {"precision.kv": "bf16", "limits.context_tokens": 131072, "limits.concurrency": 1, "costs.totals.kv_bytes_per_token": 81920, "costs.totals.kv_bytes_at_context": 10737418240, "costs.allocated": {"basis": "measured (the engine's own counters at load)", "weights_bytes": 4924192959, "kv_bytes": 10737418240, "kv_bytes_per_token": 81920, "state_bytes": 0, "working_bytes": 333644832, "engine_bytes": 15995256031, "context_tokens": 131072}, "memory": {"engine_bytes": 15996673795, "weights_bytes": 4924192959, "kv_bytes": 10738728960, "state_bytes": 0, "scratch_bytes": 333751876, "peak_bytes": 15996747539, "device_total_bytes": 23712694272, "device_free_bytes": 7344422912}}
+/stats: {"prompt_tokens": 125882, "prefix_hit_tokens": null, "preemptions": 0, "swapped": 0, "lost_blocks": 0, "kv_host": {"state": "on", "limit_bytes": 8589934592, "held_bytes": 0, "blocks": 0, "stored": 0, "returned": 0, "evicted": 0, "refused": 0, "declined": 0, "owed": 0, "waited": 0, "out_bytes_per_s": 1589504262, "back_bytes_per_s": 2226883082}}
+
+== a-minicpm
+2026-12-10T08:27:08Z a-minicpm: serve openbmb/MiniCPM5-2B --context 131072 --users 1 
+up: 1 after 57 s
+2026-12-10T08:30:39Z end, 211 s; card before the start 0 MiB, most 9502 MiB
+There is no pre-packed download of MiniCPM5-2B at the penguin level.
+Plan: penguin level, 131072 tokens of context: 3.2 GiB of weights on the GPU, 5.3 GiB of cache (keys and values in bf16), 0.9 GiB for the engine's work, 0.8 GiB kept free; 10.1 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 54s: MiniCPM5-2B on the NVIDIA L4, 3.2 GiB of weights, 131072 tokens of context.
+Up to 1 users at once.
+card: 0 MiB before the start, 9502 MiB at its most (nvidia-smi, every 2 s)
+/v1/glyd/info: {"precision.kv": "bf16", "limits.context_tokens": 131072, "limits.concurrency": 1, "costs.totals.kv_bytes_per_token": 43008, "costs.totals.kv_bytes_at_context": 5637144576, "costs.allocated": {"basis": "measured (the engine's own counters at load)", "weights_bytes": 3395319447, "kv_bytes": 5637144576, "kv_bytes_per_token": 43008, "state_bytes": 0, "working_bytes": 440185888, "engine_bytes": 9472649911, "context_tokens": 131072}, "memory": {"engine_bytes": 9473453275, "weights_bytes": 3395319447, "kv_bytes": 5637832704, "state_bytes": 0, "scratch_bytes": 440301124, "peak_bytes": 9473535211, "device_total_bytes": 23712694272, "device_free_bytes": 13749125120}}
+/stats: {"prompt_tokens": 206752, "prefix_hit_tokens": null, "preemptions": 0, "swapped": 0, "lost_blocks": 0, "kv_host": {"state": "on", "limit_bytes": 8589934592, "held_bytes": 3356922528, "blocks": 4878, "stored": 4878, "returned": 0, "evicted": 0, "refused": 0, "declined": 0, "owed": 0, "waited": 0, "out_bytes_per_s": 1608370751, "back_bytes_per_s": 1331353442}}
+
+== a-minicpm-longest
+2026-12-10T09:03:24Z a-minicpm-longest: serve openbmb/MiniCPM5-2B --context 131072 --users 1 
+up: 1 after 10 s
+2026-12-10T09:05:55Z end, 151 s; card before the start 0 MiB, most 9502 MiB
+Plan: penguin level, 131072 tokens of context: 3.2 GiB of weights on the GPU, 5.3 GiB of cache (keys and values in bf16), 0.9 GiB for the engine's work, 0.8 GiB kept free; 10.1 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 9s: MiniCPM5-2B on the NVIDIA L4, 3.2 GiB of weights, 131072 tokens of context.
+Up to 1 users at once.
+card: 0 MiB before the start, 9502 MiB at its most (nvidia-smi, every 2 s)
+/v1/glyd/info: {"precision.kv": "bf16", "limits.context_tokens": 131072, "limits.concurrency": 1, "costs.totals.kv_bytes_per_token": 43008, "costs.totals.kv_bytes_at_context": 5637144576, "costs.allocated": {"basis": "measured (the engine's own counters at load)", "weights_bytes": 3395319447, "kv_bytes": 5637144576, "kv_bytes_per_token": 43008, "state_bytes": 0, "working_bytes": 440185888, "engine_bytes": 9472649911, "context_tokens": 131072}, "memory": {"engine_bytes": 9473453275, "weights_bytes": 3395319447, "kv_bytes": 5637832704, "state_bytes": 0, "scratch_bytes": 440301124, "peak_bytes": 9473535211, "device_total_bytes": 23712694272, "device_free_bytes": 13749125120}}
+/stats: {"prompt_tokens": 126368, "prefix_hit_tokens": null, "preemptions": 0, "swapped": 0, "lost_blocks": 0, "kv_host": {"state": "on", "limit_bytes": 8589934592, "held_bytes": 0, "blocks": 0, "stored": 0, "returned": 0, "evicted": 0, "refused": 0, "declined": 0, "owed": 0, "waited": 0, "out_bytes_per_s": 882136968, "back_bytes_per_s": 1314874376}}
+
+== b-minicpm
+2026-12-10T08:40:53Z b-minicpm: serve openbmb/MiniCPM5-2B --context 131072 --users 2 GLYD_KV=lossless
+up: 1 after 41 s
+2026-12-10T08:47:35Z end, 402 s; card before the start 0 MiB, most 14282 MiB
+Plan: penguin level, 131072 tokens of context for each of 2 users: 3.2 GiB of weights on the GPU, 9.7 GiB of cache (keys and values in 12-bit pages), 0.9 GiB for the engine's work, 0.8 GiB kept free; 14.6 GiB of the NVIDIA L4's 21.9 GiB free.
+Made the 12-bit KV tables of MiniCPM5-2B in 12 s (once: kept in the cache).
+Ready in 37s: MiniCPM5-2B on the NVIDIA L4, 3.2 GiB of weights, 131072 tokens of context.
+Up to 2 users at once.
+card: 0 MiB before the start, 14282 MiB at its most (nvidia-smi, every 2 s)
+/v1/glyd/info: {"precision.kv": "12-bit", "limits.context_tokens": 131072, "limits.concurrency": 2, "costs.totals.kv_bytes_per_token": 43008, "costs.totals.kv_bytes_at_context": 5637144576, "costs.allocated": {"basis": "measured (the engine's own counters at load)", "weights_bytes": 3395319447, "kv_bytes": 5637144576, "kv_bytes_per_token": 43008, "state_bytes": 0, "working_bytes": 440185888, "engine_bytes": 9472649911, "context_tokens": 131072}, "memory": {"engine_bytes": 14249094823, "weights_bytes": 3395319447, "kv_bytes": 10411969452, "state_bytes": 0, "scratch_bytes": 441805924, "peak_bytes": 14249094823, "device_total_bytes": 23712694272, "device_free_bytes": 8873246720}}
+/stats: {"prompt_tokens": 414034, "prefix_hit_tokens": null, "preemptions": 0, "swapped": 0, "lost_blocks": 0, "kv_host": {"state": "on", "limit_bytes": 8589934592, "held_bytes": 6569405112, "blocks": 9397, "stored": 9397, "returned": 0, "evicted": 0, "refused": 0, "declined": 0, "owed": 0, "waited": 0, "out_bytes_per_s": 194523014, "back_bytes_per_s": 0}}
+
+== b-minicpm-longest
+2026-12-10T09:19:35Z b-minicpm-longest: serve openbmb/MiniCPM5-2B --context 131072 --users 2 GLYD_KV=lossless
+up: 1 after 31 s
+2026-12-10T09:22:03Z end, 148 s; card before the start 0 MiB, most 14152 MiB
+Plan: penguin level, 131072 tokens of context for each of 2 users: 3.2 GiB of weights on the GPU, 9.7 GiB of cache (keys and values in 12-bit pages), 0.9 GiB for the engine's work, 0.8 GiB kept free; 14.6 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 26s: MiniCPM5-2B on the NVIDIA L4, 3.2 GiB of weights, 131072 tokens of context.
+Up to 2 users at once.
+card: 0 MiB before the start, 14152 MiB at its most (nvidia-smi, every 2 s)
+/v1/glyd/info: {"precision.kv": "12-bit", "limits.context_tokens": 131072, "limits.concurrency": 2, "costs.totals.kv_bytes_per_token": 43008, "costs.totals.kv_bytes_at_context": 5637144576, "costs.allocated": {"basis": "measured (the engine's own counters at load)", "weights_bytes": 3395319447, "kv_bytes": 5637144576, "kv_bytes_per_token": 43008, "state_bytes": 0, "working_bytes": 440185888, "engine_bytes": 9472649911, "context_tokens": 131072}, "memory": {"engine_bytes": 14249094823, "weights_bytes": 3395319447, "kv_bytes": 10411969452, "state_bytes": 0, "scratch_bytes": 441805924, "peak_bytes": 14249094823, "device_total_bytes": 23712694272, "device_free_bytes": 8873246720}}
+/stats: {"prompt_tokens": 126368, "prefix_hit_tokens": null, "preemptions": 0, "swapped": 0, "lost_blocks": 0, "kv_host": {"state": "on", "limit_bytes": 8589934592, "held_bytes": 0, "blocks": 0, "stored": 0, "returned": 0, "evicted": 0, "refused": 0, "declined": 0, "owed": 0, "waited": 0, "out_bytes_per_s": 0, "back_bytes_per_s": 0}}
+
+== c-granite-on
+2026-12-10T08:57:53Z c-granite-on: serve ibm-granite/granite-4.2-3b --context 131072 --users 1 --kv-host-memory 12 
+up: 1 after 41 s
+2026-12-10T09:02:06Z end, 253 s; card before the start 0 MiB, most 15610 MiB
+There is no pre-packed download of granite-4.2-3b at the penguin level.
+Plan: penguin level, 131072 tokens of context: 4.6 GiB of weights on the GPU, 10.0 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 16.6 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 39s: granite-4.2-3b on the NVIDIA L4, 4.6 GiB of weights, 131072 tokens of context.
+Up to 1 users at once.
+card: 0 MiB before the start, 15610 MiB at its most (nvidia-smi, every 2 s)
+/v1/glyd/info: {"precision.kv": "bf16", "limits.context_tokens": 131072, "limits.concurrency": 1, "costs.totals.kv_bytes_per_token": 81920, "costs.totals.kv_bytes_at_context": 10737418240, "costs.allocated": {"basis": "measured (the engine's own counters at load)", "weights_bytes": 4924192959, "kv_bytes": 10737418240, "kv_bytes_per_token": 81920, "state_bytes": 0, "working_bytes": 333644832, "engine_bytes": 15995256031, "context_tokens": 131072}, "memory": {"engine_bytes": 15996673795, "weights_bytes": 4924192959, "kv_bytes": 10738728960, "state_bytes": 0, "scratch_bytes": 333751876, "peak_bytes": 15996747539, "device_total_bytes": 23712694272, "device_free_bytes": 7344422912}}
+/stats: {"prompt_tokens": 309338, "prefix_hit_tokens": null, "preemptions": 0, "swapped": 0, "lost_blocks": 0, "kv_host": {"state": "on", "limit_bytes": 12884901888, "held_bytes": 12676437328, "blocks": 9671, "stored": 9671, "returned": 4699, "evicted": 0, "refused": 0, "declined": 0, "owed": 0, "waited": 8, "out_bytes_per_s": 1778161295, "back_bytes_per_s": 2253002486}}
+
+== c-granite-off
+2026-12-10T09:08:20Z c-granite-off: serve ibm-granite/granite-4.2-3b --context 131072 --users 1 --kv-host-memory 0 
+up: 1 after 41 s
+2026-12-10T09:14:22Z end, 362 s; card before the start 0 MiB, most 15610 MiB
+There is no pre-packed download of granite-4.2-3b at the penguin level.
+Plan: penguin level, 131072 tokens of context: 4.6 GiB of weights on the GPU, 10.0 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 16.6 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 38s: granite-4.2-3b on the NVIDIA L4, 4.6 GiB of weights, 131072 tokens of context.
+Up to 1 users at once.
+card: 0 MiB before the start, 15610 MiB at its most (nvidia-smi, every 2 s)
+/v1/glyd/info: {"precision.kv": "bf16", "limits.context_tokens": 131072, "limits.concurrency": 1, "costs.totals.kv_bytes_per_token": 81920, "costs.totals.kv_bytes_at_context": 10737418240, "costs.allocated": {"basis": "measured (the engine's own counters at load)", "weights_bytes": 4924192959, "kv_bytes": 10737418240, "kv_bytes_per_token": 81920, "state_bytes": 0, "working_bytes": 333644832, "engine_bytes": 15995256031, "context_tokens": 131072}, "memory": {"engine_bytes": 15996673795, "weights_bytes": 4924192959, "kv_bytes": 10738728960, "state_bytes": 0, "scratch_bytes": 333751876, "peak_bytes": 15996747539, "device_total_bytes": 23712694272, "device_free_bytes": 7344422912}}
+/stats: {"prompt_tokens": 309338, "prefix_hit_tokens": null, "preemptions": 0, "swapped": 0, "lost_blocks": 0, "kv_host": null}
+

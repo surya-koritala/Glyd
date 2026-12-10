@@ -1,0 +1,63 @@
+# alp
+
+## The token ids each engine makes of the eight prompts (A: Glyd, B: vLLM; /tokenize)
+prompt       tokens_a  tokens_b  same  first_diff  a_ids_there  b_ids_there
+c-short      5         5         yes   -           -            -
+c-code       15        15        yes   -           -            -
+c-list       15        15        yes   -           -            -
+c-long       1730      1730      yes   -           -            -
+chat-short   33        33        yes   -           -            -
+chat-system  34        34        yes   -           -            -
+chat-turns   52        52        yes   -           -            -
+chat-long    1733      1733      yes   -           -            -
+
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+alp-vllm-f32 | alp-vllm-bf16 | 8/8 | 6/8 | 204/206 | 1020 | 0.013030509143501666 | 0.00988304615020752 | 0.06070518493652344 | 0.07572364807128906
+alp-vllm-bf16 | alp-vllm-bf16-again | 8/8 | 8/8 | 329/329 | 1645 | 0 | 0 | 0 | 0
+alp-vllm-f32 | alp-glyd | 8/8 | 6/8 | 209/211 | 1043 | 0.014126826597324284 | 0.011185826318108383 | 0.06000909085341455 | 0.11980526868716446
+alp-vllm-bf16 | alp-glyd | 8/8 | 6/8 | 210/212 | 1052 | 0.014992273927913694 | 0.011696921533727256 | 0.061819962901031644 | 0.09088047926264409
+
+## alp-vllm-f32 (A) against alp-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob      at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.05195426940917969   0         -                     -                 -                    -
+c-code       15             yes              64        64        none        64               64/64      0.06893348693847656   51        -                     -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.03391003608703613   0         -                     -                 -                    -
+c-long       1730           yes              64        64        3           4                3/4        0.036974191665649414  1         0.019730567932128906  0                 -2.826042413711548   -2.8144266605377197
+chat-short   33             yes              2         2         none        2                2/2        0.0395355224609375    1         -                     -                 -                    -
+chat-system  34             yes              4         4         none        4                4/4        0.057985782623291016  1         -                     -                 -                    -
+chat-turns   52             yes              3         3         none        3                3/3        0.07572364807128906   1         -                     -                 -                    -
+chat-long    1733           yes              64        64        0           1                0/1        0.03194069862365723   0         0.008156776428222656  0                 -2.5391650199890137  -2.5235226154327393
+
+## alp-vllm-bf16 (A) against alp-vllm-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1730           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   33             yes              2         2         none        2                2/2        0                 1         -                 -                 -                 -
+chat-system  34             yes              4         4         none        4                4/4        0                 3         -                 -                 -                 -
+chat-turns   52             yes              3         3         none        3                3/3        0                 2         -                 -                 -                 -
+chat-long    1733           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+
+## alp-vllm-f32 (A) against alp-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob      at_place  a_margin_at_diff       b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.05880374010544642   0         -                      -                 -                    -
+c-code       15             yes              64        64        none        64               64/64      0.06266059321088946   53        -                      -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.0573016800842554    1         -                      -                 -                    -
+c-long       1730           yes              64        64        8           9                8/9        0.03729775751186182   1         0.0012178421020507812  0                 -2.823242664337158   -2.8176228714798874
+chat-short   33             yes              2         2         none        2                2/2        0.050241741011696206  1         -                      -                 -                    -
+chat-system  34             yes              4         4         none        4                4/4        0.11980526868716446   1         -                      -                 -                    -
+chat-turns   52             yes              3         3         none        3                3/3        0.06981082259457594   0         -                      -                 -                    -
+chat-long    1733           yes              64        64        0           1                0/1        0.08429423098496436   0         0.008156776428222656   0                 -2.5391650199890137  -2.508193581057272
+
+## alp-vllm-bf16 (A) against alp-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob      at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.058139440181647295  8         -                 -                 -                    -
+c-code       15             yes              64        64        none        64               64/64      0.06291507789954487   2         -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.04525733293001366   62        -                 -                 -                    -
+c-long       1730           yes              64        64        3           4                3/4        0.025696639774826835  3         0                 0.03125           -2.8144266605377197  -2.819980020762893
+chat-short   33             yes              2         2         none        2                2/2        0.040916172196311607  1         -                 -                 -                    -
+chat-system  34             yes              4         4         none        4                4/4        0.09088047926264409   3         -                 -                 -                    -
+chat-turns   52             yes              3         3         none        3                3/3        0.0621485677833018    1         -                 -                 -                    -
+chat-long    1733           yes              64        64        6           7                6/7        0.07782903437546729   0         0                 0                 -2.930976152420044   -2.884592568418526

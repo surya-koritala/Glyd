@@ -1,0 +1,242 @@
+{
+ "summary": {
+  "tag": "loop-default-1",
+  "temperature": null,
+  "calls": 12,
+  "turns": 13,
+  "every_call_right": true,
+  "twelve": true,
+  "final": "The 12th and final call returned **8191**.",
+  "last_number": 8191,
+  "final_holds_it": true
+ },
+ "turns": [
+  {
+   "turn": 0,
+   "seconds": 31.37,
+   "finish": "tool_calls",
+   "content": "I'll start the chain by calling next_number with 1.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 339,
+   "completion_tokens": 40,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 1,
+     "n": 1,
+     "the chain's n": 1,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 1,
+   "seconds": 2.97,
+   "finish": "tool_calls",
+   "content": "The first call returned 3. I'll continue the chain.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 397,
+   "completion_tokens": 40,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 2,
+     "n": 3,
+     "the chain's n": 3,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 2,
+   "seconds": 2.33,
+   "finish": "tool_calls",
+   "content": "The second call returned 7. Continuing.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 455,
+   "completion_tokens": 36,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 3,
+     "n": 7,
+     "the chain's n": 7,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 3,
+   "seconds": 2.44,
+   "finish": "tool_calls",
+   "content": "Call 3 returned 15. Continuing.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 510,
+   "completion_tokens": 38,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 4,
+     "n": 15,
+     "the chain's n": 15,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 4,
+   "seconds": 1.92,
+   "finish": "tool_calls",
+   "content": "Call 4 returned 31. Continuing.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 567,
+   "completion_tokens": 38,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 5,
+     "n": 31,
+     "the chain's n": 31,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 5,
+   "seconds": 2.35,
+   "finish": "tool_calls",
+   "content": "Call 5 returned 63. Continuing.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 624,
+   "completion_tokens": 38,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 6,
+     "n": 63,
+     "the chain's n": 63,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 6,
+   "seconds": 3.01,
+   "finish": "tool_calls",
+   "content": "Call 6 returned 127. Continuing.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 682,
+   "completion_tokens": 40,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 7,
+     "n": 127,
+     "the chain's n": 127,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 7,
+   "seconds": 2.27,
+   "finish": "tool_calls",
+   "content": "Call 7 returned 255. Continuing.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 742,
+   "completion_tokens": 40,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 8,
+     "n": 255,
+     "the chain's n": 255,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 8,
+   "seconds": 1.85,
+   "finish": "tool_calls",
+   "content": "Call 8 returned 511. Continuing.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 802,
+   "completion_tokens": 40,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 9,
+     "n": 511,
+     "the chain's n": 511,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 9,
+   "seconds": 1.77,
+   "finish": "tool_calls",
+   "content": "Call 9 returned 1023. Continuing.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 863,
+   "completion_tokens": 42,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 10,
+     "n": 1023,
+     "the chain's n": 1023,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 10,
+   "seconds": 3.07,
+   "finish": "tool_calls",
+   "content": "Call 10 returned 2047. Continuing.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 926,
+   "completion_tokens": 43,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 11,
+     "n": 2047,
+     "the chain's n": 2047,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 11,
+   "seconds": 3.79,
+   "finish": "tool_calls",
+   "content": "Call 11 returned 4095. One more call to reach 12 total.\n\n",
+   "reasoning": null,
+   "prompt_tokens": 990,
+   "completion_tokens": 51,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 12,
+     "n": 4095,
+     "the chain's n": 4095,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 12,
+   "seconds": 1.21,
+   "finish": "stop",
+   "content": "The 12th and final call returned **8191**.",
+   "reasoning": null,
+   "prompt_tokens": 1062,
+   "completion_tokens": 16,
+   "cached_tokens": null,
+   "calls": []
+  }
+ ]
+}

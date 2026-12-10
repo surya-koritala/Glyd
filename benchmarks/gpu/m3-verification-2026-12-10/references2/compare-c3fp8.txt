@@ -1,0 +1,63 @@
+# c3fp8: vLLM on nvidia/Cosmos3-Edge-FP8 as stored (ModelOpt FP8), the ids Glyd made for nvidia/Cosmos3-Edge (the same tokenizer.json and template); Glyd refused the release at load
+
+## The token ids vLLM makes of the eight prompts on the FP8 release (A) and Glyd on the bf16 release (B)
+prompt       tokens_a  tokens_b  same  first_diff  a_ids_there  b_ids_there
+c-short      5         5         yes   -           -            -
+c-code       15        15        yes   -           -            -
+c-list       15        15        yes   -           -            -
+c-long       1730      1730      yes   -           -            -
+chat-short   33        33        yes   -           -            -
+chat-system  34        34        yes   -           -            -
+chat-turns   52        52        yes   -           -            -
+chat-long    1733      1733      yes   -           -            -
+
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+c3fp8-vllm-bf16 | c3fp8-vllm-bf16-again | 8/8 | 6/8 | 407/409 | 2039 | 0.015784187505592656 | 0 | 0.49825096130371094 | 2.219137191772461
+c3-vllm-f32 | c3fp8-vllm-bf16 | 8/8 | 1/8 | 133/140 | 650 | 0.2880336005411612 | 0.19122982025146484 | 1.535262107849121 | 2.1710638999938965
+c3-vllm-bf16 | c3fp8-vllm-bf16 | 8/8 | 1/8 | 144/151 | 702 | 0.28295393872832536 | 0.18750381469726562 | 1.5288686752319336 | 2.259962558746338
+c3fp8-vllm-bf16 | c3-glyd | 8/8 | 2/8 | 195/201 | 934 | 0.2948343087611075 | 0.19295760518108906 | 1.5542835015118364 | 2.138621358401881
+
+## c3fp8-vllm-bf16 (A) against c3fp8-vllm-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                    63        -                 -                 -                    -
+c-code       15             yes              64        64        none        64               64/64      0                    63        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0                    63        -                 -                 -                    -
+c-long       1730           yes              7         24        1           2                1/2        0.43346238136291504  1         0.0625            0.3125            -3.5429587364196777  -3.4219963550567627
+chat-short   33             yes              64        64        none        64               64/64      0                    63        -                 -                 -                    -
+chat-system  34             yes              64        64        none        64               64/64      0                    63        -                 -                 -                    -
+chat-turns   52             yes              64        64        none        64               64/64      0                    63        -                 -                 -                    -
+chat-long    1733           yes              64        64        22          23               22/23      2.219137191772461    3         0.125             0                 -0.7911811470985413  -0.7231644988059998
+
+## c3-vllm-f32 (A) against c3fp8-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              13        64        3           4                3/4        2.1065514087677     0         0.6481294631958008    0.0625            not listed           not listed
+c-code       15             yes              64        64        2           3                2/3        0.767377495765686   1         0.5719070434570312    0.0625            -2.5503954887390137  -2.5510027408599854
+c-list       15             yes              64        64        none        64               64/64      2.1710638999938965  53        -                     -                 -                    -
+c-long       1730           yes              6         7         4           5                4/5        1.158381462097168   3         0.21812820434570312   1.25              -2.5556180477142334  -2.895524024963379
+chat-short   33             yes              64        64        2           3                2/3        0.9295220375061035  0         0.026445388793945312  0.125             -1.0438992977142334  -1.1462275981903076
+chat-system  34             yes              64        64        40          41               40/41      1.2895598411560059  38        0.15802001953125      0.5               -1.01069974899292    -1.2546601295471191
+chat-turns   52             yes              64        64        6           7                6/7        1.2805442810058594  6         0.31414222717285156   0.375             -0.8629353046417236  -0.8982920050621033
+chat-long    1733           yes              64        64        12          13               12/13      1.7697944641113281  3         0.03519439697265625   0.25              -0.8292161226272583  -0.9198295474052429
+
+## c3-vllm-bf16 (A) against c3fp8-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        3           4                3/4        1.8459503650665283  0         0.0625            0.0625            not listed           not listed
+c-code       15             yes              64        64        2           3                2/3        0.757519006729126   1         0.375             0.0625            -2.415405511856079   -2.5510027408599854
+c-list       15             yes              64        64        none        64               64/64      2.259962558746338   53        -                 -                 -                    -
+c-long       1730           yes              6         7         4           5                4/5        1.1911156177520752  3         0.125             1.25              -2.466902256011963   -2.895524024963379
+chat-short   33             yes              64        64        2           3                2/3        0.8635015487670898  0         0                 0.125             -1.027951955795288   -1.1462275981903076
+chat-system  34             yes              64        64        51          52               51/52      1.3125              16        0                 0.375             -1.166572093963623   -1.3718485832214355
+chat-turns   52             yes              64        64        6           7                6/7        1.1969404220581055  6         0.25              0.375             -0.8263509273529053  -0.8982920050621033
+chat-long    1733           yes              64        64        12          13               12/13      1.9969444274902344  3         0                 0.25              -0.8127902746200562  -0.9198295474052429
+
+## c3fp8-vllm-bf16 (A) against c3-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        13        3           4                3/4        2.0909118179552113  0         0.0625            0.5               not listed           not listed
+c-code       15             yes              64        64        2           3                2/3        0.7745106679359886  1         0.0625            0.5               -2.5510027408599854  -2.4911154276495786
+c-list       15             yes              64        64        none        64               64/64      2.138621358401881   53        -                 -                 -                    -
+c-long       1730           yes              7         6         4           5                4/5        1.127555414981634   3         1.25              0.125             -2.895524024963379   -2.491522069440066
+chat-short   33             yes              64        64        none        64               64/64      1.45698199807887    36        -                 -                 -                    -
+chat-system  34             yes              64        64        40          41               40/41      1.2500000094500976  16        0.5               0.125             -1.2546601295471191  -1.0038782415989616
+chat-turns   52             yes              64        64        6           7                6/7        1.374690987589581   6         0.375             0.375             -0.8982920050621033  -0.8986006002400089
+chat-long    1733           yes              64        64        12          13               12/13      1.8645991048894572  3         0.25              0                 -0.9198295474052429  -0.8128055347103142

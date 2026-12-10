@@ -1,0 +1,7 @@
+start 2026-12-10T06:10:58Z; /dev/nvme1n1p2  915G  680G  189G  79% /
+
+glyd: qwen3.8-flash-next:fast is Qwen/Qwen3.8-Flash-Next at level hummingbird, its fast pack
+glyd/Qwen3.8-Flash-Next-hummingbird: its fast pack.
+Downloaded Qwen3.8-Flash-Next-hummingbird (68.2 GB).
+end 2026-12-10T06:21:39Z; /dev/nvme1n1p2  915G  750G  119G  87% /
+64G	$W/hf

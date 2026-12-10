@@ -1,0 +1,74 @@
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+llama-granite-4.2-3b-Q4_K_M | glyd-granite-4.2-3b-Q4_K_M | 8/8 | 4/8 | 156/160 | 775 | 0.13697368229856605 | 0.08047034500042827 | 0.8110319309694418 | 1.319831953541275
+llama-granite-4.2-3b-Q8_0 | glyd-granite-4.2-3b-Q8_0 | 8/8 | 4/8 | 205/209 | 1011 | 0.1017960581620176 | 0.06903129479353254 | 0.5304344708163242 | 1.1694223405994428
+llama-f32-granite-4.2-3b-Q4_K_M | glyd-granite-4.2-3b-Q4_K_M | 8/8 | 4/8 | 168/172 | 843 | 0.07822201671681438 | 0.05159154874980487 | 0.38813604242398725 | 0.8580160825772047
+llama-f32-granite-4.2-3b-Q8_0 | glyd-granite-4.2-3b-Q8_0 | 8/8 | 6/8 | 280/282 | 1383 | 0.0716450788616007 | 0.04857362987483427 | 0.3469517419852579 | 1.4757806066834007
+llama-f32-granite-4.2-3b-Q4_K_M | llama-granite-4.2-3b-Q4_K_M | 8/8 | 5/8 | 250/253 | 1233 | 0.10264775614916476 | 0.05718994140625 | 0.684605598449707 | 0.8967514038085938
+llama-f32-granite-4.2-3b-Q8_0 | llama-granite-4.2-3b-Q8_0 | 8/8 | 5/8 | 279/282 | 1376 | 0.0756905262400066 | 0.05000019073486328 | 0.43173885345458984 | 1.1095175743103027
+
+## llama-granite-4.2-3b-Q4_K_M (A) against glyd-granite-4.2-3b-Q4_K_M (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        7           8                7/8        0.26181539257009945  7         0.058071136474609375  0                 -1.7231942415237427  -1.8582130308910223
+c-code       17             yes              64        64        3           4                3/4        0.19496231550917642  3         0.0606728196144104    0                 -0.9918878674507141  -0.9674594926331999
+c-list       15             yes              64        64        none        64               64/64      1.2380298399376102   13        -                     -                 -                    -
+c-long       1742           yes              64        64        4           5                4/5        0.3420223341627633   0         0.06638908386230469   0                 -2.143141269683838   -2.1137845730582896
+chat-short   29             yes              2         2         none        2                2/2        0.5026559231653742   0         -                     -                 -                    -
+chat-system  32             yes              35        35        none        35               35/35      1.319831953541275    24        -                     -                 -                    -
+chat-turns   46             yes              11        11        none        11               11/11      0.42485457561630824  5         -                     -                 -                    -
+chat-long    1749           yes              64        64        30          31               30/31      0.5924405271825464   27        0.16692358255386353   0.125             -1.0912246704101563  -1.082276137946451
+
+## llama-granite-4.2-3b-Q8_0 (A) against glyd-granite-4.2-3b-Q8_0 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        21          22               21/22      0.9047246200046999   21        0.0213584303855896    1.375             -0.898525595664978   -1.7818917852840883
+c-code       17             yes              64        64        none        64               64/64      1.1694223405994428   41        -                     -                 -                    -
+c-list       15             yes              64        64        40          41               40/41      0.43957893626099676  16        0.039375364780426025  0                 -0.7241963148117065  -0.7039672616565191
+c-long       1742           yes              64        64        10          11               10/11      0.3105384419621089   5         0.034915924072265625  0                 -1.6870229244232178  -1.6563648950876626
+chat-short   29             yes              2         2         none        2                2/2        0.6548837076983602   0         -                     -                 -                    -
+chat-system  32             yes              25        25        none        25               25/25      0.7356341745045398   22        -                     -                 -                    -
+chat-turns   46             yes              11        11        none        11               11/11      0.40236355066496543  0         -                     -                 -                    -
+chat-long    1749           yes              64        64        32          33               32/33      0.7658308061812207   25        0.07350361347198486   0.125             -1.2654050588607788  -1.3284120092513447
+
+## llama-f32-granite-4.2-3b-Q4_K_M (A) against glyd-granite-4.2-3b-Q4_K_M (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        7           8                7/8        0.15935310085257015  7         0.06516468524932861   0                 -1.8440282344818115  -1.8582130308910223
+c-code       17             yes              64        64        3           4                3/4        0.09659839648459823  1         0.0925101637840271    0                 -1.012821912765503   -0.9674594926331999
+c-list       15             yes              64        64        none        64               64/64      0.8580160825772047   7         -                     -                 -                    -
+c-long       1742           yes              64        64        4           5                4/5        0.18352278607649453  0         0.06604766845703125   0                 -2.163182258605957   -2.1137845730582896
+chat-short   29             yes              2         2         none        2                2/2        0.294295386511628    1         -                     -                 -                    -
+chat-system  32             yes              35        35        none        35               35/35      0.5479828052980551   19        -                     -                 -                    -
+chat-turns   46             yes              11        11        none        11               11/11      0.2936709513487301   5         -                     -                 -                    -
+chat-long    1749           yes              64        64        42          43               42/43      0.5468172689000426   13        0.059505462646484375  0.125             -1.2684329748153687  -1.329118692337694
+
+## llama-f32-granite-4.2-3b-Q8_0 (A) against glyd-granite-4.2-3b-Q8_0 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      1.4757806066834007   40        -                     -                 -                    -
+c-code       17             yes              64        64        none        64               64/64      1.001173715778414    38        -                     -                 -                    -
+c-list       15             yes              64        64        40          41               40/41      0.38571174367064387  16        0.011301040649414062  0                 -0.7091655135154724  -0.7039672616565191
+c-long       1742           yes              64        64        10          11               10/11      0.11867632623697588  6         0.0246124267578125    0                 -1.6764878034591675  -1.6563648950876626
+chat-short   29             yes              2         2         none        2                2/2        0.5148480784258993   0         -                     -                 -                    -
+chat-system  32             yes              25        25        none        25               25/25      0.4128747994143467   2         -                     -                 -                    -
+chat-turns   46             yes              11        11        none        11               11/11      0.2698857266415615   6         -                     -                 -                    -
+chat-long    1749           yes              64        64        none        64               64/64      0.4384209585868213   61        -                     -                 -                    -
+
+## llama-f32-granite-4.2-3b-Q4_K_M (A) against llama-granite-4.2-3b-Q4_K_M (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff     a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        14          15               14/15      0.4786806106567383   14        0.3581332564353943   0.16597753763198853  -1.1221733093261719  -0.9786731004714966
+c-code       17             yes              64        64        none        64               64/64      0.7984161376953125   56        -                    -                    -                    -
+c-list       15             yes              64        64        none        64               64/64      0.8564357757568359   7         -                    -                    -                    -
+c-long       1742           yes              64        64        30          31               30/31      0.2785224914550781   0         0.00908660888671875  0.05373573303222656  -1.366448163986206   -1.400351881980896
+chat-short   29             yes              2         2         none        2                2/2        0.6072006225585938   1         -                    -                    -                    -
+chat-system  32             yes              35        35        none        35               35/35      0.8967514038085938   24        -                    -                    -                    -
+chat-turns   46             yes              11        11        none        11               11/11      0.4652843475341797   1         -                    -                    -                    -
+chat-long    1749           yes              64        64        30          31               30/31      0.39550113677978516  8         0.0772438645362854   0.16692358255386353  -1.0494717359542847  -1.0912246704101563
+
+## llama-f32-granite-4.2-3b-Q8_0 (A) against llama-granite-4.2-3b-Q8_0 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff     b_margin_at_diff     a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        21          22               21/22      0.6676048636436462  21        1.0784110724925995   0.0213584303855896   -1.5447720289230347  -0.898525595664978
+c-code       17             yes              64        64        none        64               64/64      1.1048030853271484  41        -                    -                    -                    -
+c-list       15             yes              64        64        none        64               64/64      0.5057516098022461  13        -                    -                    -                    -
+c-long       1742           yes              64        64        60          61               60/61      1.1095175743103027  42        0.12001419067382812  0.07580184936523438  -1.9098329544067383  -1.8848381042480469
+chat-short   29             yes              2         2         none        2                2/2        0.4280433654785156  1         -                    -                    -                    -
+chat-system  32             yes              25        25        none        25               25/25      0.8170499801635742  6         -                    -                    -                    -
+chat-turns   46             yes              11        11        none        11               11/11      0.2888975143432617  9         -                    -                    -                    -
+chat-long    1749           yes              64        64        32          33               32/33      0.4095792770385742  5         0.06196022033691406  0.07350361347198486  -1.2771495580673218  -1.2654050588607788

@@ -1,0 +1,140 @@
+{
+ "after_the_load": {
+  "model": {
+   "id": "Qwen/Qwen4-35B-A3B:kestrel",
+   "repo": "Qwen/Qwen4-35B-A3B",
+   "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+  },
+  "level": {
+   "requested": "kestrel",
+   "effective": "kestrel",
+   "lossless": false
+  },
+  "memory": {
+   "gpu": 0,
+   "measured_at": 1796877971.459,
+   "engine_bytes": 13914251292,
+   "weights_bytes": 9082687188,
+   "kv_bytes": 3103825920,
+   "state_bytes": 258146336,
+   "scratch_bytes": 1469591848,
+   "peak_bytes": 13914251292,
+   "peak_at": 1796877970.615,
+   "peak_since": 1796877795.991,
+   "device_total_bytes": 16717119488,
+   "device_free_bytes": 1391460352,
+   "devices": [
+    {
+     "gpu": 0,
+     "engine_bytes": 13914251292,
+     "peak_bytes": 13914251292,
+     "peak_at": 1796877970.615
+    }
+   ],
+   "not_counted": [
+    "the CUDA context and the kernels' code",
+    "cuBLAS's own workspace",
+    "the computer's memory"
+   ],
+   "pressure": {
+    "taken_bytes": 0,
+    "base_bytes": null,
+    "measured_at": null,
+    "since": null,
+    "most_bytes": 0,
+    "last_seen": null,
+    "short_steps": 0,
+    "short_at": null,
+    "short_error": null,
+    "sent_back": 0,
+    "ended": 0,
+    "holding": false,
+    "words": null
+   }
+  },
+  "load": {
+   "mode": "auto",
+   "uncached": true,
+   "lock": false,
+   "locked_bytes": 0,
+   "lock_refused_bytes": 0,
+   "pinned_bytes": 26189240360,
+   "lock_limit_bytes": 8388608,
+   "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)",
+   "warnings": []
+  },
+  "limits": {
+   "context_tokens": 32768,
+   "concurrency": 4
+  }
+ },
+ "after_the_images": {
+  "model": {
+   "id": "Qwen/Qwen4-35B-A3B:kestrel",
+   "repo": "Qwen/Qwen4-35B-A3B",
+   "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+  },
+  "level": {
+   "requested": "kestrel",
+   "effective": "kestrel",
+   "lossless": false
+  },
+  "memory": {
+   "gpu": 0,
+   "measured_at": 1796877982.276,
+   "engine_bytes": 13914251292,
+   "weights_bytes": 9082687188,
+   "kv_bytes": 3103825920,
+   "state_bytes": 258146336,
+   "scratch_bytes": 1469591848,
+   "peak_bytes": 14069172764,
+   "peak_at": 1796877979.11,
+   "peak_since": 1796877795.991,
+   "device_total_bytes": 16717119488,
+   "device_free_bytes": 1389363200,
+   "devices": [
+    {
+     "gpu": 0,
+     "engine_bytes": 13914251292,
+     "peak_bytes": 14069172764,
+     "peak_at": 1796877979.11
+    }
+   ],
+   "not_counted": [
+    "the CUDA context and the kernels' code",
+    "cuBLAS's own workspace",
+    "the computer's memory"
+   ],
+   "pressure": {
+    "taken_bytes": 2097152,
+    "base_bytes": 1411407844,
+    "measured_at": 1796877981.734,
+    "since": null,
+    "most_bytes": 0,
+    "last_seen": null,
+    "short_steps": 0,
+    "short_at": null,
+    "short_error": null,
+    "sent_back": 0,
+    "ended": 0,
+    "holding": false,
+    "words": null
+   }
+  },
+  "load": {
+   "mode": "auto",
+   "uncached": true,
+   "lock": false,
+   "locked_bytes": 0,
+   "lock_refused_bytes": 0,
+   "pinned_bytes": 26189547920,
+   "lock_limit_bytes": 8388608,
+   "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)",
+   "warnings": []
+  },
+  "limits": {
+   "context_tokens": 32768,
+   "concurrency": 4
+  }
+ }
+}

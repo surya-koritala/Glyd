@@ -1,0 +1,135 @@
+# aion (bf16 release: aionb; reference: vLLM reading each release as a Mellum checkpoint, aion_mellum.py: aionm the NVFP4 release, aionbm the bf16 one)
+
+## The token ids each engine makes of the eight prompts (A: Glyd, B: the reference; /tokenize)
+prompt       tokens_a  tokens_b  same  first_diff  a_ids_there  b_ids_there
+c-short      5         5         yes   -           -            -
+c-code       13        13        yes   -           -            -
+c-list       15        15        yes   -           -            -
+c-long       1641      1641      yes   -           -            -
+chat-short   53        53        yes   -           -            -
+chat-system  57        57        yes   -           -            -
+chat-turns   62        62        yes   -           -            -
+chat-long    1685      1685      yes   -           -            -
+
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+aionm-vllm-bf16 | aionm-vllm-bf16-again | 8/8 | 8/8 | 363/363 | 1815 | 0 | 0 | 0 | 0
+aionm-vllm-f16 | aionm-vllm-bf16 | 8/8 | 8/8 | 363/363 | 1793 | 0.035190819018019036 | 0.025054454803466797 | 0.15552759170532227 | 0.24217987060546875
+aionm-vllm-bf16 | aion-glyd | 8/8 | 7/8 | 306/307 | 1516 | 0.04080349124773617 | 0.013428029788707718 | 0.2268765869392766 | 0.31246672463487357
+aionm-vllm-f16 | aion-glyd | 8/8 | 7/8 | 306/307 | 1513 | 0.03536713745286639 | 0.023436308586887833 | 0.15620232538299916 | 0.4450355393776064
+aionbm-vllm-bf16 | aionm-vllm-bf16 | 8/8 | 5/8 | 214/217 | 993 | 0.2905407996174665 | 0.1875457763671875 | 1.3622426986694336 | 2.305957317352295
+aionb-glyd | aion-glyd | 8/8 | 5/8 | 216/219 | 1002 | 0.2898366994682824 | 0.18749909562355782 | 1.2500179948527226 | 2.244005481416636
+aionbm-vllm-bf16 | aionb-glyd | 8/8 | 8/8 | 363/363 | 1803 | 0.03670302393999247 | 0.009915220394866253 | 0.1873682404558359 | 0.2542028653887165
+aionbm-vllm-f32 | aionbm-vllm-bf16 | 8/8 | 8/8 | 363/363 | 1794 | 0.038261148125600074 | 0.026891350746154785 | 0.1763744354248047 | 0.5671958923339844
+aionbm-vllm-f32 | aionb-glyd | 8/8 | 8/8 | 363/363 | 1798 | 0.034970140044965355 | 0.024865026499430343 | 0.16410916163406597 | 0.3369052512359154
+aionbm-vllm-bf16 | aion-glyd | 8/8 | 5/8 | 216/219 | 1001 | 0.29188895854461144 | 0.1874992894788825 | 1.3720158723307314 | 2.244115650599376
+
+## aionm-vllm-bf16 (A) against aionm-vllm-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       13             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1641           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   53             yes              2         2         none        2                2/2        0                 1         -                 -                 -                 -
+chat-system  57             yes              28        28        none        28               28/28      0                 27        -                 -                 -                 -
+chat-turns   62             yes              13        13        none        13               13/13      0                 12        -                 -                 -                 -
+chat-long    1685           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+
+## aionm-vllm-f16 (A) against aionm-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.11387157440185547  62        -                 -                 -                 -
+c-code       13             yes              64        64        none        64               64/64      0.24217987060546875  27        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0.21823596954345703  15        -                 -                 -                 -
+c-long       1641           yes              64        64        none        64               64/64      0.13093328475952148  63        -                 -                 -                 -
+chat-short   53             yes              2         2         none        2                2/2        0.13145208358764648  0         -                 -                 -                 -
+chat-system  57             yes              28        28        none        28               28/28      0.16999340057373047  9         -                 -                 -                 -
+chat-turns   62             yes              13        13        none        13               13/13      0.1797633171081543   0         -                 -                 -                 -
+chat-long    1685           yes              64        64        none        64               64/64      0.18755531311035156  55        -                 -                 -                 -
+
+## aionm-vllm-bf16 (A) against aion-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.1873328807457284   48        -                 -                 -                    -
+c-code       13             yes              64        64        none        64               64/64      0.31246672463487357  46        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.24939892863134716  15        -                 -                 -                    -
+c-long       1641           yes              64        64        none        64               64/64      0.18745949953273922  53        -                 -                 -                    -
+chat-short   53             yes              2         2         none        2                2/2        0.24681902410184975  0         -                 -                 -                    -
+chat-system  57             yes              28        28        none        28               28/28      0.24994056667236464  19        -                 -                 -                    -
+chat-turns   62             yes              13        13        none        13               13/13      0.2455774628455103   0         -                 -                 -                    -
+chat-long    1685           yes              64        64        7           8                7/8        0.15986681267002822  4         0.125             0                 -0.9913135766983032  -0.9407577160886156
+
+## aionm-vllm-f16 (A) against aion-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.1538717427610372   31        -                 -                 -                    -
+c-code       13             yes              64        64        none        64               64/64      0.4450355393776064   17        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.17185822558102615  13        -                 -                 -                    -
+c-long       1641           yes              64        64        none        64               64/64      0.1629286119869633   38        -                 -                 -                    -
+chat-short   53             yes              2         2         none        2                2/2        0.20911694051420326  0         -                 -                 -                    -
+chat-system  57             yes              28        28        none        28               28/28      0.2187010570898451   19        -                 -                 -                    -
+chat-turns   62             yes              13        13        none        13               13/13      0.14837989997707268  9         -                 -                 -                    -
+chat-long    1685           yes              64        64        7           8                7/8        0.12510693679456608  1         0.0625            0                 -0.9675192832946777  -0.9407577160886156
+
+## aionbm-vllm-bf16 (A) against aionm-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        26          27               26/27      0.7497704029083252  9         0.375             0.125             -1.9702202081680298  -1.8587281703948975
+c-code       13             yes              64        64        none        64               64/64      2.305957317352295   55        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      1.3748579025268555  13        -                 -                 -                    -
+c-long       1641           yes              64        64        10          11               10/11      1.0213837623596191  10        0.25              0.1875            -2.4394073486328125  -3.2107911109924316
+chat-short   53             yes              2         2         none        2                2/2        1.3622426986694336  0         -                 -                 -                    -
+chat-system  57             yes              28        28        none        28               28/28      1.8458683490753174  24        -                 -                 -                    -
+chat-turns   62             yes              13        13        none        13               13/13      1.7426738739013672  0         -                 -                 -                    -
+chat-long    1685           yes              64        64        7           8                7/8        1.311894416809082   3         0.375             0.125             -1.1534004211425781  -0.9913135766983032
+
+## aionb-glyd (A) against aion-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        26          27               26/27      0.6874108788763422  5         0.3125            0.1875            -1.8962541693571033  -1.8943593781838963
+c-code       13             yes              64        64        none        64               64/64      2.244005481416636   55        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      1.3748546880558195  13        -                 -                 -                    -
+c-long       1641           yes              64        64        10          11               10/11      0.9682338580151502  10        0.1875            0.1875            -2.432491859644072   -3.2132257176592223
+chat-short   53             yes              2         2         none        2                2/2        1.240145984211786   0         -                 -                 -                    -
+chat-system  57             yes              28        28        none        28               28/28      1.8720862112798429  27        -                 -                 -                    -
+chat-turns   62             yes              13        13        none        13               13/13      1.3678935456671404  0         -                 -                 -                    -
+chat-long    1685           yes              64        64        9           10               9/10       1.1869661460302723  3         0.9375            0.0625            -2.214421965151253   -1.5393655659255927
+
+## aionbm-vllm-bf16 (A) against aionb-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.18734675941665202  59        -                 -                 -                 -
+c-code       13             yes              64        64        none        64               64/64      0.24998496940617443  46        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0.18749550503318702  16        -                 -                 -                 -
+c-long       1641           yes              64        64        none        64               64/64      0.18743213990128638  53        -                 -                 -                 -
+chat-short   53             yes              2         2         none        2                2/2        0.18747150415642366  1         -                 -                 -                 -
+chat-system  57             yes              28        28        none        28               28/28      0.24604361569551614  24        -                 -                 -                 -
+chat-turns   62             yes              13        13        none        13               13/13      0.2542028653887165   0         -                 -                 -                 -
+chat-long    1685           yes              64        64        none        64               64/64      0.24796716334403257  2         -                 -                 -                 -
+
+## aionbm-vllm-f32 (A) against aionbm-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.17055940628051758  10        -                 -                 -                 -
+c-code       13             yes              64        64        none        64               64/64      0.5671958923339844   46        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0.16052627563476562  12        -                 -                 -                 -
+c-long       1641           yes              64        64        none        64               64/64      0.16961145401000977  47        -                 -                 -                 -
+chat-short   53             yes              2         2         none        2                2/2        0.10369110107421875  0         -                 -                 -                 -
+chat-system  57             yes              28        28        none        28               28/28      0.23147058486938477  17        -                 -                 -                 -
+chat-turns   62             yes              13        13        none        13               13/13      0.28876447677612305  0         -                 -                 -                 -
+chat-long    1685           yes              64        64        none        64               64/64      0.15712451934814453  2         -                 -                 -                 -
+
+## aionbm-vllm-f32 (A) against aionb-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.1627765966864203   28        -                 -                 -                 -
+c-code       13             yes              64        64        none        64               64/64      0.3369052512359154   46        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0.14091481709377263  45        -                 -                 -                 -
+c-long       1641           yes              64        64        none        64               64/64      0.23212085110839098  47        -                 -                 -                 -
+chat-short   53             yes              2         2         none        2                2/2        0.1329289626525174   1         -                 -                 -                 -
+chat-system  57             yes              28        28        none        28               28/28      0.24414810334373271  17        -                 -                 -                 -
+chat-turns   62             yes              13        13        none        13               13/13      0.1584094056782348   4         -                 -                 -                 -
+chat-long    1685           yes              64        64        none        64               64/64      0.1652640076371874   46        -                 -                 -                 -
+
+## aionbm-vllm-bf16 (A) against aion-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        26          27               26/27      0.6865307210774425  23        0.375             0.1875            -1.9702202081680298  -1.8943593781838963
+c-code       13             yes              64        64        none        64               64/64      2.244115650599376   55        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      1.3748584644824504  13        -                 -                 -                    -
+c-long       1641           yes              64        64        10          11               10/11      1.0238183690264098  10        0.25              0.1875            -2.4394073486328125  -3.2132257176592223
+chat-short   53             yes              2         2         none        2                2/2        1.1872438073178273  1         -                 -                 -                    -
+chat-system  57             yes              28        28        none        28               28/28      1.8720158723307314  27        -                 -                 -                    -
+chat-turns   62             yes              13        13        none        13               13/13      1.622096411055857   0         -                 -                 -                    -
+chat-long    1685           yes              64        64        9           10               9/10       1.2494449044713178  3         0.875             0.0625            -2.240741491317749   -1.5393655659255927

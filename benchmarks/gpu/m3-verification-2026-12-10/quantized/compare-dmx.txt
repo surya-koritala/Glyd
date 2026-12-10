@@ -1,0 +1,87 @@
+# dmx (bf16 release: dory; reference: vllm)
+
+## The token ids each engine makes of the eight prompts (A: Glyd, B: the reference; /tokenize)
+prompt       tokens_a  tokens_b  same  first_diff  a_ids_there  b_ids_there
+c-short      5         5         yes   -           -            -
+c-code       15        15        yes   -           -            -
+c-list       15        15        yes   -           -            -
+c-long       1730      1730      yes   -           -            -
+chat-short   32        32        yes   -           -            -
+chat-system  33        33        yes   -           -            -
+chat-turns   51        51        yes   -           -            -
+chat-long    1732      1732      yes   -           -            -
+
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+dmx-vllm-bf16 | dmx-vllm-bf16-again | 8/8 | 7/8 | 482/483 | 2411 | 0.008687593098373712 | 0 | 0.16034507751464844 | 0.3798227310180664
+dmx-vllm-bf16 | dmx-glyd | 8/8 | 4/8 | 399/403 | 1975 | 0.08264133560639485 | 0.05279384446031443 | 0.37743689920787915 | 2.825719382886824
+dory-vllm-bf16 | dmx-vllm-bf16 | 8/8 | 4/8 | 416/420 | 2007 | 0.19996337672945383 | 0.1275463104248047 | 1.102137565612793 | 2.8286056518554688
+dory-glyd | dmx-glyd | 8/8 | 4/8 | 383/387 | 1844 | 0.21084182949630437 | 0.12500007123805545 | 1.1334309763924892 | 2.249975641386939
+dory-vllm-bf16 | dory-glyd | 8/8 | 4/8 | 349/353 | 1725 | 0.08776015691205524 | 0.057150209757450554 | 0.42712581156028406 | 0.8398157048031507
+dory-vllm-bf16 | dmx-glyd | 8/8 | 4/8 | 336/340 | 1617 | 0.21265064711354315 | 0.14358925537401745 | 1.1367096553117584 | 2.217358475006275
+
+## dmx-vllm-bf16 (A) against dmx-vllm-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff      a_lp_of_b_choice    b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                    63        -                    -                     -                   -
+c-code       15             yes              64        64        none        64               64/64      0                    63        -                    -                     -                   -
+c-list       15             yes              64        64        none        64               64/64      0                    63        -                    -                     -                   -
+c-long       1730           yes              64        64        none        64               64/64      0.17432594299316406  40        -                    -                     -                   -
+chat-short   32             yes              64        64        none        64               64/64      0                    63        -                    -                     -                   -
+chat-system  33             yes              64        64        none        64               64/64      0                    63        -                    -                     -                   -
+chat-turns   51             yes              64        64        none        64               64/64      0                    63        -                    -                     -                   -
+chat-long    1732           yes              64        64        34          35               34/35      0.3798227310180664   6         0.09956932067871094  0.027156829833984375  -1.049401879310608  -1.0495030879974365
+
+## dmx-vllm-bf16 (A) against dmx-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      2.825719382886824    38        -                     -                 -                    -
+c-code       15             yes              64        64        none        64               64/64      0.4281204855575673   38        -                     -                 -                    -
+c-list       15             yes              64        64        23          24               23/24      0.2649572146750394   20        0.012067794799804688  0                 -0.6995238065719604  -0.6934771687472647
+c-long       1730           yes              64        64        38          39               38/39      0.21351549610537646  8         0.09310340881347656   0                 -2.160676956176758   -2.0831999021283103
+chat-short   32             yes              64        64        none        64               64/64      0.8854644474348774   0         -                     -                 -                    -
+chat-system  33             yes              64        64        63          64               63/64      0.43348408953070816  39        0.10000228881835938   0.25              -0.7491836547851562  -0.8298833398408263
+chat-turns   51             yes              64        64        19          20               19/20      0.6039217392153766   4         0.09181022644042969   0                 -0.787893533706665   -0.7383202017385351
+chat-long    1732           yes              64        64        none        64               64/64      0.602126095761303    4         -                     -                 -                    -
+
+## dory-vllm-bf16 (A) against dmx-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff     b_margin_at_diff      a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      2.8286056518554688  38        -                    -                     -                    -
+c-code       15             yes              64        64        none        64               64/64      1.3142564296722412  38        -                    -                     -                    -
+c-list       15             yes              64        64        none        64               64/64      1.694115161895752   37        -                    -                     -                    -
+c-long       1730           yes              64        64        3           4                3/4        0.3521544933319092  3         0.00689697265625     0.6638001203536987    -1.82193124294281    -2.1335768699645996
+chat-short   32             yes              64        64        none        64               64/64      1.2599081993103027  25        -                    -                     -                    -
+chat-system  33             yes              64        64        63          64               63/64      1.3125133514404297  4         0.5241431891918182   0.10000228881835938   -0.9923582077026367  -0.7491836547851562
+chat-turns   51             yes              64        64        59          60               59/60      1.2912073135375977  15        0.06465721130371094  0.3413829803466797    -0.8136323094367981  -0.9727059006690979
+chat-long    1732           yes              64        64        35          36               35/36      2.087935447692871   1         0.49785035848617554  0.004741668701171875  -1.2603867053985596  -0.9880841970443726
+
+## dory-glyd (A) against dmx-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        26          27               26/27      0.541803138198528   19        0                 0.1875            -1.152810585989677   -1.2476805694323012
+c-code       15             yes              64        64        none        64               64/64      1.4374991927588425  57        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      1.7433333871788008  36        -                 -                 -                    -
+c-long       1730           yes              64        64        3           4                3/4        0.4790612616978631  3         0.0625            0.75              -1.838278924611446   -2.171717662913583
+chat-short   32             yes              64        64        none        64               64/64      2.1874981999098573  0         -                 -                 -                    -
+chat-system  33             yes              64        64        none        64               64/64      1.2500106315546802  3         -                 -                 -                    -
+chat-turns   51             yes              64        64        63          64               63/64      1.310999129455972   50        0.125             0.375             -0.8667675435320703  -1.0034385209227885
+chat-long    1732           yes              64        64        35          36               35/36      2.249975641386939   1         0.375             0                 -1.2119553999210133  -0.9820714281196672
+
+## dory-vllm-bf16 (A) against dory-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        26          27               26/27      0.21992167139752894  15        0.017240524291992188  0                 -1.1367279291152954  -1.152810585989677
+c-code       15             yes              64        64        none        64               64/64      0.6222732603154526   51        -                     -                 -                    -
+c-list       15             yes              64        64        23          24               23/24      0.24421588088605262  4         0.1163787841796875    0                 -0.7533699870109558  -0.6934644780879893
+c-long       1730           yes              64        64        25          26               25/26      0.1482442249193774   0         0.07844734191894531   0                 -0.9959039688110352  -0.9487698949178949
+chat-short   32             yes              64        64        none        64               64/64      0.7781464156768756   0         -                     -                 -                    -
+chat-system  33             yes              64        64        none        64               64/64      0.8398157048031507   0         -                     -                 -                    -
+chat-turns   51             yes              64        64        19          20               19/20      0.6751110954236275   0         0.048274993896484375  0                 -0.7553983926773071  -0.7305617044483199
+chat-long    1732           yes              64        64        none        64               64/64      0.6020090839816348   56        -                     -                 -                    -
+
+## dory-vllm-bf16 (A) against dmx-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.7575566430252927   53        -                     -                 -                    -
+c-code       15             yes              64        64        none        64               64/64      1.2725731051101796   38        -                     -                 -                    -
+c-list       15             yes              64        64        23          24               23/24      0.6790739400580463   4         0.1163787841796875    0                 -0.7533699870109558  -0.6934771687472647
+c-long       1730           yes              64        64        3           4                3/4        0.40021358002922724  3         0.00689697265625      0.75              -1.82193124294281    -2.171717662913583
+chat-short   32             yes              64        64        none        64               64/64      1.37613601724642     29        -                     -                 -                    -
+chat-system  33             yes              64        64        none        64               64/64      1.168902623124417    3         -                     -                 -                    -
+chat-turns   51             yes              64        64        19          20               19/20      1.3203295380746276   15        0.048274993896484375  0                 -0.7553983926773071  -0.7383202017385351
+chat-long    1732           yes              64        64        35          36               35/36      2.217358475006275    1         0.49785035848617554   0                 -1.2603867053985596  -0.9820714281196672

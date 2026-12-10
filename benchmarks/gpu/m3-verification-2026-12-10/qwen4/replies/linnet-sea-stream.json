@@ -1,0 +1,33 @@
+{
+ "first_token_s": 0.062,
+ "completion_tokens": 92,
+ "decode_tokens_per_s": 100.17,
+ "chunks": 91,
+ "usage": {
+  "prompt_tokens": 30,
+  "completion_tokens": 92,
+  "total_tokens": 122,
+  "completion_tokens_details": {
+   "reasoning_tokens": 0
+  }
+ },
+ "text": "The sea stretches beyond the edge of every map we draw, indifferent and ancient, keeping its own counsel in salt and depth. Waves arrive with the patience of something that has been moving for longer than the shore has existed to receive them. Light fractures on the surface into a thousand trembling languages, none of which were meant for us. And at night the sound of it—relentless, unhurried—makes the land feel like the temporary thing.",
+ "request": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write four sentences about the sea."
+   }
+  ],
+  "max_tokens": 160,
+  "temperature": 0,
+  "seed": 1,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  },
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  }
+ }
+}

@@ -1,0 +1,55 @@
+== lock taken 2026-12-10T05:03:53Z
+card: 749 MiB, 16376 MiB; processes: 1350614, ~/actions-runners/cpu-1/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252 MiB;
+ram (GiB): total 60, used 17, free 32, cache 12, available 43
+
+=== saved,linnet 05:03:53
+serve linnet-1 (Qwen/Qwen4-35B-A3B:linnet ): up=1 after 146.37 s
+card: 14091 MiB, 16376 MiB; processes: 2093643, /w/target/release/glyd, 13554 MiB;
+ram (GiB): total 60, used 29, free 19, cache 33, available 31
+reply in 1.670 s: "content":"Paris"
+The ladder, from linnet at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the linnet level, 32768 tokens, with
+There is no pre-packed download of Qwen4-35B-A3B at the linnet level.
+Packing Qwen4-35B-A3B's experts for this GPU (linnet), once; every later start reads them from there: ~/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i5
+Packed in 1m48s (22.1 GB).
+Qwen4-35B-A3B at the linnet level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.
+Qwen4-35B-A3B: about 8.7 GiB on the GPU at the linnet level (about 5.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+Plan: linnet level, 32768 tokens of context for each of 4 users: 8.7 GiB of weights on the GPU, 3.9 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.5 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.6 GiB free; experts: 82 places a layer of 256 on the GPU, 20.6 GiB in the computer's memory (2.0 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 2m25s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 8.1 GiB of weights loaded (the plan counted 8.7 GiB), 32768 tokens of context.
+21G	$W/home/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i5
+serve linnet-2 (Qwen/Qwen4-35B-A3B:linnet ): up=1 after 33.811 s
+card: 14331 MiB, 16376 MiB; processes: 2505343, /w/target/release/glyd, 13794 MiB;
+ram (GiB): total 60, used 29, free 20, cache 32, available 31
+reply in 1.494 s: "content":"Paris"
+The ladder, from linnet at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the linnet level, 32768 tokens, with
+There is no pre-packed download of Qwen4-35B-A3B at the linnet level.
+Qwen4-35B-A3B at the linnet level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.
+Qwen4-35B-A3B: about 8.9 GiB on the GPU at the linnet level (about 5.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+Plan: linnet level, 32768 tokens of context for each of 4 users: 8.9 GiB of weights on the GPU, 3.9 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free; experts: 85 places a layer of 256 on the GPU, 20.6 GiB in the computer's memory (2.0 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 33s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 8.4 GiB of weights loaded (the plan counted 8.9 GiB), 32768 tokens of context.
+21G	$W/home/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i5
+
+=== ask,linnet 05:07:04
+serve linnet-ask (Qwen/Qwen4-35B-A3B:linnet --users 1 --context 8192): up=1 after 38.087 s
+card: 14163 MiB, 16376 MiB; processes: 2511751, /w/target/release/glyd, 13626 MiB;
+ram (GiB): total 60, used 47, free 2, cache 33, available 13
+[linnet capital] status 200 in 1.67 s; usage {'prompt_tokens': 35, 'completion_tokens': 2, 'total_tokens': 37, 'completion_tokens_details': {'reasoning_tokens': 0}}; finish stop
+   content: 'Paris'
+[linnet sea] status 200 in 1.20 s; usage {'prompt_tokens': 30, 'completion_tokens': 92, 'total_tokens': 122, 'completion_tokens_details': {'reasoning_tokens': 0}}; finish stop
+   content: 'The sea stretches beyond the edge of every map we draw, indifferent and ancient, keeping its own counsel in salt and depth. Waves arrive with the patience of something that has been moving for longer than the shore has existed to receive them. Light fractures on the surface into a thousand trembling languages, none of which were meant for us. And at night the sound of it—relentless, unhurried—makes the land feel like the temporary thing.'
+[linnet tool] status 200 in 0.59 s; usage {'prompt_tokens': 176, 'completion_tokens': 26, 'total_tokens': 202, 'completion_tokens_details': {'reasoning_tokens': 0}}; finish tool_calls
+   tool_calls: '[{"id": "chatcmpl-tool-3aa5a09e095a0e1c", "type": "function", "function": {"name": "get_weather", "arguments": "{\\"city\\": \\"Paris\\"}"}}]'
+[linnet think-tokens] status 200 in 0.00 s; usage {}; finish None
+[linnet think-tag] status 200 in 0.52 s; usage {'prompt_tokens': 33, 'completion_tokens': 32, 'total_tokens': 65, 'completion_tokens_details': {'reasoning_tokens': 0}}; finish length
+   content: "I cannot provide information related to illegal or potentially harmful content. My role is to offer safe and helpful assistance. If you have other questions, I'm here to"
+[linnet sea-stream] first token 0.062 s; 92 tokens; decode 100.17 tokens/s
+card: 14165 MiB, 16376 MiB; processes: 2511751, /w/target/release/glyd, 13628 MiB;
+The ladder, from linnet at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the linnet level, 8192 tokens, with
+There is no pre-packed download of Qwen4-35B-A3B at the linnet level.
+Qwen4-35B-A3B at the linnet level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.
+Qwen4-35B-A3B: about 12.0 GiB on the GPU at the linnet level (about 5.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+Plan: linnet level, 8192 tokens of context: 12.0 GiB of weights on the GPU, 0.8 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free; experts: 123 places a layer of 256 on the GPU, 20.6 GiB in the computer's memory (2.0 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 37s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 11.4 GiB of weights loaded (the plan counted 12.0 GiB), 8192 tokens of context.
+== lock given back 2026-12-10T05:07:52Z

@@ -1,0 +1,2 @@
+FAIL  long tool loop (12 round trips)  13 calls, expected 16383, final 'The last number returned was **16383**.', 26 s, cached tokens per turn [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+0 of 1 passed

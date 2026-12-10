@@ -1,0 +1,69 @@
+{
+ "model": {
+  "id": "Qwen/Qwen4-35B-A3B:linnet",
+  "repo": "Qwen/Qwen4-35B-A3B",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+ },
+ "level": {
+  "requested": "linnet",
+  "effective": "linnet",
+  "lossless": false
+ },
+ "memory": {
+  "gpu": 0,
+  "measured_at": 1796879263.083,
+  "engine_bytes": 13743022028,
+  "weights_bytes": 12280647380,
+  "kv_bytes": 194396160,
+  "state_bytes": 64536584,
+  "scratch_bytes": 1203441904,
+  "peak_bytes": 14259314700,
+  "peak_at": 1796879262.672,
+  "peak_since": 1796879225.462,
+  "device_total_bytes": 16717119488,
+  "device_free_bytes": 1866792960,
+  "devices": [
+   {
+    "gpu": 0,
+    "engine_bytes": 13743022028,
+    "peak_bytes": 14259314700,
+    "peak_at": 1796879262.672
+   }
+  ],
+  "not_counted": [
+   "the CUDA context and the kernels' code",
+   "cuBLAS's own workspace",
+   "the computer's memory"
+  ],
+  "pressure": {
+   "taken_bytes": 0,
+   "base_bytes": null,
+   "measured_at": null,
+   "since": null,
+   "most_bytes": 0,
+   "last_seen": null,
+   "short_steps": 0,
+   "short_at": null,
+   "short_error": null,
+   "sent_back": 0,
+   "ended": 0,
+   "holding": false,
+   "words": null
+  }
+ },
+ "load": {
+  "mode": "auto",
+  "uncached": true,
+  "lock": false,
+  "locked_bytes": 0,
+  "lock_refused_bytes": 0,
+  "pinned_bytes": 22162706984,
+  "lock_limit_bytes": 8388608,
+  "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)",
+  "warnings": []
+ },
+ "limits": {
+  "context_tokens": 8192,
+  "concurrency": 1
+ }
+}

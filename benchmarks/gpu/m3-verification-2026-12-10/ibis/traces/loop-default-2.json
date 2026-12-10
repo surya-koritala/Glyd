@@ -1,0 +1,375 @@
+{
+ "summary": {
+  "tag": "loop-default-2",
+  "temperature": null,
+  "calls": 20,
+  "turns": 20,
+  "every_call_right": true,
+  "twelve": false,
+  "final": "",
+  "last_number": 2097151,
+  "final_holds_it": false
+ },
+ "turns": [
+  {
+   "turn": 0,
+   "seconds": 2.17,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 339,
+   "completion_tokens": 26,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 1,
+     "n": 1,
+     "the chain's n": 1,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 1,
+   "seconds": 1.11,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 383,
+   "completion_tokens": 26,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 2,
+     "n": 3,
+     "the chain's n": 3,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 2,
+   "seconds": 1.43,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 427,
+   "completion_tokens": 26,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 3,
+     "n": 7,
+     "the chain's n": 7,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 3,
+   "seconds": 1.92,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 472,
+   "completion_tokens": 27,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 4,
+     "n": 15,
+     "the chain's n": 15,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 4,
+   "seconds": 2.41,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 518,
+   "completion_tokens": 27,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 5,
+     "n": 31,
+     "the chain's n": 31,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 5,
+   "seconds": 2.62,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 564,
+   "completion_tokens": 27,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 6,
+     "n": 63,
+     "the chain's n": 63,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 6,
+   "seconds": 2.25,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 611,
+   "completion_tokens": 28,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 7,
+     "n": 127,
+     "the chain's n": 127,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 7,
+   "seconds": 2.83,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 659,
+   "completion_tokens": 28,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 8,
+     "n": 255,
+     "the chain's n": 255,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 8,
+   "seconds": 1.64,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 707,
+   "completion_tokens": 28,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 9,
+     "n": 511,
+     "the chain's n": 511,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 9,
+   "seconds": 1.37,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 756,
+   "completion_tokens": 29,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 10,
+     "n": 1023,
+     "the chain's n": 1023,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 10,
+   "seconds": 1.21,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 806,
+   "completion_tokens": 29,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 11,
+     "n": 2047,
+     "the chain's n": 2047,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 11,
+   "seconds": 1.48,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 856,
+   "completion_tokens": 29,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 12,
+     "n": 4095,
+     "the chain's n": 4095,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 12,
+   "seconds": 2.82,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 906,
+   "completion_tokens": 29,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 13,
+     "n": 8191,
+     "the chain's n": 8191,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 13,
+   "seconds": 2.91,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 957,
+   "completion_tokens": 30,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 14,
+     "n": 16383,
+     "the chain's n": 16383,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 14,
+   "seconds": 2.28,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 1009,
+   "completion_tokens": 30,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 15,
+     "n": 32767,
+     "the chain's n": 32767,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 15,
+   "seconds": 2.11,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 1061,
+   "completion_tokens": 30,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 16,
+     "n": 65535,
+     "the chain's n": 65535,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 16,
+   "seconds": 1.13,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 1114,
+   "completion_tokens": 31,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 17,
+     "n": 131071,
+     "the chain's n": 131071,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 17,
+   "seconds": 0.86,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 1168,
+   "completion_tokens": 31,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 18,
+     "n": 262143,
+     "the chain's n": 262143,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 18,
+   "seconds": 0.89,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 1222,
+   "completion_tokens": 31,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 19,
+     "n": 524287,
+     "the chain's n": 524287,
+     "right": true
+    }
+   ]
+  },
+  {
+   "turn": 19,
+   "seconds": 0.87,
+   "finish": "tool_calls",
+   "content": null,
+   "reasoning": null,
+   "prompt_tokens": 1277,
+   "completion_tokens": 32,
+   "cached_tokens": null,
+   "calls": [
+    {
+     "call": 20,
+     "n": 1048575,
+     "the chain's n": 1048575,
+     "right": true
+    }
+   ]
+  }
+ ]
+}

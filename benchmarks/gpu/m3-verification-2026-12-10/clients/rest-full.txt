@@ -1,0 +1,61 @@
+== 2026-12-10T13:04:13Z ready after 189 s: Qwen/Qwen4-35B-A3B:wren --context 65536 --users 2 --reasoning-effort-map '{"none":{"enable_thinking":false},"minimal":{"enable_thinking":false},"medium":"high"}'
+== card in use: 20908 MiB, 23034 MiB
+== hermes
+== hermes
+FAIL hermes: 0 tool calls; answer.txt: glyd-49613566; reply:   ⚠ tirith security scanner enabled but not available — command scanning will use pattern matching only
+
+┌─ Reasoning ──────────────────────────────────────────────────────────────────┐
+I need to l
+== 1 failed in all (records in /data/glyd-scratch/v842/out/agents-hermes)
+== open-webui
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 39, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 141, in a_tool_call_through
+    assert word in text, f"the code word {word} is not in the reply"
+           ^^^^^^^^^^^^
+AssertionError: the code word glyd-79693797 is not in the reply
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 39, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 141, in a_tool_call_through
+    assert word in text, f"the code word {word} is not in the reply"
+           ^^^^^^^^^^^^
+AssertionError: the code word glyd-79693797 is not in the reply
+PASS the_model_list_has_the_glyd_model_from_both_connections
+PASS chat_through_ollama
+PASS chat_through_openai
+PASS a_streamed_chat
+  ollama: calls ['code_word']; reply ''
+  the stream's last lines:
+    b'data: {"id":"chatcmpl-d1921d6d-d2a5-4116-97af-94c42537c9c5","created":1796907940,"model":"Qwen/Qwen4-35B-A3B:wren","choices":[{"index":0,"logprobs":null,"finish_reason":null,"delta":{"reasoning_content":"The user wants me to call the code_word tool.","tool_calls":[{"index":0,"id":"call_361c0994a90da2d2","type":"function","function":{"name":"code_word","arguments":"{}"}}],"role":"assistant"}}],"obj'
+    b''
+    b'data: {"id":"chatcmpl-d1921d6d-d2a5-4116-97af-94c42537c9c5","created":1796907940,"model":"Qwen/Qwen4-35B-A3B:wren","choices":[{"index":0,"logprobs":null,"finish_reason":"tool_calls","delta":{}}],"object":"chat.completion.chunk","usage":{"input_tokens":179,"output_tokens":27,"total_tokens":206,"prompt_tokens":179,"completion_tokens":27,"response_token/s":54.85,"prompt_token/s":877.51,"total_duratio'
+    b''
+    b'data: [DONE]'
+    b''
+FAIL a_tool_call_through_ollama
+  openai: calls ['code_word', None, None]; reply ''
+  the stream's last lines:
+    b'data: {"id":"chatcmpl-16","object":"chat.completion.chunk","created":1796907940,"model":"Qwen/Qwen4-35B-A3B:wren","system_fingerprint":"glyd-0.39.0-cddacc81","choices":[{"index":0,"delta":{"reasoning_content":".","reasoning":"."},"logprobs":null,"finish_reason":null}]}'
+    b''
+    b'data: {"id":"chatcmpl-16","object":"chat.completion.chunk","created":1796907940,"model":"Qwen/Qwen4-35B-A3B:wren","system_fingerprint":"glyd-0.39.0-cddacc81","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"chatcmpl-tool-a30836198fb86750","type":"function","function":{"name":"code_word"}}]},"logprobs":null,"finish_reason":null}]}'
+    b''
+    b'data: {"id":"chatcmpl-16","object":"chat.completion.chunk","created":1796907940,"model":"Qwen/Qwen4-35B-A3B:wren","system_fingerprint":"glyd-0.39.0-cddacc81","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{"}}]},"logprobs":null,"finish_reason":null}]}'
+    b''
+    b'data: {"id":"chatcmpl-16","object":"chat.completion.chunk","created":1796907940,"model":"Qwen/Qwen4-35B-A3B:wren","system_fingerprint":"glyd-0.39.0-cddacc81","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"logprobs":null,"finish_reason":null}]}'
+    b''
+    b'data: {"id":"chatcmpl-16","object":"chat.completion.chunk","created":1796907940,"model":"Qwen/Qwen4-35B-A3B:wren","system_fingerprint":"glyd-0.39.0-cddacc81","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"tool_calls"}]}'
+    b''
+    b'data: [DONE]'
+    b''
+FAIL a_tool_call_through_openai
+2 failed
+== probe_llamaindex
+/data/glyd-scratch/v842/w/probe_llamaindex.py:52: RuntimeWarning: coroutine 'BasicRuntime.run_workflow.<locals>.run_with_concurrency_limit' was never awaited
+  print("error:", type(e).__name__, e)
+RuntimeWarning: Enable tracemalloc to get the object allocation traceback
+error: RuntimeError no running event loop
+the forced call's stream:
+
+== 2026-12-10T13:06:14Z done, status 0

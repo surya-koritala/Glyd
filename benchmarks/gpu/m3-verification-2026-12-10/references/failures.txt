@@ -1,0 +1,22 @@
+# The reference runs that did not run to the end, each with the lines of its server's log that say why (scripts/session.sh keeps the whole log; not in the tree).
+
+## dory-ref-f32 (RTX 4080 SUPER): vLLM 0.35.0 --dtype float32 --cpu-offload-gb 8
+INFO 12-10 07:44:17 [base.py:139] Offloader set to UVAOffloader
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 1.25 GiB. GPU 0 has a total capacity of 15.57 GiB of which 712.31 MiB is free. Including non-PyTorch memory, this process has 14.39 GiB memory in use. Of the allocated memory 14.07 GiB is allocated by PyTorch, an
+
+## dory-l4-ref-f32, first try (L4): vLLM 0.35.0 --dtype float32, its default attention backend
+triton.runtime.errors.OutOfResources: out of resource: shared memory, Required: 116992, Hardware limit: 101376. Reducing block sizes or `num_stages` may help.
+(in vllm/v1/attention/ops/triton_unified_attention.py, the Triton attention)
+
+## dory-l4-ref-f32, second try (L4): --attention-backend FLEX_ATTENTION --max-model-len 4096
+ValueError: To serve at least one request with the model's max seq len (4096), (1.77 GiB KV cache is needed, which is larger than the available KV cache memory (1.33 GiB). Based on the available memory, the estimated maximum model length is 3072. The KV cache gets what is left after the model, its activations, CUDA graphs and wa
+
+## dory-l4-ref-f32 (L4): --attention-backend FLEX_ATTENTION --max-model-len 2048: the four completions answered, then
+gb_type="Dynamo recompile limit exceeded",
+torch._dynamo.exc.Unsupported: Dynamo recompile limit exceeded
+
+## nanb-ref-f32, first try (RTX 4080 SUPER): SGLang 1.0.0 --dtype float32 ... --disable-cuda-graph
+sglang serve: error: --disable-cuda-graph was removed in SGLang 1.0; use --disable-decode-cuda-graph --disable-prefill-cuda-graph.
+
+## nanb-ref-f32 (RTX 4080 SUPER): SGLang 1.0.0 --dtype float32 --attention-backend triton --cpu-offload-gb 8
+[2026-12-10 07:52:40 PID105] RuntimeError: rmsnorm(at::Tensor&, at::Tensor&, at::Tensor&, double, bool)::<lambda()> failed to dispatch data type Float

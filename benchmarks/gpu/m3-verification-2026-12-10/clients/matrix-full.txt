@@ -1,0 +1,257 @@
+== 2026-12-10T10:47:06Z ready after 822 s: Qwen/Qwen4-35B-A3B:wren --context 65536 --users 2
+== card in use: 20908 MiB, 23034 MiB
+== run.sh
+== openai
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openai_check.py", line 35, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/openai_check.py", line 113, in responses_text
+    r = c.responses.create(model=model, input="Reply with the single word: pong", instructions="Be brief.", max_output_tokens=64, temperature=0, reasoning={"effort": "minimal"})
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/resources/responses/responses.py", line 1434, in create
+    return self._post(
+           ^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1484, in post
+    return cast(ResponseT, self.request(cast_to, opts, stream=stream, stream_cls=stream_cls))
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1258, in request
+    raise self._make_status_error_from_response(err.response) from None
+openai.BadRequestError: Error code: 400 - the chat template: invalid operation: Unexpected reasoning effort none. Supported efforts are xhigh, high, low and off. (in chat:100)
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openai_check.py", line 35, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/openai_check.py", line 129, in responses_input_items
+    r = c.responses.create(model=model, input=[{"role": "developer", "content": "Answer in one word."}, {"role": "user", "content": [{"type": "input_text", "text": "Capital of France?"}]}], max_output_tokens=64, temperature=0, reasoning={"effort": "minimal"})
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/resources/responses/responses.py", line 1434, in create
+    return self._post(
+           ^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1484, in post
+    return cast(ResponseT, self.request(cast_to, opts, stream=stream, stream_cls=stream_cls))
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1258, in request
+    raise self._make_status_error_from_response(err.response) from None
+openai.BadRequestError: Error code: 400 - the chat template: invalid operation: Unexpected reasoning effort none. Supported efforts are xhigh, high, low and off. (in chat:100)
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openai_check.py", line 35, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/openai_check.py", line 134, in responses_stream
+    with c.responses.stream(model=model, input="Count: one two three", max_output_tokens=64, temperature=0, reasoning={"effort": "minimal"}) as s:
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/lib/streaming/responses/_responses.py", line 119, in __enter__
+    raw_stream = self.__api_request()
+                 ^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/resources/responses/responses.py", line 1434, in create
+    return self._post(
+           ^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1484, in post
+    return cast(ResponseT, self.request(cast_to, opts, stream=stream, stream_cls=stream_cls))
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1258, in request
+    raise self._make_status_error_from_response(err.response) from None
+openai.BadRequestError: Error code: 400 - the chat template: invalid operation: Unexpected reasoning effort none. Supported efforts are xhigh, high, low and off. (in chat:100)
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openai_check.py", line 35, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/openai_check.py", line 162, in responses_json_schema
+    r = c.responses.create(model=model, input="Weather in Paris is 18 degrees. Give it as JSON.", max_output_tokens=200, temperature=0, reasoning={"effort": "minimal"},
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/resources/responses/responses.py", line 1434, in create
+    return self._post(
+           ^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1484, in post
+    return cast(ResponseT, self.request(cast_to, opts, stream=stream, stream_cls=stream_cls))
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1258, in request
+    raise self._make_status_error_from_response(err.response) from None
+openai.BadRequestError: Error code: 400 - the chat template: invalid operation: Unexpected reasoning effort none. Supported efforts are xhigh, high, low and off. (in chat:100)
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openai_check.py", line 35, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/openai_check.py", line 170, in responses_continue_from_a_stored_one
+    r1 = c.responses.create(model=model, input=first, max_output_tokens=64, temperature=0, reasoning={"effort": "minimal"})
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/resources/responses/responses.py", line 1434, in create
+    return self._post(
+           ^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1484, in post
+    return cast(ResponseT, self.request(cast_to, opts, stream=stream, stream_cls=stream_cls))
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1258, in request
+    raise self._make_status_error_from_response(err.response) from None
+openai.BadRequestError: Error code: 400 - the chat template: invalid operation: Unexpected reasoning effort none. Supported efforts are xhigh, high, low and off. (in chat:100)
+PASS models
+PASS chat
+PASS chat_stream_with_usage
+PASS seed_is_reproducible
+PASS tools
+PASS tools_streamed_and_parallel_off
+PASS response_format_json_schema
+FAIL responses_text
+FAIL responses_input_items
+FAIL responses_stream
+PASS responses_function_call_round_trip
+PASS responses_function_call_streamed
+FAIL responses_json_schema
+FAIL responses_continue_from_a_stored_one
+PASS errors
+5 failed
+== anthropic
+PASS messages
+PASS stream
+PASS thinking_blocks
+PASS stop_sequence
+PASS tool_use_round_trip
+PASS tool_use_streamed
+PASS counts_and_models
+PASS errors
+all passed
+== ollama
+PASS version_tags_ps_show
+PASS chat
+PASS chat_stream
+PASS thinking
+PASS generate_and_stream
+PASS tools
+PASS format_json_and_schema
+PASS options_seed_and_stop
+PASS wire_format
+PASS errors
+all passed
+== langchain
+PASS openai_invoke
+PASS openai_stream
+PASS openai_tools
+PASS anthropic_invoke
+PASS anthropic_stream
+PASS anthropic_tools
+PASS ollama_invoke
+PASS ollama_stream
+PASS ollama_tools
+all passed
+== openresponses
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openresponses_check.py", line 22, in <module>
+    SPEC = json.load(open(os.path.join(HERE, "openresponses", "openapi.json")))
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/data/glyd-scratch/v842/w/clients/openresponses/openapi.json'
+== 6 failed in all
+== tiny_check.py
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 57, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 250, in responses_shapes_and_forced_call
+    r = c.responses.create(model=model, input="Hi", max_output_tokens=16, reasoning={"effort": "none"})
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/resources/responses/responses.py", line 1434, in create
+    return self._post(
+           ^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1484, in post
+    return cast(ResponseT, self.request(cast_to, opts, stream=stream, stream_cls=stream_cls))
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1258, in request
+    raise self._make_status_error_from_response(err.response) from None
+openai.BadRequestError: Error code: 400 - the chat template: invalid operation: Unexpected reasoning effort none. Supported efforts are xhigh, high, low and off. (in chat:100)
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 57, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 313, in anthropic_errors
+    raise AssertionError("a prompt past the context answered")
+AssertionError: a prompt past the context answered
+Error getting response
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 57, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 421, in agents_sdk_responses_forced_call_round_trip
+    agents_sdk("responses")
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 407, in agents_sdk
+    result = Runner.run_sync(agent, "What is the weather in Paris?", max_turns=4, run_config=RunConfig(tracing_disabled=True))
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/run.py", line 460, in run_sync
+    return runner.run_sync(
+           ^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/run.py", line 2569, in run_sync
+    return self._run_sync_impl(starting_agent, input, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/run.py", line 2664, in _run_sync_impl
+    return default_loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/base_events.py", line 687, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/run.py", line 623, in run
+    return await self._run_impl(starting_agent, input, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/run.py", line 1946, in _run_impl
+    turn_result = await model_task
+                  ^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/run_internal/run_loop.py", line 987, in preserve_tool_task_cancellation
+    return await awaitable
+           ^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/run_internal/run_loop.py", line 3061, in run_single_turn
+    new_response = await get_new_response(
+                   ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/run_internal/run_loop.py", line 3243, in get_new_response
+    new_response = await get_response_with_retry(
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/run_internal/model_retry.py", line 637, in get_response_with_retry
+    response = await _await_model_attempt(get_response(), timeout)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/run_internal/model_retry.py", line 305, in _await_model_attempt
+    return await awaitable
+           ^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/models/openai_responses.py", line 631, in get_response
+    response = await self._fetch_response(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/agents/models/openai_responses.py", line 917, in _fetch_response
+    response = await client.responses.create(**create_kwargs)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/resources/responses/responses.py", line 3441, in create
+    return await self._post(
+           ^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 2095, in post
+    return await self.request(cast_to, opts, stream=stream, stream_cls=stream_cls)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/glyd-scratch/v842/venv/lib/python3.12/site-packages/openai/_base_client.py", line 1880, in request
+    raise self._make_status_error_from_response(err.response) from None
+openai.BadRequestError: Error code: 400 - the chat template: invalid operation: Unexpected reasoning effort none. Supported efforts are xhigh, high, low and off. (in chat:100)
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 57, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 465, in llamaindex_function_agent_streamed_forced_call_round_trip
+    llamaindex(True)
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 457, in llamaindex
+    round_trip(wire, calls)
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 375, in round_trip
+    args = json.loads(trips[0][1])
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/json/decoder.py", line 340, in decode
+    raise JSONDecodeError("Extra data", s, end)
+json.decoder.JSONDecodeError: Extra data: line 1 column 7 (char 6)
+PASS openai_models_and_chat
+PASS openai_stream_and_usage
+PASS openai_thinking_is_reasoning
+PASS openai_several_choices_and_a_seed
+PASS openai_json_schema_is_valid
+PASS openai_json_object_is_json
+PASS openai_forced_tool_calls_are_valid
+PASS openai_tool_result_is_read
+FAIL responses_shapes_and_forced_call
+PASS openai_errors
+PASS anthropic_messages_stream_and_counts
+PASS anthropic_forced_tool_use_is_valid
+PASS anthropic_thinking_block
+FAIL anthropic_errors
+PASS ollama_chat_generate_and_names
+PASS ollama_format_schema_is_valid
+PASS langchain_chat_models_and_forced_tools
+     the call: get_weather({'city': 'Paris', 'days': 1})
+PASS agents_sdk_chat_completions_forced_call_round_trip
+FAIL agents_sdk_responses_forced_call_round_trip
+     the call: get_weather({'city': 'Paris', 'days': 1})
+PASS llamaindex_function_agent_forced_call_round_trip
+FAIL llamaindex_function_agent_streamed_forced_call_round_trip
+4 failed
+== 2026-12-10T10:48:37Z done, status 4

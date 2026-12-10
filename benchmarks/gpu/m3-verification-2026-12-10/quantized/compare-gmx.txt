@@ -1,0 +1,147 @@
+# gmx (bf16 release: gran; reference: vllm)
+
+## The token ids each engine makes of the eight prompts (A: Glyd, B: the reference; /tokenize)
+prompt       tokens_a  tokens_b  same  first_diff  a_ids_there  b_ids_there
+c-short      5         5         yes   -           -            -
+c-code       17        17        yes   -           -            -
+c-list       15        15        yes   -           -            -
+c-long       1742      1742      yes   -           -            -
+chat-short   29        29        yes   -           -            -
+chat-system  32        32        yes   -           -            -
+chat-turns   46        46        yes   -           -            -
+chat-long    1749      1749      yes   -           -            -
+
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+gmx-vllm-bf16 | gmx-vllm-bf16-again | 8/8 | 8/8 | 512/512 | 2551 | 0.016748905038553048 | 0 | 0.24985790252685547 | 0.47922635078430176
+gmx-sgl-bf16 | gmx-sgl-bf16-again | 8/8 | 8/8 | 512/512 | 2520 | 0.07882925280287592 | 0.03606930375099182 | 0.375 | 1
+gmx-vllm-bf16 | gmx-sgl-bf16 | 8/8 | 6/8 | 462/464 | 2281 | 0.09180154236334565 | 0.06188011169433594 | 0.5 | 1.1241035461425781
+gmx-vllm-bf16 | gmx-glyd | 8/8 | 5/8 | 436/439 | 2148 | 0.08893227747473557 | 0.06156576019995086 | 0.4999873611937602 | 0.8750001315570302
+gmx-sgl-bf16 | gmx-glyd | 8/8 | 7/8 | 486/487 | 2394 | 0.08936516888202962 | 0.062493335425848784 | 0.49984143148299864 | 0.74999999993031
+gran-vllm-bf16 | gmx-vllm-bf16 | 8/8 | 1/8 | 168/175 | 744 | 0.7892278110175763 | 0.4107168912887573 | 4.375 | 6.28147554397583
+gran-glyd | gmx-glyd | 8/8 | 1/8 | 168/175 | 740 | 0.7772270502823627 | 0.37526871944979945 | 4.499830068456269 | 5.9834813265972535
+gran-vllm-bf16 | gran-glyd | 8/8 | 7/8 | 470/471 | 2315 | 0.09206557968898303 | 0.05185817817457661 | 0.6147110048797657 | 2.374997198228577
+gran-vllm-f32 | gran-vllm-bf16 | 8/8 | 3/8 | 356/361 | 1767 | 0.07351295516612713 | 0.04463481903076172 | 0.4242515563964844 | 0.7474498748779297
+gran-vllm-f32 | gran-glyd | 8/8 | 4/8 | 398/402 | 1971 | 0.07009474929969857 | 0.04541965523157998 | 0.3930706039779679 | 0.7370578829315235
+gran-vllm-bf16 | gmx-glyd | 8/8 | 1/8 | 168/175 | 744 | 0.7903781627595939 | 0.4222122124444745 | 4.374999957832962 | 6.103837979081462
+
+## gmx-vllm-bf16 (A) against gmx-vllm-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+c-code       17             yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+c-long       1742           yes              64        64        none        64               64/64      0.37656354904174805  60        -                 -                 -                 -
+chat-short   29             yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+chat-system  32             yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+chat-turns   46             yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+chat-long    1749           yes              64        64        none        64               64/64      0.47922635078430176  11        -                 -                 -                 -
+
+## gmx-sgl-bf16 (A) against gmx-sgl-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.8744401931762695   56        -                 -                 -                 -
+c-code       17             yes              64        64        none        64               64/64      0.3749837875366211   17        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0.4374828338623047   7         -                 -                 -                 -
+c-long       1742           yes              64        64        none        64               64/64      0.37222957611083984  60        -                 -                 -                 -
+chat-short   29             yes              64        64        none        64               64/64      1                    56        -                 -                 -                 -
+chat-system  32             yes              64        64        none        64               64/64      0.465728759765625    18        -                 -                 -                 -
+chat-turns   46             yes              64        64        none        64               64/64      0.5                  3         -                 -                 -                 -
+chat-long    1749           yes              64        64        none        64               64/64      0.375                62        -                 -                 -                 -
+
+## gmx-vllm-bf16 (A) against gmx-sgl-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      1.1241035461425781   56        -                 -                 -                    -
+c-code       17             yes              64        64        none        64               64/64      0.8748264312744141   41        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.49980735778808594  37        -                 -                 -                    -
+c-long       1742           yes              64        64        none        64               64/64      0.37449169158935547  60        -                 -                 -                    -
+chat-short   29             yes              64        64        none        64               64/64      0.75                 53        -                 -                 -                    -
+chat-system  32             yes              64        64        29          30               29/30      0.6246519088745117   13        0.25              0                 -0.8439048528671265  -0.7104542851448059
+chat-turns   46             yes              64        64        49          50               49/50      0.6249780654907227   17        0.25              0                 -0.826038122177124   -0.6932334899902344
+chat-long    1749           yes              64        64        none        64               64/64      0.5                  8         -                 -                 -                    -
+
+## gmx-vllm-bf16 (A) against gmx-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        38          39               38/39      0.3484539584319606   31        0.25              0.25              -1.6066086292266846  -1.615378079260843
+c-code       17             yes              64        64        none        64               64/64      0.7498425895242207   41        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.49983667615626004  37        -                 -                 -                    -
+c-long       1742           yes              64        64        none        64               64/64      0.7515558010516337   60        -                 -                 -                    -
+chat-short   29             yes              64        64        none        64               64/64      0.8750001315570302   53        -                 -                 -                    -
+chat-system  32             yes              64        64        29          30               29/30      0.7499964849831926   1         0.25              0.25              -0.8439048528671265  -0.8441709698244537
+chat-turns   46             yes              64        64        49          50               49/50      0.7499974944351422   30        0.25              0                 -0.826038122177124   -0.6932320613911642
+chat-long    1749           yes              64        64        none        64               64/64      0.6249996885367253   8         -                 -                 -                    -
+
+## gmx-sgl-bf16 (A) against gmx-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        38          39               38/39      0.49647975120385013  37        0.375             0.25              -1.6936595439910889  -1.615378079260843
+c-code       17             yes              64        64        none        64               64/64      0.4999998114249351   55        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.3749455108120401   16        -                 -                 -                    -
+c-long       1742           yes              64        64        none        64               64/64      0.5020469473776998   36        -                 -                 -                    -
+chat-short   29             yes              64        64        none        64               64/64      0.74999999993031     56        -                 -                 -                    -
+chat-system  32             yes              64        64        none        64               64/64      0.7499953483235231   63        -                 -                 -                    -
+chat-turns   46             yes              64        64        none        64               64/64      0.5000000741548192   56        -                 -                 -                    -
+chat-long    1749           yes              64        64        none        64               64/64      0.49999932370524647  61        -                 -                 -                    -
+
+## gran-vllm-bf16 (A) against gmx-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff    b_margin_at_diff    a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        4           5                4/5        1.2393943071365356  3         0.3749999403953552  0.625               -1.0605649948120117  -1.3890390396118164
+c-code       17             yes              64        64        none        64               64/64      3.4999990463256836  55        -                   -                   -                    -
+c-list       15             yes              64        64        31          32               31/32      3.124789237976074   16        0.625               0.375               -1.1052004098892212  -0.9840511679649353
+c-long       1742           yes              64        64        2           3                2/3        0.8023848533630371  1         0.25                0.25                -1.6274114847183228  -1.6276166439056396
+chat-short   29             yes              64        64        33          34               33/34      5.375               13        0.75                0.3750000596046448  -1.4869142770767212  -1.8419878482818604
+chat-system  32             yes              64        64        0           1                0/1        3.809581756591797   0         0.7500000298023224  1.4999999552965164  -1.1369062662124634  -1.702324628829956
+chat-turns   46             yes              64        64        18          19               18/19      5.741288185119629   0         1.4999999701976776  1.4999999701976776  -1.7106080055236816  -1.7421261072158813
+chat-long    1749           yes              64        64        16          17               16/17      6.28147554397583    0         1.2499999403953552  0.6250000596046448  -1.5561771392822266  -1.0730018615722656
+
+## gran-glyd (A) against gmx-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        4           5                4/5        1.1814009880264855  3         0.375             0.5               -1.0578871500606404  -1.3015855908319764
+c-code       17             yes              64        64        none        64               64/64      3.1249992880126243  55        -                 -                 -                    -
+c-list       15             yes              64        64        31          32               31/32      2.4981283783538757  10        0.5               0.375             -1.0245182143328542  -0.9798771995134565
+c-long       1742           yes              64        64        2           3                2/3        0.9453800991325068  0         0.125             0.375             -1.7568366518788032  -1.6686128698962115
+chat-short   29             yes              64        64        33          34               33/34      5.374999976695264   13        0.75              0.375             -1.5257205230216933  -1.8329453021966131
+chat-system  32             yes              64        64        0           1                0/1        3.4346933158125097  0         0.75              1.5               -1.136911666795985   -1.7022183509834754
+chat-turns   46             yes              64        64        18          19               18/19      5.86642084136237    0         1.5               1.5               -1.7095699533650546  -1.7422434571801588
+chat-long    1749           yes              64        64        16          17               16/17      5.9834813265972535  0         1.375             0.625             -1.658763520737299   -1.0702505677035923
+
+## gran-vllm-bf16 (A) against gran-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.6249994144046127   46        -                 -                 -                    -
+c-code       17             yes              64        64        none        64               64/64      0.8124902399252711   41        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      2.374997198228577    54        -                 -                 -                    -
+c-long       1742           yes              64        64        none        64               64/64      0.3453766720950284   5         -                 -                 -                    -
+chat-short   29             yes              64        64        none        64               64/64      0.5000001388998072   5         -                 -                 -                    -
+chat-system  32             yes              64        64        none        64               64/64      1.2468629506072588   14        -                 -                 -                    -
+chat-turns   46             yes              64        64        none        64               64/64      0.7500001211851313   7         -                 -                 -                    -
+chat-long    1749           yes              64        64        22          23               22/23      0.49997646032909415  7         0                 0.25              -0.7489522099494934  -0.8808820651332283
+
+## gran-vllm-f32 (A) against gran-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.7474498748779297   40        -                     -                 -                    -
+c-code       17             yes              64        64        none        64               64/64      0.29972076416015625  32        -                     -                 -                    -
+c-list       15             yes              64        64        40          41               40/41      0.5499839782714844   13        0.01904296875         0                 -0.7117128968238831  -0.7021713852882385
+c-long       1742           yes              64        64        58          59               58/59      0.317887544631958    49        0.02228546142578125   0                 -1.8279708623886108  -1.8469295501708984
+chat-short   29             yes              64        64        0           1                0/1        0.11338996887207031  0         0.022325575351715088  0                 -1.010849952697754   -0.9854978322982788
+chat-system  32             yes              64        64        none        64               64/64      0.622802734375       16        -                     -                 -                    -
+chat-turns   46             yes              64        64        44          45               44/45      0.4865303039550781   14        0.0388031005859375    0                 -0.7134593725204468  -0.6937852501869202
+chat-long    1749           yes              64        64        22          23               22/23      0.546961784362793    12        0.11066055297851562   0                 -0.8045949339866638  -0.7489522099494934
+
+## gran-vllm-f32 (A) against gran-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.6784801408655454   20        -                     -                 -                    -
+c-code       17             yes              64        64        none        64               64/64      0.6582496317099391   41        -                     -                 -                    -
+c-list       15             yes              64        64        40          41               40/41      0.20038839466987568  16        0.01904296875         0                 -0.7117128968238831  -0.7026609978186329
+c-long       1742           yes              64        64        58          59               58/59      0.3177323703213695   49        0.02228546142578125   0                 -1.8279708623886108  -1.8499403129232732
+chat-short   29             yes              64        64        0           1                0/1        0.10689775733676399  0         0.022325575351715088  0                 -1.010849952697754   -1.0152097484615759
+chat-system  32             yes              64        64        none        64               64/64      0.7370578829315235   3         -                     -                 -                    -
+chat-turns   46             yes              64        64        44          45               44/45      0.5429383536070063   7         0.0388031005859375    0                 -0.7134593725204468  -0.6938305889013776
+chat-long    1749           yes              64        64        none        64               64/64      0.5281387302735148   0         -                     -                 -                    -
+
+## gran-vllm-bf16 (A) against gmx-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff    b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        4           5                4/5        1.1412459938086421  3         0.3749999403953552  0.5               -1.0605649948120117  -1.3015855908319764
+c-code       17             yes              64        64        none        64               64/64      3.1249992349007485  55        -                   -                 -                    -
+c-list       15             yes              64        64        31          32               31/32      3.2498093948886435  16        0.625               0.375             -1.1052004098892212  -0.9798771995134565
+c-long       1742           yes              64        64        2           3                2/3        0.8108743509795318  1         0.25                0.375             -1.6274114847183228  -1.6686128698962115
+chat-short   29             yes              64        64        33          34               33/34      5.499999935118055   13        0.75                0.375             -1.4869142770767212  -1.8329453021966131
+chat-system  32             yes              64        64        0           1                0/1        3.6846882728568566  0         0.7500000298023224  1.5               -1.1369062662124634  -1.7022183509834754
+chat-turns   46             yes              64        64        18          19               18/19      5.741423640333821   0         1.4999999701976776  1.5               -1.7106080055236816  -1.7422434571801588
+chat-long    1749           yes              64        64        16          17               16/17      6.103837979081462   0         1.2499999403953552  0.625             -1.5561771392822266  -1.0702505677035923

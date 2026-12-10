@@ -1,0 +1,66 @@
+{
+ "picture": "circles",
+ "size": [
+  256,
+  256
+ ],
+ "png_bytes": 986,
+ "api": "anthropic",
+ "status": 200,
+ "seconds": 0.45,
+ "prompt_and_reply_tokens": [
+  102,
+  2
+ ],
+ "stop": "end_turn",
+ "reply": "3",
+ "right": true,
+ "card_after": {
+  "used_mib": "14618",
+  "processes": "707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252"
+ },
+ "request": {
+  "model": "x",
+  "max_tokens": 64,
+  "temperature": 0,
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "media_type": "image/png",
+       "data": "<986 bytes of PNG, base64>"
+      }
+     },
+     {
+      "type": "text",
+      "text": "How many circles are in this picture? Answer with a number."
+     }
+    ]
+   }
+  ]
+ },
+ "response": {
+  "id": "msg_3c186dc70039a19500000009",
+  "type": "message",
+  "role": "assistant",
+  "model": "Qwen/Qwen4-35B-A3B:kestrel",
+  "content": [
+   {
+    "type": "text",
+    "text": "3"
+   }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+   "input_tokens": 102,
+   "output_tokens": 2,
+   "cache_creation_input_tokens": 0,
+   "cache_read_input_tokens": 0
+  }
+ }
+}

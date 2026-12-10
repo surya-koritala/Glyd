@@ -1,0 +1,74 @@
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+llama-LFM3-1.7B-Q4_K_M | glyd-LFM3-1.7B-Q4_K_M | 8/8 | 3/8 | 272/277 | 1348 | 0.08352902513448822 | 0.05740726632298632 | 0.3709464505292992 | 0.639554783324872
+llama-LFM3-1.7B-Q8_0 | glyd-LFM3-1.7B-Q8_0 | 8/8 | 6/8 | 389/391 | 1902 | 0.09019022471611406 | 0.06346027142702582 | 0.42783487778075013 | 0.906130790567552
+llama-f32-LFM3-1.7B-Q4_K_M | glyd-LFM3-1.7B-Q4_K_M | 8/8 | 6/8 | 384/386 | 1895 | 0.05972821132304358 | 0.040310358457713136 | 0.32003616651800115 | 1.0442457407452466
+llama-f32-LFM3-1.7B-Q8_0 | glyd-LFM3-1.7B-Q8_0 | 8/8 | 6/8 | 373/375 | 1832 | 0.06873877001564234 | 0.0423356451392749 | 0.4081116008640606 | 0.6470392948816475
+llama-f32-LFM3-1.7B-Q4_K_M | llama-LFM3-1.7B-Q4_K_M | 8/8 | 4/8 | 311/315 | 1546 | 0.06463801059821876 | 0.044413208961486816 | 0.32288455963134766 | 0.5844612121582031
+llama-f32-LFM3-1.7B-Q8_0 | llama-LFM3-1.7B-Q8_0 | 8/8 | 6/8 | 376/378 | 1849 | 0.08472584960604501 | 0.053853750228881836 | 0.4322948455810547 | 0.8490958213806152
+
+## llama-LFM3-1.7B-Q4_K_M (A) against glyd-LFM3-1.7B-Q4_K_M (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        49          50               49/50      0.639554783324872    16        0.11746037006378174   0.125             -1.5288207530975342  -1.5056647338709652
+c-code       13             yes              64        64        13          14               13/14      0.6021808018911337   8         0.10606187582015991   0                 -0.9104929566383362  -0.8717425516268023
+c-list       15             yes              64        64        29          30               29/30      0.5220759998344988   16        0.00128173828125      0.125             -0.6949070692062378  -0.7587684907668795
+c-long       1687           yes              64        64        none        64               64/64      0.283751626945012    61        -                     -                 -                    -
+chat-short   25             yes              64        64        25          26               25/26      0.36420103336804743  0         0.18440628051757812   0                 -1.4073044061660767  -1.2862959693371074
+chat-system  33             yes              35        34        16          17               16/17      0.3650970464639798   0         0.004238128662109375  0.25              -0.8798933625221252  -1.0124405842231923
+chat-turns   42             yes              12        12        none        12               12/12      0.5820932698939068   0         -                     -                 -                    -
+chat-long    1703           yes              64        64        none        64               64/64      0.5741869184929094   0         -                     -                 -                    -
+
+## llama-LFM3-1.7B-Q8_0 (A) against glyd-LFM3-1.7B-Q8_0 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        47          48               47/48      0.48129142898326904  34        0.014072418212890625  0                 -1.2520149946212769  -1.2810545612963438
+c-code       13             yes              64        64        50          51               50/51      0.906130790567552    48        0.011182785034179688  0.125             -1.437493920326233   -1.4977693228474074
+c-list       15             yes              64        64        none        64               64/64      0.6513120944456254   10        -                     -                 -                    -
+c-long       1687           yes              64        64        none        64               64/64      0.7779821736642845   1         -                     -                 -                    -
+chat-short   25             yes              64        64        none        64               64/64      0.4820341978308669   0         -                     -                 -                    -
+chat-system  33             yes              34        34        none        34               34/34      0.6757955799069002   14        -                     -                 -                    -
+chat-turns   42             yes              2         2         none        2                2/2        0.7697379511885636   1         -                     -                 -                    -
+chat-long    1703           yes              64        64        none        64               64/64      0.5517596050861862   20        -                     -                 -                    -
+
+## llama-f32-LFM3-1.7B-Q4_K_M (A) against glyd-LFM3-1.7B-Q4_K_M (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.24571545558679375  56        -                    -                 -                    -
+c-code       13             yes              64        64        none        64               64/64      1.0442457407452466   43        -                    -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.18126572212643666  13        -                    -                 -                    -
+c-long       1687           yes              64        64        none        64               64/64      0.21698559757547997  62        -                    -                 -                    -
+chat-short   25             yes              64        64        25          26               25/26      0.2032932880067193   0         0.13394927978515625  0                 -1.381619930267334   -1.2862959693371074
+chat-system  33             yes              34        34        27          28               27/28      0.2578913765575166   19        0.14398962259292603  0                 -0.7740333676338196  -0.6991586541335622
+chat-turns   42             yes              12        12        none        12               12/12      0.2416758847925884   0         -                    -                 -                    -
+chat-long    1703           yes              64        64        none        64               64/64      0.27568934670271616  21        -                    -                 -                    -
+
+## llama-f32-LFM3-1.7B-Q8_0 (A) against glyd-LFM3-1.7B-Q8_0 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        47          48               47/48      0.20955344868996661  42        0.05008125305175781   0                 -1.2943085432052612  -1.2810545612963438
+c-code       13             yes              64        64        none        64               64/64      0.6470392948816475   43        -                     -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.5155716868840976   1         -                     -                 -                    -
+c-long       1687           yes              64        64        none        64               64/64      0.17616148096642092  53        -                     -                 -                    -
+chat-short   25             yes              64        64        none        64               64/64      0.27761031053094953  0         -                     -                 -                    -
+chat-system  33             yes              34        34        none        34               34/34      0.36567354465086055  12        -                     -                 -                    -
+chat-turns   42             yes              2         2         none        2                2/2        0.3378269595198624   1         -                     -                 -                    -
+chat-long    1703           yes              64        64        34          35               34/35      0.2597266555640658   19        0.006960034370422363  0.125             -1.0845212936401367  -1.1602105625191008
+
+## llama-f32-LFM3-1.7B-Q4_K_M (A) against llama-LFM3-1.7B-Q4_K_M (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff      a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        49          50               49/50      0.4314703941345215   16        0.056095123291015625  0.11746037006378174   -1.489218831062317   -1.5288207530975342
+c-code       13             yes              64        64        13          14               13/14      0.2948904037475586   12        0.03953742980957031   0.10606187582015991   -0.8828637599945068  -0.9104929566383362
+c-list       15             yes              64        64        29          30               29/30      0.5844612121582031   7         0.08518213033676147   0.00128173828125      -0.7377749681472778  -0.6949070692062378
+c-long       1687           yes              64        64        none        64               64/64      0.29254651069641113  6         -                     -                     -                    -
+chat-short   25             yes              64        64        none        64               64/64      0.42327213287353516  53        -                     -                     -                    -
+chat-system  33             yes              34        35        16          17               16/17      0.24107646942138672  13        0.14755064249038696   0.004238128662109375  -0.9761232137680054  -0.8798933625221252
+chat-turns   42             yes              12        12        none        12               12/12      0.3457975387573242   10        -                     -                     -                    -
+chat-long    1703           yes              64        64        none        64               64/64      0.49518394470214844  7         -                     -                     -                    -
+
+## llama-f32-LFM3-1.7B-Q8_0 (A) against llama-LFM3-1.7B-Q8_0 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff      a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.4929990768432617   42        -                     -                     -                    -
+c-code       13             yes              64        64        50          51               50/51      0.5703239440917969   44        0.11398124694824219   0.011182785034179688  -1.4658910036087036  -1.437493920326233
+c-list       15             yes              64        64        none        64               64/64      0.7034873962402344   1         -                     -                     -                    -
+c-long       1687           yes              64        64        none        64               64/64      0.8490958213806152   1         -                     -                     -                    -
+chat-short   25             yes              64        64        none        64               64/64      0.5229158401489258   0         -                     -                     -                    -
+chat-system  33             yes              34        34        none        34               34/34      0.6477346420288086   14        -                     -                     -                    -
+chat-turns   42             yes              2         2         none        2                2/2        0.43191099166870117  1         -                     -                     -                    -
+chat-long    1703           yes              64        64        34          35               34/35      0.34354543685913086  11        0.006960034370422363  0.07903683185577393   -1.0845212936401367  -1.1396337747573853

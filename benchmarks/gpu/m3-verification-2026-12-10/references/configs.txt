@@ -1,0 +1,17 @@
+vLLM 0.35.0 vllm.transformers_utils.configs.dory.DoryConfig
+  initializer_range 0.0177
+  n_recurrent_loops 2
+  ngpt_alpha_init 0.05
+  recurrent_kv_cache_mode per_loop
+  n_input_layers 16
+  n_recurrent_layers 40
+  n_output_layers 16
+  sliding_window 1024
+  attention_output_gate_logit_scale_init None
+SGLang 1.0.0 sglang.srt.configs.nanbeige.NanbeigeConfig
+  num_loops 2
+  num_hidden_layers 22
+  skip_loop_final_norm False
+  rope_theta 70000000
+  rms_norm_eps 1e-05
+  tie_word_embeddings False

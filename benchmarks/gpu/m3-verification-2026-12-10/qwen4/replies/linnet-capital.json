@@ -1,0 +1,44 @@
+{
+ "status": 200,
+ "seconds": 1.67,
+ "request": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is the capital of France? Answer in one word."
+   }
+  ],
+  "max_tokens": 32,
+  "temperature": 0,
+  "seed": 1,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "response": {
+  "id": "chatcmpl-3",
+  "object": "chat.completion",
+  "created": 1796879264,
+  "model": "Qwen/Qwen4-35B-A3B:linnet",
+  "system_fingerprint": "glyd-0.39.0-7138ea7b",
+  "choices": [
+   {
+    "index": 0,
+    "message": {
+     "role": "assistant",
+     "content": "Paris"
+    },
+    "logprobs": null,
+    "finish_reason": "stop"
+   }
+  ],
+  "usage": {
+   "prompt_tokens": 35,
+   "completion_tokens": 2,
+   "total_tokens": 37,
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  }
+ }
+}

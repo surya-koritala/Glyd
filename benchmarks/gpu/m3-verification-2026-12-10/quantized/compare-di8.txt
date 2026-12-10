@@ -1,0 +1,135 @@
+# di8 (bf16 release: docl; reference: vllm)
+
+## The token ids each engine makes of the eight prompts (A: Glyd, B: the reference; /tokenize)
+prompt       tokens_a  tokens_b  same  first_diff  a_ids_there  b_ids_there
+c-short      5         5         yes   -           -            -
+c-code       17        17        yes   -           -            -
+c-list       15        15        yes   -           -            -
+c-long       1742      1742      yes   -           -            -
+chat-short   22        22        yes   -           -            -
+chat-system  30        30        yes   -           -            -
+chat-turns   37        37        yes   -           -            -
+chat-long    1742      1742      yes   -           -            -
+
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+di8-vllm-bf16 | di8-vllm-bf16-again | 8/8 | 8/8 | 153/153 | 765 | 0 | 0 | 0 | 0
+di8-vllm-f16 | di8-vllm-bf16 | 8/8 | 2/8 | 75/81 | 351 | 0.21844742466241884 | 0.15330195426940918 | 1.2334098815917969 | 3.7018179893493652
+di8-vllm-bf16 | di8-glyd | 8/8 | 5/8 | 97/100 | 451 | 0.260181608744292 | 0.2350898156289487 | 1.1951463528148079 | 1.5448948183523434
+di8-vllm-f16 | di8-glyd | 8/8 | 2/8 | 78/84 | 377 | 0.18911276661504622 | 0.1334314824695717 | 1.1004172150174725 | 3.6575791504685498
+docl-vllm-bf16 | di8-vllm-bf16 | 8/8 | 4/8 | 86/90 | 409 | 0.23794205926704814 | 0.2018280029296875 | 0.8381284475326538 | 1.2808213233947754
+docl-glyd | di8-glyd | 8/8 | 4/8 | 122/126 | 586 | 0.14619260236623652 | 0.114981979053419 | 0.6012087908365693 | 1.0387087908365693
+docl-vllm-bf16 | docl-glyd | 8/8 | 5/8 | 107/110 | 538 | 0.05162243938784598 | 0.03743617151779155 | 0.22027576658615544 | 0.2513714579806603
+docl-vllm-f32 | docl-vllm-bf16 | 8/8 | 5/8 | 104/107 | 525 | 0.04039794852083321 | 0.02839183807373047 | 0.18921470642089844 | 0.28888416290283203
+docl-vllm-f32 | docl-glyd | 8/8 | 6/8 | 121/123 | 605 | 0.039826907553666725 | 0.02591500076865927 | 0.19144000811910544 | 0.25097646290867814
+docl-vllm-bf16 | di8-glyd | 8/8 | 4/8 | 101/105 | 490 | 0.13319033761228183 | 0.10713329973614272 | 0.5315753886938559 | 0.8404676560682347
+
+## di8-vllm-bf16 (A) against di8-vllm-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              21        21        none        21               21/21      0                 20        -                 -                 -                 -
+c-code       17             yes              1         1         none        1                1/1        0                 0         -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1742           yes              3         3         none        3                3/3        0                 2         -                 -                 -                 -
+chat-short   22             yes              2         2         none        2                2/2        0                 1         -                 -                 -                 -
+chat-system  30             yes              11        11        none        11               11/11      0                 10        -                 -                 -                 -
+chat-turns   37             yes              16        16        none        16               16/16      0                 15        -                 -                 -                 -
+chat-long    1742           yes              35        35        none        35               35/35      0                 34        -                 -                 -                 -
+
+## di8-vllm-f16 (A) against di8-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff    a_lp_of_b_choice    b_lp_of_a_choice
+c-short      5              yes              40        21        10          11               10/11      0.7029590606689453   5         0.46093761920928955  0.09375             -2.427969455718994  -2.1656887531280518
+c-code       17             yes              1         1         none        1                1/1        0.15230125188827515  0         -                    -                   -                   -
+c-list       15             yes              64        64        none        64               64/64      0.7687110900878906   1         -                    -                   -                   -
+c-long       1742           yes              18        3         0           1                0/1        1.2771430015563965   0         1.81640625           0.0625              -3.477186679840088  -2.9301109313964844
+chat-short   22             yes              7         2         0           1                0/1        2.2529410123825073   0         0.3203125            2.5624999403953552  -1.239540934562683  -3.1721694469451904
+chat-system  30             yes              14        11        0           1                0/1        0                    0         0.015625             0.5625000596046448  not listed          not listed
+chat-turns   37             yes              2         16        0           1                0/1        3.7018179893493652   0         1.859375             2                   not listed          -4.164651870727539
+chat-long    1742           yes              15        35        0           1                0/1        0                    0         0.4296875            0.625               not listed          not listed
+
+## di8-vllm-bf16 (A) against di8-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              21        23        10          11               10/11      0.9191475312871304   5         0.09375           0.328125          -2.1656887531280518  -2.4574356255787837
+c-code       17             yes              1         1         none        1                1/1        0.22611496068457537  0         -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.9238805536598136   0         -                 -                 -                    -
+c-long       1742           yes              3         3         none        3                3/3        0.364225786538924    0         -                 -                 -                    -
+chat-short   22             yes              2         2         none        2                2/2        0.4677641567638382   0         -                 -                 -                    -
+chat-system  30             yes              11        11        none        11               11/11      1.5448948183523434   2         -                 -                 -                    -
+chat-turns   37             yes              16        21        2           3                2/3        0.7360516723118788   2         0.9375            0.125             -1.288103461265564   -0.7741552527867324
+chat-long    1742           yes              35        64        4           5                4/5        1.3432731919966638   3         0.125             0.1875            -1.6453146934509277  -1.8504450801510348
+
+## di8-vllm-f16 (A) against di8-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice    b_lp_of_a_choice
+c-short      5              yes              40        23        13          14               13/14      0.6536884706181851   5         0.056640625       0.3125            -2.585940361022949  -2.732043144964843
+c-code       17             yes              1         1         none        1                1/1        0.17919740296820574  0         -                 -                 -                   -
+c-list       15             yes              64        64        none        64               64/64      0.8452309003273495   8         -                 -                 -                   -
+c-long       1742           yes              18        3         0           1                0/1        1.1004172150174725   0         1.81640625        0                 -3.477186679840088  -2.7533851448575604
+chat-short   22             yes              7         2         0           1                0/1        2.5664270940372482   0         0.3203125         2.9375            -1.239540934562683  -3.4856555285999313
+chat-system  30             yes              14        11        0           1                0/1        0                    0         0.015625          0.3125            not listed          not listed
+chat-turns   37             yes              2         21        0           1                0/1        3.6575791504685498   0         1.859375          1.9375            not listed          -4.120413031846724
+chat-long    1742           yes              15        64        0           1                0/1        0                    0         0.4296875         1                 not listed          not listed
+
+## docl-vllm-bf16 (A) against di8-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff    a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              22        21        10          11               10/11      0.7764344215393066  0         0.265625          0.09375             -2.465114116668701   -2.1656887531280518
+c-code       17             yes              1         1         none        1                1/1        0.2803511619567871  0         -                 -                   -                    -
+c-list       15             yes              64        64        none        64               64/64      1.0273165702819824  0         -                 -                   -                    -
+c-long       1742           yes              3         3         none        3                3/3        0.6081056594848633  0         -                 -                   -                    -
+chat-short   22             yes              2         2         none        2                2/2        0.7509105205535889  1         -                 -                   -                    -
+chat-system  30             yes              8         11        0           1                0/1        0.5210549831390381  0         0.375             0.5625000596046448  -1.1536531448364258  -1.2997081279754639
+chat-turns   37             yes              11        16        2           3                2/3        0.8892312049865723  2         0.125             0.9375              -0.7710847854614258  -1.288103461265564
+chat-long    1742           yes              64        35        4           5                4/5        1.2808213233947754  3         0.1875            0.125               -1.7211482524871826  -1.6453146934509277
+
+## docl-glyd (A) against di8-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              23        23        none        23               23/23      0.45332829828174503  5         -                 -                 -                    -
+c-code       17             yes              1         1         none        1                1/1        0.23759213025140813  0         -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.48998126366845085  41        -                 -                 -                    -
+c-long       1742           yes              7         3         0           1                0/1        0.8795943604679053   0         0.1875            0                 -2.3517295053254657  -2.7533851448575604
+chat-short   22             yes              2         2         none        2                2/2        0.26135909130599444  0         -                 -                 -                    -
+chat-system  30             yes              8         11        0           1                0/1        0.47441441016813357  0         0.375             0.3125            -1.1660854589015255  -1.066671048733392
+chat-turns   37             yes              11        21        10          11               10/11      0.5939523485727367   3         0.875             0.0625            -1.472967727099677   -0.9557431307343212
+chat-long    1742           yes              64        64        22          23               22/23      1.0387087908365693   11        0                 0.9375            -2.028673158884546   -2.4389855280201456
+
+## docl-vllm-bf16 (A) against docl-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              22        23        11          12               11/12      0.2194951991591445   1         0.015625          0.125             -2.521282434463501   -2.557966519121223
+c-code       17             yes              1         1         none        1                1/1        0.10856229347638013  0         -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.24050593491343442  9         -                 -                 -                    -
+c-long       1742           yes              3         7         0           1                0/1        0.22027576658615544  0         0.125             0.1875            -2.384505271911621   -2.3517295053254657
+chat-short   22             yes              2         2         none        2                2/2        0.2360273607867125   1         -                 -                 -                    -
+chat-system  30             yes              8         8         none        8                8/8        0.17145479555136056  7         -                 -                 -                    -
+chat-turns   37             yes              11        11        none        11               11/11      0.2482765314978348   4         -                 -                 -                    -
+chat-long    1742           yes              64        64        10          11               10/11      0.2513714579806603   1         0.0625            0                 -1.7135429382324219  -1.6749925611680503
+
+## docl-vllm-f32 (A) against docl-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff        b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              23        22        11          12               11/12      0.17590999603271484  0         0.00026607513427734375  0.015625          -2.5216174125671387  -2.521282434463501
+c-code       17             yes              1         1         none        1                1/1        0.06731808185577393  0         -                       -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.28888416290283203  0         -                       -                 -                    -
+c-long       1742           yes              8         3         0           1                0/1        0.1132822036743164   0         0.02010059356689453     0.125             -2.3679885864257812  -2.384505271911621
+chat-short   22             yes              2         2         none        2                2/2        0.09136462211608887  1         -                       -                 -                    -
+chat-system  30             yes              8         8         none        8                8/8        0.15441417694091797  5         -                       -                 -                    -
+chat-turns   37             yes              11        11        none        11               11/11      0.2740631103515625   4         -                       -                 -                    -
+chat-long    1742           yes              36        64        7           8                7/8        0.2527902126312256   5         0.14455223083496094     0.125             -1.8983534574508667  -1.9434596300125122
+
+## docl-vllm-f32 (A) against docl-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              23        23        none        23               23/23      0.19144000811910544  1         -                     -                 -                    -
+c-code       17             yes              1         1         none        1                1/1        0.06018227058001635  0         -                     -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.18210482712534848  9         -                     -                 -                    -
+c-long       1742           yes              8         7         5           6                5/6        0.25097646290867814  1         0.022306442260742188  0                 -2.4683899879455566  -2.465992109796881
+chat-short   22             yes              2         2         none        2                2/2        0.23795354448727402  1         -                     -                 -                    -
+chat-system  30             yes              8         8         none        8                8/8        0.24141920442587228  7         -                     -                 -                    -
+chat-turns   37             yes              11        11        none        11               11/11      0.2289226289891726   5         -                     -                 -                    -
+chat-long    1742           yes              36        64        7           8                7/8        0.1907461885073598   5         0.14455223083496094   0.125             -1.8983534574508667  -1.9438181984037541
+
+## docl-vllm-bf16 (A) against di8-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff    b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              22        23        11          12               11/12      0.5685360829991666   5         0.015625            0.046875          -2.521282434463501   -2.458609540067804
+c-code       17             yes              1         1         none        1                1/1        0.24459192372778826  0         -                   -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.40698008552743303  47        -                   -                 -                    -
+c-long       1742           yes              3         3         none        3                3/3        0.7873701270540607   0         -                   -                 -                    -
+chat-short   22             yes              2         2         none        2                2/2        0.524442241244536    1         -                   -                 -                    -
+chat-system  30             yes              8         11        0           1                0/1        0.46198209610303387  0         0.375               0.3125            -1.1536531448364258  -1.066671048733392
+chat-turns   37             yes              11        21        10          11               10/11      0.6784313701566909   5         0.6874999403953552  0.0625            -1.365771770477295   -0.9557431307343212
+chat-long    1742           yes              64        64        10          11               10/11      0.8404676560682347   6         0.0625              0.3125            -1.7135429382324219  -2.1038219500879194

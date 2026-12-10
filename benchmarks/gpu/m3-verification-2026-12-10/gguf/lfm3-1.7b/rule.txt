@@ -1,0 +1,33 @@
+## LFM3-1.7B-Q4_K_M
+A against B                        prompt ids same | all made tokens same | likeliest same / places | differences | mean | median | 99th percentile | largest
+S: llama.cpp F32 against quantized 8/8  4/8  311/315   1546  0.0646  0.0444  0.3229  0.5845
+Glyd against llama.cpp F32         8/8  6/8  384/386   1895  0.0597  0.0403  0.3200  1.0442
+Glyd against llama.cpp quantized   8/8  3/8  272/277   1348  0.0835  0.0574  0.3709  0.6396
+1. prompt ids the same on every prompt: 8 of 8: holds
+2. Glyd against F32 no farther than llama.cpp: mean 0.0597 <= 0.0646: holds; 99th percentile 0.3200 <= 0.3229: holds
+3. Glyd against llama.cpp on the file within twice S: mean 0.0835 <= 0.1293: holds; 99th percentile 0.3709 <= 0.6458: holds
+4. every miss a near tie (llama.cpp's gap between its choice and Glyd's <= 0.3229): 5 of 5: holds
+   c-short place 49: llama.cpp's gap 0.1175, Glyd's gap 0.1250
+   c-code place 13: llama.cpp's gap 0.1061, Glyd's gap 0.0000
+   c-list place 29: llama.cpp's gap 0.0013, Glyd's gap 0.1250
+   chat-short place 25: llama.cpp's gap 0.1844, Glyd's gap 0.0000
+   chat-system place 16: llama.cpp's gap 0.0042, Glyd's gap 0.2500
+   (S's own miss: c-short place 49: F32 run's gap 0.0561, quantized run's gap 0.1175)
+   (S's own miss: c-code place 13: F32 run's gap 0.0395, quantized run's gap 0.1061)
+   (S's own miss: c-list place 29: F32 run's gap 0.0852, quantized run's gap 0.0013)
+   (S's own miss: chat-system place 16: F32 run's gap 0.1476, quantized run's gap 0.0042)
+
+## LFM3-1.7B-Q8_0
+A against B                        prompt ids same | all made tokens same | likeliest same / places | differences | mean | median | 99th percentile | largest
+S: llama.cpp F32 against quantized 8/8  6/8  376/378   1849  0.0847  0.0539  0.4323  0.8491
+Glyd against llama.cpp F32         8/8  6/8  373/375   1832  0.0687  0.0423  0.4081  0.6470
+Glyd against llama.cpp quantized   8/8  6/8  389/391   1902  0.0902  0.0635  0.4278  0.9061
+1. prompt ids the same on every prompt: 8 of 8: holds
+2. Glyd against F32 no farther than llama.cpp: mean 0.0687 <= 0.0847: holds; 99th percentile 0.4081 <= 0.4323: holds
+3. Glyd against llama.cpp on the file within twice S: mean 0.0902 <= 0.1695: holds; 99th percentile 0.4278 <= 0.8646: holds
+4. every miss a near tie (llama.cpp's gap between its choice and Glyd's <= 0.4323): 2 of 2: holds
+   c-short place 47: llama.cpp's gap 0.0141, Glyd's gap 0.0000
+   c-code place 50: llama.cpp's gap 0.0112, Glyd's gap 0.1250
+   (S's own miss: c-code place 50: F32 run's gap 0.1140, quantized run's gap 0.0112)
+   (S's own miss: chat-long place 34: F32 run's gap 0.0070, quantized run's gap 0.0790)
+

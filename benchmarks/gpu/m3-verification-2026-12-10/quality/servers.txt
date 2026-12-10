@@ -1,0 +1,20 @@
+== penguin: the card's memory at its most 16926 MiB (nvidia-smi, every 2 s)
+granite-4.2-3b: about 4.6 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 6.8 GiB of bf16.
+Plan: penguin level, 18432 tokens of context for each of 8 users: 4.6 GiB of weights on the GPU, 11.3 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 17.8 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 47s: granite-4.2-3b on the NVIDIA L4, 4.6 GiB of weights, 18432 tokens of context.
+== penguin-again: the card's memory at its most 16926 MiB (nvidia-smi, every 2 s)
+granite-4.2-3b: about 4.6 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 6.8 GiB of bf16.
+Plan: penguin level, 18432 tokens of context for each of 8 users: 4.6 GiB of weights on the GPU, 11.3 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 17.8 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 39s: granite-4.2-3b on the NVIDIA L4, 4.6 GiB of weights, 18432 tokens of context.
+== kestrel: the card's memory at its most 15168 MiB (nvidia-smi, every 2 s)
+granite-4.2-3b: about 2.8 GiB on the GPU at the kestrel level (about 6.5 bits per weight, not lossless), in place of 6.8 GiB of bf16.
+Plan: kestrel level, 18432 tokens of context for each of 8 users: 2.8 GiB of weights on the GPU, 11.3 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 16.0 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 29s: granite-4.2-3b on the NVIDIA L4, 2.8 GiB of weights, 18432 tokens of context.
+== linnet: the card's memory at its most 14708 MiB (nvidia-smi, every 2 s)
+granite-4.2-3b: about 2.4 GiB on the GPU at the linnet level (about 5.5 bits per weight, not lossless), in place of 6.8 GiB of bf16.
+Plan: linnet level, 18432 tokens of context for each of 8 users: 2.4 GiB of weights on the GPU, 11.3 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.6 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 19s: granite-4.2-3b on the NVIDIA L4, 2.4 GiB of weights, 18432 tokens of context.
+== wren: the card's memory at its most 14248 MiB (nvidia-smi, every 2 s)
+granite-4.2-3b: about 1.9 GiB on the GPU at the wren level (about 4.5 bits per weight, not lossless), in place of 6.8 GiB of bf16.
+Plan: wren level, 18432 tokens of context for each of 8 users: 1.9 GiB of weights on the GPU, 11.3 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 15.2 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 1s: granite-4.2-3b on the NVIDIA L4, 1.9 GiB of weights, 18432 tokens of context.

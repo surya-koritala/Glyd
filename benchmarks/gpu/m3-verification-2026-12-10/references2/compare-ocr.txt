@@ -1,0 +1,28 @@
+# ocr: SGLang 1.0.0 (vLLM 0.35.0 refuses a prompt without <PAGE><image>), the token ids Glyd made
+
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+ocr-sgl-bf16 | ocr-sgl-bf16-again | 8/8 | 7/8 | 450/451 | 2255 | 0.00013760896585468706 | 0 | 0 | 0.06469196081161499
+ocr-sgl-bf16 | ocr-glyd | 8/8 | 4/8 | 284/288 | 1419 | 0.0514622542898902 | 0.028805829084879164 | 0.24993346872973277 | 0.6233794099840431
+
+## ocr-sgl-bf16 (A) against ocr-sgl-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice    b_lp_of_a_choice
+c-short      6              yes              64        64        2           3                2/3        0.06469196081161499  2         0                 0.125             -0.922756016254425  -0.9830640554428101
+c-code       14             yes              64        64        none        64               64/64      0                    63        -                 -                 -                   -
+c-list       16             yes              64        64        none        64               64/64      0                    63        -                 -                 -                   -
+c-long       1667           yes              64        64        none        64               64/64      0                    63        -                 -                 -                   -
+chat-short   19             yes              64        64        none        64               64/64      0                    63        -                 -                 -                   -
+chat-system  25             yes              64        64        none        64               64/64      0                    63        -                 -                 -                   -
+chat-turns   31             yes              64        64        none        64               64/64      0                    63        -                 -                 -                   -
+chat-long    1681           yes              64        64        none        64               64/64      0                    63        -                 -                 -                   -
+
+## ocr-sgl-bf16 (A) against ocr-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      6              yes              64        64        2           3                2/3        0.1181192450775832   2         0                 0.125             -0.922756016254425   -0.9783752017273635
+c-code       14             yes              64        64        9           10               9/10       0.2495105752353517   6         0.125             0                 -1.3685444593429565  -1.327504715882739
+c-list       16             yes              64        64        none        64               64/64      0.6233794099840431   30        -                 -                 -                    -
+c-long       1667           yes              64        64        4           5                4/5        0.5112659066555807   1         0.0625            0.1875            -2.534564733505249   -2.6037517030124455
+chat-short   19             yes              64        64        none        64               64/64      0.2463958550061527   61        -                 -                 -                    -
+chat-system  25             yes              64        64        none        64               64/64      0.2486759745748124   4         -                 -                 -                    -
+chat-turns   31             yes              64        64        none        64               64/64      0.49983881085751136  2         -                 -                 -                    -
+chat-long    1681           yes              64        64        13          14               13/14      0.42327888145917036  12        0.1875            0.0625            -2.228637218475342   -2.207598587752365

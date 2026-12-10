@@ -1,0 +1,62 @@
+== lock taken 2026-12-10T06:27:59Z
+card: 492 MiB, 16376 MiB; processes: 
+ram (GiB): total 60, used 21, free 27, cache 12, available 39
+
+=== ucheck 06:27:59
+-- qwen4
+/w/tmp-ucheck/qwen4: a random Qwen4 of the tiny shape, 334 tensors, 55 MB
+the reference (/w/tmp-ucheck/qwen4, 0.06 GiB of weights held): 0.0 s to load, 2.3 s for 176 token passes (12.9 ms a pass)
+the reference's rows written as bf16 logits are KL mean 1.63e-7 from themselves (the grid's floor): the rows are held to KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85% (the kind's bound)
+4 prompts of 16 to 64 tokens asked at once, 5 tokens each, in 20 ms: 4 decode steps of 16 rows (4.0 a step; steps by rows [0, 0, 0, 0, 4, 0, 0, 0, 0]); the routers' choices traced, every pass eager
+the reference's tokens given in the place of the engine's: the engine's own best token is the reference's at 19 of 20 rows
+on the engine's own choices: 25 of them apart from the reference's own, 0 with a router that differs on the engine's own input; 0 not seen
+  sequence  0: 16 prompt tokens, 5 rows: KL mean 1.07e-6 max 1.16e-6, the best token 1/1 where the lead clears 0.1
+  sequence  1: 32 prompt tokens, 5 rows: KL mean 1.29e-6 max 1.51e-6, the best token 3/3 where the lead clears 0.1
+  sequence  2: 48 prompt tokens, 5 rows: KL mean 1.41e-6 max 1.51e-6, the best token 0/0 where the lead clears 0.1
+  sequence  3: 64 prompt tokens, 5 rows: KL mean 1.05e-6 max 1.40e-6, the best token 3/3 where the lead clears 0.1
+the reference again, taking the engine's choices of experts: 176 token passes
+the worst row's sequence 1: its prompt 437,176,1960,1699,1438,1177,916,655,394,133,1917,1656,1395,1134,873,612,351,90,1874,1613,1352,1091,830,569,308,47,1831,1570,1309,1048,787,526 and the tokens the engine chose 1226,1129,837,817,1665
+PASS usercheck --ref qwen4 at penguin: 20 of 20 rows held to the CPU reference (4 sequences served at once, 5 rows each), the worst KL 1.514e-6 (sequence 1, row 1), KL mean 1.204e-6, the best token 7/7 where the reference's lead clears 0.1 [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; on the engine's own choices]
+rc=0
+PASS alone 1 (34 prompt tokens): the reply alone, token for token
+PASS alone 2 (63 prompt tokens): the reply alone, token for token
+PASS alone 3 (92 prompt tokens): the reply alone, token for token
+at once: 3 of 4 replies the reply alone (prompts together); 4 sequences, rows in one pass: true; decode steps by rows [0, 94, 4, 2, 19, 0, 0, 0, 0]; sequences sent back for room 0 (0 swapped)
+  at once against alone, logit for logit: 1 of 4 replies' every sample logit the same bits
+  at once, the replies' tokens and sample logits: digest 50b7f85ac256194214094e25aa7341fb283214b7aca88e2e5b2bbb078b3b9dd9
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+decode steps of several rows replayed from a CUDA graph: 22, run eager: 0 (graphs up to 4 rows; replays by the graph's rows 2:2 4:20), graphs captured in a request's step: 0; decode steps of one row replayed from their sequence's graph: 94 of 94
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+qwen4: PASS
+rc=0
+-- qwen4x
+/w/tmp-ucheck/qwen4x: a random Qwen3.8-Flash-Next of the tiny shape, 334 tensors, 64 MB
+the reference (/w/tmp-ucheck/qwen4x, 0.07 GiB of weights held): 0.1 s to load, 2.6 s for 176 token passes (14.5 ms a pass)
+the reference's rows written as bf16 logits are KL mean 1.74e-7 from themselves (the grid's floor): the rows are held to KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85% (the kind's bound)
+4 prompts of 16 to 64 tokens asked at once, 5 tokens each, in 17 ms: 4 decode steps of 16 rows (4.0 a step; steps by rows [0, 0, 0, 0, 4, 0, 0, 0, 0]); the routers' choices traced, every pass eager
+the reference's tokens given in the place of the engine's: the engine's own best token is the reference's at 20 of 20 rows
+on the engine's own choices: 23 of them apart from the reference's own, 0 with a router that differs on the engine's own input; 0 not seen
+  sequence  0: 16 prompt tokens, 5 rows: KL mean 6.87e-7 max 7.90e-7, the best token 2/2 where the lead clears 0.1
+  sequence  1: 32 prompt tokens, 5 rows: KL mean 8.63e-7 max 1.30e-6, the best token 1/1 where the lead clears 0.1
+  sequence  2: 48 prompt tokens, 5 rows: KL mean 8.26e-7 max 1.12e-6, the best token 2/2 where the lead clears 0.1
+  sequence  3: 64 prompt tokens, 5 rows: KL mean 1.77e-5 max 6.40e-5, the best token 3/3 where the lead clears 0.1
+the reference again, taking the engine's choices of experts: 176 token passes
+the worst row's sequence 3: its prompt 1305,1044,783,522,261,2045,1784,1523,1262,1001,740,479,218,2002,1741,1480,1219,958,697,436,175,1959,1698,1437,1176,915,654,393,132,1916,1655,1394,1133,872,611,350,89,1873,1612,1351,1090,829,568,307,46,1830,1569,1308,1047,786,525,264,3,1787,1526,1265,1004,743,482,221,2005,1744,1483,1222 and the tokens the engine chose 897,1849,810,593,1896
+PASS usercheck --ref qwen4x at penguin: 20 of 20 rows held to the CPU reference (4 sequences served at once, 5 rows each), the worst KL 6.403e-5 (sequence 3, row 3), KL mean 5.024e-6, the best token 8/8 where the reference's lead clears 0.1 [KL mean <= 1.0e-4, max <= 2.5e-4, top-1 >= 85%; on the engine's own choices]
+rc=0
+PASS alone 1 (34 prompt tokens): the reply alone, token for token
+PASS alone 2 (63 prompt tokens): the reply alone, token for token
+PASS alone 3 (92 prompt tokens): the reply alone, token for token
+at once: 3 of 4 replies the reply alone (prompts together); 4 sequences, rows in one pass: true; decode steps by rows [0, 94, 4, 2, 19, 0, 0, 0, 0]; sequences sent back for room 0 (0 swapped)
+  at once against alone, logit for logit: 1 of 4 replies' every sample logit the same bits
+  at once, the replies' tokens and sample logits: digest 285554b8d00eaba6aa7a3efc26e621f834670d3987f1df8930404658fd9ab73c
+steps of rows that decode and a prompt's chunk together: 4
+steps launched before the step before lands (GLYD_ENGINE_OVERLAP=1): no, this model's steps land first
+decode steps of several rows replayed from a CUDA graph: 22, run eager: 0 (graphs up to 4 rows; replays by the graph's rows 2:2 4:20), graphs captured in a request's step: 0; decode steps of one row replayed from their sequence's graph: 94 of 94
+PASS graphs on against off: 4 of 4 replies at once the eager passes', token for token, 4 logit for logit; 4 passes replayed their pieces, 22 decode steps their graph
+PASS the step's candidates of 8 rows against their logits' 64 largest
+qwen4x: PASS
+rc=0
+== lock given back 2026-12-10T06:28:15Z
