@@ -223,6 +223,8 @@ enum Found {
     Unread(String),
     /// The same values under a change no `Op` undoes yet (each expert of a stack turned), the stored type's rounding allowed.
     NoOp(&'static str),
+    /// Not the release tensor's size: a part of it, or several of it in one (a split or a join, which a row writes by hand).
+    Size(String),
     /// No change the tool knows makes them equal.
     Nothing,
 }
@@ -281,7 +283,15 @@ fn compare(g: &[f32], r: &[f32], quantized: bool) -> Found {
     }
     match same_bits(g, r) {
         Some(rounded) => Found::Same { rounded },
-        None => Found::Nothing,
+        // (not the same bits, but the same values to a part in a hundred: a file made from another copy of the weights, said as near)
+        None => {
+            let (e, c) = near(g, r);
+            if e < 0.02 && c > 0.999 {
+                Found::Near(e, c)
+            } else {
+                Found::Nothing
+            }
+        }
     }
 }
 
@@ -399,7 +409,7 @@ fn key_from_metadata(g: &Gguf, arch: &str, path: &str, want: &Value) -> (String,
     let words = |s: &str| s.split(['.', '_']).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
     let alike = |a: &str, b: &str| {
         let n = a.len().min(b.len()).min(4);
-        a == b || (n == 4 && a[..n] == b[..n])
+        a == b || (n >= 3 && a[..n] == b[..n])
     };
     // (the whole path's words: `rope_parameters.full_attention.original_max_position_embeddings` is the rope's; a sliding layer's key a `swa` one)
     let w: Vec<String> = words(path).into_iter().map(|x| if x == "sliding" { "swa".to_string() } else { x }).collect();
@@ -719,13 +729,19 @@ fn judge(src: &Source, rel: &Release, cfg: &Value, rows: u64, p: &mut Pair) {
         };
         let rcols = rshape.last().copied().unwrap_or(1).max(1);
         let rrows = rshape.iter().product::<u64>() / rcols;
+        // (a stack's expert against the release's one expert; else the whole)
+        let stored_n = if p.release.contains("{E}") { st.elements() / st.dims.last().copied().unwrap_or(1).max(1) } else { st.elements() };
+        if stored_n != rshape.iter().product::<u64>() {
+            p.found = Found::Size(format!("{:?} stored, {rshape:?} in the release", st.shape()));
+            return;
+        }
         let k = rows.min(rrows).max(1);
         let scols = st.dims.first().copied().unwrap_or(1);
         let vector = rshape.len() == 1 || rshape.iter().product::<u64>() == rcols;
         // (one read of each: as many rows as the widest check asks, a head of the queries' or keys' for the rotary's)
         let dims: Vec<u64> = ["num_attention_heads", "num_key_value_heads"]
             .iter()
-            .filter_map(|key| heads(key).filter(|h| *h > 0 && rrows % h == 0 && (rrows / h) % 2 == 0).map(|h| rrows / h))
+            .filter_map(|key| heads(key).filter(|h| *h > 0 && rrows % h == 0 && (rrows / h) % 2 == 0 && rrows / h <= 1024).map(|h| rrows / h))
             .collect();
         let need = if vector || scols != rcols { k } else { dims.iter().copied().chain([k]).max().unwrap_or(k).min(rrows) };
         let r_all = match rel.rows(&rname, 0, need) {
@@ -764,7 +780,7 @@ fn judge(src: &Source, rel: &Release, cfg: &Value, rows: u64, p: &mut Pair) {
         // (rows turned for the rotary, a head of them: the queries' or the keys' heads)
         if scols == rcols && !vector {
             for key in ["num_attention_heads", "num_key_value_heads"] {
-                let Some(h) = heads(key).filter(|h| *h > 0 && rrows % h == 0 && (rrows / h) % 2 == 0) else { continue };
+                let Some(h) = heads(key).filter(|h| *h > 0 && rrows % h == 0 && (rrows / h) % 2 == 0 && rrows / h <= 1024) else { continue };
                 let dim = rrows / h;
                 if (dim * rcols) as usize > g_all.len().min(r_all.len()) {
                     continue;
@@ -875,9 +891,9 @@ fn render(src: &Source, rel_name: &str, rel: &Release, r: &Report) -> String {
     let same = r.pairs.iter().filter(|p| matches!(p.found, Found::Same { .. })).count();
     let near = r.pairs.iter().filter(|p| matches!(p.found, Found::Near(..))).count();
     let unread = r.pairs.iter().filter(|p| matches!(p.found, Found::Unread(_))).count();
-    let nothing: Vec<&Pair> = r.pairs.iter().filter(|p| matches!(p.found, Found::Nothing | Found::NoOp(_))).collect();
+    let nothing: Vec<&Pair> = r.pairs.iter().filter(|p| matches!(p.found, Found::Nothing | Found::NoOp(_) | Found::Size(_))).collect();
     o += &format!(
-        "tensors: {} aligned ({} by the shared names), {same} the release's bit for bit, {near} within their quantized type's rounding, {unread} not compared, {} matching nothing; {} aligned to nothing\n",
+        "tensors: {} aligned ({} by the shared names), {same} the release's bit for bit, {near} near (a quantized type's rounding, or another copy of the weights), {unread} not compared, {} matching nothing; {} aligned to nothing\n",
         r.pairs.len(),
         r.pairs.iter().filter(|p| p.by == "name").count(),
         nothing.len(),
@@ -941,8 +957,11 @@ fn render(src: &Source, rel_name: &str, rel: &Release, r: &Report) -> String {
         );
     }
     let lit = r.keys.iter().filter(|k| k.1.starts_with("Get::Lit")).count();
+    let config_off = r.keys.iter().any(|k| k.2.starts_with("the release's key; the description is still not"));
     let verdict = if !nothing.is_empty() || !r.unaligned.is_empty() || !r.missing.is_empty() {
         "these tensors match nothing the tool knows: a row needs what it cannot find (an Op not listed, a tensor joined, split or spread) by hand"
+    } else if config_off {
+        "the tensors align, but no choice of the release's keys makes the file's config describe as the release's (the file says other values than the release: its own run follows the file)"
     } else if lines.is_empty() && r.made.is_empty() && r.keys.is_empty() {
         "reads with no row"
     } else {
@@ -956,9 +975,12 @@ fn describe_found(f: &Found) -> String {
     match f {
         Found::Same { rounded: false } => "equal".into(),
         Found::Same { rounded: true } => "equal, the release's rounded to bf16".into(),
-        Found::Near(e, c) => format!("within its type's rounding: relative error {e:.3}, correlation {c:.4}"),
+        Found::Near(e, c) => {
+            format!("near, not the same bits (a quantized type's rounding, or a file made from another copy): relative error {e:.3}, correlation {c:.4}")
+        }
         Found::Unread(w) => format!("not compared: {w}"),
         Found::NoOp(w) => format!("equal under a change: {w}"),
+        Found::Size(w) => format!("not its size: {w} (a part or a join)"),
         Found::Nothing => "matches nothing".into(),
     }
 }
