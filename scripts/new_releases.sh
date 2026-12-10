@@ -8,9 +8,10 @@
 #     (the records themselves are held to their descriptions on every merge, by `every_recorded_release_describes_or_says_what_it_lacks`);
 #   - transformers' new architectures: the model folders its newest release added, and those on its main branch that no release has yet, each with
 #     whether a description builder of the engine takes a model type of that name.
-# Nothing else is written.
+# Nothing else is written but NIGHT, where it is given: a line a release taken in, `ORG/NAME`, the day it was created and its outcome (builder, generic,
+# refused, gated, unread), tab-separated, which `cargo xtask day0 add` puts into the day-0 record (ci.yml's job new-releases; xtask/src/day0.rs).
 #
-#   scripts/new_releases.sh ENGINE DAYS OUT
+#   scripts/new_releases.sh ENGINE DAYS OUT [NIGHT]
 #
 # ENGINE is a development build of glyd-engine (intake is a development command). A repository with no safetensors listed (a GGUF's, an adapter's)
 # is not taken in; a gated one is said to be gated. At most MAX releases (60) are taken in a run, the newest first.
@@ -18,8 +19,10 @@ set -euo pipefail
 engine=$1
 days=$2
 out=$3
+night=${4:-/dev/null}
 max=${MAX:-60}
 [[ "$days" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || { echo "DAYS and MAX: whole numbers" >&2; exit 2; }
+: > "$night"
 here=$(cd "$(dirname "$0")/.." && pwd)
 orgs="$here/.github/release-orgs.txt"
 api=https://huggingface.co/api/models
@@ -172,6 +175,7 @@ while read -r created repo gated; do
     day=${created:0:10}
     if [ "$gated" != "false" ] && [ "$gated" != "null" ]; then
         echo "| [$repo](https://huggingface.co/$repo) | $day | not read: gated |" >> "$work/rows.md"
+        printf '%s\t%s\tgated\n' "$repo" "$day" >> "$night"
         unread=$((unread + 1))
         continue
     fi
@@ -180,15 +184,18 @@ while read -r created repo gated; do
     case "$verdict" in
         "recognised by its own builder")
             builder=$((builder + 1))
+            outcome=builder
             row=$(sed -n 's/^Runs: the support table.s row "\([^"]*\)".*/\1/p; s/^Runs at no level: the support table.s row "\([^"]*\)".*/\1 (at no level)/p' "$work/intake.txt" | head -n 1)
             left=$(sed -n 's/^In the checkpoint, not read by the description: \([0-9]*\) tensor.*/\1/p' "$work/intake.txt" | head -n 1)
             what="recognised by its own builder${row:+ (the row \"$row\")}${left:+; $left of its tensors not read}" ;;
         "recognised generically")
             generic=$((generic + 1))
+            outcome=generic
             row=$(sed -n 's/^Runs: the support table.s row "\([^"]*\)".*/\1/p' "$work/intake.txt" | head -n 1)
             what="recognised generically: no builder takes its type, its files are of the class read from them${row:+ (the row \"$row\")}" ;;
         "refused")
             refused=$((refused + 1))
+            outcome=refused
             why=$(sed -n 's/^Does not describe: //p' "$work/intake.txt" | head -n 1 | sed 's/, and its files are not recognised without one:.*//' | cut -c1-200)
             what="refused: ${why//|/\\|}"
             # (what kept it from being recognised, each line, below the table)
@@ -205,9 +212,11 @@ while read -r created repo gated; do
             } >> "$work/details.md" ;;
         *)
             unread=$((unread + 1))
+            outcome=unread
             what="not read: $(tail -n 1 "$work/intake.txt" | cut -c1-200 | sed 's/|/\\|/g')" ;;
     esac
     echo "| [$repo](https://huggingface.co/$repo) | $day | $what |" >> "$work/rows.md"
+    printf '%s\t%s\t%s\n' "$repo" "$day" "$outcome" >> "$night"
 done < "$work/releases.txt"
 
 {
