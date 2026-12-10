@@ -20,8 +20,8 @@ gate             -
 check            checks
 tree             checks
 signoff          checks
-codec            code
-engine           code
+codec            tests
+engine           tests
 plans            plans
 kernels          kernels
 hip              kernels
@@ -91,9 +91,11 @@ selftest() {
     NEEDS=$3 check selftest > /dev/null 2>&1 || got=1
     if [ "$got" = "$expect" ]; then echo "ok: $what"; else echo "FAILED: $what (exit $got, wanted $expect)"; fails=1; fi
   }
-  local pr='"changes": {"result": "success", "outputs": {"checks": "true", "code": "true", "platforms": "false", "full": "false", "site": "false", "gpu": "false"}}'
+  local pr='"changes": {"result": "success", "outputs": {"checks": "true", "code": "true", "tests": "true", "platforms": "false", "full": "false", "site": "false", "gpu": "false"}}'
   case_ 0 "every job asked for succeeded, the rest skipped by design" \
     "{$pr, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"success\"}, \"engine\": {\"result\": \"success\"}, \"site\": {\"result\": \"skipped\"}, \"gpu\": {\"result\": \"skipped\"}}"
+  case_ 0 "a pull request outside its landing batch: code changed, its builds and tests not asked for" \
+    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\", \"code\": \"true\", \"tests\": \"false\"}}, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"skipped\"}, \"engine\": {\"result\": \"skipped\"}}"
   case_ 1 "a job asked for was cancelled" \
     "{$pr, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"success\"}, \"engine\": {\"result\": \"cancelled\"}}"
   case_ 1 "a job asked for was skipped (a job it needs failed)" \
@@ -118,7 +120,7 @@ selftest() {
     "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\"}}, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"skipped\"}}"
   case_ 1 "no NEEDS at all" ""
   case_ 0 "a task by hand: the site alone" \
-    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"false\", \"code\": \"false\", \"site\": \"true\", \"deploy\": \"true\"}}, \"check\": {\"result\": \"skipped\"}, \"codec\": {\"result\": \"skipped\"}, \"site\": {\"result\": \"success\"}, \"site-deploy\": {\"result\": \"success\"}}"
+    "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"false\", \"code\": \"false\", \"tests\": \"false\", \"site\": \"true\", \"deploy\": \"true\"}}, \"check\": {\"result\": \"skipped\"}, \"codec\": {\"result\": \"skipped\"}, \"site\": {\"result\": \"success\"}, \"site-deploy\": {\"result\": \"success\"}}"
   case_ 1 "a task by hand whose deploy was skipped" \
     "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"false\", \"site\": \"true\", \"deploy\": \"true\"}}, \"check\": {\"result\": \"skipped\"}, \"site\": {\"result\": \"success\"}, \"site-deploy\": {\"result\": \"skipped\"}}"
   # (every job of ci.yml that a result job waits for is in the table)
