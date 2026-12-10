@@ -116,8 +116,8 @@ pub fn check_dtypes(model: &str, weights: u64, dtypes: &[(String, u64)], packed:
         let kind = if n("F8_E4M3") > n("U8").max(n("I8")) { "FP8" } else { "4-bit" };
         return Some(Refusal::unsupported(
             format!("{model} is already quantized ({kind}) in a stored form Glyd does not decode, and Glyd packs bf16 weights"),
-            "Run the model's bf16 version (usually the same name without -FP8, -AWQ or -GPTQ), or a quantization of it Glyd decodes: AWQ or GPTQ (its \
-             config.json's quantization_config), compressed-tensors' packed integers, or a quantized GGUF file",
+            "Run the model's bf16 version (usually the same name without -FP8, -AWQ or -GPTQ), or a quantization of it Glyd decodes: AWQ, GPTQ, \
+             bitsandbytes, ModelOpt NVFP4 or compressed-tensors (its config.json's quantization_config), MLX, or a quantized GGUF file",
         ));
     }
     if n("F16") > n("BF16") {
@@ -556,7 +556,9 @@ pub fn hb_dir_of(source: &Source) -> PathBuf {
 /// `source`'s hummingbird directory in the cache, where a run made it (a `glyd-hbg/1` directory whole: `hummingbird` renames it into place).
 pub fn hb_made(source: &Source) -> Option<PathBuf> {
     let dir = hb_dir_of(source);
-    (matches!(crate::hb_pack::HbDir::open(&dir), Ok(Some(_))) && !crate::hb_pack::is_planned(&dir)).then_some(dir)
+    // (an experts' directory, src/hb_pack.rs, or a dense model's, src/hb_dense.rs)
+    let made = matches!(crate::hb_pack::HbDir::open(&dir), Ok(Some(_))) || matches!(crate::hb_dense::DenseDir::open(&dir), Ok(Some(_)));
+    (made && !crate::hb_pack::is_planned(&dir)).then_some(dir)
 }
 
 /// The tokens of a document the corpus pass that makes a hummingbird directory runs at most (`hb_usage::run_watched`'s `ctx`).
@@ -597,14 +599,23 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
     let tmp = root.join(format!(".packing-{}", std::process::id()));
     let usage = root.join(format!(".packing-{}-usage.json", std::process::id()));
     let t0 = std::time::Instant::now();
-    // 1. the corpus pass, on the GPUs (its engine let go when it returns)
-    ui.borrow_mut().status(&format!("Counting {name}'s experts' use: loading it {}...", pass.words));
-    let counted = crate::hb_usage::run_watched(model, &usage, pass.tokens, &pass.devices, &pass.cuts, CORPUS_CTX, false, pass.at, &mut |p| match p {
+    // 1. the corpus pass, on the GPUs (its engine let go when it returns): a mixture of experts' use counted, or a dense model's products' inputs summed
+    // (src/hb_dense.rs: its statistics, a safetensors file under the usage file's name)
+    let dense = crate::hb_dense::is_dense(model).map_err(cannot)?;
+    let (what, doing, did) = if dense { ("products' inputs", "Summing", "summed") } else { ("experts' use", "Counting", "counted") };
+    ui.borrow_mut().status(&format!("{doing} {name}'s {what}: loading it {}...", pass.words));
+    let mut watch = |p: crate::hb_usage::Pass| match p {
         crate::hb_usage::Pass::Loaded { secs } => {
-            ui.borrow_mut().line(&format!("Counting its experts' use over {} tokens of text: loaded {} in {}.", pass.tokens, pass.words, fmt_time(secs)))
+            ui.borrow_mut().line(&format!("{doing} its {what} over {} tokens of text: loaded {} in {}.", pass.tokens, pass.words, fmt_time(secs)))
         }
-        crate::hb_usage::Pass::Counted { ran, tokens, secs } => ui.borrow_mut().line(&format!("  {ran} of {tokens} tokens counted ({}).", fmt_time(secs))),
-    });
+        crate::hb_usage::Pass::Counted { ran, tokens, secs } => ui.borrow_mut().line(&format!("  {ran} of {tokens} tokens {did} ({}).", fmt_time(secs))),
+    };
+    let counted = match dense {
+        true => crate::hb_dense::pass_watched(model, &usage, pass.tokens, pass.devices.first().copied().unwrap_or(0), CORPUS_CTX, false, pass.at, &mut watch)
+            .map(|st| format!("{} products' inputs", st.mats.len())),
+        false => crate::hb_usage::run_watched(model, &usage, pass.tokens, &pass.devices, &pass.cuts, CORPUS_CTX, false, pass.at, &mut watch)
+            .map(|u| format!("{} layers' experts", u.layers.len())),
+    };
     crate::os::trim_heap();
     let counted = match counted {
         Ok(u) => u,
@@ -614,11 +625,11 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
         }
     };
     let pass_secs = t0.elapsed().as_secs_f64();
-    ui.borrow_mut().line(&format!("Counted {} layers' experts in {}.", counted.layers.len(), fmt_time(pass_secs)));
+    ui.borrow_mut().line(&format!("{} {counted} in {}.", if dense { "Summed" } else { "Counted" }, fmt_time(pass_secs)));
     // 2. the pack, on the computer's cores, a bar by the bytes written (the packer writes `tmp`'s `.partial` beside it, then renames it)
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
     let partial = tmp.with_extension("partial");
-    let mut bar = Bar::new(&format!("Packing {name}'s experts by their use"), expect);
+    let mut bar = Bar::new(&format!("Packing {name}'s {}", if dense { "matrices by their error" } else { "experts by their use" }), expect);
     let result = std::thread::scope(|s| {
         let work = s.spawn(|| crate::hb_pack::run_with(model, &tmp, threads, &usage, &|_| {}));
         while !work.is_finished() {
@@ -634,7 +645,7 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
         return Err(cannot(format!("packing {model} at the hummingbird level stopped: {}", e.msg)));
     }
     bar.update(&mut ui.borrow_mut(), expect, true);
-    io(std::fs::rename(&usage, tmp.join("usage.json")))?;
+    io(std::fs::rename(&usage, tmp.join(if dense { "stats.safetensors" } else { "usage.json" })))?;
     crate::license::keep(&source.dir, &tmp);
     if dir.exists() {
         // (a directory of that name that is no hummingbird directory, or one half made by a glyd that left it: made again)

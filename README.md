@@ -65,7 +65,7 @@ serving, tools and troubleshooting.
 | **kestrel** | 6.5 | no | 6-bit codes and a scale for every 32 weights |
 | **linnet** | 5.5 | no | 5-bit codes |
 | **wren** | 4.5 | no | 4-bit codes; exact on a quantization-aware checkpoint (Gemma 4 QAT) |
-| **hummingbird** | 2 to 3 on experts | no | mixture-of-experts layers: the busiest experts at 3 bits, the rest at 2 |
+| **hummingbird** | 2 to 3 on experts, or on a dense model's matrices | no | mixture-of-experts layers: the busiest experts at 3 bits, the rest at 2; a dense model's attention and MLP matrices at 3 or 2 bits by how much each loses, made by its first run at the level |
 
 The planner picks the best level that fits: penguin where the model fits, else the highest lossy level that does. Ask for
 one with a tag: `glyd run granite4.2:3b:wren`. The KV cache is bf16 pages; `GLYD_KV=lossless` asks a server for 12-bit lossless pages where the plan finds them no bigger.
@@ -92,7 +92,7 @@ with `--device cpu`, a model runs on the CPU backend: the engine's reference ari
 
 ## Supported model families
 
-Glyd supports model families, not individual models: any size or fine-tune of these families runs, from the Hub or from GGUF files (16-bit ones as released; quantized ones such as Q4_K_M and Q8_0 decoded and held as 16-bit, as lossy as the file), and from AWQ, GPTQ, NVFP4, compressed-tensors, MLX (affine) and bitsandbytes checkpoints decoded the same way.
+Glyd supports model families, not individual models: any size or fine-tune of these families runs, from the Hub or from GGUF files (16-bit ones as released; quantized ones such as Q4_K_M and Q8_0 decoded and held as 16-bit, as lossy as the file), and from AWQ, GPTQ, NVFP4, compressed-tensors (packed integers, FP8, MXFP8, NVFP4, MXFP4, INT8), MLX (affine) and bitsandbytes checkpoints decoded the same way.
 
 | Family | Levels |
 | :--- | :--- |
@@ -106,7 +106,7 @@ Glyd supports model families, not individual models: any size or fine-tune of th
 | DeepSeek | penguin, hummingbird |
 | Muse | penguin, kestrel, linnet, wren, hummingbird |
 | Domyn Edge | penguin, kestrel, linnet, wren |
-| Granite | penguin, kestrel, linnet, wren |
+| Granite | penguin, kestrel, linnet, wren, hummingbird |
 | Mellum | penguin, kestrel, linnet, wren |
 | Aion | penguin, kestrel, linnet, wren |
 | LFM | penguin, kestrel, linnet, wren |

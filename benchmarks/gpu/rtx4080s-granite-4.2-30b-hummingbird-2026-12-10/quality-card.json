@@ -1,0 +1,78 @@
+{
+  "schema": "glyd-quality-card/1",
+  "model": "ibm-granite/granite-4.2-30b:hummingbird",
+  "level": "hummingbird",
+  "bits": 2.99,
+  "engine": "glyd",
+  "reference": {
+    "model": "ibm-granite/granite-4.2-30b:wren",
+    "level": "penguin",
+    "label": ""
+  },
+  "measured": {
+    "gpu": "NVIDIA L4",
+    "recorded_unix": 1796886230,
+    "glyd_engine": "0.39.0",
+    "git": null
+  },
+  "kl": {
+    "mean": 0.642838,
+    "max": 8.364424,
+    "top1": 0.645833,
+    "prefixes": 192,
+    "by_text": {
+      "prose": {
+        "mean": 0.834196,
+        "max": 8.364424,
+        "top1": 0.5416666666666666,
+        "prefixes": 48
+      },
+      "code": {
+        "mean": 0.140902,
+        "max": 1.114427,
+        "top1": 0.9166666666666666,
+        "prefixes": 48
+      },
+      "howto": {
+        "mean": 0.693657,
+        "max": 5.176933,
+        "top1": 0.625,
+        "prefixes": 48
+      },
+      "dialogue": {
+        "mean": 0.902598,
+        "max": 3.493771,
+        "top1": 0.5,
+        "prefixes": 48
+      }
+    }
+  },
+  "tasks": {
+    "reasoning": {
+      "n": 10,
+      "reference": 1.0,
+      "candidate": 1.0,
+      "drop": 0.0,
+      "same_answer": 10
+    },
+    "code": {
+      "n": 10,
+      "reference": 0.7,
+      "candidate": 0.4,
+      "drop": 0.3,
+      "same_answer": 5
+    }
+  },
+  "bar": {
+    "level": "hummingbird",
+    "kl_mean": 0.12,
+    "top1": 0.9,
+    "task_drop": 0.1
+  },
+  "verdict": "refuse",
+  "reasons": [
+    "KL 0.6428 is past the bar's 0.12",
+    "the best token is the lossless level's at 64.6% of the prefixes, under the bar's 90%",
+    "code: 40.0% right against the lossless level's 70.0%, a drop past the bar's 10.0 points"
+  ]
+}

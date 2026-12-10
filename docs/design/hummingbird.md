@@ -160,3 +160,10 @@ statistics and the packer.
   `dense-LLLL.safetensors` a decoder layer holding each coded matrix's `.signs`, `.codes`, `.scales` and `.codebook`; the release's other
   tensors copied byte for byte with an index, and its other files. A directory with a `dense` record and no `experts` one is not an
   experts' directory (`HbDir::open` says None).
+
+Run (2026-12-10): `glyd run MODEL:hummingbird`, `serve` and `fit` take a dense model of the described layers' row (`Support::hummingbird_dense`):
+the planner sizes the level from the description before the directory exists (each coded matrix at the recipe's share of three bits) and
+by the directory's own bytes once it does, and the first run that names the level makes the directory into the engine's cache (the corpus
+pass at the first level whose plan loads, its last layers in RAM where that plan keeps them there, then the pack). A model of that row
+with experts is refused at the level. Granite 4.2 30B on an RTX 4080 SUPER: 10.3 GiB on the GPU, ready in 22 s, about 40 tokens a
+second for one user, KL 0.64 from wren (benchmarks/gpu/rtx4080s-granite-4.2-30b-hummingbird-2026-12-10).

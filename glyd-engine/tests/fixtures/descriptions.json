@@ -191,6 +191,14 @@
     "plan": "a76949f7c8fd1314",
     "family": "GlmDsa"
   },
+  "headers/Aion-1.0-Instruct-2.3B-NVFP4A16.json": {
+    "blocks": 56,
+    "tensors": 310,
+    "kinds": "e6771db0eed09095",
+    "weights": "ce737b0d091ada50",
+    "plan": "d3757f57a63ea8bf",
+    "family": "Layers"
+  },
   "headers/Aion-1.0-Instruct-2.3B.json": {
     "blocks": 56,
     "tensors": 310,
@@ -350,6 +358,14 @@
     "weights": "260adccd189c3103",
     "plan": "911494b05753b217",
     "family": "Hunyuan"
+  },
+  "headers/Inkling-2-Mini.json": {
+    "blocks": 48,
+    "tensors": 694,
+    "kinds": "158796be1e0a25cc",
+    "weights": "6f4e9568286b7636",
+    "plan": "634519fed1d86151",
+    "family": "Ling"
   },
   "headers/Inkling-2-Small-MXFP8.json": {
     "blocks": 96,
@@ -567,6 +583,22 @@
     "plan": "453e3072ace894a5",
     "family": "Layers"
   },
+  "headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8.json": {
+    "blocks": 72,
+    "tensors": 507,
+    "kinds": "6d3ec2a1dcc1ea9d",
+    "weights": "39b171095a3ef563",
+    "plan": "453e3072ace894a5",
+    "family": "Layers"
+  },
+  "headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4.json": {
+    "blocks": 72,
+    "tensors": 507,
+    "kinds": "6d3ec2a1dcc1ea9d",
+    "weights": "39b171095a3ef563",
+    "plan": "453e3072ace894a5",
+    "family": "Layers"
+  },
   "headers/Nanbeige4.2-3B.json": {
     "blocks": 44,
     "tensors": 201,
@@ -703,6 +735,14 @@
     "plan": "22207448dad36b9e",
     "family": "Layers"
   },
+  "headers/granite-4.2-3b-MXFP4A16-GPTQ.json": {
+    "blocks": 80,
+    "tensors": 363,
+    "kinds": "8849350bc0bf966d",
+    "weights": "036c3b080eb37fde",
+    "plan": "33f5f33ff1670642",
+    "family": "Layers"
+  },
   "headers/granite-4.2-3b.json": {
     "blocks": 80,
     "tensors": 363,
@@ -717,6 +757,22 @@
     "kinds": "61fb9158164981ef",
     "weights": "ab6e6d9e4b01374b",
     "plan": "de617aab30cd855d",
+    "family": "Layers"
+  },
+  "headers/granite-docling-v2-2b-FP8.json": {
+    "blocks": 48,
+    "tensors": 218,
+    "kinds": "132cfe5fd657ba24",
+    "weights": "40009abfd1e76d77",
+    "plan": "a927269900db6f89",
+    "family": "Layers"
+  },
+  "headers/granite-docling-v2-2b-W8A8-INT8.json": {
+    "blocks": 48,
+    "tensors": 218,
+    "kinds": "132cfe5fd657ba24",
+    "weights": "40009abfd1e76d77",
+    "plan": "a927269900db6f89",
     "family": "Layers"
   },
   "headers/granite-docling-v2-2b.json": {

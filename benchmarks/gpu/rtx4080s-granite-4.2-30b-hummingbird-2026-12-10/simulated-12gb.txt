@@ -1,0 +1,47 @@
+memory.used [MiB], memory.free [MiB]
+11152 MiB, 11463 MiB
+ibm-granite/granite-4.2-30b: GraniteForCausalLM (dense, 29.3B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA L4 · 11.0 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 28.3 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: wren (4.5 bits) · GPU 0 (NVIDIA L4), the last 33 layers' matrices (7.7 GiB) in RAM, each copied to the GPU before it runs · 4388 tokens of context · ~2 tokens/s (2-3)
+  wren level, 4388 tokens of context: 7.9 GiB of weights on the GPU, 1.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 11.0 GiB of the NVIDIA L4's 11.0 GiB free; stages from layer [0] on GPUs [0], the last 33 layers' dense matrices (7.7 GiB) in the computer's memory
+  speeds: measured: 1 replies of this model at this level on this GPU
+  penguin        0.0 GiB  does not fit: granite-4.2-30b at the penguin level takes about 39.8 GiB of GPU memory at 4096 tokens of context, and the NVIDIA L4 has 11.0 GiB free; with its last 53 layers' matrices in the computer's memory it needs 38.1 GiB of the computer's memory (29.6 GiB of them, 2.5 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets), and this computer has 28.3 GiB free
+  kestrel       22.3 GiB     5264 ctx  ~   1 tok/s  GPU 0 (NVIDIA L4), the last 44 layers' matrices (14.9 GiB) in RAM, each copied to the GPU before it runs
+  linnet        18.8 GiB     4247 ctx  ~   1 tok/s  GPU 0 (NVIDIA L4), the last 39 layers' matrices (11.2 GiB) in RAM, each copied to the GPU before it runs
+  wren          15.4 GiB     4388 ctx  ~   2 tok/s  GPU 0 (NVIDIA L4), the last 33 layers' matrices (7.7 GiB) in RAM, each copied to the GPU before it runs  <- chosen
+  hummingbird    0.0 GiB  does not fit: granite-4.2-30b at the hummingbird level takes about 13.3 GiB of GPU memory at 4096 tokens of context, and the NVIDIA L4 has 11.0 GiB free; the hummingbird level of a dense model holds every matrix on the GPU: no layer's matrices in the computer's memory
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+The computer's memory (30.2 GiB in all, 28.3 GiB free; 6.0 GiB kept for the system and other programs: --host-margin GIB sets it):
+  kestrel      14.9 GiB of dense layers and 1.7 GiB the server's own: 11.7 GiB left of 28.3 GiB free, 5.7 GiB over the margin
+  linnet       11.2 GiB of dense layers and 1.6 GiB the server's own: 15.6 GiB left of 28.3 GiB free, 9.6 GiB over the margin
+  wren         7.7 GiB of dense layers and 1.4 GiB the server's own: 19.2 GiB left of 28.3 GiB free, 13.2 GiB over the margin
+Load mode auto: the GPU's weights read past the page cache; 7.7 GiB locked in the computer's memory (7.7 GiB of it pinned by the driver), 0 KiB left in the page cache.
+The ladder, from wren at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 4388 tokens, with
+  1. shorter context: 4388 tokens where 32768 were wanted (no change in speed)
+  2. dense layers in the computer's memory: the last 33 layers' matrices (7.7 GiB) there, each copied to the GPU before it runs (about 84% slower): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+No level was named: granite-4.2-30b runs at the wren level, which is lossy (about 4.5 bits a weight, not the release's weights bit for bit): the first of its levels that loads on this machine (penguin: granite-4.2-30b at the penguin level takes about 39.8 GiB of GPU memory at 4096 tokens of context, and the NVIDIA L4 has 11.0 GiB free; with its last 53 layers' matrices in the computer's memory it needs 38.1 GiB of the computer's memory (29.6 GiB of them, 2.5 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets), and this computer has 28.3 GiB free). Name a level to hold it: ibm-granite/granite-4.2-30b:wren
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+  hummingbird  not measured
+note: loaded here before at 4194 tokens of context, the GPU lost 6.1 GiB (a different plan now: 10.3 GiB planned now)
+No level was named: granite-4.2-30b runs at the wren level, which is lossy (about 4.5 bits a weight, not the release's weights bit for bit): the first of its levels that loads on this machine (penguin: granite-4.2-30b at the penguin level takes about 39.8 GiB of GPU memory at 4096 tokens of context, and the NVIDIA L4 has 11.0 GiB free; with its last 53 layers' matrices in the computer's memory it needs 38.1 GiB of the computer's memory (29.6 GiB of them, 2.5 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets), and this computer has 28.3 GiB free; kestrel: it loads only with its last 44 layers' matrices (14.9 GiB) in the computer's memory, more than wren keeps there; linnet: it loads only with its last 39 layers' matrices (11.2 GiB) in the computer's memory, more than wren keeps there). Name a level to hold it: ibm-granite/granite-4.2-30b:wren
+The ladder, from wren at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 4388 tokens, with
+  1. shorter context: 4388 tokens where 32768 were wanted (no change in speed)
+  2. dense layers in the computer's memory: the last 33 layers' matrices (7.7 GiB) there, each copied to the GPU before it runs (about 84% slower): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+granite-4.2-30b: about 7.7 GiB on the GPU at the wren level (about 4.5 bits per weight, not lossless), in place of 54.5 GiB of bf16.
+The last 34 layers' matrices (8.0 GiB) are in the computer's memory, each copied to the GPU before it runs, for every token: slower than the model whole on the GPU.
+Plan: wren level, 4388 tokens of context: 7.7 GiB of weights on the GPU, 1.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 10.8 GiB of the NVIDIA L4's 11.0 GiB free; stages from layer [0] on GPUs [0], the last 34 layers' dense matrices (8.0 GiB) in the computer's memory.
+Ready in 2m14s: granite-4.2-30b on the NVIDIA L4, 7.7 GiB of weights, 4388 tokens of context, one user at a time.
+We are asked for the capital of France in one word.
+Paris
+(The thinking was closed after 12 tokens so that the answer had room. --reasoning-budget N gives it N tokens, -1 no bound; --no-think turns it off.)
+run took 147 s
+sim-done
