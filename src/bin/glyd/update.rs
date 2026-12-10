@@ -3,9 +3,15 @@
 //! engine is installed; the zip on Windows), the same folder (install.sh's `~/.local/share/glyd/cli`, install.ps1's `%LOCALAPPDATA%\Glyd`), each file checked
 //! against the sha256 the release lists (its SHA256SUMS, fetched over TLS) and its Sigstore signature with cosign, as the installer checks it.
 //!
+//! The files are downloaded into a staging folder beside the install (`staging_of`), where a download that is cut off goes on from where it stopped (an HTTP
+//! range), checked there, and laid out as the install's new folder before anything of the install changes; `--download` stops there (`glyd run` and `glyd
+//! serve` start it in the background when they find a newer release: glyd-engine/src/update_check.rs), and the next `glyd update` puts that build in place
+//! with no download. The swap keeps the build it replaces (`previous_of`: `glyd update OLD` puts it back with no download), is finished by the next run
+//! where it was cut off, and the background service is restarted on the new build when it answers no request (systemd, launchd, or Windows' scheduled task).
+//!
 //! A glyd that a package manager installed (Homebrew, pip or uv, cargo) is not replaced: the one command of that manager is said instead. Models, the config
 //! file and the service's settings are not touched. `--check` reports and changes nothing; offline (`--offline`, GLYD_OFFLINE, HF_HUB_OFFLINE) nothing is asked
-//! of the network, so the update is refused in words (unless GLYD_RELEASE_URL names a folder and a version is named).
+//! of the network, so the update is refused in words (unless GLYD_RELEASE_URL names a folder and a version is named, or a release is staged).
 
 #![cfg_attr(not(feature = "update"), allow(dead_code))]
 
@@ -240,6 +246,320 @@ pub fn sum_of(sums: &str, name: &str) -> Option<String> {
     })
 }
 
+// ---- the staging folder and the build an update replaced ------------------------------------------------------------------------------------------------
+
+/// The last part of a folder's path.
+fn base_of(dir: &Path) -> String {
+    dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The update's own folder beside the install (`.cli.update` beside install.sh's `cli`, `.Glyd.update` beside install.ps1's `Glyd`). A release's files are
+/// downloaded into its `vVERSION` folder (a file that is cut off is `NAME.part` there, and goes on from where it stopped), checked, and laid out as the install's
+/// new folder in `vVERSION/new`; its file `staged` names the release whose new folder is complete and checked. It is removed once that build is in place.
+/// The engine reads the same file for `glyd ps` and the start-up notice (glyd-engine/src/update_check.rs, `staged_in`).
+pub fn staging_of(dir: &Path) -> PathBuf {
+    dir.with_file_name(format!(".{}.update", base_of(dir)))
+}
+
+/// The build the last update replaced, kept beside the install (`cli.previous`, `Glyd.previous`): `glyd update OLD` puts it back with no download.
+pub fn previous_of(dir: &Path) -> PathBuf {
+    dir.with_file_name(format!("{}.previous", base_of(dir)))
+}
+
+/// Where a swap that was cut off left the build it replaced (install.sh's layout: `cli.previous.new`, made before the first file is moved, renamed to
+/// `cli.previous` after the last).
+fn keeping_of(dir: &Path) -> PathBuf {
+    dir.with_file_name(format!("{}.previous.new", base_of(dir)))
+}
+
+/// The release named by the staging folder's `staged` file, where its new folder holds the program `exe` and every file the lay-out listed (`new.list`).
+pub fn staged(dir: &Path, exe: &str) -> Option<Version> {
+    let w = staging_of(dir);
+    let v = Version::parse(&std::fs::read_to_string(w.join("staged")).ok()?)?;
+    let at = w.join(format!("v{}", v.text));
+    let list = std::fs::read_to_string(at.join("new.list")).ok()?;
+    let complete = at.join("new").join(exe).is_file() && list.lines().filter(|l| !l.is_empty()).all(|n| at.join("new").join(n).symlink_metadata().is_ok());
+    complete.then_some(v)
+}
+
+/// The downloads cut off in the staging folder: each file's name and the bytes it has so far.
+pub fn cut_off(dir: &Path) -> Vec<(String, u64)> {
+    let mut found = Vec::new();
+    for v in std::fs::read_dir(staging_of(dir)).into_iter().flatten().flatten() {
+        for f in std::fs::read_dir(v.path()).into_iter().flatten().flatten() {
+            let n = f.file_name().to_string_lossy().into_owned();
+            if let Some(name) = n.strip_suffix(".part") {
+                found.push((name.to_string(), f.metadata().map_or(0, |m| m.len())));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A number of bytes in words (`12.3 MB`).
+fn size(b: u64) -> String {
+    if b >= 1 << 20 {
+        format!("{:.1} MB", b as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{} KB", b.div_ceil(1024))
+    }
+}
+
+/// A file, or a link (made again, not followed), or a folder (each of its entries so), put at `to` as hard links where the file system has them, else copies:
+/// the build an update replaces is kept so, at no cost of space, and a file of it is never written in place.
+fn link_one(from: &Path, to: &Path) -> std::io::Result<()> {
+    let md = from.symlink_metadata()?;
+    if md.file_type().is_symlink() {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
+    }
+    if md.is_dir() {
+        return link_tree(from, to);
+    }
+    std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()))
+}
+
+fn link_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        link_one(&e.path(), &to.join(e.file_name()))?;
+    }
+    Ok(())
+}
+
+/// Removes a file, a link or a folder.
+fn remove_any(p: &Path) {
+    match p.symlink_metadata() {
+        Ok(m) if m.is_dir() => {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(p);
+        }
+        Err(_) => {}
+    }
+}
+
+/// Where a test cuts off the swap (`Cut::No` in the program): `Stop(i)` before the i-th file as a power cut or a kill would (nothing is undone), `Fail(i)`
+/// at the i-th file as a file that cannot be moved would (what was done is undone).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cut {
+    No,
+    Stop(usize),
+    Fail(usize),
+}
+
+/// The swap on Linux and macOS, in which the install's folder `dir` always holds a program that runs: the installed build kept first, as links, in
+/// `keeping_of(dir)` (where a swap that was cut off made it already, that one is kept: it is the build before that swap); then each file of the new build
+/// `new` renamed over the install's own, which the system does in one step a file; the install's files the new build has none of removed; and the kept
+/// build named `previous_of(dir)`. A file that cannot be moved undoes those moved before it from the kept build. Cut off at any point, the next `glyd
+/// update` finishes it from the staging folder.
+pub fn swap_unix(dir: &Path, new: &Path, cut: Cut) -> Result<(), String> {
+    let keep = keeping_of(dir);
+    if !keep.is_dir() {
+        let tmp = dir.with_file_name(format!("{}.previous.tmp", base_of(dir)));
+        remove_any(&tmp);
+        link_tree(dir, &tmp)
+            .and_then(|_| std::fs::rename(&tmp, &keep))
+            .map_err(|e| format!("could not keep the installed build beside it ({}): {e}: nothing was changed", keep.display()))?;
+    }
+    let mut names: Vec<String> =
+        std::fs::read_dir(new).map_err(|e| format!("{}: {e}", new.display()))?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    let mut done: Vec<&str> = Vec::new();
+    for (i, n) in names.iter().enumerate() {
+        if cut == Cut::Stop(i) {
+            return Err(format!("cut off before {n}"));
+        }
+        let moved = if cut == Cut::Fail(i) { Err(std::io::Error::other("a failure the test made")) } else { std::fs::rename(new.join(n), dir.join(n)) };
+        if let Err(e) = moved {
+            for d in done.iter().rev() {
+                let (k, to, t) = (keep.join(d), dir.join(d), dir.join(format!(".{d}.undo")));
+                remove_any(&t);
+                // (the new file back in the new folder, which stays complete for the next run; then the old one in its place)
+                let _ = link_one(&to, &new.join(d));
+                if k.symlink_metadata().is_ok() {
+                    if link_one(&k, &t).is_ok() {
+                        let _ = std::fs::rename(&t, &to);
+                    }
+                } else {
+                    remove_any(&to);
+                }
+            }
+            remove_any(&keep);
+            return Err(format!("could not put {n} in {}: {e}: the install is as it was", dir.display()));
+        }
+        done.push(n);
+    }
+    for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+        if !names.iter().any(|n| *n == e.file_name().to_string_lossy()) {
+            remove_any(&e.path());
+        }
+    }
+    let previous = previous_of(dir);
+    remove_any(&previous);
+    if let Err(e) = std::fs::rename(&keep, &previous) {
+        eprintln!("glyd update: the build it replaced could not be kept as {} ({e}): glyd update OLD downloads it again", previous.display());
+        remove_any(&keep);
+    }
+    Ok(())
+}
+
+/// The build install.ps1 installed in `dir` kept as `previous_of(dir)` before the swap of Windows (`swap_files`), as copies of its files: glyd.exe,
+/// glyd-engine.exe, LICENSE-engine and the GPU libraries, those it has.
+pub fn keep_windows(dir: &Path) -> Result<(), String> {
+    let (previous, tmp) = (previous_of(dir), dir.with_file_name(format!("{}.previous.tmp", base_of(dir))));
+    remove_any(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    for f in ["glyd.exe", "glyd-engine.exe", "LICENSE-engine", "libglyd_gpu_cuda13.dll", "libglyd_gpu_cuda12.dll"] {
+        if dir.join(f).is_file() {
+            std::fs::copy(dir.join(f), tmp.join(f)).map_err(|e| format!("could not keep {} ({e}): nothing was changed", dir.join(f).display()))?;
+        }
+    }
+    remove_any(&previous);
+    std::fs::rename(&tmp, &previous).map_err(|e| format!("could not keep the installed build as {} ({e}): nothing was changed", previous.display()))
+}
+
+// ---- the background service ----------------------------------------------------------------------------------------------------------------------------
+
+/// The background service of this account, where `glyd service install` (or install.sh's unit) set one up: how its manager is asked whether it runs, and
+/// how it is restarted. Its names are the ones glyd-engine/src/service.rs gives it (a test holds them equal).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Service {
+    /// The service as its manager names it, said to the user.
+    pub what: String,
+    /// The command whose success (and, where `running_says` is given, whose output being that word) says it is running.
+    pub running: Vec<String>,
+    pub running_says: Option<&'static str>,
+    /// The commands that restart it, in order.
+    pub restart: Vec<Vec<String>>,
+    /// The file or command that holds its flags (for its port).
+    pub unit: Option<PathBuf>,
+}
+
+/// The launchd label, the scheduled task and the systemd unit of the service (glyd-engine/src/service.rs).
+pub const LAUNCHD_LABEL: &str = "com.getglyd.glyd";
+pub const TASK: &str = "GlydService";
+pub const UNIT: &str = "glyd.service";
+
+fn words(w: &[&str]) -> Vec<String> {
+    w.iter().map(|s| s.to_string()).collect()
+}
+
+/// The service on system `os` where its unit is set up: on Linux the systemd user unit (`config`/systemd/user/glyd.service), on macOS the launchd agent
+/// (`home`/Library/LaunchAgents/com.getglyd.glyd.plist), on Windows the scheduled task (`task_exists`). `uid` is this account's number (launchd's domain).
+pub fn service_of(os: &str, home: &Path, config: &Path, uid: &str, task_exists: &dyn Fn() -> bool) -> Option<Service> {
+    match os {
+        "linux" => {
+            let unit = config.join("systemd/user").join(UNIT);
+            unit.is_file().then(|| Service {
+                what: format!("the systemd user unit {UNIT}"),
+                running: words(&["systemctl", "--user", "is-active", "--quiet", UNIT]),
+                running_says: None,
+                restart: vec![words(&["systemctl", "--user", "try-restart", UNIT])],
+                unit: Some(unit),
+            })
+        }
+        "macos" => {
+            let plist = home.join("Library/LaunchAgents").join(format!("{LAUNCHD_LABEL}.plist"));
+            let target = format!("gui/{uid}/{LAUNCHD_LABEL}");
+            plist.is_file().then(|| Service {
+                what: format!("the launchd agent {LAUNCHD_LABEL}"),
+                running: vec!["launchctl".into(), "print".into(), target.clone()],
+                running_says: None,
+                restart: vec![vec!["launchctl".into(), "kickstart".into(), "-k".into(), target]],
+                unit: Some(plist),
+            })
+        }
+        "windows" => task_exists().then(|| Service {
+            what: format!("the scheduled task {TASK}"),
+            running: words(&["powershell", "-NoProfile", "-NonInteractive", "-Command", &format!("(Get-ScheduledTask -TaskName {TASK}).State")]),
+            running_says: Some("Running"),
+            restart: vec![words(&["schtasks", "/End", "/TN", TASK]), words(&["schtasks", "/Run", "/TN", TASK])],
+            unit: None,
+        }),
+        _ => None,
+    }
+}
+
+/// The port named in a service's unit (systemd's ExecStart line, launchd's ProgramArguments, the task's XML): the word after `--port`.
+pub fn port_in(unit: &str) -> Option<u16> {
+    let flat = unit.replace("<string>", " ").replace("</string>", " ").replace("<Arguments>", " ").replace("</Arguments>", " ");
+    let mut w = flat.split_whitespace();
+    while let Some(x) = w.next() {
+        if x == "--port" {
+            return w.next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// The requests the service is answering, from `glyd ps --json` (each model's `in_flight`).
+pub fn in_flight(ps_json: &str) -> u64 {
+    ps_json.split("\"in_flight\":").skip(1).filter_map(|r| r.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok()).sum()
+}
+
+/// What became of the service after an update.
+#[derive(Debug, PartialEq)]
+pub enum Restarted {
+    /// Not running: it starts the new build when it next starts.
+    NotRunning,
+    /// Restarted on the new build (after the requests it was answering ended, where it was answering any).
+    Yes,
+    /// Still answering requests when the wait ended: not restarted.
+    Busy(u64),
+    /// Its manager would not restart it.
+    Refused,
+}
+
+/// The service restarted on the new build when it is idle: asked whether it runs (`run` gives a command's success and output), then whether it is answering
+/// requests (`busy`: the requests in flight, None where that cannot be told), waiting for them to end for `wait` at most, a look every `tick`; a service that is
+/// still busy is left on the old build.
+pub fn restart_when_idle(
+    s: &Service,
+    run: &dyn Fn(&[String]) -> Option<(bool, String)>,
+    busy: &dyn Fn() -> Option<u64>,
+    wait: std::time::Duration,
+    tick: std::time::Duration,
+    said: &mut dyn FnMut(String),
+) -> Restarted {
+    let running = match run(&s.running) {
+        Some((true, out)) => s.running_says.is_none_or(|w| out.trim() == w),
+        _ => false,
+    };
+    if !running {
+        return Restarted::NotRunning;
+    }
+    let start = std::time::Instant::now();
+    let mut told = false;
+    loop {
+        match busy() {
+            Some(n) if n > 0 => {
+                if start.elapsed() >= wait {
+                    return Restarted::Busy(n);
+                }
+                if !told {
+                    said(format!(
+                        "The background service is answering {n} request{}: it is restarted on the new build when they end ({} at most; Ctrl-C leaves it on the old build until it starts again)",
+                        if n == 1 { "" } else { "s" },
+                        if wait.as_secs() >= 60 { format!("{} minutes", wait.as_secs() / 60) } else { format!("{} seconds", wait.as_secs()) }
+                    ));
+                    told = true;
+                }
+                std::thread::sleep(tick);
+            }
+            _ => break,
+        }
+    }
+    if s.restart.iter().all(|c| run(c).is_some_and(|(ok, _)| ok)) {
+        Restarted::Yes
+    } else {
+        Restarted::Refused
+    }
+}
+
 // ---- the network and the work --------------------------------------------------------------------------------------------------------------------------
 
 #[cfg(feature = "update")]
@@ -300,10 +620,27 @@ mod online {
         }
 
         fn call(&self, c: &net::Client, url: &str) -> Result<ureq::http::Response<ureq::Body>, String> {
-            self.allowed(url)?;
-            let via = c.route(url)?;
-            c.agent(via.as_ref()).get(url).call().map_err(|e| format!("{}: {}", net::shown(url), net::why(&e, url, via.as_ref())))
+            self.call_from(c, url, 0).map_err(|e| e.1)
         }
+
+        /// A GET of `url`, from byte `from` on where it is not 0 (`Range: bytes=FROM-`); an error with the status the server answered, where it answered one.
+        fn call_from(&self, c: &net::Client, url: &str, from: u64) -> Result<ureq::http::Response<ureq::Body>, (Option<u16>, String)> {
+            self.allowed(url).map_err(|e| (None, e))?;
+            let via = c.route(url).map_err(|e| (None, e))?;
+            let mut req = c.agent(via.as_ref()).get(url);
+            if from > 0 {
+                req = req.header("Range", format!("bytes={from}-"));
+            }
+            req.call().map_err(|e| {
+                let code = if let ureq::Error::StatusCode(c) = e { Some(c) } else { None };
+                (code, format!("{}: {}", net::shown(url), net::why(&e, url, via.as_ref())))
+            })
+        }
+    }
+
+    /// The part of a download that is written so far, beside where the whole file goes (`NAME.part`).
+    pub fn part_of(to: &Path) -> PathBuf {
+        to.with_file_name(format!("{}.part", to.file_name().unwrap_or_default().to_string_lossy()))
     }
 
     impl Fetch for Web {
@@ -322,21 +659,43 @@ mod online {
             }
         }
 
+        /// The file at `url` saved as `to`, through `NAME.part`: a download that is cut off leaves its part, and the next save of that file asks the server for
+        /// the rest of it (`Range`); a server that sends the whole file instead, or a part that is no beginning of it, starts it again.
         fn save(&self, url: &str, to: &Path) -> Result<(), String> {
-            let part = to.with_extension("part");
-            let wrote = if let Some(p) = url.strip_prefix("file://") {
+            let part = part_of(to);
+            if let Some(p) = url.strip_prefix("file://") {
                 // (file:///C:/dir on Windows is the folder C:/dir)
                 let p = if cfg!(windows) && p.as_bytes().get(2) == Some(&b':') { &p[1..] } else { p };
-                std::fs::copy(p, &part).map(|_| ()).map_err(|e| format!("{p}: {e}"))
-            } else {
-                let r = self.call(&self.files, url)?;
-                let mut body = r.into_body().into_reader();
-                let mut f = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-                std::io::copy(&mut body, &mut f).and_then(|_| f.flush()).map_err(|e| format!("{}: {e}", net::shown(url)))
+                return std::fs::copy(p, &part)
+                    .map(|_| ())
+                    .map_err(|e| format!("{p}: {e}"))
+                    .and_then(|_| std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display())))
+                    .inspect_err(|_| {
+                        let _ = std::fs::remove_file(&part);
+                    });
+            }
+            let have = std::fs::metadata(&part).map_or(0, |m| m.len());
+            let r = match self.call_from(&self.files, url, have) {
+                Ok(r) => r,
+                // (416: the part is no beginning of the file the server has now: from the start)
+                Err((Some(416), _)) if have > 0 => {
+                    let _ = std::fs::remove_file(&part);
+                    self.call_from(&self.files, url, 0).map_err(|e| e.1)?
+                }
+                Err(e) => return Err(e.1),
             };
-            wrote.and_then(|_| std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))).inspect_err(|_| {
-                let _ = std::fs::remove_file(&part);
-            })
+            // (206 with the range asked for: the rest, after the part; anything else is the whole file)
+            let range = r.headers().get("content-range").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            let goes_on = have > 0 && r.status().as_u16() == 206 && range.starts_with(&format!("bytes {have}-"));
+            let mut f = if goes_on { std::fs::OpenOptions::new().append(true).open(&part) } else { std::fs::File::create(&part) }
+                .map_err(|e| format!("{}: {e}", part.display()))?;
+            let mut body = r.into_body().into_reader();
+            std::io::copy(&mut body, &mut f).and_then(|_| f.flush()).map_err(|e| {
+                let so_far = std::fs::metadata(&part).map_or(0, |m| m.len());
+                format!("{}: {e} (cut off at {}: run it again and it goes on from there)", net::shown(url), size(so_far))
+            })?;
+            drop(f);
+            std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
         }
     }
 
@@ -365,6 +724,9 @@ mod online {
         pub mirror: Option<String>,
         /// What asked for no network (`--offline`, GLYD_OFFLINE, HF_HUB_OFFLINE), where anything did.
         pub offline: Option<&'static str>,
+        /// Whether the background service of this account is restarted on the new build (the program: yes; the tests: no, they touch no service of the
+        /// computer they run on).
+        pub service: bool,
     }
 
     /// Say a line of the update's progress.
@@ -372,21 +734,52 @@ mod online {
         println!("==> {s}");
     }
 
-    /// A folder of the update's own beside the install, removed when the update ends however it ends.
-    struct Work(PathBuf);
+    /// What `glyd update` is asked to do: say what it would do (`--check`), download and check a release into the staging folder and stop there (`--download`,
+    /// which `glyd run` and `glyd serve` start in the background when a newer release is out), or put it in place.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Mode {
+        Check,
+        Download,
+        Install,
+    }
 
-    impl Drop for Work {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+    /// The staging folder, held by one `glyd update` at a time (a lock on its file `lock`, which the system lets go of when the process ends, however it ends).
+    pub(crate) struct Held(#[allow(dead_code)] std::fs::File);
+
+    pub(crate) fn hold(w: &Path) -> Result<Held, String> {
+        std::fs::create_dir_all(w).map_err(|e| format!("could not make {}: {e}", w.display()))?;
+        let p = w.join("lock");
+        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let mut tries = 0;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(Held(f)),
+                // (a lock just let go can be held a moment longer by a program another thread of this process was starting, whose copy of the file ends
+                // at its exec: tried again for up to a second; a download of another glyd update holds it for minutes)
+                Err(std::fs::TryLockError::WouldBlock) if tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(format!(
+                        "another glyd update is downloading into {} (glyd run and glyd serve start one in the background when a newer release is out): run this again when it has ended",
+                        w.display()
+                    ))
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", p.display())),
+            }
         }
     }
 
-    /// The asked-for update of the install `m` (install.sh's or install.ps1's), at `installed`: Ok(the exit status).
+    /// The asked-for update of the install `m` (install.sh's or install.ps1's), at `installed`: Ok(the exit status). The release is downloaded into the staging
+    /// folder beside the install (`staging_of`), going on from where a download that was cut off stopped, checked there, and laid out as the install's new
+    /// folder; `Mode::Download` stops there. A release staged before (by `--download`), or the build the last update replaced (`previous_of`), is put in place
+    /// with no download. The swap keeps the build it replaces as `previous_of(dir)`, and the background service is restarted on the new build when it is idle.
     pub fn update(
         m: &Method,
         installed: &Version,
         to: Option<&Version>,
-        check: bool,
+        mode: Mode,
         set: &Settings,
         fetch: &dyn Fetch,
         src: &Source,
@@ -397,33 +790,78 @@ mod online {
             Method::Windows { dir } => (dir.clone(), true),
             _ => unreachable!("an install of install.sh's or install.ps1's"),
         };
+        let windows = matches!(m, Method::Windows { .. });
+        let exe = if windows { "glyd.exe" } else { "glyd" };
         let folder = src.mirror.as_deref().is_some_and(|u| u.starts_with("file://"));
+        // (offline: a folder of the named release's files, or a release staged before, which needs no network to be put in place)
+        let staged_here = staged(&dir, exe);
+        let offline_staged = mode == Mode::Install && staged_here.as_ref().is_some_and(|s| to.is_none_or(|t| t == s) && s != installed);
         if let Some(why) = set.offline {
-            if !(folder && to.is_some()) {
+            if !(folder && to.is_some()) && !offline_staged {
                 return Err(format!(
                     "{why} is set, so nothing is asked of the network: glyd update cannot look up or download a release. Without it, run glyd update again; with no \
                      network at all, put the release's files in a folder and run GLYD_RELEASE_URL=file:///DIR glyd update VERSION."
                 ));
             }
         }
-        let how = if matches!(m, Method::Windows { .. }) { "install.ps1" } else { "install.sh" };
+        let how = if windows { "install.ps1" } else { "install.sh" };
         say(&format!("Installed: glyd {} ({how}, {})", installed.text, dir.display()));
-        let target = match to {
-            Some(v) => {
+        let w = staging_of(&dir);
+        // (a swap that was cut off, on Linux and macOS: the build it replaced is still kept aside, and the staging folder names the release)
+        let unfinished =
+            if !windows && keeping_of(&dir).is_dir() { std::fs::read_to_string(w.join("staged")).ok().and_then(|s| Version::parse(&s)) } else { None };
+        if let Some(v) = &unfinished {
+            if mode != Mode::Install {
+                say(&format!("The last update was cut off while it put glyd {} in place: glyd update finishes it", v.text));
+                return Ok(0);
+            }
+            say(&format!("The last update was cut off while it put glyd {} in place: it is finished now", v.text));
+        }
+        let mut ready = staged(&dir, exe);
+        if unfinished.is_none() && ready.as_ref() == Some(installed) {
+            // (the release staged is the one installed: nothing of it is left to put in place)
+            let _ = std::fs::remove_dir_all(&w);
+            ready = None;
+        }
+        if let (Some(v), None) = (&ready, &unfinished) {
+            say(&format!("Staged: glyd {} (downloaded and checked, in {}): glyd update puts it in place with no download", v.text, w.display()));
+        }
+        for (name, have) in cut_off(&dir) {
+            say(&format!("A download was cut off: {name}, {} so far; glyd update goes on from there", size(have)));
+        }
+        let target = match (&unfinished, to) {
+            (Some(v), _) => v.clone(),
+            (None, Some(v)) => {
                 say(&format!("Asked for: glyd {}", v.text));
                 v.clone()
             }
-            None => {
+            (None, None) if set.offline.is_some() => {
+                let s = staged_here.clone().expect("offline only with a release staged");
+                say(&format!("Offline: the staged glyd {} is put in place", s.text));
+                s
+            }
+            (None, None) => {
                 if src.mirror.is_some() {
                     return Err("GLYD_RELEASE_URL names one release's files, not the latest: name the version (glyd update VERSION)".to_string());
                 }
-                let t = fetch.latest(&src.repo)?;
-                let v = Version::parse(&t).ok_or_else(|| format!("the latest release's tag, {t}, is not a version"))?;
-                say(&format!("Newest release: glyd {}", v.text));
-                v
+                match fetch.latest(&src.repo) {
+                    Ok(t) => {
+                        let v = Version::parse(&t).ok_or_else(|| format!("the latest release's tag, {t}, is not a version"))?;
+                        say(&format!("Newest release: glyd {}", v.text));
+                        v
+                    }
+                    // (no network: a release staged before is put in place all the same)
+                    Err(e) => match &ready {
+                        Some(s) if mode == Mode::Install && s > installed => {
+                            say(&format!("The newest release could not be asked ({e}): the staged glyd {} is put in place", s.text));
+                            s.clone()
+                        }
+                        _ => return Err(e),
+                    },
+                }
             }
         };
-        if check {
+        if mode == Mode::Check {
             let s = match target.cmp(installed) {
                 Ordering::Greater => format!("glyd update moves this install to {} (nothing was changed)", target.text),
                 Ordering::Equal => "this install is that release already".to_string(),
@@ -433,13 +871,15 @@ mod online {
             say(&s);
             return Ok(0);
         }
-        if target == *installed {
-            say(&format!("glyd {} is installed already: nothing to do", target.text));
-            return Ok(0);
-        }
-        if to.is_none() && target < *installed {
-            say("this install is newer than the latest release: nothing to do (glyd update VERSION moves it to a release)");
-            return Ok(0);
+        if unfinished.is_none() {
+            if target == *installed {
+                say(&format!("glyd {} is installed already: nothing to do", target.text));
+                return Ok(0);
+            }
+            if to.is_none() && target < *installed {
+                say("this install is newer than the latest release: nothing to do (glyd update VERSION moves it to a release)");
+                return Ok(0);
+            }
         }
         let floor = Version::parse(SIGNED_FROM).expect("a version");
         if target < floor {
@@ -449,60 +889,136 @@ mod online {
             ));
         }
         let files = assets(&target, os, arch, engine)?;
-        let parent = dir.parent().ok_or_else(|| format!("{} has no parent folder", dir.display()))?;
-        let base = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let work = Work(parent.join(format!(".{base}.update")));
-        let _ = std::fs::remove_dir_all(&work.0);
-        std::fs::create_dir_all(&work.0).map_err(|e| format!("could not make {}: {e}", work.0.display()))?;
-        let w = &work.0;
-        // each file: downloaded, its sha256 against the release's list of sums, its signature
-        let mut sums: Vec<(&str, String)> = Vec::new();
-        for a in &files {
-            if !sums.iter().any(|(n, _)| *n == a.sums) {
-                let p = w.join(a.sums);
-                fetch.save(&src.url(&target, a.sums), &p).map_err(|e| format!("could not download release {}'s {}: {e}", target.text, a.sums))?;
-                sums.push((a.sums, std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?));
-            }
-            let list = &sums.iter().find(|(n, _)| *n == a.sums).expect("fetched above").1;
-            let want = sum_of(list, &a.name).ok_or_else(|| format!("release {}'s {} does not list {}: nothing was changed", target.text, a.sums, a.name))?;
-            say(&format!("Downloading {}", a.name));
-            let file = w.join(&a.name);
-            fetch.save(&src.url(&target, &a.name), &file).map_err(|e| format!("could not download {}: {e}", a.name))?;
-            let got = sha256_file(&file)?;
-            if got != want {
-                return Err(format!(
-                    "{} is not the file the release lists (its sha256 is {got}, {} says {want}): nothing was changed. Run glyd update again; if it happens again, tell the Glyd project.",
-                    a.name, a.sums
-                ));
-            }
-            say(&format!("{} checked against the release's {} (sha256)", a.name, a.sums));
-            signature(fetch, src, &target, &file, a, set, w, (os, arch))?;
-        }
-        // the new build, laid out in full and started once, before anything of the install is changed
-        let exe = if matches!(m, Method::Windows { .. }) { "glyd.exe" } else { "glyd" };
-        let stage = w.join("new");
-        std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
-        lay_out(w, &files, &stage, exe)?;
-        let said =
-            version_of(&stage.join(exe)).ok_or_else(|| format!("the new glyd does not start on this computer ({} --version): nothing was changed", exe))?;
-        if said != target {
-            return Err(format!("the release's glyd says it is {}, not {}: nothing was changed", said.text, target.text));
-        }
-        if matches!(m, Method::Windows { .. }) {
-            swap_files(&dir, &stage)?;
+        let held = hold(&w)?;
+        let at = w.join(format!("v{}", target.text));
+        let new = at.join("new");
+        let previous = previous_of(&dir);
+        if ready.as_ref() == Some(&target) && version_of(&new.join(exe)).as_ref() == Some(&target) {
+            say(&format!("glyd {} was downloaded and checked before: it is put in place with no download", target.text));
+        } else if mode == Mode::Install && unfinished.is_none() && version_of(&previous.join(exe)).as_ref() == Some(&target) {
+            // (the build the last update replaced, as it was kept: no download, and no check but that it starts and says it is that release)
+            only(&w, &target);
+            remove_any(&at);
+            link_tree(&previous, &new).map_err(|e| format!("could not lay out {} again ({e}): nothing was changed", previous.display()))?;
+            mark(&w, &target)?;
+            say(&format!("glyd {} is the build the last update replaced ({}): it is put back with no download", target.text, previous.display()));
         } else {
-            swap_dir(&dir, &stage)?;
+            stage(&files, &target, set, fetch, src, &w, exe, (os, arch))?;
         }
+        if mode == Mode::Download {
+            say(&format!("glyd {} is downloaded and checked, in {}: glyd update puts it in place, in one step and with no download", target.text, w.display()));
+            return Ok(0);
+        }
+        if windows {
+            keep_windows(&dir)?;
+            swap_files(&dir, &new)?;
+        } else {
+            swap_unix(&dir, &new, Cut::No)?;
+        }
+        drop(held);
+        let _ = std::fs::remove_dir_all(&w);
         say(&format!("glyd {} is installed in {} (it was {})", target.text, dir.display(), installed.text));
-        if engine && os == "linux" {
-            restart_service();
+        if set.service {
+            restart_service(&dir, exe, os);
         }
+        let kept = if previous.is_dir() { format!(" (the build it replaced is kept in {}: no download)", previous.display()) } else { String::new() };
         if target < *installed {
-            say(&format!("To go forward again: glyd update, where glyd {} has it (a release before glyd update came has not: {INSTALL_SH})", target.text));
-        } else {
-            say(&format!("To go back: glyd update {}", installed.text));
+            say(&format!(
+                "To go forward again: glyd update, where glyd {} has it (a release before glyd update came has not: {INSTALL_SH}){kept}",
+                target.text
+            ));
+        } else if unfinished.is_none() {
+            say(&format!("To go back: glyd update {}{kept}", installed.text));
         }
         Ok(0)
+    }
+
+    /// The staging folder `w` holding release `v` alone: another release's files, and the `staged` file, removed (one release is staged at a time).
+    fn only(w: &Path, v: &Version) {
+        let mine = format!("v{}", v.text);
+        for e in std::fs::read_dir(w).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n == "staged" || (n.starts_with('v') && n != mine) {
+                remove_any(&e.path());
+            }
+        }
+    }
+
+    /// Release `v`'s files for this install in the staging folder `w` (its `vVERSION` folder): each downloaded, going on from where a download of it was cut
+    /// off (a file there already whose sha256 the release lists is taken as it is), checked against the release's sums and its signature, and the install's new
+    /// folder laid out from them in `vVERSION/new` and started once; then `new.list` names its files and the folder's `staged` file names the release. A file that
+    /// fails a check is removed, so that the next run downloads it again.
+    #[allow(clippy::too_many_arguments)]
+    fn stage(files: &[Asset], v: &Version, set: &Settings, fetch: &dyn Fetch, src: &Source, w: &Path, exe: &str, sys: (&str, &str)) -> Result<(), String> {
+        only(w, v);
+        let at = w.join(format!("v{}", v.text));
+        std::fs::create_dir_all(&at).map_err(|e| format!("could not make {}: {e}", at.display()))?;
+        let mut sums: Vec<(&str, String)> = Vec::new();
+        for a in files {
+            let list_at = at.join(a.sums);
+            if !sums.iter().any(|(n, _)| *n == a.sums) {
+                if !list_at.is_file() {
+                    fetch.save(&src.url(v, a.sums), &list_at).map_err(|e| format!("could not download release {}'s {}: {e}", v.text, a.sums))?;
+                }
+                sums.push((a.sums, std::fs::read_to_string(&list_at).map_err(|e| format!("{}: {e}", list_at.display()))?));
+            }
+            let list = &sums.iter().find(|(n, _)| *n == a.sums).expect("read above").1;
+            let want = sum_of(list, &a.name).ok_or_else(|| {
+                remove_any(&list_at);
+                format!("release {}'s {} does not list {}: nothing was changed", v.text, a.sums, a.name)
+            })?;
+            let file = at.join(&a.name);
+            if file.is_file() && sha256_file(&file)? == want {
+                say(&format!("{} was downloaded before (its sha256 is the one {} lists)", a.name, a.sums));
+            } else {
+                remove_any(&file);
+                match std::fs::metadata(part_of(&file)).map_or(0, |m| m.len()) {
+                    0 => say(&format!("Downloading {}", a.name)),
+                    have => say(&format!("Downloading {}, going on from {} where it was cut off", a.name, size(have))),
+                }
+                fetch.save(&src.url(v, &a.name), &file).map_err(|e| format!("could not download {}: {e}. Nothing was changed.", a.name))?;
+                let got = sha256_file(&file)?;
+                if got != want {
+                    remove_any(&file);
+                    remove_any(&list_at);
+                    return Err(format!(
+                        "{} is not the file the release lists (its sha256 is {got}, {} says {want}): nothing was changed. Run glyd update again; if it happens again, tell the Glyd project.",
+                        a.name, a.sums
+                    ));
+                }
+                say(&format!("{} checked against the release's {} (sha256)", a.name, a.sums));
+            }
+            signature(fetch, src, v, &file, a, set, &at, sys).inspect_err(|_| remove_any(&file))?;
+        }
+        // the new build, laid out in full and started once, before anything of the install is changed
+        let new = at.join("new");
+        remove_any(&new);
+        std::fs::create_dir_all(&new).map_err(|e| e.to_string())?;
+        let laid = lay_out(&at, files, &new, exe);
+        for i in 0..files.len() {
+            remove_any(&at.join(format!("x{i}")));
+        }
+        laid?;
+        let said = version_of(&new.join(exe)).ok_or_else(|| format!("the new glyd does not start on this computer ({exe} --version): nothing was changed"))?;
+        if said != *v {
+            return Err(format!("the release's glyd says it is {}, not {}: nothing was changed", said.text, v.text));
+        }
+        mark(w, v)
+    }
+
+    /// The new folder of release `v` in the staging folder `w` named complete: its files listed in `vVERSION/new.list`, then the release in `staged` (each
+    /// written whole, by a rename).
+    fn mark(w: &Path, v: &Version) -> Result<(), String> {
+        let at = w.join(format!("v{}", v.text));
+        let mut names: Vec<String> =
+            std::fs::read_dir(at.join("new")).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        let write = |p: &Path, text: String| {
+            let tmp = p.with_file_name(format!("{}.tmp", p.file_name().unwrap_or_default().to_string_lossy()));
+            std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, p)).map_err(|e| format!("{}: {e}", p.display()))
+        };
+        write(&at.join("new.list"), names.iter().map(|n| format!("{n}\n")).collect())?;
+        write(&w.join("staged"), format!("{}\n", v.text))
     }
 
     /// The signature of `file` (the cosign bundle beside it in the release) checked as install.sh checks it: cosign's (on PATH, else the pinned release from GitHub,
@@ -645,24 +1161,22 @@ mod online {
         Ok(())
     }
 
-    /// The version a glyd program says it is (`glyd --version`'s first line).
+    /// The version a glyd program says it is (`glyd --version`'s first line). A program file just written can be busy for a moment (ETXTBSY: another
+    /// thread of this process started a program while the file was open for writing, and the child holds it until its own exec): it is tried again,
+    /// for up to a second, before the program is taken not to start.
     pub fn version_of(exe: &Path) -> Option<Version> {
-        let out = Command::new(exe).arg("--version").output().ok().filter(|o| o.status.success())?;
+        let mut tries = 0;
+        let out = loop {
+            match Command::new(exe).arg("--version").output() {
+                Err(e) if cfg!(unix) && e.raw_os_error() == Some(26) && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                r => break r.ok().filter(|o| o.status.success())?,
+            }
+        };
         let line = String::from_utf8_lossy(&out.stdout).lines().next()?.to_string();
         Version::parse(line.strip_prefix("glyd ")?.split_whitespace().next()?)
-    }
-
-    /// install.sh's swap: the install's folder `dir` moved aside, `stage` put in its place, the old folder removed; where the second move fails the first is undone.
-    pub fn swap_dir(dir: &Path, stage: &Path) -> Result<(), String> {
-        let old = dir.with_file_name(format!("{}.old", dir.file_name().unwrap_or_default().to_string_lossy()));
-        let _ = std::fs::remove_dir_all(&old);
-        std::fs::rename(dir, &old).map_err(|e| format!("could not move {} aside: {e}: nothing was changed", dir.display()))?;
-        if let Err(e) = std::fs::rename(stage, dir) {
-            let _ = std::fs::rename(&old, dir);
-            return Err(format!("could not put the new build in {}: {e}: the install is as it was", dir.display()));
-        }
-        let _ = std::fs::remove_dir_all(&old);
-        Ok(())
     }
 
     /// install.ps1's swap, file by file in `dir` (Windows does not let a running program's file be replaced, nor its folder moved, but lets it be renamed):
@@ -713,39 +1227,70 @@ mod online {
         Ok(())
     }
 
-    /// The background service (a user unit of this account, where install.sh set it up) runs the old build until it starts again: restarted where it is running.
-    fn restart_service() {
-        let Some(cfg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
-        else {
-            return;
+    /// A command's success and its standard output, where it ran.
+    fn run(c: &[String]) -> Option<(bool, String)> {
+        let (prog, args) = c.split_first()?;
+        Command::new(prog).args(args).output().ok().map(|o| (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned()))
+    }
+
+    /// The background service runs the old build until it starts again: where one is set up for this account (`glyd service install`'s launchd agent on macOS,
+    /// its scheduled task on Windows, its systemd user unit or install.sh's on Linux) and running, it is restarted on the new build when it answers no request,
+    /// asked with the new build's `glyd ps --json` on the port its unit names; still busy after ten minutes, it is left on the old build and the command is said.
+    fn restart_service(dir: &Path, exe: &str, os: &str) {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default();
+        let config = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+        let uid = if cfg!(unix) { run(&words(&["id", "-u"])).map(|(_, o)| o.trim().to_string()).unwrap_or_default() } else { String::new() };
+        let task = || run(&words(&["schtasks", "/Query", "/TN", TASK])).is_some_and(|(ok, _)| ok);
+        let Some(s) = service_of(os, &home, &config, &uid, &task) else { return };
+        let port = match &s.unit {
+            Some(p) => std::fs::read_to_string(p).ok().and_then(|t| port_in(&t)),
+            None => run(&words(&["schtasks", "/Query", "/TN", TASK, "/XML", "ONE"])).and_then(|(_, xml)| port_in(&xml)),
         };
-        if !cfg.join("systemd/user/glyd.service").is_file() {
-            return;
-        }
-        match Command::new("systemctl").args(["--user", "try-restart", "glyd.service"]).status() {
-            Ok(s) if s.success() => say("The background service runs the new build (systemctl --user try-restart glyd.service)"),
-            _ => eprintln!("glyd update: the background service could not be restarted: it runs the old build until systemctl --user restart glyd.service"),
+        let glyd = dir.join(exe);
+        let busy = || {
+            let mut c = Command::new(&glyd);
+            c.args(["ps", "--json"]);
+            if let Some(p) = port {
+                c.args(["--port", &p.to_string()]);
+            }
+            c.output().ok().filter(|o| o.status.success()).map(|o| in_flight(&String::from_utf8_lossy(&o.stdout)))
+        };
+        let how = s.restart.iter().map(|c| c.join(" ")).collect::<Vec<_>>().join(" && ");
+        let wait = std::time::Duration::from_secs(600);
+        match restart_when_idle(&s, &run, &busy, wait, std::time::Duration::from_secs(2), &mut |l| say(&l)) {
+            Restarted::NotRunning => say(&format!("The background service ({}) is not running: it starts on the new build when it next starts", s.what)),
+            Restarted::Yes => say(&format!("The background service runs the new build ({how})")),
+            Restarted::Busy(n) => {
+                eprintln!("glyd update: the background service is still answering {n} requests: it runs the old build until it is restarted ({how})")
+            }
+            Restarted::Refused => eprintln!("glyd update: the background service ({}) could not be restarted: it runs the old build until {how}", s.what),
         }
     }
 
-    /// `glyd update`'s words after the command: Ok(the version named, --check, --offline).
-    pub fn parse_args(args: &[String]) -> Result<(Option<Version>, bool, bool), String> {
-        let (mut to, mut check, mut offline) = (None, false, false);
+    /// `glyd update`'s words after the command: Ok(the version named, what to do, --offline).
+    pub fn parse_args(args: &[String]) -> Result<(Option<Version>, Mode, bool), String> {
+        let (mut to, mut mode, mut offline) = (None, Mode::Install, false);
         for a in args {
             match a.as_str() {
-                "--check" => check = true,
+                f @ ("--check" | "--download") => {
+                    let m = if f == "--check" { Mode::Check } else { Mode::Download };
+                    if mode != Mode::Install && mode != m {
+                        return Err("--check or --download: one of them".to_string());
+                    }
+                    mode = m;
+                }
                 "--offline" => offline = true,
                 f if f.starts_with('-') => return Err(format!("{f} is not a flag of glyd update (glyd help update lists them)")),
                 v if to.is_none() => to = Some(Version::parse(v).ok_or_else(|| format!("{v} is not a release's version (as 0.36.2)"))?),
                 v => return Err(format!("one version at most: {v} is a second")),
             }
         }
-        Ok((to, check, offline))
+        Ok((to, mode, offline))
     }
 
     /// `glyd update ...` of this process: the exit status.
     pub fn main(args: &[String]) -> i32 {
-        let (to, check, offline) = match parse_args(args) {
+        let (to, mode, offline) = match parse_args(args) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("glyd update: {e}");
@@ -772,7 +1317,7 @@ mod online {
             }
         };
         let m = detect(&exe);
-        if let Some(code) = not_ours(&m, &installed, to.as_ref(), check) {
+        if let Some(code) = not_ours(&m, &installed, to.as_ref(), mode == Mode::Check) {
             return code;
         }
         let set = Settings {
@@ -780,9 +1325,10 @@ mod online {
             identity: var("GLYD_VERIFY_IDENTITY"),
             mirror: var("GLYD_RELEASE_URL"),
             offline: net::offline_by(offline, &|k: &str| std::env::var(k).ok()),
+            service: true,
         };
         let src = Source { repo: REPO.to_string(), mirror: set.mirror.clone() };
-        match update(&m, &installed, to.as_ref(), check, &set, &Web::new(false), &src, (std::env::consts::OS, std::env::consts::ARCH)) {
+        match update(&m, &installed, to.as_ref(), mode, &set, &Web::new(false), &src, (std::env::consts::OS, std::env::consts::ARCH)) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("glyd update: {e}");
@@ -947,6 +1493,143 @@ mod tests {
         }
     }
 
+    /// The service of each system where `glyd service install` (or install.sh) set it up, and the commands that ask whether it runs and restart it: those
+    /// of Windows and macOS are held here as data (this test runs them on no system); their names are glyd-engine/src/service.rs's.
+    #[test]
+    fn the_service_of_each_system_and_how_it_is_restarted() {
+        let t = Tmp::new("service");
+        let (home, config) = (t.0.join("home"), t.0.join("home/.config"));
+        let no_task = || false;
+        for os in ["linux", "macos", "windows", "freebsd"] {
+            assert_eq!(service_of(os, &home, &config, "501", &no_task), None, "{os}: no unit, no service");
+        }
+        touch(&config.join("systemd/user/glyd.service"));
+        let s = service_of("linux", &home, &config, "1000", &no_task).unwrap();
+        assert_eq!(s.running, ["systemctl", "--user", "is-active", "--quiet", "glyd.service"]);
+        assert_eq!(s.restart, [["systemctl", "--user", "try-restart", "glyd.service"]]);
+        assert_eq!(s.unit.as_deref(), Some(config.join("systemd/user/glyd.service").as_path()));
+        touch(&home.join("Library/LaunchAgents/com.getglyd.glyd.plist"));
+        let s = service_of("macos", &home, &config, "501", &no_task).unwrap();
+        assert_eq!(s.running, ["launchctl", "print", "gui/501/com.getglyd.glyd"]);
+        assert_eq!((s.running_says, s.restart), (None, vec![words(&["launchctl", "kickstart", "-k", "gui/501/com.getglyd.glyd"])]));
+        let s = service_of("windows", &home, &config, "", &|| true).unwrap();
+        assert_eq!(s.running, ["powershell", "-NoProfile", "-NonInteractive", "-Command", "(Get-ScheduledTask -TaskName GlydService).State"]);
+        assert_eq!(s.running_says, Some("Running"));
+        assert_eq!(s.restart, [words(&["schtasks", "/End", "/TN", "GlydService"]), words(&["schtasks", "/Run", "/TN", "GlydService"])]);
+        // (the names glyd service install gives them)
+        let svc = include_str!("../../../glyd-engine/src/service.rs");
+        assert!(svc.contains(&format!("Library/LaunchAgents/{LAUNCHD_LABEL}.plist")), "launchd's label");
+        assert!(svc.contains(&format!("const TASK: &str = \"{TASK}\";")), "the task's name");
+        assert!(svc.contains(&format!("join(\"systemd/user/{UNIT}\")")), "the unit's name");
+        // the port each unit names, which `glyd ps` is asked on
+        assert_eq!(port_in("[Service]\nExecStart=/h/glyd service --port 11435 --keep-alive 10m\n"), Some(11435));
+        assert_eq!(
+            port_in("  <array>\n    <string>/h/glyd</string>\n    <string>service</string>\n    <string>--port</string>\n    <string>11436</string>\n"),
+            Some(11436)
+        );
+        assert_eq!(port_in("<Exec><Command>C:\\g\\glyd.exe</Command><Arguments>service --background --port 11437</Arguments></Exec>"), Some(11437));
+        assert_eq!(port_in("ExecStart=/h/glyd service --keep-alive 10m"), None);
+        assert_eq!(in_flight(r#"{"models":[{"name":"a","in_flight":2},{"name":"b","in_flight": 1,"requests":9}],"up_secs":5}"#), 3);
+        assert_eq!(in_flight(r#"{"models":[],"up_secs":5}"#), 0);
+    }
+
+    /// The staging folder and its `staged` file are where the engine looks for them (`glyd ps` and the start-up notice, glyd-engine/src/update_check.rs), and
+    /// the engine finds an installer's install as `detect` does.
+    #[test]
+    fn the_engine_reads_the_staging_folder_where_it_is() {
+        assert_eq!(staging_of(Path::new("/h/glyd/cli")), Path::new("/h/glyd/.cli.update"));
+        assert_eq!(previous_of(Path::new("/h/glyd/cli")), Path::new("/h/glyd/cli.previous"));
+        let engine = include_str!("../../../glyd-engine/src/update_check.rs");
+        for said in [r#"format!(".{}.update""#, r#"join("staged")"#, r#".join("new").join(exe)"#, r#"name(dir) == "cli""#, r#"dir.join("LICENSE-engine")"#] {
+            assert!(engine.contains(said), "{said}");
+        }
+    }
+
+    /// The service is restarted when it answers no request: not at all where it is not running, at once where it is idle, after its requests end where it
+    /// is busy (said once), never where it is still busy when the wait ends; a manager that refuses is said.
+    #[test]
+    fn the_service_is_restarted_when_it_is_idle_and_left_alone_while_busy() {
+        use std::cell::{Cell, RefCell};
+        use std::time::Duration;
+        let s = Service {
+            what: "the task".into(),
+            running: words(&["state"]),
+            running_says: Some("Running"),
+            restart: vec![words(&["end"]), words(&["run"])],
+            unit: None,
+        };
+        let (ran, state, left) = (RefCell::new(Vec::<String>::new()), Cell::new("Ready"), Cell::new(0u64));
+        let run = |c: &[String]| {
+            ran.borrow_mut().push(c.join(" "));
+            Some((true, if c[0] == "state" { format!("{}\r\n", state.get()) } else { String::new() }))
+        };
+        let busy = || {
+            let n = left.get();
+            left.set(n.saturating_sub(1));
+            Some(n)
+        };
+        let ms = Duration::from_millis;
+        let mut said = Vec::new();
+        assert_eq!(restart_when_idle(&s, &run, &busy, ms(50), ms(1), &mut |l| said.push(l)), Restarted::NotRunning);
+        assert_eq!(ran.take(), ["state"]);
+        state.set("Running");
+        assert_eq!(restart_when_idle(&s, &run, &busy, ms(50), ms(1), &mut |l| said.push(l)), Restarted::Yes);
+        assert_eq!(ran.take(), ["state", "end", "run"]);
+        left.set(3);
+        assert_eq!(restart_when_idle(&s, &run, &busy, ms(5000), ms(1), &mut |l| said.push(l)), Restarted::Yes);
+        assert_eq!(ran.take(), ["state", "end", "run"]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("answering 3 requests") && said[0].contains("when they end"), "{}", said[0]);
+        left.set(u64::MAX);
+        assert!(matches!(restart_when_idle(&s, &run, &busy, ms(30), ms(1), &mut |l| said.push(l)), Restarted::Busy(_)));
+        assert_eq!(ran.take(), ["state"], "still busy: not restarted");
+        assert_eq!(restart_when_idle(&s, &run, &|| None, ms(30), ms(1), &mut |l| said.push(l)), Restarted::Yes, "busy or not cannot be told: restarted");
+        let refuse = |c: &[String]| Some((c[0] == "state", "Running".to_string()));
+        assert_eq!(restart_when_idle(&s, &refuse, &|| Some(0), ms(30), ms(1), &mut |l| said.push(l)), Restarted::Refused);
+        // (systemd's and launchd's say it runs by their exit status alone)
+        let unit = Service { running_says: None, ..s.clone() };
+        let down = |c: &[String]| Some((c[0] != "state", String::new()));
+        assert_eq!(restart_when_idle(&unit, &down, &|| Some(0), ms(30), ms(1), &mut |l| said.push(l)), Restarted::NotRunning);
+    }
+
+    /// A program whose file is still open for writing when it is started (ETXTBSY on Linux: a thread of this process forked while another wrote it) is
+    /// tried again until it starts, and its version read; it was said not to start.
+    #[cfg(all(feature = "update", target_os = "linux"))]
+    #[test]
+    fn a_program_busy_for_a_moment_is_tried_again() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let t = Tmp::new("busy");
+        let exe = t.0.join("glyd");
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o755).open(&exe).unwrap();
+        f.write_all(b"#!/bin/sh\necho 'glyd 0.36.2'\n").unwrap();
+        f.flush().unwrap();
+        assert_eq!(std::process::Command::new(&exe).output().unwrap_err().raw_os_error(), Some(26), "a file open for writing is busy");
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(f);
+        });
+        assert_eq!(super::version_of(&exe).map(|v| v.text), Some("0.36.2".to_string()));
+        held.join().unwrap();
+    }
+
+    /// The staging folder's lock let go a moment after it is asked for (as a program another thread was starting can hold it) is taken; one held on is
+    /// refused, saying another update holds it. It was refused at once.
+    #[cfg(feature = "update")]
+    #[test]
+    fn a_lock_let_go_a_moment_later_is_taken() {
+        let t = Tmp::new("lock");
+        let first = super::hold(&t.0).unwrap();
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(first);
+        });
+        assert!(super::hold(&t.0).is_ok());
+        held.join().unwrap();
+        let _kept = super::hold(&t.0).unwrap();
+        assert!(super::hold(&t.0).err().unwrap_or_default().contains("another glyd update is downloading"));
+    }
+
     #[cfg(feature = "update")]
     mod online {
         use super::super::*;
@@ -956,37 +1639,72 @@ mod tests {
 
         /// A release server in this process: each path its status and body (`Location` for a 302's body).
         fn server(files: Vec<(String, u16, Vec<u8>)>) -> String {
+            server_cut(files, None).0
+        }
+
+        type Asked = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+        /// The release server, which answers `Range: bytes=N-` as GitHub's does (206 and the rest of the file, 416 past its end) and cuts off its first whole
+        /// answer for the path `cut` names after that many bytes (the length it says is the whole file's), as a dropped connection would; and each request
+        /// it was sent, its path and its Range, in order.
+        fn server_cut(files: Vec<(String, u16, Vec<u8>)>, cut: Option<(String, usize)>) -> (String, Asked) {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = l.local_addr().unwrap();
+            let asked: Asked = Default::default();
+            let seen = asked.clone();
             std::thread::spawn(move || {
+                let mut cut = cut;
                 for s in l.incoming().flatten() {
                     let mut r = BufReader::new(s.try_clone().unwrap());
                     let mut line = String::new();
                     r.read_line(&mut line).unwrap();
+                    let mut range = None;
                     loop {
                         let mut h = String::new();
                         if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
                             break;
                         }
+                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("range:") {
+                            range = Some(v.trim().to_string());
+                        }
                     }
                     let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen.lock().unwrap().push((path.clone(), range.clone()));
+                    let from = range.as_deref().and_then(|r| r.strip_prefix("bytes=")?.strip_suffix('-')?.parse::<usize>().ok());
                     let mut s = s;
-                    match files.iter().find(|f| f.0 == path) {
-                        Some((_, 302, to)) => {
+                    match (files.iter().find(|f| f.0 == path), from) {
+                        (Some((_, 302, to)), _) => {
                             let _ =
                                 write!(s, "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", String::from_utf8_lossy(to));
                         }
-                        Some((_, code, body)) => {
-                            let _ = write!(s, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                            let _ = s.write_all(body);
+                        (Some((_, 200, body)), Some(f)) if f < body.len() => {
+                            let n = body.len();
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {f}-{}/{n}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                n - 1,
+                                n - f
+                            );
+                            let _ = s.write_all(&body[f..]);
                         }
-                        None => {
+                        (Some((_, 200, _)), Some(_)) => {
+                            let _ = write!(s, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                        (Some((_, code, body)), _) => {
+                            let _ = write!(s, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                            let upto = match cut.take_if(|(p, _)| *p == path) {
+                                Some((_, n)) => n.min(body.len()),
+                                None => body.len(),
+                            };
+                            let _ = s.write_all(&body[..upto]);
+                        }
+                        (None, _) => {
                             let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         }
                     }
                 }
             });
-            format!("http://{addr}")
+            (format!("http://{addr}"), asked)
         }
 
         /// A release's compression-program tarball for this test: a glyd that says `version`, glyd-store and LICENSE, packed by the system's tar.
@@ -998,7 +1716,7 @@ mod tests {
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("glyd"), format!("#!/bin/sh\necho 'glyd {version}'\n")).unwrap();
             std::fs::set_permissions(d.join("glyd"), std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::write(d.join("glyd-store"), "#!/bin/sh\n").unwrap();
+            std::fs::write(d.join("glyd-store"), format!("#!/bin/sh\necho 'glyd-store {version}'\n")).unwrap();
             std::fs::write(d.join("LICENSE"), "license").unwrap();
             let file = format!("{name}.tar.gz");
             assert!(std::process::Command::new("tar").arg("-czf").arg(w.join(&file)).arg("-C").arg(w).arg(&name).status().unwrap().success());
@@ -1030,9 +1748,9 @@ mod tests {
             let set = Settings { offline: Some("GLYD_OFFLINE"), ..Settings::default() };
             let m = Method::Script { dir: PathBuf::from("/nowhere/glyd/cli"), engine: false };
             let src = Source { repo: "https://example.invalid".into(), mirror: None };
-            let e = update(&m, &v("0.36.1"), None, false, &set, &Web::new(false), &src, ("macos", "aarch64")).unwrap_err();
+            let e = update(&m, &v("0.36.1"), None, Mode::Install, &set, &Web::new(false), &src, ("macos", "aarch64")).unwrap_err();
             assert!(e.starts_with("GLYD_OFFLINE is set, so nothing is asked of the network"), "{e}");
-            let e = update(&m, &v("0.36.1"), Some(&v("0.36.2")), true, &set, &Web::new(false), &src, ("macos", "aarch64")).unwrap_err();
+            let e = update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Check, &set, &Web::new(false), &src, ("macos", "aarch64")).unwrap_err();
             assert!(e.contains("nothing is asked of the network"), "{e}");
         }
 
@@ -1067,20 +1785,25 @@ mod tests {
             let sys = ("macos", "aarch64");
             let at = || version_of(&cli.join("glyd")).unwrap().text;
             assert_eq!(at(), "0.36.1");
-            assert_eq!(update(&m, &v("0.36.1"), None, true, &set, &web, &src, sys), Ok(0));
+            assert_eq!(update(&m, &v("0.36.1"), None, Mode::Check, &set, &web, &src, sys), Ok(0));
             assert_eq!(at(), "0.36.1", "--check changes nothing");
-            assert_eq!(update(&m, &v("0.36.1"), None, false, &set, &web, &src, sys), Ok(0));
+            assert_eq!(update(&m, &v("0.36.1"), None, Mode::Install, &set, &web, &src, sys), Ok(0));
             assert_eq!(at(), "0.36.2");
             assert!(cli.join("glyd-store").is_file() && cli.join("LICENSE").is_file());
-            assert_eq!(update(&m, &v("0.36.2"), Some(&v("0.36.1")), false, &set, &web, &src, sys), Ok(0));
+            // the build it replaced is kept, and going back to it downloads nothing (a server with no files)
+            let previous = previous_of(&cli);
+            assert_eq!(version_of(&previous.join("glyd")).unwrap().text, "0.36.1");
+            let none = Source { repo: server(vec![]), mirror: None };
+            assert_eq!(update(&m, &v("0.36.2"), Some(&v("0.36.1")), Mode::Install, &set, &web, &none, sys), Ok(0));
             assert_eq!(at(), "0.36.1");
-            assert_eq!(update(&m, &v("0.36.1"), Some(&v("0.36.1")), false, &set, &web, &src, sys), Ok(0), "the one installed: nothing to do");
-            let leftovers: Vec<_> = std::fs::read_dir(cli.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
-            assert_eq!(leftovers, ["cli"], "no work folder or old build is left");
-            let e = update(&m, &v("0.36.1"), Some(&v("0.33.1")), false, &set, &web, &src, sys).unwrap_err();
+            assert_eq!(version_of(&previous.join("glyd")).unwrap().text, "0.36.2", "and the build it replaced is kept in its turn");
+            assert_eq!(update(&m, &v("0.36.1"), Some(&v("0.36.1")), Mode::Install, &set, &web, &src, sys), Ok(0), "the one installed: nothing to do");
+            assert_eq!(folders(&cli), ["cli", "cli.previous"], "no staging folder is left");
+            let e = update(&m, &v("0.36.1"), Some(&v("0.33.1")), Mode::Install, &set, &web, &src, sys).unwrap_err();
             assert!(e.contains("from 0.34.0 on") && e.contains("GLYD_VERSION=0.33.1"), "{e}");
 
             // a file that is not the one the list names, a list that does not name it, an unsigned release: refused, and the install is as it was
+            std::fs::remove_dir_all(&previous).unwrap();
             let bad = |sums_body: Vec<u8>| Source {
                 repo: server(vec![
                     (format!("/releases/download/v0.36.2/{n2}"), 200, b2.clone()),
@@ -1088,23 +1811,198 @@ mod tests {
                 ]),
                 mirror: None,
             };
-            let e = update(&m, &v("0.36.1"), Some(&v("0.36.2")), false, &set, &web, &bad(sums(&[(&n2, b"not it")])), sys).unwrap_err();
+            let e = update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Install, &set, &web, &bad(sums(&[(&n2, b"not it")])), sys).unwrap_err();
             assert!(e.contains("is not the file the release lists") && e.contains("nothing was changed"), "{e}");
-            let e = update(&m, &v("0.36.1"), Some(&v("0.36.2")), false, &set, &web, &bad(sums(&[("other", b"x")])), sys).unwrap_err();
+            let e = update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Install, &set, &web, &bad(sums(&[("other", b"x")])), sys).unwrap_err();
             assert!(e.contains("does not list glyd-v0.36.2-macos-arm64.tar.gz"), "{e}");
             let signed = Settings::default();
-            let e = update(&m, &v("0.36.1"), Some(&v("0.36.2")), false, &signed, &web, &bad(sums(&[(&n2, &b2)])), sys).unwrap_err();
+            let e = update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Install, &signed, &web, &bad(sums(&[(&n2, &b2)])), sys).unwrap_err();
             assert!(e.contains("has no signature for") && e.contains("GLYD_SKIP_VERIFY=1"), "{e}");
             assert_eq!(at(), "0.36.1");
-            let leftovers: Vec<_> = std::fs::read_dir(cli.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
-            assert_eq!(leftovers, ["cli"]);
+            assert_eq!(staged(&cli, "glyd"), None, "nothing that failed a check is staged");
+            assert!(!staging_of(&cli).join("v0.36.2").join(&n2).exists(), "a file that failed a check is not kept");
 
             // a folder of the release's files (GLYD_RELEASE_URL=file:///DIR), offline, with the version named
             std::fs::write(w.join("SHA256SUMS"), sums(&[(&n2, &b2)])).unwrap();
             let folder = Source { repo: "https://example.invalid".into(), mirror: Some(format!("file://{}", w.display())) };
             let off = Settings { skip_verify: true, offline: Some("GLYD_OFFLINE"), ..Settings::default() };
-            assert_eq!(update(&m, &v("0.36.1"), Some(&v("0.36.2")), false, &off, &web, &folder, sys), Ok(0));
+            assert_eq!(update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Install, &off, &web, &folder, sys), Ok(0));
             assert_eq!(at(), "0.36.2");
+            assert_eq!(folders(&cli), ["cli", "cli.previous"]);
+        }
+
+        /// The folders beside an install's folder, by name.
+        fn folders(cli: &Path) -> Vec<String> {
+            let mut v: Vec<String> =
+                std::fs::read_dir(cli.parent().unwrap()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        }
+
+        /// install.sh's folder in `home` as release `n`'s tarball (in `w`) leaves it.
+        #[cfg(unix)]
+        fn installed_from(w: &Path, n: &str, home: &Path) -> PathBuf {
+            let cli = home.join(".local/share/glyd/cli");
+            std::fs::create_dir_all(&cli).unwrap();
+            assert!(std::process::Command::new("tar").arg("-xzf").arg(w.join(n)).arg("-C").arg(&cli).arg("--strip-components=1").status().unwrap().success());
+            cli
+        }
+
+        /// The text of a file of the install (the tests' programs say their release in it).
+        fn says(p: &Path) -> String {
+            std::fs::read_to_string(p).unwrap_or_default()
+        }
+
+        /// A download cut off part way leaves its part, and the next save asks for the rest of it (`Range`) and gets the whole file; a server that answers
+        /// the range with the whole file, or a part longer than the file, starts it again.
+        #[test]
+        fn a_cut_off_download_goes_on_from_where_it_stopped() {
+            let t = Tmp::new("resume");
+            let body: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+            let (base, asked) = server_cut(vec![("/f".into(), 200, body.clone())], Some(("/f".into(), 70_000)));
+            let to = t.0.join("f");
+            let web = Web::new(true);
+            let e = web.save(&format!("{base}/f"), &to).unwrap_err();
+            assert!(e.contains("cut off at") && e.contains("goes on from there"), "{e}");
+            assert!(!to.exists());
+            assert_eq!(std::fs::metadata(part_of(&to)).unwrap().len(), 70_000, "the part it got is kept");
+            web.save(&format!("{base}/f"), &to).unwrap();
+            assert_eq!(std::fs::read(&to).unwrap(), body);
+            assert!(!part_of(&to).exists());
+            let ranges: Vec<Option<String>> = asked.lock().unwrap().iter().map(|a| a.1.clone()).collect();
+            assert_eq!(ranges, [None, Some("bytes=70000-".to_string())], "the second asked for the rest alone");
+            // a part longer than the file (the server's file changed): 416, and the file from the start
+            std::fs::remove_file(&to).unwrap();
+            std::fs::write(part_of(&to), vec![1u8; 300_000]).unwrap();
+            web.save(&format!("{base}/f"), &to).unwrap();
+            assert_eq!(std::fs::read(&to).unwrap(), body);
+            // a server that does not take ranges (a success that is not 206, with the whole file): the part is written again from the start
+            let plain = server(vec![("/g".into(), 201, body.clone())]);
+            let g = t.0.join("g");
+            std::fs::write(part_of(&g), vec![9u8; 5000]).unwrap();
+            web.save(&format!("{plain}/g"), &g).unwrap();
+            assert_eq!(std::fs::read(&g).unwrap(), body);
+        }
+
+        /// An update whose download is cut off changes nothing, and the install's program runs; the next `glyd update` goes on from where the download
+        /// stopped (it asks for the rest alone) and puts the release in place.
+        #[cfg(unix)]
+        #[test]
+        fn an_update_whose_download_is_cut_off_goes_on_from_there_the_next_time() {
+            let t = Tmp::new("cutdl");
+            let w = t.0.join("release");
+            std::fs::create_dir_all(&w).unwrap();
+            let (n1, _) = tarball(&w, "0.36.1", "linux-x86_64");
+            let (n2, b2) = tarball(&w, "0.36.2", "linux-x86_64");
+            let path = format!("/releases/download/v0.36.2/{n2}");
+            let half = b2.len() / 2;
+            let (repo, asked) = server_cut(
+                vec![(path.clone(), 200, b2.clone()), ("/releases/download/v0.36.2/SHA256SUMS".into(), 200, sums(&[(&n2, &b2)]))],
+                Some((path.clone(), half)),
+            );
+            let src = Source { repo, mirror: None };
+            let cli = installed_from(&w, &n1, &t.0.join("home"));
+            let m = detect(&cli.join("glyd"));
+            let set = Settings { skip_verify: true, ..Settings::default() };
+            let (web, sys) = (Web::new(true), ("linux", "x86_64"));
+            let e = update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Install, &set, &web, &src, sys).unwrap_err();
+            assert!(e.contains("could not download") && e.contains("Nothing was changed"), "{e}");
+            assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.36.1", "the installed build runs");
+            assert_eq!(cut_off(&cli), [(n2.clone(), half as u64)]);
+            assert_eq!(update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Install, &set, &web, &src, sys), Ok(0));
+            assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.36.2");
+            assert!(says(&cli.join("glyd-store")).contains("glyd-store 0.36.2"));
+            let archive: Vec<Option<String>> = asked.lock().unwrap().iter().filter(|a| a.0 == path).map(|a| a.1.clone()).collect();
+            assert_eq!(archive, [None, Some(format!("bytes={half}-"))]);
+        }
+
+        /// `glyd update --download` downloads and checks the release into the staging folder and changes nothing of the install; `staged` names it, and the
+        /// next `glyd update` puts it in place with no download (its server has no files), even where the newest release cannot be asked.
+        #[cfg(unix)]
+        #[test]
+        fn a_staged_release_is_put_in_place_with_no_download() {
+            let t = Tmp::new("staged");
+            let w = t.0.join("release");
+            std::fs::create_dir_all(&w).unwrap();
+            let (n1, _) = tarball(&w, "0.36.1", "macos-arm64");
+            let (n2, b2) = tarball(&w, "0.36.2", "macos-arm64");
+            let src = Source {
+                repo: server(vec![
+                    (format!("/releases/download/v0.36.2/{n2}"), 200, b2.clone()),
+                    ("/releases/download/v0.36.2/SHA256SUMS".into(), 200, sums(&[(&n2, &b2)])),
+                    ("/releases/latest".into(), 302, b"/releases/tag/v0.36.2".to_vec()),
+                ]),
+                mirror: None,
+            };
+            let cli = installed_from(&w, &n1, &t.0.join("home"));
+            let m = detect(&cli.join("glyd"));
+            let set = Settings { skip_verify: true, ..Settings::default() };
+            let (web, sys) = (Web::new(true), ("macos", "aarch64"));
+            assert_eq!(update(&m, &v("0.36.1"), None, Mode::Download, &set, &web, &src, sys), Ok(0));
+            assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.36.1", "--download changes nothing of the install");
+            assert_eq!(staged(&cli, "glyd").map(|v| v.text), Some("0.36.2".to_string()));
+            assert_eq!(update(&m, &v("0.36.1"), None, Mode::Check, &set, &web, &src, sys), Ok(0));
+            assert_eq!(update(&m, &v("0.36.1"), None, Mode::Download, &set, &web, &src, sys), Ok(0), "staged already: nothing to download");
+            // (no file on the server, and no answer to the newest release: the staged one is put in place)
+            let none = Source { repo: server(vec![]), mirror: None };
+            assert_eq!(update(&m, &v("0.36.1"), None, Mode::Install, &set, &web, &none, sys), Ok(0));
+            assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.36.2");
+            assert!(says(&cli.join("glyd-store")).contains("glyd-store 0.36.2"));
+            assert_eq!(folders(&cli), ["cli", "cli.previous"], "the staging folder is gone once its build is in place");
+            // back to the build it replaced, then the release staged again and put in place offline
+            assert_eq!(update(&m, &v("0.36.2"), Some(&v("0.36.1")), Mode::Install, &set, &web, &none, sys), Ok(0));
+            assert_eq!(update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Download, &set, &web, &src, sys), Ok(0));
+            let off = Settings { skip_verify: true, offline: Some("GLYD_OFFLINE"), ..Settings::default() };
+            assert!(update(&m, &v("0.36.1"), Some(&v("0.36.3")), Mode::Install, &off, &web, &none, sys).unwrap_err().contains("GLYD_OFFLINE is set"));
+            assert_eq!(update(&m, &v("0.36.1"), None, Mode::Install, &off, &web, &none, sys), Ok(0));
+            assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.36.2");
+            // a second update in the staging folder while one holds it is refused
+            let _held = hold(&staging_of(&cli)).unwrap();
+            let e = update(&m, &v("0.36.2"), Some(&v("0.36.1")), Mode::Download, &set, &web, &src, sys).unwrap_err();
+            assert!(e.contains("another glyd update is downloading"), "{e}");
+        }
+
+        /// The swap cut off part way (as a kill or a power cut leaves it) leaves an install whose program runs, and the next `glyd update` finishes it from the
+        /// staging folder with no download; a file that cannot be moved undoes the swap, and the install is as it was.
+        #[cfg(unix)]
+        #[test]
+        fn a_cut_off_swap_leaves_a_program_that_runs_and_the_next_update_finishes_it() {
+            let t = Tmp::new("cutswap");
+            let w = t.0.join("release");
+            std::fs::create_dir_all(&w).unwrap();
+            let (n1, _) = tarball(&w, "0.36.1", "macos-arm64");
+            let (n2, b2) = tarball(&w, "0.36.2", "macos-arm64");
+            let src = Source {
+                repo: server(vec![
+                    (format!("/releases/download/v0.36.2/{n2}"), 200, b2.clone()),
+                    ("/releases/download/v0.36.2/SHA256SUMS".into(), 200, sums(&[(&n2, &b2)])),
+                ]),
+                mirror: None,
+            };
+            let none = Source { repo: server(vec![]), mirror: None };
+            let set = Settings { skip_verify: true, ..Settings::default() };
+            let (web, sys) = (Web::new(true), ("macos", "aarch64"));
+            // (the new build's files in order: LICENSE, glyd, glyd-store)
+            for (i, cut) in [Cut::Fail(2), Cut::Fail(0), Cut::Stop(0), Cut::Stop(1), Cut::Stop(2)].into_iter().enumerate() {
+                let cli = installed_from(&w, &n1, &t.0.join(format!("home{i}")));
+                let m = detect(&cli.join("glyd"));
+                assert_eq!(update(&m, &v("0.36.1"), Some(&v("0.36.2")), Mode::Download, &set, &web, &src, sys), Ok(0));
+                let new = staging_of(&cli).join("v0.36.2/new");
+                let e = swap_unix(&cli, &new, cut).unwrap_err();
+                let running = version_of(&cli.join("glyd")).unwrap_or_else(|| panic!("{cut:?}: the install's glyd does not run"));
+                if let Cut::Fail(_) = cut {
+                    assert!(e.contains("the install is as it was"), "{e}");
+                    assert_eq!(running.text, "0.36.1");
+                    assert!(says(&cli.join("glyd-store")).contains("glyd-store 0.36.1"));
+                    assert!(!keeping_of(&cli).exists() && !previous_of(&cli).exists(), "nothing of the swap is left");
+                }
+                // the next update (by the program that runs) finishes it, with no download and no answer to the newest release
+                assert_eq!(update(&m, &running, None, Mode::Install, &set, &web, &none, sys), Ok(0), "{cut:?}");
+                assert_eq!(version_of(&cli.join("glyd")).unwrap().text, "0.36.2", "{cut:?}");
+                assert!(says(&cli.join("glyd-store")).contains("glyd-store 0.36.2"), "{cut:?}");
+                assert_eq!(version_of(&previous_of(&cli).join("glyd")).unwrap().text, "0.36.1", "{cut:?}: the build before the swap is the one kept");
+                assert_eq!(folders(&cli), ["cli", "cli.previous"], "{cut:?}");
+            }
         }
 
         /// install.ps1's swap, file by file: the files replaced, a GPU library the new build has none of removed, no `.old` left where none is running.
@@ -1131,9 +2029,11 @@ mod tests {
         #[test]
         fn the_words_after_update_are_read() {
             let a = |w: &[&str]| parse_args(&w.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-            assert!(!a(&[]).unwrap().1);
-            let (to, check, off) = a(&["0.36.1", "--check", "--offline"]).unwrap();
-            assert_eq!((to.unwrap().text, check, off), ("0.36.1".to_string(), true, true));
+            assert_eq!(a(&[]).unwrap().1, Mode::Install);
+            let (to, mode, off) = a(&["0.36.1", "--check", "--offline"]).unwrap();
+            assert_eq!((to.unwrap().text, mode, off), ("0.36.1".to_string(), Mode::Check, true));
+            assert_eq!(a(&["--download"]).unwrap().1, Mode::Download);
+            assert!(a(&["--check", "--download"]).unwrap_err().contains("one of them"));
             assert!(a(&["--force"]).unwrap_err().contains("--force is not a flag of glyd update"));
             assert!(a(&["latest"]).unwrap_err().contains("is not a release's version"));
             assert!(a(&["0.36.1", "0.36.2"]).unwrap_err().contains("one version at most"));

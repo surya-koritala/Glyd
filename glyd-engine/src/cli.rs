@@ -1522,13 +1522,40 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     // (an embedding model's input: one pass where it reads both ways, else what the context holds)
     if let Some(spec) = embedding {
         spec.set_most(if spec.both_ways { chunk.unwrap_or(window).min(window) } else { window.saturating_sub(1) });
-        ui.borrow_mut().line(&format!(
-            "An embedding model: its vectors pooled by {}{}, its tokens read {}, up to {} tokens an input: POST /v1/embeddings, or Ollama's /api/embed.",
-            spec.pooling.name(),
-            if spec.normalize { " and normalised" } else { "" },
-            if spec.both_ways { "both ways" } else { "in order" },
-            spec.most()
-        ));
+        let line = match &spec.rank {
+            // (a reranker lays out its query and document by its chat template: one with none is refused here, before a request finds it out)
+            Some(_) if chat.is_none() => {
+                return fail(ui, &cannot(format!("{name}, a reranker: its release has no chat template to lay out a query and a document")))
+            }
+            Some(r) => format!(
+                "A reranker: a query and a document laid out by its chat template, their tokens read {}, pooled by {} and scored by its head ({} label{}, \
+                 {}), up to {} tokens a pair: POST /v1/rerank, /score or /classify.",
+                if spec.both_ways { "both ways" } else { "in order" },
+                spec.pooling.name(),
+                r.labels.len(),
+                if r.labels.len() == 1 { "" } else { "s" },
+                match r.act {
+                    crate::embed::Act::Identity => "raw scores",
+                    crate::embed::Act::Sigmoid => "scores through a sigmoid",
+                    crate::embed::Act::Softmax => "scores through a softmax",
+                    crate::embed::Act::Tanh => "scores through tanh",
+                },
+                spec.most()
+            ),
+            None => format!(
+                "An embedding model: its vectors pooled by {}{}{}, its tokens read {}, up to {} tokens an input: POST /v1/embeddings, or Ollama's /api/embed.",
+                spec.pooling.name(),
+                if spec.dense.is_empty() {
+                    String::new()
+                } else {
+                    format!(", through {} Dense module{}", spec.dense.len(), if spec.dense.len() == 1 { "" } else { "s" })
+                },
+                if spec.normalize { " and normalised" } else { "" },
+                if spec.both_ways { "both ways" } else { "in order" },
+                spec.most()
+            ),
+        };
+        ui.borrow_mut().line(&line);
     }
     // (`--page DIR`: a chat page given with the server, its chat.html and the files in its web/, in place of the page built in (Ibis's: ibis/tools); the
     // computer's live numbers are kept for it, and for a model served as a mode of its published packs (/v1/glyd/status: src/monitor.rs))
@@ -2402,8 +2429,8 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     // (an embedding model's vectors are the GPU's path alone: src/embed.rs)
     if crate::embed::Spec::read(&dir).map_err(cannot)?.is_some() {
         return Err(Refusal::unsupported(
-            format!("{name} is an embedding model: the CPU backend writes text and gives no vectors yet"),
-            "Serve it on an NVIDIA GPU and ask for its vectors: glyd serve MODEL, then POST /v1/embeddings",
+            format!("{name} is an embedding model or a reranker: the CPU backend writes text and gives no vectors or scores yet"),
+            "Serve it on an NVIDIA GPU and ask for its vectors or scores: glyd serve MODEL, then POST /v1/embeddings or /v1/rerank",
         ));
     }
     let cd = dir_config(&dir, &name)?;
@@ -2460,10 +2487,16 @@ fn embedding_of(model: &str, dir: &Path, served: &str) -> Done<()> {
     let Some(spec) = crate::embed::Spec::read(&source).map_err(cannot)? else { return Ok(()) };
     if served.is_empty() {
         let name = said_name(model);
-        return Err(Refusal::new(
-            format!("{name} is an embedding model: it gives vectors and writes no text"),
-            format!("Serve it and ask for its vectors: glyd serve {model}, then POST /v1/embeddings"),
-        ));
+        return Err(match spec.rank {
+            Some(_) => Refusal::new(
+                format!("{name} is a reranker: it scores documents and writes no text"),
+                format!("Serve it and ask for its scores: glyd serve {model}, then POST /v1/rerank"),
+            ),
+            None => Refusal::new(
+                format!("{name} is an embedding model: it gives vectors and writes no text"),
+                format!("Serve it and ask for its vectors: glyd serve {model}, then POST /v1/embeddings"),
+            ),
+        });
     }
     let _ = crate::runtime::context::Context::current().embedding.set(spec);
     Ok(())
