@@ -41,8 +41,8 @@ run them.
 | :--- | :--- | :--- | :--- |
 | `download_corpus.sh` | Downloads the Silesia corpus and the other files the codec's tests and examples read, into `corpus/`. | Network | `ci.yml` |
 | `download_bench_corpus.sh` | Downloads the benchmark corpus (logs, JSON, database exports, Parquet; about 7 GB) into `corpus/bench/`. Best-effort. | Network, 7 GB of disk | |
-| `download_ext_corpus.sh` | Downloads the telemetry set for record mode (slices of public datasets) into `corpus/ext2/`, with JSON-lines twins. Best-effort. | Network, python3 | |
-| `ext2_jsonl.py` | Turns CSV rows into JSON objects, one a line; `download_ext_corpus.sh` calls it. | python3 | |
+| `download_ext_corpus.sh` | Downloads the telemetry set for record mode (slices of public datasets) into `corpus/ext2/`, with JSON-lines twins (`cargo xtask csv-jsonl`). Best-effort; the taxi trips' CSV only where Python's pyarrow is installed. | Network, cargo | |
+| `ext2_jsonl.py` | Turns CSV rows into JSON objects, one a line: `cargo xtask csv-jsonl` does it now, byte for byte, and nothing calls this. | python3 | |
 | `download_versions.sh` | Downloads pairs of consecutive versions of real objects (Wikipedia dumps, Linux releases, Ubuntu images; about 5 GB) into `corpus/versions/`. Best-effort. | Network | |
 | `download_chain.sh` | Downloads the Linux 6.10 point releases 2 to 14 (about 20 GB) into `corpus/versions/`. Best-effort. | Network | |
 | `download_bucket.sh` | Builds a realistic bucket of near-copies over time (about 35 GB) in `corpus/bucket/`. Best-effort. | Network, the two scripts above first | |

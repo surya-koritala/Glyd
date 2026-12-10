@@ -270,6 +270,10 @@ uninstall() {
     esac
   done
   if [ -d "$cli" ]; then rm -rf "$cli" && gone="$gone $cli"; fi
+  # (and glyd update's: the build an update replaced, and its staging folder)
+  for d in "$cli.previous" "$cli.previous.new" "$(dirname "$cli")/.cli.update"; do
+    if [ -d "$d" ]; then rm -rf "$d" && gone="$gone $d"; fi
+  done
   if [ -n "$gone" ]; then say "Removed:$gone"; else say "Nothing of this installer's is in $cli or $bin: nothing to remove."; fi
   cache=${GLYD_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/glyd}
   hub=${HF_HUB_CACHE:-${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/hub}
