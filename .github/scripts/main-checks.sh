@@ -3,9 +3,12 @@
 # full-ci):
 #
 #   main-checks.sh gate    on a push to main whose gate failed: opens the one issue "Main: slow checks failing", or adds to it, with the failing jobs and
-#                          the two latest merges (each passed its own gate; pull requests need not be up to date with main).
-#   main-checks.sh full    on main, when a full run ended: a failure opens or adds to that issue with the commits since main's last full run that passed;
-#                          a full run that passed closes it, unless the GPU job failed on main and has not passed there since (a full run does not run it).
+#                          the two latest merges (each passed its own gate; pull requests need not be up to date with main). Not where every job that
+#                          failed died with its runner (runner-lost.sh: the scaler runs them again), nor where the commit is no longer main's head and a
+#                          later commit's gate has passed.
+#   main-checks.sh full    on main, when a full run ended: a failure opens or adds to that issue with the commits since main's last full run that passed
+#                          (not where every job that failed died with its runner, nor where a later full run of main has passed); a full run that passed
+#                          closes it, unless the GPU job failed on main and has not passed there since (a full run does not run it).
 #   main-checks.sh gpu     on main, when the GPU job passed (a push's, or task=gpu by hand): an issue whose every report was a GPU failure alone closes; else
 #                          the pass is noted, for the full run's close.
 #   main-checks.sh state   on a pull request: when main's last finished fast gate failed, a warning naming the commit main is red since and the
@@ -17,6 +20,8 @@
 # (others alone), `gpu-passed` (the GPU job passed on main since).
 # By hand, reading only: GH_REPO=surya-koritala/Glyd bash .github/scripts/main-checks.sh state
 set -uo pipefail
+# shellcheck source=runner-lost.sh
+. "$(dirname "$0")/runner-lost.sh"
 
 title="Main: slow checks failing"
 gate_job="Fast gate"
@@ -33,10 +38,56 @@ open_issue() {
 # one line a commit: its short hash and its first line
 commit_lines() { jq -r '.[] | "- \(.sha[0:10]) \(.commit.message | split("\n")[0])"'; }
 
-# the jobs of this run that failed, were cancelled or timed out, one line each with its address
+# the jobs of this run that failed, were cancelled or timed out, one line each with its address ("- NAME (CONCLUSION): URL"), and the words that it died
+# with its runner where it did; $tmp/failed: "ID<tab>line" of each; $tmp/own: the lines of those that failed of themselves, the result jobs apart
 failed_jobs() {
+  local id line
+  : > "$tmp/own"
   gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" --paginate \
-    --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "- \(.name) (\(.conclusion)): \(.html_url)"'
+    --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\(.id)\t- \(.name) (\(.conclusion)): \(.html_url)"' \
+    > "$tmp/failed" || return 1
+  while IFS=$'\t' read -r id line; do
+    case "$line" in
+      "- Fast gate ("* | "- Full tier ("* | "- CI result ("*) echo "$line" ;;
+      *)
+        if died_with_runner "$GH_REPO" "$id"; then
+          echo "$line (its runner shut down or was taken back mid-job: the scaler runs it again once the run has ended)"
+        else
+          echo "$line"; echo "$line" >> "$tmp/own"
+        fi ;;
+    esac
+  done < "$tmp/failed"
+}
+
+# where this run's commit is no longer main's head and a later run of main of the same kind has passed its result job ($1: `Fast gate` or `Full tier`;
+# $2: a jq test of the runs that count): that run's commit and address
+passed_since() {
+  local head created id sha
+  head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha) || return 0
+  [ -n "$head" ] && [ "$head" != "$SHA" ] || return 0
+  created=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .created_at) || return 0
+  gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&per_page=30" |
+    jq -r --arg c "$created" --arg s "$SHA" ".workflow_runs[] | select(.created_at > \$c and .head_sha != \$s and ($2)) | \"\\(.id) \\(.head_sha)\"" |
+    while read -r id sha; do
+      if [ "$(gh api "repos/$GH_REPO/actions/runs/$id/jobs?per_page=100" --jq "[.jobs[] | select(.name == \"$1\" and .conclusion == \"success\")] | length")" -gt 0 ]; then
+        echo "${sha:0:10} $server/$GH_REPO/actions/runs/$id"; break
+      fi
+    done
+}
+
+# ends the script, saying why, where the run opens nothing: every job that failed (the result jobs apart) died with its runner, or the run's commit is no
+# longer main's head and a later run of main has passed ($1, $2: as passed_since)
+nothing_to_open() {
+  local later
+  if [ ! -s "$tmp/own" ] && cut -f2 "$tmp/failed" | grep -qv '^- \(Fast gate\|Full tier\|CI result\) ('; then
+    echo "every job of run $RUN_ID that failed died with its runner (a machine shut down or taken back mid-job): the scaler runs them again once the run has ended; no issue"
+    exit 0
+  fi
+  later=$(passed_since "$1" "$2")
+  if [ -n "$later" ]; then
+    echo "run $RUN_ID is of ${SHA:0:10}, which is not main's head now, and a later run of main passed ($later): no issue"
+    exit 0
+  fi
 }
 
 # adds the body to the open issue, or opens it
@@ -89,7 +140,8 @@ last_full() {
 
 case "${1:-}" in
   gate)
-    failed=$(failed_jobs) || failed="(the run's jobs could not be read: see the run)"
+    failed=$(failed_jobs) || { failed="(the run's jobs could not be read: see the run)"; : > "$tmp/failed"; echo "$failed" > "$tmp/own"; }
+    nothing_to_open "$gate_job" '.event == "push"'
     merges=$(gh api "repos/$GH_REPO/commits?sha=$SHA&per_page=2" | commit_lines) || merges="(could not be read)"
     {
       echo "The fast gate failed on main at ${SHA:0:10}: $(run_url)"
@@ -103,7 +155,7 @@ case "${1:-}" in
       echo "Fixing main comes first. This issue closes on the next full run of main that passes (one the GPU job has also passed since its failure here, as a"
       echo "full run does not run it; a failure of the GPU job alone closes on its next pass on main)."
       echo
-      echo "<!-- main-checks: $(printf '%s\n' "$failed" | mark_of) -->"
+      echo "<!-- main-checks: $(mark_of < "$tmp/own") -->"
     } > "$tmp/body.md"
     post "$tmp/body.md"
     ;;
@@ -127,7 +179,8 @@ case "${1:-}" in
       exit 0
     fi
     if [ "$FULL" = cancelled ]; then echo "the full run was cancelled: nothing to report"; exit 0; fi
-    failed=$(failed_jobs) || failed="(the run's jobs could not be read: see the run)"
+    failed=$(failed_jobs) || { failed="(the run's jobs could not be read: see the run)"; : > "$tmp/failed"; echo "$failed" > "$tmp/own"; }
+    nothing_to_open "Full tier" '(.event == "schedule" or .event == "workflow_dispatch") and (.display_title | startswith("CI of ") | not)'
     last=$(last_full) || last=""
     {
       echo "Main's full run failed at ${SHA:0:10}: $(run_url)"

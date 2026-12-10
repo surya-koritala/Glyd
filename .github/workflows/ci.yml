@@ -1754,7 +1754,9 @@ jobs:
         run: bash .github/scripts/ci-result.sh "CI result"
 
   # On a push to main whose fast gate failed: the one rolling issue "Main: slow checks failing" (.github/scripts/main-checks.sh), at once, with the failing
-  # jobs and the two latest merges (each passed its own gate; pull requests need not be up to date with main, so two can break it together).
+  # jobs and the two latest merges (each passed its own gate; pull requests need not be up to date with main, so two can break it together). Not where
+  # every job that failed died with its runner (the scaler runs them again once the run has ended), nor for a commit that is no longer main's head where
+  # a later commit's gate has passed.
   main-gate:
     name: Main's fast gate failed (the rolling issue)
     needs: gate
@@ -1763,6 +1765,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      # (a job's annotations: whether it died with its runner, .github/scripts/runner-lost.sh)
+      checks: read
       contents: read
       issues: write
     steps:
@@ -1787,6 +1791,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      # (a job's annotations: whether it died with its runner, .github/scripts/runner-lost.sh)
+      checks: read
       contents: read
       issues: write
     steps:

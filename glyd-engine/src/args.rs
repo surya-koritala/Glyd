@@ -1,467 +1,22 @@
-//! The command line: positional words and `--flag value` pairs (a flag with no value where it is one of the switches below).
+//! The command line: positional words and `--flag value` pairs (a flag with no value where the command table says it is a switch: src/cmdtable.rs).
 
 use crate::ffi::{Error, Result};
 use crate::weights::Layout;
 
-/// Flags that take no value.
+/// Retired, empty: whether a flag takes a value is the command table's (src/cmdtable.rs: a flag's value, or its line of `DEV_COMMAND_FLAGS`). A name here (a
+/// branch's of before) is still read as a switch, and fails `the_old_lists_are_empty` with what to write in its place.
 #[cfg(feature = "dev")]
-const SWITCHES: &[&str] = &[
-    "predict-only",
-    "score",
-    "no-graph",
-    "no-draft",
-    "compare",
-    "quality",
-    "bar",
-    "cpu-ref",
-    "cpu-backend",
-    "sequence",
-    "list-cases",
-    "p2p",
-    "ignore-eos",
-    "no-think",
-    "access-log",
-    "help",
-    "quiet",
-    "chat",
-    "version",
-    "lossy",
-    "speed",
-    "no-check",
-    "cpu-pin",
-    "hb",
-    "glm",
-    "pin",
-    "huge",
-    "cb2",
-    "copy",
-    "no-side",
-    "no-stream",
-    "precise",
-    "public",
-    "prof",
-    "plain",
-    "sim",
-    "encode",
-    "gpu",
-    "fp8",
-    "real",
-    "puzzle",
-    "predict",
-    "load",
-    "no-gpu",
-    "costs",
-    "workers",
-    "by-layers",
-    "one",
-    "decode",
-    "json",
-    "background",
-    "all",
-    "license",
-    "insecure-no-auth",
-    "return-tokens-as-token-ids",
-    "enable-force-include-usage",
-    "no-models-autoload",
-    "media-allow-private-urls",
-    "long-prefill-token-threshold-adaptive",
-    "allow-pull",
-    "allow-remote-manage",
-    "allow-unsigned-local",
-    "yes",
-    "kv12",
-    "kv-host",
-    "card",
-    "table",
-    "device-plan",
-    "stale-ok",
-    "no-logs",
-    "best",
-    "last",
-    "no-mla",
-    "mla",
-    "no-speed",
-    "peaked",
-    "random-tokens",
-    "record",
-    "rgb",
-    "servable",
-    "chain",
-    "join",
-    "held",
-    "expect-apart",
-    "tables",
-    "decoded",
-    "stacked",
-    "no-weights",
-    "ref",
-    "sidecar",
-    "ties",
-    "same",
-    "kernels",
-    "verbose",
-    "time",
-    "patches",
-    "offline",
-    "exact",
-    "refuse",
-    "exact-replies",
-];
+const SWITCHES: &[&str] = &[];
 #[cfg(not(feature = "dev"))]
-const SWITCHES: &[&str] = &[
-    "no-think",
-    "access-log",
-    "predict-only",
-    "score",
-    "help",
-    "quiet",
-    "chat",
-    "version",
-    "lossy",
-    "precise",
-    "predict",
-    "load",
-    "no-gpu",
-    "costs",
-    "json",
-    "background",
-    "all",
-    "license",
-    "compare",
-    "bar",
-    "quality",
-    "no-draft",
-    "insecure-no-auth",
-    "return-tokens-as-token-ids",
-    "enable-force-include-usage",
-    "no-models-autoload",
-    "media-allow-private-urls",
-    "long-prefill-token-threshold-adaptive",
-    "allow-pull",
-    "allow-remote-manage",
-    "allow-unsigned-local",
-    "yes",
-    "card",
-    "table",
-    "stale-ok",
-    "no-logs",
-    "best",
-    "cpu-pin",
-    "device-plan",
-    "p2p",
-    "no-side",
-    "no-stream",
-    "offline",
-    "exact-replies",
-];
+const SWITCHES: &[&str] = &[];
 
-/// A flag that one command reads the other way than its name is read elsewhere: (the command, the flag, whether it takes a value there).
-/// `packcheck --engine` is a switch where `bench --engine NAME` names an engine; `ceiling --fp8 PCT` takes a percent where `glmrandom --fp8` is a switch.
-const BY_COMMAND: &[(&str, &str, bool)] = &[
-    ("packcheck", "engine", false),
-    ("tiercheck", "report", false),
-    ("doctor", "report", false),
-    ("storebench", "plan", false),
-    ("calibrate-experts", "synthetic", false),
-    ("ceiling", "fp8", true),
-    ("quality", "bar", true),
-    ("dsv4gen", "score", true),
-    ("stackcheck", "load", true),
-    ("usercheck", "record", true),
-    ("intake", "record", true),
-    ("usercheck", "floor", false),
-    ("storecheck", "floor", false),
-    ("floortrace", "sequence", true),
-    // (`kindcheck --lora` checks the adapters, where `serve --lora NAME=PATH` names one)
-    ("kindcheck", "lora", false),
-];
+/// Retired, empty: a command that reads a flag the other way is the command table's (a command's own flag there, or `DevFlag::but`). An entry here (a branch's
+/// of before) is still read, and fails `the_old_lists_are_empty` with what to write in its place.
+const BY_COMMAND: &[(&str, &str, bool)] = &[];
 
-/// Every flag a command of the engine reads by name, the shared flags of the commands' table (src/cmdtable.rs) apart: a flag that is none of these, of that table's or of
-/// the switches above is read by nothing, and the program refuses it (`Args::unknown`) where it once ran as if the flag were not there. The list is the sources' own
-/// (`every_flag_the_sources_read_is_known`, which prints it), with the names `ALSO_READ` gives by hand.
-pub const KNOWN: &[&str] = &[
-    "a",
-    "after",
-    "against",
-    "b",
-    "background",
-    "bandwidth-gbs",
-    "bar",
-    "best",
-    "bf16-pct",
-    "bits",
-    "block",
-    "blocks",
-    "bound",
-    "box",
-    "buf",
-    "bundle",
-    "busy",
-    "by-layers",
-    "calibrate",
-    "card",
-    "case",
-    "cb2",
-    "cc",
-    "chain",
-    "chat",
-    "check",
-    "choice",
-    "chunk",
-    "chunks",
-    "codes",
-    "cold",
-    "cols",
-    "compare",
-    "conns",
-    "copy",
-    "copytest",
-    "costs",
-    "cpu-backend",
-    "cpu-dump",
-    "cpu-pin",
-    "cpu-ref",
-    "cpu-threads",
-    "cut",
-    "cuts",
-    "date",
-    "decode",
-    "decoded",
-    "dense",
-    "depth",
-    "device-plan",
-    "dir",
-    "dirs",
-    "draft",
-    "draft-tokens",
-    "dump",
-    "eff",
-    "encode",
-    "engine",
-    "engines",
-    "eval",
-    "evals",
-    "evals-script",
-    "exact",
-    "exchange-us",
-    "expect-apart",
-    "expert",
-    "expert-cache",
-    "experts",
-    "factor",
-    "family",
-    "file",
-    "fills",
-    "fixed-us",
-    "fixtures",
-    "floor",
-    "fmt",
-    "fmts",
-    "fp8",
-    "from",
-    "gain",
-    "gap-us",
-    "gathers",
-    "gib",
-    "glm",
-    "glyd",
-    "gpu",
-    "gpu-experts",
-    "gpu-name",
-    "gpus",
-    "hb",
-    "head-rows",
-    "held",
-    "help",
-    "hf-token",
-    "hi",
-    "history",
-    "hit",
-    "home",
-    "huge",
-    "ids",
-    "ignore-eos",
-    "image-pixels",
-    "join",
-    "k",
-    "kernel",
-    "kernels",
-    "kl",
-    "kl-max",
-    "kv",
-    "kv-host",
-    "kv12",
-    "label",
-    "last",
-    "latent",
-    "layer",
-    "layers",
-    "layers-every",
-    "layout",
-    "least",
-    "lengths",
-    "lens",
-    "level",
-    "levels",
-    "list-cases",
-    "load",
-    "loads",
-    "logprobs",
-    "long",
-    "lossy",
-    "m",
-    "max",
-    "max-tokens",
-    "maximum",
-    "mb",
-    "measured",
-    "mib",
-    "minimum",
-    "mirostat",
-    "misses",
-    "mla",
-    "mode",
-    "model",
-    "models",
-    "modes",
-    "moe",
-    "n",
-    "name",
-    "new",
-    "no-check",
-    "no-draft",
-    "no-gpu",
-    "no-graph",
-    "no-logs",
-    "no-mla",
-    "no-side",
-    "no-speed",
-    "no-weights",
-    "noise",
-    "none",
-    "note",
-    "offload-mode",
-    "offload-promote",
-    "offload-window",
-    "one",
-    "only",
-    "ops",
-    "out",
-    "pack",
-    "page",
-    "pair-ms",
-    "pairs",
-    "params",
-    "passes",
-    "patches",
-    "peaked",
-    "pin",
-    "pixels",
-    "placement",
-    "places",
-    "plain",
-    "plan",
-    "pos",
-    "positions",
-    "precise",
-    "predict",
-    "predict-only",
-    "prefill",
-    "prefix",
-    "prefixes",
-    "probe",
-    "prof",
-    "prompt",
-    "prompt-tokens",
-    "prompts",
-    "public",
-    "puzzle",
-    "quality",
-    "quality-ref",
-    "quiet",
-    "ram-experts",
-    "random-tokens",
-    "rates",
-    "read",
-    "reads",
-    "real",
-    "record",
-    "records",
-    "ref",
-    "ref-dir",
-    "ref-from",
-    "refuse",
-    "refused",
-    "released",
-    "repo",
-    "report",
-    "reps",
-    "resident",
-    "reuse",
-    "revision",
-    "rgb",
-    "rows",
-    "runs",
-    "same",
-    "score",
-    "scratch",
-    "seed",
-    "sequence",
-    "servable",
-    "serve-mode",
-    "sessions",
-    "shapes",
-    "share",
-    "side",
-    "sidecar",
-    "sim",
-    "skew",
-    "slots",
-    "snap",
-    "source",
-    "speed",
-    "split",
-    "stacked",
-    "stagger",
-    "stale-ok",
-    "stats",
-    "steps",
-    "suite",
-    "synthetic",
-    "t0-moe-us",
-    "t0-us",
-    "table",
-    "tables",
-    "tasks",
-    "threads",
-    "ties",
-    "tiles",
-    "time",
-    "times",
-    "title",
-    "tokens",
-    "top",
-    "tp",
-    "url",
-    "usage",
-    "value",
-    "verbose",
-    "version",
-    "vocab",
-    "wait",
-    "warm",
-    "warmup",
-    "weights-gib",
-    "widths",
-    "with",
-    "with-port",
-    "worker-exe",
-    "workers",
-    "z",
-];
-
-/// Flags read where the test's reading of the sources does not see their names: `run --image FILE` is read from the flags themselves, each one given.
-const ALSO_READ: &[&str] = &["image"];
+/// Retired, empty: every flag read is in the command table (src/cmdtable.rs: `FLAGS`, a command's own, or `DEV_COMMAND_FLAGS`), and a flag that is not is
+/// refused (`Args::unknown`). A name here (a branch's of before) is still known, and fails `the_old_lists_are_empty` with what to write in its place.
+pub const KNOWN: &[&str] = &[];
 
 /// The fewest single-letter changes (a letter put in, left out or changed) that make `a` into `b`.
 fn changes(a: &str, b: &str) -> usize {
@@ -523,9 +78,11 @@ impl Args {
                     flags.push((k.to_string(), Some(v.to_string())));
                     continue;
                 }
-                // (the command is the first word: its own reading of the flag where it has one, else the list's)
-                let own = BY_COMMAND.iter().find(|(c, k, _)| *k == f && pos.first().map(String::as_str) == Some(*c));
-                let v = if own.map_or(!SWITCHES.contains(&f), |x| x.2) { it.next() } else { None };
+                // (the command is the first word: the table's reading of the flag for it, `cmdtable::takes_value`)
+                let command = pos.first().map(String::as_str);
+                let retired = BY_COMMAND.iter().find(|(c, k, _)| *k == f && command == Some(*c));
+                let value = retired.map_or_else(|| crate::cmdtable::takes_value(command, f) && !SWITCHES.contains(&f), |x| x.2);
+                let v = if value { it.next() } else { None };
                 flags.push((f.to_string(), v));
             } else {
                 pos.push(a);
@@ -546,12 +103,11 @@ impl Args {
         a
     }
 
-    /// The first flag given that no command reads (`KNOWN`, the switches, the commands' table), with the nearest flag that one does: of the flags the command takes by
-    /// the table first, then of all. Near is a third of the name's letters changed, or two.
+    /// The first flag given that no command reads (the command table's, `cmdtable::every_name`), with the nearest flag that one does: of the flags the command takes
+    /// by the table first, then of all. Near is a third of the name's letters changed, or two.
     pub fn unknown(&self) -> Option<Unknown> {
         let names = |f: &'static crate::cmdtable::Flag| std::iter::once(f.name).chain(f.also.iter().copied());
-        let table = || crate::cmdtable::FLAGS.iter().chain(crate::cmdtable::CMDS.iter().flat_map(|c| c.own)).flat_map(names);
-        let all = || KNOWN.iter().chain(ALSO_READ).chain(SWITCHES).copied().chain(BY_COMMAND.iter().map(|x| x.1)).chain(table());
+        let all = || crate::cmdtable::every_name().chain(KNOWN.iter().chain(SWITCHES).copied()).chain(BY_COMMAND.iter().map(|x| x.1));
         let (flag, _) = self.flags.iter().find(|(k, _)| !k.is_empty() && !all().any(|n| n == k))?;
         let own: Vec<&'static str> = self.pos.first().and_then(|c| crate::cmdtable::cmd(c)).map_or(Vec::new(), |c| c.all_flags().flat_map(names).collect());
         // (`--max_tokens` is `--max-tokens`: the one change a name written with the other mark needs)
@@ -745,35 +301,81 @@ mod tests {
         names
     }
 
-    /// `KNOWN` is the flags the sources read, each and no other: a flag a command reads and the list lacks would be refused as one nothing reads. Where this fails
-    /// the list to put in its place is printed.
+    /// Flags a script passes that the parser must keep switches for (the word after one is not its value): `tools/runpod/jobs/multigpu_job.sh` passes --p2p and
+    /// --no-stream.
+    #[cfg(feature = "dev")]
+    const PASSED: &[&str] = &["p2p", "no-stream"];
+
+    /// Whether the table's commands read `name` with a value (`cmdtable::takes_value` with no line of `DEV_COMMAND_FLAGS`): None where none takes it.
+    #[cfg(feature = "dev")]
+    fn the_tables_way(name: &str) -> Option<bool> {
+        let mut taken = crate::cmdtable::FLAGS.iter().chain(crate::cmdtable::CMDS.iter().flat_map(|c| c.own)).filter(|f| f.is(name)).peekable();
+        taken.peek()?;
+        Some(taken.any(|f| !f.value.is_empty()))
+    }
+
+    /// Every flag the sources read is in the command table (src/cmdtable.rs): a flag a command reads and the table lacks would be refused as one nothing reads.
+    /// Every line of `DEV_COMMAND_FLAGS` is a flag the sources read (or a script passes), and one of a flag the table's commands take says what they do not (a
+    /// development command reads it otherwise). Where this fails, the lines to add or to take out are said.
     #[cfg(feature = "dev")]
     #[test]
     fn every_flag_the_sources_read_is_known() {
-        let table: Vec<&str> = crate::cmdtable::FLAGS.iter().flat_map(|f| std::iter::once(f.name).chain(f.also.iter().copied())).collect();
-        let read: Vec<String> = read_anyhow().into_iter().filter(|n| !table.contains(&n.as_str()) && !ALSO_READ.contains(&n.as_str())).collect();
-        let lines: Vec<String> = read.iter().map(|n| format!("    \"{n}\",")).collect();
-        assert!(read.iter().map(String::as_str).eq(KNOWN.iter().copied()), "KNOWN is not the flags the sources read; it is:\n{}", lines.join("\n"));
-        // (the names given by hand are flags the reading does not see, and no flag of the table's is a development command's alone)
-        assert!(ALSO_READ.iter().all(|n| !read_anyhow().contains(*n)), "{ALSO_READ:?}");
+        use crate::cmdtable::{every_name, DEV_COMMAND_FLAGS};
+        let read = read_anyhow();
+        let valued: std::collections::BTreeSet<String> = [".flag(\"", ".num(\"", ".either(\""].iter().flat_map(|c| read_by(c)).collect();
+        let has = read_by("a.has(\"");
+        let missing: Vec<String> = read
+            .iter()
+            .filter(|n| !every_name().any(|k| k == n.as_str()))
+            .map(|n| format!("    DevFlag::{}(\"{n}\"),", if has.contains(n) && !valued.contains(n) { "switch" } else { "value" }))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "flags the sources read that the command table does not have: add each line to DEV_COMMAND_FLAGS (src/cmdtable.rs) at its place in the order, or, for \
+             a command of the table, the flag to FLAGS (with .on) or to the command's own list:\n{}",
+            missing.join("\n")
+        );
+        let idle: Vec<&str> = DEV_COMMAND_FLAGS.iter().map(|d| d.name).filter(|n| !read.contains(*n) && !PASSED.contains(n)).collect();
+        assert!(idle.is_empty(), "lines of DEV_COMMAND_FLAGS that no source reads and no script passes: take them out: {idle:?}");
+        let same: Vec<&str> = DEV_COMMAND_FLAGS.iter().filter(|d| d.but.is_empty() && the_tables_way(d.name) == Some(d.value)).map(|d| d.name).collect();
+        assert!(same.is_empty(), "lines of DEV_COMMAND_FLAGS that say what the table's commands say: take them out: {same:?}");
     }
 
-    /// Every known flag (`KNOWN`, the switches, the table's), given to each command of the table that the engine runs: taken where the table lists it for the
+    /// SWITCHES, BY_COMMAND and KNOWN are retired: the command table says each flag once (src/cmdtable.rs). A line in one of them, a branch's of before, fails
+    /// here with what to write in its place.
+    #[test]
+    fn the_old_lists_are_empty() {
+        let mut old: Vec<String> = SWITCHES
+            .iter()
+            .map(|n| {
+                format!(
+                    "SWITCHES has \"{n}\": take it out; a flag of a command of the table is a switch where its value is \"\" there, and a development command's \
+                     has the line DevFlag::switch(\"{n}\") in DEV_COMMAND_FLAGS (src/cmdtable.rs)"
+                )
+            })
+            .collect();
+        old.extend(KNOWN.iter().map(|n| {
+            format!(
+                "KNOWN has \"{n}\": take it out; a flag of a command of the table is its entry in FLAGS (.on) or in the command's own list, and a development \
+                 command's the line DevFlag::value(\"{n}\") (or ::switch) in DEV_COMMAND_FLAGS (src/cmdtable.rs)"
+            )
+        }));
+        old.extend(BY_COMMAND.iter().map(|(c, n, v)| {
+            format!(
+                "BY_COMMAND has (\"{c}\", \"{n}\", {v}): take it out; a command of the table reads its own flag as its entry says, and a development command \
+                 that reads --{n} otherwise is named in .but(&[\"{c}\"]) on {n}'s line of DEV_COMMAND_FLAGS (src/cmdtable.rs)"
+            )
+        }));
+        assert!(old.is_empty(), "{}", old.join("\n"));
+    }
+
+    /// Every known flag (the command table's, `cmdtable::every_name`), given to each command of the table that the engine runs: taken where the table lists it for the
     /// command, else refused naming exactly the commands that take it (a development command's where none does). `fit --port`, `run --users`, `pull --context`
     /// and `ls --lora` were taken and did nothing.
     #[test]
     fn every_command_refuses_every_flag_it_does_not_take() {
         use crate::cmdtable::{refuse_flag, CMDS};
-        let table = CMDS.iter().flat_map(|c| c.all_flags()).flat_map(|f| std::iter::once(f.name).chain(f.also.iter().copied()));
-        let known: std::collections::BTreeSet<&str> = KNOWN
-            .iter()
-            .chain(ALSO_READ)
-            .chain(SWITCHES)
-            .copied()
-            .chain(BY_COMMAND.iter().map(|x| x.1))
-            .chain(crate::cmdtable::FLAGS.iter().map(|f| f.name))
-            .chain(table)
-            .collect();
+        let known: std::collections::BTreeSet<&str> = crate::cmdtable::every_name().collect();
         let engine: Vec<&crate::cmdtable::Cmd> = CMDS.iter().filter(|c| crate::entry::COMMANDS.contains(&c.name)).collect();
         assert!(engine.len() >= 24, "{}", engine.len());
         let (mut taken, mut refused) = (0, 0);
@@ -933,8 +535,8 @@ mod tests {
         // (a word that is nothing like a flag has no nearest: two letters are not near one)
         assert_eq!(of(&["serve", "m", "--qq"]), Some(("qq".to_string(), None)));
         assert_eq!((changes("context", "contxt"), changes("", "abc"), changes("exact-reply", "exact-replies"), changes("same", "same")), (1, 3, 3, 0));
-        // (every switch and every flag a command reads its own way is known)
-        assert!(SWITCHES.iter().chain(BY_COMMAND.iter().map(|x| &x.1)).all(|s| of(&["x", &format!("--{s}")]).is_none()));
+        // (every flag of the development commands is known)
+        assert!(crate::cmdtable::DEV_COMMAND_FLAGS.iter().all(|d| of(&["x", &format!("--{}", d.name)]).is_none()));
     }
 
     /// Every flag the sources read with `has` alone is a switch of the parser's (fourteen were not: `--stale-ok`, `doctor --no-logs`, `packcheck --record`, ...).
@@ -942,19 +544,22 @@ mod tests {
     #[test]
     fn every_flag_read_with_has_alone_is_a_switch() {
         let valued: std::collections::BTreeSet<String> = [".flag(\"", ".num(\"", ".either(\""].iter().flat_map(|c| read_by(c)).collect();
-        let lone: Vec<String> = read_by("a.has(\"").into_iter().filter(|n| !valued.contains(n) && !SWITCHES.contains(&n.as_str())).collect();
-        assert!(lone.is_empty(), "read with has() alone and not in SWITCHES: {lone:?}");
+        let lone: Vec<String> = read_by("a.has(\"").into_iter().filter(|n| !valued.contains(n) && crate::cmdtable::takes_value(None, n)).collect();
+        assert!(
+            lone.is_empty(),
+            "read with has() alone and read with a value by the parser: a switch is DevFlag::switch in DEV_COMMAND_FLAGS, or a flag whose value is \"\" in the \
+             command table (src/cmdtable.rs): {lone:?}"
+        );
     }
     /// Every switch is read by a command, or is passed by a script that the parser must keep it a switch for (the word after it is not its value): a switch nothing reads is
     /// removed (twenty-four were, with nothing in the tree naming them).
     #[cfg(feature = "dev")]
     #[test]
     fn every_switch_is_read_or_passed_by_a_script() {
-        // (`tools/runpod/jobs/multigpu_job.sh` passes --p2p and --no-stream)
-        const PASSED: &[&str] = &["p2p", "no-stream"];
         let read: std::collections::BTreeSet<String> = [".has(\"", ".flag(\"", ".num(\"", ".either(\""].iter().flat_map(|c| read_by(c)).collect();
-        let dead: Vec<&str> = SWITCHES.iter().copied().filter(|s| !read.contains(*s) && !PASSED.contains(s)).collect();
-        assert!(dead.is_empty(), "in SWITCHES and read by no command: {dead:?}");
+        let switches = crate::cmdtable::DEV_COMMAND_FLAGS.iter().filter(|d| !d.value).map(|d| d.name);
+        let dead: Vec<&str> = switches.filter(|s| !read.contains(*s) && !PASSED.contains(s)).collect();
+        assert!(dead.is_empty(), "switches of DEV_COMMAND_FLAGS read by no command: {dead:?}");
     }
 
     /// A switch that one command reads for a value takes it there: `ceiling MODEL --fp8 80` read no percent (`--fp8` is `glmrandom`'s switch), and
@@ -975,12 +580,16 @@ mod tests {
         assert_eq!(Args::from(["dsv4gen", "dir", "--score", "text.txt"].map(String::from)).flag("score"), Some("text.txt"));
     }
 
-    /// Every switch the sources also read for a value names the command that does in `BY_COMMAND`.
+    /// Every switch the sources also read for a value names the command that does: a command of the table that takes it with a value, or one its line of
+    /// `DEV_COMMAND_FLAGS` names (`.but`).
     #[cfg(feature = "dev")]
     #[test]
     fn every_switch_read_for_a_value_names_its_command() {
+        use crate::cmdtable::{dev_flag, takes_value, CMDS};
         let valued: std::collections::BTreeSet<String> = [".flag(\"", ".num(\""].iter().flat_map(|c| read_by(c)).collect();
-        let lone: Vec<&str> = SWITCHES.iter().copied().filter(|s| valued.contains(*s) && !BY_COMMAND.iter().any(|x| x.1 == *s && x.2)).collect();
-        assert!(lone.is_empty(), "in SWITCHES and read for a value by a command BY_COMMAND does not name: {lone:?}");
+        let named =
+            |n: &str| dev_flag(n).is_some_and(|d| !d.value && !d.but.is_empty()) || CMDS.iter().any(|c| c.all_flags().any(|f| f.is(n) && !f.value.is_empty()));
+        let lone: Vec<&String> = valued.iter().filter(|n| !takes_value(None, n) && !named(n)).collect();
+        assert!(lone.is_empty(), "switches read for a value by a command DEV_COMMAND_FLAGS does not name (.but) and the table does not have: {lone:?}");
     }
 }

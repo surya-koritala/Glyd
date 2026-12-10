@@ -76,8 +76,10 @@ jobs:
     permissions:
       contents: read
       # (a run whose pool gets no machine, or whose macOS job the Mac does not take, is cancelled and its failed jobs run again; a job whose spot machine
-      # AWS took back is run again; the next loop is started)
+      # AWS took back is run again, and the failed jobs of a run whose jobs died with their runners; the next loop is started)
       actions: write
+      # (a job's annotations: whether its runner lost communication with the server)
+      checks: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
