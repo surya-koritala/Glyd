@@ -2,8 +2,9 @@
 # Images on small random models made here (gpu-tests.yml): the three families whose vision towers are towers of described stages, LFM3-VL's
 # (the whole image in blocks of patches, gated convolutions and attention, an MLP projector), Granite Vision's (tiles, window projectors,
 # rows added before layers of the text model) and MiniCPM-V 4.7's (a thumbnail and slices, the window merge, canvas M-RoPE positions in the
-# text), and North's (the Qwen-VL tower with deepstack mergers, whose rows are added after the text's first layers; M-RoPE positions of an
-# image's rows and columns in a text model of parallel blocks). For each: `logitsmodel CASE DIR --servable` (the release's chat template, the image's tokens, the image processor's settings of the
+# text), North's (the Qwen-VL tower with deepstack mergers, whose rows are added after the text's first layers; M-RoPE positions of an
+# image's rows and columns in a text model of parallel blocks), and Muse Spark's (a learned table resampled to the image, windowed layers turned by a
+# 2-D rotary, an adapter; the image's tokens between two marks, at their places in the sequence). For each: `logitsmodel CASE DIR --servable` (the release's chat template, the image's tokens, the image processor's settings of the
 # small tower), `towercheck` on two pictures (every stage of the tower on this GPU against its CPU reference; MiniCPM-V's on a third, large
 # enough to be sliced), then `serve DIR:penguin` and tests/clients/image_check.py: an image's tokens in the prompt against its size and the
 # model's settings, the same request twice, a large image, two images, an image in a later turn, a stream, the Anthropic image block and
@@ -48,7 +49,7 @@ served() {
     fi
 }
 
-for c in lfm3-vl granite-vision minicpm-v north; do
+for c in lfm3-vl granite-vision minicpm-v north muse; do
     echo "== $c"
     "$E" logitsmodel "$c" "$tmp/$c" --servable > "$tmp/make.log" 2>&1 || { cat "$tmp/make.log"; exit 1; }
     pictures=("$tmp/img/wide.png" "$tmp/img/tall.png")
@@ -63,7 +64,10 @@ for c in lfm3-vl granite-vision minicpm-v north; do
         echo "$c: serve --exact-replies did not end with an error"
         exit 1
     fi
-    grep -q "exact replies (--exact-replies) are not held for this model: it reads images" "$tmp/exact-$c.log" \
+    # (Muse Spark's model has experts, which the flag refuses first)
+    why="it reads images"
+    [ "$c" = muse ] && why="it has experts"
+    grep -q "exact replies (--exact-replies) are not held for this model: $why" "$tmp/exact-$c.log" \
         || { echo "$c: serve --exact-replies did not say why it is refused"; tail -20 "$tmp/exact-$c.log"; exit 1; }
     echo "ok   $c with --exact-replies: refused at the start, in words"
 done

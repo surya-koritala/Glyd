@@ -33,6 +33,8 @@ enum Mix {
     Plain(Box<Plain>),
     /// The window merge's, the whole of it (`TowerMixer::WindowMerge`): its MLP's norm, products and biases are `Plain`'s, of the windows' rows.
     Merge(Box<Plain>),
+    /// A windowed layer's, the whole of it (`TowerMixer::Windowed`): a plain layer's weights.
+    Windowed(Box<Plain>),
 }
 
 /// A weight and its bias.
@@ -86,8 +88,10 @@ struct Layer {
 pub struct RefTower {
     pub t: TowerDesc,
     patch: Vec<f32>,
-    /// The patch stage's second tensor: the RMS norm's weight, or the patch product's bias.
+    /// The patch stage's second tensor: the RMS norm's weight, or the patch product's bias (`PatchEmbed::LinearTable`: its LayerNorm's weight).
     embed_norm: Vec<f32>,
+    /// `PatchEmbed::LinearTable`'s LayerNorm's bias (else empty).
+    embed_bias: Vec<f32>,
     /// The learned rows of a tile's places (`PatchEmbed::BiasPositions`; else empty).
     pos: Vec<f32>,
     layers: Vec<Layer>,
@@ -95,6 +99,8 @@ pub struct RefTower {
     /// The norm of a block's row before the projector's first product (`Projector::merged_norm`).
     proj_merged: Option<Wb>,
     proj_up: (Vec<f32>, Option<Vec<f32>>),
+    /// The adapter's second product (`TowerOut::Adapter`; else empty): `proj_up` its first and `proj_down` the projection.
+    proj_mid: Vec<f32>,
     proj_down: (Vec<f32>, Option<Vec<f32>>),
     /// The window projectors, a tap each (`TowerOut::Windows`; else none, and the three tensors above are its MLP projector's).
     windows: Vec<Window>,
@@ -142,7 +148,7 @@ impl RefTower {
                     TowerMixer::GatedConv { kernel } => {
                         Mix::Conv { inp: get(at, "conv_in", 3 * h * h)?, taps: get(at, "conv", h * kernel * kernel)?, out: get(at, "conv_out", h * h)? }
                     }
-                    TowerMixer::Plain { .. } | TowerMixer::WindowMerge { .. } => {
+                    TowerMixer::Plain { .. } | TowerMixer::WindowMerge { .. } | TowerMixer::Windowed { .. } => {
                         // (the window merge's MLP reads a window's rows side by side)
                         let wide = match layer.mixer {
                             TowerMixer::WindowMerge { window, .. } => window * window * h,
@@ -165,7 +171,11 @@ impl RefTower {
                             gate: Vec::new(),
                             up: Vec::new(),
                             down: Vec::new(),
-                            mix: if matches!(layer.mixer, TowerMixer::WindowMerge { .. }) { Mix::Merge(plain) } else { Mix::Plain(plain) },
+                            mix: match layer.mixer {
+                                TowerMixer::WindowMerge { .. } => Mix::Merge(plain),
+                                TowerMixer::Windowed { .. } => Mix::Windowed(plain),
+                                _ => Mix::Plain(plain),
+                            },
                         });
                     }
                 };
@@ -180,12 +190,32 @@ impl RefTower {
             })
             .collect::<Result<_>>()?;
         let patch = get(None, "patch", h * t.patches.dim())?;
-        let (embed_norm, pos) = match t.embed {
-            PatchEmbed::LinearRms { .. } => (get(None, "embed_norm", h)?, Vec::new()),
-            PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } => (get(None, "patch_bias", h)?, get(None, "pos", side * side * h)?),
+        let (embed_norm, pos, embed_bias) = match t.embed {
+            PatchEmbed::LinearRms { .. } => (get(None, "embed_norm", h)?, Vec::new(), Vec::new()),
+            PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } => {
+                (get(None, "patch_bias", h)?, get(None, "pos", side * side * h)?, Vec::new())
+            }
+            PatchEmbed::LinearTable { side, .. } => (get(None, "embed_norm", h)?, get(None, "pos", side * side * h)?, get(None, "embed_norm_bias", h)?),
         };
         let p = match &t.projector {
             TowerOut::Mlp(p) => p,
+            TowerOut::Adapter(a) => {
+                let m = h * t.patches.merge * t.patches.merge;
+                return Ok(RefTower {
+                    t: t.clone(),
+                    patch,
+                    embed_norm,
+                    embed_bias,
+                    pos,
+                    layers,
+                    proj_norm: (get(None, "proj_norm", h)?, get(None, "proj_norm_bias", h)?),
+                    proj_merged: None,
+                    proj_up: (get(None, "proj_up", a.hidden * m)?, None),
+                    proj_mid: get(None, "proj_mid", a.hidden * a.hidden)?,
+                    proj_down: (get(None, "proj_down", a.out * a.hidden)?, None),
+                    windows: Vec::new(),
+                });
+            }
             TowerOut::Windows(w) => {
                 let windows = (0..w.taps.len())
                     .map(|k| {
@@ -220,11 +250,13 @@ impl RefTower {
                     t: t.clone(),
                     patch,
                     embed_norm,
+                    embed_bias,
                     pos,
                     layers,
                     proj_norm: (Vec::new(), Vec::new()),
                     proj_merged: None,
                     proj_up: none(),
+                    proj_mid: Vec::new(),
                     proj_down: none(),
                     windows,
                 });
@@ -246,11 +278,13 @@ impl RefTower {
             t: t.clone(),
             patch,
             embed_norm,
+            embed_bias,
             pos,
             layers,
             proj_norm: (get(None, "proj_norm", h)?, get(None, "proj_norm_bias", h)?),
             proj_merged,
             proj_up: (get(None, "proj_up", p.hidden * m)?, bias("proj_up_bias", p.hidden)?),
+            proj_mid: Vec::new(),
             proj_down: (get(None, "proj_down", p.out * p.hidden)?, bias("proj_down_bias", p.out)?),
             windows: Vec::new(),
         })
@@ -273,6 +307,7 @@ impl RefTower {
             PatchEmbed::LinearRms { eps } => {
                 return Ok(rows(n, |i| rms(&product(&self.patch, None, &patches[i * pd..(i + 1) * pd], r), &self.embed_norm, eps, r)).concat())
             }
+            PatchEmbed::LinearTable { .. } => return err("a patch stage of a resampled table: its image's grid is wanted (`embed_grid`)"),
             PatchEmbed::BiasPositions { side } => (0..n).map(|i| i % (side * side)).collect(),
             PatchEmbed::BiasBuckets { side } => crops
                 .iter()
@@ -288,6 +323,34 @@ impl RefTower {
             let at = table[i] * h;
             let e = product(&self.patch, Some(&self.embed_norm), &patches[i * pd..(i + 1) * pd], r);
             e.iter().zip(&self.pos[at..at + h]).map(|(&e, &p)| rd(e + p)).collect()
+        })
+        .concat())
+    }
+
+    /// The patch stage of `PatchEmbed::LinearTable` on an image of `gh` x `gw` patches (`patches`: [n, a patch's pixels], in its blocks' order): each
+    /// patch's product (no bias, rounded), plus the table's four taps of its place (`kinds::table_taps`: their weighted sum in f32, rounded), the sum
+    /// rounded, then the LayerNorm with its bias; rounded at `r`'s points.
+    pub fn embed_grid(&self, patches: &[f32], gh: usize, gw: usize, r: Rounding) -> Result<Vec<f32>> {
+        let (pd, h) = (self.t.patches.dim(), self.t.hidden);
+        let PatchEmbed::LinearTable { side, eps } = self.t.embed else { return err("not a patch stage of a resampled table") };
+        let n = gh * gw;
+        if patches.len() != n * pd {
+            return err(format!("{} values of patches of {pd} for {gh} x {gw} patches", patches.len()));
+        }
+        let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        let rc = places(gh, gw, self.t.patches.merge);
+        let wb = (self.embed_norm.clone(), self.embed_bias.clone());
+        Ok(rows(n, |i| {
+            let (row, col) = rc[i];
+            let taps = crate::runtime::kinds::table_taps(row, col, gh, gw, side);
+            let e = product(&self.patch, None, &patches[i * pd..(i + 1) * pd], r);
+            let summed: Vec<f32> = (0..h)
+                .map(|c| {
+                    let p = taps.iter().fold(0f32, |a, &(at, w)| a + self.pos[at * h + c] * w);
+                    rd(e[c] + rd(p))
+                })
+                .collect();
+            layer_norm(&summed, &wb, eps, r)
         })
         .concat())
     }
@@ -352,7 +415,10 @@ impl RefTower {
         if gh % mg != 0 || gw % mg != 0 || patches.len() != n * pd || n == 0 {
             return err(format!("an image of {gh} x {gw} patches and {} values, where the tower takes whole blocks of {mg} x {mg}", patches.len()));
         }
-        let mut x: Vec<f32> = self.embed_at(patches, r);
+        let mut x: Vec<f32> = match t.embed {
+            PatchEmbed::LinearTable { .. } => self.embed_grid(patches, gh, gw, r)?,
+            _ => self.embed_at(patches, r),
+        };
         let embedded = x.clone();
         let mut after = Vec::with_capacity(self.layers.len());
         for l in 0..self.layers.len() {
@@ -360,7 +426,7 @@ impl RefTower {
             after.push(x.clone());
         }
         let out = match &t.projector {
-            TowerOut::Mlp(_) => self.project_at(&x, r),
+            TowerOut::Mlp(_) | TowerOut::Adapter(_) => self.project_at(&x, r),
             TowerOut::Windows(w) => {
                 let mut out = Vec::new();
                 for (k, tap) in w.taps.iter().enumerate() {
@@ -531,6 +597,9 @@ impl RefTower {
             return err(format!("{} values for {gh} x {gw} patches of {h}", x.len()));
         }
         let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        if let Mix::Windowed(p) = &layer.mix {
+            return self.windowed_at(p, kind, x, gh, gw, r);
+        }
         if let Mix::Plain(p) = &layer.mix {
             let PatchEmbed::BiasPositions { side } = t.embed else { return err("a plain layer of a tower whose patch stage says no tile") };
             let tile = side * side;
@@ -647,12 +716,107 @@ impl RefTower {
         .concat())
     }
 
+    /// A windowed layer (`TowerMixer::Windowed`) on the rows `x` of an image of `gh` x `gw` patches in its blocks' order: x += o(attention of each patch
+    /// over the patches of its window (or of the image), the queries and keys turned by the 2-D rotary) of LayerNorm(x); then x += down(act(up(
+    /// LayerNorm(x)))), every product with a bias; rounded at `r`'s points (the attention's as `attend`'s, the rotary's cos and sin rounded as the
+    /// release's tables are).
+    fn windowed_at(&self, p: &Plain, kind: crate::runtime::kinds::TowerLayer, x: &[f32], gh: usize, gw: usize, r: Rounding) -> Result<Vec<f32>> {
+        let h = self.t.hidden;
+        let TowerMixer::Windowed { heads, act: a, theta, window } = kind.mixer else { return err("not a windowed layer") };
+        let (n, hd) = (gh * gw, h / heads);
+        if x.len() != n * h || heads == 0 || hd % 4 != 0 {
+            return err(format!("{} values for {gh} x {gw} patches of {h} in {heads} heads", x.len()));
+        }
+        let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        let lin = |wb: &Wb, row: &[f32]| product(&wb.0, Some(&wb.1), row, r);
+        let rc = places(gh, gw, self.t.patches.merge);
+        let unit: Vec<usize> = rc.iter().map(|&(row, col)| if window == 0 { 0 } else { crate::runtime::kinds::window_of(row, col, gw, window) }).collect();
+        // the rotary's cos and sin of each patch: a quarter of a head's channels by its column + 1, a quarter by its row + 1, twice over
+        let q4 = hd / 4;
+        let inv: Vec<f32> = (0..q4).map(|j| 1.0f32 / (theta as f32).lpowf((2 * j) as f32 / (hd / 2) as f32)).collect();
+        let rot: Vec<(Vec<f32>, Vec<f32>)> = rc
+            .iter()
+            .map(|&(row, col)| {
+                let ang: Vec<f32> = (0..hd / 2).map(|j| if j < q4 { (col + 1) as f32 * inv[j] } else { (row + 1) as f32 * inv[j - q4] }).collect();
+                (ang.iter().map(|a| rd(a.lcos())).collect(), ang.iter().map(|a| rd(a.lsin())).collect())
+            })
+            .collect();
+        let turn = |v: &[f32], i: usize| -> Vec<f32> {
+            let (c, s) = &rot[i];
+            v.chunks(hd)
+                .flat_map(|y| {
+                    (0..hd).map(|d| {
+                        let j = d % (hd / 2);
+                        let other = if d < hd / 2 { -y[d + hd / 2] } else { y[d - hd / 2] };
+                        rd(y[d] * c[j] + other * s[j])
+                    })
+                })
+                .collect()
+        };
+        let normed = rows(n, |i| layer_norm(&x[i * h..(i + 1) * h], &p.norm_in, kind.eps, r));
+        let qs = rows(n, |i| turn(&lin(&p.q, &normed[i]), i));
+        let ks = rows(n, |i| turn(&lin(&p.k, &normed[i]), i));
+        let vs = rows(n, |i| lin(&p.v, &normed[i]));
+        let scale = (hd as f32).lpowf(-0.5);
+        let x1 = rows(n, |i| {
+            let keys: Vec<usize> = (0..n).filter(|&u| unit[u] == unit[i]).collect();
+            let mut out = vec![0f32; h];
+            for hh in 0..heads {
+                let at = hh * hd..(hh + 1) * hd;
+                let mut s: Vec<f32> = keys.iter().map(|&u| dot(&qs[i][at.clone()], &ks[u][at.clone()]) * scale).collect();
+                if r == Rounding::F32 {
+                    softmax(&mut s);
+                    for (j, pr) in s.iter().enumerate() {
+                        for d in 0..hd {
+                            out[hh * hd + d] += pr * vs[keys[j]][hh * hd + d];
+                        }
+                    }
+                } else {
+                    // (the probabilities unnormalized against the row's largest score, rounded for the values, the sum divided in f32: as `attend`'s)
+                    let mx = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let pr: Vec<f32> = s.iter().map(|&x| (x - mx).lexp()).collect();
+                    let total: f32 = pr.iter().sum();
+                    let mut acc = vec![0f64; hd];
+                    for (j, &q) in pr.iter().enumerate() {
+                        let q = bf16(q) as f64;
+                        for (d, a) in acc.iter_mut().enumerate() {
+                            *a += q * vs[keys[j]][hh * hd + d] as f64;
+                        }
+                    }
+                    for (d, a) in acc.iter().enumerate() {
+                        out[hh * hd + d] = bf16((*a as f32) / total);
+                    }
+                }
+            }
+            lin(&p.o, &out).iter().zip(&x[i * h..(i + 1) * h]).map(|(&o, &x)| rd(x + o)).collect()
+        });
+        Ok(rows(n, |i| {
+            let up: Vec<f32> = lin(&p.up, &layer_norm(&x1[i], &p.norm_ffn, kind.eps, r)).iter().map(|&u| rd(act(a, u))).collect();
+            lin(&p.down, &up).iter().zip(&x1[i]).map(|(&d, &x)| rd(x + d)).collect()
+        })
+        .concat())
+    }
+
     /// The projector on the patches' rows `x` ([n, hidden], n whole blocks in order): a LayerNorm, a block of patches as one row, its two products with
-    /// the activation between; rounded at `r`'s points.
+    /// the activation between; rounded at `r`'s points. An adapter (`TowerOut::Adapter`): the LayerNorm, a block's rows' channels interleaved as one
+    /// row, its three products with no bias, the activation after the first two.
     pub fn project_at(&self, x: &[f32], r: Rounding) -> Vec<f32> {
         let (t, h) = (&self.t, self.t.hidden);
-        let Some(p) = t.projector.mlp() else { return Vec::new() };
         let rd = |x: f32| if r == Rounding::F32 { x } else { bf16(x) };
+        if let TowerOut::Adapter(a) = &t.projector {
+            let m = t.patches.merge * t.patches.merge;
+            let normed: Vec<f32> = x.chunks(h).flat_map(|row| layer_norm(row, &self.proj_norm, a.norm_eps, r)).collect();
+            return rows(x.len() / h / m, |i| {
+                let block = &normed[i * m * h..(i + 1) * m * h];
+                // (channel c of the block's patch k at c m + k: the release's pixel shuffle)
+                let row: Vec<f32> = (0..h * m).map(|j| block[(j % m) * h + j / m]).collect();
+                let up: Vec<f32> = product(&self.proj_up.0, None, &row, r).iter().map(|&u| rd(act(a.act, u))).collect();
+                let mid: Vec<f32> = product(&self.proj_mid, None, &up, r).iter().map(|&u| rd(act(a.act, u))).collect();
+                product(&self.proj_down.0, None, &mid, r)
+            })
+            .concat();
+        }
+        let Some(p) = t.projector.mlp() else { return Vec::new() };
         let m = t.patches.merge * t.patches.merge;
         let normed: Vec<f32> = x.chunks(h).flat_map(|row| layer_norm(row, &self.proj_norm, p.norm_eps, r)).collect();
         rows(x.len() / h / m, |i| {
@@ -748,12 +912,12 @@ pub(crate) mod tests {
         let conv = TowerLayer { mixer: TowerMixer::GatedConv { kernel: 3 }, inter: 40, eps: 1e-5 };
         let attn = TowerLayer { mixer: TowerMixer::Attention { heads: 4, kv_heads: 2, theta: 1e6 }, inter: 40, eps: 1e-5 };
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 2, frames: 2, merge: 2 },
+            patches: Patches { channels: 3, patch: 2, frames: 2, merge: 2, frame_major: false },
             hidden: 32,
             embed: PatchEmbed::LinearRms { eps: 1e-5 },
             layers: vec![conv, attn, conv],
             projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 48, act: Act::Gelu, out: 24, bias: true, merged_norm: None }),
-            splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence },
+            splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence, marks: None },
             tiles: None,
             slices: None,
         };
@@ -873,12 +1037,12 @@ pub(crate) mod tests {
             Tap { after: 2, pick: Pick::Corner(3), layer: 2 },
         ];
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 1 },
+            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 1, frame_major: false },
             hidden: 32,
             embed: PatchEmbed::BiasPositions { side: 4 },
             layers: vec![plain; 2],
             projector: TowerOut::Windows(Windows { norm_eps: 1e-6, window: 2, queries: 1, heads: 2, inter: 48, act: Act::Gelu, eps: 1e-12, out: 24, taps }),
-            splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence },
+            splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence, marks: None },
             tiles: Some(Tiles { side: 8, grids: vec![(8, 8), (8, 16)] }),
             slices: None,
         };
@@ -987,12 +1151,12 @@ pub(crate) mod tests {
         let plain = TowerLayer { mixer: TowerMixer::Plain { heads: 2, act: Act::GeluTanh }, inter: 40, eps: 1e-6 };
         let merge = TowerLayer { mixer: TowerMixer::WindowMerge { heads: 2, window: 2, act: Act::GeluTanh }, inter: 64, eps: 1e-6 };
         let t = TowerDesc {
-            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 2 },
+            patches: Patches { channels: 3, patch: 2, frames: 1, merge: 2, frame_major: false },
             hidden: 32,
             embed: PatchEmbed::BiasBuckets { side: 4 },
             layers: vec![plain, merge, plain],
             projector: TowerOut::Mlp(Projector { norm_eps: 1e-6, hidden: 48, act: Act::Gelu, out: 24, bias: true, merged_norm: Some(1e-6) }),
-            splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Canvas },
+            splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Canvas, marks: None },
             tiles: None,
             slices: Some(Slices { scale: 8, most: 4, block: 8, image: [1, 2], slice: [3, 4], newline: 5 }),
         };
@@ -1119,5 +1283,130 @@ pub(crate) mod tests {
         let differ: Vec<usize> = (0..gh * gw).filter(|&i| a[i * h..(i + 1) * h] != b[i * h..(i + 1) * h]).collect();
         // (the changed patch itself, through the residual, and its left neighbour, through the tap)
         assert_eq!(differ, [1, 4]);
+    }
+
+    /// A small tower of windowed layers (Muse Spark's kind: patches of 2 x 2 pixels two frames deep, a frame's channels in turn, in blocks of 2 x 2; a
+    /// table of 2 x 2; a layer over windows of 2 x 2 patches, one over the image and one over windows again, heads of 16; an adapter) and its roles.
+    pub(crate) fn tiny_windowed() -> (TowerDesc, VisionRoles) {
+        use crate::runtime::kinds::Adapter;
+        use crate::runtime::names::{part, roles};
+        let layer = |window: usize| TowerLayer { mixer: TowerMixer::Windowed { heads: 2, act: Act::Gelu, theta: 10_000.0, window }, inter: 40, eps: 1e-5 };
+        let t = TowerDesc {
+            patches: Patches { channels: 3, patch: 2, frames: 2, merge: 2, frame_major: true },
+            hidden: 32,
+            embed: PatchEmbed::LinearTable { side: 2, eps: 1e-5 },
+            layers: vec![layer(2), layer(0), layer(2)],
+            projector: TowerOut::Adapter(Adapter { norm_eps: 1e-5, hidden: 48, act: Act::Gelu, out: 24 }),
+            splice: Splice { image_token: 9, place: "<i>", positions: ImagePositions::Sequence, marks: Some(["<s>", "<e>"]) },
+            tiles: None,
+            slices: None,
+        };
+        let mut own = roles(part::MUSE_TOWER, "t", 0, |_| true);
+        own.extend(roles(part::MUSE_ADAPTER, "m", 0, |_| true));
+        let blocks = (0..3).map(|l| roles(part::MUSE_TOWER_LAYER, &format!("t.layers.{l}"), 0, |_| true)).collect();
+        (t, VisionRoles { own, blocks })
+    }
+
+    /// `tiny_windowed`'s tower with weights drawn from `seed`.
+    pub(crate) fn tiny_windowed_tower(seed: u64) -> RefTower {
+        let (t, roles) = tiny_windowed();
+        let mut s = seed;
+        let mut u = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 11) as f32 / (1u64 << 53) as f32 - 0.5
+        };
+        let (h, i) = (32, 40);
+        let size = |n: &str| -> usize {
+            match () {
+                _ if n.ends_with("patch_embedding.weight") => h * 24,
+                _ if n.ends_with("position_embedding_table.weight") => 4 * h,
+                _ if n.ends_with("fc1.weight") && n.starts_with("m.") => 48 * 4 * h,
+                _ if n.ends_with("fc2.weight") && n.starts_with("m.") => 48 * 48,
+                _ if n.ends_with("vision_projection.weight") => 24 * 48,
+                _ if n.ends_with("fc1.weight") || n.ends_with("fc2.weight") => i * h,
+                _ if n.ends_with("fc1.bias") => i,
+                _ if n.ends_with("proj.weight") => h * h,
+                _ => h,
+            }
+        };
+        let mut w = std::collections::HashMap::new();
+        for (_, src) in roles.own.iter().chain(roles.blocks.iter().flatten()) {
+            let crate::runtime::describe::Source::Tensor(n) = src else { unreachable!() };
+            let norm = (n.contains("norm") || n.contains("ln_")) && n.ends_with("weight");
+            let scale = if n.ends_with("bias") { 0.2 } else { 0.6 };
+            let vals: Vec<f32> = (0..size(n)).map(|_| bf16(if norm { 1.0 + u() * 0.2 } else { u() * scale })).collect();
+            w.insert(n.clone(), vals);
+        }
+        RefTower::load(&t, &roles, &|n: &str| w.get(n).map(|x| (vec![x.len()], x.clone()))).unwrap()
+    }
+
+    /// A tower of windowed layers on a tiny random checkpoint, an image of 4 x 6 patches: rounded at the bf16 reader's points it is within bf16's
+    /// rounding of itself in f32; a layer alone on its input is the tower's own step and the adapter alone its last; after a windowed layer a patch's
+    /// row is of its window's patches alone, after the layer over the image of every patch; a block of four patches is one row of the adapter.
+    #[test]
+    fn a_tiny_tower_of_windows() {
+        let t = tiny_windowed_tower(23);
+        let (gh, gw) = (4, 6);
+        let mut s = 7u64;
+        let px: Vec<f32> = (0..gh * gw * 24)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                bf16((s >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0)
+            })
+            .collect();
+        let a = t.run(&px, gh, gw, Rounding::Once).unwrap();
+        let f = t.run(&px, gh, gw, Rounding::F32).unwrap();
+        assert_eq!((a.out.len(), a.after.len()), (6 * 24, 3));
+        let scale = f.out.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let far = a.out.iter().zip(&f.out).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / scale;
+        assert!(far < 3e-2 && far > 0.0, "{far}");
+        for l in 1..3 {
+            assert_eq!(t.layer_at(l, &a.after[l - 1], gh, gw, Rounding::Once).unwrap(), a.after[l], "layer {l}");
+        }
+        assert_eq!(t.project_at(&a.after[2], Rounding::Once), a.out);
+        // (the patches of the window of 2 x 2 at the top right, blocks 2 of the blocks' order, their pixels changed: after the first layer, a windowed
+        // one, the rows of every other window's patches are as they were; after the second, over the image, none of them is)
+        let mut other = px.clone();
+        for v in &mut other[2 * 4 * 24..3 * 4 * 24] {
+            *v = -*v;
+        }
+        let b = t.run(&other, gh, gw, Rounding::Once).unwrap();
+        let rows = |x: &[f32], p: usize| x[p * 32..(p + 1) * 32].to_vec();
+        for p in 0..gh * gw {
+            let inside = (8..12).contains(&p);
+            assert_eq!(rows(&a.after[0], p) == rows(&b.after[0], p), !inside, "patch {p} after the windowed layer");
+            assert_ne!(rows(&a.after[1], p), rows(&b.after[1], p), "patch {p} after the layer over the image");
+        }
+    }
+
+    /// The table's taps of Muse Spark's patch stage are transformers 5.18.0's (`get_vision_interpolation_indices_and_weights` of the grid with its
+    /// sides crossed, as its patch embedder asks for them, over a table of 4 x 4), taken apart from this code: on grids of 6 x 10 and 2 x 8 patches a
+    /// tap outside the table weighs nothing and the picture's place is read crossed; on a square one each patch takes its own row of the table.
+    #[test]
+    fn the_tables_taps_are_the_releases() {
+        use crate::runtime::kinds::table_taps;
+        let want: [(usize, usize, usize, [usize; 4], [f32; 4]); 10] = [
+            (6, 10, 0, [0, 0, 0, 0], [0.0, 0.0, 0.0, 0.5833333730697632]),
+            (6, 10, 1, [0, 1, 0, 1], [0.0, 0.0, 0.3499999940395355, 0.3499999940395355]),
+            (6, 10, 7, [0, 1, 4, 5], [0.44999998807907104, 0.44999998807907104, 0.050000011920928955, 0.050000011920928955]),
+            (6, 10, 13, [0, 1, 4, 5], [0.25, 0.25, 0.25, 0.25]),
+            (6, 10, 29, [7, 7, 11, 11], [0.5833333134651184, 0.0, 0.24999994039535522, 0.0]),
+            (6, 10, 59, [15, 15, 15, 15], [0.5833333134651184, 0.0, 0.0, 0.0]),
+            (2, 8, 0, [0, 1, 0, 1], [0.0, 0.0, 0.375, 0.375]),
+            (2, 8, 1, [2, 3, 2, 3], [0.0, 0.0, 0.375, 0.375]),
+            (2, 8, 7, [6, 7, 10, 11], [0.375, 0.375, 0.125, 0.125]),
+            (2, 8, 13, [10, 11, 14, 15], [0.125, 0.125, 0.375, 0.375]),
+        ];
+        for (gh, gw, i, at, w) in want {
+            let got = table_taps(i / gw, i % gw, gh, gw, 4);
+            assert_eq!((got.map(|x| x.0), got.map(|x| x.1)), (at, w), "{gh} x {gw}, patch {i}");
+        }
+        for i in 0..16 {
+            assert_eq!(table_taps(i / 4, i % 4, 4, 4, 4)[0], (i, 1.0), "patch {i}");
+        }
     }
 }

@@ -2439,13 +2439,28 @@ pub struct Slices {
 
 /// How an image is cut for a tower: patches of `channels` x `frames` x `patch` x `patch` pixels (a still image's pixels `frames` times over), in blocks of
 /// `merge` x `merge` patches, a block after a block in the image's row order and a block's patches in theirs (the Qwen-VL processors' order). The image
-/// is resized so that each side is a whole number of blocks.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// is resized so that each side is a whole number of blocks. A patch's pixels are each channel's frames in turn (the Qwen-VL processors'), or with
+/// `frame_major` each frame's channels in turn (Muse Glimmer's and Muse Spark's processor: `frames` x `channels` x `patch` x `patch`).
+#[derive(Clone, Copy, PartialEq)]
 pub struct Patches {
     pub channels: usize,
     pub patch: usize,
     pub frames: usize,
     pub merge: usize,
+    pub frame_major: bool,
+}
+
+/// The derived form, with `frame_major` said only where it is set: the towers before the field read as they did (the digests of
+/// tests/fixtures/descriptions.json are of this text).
+impl std::fmt::Debug for Patches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Patches");
+        d.field("channels", &self.channels).field("patch", &self.patch).field("frames", &self.frames).field("merge", &self.merge);
+        if self.frame_major {
+            d.field("frame_major", &self.frame_major);
+        }
+        d.finish()
+    }
 }
 
 impl Patches {
@@ -2478,16 +2493,46 @@ pub enum PatchEmbed {
     /// patch at row r of a crop of h rows takes the table's row b, b the count of the boundaries k / side (k = 1 .. side - 1, each the f32 multiply-add
     /// of 1 / side, as a GPU's arange makes them) at or below r / h (f32), and likewise its column (`bucket`).
     BiasBuckets { side: usize },
+    /// Muse Glimmer's and Muse Spark's (Kimi-K2.5's patch stage): one product with no bias (role `patch`), the product rounded; plus the learned table of
+    /// `side` x `side` rows (role `pos`) resampled bilinearly to the image's grid of patches, half-pixel centres, a tap outside the table weighing
+    /// nothing (`table_taps`: the release reads the table with its grid's sides crossed), the four taps' weighted sum in f32 rounded; the sum of the
+    /// two rounded; then a LayerNorm with a bias (roles `embed_norm`, `embed_norm_bias`, eps `eps`: the tower's `ln_pre`).
+    LinearTable { side: usize, eps: f32 },
 }
 
 impl PatchEmbed {
     /// The learned rows' table's side, where the stage adds one.
     pub fn table_side(&self) -> Option<usize> {
         match *self {
-            PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } => Some(side),
+            PatchEmbed::BiasPositions { side } | PatchEmbed::BiasBuckets { side } | PatchEmbed::LinearTable { side, .. } => Some(side),
             PatchEmbed::LinearRms { .. } => None,
         }
     }
+}
+
+/// The four taps of `PatchEmbed::LinearTable`'s table (rows of a `side` x `side` table in row order) and their weights for the patch at `row`, `col` of
+/// an image of `gh` x `gw` patches, as transformers' Muse Glimmer reads the table (`get_vision_interpolation_indices_and_weights` of the grid with its
+/// sides crossed, bilinear, half-pixel centres, zeros outside): the patch's place in the row order of its grid, i = row gw + col, read as the place of
+/// a grid of gw rows of gh, a = i / gh down and b = i % gh across, its table row from a over gw rows and its column from b over gh (in f32, as
+/// the release computes them: (a + 0.5) side / gw - 0.5, its floor and the next, each weighted 1 - its distance, a tap outside the table weighing 0).
+/// A square image's patch takes the table at its own row and column.
+pub fn table_taps(row: usize, col: usize, gh: usize, gw: usize, side: usize) -> [(usize, f32); 4] {
+    let i = row * gw + col;
+    let (a, b) = (i / gh, i % gh);
+    let axis = |idx: usize, size: usize| -> [(usize, f32); 2] {
+        let src = (idx as f32 + 0.5) * side as f32 / size as f32 - 0.5;
+        let floor = src.floor();
+        let mut out = [(0usize, 0f32); 2];
+        for (o, slot) in out.iter_mut().enumerate() {
+            let tap = floor as i64 + o as i64;
+            let w = (1.0 - (src - floor - o as f32).abs()).max(0.0);
+            let inside = tap >= 0 && tap <= side as i64 - 1;
+            *slot = (tap.clamp(0, side as i64 - 1) as usize, if inside { w } else { 0.0 });
+        }
+        out
+    };
+    let (rt, ct) = (axis(a, gw), axis(b, gh));
+    [0, 1, 2, 3].map(|k| (rt[k / 2].0 * side + ct[k % 2].0, rt[k / 2].1 * ct[k % 2].1))
 }
 
 /// The bucket of `BiasBuckets` the place `i` of `n` takes in a table of `side` a side: the count of its boundaries at or below i / n (torch's
@@ -2535,6 +2580,19 @@ pub enum TowerMixer {
     /// as one row (window^2 hidden): its rows' mean plus down(act(up(the LayerNorm with a bias of that row (`norm_ffn`, `norm_ffn_bias`, the layer's
     /// eps)))), both products with a bias (`up`, `down`, of the layer's `inter` neurons). A window's patches are consecutive rows (the cut of `Slices`).
     WindowMerge { heads: usize, window: usize, act: Act },
+    /// The plain vision transformer's layer turned by a 2-D rotary, over windows (Muse Glimmer's and Muse Spark's, Kimi-K2.5's): as `Plain` (both norms
+    /// LayerNorms with a bias, every product with a bias, roles as `Plain`'s), but the queries and keys, each head's, turned by the patch's place: the
+    /// first quarter of a head's channels by its column + 1 and the second by its row + 1, twice over (`rotate_half`), frequencies theta^(-4j / head),
+    /// each angle's cos and sin rounded to bf16 (the release's tables are bf16), the turn in f32 rounded once; and each patch attends over the patches
+    /// of its window of `window` x `window` (windows laid from the image's top left, a row of them after a row, the last of a row or a column cut by the
+    /// image's edge), or over every patch of its image where `window` is 0.
+    Windowed { heads: usize, act: Act, theta: f64, window: usize },
+}
+
+/// The window (its number, in the windows' row order) of the patch at `row`, `col` of an image `gw` patches wide, for windows of `window` patches a
+/// side laid from its top left (`TowerMixer::Windowed`).
+pub fn window_of(row: usize, col: usize, gw: usize, window: usize) -> usize {
+    (row / window) * gw.div_ceil(window) + col / window
 }
 
 /// A tower's last stage, into the text model's width.
@@ -2544,6 +2602,8 @@ pub enum TowerOut {
     Mlp(Projector),
     /// Rows for several of the text model's layers, each set from the tower's rows after some layer (`Windows`).
     Windows(Windows),
+    /// One row a block of patches, through an adapter and a projection (`Adapter`).
+    Adapter(Adapter),
 }
 
 impl std::fmt::Debug for TowerOut {
@@ -2551,6 +2611,7 @@ impl std::fmt::Debug for TowerOut {
         match self {
             TowerOut::Mlp(p) => p.fmt(f),
             TowerOut::Windows(w) => w.fmt(f),
+            TowerOut::Adapter(a) => a.fmt(f),
         }
     }
 }
@@ -2561,6 +2622,7 @@ impl TowerOut {
         match self {
             TowerOut::Mlp(p) => p.out,
             TowerOut::Windows(w) => w.out,
+            TowerOut::Adapter(a) => a.out,
         }
     }
 
@@ -2568,7 +2630,7 @@ impl TowerOut {
     pub fn mlp(&self) -> Option<&Projector> {
         match self {
             TowerOut::Mlp(p) => Some(p),
-            TowerOut::Windows(_) => None,
+            TowerOut::Windows(_) | TowerOut::Adapter(_) => None,
         }
     }
 
@@ -2576,9 +2638,31 @@ impl TowerOut {
     pub fn windows(&self) -> Option<&Windows> {
         match self {
             TowerOut::Windows(w) => Some(w),
-            TowerOut::Mlp(_) => None,
+            TowerOut::Mlp(_) | TowerOut::Adapter(_) => None,
         }
     }
+
+    /// The adapter, where it is one.
+    pub fn adapter(&self) -> Option<&Adapter> {
+        match self {
+            TowerOut::Adapter(a) => Some(a),
+            TowerOut::Mlp(_) | TowerOut::Windows(_) => None,
+        }
+    }
+}
+
+/// Muse Glimmer's and Muse Spark's way into the text (the tower's `ln_post`, its pixel shuffle, the model's `vision_adapter` and `vision_projection`): a
+/// LayerNorm with a bias of each patch's row (roles `proj_norm`, `proj_norm_bias`, eps `norm_eps`); each block of patches (`Patches::merge` a side) as one
+/// row of the block's rows' channels interleaved, channel c of its patch k at c * merge^2 + k (the release's pixel shuffle); then three products with no
+/// bias, `act` after each of the first two: into `hidden` (role `proj_up`), `hidden` again (`proj_mid`), and the text model's width `out` (`proj_down`).
+/// The release norms these rows with no weight (its perception norm, at the text model's `rms_norm_eps`) as its embedding norms a token's row: the text
+/// model's own norm of its embedding (`Embed::norm`) is that norm, and it reads an image's rows in their tokens' place before it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Adapter {
+    pub norm_eps: f32,
+    pub hidden: usize,
+    pub act: Act,
+    pub out: usize,
 }
 
 /// A LayerNorm with a bias of each patch's row (roles `proj_norm`, `proj_norm_bias`, eps `norm_eps`), each block of patches
@@ -2654,14 +2738,30 @@ pub enum Pick {
 }
 
 /// How a tower's rows enter the text: each image's one `image_token` of the prompt made as many as the image's rows (its blocks, in order), each row
-/// written in the place of its token's embedding; `positions` the rows' positions in the text.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// written in the place of its token's embedding; `positions` the rows' positions in the text. With `marks`, the image's tokens are put between the
+/// two marks (the tokenizer's tokens of these texts), as the release's processor puts them (Muse Spark's: its template writes an image as the image
+/// token alone).
+#[derive(Clone, Copy, PartialEq)]
 pub struct Splice {
     pub image_token: u32,
     /// The text the chat's image part is written as before the template runs: the image token between its markers, as the release's template writes an
     /// image part.
     pub place: &'static str,
     pub positions: ImagePositions,
+    pub marks: Option<[&'static str; 2]>,
+}
+
+/// The derived form, with `marks` said only where they are set: the towers before the field read as they did (the digests of
+/// tests/fixtures/descriptions.json are of this text).
+impl std::fmt::Debug for Splice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Splice");
+        d.field("image_token", &self.image_token).field("place", &self.place).field("positions", &self.positions);
+        if let Some(m) = &self.marks {
+            d.field("marks", m);
+        }
+        d.finish()
+    }
 }
 
 /// The positions an image's rows take in the text.
@@ -2681,7 +2781,10 @@ impl TowerDesc {
         self.layers
             .iter()
             .filter_map(|l| match l.mixer {
-                TowerMixer::Attention { heads, .. } | TowerMixer::Plain { heads, .. } | TowerMixer::WindowMerge { heads, .. } => Some(self.hidden / heads),
+                TowerMixer::Attention { heads, .. }
+                | TowerMixer::Plain { heads, .. }
+                | TowerMixer::WindowMerge { heads, .. }
+                | TowerMixer::Windowed { heads, .. } => Some(self.hidden / heads),
                 TowerMixer::GatedConv { .. } => None,
             })
             .max()

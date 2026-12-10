@@ -194,3 +194,10 @@ extern "C" __global__ void tw_deep(bf16* x, const bf16* d, int* flags, int C, in
     for (int c = threadIdx.x; c < C; c += blockDim.x) x[r * C + c] = f2b(b2f(x[r * C + c]) + b2f(d[r * C + c]));
     if (last && threadIdx.x == 0) flags[r] = 0;
 }
+
+// An adapter's pixel shuffle (kinds::Adapter, Muse Spark's tower): x [n, C] the patches' rows, a block's m rows consecutive, into y [n / m, C m], channel c of the
+// block's row k at c m + k. Block a block.
+extern "C" __global__ void tw_shuffle(const bf16* x, bf16* y, int C, int m) {
+    const size_t b = blockIdx.x;
+    for (int j = threadIdx.x; j < C * m; j += blockDim.x) y[b * C * m + j] = x[(b * m + j % m) * C + j / m];
+}

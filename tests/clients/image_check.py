@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north DIR --servable`), and the
+"""Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north|muse DIR --servable`), and the
 refusal of an image by a model that reads text alone. The models' words are random characters: what is checked is what a client can rely on whatever
 the weights write. Each picture is made here and sent as a data: URL, so nothing is fetched.
 
@@ -13,6 +13,7 @@ the weights write. Each picture is made here and sent as a data: URL, so nothing
 The standard library alone. Every check prints PASS or FAIL; the exit status is the number of failures.
 """
 import base64
+import itertools
 import json
 import math
 import struct
@@ -84,6 +85,15 @@ class Settings:
             self.marks = lambda w, h: 5 + 2 * (len(self.crops(w, h)) - 1) + max(0, self.grid(w, h)[0] - 1)
             return
         ip = json.load(open(f"{directory}/processor_config.json"))["image_processor"]
+        if config.get("model_type") == "muse_spark":
+            # (Muse Spark's processor: the image resized whole to the grid of blocks of 2 x 2 patches nearest its shape within its count of tokens, the
+            # count lowered to the server's 1,048,576 pixels; its tokens between two marks)
+            self.image_token = config["image_token_id"]
+            self.block = self.patch * ip.get("merge_size", 2)
+            self.most = min(ip.get("max_image_tokens", 4096), (1 << 20) // (self.block * self.block))
+            self.tokens = self.counted
+            self.marks = lambda w, h: 2
+            return
         if "image_grid_pinpoints" in ip:
             # (tiles: the base tile and a grid of tiles, the LLaVA-NeXT processor's arithmetic)
             self.image_token = config["image_token_index"]
@@ -108,6 +118,20 @@ class Settings:
             beta = math.sqrt(self.low / (h * w))
             hb, wb = math.ceil(h * beta / f) * f, math.ceil(w * beta / f) * f
         return (hb // f) * (wb // f)
+
+    def counted(self, w, h):
+        """Muse Glimmer's processor's smart_resize: the candidates in the order of Python's set of them, the first nearest the picture's shape."""
+        ih, iw = h / self.block, w / self.block
+        ratio = iw / ih if ih > 0 else 1.0
+        if ih * iw > self.most:
+            ih = (self.most / ratio) ** 0.5
+            iw = ih * ratio
+        pairs = set(itertools.product([math.floor(ih), math.ceil(ih)], [math.floor(iw), math.ceil(iw)]))
+        found = [(a, b) for a, b in pairs if a >= 1 and b >= 1 and a * b <= self.most]
+        if not found:
+            found = [(max(1, round(ih)), max(1, round(iw)))]
+        a, b = min(found, key=lambda g: abs(g[0] / g[1] - h / w))
+        return a * b
 
     def grid(self, w, h):
         multiple = min(math.ceil(w * h / (self.scale * self.scale)), self.most)

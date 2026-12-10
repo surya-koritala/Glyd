@@ -11,7 +11,8 @@
 //! the stages one crop after another, the window merge a layer of its own; the patches written are every crop's, the thumbnail first, and the
 //! grid's file names the crops and the image's tokens in the text. A model whose tower is the Qwen-VL kind (`runtime::kinds::VisionDesc`, North's)
 //! is held by the vision check's case (`vision_check::tower_case`): the patch stage, each block, the merger and each deepstack merger, on the engine's
-//! own input at the same bounds.
+//! own input at the same bounds. A tower of windowed layers (Muse Spark's: `runtime::kinds::TowerMixer::Windowed`, its adapter `runtime::kinds::Adapter`):
+//! the patch stage with its table and norm, each layer over its windows or its image, the adapter, likewise.
 
 use crate::args::Args;
 use crate::dev::Dev;
@@ -116,6 +117,8 @@ pub fn run(a: &Args) -> Result<()> {
             TowerMixer::GatedConv { .. } => "convolution",
             TowerMixer::Plain { .. } => "plain",
             TowerMixer::WindowMerge { .. } => "window merge",
+            TowerMixer::Windowed { window: 0, .. } => "attention over the image",
+            TowerMixer::Windowed { .. } => "attention over windows",
         })
         .collect();
     // (the layers the tower runs: all of them, or those up to the last one a window projector reads)
