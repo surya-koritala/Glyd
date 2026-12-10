@@ -155,6 +155,7 @@ pub mod net;
 pub mod offload;
 pub mod ops;
 // (the served model's checks of the GPU job: several users at once, the operational endpoints and the drain, the listeners)
+pub mod audio;
 #[cfg(feature = "dev")]
 pub mod opscheck;
 pub mod os;

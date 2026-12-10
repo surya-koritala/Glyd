@@ -497,9 +497,9 @@
   },
   "headers/Muse-Spark-Open-816B-A42B.json": {
     "blocks": 124,
-    "tensors": 1928,
-    "kinds": "f9889eaff1d9f120",
-    "weights": "30bb1b117a71fba0",
+    "tensors": 2000,
+    "kinds": "5439b8723203deca",
+    "weights": "37b0e6eb7071f81c",
     "plan": "fd15606c3a0dbfff",
     "family": "Muse"
   },

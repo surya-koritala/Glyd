@@ -368,9 +368,18 @@ enum Comp {
 /// reads a tower of stages from the files for each image and holds none of it on the GPU between images: a save keeps its tensors, and they are no part
 /// of the model's resident bytes.
 fn tower(name: &str) -> bool {
-    ["visual.", "vision_tower.", "multi_modal_projector.", "layerwise_projectors.", "spatial_projectors.", "vision_adapter.", "vision_projection."]
-        .iter()
-        .any(|p| name.contains(p))
+    [
+        "visual.",
+        "vision_tower.",
+        "multi_modal_projector.",
+        "layerwise_projectors.",
+        "spatial_projectors.",
+        "vision_adapter.",
+        "vision_projection.",
+        "audio_tower.",
+    ]
+    .iter()
+    .any(|p| name.contains(p))
         || name.starts_with("model.merger.")
         || name == "model.image_newline"
 }

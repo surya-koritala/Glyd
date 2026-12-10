@@ -75,8 +75,10 @@ fn digests(d: &crate::runtime::describe::Described) -> (String, String) {
     let looped = d.looped.map_or(String::new(), |l| format!(" {l:?}"));
     // (and a tower of stages with its roles, likewise)
     let tower = d.tower.as_ref().map_or(String::new(), |t| format!(" {t:?} {:?}", d.vision.as_ref().map(|v| (&v.own, &v.blocks))));
+    // (and an audio tower with its roles, likewise)
+    let audio = d.audio.as_ref().map_or(String::new(), |(a, v)| format!(" {a:?} {:?}", (&v.own, &v.blocks)));
     (
-        digest(&format!("{:?} {}{looped}{tower}", d.desc, d.mtp_layers)),
+        digest(&format!("{:?} {}{looped}{tower}{audio}", d.desc, d.mtp_layers)),
         digest(&format!("{:?}", (&d.embed, &d.final_norm, &d.head, &d.blocks, &d.extra, &d.scales, &d.shapes))),
     )
 }
