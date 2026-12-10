@@ -103,6 +103,10 @@ pub(crate) fn qat_wren(model: &str) -> Option<String> {
 
 /// The layout of MODEL where it is a local glyd-v7 directory (a lossy level's packs, saved).
 fn v7_layout(model: &str) -> Done<Option<Layout>> {
+    // (a dense model's hummingbird directory, src/hb_dense.rs: at its own level, as a save is)
+    if crate::hb_dense::DenseDir::open(Path::new(model)).map_err(cannot)?.is_some() {
+        return Ok(Some(Layout::Hummingbird));
+    }
     Ok(v7_manifest(Path::new(model)).map_err(cannot)?.map(|m| m.0))
 }
 
@@ -464,6 +468,22 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         }
         ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
         return Ok((dir, None, layout));
+    }
+    // (a dense model's release at the hummingbird level: its directory made here once (src/store.rs `hummingbird`: the corpus pass at the first level that loads
+    // here, then the pack), then read as it is)
+    if layout == Layout::Hummingbird && row.hummingbird_dense() && crate::plan::sizing::hb_release(model, row) {
+        let source = Source::find(model).map_err(cannot)?;
+        let c = model_config(model)?;
+        let targets: Vec<Target> = gpus.iter().map(target).collect();
+        let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let m = crate::plan::sizing::hb_make(model, &c, &targets, &target(gpu), &crate::dynamic::tp::reach, cores)?
+            .ok_or_else(|| cannot(format!("{name}: its files' headers cannot be read to plan its hummingbird directory")))?;
+        if store::hb_made(&source).is_none() {
+            ui.borrow_mut()
+                .line(&format!("{name} at the hummingbird level: its directory is made here first, once {}.", crate::plan::sizing::hb_make_steps(&m)));
+        }
+        let dir = store::hummingbird(&source, model, &m.pass, m.bytes, ui)?;
+        return Ok((dir.clone(), Some(dir), layout));
     }
     if layout == Layout::Hummingbird {
         return Err(Refusal::unsupported(

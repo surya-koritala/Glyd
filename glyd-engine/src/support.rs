@@ -627,7 +627,8 @@ pub static TABLE: [Support; 18] = [
     Support {
         family: Family::Layers,
         name: "described layers",
-        levels: PENGUIN_LOSSY,
+        // (hummingbird: a dense model's products at 2 and 3 bits, made by its first run at that level: `hummingbird_dense`)
+        levels: PENGUIN_LOSSY_HB,
         hummingbird_packed_only: false,
         default_ctx: None,
         max_ctx: None,
@@ -768,7 +769,16 @@ impl Support {
     /// directory: src/hbpack.rs), not the dynamic route's (src/hb_pack.rs, src/moe_cb.rs): a row of the lossy levels whose hummingbird is not cut over
     /// GPUs as the dynamic route cuts it (Qwen4's is: `hummingbird_dynamic`).
     pub fn hummingbird_one_gpu(&self) -> bool {
-        self.lossy.is_some() && self.allows("hummingbird") && !self.hummingbird_dynamic()
+        self.lossy.is_some() && self.allows("hummingbird") && !self.hummingbird_dynamic() && !self.hummingbird_dense()
+    }
+
+    /// Whether its hummingbird level is a dense model's (src/hb_dense.rs: the dense loader's products at 2 and 3 bits a weight, the rest at kestrel), made by the
+    /// first run at that level from the release (src/store.rs `hummingbird`: the corpus pass at the first level that loads here, its last layers' matrices in the
+    /// computer's memory where the GPU does not hold it, then the pack): a row of the lossy levels on one GPU whose loader keeps a dense model's last layers in
+    /// the computer's memory (the dense loader's, `Route::dense_in_ram`) and whose hummingbird is not the dynamic route's. A model of the row with experts is
+    /// refused at that level (`plan::sizing::level_of`).
+    pub fn hummingbird_dense(&self) -> bool {
+        self.lossy.is_some() && self.route.dense_in_ram && self.allows("hummingbird") && !self.hummingbird_dynamic()
     }
 
     /// Whether a row of the lossy levels on one GPU (`Sizing::OneGpu`) runs its hummingbird level on the dynamic route instead: a hummingbird directory of

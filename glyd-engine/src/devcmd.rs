@@ -9,6 +9,7 @@
 //!                                                             taken in and its header recorded in tests/fixtures/headers, every fixture config's missing description record written, every case's
 //!                                                             missing reference fixture recorded from its CPU reference (--case: anew), then what is half added, each a sentence (exit 3 where any)
 //!   glyd-engine pack MODEL OUT [--threads N] [--layout auto|mma|mma12|i6|i5|i4]   pack a checkpoint (every matrix, the embedding too); i6, i5 and i4: a lossy level's glyd-v7 directory (Qwen3.5, Nemotron 3 Super: at i4 its experts in four-bit codes, every other matrix in six-bit ones; GLM-5.3-Flash)
+//!   glyd-engine gpuhold GIB [GPU]   GIB GiB of the GPU's memory held until the process is stopped (a smaller card's free memory, for the planner and a run)
 //!   glyd-engine hbdcheck [--rows N]   a dense model's hummingbird product (src/hbd_mat.rs) on GPU 0 against the host's, for rows of 4,096 and 32,768 at both widths and 1 to 200 tokens
 //!   glyd-engine calibrate-experts MODEL OUT [--tokens 32768] [--devices 0,1 --split CUTS] [--context 4096] [--level wren [--places N | --dense N]] [--synthetic]   hummingbird's corpus pass (src/hb_usage.rs; a dense model's, src/hb_dense.rs: each product's input summed by column, --dense N of its last layers' matrices in RAM): the model on the
 //!                                                             engine over the calibration corpus, each MoE layer's router choices counted per expert into the usage file OUT (--level: a block level
@@ -143,6 +144,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "hbtoy" => cmd_hbtoy(a),
         "calibrate-experts" => cmd_calibrate_experts(a),
         "hbdcheck" => glyd_engine::hbd_mat::check(a),
+        "gpuhold" => cmd_gpuhold(a),
         "tiercheck" => glyd_engine::tiering::check(a),
         "stackcheck" => glyd_engine::stacked::check(a),
         "storebench" => glyd_engine::tiering::bench(&a),
@@ -494,6 +496,19 @@ fn cmd_calibrate_experts(a: &Args) -> Result<()> {
         a.has("synthetic"),
         glyd_engine::hb_usage::At { layout, places: a.flag("places").map(|_| a.num("places", 0usize)).transpose()?, dense: a.num("dense", 0usize)? },
     )
+}
+
+/// `gpuhold GIB [GPU]`: GIB GiB of the GPU's memory (GPU 0 where none is named) taken and held until the process is stopped: a card with that much less
+/// free, which the planner reads as a smaller card's (the 8 and 12 GB cards checked on a 16 or 24 GB one).
+fn cmd_gpuhold(a: &Args) -> Result<()> {
+    let gib: f64 = a.need(1, "GIB")?.parse().map_err(|_| Error("GIB: a number of GiB".into()))?;
+    let ordinal: i32 = a.pos.get(2).map_or(Ok(0), |g| g.parse().map_err(|_| Error(format!("GPU {g}: a number"))))?;
+    let _dev = glyd_engine::dev::Dev::new(ordinal)?;
+    let held = glyd_engine::dev::Buf::zeroed((gib * (1u64 << 30) as f64) as usize)?;
+    eprintln!("holding {gib} GiB ({} bytes) of GPU {ordinal}; stop this process to free it", held.bytes);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
 }
 
 fn cmd_hbtoy(a: &Args) -> Result<()> {

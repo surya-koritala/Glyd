@@ -2036,8 +2036,14 @@ fn level_bits(level: &str, sh: &Shape, d: &Device, one_gpu_hb: bool) -> Option<(
     };
     let (rest, experts) = (lossless(sh.release_bits), lossless(sh.expert_bits_released()));
     if level == "hummingbird" {
+        // (a dense model's, src/hb_dense.rs: its products at the recipe's bits, below the release's; the rows whose hummingbird it is offer it,
+        // `Support::hummingbird_dense`)
+        if !sh.is_moe() {
+            let b = hummingbird_expert_bits(sh.hidden);
+            return (!one_gpu_hb && b < sh.release_bits).then_some((b, b));
+        }
         let eb = hummingbird_expert_bits(sh.expert_width);
-        if !sh.is_moe() || eb >= sh.expert_bits_released() {
+        if eb >= sh.expert_bits_released() {
             return None;
         }
         // (the one-GPU route's hummingbird, its row's: `Support::hummingbird_one_gpu`)
@@ -2111,6 +2117,8 @@ pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
         .map(|l| l.name)
         .filter(|n| ask.level.map_or(levels::names_now().contains(n), |a| a == *n))
         .filter(|n| fam.is_none_or(|f| f.allows(n)))
+        // (a dense model's hummingbird is its row's alone (`Support::hummingbird_dense`), and that row's is a dense model's alone)
+        .filter(|n| *n != "hummingbird" || fam.map_or(sh.is_moe(), |f| f.hummingbird_dense() != sh.is_moe()))
         .collect();
     let mut options = Vec::new();
     for &level in &levels {
@@ -5849,6 +5857,14 @@ pub mod sizing {
         if let Some(x) = moe.as_mut() {
             x.lossless = lossy.lossless_experts;
         }
+        // (the hummingbird level of a dense model, src/hb_dense.rs: its products coded, the rest at kestrel; a model with experts is not one)
+        let hb_dense = layout == Layout::Hummingbird && row.hummingbird_dense();
+        if hb_dense && moe.is_some() {
+            return Err(Refusal::unsupported(
+                format!("{name}: the hummingbird level of this path codes a dense model's matrices, and this model's layers hold a mixture of experts"),
+                format!("Run it at wren: glyd run {model}:wren"),
+            ));
+        }
         if let Some(Err(e)) = moe.as_ref().map(|x| x.place(layout)) {
             let fix = match layout {
                 Layout::Hummingbird => format!("Run it at the linnet or kestrel level: glyd run {model}:linnet"),
@@ -5888,13 +5904,30 @@ pub mod sizing {
         // `refuse_released_f8`)
         let f8_layer = |p: &Pack35| p.packable() && p.parts.iter().any(|(n, _)| d.scales.contains_key(n) && crate::sizes::layer_of(n).is_some());
         let lossless = matches!(layout, Layout::Tiered | Layout::Twelve);
-        let ram_refused = if d.looped.is_some() {
+        let ram_refused = if hb_dense {
+            Some(crate::hb_dense::RAM_NOT_RUN)
+        } else if d.looped.is_some() {
             // (nor of looped depth, whose passes run the same matrices again as other layers: src/dynamic/mod.rs `load_part`)
             Some(crate::runtime::kinds::Looped::RAM_NOT_RUN)
         } else {
             (lossless && packed.is_none() && d.fp8_block.is_some() && packs.iter().any(f8_layer)).then_some(RAM_F8_LOSSLESS)
         };
-        let mut items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(layout, |f| f(layout, k)))?;
+        let at = if hb_dense { crate::hb_dense::REST } else { layout };
+        let mut items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(at, |f| f(at, k)))?;
+        // (each coded matrix at its bytes: the directory's where `packed` is one (src/hb_dense.rs `DenseDir`), else at the recipe's share)
+        if hb_dense {
+            let coded = crate::hb_dense::planned(&low);
+            if coded.is_empty() {
+                return Err(refuse(crate::ffi::Error("no matrix the hummingbird level codes".into())));
+            }
+            let made = packed.and_then(|p| crate::hb_dense::DenseDir::open(p).ok().flatten());
+            for x in items.iter_mut() {
+                if let Some(c) = coded.iter().find(|c| c.0 == x.0) {
+                    let own = made.as_ref().and_then(|h| h.mats.iter().find(|r| r.members.first() == Some(&x.0)));
+                    x.1 = own.map_or(c.1, crate::hb_dense::DenseDir::bytes_of);
+                }
+            }
+        }
         for x in items.iter_mut() {
             if let Some(&w) = as_stored.get(&x.0) {
                 x.1 = w;
@@ -7592,7 +7625,12 @@ pub mod sizing {
 
     /// Whether `model` is a release whose hummingbird directory a run makes (`Support::hummingbird_made_here` of its row `row`), not such a directory itself.
     pub(crate) fn hb_release(model: &str, row: &Support) -> bool {
-        row.hummingbird_made_here() && dynamic_level(local_dir(levels::split_tag(model).0).as_deref()).0.is_none()
+        let local = local_dir(levels::split_tag(model).0);
+        // (a dense model's, src/hb_dense.rs: a release, not its directory; one with experts is refused at the level before this is asked, `level_of`)
+        if row.hummingbird_dense() {
+            return local.as_deref().is_none_or(|d| crate::hb_dense::DenseDir::open(d).ok().flatten().is_none());
+        }
+        row.hummingbird_made_here() && dynamic_level(local.as_deref()).0.is_none()
     }
 
     /// The directory `fit` plans the hummingbird level of the release `model` by (`hb_release`): the one a run made here (`store::hb_made`), else the
@@ -7652,6 +7690,18 @@ pub mod sizing {
             let (cuts, devices) = sp.filter(|s| !s.devices.is_empty()).map_or((Vec::new(), vec![t.ordinal]), |s| (s.cuts.clone(), s.devices.clone()));
             let at = |places| crate::hb_usage::At { layout, places, dense: 0 };
             let plan = |at, words: String| crate::hb_usage::Plan { at, devices: devices.clone(), cuts: cuts.clone(), tokens, words };
+            // (a dense model's pass, src/hb_dense.rs `pass_watched`: one GPU, its last layers' matrices in the computer's memory where the plan keeps them there)
+            if row.hummingbird_dense() {
+                if sp.is_some_and(|s| s.across || !s.cuts.is_empty() || !s.dense_only() && s.dense > 0) {
+                    continue;
+                }
+                let dense = sp.filter(|s| s.dense_only()).map_or(0, |s| s.dense);
+                let words = match dense {
+                    0 => format!("at {level} on the GPU"),
+                    n => format!("at {level}, the matrices of its last {n} layers in the computer's memory"),
+                };
+                return Ok(plan(crate::hb_usage::At { layout, places: None, dense }, words));
+            }
             // (the pass loads as the run's loaders load: no layer across GPUs, no dense layer in the computer's memory)
             if sp.is_some_and(|s| s.across || s.dense > 0) {
                 continue;
@@ -7697,6 +7747,24 @@ pub mod sizing {
     /// (from the release's bytes, its routed experts' weights and the rates measured on Qwen4's release above: a rough figure, said as one), and the
     /// directory's bytes (`hb_planned`'s planning directory: the release's tensors but the routed experts, and the experts at the recipe's bits).
     pub(crate) fn hb_make(model: &str, c: &ModelConfig, devs: &[Target], t: &Target, reach: &dyn Fn(&[i32]) -> bool, cores: usize) -> Done<Option<HbMake>> {
+        // (a dense model's, src/hb_dense.rs: its products coded from the description, the rest copied; the bytes from the release's header and the recipe's share)
+        let row = crate::support::row(crate::support::family_in(c, &short_name(model))?);
+        if row.hummingbird_dense() {
+            let Some(table) = crate::sizes::Table::find(levels::split_tag(model).0) else { return Ok(None) };
+            let pass = corpus_plan(model, c, devs, t, reach)?;
+            let d = crate::runtime::describe::describe_config(c).map_err(cannot)?;
+            let low =
+                crate::dynamic::split::lowered_described(&d, c.layers().unwrap_or(0), c.shared.max_position_embeddings.unwrap_or(4096)).map_err(cannot)?;
+            let coded = crate::hb_dense::planned(&low);
+            let release: u64 = table.rows.iter().map(|r| r.bytes).sum();
+            let coded_release: u64 = coded.iter().map(|x| 2 * x.2).sum();
+            let weights: f64 = coded.iter().map(|x| x.2 as f64).sum();
+            let rest = release.saturating_sub(coded_release);
+            let pass_secs = release as f64 / HB_LOAD_BYTES_S + pass.tokens as f64 / HB_PASS_TOKENS_S;
+            // (each matrix's sampled rows coded at both widths first: about a quarter more than its rows alone)
+            let pack_secs = 1.25 * weights / (HB_CODE_WEIGHTS_S * cores.max(1) as f64) + rest as f64 / HB_COPY_BYTES_S;
+            return Ok(Some(HbMake { pass, pass_secs, pack_secs, bytes: rest + coded.iter().map(|x| x.1).sum::<u64>(), dense: true }));
+        }
         let Some((dir, false)) = hb_planned(model)? else { return Ok(None) };
         let pass = corpus_plan(model, c, devs, t, reach)?;
         let hb = crate::hb_pack::HbDir::open(&dir).map_err(cannot)?.ok_or_else(|| cannot(format!("{}: no planning directory", dir.display())))?;
@@ -7705,7 +7773,7 @@ pub mod sizing {
         let weights: f64 = hb.layers.iter().map(|r| (r.bits.len() * (if r.gated { 3 } else { 2 }) * r.inter * r.width) as f64).sum();
         let pass_secs = release as f64 / HB_LOAD_BYTES_S + pass.tokens as f64 / HB_PASS_TOKENS_S;
         let pack_secs = weights / (HB_CODE_WEIGHTS_S * cores.max(1) as f64) + rest as f64 / HB_COPY_BYTES_S;
-        Ok(Some(HbMake { pass, pass_secs, pack_secs, bytes: rest + hb.experts_bytes() }))
+        Ok(Some(HbMake { pass, pass_secs, pack_secs, bytes: rest + hb.experts_bytes(), dense: false }))
     }
 
     /// What making a release's hummingbird directory here takes (`hb_make`).
@@ -7715,6 +7783,8 @@ pub mod sizing {
         pub pass_secs: f64,
         pub pack_secs: f64,
         pub bytes: u64,
+        /// A dense model's (src/hb_dense.rs): its products' inputs summed, its matrices coded, where a mixture of experts' counts its experts' use.
+        pub dense: bool,
     }
 
     /// `fit`'s words for `hb_make`'s figures, of the release `name`: what its first run at the hummingbird level does.
@@ -7726,6 +7796,18 @@ pub mod sizing {
     /// it starts.
     pub fn hb_make_steps(m: &HbMake) -> String {
         let mins = |s: f64| (s / 60.0).round().max(1.0);
+        if m.dense {
+            return format!(
+                "(about {:.0} minutes): it sums each product's input over {} tokens of text with the release {} (about {:.0} minutes), then codes each \
+                 matrix at 2 or 3 bits by how much its error falls with the third and copies the rest (about {:.0} minutes), {} on the disk in the engine's cache",
+                mins(m.pass_secs + m.pack_secs),
+                m.pass.tokens,
+                m.pass.words,
+                mins(m.pass_secs),
+                mins(m.pack_secs),
+                crate::ui::gb(m.bytes)
+            );
+        }
         format!(
             "(about {:.0} minutes): it counts its experts' use over {} tokens of text with the release {} (about {:.0} minutes), then codes each expert at 2 \
              or 3 bits by its use and copies the rest (about {:.0} minutes), {} on the disk in the engine's cache",
@@ -13621,6 +13703,30 @@ mod tests {
         .unwrap_err();
         assert!(r.what.starts_with("m at the penguin level takes about ") && r.what.ends_with(crate::runtime::kinds::Looped::RAM_NOT_RUN), "{r}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Granite 4.2 30B at the hummingbird level (#636, src/hb_dense.rs): its products at the recipe's share of three bits and the embedding and head at
+    /// kestrel, sized before its directory is made. Named on a 16 GB card it loads on the GPU whole, nothing in the computer's memory; with no level named the
+    /// planner keeps wren with its last layers in the computer's memory (the directory is made by a first run that names the level). The described layers'
+    /// row is the dense hummingbird's, Nemotron-H's the one-GPU route's export.
+    #[test]
+    fn a_dense_model_at_hummingbird_is_sized_by_the_recipe_and_loads_whole_on_a_16_gb_card() {
+        use crate::hb_dense::recipe_bytes;
+        let (layers, dense) = (crate::support::row(crate::support::Family::Layers), crate::support::row(crate::support::Family::NemotronH));
+        assert!(layers.hummingbird_dense() && !layers.hummingbird_one_gpu() && dense.hummingbird_one_gpu() && !dense.hummingbird_dense());
+        let granite = model_dir("dense-all", "granite-4.2-30b", GRANITE_42_30B);
+        let granite = granite.to_str().unwrap();
+        let f = planned(&args(&["fit", &format!("{granite}:hummingbird"), "--machine", "rtx4080s"])).unwrap();
+        let c = f.plan.chosen.as_ref().unwrap_or_else(|| panic!("{:?}", f.refusal));
+        let lp = c.load.as_ref().unwrap();
+        assert!(lp.level == "hummingbird" && matches!(c.placement, Some(Placement::Gpu(0))) && lp.spread.is_none(), "{:?} {lp:?}", c.placement);
+        // (a layer: q, k and v of 4,096, o, gate and up, down of 32,768; the embedding and the head of 100,352 x 4,096 at 6.5 bits)
+        let layer = recipe_bytes(6144, 4096) + recipe_bytes(4096, 4096) + recipe_bytes(65536, 4096) + recipe_bytes(4096, 32768);
+        let want = (64 * layer) as f64 + 2.0 * 100352.0 * 4096.0 * 6.5 / 8.0;
+        assert!((lp.weights as f64 - want).abs() < 0.01 * want, "{} against {want}", lp.weights);
+        let g = planned(&args(&["fit", granite, "--machine", "rtx4080s"])).unwrap();
+        assert_eq!(g.plan.chosen.as_ref().and_then(|c| c.load.as_ref()).map(|l| l.level), Some("wren"));
+        assert!(g.plan.options.iter().any(|o| o.level == "hummingbird"), "{:?}", g.plan.options);
     }
 
     /// The GPU a plan names is the GPU its model loads on and is measured on, whichever it is: on two RTX A6000s, a Qwen3.5-layout model one of them holds is
