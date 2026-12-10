@@ -1,13 +1,13 @@
 # Roadmap
 
-Milestones in execution order. A milestone is not a version: releases are numbered as they ship (v0.36.x, v0.37.0 and on), and a milestone is done when its issues are. 1.0.0 is a long way off and no milestone promises it. Tracks within a milestone run in parallel. Each milestone ends on a gate measured on real hardware, with the result committed under `benchmarks/`. GPU checks run on one 16 GB card (an RTX 4080 SUPER); a model larger than that card rests on code parity with the reference engines and on small random models of its layout in the GPU job. Model families are the ones with a release in the last six months. Design: [docs/architecture.md](docs/architecture.md) · Runtime RFC: [docs/design/runtime.md](docs/design/runtime.md) · Hardware budget: [docs/hardware-plan.md](docs/hardware-plan.md). Every item is a GitHub issue with tasks, acceptance criteria, test hardware and dependencies, under its milestone's epic; the epics are tracked in [#118](https://github.com/surya-koritala/Glyd/issues/118). Checkboxes match the GitHub issues' state on 2026-12-06; the table counts the issues listed here, with the open ones in brackets.
+Milestones in execution order. A milestone is not a version: releases are numbered as they ship (v0.36.x, v0.37.0 and on), and a milestone is done when its issues are. 1.0.0 is a long way off and no milestone promises it. Tracks within a milestone run in parallel. Each milestone ends on a gate measured on real hardware, with the result committed under `benchmarks/`. GPU checks run on one 16 GB card (an RTX 4080 SUPER); a model larger than that card rests on code parity with the reference engines and on small random models of its layout in the GPU job. Model families are the ones with a release in the last six months. Design: [docs/architecture.md](docs/architecture.md) · Runtime RFC: [docs/design/runtime.md](docs/design/runtime.md) · Hardware budget: [docs/hardware-plan.md](docs/hardware-plan.md). Every item is a GitHub issue with tasks, acceptance criteria, test hardware and dependencies, under its milestone's epic; the epics are tracked in [#118](https://github.com/surya-koritala/Glyd/issues/118). Checkboxes match the GitHub issues' state on 2026-12-06; the table counts each milestone's issues on GitHub on 2026-12-10, with the open ones in brackets.
 
 | Shipped in | Milestone | Epic | Issues (open) | Focus |
 | :--- | :--- | :--- | ---: | :--- |
 | v0.33.0 | [M0 Open-source baseline](https://github.com/surya-koritala/Glyd/milestone/1) | [#119](https://github.com/surya-koritala/Glyd/issues/119) | 15 (0) | Apache-2.0 monorepo, no-Python release, CI & GPU CI |
 | v0.34.0 | [M1 Front door](https://github.com/surya-koritala/Glyd/milestone/2) | [#120](https://github.com/surya-koritala/Glyd/issues/120) | 28 (0) | Single binary, Linux+Windows, OpenAI/Anthropic/Ollama APIs, `fit == run`, `R7`/`R8` gates |
 | v0.35.0 | [M2 One runtime](https://github.com/surya-koritala/Glyd/milestone/3) | [#121](https://github.com/surya-koritala/Glyd/issues/121) | 16 (0) | Config-driven runtime, 64-user batching, paged and 12-bit KV, the CUDA device seam |
-| in progress (v0.36.0 to v0.39.0 so far) | [M3 Core models, formats and desktop](https://github.com/surya-koritala/Glyd/milestone/4) | [#122](https://github.com/surya-koritala/Glyd/issues/122) | 100 (27) | **Consumer launch:** the families of the last six months, GGUF, FP8/FP4 releases as stored, long context, Ibis in `glyd run`, installers, coding-agent kit |
+| in progress (v0.36.0 to v0.40.0 so far) | [M3 Core models, formats and desktop](https://github.com/surya-koritala/Glyd/milestone/4) | [#122](https://github.com/surya-koritala/Glyd/issues/122) | 105 (24) | **Consumer launch:** the families of the last six months, GGUF, FP8/FP4 releases as stored, long context, Ibis in `glyd run`, installers, coding-agent kit |
 | in progress (planner and splits, held on one GPU) | [M4 Many GPUs, many machines](https://github.com/surya-koritala/Glyd/milestone/6) | [#124](https://github.com/surya-koritala/Glyd/issues/124) | 21 (21) | **Datacenter proof (NVIDIA):** NCCL/TP/EP/PP, SLO-aware Planner v2, `glyd cluster`, 8× H100 server, compressed streaming load, sleep-to-RAM |
 | in progress (CPU backend, vision, embeddings, LoRA released) | [M5a Apple Silicon, CPU and desktop extras](https://github.com/surya-koritala/Glyd/milestone/5) | [#123](https://github.com/surya-koritala/Glyd/issues/123) | 14 (14) | macOS/`mlx-c`/Metal kernels, whole-model CPU, Vision, Embeddings, Batched LoRA, general Spec Decode |
 | not started | [M5b AMD ROCm and older NVIDIA](https://github.com/surya-koritala/Glyd/milestone/9) | [#445](https://github.com/surya-koritala/Glyd/issues/445) | 9 (8) | HIP device layer (`R1b`), warp/fragment portability (`V0`), RDNA 3/4, Strix Halo, MI300X, AMD libs (`V8b`), Turing (`V5`), dynamic backend bundles |
@@ -38,20 +38,20 @@ Glyd's goal is one unified, zero-Python Rust inference engine from an 8 GB lapto
 
 Released and not there yet are listed apart. What has only run on one GPU, or never on real hardware, says so.
 
-**Released: v0.39.0** (2026-12-10; v0.38.0 to v0.38.2 on 2026-12-08 and 12-09, v0.37.0 on 2026-12-07)
+**Released: v0.40.0** (2026-12-10; v0.39.0 the same day, v0.38.0 to v0.38.2 on 2026-12-08 and 12-09, v0.37.0 on 2026-12-07)
 - One program and no Python on any path. Installers for Linux (x86_64, aarch64) and Windows x86_64 (preview), PyPI, Homebrew, Docker images;
   `glyd update` and uninstall. On a Mac, or a Linux machine with no GPU, models run on the CPU backend (correct and slow).
 - Model families, not single models: the README's table has 38 families, all on one executor from a description of layer kinds. Glyd follows the
   families released in the last six months; a model no builder knows is read from its own files where its layers are plain ones, and a
   daily check lists new releases and what each needs.
 - Levels: penguin (lossless), kestrel, linnet, wren, and hummingbird on mixture-of-experts layers, made by `glyd run MODEL:hummingbird` itself and
-  saved, so later starts are fast. Models load from the Hub, from GGUF files (16-bit as released; quantized ones decoded and held as 16-bit,
-  as lossy as the file) and from AWQ, GPTQ, NVFP4 and compressed-tensors checkpoints decoded the same way.
+  saved, so later starts are fast; a dense model has hummingbird too, only when named (its quality is well below wren's). Models load from the Hub, from GGUF files (16-bit as released; quantized ones decoded and held as 16-bit,
+  as lossy as the file) and from AWQ, GPTQ, NVFP4, compressed-tensors, bitsandbytes and MLX checkpoints decoded the same way.
 - `glyd fit` plans before a download, and `run` and `serve` load the plan it prints: context to 131,072 tokens,
   a dense model larger than the card with its last layers in RAM, experts on the GPU, in RAM and on NVMe, and a placement over the GPUs of one
   machine. The planner, the layer split and the tensor split over several GPUs are held on one GPU only: nothing has run on two cards.
-- Serving: OpenAI (Chat Completions, Responses, embeddings), Anthropic Messages and Ollama APIs; JSON schema and forced tool calls held on the GPU,
-  with the tool-call rows derived from each family's chat template; images for four families with a vision tower; LoRA adapters chosen by `model`;
+- Serving: OpenAI (Chat Completions, Responses, embeddings, reranking), Anthropic Messages and Ollama APIs; JSON schema and forced tool calls held on the GPU,
+  with the tool-call rows derived from each family's chat template; images for five families with a vision tower; LoRA adapters chosen by `model`;
   queue bounds, priorities and fair shares between API keys; a background service with pull, load, unload and delete over HTTP; a host-RAM tier for
   KV pages; `--exact-replies`.
 - For other programs: a Rust API and a C library (`glyd-engine-c`, ABI 1).
@@ -183,7 +183,7 @@ Gate: A pinned per-GPU list (the smallest checkpoint of each family that the pla
 
 [Milestone](https://github.com/surya-koritala/Glyd/milestone/4) · [Epic #122](https://github.com/surya-koritala/Glyd/issues/122)
 
-Flagship consumer/prosumer NVIDIA launch: the model families released in the last six months, by layer kind; canonical GGUF quant kernels; quantized safetensors releases as stored; universal Hummingbird; long context (>40K); Ibis folded into `glyd run`; live VRAM pressure adaptation; pack pipeline with license/quality rules; native installers on every channel; no Python on any path (done in v0.36.0); the server features local tools expect; the local coding-agent launch kit (`P25`); and the interactive `plan.rs` web GPU fit calculator (`P26`). v0.36.0 to v0.39.0 are released from this milestone; the open items below are what is left of it.
+Flagship consumer/prosumer NVIDIA launch: the model families released in the last six months, by layer kind; canonical GGUF quant kernels; quantized safetensors releases as stored; universal Hummingbird; long context (>40K); Ibis folded into `glyd run`; live VRAM pressure adaptation; pack pipeline with license/quality rules; native installers on every channel; no Python on any path (done in v0.36.0); the server features local tools expect; the local coding-agent launch kit (`P25`); and the interactive `plan.rs` web GPU fit calculator (`P26`). v0.36.0 to v0.40.0 are released from this milestone; the open items below are what is left of it.
 
 **Why here / Agent rules:** Narrowed from the original 30-issue M3 (Vision, Embeddings, Batched LoRA, general Spec Decode, and macOS builds moved to M5a) so Glyd ships a killer consumer + local coding-agent release fast. For GGUF (`F3b`, #177), prioritize native fast kernels for canonical quants (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `Q4_0`, `MXFP4`) — do not block M3 on ~25 exotic IQ/K variants. GPU checks run on one 16 GB card (an RTX 4080 SUPER).
 
