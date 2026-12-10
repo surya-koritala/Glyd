@@ -118,8 +118,10 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     }
     // a flag that the command does not take (--json on glyd run, --port on glyd fit) is refused, with the commands that take it: after the model's name is read, so
     // that `run MODEL --machine` says which size it took before it refuses, and before a GGUF or a quantized checkpoint is fetched and decoded. `config show COMMAND`
-    // reads the flags after its words as COMMAND's own; --help and --version are every command's
-    if let Some(c) = a.pos.first().map(String::as_str) {
+    // reads the flags after its words as COMMAND's own; --help and --version are every command's. A command this program does not run itself goes to its
+    // development commands where it has them (glyd-engine's `pack`), which read their own flags: the table's command of that name is another program's
+    // (glyd-gpu's `pack`), and its flags are not asked of them
+    if let Some(c) = a.pos.first().map(String::as_str).filter(|c| dev.is_none() || COMMANDS.contains(c)) {
         let shown = (c == "config" && a.pos.get(1).is_some_and(|w| w == "show")).then(|| a.pos.get(2).and_then(|w| crate::cmdtable::cmd(w))).flatten();
         let given: Vec<&str> = given.iter().map(String::as_str).filter(|f| !matches!(*f, "help" | "version") && !shown.is_some_and(|s| s.takes(f))).collect();
         if let Some(why) = crate::cmdtable::refuse_flag(prog, c, &given) {
@@ -235,6 +237,23 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A development command named as a table's command of another program (glyd-engine's `pack`; the table's is glyd-gpu's, which takes no flags) reads
+    /// its own flags: `glyd-engine pack DIR OUT --layout hummingbird` reaches it, where the table alone refuses `--layout`.
+    #[test]
+    fn a_development_command_reads_its_own_flags() {
+        let words = |w: &[&str]| Args::from(w.iter().map(|x| x.to_string()));
+        assert!(crate::cmdtable::refuse_flag("glyd-engine", "pack", &["layout"]).is_some());
+        let dev = |c: &str, a: &Args| -> Result<()> {
+            if c == "pack" && a.flag("layout") == Some("hummingbird") {
+                Ok(())
+            } else {
+                Err(crate::ffi::Error(format!("{c}: not the development command's call")))
+            }
+        };
+        run("glyd-engine", words(&["pack", "/nonexistent/in", "/nonexistent/out", "--layout", "hummingbird"]), Some(&dev))
+            .unwrap_or_else(|e| panic!("{}", e.msg));
+    }
 
     /// Every command refuses a flag that nothing reads, in words and before it does anything, with the nearest flag where one is near: `serve MODEL --no-such-flag`
     /// served, and `--exact-reply` served with no exact replies and said nothing.
