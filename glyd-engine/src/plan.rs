@@ -15423,6 +15423,9 @@ mod tests {
             ("DeepSeek-V4-Flash-0731", changed, serde_json::json!({})),
             ("DeepSeek-V4-Flash-0731", "h100".into(), serde_json::json!({})),
             ("Kimi-K3", "dgx-spark".into(), serde_json::json!({})),
+            ("GLM-5.3-Flash", "8xh100".into(), serde_json::json!({})),
+            // (not Qwen3.8-Flash-Next: `fit` lists its hummingbird level, planned by the directory it writes in the cache from the release's headers
+            // (`sizing::hb_planned`), which the page cannot write; the rest of its answer is fit's)
         ];
         let mut written = Vec::new();
         for (name, machine, extra) in cases {
@@ -15476,7 +15479,13 @@ mod tests {
         if let Some(file) = std::env::var_os("GLYD_FITCALC_WRITE") {
             let mut variants = vec![serde_json::json!({}), serde_json::json!({"users": 4}), serde_json::json!({"context": 131072})];
             variants.extend(crate::levels::names_now().into_iter().map(|l| serde_json::json!({"level": l})));
-            for (name, variants) in [("gemma-4-12B-it", &variants[..]), ("Qwen3.8-27B", &variants[..]), ("DeepSeek-V4-Flash-0731", &variants[..2])] {
+            for (name, variants) in [
+                ("gemma-4-12B-it", &variants[..]),
+                ("Qwen3.8-27B", &variants[..]),
+                ("DeepSeek-V4-Flash-0731", &variants[..2]),
+                ("GLM-5.3-Flash", &variants[..2]),
+                ("Qwen3.8-Flash-Next", &variants[..2]),
+            ] {
                 let record: serde_json::Value = serde_json::from_str(&fixture(&format!("headers/{name}.json"))).unwrap();
                 for preset in Machine::PRESETS {
                     for v in variants {
