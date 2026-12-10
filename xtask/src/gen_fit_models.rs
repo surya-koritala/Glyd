@@ -6,7 +6,9 @@
 //! Each is `{"family", "size", "repo", "default", "record"}`, the record as it is recorded; the calculator sends it to the planner (src/calculator.rs).
 //! A catalog release with no recorded header is not offered (the page plans a pasted config.json instead); the task stops where none is. A gated
 //! release recorded from a public copy of its files (the build machines hold no Hub credentials: Muse-Spark-Open's header is unsloth's copy) is
-//! offered by the record of the same name, with `recorded_from` naming the copy.
+//! offered by the record of the same name, with `recorded_from` naming the copy. A release whose hummingbird level is a published codes pack
+//! (Qwen3.8-Flash-Next's, glyd/Qwen3.8-Flash-Next-hummingbird) has those packs' meta.json in their recorded form in its record, as `codes_packs`
+//! (glyd-engine/tests/fixtures/qwen4x_packs.json): the planner reads them as `fit` reads the Hub's (src/plan.rs `Given::packs`).
 
 use crate::json::Json;
 use crate::{fail, py, usage, Res};
@@ -23,6 +25,9 @@ pub fn main(repo: &Path, args: &[String], out: &mut String) -> Res<()> {
         let r = Json::parse(&py::read(p)?).map_err(|e| fail(format!("{}: {}", p.display(), e.msg)))?;
         records.push(r);
     }
+    // (the recorded packs, and the release they are of: `glyd/NAME-hummingbird`'s)
+    let packs = Json::parse(&py::read(&repo.join("glyd-engine/tests/fixtures/qwen4x_packs.json"))?)?;
+    let packs_of = packs.get("source").and_then(Json::str).and_then(|s| s.split(':').next()?.strip_prefix("glyd/")?.strip_suffix("-hummingbird"));
     let mut offered = Vec::new();
     for family in catalog.get("families").map_or(&[][..], Json::arr) {
         if family.get("legacy").is_some_and(Json::truthy) {
@@ -40,12 +45,16 @@ pub fn main(repo: &Path, args: &[String], out: &mut String) -> Res<()> {
             else {
                 continue;
             };
+            let mut given = record.clone();
+            if let (Json::Obj(o), Some(p)) = (&mut given, packs.get("packs").filter(|_| packs_of == Some(base(repo_id).as_str()))) {
+                o.push(("codes_packs".into(), p.clone()));
+            }
             let mut entry = vec![
                 ("family".into(), Json::Str(name.to_string())),
                 ("size".into(), m.get("size").cloned().unwrap_or(Json::Null)),
                 ("repo".into(), Json::Str(repo_id.to_string())),
                 ("default".into(), Json::Bool(m.get("default").is_some_and(Json::truthy))),
-                ("record".into(), record.clone()),
+                ("record".into(), given),
             ];
             if let Some(from) = recorded(record).filter(|x| x != repo_id) {
                 entry.push(("recorded_from".into(), Json::Str(from)));
@@ -93,5 +102,15 @@ mod tests {
         // (the gated Muse-Spark-Open, recorded from a public copy of its files, is offered under the catalog's name, the copy named)
         let muse = v.arr().iter().find(|m| m.get("repo").and_then(crate::json::Json::str) == Some("meta-models/Muse-Spark-Open-816B-A42B")).unwrap();
         assert_eq!(muse.get("recorded_from").and_then(crate::json::Json::str), Some("unsloth/Muse-Spark-Open-816B-A42B"));
+        // (Qwen3.8-Flash-Next's hummingbird level is glyd/Qwen3.8-Flash-Next-hummingbird's packs: their recorded meta.json in its record; no other's)
+        let with: Vec<&str> = v
+            .arr()
+            .iter()
+            .filter(|m| m.get("record").and_then(|r| r.get("codes_packs")).is_some())
+            .filter_map(|m| m.get("repo").and_then(crate::json::Json::str))
+            .collect();
+        assert_eq!(with, ["Qwen/Qwen3.8-Flash-Next"]);
+        let next = v.arr().iter().find(|m| m.get("repo").and_then(crate::json::Json::str) == Some("Qwen/Qwen3.8-Flash-Next")).unwrap();
+        assert!(next.get("record").and_then(|r| r.get("codes_packs")).and_then(|p| p.get("precise-v2")).is_some());
     }
 }
