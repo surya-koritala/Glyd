@@ -1187,7 +1187,7 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
         "glyd: {} {file} as a Hugging Face checkpoint ({:.1} GB of bf16 weights) in {}",
         if lossy.is_some() { "decoding" } else { "reading" },
         g.tensors.iter().map(|t| t.elements() * 2).sum::<u64>() as f64 / 1e9,
-        dir.display()
+        crate::os::tilde(&dir)
     ));
     // (what is read back within an ulp and not bit for bit, said)
     for (how, stored) in [(Values::LogNeg, "-exp(A_log)"), (Values::Log, "exp(A_log)")] {

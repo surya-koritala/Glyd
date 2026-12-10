@@ -298,6 +298,22 @@ impl Facts {
 /// What the GPU line says where there is none: the CPU backend runs the models (src/runtime/cpu.rs).
 pub const NO_GPU: &str = "none found: models run on the CPU backend here (correct and slow); a GPU needs its driver";
 
+/// What the GPU line says on a Mac, where no NVIDIA GPU is looked for: the CPU backend runs the models, and the Apple GPU's backend (Metal) is to come.
+pub const MAC_GPU: &str = "none the engine runs on: on a Mac models run on the CPU backend (correct and slow); the Apple GPU's backend (Metal) is planned";
+
+/// The GPU line's fix on a Mac: nothing to install (no NVIDIA driver is for it); where the Metal backend stands.
+pub const MAC_GPU_FIX: &str = "Nothing to install: models run here on the CPU backend; the Metal backend for the Apple GPU is planned (ROADMAP.md, M5a)";
+
+/// The GPU line's words where no GPU is usable, and its fix, on the system `os` (`std::env::consts::OS`): a Mac's say the CPU backend runs the models
+/// and Metal is planned, never an NVIDIA driver to install; elsewhere the failure matrix's (`MATRIX[0]`).
+pub fn no_gpu_words(os: &str, found: String) -> (String, &'static str) {
+    if os == "macos" {
+        (MAC_GPU.to_string(), MAC_GPU_FIX)
+    } else {
+        (found, MATRIX[0].fix)
+    }
+}
+
 /// What the CPU backend's line says: it is built, and when it runs.
 pub const CPU_BACKEND: &str = "built: a model of a described family runs whole on the CPU, the release's weights as stored, correct and slow \
      (the default where no GPU is found; --device cpu where there is one)";
@@ -480,13 +496,22 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             v.push(check("layout", "layout", Status::Ok, format!("{} (the default here: {why}); --layout {other} for the other", l.name()), None));
         }
         // (no GPU at all: the CPU backend runs the models here, said as a note with what a GPU needs)
-        (Ok(all), None) if all.is_empty() => v.push(check("gpu", "GPU", Status::Note, NO_GPU, Some(MATRIX[0].fix))),
+        (Ok(all), None) if all.is_empty() => {
+            let (found, fix) = no_gpu_words(&f.os, NO_GPU.to_string());
+            v.push(check("gpu", "GPU", Status::Note, found, Some(fix)))
+        }
+        // (a Mac's is no failure: the CPU backend is what runs its models)
+        _ if f.os == "macos" => {
+            let (found, fix) = no_gpu_words(&f.os, String::new());
+            v.push(check("gpu", "GPU", Status::Note, found, Some(fix)))
+        }
         _ => {
             let why = f.gpus.as_ref().err().cloned().unwrap_or_else(|| "the driver shows none".to_string());
             v.push(check("gpu", "GPU", Status::Fail, format!("none usable: {why}"), Some(MATRIX[0].fix)));
         }
     }
-    let no_gpu = f.gpus.as_ref().is_ok_and(Vec::is_empty);
+    // (no GPU, or a Mac, where the CPU backend runs the models: the GPU library is none of theirs)
+    let no_gpu = f.gpus.as_ref().is_ok_and(Vec::is_empty) || f.os == "macos";
     match &f.library {
         Ok(p) => v.push(check("gpu-library", "GPU library", Status::Ok, p.clone(), None)),
         // (the CPU backend needs no GPU library)
@@ -1315,6 +1340,27 @@ mod tests {
             assert!(made.contains(id), "LINES names `{id}`, which doctor.rs no longer makes");
         }
         assert_eq!(sections.len(), LINES.len(), "docs/doctor.md has a section for a line doctor does not print: {sections:?}");
+    }
+
+    /// On a Mac the GPU line is a note that says models run on the CPU backend and the Apple GPU's backend (Metal) is planned, never a fix that installs an
+    /// NVIDIA driver (the audit of 2026-12-09 read `Check nvidia-smi; install a current NVIDIA driver ...` on an M1 Max); the GPU library's is a note too.
+    /// Elsewhere, with no GPU, the line is as before.
+    #[test]
+    fn on_a_mac_the_gpu_line_says_the_cpu_backend_runs_the_models() {
+        for gpus in [Ok(Vec::new()), Err("the CUDA driver library is not there".to_string())] {
+            let mut f = healthy();
+            (f.os, f.arch, f.gpus, f.library) = ("macos".into(), "aarch64".into(), gpus, Err("libcuda not found".into()));
+            let cs = checks(&f);
+            let g = get(&cs, "gpu")[0];
+            let fix = g.fix.as_deref().unwrap_or_default();
+            assert!(g.status == Status::Note && g.found.contains("CPU backend") && g.found.contains("Metal"), "{g:?}");
+            assert!(!fix.contains("nvidia-smi") && !fix.contains("NVIDIA driver") && !fix.contains("--gpus") && fix.contains("Metal"), "{fix}");
+            assert_eq!(get(&cs, "gpu-library")[0].status, Status::Note);
+        }
+        let mut f = healthy();
+        f.gpus = Ok(Vec::new());
+        let g = get(&checks(&f), "gpu")[0].clone();
+        assert_eq!((g.found.as_str(), g.fix.as_deref()), (NO_GPU, Some(MATRIX[0].fix)));
     }
 
     #[test]

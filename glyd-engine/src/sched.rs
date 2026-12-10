@@ -4132,6 +4132,8 @@ pub(crate) mod tests {
         pub no_memory: std::ops::Range<usize>,
         /// What other programs hold of the GPU (`ModelStep::others_hold`), shared so that a test changes it while the scheduler runs.
         pub others: Option<Arc<std::sync::atomic::AtomicU64>>,
+        /// The LoRA adapters it serves (`ModelStep::adapter`): a sequence may run with adapter 1 to this; 0, none. Its tokens are the same with one.
+        pub adapters: u32,
     }
 
     /// A row of logits (2,048 tokens) in which `token` is the largest and the one after it the second.
@@ -4205,6 +4207,7 @@ pub(crate) mod tests {
                 fault: None,
                 no_memory: 0..0,
                 others: None,
+                adapters: 0,
             }
         }
         /// The token after `toks` (`n` of them): the hash, or the script's word for this place.
@@ -4268,6 +4271,13 @@ pub(crate) mod tests {
     impl ModelStep for Fake {
         fn window(&self) -> usize {
             self.store.len() * PAGE
+        }
+        fn adapter(&mut self, _slot: i32, k: u32) -> Result<()> {
+            if k <= self.adapters {
+                Ok(())
+            } else {
+                Err(crate::ffi::Error::of(Kind::Request, "this model serves no LoRA adapters".to_string()))
+            }
         }
         fn chunk(&self) -> usize {
             self.chunk
