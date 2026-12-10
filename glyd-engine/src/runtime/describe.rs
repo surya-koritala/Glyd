@@ -11794,7 +11794,7 @@ fn muse_audio(mut d: Described, c: &ModelConfig) -> Result<Described> {
     let Value::Object(v) = v else { return err(format!("audio_config {v}: not an object")) };
     let k = Keys::new(v, "audio_config");
     let _ = (k.raw("model_type"), k.raw("initializer_range"));
-    let list = |key: &str, default: &[usize]| -> Result<Vec<usize>> {
+    let counts_of = |key: &str, default: &[usize]| -> Result<Vec<usize>> {
         match k.raw(key) {
             None => Ok(default.to_vec()),
             Some(Value::Array(a)) => {
@@ -11803,7 +11803,8 @@ fn muse_audio(mut d: Described, c: &ModelConfig) -> Result<Described> {
             Some(x) => err(format!("audio_config: {key} {x}: not a list")),
         }
     };
-    let (patches, widths, depths) = (list("patch_sizes", &[16, 6, 5, 4])?, list("hidden_sizes", &[256, 512, 1024, 2048])?, list("depths", &[2, 2, 2, 2])?);
+    let (patches, widths, depths) =
+        (counts_of("patch_sizes", &[16, 6, 5, 4])?, counts_of("hidden_sizes", &[256, 512, 1024, 2048])?, counts_of("depths", &[2, 2, 2, 2])?);
     let n = k.opt_usize("num_hidden_layers")?.unwrap_or(4);
     let ratio = k.opt_f64("mlp_ratio")?.unwrap_or(4.0);
     let kernel = k.opt_usize("conv_kernel_size")?.unwrap_or(7);
