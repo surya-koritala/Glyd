@@ -201,3 +201,30 @@ extern "C" __global__ void tw_shuffle(const bf16* x, bf16* y, int C, int m) {
     const size_t b = blockIdx.x;
     for (int j = threadIdx.x; j < C * m; j += blockDim.x) y[b * C * m + j] = x[(b * m + j % m) * C + j / m];
 }
+
+// y [n, C] = bf16(x * rsqrt(mean(x^2) + eps) * w): an RMS norm with a weight, rounded once (an audio tower's, kinds::AudioDesc: its row times the root in
+// fp32, then its weight). Block a row.
+extern "C" __global__ void au_rms(const bf16* x, const bf16* w, bf16* y, int C, float eps) {
+    const bf16* r = x + (size_t)blockIdx.x * C;
+    float q = 0.f;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        const float v = b2f(r[i]);
+        q += v * v;
+    }
+    const float rs = rsqrtf(block_sum(q) / C + eps);
+    for (int i = threadIdx.x; i < C; i += blockDim.x) y[(size_t)blockIdx.x * C + i] = f2b(b2f(r[i]) * rs * b2f(w[i]));
+}
+
+// An audio tower's depthwise causal convolution (kinds::AudioDesc): x [T, C], w [C, K] each channel's taps, b [C]; y [T, C] = bf16(b + the sum over the taps of
+// w[c, k] x[t - K + 1 + k, c]), a row before the start zero, the sum in fp32 in the taps' order. Block a row, a thread a channel.
+extern "C" __global__ void au_conv(const bf16* x, const bf16* w, const bf16* b, bf16* y, int C, int K) {
+    const int t = blockIdx.x;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        float acc = 0.f;
+        for (int k = 0; k < K; k++) {
+            const int src = t - K + 1 + k;
+            if (src >= 0) acc = __fadd_rn(acc, __fmul_rn(b2f(w[(size_t)c * K + k]), b2f(x[(size_t)src * C + c])));
+        }
+        y[(size_t)t * C + c] = f2b(acc + b2f(b[c]));
+    }
+}

@@ -696,6 +696,84 @@ pub fn row(family: Family) -> &'static Support {
     TABLE.iter().find(|s| s.family == family).expect("every family has a row")
 }
 
+/// Whether a family's GGUF files load (#557), each family as README.md's table names it: the GGUF architectures the engine reads for it (each a row
+/// of `gguf_arch::ROWS`) and those it refuses by name (`gguf_arch::REFUSED`, each refusal with its reason). A family with neither has no GGUF form the
+/// engine maps: a file of it is refused as an architecture of no family. The guide shows the column (docs/guide/src/first-run.md, `gguf_table`).
+#[derive(Clone, Copy, Debug)]
+pub struct GgufForms {
+    pub family: &'static str,
+    pub reads: &'static [&'static str],
+    pub refused: &'static [&'static str],
+}
+
+const fn gguf(family: &'static str, reads: &'static [&'static str], refused: &'static [&'static str]) -> GgufForms {
+    GgufForms { family, reads, refused }
+}
+
+/// The GGUF column, in README.md's order.
+pub static GGUF: [GgufForms; 38] = [
+    gguf("Gemma", &["gemma4"], &[]),
+    gguf("Qwen", &["qwen3", "qwen35", "qwen35moe", "qwen4exp"], &[]),
+    gguf("Llama", &["llama"], &[]),
+    gguf("Mistral", &["llama"], &["mistral-large4"]),
+    gguf("Nemotron", &["nemotron_h_moe"], &["nemotron_h"]),
+    gguf("Kimi", &[], &["kimi-k3", "kimi-k31"]),
+    gguf("GLM", &["glm-dsa", "glm5-next"], &[]),
+    gguf("DeepSeek", &[], &["deepseek4", "deepseek41"]),
+    gguf("Muse", &["muse-glimmer"], &["muse-spark"]),
+    gguf("Domyn Edge", &["domynedge"], &[]),
+    gguf("Granite", &["granite", "granite_swa"], &[]),
+    gguf("Mellum", &["mellum"], &[]),
+    gguf("Aion", &["aion"], &[]),
+    gguf("LFM", &["lfm3"], &[]),
+    gguf("MiMo", &[], &["mimo2"]),
+    gguf("MiniMax", &["minimax-m3"], &[]),
+    gguf("ERNIE", &[], &["ernie5_5"]),
+    gguf("Hunyuan", &[], &["hy_v4", "hyv4", "hy_v4_flash"]),
+    gguf("Ling", &["bailingmoe3"], &[]),
+    gguf("Flint", &["flint"], &[]),
+    gguf("Cosmos", &[], &[]),
+    gguf("Cohere", &["cohere2moe"], &[]),
+    gguf("Kolibri", &["kolibri1"], &[]),
+    gguf("Beam", &["beam"], &[]),
+    gguf("A.X", &[], &["axk2"]),
+    gguf("AliceAI", &["alice_ai"], &["aliceai"]),
+    gguf("Ricursive", &["ricursive"], &[]),
+    gguf("Nanbeige", &["nanbeige"], &[]),
+    gguf("Dory", &["dory"], &[]),
+    gguf("LongCat", &[], &[]),
+    gguf("Inkling", &["inkling2", "inkling2_loop"], &[]),
+    gguf("dots", &[], &["dots3note"]),
+    gguf("MiniCPM", &[], &["minicpm5_moe"]),
+    gguf("Alpamayo", &[], &[]),
+    gguf("Ergo", &[], &["ergo"]),
+    gguf("Intern", &[], &[]),
+    gguf("Unlimited OCR", &[], &[]),
+    gguf("Step", &[], &[]),
+];
+
+impl GgufForms {
+    /// The column's words for the family: the architectures read, those refused, or none mapped.
+    pub fn says(&self) -> String {
+        let list = |a: &[&str]| a.iter().map(|x| format!("`{x}`")).collect::<Vec<_>>().join(", ");
+        match (self.reads, self.refused) {
+            ([], []) => "no GGUF form mapped".to_string(),
+            (r, []) => format!("read: {}", list(r)),
+            ([], f) => format!("refused: {}", list(f)),
+            (r, f) => format!("read: {}; refused: {}", list(r), list(f)),
+        }
+    }
+}
+
+/// The GGUF column as the guide's table: a family a line, what of its GGUF files loads.
+pub fn gguf_table() -> String {
+    let mut t = String::from("| Family | GGUF architectures |\n| :--- | :--- |\n");
+    for g in &GGUF {
+        t.push_str(&format!("| {} | {} |\n", g.family, g.says()));
+    }
+    t
+}
+
 /// The row by the name the table gives it (`Support::name`: "Kimi-K3", "Gemma 4").
 pub fn row_named(name: &str) -> Option<&'static Support> {
     TABLE.iter().find(|s| s.name == name)
@@ -882,6 +960,33 @@ pub fn machine(m: &Machine) -> Option<Refusal> {
 
 #[cfg(test)]
 mod tests {
+    /// The GGUF column (`GGUF`) says, for every family README.md's table lists and in its order, what of its GGUF files loads, and agrees with the
+    /// reading's table: every architecture a row of `gguf_arch::ROWS` reads is read by a family here, every one `gguf_arch::REFUSED` refuses is refused
+    /// by one, and nothing else is named. The guide shows the column as it is.
+    #[test]
+    fn the_gguf_column_says_for_every_family_what_loads() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        let (_, after) = readme.split_once("| Family | Levels |").unwrap();
+        let listed: Vec<&str> =
+            after.lines().skip(2).take_while(|l| l.starts_with('|')).filter_map(|l| l.split('|').nth(1)).map(str::trim).filter(|n| !n.is_empty()).collect();
+        assert_eq!(GGUF.iter().map(|g| g.family).collect::<Vec<_>>(), listed, "the GGUF column's families are README.md's, in its order");
+        let rows: std::collections::BTreeSet<&str> = crate::gguf_arch::ROWS.iter().flat_map(|r| r.archs.iter().copied()).collect();
+        let refused: std::collections::BTreeSet<&str> = crate::gguf_arch::REFUSED.iter().flat_map(|r| r.0.iter().copied()).collect();
+        let reads: std::collections::BTreeSet<&str> = GGUF.iter().flat_map(|g| g.reads.iter().copied()).collect();
+        let refuses: std::collections::BTreeSet<&str> = GGUF.iter().flat_map(|g| g.refused.iter().copied()).collect();
+        assert_eq!(reads, rows, "the architectures read: the reading's rows");
+        assert_eq!(refuses, refused, "the architectures refused by name: the reading's refusals");
+        for g in &GGUF {
+            for a in g.refused {
+                let e = crate::gguf_arch::row(a).err().unwrap_or_else(|| panic!("{}: {a} is read", g.family));
+                assert!(e.what.contains(&format!("GGUF architecture {a} (")), "{}: {a}: {}", g.family, e.what);
+            }
+        }
+        let guide = std::fs::read_to_string(root.join("docs/guide/src/first-run.md")).unwrap();
+        assert!(guide.contains(&gguf_table()), "docs/guide/src/first-run.md shows the GGUF column as it is:\n{}", gguf_table());
+    }
+
     use super::*;
     use glyd_gpu::json::{self, Value};
 

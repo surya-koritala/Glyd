@@ -665,6 +665,7 @@ impl Reading<'_> {
             mtp: Vec::new(),
             vision: None,
             tower: None,
+            audio: None,
             looped: None,
         })
     }
@@ -1604,7 +1605,9 @@ mod tests {
         ("glm5_next_toy_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
         ("glm_moe_dsa_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
         ("glm_moe_dsa_toy_config.json", "refused: config keys ep_size, first_k_dense_replace", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
+        ("gguf/AliceAI-Foundation-80B-A3B-Base-BF16.json", "refused: config keys block_attn_res_block_size, linear_conv_kernel_dim", "the config AliceAI's GGUF row makes of the file's metadata: the Kimi delta attention and the depth mix, the family's own keys, as the release's header is"),
         ("gguf/Aion-1.0-Instruct-2.3B-BF16.json", "equal", "the config Aion's GGUF row makes of the file's metadata, and the release's tensors the file holds: every key the class's, as the release's header is"),
+        ("gguf/Inkling-2-Mini-BF16.json", "refused: config keys model_max_length, unpadded_vocab_size", "the config Inkling 2's GGUF row makes of the file's metadata: relative-position logits, short convolutions, an L2 clip and looped layers, the family's own keys, as the release's header is"),
         ("gguf/LFM3-1.7B-BF16.json", "refused: config keys norm_eps, conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take, as the release's header is"),
         ("gguf/NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.json", "refused: config keys n_input_layers, n_recurrent_layers", "a looped middle and nGPT's normalized residual: the family's own keys, as the release's header is"),
         ("gguf/Qwen3.8-Flash-Next-BF16.json", "refused: config keys make_ngram_vocab_size_divisible_by, full_attention_interval", "the config Qwen 4's GGUF row makes of the file's metadata: Gated DeltaNet layers, residual streams, an indexer and the hashed n-gram embedding, kinds the class does not take, as the release's header is"),

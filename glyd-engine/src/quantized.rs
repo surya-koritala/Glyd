@@ -15,6 +15,7 @@
 //! | AWQ (AutoAWQ's GEMM layout, 4 bits) | `X.qweight` I32 [K, N/8], `X.qzeros` I32 [G, N/8], `X.scales` [G, N] | `(q - z[g, n]) * s[g, n]`, g = k / (K/G) |
 //! | GPTQ (AutoGPTQ, GPTQModel; 2, 4 or 8 bits) | `X.qweight` I32 [K/pack, N], `X.qzeros` I32 [G, N/pack], `X.scales` [G, N], `X.g_idx` I32 [K] | `(q - (z[g, n] + 1)) * s[g, n]`; `gptq_v2` stores z itself; g = g_idx[k], or k / group_size |
 //! | ModelOpt NVFP4 | `X.weight` U8 [N, K/2], `X.weight_scale` F8_E4M3 [N, K/16], `X.weight_scale_2` F32 | `e2m1(code) * (e4m3(scale) * scale_2)` |
+//! | ModelOpt NVFP4, a stack of experts | `X` U8 [E, N, K/2], `X_weight_scale` F8_E4M3 [E, N, K/16], `X_weight_scale_2` F32 [E] or [E, P] | expert e's rows in P equal parts, part p's as above by `scale_2[e, p]` |
 //! | compressed-tensors `pack-quantized` (2, 4 or 8 bits) | `X.weight_packed` I32 [N, K/pack], `X.weight_scale` [N, G], `X.weight_zero_point` I32 [N/pack, G], `X.weight_shape`, `X.weight_g_idx` | `((u - 2^(bits-1)) - zp[n, g]) * s[n, g]` |
 //! | MLX affine (mlx-lm; 1 to 6 or 8 bits, groups of 32, 64 or 128) | `X.weight` U32 [N, K * bits / 32], `X.scales` [N, G], `X.biases` [N, G] | `s[n, g] * q + b[n, g]` |
 //!
@@ -22,7 +23,11 @@
 //! column j of a word is at nibble `[0, 4, 1, 5, 2, 6, 3, 7][j]`; its zero points are packed the same way. GPTQ packs code k of a column at bits
 //! `(k % pack) * bits` of word k / pack, and a group's zero points along N the same way; compressed-tensors packs along K and stores every code, and
 //! every zero point, plus 2^(bits-1). An integer code less its zero point times an fp16 scale is exact in f32; an NVFP4 weight is the f32 product its
-//! readers compute, in their order.
+//! readers compute, in their order. A stack of experts (Muse Spark's NVFP4 release: a layer's routed experts as one tensor a matrix, `gate_up_proj` and
+//! `down_proj`, beside them their scales by the parameter's name and `_weight_scale`, `_weight_scale_2`, `_input_scale`) is the stack of bf16 values
+//! under its own name, an expert at a time; where an expert's own scale is two numbers (the gate's rows and the up's of `gate_up_proj`), each part of its
+//! rows takes its own (vLLM's reader takes the gate's for both, warning where they differ). The activations' scales (`input_scale`) are not read: the
+//! engine runs activations in bf16, as a weight-only reading of NVFP4 does.
 //!
 //! MLX's affine form is mlx-lm's: config.json's `quantization` block (`group_size`, `bits`, `mode`, mlx-lm writing it as `quantization_config` too) names
 //! the default, and a module's own path in the block its own (`{"bits": 8, "group_size": 64}`, or false where the module is left in 16 bits: its mixed
@@ -463,6 +468,10 @@ pub enum From {
         k: usize,
     },
     Nvfp4,
+    /// A stack of experts (`X` U8 [E, N, K/2]), each expert's rows in `parts` equal parts, each part with its own scale of the scales.
+    Nvfp4Stack {
+        parts: usize,
+    },
     Packed,
     /// An MLX affine matrix of its own bits and group.
     Mlx {
@@ -606,6 +615,27 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
         };
         used.extend((0..sfx.len()).map(beside).filter(|n| t.contains_key(n)));
         out.push(Out { name: format!("{x}.weight"), shape, from });
+    }
+    // (ModelOpt's stacks of experts: the parameter's codes beside its scales by its name, `X_weight_scale` and `X_weight_scale_2`)
+    if s.method == Method::Nvfp4 {
+        for (name, (dtype, shape)) in t {
+            let beside = |sfx: &str| format!("{name}_{sfx}");
+            let (true, Some(("F8_E4M3", sc)), Some(("F32", g))) = (dtype == "U8", dims(&beside("weight_scale")), dims(&beside("weight_scale_2"))) else {
+                continue;
+            };
+            let [e, n, half] = shape[..] else { return Err(bad(name, format!("NVFP4 codes of a stack of shape {shape:?}"))) };
+            let parts = match g {
+                [ge] if *ge == e => 1,
+                [ge, p] if *ge == e && *p > 0 && n % p == 0 => *p as usize,
+                other => return Err(bad(name, format!("a stack of {e} experts whose scales' own scale is of shape {other:?}"))),
+            };
+            if sc != [e, n, half / 8] || half % 8 != 0 {
+                return Err(bad(name, format!("NVFP4 codes of a stack of shape {shape:?} with scales of {sc:?}, where a run is 16 of a row")));
+            }
+            used.extend(["weight_scale", "weight_scale_2", "input_scale"].iter().map(|x| beside(x)).filter(|n| t.contains_key(n)));
+            used.push(name.clone());
+            out.push(Out { name: name.clone(), shape: vec![e, n, half * 2], from: From::Nvfp4Stack { parts } });
+        }
     }
     if out.is_empty() {
         return Ok(None);
@@ -764,6 +794,14 @@ pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32
             };
             gptq(&t).map_err(bad)
         }
+        (From::Nvfp4Stack { .. }, _) => {
+            let experts = o.shape[0] as usize;
+            let mut out = Vec::with_capacity(o.shape.iter().product::<u64>() as usize);
+            for e in 0..experts {
+                out.extend(decode_expert(ck, o, e, label)?);
+            }
+            Ok(out)
+        }
         (From::Nvfp4, _) => {
             let g = read(2)?;
             let (Some((d, _)), 4) = (dtype(2), g.len()) else { return Err(bad("a weight_scale_2 that is not one fp32 number".to_string())) };
@@ -799,6 +837,38 @@ pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32
         (From::Mlx { bits, group }, _) => mlx_affine(&read(0)?, &scales(1)?, &scales(2)?, *bits, *group, n, k).map_err(bad),
         _ => Err(bad("not a quantized matrix".to_string())),
     }
+}
+
+/// Expert `e` of the stack `o` (`From::Nvfp4Stack`) of the checkpoint `ck`, decoded: its values [N, K], each part of its rows by its own scale of the scales.
+/// Its codes and scales are read from the file alone (a stack is too large to be read whole).
+pub fn decode_expert(ck: &Checkpoint, o: &Out, e: usize, label: &str) -> Done<Vec<f32>> {
+    let From::Nvfp4Stack { parts } = o.from else { return Err(refused(label, format!("{}: not a stack of NVFP4 experts", o.name))) };
+    let bad = |what: String| refused(label, format!("{}: {what}", o.name));
+    let (experts, n, k) = (o.shape[0] as usize, o.shape[1] as usize, o.shape[2] as usize);
+    // (bytes [from, from + len) of tensor `name`, from its file)
+    let part = |name: &str, from: u64, len: u64| -> Done<Vec<u8>> {
+        let (f, t) = ck.get(name).ok_or_else(|| bad(format!("no {name}")))?;
+        if from + len > t.bytes {
+            return Err(bad(format!("{name}: {len} bytes from {from}, past its {}", t.bytes)));
+        }
+        let piece = glyd_gpu::safetensors::TensorInfo { dtype: t.dtype.clone(), shape: vec![len], offset: t.offset + from, bytes: len };
+        f.read(&piece).map_err(|err| Refusal::new(format!("{label}: {err}"), ""))
+    };
+    if e >= experts || parts == 0 || n % parts != 0 {
+        return Err(bad(format!("expert {e} of {experts} in {parts} parts of {n} rows")));
+    }
+    let (codes, runs) = ((n * k / 2) as u64, (n * k / 16) as u64);
+    let c = part(&o.name, e as u64 * codes, codes)?;
+    let sc = part(&format!("{}_weight_scale", o.name), e as u64 * runs, runs)?;
+    let g = part(&format!("{}_weight_scale_2", o.name), (e * parts * 4) as u64, (parts * 4) as u64)?;
+    let rows = n / parts;
+    let mut out = Vec::with_capacity(n * k);
+    for p in 0..parts {
+        let global = f32::from_le_bytes([g[4 * p], g[4 * p + 1], g[4 * p + 2], g[4 * p + 3]]);
+        let (c0, s0) = (p * rows * k / 2, p * rows * k / 16);
+        out.extend(modelopt_nvfp4(&c[c0..c0 + rows * k / 2], &sc[s0..s0 + rows * k / 16], global, rows, k).map_err(|w| bad(format!("expert {e}: {w}")))?);
+    }
+    Ok(out)
 }
 
 // ---- the directory made -----------------------------------------------------------------------------------------------------------------------------------
@@ -996,6 +1066,14 @@ fn write_safetensors(r: &Read, out: &Path, label: &str) -> Done<()> {
     w.write_all(&(header.len() as u64).to_le_bytes()).map_err(io)?;
     w.write_all(&header).map_err(io)?;
     for o in &r.outs {
+        // (a stack of experts an expert at a time)
+        if let From::Nvfp4Stack { .. } = o.from {
+            for e in 0..o.shape[0] as usize {
+                let bytes: Vec<u8> = decode_expert(&r.ck, o, e, label)?.iter().flat_map(|v| bf16_nearest(*v).to_le_bytes()).collect();
+                w.write_all(&bytes).map_err(io)?;
+            }
+            continue;
+        }
         let bytes = match (&o.from, r.ck.get(&o.name)) {
             (From::Copy, Some((_, t))) => copied(&t.dtype.clone(), o.shape.len(), get(&o.name)?).1,
             _ => decode(&r.ck, &r.scheme, o, label)?.iter().flat_map(|v| bf16_nearest(*v).to_le_bytes()).collect(),
@@ -1479,6 +1557,104 @@ mod tests {
         assert_eq!(materialize(&src, "src", &root.join("cache"), &log).unwrap().unwrap(), made);
         assert!(lossy_source(&src.to_string_lossy()).is_none());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A stack of experts in ModelOpt's NVFP4 (Muse Spark's NVFP4 release's form: `X` U8 [E, N, K/2], `X_weight_scale`, `X_weight_scale_2` [E, 2] and
+    /// `X_input_scale` beside it) is made the stack `X` in bf16 [E, N, K]: each expert's first half of rows by its first scale of the scales and its
+    /// second half by its second, the activations' scale not kept; another tensor kept as it is. A stack whose scales are not a run of 16 of a row, or
+    /// whose scales' scale is not one or a few numbers an expert, is refused.
+    #[test]
+    fn a_stack_of_nvfp4_experts_is_made_a_bf16_stack() {
+        let root = std::env::temp_dir().join(format!("glyd-quantized-stack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let (e, n, k) = (2usize, 4usize, 32usize);
+        let mut r = Rng(11);
+        let codes: Vec<u8> = (0..e * n * k / 2).map(|_| r.next(256) as u8).collect();
+        // (E4M3 scales of 1, 2, 0.5 and 1.5, the runs in turn)
+        let scales: Vec<u8> = (0..e * n * k / 16).map(|i| [0x38u8, 0x40, 0x30, 0x3c][i % 4]).collect();
+        let globals = [0.25f32, 0.5, 2.0, 0.125];
+        let le = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        write_st(
+            &src.join("model.safetensors"),
+            &[
+                ("m.experts.gate_up_proj", "U8", vec![e as u64, n as u64, (k / 2) as u64], codes.clone()),
+                ("m.experts.gate_up_proj_input_scale", "F32", vec![e as u64, 2], le(&[1.0, 1.0, 1.0, 1.0])),
+                ("m.experts.gate_up_proj_weight_scale", "F8_E4M3", vec![e as u64, n as u64, (k / 16) as u64], scales.clone()),
+                ("m.experts.gate_up_proj_weight_scale_2", "F32", vec![e as u64, 2], le(&globals)),
+                ("m.norm.weight", "BF16", vec![n as u64], vec![0x80, 0x3f].repeat(n)),
+            ],
+        );
+        let config = r#"{"model_type": "muse_spark", "dtype": "bfloat16", "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16}}"#;
+        std::fs::write(src.join("config.json"), config).unwrap();
+        let made = materialize(&src, "src", &root.join("cache"), &|_| {}).unwrap().unwrap();
+        let ck = Checkpoint::open(&made).unwrap();
+        let names: Vec<&str> = ck.names().collect();
+        assert_eq!(names, ["m.experts.gate_up_proj", "m.norm.weight"]);
+        assert_eq!(
+            (ck.get("m.experts.gate_up_proj").unwrap().1.dtype.as_str(), &ck.get("m.experts.gate_up_proj").unwrap().1.shape),
+            ("BF16", &vec![2u64, 4, 32])
+        );
+        let got: Vec<u16> = ck.read("m.experts.gate_up_proj").unwrap().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let mut want = Vec::new();
+        for x in 0..e {
+            for p in 0..2 {
+                let (c0, s0, rows) = ((x * n + p * 2) * k / 2, (x * n + p * 2) * k / 16, 2);
+                want.extend(modelopt_nvfp4(&codes[c0..c0 + rows * k / 2], &scales[s0..s0 + rows * k / 16], globals[2 * x + p], rows, k).unwrap());
+            }
+        }
+        assert_eq!(got, want.iter().map(|v| bf16_nearest(*v)).collect::<Vec<_>>());
+        assert_eq!(of(&made.to_string_lossy()).as_deref(), Some("ModelOpt NVFP4 (1 matrices)"));
+        // (a stack's scales of another shape, or its scales' scale three numbers for four rows: refused)
+        let s = Scheme { method: Method::Nvfp4, bits: 4, group_size: 16 };
+        let mut t: Tensors = BTreeMap::new();
+        t.insert("x".into(), ("U8".into(), vec![2, 4, 16]));
+        t.insert("x_weight_scale".into(), ("F8_E4M3".into(), vec![2, 4, 4]));
+        t.insert("x_weight_scale_2".into(), ("F32".into(), vec![2]));
+        assert!(outs(&s, &t, "m").unwrap_err().what.contains("where a run is 16 of a row"));
+        t.insert("x_weight_scale".into(), ("F8_E4M3".into(), vec![2, 4, 2]));
+        t.insert("x_weight_scale_2".into(), ("F32".into(), vec![2, 3]));
+        assert!(outs(&s, &t, "m").unwrap_err().what.contains("scales' own scale is of shape [2, 3]"));
+        t.insert("x_weight_scale_2".into(), ("F32".into(), vec![2]));
+        assert_eq!(outs(&s, &t, "m").unwrap().unwrap()[0], Out { name: "x".into(), shape: vec![2, 4, 32], from: From::Nvfp4Stack { parts: 1 } });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Muse Spark's NVFP4 release (its recorded header, tests/fixtures/quantized: `meta-models/Muse-Spark-Open-816B-A42B-NVFP4`'s files) is read as its bf16 release: ModelOpt's
+    /// NVFP4 by its config; its 120 stacks of routed experts (layers 1 to 60, `gate_up_proj` with the gate's and the up's rows each by a global scale of
+    /// its own, and `down_proj`) made bf16 stacks; its other tensors (the first and last layers' experts, every attention, the routers, the towers) kept.
+    /// The tensors made are the bf16 release's (its recorded header), name for name and shape for shape, and the config made describes as the bf16
+    /// release's does: the description, its roles and its shapes the same.
+    #[test]
+    fn muse_sparks_nvfp4_release_is_its_bf16_release() {
+        let header = |path: &str| -> serde_json::Value {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(path);
+            serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+        };
+        // (the NVFP4 release's header is kept apart from the headers every one of which describes as it is: its description refuses it as released,
+        // and this reading makes the copy that describes)
+        let (nv, bf) = (header("quantized/Muse-Spark-Open-816B-A42B-NVFP4.json"), header("headers/Muse-Spark-Open-816B-A42B.json"));
+        let table = |h: &serde_json::Value| crate::sizes::Table::expand(&crate::sizes::groups_of(h).unwrap());
+        let config = json::parse(nv["config"].as_str().unwrap()).unwrap();
+        let s = scheme_of(&config, None, "m").unwrap().unwrap();
+        assert_eq!(s, Scheme { method: Method::Nvfp4, bits: 4, group_size: 16 });
+        let t: Tensors = table(&nv).rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
+        let o = outs(&s, &t, "m").unwrap().unwrap();
+        let stacks: Vec<&Out> = o.iter().filter(|o| o.from != From::Copy).collect();
+        assert_eq!(stacks.len(), 120);
+        assert!(stacks.iter().all(|x| x.from == From::Nvfp4Stack { parts: if x.name.ends_with("gate_up_proj") { 2 } else { 1 } }), "{stacks:?}");
+        let made: BTreeMap<&str, &[u64]> = o.iter().map(|x| (x.name.as_str(), x.shape.as_slice())).collect();
+        let released = table(&bf);
+        let want: BTreeMap<&str, &[u64]> = released.rows.iter().map(|r| (r.name.as_str(), r.shape.as_slice())).collect();
+        assert_eq!(made, want);
+        let made_config: serde_json::Value = serde_json::from_str(&config_made(&config)).unwrap();
+        let bf_config: serde_json::Value = serde_json::from_str(bf["config"].as_str().unwrap()).unwrap();
+        let (a, b) = (crate::runtime::describe::describe(&made_config).unwrap(), crate::runtime::describe::describe(&bf_config).unwrap());
+        assert_eq!(format!("{:?}", (&a.desc, &a.blocks, &a.shapes, &a.tower)), format!("{:?}", (&b.desc, &b.blocks, &b.shapes, &b.tower)));
+        // (the config as released is refused by the description in words that say how it is read)
+        let e = crate::runtime::describe::describe(&serde_json::from_str(nv["config"].as_str().unwrap()).unwrap()).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains("quantized as modelopt NVFP4") && e.contains("decode ModelOpt's NVFP4 release to bf16 first"), "{e}");
     }
 
     /// MLX's affine form against matrices worked by hand. 4 bits: a row's word 0xCDEF3210 is the codes 0, 1, 2, 3, 15, 14, 13, 12 from its low bits up;
