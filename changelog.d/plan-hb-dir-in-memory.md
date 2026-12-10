@@ -1,0 +1,1 @@
+- `fit` plans a hummingbird level without writing anything into the cache: a published codes pack's meta.json read from the Hub, and the directory a release's first run would make, are held in memory. The guide's fit calculator now shows Qwen3.8-Flash-Next's hummingbird level as `fit` does.

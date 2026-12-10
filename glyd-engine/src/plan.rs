@@ -3683,6 +3683,9 @@ pub struct Given {
     pub config: String,
     pub table: Option<crate::sizes::Table>,
     pub machine: Option<String>,
+    /// The release's published codes packs where its hummingbird level is one (`ExpertCache::Codes`): each pack's folder and its meta.json in the
+    /// recorded form (`sizing::codes_meta`: tests/fixtures/qwen4x_packs.json's `packs`), which the plan reads in memory as `fit` reads the Hub's.
+    pub packs: Option<serde_json::Value>,
 }
 
 std::thread_local! {
@@ -7437,6 +7440,18 @@ pub mod sizing {
             return codes_beside(&d);
         }
         let mode = given.unwrap_or("precise");
+        let repo = format!("glyd/{}-hummingbird", short_name(model));
+        // (where each pack's meta.json is held in memory: no directory on a disk, #449)
+        let held = |folder: &str| Path::new(crate::hb_pack::PLANNED_ROOT).join("codes").join(&repo).join(folder);
+        // (a release given by its files with its published packs: the guide's calculator plans them as `fit` plans the Hub's)
+        if let Some(packs) = super::given_release(Some(model)).and_then(|g| g.packs.clone()) {
+            return [format!("{mode}-v2"), mode.to_string()].into_iter().find_map(|folder| {
+                let text = codes_meta(packs.get(&folder)?)?;
+                let at = held(&folder);
+                crate::cb_pack::hold_meta(&at, &text);
+                Some(at)
+            });
+        }
         // (the published download where the Hub's cache holds it: the pack `run` loads)
         if let Some((_, pack)) = crate::qwen4x::PackMode::by_name(mode).and_then(|m| published_pack(model, m)) {
             return Some(pack);
@@ -7444,20 +7459,41 @@ pub mod sizing {
         if crate::hub::offline() || model.matches('/').count() != 1 {
             return None;
         }
-        let repo = format!("glyd/{}-hummingbird", short_name(model));
         let hub = crate::hub::Hub::from_env();
         for folder in [format!("{mode}-v2"), mode.to_string()] {
             let at = store::cache_root().join("codes").join(&repo).join(&folder);
             if at.join("meta.json").exists() {
                 return Some(at);
             }
+            // (the Hub's meta.json held in memory, not written into the cache)
             if let Ok(text) = hub.text(&repo, "main", &format!("{folder}/meta.json")) {
-                std::fs::create_dir_all(&at).ok()?;
-                std::fs::write(at.join("meta.json"), text).ok()?;
+                let at = held(&folder);
+                crate::cb_pack::hold_meta(&at, &text);
                 return Some(at);
             }
         }
         None
+    }
+
+    /// A codes pack's meta.json (glyd-x/1) of its recorded form (tests/fixtures/qwen4x_packs.json, a pack's entry: `hidden`, `intermediate`, `q` where it
+    /// has one, and each layer's count of each format of its experts, the layers in order): each layer's file, its rotation's signs (all 1: a plan reads
+    /// none) and its experts' formats in the order of the counts. What a plan reads of a published pack (`cb_pack::CbPack::open_dims`); None where the
+    /// form is not one.
+    pub fn codes_meta(recorded: &serde_json::Value) -> Option<String> {
+        let hidden = recorded.get("hidden")?.as_u64()? as usize;
+        let mut layers = serde_json::Map::new();
+        for (l, counts) in recorded.get("layers")?.as_array()?.iter().enumerate() {
+            let mut f: Vec<&str> = Vec::new();
+            for (fmt, n) in counts.as_object()? {
+                f.extend(std::iter::repeat_n(fmt.as_str(), n.as_u64()? as usize));
+            }
+            layers.insert(l.to_string(), serde_json::json!({"file": format!("layer-{l:03}.safetensors"), "s": vec![1; hidden], "f": f}));
+        }
+        let mut meta = serde_json::json!({"format": "glyd-x/1", "hidden": hidden, "intermediate": recorded.get("intermediate")?.as_u64(), "layers": layers});
+        if let Some(q) = recorded.get("q").and_then(serde_json::Value::as_u64) {
+            meta["q"] = q.into();
+        }
+        Some(meta.to_string())
     }
 
     /// The directory of MODEL where it is here: itself where it holds a config.json, else the Hub cache's copy.
@@ -7696,8 +7732,9 @@ pub mod sizing {
     }
 
     /// The directory `fit` plans the hummingbird level of the release `model` by (`hb_release`): the one a run made here (`store::hb_made`), else the
-    /// planning directory of the one it would make (`hb_pack::plan_dir`, from the release's files' headers, here or the Hub's by ranges, in the cache's
-    /// `hb-plan/`); with whether it is made. None where the headers cannot be had (the planner's estimate stands).
+    /// planning directory of the one it would make (`hb_pack::plan_dir`, from the release's files' headers, here, the Hub's by ranges or given: held in
+    /// memory, so that the guide's calculator, which writes no file, plans the level as `fit` does, #449); with whether it is made. None where the headers
+    /// cannot be had (the planner's estimate stands).
     pub(crate) fn hb_planned(model: &str) -> Done<Option<(PathBuf, bool)>> {
         let name = levels::split_tag(model).0;
         if let Some(d) = Source::find(name).ok().and_then(|s| store::hb_made(&s)) {
@@ -7705,9 +7742,7 @@ pub mod sizing {
         }
         let Some(table) = crate::sizes::Table::find(name) else { return Ok(None) };
         let text = crate::cli::config_text(name)?;
-        let generation = local_dir(name).and_then(|d| std::fs::read_to_string(d.join("generation_config.json")).ok());
-        let root = store::cache_root().join("hb-plan");
-        let dir = crate::hb_pack::plan_dir(&text, generation.as_deref(), &table, &short_name(name), &root).map_err(cannot)?;
+        let dir = crate::hb_pack::plan_dir(&text, &table, &short_name(name)).map_err(cannot)?;
         Ok(Some((dir, false)))
     }
 
@@ -11636,7 +11671,7 @@ mod tests {
     #[test]
     fn fit_names_a_model_as_it_was_given_not_by_the_cache_folder_for_it() {
         let folder = "/home/someone/.cache/glyd/gguf-plan/org_m-GGUF_m-Q4_K_M-0123456789ab";
-        let _g = GivenFor::new(Given { model: folder.into(), config: DENSE_36L.into(), table: None, machine: None });
+        let _g = GivenFor::new(Given { model: folder.into(), config: DENSE_36L.into(), table: None, machine: None, packs: None });
         let words = || crate::args::Args::from(["fit", folder, "--machine", "rtx4080s"].map(String::from));
         let plain = fit_report(&words()).unwrap();
         assert!(plain.text.starts_with(&format!("{folder}: ")), "{}", plain.text);
@@ -12039,6 +12074,8 @@ mod tests {
         // (a planning directory is no directory a run loads)
         let (plan_dir, made) = sizing::hb_planned(dir.to_str().unwrap()).unwrap().unwrap();
         assert!(!made && crate::hb_pack::is_planned(&plan_dir));
+        // (held in memory, #449: `fit` writes nothing in the cache, and the guide's calculator, which writes no file, plans the level so too)
+        assert!(!plan_dir.exists() && plan_dir.starts_with(crate::hb_pack::PLANNED_ROOT), "{}", plan_dir.display());
         // (no level named: kestrel, as before)
         let un = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap();
         assert_eq!(un.plan.chosen.as_ref().map(|c| c.level), Some("kestrel"), "{:?}", un.plan.options.iter().map(|o| o.level).collect::<Vec<_>>());
@@ -12617,22 +12654,10 @@ mod tests {
     /// The release's codes pack `name` (tests/fixtures/qwen4x_packs.json: glyd/Qwen3.8-Flash-Next-hummingbird's, each layer's count of each format) written as a
     /// pack's meta.json in `dir`, its signs all +1: the planner reads a pack's formats alone.
     fn release_pack(dir: &std::path::Path, name: &str) {
-        let v: Value = json::parse(&fixture("qwen4x_packs.json")).unwrap();
-        let p = v.get("packs").and_then(|x| x.get(name)).unwrap_or_else(|| panic!("no pack {name}"));
-        let hidden = p.get("hidden").and_then(Value::as_u64).unwrap() as usize;
-        let mut layers = serde_json::Map::new();
-        for (l, counts) in p.get("layers").and_then(Value::as_array).unwrap().iter().enumerate() {
-            let Value::Object(c) = counts else { panic!("layer {l}") };
-            let f: Vec<&str> = c.iter().flat_map(|(fmt, n)| std::iter::repeat_n(fmt.as_str(), n.as_u64().unwrap() as usize)).collect();
-            layers.insert(l.to_string(), serde_json::json!({"file": format!("layer-{l:03}.safetensors"), "s": vec![1; hidden], "f": f}));
-        }
-        let mut meta =
-            serde_json::json!({"format": "glyd-x/1", "hidden": hidden, "intermediate": p.get("intermediate").and_then(Value::as_u64), "layers": layers});
-        if let Some(q) = p.get("q").and_then(Value::as_u64) {
-            meta["q"] = q.into();
-        }
+        let v: serde_json::Value = serde_json::from_str(&fixture("qwen4x_packs.json")).unwrap();
+        let meta = sizing::codes_meta(&v["packs"][name]).unwrap_or_else(|| panic!("no pack {name}"));
         std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("meta.json"), meta.to_string()).unwrap();
+        std::fs::write(dir.join("meta.json"), meta).unwrap();
     }
 
     /// The release's codes packs beside its shapes (its config and its files' headers) at the hummingbird level (`ExpertCache::Codes`): `fit` plans the RTX 4080
@@ -15577,12 +15602,24 @@ mod tests {
             ("DeepSeek-V4-Flash-0731", "h100".into(), serde_json::json!({})),
             ("Kimi-K3", "dgx-spark".into(), serde_json::json!({})),
             ("GLM-5.3-Flash", "8xh100".into(), serde_json::json!({})),
-            // (not Qwen3.8-Flash-Next: `fit` lists its hummingbird level, planned by the directory it writes in the cache from the release's headers
-            // (`sizing::hb_planned`), which the page cannot write; the rest of its answer is fit's)
+            // (its hummingbird level its published codes pack's, the pack's meta.json given with the record and held in memory, as `fit` holds the Hub's
+            // (`sizing::codes_pack`, #449); `fit` of the planning directory reads the same pack beside its weights)
+            ("Qwen3.8-Flash-Next", "rtx4080s".into(), serde_json::json!({})),
+            ("Qwen3.8-Flash-Next", "rtx4080s".into(), serde_json::json!({"level": "hummingbird"})),
+            ("Qwen3.8-Flash-Next", "h100".into(), serde_json::json!({"users": 4})),
         ];
         let mut written = Vec::new();
+        // (a release's record as the page has it (cargo xtask gen-fit-models): Qwen3.8-Flash-Next's with its published packs' meta.json, `codes_packs`)
+        let packs: serde_json::Value = serde_json::from_str(&fixture("qwen4x_packs.json")).unwrap();
+        let record_of = |name: &str| -> serde_json::Value {
+            let mut r: serde_json::Value = serde_json::from_str(&fixture(&format!("headers/{name}.json"))).unwrap();
+            if name == "Qwen3.8-Flash-Next" {
+                r["codes_packs"] = packs["packs"].clone();
+            }
+            r
+        };
         for (name, machine, extra) in cases {
-            let record: serde_json::Value = serde_json::from_str(&fixture(&format!("headers/{name}.json"))).unwrap();
+            let record = record_of(name);
             let repo = record["repo"].as_str().unwrap().to_string();
             let mut request = serde_json::json!({"model": repo, "record": record, "machine": machine});
             for (k, v) in extra.as_object().unwrap() {
@@ -15592,6 +15629,9 @@ mod tests {
             // (the same release as a planning directory: its config.json and its tensors' table, and a changed machine as the file the answer gives)
             let dir = model_dir("fitcalc", name, record["config"].as_str().unwrap());
             recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS));
+            if record.get("codes_packs").is_some() {
+                release_pack(&dir.join("pack"), "precise-v2");
+            }
             let machine = match request["machine"].as_str() {
                 Some(preset) => preset.to_string(),
                 None => {
@@ -15627,6 +15667,10 @@ mod tests {
                 }
             }
             assert!(answer["json"]["schema"] == SCHEMA || answer["code"] != 0, "{case}: {answer}");
+            // (a release's hummingbird level, its published codes pack's: the page's answer has it, #449)
+            if extra["level"] == "hummingbird" {
+                assert_eq!((answer["code"].as_i64(), answer["json"]["level"].as_str()), (Some(0), Some("hummingbird")), "{case}: {}", answer["text"]);
+            }
             written.push(serde_json::json!({"request": request, "answer": answer}));
         }
         if let Some(file) = std::env::var_os("GLYD_FITCALC_WRITE") {
@@ -15639,7 +15683,7 @@ mod tests {
                 ("GLM-5.3-Flash", &variants[..2]),
                 ("Qwen3.8-Flash-Next", &variants[..2]),
             ] {
-                let record: serde_json::Value = serde_json::from_str(&fixture(&format!("headers/{name}.json"))).unwrap();
+                let record = record_of(name);
                 for preset in Machine::PRESETS {
                     for v in variants {
                         let mut request = serde_json::json!({"model": record["repo"], "record": record, "machine": preset});

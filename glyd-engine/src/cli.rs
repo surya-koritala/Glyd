@@ -3227,7 +3227,11 @@ pub(crate) fn model_config(model: &str) -> Done<Arc<ModelConfig>> {
 /// The config.json of the model directory `dir` (`model_config_of`; `name`: the model's short name, for the words), with the tensors of its safetensors' headers
 /// where no builder takes it (`ModelConfig::with_files_in`).
 fn dir_config(dir: &Path, name: &str) -> Done<Arc<ModelConfig>> {
-    let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| cannot(format!("{}: {e}", dir.display())))?;
+    // (a hummingbird directory's planning directory is held in memory: src/hb_pack.rs `plan_dir`)
+    let text = match crate::hb_pack::planned_file(dir, "config.json") {
+        Some(t) => t,
+        None => std::fs::read_to_string(dir.join("config.json")).map_err(|e| cannot(format!("{}: {e}", dir.display())))?,
+    };
     let c = model_config_of(&text, name)?;
     Ok(files_kept(&text, c, |c| c.with_files_in(dir)))
 }
