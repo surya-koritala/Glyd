@@ -12606,21 +12606,27 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         for (mode, name) in [(SwapMode::Always, "swap always"), (SwapMode::ByCost, "swap by cost"), (SwapMode::Never, "recompute only")] {
             s.set_swapping(mode);
             let (back, swapped) = (s.stats.preempted, s.stats.swapped);
+            // (the pauses of this mode's sequences sent back for room, each to its next token)
+            let (paused, paused_ns) = (s.stats.paused, s.stats.paused_ns);
+            s.stats.paused_most_ns = 0;
             if let Some(r) = s.rows.as_mut() {
                 r.clear();
             }
             let (got, first, gap, wall) = timed(&mut s, &prompts)?;
             let got_rows: Vec<Seen> = got.iter().cloned().zip(seen_rows(&s)).collect();
             let (back, swapped) = (s.stats.preempted - back, s.stats.swapped - swapped);
+            let (paused, paused_ns) = (s.stats.paused - paused, s.stats.paused_ns - paused_ns);
             let same = got.iter().zip(&reference).filter(|(a, b)| a == b).count();
             println!(
-                "{name}: {same} of {} replies the reply alone; {back} sequences sent back for room, {swapped} of them swapped; first token {:.1} ms on average ({:.1} at most), {:.2} ms between tokens on average ({:.2} at most); {:.3} s in all",
+                "{name}: {same} of {} replies the reply alone; {back} sequences sent back for room, {swapped} of them swapped; first token {:.1} ms on average ({:.1} at most), {:.2} ms between tokens on average ({:.2} at most); {:.3} s in all; paused to the next token: {paused}, {:.2} ms on average, {:.2} ms the longest",
                 prompts.len(),
                 mean(&first),
                 most(&first),
                 mean(&gap),
                 most(&gap),
-                wall
+                wall,
+                if paused > 0 { paused_ns as f64 / paused as f64 / 1e6 } else { 0.0 },
+                s.stats.paused_most_ns as f64 / 1e6
             );
             if back == 0 {
                 println!("FAIL {name}: a page budget of GLYD_ENGINE_PAGES sent no sequence back");
@@ -12753,6 +12759,8 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     fails += !held_to_plan("after the runs")? as usize;
     // (the sampler's candidates the step makes on the GPU (src/dynamic/rows.rs `Cands`), against its rows' logits)
     let swapped = s.stats.swapped;
+    // (and how long the sequences sent back for room waited, to their next token: a regression in a preempted request's pause shows here)
+    let pauses = (s.stats.paused, s.stats.paused_ns, s.stats.paused_most_ns);
     // (the scheduler's decode steps of one row in every run above)
     let one_steps = s.context().sched[19].load(std::sync::atomic::Ordering::Relaxed);
     s.stop_rows();
@@ -12891,6 +12899,12 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
         // (the bytes over the link, each way)
         let (out, back) = e.swap_moved();
         println!("swaps: {swapped} sequences, {:.1} MiB copied out and {:.1} MiB back", out as f64 / (1 << 20) as f64, back as f64 / (1 << 20) as f64);
+        let (n, ns, most) = pauses;
+        println!(
+            "pauses of the sequences sent back for room, to their next token: {n}, {:.2} ms on average, {:.2} ms the longest",
+            if n > 0 { ns as f64 / n as f64 / 1e6 } else { 0.0 },
+            most as f64 / 1e6
+        );
     }
     let Some((_, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let (rows, bad) = cands_check(step, &prompts)?;
