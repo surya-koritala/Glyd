@@ -2547,8 +2547,8 @@ mod tests {
         let weights = std::fs::read(dir.join("w.safetensors")).unwrap();
         let config = |mt: &str| {
             format!(
-                r#"{{"model_type": "{mt}", "architectures": ["LlamaForCausalLM"], "hidden_size": 16, "intermediate_size": 8, "num_hidden_layers": 1,
-                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8, "vocab_size": 64, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+                r#"{{"model_type": "{mt}", "architectures": ["LlamaForCausalLM"], "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64, "vocab_size": 64, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
                 "max_position_embeddings": 512, "hidden_act": "silu", "tie_word_embeddings": false, "torch_dtype": "float16",
                 "quantization_config": {{"quant_method": "awq", "bits": 4, "group_size": 16, "version": "gemm", "zero_point": true}}}}"#
             )
@@ -2606,8 +2606,7 @@ mod tests {
             let s = scheme_of(&c, None, q).unwrap_or_else(|r| panic!("{q}: {}", r.what)).unwrap_or_else(|| panic!("{q}: no form"));
             assert_eq!(s.name(), form, "{q}");
             let o = outs(&s, &t, q).unwrap_or_else(|r| panic!("{q}: {}", r.what)).unwrap();
-            let decoded = o.iter().filter(|x| x.from != From::Copy).count();
-            assert_eq!(decoded, matrices, "{q}");
+            assert_eq!(o.iter().filter(|x| x.from != From::Copy).count(), matrices, "{q}");
             let released: BTreeMap<String, Vec<u64>> = table(&b).rows.into_iter().map(|r| (r.name, r.shape)).collect();
             for x in o.iter().filter(|x| x.from != From::Copy) {
                 assert_eq!(released.get(&x.name), Some(&x.shape), "{q}: {}", x.name);
