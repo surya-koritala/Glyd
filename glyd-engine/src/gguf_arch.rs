@@ -2000,7 +2000,8 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
         "its GGUF form is not mapped yet: the latent attention's kv_b stored as two products, the residual streams' mixing (hc fn, base and scale), the \
          indexer and its compressor at the layers the file lists, the experts' gate and up stored apart, and Hy4 Flash's n-gram memory (its tables, \
          token map and hash constants as metadata); the Hub's hyv4 files are written by the maker's own converter, and hy_v4_flash is not an \
-         architecture of the llama.cpp converter this reading follows, so what either changes is said by no source at hand",
+         architecture of the llama.cpp converter this reading follows, so what either changes is said by no source at hand; the Hub's hy_v4 \
+         files are of Hy4's vision-language release (`hy_v4_vl`), whose text model's config the engine does not describe yet",
     ),
     // (a recent family the engine does not run, whose GGUF form is on the Hub: said by name)
     (
@@ -2009,10 +2010,35 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
         "the engine does not run this family from its release either: no description builder takes its gated attention, its leading dense layer and its \
          experts routed by a sigmoid beside a shared one",
     ),
-    (&["ergo"], "Ergo", "its GGUF form is not mapped yet"),
-    (&["axk2"], "A.X-K2", "its GGUF form is not mapped yet"),
-    (&["ernie5_5"], "ERNIE 5.5", "its GGUF form is not mapped yet"),
-    (&["alice_ai"], "AliceAI", "its GGUF form is not mapped yet"),
+    // (forms written by converters outside the llama.cpp this reading follows: what their files on the Hub hold, read from their headers)
+    (
+        &["ergo"],
+        "Ergo",
+        "its GGUF form is not mapped yet: no row reads its names (the queries, keys and values one product, the router turned, the release's f32 \
+         embedding stored in bf16), and the files on the Hub hold the routed experts as MXFP4, which the engine does not decode from GGUF, or as \
+         Q2_K and Q3_K blocks",
+    ),
+    (
+        &["axk2"],
+        "A.X-K2",
+        "its GGUF form is not mapped yet: no row reads its names (DeepSeek-V3.2's under llama.cpp's, with the gated norms' two products and the \
+         attention's gate apart from its queries), and the one file on the Hub, its maker's, holds its matrices as IQ4_XS and IQ4_NL, which the \
+         engine does not decode",
+    ),
+    (
+        &["ernie5_5"],
+        "ERNIE 5.5",
+        "its GGUF form is not mapped yet: no row reads its names (residual streams, a compressor of the keys, an indexer, sinks, the output \
+         product in two), and the files on the Hub hold the routed experts as MXFP4 or IQ blocks, which the engine does not decode, or as Q2_K and \
+         Q3_K blocks",
+    ),
+    (
+        &["alice_ai", "aliceai"],
+        "AliceAI",
+        "its GGUF form is not mapped yet: no row reads its names (the depth mix's scores stored as vectors where the release has [1, hidden] \
+         products, the router and its choice bias under names of no suffix, the delta attention's convolutions squeezed), which two converters \
+         write under two architecture names",
+    ),
 ];
 
 /// The row of the file `g`: its architecture's, the first whose stored name it has where a row asks one; else the refusal (`row`).
