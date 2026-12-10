@@ -75,8 +75,8 @@ pub fn check_dtypes(model: &str, weights: u64, dtypes: &[(String, u64)], packed:
         let kind = if n("F8_E4M3") > n("U8").max(n("I8")) { "FP8" } else { "4-bit" };
         return Some(Refusal::unsupported(
             format!("{model} is already quantized ({kind}) in a stored form Glyd does not decode, and Glyd packs bf16 weights"),
-            "Run the model's bf16 version (usually the same name without -FP8, -AWQ or -GPTQ), or a quantization of it Glyd decodes: AWQ or GPTQ (its \
-             config.json's quantization_config), compressed-tensors' packed integers, or a quantized GGUF file",
+            "Run the model's bf16 version (usually the same name without -FP8, -AWQ or -GPTQ), or a quantization of it Glyd decodes: AWQ, GPTQ, \
+             bitsandbytes, ModelOpt NVFP4 or compressed-tensors (its config.json's quantization_config), MLX, or a quantized GGUF file",
         ));
     }
     if n("F16") > n("BF16") {
