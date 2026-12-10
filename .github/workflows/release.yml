@@ -630,6 +630,9 @@ jobs:
           $doctor = & (Join-Path $env:GLYD_HOME 'glyd.exe') doctor 2>&1 | Out-String
           $doctor
           if ($doctor -notmatch 'NVIDIA|GPU') { throw 'glyd doctor says nothing of the GPU' }
+          # glyd update --check on the install: it finds install.ps1's install and says it is that release (it changes nothing)
+          $u = & (Join-Path $env:GLYD_HOME 'glyd.exe') update $env:VERSION --check | Out-String; $u
+          if ($u -notmatch 'install.ps1' -or $u -notmatch 'that release already') { throw "glyd update --check on the install says: $u" }
           # and -Uninstall takes out what the install put in
           & .\scripts\install.ps1 -Uninstall
           foreach ($f in 'glyd.exe', 'glyd-engine.exe', 'LICENSE-engine') {
