@@ -730,7 +730,6 @@ pub fn http(snap: &Path, pack: &Path, a: &crate::args::Args) -> Result<()> {
     let window = crate::sched::ModelStep::window(step).min(ctx - 2);
     let rt = crate::runtime::context::Context::process().clone();
     let shared = Arc::new(server::Shared { tok, chat, name, defaults, window, vocab, operator: server::Operator::no_think(), refused: &[], rt });
-    crate::monitor::ready();
     loading.store(false, Ordering::Relaxed);
     if n < users {
         let why = if sp.cuts.is_empty() { "" } else { " (its layers cut over GPUs run one sequence at a time)" };
