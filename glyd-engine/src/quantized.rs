@@ -16,6 +16,8 @@
 //! | GPTQ (AutoGPTQ, GPTQModel; 2, 4 or 8 bits) | `X.qweight` I32 [K/pack, N], `X.qzeros` I32 [G, N/pack], `X.scales` [G, N], `X.g_idx` I32 [K] | `(q - (z[g, n] + 1)) * s[g, n]`; `gptq_v2` stores z itself; g = g_idx[k], or k / group_size |
 //! | ModelOpt NVFP4 | `X.weight` U8 [N, K/2], `X.weight_scale` F8_E4M3 [N, K/16], `X.weight_scale_2` F32 | `e2m1(code) * (e4m3(scale) * scale_2)` |
 //! | ModelOpt NVFP4, a stack of experts | `X` U8 [E, N, K/2], `X_weight_scale` F8_E4M3 [E, N, K/16], `X_weight_scale_2` F32 [E] or [E, P] | expert e's rows in P equal parts, part p's as above by `scale_2[e, p]` |
+//! | ModelOpt NVFP4, a stack of experts with an amax (Inkling 2 Mini) | `X` U8 [E, N, K/2], `X_scale` F8_E4M3 [E, N, K/16], `X_amax` F32 [E], `X_outer_scale_denominator` F32 [1] | `e2m1(code) * e4m3(scale) * (amax[e] / denominator)` |
+//! | MXFP8, a stack of experts (Inkling 2 Mini's last layers, in the same checkpoint) | `X` F8_E4M3 [E, N, K], `X_scale` U8 [E, N, K/32] | `e4m3(q) * 2^(scale - 127)` |
 //! | compressed-tensors `pack-quantized` (2, 4 or 8 bits) | `X.weight_packed` I32 [N, K/pack], `X.weight_scale` [N, G], `X.weight_zero_point` I32 [N/pack, G], `X.weight_shape`, `X.weight_g_idx` | `((u - 2^(bits-1)) - zp[n, g]) * s[n, g]` |
 //! | MLX affine (mlx-lm; 1 to 6 or 8 bits, groups of 32, 64 or 128) | `X.weight` U32 [N, K * bits / 32], `X.scales` [N, G], `X.biases` [N, G] | `s[n, g] * q + b[n, g]` |
 //! | bitsandbytes 4-bit (NF4 or FP4, blocks of B, double quantization) | `X.weight` U8 [N K / 2, 1], `X.weight.absmax` (F32, or U8 codes), `X.weight.quant_map` F32 [16], `X.weight.nested_absmax`, `X.weight.nested_quant_map` F32 [256], `X.weight.quant_state.bitsandbytes__nf4` | `quant_map[code] * absmax[j / B]` |
@@ -671,6 +673,9 @@ pub enum From {
     Nvfp4Stack {
         parts: usize,
     },
+    /// A stack of experts in NVFP4 whose scales' scale is an expert's amax over the stack's denominator, and one in MXFP8 (Inkling 2 Mini's).
+    Nvfp4Amax,
+    Mxfp8Stack,
     Packed,
     /// An MLX affine matrix of its own bits and group.
     Mlx {
@@ -960,6 +965,34 @@ pub fn outs_with(s: &Scheme, t: &Tensors, label: &str, own: &Overrides) -> Done<
             used.push(name.clone());
             out.push(Out { name: name.clone(), shape: vec![e, n, half * 2], from: From::Nvfp4Stack { parts } });
         }
+        // (Inkling 2 Mini's stacks, as its release holds a layer's experts, two forms in one checkpoint, each stack known by its tensors: `X` U8
+        // [E, R, C / 2] beside `X_scale` (E4M3, a run of 16 of a row), `X_amax` F32 [E] and `X_outer_scale_denominator` F32 [1], NVFP4 whose runs'
+        // scales are times an expert's amax over the denominator; and `X` F8_E4M3 [E, R, C] beside `X_scale` (E8M0 bytes, a run of 32 of a row), MXFP8)
+        for (name, (dtype, shape)) in t {
+            let beside = |sfx: &str| format!("{name}_{sfx}");
+            let [e, r, c] = shape[..] else { continue };
+            let (made, from) = match (dtype.as_str(), dims(&beside("scale")), dims(&beside("amax")), dims(&beside("outer_scale_denominator"))) {
+                ("U8", Some(("F8_E4M3", sc)), Some(("F32", amax)), Some(("F32", den))) => {
+                    if sc != [e, r, c / 8] || c % 8 != 0 || amax != [e] || !matches!(den, [] | [1]) {
+                        return Err(bad(
+                            name,
+                            format!("NVFP4 codes of a stack of shape {shape:?} with scales of {sc:?}, amax of {amax:?} and a denominator of {den:?}, which are not one stack's"),
+                        ));
+                    }
+                    (vec![e, r, c * 2], From::Nvfp4Amax)
+                }
+                ("F8_E4M3", Some(("U8", sc)), None, None) => {
+                    if sc != [e, r, c / 32] || c % 32 != 0 {
+                        return Err(bad(name, format!("MXFP8 values of a stack of shape {shape:?} with scales of {sc:?}, where a scale is a run of 32 of a row")));
+                    }
+                    (vec![e, r, c], From::Mxfp8Stack)
+                }
+                _ => continue,
+            };
+            used.extend(["scale", "amax", "outer_scale_denominator"].iter().map(|x| beside(x)).filter(|n| t.contains_key(n)));
+            used.push(name.clone());
+            out.push(Out { name: name.clone(), shape: made, from });
+        }
     }
     if out.is_empty() {
         return Ok(None);
@@ -1134,7 +1167,7 @@ pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32
             };
             gptq(&t).map_err(bad)
         }
-        (From::Nvfp4Stack { .. }, _) => {
+        (From::Nvfp4Stack { .. } | From::Nvfp4Amax | From::Mxfp8Stack, _) => {
             let experts = o.shape[0] as usize;
             let mut out = Vec::with_capacity(o.shape.iter().product::<u64>() as usize);
             for e in 0..experts {
@@ -1249,7 +1282,11 @@ pub fn decode(ck: &Checkpoint, s: &Scheme, o: &Out, label: &str) -> Done<Vec<f32
 /// Expert `e` of the stack `o` (`From::Nvfp4Stack`) of the checkpoint `ck`, decoded: its values [N, K], each part of its rows by its own scale of the scales.
 /// Its codes and scales are read from the file alone (a stack is too large to be read whole).
 pub fn decode_expert(ck: &Checkpoint, o: &Out, e: usize, label: &str) -> Done<Vec<f32>> {
-    let From::Nvfp4Stack { parts } = o.from else { return Err(refused(label, format!("{}: not a stack of NVFP4 experts", o.name))) };
+    let parts = match o.from {
+        From::Nvfp4Stack { parts } => parts,
+        From::Nvfp4Amax | From::Mxfp8Stack => 1,
+        _ => return Err(refused(label, format!("{}: not a stack of NVFP4 experts", o.name))),
+    };
     let bad = |what: String| refused(label, format!("{}: {what}", o.name));
     let (experts, n, k) = (o.shape[0] as usize, o.shape[1] as usize, o.shape[2] as usize);
     // (bytes [from, from + len) of tensor `name`, from its file)
@@ -1264,7 +1301,25 @@ pub fn decode_expert(ck: &Checkpoint, o: &Out, e: usize, label: &str) -> Done<Ve
     if e >= experts || parts == 0 || n % parts != 0 {
         return Err(bad(format!("expert {e} of {experts} in {parts} parts of {n} rows")));
     }
+    let f32_at = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    if o.from == From::Mxfp8Stack {
+        let (vals, runs) = ((n * k) as u64, (n * k / 32) as u64);
+        let (q, sc) = (part(&o.name, e as u64 * vals, vals)?, part(&format!("{}_scale", o.name), e as u64 * runs, runs)?);
+        if let Some(i) = sc.iter().position(|&b| b == 255) {
+            return Err(bad(format!("expert {e}: run {i}'s scale is not a number (E8M0 0xff)")));
+        }
+        return Ok(q.iter().enumerate().map(|(i, &b)| glyd_gpu::fp8::e4m3(b) * crate::formats::e8m0(sc[i / 32])).collect());
+    }
     let (codes, runs) = ((n * k / 2) as u64, (n * k / 16) as u64);
+    if o.from == From::Nvfp4Amax {
+        let (c, sc) = (part(&o.name, e as u64 * codes, codes)?, part(&format!("{}_scale", o.name), e as u64 * runs, runs)?);
+        let (amax, den) = (f32_at(&part(&format!("{}_amax", o.name), e as u64 * 4, 4)?), f32_at(&part(&format!("{}_outer_scale_denominator", o.name), 0, 4)?));
+        if !amax.is_finite() || amax < 0.0 || !den.is_finite() || den <= 0.0 {
+            return Err(bad(format!("expert {e}: an amax of {amax} over a denominator of {den}")));
+        }
+        // (the scales' scale is amax / denominator in f32, as the release's readers take it)
+        return modelopt_nvfp4(&c, &sc, amax / den, n, k).map_err(|w| bad(format!("expert {e}: {w}")));
+    }
     let c = part(&o.name, e as u64 * codes, codes)?;
     let sc = part(&format!("{}_weight_scale", o.name), e as u64 * runs, runs)?;
     let g = part(&format!("{}_weight_scale_2", o.name), (e * parts * 4) as u64, (parts * 4) as u64)?;
@@ -1280,7 +1335,6 @@ pub fn decode_expert(ck: &Checkpoint, o: &Out, e: usize, label: &str) -> Done<Ve
 
 // ---- the directory made -----------------------------------------------------------------------------------------------------------------------------------
 
-/// A checkpoint's tensors by its files' headers.
 /// A checkpoint's tensors by its files' headers, a bitsandbytes 4-bit matrix's codes at its matrix's rows (`bnb_shapes`: its quant_state read).
 fn tensors_of(ck: &Checkpoint) -> Tensors {
     let mut t: Tensors = ck.files.iter().flat_map(|f| f.tensors.iter().map(|(n, t)| (n.clone(), (t.dtype.clone(), t.shape.clone())))).collect();
@@ -1481,7 +1535,7 @@ fn write_safetensors(r: &Read, out: &Path, label: &str) -> Done<()> {
     w.write_all(&header).map_err(io)?;
     for o in &r.outs {
         // (a stack of experts an expert at a time)
-        if let From::Nvfp4Stack { .. } = o.from {
+        if matches!(o.from, From::Nvfp4Stack { .. } | From::Nvfp4Amax | From::Mxfp8Stack) {
             for e in 0..o.shape[0] as usize {
                 let bytes: Vec<u8> = decode_expert(&r.ck, o, e, label)?.iter().flat_map(|v| bf16_nearest(*v).to_le_bytes()).collect();
                 w.write_all(&bytes).map_err(io)?;
@@ -2082,6 +2136,52 @@ mod tests {
         assert!(outs(&s, &t, "m").unwrap_err().what.contains("scales' own scale is of shape [2, 3]"));
         t.insert("x_weight_scale_2".into(), ("F32".into(), vec![2]));
         assert_eq!(outs(&s, &t, "m").unwrap().unwrap()[0], Out { name: "x".into(), shape: vec![2, 4, 32], from: From::Nvfp4Stack { parts: 1 } });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Inkling 2 Mini's two stored forms of a layer's experts in one checkpoint, against stacks worked by hand. NVFP4 whose scales' scale is an
+    /// expert's amax over the stack's denominator: expert 0's bytes 0x22 (code 2, 1.0, in both halves) with run scales of 1 (E4M3 0x38) and an amax of
+    /// 6 over 3 are 2.0; expert 1's bytes 0xF1 (the even column's code 1, 0.5; the odd one's 15, -6) with run scales of 2 (0x40) and an amax of 1.5
+    /// over 3 are 0.5 and -6. MXFP8: E4M3 1.0 (0x38) with a run's scale of 2^2 (E8M0 129) is 4; -0.5 (0xB0) with 2^-1 (126) is -0.25. Each stack is
+    /// made a bf16 stack of the release's shape, its scales, amax and denominator not kept.
+    #[test]
+    fn inkling2_minis_stacked_nvfp4_and_mxfp8_are_the_hand_computed_stacks() {
+        let root = std::env::temp_dir().join(format!("glyd-inkling-stacks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let le = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (nv, mx) = ("m.layers.0.mlp.experts.w13_weight", "m.layers.1.mlp.experts.w2_weight");
+        write_st(
+            &src.join("model.safetensors"),
+            &[
+                (nv, "U8", vec![2, 2, 16], [vec![0x22; 32], vec![0xF1; 32]].concat()),
+                (&format!("{nv}_amax"), "F32", vec![2], le(&[6.0, 1.5])),
+                (&format!("{nv}_outer_scale_denominator"), "F32", vec![1], le(&[3.0])),
+                (&format!("{nv}_scale"), "F8_E4M3", vec![2, 2, 2], [vec![0x38; 4], vec![0x40; 4]].concat()),
+                (mx, "F8_E4M3", vec![2, 2, 32], [vec![0x38; 64], vec![0xB0; 64]].concat()),
+                (&format!("{mx}_scale"), "U8", vec![2, 2, 1], vec![129, 129, 126, 126]),
+                ("m.norm.weight", "BF16", vec![2], vec![0x80, 0x3f, 0x80, 0x3f]),
+            ],
+        );
+        std::fs::write(src.join("config.json"), r#"{"model_type": "inkling2_loop", "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"}}"#).unwrap();
+        let made = materialize(&src, "src", &root.join("cache"), &|_| {}).unwrap().unwrap();
+        let ck = Checkpoint::open(&made).unwrap();
+        assert_eq!(ck.names().collect::<Vec<_>>(), [nv, mx, "m.norm.weight"]);
+        let got = |n: &str| -> Vec<f32> { ck.read(n).unwrap().chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect() };
+        assert_eq!(ck.get(nv).unwrap().1.shape, vec![2, 2, 32]);
+        let expert1: Vec<f32> = (0..64).map(|i| if i % 2 == 0 { 0.5 } else { -6.0 }).collect();
+        assert_eq!(got(nv), [vec![2.0; 64], expert1].concat());
+        assert_eq!(got(mx), [vec![4.0; 64], vec![-0.25; 64]].concat());
+        assert_eq!(of(&made.to_string_lossy()).as_deref(), Some("ModelOpt NVFP4 (2 matrices)"));
+        // (a stack's amax of another count than its experts: refused)
+        let s = Scheme { method: Method::Nvfp4, bits: 4, group_size: 16 };
+        let mut t: Tensors = BTreeMap::new();
+        t.insert("x".into(), ("U8".into(), vec![2, 2, 16]));
+        t.insert("x_scale".into(), ("F8_E4M3".into(), vec![2, 2, 2]));
+        t.insert("x_amax".into(), ("F32".into(), vec![3]));
+        t.insert("x_outer_scale_denominator".into(), ("F32".into(), vec![1]));
+        assert!(outs(&s, &t, "m").unwrap_err().what.contains("not one stack's"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
