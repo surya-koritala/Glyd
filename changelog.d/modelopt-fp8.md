@@ -1,0 +1,1 @@
+- ModelOpt's FP8 checkpoints (a scale a tensor, `quant_algo` FP8, named in `hf_quant_config.json` or the config) are decoded at load as compressed-tensors' FP8 is, and `fit` says the model is as lossy as the checkpoint. NVIDIA's Cosmos3-Edge-FP8 was planned as the lossless release and then refused at its first FP8 matrix.

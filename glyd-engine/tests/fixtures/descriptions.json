@@ -239,6 +239,14 @@
     "plan": "734633de4db01699",
     "family": "Layers"
   },
+  "headers/Cosmos3-Edge-FP8.json": {
+    "blocks": 56,
+    "tensors": 227,
+    "kinds": "b2de212f88d2a58c",
+    "weights": "ef00a111f6d41bb1",
+    "plan": "0dca3f86e8f1245a",
+    "family": "Layers"
+  },
   "headers/Cosmos3-Edge-NF4-bnb.json": {
     "blocks": 56,
     "tensors": 227,

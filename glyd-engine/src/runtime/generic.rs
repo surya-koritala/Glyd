@@ -1459,8 +1459,7 @@ mod tests {
                     // config the fixture's is: `addfamily::fixture_configs`)
                     let stored: crate::quantized::Tensors =
                         t.iter().map(|(n, (d, shape))| (n.clone(), (d.clone(), shape.iter().map(|x| *x as u64).collect()))).collect();
-                    let raw: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
-                    let t = match crate::quantized::decoded(&raw, &stored) {
+                    let t = match crate::quantized::decoded_record(&h, &stored) {
                         Some((_, d)) => d.into_iter().map(|(n, (d, shape))| (n, (d, shape.iter().map(|x| *x as usize).collect()))).collect(),
                         None => t,
                     };

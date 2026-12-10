@@ -967,7 +967,7 @@ fn every_recorded_release_describes_or_says_what_it_lacks() {
         // to 16 bits at load, an MLX release's, to the directory it is decoded into)
         let stored: crate::quantized::Tensors =
             header_tensors(&h).into_iter().map(|(n, (d, shape, _))| (n, (d, shape.iter().map(|x| *x as u64).collect()))).collect();
-        let (cfg, have) = match crate::quantized::decoded(&cfg, &stored) {
+        let (cfg, have) = match crate::quantized::decoded_record(&h, &stored) {
             Some((made, t)) => (made, t.into_keys().collect()),
             None => (cfg, header_names(&h)),
         };
