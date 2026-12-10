@@ -313,7 +313,7 @@ fn lacking_words(name: &str, lacking: &[String], layout: Layout, dir: &Path) -> 
         "The packed copy of {name} was made by an earlier glyd and lacks tensors this one keeps ({}{more}): packing it again for this GPU ({}) from the release's files, once: {}",
         lacking[0],
         layout.name(),
-        dir.display()
+        crate::os::tilde(dir)
     )
 }
 
@@ -331,7 +331,7 @@ fn text_alone_hint_in(root: &Path, dir: &Path) -> Option<String> {
     let repo = (rev.len() == 8 && rev.bytes().all(|b| b.is_ascii_hexdigit())).then(|| base.replacen("--", "/", 1))?;
     Some(format!(
         "this packed copy ({}) holds the text model alone, and the release's files it is made again from are not all on this computer. Run: glyd pull {repo}   then start again: the copy is made again with the tower, once",
-        dir.display()
+        crate::os::tilde(dir)
     ))
 }
 
@@ -373,17 +373,17 @@ fn pack_in(
         return Ok(dir);
     }
     let old = dir.join("glyd.json").exists();
-    let name = model.rsplit('/').next().unwrap_or(model);
+    let name = &crate::plan::said_name(model);
     if !lacking.is_empty() {
         ui.borrow_mut().line(&lacking_words(name, &lacking, layout, &dir));
     } else if old {
         ui.borrow_mut().line(&format!(
             "The packed copy of {name} is of a format this glyd does not read (the earlier dense engine's, or glyd 0.27's): packing it again for this GPU ({}), once: {}",
             layout.name(),
-            dir.display()
+            crate::os::tilde(&dir)
         ));
     } else {
-        ui.borrow_mut().line(&format!("Packing {name} for this GPU ({}), once: {}", layout.name(), dir.display()));
+        ui.borrow_mut().line(&format!("Packing {name} for this GPU ({}), once: {}", layout.name(), crate::os::tilde(&dir)));
     }
     remove_stale(root, ".packing-");
     let tmp = root.join(format!(".packing-{}", std::process::id()));
@@ -435,13 +435,13 @@ pub fn save_experts(
     if let Some(d) = experts_saved(source, layout) {
         return Ok(Some(d));
     }
-    let name = model.rsplit('/').next().unwrap_or(model);
+    let name = &crate::plan::said_name(model);
     let level = crate::levels::name_of(layout);
     if let Some(free) = hub::disk_free(&root) {
         if free < expect + (1 << 30) {
             ui.borrow_mut().line(&format!(
                 "{name}'s experts at {level} are packed as it loads, at every start: the disk holding {} has {} left, and saving them once takes about {}.",
-                root.display(),
+                crate::os::tilde(&root),
                 gb(free),
                 gb(expect)
             ));
@@ -455,7 +455,8 @@ pub fn save_experts(
         return Ok(Some(d));
     }
     let dir = packed_dir(source, layout);
-    ui.borrow_mut().line(&format!("Packing {name}'s experts for this GPU ({level}), once; every later start reads them from there: {}", dir.display()));
+    ui.borrow_mut()
+        .line(&format!("Packing {name}'s experts for this GPU ({level}), once; every later start reads them from there: {}", crate::os::tilde(&dir)));
     remove_stale(&root, ".packing-");
     let tmp = root.join(format!(".packing-{}", std::process::id()));
     let t0 = std::time::Instant::now();
@@ -528,8 +529,8 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
         return Ok(d);
     }
     let dir = hb_dir_of(source);
-    let name = model.rsplit('/').next().unwrap_or(model);
-    ui.borrow_mut().line(&format!("Making {name}'s hummingbird level here, once: {}", dir.display()));
+    let name = crate::plan::said_name(model);
+    ui.borrow_mut().line(&format!("Making {name}'s hummingbird level here, once: {}", crate::os::tilde(&dir)));
     remove_stale(&root, ".packing-");
     let tmp = root.join(format!(".packing-{}", std::process::id()));
     let usage = root.join(format!(".packing-{}-usage.json", std::process::id()));
