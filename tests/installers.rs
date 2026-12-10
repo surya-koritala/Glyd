@@ -351,3 +351,79 @@ fn install_sh_says_a_mac_gets_the_engine_not_the_compression_program_alone() {
         assert_eq!(said(plat), format!("the compression program, glyd 0.39.0 for {plat}"));
     }
 }
+
+/// The text of the sh function `NAME() { ... }` of a script: from its line to the closing brace at the start of a line.
+fn sh_function(text: &str, name: &str) -> String {
+    let start = text.find(&format!("\n{name}() {{")).unwrap_or_else(|| panic!("no sh function {name}"));
+    let rest = &text[start..];
+    rest[..rest.find("\n}\n").unwrap_or_else(|| panic!("{name} does not end with a brace at the start of a line")) + 3].to_string()
+}
+
+/// install.sh on Linux says in one line the GPU it found, by nvidia-smi (name, driver, compute capability), and what it installs for it, and
+/// `--engine=gpu|cpu|none` (GLYD_ENGINE) chooses instead: the engine for a GPU of Ampere or newer; the compression program, with one line that says
+/// what to do, where no GPU answers or the GPU is older than the engine runs on; a driver before R510, which has no compute capability to give, is
+/// taken at its word. `gpu_found` and `choose` are run by sh, with an nvidia-smi of the test's own.
+#[cfg(unix)]
+#[test]
+fn install_sh_says_the_gpu_it_found_and_what_it_chose() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = script("install.sh");
+    let funcs = format!("{}{}", sh_function(&install, "gpu_found"), sh_function(&install, "choose"));
+    assert!(install.contains("      --engine=*) GLYD_ENGINE=${a#--engine=} ;;"), "install.sh takes --engine=");
+    assert!(install.contains("\n  choose\n  if [ \"$choice\" = cpu ]; then"), "main installs by the choice");
+    let dir = std::env::temp_dir().join(format!("glyd-install-gpu-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // (the -L query answers where FAKE_L is set; the three-field query prints FAKE_Q3, or fails as a driver before R510 does; the two-field one FAKE_Q2)
+    let smi = dir.join("nvidia-smi");
+    std::fs::write(
+        &smi,
+        "#!/bin/sh\ncase \"$*\" in\n  *-L*) [ -n \"$FAKE_L\" ] || exit 9; echo 'GPU 0: x' ;;\n  \
+         *compute_cap*) [ -n \"$FAKE_Q3\" ] || { echo 'Field \"compute_cap\" is not a valid field to query.'; exit 2; }; echo \"$FAKE_Q3\" ;;\n  \
+         *) echo \"$FAKE_Q2\" ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&smi, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+    let run = |env: &[(&str, &str)]| {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c")
+            .arg(format!(
+                "set -eu\nsay() {{ printf '==> %s\\n' \"$*\"; }}\ndie() {{ printf 'die: %s\\n' \"$*\"; exit 1; }}\nDRIVER_MIN=580\n{funcs}\nchoose\necho \"choice=$choice\""
+            ))
+            .env("PATH", &path)
+            .env_remove("GLYD_ENGINE")
+            .env_remove("GLYD_CPU_ENGINE");
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c.output().expect("sh runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let ada = [("FAKE_L", "1"), ("FAKE_Q3", "NVIDIA GeForce RTX 4080 SUPER, 580.95.05, 8.9")];
+    assert_eq!(
+        run(&ada),
+        "==> GPU: NVIDIA GeForce RTX 4080 SUPER, driver 580.95.05, compute capability 8.9: installing the compression program and Glyd's engine for this GPU.\nchoice=gpu"
+    );
+    let none = run(&[]);
+    assert!(none.starts_with("==> GPU: none answered here (nvidia-smi): installing the compression program. --engine=cpu installs"), "{none}");
+    assert!(none.contains("sudo apt install nvidia-driver-580") && none.ends_with("\nchoice=none") && none.lines().count() == 2, "one line: {none}");
+    let turing = run(&[("FAKE_L", "1"), ("FAKE_Q3", "Tesla T4, 570.86.15, 7.5")]);
+    assert!(turing.starts_with("==> GPU: Tesla T4, driver 570.86.15, compute capability 7.5, older than Glyd's engine runs on (Ampere or newer)"), "{turing}");
+    assert!(turing.ends_with("choice=none") && turing.lines().count() == 2, "{turing}");
+    // (a driver before R510: no compute capability; the GPU is taken at its word, and doctor says its age)
+    let old = run(&[("FAKE_L", "1"), ("FAKE_Q2", "NVIDIA A10, 470.82.01")]);
+    assert_eq!(old, "==> GPU: NVIDIA A10, driver 470.82.01: installing the compression program and Glyd's engine for this GPU.\nchoice=gpu");
+    // (the override: each choice whatever was found; GLYD_CPU_ENGINE=1 where no GPU answers is --engine=cpu, and does not override a GPU)
+    let cpu = run(&[ada[0], ada[1], ("GLYD_ENGINE", "cpu")]);
+    assert!(
+        cpu.starts_with("==> GPU: NVIDIA GeForce RTX 4080 SUPER, driver 580.95.05, compute capability 8.9; --engine=cpu:") && cpu.ends_with("choice=cpu"),
+        "{cpu}"
+    );
+    let gpu = run(&[("GLYD_ENGINE", "gpu")]);
+    assert!(gpu.starts_with("==> GPU: none answered here (nvidia-smi); --engine=gpu:") && gpu.ends_with("choice=gpu"), "{gpu}");
+    assert!(run(&[ada[0], ada[1], ("GLYD_ENGINE", "none")]).ends_with("--engine=none: installing the compression program alone.\nchoice=none"));
+    assert!(run(&[("GLYD_CPU_ENGINE", "1")]).ends_with("choice=cpu"));
+    assert!(run(&[ada[0], ada[1], ("GLYD_CPU_ENGINE", "1")]).ends_with("choice=gpu"));
+    assert_eq!(run(&[("GLYD_ENGINE", "rocm")]), "die: --engine=rocm: one of gpu, cpu or none.");
+    let _ = std::fs::remove_dir_all(&dir);
+}
