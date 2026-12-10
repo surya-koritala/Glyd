@@ -87,7 +87,7 @@ Flags of development builds and scripts: \-\-offload\-mode MODE, \-\-offload\-wi
 .B glyd pull MODEL[:LEVEL]
 Download a model by name or Hub id.
 .br
-The level's pre\-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel; a gated model says where to accept its licence and to run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate\-networks.md.
+The level's pre\-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel. The model's license is said in one line, as the Hub states it (or that it states none), with the model card's link; its LICENSE, use policy and NOTICE files are downloaded with it and kept beside what glyd makes of it. A model your token may download is one glyd runs; a gated one it cannot reach is refused, saying to accept its terms on its page and run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate\-networks.md.
 .br
 Flags: \-\-offline
 .br
@@ -98,14 +98,14 @@ Flags: \-\-offline
 .B glyd ls
 The models downloaded, with their level and size on disk.
 .br
-A model's 16\-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes.
+A model's 16\-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. \-\-license adds each model's license as its downloaded model card states it (\- where no card of it is here: glyd pull fetches it); \-\-json gives it always.
 .br
-Flags: \-\-json, \-\-all
+Flags: \-\-json, \-\-all, \-\-license
 .TP
 .B glyd rm MODEL[:LEVEL]
 Take a model out of the cache, and what was made from it.
 .br
-A name with no level takes every level of the model, and what glyd made from it: the copies decoded from its GGUF files or quantized weights, its packed copies, saved experts and hummingbird directory, whether or not its files are still in the Hub's cache. REPO:Q4_K_M takes one of a GGUF repo's files and its copies. A file the Hub cache's shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes out the copies decoded from that file (the file stays), and a name glyd ls lists under what was made for models that are not downloaded (gguf/STEM\-KEY) that copy. No other model's files are touched.
+A name with no level takes every level of the model, and what glyd made from it: the copies decoded from its GGUF files or quantized weights, its packed copies, saved experts and hummingbird directory (each with the release's license files kept in it), whether or not its files are still in the Hub's cache. REPO:Q4_K_M takes one of a GGUF repo's files and its copies. A file the Hub cache's shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes out the copies decoded from that file (the file stays), and a name glyd ls lists under what was made for models that are not downloaded (gguf/STEM\-KEY) that copy. No other model's files are touched.
 .br
 Flags: \-\-offline
 .TP
@@ -204,14 +204,16 @@ A name that is not known is looked up once a day in the latest release's manifes
 .br
 Flags: \-\-json, \-\-offline
 .TP
-.B glyd update [VERSION] [\-\-check]
+.B glyd update [VERSION] [\-\-check | \-\-download]
 Move this glyd to the latest release, or to the one named (to go back).
 .br
-For a glyd that install.sh or install.ps1 installed: the release's files for this system, each checked against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), put in place in one step; models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed and what is newest and changes nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve look for a newer release when they start, at most once a day, and say in one line where one is out; GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops that, and it is never made offline, where CI is set, or for more than two seconds.
+For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, as install.sh checks it), and put in place in one step; the build it replaces is kept (going back to it downloads nothing), and the background service is restarted on the new build when it answers no request. Models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo installed is not replaced: the command that updates it is said. \-\-check says what is installed, what is staged and what is newest, and changes nothing; \-\-download downloads and checks the release and stops there (glyd update then puts it in place with no download, offline too). Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update \-\-download in the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged.
 .br
 Flags: \-\-offline
 .br
-\-\-check: say what is installed and what is newest, and change nothing
+\-\-check: say what is installed, what is staged and what is newest, and change nothing
+.br
+\-\-download: download and check the release into the staging folder, and change nothing of the install
 .TP
 .B glyd login
 Save a Hugging Face token (for a gated model).
@@ -470,6 +472,9 @@ the address to listen on (127.0.0.1 unless said; another address opens it to the
 .TP
 .B \-\-all
 everything, not only what is downloaded or loaded
+.TP
+.B \-\-license
+each model's license as its Hugging Face model card states it
 .TP
 .B \-\-keep\-alive TIME
 how long an idle model stays loaded: 90s, 5m, 2h, 0, never
@@ -730,6 +735,9 @@ The service's port, for glyd ps, stop and run.
 .TP
 .B GLYD_NO_UPDATE_CHECK
 1 stops glyd run and glyd serve from looking for a newer release when they start (update_check = false in the config file does too).
+.TP
+.B GLYD_NO_UPDATE_DOWNLOAD
+1 stops glyd run and glyd serve from downloading a newer release in the background when they find one (the notice is still said; glyd update downloads it).
 .TP
 .B GLYD_NO_CRASH_RECORD
 1 stops glyd run, serve and service from writing a record of a crash (a panic, or an engine error nothing can go on after) in the state folder. A record is sent nowhere; glyd doctor \-\-report includes the latest.

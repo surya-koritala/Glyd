@@ -22,7 +22,7 @@ kept KV cache) and leaves the GPU by its program ending, which frees all of its 
 |---|---|
 | `--port N` | The port. Fixed (11434, where Ollama's clients also look). A port in use is an error that names the program that has it, never a move to another port. `glyd ps`, `stop` and `run` read `--port N` or `GLYD_SERVICE_PORT=N`. |
 | `--keep-alive T` | How long a model stays loaded after its last request: `90s`, `5m` (the default), `2h`, `0` (unload at once), `never`. A model's section of the config file, and a request's `keep_alive`, go over it for that model (below). |
-| `--max-loaded N` | The most models held at once. Where the GPU's memory can be read (nvidia-smi) models are held by memory: a load first unloads the least recently used idle models until the model's footprint (measured when it first loaded) fits beside what is free, and this is only a ceiling (16). Where it cannot (a Mac, AMD), it is the count (2). A request for a model when every loaded one is busy waits up to 30 s (`--waiting-timeout` where it is given), then is answered 503 with `Retry-After: 1`; a load that fails for want of memory is tried again once with the idle models unloaded. |
+| `--max-loaded N` | The most models held at once. Where the GPU's memory can be read (nvidia-smi) models are held by memory: a load first unloads the least recently used idle models until the model's footprint fits beside what is free, and this is only a ceiling (16). Before a model's first load its footprint is what its plan says (`glyd fit` run for it with the model's flags, planned for the memory the idle models would leave, as llama.cpp's router measures a model in a short-lived child); after it, what the load took, measured again once its first request is done. After an unload the load waits, 10 s at most, until the driver says the memory is free. Where it cannot (a Mac, AMD), it is the count (2). A request for a model when every loaded one is busy waits up to 30 s (`--waiting-timeout` where it is given), then is answered 503 with `Retry-After: 1`; a load that fails for want of memory is tried again once with the idle models unloaded, then at half the context, down to 4,096 tokens (`glyd ps` says `context reduced from 32768 to 16384 tokens`, the status JSON `context_reduced`). |
 | `--models-memory-margin N` | The MiB of the GPU's memory a load leaves free beside its model (768 where not set; llama.cpp's router's flag): idle models are unloaded, the least recently used first, until a model's footprint fits with it. |
 | `--stop-timeout SECS` | How long a model's program is given to end on its own when it is unloaded (it drains its requests on SIGTERM) before it is killed (llama.cpp's router's `stop-timeout`); 0, the default, kills it at once, as before. On Windows it is killed at once. |
 | `--no-models-autoload` | A request does not load its model (llama.cpp's router's flag): one for a model that is not loaded, nor being loaded, is refused 400 `model is not loaded`, unless its query says `?autoload=true` (or `1`); `?autoload=false` keeps a request from loading its model where the service loads on request. `POST /v1/glyd/load` (`glyd run`, a pin) loads as before. |
@@ -111,18 +111,24 @@ progress, deletes one, loads and unloads one, and follows every change.
 A pull streams JSON lines as Ollama's clients read them. The first says what `glyd fit` says of the model on this computer before anything is fetched:
 `{"status": "glyd fit: ORG/NAME loads on this machine at LEVEL, N tokens of context"}`, or `does not load on this machine:` and why (no GPU, too little memory),
 with `glyd.fit` holding `fits`, `level` and `context` (`fits` is null where it could not be told). The pull goes on either way. Then `{"status": "pulling manifest"}`; then one line that says the size before a byte is fetched (`"ORG/NAME: 16.4 GB in 9
-files, 16.4 GB to download, 120 GB free on the disk"`, with the numbers in `glyd`: `total`, `missing`, `disk_free`, the `repo` and whether it is a level's
-`pre_packed` repo); then for each file `{"status": "pulling FILE", "digest": ..., "total": BYTES, "completed": BYTES}` as it comes in; then `verifying sha256 digest`,
+files, 16.4 GB to download, 120 GB free on the disk"`, with the numbers in `glyd`: `total`, `missing`, `disk_free`, the `repo`, whether it is a level's
+`pre_packed` repo, its `license` and how the Hub `gated` it, null where it does not); then the model's license in a line of its own, as `glyd pull` says it:
+`{"status": "License: NAME. Model card: URL"}` (`License: no license stated on the Hub. ...` where the Hub states none); then for each file
+`{"status": "pulling FILE", "digest": ..., "total": BYTES, "completed": BYTES}` as it comes in; then `verifying sha256 digest`,
 `writing manifest` and `success`, or `{"error": ...}`. With `"stream": false` the answer is one object at the end. The model is checked before anything is
-downloaded as `glyd pull` checks it (the engine runs it, its weights are bf16; a gated model needs the operator's Hub token, `glyd login`, in the service's
-environment), and a disk without room for it and 1 GiB more refuses it (507). A file that is here already is not fetched again, and a pull that was cut off goes on
+downloaded as `glyd pull` checks it (the engine runs it, its weights are bf16), and a disk without room for it and 1 GiB more refuses it (507). The licence
+and the gate are the Hugging Face Hub's: a model the operator's token may download is one the service pulls, with nothing to accept of Glyd's own; a gated
+model it cannot reach is refused 403 before anything is fetched, saying it is gated and how to get access (accept its terms on its page, signed in to the Hub,
+then `glyd login` in the account the service runs as). `license` is `{"name", "id", "link", "card"}`: `name` the license as the Hub states it (the card's
+name of an `other` one) or null where it states none, `id` the card's `license`, `link` where the card says its text is, `card` the model card's page. The
+model's LICENSE, use policy and NOTICE files are fetched with it. A file that is here already is not fetched again, and a pull that was cut off goes on
 from where it stopped (each large file is checked against the Hub's SHA-256). A client that leaves stops the pull, as Ollama's does (`ollama pull` stopped with
 Ctrl-C, or a program that closes the connection, whether the pull streams or not): what it fetched stays, and the next pull of the model goes on from there. A
 second pull of the same model while one runs is refused (409) and can follow the first on the events.
 
 The events: `loading`, `ready` (with `load_secs` and `gpu_bytes`), `load_failed` (with `error`), `unloaded` (with `reason`: `idle`, `keep_alive`, `stop`, `deleted`,
-`ended` where its program stopped by itself, `shutdown`), `evicted` (unloaded to make room `for` another), `pulling` (`completed` and `total` bytes), `pulled`,
-`pull_failed` (with `error`), `pull_cancelled` (its client left) and `deleted` (with `freed_bytes`). Each has `event`, `name` (as `glyd ps` shows it), `model` (the repo and level its server runs) and
+`ended` where its program stopped by itself, `shutdown`), `evicted` (unloaded to make room `for` another), `pulling` (`completed` and `total` bytes; the first
+with the model's `license`), `pulled` (with its `license`), `pull_failed` (with `error`), `pull_cancelled` (its client left) and `deleted` (with `freed_bytes`). Each has `event`, `name` (as `glyd ps` shows it), `model` (the repo and level its server runs) and
 `time`. A comment line comes every 15 s while nothing happens; at most 32 watchers follow at once.
 
 What each of these requests needs (all but the events change what is loaded or stored):
@@ -199,7 +205,8 @@ The service serves a variant over its base: a request for it goes to the base's 
 base load the base once. A variant that sets a context, users, a template or an adapter needs a server of its own: its base is started with them (an adapter as
 `--lora NAME=ADAPTER`, the variant's name, which the request names), and its memory is that load's.
 `/v1/models` lists each downloaded model and variant with its `status`, as mistral.rs's list has it: `loaded`, `loading` (its program is starting) or
-`unloaded` (a request that names it loads it). It lists each variant with `"variant": true` and its base as `parent` (a variant's status is its server's: its
+`unloaded` (a request that names it loads it), and each downloaded model with its `license` as its downloaded model card states it (as a pull gives it,
+above; null where no card of it is here, which `glyd pull` fetches), as `/api/tags` does too. It lists each variant with `"variant": true` and its base as `parent` (a variant's status is its server's: its
 base's, or its own where it sets a context), `/api/tags` with `"variant": true` and `parent_model`; `/api/show` of a variant says
 its Modelfile, its parameters and its system prompt. `POST /api/create` (Ollama's fields: `from`, `system`, `template`, `parameters`, `messages`, `license`, or an older
 client's `modelfile`; `files`, `adapters` and `quantize` are refused by name) and `POST /api/copy` (`source`, `destination`) make one over a downloaded model, and

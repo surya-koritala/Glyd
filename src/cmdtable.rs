@@ -176,6 +176,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("port", "N", "the port (a port in use is an error, not a move, where it is the service's)").global("8000 for glyd serve, 11434 for glyd service"),
     Flag::new("host", "ADDRESS", "the address to listen on (127.0.0.1 unless said; another address opens it to the network)").global("127.0.0.1"),
     Flag::new("all", "", "everything, not only what is downloaded or loaded"),
+    Flag::new("license", "", "each model's license as its Hugging Face model card states it"),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m"),
     Flag::new("max-loaded", "N", "how many models the service holds at once").global("16 where the GPU's memory can be read, else 2"),
     Flag::new(
@@ -684,8 +685,11 @@ pub const CMDS: &[Cmd] = &[
         name: "pull",
         args: "MODEL[:LEVEL]",
         summary: "download a model by name or Hub id",
-        detail: "The level's pre-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel; a gated model says where to accept \
-                 its licence and to run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: docs/guide/src/corporate-networks.md.",
+        detail: "The level's pre-packed repo where there is one, else the release's own weights, which the first run packs. Downloads resume and run in parallel. The model's \
+                 license is said in one line, as the Hub states it (or that it states none), with the model card's link; its LICENSE, use policy and NOTICE files are \
+                 downloaded with it and kept beside what glyd makes of it. A model your token may download is one glyd runs; a gated one it cannot reach is refused, \
+                 saying to accept its terms on its page and run glyd login. Behind a proxy or a company's certificate authority, and for a computer with no network: \
+                 docs/guide/src/corporate-networks.md.",
         flags: &["offline"],
         own: &[PACK, HF_TOKEN],
     },
@@ -696,8 +700,9 @@ pub const CMDS: &[Cmd] = &[
         detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with \
                  their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ \
                  INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for \
-                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes.",
-        flags: &["json", "all"],
+                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes. --license adds each model's license as its \
+                 downloaded model card states it (- where no card of it is here: glyd pull fetches it); --json gives it always.",
+        flags: &["json", "all", "license"],
         own: &[],
     },
     Cmd {
@@ -705,7 +710,8 @@ pub const CMDS: &[Cmd] = &[
         args: "MODEL[:LEVEL]",
         summary: "take a model out of the cache, and what was made from it",
         detail: "A name with no level takes every level of the model, and what glyd made from it: the copies decoded from its GGUF files or quantized weights, \
-                 its packed copies, saved experts and hummingbird directory, whether or not its files are still in the Hub's cache. REPO:Q4_K_M takes one of a \
+                 its packed copies, saved experts and hummingbird directory (each with the release's license files kept in it), whether or not its files are \
+                 still in the Hub's cache. REPO:Q4_K_M takes one of a \
                  GGUF repo's files and its copies. A file the Hub cache's shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes \
                  out the copies decoded from that file (the file stays), and a name glyd ls lists under what was made for models that are not downloaded \
                  (gguf/STEM-KEY) that copy. No other model's files are touched.",
@@ -879,16 +885,23 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "update",
-        args: "[VERSION] [--check]",
+        args: "[VERSION] [--check | --download]",
         summary: "move this glyd to the latest release, or to the one named (to go back)",
-        detail: "For a glyd that install.sh or install.ps1 installed: the release's files for this system, each checked against the release's SHA256SUMS and its \
-                 Sigstore signature (cosign, as install.sh checks it), put in place in one step; models and the config file are not touched. A glyd that Homebrew, \
-                 pip, uv or cargo installed is not replaced: the command that updates it is said. --check says what is installed and what is newest and changes \
-                 nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve \
-                 look for a newer release when they start, at most once a day, and say in one line where one is out; GLYD_NO_UPDATE_CHECK=1 or update_check = false \
-                 in the config file stops that, and it is never made offline, where CI is set, or for more than two seconds.",
+        detail: "For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a \
+                 download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, \
+                 as install.sh checks it), and put in place in one step; the build it replaces is kept (going back to it downloads nothing), and the background \
+                 service is restarted on the new build when it answers no request. Models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo \
+                 installed is not replaced: the command that updates it is said. --check says what is installed, what is staged and what is newest, and changes \
+                 nothing; --download downloads and checks the release and stops there (glyd update then puts it in place with no download, offline too). Offline \
+                 (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run \
+                 and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update --download in \
+                 the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, \
+                 and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged.",
         flags: &["offline"],
-        own: &[Flag::new("check", "", "say what is installed and what is newest, and change nothing")],
+        own: &[
+            Flag::new("check", "", "say what is installed, what is staged and what is newest, and change nothing"),
+            Flag::new("download", "", "download and check the release into the staging folder, and change nothing of the install"),
+        ],
     },
     Cmd { name: "login", args: "", summary: "save a Hugging Face token (for a gated model)", detail: "The token is kept in the Hub client's own file.", flags: &[],
         own: &[] },
@@ -1480,6 +1493,7 @@ pub fn man() -> String {
     }
     s.push_str(".SH ENVIRONMENT\n.TP\n.B GLYD_API_KEY\nThe API key that guards /v1 of glyd serve and the service.\n.TP\n.B GLYD_CACHE\nWhere packed models are kept.\n.TP\n.B HF_TOKEN\nA Hugging Face token.\n.TP\n.B GLYD_SERVICE_PORT\nThe service's port, for glyd ps, stop and run.\n");
     s.push_str(".TP\n.B GLYD_NO_UPDATE_CHECK\n1 stops glyd run and glyd serve from looking for a newer release when they start (update_check = false in the config file does too).\n");
+    s.push_str(".TP\n.B GLYD_NO_UPDATE_DOWNLOAD\n1 stops glyd run and glyd serve from downloading a newer release in the background when they find one (the notice is still said; glyd update downloads it).\n");
     s.push_str(".TP\n.B GLYD_NO_CRASH_RECORD\n1 stops glyd run, serve and service from writing a record of a crash (a panic, or an engine error nothing can go on after) in the state folder. A record is sent nowhere; glyd doctor \\-\\-report includes the latest.\n");
     s.push_str(".TP\n.B GLYD_FLAG_NAME\nEvery flag of glyd serve and glyd service: GLYD_ and the flag's name in capitals, _ for \\- (GLYD_KEEP_ALIVE is \\-\\-keep\\-alive). A flag goes over it, and it goes over the config file.\n");
     s.push_str(".SH FILES\n.TP\n.B glyd/config.toml\nThe config file of glyd serve and glyd service, in $XDG_CONFIG_HOME, else ~/.config (on Windows, %APPDATA%); \\-\\-config FILE names another. docs/config.md.\n");

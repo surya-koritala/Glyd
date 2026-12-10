@@ -3,7 +3,7 @@
 # datasets whose rows are measurements, the shape of exported metrics and
 # structured logs. Each is the first 200 MB of the source's gzip stream
 # (a gzip prefix decodes as a prefix), cut to 300 MB of text; the JSON
-# lines twins hold the same rows as JSON objects (scripts/ext2_jsonl.py),
+# lines twins hold the same rows as JSON objects (cargo xtask csv-jsonl),
 # the shape of telemetry exported or logged as JSON. Every entry is
 # best-effort.
 # No `set -e`: best-effort on purpose. A download that fails is said on the standard error (WARNING, the file's name) and
@@ -53,9 +53,10 @@ zen Android_v1.zip "https://zenodo.org/api/records/8196385/files/Android_v1.zip/
   [ -s Spark.log ] || { tar -xzf Spark.tar.gz 2>/dev/null; find . -path "./application_*" -name "*.log" | sort | head -400 | xargs cat > Spark.log; rm -rf application_*; }
   rm -f HDFS_v1.zip BGL.zip Spark.tar.gz Android_v1.zip )
 
-# JSON lines twins of the two measurement sets (128 MB each).
-[ -s "$DIR/alibaba_machine_usage.jsonl" ] || python3 "$(dirname "${BASH_SOURCE[0]}")/ext2_jsonl.py" "$DIR/alibaba_machine_usage.csv" "$DIR/alibaba_machine_usage.jsonl" machine_id,time_stamp,cpu_util_percent,mem_util_percent,mem_gps,mkpi,net_in,net_out,disk_io_percent
-[ -s "$DIR/ghcn_2023.jsonl" ] || python3 "$(dirname "${BASH_SOURCE[0]}")/ext2_jsonl.py" "$DIR/ghcn_2023.csv" "$DIR/ghcn_2023.jsonl" id,date,element,value,m_flag,q_flag,s_flag,obs_time
+# JSON lines twins of the two measurement sets (128 MB each; cargo xtask csv-jsonl, run from the repository).
+( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+  [ -s "$DIR/alibaba_machine_usage.jsonl" ] || cargo xtask csv-jsonl "$DIR/alibaba_machine_usage.csv" "$DIR/alibaba_machine_usage.jsonl" machine_id,time_stamp,cpu_util_percent,mem_util_percent,mem_gps,mkpi,net_in,net_out,disk_io_percent
+  [ -s "$DIR/ghcn_2023.jsonl" ] || cargo xtask csv-jsonl "$DIR/ghcn_2023.csv" "$DIR/ghcn_2023.jsonl" id,date,element,value,m_flag,q_flag,s_flag,obs_time )
 
 # NYC taxi trips (corpus/bench's Parquet) exported to CSV, the first
 # 1.5 M rows, when pyarrow is installed: timestamps with fractions,

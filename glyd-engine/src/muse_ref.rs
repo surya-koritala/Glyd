@@ -334,7 +334,10 @@ pub(crate) const RANDOM_CONFIG: &str = r#"{"architectures": ["MuseSparkForCondit
     "image_token_id": 4092, "out_hidden_size": 1536, "projector_hidden_size": 256, "projector_hidden_act": "gelu",
     "vision_config": {"model_type": "muse_spark_vision", "hidden_size": 384, "intermediate_size": 512, "num_hidden_layers": 3, "num_attention_heads": 4,
         "hidden_act": "gelu", "patch_size": 14, "patch_temporal": 2, "merge_size": 2, "pos_emb_height": 4, "pos_emb_width": 4, "max_position_embeddings": 16,
-        "layer_norm_eps": 1e-05, "layer_types": ["window_attention", "full_attention", "window_attention"], "rope_parameters": {"rope_theta": 10000, "rope_type": "axial"}}}"#;
+        "layer_norm_eps": 1e-05, "layer_types": ["window_attention", "full_attention", "window_attention"], "rope_parameters": {"rope_theta": 10000, "rope_type": "axial"}},
+    "audio_token_id": 4093,
+    "audio_config": {"model_type": "muse_spark_audio", "patch_sizes": [16, 6, 5, 4], "hidden_sizes": [128, 128, 128, 256], "depths": [1, 1, 1, 1], "num_hidden_layers": 4,
+        "mlp_ratio": 2.0, "conv_kernel_size": 7, "hidden_act": "gelu", "rms_norm_eps": 1e-06, "out_hidden_size": 1024}}"#;
 
 /// A small Muse Spark of the release's layout in `out` (bf16, the routers fp32; random weights): four layers (the window's, every position's, the window's twice), a window of 32, 16 experts of which 4,
 /// a latent of 512; and after its tensors, which are the ones they were, a small vision tower of the release's kind (patches of 14 pixels two frames deep in
@@ -425,6 +428,28 @@ pub fn random(out: &Path) -> Result<()> {
     put(&mut t, "model.vision_adapter.fc1.weight".into(), vec![ph, 4 * vh], -a(4 * vh), a(4 * vh), false, &mut uni);
     put(&mut t, "model.vision_adapter.fc2.weight".into(), vec![ph, ph], -a(ph), a(ph), false, &mut uni);
     put(&mut t, "model.vision_projection.weight".into(), vec![d, ph], -a(ph), a(ph), false, &mut uni);
+    // (the audio tower: drawn after the vision tower's tensors, which are as they were)
+    let at = "model.audio_tower";
+    let (mut before, widths, patches) = (1u64, [128u64, 128, 128, 256], [16u64, 6, 5, 4]);
+    for (k, (&w, &p)) in widths.iter().zip(&patches).enumerate() {
+        let st = format!("{at}.layers.{k}");
+        put(&mut t, format!("{st}.patch_embedder.proj.weight"), vec![w, before * p], -a(before * p), a(before * p), false, &mut uni);
+        put(&mut t, format!("{st}.patch_embedder.proj.bias"), vec![w], -0.1, 0.1, false, &mut uni);
+        put(&mut t, format!("{st}.patch_embedder.norm.weight"), vec![w], 0.8, 1.2, false, &mut uni);
+        let b = format!("{st}.conv_blocks.0");
+        put(&mut t, format!("{b}.conv.weight"), vec![w, 1, 7], -0.3, 0.3, false, &mut uni);
+        put(&mut t, format!("{b}.conv.bias"), vec![w], -0.1, 0.1, false, &mut uni);
+        put(&mut t, format!("{b}.norm.weight"), vec![w], 0.8, 1.2, false, &mut uni);
+        put(&mut t, format!("{b}.mlp.fc1.weight"), vec![2 * w, w], -a(w), a(w), false, &mut uni);
+        put(&mut t, format!("{b}.mlp.fc1.bias"), vec![2 * w], -0.1, 0.1, false, &mut uni);
+        put(&mut t, format!("{b}.mlp.fc2.weight"), vec![w, 2 * w], -a(2 * w), a(2 * w), false, &mut uni);
+        put(&mut t, format!("{b}.mlp.fc2.bias"), vec![w], -0.1, 0.1, false, &mut uni);
+        before = w;
+    }
+    put(&mut t, format!("{at}.norm.weight"), vec![before], 0.8, 1.2, false, &mut uni);
+    put(&mut t, format!("{at}.proj.weight"), vec![d, before], -a(before), a(before), false, &mut uni);
+    put(&mut t, format!("{at}.proj.bias"), vec![d], -0.1, 0.1, false, &mut uni);
+    put(&mut t, format!("{at}.post_proj_norm.weight"), vec![d], 0.8, 1.2, false, &mut uni);
     io(std::fs::create_dir_all(out))?;
     io(std::fs::write(out.join("config.json"), text))?;
     let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = t.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();

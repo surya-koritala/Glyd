@@ -665,6 +665,7 @@ impl Reading<'_> {
             mtp: Vec::new(),
             vision: None,
             tower: None,
+            audio: None,
             looped: None,
         })
     }
@@ -1453,7 +1454,17 @@ mod tests {
             let (tensors, header) = match name.strip_prefix("headers/") {
                 Some(f) => {
                     let h: Value = serde_json::from_str(&std::fs::read_to_string(tree.join("tests/fixtures/headers").join(f)).unwrap()).unwrap();
-                    (Some(of_table(&crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap()))), true)
+                    let t = of_table(&crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap()));
+                    // (a checkpoint the engine decodes to 16 bits at load, an MLX release's: the tensors of the directory it is decoded into, whose
+                    // config the fixture's is: `addfamily::fixture_configs`)
+                    let stored: crate::quantized::Tensors =
+                        t.iter().map(|(n, (d, shape))| (n.clone(), (d.clone(), shape.iter().map(|x| *x as u64).collect()))).collect();
+                    let raw: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+                    let t = match crate::quantized::decoded(&raw, &stored) {
+                        Some((_, d)) => d.into_iter().map(|(n, (d, shape))| (n, (d, shape.iter().map(|x| *x as usize).collect()))).collect(),
+                        None => t,
+                    };
+                    (Some(t), true)
                 }
                 None => {
                     let own = super::super::describe::describe(&cfg).ok().filter(|d| d.names().iter().all(|n| d.shapes.contains_key(n)));
@@ -1594,7 +1605,9 @@ mod tests {
         ("glm5_next_toy_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
         ("glm_moe_dsa_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
         ("glm_moe_dsa_toy_config.json", "refused: config keys ep_size, first_k_dense_replace", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
+        ("gguf/AliceAI-Foundation-80B-A3B-Base-BF16.json", "refused: config keys block_attn_res_block_size, linear_conv_kernel_dim", "the config AliceAI's GGUF row makes of the file's metadata: the Kimi delta attention and the depth mix, the family's own keys, as the release's header is"),
         ("gguf/Aion-1.0-Instruct-2.3B-BF16.json", "equal", "the config Aion's GGUF row makes of the file's metadata, and the release's tensors the file holds: every key the class's, as the release's header is"),
+        ("gguf/Inkling-2-Mini-BF16.json", "refused: config keys model_max_length, unpadded_vocab_size", "the config Inkling 2's GGUF row makes of the file's metadata: relative-position logits, short convolutions, an L2 clip and looped layers, the family's own keys, as the release's header is"),
         ("gguf/LFM3-1.7B-BF16.json", "refused: config keys norm_eps, conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take, as the release's header is"),
         ("gguf/NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.json", "refused: config keys n_input_layers, n_recurrent_layers", "a looped middle and nGPT's normalized residual: the family's own keys, as the release's header is"),
         ("gguf/Qwen3.8-Flash-Next-BF16.json", "refused: config keys make_ngram_vocab_size_divisible_by, full_attention_interval", "the config Qwen 4's GGUF row makes of the file's metadata: Gated DeltaNet layers, residual streams, an indexer and the hashed n-gram embedding, kinds the class does not take, as the release's header is"),
@@ -1630,6 +1643,7 @@ mod tests {
         ("headers/LFM3-1.7B.json", "refused: config keys conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take"),
         ("headers/LFM3-VL-2B.json", "refused: config keys conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take"),
         ("headers/Ling-3.2-air.json", "refused: config keys first_k_dense_replace, q_lora_rank", "the Kimi delta attention and the latent attention, mixers the class does not take"),
+        ("headers/Ling-3.2-air-yarn.json", "refused: config keys first_k_dense_replace, q_lora_rank", "the Kimi delta attention and the latent attention, mixers the class does not take (the second header: the wrapper's YaRN extension, which the text model does not read)"),
         ("headers/LongCat-Flash-Chat.json", "refused: config keys ffn_hidden_size, expert_ffn_hidden_size", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/LongCat-Flash-Lite.json", "refused: config keys ffn_hidden_size, expert_ffn_hidden_size", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/Mellum2.1-12B-A2.5B-Instruct.json", "equal", "Qwen3-style attention, a rotary a layer type, and a layer's experts or MLP as mlp_layer_types says: every key the class's"),
@@ -1637,6 +1651,7 @@ mod tests {
         ("headers/MiniCPM-OCR-1.0.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
         ("headers/MiniCPM-V-4.7-1B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
         ("headers/MiniCPM-V-4.7-35B-A3B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
+        ("headers/MiniCPM5-2B-mlx-4Bit.json", "equal", "the plain dense kind (Llama's layout) in MLX's affine form, held as the 16-bit directory it decodes into: every key the class's"),
         ("headers/MiniMax-M3.1-Flash.json", "refused: config keys use_gemma_norm, attention_output_gate", "norms of one plus their weight (use_gemma_norm) and an output gate: the family's own keys"),
         ("headers/Mistral-Large-4-1T-A52B.json", "refused: config keys final_logit_softcapping, first_k_dense_replace", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/Muse-Glimmer-30B.json", "refused: config keys final_logit_softcapping, hidden_activation", "a soft-capped head, an output multiplier, norms of one plus their weight: the family's own keys"),
@@ -1650,6 +1665,7 @@ mod tests {
         ("headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json", "refused: config keys vit_hidden_size, downsample_ratio", "the Nemotron omni wrapper (llm_config, a vision tower) over Mamba-2 layers"),
         ("headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json", "refused: config keys ngpt_alpha_init, attention_output_gate_logit_scale_init", "nGPT's normalized residual and a looped middle: the family's own keys"),
         ("headers/Nanbeige4.2-3B.json", "refused: config keys kv_channels, loop_loss_weights", "looped depth (num_loops): its layers are the class's, the loop is in no tensor"),
+        ("headers/Nemotron-3.5-Rerank-1B-BF16.json", "refused: config keys llama_4_scaling, pooling", "Ministral 3's queries scaled by position (llama_4_scaling) and a retrieval release's pooling: the family's own keys"),
         ("headers/North-Micro-Vision-Instruct.json", "refused: config keys logit_scale, score_shift_a", "Cohere's parallel blocks and a logit scale"),
         ("headers/North-Mini-Code-1.0.json", "refused: config keys expert_selection_fn, first_k_dense_replace", "Cohere's parallel blocks and experts averaged with a shared one"),
         ("headers/Qwen3.8-2.4T-A95B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),

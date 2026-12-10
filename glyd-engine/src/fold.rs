@@ -2287,9 +2287,19 @@ fn moe_gpu() -> Result<(bool, bool, bool)> {
 /// The blocks splitting K for the experts' products (moe_splits): up to the blocks the GPU holds at once (an SM's one, an HBM part's two; GLYD_GPU_MOE_SLOTS),
 /// at least 256 columns each.
 fn moe_splits(units: i64, k: i64, hbm: bool) -> Result<i64> {
+    Ok((moe_slots_of(hbm)? / units).min(k / 256).max(1))
+}
+
+/// The blocks the GPU holds at once for the experts' products (`moe_splits`' slots: its SMs, twice on an HBM part; GLYD_GPU_MOE_SLOTS).
+fn moe_slots_of(hbm: bool) -> Result<i64> {
     let forced = tuned(crate::tune!("GLYD_GPU_MOE_SLOTS"), 0);
-    let slots = if forced != 0 { forced } else { sm_count()? * if hbm { 2 } else { 1 } };
-    Ok((slots / units).min(k / 256).max(1))
+    Ok(if forced != 0 { forced } else { sm_count()? * if hbm { 2 } else { 1 } })
+}
+
+/// `moe_slots_of` the GPU current on this thread: what splits the K of its experts' products over blocks, which the host's pairs in the GPU's order replay
+/// (`cpu_fp4::GpuOrder`).
+pub fn moe_slots() -> Result<i64> {
+    moe_slots_of(moe_gpu()?.0)
 }
 
 /// The experts' wgmma route from this many tokens a step on Hopper (GLYD_GPU_MOE_WG; an H100's 17, else 0: not).

@@ -82,9 +82,33 @@ pub struct Pressure {
     pub sent_back: u64,
     pub ended: u64,
     pub holding: bool,
+    /// The pools of keys and values as the scheduler made them for memory other programs took (`sched::Sched::resize_cache`): the bytes they hold now and as
+    /// the plan made them (0: an engine whose cache is not made another size), the times they were made another size, since when they hold less than the plan's (None: all of it),
+    /// the least they held then, and when they were last made whole again.
+    pub cache_bytes: u64,
+    pub cache_full: u64,
+    pub resizes: u64,
+    pub smaller_since: Option<f64>,
+    pub least: u64,
+    pub whole_at: Option<f64>,
 }
 
 impl Pressure {
+    /// The scheduler made the pools of keys and values another size at `now`: they hold `bytes` of the `full` the plan gave them.
+    pub fn resized(&mut self, bytes: u64, full: u64, now: f64) {
+        (self.cache_bytes, self.cache_full) = (bytes, full);
+        self.resizes += 1;
+        if bytes < full {
+            if self.smaller_since.is_none() {
+                (self.smaller_since, self.least) = (Some(now), bytes);
+            }
+            self.least = self.least.min(bytes);
+        } else {
+            self.smaller_since = None;
+            self.whole_at = Some(now);
+        }
+    }
+
     /// A reading at `now`: other programs hold `others` bytes of the GPU.
     pub fn read(&mut self, others: u64, now: f64) {
         let base = self.base.map_or(others, |b| b.min(others));
@@ -108,7 +132,7 @@ impl Pressure {
         let t = |t: Option<f64>| t.map_or("null".to_string(), |t| format!("{t:.3}"));
         let words = |w: Option<String>| w.map_or("null".to_string(), |w| crate::server::jstr(&w));
         format!(
-            "{{\"taken_bytes\":{},\"base_bytes\":{},\"measured_at\":{},\"since\":{},\"most_bytes\":{},\"last_seen\":{},\"short_steps\":{},\"short_at\":{},\"short_error\":{},\"sent_back\":{},\"ended\":{},\"holding\":{},\"words\":{}}}",
+            "{{\"taken_bytes\":{},\"base_bytes\":{},\"measured_at\":{},\"since\":{},\"most_bytes\":{},\"last_seen\":{},\"short_steps\":{},\"short_at\":{},\"short_error\":{},\"sent_back\":{},\"ended\":{},\"holding\":{},\"cache_bytes\":{},\"cache_planned_bytes\":{},\"cache_given_back_bytes\":{},\"cache_resizes\":{},\"cache_smaller_since\":{},\"words\":{}}}",
             self.taken,
             self.base.map_or("null".to_string(), |b| b.to_string()),
             t(self.measured_at),
@@ -121,6 +145,11 @@ impl Pressure {
             self.sent_back,
             self.ended,
             self.holding,
+            self.cache_bytes,
+            self.cache_full,
+            self.cache_full.saturating_sub(self.cache_bytes),
+            self.resizes,
+            t(self.smaller_since),
             words(self.words())
         )
     }
@@ -132,7 +161,7 @@ impl Pressure {
         let mut out = match (self.since, self.last_seen) {
             (Some(since), _) => format!("GPU memory taken by another process: {} MiB since {}", mib(self.taken), at(since)),
             (None, Some(last)) => format!("GPU memory was taken by another process (up to {} MiB), given back by {}", mib(self.most), at(last)),
-            (None, None) if self.shorts == 0 => return None,
+            (None, None) if self.shorts == 0 && self.resizes == 0 => return None,
             (None, None) => String::new(),
         };
         if let Some(t) = self.short_at {
@@ -145,6 +174,26 @@ impl Pressure {
                 self.ended,
                 if self.holding { " (new requests are held back for now)" } else { "" }
             );
+        }
+        let sep = if out.is_empty() { "" } else { "; " };
+        match (self.smaller_since, self.whole_at) {
+            (Some(t), _) => {
+                out += &format!(
+                    "{sep}the KV cache gave {} MiB of its {} MiB back to the GPU since {}",
+                    mib(self.cache_full.saturating_sub(self.cache_bytes)),
+                    mib(self.cache_full),
+                    at(t)
+                )
+            }
+            (None, Some(t)) => {
+                out += &format!(
+                    "{sep}the KV cache was made smaller (down to {} MiB) and holds its {} MiB again since {}",
+                    mib(self.least),
+                    mib(self.cache_full),
+                    at(t)
+                )
+            }
+            (None, None) => {}
         }
         Some(out)
     }
@@ -256,6 +305,21 @@ mod tests {
         let other = std::thread::spawn(|| Arc::ptr_eq(&Context::current(), Context::process())).join().unwrap();
         assert!(other, "a thread given none serves in the process's");
         assert!(!Arc::ptr_eq(&own, Context::process()));
+    }
+
+    /// #247: the KV cache made smaller for memory another program wants, then whole again: what it gave back and since when, the least it held, said in the
+    /// status's words and fields.
+    #[test]
+    fn the_cache_made_smaller_and_whole_again_is_said() {
+        let mut p = Pressure::default();
+        p.resized(3 << 30, 6 << 30, 100.0);
+        p.resized(3 << 29, 6 << 30, 105.0);
+        assert_eq!((p.resizes, p.smaller_since, p.least), (2, Some(100.0), 3 << 29));
+        assert!(p.words().unwrap().starts_with("the KV cache gave 4608 MiB of its 6144 MiB back to the GPU since "), "{:?}", p.words());
+        assert!(p.json().contains("\"cache_bytes\":1610612736,\"cache_planned_bytes\":6442450944,\"cache_given_back_bytes\":4831838208,\"cache_resizes\":2,\"cache_smaller_since\":100.000"), "{}", p.json());
+        p.resized(6 << 30, 6 << 30, 130.0);
+        assert_eq!((p.smaller_since, p.whole_at), (None, Some(130.0)));
+        assert!(p.words().unwrap().starts_with("the KV cache was made smaller (down to 1536 MiB) and holds its 6144 MiB again since "), "{:?}", p.words());
     }
 
     /// What other programs took is measured from the least they held since serving began, said once it passes the floor, and said as given back after.

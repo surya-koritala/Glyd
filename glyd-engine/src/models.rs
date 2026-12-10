@@ -635,6 +635,17 @@ pub struct Local {
     pub level: String,
     /// The short name of the manifest, where the repo is one of its.
     pub name: Option<String>,
+    /// The license its model card states (`card_license`); None where no card of it is here.
+    pub license: Option<crate::license::License>,
+}
+
+/// The license a repo of the Hub's cache states (`dir`: its directory), as its downloaded model card says it (`License::from_card`: what the Hub reads
+/// it from), offline: the card of the snapshot its name points at, else of any snapshot that has one. None where no card is here (a download by a glyd
+/// that did not fetch cards: `glyd pull` again fetches it, and nothing else).
+pub fn card_license(dir: &Path) -> Option<crate::license::License> {
+    let main = std::fs::read_to_string(dir.join("refs").join("main")).ok().map(|c| dir.join("snapshots").join(c.trim()));
+    let others = std::fs::read_dir(dir.join("snapshots")).into_iter().flatten().flatten().map(|e| e.path());
+    main.into_iter().chain(others).find_map(|s| std::fs::read_to_string(s.join("README.md")).ok()).map(|t| crate::license::License::from_card(&t))
 }
 
 /// The size of a directory's files, symlinks not followed (the Hub's cache links its snapshots to its blobs: the blobs are counted once, in blobs/).
@@ -706,7 +717,7 @@ pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
             let bytes = dir_bytes(&e.path().join("blobs")) + shared_blobs(&e.path(), cache).iter().map(|(_, n)| n).sum::<u64>();
             let (level, name) = describe(&repo, m);
             let level = gguf_level(&e.path()).or_else(|| quantized_level(&e.path(), &repo)).unwrap_or(level);
-            Some(Local { repo, bytes, level, name })
+            Some(Local { repo, bytes, level, name, license: card_license(&e.path()) })
         })
         .collect();
     out.sort_by(|a, b| a.repo.to_ascii_lowercase().cmp(&b.repo.to_ascii_lowercase()));
@@ -714,8 +725,8 @@ pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
 }
 
 /// What `ls` says in place of a level of a Hub cache directory `dir` whose config.json names a quantized form the engine decodes
-/// (`quantized::scheme_of`: AWQ, GPTQ, ModelOpt NVFP4, compressed-tensors' integer packs): the form, and `lossy`, as `fit`, `run`, `serve` and
-/// `/v1/glyd/info` say it (`GPTQ INT4, lossy`: the checkpoint's weights are its codes', not the release's). None for another repo.
+/// (`quantized::scheme_of`: AWQ, GPTQ, ModelOpt NVFP4, compressed-tensors' integer packs, MLX's affine form): the form, and `lossy`, as `fit`,
+/// `run`, `serve` and `/v1/glyd/info` say it (`GPTQ INT4, lossy`: the checkpoint's weights are its codes', not the release's). None for another repo.
 fn quantized_level(dir: &Path, repo: &str) -> Option<String> {
     for snap in std::fs::read_dir(dir.join("snapshots")).ok()?.flatten() {
         let Some(config) = std::fs::read_to_string(snap.path().join("config.json")).ok().and_then(|t| glyd_gpu::json::parse(&t).ok()) else { continue };
@@ -1185,6 +1196,9 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
     } else {
         Vec::new()
     };
+    // (the license a downloaded model's card states, #243: its name, null where the card states none; null for the whole where no card is here)
+    let endpoint = crate::hub::endpoint();
+    let license_json = |l: &Local| l.license.as_ref().map_or("null".to_string(), |x| x.json(&l.repo, &endpoint).to_string());
     if a.has("json") {
         let mut items: Vec<String> = local
             .iter()
@@ -1192,11 +1206,12 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
             .map(|(l, c)| {
                 let c: Vec<String> = c.iter().map(|(p, n)| format!("{{\"dir\":{},\"bytes\":{n}}}", json_str(&p.to_string_lossy()))).collect();
                 format!(
-                    "{{\"name\":{},\"repo\":{},\"level\":{},\"bytes\":{},\"downloaded\":true,\"decoded_copies\":[{}]}}",
+                    "{{\"name\":{},\"repo\":{},\"level\":{},\"bytes\":{},\"downloaded\":true,\"license\":{},\"decoded_copies\":[{}]}}",
                     l.name.as_deref().map_or("null".into(), json_str),
                     json_str(&l.repo),
                     json_str(&l.level),
                     l.bytes,
+                    license_json(l),
                     c.join(",")
                 )
             })
@@ -1204,10 +1219,11 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
         // (a LoRA adapter: no level, the base model its config names)
         items.extend(adapters.iter().map(|(l, base)| {
             format!(
-                "{{\"name\":null,\"repo\":{},\"level\":null,\"adapter\":true,\"base\":{},\"bytes\":{},\"downloaded\":true}}",
+                "{{\"name\":null,\"repo\":{},\"level\":null,\"adapter\":true,\"base\":{},\"bytes\":{},\"downloaded\":true,\"license\":{}}}",
                 json_str(&l.repo),
                 json_str(base),
-                l.bytes
+                l.bytes,
+                license_json(l)
             )
         }));
         items.extend(
@@ -1294,16 +1310,27 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
         return 0;
     }
     let w = local.iter().map(|l| l.name.as_deref().unwrap_or("-").len()).chain(missing.iter().map(|(n, _)| n.len())).max().unwrap_or(4).max(4);
-    println!("{:<w$}  {:<11}  {:>10}  REPO", "NAME", "LEVEL", "SIZE");
+    // (`--license`: each model's license as its card states it, after its repo; `-` where no card of it is here)
+    let license = a.has("license");
+    let rw = local.iter().map(|l| l.repo.len()).chain(missing.iter().map(|(_, r)| r.len())).max().unwrap_or(4).max(4);
+    let repo_col = |r: &str, lic: Option<&str>| match (license, lic) {
+        (true, Some(t)) => format!("{r:<rw$}  {t}"),
+        _ => r.to_string(),
+    };
+    println!("{:<w$}  {:<11}  {:>10}  {}", "NAME", "LEVEL", "SIZE", repo_col("REPO", Some("LICENSE")));
     for (l, c) in local.iter().zip(&copies) {
-        println!("{:<w$}  {:<11}  {:>10}  {}", l.name.as_deref().unwrap_or("-"), l.level, size(l.bytes), l.repo);
+        let lic = l.license.as_ref().map_or("-", |x| x.said());
+        println!("{:<w$}  {:<11}  {:>10}  {}", l.name.as_deref().unwrap_or("-"), l.level, size(l.bytes), repo_col(&l.repo, Some(lic)));
         // (a 16-bit copy decoded from its GGUF file or its quantized weights, which a run reads: by its place in the engine's cache)
         for (p, n) in c {
             println!("{:<w$}  {:<11}  {:>10}    {}", "", "decoded", size(*n), copy_name(&root, p));
         }
     }
     for (n, r) in &missing {
-        println!("{:<w$}  {:<11}  {:>10}  {r}", n, "-", "not pulled");
+        println!("{:<w$}  {:<11}  {:>10}  {}", n, "-", "not pulled", repo_col(r, Some("-")));
+    }
+    if license && local.iter().any(|l| l.license.is_none()) {
+        println!("\n- : no model card of it is here; glyd pull NAME fetches the card (and nothing that is here already)");
     }
     adapter_lines();
     rest();
@@ -2002,6 +2029,38 @@ mod tests {
         d
     }
 
+    /// #243: `ls` (and the service's listings) say a downloaded model's license as its model card states it, read offline from the card in the Hub's
+    /// cache (the snapshot the repo's name points at first): the card's name of an `other` one, "no license stated on the Hub" where the card states none,
+    /// and nothing known where no card is here.
+    #[test]
+    fn a_downloaded_models_license_is_read_from_its_card() {
+        let m = manifest();
+        let d = fake_cache("license", &[("org/stated", 10), ("org/other", 10), ("org/none", 10), ("org/old", 10)]);
+        let card = |repo: &str, snap: &str, text: &str| {
+            let s = d.join(dir_of_repo(repo)).join("snapshots").join(snap);
+            std::fs::create_dir_all(&s).unwrap();
+            std::fs::write(s.join("README.md"), text).unwrap();
+        };
+        card("org/stated", "abc", "---\nlicense: apache-2.0\n---\n# A model\n");
+        // (the snapshot the name points at is read first: an older one's card is not)
+        card("org/other", "abc", "---\nlicense: mit\n---\n");
+        card("org/other", "def", "---\nlicense: other\nlicense_name: nvidia-open-model-license\n---\n");
+        std::fs::create_dir_all(d.join(dir_of_repo("org/other")).join("refs")).unwrap();
+        std::fs::write(d.join(dir_of_repo("org/other")).join("refs/main"), "def").unwrap();
+        card("org/none", "abc", "# A card with no front matter\n");
+        let got = scan(&d, &m);
+        let said = |r: &str| got.iter().find(|l| l.repo == r).unwrap().license.as_ref().map(|l| l.said().to_string());
+        assert_eq!(said("org/stated").as_deref(), Some("apache-2.0"));
+        assert_eq!(said("org/other").as_deref(), Some("nvidia-open-model-license"));
+        assert_eq!(said("org/none").as_deref(), Some(crate::license::NONE));
+        assert_eq!(said("org/old"), None, "no card here: not known, and nothing made up");
+        let j = got.iter().find(|l| l.repo == "org/stated").unwrap().license.as_ref().unwrap().json("org/stated", "https://huggingface.co");
+        assert_eq!((j["name"].as_str(), j["card"].as_str()), (Some("apache-2.0"), Some("https://huggingface.co/org/stated")));
+        assert_eq!(ls_in(&Args::from(["ls", "--license"].map(String::from)), &m, &d, &d.join("packed")), 0);
+        assert_eq!(ls_in(&Args::from(["ls", "--json"].map(String::from)), &m, &d, &d.join("packed")), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn the_cache_is_read_as_huggingface_hub_keeps_it() {
         let m = manifest();
@@ -2042,6 +2101,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scan(&d, &m).iter().find(|l| l.repo == "Qwen/Qwen3.5-9B").unwrap().level, "GPTQ INT4, lossy");
+        // (an MLX release: its config's `quantization` block, mlx-lm's)
+        std::fs::write(snap.join("config.json"), br#"{"model_type": "qwen3_5", "quantization": {"group_size": 64, "bits": 4, "mode": "affine"}}"#).unwrap();
+        assert_eq!(scan(&d, &m).iter().find(|l| l.repo == "Qwen/Qwen3.5-9B").unwrap().level, "MLX affine INT4 (groups of 64), lossy");
         std::fs::write(snap.join("config.json"), br#"{"model_type": "qwen3_5"}"#).unwrap();
         assert_eq!(scan(&d, &m).iter().find(|l| l.repo == "Qwen/Qwen3.5-9B").unwrap().level, "penguin");
         std::fs::remove_dir_all(d).ok();

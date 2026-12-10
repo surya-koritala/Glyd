@@ -1502,16 +1502,43 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
     // (an embedding model's input: one pass where it reads both ways, else what the context holds)
     if let Some(spec) = embedding {
         spec.set_most(if spec.both_ways { chunk.unwrap_or(window).min(window) } else { window.saturating_sub(1) });
-        ui.borrow_mut().line(&format!(
-            "An embedding model: its vectors pooled by {}{}, its tokens read {}, up to {} tokens an input: POST /v1/embeddings, or Ollama's /api/embed.",
-            spec.pooling.name(),
-            if spec.normalize { " and normalised" } else { "" },
-            if spec.both_ways { "both ways" } else { "in order" },
-            spec.most()
-        ));
+        let line = match &spec.rank {
+            // (a reranker lays out its query and document by its chat template: one with none is refused here, before a request finds it out)
+            Some(_) if chat.is_none() => {
+                return fail(ui, &cannot(format!("{name}, a reranker: its release has no chat template to lay out a query and a document")))
+            }
+            Some(r) => format!(
+                "A reranker: a query and a document laid out by its chat template, their tokens read {}, pooled by {} and scored by its head ({} label{}, \
+                 {}), up to {} tokens a pair: POST /v1/rerank, /score or /classify.",
+                if spec.both_ways { "both ways" } else { "in order" },
+                spec.pooling.name(),
+                r.labels.len(),
+                if r.labels.len() == 1 { "" } else { "s" },
+                match r.act {
+                    crate::embed::Act::Identity => "raw scores",
+                    crate::embed::Act::Sigmoid => "scores through a sigmoid",
+                    crate::embed::Act::Softmax => "scores through a softmax",
+                    crate::embed::Act::Tanh => "scores through tanh",
+                },
+                spec.most()
+            ),
+            None => format!(
+                "An embedding model: its vectors pooled by {}{}{}, its tokens read {}, up to {} tokens an input: POST /v1/embeddings, or Ollama's /api/embed.",
+                spec.pooling.name(),
+                if spec.dense.is_empty() {
+                    String::new()
+                } else {
+                    format!(", through {} Dense module{}", spec.dense.len(), if spec.dense.len() == 1 { "" } else { "s" })
+                },
+                if spec.normalize { " and normalised" } else { "" },
+                if spec.both_ways { "both ways" } else { "in order" },
+                spec.most()
+            ),
+        };
+        ui.borrow_mut().line(&line);
     }
     // (`--page DIR`: a chat page given with the server, its chat.html and the files in its web/, in place of the page built in (Ibis's: ibis/tools); the
-    // computer's live numbers are kept for it, and for a model served as a mode of its published packs (/v1/glyd/status: src/monitor.rs))
+    // pages' live numbers say the level, or the mode of the published packs a model is served as (/v1/glyd/status: src/monitor.rs))
     let mode = crate::plan::sizing::mode_named().map(crate::qwen4x::PackMode::name);
     if let Some(d) = a.flag("page") {
         if !Path::new(d).join("chat.html").exists() {
@@ -1519,10 +1546,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         }
         let _ = server::PAGE_DIR.set(d.into());
     }
-    if mode.is_some() || a.flag("page").is_some() {
-        crate::monitor::start(mode.unwrap_or(level_name(layout)), e.capacity());
-        crate::monitor::ready();
-    }
+    crate::monitor::start(mode.unwrap_or(level_name(layout)), e.capacity());
     // (a mode of the published packs keeps its own server's reading of a request's tools: `tool_choice: "none"` keeps them out of the prompt, and a call
     // required of one tool is a call of that tool, `server::STANDALONE`; ibis/tests/test_agents.py holds both)
     if mode.is_some() {
@@ -2382,8 +2406,8 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     // (an embedding model's vectors are the GPU's path alone: src/embed.rs)
     if crate::embed::Spec::read(&dir).map_err(cannot)?.is_some() {
         return Err(Refusal::unsupported(
-            format!("{name} is an embedding model: the CPU backend writes text and gives no vectors yet"),
-            "Serve it on an NVIDIA GPU and ask for its vectors: glyd serve MODEL, then POST /v1/embeddings",
+            format!("{name} is an embedding model or a reranker: the CPU backend writes text and gives no vectors or scores yet"),
+            "Serve it on an NVIDIA GPU and ask for its vectors or scores: glyd serve MODEL, then POST /v1/embeddings or /v1/rerank",
         ));
     }
     let cd = dir_config(&dir, &name)?;
@@ -2440,10 +2464,16 @@ fn embedding_of(model: &str, dir: &Path, served: &str) -> Done<()> {
     let Some(spec) = crate::embed::Spec::read(&source).map_err(cannot)? else { return Ok(()) };
     if served.is_empty() {
         let name = said_name(model);
-        return Err(Refusal::new(
-            format!("{name} is an embedding model: it gives vectors and writes no text"),
-            format!("Serve it and ask for its vectors: glyd serve {model}, then POST /v1/embeddings"),
-        ));
+        return Err(match spec.rank {
+            Some(_) => Refusal::new(
+                format!("{name} is a reranker: it scores documents and writes no text"),
+                format!("Serve it and ask for its scores: glyd serve {model}, then POST /v1/rerank"),
+            ),
+            None => Refusal::new(
+                format!("{name} is an embedding model: it gives vectors and writes no text"),
+                format!("Serve it and ask for its vectors: glyd serve {model}, then POST /v1/embeddings"),
+            ),
+        });
     }
     let _ = crate::runtime::context::Context::current().embedding.set(spec);
     Ok(())
@@ -3152,8 +3182,10 @@ pub(crate) fn config_text(model: &str) -> Done<String> {
         }
     }
     if store::looks_like_repo(model) && !hub::offline() {
-        return Hub::from_env().text(model, "main", "config.json").map_err(|e| match e {
-            hub::HubError::Denied(_) => store::hub_refusal(model),
+        let hub = Hub::from_env();
+        return hub.text(model, "main", "config.json").map_err(|e| match e {
+            // (a gated model the token cannot reach: said so, and how to get access, #243)
+            hub::HubError::Denied(_) => store::refused(&hub, model, None),
             e => Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection"),
         });
     }
@@ -3396,7 +3428,7 @@ pub fn fetch(a: &Args) -> i32 {
         let model = packed.as_deref().unwrap_or(rest);
         let (hub, remote, wanted) = store::hub_plan_as(model, &ui, dynamic.is_some())?;
         let text = hub.text(model, "main", "config.json").map_err(|e| match e {
-            hub::HubError::Denied(_) => store::hub_refusal(model),
+            hub::HubError::Denied(_) => store::refused(&hub, model, Some(&remote)),
             e => Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection and run this again"),
         })?;
         // (a pre-packed level's model is one the levels' engines run, which the run checks; any other is held to the table here, as `table_check` held its name)
@@ -3404,7 +3436,13 @@ pub fn fetch(a: &Args) -> i32 {
         if packed.is_none() && dynamic.is_none() {
             supported_in(&short_name(model), &c)?;
         }
-        store::download(&hub, &remote, &wanted, model, &ui)
+        let fetched = hub.missing(&remote, &wanted) > 0;
+        store::download(&hub, &remote, &wanted, model, &ui)?;
+        // (the model's license as the Hub states it, with its card's link: said by every pull, and by a download's end where it fetched something, #243)
+        if !fetched {
+            ui.borrow_mut().line(&crate::license::line(&remote.repo, &remote.license, hub.endpoint()));
+        }
+        Ok(())
     })();
     match r {
         Ok(()) => 0,

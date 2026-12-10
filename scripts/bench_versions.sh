@@ -9,7 +9,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 size() { stat -f %z "$1" 2>/dev/null || stat -c %s "$1"; }
-now() { python3 -c 'import time; print(time.time())'; }
+# (the wall clock in seconds with its fraction: bash 5's EPOCHREALTIME, else Perl's, on a Mac's bash 3.2)
+now() { if [ -n "${EPOCHREALTIME:-}" ]; then echo "${EPOCHREALTIME/,/.}"; else perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; fi; }
 while [ $# -ge 2 ]; do
     old="$1"; new="$2"; shift 2
     n=$(size "$new"); wl=27; [ "$n" -gt $((1 << 27)) ] && wl=31

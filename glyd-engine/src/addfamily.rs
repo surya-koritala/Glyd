@@ -55,7 +55,9 @@ pub fn fixture_configs(engine: &Path) -> Result<Vec<(String, Value)>> {
     for f in files(&root.join("fixtures/headers"))?.into_iter().filter(|f| f.ends_with(".json")) {
         let h = read_json(&root.join("fixtures/headers").join(&f))?;
         let text = h["config"].as_str().ok_or_else(|| Error(format!("headers/{f}: no config in the record")))?;
-        out.push((format!("headers/{f}"), serde_json::from_str(text).map_err(|e| Error(format!("headers/{f}: its config: {e}")))?));
+        let c: Value = serde_json::from_str(text).map_err(|e| Error(format!("headers/{f}: its config: {e}")))?;
+        // (an MLX release's: the config of the 16-bit directory it is decoded into, which the engine reads: src/quantized.rs)
+        out.push((format!("headers/{f}"), crate::quantized::mlx_made_config(&c).unwrap_or(c)));
     }
     for f in files(&root.join("runtime"))?.into_iter().filter(|f| f.ends_with("_model.json")) {
         out.push((format!("runtime/{f}"), read_json(&root.join("runtime").join(&f))?["config"].clone()));
@@ -75,8 +77,10 @@ fn digests(d: &crate::runtime::describe::Described) -> (String, String) {
     let looped = d.looped.map_or(String::new(), |l| format!(" {l:?}"));
     // (and a tower of stages with its roles, likewise)
     let tower = d.tower.as_ref().map_or(String::new(), |t| format!(" {t:?} {:?}", d.vision.as_ref().map(|v| (&v.own, &v.blocks))));
+    // (and an audio tower with its roles, likewise)
+    let audio = d.audio.as_ref().map_or(String::new(), |(a, v)| format!(" {a:?} {:?}", (&v.own, &v.blocks)));
     (
-        digest(&format!("{:?} {}{looped}{tower}", d.desc, d.mtp_layers)),
+        digest(&format!("{:?} {}{looped}{tower}{audio}", d.desc, d.mtp_layers)),
         digest(&format!("{:?}", (&d.embed, &d.final_norm, &d.head, &d.blocks, &d.extra, &d.scales, &d.shapes))),
     )
 }
@@ -110,6 +114,9 @@ pub const NOT_KINDCHECKED: &[(&str, &str)] = &[
         "qwen4x-cb",
         "its experts are read from a codes pack at two bits, not from the checkpoint the CPU reference of the layer kinds reads: its logits case holds the expert cache",
     ),
+    ("qwen4x-precise", "Ibis's precise mode: its experts are read from a codes pack, as qwen4x-cb's; its logits case holds the mode through the expert cache"),
+    ("qwen4x-best", "Ibis's best mode: its experts are read from a codes pack, as qwen4x-cb's; its logits case holds the mode through the expert cache"),
+    ("qwen4x-fast", "Ibis's fast mode: its experts are read from a codes pack, as qwen4x-cb's; its logits case holds the mode through the expert cache"),
 ];
 
 /// The cases whose small model holds tensors its description does not read, each with why. Any other may not: a save holds only what a description reads,
