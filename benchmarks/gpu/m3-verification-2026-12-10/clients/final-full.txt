@@ -1,0 +1,26 @@
+== 2026-12-10T13:09:39Z ready after 192 s: Qwen/Qwen4-35B-A3B:wren --context 65536 --users 2 --reasoning-effort-map '{"none":{"enable_thinking":false},"minimal":{"enable_thinking":false},"medium":"high"}'
+== card in use: 20908 MiB, 23034 MiB
+== agents
+== claude
+2.1.337 (Claude Code)
+[claude-code:unrecognized_model] {"model":"glyd","query_source":"sdk"}
+PASS claude: 2 tool calls, answer.txt and the reply hold the word
+== continue
+PASS continue: 2 tool calls, answer.txt and the reply hold the word
+== hermes
+PASS hermes: 2 tool calls, answer.txt and the reply hold the word
+== 0 failed in all (records in /data/glyd-scratch/v842/out/agents-final)
+== open-webui
+PASS the_model_list_has_the_glyd_model_from_both_connections
+PASS chat_through_ollama
+PASS chat_through_openai
+PASS a_streamed_chat
+  ollama: calls ['code_word']; reply ''
+PASS a_tool_call_through_ollama
+  openai: calls ['code_word', None, None]; reply ''
+PASS a_tool_call_through_openai
+all passed
+== continue, connect settings
+glyd-plain-7731
+answer.txt: glyd-plain-7731
+== 2026-12-10T13:13:06Z done, status 0

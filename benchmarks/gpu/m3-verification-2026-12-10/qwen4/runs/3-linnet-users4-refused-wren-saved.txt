@@ -1,0 +1,42 @@
+== lock taken 2026-12-10T05:19:46Z
+card: 749 MiB, 16376 MiB; processes: 1922438, ~/actions-runners/cpu-3/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252 MiB;
+ram (GiB): total 60, used 34, free 18, cache 8, available 26
+
+=== users4,linnet 05:19:46
+serve linnet-users4 (Qwen/Qwen4-35B-A3B:linnet --users 4 --context 8192): up=0 after 1.5891 s
+glyd: Qwen4-35B-A3B at the linnet level takes about 25.5 GiB of GPU memory at 8192 tokens of context, and the NVIDIA GeForce RTX 4080 SUPER has 14.6 GiB free; with its experts in the computer's memory it needs 28.7 GiB of the computer's memory (20.6 GiB of experts, 2.0 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets) besides at least 7.0 GiB of GPU memory, and this computer has 26.0 GiB free.
+  A level that is named is that level or a refusal, never another, with --yes or without. It loads at the wren level (8192 tokens of context): glyd run Qwen/Qwen4-35B-A3B:wren
+
+=== rm 05:19:47
+deleting $W/home/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i5 (21G)
+/dev/nvme1n1p2  915G  786G   83G  91% /
+
+=== saved,wren 05:19:47
+serve wren-1 (Qwen/Qwen4-35B-A3B:wren ): up=1 after 236.15 s
+card: 14116 MiB, 16376 MiB; processes: 4125280, /w/target/release/glyd, 13328 MiB;369933, [No data], 252 MiB;
+ram (GiB): total 60, used 45, free 3, cache 30, available 15
+reply in 1.954 s: "content":"Paris"
+The ladder, from wren at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 32768 tokens, with
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+There is no pre-packed download of Qwen4-35B-A3B at the wren level.
+Packing Qwen4-35B-A3B's experts for this GPU (wren), once; every later start reads them from there: ~/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i4
+Packed in 3m05s (18.1 GB).
+Qwen4-35B-A3B at the wren level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.
+Qwen4-35B-A3B: about 8.7 GiB on the GPU at the wren level (about 4.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+Plan: wren level, 32768 tokens of context for each of 4 users: 8.7 GiB of weights on the GPU, 3.9 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.6 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.6 GiB free; experts: 104 places a layer of 256 on the GPU, 16.9 GiB in the computer's memory (1.8 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 3m55s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 8.1 GiB of weights loaded (the plan counted 8.7 GiB), 32768 tokens of context.
+17G	$W/home/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i4
+serve wren-2 (Qwen/Qwen4-35B-A3B:wren ): up=1 after 42.324 s
+card: 14099 MiB, 16376 MiB; processes: 2117745, /w/target/release/glyd, 13568 MiB;
+ram (GiB): total 60, used 34, free 14, cache 30, available 26
+reply in 1.434 s: "content":"Paris"
+The ladder, from wren at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 32768 tokens, with
+There is no pre-packed download of Qwen4-35B-A3B at the wren level.
+Qwen4-35B-A3B at the wren level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.
+Qwen4-35B-A3B: about 9.0 GiB on the GPU at the wren level (about 4.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+Plan: wren level, 32768 tokens of context for each of 4 users: 9.0 GiB of weights on the GPU, 3.9 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free; experts: 108 places a layer of 256 on the GPU, 16.9 GiB in the computer's memory (1.8 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 41s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 8.4 GiB of weights loaded (the plan counted 9.0 GiB), 32768 tokens of context.
+17G	$W/home/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i4
+== lock given back 2026-12-10T05:24:37Z

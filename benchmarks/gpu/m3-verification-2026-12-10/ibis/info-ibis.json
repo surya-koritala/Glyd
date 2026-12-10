@@ -1,0 +1,208 @@
+{
+ "level": {
+  "requested": "hummingbird",
+  "effective": "hummingbird",
+  "lossless": false
+ },
+ "precision": {
+  "weights": "hummingbird level: the routed experts a few bits each, packed by their use, the rest the release's weights exactly",
+  "activations": "bf16",
+  "sums": "fp32",
+  "kv": "bf16",
+  "state": "not reported"
+ },
+ "defaults": {
+  "temperature": 0.5,
+  "top_p": 0.95,
+  "top_k": 20,
+  "min_p": 0.1,
+  "repetition_penalty": 1,
+  "presence_penalty": 0,
+  "frequency_penalty": 0,
+  "samplers": [
+   "top_n_sigma",
+   "top_k",
+   "temperature",
+   "typical_p",
+   "top_p",
+   "min_p",
+   "xtc"
+  ],
+  "max_tokens": null,
+  "completions_max_tokens": 16,
+  "thinking": false,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  },
+  "reasoning_effort_map": {},
+  "reasoning_budget": null,
+  "return_tokens_as_token_ids": false,
+  "max_logprobs": 20,
+  "exact_replies": false
+ },
+ "memory": {
+  "gpu": 0,
+  "measured_at": 1796884179.351,
+  "engine_bytes": 13219639924,
+  "weights_bytes": 7607158108,
+  "kv_bytes": 3726852096,
+  "state_bytes": 462569504,
+  "scratch_bytes": 1423060216,
+  "peak_bytes": 13219639924,
+  "peak_at": 1796884178.602,
+  "peak_since": 1796884136.46,
+  "device_total_bytes": 16717119488,
+  "device_free_bytes": 1887764480,
+  "devices": [
+   {
+    "gpu": 0,
+    "engine_bytes": 13219639924,
+    "peak_bytes": 13219639924,
+    "peak_at": 1796884178.602
+   }
+  ],
+  "not_counted": [
+   "the CUDA context and the kernels' code",
+   "cuBLAS's own workspace",
+   "the computer's memory"
+  ],
+  "pressure": {
+   "taken_bytes": 0,
+   "base_bytes": null,
+   "measured_at": null,
+   "since": null,
+   "most_bytes": 0,
+   "last_seen": null,
+   "short_steps": 0,
+   "short_at": null,
+   "short_error": null,
+   "sent_back": 0,
+   "ended": 0,
+   "holding": false,
+   "words": null
+  }
+ },
+ "load": {
+  "mode": "auto",
+  "uncached": true,
+  "lock": false,
+  "locked_bytes": 0,
+  "lock_refused_bytes": 0,
+  "pinned_bytes": 25531752,
+  "lock_limit_bytes": 8388608,
+  "lock_limit": "RLIMIT_MEMLOCK (ulimit -l)",
+  "warnings": []
+ },
+ "modalities": {
+  "input": [
+   "text",
+   "image"
+  ],
+  "output": [
+   "text"
+  ]
+ },
+ "model": {
+  "id": "Qwen/Qwen3.8-Flash-Next:hummingbird",
+  "repo": null,
+  "revision": null,
+  "files": [
+   {
+    "name": ".gitattributes",
+    "bytes": 1570
+   },
+   {
+    "name": "LICENSE",
+    "bytes": 3235
+   },
+   {
+    "name": "README.md",
+    "bytes": 65155
+   },
+   {
+    "name": "chat_template.jinja",
+    "bytes": 8952
+   },
+   {
+    "name": "config.json",
+    "bytes": 4745
+   },
+   {
+    "name": "generation_config.json",
+    "bytes": 202
+   },
+   {
+    "name": "merges.txt",
+    "bytes": 3353259
+   },
+   {
+    "name": "model-00001.safetensors",
+    "bytes": 3938125928
+   },
+   {
+    "name": "model-00002.safetensors",
+    "bytes": 3895021600
+   },
+   {
+    "name": "model-00003.safetensors",
+    "bytes": 3895021600
+   },
+   {
+    "name": "model-00004.safetensors",
+    "bytes": 3895021600
+   },
+   {
+    "name": "model-00005.safetensors",
+    "bytes": 3895021600
+   },
+   {
+    "name": "model-00006.safetensors",
+    "bytes": 3895021608
+   },
+   {
+    "name": "model-00007.safetensors",
+    "bytes": 3895103664
+   },
+   {
+    "name": "model-00008.safetensors",
+    "bytes": 3978625544
+   },
+   {
+    "name": "model-00009.safetensors",
+    "bytes": 3359304912
+   },
+   {
+    "name": "model-00010.safetensors",
+    "bytes": 2568464872
+   },
+   {
+    "name": "model.safetensors.index.json",
+    "bytes": 143646
+   },
+   {
+    "name": "preprocessor_config.json",
+    "bytes": 390
+   },
+   {
+    "name": "tokenizer.json",
+    "bytes": 12809320
+   },
+   {
+    "name": "tokenizer_config.json",
+    "bytes": 17928
+   },
+   {
+    "name": "video_preprocessor_config.json",
+    "bytes": 385
+   },
+   {
+    "name": "vocab.json",
+    "bytes": 6722759
+   }
+  ]
+ },
+ "limits": {
+  "context_tokens": 32768,
+  "concurrency": 4
+ }
+}

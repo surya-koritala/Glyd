@@ -1,0 +1,111 @@
+# dnv (bf16 release: dory; reference: vllm)
+
+## The token ids each engine makes of the eight prompts (A: Glyd, B: the reference; /tokenize)
+prompt       tokens_a  tokens_b  same  first_diff  a_ids_there  b_ids_there
+c-short      5         5         yes   -           -            -
+c-code       15        15        yes   -           -            -
+c-list       15        15        yes   -           -            -
+c-long       1730      1730      yes   -           -            -
+chat-short   32        32        yes   -           -            -
+chat-system  33        33        yes   -           -            -
+chat-turns   51        51        yes   -           -            -
+chat-long    1732      1732      yes   -           -            -
+
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+dnv-vllm-bf16 | dnv-vllm-bf16-again | 8/8 | 6/8 | 453/455 | 2272 | 0.010107082334506606 | 0 | 0.1994485855102539 | 0.4275245666503906
+dnv-vllm-f16 | dnv-vllm-bf16 | 8/8 | 3/8 | 358/363 | 1795 | 0.04763030917421681 | 0.02995777130126953 | 0.26692676544189453 | 1.203568458557129
+dnv-vllm-bf16 | dnv-glyd | 8/8 | 4/8 | 352/356 | 1745 | 0.07558778574544793 | 0.05019867390742405 | 0.3606506170313253 | 0.881709481535232
+dnv-vllm-f16 | dnv-glyd | 8/8 | 4/8 | 367/371 | 1828 | 0.06281419719602022 | 0.043709345061818894 | 0.291692345920211 | 0.8662289739827891
+dory-vllm-bf16 | dnv-vllm-bf16 | 8/8 | 1/8 | 176/183 | 801 | 0.5183470981324328 | 0.35757970809936523 | 2.71209716796875 | 3.109841823577881
+dory-glyd | dnv-glyd | 8/8 | 2/8 | 231/237 | 1049 | 0.49974065247262217 | 0.3126655134908347 | 2.7488857967450677 | 5.535641535084142
+dory-vllm-bf16 | dory-glyd | 8/8 | 4/8 | 349/353 | 1725 | 0.08776015691205524 | 0.057150209757450554 | 0.42712581156028406 | 0.8398157048031507
+dory-vllm-bf16 | dnv-glyd | 8/8 | 2/8 | 211/217 | 955 | 0.5179344037812403 | 0.34520367181516676 | 2.697180506534444 | 4.142138520917406
+
+## dnv-vllm-bf16 (A) against dnv-vllm-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff     a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                    63        -                     -                    -                    -
+c-code       15             yes              64        64        none        64               64/64      0                    63        -                     -                    -                    -
+c-list       15             yes              64        64        none        64               64/64      0                    63        -                     -                    -                    -
+c-long       1730           yes              64        64        6           7                6/7        0.10100436210632324  1         0.02629375457763672   0.07758712768554688  -1.7768443822860718  -1.8232252597808838
+chat-short   32             yes              64        64        none        64               64/64      0                    63        -                     -                    -                    -
+chat-system  33             yes              64        64        none        64               64/64      0                    63        -                     -                    -                    -
+chat-turns   51             yes              64        64        none        64               64/64      0                    63        -                     -                    -                    -
+chat-long    1732           yes              64        64        63          64               63/64      0.4275245666503906   58        0.036640167236328125  0.1405181884765625   -1.187088966369629   -1.2862454652786255
+
+## dnv-vllm-f16 (A) against dnv-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff       b_margin_at_diff      a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        5           6                5/6        0.07446861267089844  0         0.02930927276611328    0.0224151611328125    -2.17926287651062    -2.1995656490325928
+c-code       15             yes              64        64        none        64               64/64      0.26692676544189453  16        -                      -                     -                    -
+c-list       15             yes              64        64        none        64               64/64      0.7597494125366211   16        -                      -                     -                    -
+c-long       1730           yes              64        64        60          61               60/61      0.29611730575561523  35        0.035884857177734375   0.004309654235839844  -2.6230738162994385  -2.6310667991638184
+chat-short   32             yes              64        64        none        64               64/64      1.203568458557129    9         -                      -                     -                    -
+chat-system  33             yes              64        64        53          54               53/54      0.3606424331665039   17        0.0006465911865234375  0.04655265808105469   -0.6938300132751465  -0.7170593738555908
+chat-turns   51             yes              64        64        14          15               14/15      0.21008968353271484  4         0.0570068359375        0.0017242431640625    -0.9531718492507935  -0.9279453158378601
+chat-long    1732           yes              64        64        34          35               34/35      0.29756736755371094  16        0.029903411865234375   0.03965568542480469   -0.8667221665382385  -0.8673474788665771
+
+## dnv-vllm-bf16 (A) against dnv-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        17          18               17/18      0.2158958370509083   10        0.015087127685546875  0.125             -1.4748260974884033  -1.5341653561643582
+c-code       15             yes              64        64        none        64               64/64      0.5528816194945883   35        -                     -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.881709481535232    16        -                     -                 -                    -
+c-long       1730           yes              64        64        31          32               31/32      0.17129970480538503  29        0.09741497039794922   0.0625            -2.9238646030426025  -2.8897526938363853
+chat-short   32             yes              64        64        none        64               64/64      0.5304518579263906   9         -                     -                 -                    -
+chat-system  33             yes              64        64        none        64               64/64      0.4291065934265603   17        -                     -                 -                    -
+chat-turns   51             yes              64        64        14          15               14/15      0.44770049952179036  0         0.0017242431640625    0.125             -0.9279453158378601  -0.9820017050666578
+chat-long    1732           yes              64        64        34          35               34/35      0.3794629612160456   11        0.03965568542480469   0.125             -0.8673474788665771  -0.9193208893936351
+
+## dnv-vllm-f16 (A) against dnv-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff       b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        5           6                5/6        0.08942401619174944  4         0.02930927276611328    0                 -2.17926287651062    -2.1610111571596526
+c-code       15             yes              64        64        none        64               64/64      0.4230340929442953   35        -                      -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.2741623701136007   35        -                      -                 -                    -
+c-long       1730           yes              64        64        31          32               31/32      0.14745599603115167  1         0.07500076293945312    0.0625            -2.902719736099243   -2.8897526938363853
+chat-short   32             yes              64        64        none        64               64/64      0.8662289739827891   9         -                      -                 -                    -
+chat-system  33             yes              64        64        53          54               53/54      0.2837907072936545   17        0.0006465911865234375  0.125             -0.6938300132751465  -0.75795932802869
+chat-turns   51             yes              64        64        22          23               22/23      0.3764791478982552   0         0.05916023254394531    0.125             -1.163010835647583   -1.1897700336723886
+chat-long    1732           yes              64        64        none        64               64/64      0.5806821763546104   56        -                      -                 -                    -
+
+## dory-vllm-bf16 (A) against dnv-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff     b_margin_at_diff     a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        5           6                5/6        0.8375077247619629  0         0.10560417175292969  0.0224151611328125   -2.194639205932617   -2.1995656490325928
+c-code       15             yes              64        64        none        64               64/64      3.109841823577881   5         -                    -                    -                    -
+c-list       15             yes              64        64        23          24               23/24      1.950758934020996   13        0.1163787841796875   0.16724395751953125  -0.7533699870109558  -0.7807003259658813
+c-long       1730           yes              64        64        6           7                6/7        1.021423578262329   4         0.7267323732376099   0.02629375457763672  -2.2142672538757324  -1.7768443822860718
+chat-short   32             yes              64        64        2           3                2/3        3.088425636291504   0         0.9823379516601562   0.461212158203125    -1.3019046783447266  -0.9558402895927429
+chat-system  33             yes              64        64        28          29               28/29      3.0424394607543945  3         0.6400929093360901   0.14138031005859375  -1.5996429920196533  -1.081345558166504
+chat-turns   51             yes              64        64        14          15               14/15      2.122757911682129   0         0.34569549560546875  0.0017242431640625   -1.0968096256256104  -0.9279453158378601
+chat-long    1732           yes              64        64        34          35               34/35      2.648303985595703   13        0.2603473663330078   0.03965568542480469  -1.1089364290237427  -0.8673474788665771
+
+## dory-glyd (A) against dnv-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        5           6                5/6        0.7374329436800018  0         0.0625            0                 -2.1503964904950887  -2.1610111571596526
+c-code       15             yes              64        64        none        64               64/64      2.9374972207852785  56        -                 -                 -                    -
+c-list       15             yes              64        64        40          41               40/41      5.535641535084142   36        0.0625            0.625             -1.6524875127926357  -2.184300949701502
+c-long       1730           yes              64        64        6           7                6/7        0.9584297094241414  4         0.6875            0.0625            -2.1776763165516666  -1.7812043551941183
+chat-short   32             yes              64        64        2           3                2/3        3.6871407165981687  0         1.5               0.25              -1.7025532670018073  -0.832172477592497
+chat-system  33             yes              64        64        28          29               28/29      2.9370330620588163  16        0.5               0.125             -1.627288339105558   -1.0818877489145002
+chat-turns   51             yes              64        64        22          23               22/23      2.3124400334635595  20        0.75              0.125             -1.4852869373261939  -1.1897700336723886
+chat-long    1732           yes              64        64        none        64               64/64      3.8747626624670204  55        -                 -                 -                    -
+
+## dory-vllm-bf16 (A) against dory-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        26          27               26/27      0.21992167139752894  15        0.017240524291992188  0                 -1.1367279291152954  -1.152810585989677
+c-code       15             yes              64        64        none        64               64/64      0.6222732603154526   51        -                     -                 -                    -
+c-list       15             yes              64        64        23          24               23/24      0.24421588088605262  4         0.1163787841796875    0                 -0.7533699870109558  -0.6934644780879893
+c-long       1730           yes              64        64        25          26               25/26      0.1482442249193774   0         0.07844734191894531   0                 -0.9959039688110352  -0.9487698949178949
+chat-short   32             yes              64        64        none        64               64/64      0.7781464156768756   0         -                     -                 -                    -
+chat-system  33             yes              64        64        none        64               64/64      0.8398157048031507   0         -                     -                 -                    -
+chat-turns   51             yes              64        64        19          20               19/20      0.6751110954236275   0         0.048274993896484375  0                 -0.7553983926773071  -0.7305617044483199
+chat-long    1732           yes              64        64        none        64               64/64      0.6020090839816348   56        -                     -                 -                    -
+
+## dory-vllm-bf16 (A) against dnv-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        5           6                5/6        0.8418352857062956  0         0.10560417175292969   0                 -2.194639205932617   -2.1610111571596526
+c-code       15             yes              64        64        none        64               64/64      3.0817541013942495  5         -                     -                 -                    -
+c-list       15             yes              64        64        23          24               23/24      2.0133422354960437  13        0.1163787841796875    0.25              -0.7533699870109558  -0.8264101586446699
+c-long       1730           yes              64        64        6           7                6/7        1.0177947640789284  4         0.7267323732376099    0.0625            -2.2142672538757324  -1.7812043551941183
+chat-short   32             yes              64        64        2           3                2/3        2.9609593582271927  0         0.9823379516601562    0.25              -1.3019046783447266  -0.832172477592497
+chat-system  33             yes              64        64        28          29               28/29      3.081543670941361   16        0.6400929093360901    0.125             -1.5996429920196533  -1.0818877489145002
+chat-turns   51             yes              64        64        19          20               19/20      1.7918706350266014  1         0.048274993896484375  0.125             -0.7553983926773071  -0.8056747794508361
+chat-long    1732           yes              64        64        none        64               64/64      4.142138520917406   55        -                     -                 -                    -

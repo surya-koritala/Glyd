@@ -81,13 +81,49 @@ arguments are of the schema's types, enums and bounds, and every key the schema'
 tool says `"strict": true` (both in the [API reference](api.md), Calls held to their schemas). An agent sends every tool's schema with each request, and a long
 task grows the chat: start the server with a context to fit it (`--context N`, above).
 
+## Coding agents
+
+An agent sends its instructions and every tool's schema with each request: Claude Code's are about 11,800 tokens before the task's first word, so start
+the server with room for them and the work (`glyd serve MODEL --context 65536`). Each agent below was run against a server through a task that takes
+tool calls (read a file, write another, say what was in it); the model's words decide how well it works, so give it a model that calls tools.
+
+**Claude Code.** `ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_API_KEY=none claude`. Add `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` so that it
+does not call its maker's other services. `claude -p "TASK" --allowedTools Read Write` runs one task without asking.
+
+**Continue** (its editor extension and its command line `cn`, `npm i -g @continuedev/cli`). Both read `~/.continue/config.yaml`, which `glyd connect continue`
+prints; `cn` called its tools with those settings as they are. `cn -p "TASK" --auto` runs one task with its tools allowed; each session is kept in
+`~/.continue/sessions/`.
+
+**Hermes Agent** (`pip install hermes-agent`, Python 3.11 to 3.13, in a virtual environment of its own: it pins its packages). Give it the server as a custom
+provider in `~/.hermes/config.yaml`:
+
+```yaml
+model:
+  provider: custom
+  default: glyd
+  base_url: http://127.0.0.1:8000/v1
+  api_key: none
+  context_length: 65536
+  max_tokens: 8192
+```
+
+`context_length` is the server's `--context`. Set `max_tokens` too: without it Hermes asks for the whole context as its reply, and the server refuses a
+request whose prompt and reply cannot both fit ("Context length exceeded" in Hermes's words). `hermes chat -q "TASK" -Q -t file` runs one task with its file
+tools. At its first run it downloads a command scanner of its own into `~/.hermes/bin`.
+
+**Reasoning efforts.** A client that sends OpenAI's efforts (`reasoning_effort`, or the Responses API's `reasoning.effort`) to a model whose template takes
+others is refused by the template: Qwen4's takes `off`, `low`, `high` and `xhigh`, and refuses `none`, `minimal` and `medium`. Give the server a table from
+the one to the other: `--reasoning-effort-map '{"none":{"enable_thinking":false},"minimal":{"enable_thinking":false},"medium":"high"}'`.
+
 ## What is checked
 
 The clients are checked in [tests/clients/](https://github.com/surya-koritala/Glyd/tree/main/tests/clients): `run.sh URL [KEY]`
 runs the OpenAI, Anthropic, Ollama, LangChain and Open Responses checks, each with the newest release of its library, against a
-running server, and `openwebui_check.py` checks an Open WebUI container. Claude Code and Open WebUI were run against the
-server; the [API reference](api.md), Connecting tools, says on what. Continue's settings are printed by `glyd connect`; a session with Continue
-is not recorded.
+running server; `agents_check.sh URL` runs Claude Code, Continue's `cn` and Hermes Agent, each in a throwaway environment, through the task above and
+checks the file each wrote, its reply and its record of the session; `openwebui_check.py URL --tools` checks an Open WebUI container, a tool of its own
+called through each of its connections. All of them ran against Qwen4-35B-A3B at wren on a 24 GB card on 2026-12-10
+([the record](https://github.com/surya-koritala/Glyd/tree/main/benchmarks/gpu/m3-verification-2026-12-10/clients)). Open WebUI runs a tool and asks for the
+reply in a chat of its own page; to a caller of its API it hands the model's call, which is what the check sees.
 
 `tiny_check.py` is what the GPU job runs against a small random model made there. Its words are random characters, so it checks what a client can rely on whatever the
 weights write: the OpenAI, Anthropic, Ollama and LangChain clients, and the two agent frameworks above, each through a forced tool call, the tool run with its arguments,

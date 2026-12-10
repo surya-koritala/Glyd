@@ -1,0 +1,54 @@
+[
+ {
+  "prompt": "Count from 1 to 60, separated by spaces.",
+  "same": true,
+  "tokens": [
+   171,
+   171
+  ],
+  "same_first": 171,
+  "words": [
+   60,
+   60
+  ]
+ },
+ {
+  "prompt": "List the letters of the English alphabet from A to Z, separated by spaces.",
+  "same": true,
+  "tokens": [
+   27,
+   27
+  ],
+  "same_first": 27,
+  "words": [
+   26,
+   26
+  ]
+ },
+ {
+  "prompt": "Count down from 50 to 1, separated by spaces.",
+  "same": true,
+  "tokens": [
+   141,
+   141
+  ],
+  "same_first": 141,
+  "words": [
+   50,
+   50
+  ]
+ },
+ {
+  "prompt": "Write the word banana 40 times, separated by spaces.",
+  "same": true,
+  "tokens": [
+   39,
+   39
+  ],
+  "same_first": 39,
+  "words": [
+   38,
+   38
+  ]
+ }
+]

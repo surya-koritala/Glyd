@@ -1,0 +1,192 @@
+== aion-glyd (ready after (s): 24.1 )
+glyd: PureTensorAI/Aion-1.0-Instruct-2.3B-NVFP4A16 holds quantized weights: compressed-tensors NVFP4 (196 matrices). Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points (MLX's: biases) and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, no
+glyd: decoding PureTensorAI/Aion-1.0-Instruct-2.3B-NVFP4A16 as a 16-bit checkpoint (4.6 GB of bf16 weights) in ~/.cache/glyd/quantized/models--PureTensorAI--Aion-1.0-Instruct-2.3B-NVFP4A16/8337f170a8d9
+PureTensorAI/Aion-1.0-Instruct-2.3B-NVFP4A16: about 3.1 GiB on the GPU at the penguin level (about 10.8 bits per weight, every weight is the quantized checkpoint's, decoded: as lossy as the checkpoint), in place of 4.3 GiB of bf16.
+Ready in 6s: PureTensorAI/Aion-1.0-Instruct-2.3B-NVFP4A16 on the NVIDIA GeForce RTX 4080 SUPER, 2.8 GiB of weights loaded (the plan counted 3.1 GiB), 8192 tokens of context.
+
+== aion-sgl-bf16 (the server did not come up )
+ValueError: The repository hub/models--PureTensorAI--Aion-1.0-Instruct-2.3B-NVFP4A16/snapshots/35f8db16b637b0f132a82fbd5fecf287faec00d8 contains custom code which must be executed to correctly load the model. You can inspect the repository content at hub/models--PureTensorAI--Aion-1.0-Instruct-2.3B-NVFP4A16/snapshots/35f8db16b63
+Please pass the argument `trust_remote_code=True` to allow custom code to be run.
+
+== aion-vllm-bf16 (the server did not come up )
+pydantic_core._pydantic_core.ValidationError: 1 validation error for ModelConfig
+  Value error, The repository hub/models--PureTensorAI--Aion-1.0-Instruct-2.3B-NVFP4A16/snapshots/35f8db16b637b0f132a82fbd5fecf287faec00d8 contains custom code which must be executed to correctly load the model. You can inspect the repository content at hub/models--PureTensorAI--Aion-1.0-Instruct-2.3B-NVFP4A16/snapshots/35f8db16
+Please pass the argument `trust_remote_code=True` to allow custom code to be run. [type=value_error, input_value=ArgsKwargs((), {'model': ...rer_num_workers': None}), input_type=ArgsKwargs]
+
+== cnf4-glyd (ready after (s): 32.2 )
+glyd: ubr-physical-ai/Cosmos3-Edge-NF4-bnb holds quantized weights: bitsandbytes NF4 (169 matrices). Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points (MLX's: biases) and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not the release's 
+glyd: decoding ubr-physical-ai/Cosmos3-Edge-NF4-bnb as a 16-bit checkpoint (4.9 GB of bf16 weights) in ~/.cache/glyd/quantized/models--ubr-physical-ai--Cosmos3-Edge-NF4-bnb/0b88a18c9b08
+ubr-physical-ai/Cosmos3-Edge-NF4-bnb: about 2.4 GiB on the GPU at the penguin level (about 10.8 bits per weight, every weight is the quantized checkpoint's, decoded: as lossy as the checkpoint), in place of 3.6 GiB of bf16.
+Ready in 17s: ubr-physical-ai/Cosmos3-Edge-NF4-bnb on the NVIDIA GeForce RTX 4080 SUPER, 2.4 GiB of weights, 8192 tokens of context.
+
+== cnf4-sgl-bf16-nobnb (the server did not come up )
+[2026-12-10 11:20:08] bitsandbytes quantization is not fully optimized yet. The speed can be slower than non-quantized models.
+[2026-12-10 11:20:14] bitsandbytes quantization is not fully optimized yet. The speed can be slower than non-quantized models.
+[2026-12-10 11:20:24 PID110] bitsandbytes quantization is not fully optimized yet. The speed can be slower than non-quantized models.
+[2026-12-10 11:20:32 PID110] bitsandbytes quantization is not fully optimized yet. The speed can be slower than non-quantized models.
+ModuleNotFoundError: No module named 'bitsandbytes'
+ImportError: Please install bitsandbytes>=0.46.1 via `pip install bitsandbytes>=0.46.1` to use bitsandbytes quantizer.
+
+== cnf4-sgl-bf16 (the server did not come up )
+bitsandbytes                             0.50.2
+NotImplementedError
+RuntimeError: No accelerator (CUDA, XPU, HPU, NPU, MUSA, MPS, MLU) or platform plugin is available.
+
+== cnf4-sgl-f32 (the server did not come up )
+[2026-12-10 11:20:56] bitsandbytes quantization is not fully optimized yet. The speed can be slower than non-quantized models.
+[2026-12-10 11:20:59] bitsandbytes quantization is not fully optimized yet. The speed can be slower than non-quantized models.
+[2026-12-10 11:21:11 PID105] bitsandbytes quantization is not fully optimized yet. The speed can be slower than non-quantized models.
+[2026-12-10 11:21:21 PID105] bitsandbytes quantization is not fully optimized yet. The speed can be slower than non-quantized models.
+ModuleNotFoundError: No module named 'bitsandbytes'
+ImportError: Please install bitsandbytes>=0.46.1 via `pip install bitsandbytes>=0.46.1` to use bitsandbytes quantizer.
+
+== cnf4-vllm-bf16 (the server did not come up )
+pydantic_core._pydantic_core.ValidationError: 1 validation error for ModelConfig
+  Value error, Unknown quantization method: bitsandbytes. Must be one of ['awq', 'auto_awq', 'fp8', 'w4afp8', 'fbgemm_fp8', 'modelopt', 'modelopt_fp4', 'modelopt_mxfp8', 'modelopt_int8', 'modelopt_mixed', 'auto_gptq', 'gptq', 'gptq_marlin', 'awq_marlin', 'humming', 'compressed-tensors', 'experts_int8', 'quark', 'moe_wna16', 'tor
+
+== dfp8-glyd (ready after (s): 16.3 )
+glyd: UntrainedExperts/granite-docling-v2-2b-FP8 holds quantized weights: compressed-tensors FP8 (168 matrices). Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points (MLX's: biases) and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not th
+glyd: decoding UntrainedExperts/granite-docling-v2-2b-FP8 as a 16-bit checkpoint (4.8 GB of bf16 weights) in ~/.cache/glyd/quantized/models--UntrainedExperts--granite-docling-v2-2b-FP8/7917d3e7f4a3
+UntrainedExperts/granite-docling-v2-2b-FP8: about 2.3 GiB on the GPU at the penguin level (about 10.8 bits per weight, every weight is the quantized checkpoint's, decoded: as lossy as the checkpoint), in place of 3.2 GiB of bf16.
+Ready in 1s: UntrainedExperts/granite-docling-v2-2b-FP8 on the NVIDIA GeForce RTX 4080 SUPER, 2.1 GiB of weights loaded (the plan counted 2.3 GiB), 8192 tokens of context.
+
+== dfp8-vllm-bf16 (ready after (s): 38.2 )
+DEBUG 12-10 11:15:17 Using scheme: CompressedTensorsW8A8Fp8 for model.text_model.layers.0.self_attn.qkv_proj
+INFO 12-10 11:15:18 Backends selected for TransformersMultiModalForCausalLM (hub/models--UntrainedExperts--granite-docling-v2-2b-FP8/snapshots/fa8bfe5d579a71ebc98af24017085afe2f7be25d):
+INFO 12-10 11:15:18   linear    |     2 | unquantized [w=bfloat16]       | model.text_model.embed_tokens, lm_head
+INFO 12-10 11:15:18   linear    |    96 | CutlassFP8ScaledMMLinearKernel | model.text_model.layers.[0-23].self_attn.{o_proj,qkv_proj}, model.text_model.layers.[0-23].mlp.{down_proj,gate_up_proj}
+
+== dfp8-vllm-f16 (ready after (s): 31.2 )
+DEBUG 12-10 11:25:09 Using scheme: CompressedTensorsW8A8Fp8 for model.text_model.layers.0.self_attn.qkv_proj
+INFO 12-10 11:25:11 Backends selected for TransformersMultiModalForCausalLM (hub/models--UntrainedExperts--granite-docling-v2-2b-FP8/snapshots/fa8bfe5d579a71ebc98af24017085afe2f7be25d):
+INFO 12-10 11:25:11   linear    |     2 | unquantized [w=float16]        | model.text_model.embed_tokens, lm_head
+INFO 12-10 11:25:11   linear    |    96 | CutlassFP8ScaledMMLinearKernel | model.text_model.layers.[0-23].self_attn.{o_proj,qkv_proj}, model.text_model.layers.[0-23].mlp.{down_proj,gate_up_proj}
+
+== dfp8-vllm-f32 (the server did not come up )
+INFO 12-10 11:15:44 Upcasting torch.bfloat16 to torch.float32.
+DEBUG 12-10 11:16:01 Using scheme: CompressedTensorsW8A8Fp8 for model.text_model.layers.0.self_attn.qkv_proj
+INFO 12-10 11:16:03 Backends selected for TransformersMultiModalForCausalLM (hub/models--UntrainedExperts--granite-docling-v2-2b-FP8/snapshots/fa8bfe5d579a71ebc98af24017085afe2f7be25d):
+INFO 12-10 11:16:03   linear    |     2 | unquantized [w=float32]        | model.text_model.embed_tokens, lm_head
+INFO 12-10 11:16:03   linear    |    96 | CutlassFP8ScaledMMLinearKernel | model.text_model.layers.[0-23].self_attn.{o_proj,qkv_proj}, model.text_model.layers.[0-23].mlp.{down_proj,gate_up_proj}
+(EngineCore pid=86) ERROR 12-10 11:16:03 [v1/engine/core.py:1808]     assert out_dtype is torch.bfloat16 or out_dtype is torch.float16
+    assert out_dtype is torch.bfloat16 or out_dtype is torch.float16
+AssertionError
+
+== di8-glyd (ready after (s): 20.7 )
+glyd: Beling86/granite-docling-v2-2b-W8A8-INT8 holds quantized weights: compressed-tensors INT8 (330 matrices). Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points (MLX's: biases) and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not the
+glyd: decoding Beling86/granite-docling-v2-2b-W8A8-INT8 as a 16-bit checkpoint (5.4 GB of bf16 weights) in ~/.cache/glyd/quantized/models--Beling86--granite-docling-v2-2b-W8A8-INT8/87358bc31a7f
+Beling86/granite-docling-v2-2b-W8A8-INT8: about 2.3 GiB on the GPU at the penguin level (about 10.8 bits per weight, every weight is the quantized checkpoint's, decoded: as lossy as the checkpoint), in place of 3.2 GiB of bf16.
+Ready in 3s: Beling86/granite-docling-v2-2b-W8A8-INT8 on the NVIDIA GeForce RTX 4080 SUPER, 2.3 GiB of weights, 8192 tokens of context.
+
+== di8-vllm-bf16 (ready after (s): 37.3 )
+DEBUG 12-10 11:17:04 Using scheme: CompressedTensorsW8A8Int8 for model.text_model.layers.0.self_attn.qkv_proj
+INFO 12-10 11:17:07 Backends selected for TransformersMultiModalForCausalLM (hub/models--Beling86--granite-docling-v2-2b-W8A8-INT8/snapshots/f6f8a0558c98b4153a2649d7f22a73ef4a99c2e2):
+INFO 12-10 11:17:07   linear    |     2 | unquantized [w=bfloat16]        | model.text_model.embed_tokens, lm_head
+INFO 12-10 11:17:07   linear    |    96 | CutlassInt8ScaledMMLinearKernel | model.text_model.layers.[0-23].self_attn.{o_proj,qkv_proj}, model.text_model.layers.[0-23].mlp.{down_proj,gate_up_proj}
+
+== di8-vllm-f16 (ready after (s): 35.1 )
+DEBUG 12-10 11:25:46 Using scheme: CompressedTensorsW8A8Int8 for model.text_model.layers.0.self_attn.qkv_proj
+INFO 12-10 11:25:51 Backends selected for TransformersMultiModalForCausalLM (hub/models--Beling86--granite-docling-v2-2b-W8A8-INT8/snapshots/f6f8a0558c98b4153a2649d7f22a73ef4a99c2e2):
+INFO 12-10 11:25:51   linear    |     2 | unquantized [w=float16]         | model.text_model.embed_tokens, lm_head
+INFO 12-10 11:25:51   linear    |    96 | CutlassInt8ScaledMMLinearKernel | model.text_model.layers.[0-23].self_attn.{o_proj,qkv_proj}, model.text_model.layers.[0-23].mlp.{down_proj,gate_up_proj}
+
+== di8-vllm-f32 (the server did not come up )
+INFO 12-10 11:17:29 Upcasting torch.bfloat16 to torch.float32.
+DEBUG 12-10 11:17:50 Using scheme: CompressedTensorsW8A8Int8 for model.text_model.layers.0.self_attn.qkv_proj
+INFO 12-10 11:17:54 Backends selected for TransformersMultiModalForCausalLM (hub/models--Beling86--granite-docling-v2-2b-W8A8-INT8/snapshots/f6f8a0558c98b4153a2649d7f22a73ef4a99c2e2):
+INFO 12-10 11:17:54   linear    |     2 | unquantized [w=float32]         | model.text_model.embed_tokens, lm_head
+INFO 12-10 11:17:54   linear    |    96 | CutlassInt8ScaledMMLinearKernel | model.text_model.layers.[0-23].self_attn.{o_proj,qkv_proj}, model.text_model.layers.[0-23].mlp.{down_proj,gate_up_proj}
+(EngineCore pid=87) ERROR 12-10 11:17:54 [v1/engine/core.py:1808]     assert out_dtype is torch.bfloat16 or out_dtype is torch.float16
+    assert out_dtype is torch.bfloat16 or out_dtype is torch.float16
+AssertionError
+
+== dmx-glyd (ready after (s): 36.5 )
+glyd: nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8 holds quantized weights: compressed-tensors MXFP8 (288 matrices). Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points (MLX's: biases) and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, no
+glyd: decoding nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8 as a 16-bit checkpoint (8.0 GB of bf16 weights) in ~/.cache/glyd/quantized/models--nvidia--NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8/d3d6133eb4f3
+nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8: about 5.0 GiB on the GPU at the penguin level (about 10.8 bits per weight, every weight is the quantized checkpoint's, decoded: as lossy as the checkpoint), in place of 7.4 GiB of bf16.
+Ready in 18s: nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8 on the NVIDIA GeForce RTX 4080 SUPER, 5.0 GiB of weights, 8192 tokens of context.
+
+== dmx-vllm-bf16 (ready after (s): 25.2 )
+WARNING 12-10 11:11:25 MarlinMxfp8LinearKernel runs QuantKey(f8e4m3fn,scale(u8,dynamic,GroupShape(row=1, col=32)),symmetric) activations as unquantized. Set VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.
+INFO 12-10 11:11:28 Backends selected for DoryForCausalLM (hub/models--nvidia--NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8/snapshots/f57fc2d5353e0a3847ae0544c33e5601672f4065):
+INFO 12-10 11:11:28   linear    |     2 | unquantized [w=bfloat16] | backbone.embeddings, lm_head
+INFO 12-10 11:11:28   linear    |   180 | MarlinMxfp8LinearKernel  | backbone.layers.[0-70 (36)].mixer.{qkv_proj,g_proj,o_proj}, backbone.layers.[1-71 (36)].mixer.{gate_up_proj,down_proj}
+
+== dmx-vllm-f16 (the server did not come up )
+WARNING 12-10 11:24:03 MarlinMxfp8LinearKernel runs QuantKey(f8e4m3fn,scale(u8,dynamic,GroupShape(row=1, col=32)),symmetric) activations as unquantized. Set VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.
+INFO 12-10 11:24:05 Backends selected for DoryForCausalLM (hub/models--nvidia--NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8/snapshots/f57fc2d5353e0a3847ae0544c33e5601672f4065):
+INFO 12-10 11:24:05   linear    |     2 | unquantized [w=float16] | backbone.embeddings, lm_head
+INFO 12-10 11:24:05   linear    |   180 | MarlinMxfp8LinearKernel | backbone.layers.[0-70 (36)].mixer.{qkv_proj,g_proj,o_proj}, backbone.layers.[1-71 (36)].mixer.{gate_up_proj,down_proj}
+RuntimeError: marlin_mm, /workspace/csrc/quantization/marlin/marlin.cu:356, Invalid thread config: thread_m_blocks = 1, thread_k = -1, thread_n = -1, num_threads = -1 for MKN = [2048, 2560, 6144] and num_bits = 8, prob_m_split = 256, group_size = 32, has_zp = 0, is_zp_float = 0, stages = 4, max_shared_mem_new = 101376
+
+== dmx-vllm-f32 (the server did not come up )
+INFO 12-10 11:12:36 Upcasting torch.bfloat16 to torch.float32.
+WARNING 12-10 11:12:44 MarlinMxfp8LinearKernel runs QuantKey(f8e4m3fn,scale(u8,dynamic,GroupShape(row=1, col=32)),symmetric) activations as unquantized. Set VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.
+INFO 12-10 11:12:45 Backends selected for DoryForCausalLM (hub/models--nvidia--NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8/snapshots/f57fc2d5353e0a3847ae0544c33e5601672f4065):
+INFO 12-10 11:12:45   linear    |     2 | unquantized [w=float32] | backbone.embeddings, lm_head
+INFO 12-10 11:12:45   linear    |   180 | MarlinMxfp8LinearKernel | backbone.layers.[0-70 (36)].mixer.{qkv_proj,g_proj,o_proj}, backbone.layers.[1-71 (36)].mixer.{gate_up_proj,down_proj}
+(EngineCore pid=86) ERROR 12-10 11:12:46 [v1/engine/core.py:1808] RuntimeError: marlin_gemm, /workspace/csrc/quantization/marlin/marlin.cu:427, `a` must be float16 or bfloat16
+RuntimeError: marlin_gemm, /workspace/csrc/quantization/marlin/marlin.cu:427, `a` must be float16 or bfloat16
+
+== dnv-glyd (ready after (s): 35.1 )
+glyd: nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4 holds quantized weights: ModelOpt NVFP4 (288 matrices). Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points (MLX's: biases) and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not the rele
+glyd: decoding nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4 as a 16-bit checkpoint (8.0 GB of bf16 weights) in ~/.cache/glyd/quantized/models--nvidia--NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4/623342dbec77
+nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4: about 4.9 GiB on the GPU at the penguin level (about 10.8 bits per weight, every weight is the quantized checkpoint's, decoded: as lossy as the checkpoint), in place of 7.4 GiB of bf16.
+Ready in 14s: nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4 on the NVIDIA GeForce RTX 4080 SUPER, 4.9 GiB of weights, 8192 tokens of context.
+
+== dnv-vllm-bf16 (ready after (s): 36.7 )
+WARNING 12-10 11:08:51 Your GPU does not have native support for FP4 computation but FP4 quantization is being used. Weight-only FP4 compression will be used leveraging the Marlin kernel. This may degrade performance for compute-heavy workloads.
+INFO 12-10 11:08:51 Backends selected for DoryForCausalLM (hub/models--nvidia--NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4/snapshots/17065a6849266dd478221735be7747689a0a4331):
+INFO 12-10 11:08:51   linear    |     2 | unquantized [w=bfloat16] | backbone.embeddings, lm_head
+INFO 12-10 11:08:51   linear    |   180 | MarlinNvFp4LinearKernel  | backbone.layers.[0-70 (36)].mixer.{qkv_proj,g_proj,o_proj}, backbone.layers.[1-71 (36)].mixer.{gate_up_proj,down_proj}
+
+== dnv-vllm-f16 (ready after (s): 21.6 )
+WARNING 12-10 11:23:11 Your GPU does not have native support for FP4 computation but FP4 quantization is being used. Weight-only FP4 compression will be used leveraging the Marlin kernel. This may degrade performance for compute-heavy workloads.
+INFO 12-10 11:23:12 Backends selected for DoryForCausalLM (hub/models--nvidia--NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4/snapshots/17065a6849266dd478221735be7747689a0a4331):
+INFO 12-10 11:23:12   linear    |     2 | unquantized [w=float16] | backbone.embeddings, lm_head
+INFO 12-10 11:23:12   linear    |   180 | MarlinNvFp4LinearKernel | backbone.layers.[0-70 (36)].mixer.{qkv_proj,g_proj,o_proj}, backbone.layers.[1-71 (36)].mixer.{gate_up_proj,down_proj}
+
+== dnv-vllm-f32 (the server did not come up )
+INFO 12-10 11:10:05 Upcasting torch.bfloat16 to torch.float32.
+pydantic_core._pydantic_core.ValidationError: 1 validation error for VllmConfig
+  Value error, torch.float32 is not supported for quantization method modelopt_fp4. Supported dtypes: [torch.bfloat16, torch.float16, torch.float8_e4m3fn] [type=value_error, input_value=ArgsKwargs((), {'model_co... 'shutdown_timeout': 0}), input_type=ArgsKwargs]
+
+== dory-glyd (ready after (s): 13.0 )
+NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16: about 5.0 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 7.4 GiB of bf16.
+Ready in 11s: NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16 on the NVIDIA GeForce RTX 4080 SUPER, 5.0 GiB of weights, 8192 tokens of context.
+
+== dory-vllm-bf16 (ready after (s): 31.6 )
+INFO 12-10 11:26:49 Backends selected for DoryForCausalLM (hub/models--nvidia--NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16/snapshots/ee517dd388a9b348890ae1e00dacc5eb4d0c750d):
+INFO 12-10 11:26:49   linear    |   182 | unquantized [w=bfloat16] | backbone.embeddings, backbone.layers.[0-70 (36)].mixer.{qkv_proj,g_proj,o_proj}, backbone.layers.[1-71 (36)].mixer.{gate_up_proj,down_proj}, lm_head
+
+== gmx-glyd (ready after (s): 26.2 )
+glyd: quark75/granite-4.2-3b-MXFP4A16-GPTQ holds quantized weights: compressed-tensors MXFP4 (280 matrices). Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points (MLX's: biases) and held as bf16 (rounded to the nearest), so the model is as lossy as the checkpoint is, not the re
+glyd: decoding quark75/granite-4.2-3b-MXFP4A16-GPTQ as a 16-bit checkpoint (7.3 GB of bf16 weights) in ~/.cache/glyd/quantized/models--quark75--granite-4.2-3b-MXFP4A16-GPTQ/319cf1215afe
+quark75/granite-4.2-3b-MXFP4A16-GPTQ: about 4.5 GiB on the GPU at the penguin level (about 10.8 bits per weight, every weight is the quantized checkpoint's, decoded: as lossy as the checkpoint), in place of 6.8 GiB of bf16.
+Ready in 8s: quark75/granite-4.2-3b-MXFP4A16-GPTQ on the NVIDIA GeForce RTX 4080 SUPER, 4.5 GiB of weights, 8192 tokens of context.
+
+== gmx-vllm-bf16 (ready after (s): 29.3 )
+WARNING 12-10 11:13:43 MarlinMxFp4LinearKernel runs QuantKey(u8,scale(u8,dynamic,GroupShape(row=1, col=32)),symmetric) activations as unquantized. Set VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.
+DEBUG 12-10 11:13:43 Using scheme: CompressedTensorsW4A4Mxfp4 for model.layers.0.self_attn.qkv_proj
+INFO 12-10 11:13:45 Backends selected for GraniteForCausalLM (hub/models--quark75--granite-4.2-3b-MXFP4A16-GPTQ/snapshots/b128a5c42de8b9a9e91a753e2ee4dcbd98331a6e):
+INFO 12-10 11:13:45   linear    |     2 | unquantized [w=bfloat16] | model.embed_tokens, lm_head
+INFO 12-10 11:13:45   linear    |   160 | MarlinMxFp4LinearKernel  | model.layers.[0-39].self_attn.{qkv_proj,o_proj}, model.layers.[0-39].mlp.{gate_up_proj,down_proj}
+
+== gmx-vllm-f16 (the server did not come up )
+WARNING 12-10 11:24:37 MarlinMxFp4LinearKernel runs QuantKey(u8,scale(u8,dynamic,GroupShape(row=1, col=32)),symmetric) activations as unquantized. Set VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.
+DEBUG 12-10 11:24:37 Using scheme: CompressedTensorsW4A4Mxfp4 for model.layers.0.self_attn.qkv_proj
+INFO 12-10 11:24:40 Backends selected for GraniteForCausalLM (hub/models--quark75--granite-4.2-3b-MXFP4A16-GPTQ/snapshots/b128a5c42de8b9a9e91a753e2ee4dcbd98331a6e):
+INFO 12-10 11:24:40   linear    |     2 | unquantized [w=float16] | model.embed_tokens, lm_head
+INFO 12-10 11:24:40   linear    |   160 | MarlinMxFp4LinearKernel | model.layers.[0-39].self_attn.{qkv_proj,o_proj}, model.layers.[0-39].mlp.{gate_up_proj,down_proj}
+RuntimeError: marlin_mm, /workspace/csrc/quantization/marlin/marlin.cu:356, Invalid thread config: thread_m_blocks = 1, thread_k = -1, thread_n = -1, num_threads = -1 for MKN = [2048, 2560, 3584] and num_bits = 4, prob_m_split = 2048, group_size = 32, has_zp = 0, is_zp_float = 0, stages = 4, max_shared_mem_new = 101376
+
+== gmx-vllm-f32 (the server did not come up )
+INFO 12-10 11:14:16 Upcasting torch.bfloat16 to torch.float32.
+WARNING 12-10 11:14:23 MarlinMxFp4LinearKernel runs QuantKey(u8,scale(u8,dynamic,GroupShape(row=1, col=32)),symmetric) activations as unquantized. Set VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.
+DEBUG 12-10 11:14:23 Using scheme: CompressedTensorsW4A4Mxfp4 for model.layers.0.self_attn.qkv_proj
+INFO 12-10 11:14:25 Backends selected for GraniteForCausalLM (hub/models--quark75--granite-4.2-3b-MXFP4A16-GPTQ/snapshots/b128a5c42de8b9a9e91a753e2ee4dcbd98331a6e):
+INFO 12-10 11:14:25   linear    |     2 | unquantized [w=float32] | model.embed_tokens, lm_head
+INFO 12-10 11:14:25   linear    |   160 | MarlinMxFp4LinearKernel | model.layers.[0-39].self_attn.{qkv_proj,o_proj}, model.layers.[0-39].mlp.{gate_up_proj,down_proj}
+(EngineCore pid=86) ERROR 12-10 11:14:26 [v1/engine/core.py:1808] RuntimeError: marlin_gemm, /workspace/csrc/quantization/marlin/marlin.cu:427, `a` must be float16 or bfloat16
+RuntimeError: marlin_gemm, /workspace/csrc/quantization/marlin/marlin.cu:427, `a` must be float16 or bfloat16
+

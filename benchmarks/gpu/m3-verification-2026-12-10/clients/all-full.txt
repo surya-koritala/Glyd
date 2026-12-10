@@ -1,0 +1,105 @@
+== 2026-12-10T10:52:12Z ready after 189 s: Qwen/Qwen4-35B-A3B:wren --context 65536 --users 2 --reasoning-effort-map '{"none":{"enable_thinking":false},"minimal":{"enable_thinking":false},"medium":"high"}'
+== card in use: 20908 MiB, 23034 MiB
+== openai (with the effort table)
+PASS models
+PASS chat
+PASS chat_stream_with_usage
+PASS seed_is_reproducible
+PASS tools
+PASS tools_streamed_and_parallel_off
+PASS response_format_json_schema
+PASS responses_text
+PASS responses_input_items
+PASS responses_stream
+PASS responses_function_call_round_trip
+PASS responses_function_call_streamed
+PASS responses_json_schema
+PASS responses_continue_from_a_stored_one
+PASS errors
+all passed
+== openresponses (with the effort table)
+PASS basic_response
+PASS system_prompt
+PASS multi_turn
+PASS tool_calling
+PASS stored_response
+PASS streaming_response
+all passed
+== agents
+== claude
+2.1.337 (Claude Code)
+[claude-code:unrecognized_model] {"model":"glyd","query_source":"sdk"}
+PASS claude: 2 tool calls, answer.txt and the reply hold the word
+== continue
+PASS continue: 4 tool calls, answer.txt and the reply hold the word
+== hermes
+FAIL hermes: 0 tool calls; answer.txt: ; reply:   ⚠ tirith security scanner enabled but not available — command scanning will use pattern matching only
+Context length exceeded (53 tokens). Cannot compress further.
+== 1 failed in all (records in /data/glyd-scratch/v842/out/agents)
+== open-webui
+	"version": "0.14.0",
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 39, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 92, in the_model_list_has_the_glyd_model_from_both_connections
+    assert {"ollama", "openai"} <= {m.get("owned_by") for m in models.values()}, json.dumps(list(models.values()))[:2000]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [{"id": "Qwen/Qwen4-35B-A3B:wren", "name": "Qwen/Qwen4-35B-A3B:wren", "object": "model", "created": 0, "owned_by": "ollama", "ollama": {"name": "Qwen/Qwen4-35B-A3B:wren", "model": "Qwen/Qwen4-35B-A3B:wren", "modified_at": "2026-12-10T10:55:26.439957Z", "size": 16854863572, "digest": "79a6dd0357fa791113f916504cb72279d1e12634541f94e68f3b57ce71a6176f", "details": {"parent_model": "", "format": "glyd", "family": "qwen3", "families": ["qwen3"], "parameter_size": "35B", "quantization_level": ""}, "connection_type": "local", "urls": [0], "expires_at": -62135596800}, "loaded": true, "connection_type": "local", "tags": [], "actions": [], "filters": []}]
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 39, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 97, in chat_through
+    assert ms, owner
+           ^^
+AssertionError: openai
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 39, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 130, in a_tool_call_through
+    assert word in text, f"the code word {word} is not in the reply"
+           ^^^^^^^^^^^^
+AssertionError: the code word glyd-98106763 is not in the reply
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 39, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/openwebui_check.py", line 122, in a_tool_call_through
+    assert ms, owner
+           ^^
+AssertionError: openai
+FAIL the_model_list_has_the_glyd_model_from_both_connections
+PASS chat_through_ollama
+FAIL chat_through_openai
+PASS a_streamed_chat
+  ollama: calls ['code_word']; reply ''
+FAIL a_tool_call_through_ollama
+FAIL a_tool_call_through_openai
+4 failed
+== probe_stream
+  delta index=0 id=chatcmpl-tool-54cabb69e722901e name=get_weather arguments=None
+  delta index=0 id=None name=None arguments='{'
+  delta index=0 id=None name=None arguments='"city": "Paris"'
+  delta index=0 id=None name=None arguments=', "days": 1'
+  delta index=0 id=None name=None arguments='}'
+stage 0: content ''; calls {"0": {"id": "chatcmpl-tool-54cabb69e722901e", "name": "get_weather", "args": "{\"city\": \"Paris\", \"days\": 1}"}}
+  call 0: its arguments are JSON
+stage 1: content 'The current weather in Paris is 18°C.'; calls {}
+== llamaindex streamed
+Traceback (most recent call last):
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 57, in check
+    fn()
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 465, in llamaindex_function_agent_streamed_forced_call_round_trip
+    llamaindex(True)
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 457, in llamaindex
+    round_trip(wire, calls)
+  File "/data/glyd-scratch/v842/w/clients/tiny_check.py", line 375, in round_trip
+    args = json.loads(trips[0][1])
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/json/__init__.py", line 346, in loads
+    return _default_decoder.decode(s)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/json/decoder.py", line 340, in decode
+    raise JSONDecodeError("Extra data", s, end)
+json.decoder.JSONDecodeError: Extra data: line 1 column 7 (char 6)
+FAIL llamaindex_function_agent_streamed_forced_call_round_trip
+1 failed
+== 2026-12-10T10:56:10Z done, status 1

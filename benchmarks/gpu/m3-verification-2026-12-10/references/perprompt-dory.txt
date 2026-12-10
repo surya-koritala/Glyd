@@ -1,0 +1,45 @@
+# per prompt: prompt, log-probabilities compared, mean and largest absolute difference (nats), over the places compare.sh counts
+## dory-l4-ref-f32all (A) against dory-l4-ref (B)
+c-short      131  0.0318  0.1549
+c-code       315  0.0486  0.3012
+c-list       318  0.0457  0.3995
+c-long       318  0.0261  0.138
+chat-short   125  0.0666  0.6192
+chat-system  314  0.0538  0.2353
+chat-turns   315  0.0636  0.8339
+## dory-l4-ref-f32all (A) against dory-l4-glyd (B)
+c-short      310  0.0404  0.2828
+c-code       313  0.065   0.9235
+c-list       118  0.0437  0.1826
+c-long       18   0.0398  0.1149
+chat-short   314  0.0855  0.6581
+chat-system  311  0.0932  0.7121
+chat-turns   318  0.0818  0.8553
+## dory-l4-ref-f32all (A) against dory-glyd-ids (B)
+c-short      313  0.0447  0.3584
+c-code       314  0.066   0.986
+c-list       118  0.0489  0.1947
+c-long       18   0.0321  0.116
+chat-short   124  0.0712  0.3905
+chat-system  309  0.0802  0.3747
+chat-turns   319  0.0784  0.8553
+## dory-ref (A) against dory-glyd-ids (B)
+c-short      129  0.0474  0.2022
+c-code       315  0.0839  0.6848
+c-list       119  0.0829  0.4329
+c-long       17   0.043   0.1661
+chat-short   315  0.092   0.5354
+chat-system  309  0.0954  0.4523
+chat-turns   314  0.0848  0.5171
+chat-long    158  0.0901  0.5101
+## dory-glyd-ids (A) against dory-l4-glyd (B)
+c-short      311  0.0461  0.6244
+c-code       315  0.0706  0.4293
+c-list       314  0.0583  1.3121
+c-long       294  0.0289  0.187
+chat-short   123  0.1144  0.5743
+chat-system  312  0.0919  0.8746
+chat-turns   317  0.0859  0.5
+chat-long    201  0.0769  0.375
+
+# dory-l4-ref-f32all: the float32 run's four completions (dory-l4-ref-f32) and three chats (dory-l4-ref-f32b, a second start); chat-long has none.

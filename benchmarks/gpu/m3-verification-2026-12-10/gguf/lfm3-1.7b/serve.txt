@@ -1,0 +1,18 @@
+## serve-glyd-LFM3-1.7B-Q4_K_M.log
+glyd: the file's sampling defaults are the model's here: top_k 50, temperature 0.1, repetition_penalty 1.1 (a request's own values come first)
+glyd: LFM3-1.7B-Q4_K_M.gguf holds quantized weights: Q6_K (18 tensors), Q4_K (136 tensors). Each is decoded to the values llama.cpp computes from it and held as bf16 (rounded to the nearest), so the model is as lossy as the file is, not the release's weights, and takes a 16-bit model's memory at the level it runs at
+glyd: decoding LFM3-1.7B-Q4_K_M.gguf as a Hugging Face checkpoint (3.5 GB of bf16 weights) in ~/.cache/glyd/gguf/LFM3-1.7B-Q4_K_M-636e3b211411
+Packed in 5s (2.9 GB).
+LFM3-1.7B-Q4_K_M.gguf: about 2.2 GiB on the GPU at the penguin level (about 10.8 bits per weight, every weight is the quantized GGUF file's, decoded: as lossy as the file), in place of 3.2 GiB of bf16.
+Plan: penguin level, 8192 tokens of context: 2.2 GiB of weights on the GPU, 0.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 4.3 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.0 GiB free.
+Ready in 11s: LFM3-1.7B-Q4_K_M.gguf on the NVIDIA GeForce RTX 4080 SUPER, 2.2 GiB of weights, 8192 tokens of context.
+## serve-glyd-LFM3-1.7B-Q8_0.log
+glyd: the file's sampling defaults are the model's here: top_k 50, temperature 0.1, repetition_penalty 1.1 (a request's own values come first)
+glyd: LFM3-1.7B-Q8_0.gguf holds quantized weights: Q8_0 (154 tensors). Each is decoded to the values llama.cpp computes from it and held as bf16 (rounded to the nearest), so the model is as lossy as the file is, not the release's weights, and takes a 16-bit model's memory at the level it runs at
+glyd: decoding LFM3-1.7B-Q8_0.gguf as a Hugging Face checkpoint (3.5 GB of bf16 weights) in ~/.cache/glyd/gguf/LFM3-1.7B-Q8_0-ad578e6358eb
+Packed in 11s (2.8 GB).
+LFM3-1.7B-Q8_0.gguf: about 2.2 GiB on the GPU at the penguin level (about 10.8 bits per weight, every weight is the quantized GGUF file's, decoded: as lossy as the file), in place of 3.2 GiB of bf16.
+Plan: penguin level, 8192 tokens of context: 2.2 GiB of weights on the GPU, 0.1 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 4.3 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free.
+Ready in 13s: LFM3-1.7B-Q8_0.gguf on the NVIDIA GeForce RTX 4080 SUPER, 2.2 GiB of weights, 8192 tokens of context.
+glyd: GPU memory taken by another process: 525 MiB since 2026-12-10T08:12:34Z
+glyd: GPU memory was taken by another process (up to 525 MiB), given back by 2026-12-10T08:12:34Z

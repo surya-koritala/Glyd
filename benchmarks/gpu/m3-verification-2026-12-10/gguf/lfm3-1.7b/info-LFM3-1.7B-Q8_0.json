@@ -1,0 +1,28 @@
+{
+  "model": {
+    "id": "/w/gguf/LFM3-1.7B-Q8_0.gguf:penguin",
+    "repo": null,
+    "revision": null,
+    "source": {
+      "repo": "/w/gguf/LFM3-1.7B-Q8_0.gguf",
+      "revision": null
+    },
+    "made_by": "glyd 0.39.0",
+    "gguf_quantized": "Q8_0 (154 tensors)",
+    "checkpoint_quantized": null,
+    "recognised_from_files": false,
+    "note": null
+  },
+  "level": {
+    "requested": "penguin",
+    "effective": "penguin",
+    "lossless": false
+  },
+  "precision": {
+    "weights": "penguin level: the weights of a quantized GGUF file (Q8_0 (154 tensors)), each tensor decoded to llama.cpp's values and held as bf16: as lossy as the file, not the release's weights",
+    "activations": "bf16",
+    "sums": "fp32",
+    "kv": "bf16",
+    "state": "not reported"
+  }
+}

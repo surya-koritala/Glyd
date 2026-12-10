@@ -1,0 +1,162 @@
+== Glyd: c3
+There is no pre-packed download of Cosmos3-Edge at the penguin level.
+Packing Cosmos3-Edge for this GPU (mma), once: ~/.cache/glyd/engine/nvidia--Cosmos3-Edge-6afc1256-mma
+Packed in 38s (3.2 GB).
+Cosmos3-Edge: about 2.5 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 3.6 GiB of bf16.
+Plan: penguin level, 8192 tokens of context: 2.5 GiB of weights on the GPU, 0.9 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 5.3 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 40s: Cosmos3-Edge on the NVIDIA L4, 2.5 GiB of weights, 8192 tokens of context.
+Up to 1 users at once.
+nvidia/Cosmos3-Edge:penguin is served at http://127.0.0.1:8493: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+
+== Glyd: c3fp8
+There is no pre-packed download of Cosmos3-Edge-FP8 at the penguin level.
+Cosmos3-Edge-FP8 at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.
+Cosmos3-Edge-FP8: about 2.4 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 3.6 GiB of bf16.
+Plan: penguin level, 8192 tokens of context: 2.4 GiB of weights on the GPU, 0.9 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 5.3 GiB of the NVIDIA L4's 21.9 GiB free.
+glyd: W/hub/models--nvidia--Cosmos3-Edge-FP8/snapshots/9a55df1413b0ca2a95cc5175476fd3dee64a3d67: layers.0.self_attn.to_q.weight: F8_E4M3, and config.json gives no quantization_config.weight_block_size for its scales.
+
+== Glyd: alp
+There is no pre-packed download of Alpamayo2-Edge at the penguin level.
+Packing Alpamayo2-Edge for this GPU (mma), once: ~/.cache/glyd/engine/nvidia--Alpamayo2-Edge-b92b6aa3-mma
+Packed in 36s (3.2 GB).
+Alpamayo2-Edge: about 2.5 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 3.7 GiB of bf16.
+Plan: penguin level, 8192 tokens of context: 2.5 GiB of weights on the GPU, 0.9 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 5.4 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 39s: Alpamayo2-Edge on the NVIDIA L4, 2.5 GiB of weights, 8192 tokens of context.
+Up to 1 users at once.
+nvidia/Alpamayo2-Edge:penguin is served at http://127.0.0.1:8493: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+
+== Glyd: ocr
+There is no pre-packed download of Unlimited-OCR-2 at the penguin level.
+Unlimited-OCR-2 at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.
+Unlimited-OCR-2: about 3.7 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 5.5 GiB of bf16.
+Plan: penguin level, 8192 tokens of context: 3.7 GiB of weights on the GPU, 0.5 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 6.2 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 58s: Unlimited-OCR-2 on the NVIDIA L4, 3.7 GiB of weights, 8192 tokens of context.
+Up to 1 users at once.
+baidu/Unlimited-OCR-2:penguin is served at http://127.0.0.1:8493: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+
+== Glyd: mel
+There is no pre-packed download of Mellum2.1-12B-A2.5B-Instruct at the penguin level.
+Mellum2.1-12B-A2.5B-Instruct at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.
+Mellum2.1-12B-A2.5B-Instruct: about 15.3 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 22.6 GiB of bf16.
+Plan: penguin level, 8192 tokens of context: 15.3 GiB of weights on the GPU, 0.2 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 17.5 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 3m30s: Mellum2.1-12B-A2.5B-Instruct on the NVIDIA L4, 15.2 GiB of weights loaded (the plan counted 15.3 GiB), 8192 tokens of context.
+Up to 1 users at once.
+JetBrains/Mellum2.1-12B-A2.5B-Instruct:penguin is served at http://127.0.0.1:8493: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+
+== vLLM: c3-vllm-bf16
+INFO 12-10 08:25:46 [default_loader.py:572] Loading weights took 11.06 seconds
+INFO 12-10 08:25:46 [utils.py:415]   attention |    28 | FLASH_ATTN               | language_model.model.layers.[0-54 (28)].mixer.attn
+INFO 12-10 08:25:46 [utils.py:415]   linear    |   114 | unquantized [w=bfloat16] | language_model.model.embed_tokens, language_model.model.layers.[0-54 (28)].mixer.{qkv_proj,o_proj}, language_model.model.layers.[1-55 (28)].mixer.{up_proj,down_proj}, language_
+INFO 12-10 08:25:46 [utils.py:415] Backends selected for Cosmos3EdgeForConditionalGeneration (W/hub/models--nvidia--Cosmos3-Edge/snapshots/6afc1256321c3a8e623d89be3bc5117a1e90f96b):
+
+== vLLM: c3-vllm-f32
+INFO 12-10 08:26:43 [default_loader.py:572] Loading weights took 2.01 seconds
+INFO 12-10 08:26:43 [utils.py:415]   attention |    28 | TRITON_ATTN             | language_model.model.layers.[0-54 (28)].mixer.attn
+INFO 12-10 08:26:43 [utils.py:415]   linear    |   114 | unquantized [w=float32] | language_model.model.embed_tokens, language_model.model.layers.[0-54 (28)].mixer.{qkv_proj,o_proj}, language_model.model.layers.[1-55 (28)].mixer.{up_proj,down_proj}, language_m
+INFO 12-10 08:26:43 [utils.py:415] Backends selected for Cosmos3EdgeForConditionalGeneration (W/hub/models--nvidia--Cosmos3-Edge/snapshots/6afc1256321c3a8e623d89be3bc5117a1e90f96b):
+
+== vLLM: c3fp8-vllm-bf16
+INFO 12-10 08:40:03 [default_loader.py:572] Loading weights took 18.70 seconds
+INFO 12-10 08:40:03 [utils.py:415]   attention |    28 | FLASH_ATTN                     | language_model.model.layers.[0-54 (28)].mixer.attn
+INFO 12-10 08:40:03 [utils.py:415]   linear    |     2 | unquantized [w=bfloat16]       | language_model.model.embed_tokens, language_model.lm_head
+INFO 12-10 08:40:03 [utils.py:415]   linear    |   112 | CutlassFP8ScaledMMLinearKernel | language_model.model.layers.[0-54 (28)].mixer.{qkv_proj,o_proj}, language_model.model.layers.[1-55 (28)].mixer.{up_proj,down_proj}
+INFO 12-10 08:40:03 [utils.py:415] Backends selected for Cosmos3EdgeForConditionalGeneration (W/hub/models--nvidia--Cosmos3-Edge-FP8/snapshots/9a55df1413b0ca2a95cc5175476fd3dee64a3d67):
+
+== vLLM: c3fp8-vllm-f32
+  Value error, torch.float32 is not supported for quantization method modelopt. Supported dtypes: [torch.bfloat16, torch.float16] [type=value_error, input_value=ArgsKwargs((), {'model_co... 'shutdown_timeout': 0}), input_type=ArgsKwargs]
+pydantic_core._pydantic_core.ValidationError: 1 validation error for VllmConfig
+
+== vLLM: alp-vllm-bf16
+INFO 12-10 09:42:16 [default_loader.py:572] Loading weights took 29.29 seconds
+INFO 12-10 09:42:16 [utils.py:415]   attention |    28 | FLASH_ATTN               | language_model.model.layers.[0-54 (28)].mixer.attn
+INFO 12-10 09:42:16 [utils.py:415]   linear    |   114 | unquantized [w=bfloat16] | language_model.model.embed_tokens, language_model.model.layers.[0-54 (28)].mixer.{qkv_proj,o_proj}, language_model.model.layers.[1-55 (28)].mixer.{up_proj,down_proj}, language_
+INFO 12-10 09:42:16 [utils.py:415] Backends selected for Cosmos3EdgeForConditionalGeneration (W/alpamayo-vlm):
+
+== vLLM: alp-vllm-f32
+INFO 12-10 09:43:10 [default_loader.py:572] Loading weights took 2.07 seconds
+INFO 12-10 09:43:10 [utils.py:415]   attention |    28 | TRITON_ATTN             | language_model.model.layers.[0-54 (28)].mixer.attn
+INFO 12-10 09:43:10 [utils.py:415]   linear    |   114 | unquantized [w=float32] | language_model.model.embed_tokens, language_model.model.layers.[0-54 (28)].mixer.{qkv_proj,o_proj}, language_model.model.layers.[1-55 (28)].mixer.{up_proj,down_proj}, language_m
+INFO 12-10 09:43:10 [utils.py:415] Backends selected for Cosmos3EdgeForConditionalGeneration (W/alpamayo-vlm):
+
+== vLLM: ocr-vllm-bf16
+INFO 12-10 09:07:38 [default_loader.py:572] Loading weights took 6.49 seconds
+INFO 12-10 09:07:38 [utils.py:415]   attention |    12 | TRITON_ATTN              | language_model.model.layers.[0-11].self_attn.attn
+INFO 12-10 09:07:38 [utils.py:415]   linear    |    61 | unquantized [w=bfloat16] | language_model.model.embed_tokens, language_model.model.layers.[0-11].self_attn.{qkv_proj,o_proj}, language_model.model.layers.[0].mlp.{gate_up_proj,down_proj}, language_model.
+INFO 12-10 09:07:38 [utils.py:415]   moe       |    11 | TritonExperts            | language_model.model.layers.[1-11].mlp.experts.routed_experts
+INFO 12-10 09:07:38 [utils.py:415] Backends selected for UnlimitedOCRForCausalLM (W/hub/models--baidu--Unlimited-OCR-2/snapshots/cb16b920ec2249c4b280f3aa67942e00b5099122):
+WARNING 12-10 09:07:47 [base.py:433]     raise VLLMValidationError(
+WARNING 12-10 09:07:47 [base.py:433] vllm.exceptions.VLLMValidationError: Unlimited-OCR-2 requires <PAGE><image> for every page and at least one image. (parameter=prompt)
+
+== vLLM: ocr-vllm-f32
+INFO 12-10 09:08:11 [default_loader.py:572] Loading weights took 1.90 seconds
+INFO 12-10 09:08:11 [utils.py:415]   attention |    12 | TRITON_ATTN             | language_model.model.layers.[0-11].self_attn.attn
+INFO 12-10 09:08:11 [utils.py:415]   linear    |    61 | unquantized [w=float32] | language_model.model.embed_tokens, language_model.model.layers.[0-11].self_attn.{qkv_proj,o_proj}, language_model.model.layers.[0].mlp.{gate_up_proj,down_proj}, language_model.m
+INFO 12-10 09:08:11 [utils.py:415]   moe       |    11 | TritonExperts           | language_model.model.layers.[1-11].mlp.experts.routed_experts
+INFO 12-10 09:08:11 [utils.py:415] Backends selected for UnlimitedOCRForCausalLM (W/hub/models--baidu--Unlimited-OCR-2/snapshots/cb16b920ec2249c4b280f3aa67942e00b5099122):
+RuntimeError: Engine core initialization failed. See root cause above. Failed core proc(s): {}
+
+== vLLM: mel-vllm-bf16
+INFO 12-10 09:28:17 [base.py:189] Using Transformers modeling backend.
+INFO 12-10 09:28:32 [uva.py:68] Total CPU offloaded parameters: 10.12
+INFO 12-10 09:31:33 [default_loader.py:572] Loading weights took 179.37 seconds
+INFO 12-10 09:31:33 [utils.py:415]   attention |    28 | FLASH_ATTN               | model.layers.[0-27].self_attn.attn
+INFO 12-10 09:31:33 [utils.py:415]   linear    |    86 | unquantized [w=bfloat16] | model.embed_tokens, model.layers.[0-27].self_attn.{o_proj,qkv_proj}, model.layers.[0-27].mlp.experts.gate, lm_head
+INFO 12-10 09:31:33 [utils.py:415]   moe       |    28 | TritonExperts            | model.layers.[0-27].mlp.experts.routed_experts
+INFO 12-10 09:31:33 [utils.py:415] Backends selected for TransformersMoEForCausalLM (W/hub/models--JetBrains--Mellum2.1-12B-A2.5B-Instruct/snapshots/f9626ec67e04619c0a7af7db7ee6c4aa576440a2):
+
+== SGLang: ocr-sgl-bf16
+[2026-12-10 09:48:06] server_args={'model_path': 'W/hub/models--baidu--Unlimited-OCR-2/snapshots/cb16b920ec2249c4b280f3aa67942e00b5099122', 'tokenizer_path': 'W/hub/models--baidu--Unlimited-OCR-2/snapshots/cb16b920ec2249c4b280f3aa67942e00b5099122', 'tokenizer_
+[2026-12-10 09:48:21 PID106] Load weight begin. avail mem=21.84 GB
+[2026-12-10 09:49:12 PID106] Load weight end. elapsed=51.42 s, type=UnlimitedOCRV2ForCausalLM, avail mem=15.58 GB, mem usage=6.26 GB.
+[2026-12-10 09:49:15 PID106] Memory pool end. avail mem=4.32 GB
+[2026-12-10 09:49:15 PID106] max_total_num_tokens=184896, chunked_prefill_size=4096, max_prefill_tokens=16384, max_running_requests=4096, context_len=8192, available_gpu_mem=4.28 GB
+[2026-12-10 09:50:22] The server is fired up and ready to roll!
+
+== SGLang: ocr-sgl-f32
+[2026-12-10 09:51:31] server_args={'model_path': 'W/hub/models--baidu--Unlimited-OCR-2/snapshots/cb16b920ec2249c4b280f3aa67942e00b5099122', 'tokenizer_path': 'W/hub/models--baidu--Unlimited-OCR-2/snapshots/cb16b920ec2249c4b280f3aa67942e00b5099122', 'tokenizer_
+[2026-12-10 09:51:46 PID101] Load weight begin. avail mem=21.84 GB
+[2026-12-10 09:51:49 PID101] Load weight end. elapsed=3.16 s, type=UnlimitedOCRV2ForCausalLM, avail mem=9.25 GB, mem usage=12.60 GB.
+[2026-12-10 09:51:52 PID101] Memory pool end. avail mem=4.37 GB
+[2026-12-10 09:51:52 PID101] max_total_num_tokens=39744, chunked_prefill_size=4096, max_prefill_tokens=16384, max_running_requests=2484, context_len=8192, available_gpu_mem=4.33 GB
+RuntimeError: rmsnorm(at::Tensor&, at::Tensor&, at::Tensor&, double, bool)::<lambda()> failed to dispatch data type Float
+
+== SGLang: mel-sgl-bf16
+[2026-12-10 09:52:29] server_args={'model_path': 'W/hub/models--JetBrains--Mellum2.1-12B-A2.5B-Instruct/snapshots/f9626ec67e04619c0a7af7db7ee6c4aa576440a2', 'tokenizer_path': 'W/hub/models--JetBrains--Mellum2.1-12B-A2.5B-Instruct/snapshots/f9626ec67e04619c0a7a
+[2026-12-10 09:52:45 PID101] Load weight begin. avail mem=21.84 GB
+[2026-12-10 09:56:04 PID101] Load weight end. elapsed=199.46 s, type=MellumForCausalLM, avail mem=9.11 GB, mem usage=12.73 GB.
+[2026-12-10 09:56:06 PID101] Memory pool end. avail mem=4.22 GB
+[2026-12-10 09:56:07 PID101] max_total_num_tokens=104425, chunked_prefill_size=4096, max_prefill_tokens=16384, max_running_requests=4096, context_len=8192, available_gpu_mem=3.79 GB
+[2026-12-10 09:56:51] The server is fired up and ready to roll!
+
+== The trajectory tokens of Alpamayo 2 Edge (ids 131072 to 135071) in each run's replies (scripts/traj.sh)
+-- alp-glyd
+c-short: 64 of 64 made tokens are trajectory tokens; the first: 133559,133559,133559,133559,133559,133559
+c-code: 64 of 64 made tokens are trajectory tokens; the first: 133570,133570,133570,133570,133570,133570
+c-list: 64 of 64 made tokens are trajectory tokens; the first: 133559,133559,133559,133559,133559,133559
+c-long: 64 of 64 made tokens are trajectory tokens; the first: 133570,133570,133570,133570,133565,133570
+chat-short: 0 of 2 made tokens are trajectory tokens; the first: 1049,11
+chat-system: 0 of 4 made tokens are trajectory tokens; the first: 1060,24613,1062,11
+chat-turns: 0 of 3 made tokens are trajectory tokens; the first: 1050,1051,11
+chat-long: 64 of 64 made tokens are trajectory tokens; the first: 133573,133571,133563,133569,133569,133568
+in all: 320 of 329
+-- alp-vllm-bf16
+c-short: 64 of 64 made tokens are trajectory tokens; the first: 133559,133559,133559,133559,133559,133559
+c-code: 64 of 64 made tokens are trajectory tokens; the first: 133570,133570,133570,133570,133570,133570
+c-list: 64 of 64 made tokens are trajectory tokens; the first: 133559,133559,133559,133559,133559,133559
+c-long: 64 of 64 made tokens are trajectory tokens; the first: 133570,133570,133570,133565,133570,133565
+chat-short: 0 of 2 made tokens are trajectory tokens; the first: 1049,11
+chat-system: 0 of 4 made tokens are trajectory tokens; the first: 1060,24613,1062,11
+chat-turns: 0 of 3 made tokens are trajectory tokens; the first: 1050,1051,11
+chat-long: 64 of 64 made tokens are trajectory tokens; the first: 133573,133571,133563,133569,133569,133568
+in all: 320 of 329
+-- alp-vllm-f32
+c-short: 64 of 64 made tokens are trajectory tokens; the first: 133559,133559,133559,133559,133559,133559
+c-code: 64 of 64 made tokens are trajectory tokens; the first: 133570,133570,133570,133570,133570,133570
+c-list: 64 of 64 made tokens are trajectory tokens; the first: 133559,133559,133559,133559,133559,133559
+c-long: 64 of 64 made tokens are trajectory tokens; the first: 133570,133570,133570,133570,133565,133570
+chat-short: 0 of 2 made tokens are trajectory tokens; the first: 1049,11
+chat-system: 0 of 4 made tokens are trajectory tokens; the first: 1060,24613,1062,11
+chat-turns: 0 of 3 made tokens are trajectory tokens; the first: 1050,1051,11
+chat-long: 64 of 64 made tokens are trajectory tokens; the first: 133574,133571,133563,133569,133569,133568
+in all: 320 of 329
+alp-glyd c-short, the reply: <i2487><i2487><i2487><i2487><i2487><i2487><i2487><i2487><i2487><i2487><i2487><i2487><i2487><i2487><i2487><i2487><i2487><...

@@ -1,0 +1,75 @@
+# mel: Glyd at penguin; vLLM 0.35.0 (its Transformers modeling backend) and SGLang 1.0.0 (its own reader), each in bf16 with 10 GB of the weights in the computer memory (--cpu-offload-gb 10); the token ids Glyd made
+
+## The token ids each engine makes of the eight prompts (A: Glyd, B: vLLM; /tokenize)
+prompt       tokens_a  tokens_b  same  first_diff  a_ids_there  b_ids_there
+c-short      5         5         yes   -           -            -
+c-code       18        18        yes   -           -            -
+c-list       15        15        yes   -           -            -
+c-long       1785      1785      yes   -           -            -
+chat-short   24        24        yes   -           -            -
+chat-system  31        31        yes   -           -            -
+chat-turns   41        41        yes   -           -            -
+chat-long    1805      1805      yes   -           -            -
+
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+mel-vllm-bf16 | mel-vllm-bf16-again | 8/8 | 7/8 | 319/320 | 1582 | 0.04455066342409747 | 0 | 0.6403598785400391 | 2.2388148307800293
+mel-sgl-bf16 | mel-sgl-bf16-again | 8/8 | 6/8 | 330/332 | 1598 | 0.1344443537198022 | 0.078125 | 0.8960590362548828 | 3.4361627101898193
+mel-vllm-bf16 | mel-sgl-bf16 | 8/8 | 3/8 | 198/203 | 966 | 0.2498762461877768 | 0.1250009536743164 | 1.9687442779541016 | 3.843747138977051
+mel-vllm-bf16 | mel-glyd | 8/8 | 4/8 | 200/204 | 969 | 0.20143734471136926 | 0.11002265357612728 | 1.8081069200572273 | 4.237665692560338
+mel-sgl-bf16 | mel-glyd | 8/8 | 2/8 | 165/171 | 803 | 0.2211358278817943 | 0.12281315710313123 | 1.5410465645815634 | 5.2165258324071395
+
+## mel-vllm-bf16 (A) against mel-vllm-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                   63        -                 -                 -                    -
+c-code       18             yes              64        64        none        64               64/64      0                   63        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0                   63        -                 -                 -                    -
+c-long       1785           yes              64        64        24          25               24/25      0.7731723785400391  20        0.125             0.5               -1.1015795469284058  -1.2804018259048462
+chat-short   24             yes              4         4         none        4                4/4        0                   3         -                 -                 -                    -
+chat-system  31             yes              21        21        none        21               21/21      0                   20        -                 -                 -                    -
+chat-turns   41             yes              14        14        none        14               14/14      0                   13        -                 -                 -                    -
+chat-long    1805           yes              64        64        none        64               64/64      2.2388148307800293  12        -                 -                 -                    -
+
+## mel-sgl-bf16 (A) against mel-sgl-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.865727424621582    38        -                    -                 -                    -
+c-code       18             yes              64        64        none        64               64/64      1.0312490463256836   40        -                    -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      2.5624990463256836   20        -                    -                 -                    -
+c-long       1785           yes              64        64        42          43               42/43      0.9959793090820312   36        0.3749999403953552   0                 -1.1904513835906982  -0.9591517448425293
+chat-short   24             yes              4         4         none        4                4/4        0.15624523162841797  3         -                    -                 -                    -
+chat-system  31             yes              15        15        none        15               15/15      0.9977941513061523   12        -                    -                 -                    -
+chat-turns   41             yes              64        14        13          14               13/14      0.7681365013122559   0         0.12499994039535522  0                 -1.0322399139404297  -0.9641554355621338
+chat-long    1805           yes              64        64        none        64               64/64      3.4361627101898193   12        -                    -                 -                    -
+
+## mel-vllm-bf16 (A) against mel-sgl-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff     b_margin_at_diff     a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        3           4                3/4        0.5917255878448486  2         0.25                 0                    -1.2330366373062134  -1.06375253200531
+c-code       18             yes              64        64        none        64               64/64      1.4999971389770508  40        -                    -                    -                    -
+c-list       15             yes              64        64        none        64               64/64      3.843747138977051   20        -                    -                    -                    -
+c-long       1785           yes              64        64        18          19               18/19      0.7052688598632812  18        0.25                 0.125                -1.7532591819763184  -1.6729904413223267
+chat-short   24             yes              4         4         none        4                4/4        2.1597232818603516  0         -                    -                    -                    -
+chat-system  31             yes              21        15        4           5                4/5        0.8590807914733887  0         0.1875               0.125                -0.7912952303886414  -0.7576099634170532
+chat-turns   41             yes              14        64        13          14               13/14      1.2497014999389648  1         0.18750005960464478  0.12499994039535522  -1.1253089904785156  -1.0322399139404297
+chat-long    1805           yes              64        64        28          29               28/29      3.461836814880371   13        0.3750000596046448   0                    -1.0099477767944336  -0.8241536617279053
+
+## mel-vllm-bf16 (A) against mel-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        21          22               21/22      2.6718750297610043  12        0.125             0                 -0.8063756823539734  -0.7450267588377208
+c-code       18             yes              64        64        none        64               64/64      1.0145163203327314  31        -                 -                 -                    -
+c-list       15             yes              64        64        27          28               27/28      2.687497561595908   20        0.75              0                 -1.7163289785385132  -1.1697466127109983
+c-long       1785           yes              64        64        18          19               18/19      1.1247478554290637  8         0.25              0.125             -1.7532591819763184  -1.8439944058606272
+chat-short   24             yes              4         4         none        4                4/4        2.4643569200572273  0         -                 -                 -                    -
+chat-system  31             yes              21        21        none        21               21/21      0.9687503378984452  13        -                 -                 -                    -
+chat-turns   41             yes              14        14        none        14               14/14      1.329840639386994   0         -                 -                 -                    -
+chat-long    1805           yes              64        64        31          32               31/32      4.237665692560338   12        0.375             0.125             -1.1585832834243774  -0.9840968276040982
+
+## mel-sgl-bf16 (A) against mel-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        3           4                3/4        0.3669555805668345  0         0                    0.25              -1.06375253200531    -1.1968592174755557
+c-code       18             yes              64        64        none        64               64/64      1.1874975227990987  11        -                    -                 -                    -
+c-list       15             yes              64        64        27          28               27/28      3.718719060186082   12        0.375                0                 -1.376723051071167   -1.1697466127109983
+c-long       1785           yes              64        64        22          23               22/23      0.7497612068694934  8         0.125                0.625             -1.2448770999908447  -1.4293640246951824
+chat-short   24             yes              4         4         none        4                4/4        0.6796336381968757  0         -                    -                 -                    -
+chat-system  31             yes              15        21        4           5                4/5        0.8712194382743412  0         0.125                0.1875            -0.7576099634170532  -0.7912976328708101
+chat-turns   41             yes              64        14        13          14               13/14      0.997424183552809   3         0.12499994039535522  0.3125            -1.0322399139404297  -1.1516610086658012
+chat-long    1805           yes              64        64        28          29               28/29      5.2165258324071395  12        0                    1.125             -0.8241536617279053  -1.4922040280235827

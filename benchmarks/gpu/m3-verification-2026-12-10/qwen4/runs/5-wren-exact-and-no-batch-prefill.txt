@@ -1,0 +1,48 @@
+== lock taken 2026-12-10T06:06:53Z
+card: 1006 MiB, 16376 MiB; processes: 2064942, ~/actions-runners/cpu-3/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252 MiB;3099366, ~/actions-runners/cpu-1/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252 MiB;
+ram (GiB): total 60, used 26, free 21, cache 13, available 34
+
+=== exact,wren 06:06:53
+serve wren-exact (Qwen/Qwen4-35B-A3B:wren --users 4 --context 8192 --exact-replies): up=0 after 163.17 s
+The ladder, from wren at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 8192 tokens, with
+There is no pre-packed download of Qwen4-35B-A3B at the wren level.
+Packing Qwen4-35B-A3B's experts for this GPU (wren), once; every later start reads them from there: ~/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i4
+Packed in 1m54s (18.1 GB).
+Qwen4-35B-A3B at the wren level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.
+Qwen4-35B-A3B: about 10.6 GiB on the GPU at the wren level (about 4.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+Plan: wren level, 8192 tokens of context for each of 4 users: 10.6 GiB of weights on the GPU, 1.7 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.3 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.3 GiB free; experts: 133 places a layer of 256 on the GPU, 16.9 GiB in the computer's memory (1.8 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 2m35s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 10.0 GiB of weights loaded (the plan counted 10.6 GiB), 8192 tokens of context.
+
+(the server's last line:)
+glyd: exact replies (--exact-replies) are not held for this model: it has experts, whose products group a pass's rows by expert. Without the flag it is served as before; GLYD_ENGINE_BATCH_PREFILL=0 holds every reply to the reply alone another way, with prompts one a pass and nothing kept (docs/serve-api.md).
+=== users4b,wren 06:09:36
+serve wren-users4-noprefill (Qwen/Qwen4-35B-A3B:wren --users 4 --context 8192): up=1 after 47.645 s
+card: 14237 MiB, 16376 MiB; processes: 3651536, /cache/target-sm89/release/glyd-engine, 506 MiB;3723378, /w/target/release/glyd, 12942 MiB;3840251, ~/actions-runners/cpu-2/_work/Glyd/Glyd/target/ci/deps/glyd_engine-14f4b974ef82cd5a, 248 MiB;
+ram (GiB): total 60, used 39, free 9, cache 29, available 21
+[alone] 3.02 s, 82 tokens, stop: 'The sea stretches beyond the reach of the eye, its surface catching the last copper light of the aft'
+[alone] 0.95 s, 73 tokens, stop: 'The first fifteen prime numbers are:\n\n2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47\n\nThe la'
+[alone] 1.25 s, 97 tokens, stop: 'A compiler is a program that translates source code written in a programming language (such as C, Ja'
+[alone] 0.44 s, 30 tokens, stop: '1. Paris, France\n2. Berlin, Germany\n3. Rome, Italy\n4. Madrid, Spain\n5. Vienna, Austria'
+[at once] the four in 3.15 s; each began before any ended: True
+['Write four sentences about the sea.'] same reply: True; same first 82 of 82/82 tokens; largest logprob difference 0.0
+    together: 2.99 s, stop: 'The sea stretches beyond the reach of the eye, its surface catching the last copper light of the aft'
+['List the first fifteen prime numbers, se'] same reply: True; same first 73 of 73/73 tokens; largest logprob difference 0.0
+    together: 2.8 s, stop: 'The first fifteen prime numbers are:\n\n2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47\n\nThe la'
+['Explain in three sentences what a compil'] same reply: True; same first 97 of 97/97 tokens; largest logprob difference 0.0
+    together: 3.15 s, stop: 'A compiler is a program that translates source code written in a programming language (such as C, Ja'
+['Name five European capitals with their c'] same reply: True; same first 30 of 30/30 tokens; largest logprob difference 0.0
+    together: 1.52 s, stop: '1. Paris, France\n2. Berlin, Germany\n3. Rome, Italy\n4. Madrid, Spain\n5. Vienna, Austria'
+all four the same as alone: True
+The ladder, from wren at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 8192 tokens, with
+There is no pre-packed download of Qwen4-35B-A3B at the wren level.
+Qwen4-35B-A3B at the wren level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.
+Qwen4-35B-A3B: about 11.3 GiB on the GPU at the wren level (about 4.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+Plan: wren level, 8192 tokens of context for each of 4 users: 11.3 GiB of weights on the GPU, 1.0 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.3 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.4 GiB free; experts: 144 places a layer of 256 on the GPU, 16.9 GiB in the computer's memory (1.8 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 46s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 10.8 GiB of weights loaded (the plan counted 11.3 GiB), 8192 tokens of context.
+
+=== rm 06:10:37
+deleting $W/home/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i4 (17G)
+/dev/nvme1n1p2  915G  789G   80G  91% /
+== lock given back 2026-12-10T06:10:37Z

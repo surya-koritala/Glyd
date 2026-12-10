@@ -1,0 +1,208 @@
+===  fit ibm-granite/granite-4.2-3b --context 131072
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 28.6 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA L4) · 131072 tokens of context · ~48 tokens/s (43-53) · prompts ~6118 tokens/s
+  penguin level, 131072 tokens of context: 4.6 GiB of weights on the GPU, 10.0 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 16.6 GiB of the NVIDIA L4's 21.9 GiB free
+  speeds: measured: 1 replies of this model at this level on this GPU
+  penguin        4.6 GiB   131072 ctx  ~  48 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+  kestrel        2.8 GiB   131072 ctx  ~  75 tok/s  GPU 0 (NVIDIA L4)
+  linnet         2.4 GiB   131072 ctx  ~  87 tok/s  GPU 0 (NVIDIA L4)
+  wren           1.9 GiB   131072 ctx  ~ 102 tok/s  GPU 0 (NVIDIA L4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 4.6 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+note: loaded here before at 18432 tokens of context, the GPU lost 6.4 GiB (a different plan now: 15.9 GiB planned now)
+rc=0
+===  fit ibm-granite/granite-4.2-3b --context 131072 --users 2
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 28.5 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA L4) · 131072 tokens of context · ~48 tokens/s (43-53) · prompts ~6118 tokens/s
+  penguin level, 131072 tokens of context for each of 2 users: 4.6 GiB of weights on the GPU, 15.3 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 21.9 GiB of the NVIDIA L4's 21.9 GiB free
+  speeds: measured: 1 replies of this model at this level on this GPU
+  penguin        4.6 GiB   131072 ctx  ~  48 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+  kestrel        2.8 GiB   131072 ctx  ~  75 tok/s  GPU 0 (NVIDIA L4)
+  linnet         2.4 GiB   131072 ctx  ~  87 tok/s  GPU 0 (NVIDIA L4)
+  wren           1.9 GiB   131072 ctx  ~ 102 tok/s  GPU 0 (NVIDIA L4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 4.6 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+note: loaded here before at 18432 tokens of context, the GPU lost 6.4 GiB (a different plan now: 21.1 GiB planned now)
+rc=0
+=== GLYD_KV=lossless fit ibm-granite/granite-4.2-3b --context 131072
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 28.4 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA L4) · 131072 tokens of context · ~48 tokens/s (43-53) · prompts ~6118 tokens/s
+  penguin level, 131072 tokens of context: 4.6 GiB of weights on the GPU, 10.0 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 16.6 GiB of the NVIDIA L4's 21.9 GiB free
+  speeds: measured: 1 replies of this model at this level on this GPU
+  penguin        4.6 GiB   131072 ctx  ~  48 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+  kestrel        2.8 GiB   131072 ctx  ~  75 tok/s  GPU 0 (NVIDIA L4)
+  linnet         2.4 GiB   131072 ctx  ~  87 tok/s  GPU 0 (NVIDIA L4)
+  wren           1.9 GiB   131072 ctx  ~ 102 tok/s  GPU 0 (NVIDIA L4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 4.6 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+note: loaded here before at 18432 tokens of context, the GPU lost 6.4 GiB (a different plan now: 15.9 GiB planned now)
+rc=0
+=== GLYD_KV=lossless fit ibm-granite/granite-4.2-3b --context 131072 --users 2
+ibm-granite/granite-4.2-3b: GraniteForCausalLM (dense, 3.7B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 28.1 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA L4) · 131072 tokens of context · ~48 tokens/s (43-53) · prompts ~6118 tokens/s
+  penguin level, 131072 tokens of context for each of 2 users: 4.6 GiB of weights on the GPU, 15.3 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 21.9 GiB of the NVIDIA L4's 21.9 GiB free
+  speeds: measured: 1 replies of this model at this level on this GPU
+  penguin        4.6 GiB   131072 ctx  ~  48 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+  kestrel        2.8 GiB   131072 ctx  ~  75 tok/s  GPU 0 (NVIDIA L4)
+  linnet         2.4 GiB   131072 ctx  ~  87 tok/s  GPU 0 (NVIDIA L4)
+  wren           1.9 GiB   131072 ctx  ~ 102 tok/s  GPU 0 (NVIDIA L4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 4.6 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+note: loaded here before at 18432 tokens of context, the GPU lost 6.4 GiB (a different plan now: 21.1 GiB planned now)
+rc=0
+===  fit ibm-granite/granite-4.2-3b --context 150000
+glyd: granite-4.2-3b takes at most 131072 tokens of context here, and 150000 were asked for.
+  Ask for less: --context 131072
+rc=3
+===  fit openbmb/MiniCPM5-2B --context 131072
+openbmb/MiniCPM5-2B: LlamaForCausalLM (dense, 2.5B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 26.3 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: penguin (11.0 bits) · GPU 0 (NVIDIA L4) · 131072 tokens of context · ~70 tokens/s (63-77) · prompts ~8594 tokens/s
+  penguin level, 131072 tokens of context: 3.2 GiB of weights on the GPU, 5.2 GiB of cache (keys and values in bf16), 0.9 GiB for the engine's work, 0.8 GiB kept free; 10.1 GiB of the NVIDIA L4's 21.9 GiB free
+  speeds: predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error -2% to +20%)
+  penguin        3.2 GiB   131072 ctx  ~  70 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+  kestrel        2.0 GiB   131072 ctx  ~ 107 tok/s  GPU 0 (NVIDIA L4)
+  linnet         1.7 GiB   131072 ctx  ~ 122 tok/s  GPU 0 (NVIDIA L4)
+  wren           1.4 GiB   131072 ctx  ~ 142 tok/s  GPU 0 (NVIDIA L4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 3.2 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+rc=0
+=== GLYD_KV=lossless fit openbmb/MiniCPM5-2B --context 131072
+openbmb/MiniCPM5-2B: LlamaForCausalLM (dense, 2.5B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 25.1 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: penguin (11.0 bits) · GPU 0 (NVIDIA L4) · 131072 tokens of context · ~70 tokens/s (63-77) · prompts ~8594 tokens/s
+  penguin level, 131072 tokens of context: 3.2 GiB of weights on the GPU, 5.2 GiB of cache (keys and values in bf16), 0.9 GiB for the engine's work, 0.8 GiB kept free; 10.1 GiB of the NVIDIA L4's 21.9 GiB free
+  speeds: predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error -2% to +20%)
+  penguin        3.2 GiB   131072 ctx  ~  70 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+  kestrel        2.0 GiB   131072 ctx  ~ 107 tok/s  GPU 0 (NVIDIA L4)
+  linnet         1.7 GiB   131072 ctx  ~ 122 tok/s  GPU 0 (NVIDIA L4)
+  wren           1.4 GiB   131072 ctx  ~ 142 tok/s  GPU 0 (NVIDIA L4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 3.2 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+rc=0
+=== GLYD_KV=lossless GLYD_KV12_ALWAYS=1 fit openbmb/MiniCPM5-2B --context 131072
+openbmb/MiniCPM5-2B: LlamaForCausalLM (dense, 2.5B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 25.1 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: penguin (11.0 bits) · GPU 0 (NVIDIA L4) · 131072 tokens of context · ~70 tokens/s (63-77) · prompts ~8594 tokens/s
+  penguin level, 131072 tokens of context: 3.2 GiB of weights on the GPU, 5.2 GiB of cache (keys and values in bf16), 0.9 GiB for the engine's work, 0.8 GiB kept free; 10.1 GiB of the NVIDIA L4's 21.9 GiB free
+  speeds: predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error -2% to +20%)
+  penguin        3.2 GiB   131072 ctx  ~  70 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+  kestrel        2.0 GiB   131072 ctx  ~ 107 tok/s  GPU 0 (NVIDIA L4)
+  linnet         1.7 GiB   131072 ctx  ~ 122 tok/s  GPU 0 (NVIDIA L4)
+  wren           1.4 GiB   131072 ctx  ~ 142 tok/s  GPU 0 (NVIDIA L4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 3.2 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+rc=0
+===  fit openbmb/MiniCPM5-2B --context 131072 --users 2
+openbmb/MiniCPM5-2B: LlamaForCausalLM (dense, 2.5B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 25.1 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: penguin (11.0 bits) · GPU 0 (NVIDIA L4) · 131072 tokens of context · ~70 tokens/s (63-77) · prompts ~8594 tokens/s
+  penguin level, 131072 tokens of context for each of 2 users: 3.2 GiB of weights on the GPU, 10.5 GiB of cache (keys and values in bf16), 0.9 GiB for the engine's work, 0.8 GiB kept free; 15.4 GiB of the NVIDIA L4's 21.9 GiB free
+  speeds: predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error -2% to +20%)
+  penguin        3.2 GiB   131072 ctx  ~  70 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+  kestrel        2.0 GiB   131072 ctx  ~ 107 tok/s  GPU 0 (NVIDIA L4)
+  linnet         1.7 GiB   131072 ctx  ~ 122 tok/s  GPU 0 (NVIDIA L4)
+  wren           1.4 GiB   131072 ctx  ~ 142 tok/s  GPU 0 (NVIDIA L4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 3.2 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+rc=0
+=== GLYD_KV=lossless fit openbmb/MiniCPM5-2B --context 131072 --users 2
+openbmb/MiniCPM5-2B: LlamaForCausalLM (dense, 2.5B parameters; up to 131072 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 25.0 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: penguin (11.0 bits) · GPU 0 (NVIDIA L4) · 131072 tokens of context · ~70 tokens/s (63-77) · prompts ~8594 tokens/s
+  penguin level, 131072 tokens of context for each of 2 users: 3.2 GiB of weights on the GPU, 9.7 GiB of cache (keys and values in 12-bit pages), 0.9 GiB for the engine's work, 0.8 GiB kept free; 14.6 GiB of the NVIDIA L4's 21.9 GiB free
+  speeds: predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error -2% to +20%)
+  penguin        3.2 GiB   131072 ctx  ~  70 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+  kestrel        2.0 GiB   131072 ctx  ~ 108 tok/s  GPU 0 (NVIDIA L4)
+  linnet         1.7 GiB   131072 ctx  ~ 123 tok/s  GPU 0 (NVIDIA L4)
+  wren           1.4 GiB   131072 ctx  ~ 143 tok/s  GPU 0 (NVIDIA L4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB locked in the computer's memory, 3.2 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+rc=0
+===  fit ibm-granite/granite-swash-2b --context 65536
+glyd: granite-swash-2b takes at most 8192 tokens of context here, and 65536 were asked for.
+  Ask for less: --context 8192
+rc=3
+===  fit ibm-granite/granite-swash-3b-a600m --context 65536
+glyd: granite-swash-3b-a600m takes at most 8192 tokens of context here, and 65536 were asked for.
+  Ask for less: --context 8192
+rc=3
+===  fit RecursiveSI/flint --context 65536
+RecursiveSI/flint: FlintForCausalLM (MoE, 39.8B parameters, 2.8B active; up to 262144 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 25.1 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: none fits
+  penguin        0.0 GiB  does not fit: flint at the penguin level takes about 54.0 GiB of GPU memory at 65536 tokens of context, and the NVIDIA L4 has 21.9 GiB free; with its experts in the computer's memory it needs 60.3 GiB of the computer's memory (50.8 GiB of experts, 3.5 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets) besides at least 8.8 GiB of GPU memory, and this computer has 25.1 GiB free
+  kestrel        0.0 GiB  does not fit: flint at the kestrel level takes about 34.2 GiB of GPU memory at 65536 tokens of context, and the NVIDIA L4 has 21.9 GiB free; with its experts in the computer's memory it needs 37.1 GiB of the computer's memory (28.6 GiB of experts, 2.4 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets) besides at least 6.9 GiB of GPU memory, and this computer has 25.1 GiB free
+  linnet         0.0 GiB  does not fit: flint at the linnet level takes about 29.6 GiB of GPU memory at 65536 tokens of context, and the NVIDIA L4 has 21.9 GiB free; with its experts in the computer's memory it needs 32.4 GiB of the computer's memory (24.2 GiB of experts, 2.2 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets) besides at least 6.5 GiB of GPU memory, and this computer has 25.1 GiB free
+  wren           0.0 GiB  does not fit: flint at the wren level takes about 24.9 GiB of GPU memory at 65536 tokens of context, and the NVIDIA L4 has 21.9 GiB free; with its experts in the computer's memory it needs 27.8 GiB of the computer's memory (19.8 GiB of experts, 2.0 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets) besides at least 6.0 GiB of GPU memory, and this computer has 25.1 GiB free
+note: nothing fits this machine: a smaller model, or more memory (or other machines: glyd cluster, ROADMAP M4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+The ladder, from penguin at 65536 tokens: no step loads it (flint at the penguin level takes about 54.0 GiB of GPU memory at 65536 tokens of context, and the NVIDIA L4 has 21.9 GiB free; with its experts in the computer's memory it needs 60.3 GiB of the computer's memory (50.8 GiB of experts, 3.5 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets) besides at least 8.8 GiB of GPU memory, and this computer has 25.1 GiB free).
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+glyd: flint at the penguin level takes about 54.0 GiB of GPU memory at 65536 tokens of context, and the NVIDIA L4 has 21.9 GiB free; with its experts in the computer's memory it needs 60.3 GiB of the computer's memory (50.8 GiB of experts, 3.5 GiB the server's own besides them and 6.0 GiB kept for the system, which --host-margin GIB sets) besides at least 8.8 GiB of GPU memory, and this computer has 25.1 GiB free.
+  Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory
+rc=3

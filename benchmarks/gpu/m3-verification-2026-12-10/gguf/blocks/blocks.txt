@@ -1,0 +1,11 @@
+file | tensor | type | first value | blocks | values | bytes of blocks
+granite-4.2-3b-Q2_K.gguf | token_embd.weight | Q2_K | 128450816 | 1 | 256 | 84
+granite-4.2-3b-Q2_K.gguf | blk.39.ffn_up.weight | Q2_K | 10486016 | 1 | 256 | 84
+granite-4.2-3b-Q3_K_M.gguf | token_embd.weight | Q3_K | 128450816 | 1 | 256 | 110
+granite-4.2-3b-Q3_K_M.gguf | blk.39.ffn_up.weight | Q3_K | 10486016 | 1 | 256 | 110
+granite-4.2-3b-Q4_1.gguf | token_embd.weight | Q4_1 | 128450592 | 4 | 128 | 80
+granite-4.2-3b-Q4_1.gguf | blk.39.ffn_up.weight | Q4_1 | 10485792 | 4 | 128 | 80
+granite-4.2-3b-Q5_0.gguf | token_embd.weight | Q5_0 | 128450592 | 4 | 128 | 88
+granite-4.2-3b-Q5_0.gguf | blk.39.ffn_up.weight | Q5_0 | 10485792 | 4 | 128 | 88
+granite-4.2-3b-Q5_1.gguf | token_embd.weight | Q5_1 | 128450592 | 4 | 128 | 96
+granite-4.2-3b-Q5_1.gguf | blk.39.ffn_up.weight | Q5_1 | 10485792 | 4 | 128 | 96

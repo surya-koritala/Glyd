@@ -1,0 +1,46 @@
+# per prompt: prompt, log-probabilities compared, mean and largest absolute difference (nats), over the places compare.sh counts
+## domyn-ref-f32 (A) against domyn-ref (B)
+c-short      320  0.0009  0.0074
+c-code       319  0.0038  0.0659
+c-list       318  0.0671  0.2494
+c-long       319  0.011   0.198
+chat-short   320  0.0031  0.0406
+chat-system  319  0.004   0.0648
+chat-turns   320  0.0041  0.0217
+chat-long    320  0.0053  0.0799
+## domyn-ref-f32kv (A) against domyn-ref (B)
+c-short      320  0.001   0.0073
+c-code       319  0.004   0.0629
+c-list       318  0.0574  0.2134
+c-long       319  0.0124  0.1321
+chat-short   320  0.0032  0.0406
+chat-system  319  0.0038  0.0595
+chat-turns   320  0.004   0.0266
+chat-long    319  0.0054  0.0875
+## domyn-ref (A) against domyn-glyd-ids (B)
+c-short      30   0.0205  0.0485
+c-code       318  0.0258  0.1984
+c-list       315  0.1579  0.5743
+c-long       313  0.0433  0.6599
+chat-short   317  0.041   0.2054
+chat-system  181  0.041   0.1571
+chat-turns   25   0.0422  0.1849
+chat-long    317  0.0451  0.218
+## domyn-ref-f32 (A) against domyn-glyd-ids (B)
+c-short      30   0.0207  0.053
+c-code       317  0.0256  0.195
+c-list       317  0.094   0.3432
+c-long       314  0.042   0.4619
+chat-short   317  0.041   0.2054
+chat-system  182  0.0414  0.2122
+chat-turns   25   0.0428  0.1974
+chat-long    317  0.0462  0.2229
+## domyn-ref-f32kv (A) against domyn-glyd-ids (B)
+c-short      30   0.0207  0.0532
+c-code       317  0.0257  0.195
+c-list       317  0.1036  0.3658
+c-long       314  0.0417  0.5278
+chat-short   317  0.0413  0.203
+chat-system  182  0.0413  0.2042
+chat-turns   25   0.042   0.1898
+chat-long    318  0.0465  0.2387
