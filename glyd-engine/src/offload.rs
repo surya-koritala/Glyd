@@ -1315,10 +1315,12 @@ impl At {
     }
 }
 
-/// The host's half of a layer, and the call each expert was last computed in (0: never).
+/// The host's half of a layer, the call each expert was last computed in (0: never), and for FP4 experts the GPU's order the host adds their products in
+/// (`cpu_fp4::gpu_order`, found as the layer is installed; None: the host's own).
 struct CpuSide {
     half: HostHalf,
     last: Vec<u64>,
+    order: Option<crate::cpu_fp4::GpuOrder>,
 }
 
 /// Reads expert `e` of a group (its number in the group) from the packed directory into the bytes of a slot of the host tier, `data` and `meta` as a place holds an expert (`HbPlace`: the codes, then the scales and the
@@ -2026,7 +2028,7 @@ impl Resident {
     /// The layer's FP4 experts as the plan on the GPU's host thread reads them (src/devplan.rs), where its host half is FP4 experts, every one of them in the host tier, in two packs the kernels copy in
     /// 16-byte pieces; None for any other layer (the host plans its calls).
     fn host_fp4(&self) -> Option<crate::devplan::HostFp4> {
-        let Some(CpuSide { half: HostHalf::Fp4 { inter, latent, packed, act }, .. }) = &self.cpu else { return None };
+        let Some(CpuSide { half: HostHalf::Fp4 { inter, latent, packed, act }, order, .. }) = &self.cpu else { return None };
         let fits = self.tier.is_none()
             && self.packs.len() == 2
             && self
@@ -2044,6 +2046,7 @@ impl Resident {
             packed: *packed,
             act: *act,
             experts: self.cache.experts(),
+            order: *order,
         })
     }
 }
@@ -2531,7 +2534,7 @@ impl ExpertStore {
             .iter()
             .map(|p| Ok(HostPack { stride: p.stride, dev: p.dev, host: [pinned_copy(p.bytes[0])?.into(), pinned_copy(p.bytes[1])?.into()], place: None }))
             .collect::<Result<Vec<_>>>()?;
-        self.install(layer, experts, slots, host, cpu.map(|half| CpuSide { half, last: vec![0; experts] }), None)
+        self.install(layer, experts, slots, host, cpu.map(|half| CpuSide { half, last: vec![0; experts], order: None }), None)
     }
 
     /// `add_layer` of packs the caller made in pinned memory itself (`PinnedPack`: every expert's codes and scales end to end at its strides, packed there): the
@@ -2555,7 +2558,7 @@ impl ExpertStore {
             self.check_layer(experts, slots, &views, &cpu)?;
         }
         let host = packs.into_iter().map(|p| HostPack { stride: p.stride, dev: p.dev, host: [p.data.into(), p.scales.into()], place: None }).collect();
-        self.install(layer, experts, slots, host, cpu.map(|half| CpuSide { half, last: vec![0; experts] }), None)
+        self.install(layer, experts, slots, host, cpu.map(|half| CpuSide { half, last: vec![0; experts], order: None }), None)
     }
 
     /// `add_layer`'s checks: the places, each pack's bytes for the experts, the host half's sizes.
@@ -2691,7 +2694,7 @@ impl ExpertStore {
         let mem = Slots { base: [pack.host[0].ptr as *mut u8, pack.host[1].ptr as *mut u8], stride: [place.0, place.1] };
         let mut tier = Tier::new(experts, disk.ram, disk.read);
         tier.seed(mem)?;
-        self.install(layer, experts, slots, vec![pack], Some(CpuSide { half, last: vec![0; experts] }), Some(tier))
+        self.install(layer, experts, slots, vec![pack], Some(CpuSide { half, last: vec![0; experts], order: None }), Some(tier))
     }
 
     /// Layer `layer` of `experts` experts with `slots` places on the GPU, whose experts are read from host memory the caller gives (`HostMem`: the codes and the codebooks of every expert end to end, `stride` bytes an
@@ -2724,17 +2727,21 @@ impl ExpertStore {
             }
             None => {}
         }
-        let cpu = cb2.map(|(l, hidden, inter)| CpuSide { half: HostHalf::Cb2(l, hidden, inter), last: vec![0; experts] });
+        let cpu = cb2.map(|(l, hidden, inter)| CpuSide { half: HostHalf::Cb2(l, hidden, inter), last: vec![0; experts], order: None });
         self.install(layer, experts, slots, vec![HostPack { stride, dev, host, place }], cpu, None)
     }
 
     /// The layer's state made and put among the store's.
-    fn install(&self, layer: usize, experts: usize, slots: usize, host: Vec<HostPack>, cpu: Option<CpuSide>, tier: Option<Tier>) -> Result<()> {
+    fn install(&self, layer: usize, experts: usize, slots: usize, host: Vec<HostPack>, mut cpu: Option<CpuSide>, tier: Option<Tier>) -> Result<()> {
         let mut inner = self.inner.borrow_mut();
         if inner.cuda.is_none() {
             let mut c = Cuda::new()?;
             c.frozen = inner.frozen;
             inner.cuda = Some(c);
+        }
+        // (FP4 experts the host computes in the order of the GPU beside it, where the host knows its tensor cores' sums: a pair the GPU's to the bit)
+        if let Some(c) = cpu.as_mut().filter(|c| matches!(c.half, HostHalf::Fp4 { .. })) {
+            c.order = crate::cpu_fp4::gpu_order(experts)?;
         }
         if inner.layers.len() <= layer {
             inner.layers.resize_with(layer + 1, || None);
@@ -2833,10 +2840,14 @@ impl ExpertStore {
         Ok(())
     }
 
-    /// (development) Whether layer `layer`'s host half is FP4 experts (src/cpu_fp4.rs).
+    /// (development) Whether every pair the store's host computes is the GPU's to the bit: each layer with a host half has FP4 experts the host adds in the GPU's order
+    /// (`cpu_fp4::gpu_order`); true for a store with no host half. Where it holds, a mode with a host half gives the copy mode's bits.
     #[cfg(feature = "dev")]
-    pub fn host_fp4(&self, layer: usize) -> bool {
-        self.inner.borrow().layers.get(layer).and_then(Option::as_ref).is_some_and(|ly| matches!(ly.cpu.as_ref().map(|c| &c.half), Some(HostHalf::Fp4 { .. })))
+    pub fn host_is_gpu(&self) -> bool {
+        self.inner.borrow().layers.iter().flatten().all(|ly| match &ly.cpu {
+            None => true,
+            Some(c) => matches!(c.half, HostHalf::Fp4 { .. }) && c.order.is_some(),
+        })
     }
 
     /// (development) Layer `layer`'s places emptied where they are (the copies queued waited for): its next call finds no expert in one (`moe::PAIRS`: every pair the host's in
@@ -3785,7 +3796,7 @@ impl ExpertStore {
                 let gp: Vec<crate::cpu_cb::GlmPair> =
                     mine.iter().zip(&experts).map(|(&j, e)| crate::cpu_cb::GlmPair { expert: e, token: j / k, weight: host_wts[j] }).collect();
                 crate::cpu_cb::experts_pinned(crate::cpu_hb::checked_kernel(), Z::Bf16(z), &gp, &mut cuda.out, inner.offload.threads, inner.offload.pin)?;
-            } else if let Some(CpuSide { half: HostHalf::Fp4 { act, .. }, .. }) = &ly.cpu {
+            } else if let Some(CpuSide { half: HostHalf::Fp4 { act, .. }, order, .. }) = &ly.cpu {
                 // (each expert's bytes read once for its pairs: `by_expert`)
                 let fp: Vec<crate::cpu_fp4::Fp4Pair> =
                     mine.iter().map(|&j| crate::cpu_fp4::Fp4Pair { expert: ly.fp4_expert(host_ids[j] as usize), token: j / k, weight: host_wts[j] }).collect();
@@ -3797,6 +3808,7 @@ impl ExpertStore {
                     *act,
                     inner.offload.threads,
                     inner.offload.pin,
+                    *order,
                 )?;
             } else {
                 let views: Vec<PairView> =

@@ -190,7 +190,8 @@ pub fn cached_tiered(
 /// random models' largest differences: 0.031 and 0.051 of a logit). A hummingbird directory's cache is the resident layer's bits where every pair of a call has a place (`--places 15 --tokens 6` on the random
 /// DeepSeek-V4: none differs); the pairs whose experts find none are the host's in copy mode too (`ExpertStore::run_groups_at`), and differ as `--mode cpu`'s do (up to 2.7 of a logit there, with 2 places).
 /// `--report` prints such differences and does not refuse them; without it a difference in copy mode fails the check. With the host computing some pairs the largest difference is printed, and each
-/// position's cosine of the two rows of logits about their means. `--against copy`: the reference is the cache in copy mode (the resident layer's bits), for a model larger than the GPU.
+/// position's cosine of the two rows of logits about their means; where every pair the host computes is in the GPU's order (FP4 experts beside a GPU whose tensor cores'
+/// sums the host replays, `cpu_fp4::gpu_order`) a difference fails the check in every mode, as in copy mode. `--against copy`: the reference is the cache in copy mode (the resident layer's bits), for a model larger than the GPU.
 /// `--pairs`: each pair the host computes against the GPU's from the same inputs (`moe::PAIRS`); `--join`: each call through a host half as the store runs it against the same
 /// call in copy mode from the same inputs, in the result's last places, and what made the first value apart (`moe::JOINS`).
 #[cfg(feature = "dev")]
@@ -213,6 +214,8 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     // (`--layout`: the level a family's loader packs at, GLM's experts at a block level among them)
     let o = crate::dynamic::Opts { ctx: n + 64, chunk: 256, graph: device, device: 0, layout: a.layout()? };
     let (graphed, planned) = (std::cell::Cell::new(false), std::cell::Cell::new(0usize));
+    // (whether every pair the cached run's host computes is the GPU's bits: `ExpertStore::host_is_gpu`; one GPU's run)
+    let host_gpu = std::cell::Cell::new(false);
     // (`--split CUTS --devices GPUS`: the cached run in stages, each its own cache)
     let (cuts, devices) = crate::dynamic::split::split_args(a)?;
     // (`--against copy`: the reference the same cache in copy mode with the host's plan, the resident layer's bits (above), for a model larger than the GPU)
@@ -261,6 +264,7 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
             graphed.set(matches!(&e, crate::dynamic::split::Run::One(d) if d.has_graph()));
             if let crate::dynamic::split::Run::One(d) = &e {
                 planned.set(d.stores().iter().map(|s| s.device_layers()).sum());
+                host_gpu.set(d.stores().iter().all(|s| s.host_is_gpu()));
             }
         }
         tap((!device).then(Vec::new))?;
@@ -468,6 +472,13 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     // (copy mode with the plan on the GPU: a decode call whose experts the places cannot all take sends the rest to the host, which the plan on the host would take in waves)
     if mode == crate::offload::Mode::Copy && differ > 0 && !report && !device {
         return err(format!("{differ} logits differ in copy mode, where the products over the places are the resident layer's"));
+    }
+    // (a mode with a host half where every pair the host computes is in the GPU's order, `cpu_fp4::gpu_order`: copy mode's bits, whichever pairs the host took)
+    if mode != crate::offload::Mode::Copy && host_gpu.get() {
+        println!("  every pair the host computes is in the GPU's order (its tensor cores' sums replayed): the resident layer's bits are asked for");
+        if differ > 0 && !report {
+            return err(format!("{differ} logits differ in {mode:?} mode, where every pair the host computes is the GPU's bits"));
+        }
     }
     Ok(())
 }
@@ -690,7 +701,8 @@ fn rows_run(e: &mut crate::dynamic::Dyn, n: usize, most: usize, (plen, steps, vo
 /// held; and at least half of the rows judged so (a reordering of sums moves a choice only where the draw amplifies it: a draw whose rows mostly part at near ties
 /// judges nothing). A draw past it judges no path that is not the GPU's bit for bit. `--modes none`: the floor alone.
 /// `--pairs`: in each mode with a host half, a further run of the same calls with each pair the host computes against the GPU's from the same inputs (the same rows
-/// of z, expert and weight: `moe::PAIRS`, the calls the host plans), each layer's and the worst pair's difference printed.
+/// of z, expert and weight: `moe::PAIRS`, the calls the host plans), each layer's and the worst pair's difference printed. Where every pair the host computes is in the
+/// GPU's order (`cpu_fp4::gpu_order`), the rows and the replies are the reference's bits too, PASS or FAIL, and so are the pairs under `--pairs`.
 /// DeepSeek-V4 with the release's simulated quantizations (its default) is held in three parts, as its logits case (`logits::dsv4_also`): every line above without
 /// them; then the quantizing operations bit for bit (`dsv4_ref::qcheck_rows`); then each mode's rows with them against the reference with them, INFO lines.
 /// At the end, the process's statistics as the server's /stats reports them (`offload::stats_field`).
@@ -892,6 +904,23 @@ pub fn rows_check(a: &crate::args::Args) -> Result<()> {
                 }
                 if !ok {
                     fails.push(format!("{tag}: the kind's bound"));
+                }
+                // (every pair the host computed in the GPU's order, `cpu_fp4::gpu_order`: the reference's bits and its replies, whatever pairs the host took)
+                if e.stores().iter().all(|s| s.host_is_gpu()) {
+                    let (mut differ, mut values) = (0usize, 0usize);
+                    for (x, y) in r.logits.iter().flatten().zip(got.logits.iter().flatten()) {
+                        values += x.len();
+                        differ += x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+                    }
+                    let parts = r.tokens.iter().zip(&got.tokens).filter(|(a, b)| a != b).count();
+                    let ok = differ == 0 && parts == 0;
+                    println!(
+                        "{} {tag}: every pair the host computed is in the GPU's order: {differ} of {values} logits differ from the reference's bits, {parts} of {n} replies differ",
+                        if ok { "PASS" } else { "FAIL" }
+                    );
+                    if !ok {
+                        fails.push(format!("{tag}: the GPU's order"));
+                    }
                 }
             }
             // (each decode step's bytes read for its misses against the distinct missed experts' bytes)
@@ -1163,12 +1192,7 @@ fn pair_lines(e: &mut crate::dynamic::Dyn, n: usize, most: usize, shape: (usize,
         return Ok(());
     }
     let (mut pairs, mut values, mut most_u, mut over, mut far, mut worst) = (0usize, 0usize, 0u32, [0usize; 3], 0usize, (0f64, 0usize));
-    let mut sm86: Option<(usize, usize, u32)> = None;
     for (&l, d) in &all {
-        if let Some((p, a, m)) = d.sm86 {
-            let t = sm86.get_or_insert((0, 0, 0));
-            *t = (t.0 + p, t.1 + a, t.2.max(m));
-        }
         pairs += d.pairs;
         values += d.values;
         most_u = most_u.max(d.most);
@@ -1195,22 +1219,16 @@ fn pair_lines(e: &mut crate::dynamic::Dyn, n: usize, most: usize, shape: (usize,
         "  {tag}: pairs, every layer: {pairs} pairs the host computed against the GPU's from the same inputs, {values} values; the most {most_u} last places apart; {} more than 1, {} more than 4, {} more than 16; the worst pair's largest difference {:.2e} of its largest value (layer {}); {far} pairs more than 16 apart somewhere",
         over[0], over[1], over[2], worst.0, worst.1
     );
-    // (the host's arithmetic replayed in the order of the GPU's step products on an A10's tensor cores: where the GPU is one, its pairs to the bit, which says the host's
-    // decoding of the experts (codes, scales, places) and its activation are the GPU's, and what is left apart is the order of the sums alone)
-    if let Some((p, apart, m)) = sm86 {
-        use crate::device::{Attr, CudaDevice, Device};
-        let dev = CudaDevice::device(0)?;
-        let cc = (CudaDevice::attribute(dev, Attr::CcMajor)?, CudaDevice::attribute(dev, Attr::CcMinor)?);
-        let ok = apart == 0;
+    // (where every host half adds its products in the GPU's order, `cpu_fp4::gpu_order`, each pair is the GPU's to the bit: the host's decoding of the experts, its
+    // activation and its sums all the GPU's)
+    if e.stores().iter().all(|s| s.host_is_gpu()) {
+        let ok = most_u == 0;
         println!(
-            "{} {tag}: the host's pairs in the order of the GPU's step products on an A10's tensor cores (sm86's mma.sync, measured: blocks of 8 products fused with the accumulator, 24 bits below the largest exponent, toward zero) against the GPU's (sm{}{}): {p} pairs, {apart} values apart, the most {m} last places{}",
-            if ok || cc != (8, 6) { if ok { "PASS" } else { "NOTE" } } else { "FAIL" },
-            cc.0,
-            cc.1,
-            if cc == (8, 6) { "" } else { " (another GPU class: its tensor cores' order is not this one's measured, so its bits are not asked for)" }
+            "{} {tag}: every pair the host computed is in the GPU's order (its tensor cores' sums replayed): {pairs} pairs, the most {most_u} last places apart",
+            if ok { "PASS" } else { "FAIL" }
         );
-        if !ok && cc == (8, 6) {
-            return err(format!("{tag}: the host's pairs in the A10's order are not the A10's: {apart} values apart"));
+        if !ok {
+            return err(format!("{tag}: pairs the host computed in the GPU's order are not the GPU's: the most {most_u} last places apart"));
         }
     }
     Ok(())

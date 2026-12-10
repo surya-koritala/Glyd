@@ -443,6 +443,19 @@ FOLD_MOE_INT4H(4, 1, 0, 1)
 FOLD_MOE_INT4H(4, 1, 2, 1)
 FOLD_MOE_INT4H(4, 2, 0, 1)
 FOLD_MOE_INT4H(4, 2, 2, 1)
+// The tensor cores' sums as the experts' step products make them, for the host that replays them (src/cpu_fp4.rs mma_probe): a warp a tile, c = a b + c by the
+// library's own mma16816 (mma.sync m16n8k16, bf16 a and b, fp32 c), lane l's fragments a[4 l..], b[2 l..] and c[4 l..] of its tile, c written back in place.
+extern "C" __global__ void fold_mma_probe(const uint32_t* a, const uint32_t* b, float* c, int tiles) {
+    const int lane = threadIdx.x & 31;
+    const int64_t tile = (int64_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (tile >= tiles) return;  // (a whole warp: every lane of a tile's warp takes part in its mma)
+    const int64_t at = tile * 32 + lane;
+    uint32_t af[4] = {a[4 * at], a[4 * at + 1], a[4 * at + 2], a[4 * at + 3]};
+    float cf[4] = {c[4 * at], c[4 * at + 1], c[4 * at + 2], c[4 * at + 3]};
+    glib::mma16816(cf, af, b[2 * at], b[2 * at + 1]);
+#pragma unroll
+    for (int q = 0; q < 4; q++) c[4 * at + q] = cf[q];
+}
 #define FOLD_MOE_FP4(MT, ACT, V, MINB) \
     extern "C" __global__ void __launch_bounds__(256, MINB) fold_moe_fp4_##MT##_##ACT##_##V(const uint8_t* data, const uint8_t* scales, int64_t O, int64_t K, const int* plan, int E, int64_t k, int gather, const __nv_bfloat16* X, const __nv_bfloat16* bias, const void* w, int wf32, __nv_bfloat16* Y, float* Y32, int64_t P, float* parts, int* done, int pf) { \
         glib::mma_moe_body<glib::Fp4, MT, ACT, V>(glib::Fp4{data, scales}, O, K, plan, E, k, gather, X, bias, w, wf32, Y, Y32, P, parts, done, pf); \
