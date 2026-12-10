@@ -486,7 +486,8 @@ fn map(src: &Source, rel: &Release, rows: u64) -> Result<Report> {
             let conv = shape_of(n).is_some_and(|x| x.len() == 3 && x[1] == 1 && shape.len() == 2);
             cands.push((n.clone(), if conv { vec![Op::Conv] } else { vec![] }, "shape", 0));
         }
-        if shape.len() == 2 && turned != shape {
+        if shape.len() == 2 {
+            // (a square matrix stored turned has the shape it has as released: both are candidates, told apart by the values)
             for n in fits(&turned) {
                 cands.push((n.clone(), vec![Op::Turn { flip: false }], "shape turned", 1));
             }
