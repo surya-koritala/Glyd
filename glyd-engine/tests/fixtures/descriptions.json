@@ -439,6 +439,14 @@
     "plan": "c5774f57179d71a1",
     "family": "Layers"
   },
+  "headers/Ling-3.0-tiny.json": {
+    "blocks": 48,
+    "tensors": 9283,
+    "kinds": "e144cb75a6645d16",
+    "weights": "44a7446b81d4d965",
+    "plan": "6facfb27b071e5a1",
+    "family": "Ling"
+  },
   "headers/Ling-3.2-air-yarn.json": {
     "blocks": 84,
     "tensors": 127131,

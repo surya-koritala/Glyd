@@ -1649,7 +1649,8 @@ pub const LONGCAT_SPARSE_NOT_DESCRIBED: &str =
     "LongCat-Flash-Lite-Sparse's layers, whose indexer no reader computes: an indexer on each layer's first latent attention \
      (`self_attn.0.indexer`: `index_n_heads` heads of `index_head_dim`, the `index_topk` best keys kept beside `index_local_tokens` recent and \
      `index_init_tokens` first ones, `cli_factor`), which the family's readers load and never run (they attend to every key), so the keys it keeps \
-     are written in no reader";
+     are written in no reader. Missing: a layer kind for that choice of keys (the indexer's own products are a kind the engine has), and a reader \
+     that computes it to hold one to";
 
 /// LongCat-Flash (`LongcatFlashForCausalLM`; LongCat-Flash-Chat), read as transformers' `longcat_flash` and vLLM's and SGLang's readers read the release's
 /// config. A layer of the checkpoint (`num_layers` of them) is five blocks, in the order they add to the residual:
@@ -11016,7 +11017,9 @@ fn ling_wrapper_rope(c: &ModelConfig) -> Result<()> {
 /// Keys whose default differs between the release's config class and transformers' are required, not defaulted: `layer_group_size`,
 /// `first_k_dense_replace`, `routed_scaling_factor`, `rope_theta`, `kda_safe_gate`, `gated_attention_proj_granularity_type`. Keys of the family's
 /// earlier softmax attention that no code of this layout reads (`use_qk_norm`, `group_norm_size`, `linear_silu`, `rotary_dim`) and the config class's
-/// training settings are read and select nothing; `use_mla_nope` (SGLang: no rotary) must be false.
+/// training settings are read and select nothing; `use_mla_nope` (SGLang: no rotary) must be false. Ling-3.0's configs write keys no code reads, not
+/// the release's own: `use_nGPT`, `up_proj_norm`, `value_norm`, `scale_router_input`, `use_kda_lora`, `mtp_use_kda` (each false) and
+/// `num_kv_heads_for_linear_attn` (0) must be as released, and `qk_head_dim` the sum its class makes of it.
 /// Stored formats (`quantization_config`): FP8 E4M3 matrices in square blocks, each with its scales (`weight_scale_inv`), every product of a layer but
 /// the modules of `modules_to_not_convert` (as released: the embedding, the head, the routers, the delta attention's `b_proj` and the model's latent
 /// attentions' `g_proj`; a draft layer's `g_proj` is FP8); the convolutions, the norms, A_log, dt_bias and a draft head's `eh_proj` are not FP8.
@@ -11050,6 +11053,14 @@ fn ling(c: &ModelConfig) -> Result<Described> {
     ] {
         k.raw(x);
     }
+    // (keys Ling-3.0's configs write that no code reads, the release's own, vLLM's, SGLang's and llama.cpp's included: each held to the value its
+    // release writes, the layout with none of the part it names, and refused by name at another: nGPT's normalised residual, a norm after the up
+    // product, a norm on the values, the router's input scaled, the delta attention in a low rank or with key heads of its own count, a draft layer of
+    // delta attention)
+    for x in ["use_nGPT", "up_proj_norm", "value_norm", "scale_router_input", "use_kda_lora", "mtp_use_kda"] {
+        k.expect(x, &Value::Bool(false))?;
+    }
+    k.expect("num_kv_heads_for_linear_attn", &Value::from(0))?;
     let need = |key: &str, why: &str| -> Error { Error(format!("{mt}: no {key} ({why})")) };
     // the two sorts of mixer
     let group = k.opt_usize("layer_group_size")?.ok_or_else(|| need("layer_group_size", "the release's code has 5 where unsaid and transformers' 6"))?;
@@ -11100,6 +11111,10 @@ fn ling(c: &ModelConfig) -> Result<Described> {
     };
     // the latent attention
     let (nope, rd, vd, kvl) = (k.usize("qk_nope_head_dim")?, k.usize("qk_rope_head_dim")?, k.usize("v_head_dim")?, k.usize("kv_lora_rank")?);
+    // (the release's class makes the query's width of its two parts whatever the config says (Ling-3.0's writes it): held to them)
+    if let Some(q) = k.opt_usize("qk_head_dim")?.filter(|q| *q != nope + rd) {
+        return err(format!("{mt}: qk_head_dim = {q} beside qk_nope_head_dim + qk_rope_head_dim = {}, which the release's class takes it for", nope + rd));
+    }
     let q_lora = k.opt_usize("q_lora_rank")?;
     let gate = match k.str("gated_attention_proj_granularity_type")? {
         Some("head_wise") => GateFrom::Head,

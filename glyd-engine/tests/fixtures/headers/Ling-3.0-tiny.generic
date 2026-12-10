@@ -1,0 +1,2 @@
+outcome: refused: config keys embedding_dropout, expert_swiglu_limit_list
+why: the Kimi delta attention and the latent attention, mixers the class does not take

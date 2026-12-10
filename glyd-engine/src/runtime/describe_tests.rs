@@ -4448,6 +4448,50 @@ fn ling_3_2_air_with_the_wrappers_yarn_describes_as_before() {
     assert!(own.contains("rope_scaling"), "{own}");
 }
 
+/// Ling-3.0-tiny as released (its recorded header): its config writes eight keys that no code reads, the release's own, vLLM's, SGLang's and llama.cpp's
+/// included, each off as released (nGPT, a norm after the up product, a norm on the values, the router's input scaled, the delta attention in a low rank
+/// or with key heads of its own count, a draft layer of delta attention) and the query's width, which the release's class makes of its two parts.
+/// Read so, it is the Ling layout the builder has: 24 layers of 1,536, in groups of 4 (18 Kimi delta attentions and 6 latent attentions of 16 heads with
+/// a query latent of 256), the first feed-forward a dense MLP and the other 23 of 128 experts, every tensor read. Each key at another value is refused by
+/// name.
+#[test]
+fn ling_3_0_tiny_describes_its_switched_off_keys_read() {
+    use super::kinds::{Body, Ffn, Mixer};
+    let h = fixture("headers/Ling-3.0-tiny.json");
+    let c = release_config("Ling-3.0-tiny");
+    let d = describe(&c).unwrap_or_else(|e| panic!("{}", e.msg));
+    let count = |f: &dyn Fn(&Body) -> bool| d.desc.blocks.iter().filter(|b| f(&b.body)).count();
+    let (delta, latent) = (count(&|b| matches!(b, Body::Mixer(Mixer::Linear(_)))), count(&|b| matches!(b, Body::Mixer(Mixer::Mla(_)))));
+    let (dense, moe) = (count(&|b| matches!(b, Body::Ffn(Ffn::Mlp(_)))), count(&|b| matches!(b, Body::Ffn(Ffn::Moe(_)))));
+    assert_eq!((d.desc.blocks.len(), d.desc.hidden, delta, latent, dense, moe), (48, 1536, 18, 6, 1, 23));
+    let Some(Body::Mixer(Mixer::Mla(m))) = d.desc.blocks.iter().map(|b| &b.body).find(|b| matches!(b, Body::Mixer(Mixer::Mla(_)))) else { panic!() };
+    assert_eq!((m.heads, m.q_lora, m.kv_lora, m.nope, m.rope_dim, m.v_dim), (16, Some(256), 512, 128, 64, 128));
+    let have = header_names(&h);
+    d.check(&have, true).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert_eq!((d.names().len(), have.len()), (9283, 9283));
+    for (key, v) in [
+        ("use_nGPT", serde_json::json!(true)),
+        ("up_proj_norm", serde_json::json!(true)),
+        ("value_norm", serde_json::json!(true)),
+        ("scale_router_input", serde_json::json!(true)),
+        ("use_kda_lora", serde_json::json!(true)),
+        ("mtp_use_kda", serde_json::json!(true)),
+        ("num_kv_heads_for_linear_attn", serde_json::json!(4)),
+    ] {
+        let mut keys = serde_json::Map::new();
+        keys.insert(key.into(), v.clone());
+        refused_in(&config_with(&c, serde_json::Value::Object(keys)), &format!("{key} = {v} is not supported"));
+    }
+    refused_in(&config_with(&c, serde_json::json!({"qk_head_dim": 128})), "qk_head_dim = 128 beside qk_nope_head_dim + qk_rope_head_dim = 192");
+    // (absent, each is the layout's: the earlier releases write none of them)
+    let none = config_with(
+        &c,
+        serde_json::json!({"use_nGPT": null, "up_proj_norm": null, "value_norm": null, "scale_router_input": null, "use_kda_lora": null,
+            "mtp_use_kda": null, "num_kv_heads_for_linear_attn": null, "qk_head_dim": null}),
+    );
+    assert_eq!(described_text(&none), described_text(&c));
+}
+
 /// A small config of the Ling layout in its wrapper with `keys` over its text config: five layers in groups of two (layers 1 and 3 latent attentions,
 /// and layer 4, past the last whole group), the first layer's feed-forward dense and the others 8 experts in 2 groups; a limit on the activated gate
 /// on the last two layers.
@@ -4601,7 +4645,8 @@ fn ling_reads_its_config_as_the_releases_code_does() {
         (serde_json::json!({"share_expert_swiglu_limit_list": 5}), "share_expert_swiglu_limit_list = 5"),
         (serde_json::json!({"use_bias": true}), "use_bias"),
         (serde_json::json!({"hidden_act": "gelu"}), "hidden_act"),
-        (serde_json::json!({"use_nGPT": false, "value_norm": false}), "config keys use_nGPT, value_norm are not understood"),
+        (serde_json::json!({"use_nGPT": true}), "use_nGPT = true is not supported (only false)"),
+        (serde_json::json!({"zz_new": false, "zz_newer": 1}), "config keys zz_new, zz_newer are not understood"),
         (serde_json::json!({"layer_types": ["full_attention"]}), "config key layer_types is not understood"),
     ] {
         let e = refused(ling_tiny(keys));
