@@ -1,1 +1,0 @@
-- `glyd update` no longer stops with "the new glyd does not start on this computer" or "another glyd update is downloading" when the system holds the new program's file or the staging folder's lock for a moment longer; it tries again for up to a second.
