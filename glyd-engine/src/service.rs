@@ -2164,7 +2164,9 @@ impl Server {
         // (the description under other servers' names is a model's, as /v1/glyd/info is)
         let info = crate::server::INFO_PATHS.contains(&path.as_str());
         // (the routes outside /v1 that other servers' clients call: behind the key, as glyd serve has them)
-        let other = crate::server::OTHER_GUARDED.contains(&path.as_str()) || crate::server::not_here(&path).is_some();
+        let other = crate::server::OTHER_GUARDED.contains(&path.as_str())
+            || crate::server::RANK_PATHS.contains(&path.as_str())
+            || crate::server::not_here(&path).is_some();
         let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics" || path == "/props" || tokens || info || other;
         if is_api && !key_ok(&self.key, req.header("authorization")) {
             return error_for(&mut s, &path, 401, "an API key is needed: Authorization: Bearer KEY");
@@ -2299,6 +2301,7 @@ impl Server {
                 if (p.starts_with("/v1/") && !p.starts_with("/v1/responses/"))
                     || p.starts_with("/api/")
                     || tokens
+                    || crate::server::RANK_PATHS.contains(&p)
                     || matches!(p, "/invocations" | "/chat_tokenize" | "/parse_function_call" | "/separate_reasoning") =>
             {
                 // (a request for a model is in flight until its answer ends, and is not taken while the service drains)
@@ -4439,8 +4442,8 @@ pub(crate) mod tests {
         assert_eq!((http(addr, "GET", "/v2/health/live", &[], "").0, http(addr, "GET", "/v2/health/ready", &[], "").0), (200, 200));
         assert!(http(addr, "GET", "/v2", &[], "").1.starts_with("{\"name\":\"glyd\""));
         // (another server's route that Glyd has not: 501, and no model loaded for it)
-        let (c, b) = http(addr, "POST", "/v1/rerank", &[key], "{\"model\":\"a/x\",\"query\":\"hi\",\"documents\":[\"a\"]}");
-        assert!(c == 501 && b.contains("rerank") && f.starts.load(Ordering::SeqCst) == 0, "{c} {b}");
+        let (c, b) = http(addr, "POST", "/pooling", &[key], "{\"model\":\"a/x\",\"input\":\"hi\"}");
+        assert!(c == 501 && b.contains("raw pooling") && f.starts.load(Ordering::SeqCst) == 0, "{c} {b}");
         assert_eq!(http(addr, "GET", "/load", &[], "").0, 401);
         assert_eq!(http(addr, "GET", "/load", &[key], ""), (200, "{\"server_load\":0}".to_string()));
         // (the model list says which are loaded: none yet)
