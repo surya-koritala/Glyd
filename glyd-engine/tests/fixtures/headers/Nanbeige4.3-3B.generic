@@ -1,2 +1,2 @@
-outcome: refused: config keys resid_pdrop, kv_channels, loop_loss_weights, num_loops, skip_loop_final_norm, embd_pdrop
-why: looped depth (num_loops) and training's dropout: its layers are the class's, the loop is in no tensor
+outcome: equal
+why: Llama's layers run twice over (num_loops), the final norm between the passes, and training's dropout set aside: every key a kind's

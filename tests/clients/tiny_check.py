@@ -238,6 +238,27 @@ def main():
         valid_call(json.loads(args), TOOL_SCHEMA)
 
     @check
+    def openai_streamed_call_is_one_entry_a_chunk():
+        # (#1006: a chunk's `tool_calls` has one entry for each call, as OpenAI and vLLM stream it: a call's start and the arguments the same chunk carries are one entry,
+        # since LlamaIndex reads a chunk's first entry alone. `stream_interval` 64 makes each chunk carry the tokens of many steps, the start among them: the call is
+        # required, so the model writes its name, which the grammar holds)
+        body = {"model": model, "messages": ask, "tools": [TOOL], "tool_choice": "required", "max_tokens": CALL_TOKENS, "temperature": 1.0, "seed": SEED, "stream": True,
+                "stream_interval": 64, **NOTHINK}
+        entries, args = [], ""
+        with httpx.stream("POST", base + "/v1/chat/completions", json=body, timeout=300) as r:
+            for line in r.iter_lines():
+                if not line.startswith("data: ") or line == "data: [DONE]":
+                    continue
+                for ch in json.loads(line[6:]).get("choices") or []:
+                    calls = (ch.get("delta") or {}).get("tool_calls") or []
+                    indexes = [t["index"] for t in calls]
+                    assert len(indexes) == len(set(indexes)), f"two entries of one call in a chunk: {calls}"
+                    entries += calls
+        assert entries and entries[0].get("id") and entries[0]["function"].get("name") == "get_weather", entries
+        args = "".join(t["function"].get("arguments") or "" for t in entries if t["index"] == 0)
+        valid_call(json.loads(args), TOOL_SCHEMA)
+
+    @check
     def openai_tool_result_is_read():
         call = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": json.dumps({"city": "Paris", "days": 1})}}
         r = c.chat.completions.create(model=model, tools=[TOOL], max_tokens=16, extra_body=NOTHINK,
@@ -455,6 +476,46 @@ def main():
         result = asyncio.run(run())
         assert isinstance(str(result), str)
         round_trip(wire, calls)
+
+    @check
+    def llamaindex_streamed_required_call_in_long_chunks():
+        # (#1006: LlamaIndex joins a streamed call from the first entry of each chunk's `tool_calls`; with `stream_interval` 64 the call's start and its arguments come in
+        # one chunk, which it read as the start alone where the server sent them as two entries)
+        import asyncio
+        from typing import Literal
+
+        from llama_index.core import set_global_tokenizer
+        from llama_index.core.llms import ChatMessage
+        from llama_index.core.tools import FunctionTool
+        from llama_index.llms.openai_like import OpenAILike
+        from pydantic import BaseModel, Field
+
+        set_global_tokenizer(lambda text: text.split())
+
+        # (TOOL_SCHEMA with titles, as `llamaindex` below makes it)
+        class Weather(BaseModel):
+            city: Literal["Paris", "Rome"]
+            days: int = Field(ge=1, le=9)
+
+        def get_weather(city: str, days: int) -> str:
+            return "18 C"
+
+        tool = FunctionTool.from_defaults(fn=get_weather, name="get_weather", description="Get the weather", fn_schema=Weather)
+        llm = OpenAILike(model="m", api_base=base + "/v1", api_key="none", is_chat_model=True, is_function_calling_model=True, temperature=1.0, max_tokens=CALL_TOKENS, max_retries=0, timeout=300,
+                         additional_kwargs={"seed": SEED, "extra_body": {**NOTHINK, "stream_interval": 64}})
+
+        async def run():
+            last = None
+            async for r in await llm.astream_chat_with_tools([tool], chat_history=[ChatMessage(role="user", content="What is the weather in Paris?")], tool_required=True):
+                last = r
+            return last
+
+        last = asyncio.run(run())
+        calls = llm.get_tool_calls_from_response(last, error_on_no_tool_call=True)
+        assert calls[0].tool_name == "get_weather", calls
+        raw = last.message.additional_kwargs["tool_calls"][0].function.arguments
+        print(f"     the call: {calls[0].tool_name}({raw})")
+        valid_call(json.loads(raw), TOOL_SCHEMA)
 
     @check
     def llamaindex_function_agent_forced_call_round_trip():

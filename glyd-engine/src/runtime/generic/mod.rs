@@ -7,6 +7,9 @@
 //! config read by some kind:
 //!
 //!  - the frame (`frame`): the embedding `embed_tokens`, the final norm, and the head `lm_head` (none: tied to the embedding), its numbers the config's;
+//!  - the factors (`factors`): the embedding's, each part's output's, the scores' and the logits' factors where the config names them (Granite's
+//!    `embedding_multiplier`, `residual_multiplier`, `attention_multiplier`, `logits_scaling`);
+//!  - the looped depth (`looped`): the whole stack of layers run `num_loops` times, the final norm between passes unless `skip_loop_final_norm`;
 //!  - the norms (`norms`): pre-norm layers (a norm before each part, or a norm before and after it), every norm an RMS norm with a weight;
 //!  - the attention (`attention`): a module of `q_proj`, `k_proj`, `v_proj` and `o_proj` (their biases where the checkpoint has them), queries and keys
 //!    normed a head where it has `q_norm` and `k_norm` of a head's width, a learned sink a head where it has `sinks`; the heads, key-value heads and head
@@ -20,14 +23,16 @@
 //! A tensor no kind claims refuses the model, by its masked name, shape and count; so does a config key no kind reads, a number that disagrees with a
 //! shape, and an option the config and the shapes do not settle (an activation not named, the rotary's base, a router's renormalization, which layers are
 //! windowed). What no file can say and every reader of the class takes alike is taken and said (`Recognised::taken`, each kind's `Recogniser::takes`):
-//! the rotary's pairs (i, i + d/2), the RMS norm x / sqrt(mean(x^2) + eps) times its weight, scores scaled by 1 / sqrt(head width), the embedding and the
-//! logits unscaled, residuals added as they are. Rounding is the written builders' for the same kinds (`AttnRounding::FlashTable`).
+//! the rotary's pairs (i, i + d/2), the RMS norm x / sqrt(mean(x^2) + eps) times its weight, and where the config names no factor, scores scaled by
+//! 1 / sqrt(head width), the embedding and the logits unscaled, residuals added as they are. Rounding is the written builders' for the same kinds (`AttnRounding::FlashTable`).
 //!
 //! A model read this way is said to be so wherever it runs (`LABEL`), is claimed no more than the release's weights, and has no row in the README.
 
 mod attention;
 mod experts;
+mod factors;
 mod frame;
+mod looped;
 mod mlp;
 mod norms;
 
@@ -66,7 +71,8 @@ pub struct Recogniser {
 }
 
 /// The recognisers the reading is composed of: the frame, then the kinds of a layer's parts in the order a layer's tensors are looked through.
-pub const RECOGNISERS: &[&Recogniser] = &[&frame::RECOGNISER, &norms::RECOGNISER, &attention::RECOGNISER, &experts::RECOGNISER, &mlp::RECOGNISER];
+pub const RECOGNISERS: &[&Recogniser] =
+    &[&frame::RECOGNISER, &factors::RECOGNISER, &looped::RECOGNISER, &norms::RECOGNISER, &attention::RECOGNISER, &experts::RECOGNISER, &mlp::RECOGNISER];
 
 /// Whether some recogniser reads the config key `k`.
 fn read_by_some_kind(k: &str) -> bool {
@@ -334,11 +340,13 @@ impl Reading<'_> {
         let opts = self.attention_options(layers, nums.hd);
         let mlp_said = self.mlp_options();
         self.frame_options();
+        let factors = self.factors();
+        let looped = self.looped(2 * layers);
         let feeds: Vec<Option<&Feed>> = layout.iter().map(|x| x.2.as_ref()).collect();
         self.experts_keys(&feeds);
         let moe_said = self.moe(&feeds);
         let any_moe = feeds.iter().flatten().any(|f| matches!(f, Feed::Moe { .. }));
-        let (Some(eps), Some(act), Some(opts)) = (eps, act, opts) else { return None };
+        let (Some(eps), Some(act), Some(opts), Some(factors), Ok(looped)) = (eps, act, opts, factors, looped) else { return None };
         let (mut blocks, mut roles) = (Vec::new(), Vec::new());
         let mut first: Option<attention::Shape> = None;
         for (l, (n, a, fd)) in layout.into_iter().enumerate() {
@@ -351,21 +359,22 @@ impl Reading<'_> {
             fr.extend(fd.roles(layer));
             fr.extend(n.after_ffn.iter().map(|x| ("norm_out".to_string(), Source::Tensor(layer.name(x)))));
             let norm_out = n.sandwich().then(|| Norm::rms(eps));
-            let at = self.attn(l, &a, &nums, &opts, &mut first, eps);
-            blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Mixer(Mixer::Attention(at)), norm_out, residual: Residual::Add });
+            let at = self.attn(l, &a, &nums, &opts, &mut first, eps, factors.scores.unwrap_or((nums.hd as f32).powf(-0.5)));
+            blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Mixer(Mixer::Attention(at)), norm_out, residual: factors.residual.clone() });
             roles.push(ar);
             let body = match &fd {
                 Feed::Dense(_, inter, gated) => self.mlp_of(l, *inter, *gated, act, &mlp_said),
                 Feed::Moe { experts, stacked, shared, .. } => self.moe_of(*experts, *stacked, shared.as_ref(), act, &moe_said),
             };
-            blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Ffn(body), norm_out, residual: Residual::Add });
+            blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Ffn(body), norm_out, residual: factors.residual.clone() });
             roles.push(fr);
         }
         if blocks.len() != 2 * layers || !self.no.is_empty() || !self.by_layer.is_empty() {
             return None;
         }
         let shapes: BTreeMap<String, Vec<usize>> = self.claimed.iter().map(|n| (n.clone(), self.t[n].1.clone())).collect();
-        self.taken.extend([attention::TAKEN_ROTARY, norms::TAKEN_NORM, attention::TAKEN_SCALE]);
+        self.taken.extend([attention::TAKEN_ROTARY, norms::TAKEN_NORM]);
+        self.factors_taken(&factors);
         if opts.windows.iter().any(Option::is_some) {
             self.taken.insert(attention::TAKEN_WINDOW);
         }
@@ -377,13 +386,13 @@ impl Reading<'_> {
         let desc = ModelDesc {
             hidden: d,
             vocab: f.vocab,
-            embed: Embed { scale: 1.0, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
+            embed: Embed { scale: factors.embed, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
             blocks,
             final_norm: Norm::rms(eps),
             head: Head {
                 tied: f.head.is_none(),
                 softcap: None,
-                scale: 1.0,
+                scale: factors.logits,
                 collapse: Collapse::None,
                 rounding: Rounding::F32,
                 correction: false,
@@ -411,7 +420,7 @@ impl Reading<'_> {
             vision: None,
             tower: None,
             audio: None,
-            looped: None,
+            looped,
         })
     }
 
@@ -624,6 +633,53 @@ mod tests {
         assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("norm_topk_prob")));
     }
 
+    /// The factors a config names are the description's: the embedding's, each part's output's, the scores' and the logits'; one it does not name is
+    /// none, and said so.
+    #[test]
+    fn the_factors_are_the_configs() {
+        let (mut cfg, t) = small(true, true);
+        cfg["embedding_multiplier"] = serde_json::json!(12.0);
+        cfg["residual_multiplier"] = serde_json::json!(0.25);
+        cfg["attention_multiplier"] = serde_json::json!(0.015625);
+        let FromFiles::Recognised(r) = read(&cfg, &t) else { panic!("{:?}", read(&cfg, &t)) };
+        let d = &r.described.desc;
+        assert_eq!((d.embed.scale, d.head.scale), (12.0, 1.0));
+        assert!(d.blocks.iter().all(|b| b.residual == Residual::AddScaled(0.25)));
+        let Body::Mixer(Mixer::Attention(a)) = &d.blocks[0].body else { panic!() };
+        assert_eq!(a.scale, 0.015625);
+        assert!(r.taken.iter().any(|t| t.contains("(logits_scaling)")) && !r.taken.iter().any(|t| t.contains("1 / sqrt(head width)")), "{:?}", r.taken);
+        cfg["logits_scaling"] = serde_json::json!(4.0);
+        assert_eq!(read(&cfg, &t).described().unwrap().desc.head.scale, 0.25);
+        cfg["logits_scaling"] = serde_json::json!(0.0);
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("logits_scaling = 0")));
+    }
+
+    /// A looped depth is the config's: the whole stack run `num_loops` times, the final norm between the passes unless `skip_loop_final_norm`; where the
+    /// config does not say which, or says the passes share their keys and values, it is refused.
+    #[test]
+    fn a_looped_depth_is_read_from_its_keys() {
+        let (mut cfg, t) = small(true, false);
+        cfg["num_loops"] = serde_json::json!(3);
+        cfg["skip_loop_final_norm"] = serde_json::json!(true);
+        cfg["loop_loss_weights"] = serde_json::json!([0.5, 1.0]);
+        let FromFiles::Recognised(r) = read(&cfg, &t) else { panic!("{:?}", read(&cfg, &t)) };
+        assert_eq!(r.described.looped, Some(Looped::whole(4, 3, Between::AsIs)));
+        assert!(r.taken.iter().any(|t| t.contains("each pass's attention keeps keys and values of its own")));
+        cfg["skip_loop_final_norm"] = serde_json::json!(false);
+        assert_eq!(read(&cfg, &t).described().unwrap().looped, Some(Looped::whole(4, 3, Between::FinalNorm)));
+        cfg["loop_loss_weights"] = serde_json::json!([1.0]);
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("1 loop_loss_weights beside num_loops = 3")));
+        cfg["loop_loss_weights"] = serde_json::json!([]);
+        cfg.as_object_mut().unwrap().remove("skip_loop_final_norm");
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("skip_loop_final_norm: whether the final norm runs")));
+        cfg["skip_loop_final_norm"] = serde_json::json!(false);
+        cfg["loop_share_kv"] = serde_json::json!(true);
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("loop_share_kv = true")));
+        cfg["loop_share_kv"] = serde_json::json!(false);
+        cfg["num_loops"] = serde_json::json!(1);
+        assert_eq!(read(&cfg, &t).described().unwrap().looped, None);
+    }
+
     /// A layer's tensors are found by `layers.N.` at a name's start or after a dot, and not inside another word.
     #[test]
     fn a_layer_is_found_by_its_number() {
@@ -651,8 +707,7 @@ mod tests {
                     // config the fixture's is: `addfamily::fixture_configs`)
                     let stored: crate::quantized::Tensors =
                         t.iter().map(|(n, (d, shape))| (n.clone(), (d.clone(), shape.iter().map(|x| *x as u64).collect()))).collect();
-                    let raw: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
-                    let t = match crate::quantized::decoded(&raw, &stored) {
+                    let t = match crate::quantized::decoded_record(&h, &stored) {
                         Some((_, d)) => d.into_iter().map(|(n, (d, shape))| (n, (d, shape.iter().map(|x| *x as usize).collect()))).collect(),
                         None => t,
                     };
@@ -715,7 +770,7 @@ mod tests {
             ("the model's rotary", w.desc.rope != g.desc.rope),
             ("the draft layers", w.desc.mtp != g.desc.mtp || w.mtp_layers != g.mtp_layers),
             ("the vision tower", w.desc.vision != g.desc.vision || w.tower.is_some()),
-            ("the looped depth", w.looped.is_some()),
+            ("the looped depth", w.looped != g.looped),
             (
                 "the weight map",
                 (&w.embed, &w.final_norm, &w.head, &w.blocks, &w.extra, &w.scales) != (&g.embed, &g.final_norm, &g.head, &g.blocks, &g.extra, &g.scales),
@@ -839,21 +894,32 @@ mod tests {
     /// A row here (a branch's of before) fails the test with the file to write in its place.
     const COMPARED: &[(&str, &str, &str)] = &[];
 
-    /// Why a config key the reading does not understand refuses the model: with the keys aside, the files of these families would be read as the class,
-    /// and wrongly, each a part their builder reads from a key of its own that no tensor shows (Granite's attention multiplier, its first difference;
-    /// Nanbeige's looped depth).
+    /// Why a config key the reading does not understand refuses the model: a family's keys that no tensor shows, under names no recogniser reads (here
+    /// the keys of a recogniser's kind, renamed so that none reads them), would leave its files read as the class, and wrongly, each a part their builder
+    /// reads from those keys (Granite's attention multiplier, its first difference; Nanbeige's looped depth).
     #[test]
     fn keys_it_does_not_know_are_what_keeps_these_from_being_read_wrong() {
         let files = fixture_files();
-        for (name, part) in [
-            ("headers/granite-4.2-3b.json", "block 0's kind"),
-            ("manifest/granite_tiny_manifest.json", "block 0's kind"),
-            ("headers/Nanbeige4.2-3B.json", "the looped depth"),
+        for (name, part, keys) in [
+            ("headers/granite-4.2-3b.json", "block 0's kind", factors::RECOGNISER.keys),
+            ("manifest/granite_tiny_manifest.json", "block 0's kind", factors::RECOGNISER.keys),
+            ("headers/Nanbeige4.2-3B.json", "the looped depth", looped::RECOGNISER.keys),
         ] {
             let (_, cfg, t, _) = files.iter().find(|f| f.0 == name).unwrap();
             let t = t.as_ref().unwrap();
             let written = super::super::describe::describe_held(cfg, &t.keys().cloned().collect()).unwrap();
-            let c = ModelConfig::from_value(&nameless(cfg)).unwrap();
+            let mut renamed = nameless(cfg);
+            let text = renamed.get_mut("text_config").filter(|v| v.is_object()).is_some();
+            let m = if text { renamed["text_config"].as_object_mut().unwrap() } else { renamed.as_object_mut().unwrap() };
+            let mut n = 0;
+            for k in keys {
+                if let Some(v) = m.remove(*k) {
+                    m.insert(format!("unread_{k}"), v);
+                    n += 1;
+                }
+            }
+            assert!(n > 0, "{name}: none of {keys:?}");
+            let c = ModelConfig::from_value(&renamed).unwrap();
             assert!(matches!(recognise(&c, t), FromFiles::Refused(_)), "{name}");
             let FromFiles::Recognised(g) = recognise_with(&c, t, false) else { panic!("{name}: {:?}", recognise_with(&c, t, false)) };
             let p = parted(&written, &g.described).unwrap_or_default();

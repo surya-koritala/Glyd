@@ -368,13 +368,21 @@ pub fn header_record(hub: &hub::Hub, remote: &hub::Remote, table: &Table) -> ser
         remote.files.iter().filter(|e| e.path.ends_with(".safetensors")).map(|e| serde_json::json!({"path": e.path, "bytes": e.size})).collect();
     let index = hub.text(&remote.repo, &remote.commit, "model.safetensors.index.json").ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
     let config = hub.text(&remote.repo, &remote.commit, "config.json").unwrap_or_default();
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "repo": remote.repo, "commit": remote.commit, "listed_safetensors": listed,
         // (a total some indexes write as a float: 4892365451008.0)
         "index_total_size": index.as_ref().and_then(|i| i["metadata"]["total_size"].as_u64().or_else(|| i["metadata"]["total_size"].as_f64().map(|t| t as u64))),
         "config": config,
         "groups": groups.iter().map(|g| serde_json::json!({"mask": g.mask, "dtype": g.dtype, "shape": g.shape, "bytes": g.bytes, "layers": g.layers, "experts": g.experts})).collect::<Vec<_>>(),
-    })
+    });
+    // (ModelOpt's hf_quant_config.json, where the release has one: the stored form it names where the config.json names none (src/quantized.rs
+    // `decoded_record`); the other records read as before)
+    if remote.files.iter().any(|e| e.path == "hf_quant_config.json") {
+        if let Ok(h) = hub.text(&remote.repo, &remote.commit, "hf_quant_config.json") {
+            v["hf_quant_config"] = h.into();
+        }
+    }
+    v
 }
 
 /// The groups of a recorded header (`header_record`); None where `v` is not one.

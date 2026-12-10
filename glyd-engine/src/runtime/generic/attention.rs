@@ -16,6 +16,7 @@ pub(super) const RECOGNISER: Recogniser = Recogniser {
         "num_attention_heads",
         "num_key_value_heads",
         "head_dim",
+        "kv_channels",
         "attention_bias",
         "use_qk_norm",
         "rope_parameters",
@@ -27,13 +28,11 @@ pub(super) const RECOGNISER: Recogniser = Recogniser {
         "use_sliding_window",
         "max_window_layers",
     ],
-    takes: &[TAKEN_ROTARY, TAKEN_SCALE, TAKEN_WINDOW],
+    takes: &[TAKEN_ROTARY, TAKEN_WINDOW],
 };
 
 pub(super) const TAKEN_ROTARY: &str =
     "the rotary's pairs are (i, i + d/2), transformers' rotate_half, as every reader of the Hugging Face layout of these names turns them";
-pub(super) const TAKEN_SCALE: &str =
-    "the scores are scaled by 1 / sqrt(head width), and the embedding, the residuals and the logits by nothing: the config names no other factor";
 pub(super) const TAKEN_WINDOW: &str =
     "a sliding layer's query sees `sliding_window` positions, its own among them, as the written builders of these keys read them (readers differ by one position)";
 
@@ -118,6 +117,12 @@ impl Reading<'_> {
                 return None;
             }
         };
+        // (Megatron's name of the head width, which a config may restate: held to it)
+        match self.k.opt_usize("kv_channels") {
+            Ok(Some(c)) if c != hd => self.no.push(format!("kv_channels = {c} beside heads of {hd}: the head width said twice, differently")),
+            Err(e) => self.no.push(e.msg),
+            _ => {}
+        }
         Some(Numbers { heads, kv, hd })
     }
 
@@ -219,8 +224,10 @@ impl Reading<'_> {
         Some(Options { windows: windows?, ropes: ropes?, bias_said, qk_said })
     }
 
-    /// Layer `l`'s attention as a kind (`Attn`), held to the first layer's and to the keys that restate it (`first`: the first layer's shape).
-    pub(super) fn attn(&mut self, l: usize, a: &Attention, n: &Numbers, o: &Options, first: &mut Option<Shape>, eps: f32) -> Attn {
+    /// Layer `l`'s attention as a kind (`Attn`), its scores times `scale`, held to the first layer's and to the keys that restate it (`first`: the first
+    /// layer's shape).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attn(&mut self, l: usize, a: &Attention, n: &Numbers, o: &Options, first: &mut Option<Shape>, eps: f32, scale: f32) -> Attn {
         let this = (a.kv, a.v_head, a.bias, a.o_bias, a.qk, a.sinks);
         if *first.get_or_insert(this) != this {
             self.layer_no(l, "a layer's attention of other heads, widths, biases or norms than the first layer's: not in the class".into());
@@ -247,7 +254,7 @@ impl Reading<'_> {
             gate: None,
             softcap: None,
             bias: a.bias,
-            scale: (n.hd as f32).powf(-0.5),
+            scale,
             k_eq_v: false,
             indexer: None,
             rounding: AttnRounding::FlashTable,
