@@ -2863,7 +2863,8 @@ pub const INKLING2_MODELOPT_NOT_READ: &str =
     "experts stored by modelopt as NVFP4 (two 4-bit codes a byte, an E4M3 scale a run of 16 of a row in X_scale, and an fp32 factor an expert, X_amax over \
      X_outer_scale_denominator) on some layers and as MXFP8 on the others, which no loader reads yet: a weight is its code times its run's scale, exact \
      in bf16, times its expert's factor, which is not, so the factor has to be held beside the experts and applied in their products, which no \
-     operation of the experts does; a bf16 copy of the release (every tensor BF16 or F32 under the release's names, no quantization_config) runs";
+     operation of the experts does; a bf16 copy of the release (every tensor BF16 or F32 under the release's names, no quantization_config) runs, \
+     and `glyd run` and `serve` make that copy of the release first, each weight its code times its scales rounded to bf16 once";
 
 /// Inkling (`inkling_mm_model`, whose `text_config` names no type; Inkling and Inkling-Small), its text model read as transformers' `inkling` reads the
 /// release's config, and SGLang's and vLLM's readers with it. A layer is two blocks, each after an RMS norm (`attn_norm`, `mlp_norm`) and added plainly:
