@@ -96,8 +96,10 @@ pub mod gguf_tok;
 pub mod glm;
 pub mod gpu_ops;
 pub mod hb_codec;
+pub mod hb_dense;
 pub mod hb_pack;
 pub mod hb_usage;
+pub mod hbd_mat;
 pub mod hbg_store;
 #[cfg(feature = "dev")]
 pub mod hbpack;
