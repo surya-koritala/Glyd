@@ -1,0 +1,2 @@
+outcome: refused: config keys block_attn_res_block_size, kda_allow_negative_eigenvalues
+why: the Kimi delta attention and the latent attention, mixers the class does not take

@@ -1,0 +1,2 @@
+outcome: refused: config keys vit_hidden_size, downsample_ratio
+why: the Nemotron omni wrapper (llm_config, a vision tower) over Mamba-2 layers

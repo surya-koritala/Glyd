@@ -1534,10 +1534,11 @@ mod tests {
     }
 
     /// The generic reading against every written builder (#549, #617, #248), on the same files: each fixture's description by its family's builder and the
-    /// generic reading's of its config with the type's names taken out (`nameless`), compared part by part. Each fixture's outcome is the table's: `equal`,
-    /// `differs: PART` (the reading is wrong there, and why), `refused: WORDS` (the first thing that kept the reading from recognising it), or `no files` / `no
-    /// builder` where there is nothing to compare. A change that alters an outcome fails here by the fixture's name. The count of equal ones is how much of the
-    /// catalogue's files would load with no builder at all.
+    /// generic reading's of its config with the type's names taken out (`nameless`), compared part by part. Each fixture's outcome is the one the file beside it
+    /// says (`expected_at`: a `.generic` file, no table): `equal`, `differs: PART` (the reading is wrong there, and why), `refused: WORDS` (the first thing that
+    /// kept the reading from recognising it), or `no files` / `no builder` where there is nothing to compare. A change that alters an outcome fails here by the
+    /// fixture's name, and a fixture with no expectation by the file to add. The count of equal ones is how much of the catalogue's files would load with no
+    /// builder at all.
     #[test]
     fn the_generic_reading_against_every_written_builder() {
         let mut seen: Vec<(String, String)> = Vec::new();
@@ -1561,23 +1562,34 @@ mod tests {
         }
         let mut wrong = Vec::new();
         for (name, outcome) in &seen {
-            match COMPARED.iter().find(|(n, ..)| n == name) {
-                Some((_, want, _)) if outcome.starts_with(want) => {}
-                Some((_, want, why)) => wrong.push(format!("{name}: {outcome}\n    the table says {want} ({why})")),
-                // (a fixture added since, a recorded header or a small model's manifest: each has a row, its outcome's first words and why)
+            let (file, fixture) = expected_at(name);
+            match std::fs::read_to_string(&file).ok().and_then(|t| expectation(&t)) {
+                Some((want, _)) if outcome.starts_with(&want) => {}
+                Some((want, why)) => wrong.push(format!("{name}: {outcome}\n    {} says {want} ({why})", shown(&file))),
+                // (a fixture added since, a recorded header or a small model's manifest: its expectation is the file beside it)
                 None => wrong.push(format!(
-                    "{name}: {outcome}\n    a fixture with no row in `COMPARED` (src/runtime/generic.rs): every config the tests hold has one, so add \
-                     (\"{name}\", \"{}\", \"why\") to it, the outcome's first words and why the generic reading reads it so",
+                    "{name}: {outcome}\n    no expectation beside {}: add the file {} with the two lines\n    outcome: {}\n    why: WHY (the outcome's first words, and why the generic reading reads it so)",
+                    shown(&fixture),
+                    shown(&file),
                     outcome.chars().take(60).collect::<String>()
                 )),
             }
         }
-        for (n, ..) in COMPARED.iter().filter(|(n, ..)| !seen.iter().any(|(s, _)| s == n)) {
-            wrong.push(format!("{n}: in the table and no fixture"));
+        // (an expectation whose fixture is gone)
+        let wanted: BTreeSet<std::path::PathBuf> = seen.iter().map(|(n, _)| expected_at(n).0).collect();
+        for f in expectation_files().into_iter().filter(|f| !wanted.contains(f)) {
+            wrong.push(format!("{}: an expectation of no fixture: take it out, or put its fixture back", shown(&f)));
+        }
+        // (a branch of before the expectations were files: each row of the old table becomes the file beside its fixture)
+        for (n, want, why) in COMPARED {
+            wrong.push(format!(
+                "{n}: a row of COMPARED, which is no table now: take the row out and write the file {} with the lines `outcome: {want}` and `why: {why}`",
+                shown(&expected_at(n).0)
+            ));
         }
         assert!(
             wrong.is_empty(),
-            "{} of {} fixtures are not as the table `COMPARED` says (a new fixture needs a row there):\n{}",
+            "{} of {} fixtures are not as the expectation beside each says (a new fixture needs its .generic file):\n{}",
             wrong.len(),
             seen.len(),
             wrong.join("\n")
@@ -1594,184 +1606,46 @@ mod tests {
         );
     }
 
-    /// Each fixture's outcome (`the_generic_reading_against_every_written_builder`): its name, how its outcome begins, and why.
-    const COMPARED: &[(&str, &str, &str)] = &[
-        ("apertus1p5_config.json", "refused: config keys output_vocab_size, post_norm", "the xIELU activation and a norm after each part: the family's own keys"),
-        ("deepseek_v41_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
-        ("deepseek_v41_tiny_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
-        ("gemma4_12b_config.json", "refused: config keys attention_k_eq_v, enable_moe_block", "Gemma's own options: a scaled embedding, values that are the keys, soft-caps, per-layer inputs"),
-        ("glm5_next_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
-        ("glm5_next_tiny_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
-        ("glm5_next_toy_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
-        ("glm_moe_dsa_config.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
-        ("glm_moe_dsa_toy_config.json", "refused: config keys ep_size, first_k_dense_replace", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("gguf/AliceAI-Foundation-80B-A3B-Base-BF16.json", "refused: config keys block_attn_res_block_size, linear_conv_kernel_dim", "the config AliceAI's GGUF row makes of the file's metadata: the Kimi delta attention and the depth mix, the family's own keys, as the release's header is"),
-        ("gguf/Aion-1.0-Instruct-2.3B-BF16.json", "equal", "the config Aion's GGUF row makes of the file's metadata, and the release's tensors the file holds: every key the class's, as the release's header is"),
-        ("gguf/Inkling-2-Mini-BF16.json", "refused: config keys model_max_length, unpadded_vocab_size", "the config Inkling 2's GGUF row makes of the file's metadata: relative-position logits, short convolutions, an L2 clip and looped layers, the family's own keys, as the release's header is"),
-        ("gguf/LFM3-1.7B-BF16.json", "refused: config keys norm_eps, conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take, as the release's header is"),
-        ("gguf/NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.json", "refused: config keys n_input_layers, n_recurrent_layers", "a looped middle and nGPT's normalized residual: the family's own keys, as the release's header is"),
-        ("gguf/Qwen3.8-Flash-Next-BF16.json", "refused: config keys make_ngram_vocab_size_divisible_by, full_attention_interval", "the config Qwen 4's GGUF row makes of the file's metadata: Gated DeltaNet layers, residual streams, an indexer and the hashed n-gram embedding, kinds the class does not take, as the release's header is"),
-        ("gguf/Qwen4-35B-A3B-BF16.json", "refused: config keys make_ngram_vocab_size_divisible_by, full_attention_interval", "the config Qwen 4's GGUF row makes of the file's metadata: Gated DeltaNet layers, residual streams, an indexer and the hashed n-gram embedding, kinds the class does not take, as the release's header is"),
-        ("gguf/granite-4.2-3b-bf16.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers, which the GGUF's metadata holds as the release's config does"),
-        ("headers/A.X-K2.json", "refused: config keys attention_output_gate, attn_gate_fused", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("headers/Aion-1.0-Instruct-2.3B.json", "equal", "Qwen3-style attention (q and k normed a head), a rotary a layer type (yarn on the full layers, a window on the sliding ones), a gated MLP: every key the class's"),
-        ("headers/AliceAI-Foundation-80B-A3B-Base.json", "refused: config keys block_attn_res_block_size, kda_allow_negative_eigenvalues", "the Kimi delta attention and the latent attention, mixers the class does not take"),
-        ("headers/Alpamayo2-Edge.json", "refused: tie_word_embeddings is false and the checkpoint holds no lm_h", "the head under the policy's own name (vlm.lm_head)"),
-        ("headers/Alpamayo2-Super.json", "refused: tie_word_embeddings is false and the checkpoint holds no lm_h", "the head under the policy's own name (vlm.lm_head)"),
-        ("headers/Beam-1.0-501B-A23B.json", "refused: config keys n_group, topk_group", "experts chosen in groups (n_group, topk_group) and a soft-capped head"),
-        ("headers/Cosmos3-Edge.json", "refused: no attention of q, k, v and o products (q_proj) (layers 0-27)", "the attention under diffusers' names (to_q, to_k, to_v, to_out), which no attention of the class has"),
-        ("headers/Cosmos3-Edge-NF4-bnb.json", "refused: no attention of q, k, v and o products (q_proj) (layers 0-27)", "Cosmos3-Edge in bitsandbytes' NF4, held as the 16-bit directory it decodes into: the attention under diffusers' names, as the release's"),
-        ("headers/Cosmos3-Nano.json", "refused: no attention of q, k, v and o products (q_proj) (layers 0-35)", "the attention under diffusers' names (to_q, to_k, to_v, to_out), which no attention of the class has"),
-        ("headers/DeepSeek-V4-Flash-0731.json", "refused: config keys expert_dtype, hc_eps", "compressed attention and residual streams, kinds the class does not take"),
-        ("headers/DeepSeek-V4-Flash-DSpark.json", "refused: config keys expert_dtype, hc_eps", "compressed attention and residual streams, kinds the class does not take"),
-        ("headers/DeepSeek-V4-Pro-DSpark.json", "refused: config keys expert_dtype, hc_eps", "compressed attention and residual streams, kinds the class does not take"),
-        ("headers/Qwen4-35B-A3B.json", "refused: config keys full_attention_interval, hc_count", "Gated DeltaNet layers, residual streams, an indexer and the hashed n-gram embedding, kinds the class does not take"),
-        ("headers/DeepSeek-V4.1-Flash-1017.json", "refused: config keys dspark_num_experts_per_tok, qk_rope_head_dim", "compressed attention and residual streams, kinds the class does not take"),
-        ("headers/Domyn-Edge-Base.json", "refused: config keys position_layers, window_sizes", "a head width, a rotary and a window a layer under the family's own keys"),
-        ("headers/ERNIE-5.5-Flash-Preview-BF16.json", "refused: config keys activation_situ_beta, activation_situ_linear_beta", "compressed attention and residual streams, kinds the class does not take"),
-        ("headers/Ergo-bf16.json", "refused: config keys first_dense_intermediate_size, global_attention_every_n_layers", "a residual gate a channel and experts each normed: the family's own keys"),
-        ("headers/Ergo-mxfp8.json", "refused: config keys first_dense_intermediate_size, global_attention_every_n_layers", "a residual gate a channel and experts each normed: the family's own keys"),
-        (
-            "headers/GLM-5.3-Flash.json",
-            "refused: config keys first_k_dense_replace, hc_eps",
-            "linear attention layers beside the latent attention (kv_lora_rank) with an indexer, and residual streams (hc_*): kinds the class does not take",
-        ),
-        ("headers/GLM-5.3.json", "refused: config keys ep_size, first_k_dense_replace", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("headers/Hy4-flash.json", "refused: config keys bitwise_backward_align, compressed_indexer_candidate_topk", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("headers/Hy4-preview.json", "refused: config keys bitwise_backward_align, enable_ihc", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("headers/Inkling-2-Small-MXFP8.json", "refused: config keys model_max_length, d_rel", "relative-position logits, short convolutions and an L2 clip: the family's own keys"),
-        ("headers/Inkling-Small.json", "refused: config keys model_max_length, d_rel", "relative-position logits, short convolutions and an L2 clip: the family's own keys"),
-        ("headers/Inkling.json", "refused: config keys model_max_length, d_rel", "relative-position logits, short convolutions and an L2 clip: the family's own keys"),
-        ("headers/Intern-S2-Mobius.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("headers/Kimi-K3.1-Pro.json", "refused: config keys activation_situ_beta, activation_situ_linear_beta", "the Kimi delta attention and the latent attention, mixers the class does not take"),
-        ("headers/Kimi-K3.json", "refused: config keys activation_situ_beta, activation_situ_linear_beta", "the Kimi delta attention and the latent attention, mixers the class does not take"),
-        ("headers/Kolibri-1.json", "refused: config key head_dtype is not understood by the generic reading", "a head of its own type (head_dtype); the release's matrices are FP8 blocks"),
-        ("headers/LFM3-1.7B.json", "refused: config keys conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take"),
-        ("headers/LFM3-VL-2B.json", "refused: config keys conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take"),
-        ("headers/Ling-3.2-air.json", "refused: config keys first_k_dense_replace, q_lora_rank", "the Kimi delta attention and the latent attention, mixers the class does not take"),
-        ("headers/Ling-3.2-air-yarn.json", "refused: config keys first_k_dense_replace, q_lora_rank", "the Kimi delta attention and the latent attention, mixers the class does not take (the second header: the wrapper's YaRN extension, which the text model does not read)"),
-        ("headers/LongCat-Flash-Chat.json", "refused: config keys ffn_hidden_size, expert_ffn_hidden_size", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("headers/LongCat-Flash-Lite.json", "refused: config keys ffn_hidden_size, expert_ffn_hidden_size", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("headers/Mellum2.1-12B-A2.5B-Instruct.json", "equal", "Qwen3-style attention, a rotary a layer type, and a layer's experts or MLP as mlp_layer_types says: every key the class's"),
-        ("headers/MiMo-V2.6-Flash-RL.json", "refused: config keys add_full_attention_sink_bias, add_swa_attention_sink_bias", "sinks, a value scale and one stored q, k, v matrix: the family's own keys"),
-        ("headers/MiniCPM-OCR-1.0.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("headers/MiniCPM-V-4.7-1B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("headers/MiniCPM-V-4.7-35B-A3B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("headers/MiniCPM5-2B-mlx-4Bit.json", "equal", "the plain dense kind (Llama's layout) in MLX's affine form, held as the 16-bit directory it decodes into: every key the class's"),
-        ("headers/MiniMax-M3.1-Flash.json", "refused: config keys use_gemma_norm, attention_output_gate", "norms of one plus their weight (use_gemma_norm) and an output gate: the family's own keys"),
-        ("headers/Mistral-Large-4-1T-A52B.json", "refused: config keys final_logit_softcapping, first_k_dense_replace", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("headers/Muse-Glimmer-30B.json", "refused: config keys final_logit_softcapping, hidden_activation", "a soft-capped head, an output multiplier, norms of one plus their weight: the family's own keys"),
-        (
-            "headers/Muse-Spark-Open-816B-A42B.json",
-            "refused: config keys final_logit_softcapping, layer_rope_the",
-            "a soft-capped head, an output multiplier, gated residuals and experts in a latent: the family's own keys",
-        ),
-        ("headers/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16.json", "refused: config keys vit_hidden_size, downsample_ratio", "the Nemotron omni wrapper (llm_config, a vision tower) over Mamba-2 layers"),
-        ("headers/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json", "refused: config keys chunk_size, conv_kernel", "Mamba-2 layers (hybrid_override_pattern), a mixer the class does not take"),
-        ("headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json", "refused: config keys vit_hidden_size, downsample_ratio", "the Nemotron omni wrapper (llm_config, a vision tower) over Mamba-2 layers"),
-        ("headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json", "refused: config keys ngpt_alpha_init, attention_output_gate_logit_scale_init", "nGPT's normalized residual and a looped middle: the family's own keys"),
-        ("headers/Nanbeige4.2-3B.json", "refused: config keys kv_channels, loop_loss_weights", "looped depth (num_loops): its layers are the class's, the loop is in no tensor"),
-        ("headers/Nemotron-3.5-Rerank-1B-BF16.json", "refused: config keys llama_4_scaling, pooling", "Ministral 3's queries scaled by position (llama_4_scaling) and a retrieval release's pooling: the family's own keys"),
-        ("headers/North-Micro-Vision-Instruct.json", "refused: config keys logit_scale, score_shift_a", "Cohere's parallel blocks and a logit scale"),
-        ("headers/North-Mini-Code-1.0.json", "refused: config keys expert_selection_fn, first_k_dense_replace", "Cohere's parallel blocks and experts averaged with a shared one"),
-        ("headers/Qwen3.8-2.4T-A95B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        (
-            "headers/Qwen3.8-Flash-Next.json",
-            "refused: config keys full_attention_interval, hc_count",
-            "Gated DeltaNet layers, residual streams, an indexer and the hashed n-gram embedding, kinds the class does not take",
-        ),
-        ("headers/Qwen3.8-27B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("headers/Ripple-65B-Preview.json", "refused: config keys embed_scale, ffn_clamp_threshold", "a value residual and a clamped MLP: the family's own keys"),
-        ("headers/Step-5-Preview.json", "refused: config keys sparse_config, att_impl_type", "attention groups of its own and a sparse indexer"),
-        ("headers/Unlimited-OCR-2.json", "refused: config keys _ring_window, aux_loss_alpha", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("headers/Unlimited-OCR.json", "refused: config keys candidate_resolutions, global_view_pos", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("headers/dots3-note-prev.json", "refused: config keys apply_mla_qkv_lora_rescale, attention_gate_type", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("headers/flint.json", "refused: config keys no_rope_layer_indices, router_score_function", "layers with no rotary (no_rope_layer_indices), a sink a head under its own key and a router score of its own"),
-        ("headers/gemma-4-12B-it.json", "refused: config keys attention_k_eq_v, enable_moe_block", "Gemma's own options: a scaled embedding, values that are the keys, soft-caps, per-layer inputs"),
-        ("headers/granite-4.1-8b-llmon-preview.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("headers/granite-4.2-30b.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("headers/granite-4.2-3b.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("headers/granite-4.2-8b.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("headers/granite-docling-v2-2b.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("headers/granite-docling-v2-500m.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("headers/granite-speech-5.0-2b.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("headers/granite-swash-2b.json", "refused: config keys embedding_multiplier, residual_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("headers/granite-swash-3b-a600m.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("headers/granite-vision-5.0-4b.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("manifest/alice_tiny_manifest.json", "refused: config keys block_attn_res_block_size, linear_conv_kernel_dim", "the Kimi delta attention and the latent attention, mixers the class does not take"),
-        ("manifest/alpamayo2_edge_tiny_manifest.json", "refused: no feed-forward of the class (down_proj) (layers 0-3)", "Cosmos3-Edge's MLP of no gate under the release's own names"),
-        ("manifest/alpamayo2_super_tiny_manifest.json", "refused: tie_word_embeddings is false and the checkpoint holds no lm_h", "the head under the policy's own name (vlm.lm_head)"),
-        ("manifest/apertus_tiny_manifest.json", "refused: config keys output_vocab_size, post_norm", "the xIELU activation and a norm after each part: the family's own keys"),
-        ("manifest/axk2_tiny_manifest.json", "refused: config keys attention_output_gate, attn_gate_fused", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("manifest/beam_tiny_manifest.json", "refused: config keys n_group, topk_group", "experts chosen in groups (n_group, topk_group) and a soft-capped head"),
-        ("manifest/cohere2_moe_tiny_manifest.json", "refused: config keys expert_selection_fn, first_k_dense_replace", "Cohere's parallel blocks and experts averaged with a shared one"),
-        ("manifest/cosmos3_edge_tiny_manifest.json", "refused: no attention of q, k, v and o products (q_proj) (layers 0-3)", "the attention under diffusers' names (to_q, to_k, to_v, to_out), which no attention of the class has"),
-        ("manifest/cosmos3_nano_tiny_manifest.json", "refused: no attention of q, k, v and o products (q_proj) (layers 0-3)", "the attention under diffusers' names (to_q, to_k, to_v, to_out), which no attention of the class has"),
-        ("manifest/dense_tiny_manifest.json", "equal", "the plain dense kind's case (Qwen3's layers): every key the class's"),
-        ("manifest/domynedge_tiny_manifest.json", "refused: config keys head_sizes, position_layers", "a head width, a rotary and a window a layer under the family's own keys"),
-        ("manifest/dory_tiny_manifest.json", "refused: config keys ngpt_alpha_init, attention_output_gate_logit_scale_init", "nGPT's normalized residual and a looped middle: the family's own keys"),
-        ("manifest/dots3_tiny_manifest.json", "refused: config keys apply_mla_qkv_lora_rescale, attention_gate_type", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("manifest/ergo_tiny_manifest.json", "refused: config keys first_dense_intermediate_size, global_attention_every_n_layers", "a residual gate a channel and experts each normed: the family's own keys"),
-        ("manifest/ernie_tiny_manifest.json", "refused: config keys activation_situ_beta, activation_situ_linear_beta", "compressed attention and residual streams, kinds the class does not take"),
-        ("manifest/flint_tiny_manifest.json", "refused: config keys no_rope_layer_indices, router_score_function", "layers with no rotary (no_rope_layer_indices), a sink a head under its own key and a router score of its own"),
-        ("manifest/glimmer_tiny_manifest.json", "refused: config keys final_logit_softcapping, hidden_activation", "a soft-capped head, an output multiplier, norms of one plus their weight: the family's own keys"),
-        ("manifest/glm_looped_tiny_manifest.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
-        ("manifest/granite_docling_tiny_manifest.json", "refused: config keys num_mtp_layers, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("manifest/granite_moe_tiny_manifest.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("manifest/granite_speech_tiny_manifest.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("manifest/granite_swa_tiny_manifest.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("manifest/granite_tiny_manifest.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("manifest/granite_vision_tiny_manifest.json", "refused: config keys attention_multiplier, embedding_multiplier", "Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them"),
-        ("manifest/hunyuan_tiny_manifest.json", "refused: config keys qk_nope_head_dim, qk_rope_head_dim", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("manifest/hy4_tiny_manifest.json", "refused: config keys qk_nope_head_dim, qk_rope_head_dim", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("manifest/inkling2_mini_tiny_manifest.json", "refused: config keys loop_config, swa_num_attention_heads", "relative-position logits, short convolutions and an L2 clip: the family's own keys"),
-        ("manifest/inkling2_tiny_manifest.json", "refused: config keys swa_num_attention_heads, swa_num_key_value_heads", "relative-position logits, short convolutions and an L2 clip: the family's own keys"),
-        ("manifest/inkling_tiny_manifest.json", "refused: config keys unpadded_vocab_size, swa_num_attention_heads", "the Kimi delta attention and the latent attention, mixers the class does not take"),
-        ("manifest/intern_tiny_manifest.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("manifest/kolibri_tiny_manifest.json", "refused: config key head_dtype is not understood by the generic reading", "a head of its own type (head_dtype); the release's matrices are FP8 blocks"),
-        ("manifest/lfm3_tiny_manifest.json", "refused: config keys conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take"),
-        ("manifest/lfm3_vl_tiny_manifest.json", "refused: config keys conv_L_cache, conv_bias", "the gated short convolution (conv_L_cache), a mixer the class does not take"),
-        ("manifest/ling_looped_tiny_manifest.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
-        ("manifest/ling_tiny_manifest.json", "refused: config keys short_conv_kernel_size, layer_group_size", "the Kimi delta attention and the latent attention, mixers the class does not take"),
-        ("manifest/longcat_lite_tiny_manifest.json", "refused: config keys ffn_hidden_size, expert_ffn_hidden_size", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("manifest/longcat_tiny_manifest.json", "refused: config keys ffn_hidden_size, expert_ffn_hidden_size", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("manifest/mellum_tiny_manifest.json", "equal", "Qwen3-style attention, a rotary a layer type, and a layer's experts or MLP as mlp_layer_types says: every key the class's"),
-        ("manifest/mimo_tiny_manifest.json", "refused: config keys add_full_attention_sink_bias, add_swa_attention_sink_bias", "sinks, a value scale and one stored q, k, v matrix: the family's own keys"),
-        ("manifest/minicpm_tiny_manifest.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("manifest/minicpm_v_tiny_manifest.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("manifest/minimax_tiny_manifest.json", "refused: config keys attention_output_gate, dense_intermediate_size", "norms of one plus their weight (use_gemma_norm) and an output gate: the family's own keys"),
-        ("manifest/mistral_tiny_manifest.json", "refused: config keys kv_lora_rank, qk_nope_head_dim", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("manifest/nanbeige_tiny_manifest.json", "refused: config keys kv_channels, loop_loss_weights", "looped depth (num_loops): its layers are the class's, the loop is in no tensor"),
-        ("manifest/north_tiny_manifest.json", "refused: config keys logit_scale, pooling", "Cohere's parallel blocks and a logit scale"),
-        ("manifest/qwen35_tiny_manifest.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("manifest/qwen35_wide_tiny_manifest.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("manifest/qwen4x_tiny_manifest.json", "refused: config keys linear_conv_kernel_dim, linear_key_head_dim", "Gated DeltaNet layers, gated residual streams and the hashed n-gram embedding"),
-        ("manifest/ricursive_tiny_manifest.json", "refused: config keys embed_scale, ffn_clamp_threshold", "a value residual and a clamped MLP: the family's own keys"),
-        ("manifest/step5_tiny_manifest.json", "refused: config keys sparse_config, att_impl_type", "attention groups of its own and a sparse indexer"),
-        ("manifest/unlimited_ocr_2_tiny_manifest.json", "refused: config keys candidate_resolutions, global_view_pos", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("manifest/unlimited_ocr_tiny_manifest.json", "refused: config keys candidate_resolutions, global_view_pos", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("nemotron_bolt_config.json", "refused: config keys vit_hidden_size, downsample_ratio", "the Nemotron omni wrapper (llm_config, a vision tower) over Mamba-2 layers"),
-        ("nemotron_h_config.json", "refused: config keys chunk_size, conv_kernel", "Mamba-2 layers (hybrid_override_pattern), a mixer the class does not take"),
-        ("nemotron_h_moetoy_config.json", "refused: config keys chunk_size, conv_kernel", "Mamba-2 layers (hybrid_override_pattern), a mixer the class does not take"),
-        ("qwen35_configs.json:Qwen/Qwen3.5-0.8B", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("qwen35_configs.json:Qwen/Qwen3.5-27B", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("qwen35_configs.json:Qwen/Qwen3.5-2B", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("qwen35_configs.json:Qwen/Qwen3.5-35B-A3B", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("qwen35_configs.json:Qwen/Qwen3.5-4B", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("qwen35_configs.json:Qwen/Qwen3.5-9B", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("qwen35_configs.json:Qwen/Qwen3.6-27B", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("qwen35_configs.json:Qwen/Qwen3.8-2.4T-A95B", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("qwen35_configs.json:Qwen/Qwen3.8-27B", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("qwen35moe_tiny_config.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("qwen4x_config.json", "refused: config keys full_attention_interval, hc_count", "Gated DeltaNet layers, gated residual streams and the hashed n-gram embedding"),
-        ("runtime/dsv4_model.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
-        ("runtime/gemma4_model.json", "refused: config keys attention_k_eq_v, enable_moe_block", "Gemma's own options: a scaled embedding, values that are the keys, soft-caps, per-layer inputs"),
-        ("runtime/glm53_model.json", "refused: config keys first_k_dense_replace, index_head_dim", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
-        ("runtime/glm53flash_model.json", "no files", "the fixture lists no tensors, and its builder gives no shape for every tensor it reads"),
-        ("runtime/llama_model.json", "equal", "Llama's layers with the llama3 rotary: every key the class's"),
-        ("runtime/qwen38_model.json", "refused: config keys linear_conv_kernel_dim, linear_key_head_dim", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-        ("runtime/qwen38_moe_model.json", "refused: config keys linear_conv_kernel_dim, linear_key_head_dim", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
-    ];
+    /// Where a fixture's expectation is (`the_generic_reading_against_every_written_builder`), and the fixture's file: beside it, its name with `.generic` for
+    /// `.json` (`headers/X.json`: tests/fixtures/headers/X.generic; a small model's manifest in tests/fixtures, a tiny model in tests/runtime). A file of several
+    /// configs (`qwen35_configs.json:REPO`) has one for all of them.
+    fn expected_at(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let tree = crate::addfamily::tree();
+        let file = name.split(':').next().unwrap_or(name);
+        let fixture = match file.split_once('/') {
+            Some(("manifest", f)) => tree.join("tests/fixtures").join(f),
+            Some(("runtime", f)) => tree.join("tests/runtime").join(f),
+            _ => tree.join("tests/fixtures").join(file),
+        };
+        (fixture.with_extension("generic"), fixture)
+    }
+
+    /// An expectation's two lines: `outcome: ` how the fixture's outcome begins, and `why: ` why the generic reading reads it so.
+    fn expectation(text: &str) -> Option<(String, String)> {
+        let line = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        Some((line("outcome:")?, line("why:")?))
+    }
+
+    /// Every expectation file in the fixtures' folders.
+    fn expectation_files() -> Vec<std::path::PathBuf> {
+        let tree = crate::addfamily::tree();
+        let mut out = Vec::new();
+        for dir in ["tests/fixtures", "tests/fixtures/headers", "tests/fixtures/gguf", "tests/runtime"] {
+            let found = std::fs::read_dir(tree.join(dir)).into_iter().flatten().flatten().map(|e| e.path());
+            out.extend(found.filter(|p| p.extension().is_some_and(|x| x == "generic")));
+        }
+        out.sort();
+        out
+    }
+
+    /// A path from the engine's folder, as the failures say it.
+    fn shown(p: &std::path::Path) -> String {
+        p.strip_prefix(crate::addfamily::tree()).unwrap_or(p).display().to_string()
+    }
+
+    /// Retired: each fixture's expectation is the `.generic` file beside it (`expected_at`), so that two changes that each add a fixture touch no common line.
+    /// A row here (a branch's of before) fails the test with the file to write in its place.
+    const COMPARED: &[(&str, &str, &str)] = &[];
 
     /// Why a config key the reading does not understand refuses the model: with the keys aside, the files of these families would be read as the class,
     /// and wrongly, each a part their builder reads from a key of its own that no tensor shows (Granite's attention multiplier, its first difference;

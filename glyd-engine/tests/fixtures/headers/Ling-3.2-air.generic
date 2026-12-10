@@ -1,0 +1,2 @@
+outcome: refused: config keys first_k_dense_replace, q_lora_rank
+why: the Kimi delta attention and the latent attention, mixers the class does not take

@@ -1,0 +1,2 @@
+outcome: refused: config keys first_k_dense_replace, hc_eps
+why: linear attention layers beside the latent attention (kv_lora_rank) with an indexer, and residual streams (hc_*): kinds the class does not take

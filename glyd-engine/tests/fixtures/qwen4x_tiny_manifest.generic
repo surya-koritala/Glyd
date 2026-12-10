@@ -1,0 +1,2 @@
+outcome: refused: config keys linear_conv_kernel_dim, linear_key_head_dim
+why: Gated DeltaNet layers, gated residual streams and the hashed n-gram embedding
