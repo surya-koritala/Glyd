@@ -3693,6 +3693,56 @@ pub(crate) fn given_for(name: &str) -> Option<String> {
     STANDS_FOR.lock().ok()?.iter().find(|(f, _)| f == name).map(|(_, g)| g.clone())
 }
 
+/// The first of `items` with the most of `key`: of GPUs with equal room the lowest numbered, the one `machine::pick` gives a run, so that a plan for eight
+/// equal GPUs puts a model one GPU holds on GPU 0 at every level (`Iterator::max_by_key` gives the last of equals: GPU 7).
+pub(crate) fn first_most<T, K: Ord>(items: impl IntoIterator<Item = T>, key: impl Fn(&T) -> K) -> Option<T> {
+    let mut best: Option<(T, K)> = None;
+    for x in items {
+        let k = key(&x);
+        if best.as_ref().is_none_or(|(_, b)| k > *b) {
+            best = Some((x, k));
+        }
+    }
+    best.map(|(x, _)| x)
+}
+
+/// The GPUs of a refusal and the memory they have free (`free`, said): "the GPU here has 15.2 GiB free" of one, "the 8 GPUs here have 640.0 GiB free"
+/// of several.
+pub(crate) fn gpus_free_words(n: usize, free: &str) -> String {
+    if n == 1 {
+        format!("the GPU here has {free} free")
+    } else {
+        format!("the {n} GPUs here have {free} free")
+    }
+}
+
+/// The name the model of the folder `model` was given by, its level's tag aside (`ORG/NAME-GGUF:Q4_K_M`, `ORG/NAME-GPTQ`), where `model` is a folder of the
+/// cache that stands for a model given otherwise (`note_folder`), with or without a level's tag; else None.
+pub(crate) fn given_name(model: &str) -> Option<String> {
+    let path = levels::split_tag(model).0;
+    let s = STANDS_FOR.lock().ok()?;
+    let found = s.iter().find(|(f, _)| f == model).or_else(|| s.iter().find(|(f, _)| levels::split_tag(f).0 == path));
+    found.map(|(_, g)| levels::split_tag(g).0.to_string())
+}
+
+/// What a line a user reads (the start lines of `run`, `serve` and `prepare`, their refusals) calls MODEL: the name it was given by where a folder of the
+/// cache stands for it (`given_name`: a Hub id and its file's tag), never that folder, which is a path under the home folder; a file or a directory given by
+/// its path, its last part (`levels::short_name`); a Hub id, the name after its org.
+pub(crate) fn said_name(model: &str) -> String {
+    match given_name(model) {
+        Some(g) if !std::path::Path::new(&g).exists() => g,
+        Some(g) => levels::short_name(&g),
+        None => levels::short_name(model),
+    }
+}
+
+/// MODEL as a user types it again with a level's tag (`Name a level to hold it: MODEL:kestrel`): the name it was given by where a folder of the cache stands
+/// for it (`given_name`: `ORG/NAME-GGUF:Q4_K_M` takes `:kestrel` after its file's tag), else MODEL, its home folder written `~` (`os::tilde`).
+pub(crate) fn typed_name(model: &str) -> String {
+    let m = levels::split_tag(model).0;
+    given_name(model).unwrap_or_else(|| crate::os::tilde(std::path::Path::new(m)))
+}
+
 /// The folder that stands for the model given as `name` (`note_folder`), where it was given so; else None.
 pub(crate) fn folder_for(name: &str) -> Option<String> {
     STANDS_FOR.lock().ok()?.iter().find(|(_, g)| g == name).map(|(f, _)| f.clone())
@@ -3834,7 +3884,7 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     // (what this model's own runs here reached at a level, where it ran before: its options' speeds and bands)
     let mut ran: Vec<&'static str> = Vec::new();
     if probed {
-        if let Some(d) = machine.devices.iter().max_by_key(|d| d.free) {
+        if let Some(d) = first_most(&machine.devices, |d| d.free) {
             ran = measured_here(&crate::store::cache_root(), model, &d.name, &mut p);
         }
     }
@@ -4871,7 +4921,7 @@ pub mod sizing {
     /// share of the room. None: they do not hold it.
     pub fn plan_cuts(per: &[u64], base: u64, room: &[(i32, u64)]) -> Option<(Vec<usize>, Vec<i32>)> {
         let total = per.iter().sum::<u64>() + base;
-        let best = room.iter().max_by_key(|r| r.1)?;
+        let best = crate::plan::first_most(room, |r| r.1)?;
         if total <= best.1 {
             return Some((Vec::new(), vec![best.0]));
         }
@@ -7116,7 +7166,7 @@ pub mod sizing {
         let low = lowered(name, c, ctx + chunk + 16)?;
         let one: Vec<u64> = crate::dynamic::layer_rooms(&low, ctx, chunk);
         let (floor, work) = (crate::plan::CONTEXT_FLOOR, CACHE_SCRATCH);
-        let used: Vec<&Target> = if k.cut { devs.iter().collect() } else { devs.iter().max_by_key(|t| t.free).into_iter().collect() };
+        let used: Vec<&Target> = if k.cut { devs.iter().collect() } else { crate::plan::first_most(devs, |t| t.free).into_iter().collect() };
         if used.is_empty() {
             return Err(Refusal::unsupported(format!("{name}: no GPU to plan it on"), ""));
         }
@@ -7727,7 +7777,7 @@ pub mod sizing {
         let hb = hb_dir.is_some();
         // (a family whose layers are not cut over GPUs at this level (`Support::split_levels`) loads on one GPU: the one with the most room)
         let one_gpu = !row.split_levels.contains(&level);
-        let room: Vec<(i32, u64)> = if one_gpu { room.iter().copied().max_by_key(|r| r.1).into_iter().collect() } else { room };
+        let room: Vec<(i32, u64)> = if one_gpu { crate::plan::first_most(room.iter().copied(), |r| r.1).into_iter().collect() } else { room };
         let hb_experts = match hb_dir {
             Some(d) => crate::dynamic::split::hb_layer_bytes(d, nl).map_err(cannot)?,
             None => Vec::new(),
@@ -7973,11 +8023,9 @@ pub mod sizing {
             cut.ok_or_else(|| {
                 Refusal::unsupported(
                     format!(
-                        "{name} needs about {} of GPU memory at penguin, and the {} GPU{} here have {} free",
+                        "{name} needs about {} of GPU memory at {level}, and {}",
                         gib(need),
-                        devs.len(),
-                        if devs.len() == 1 { "" } else { "s" },
-                        gib(devs.iter().map(|t| t.free).sum::<u64>())
+                        crate::plan::gpus_free_words(devs.len(), &gib(devs.iter().map(|t| t.free).sum::<u64>()))
                     ),
                     "A machine whose GPUs have that much memory free runs it (nvidia-smi lists what uses them)",
                 )
@@ -8750,10 +8798,11 @@ mod tests {
         let (files, tower, text, got) = plan("MiniCPM-V-4.7-35B-A3B", &["8xh100", "h100", "a100-80g", "rtx4080s", "rtx4090"]);
         assert_eq!((files, tower, text), (70_425_751_648, 1_105_972_064, 69_319_779_584));
         let whole = |gpu: i32| ("penguin", 68_292_974_766, None, vec![gpu]);
+        // (of eight equal H100s the first, as at every other level: `first_most`)
         assert_eq!(
             got,
             [
-                whole(7),
+                whole(0),
                 whole(0),
                 whole(0),
                 ("penguin", 57_929_868_756, Some((40, 256, 44, 46_385_646_760)), vec![0]),
@@ -12705,7 +12754,7 @@ mod tests {
         for (machine, free) in [("rtx4080s", "15.2"), ("rtx4090", "23.0"), ("a100-80g", "79.0"), ("h100", "79.0")] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert!(plan.chosen.is_none() && plan.options.len() == 1 && plan.options[0].level == "penguin", "{machine}: {plan:?}");
-            let want = format!("{name} needs about 375.6 GiB of GPU memory at penguin, and the 1 GPU here have {free} GiB free");
+            let want = format!("{name} needs about 375.6 GiB of GPU memory at penguin, and the GPU here has {free} GiB free");
             assert_eq!(plan.options[0].why.as_deref(), Some(want.as_str()), "{machine}");
         }
         let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "8xh100"])).unwrap();
@@ -12750,7 +12799,7 @@ mod tests {
         for (machine, free) in [("rtx4080s", "15.2"), ("rtx4090", "23.0"), ("a100-80g", "79.0"), ("h100", "79.0")] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
             assert!(plan.chosen.is_none() && plan.options.len() == 1 && plan.options[0].level == "penguin", "{machine}: {plan:?}");
-            let want = format!("{name} needs about 286.6 GiB of GPU memory at penguin, and the 1 GPU here have {free} GiB free");
+            let want = format!("{name} needs about 286.6 GiB of GPU memory at penguin, and the GPU here has {free} GiB free");
             assert_eq!(plan.options[0].why.as_deref(), Some(want.as_str()), "{machine}");
         }
         let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "8xh100"])).unwrap();
@@ -12794,14 +12843,20 @@ mod tests {
         assert_eq!((sh.kv_full, sh.kv_sliding, sh.kv12_rings.len()), (rings as f64, 0.0, 56));
         let dir = model_dir("longcat-release", name, &text);
         table.write(&dir.join(crate::sizes::GGUF_TENSORS));
-        for (machine, gpus, free) in [("rtx4090", "1 GPU", "23.0"), ("a100-80g", "1 GPU", "79.0"), ("h100", "1 GPU", "79.0"), ("8xh100", "8 GPUs", "632.0")] {
+        // (one GPU "has", several "have": the audit of 2026-12-09 read "the 1 GPU here have")
+        for (machine, gpus, free) in [
+            ("rtx4090", "the GPU here has", "23.0"),
+            ("a100-80g", "the GPU here has", "79.0"),
+            ("h100", "the GPU here has", "79.0"),
+            ("8xh100", "the 8 GPUs here have", "632.0"),
+        ] {
             let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap();
             let plan = &f.plan;
             assert!(
                 plan.chosen.as_ref().is_none_or(|c| c.load.is_none()) && plan.options.len() == 1 && plan.options[0].level == "penguin",
                 "{machine}: {plan:?}"
             );
-            let want = format!("{name} needs about 752.7 GiB of GPU memory at penguin, and the {gpus} here have {free} GiB free");
+            let want = format!("{name} needs about 752.7 GiB of GPU memory at penguin, and {gpus} {free} GiB free");
             assert_eq!(plan.options[0].why.as_deref(), Some(want.as_str()), "{machine}");
             let t = super::text(name, &f.shape, &f.machine, &f.plan);
             assert!(

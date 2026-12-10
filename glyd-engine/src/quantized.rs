@@ -838,7 +838,7 @@ pub fn materialize(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> 
     let tmp = parent.join(format!(".tmp-{}-{key}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(io)?;
-    log(&format!("glyd: decoding {label} as a 16-bit checkpoint ({:.1} GB of bf16 weights) in {}", bytes as f64 / 1e9, out.display()));
+    log(&format!("glyd: decoding {label} as a 16-bit checkpoint ({:.1} GB of bf16 weights) in {}", bytes as f64 / 1e9, crate::os::tilde(&out)));
     let made = (|| -> Done<()> {
         std::fs::write(tmp.join("config.json"), config_made(&r.config)).map_err(io)?;
         for e in std::fs::read_dir(dir).map_err(io)?.flatten() {

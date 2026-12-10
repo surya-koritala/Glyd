@@ -694,8 +694,9 @@ pub const CMDS: &[Cmd] = &[
         args: "",
         summary: "the models downloaded, with their level and size on disk",
         detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with \
-                 their base model. The packed copies made for this GPU are totalled below, and what was made for models that are not downloaded (their Hub files \
-                 gone) is listed by the name glyd rm takes.",
+                 their base model. A repo of quantized GGUF files or a quantized checkpoint is said lossy in place of a level (gguf q4_k_m,q8_0, lossy; GPTQ \
+                 INT4, lossy): its weights are the files', not the release's. The packed copies made for this GPU are totalled below, and what was made for \
+                 models that are not downloaded (their Hub files gone) is listed by the name glyd rm takes.",
         flags: &["json", "all"],
         own: &[],
     },
