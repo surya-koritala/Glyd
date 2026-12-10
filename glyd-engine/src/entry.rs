@@ -122,7 +122,7 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     if let Some(c) = a.pos.first().map(String::as_str) {
         let shown = (c == "config" && a.pos.get(1).is_some_and(|w| w == "show")).then(|| a.pos.get(2).and_then(|w| crate::cmdtable::cmd(w))).flatten();
         let given: Vec<&str> = given.iter().map(String::as_str).filter(|f| !matches!(*f, "help" | "version") && !shown.is_some_and(|s| s.takes(f))).collect();
-        if let Some(why) = crate::cmdtable::refuse_flag(prog, c, &given) {
+        if let Some(why) = refusal_of(prog, c, &given) {
             eprintln!("{why}");
             std::process::exit(1);
         }
@@ -232,9 +232,24 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     }
 }
 
+/// The refusal of a flag the command `c` does not take (`cmdtable::refuse_flag`), where the engine holds the command to the table: not `pack`, whose row
+/// is glyd-gpu's command (the front door sends `glyd pack` there). The engine's own `pack` is its development command, which takes `--layout` and `--usage`
+/// (`glyd-engine pack MODEL DIR --layout hummingbird --usage usage.json`, which the hummingbird level's refusal names and the GPU job runs).
+fn refusal_of(prog: &str, c: &str, given: &[&str]) -> Option<String> {
+    (c != "pack").then(|| crate::cmdtable::refuse_flag(prog, c, given)).flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `glyd-engine pack MODEL DIR --layout hummingbird --usage FILE` is the engine's own development command, not glyd-gpu's `pack` of the table: its flags
+    /// are not refused by the table's row (the GPU job's hummingbird pack was refused so); a command of the table is still held to its row.
+    #[test]
+    fn the_engines_own_pack_takes_its_flags() {
+        assert_eq!(refusal_of("glyd-engine", "pack", &["layout", "usage"]), None);
+        assert!(refusal_of("glyd-engine", "fit", &["port"]).is_some_and(|e| e.contains("--port is not a flag of this command")));
+    }
 
     /// Every command refuses a flag that nothing reads, in words and before it does anything, with the nearest flag where one is near: `serve MODEL --no-such-flag`
     /// served, and `--exact-reply` served with no exact replies and said nothing.
