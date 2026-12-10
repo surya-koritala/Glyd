@@ -179,7 +179,7 @@ pub fn cached_tiered(
     Ok((u, d, ExpertCache { store: store.clone(), layer, ordinal }))
 }
 
-/// `glyd-engine tiercheck MODEL [--places N] [--tokens N] [--mode copy|cpu|auto] [--device-plan] [--against copy] [--layout i6|i5|i4] [--dense N] [--report] [--pairs | --join] [--split CUTS --devices GPUS]`: the model of the dynamic route (a release whose experts the cache takes, or a hummingbird
+/// `glyd-engine tiercheck MODEL [--places N] [--tokens N] [--mode copy|cpu|auto] [--device-plan] [--against copy] [--layout i6|i5|i4] [--dense N] [--report] [--pairs | --join] [--held] [--split CUTS --devices GPUS]`: the model of the dynamic route (a release whose experts the cache takes, or a hummingbird
 /// directory) on GPU 0 with every expert there, then with its experts in the expert cache (`--places` a layer, every expert in the computer's memory; `--mode` the misses', copy by default): the same prompt and decode
 /// steps, and every position's logits compared; the positions that differ are named. `--split`: the cached run's layers in stages (`split::open_cached`, each stage its own
 /// cache of `--places` a layer, on the GPUs `--devices` names, GPU 0 for each where none are), the residual handed over between them, against the one GPU's resident run.
@@ -192,7 +192,10 @@ pub fn cached_tiered(
 /// `--report` prints such differences and does not refuse them; without it a difference in copy mode fails the check. With the host computing some pairs the largest difference is printed, and each
 /// position's cosine of the two rows of logits about their means. `--against copy`: the reference is the cache in copy mode (the resident layer's bits), for a model larger than the GPU.
 /// `--pairs`: each pair the host computes against the GPU's from the same inputs (`moe::PAIRS`); `--join`: each call through a host half as the store runs it against the same
-/// call in copy mode from the same inputs, in the result's last places, and what made the first value apart (`moe::JOINS`).
+/// call in copy mode from the same inputs, in the result's last places, and what made the first value apart (`moe::JOINS`). `--held`: what each load holds against the
+/// planner's figures for it (`plan::sizing::held_plan`): the GPU's weights with every expert on it and with the experts in the cache, every expert's bytes in the cache,
+/// each within 5% at a block level and at most the plan's at penguin (whose tiered packs the planner counts at a bound), and the cache's layers (a bank several layers read is
+/// one layer of it, held once).
 #[cfg(feature = "dev")]
 pub fn check(a: &crate::args::Args) -> Result<()> {
     use crate::ffi::Error;
@@ -213,8 +216,15 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
     // (`--layout`: the level a family's loader packs at, GLM's experts at a block level among them)
     let o = crate::dynamic::Opts { ctx: n + 64, chunk: 256, graph: device, device: 0, layout: a.layout()? };
     let (graphed, planned) = (std::cell::Cell::new(false), std::cell::Cell::new(0usize));
+    // (`--held`: what each load holds, against the planner's figures for it: the GPU's weights of the resident run and of the cached one, and the cache's
+    // layers and every expert's bytes there (`ExpertStore::held`), each within `HELD_WITHIN` of the plan's, a bank several layers read one layer once)
+    let held = a.has("held");
+    let (weights, stored) = ([std::cell::Cell::new(0usize), std::cell::Cell::new(0usize)], std::cell::Cell::new((0usize, 0u64)));
     // (`--split CUTS --devices GPUS`: the cached run in stages, each its own cache)
     let (cuts, devices) = crate::dynamic::split::split_args(a)?;
+    if held && (dense > 0 || !cuts.is_empty()) {
+        return err("--held: the model on one GPU, no layer's dense matrices in the computer's memory (no --dense, no --split)");
+    }
     // (`--against copy`: the reference the same cache in copy mode with the host's plan, the resident layer's bits (above), for a model larger than the GPU)
     let against_copy = match a.flag("against") {
         None => false,
@@ -261,7 +271,11 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
             graphed.set(matches!(&e, crate::dynamic::split::Run::One(d) if d.has_graph()));
             if let crate::dynamic::split::Run::One(d) = &e {
                 planned.set(d.stores().iter().map(|s| s.device_layers()).sum());
+                stored.set(d.stores().iter().map(|s| s.held()).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)));
             }
+        }
+        if let crate::dynamic::split::Run::One(d) = &e {
+            weights[cached as usize].set(d.weights_bytes());
         }
         tap((!device).then(Vec::new))?;
         if cached && pairs {
@@ -465,12 +479,54 @@ pub fn check(a: &crate::args::Args) -> Result<()> {
             return err("--device-plan: the cached model's decode step was not captured in a graph");
         }
     }
+    // (`--held`: each load against the planner's figures for it, at a block level the lossy route's (an expert's packs' bytes: within `HELD_WITHIN`);
+    // at penguin the dynamic route's, whose tiered packs it counts at a bf16 matrix's share and a matrix with a side under 256 at its bf16 bytes,
+    // both bounds: there what a load holds is at most the plan's)
+    let mut off = Vec::new();
+    if held {
+        let layout = a.layout()?.filter(|l| !matches!(l, crate::weights::Layout::Tiered | crate::weights::Layout::Twelve));
+        let p = crate::plan::sizing::held_plan(dir, layout, places)?;
+        let pct = |got: u64, plan: u64| (got as f64 / plan.max(1) as f64 - 1.0) * 100.0;
+        let bound = layout.is_none();
+        let mut line = |what: &str, got: u64, plan: u64| {
+            let apart = pct(got, plan);
+            let ok = if bound { got <= plan } else { apart.abs() <= HELD_WITHIN * 100.0 };
+            println!(
+                "  {} {what}: {got} bytes held, the plan {plan} ({apart:+.2}%{})",
+                if ok { "PASS" } else { "FAIL" },
+                if bound { ", the plan's figure a bound" } else { "" }
+            );
+            if !ok {
+                off.push(what.to_string());
+            }
+        };
+        line("the GPU's weights, every expert on it", weights[0].get() as u64, p.resident);
+        line(&format!("the GPU's weights, the experts in the expert cache at {places} places a layer"), weights[1].get() as u64, p.cached);
+        let (layers, bytes) = stored.get();
+        line("every expert's bytes in the expert cache", bytes, p.experts);
+        let ok = layers == p.layers;
+        println!(
+            "  {} the expert cache's layers: {layers} held, the plan {} (a bank several layers read is one layer, its holder's)",
+            if ok { "PASS" } else { "FAIL" },
+            p.layers
+        );
+        if !ok {
+            off.push("the expert cache's layers".into());
+        }
+    }
     // (copy mode with the plan on the GPU: a decode call whose experts the places cannot all take sends the rest to the host, which the plan on the host would take in waves)
     if mode == crate::offload::Mode::Copy && differ > 0 && !report && !device {
         return err(format!("{differ} logits differ in copy mode, where the products over the places are the resident layer's"));
     }
+    if !off.is_empty() {
+        return err(format!("--held: {} not as the plan counts them", off.join(", ")));
+    }
     Ok(())
 }
+
+/// How far what a load holds may be from the planner's figure for it (`tiercheck --held`): 5%.
+#[cfg(feature = "dev")]
+const HELD_WITHIN: f64 = 0.05;
 
 /// `glyd-engine storebench MODEL [--places N] [--rows 1,8,32] [--steps 8] [--warm 3] [--prompt 16] [--mode copy|cpu|split|auto] [--device-plan] [--plan] [--out FILE]` (development): batched decode through the expert cache on GPU 0
 /// (the dynamic route's model, `--places` of a layer's experts on the GPU and every expert in the computer's memory, as `tiercheck` opens it): for each count of rows, that many sequences of `--prompt` tokens each,
