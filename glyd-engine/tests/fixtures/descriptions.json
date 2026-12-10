@@ -407,6 +407,14 @@
     "plan": "c5774f57179d71a1",
     "family": "Layers"
   },
+  "headers/Ling-3.2-air-yarn.json": {
+    "blocks": 84,
+    "tensors": 127131,
+    "kinds": "8e1b488bcae01935",
+    "weights": "18dfad69171b7fdb",
+    "plan": "03d3237e670e8a1c",
+    "family": "Ling"
+  },
   "headers/Ling-3.2-air.json": {
     "blocks": 84,
     "tensors": 127131,
@@ -550,6 +558,14 @@
     "weights": "c43da3d4371a30c5",
     "plan": "6770121e19128043",
     "family": "Layers"
+  },
+  "headers/Nemotron-3.5-Rerank-1B-BF16.json": {
+    "blocks": 32,
+    "tensors": 146,
+    "kinds": "9cc0003e7d73c1ee",
+    "weights": "6fde8446b2ba3e64",
+    "plan": "ffef67a10522ba8c",
+    "family": "Qwen3"
   },
   "headers/North-Micro-Vision-Instruct.json": {
     "blocks": 56,

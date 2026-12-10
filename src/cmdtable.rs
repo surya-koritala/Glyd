@@ -777,6 +777,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::value("gpus"),
     DevFlag::switch("hb"),
     DevFlag::value("head-rows"),
+    DevFlag::switch("held"),
     DevFlag::switch("help"),
     DevFlag::value("hi"),
     DevFlag::value("home"),

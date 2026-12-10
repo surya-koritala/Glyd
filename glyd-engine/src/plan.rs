@@ -2386,12 +2386,12 @@ impl LoadPlan {
     }
 
     /// What a load leaves in the computer's memory under a load mode's choice (#577): the host tier's pinned bytes, page-locked by the driver whatever the
-    /// mode; its mapped tables, locked where the mode locks; and the page cache: the GPU's weights as read where they are not read past it, and the tables
-    /// where they are not locked.
+    /// mode; its mapped tables, locked where the mode locks (`locked` counts these alone: the pinned bytes are `pinned`); and the page cache: the GPU's
+    /// weights as read where they are not read past it, and the tables where they are not locked.
     pub fn host_load(&self, choice: crate::load_mode::Choice) -> crate::load_mode::HostLoad {
         let tables = self.spread.as_ref().map_or(0, |s| s.tables);
         let pinned = self.host_tier() - tables;
-        let locked = pinned + if choice.lock { tables } else { 0 };
+        let locked = if choice.lock { tables } else { 0 };
         // (the weights read for the GPU: all but the host tier's and the disk tier's, which the experts' reads take past the cache in every mode)
         let for_gpu = self.weights.saturating_sub(self.host_tier()).saturating_sub(self.disk_bytes());
         let page_cache = if choice.uncached { 0 } else { for_gpu } + if choice.lock { 0 } else { tables };
@@ -5910,12 +5910,10 @@ pub mod sizing {
         let (rings, per, groups) = ring_bytes(&low, lossy.chunk, asked.unwrap_or(LOSSY_CTX).max(LOSSY_MIN_CTX));
         // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them, `experts::held`)
         let sink = d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.sink > 0));
-        // (nor an expert of a bank several layers read, every one of which is on its readers' GPU)
-        let banked = !d.bank_reads().is_empty();
-        let experts = moe.map(|x| match (sink, banked) {
-            (true, _) => Err("the expert cache places no expert every token takes beside the routed ones (shared experts in the router)".to_string()),
-            (_, true) => Err(crate::runtime::kinds::Moe::BANK_HELD_NOT_RUN.to_string()),
-            _ => x.cache_of(c, layout, weights, &dense).map_err(|e| e.msg),
+        // (a bank several layers read is one layer of the cache, its holder's: `MoeShape::moe` names the holders' layers alone, each bank's experts once)
+        let experts = moe.map(|x| match sink {
+            true => Err("the expert cache places no expert every token takes beside the routed ones (shared experts in the router)".to_string()),
+            false => x.cache_of(c, layout, weights, &dense).map_err(|e| e.msg),
         });
         // (lossless, a place is the tiered layout's bound (`MoeShape::place`) where the level's items count the experts at its mean bits: the rest is what the
         // layers leave of the weights, the embedding, the head and the final norm, not the weights less the places' bytes of every expert)
@@ -6684,6 +6682,39 @@ pub mod sizing {
         Ok(expert_cache_with(&src, ask, &[(0, budget)], &[], None)
             .ok()
             .map(|c| src.plan(c.places.first().copied().unwrap_or(0), layout == Layout::Hummingbird, src.all)))
+    }
+
+    /// What the planner counts of the model in `dir` with every expert on one GPU, and with its experts in the expert cache at `places` a layer: the GPU's
+    /// weights each way (the places' bytes on it with the cache), the cache's layers (a bank several layers read one of them, its holder's) and every
+    /// expert's bytes there. At penguin (`layout` None) the dynamic route's figures (`release_experts`, tiered bf16 at its share), at a block level the lossy route's
+    /// (`level_of`, `MoeShape::cache_of`: an expert's packs' bytes). A development check's (src/tiering.rs `tiercheck --held`), against what a load holds.
+    #[cfg(feature = "dev")]
+    pub(crate) fn held_plan(dir: &Path, layout: Option<Layout>, places: usize) -> crate::ffi::Result<HeldPlan> {
+        let c = ModelConfig::load(dir)?;
+        let nl = c.layers().unwrap_or(0);
+        let refused = |r: Refusal| crate::ffi::Error(r.what);
+        let src = match layout {
+            None => release_experts(&crate::sizes::Table::from_dir(dir).map_err(crate::ffi::Error)?, &c, nl, false).map_err(refused)?,
+            Some(l) => {
+                let name = dir.display().to_string();
+                let gen = ModelConfig::generation(dir);
+                let lv =
+                    level_of(&Args::from(["run".to_string(), name.clone()]), &name, &short_name(&name), l, &c, gen.as_deref(), None, None).map_err(refused)?;
+                lv.experts.ok_or_else(|| crate::ffi::Error(format!("{name}: no experts to keep in the expert cache")))?.map_err(crate::ffi::Error)?
+            }
+        };
+        let (rest, at) = (src.base + src.dense.iter().sum::<u64>(), src.places_bytes(0..src.moe.len(), places));
+        Ok(HeldPlan { resident: rest + src.all, cached: rest + at, layers: src.layers(), experts: src.all })
+    }
+
+    /// `held_plan`'s figures, in bytes.
+    #[cfg(feature = "dev")]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct HeldPlan {
+        pub resident: u64,
+        pub cached: u64,
+        pub layers: usize,
+        pub experts: u64,
     }
 
     /// What an expert cache is planned from, read by one rule whatever the source of its experts and whatever the route (`expert_cache_with`: a release's,
@@ -7855,12 +7886,12 @@ pub mod sizing {
         // for any family, its layers cut over the GPUs, never every layer across them; a release's as released (src/tiering.rs, `ExpertCache::Release`: FP4 experts,
         // FP8 ones, lossless bf16 ones; a release of such a row with no experts, the Qwen3.5 layout's dense one, has none to keep there); a family's whose loader packs
         // its experts itself (`ExpertCache::Packed`), every layer across the GPUs where they take it so (`packed_experts` of each GPU's share, `CacheOf::across`)
-        // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them (`experts::held`), so none is kept there; nor a
-        // bank several layers read, every expert of which is on its readers' GPU (`Moe::BANK_HELD_NOT_RUN`))
+        // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them (`experts::held`), so none is kept there. A bank
+        // several layers read is one layer of the cache, its holder's (`release_experts`: its experts once, in its first reader's layer; the readers' calls
+        // go through its places, src/dynamic/mod.rs `moe_bank`), its readers in its stage (`stage_starts`))
         let described = crate::runtime::describe::describe_config(c).ok();
         let banked = described.as_ref().is_some_and(|d| !d.bank_reads().is_empty());
         let has_experts = table.rows.iter().any(|r| r.name.contains(".experts."))
-            && !banked
             && !described.as_ref().is_some_and(|d| {
                 d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.sink > 0))
             });
@@ -8009,11 +8040,11 @@ pub mod sizing {
                 )
             })?
         } else if banked && cut.is_none() {
-            // (a bank several layers read: its layers in one stage with every expert of it on the GPU, none in the expert cache)
+            // (a bank several layers read: its layers in one stage, every expert of it on the GPU where no expert cache is planned)
             return Err(Refusal::unsupported(
                 format!(
-                    "{name} needs about {} of GPU memory at {level} on one GPU (its layers read banks of experts, which are not cut over GPUs nor kept in the \
-                     expert cache), and the GPU here with the most has {} free",
+                    "{name} needs about {} of GPU memory at {level} on one GPU (its layers read banks of experts, which are not cut over GPUs), and the GPU \
+                     here with the most has {} free",
                     gib(need),
                     gib(devs.iter().map(|t| t.free).max().unwrap_or(0))
                 ),
@@ -10722,8 +10753,10 @@ mod tests {
         }
     }
 
-    /// #577: the plan counts what each load mode leaves in the computer's memory: the host tier's pinned experts and dense layers are locked in every mode, the
-    /// mapped tables only under lock; the GPU's weights stay in the page cache unless they are read past it (direct, and auto where the plan has a host tier).
+    /// #577: the plan counts what each load mode leaves in the computer's memory: the host tier's pinned experts and dense layers are pinned by the driver in every
+    /// mode and are not counted as locked, the mapped tables are locked under lock alone (`locked_bytes` is what `lock` locks, `pinned_bytes` what the driver pins:
+    /// two numbers, as /v1/glyd/info's `load` has them; `fit --json` put the pinned bytes in `locked_bytes` before); the GPU's weights stay in the page cache
+    /// unless they are read past it (direct, and auto where the plan has a host tier).
     #[test]
     fn the_plan_counts_locked_bytes_and_the_page_cache_by_load_mode() {
         use crate::load_mode::{choose, Mode};
@@ -10755,9 +10788,9 @@ mod tests {
             (l.pinned >> 30, l.locked >> 30, l.page_cache >> 30)
         };
         // (the GPU's weights as read: 100 GiB less the 70 of the host tier)
-        assert_eq!(at(Mode::Mmap), (64, 64, 36));
-        assert_eq!(at(Mode::Lock), (64, 70, 30));
-        assert_eq!(at(Mode::Direct), (64, 64, 6));
+        assert_eq!(at(Mode::Mmap), (64, 0, 36));
+        assert_eq!(at(Mode::Lock), (64, 6, 30));
+        assert_eq!(at(Mode::Direct), (64, 0, 6));
         assert_eq!(at(Mode::Auto), at(Mode::Direct), "auto reads past the cache where the plan has a host tier");
         // a model wholly on the GPU: auto keeps the page cache (a reload reads from memory), and nothing is locked
         let mut gpu = one_gpu_plan(Kind::Qwen3, "linnet");
@@ -10766,6 +10799,14 @@ mod tests {
         assert_eq!((l.pinned, l.locked, l.page_cache, l.choice.uncached), (0, 0, 8 << 30, false));
         assert!(l.text().contains("read through the page cache") && l.text().contains("8.0 GiB left in the page cache"), "{}", l.text());
         assert_eq!(l.json(None)["page_cache_bytes"].as_u64(), Some(8 << 30));
+        // (`fit --json`'s two numbers are the two things, as /v1/glyd/info's are: the pinned bytes are no part of what `lock` locks, in any mode)
+        for m in [Mode::Mmap, Mode::Lock, Mode::Direct, Mode::Auto] {
+            let j = p.host_load(choose(m, p.host_tier())).json(None);
+            let (pinned, locked, lockable) = (j["pinned_bytes"].as_u64().unwrap(), j["locked_bytes"].as_u64().unwrap(), j["lockable_bytes"].as_u64().unwrap());
+            assert_eq!((pinned, lockable, locked), (64 << 30, 6 << 30, if m == Mode::Lock { lockable } else { 0 }), "{m:?}");
+        }
+        let words = p.host_load(choose(Mode::Auto, p.host_tier())).text();
+        assert!(words.contains("64.0 GiB pinned by the driver, 0 KiB locked by the load mode"), "{words}");
     }
 
     /// A recorded header's compact table of tensors (tests/fixtures/headers).
@@ -12039,16 +12080,45 @@ mod tests {
         }
     }
 
+    /// Ling-3.2-air after its repository gained the wrapper's YaRN extension (2026-12-07; its second recorded header, `Ling-3.2-air-yarn`, beside the first):
+    /// the same files, so the same plan on every machine as the first header's; and the model's positions stay the text model's 262,144, which the
+    /// wrapper's 1,048,576 beside its YaRN is not (no reader of the text model applies it), so `fit` takes 262,144 tokens of context and refuses more in
+    /// those words. The release was refused here ("rope_scaling not understood") from the day of that change.
+    #[test]
+    fn a_ling_release_with_the_wrappers_yarn_is_planned_as_before_and_keeps_its_positions() {
+        // (the first header's plans, as `a_ling_release_is_planned_from_its_header` holds them)
+        let plans = release_plans("Ling-3.2-air-yarn", &["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s"]);
+        assert_eq!(plans[0].1, Ok(("penguin", None, vec![7, 13, 19, 25, 31, 37], vec![0, 1, 2, 3, 4, 5, 6])), "{plans:?}");
+        for (m, p) in &plans[1..3] {
+            assert_eq!(p, &Ok(("penguin", Some((40, 512, 310, 120_825_446_400)), vec![], vec![0])), "{m}");
+        }
+        for (m, p) in &plans[3..] {
+            assert!(p.as_ref().is_err_and(|w| w.contains("they take 112.5 GiB")), "{m}: {p:?}");
+        }
+        let (text, table) = recorded_release("Ling-3.2-air-yarn");
+        let dir = model_dir("released-ling-yarn", "Ling-3.2-air-yarn", &text);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let model = dir.to_str().unwrap();
+        assert_eq!(mc(&text).shared.max_position_embeddings, Some(262_144), "the text model's positions, not the wrapper's 1,048,576");
+        let ask = |context: &str| planned(&args(&["fit", model, "--machine", "8xh100", "--context", context])).map(|f| f.plan.options[0].why.clone());
+        let more = ask("500000").err().unwrap_or_else(|| panic!("500,000 tokens of context were taken")).what;
+        assert!(more.contains("takes at most 262144 tokens of context here, and 500000 were asked for"), "{more}");
+        assert!(ask("262144").is_ok_and(|why| why.is_none()), "the text model's own 262,144 are taken");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// Intern-S2-Mobius as released, by its recorded header: bf16 but its head (fp32), its routers and routed experts in four banks of 2,560 beside its 40
     /// layers, its vision tower and its draft layer left by name. 73.0 GB of files (0.9 GB of them the tower, 1.7 GB the draft layer), 69.3 GB of bf16 in
     /// the text model, each bank counted once: 32.2 billion routed parameters (not the 322 of 40 layers of their own), of which a token reads 1.0 billion
     /// (8 of a bank's 2,560 in each of the 40 layers). A bank and every layer that reads it are one stage, so no layer but the first begins one; the expert
-    /// cache's sizes count each bank once, in its first reader's layer (layers 0 to 3), though no bank is kept there. `fit` plans its penguin on one GPU
-    /// that holds it whole, 64.7 GiB of weights (its stacked experts counted at their bf16 bytes): an H100 (one of a machine of eight), an A100 of 80 GB,
-    /// a DGX Spark; an A6000, two RTX 3090s, an RTX 4090, an RTX 4080 SUPER and an L4 are refused by the bank's words (not cut over GPUs nor kept in the
-    /// expert cache). Its lossy levels are saves of each bank's experts a pack an expert, every expert on one GPU: kestrel 28.3 GB of weights, linnet
-    /// 24.0, wren 19.7; all three where penguin is planned and on an A6000 (which chooses kestrel), wren alone on two RTX 3090s, an RTX 4090 and an L4
-    /// (which choose it), none on an RTX 4080 SUPER.
+    /// cache holds each bank once, as one layer of it, its first reader's (layers 0 to 3): 4 layers of 2,560 experts, 43.2 GiB at penguin, not the 40
+    /// layers of their own a token reads from. `fit` plans its penguin on one GPU that holds it whole, 64.7 GiB of weights (its stacked experts counted at
+    /// their bf16 bytes): an H100 (one of a machine of eight), an A100 of 80 GB, a DGX Spark; elsewhere with its banks in the expert cache, places a bank on
+    /// the GPU: 2,159 on an A6000, 819 on two RTX 3090s (one GPU's, the banks not cut over them), 807 on an RTX 4090, 368 on an RTX 4080 SUPER; an L4's
+    /// machine of 14 GiB of memory free is refused with the cache's numbers. Its lossy levels are saves of each bank's experts a pack an expert: kestrel
+    /// 28.3 GB of weights, linnet 24.0, wren 19.7, every expert on one GPU where it holds them, else in the expert cache, each bank once (its packs' bytes
+    /// four times 2,560): kestrel and linnet in the cache on two RTX 3090s, an RTX 4090 and an RTX 4080 SUPER, wren too on the RTX 4080 SUPER, which then
+    /// chooses penguin; an A6000 chooses kestrel, two RTX 3090s, an RTX 4090 and an L4 wren whole on the GPU.
     #[test]
     fn an_interns2_mobius_release_is_planned_from_its_header() {
         use crate::sizes::Part;
@@ -12080,39 +12150,59 @@ mod tests {
         assert_eq!(src.place, 3 * 2048 * 512 * 2 * crate::dynamic::split::TIERED_PCT / 100);
         let dir = model_dir(&format!("released-{name}"), name, &text);
         table.write(&dir.join(crate::sizes::GGUF_TENSORS));
-        for m in ["8xh100", "h100", "a100-80g", "dgx-spark", "a6000", "2x3090", "rtx4090", "rtx4080s", "l4"] {
+        // (each machine's plans: penguin whole on one GPU (0), with its banks in the expert cache at these places a bank on one GPU, or refused (None);
+        // kestrel, linnet and wren the same; the level chosen)
+        let whole = || (Some(0), [Some(0); 3], "penguin");
+        for (m, (penguin_at, lossy_at, chosen)) in [
+            ("8xh100", whole()),
+            ("h100", whole()),
+            ("a100-80g", whole()),
+            ("dgx-spark", whole()),
+            ("a6000", (Some(2159), [Some(0); 3], "kestrel")),
+            ("2x3090", (Some(819), [Some(1943), Some(2331), Some(0)], "wren")),
+            ("rtx4090", (Some(807), [Some(1922), Some(2306), Some(0)], "wren")),
+            ("rtx4080s", (Some(368), [Some(1103), Some(1338), Some(1679)], "penguin")),
+            ("l4", (None, [None, None, Some(0)], "wren")),
+        ] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{m}: {e:?}")).plan;
             assert_eq!(plan.options.iter().map(|o| o.level).collect::<Vec<_>>(), ["penguin", "kestrel", "linnet", "wren"], "{m}");
-            // (its lossy levels: saves of each bank's experts a pack an expert, planned on one GPU that holds them, every expert on it: each where its
-            // weights and the context have room, else refused in the words of the GPU's room)
-            let room = match m {
-                "rtx4080s" => 0,
-                "2x3090" | "rtx4090" | "l4" => 1,
-                _ => 3,
-            };
-            for (i, o) in plan.options[1..].iter().enumerate() {
+            // (its lossy levels: saves of each bank's experts a pack an expert, planned on one GPU that holds them, every expert on it, else in the expert
+            // cache, each bank one layer of it, its every expert's packs once (four layers of 2,560): each where the room is, else refused with the
+            // GPU's and the computer's numbers)
+            for (i, (o, at)) in plan.options[1..].iter().zip(lossy_at).enumerate() {
                 let want = [28_332_948_522u64, 24_002_067_498, 19_671_186_474][i];
-                match &o.load {
-                    Some(p) => assert!(i >= 3 - room && p.weights == want && p.spread.is_none() && p.experts.is_none(), "{m} {}: {p:?}", o.level),
-                    None => assert!(i < 3 - room && o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory")), "{m} {}: {:?}", o.level, o.why),
+                match (&o.load, at) {
+                    (Some(p), Some(0)) => assert!(p.weights == want && p.spread.is_none() && p.experts.is_none(), "{m} {}: {p:?}", o.level),
+                    (Some(p), Some(n)) => {
+                        let k = p.experts.unwrap_or_else(|| panic!("{m} {}: {p:?}", o.level));
+                        assert_eq!((p.weights, k.layers, k.experts, k.slots, k.ram), (want, 4, 2560, n, 4 * 2560 * k.expert_bytes), "{m} {}", o.level);
+                    }
+                    (None, None) => {
+                        let why = o.why.as_deref().unwrap_or_default();
+                        assert!(why.contains("GiB of GPU memory") && why.contains("this computer has 14.0 GiB free"), "{m} {}: {why}", o.level)
+                    }
+                    (p, _) => panic!("{m} {}: {p:?}, {:?}", o.level, o.why),
                 }
             }
+            // (penguin: the release's experts on one GPU, or each bank in the expert cache once, 43.2 GiB of them in the computer's memory, the places a
+            // bank's on the one GPU of every layer, which no split cuts)
             let penguin = &plan.options[0];
-            match m {
-                "8xh100" | "h100" | "a100-80g" | "dgx-spark" => {
-                    let p = penguin.load.as_ref().unwrap_or_else(|| panic!("{m}: {:?}", penguin.why));
+            match (&penguin.load, penguin_at) {
+                (Some(p), Some(n)) => {
                     let sp = p.spread.as_ref().unwrap();
-                    assert_eq!((p.weights, sp.cuts.len(), sp.devices.len(), p.experts.is_none()), (69_522_086_440, 0, 1, true), "{m}");
-                    assert_eq!(plan.chosen.as_ref().map(|c| c.level), Some("penguin"), "{m}");
+                    assert_eq!((sp.cuts.len(), sp.devices.len()), (0, 1), "{m}");
+                    match n {
+                        0 => assert_eq!((p.weights, p.experts.is_none(), sp.host_bytes), (69_522_086_440, true, 0), "{m}"),
+                        _ => assert_eq!((p.experts.is_some(), sp.places.clone(), sp.experts_per_layer, sp.host_bytes), (true, vec![n], 2560, src.all), "{m}"),
+                    }
                 }
-                _ => {
+                (None, None) => {
                     let why = penguin.why.as_deref().unwrap_or_default();
-                    let words = "needs about 65.2 GiB of GPU memory at penguin on one GPU (its layers read banks of experts";
-                    assert!(penguin.load.is_none() && why.contains(words), "{m}: {why}");
-                    let chosen = plan.chosen.as_ref().filter(|c| c.load.is_some()).map(|c| c.level);
-                    assert_eq!(chosen, [None, Some("wren"), Some("wren"), Some("kestrel")][room], "{m}");
+                    assert!(why.contains("in the computer's memory: they take 43.2 GiB, and 14.0 GiB is free"), "{m}: {why}");
                 }
+                (p, _) => panic!("{m}: {p:?}, {:?}", penguin.why),
             }
+            assert_eq!(plan.chosen.as_ref().filter(|c| c.load.is_some()).map(|c| c.level), Some(chosen), "{m}");
         }
         // (a split asked for is refused by the bank's words: its readers are in every layer after the first)
         let split = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "8xh100", "--split", "20", "--devices", "0,1"]));
@@ -14961,6 +15051,7 @@ mod tests {
     /// and (2026-12-02) two whose releases stack their experts a layer, whose lossy levels are saves of them a pack an expert: granite-swash-3b-a600m and
     /// Intern-S2-Mobius (its banks), from their recorded headers (Intern-S2-Mobius's table of tensors too, its penguin the dynamic route's); and (2026-12-07)
     /// DeepSeek-V4's DSpark releases, DeepSeek-V4-Flash-DSpark and DeepSeek-V4-Pro-DSpark, the model with its drafter, from their recorded headers.
+    /// Written anew 2026-12-10 for Intern-S2-Mobius's plans alone: its banks of experts in the expert cache, each once, where the GPU does not hold them.
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {
