@@ -45,6 +45,7 @@ mod looped;
 mod mlp;
 mod norms;
 pub mod options;
+mod short_conv;
 
 use super::config::ModelConfig;
 use super::describe::{Described, Keys, Source};
@@ -88,6 +89,7 @@ pub const RECOGNISERS: &[&Recogniser] = &[
     &norms::RECOGNISER,
     &attention::RECOGNISER,
     &gated_delta::RECOGNISER,
+    &short_conv::RECOGNISER,
     &experts::RECOGNISER,
     &mlp::RECOGNISER,
 ];
@@ -266,17 +268,46 @@ enum Find<T> {
     Found(Option<T>),
 }
 
-/// A layer's mixer, as its tensors make it: an attention (`attention`) or a Gated DeltaNet (`gated_delta`).
+/// A layer's mixer, as its tensors make it: an attention (`attention`), a Gated DeltaNet (`gated_delta`) or a short convolution (`short_conv`).
 enum Mix {
     Attention(attention::Attention),
     Delta(gated_delta::Delta),
+    Conv(short_conv::Conv),
+}
+
+/// Which mixer a layer's tensors hold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MixKind {
+    Attention,
+    Delta,
+    Conv,
+}
+
+impl MixKind {
+    fn of(layer: &Layer) -> MixKind {
+        if gated_delta::is_delta(layer) {
+            MixKind::Delta
+        } else if short_conv::is_conv(layer) {
+            MixKind::Conv
+        } else {
+            MixKind::Attention
+        }
+    }
+    /// In words.
+    fn said(self) -> &'static str {
+        match self {
+            MixKind::Attention => "an attention",
+            MixKind::Delta => "a linear attention",
+            MixKind::Conv => "a short convolution",
+        }
+    }
 }
 
 /// A layer's feed-forward, as its tensors make it: an MLP (`mlp`) or experts (`experts`).
 #[derive(Clone, Debug, PartialEq)]
 enum Feed {
-    /// The module, the width, whether gated.
-    Dense(String, usize, bool),
+    /// The module, the width, whether gated, the products' names.
+    Dense(String, usize, bool, mlp::Names),
     /// The module, the experts, an expert's width, whether stacked, the shared expert's module, width and whether it has a gate.
     Moe { at: String, experts: usize, width: usize, stacked: bool, shared: Option<(String, usize, bool)> },
 }
@@ -285,7 +316,7 @@ impl Feed {
     /// The feed-forward's roles under its layer (`norm_in` and `norm_out` aside), in the order of `names::part::MLP` and `QWEN_MOE`.
     fn roles(&self, layer: &Layer) -> Vec<(String, Source)> {
         match self {
-            Feed::Dense(m, _, gated) => mlp::roles(layer, m, *gated),
+            Feed::Dense(m, _, gated, names) => mlp::roles(layer, m, *gated, *names),
             Feed::Moe { at, experts, stacked, shared, .. } => experts::roles(layer, at, *experts, *stacked, shared.as_ref()),
         }
     }
@@ -388,17 +419,19 @@ impl Reading<'_> {
         let ls: Vec<Layer> = by.into_iter().enumerate().map(|(l, rest)| Layer { at: format!("{}layers.{l}.", f.prefix), rest }).collect();
         let drafts = self.drafts(&f.prefix, layers);
         let nums = self.attention_numbers(d, f.heads)?;
-        let linear: Vec<bool> = ls.iter().map(gated_delta::is_delta).collect();
+        let kinds: Vec<MixKind> = ls.iter().map(MixKind::of).collect();
+        let linear: Vec<bool> = kinds.iter().map(|k| *k == MixKind::Delta).collect();
         let dn = self.delta_numbers(linear.contains(&true));
         // (the structure, layer by layer: its norms, its mixer, its feed-forward, each part's tensors claimed where the part is found, whatever the
         // other parts and the config's options say)
         let mut layout: Vec<Parts> = Vec::new();
         for (l, layer) in ls.iter().enumerate() {
             let n = self.norms(l, layer, d);
-            let a = match &dn {
-                _ if !linear[l] => self.attention(l, layer, d, &nums).map(Mix::Attention),
-                Some(dn) => self.delta(l, layer, d, dn).map(Mix::Delta),
-                None => None,
+            let a = match (kinds[l], &dn) {
+                (MixKind::Attention, _) => self.attention(l, layer, d, &nums).map(Mix::Attention),
+                (MixKind::Conv, _) => self.short_conv(l, layer, d).map(Mix::Conv),
+                (MixKind::Delta, Some(dn)) => self.delta(l, layer, d, dn).map(Mix::Delta),
+                (MixKind::Delta, None) => None,
             };
             let fd = self.feed(l, layer, d);
             if let Some(n) = &n {
@@ -409,6 +442,7 @@ impl Reading<'_> {
             match &a {
                 Some(Mix::Attention(a)) => self.claimed.extend(a.roles.iter().map(|(_, r)| layer.name(r))),
                 Some(Mix::Delta(x)) => self.claimed.extend(x.roles().into_iter().map(|(_, r)| layer.name(&r))),
+                Some(Mix::Conv(x)) => self.claimed.extend(x.roles().into_iter().map(|(_, r)| layer.name(&r))),
                 None => {}
             }
             if let Some(fd) = &fd {
@@ -421,7 +455,7 @@ impl Reading<'_> {
         let act = self.activation();
         let opts = self.attention_options(layers, nums.hd);
         if let Some(o) = &opts {
-            self.delta_layers(o.types.as_deref(), &linear);
+            self.mixer_layers(o.types.as_deref(), &kinds);
         }
         let lin = match (&dn, eps) {
             (Some(dn), Some(eps)) => self.delta_kind(dn, eps),
@@ -455,6 +489,10 @@ impl Reading<'_> {
                     ar.extend(gated_delta::sources(layer, x));
                     Mixer::Linear(lin.clone()?)
                 }
+                Mix::Conv(x) => {
+                    ar.extend(short_conv::sources(layer, x));
+                    Mixer::ShortConv(x.conv)
+                }
             };
             ar.extend(n.after_attn.iter().map(|x| ("norm_out".to_string(), Source::Tensor(layer.name(x)))));
             let mut fr = vec![("norm_in".to_string(), Source::Tensor(layer.name(&n.before_ffn)))];
@@ -464,7 +502,7 @@ impl Reading<'_> {
             blocks.push(Block { norm_in: norm, body: Body::Mixer(mixer), norm_out, residual: factors.residual.clone() });
             roles.push(ar);
             let body = match &fd {
-                Feed::Dense(_, inter, gated) => self.mlp_of(l, *inter, *gated, act, &mlp_said),
+                Feed::Dense(_, inter, gated, _) => self.mlp_of(l, *inter, *gated, act, &mlp_said),
                 Feed::Moe { experts, stacked, shared, .. } => self.moe_of(*experts, *stacked, shared.as_ref(), act, &moe_said),
             };
             blocks.push(Block { norm_in: norm, body: Body::Ffn(body), norm_out, residual: factors.residual.clone() });
@@ -799,13 +837,15 @@ mod tests {
     }
 
     /// The family's options file is what reads the Qwen3.5 layout as its builder does (Gated DeltaNet layers, a gate in the queries' product, (1+w)
-    /// norms, a draft layer): with no options, each option the files leave open refuses the model by its name; with the norms' weight left out, which a
-    /// reading of the class takes plain, the model is read, and wrong, at its first block; an option a key contradicts refuses it.
+    /// norms, a draft layer), and LFM3's (short convolutions, a gate a head, its final norm's name, a proportional rotary): with no options, each option
+    /// the files leave open refuses the model by its name; with the norms' weight left out, which a reading of the class takes plain, the Qwen3.5 layout
+    /// is read, and wrong, at its first block; an option a key contradicts refuses it.
     #[test]
     fn the_options_file_settles_what_the_files_do_not() {
         for (f, open) in [
             ("qwen35_tiny_manifest.json", &["attention_gate", "linear_gate", "linear_rounding", "rotary.turns"][..]),
             ("qwen35_wide_tiny_manifest.json", &["attention_gate", "linear_rounding", "draft_layers", "rotary.turns"][..]),
+            ("lfm3_tiny_manifest.json", &["final_norm", "attention_gate", "activation", "rotary.turns"][..]),
         ] {
             let (cfg, t) = manifest(f);
             let written = super::super::describe::describe_held(&cfg, &t.keys().cloned().collect()).unwrap();
@@ -813,11 +853,14 @@ mod tests {
             let all = options::Options::of(&ModelConfig::from_value(&cfg).unwrap()).unwrap();
             let FromFiles::Recognised(g) = recognise_as(&c, &t, &all) else { panic!("{f}: {:?}", recognise_as(&c, &t, &all)) };
             assert_eq!(parted(&written, &g.described), None, "{f}");
-            assert!(g.taken.iter().any(|x| x.starts_with("norm_weight = OnePlus: the family's options file (qwen3_5.toml")), "{f}: {:?}", g.taken);
             let no = refused(recognise_as(&c, &t, &options::Options::default()));
             for o in open {
                 assert!(no.iter().any(|l| l.contains(&format!("({o}, glyd-engine/families/)"))), "{f}: {o}: {no:?}");
             }
+            if f.starts_with("lfm3") {
+                continue;
+            }
+            assert!(g.taken.iter().any(|x| x.starts_with("norm_weight = OnePlus: the family's options file (qwen3_5.toml")), "{f}: {:?}", g.taken);
             let o = options::Options { norm_weight: None, ..all.clone() };
             let FromFiles::Recognised(g) = recognise_as(&c, &t, &o) else { panic!("{f}") };
             assert!(parted(&written, &g.described).is_some_and(|p| p.starts_with("block 0's kind")), "{f}");

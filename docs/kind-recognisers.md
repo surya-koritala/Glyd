@@ -26,10 +26,11 @@ Each recogniser is one file of `runtime/generic/` and one unit (`Recogniser` in 
 | the frame (`frame.rs`) | `embed_tokens`, the final norm, `lm_head` (or none: tied) | `hidden_size`, `num_hidden_layers`, `vocab_size`, `tie_word_embeddings`; refuses draft layers, an encoder, a quantized form |
 | the factors (`factors.rs`) | no tensor | `embedding_multiplier`, `residual_multiplier`, `attention_multiplier`, `logits_scaling` (Granite's multipliers): the embedding's, each part's output's, the scores' and the logits' factors |
 | looped depth (`looped.rs`) | no tensor: each pass runs the layers' own | `num_loops` (the whole stack run that many times), `skip_loop_final_norm` (the final norm between passes, or after the last alone: must be said), `loop_loss_weights`, `loop_share_kv` (shared keys and values are refused) |
-| the norms (`norms.rs`) | a norm before each part, or before and after it (a sandwich): RMS norms with a weight | `rms_norm_eps` |
+| the norms (`norms.rs`) | a norm before each part, or before and after it (a sandwich): RMS norms with a weight (LFM's `operator_norm`, `ffn_norm` and their `post_` norms too) | `rms_norm_eps` (or `norm_eps`), `use_sandwich_norm` |
 | attention (`attention.rs`) | `q_proj` (with a gate's rows where it has one), `k_proj`, `v_proj`, `o_proj`, their biases, `q_norm` and `k_norm` a head, `sinks` | heads, key-value heads, `head_dim`, the rotary's keys, `layer_types` and `sliding_window`, `attn_output_gate` |
+| the short convolution (`short_conv.rs`) | `conv.in_proj`, `conv.conv`, `conv.out_proj`, their biases | `conv_L_cache`, `conv_bias`, `layer_types` ("conv") |
 | Gated DeltaNet (`gated_delta.rs`) | `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `conv1d`, `A_log`, `dt_bias`, `norm`, `out_proj` | `linear_*` heads, widths and taps, `full_attention_interval`, `output_gate_type`, `mamba_ssm_dtype` |
-| MLP (`mlp.rs`) | `gate_proj` (where gated), `up_proj`, `down_proj` | `hidden_act`, `intermediate_size` |
+| MLP (`mlp.rs`) | `gate_proj` (where gated), `up_proj`, `down_proj`; or Meta's `w1`, `w3`, `w2` | `hidden_act`, `intermediate_size` |
 | experts (`experts.rs`) | a router `gate`, the experts (one tensor each, or stacked), a shared expert and its gate | the experts' counts and width, the router's score and renormalization, which layers have them |
 
 ## How a new family is added
@@ -93,7 +94,9 @@ choices of their own, gives each a source with its lines, and names types no oth
 | Option | Choices | What it settles |
 | --- | --- | --- |
 | `norm_weight` | `"plain"`, `"one_plus"` | every RMS norm (the layers', the final one, the q and k norms) times its weight, or one plus it |
-| `attention_gate` | `"sigmoid_in_query"` | the output gate in the queries' product: each head's query rows then its gate rows, the output times the gate's sigmoid (present where `attn_output_gate` says so) |
+| `attention_gate` | `"sigmoid_in_query"`, `"sigmoid_a_head"` | the output gate: in the queries' product (each head's query rows then its gate rows, the output times the gate's sigmoid; present where `attn_output_gate` says so), or a value a head of its own product `gate_proj` [heads, hidden], each head's output times its sigmoid |
+| `activation` | an activation | the MLPs' and the experts' activation, where `hidden_act` is unsaid |
+| `final_norm` | a name | the norm after the last layer, where the checkpoint names it otherwise than `norm` (LFM's `embedding_norm`) |
 | `linear_gate` | an activation | a Gated DeltaNet's output gate after its per-head norm, where `output_gate_type` is unsaid |
 | `linear_rounding` | `"stored"`, `"f32"` | where a linear attention rounds to the stored type inside (`kinds::LinearRounding`) |
 | `router_renorm` | `true`, `false` | whether the chosen experts' weights are divided by their sum, where `norm_topk_prob` is unsaid |
@@ -103,7 +106,8 @@ choices of their own, gives each a source with its lines, and names types no oth
 | `unread` | prefixes | a wrapper's parts the text model does not run (a vision tower, its merger), left unread |
 
 The files today: `qwen3_5.toml` (Qwen3.5, 3.6, 3.8), `qwen3_5_vl.toml` (its wrapper's tower), `minicpm_v.toml` (MiniCPM-OCR's and
-MiniCPM-V 4.6's tower), `granite_docling.toml` (Granite Docling's draft layers, tower and tied head).
+MiniCPM-V 4.6's tower), `granite_docling.toml` (Granite Docling's draft layers, tower and tied head), `lfm3.toml` (LFM3's final norm, gate,
+activation and rotary).
 
 ## The score
 
@@ -116,6 +120,7 @@ The fixtures the comparison reads (165 expectation files: recorded headers, smal
 | looped depth | 20 | 135 | 10 |
 | Gated DeltaNet, the gate in the queries, options files (Qwen3.5 layout) | 30 | 125 | 10 |
 | Granite Docling's options (draft layers under `num_mtp_layers`, the tied head's copy, the tower) | 35 | 120 | 10 |
+| the short convolution, a gate a head, LFM's names, LFM3's options | 38 | 117 | 10 |
 
 ## What the files do not settle
 
@@ -128,7 +133,7 @@ from its reference code) still has to say:
 | Intern-S2-Mobius | Gated DeltaNet | (the norms' weight is `qwen3_5.toml`'s) routed experts in banks beside the layers and scaled outputs, kinds no recogniser reads yet |
 | MiniCPM-V 4.7 | Gated DeltaNet | its vision tower, which its builder reads and no recogniser does |
 | Nemotron 3, 3.5 | Mamba-2 | the attention layers use no positions, while the config says `rope_theta` and `partial_rotary_factor` |
-| LFM3 | short convolutions | the full layers' rotary, `rope_type` "default" with `partial_rotary_factor` 0.5, is three different functions in three readers; `hidden_act` is unsaid |
+| LFM3-VL | short convolutions | (its text model is `lfm3.toml`'s) its vision tower, which its builder reads and no recogniser does |
 | GLM-5.3, GLM-MoE-DSA | latent attention with an indexer | the indexer's scoring and its rotary's pairing are its code's; its key norm is a LayerNorm with a bias; experts chosen in groups with a choice bias |
 | AliceAI, Kimi K3, Ling 3 | Kimi's delta attention | a depth mix of the family's own keys; whether the chosen experts' weights are renormalized (`norm_topk_prob` unsaid) |
 | DeepSeek V4, ERNIE 5.5 | compressed attention | ERNIE's activation (SiTU) and residual streams; DeepSeek V4's releases are FP8 and integer blocks, its builder's to read |

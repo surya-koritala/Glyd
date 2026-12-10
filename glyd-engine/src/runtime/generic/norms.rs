@@ -8,19 +8,21 @@ use super::{Layer, Reading, Recogniser};
 
 pub(super) const RECOGNISER: Recogniser = Recogniser {
     kind: "the norms: pre-norm, or a sandwich, RMS norms with a weight",
-    claims: "LAYER.(input_layernorm|pre_attention_layernorm|pre_attention_norm).weight, LAYER.post_attention_layernorm.weight and the sandwich's \
-             LAYER.(pre|post)_(feedforward_layernorm|feedforward_norm|mlp_layernorm).weight, LAYER.post_attention_norm.weight: each [hidden]",
-    keys: &["rms_norm_eps", "layer_norm_eps", "layer_norm_epsilon", "norm_epsilon"],
+    claims: "LAYER.(input_layernorm|pre_attention_layernorm|pre_attention_norm|operator_norm).weight, LAYER.(post_attention_layernorm|ffn_norm).weight \
+             and the sandwich's LAYER.(pre|post)_(feedforward_layernorm|feedforward_norm|mlp_layernorm).weight, LAYER.(post_attention_norm|post_operator_norm| \
+             post_ffn_norm).weight: each [hidden]",
+    keys: &["rms_norm_eps", "norm_eps", "use_sandwich_norm", "layer_norm_eps", "layer_norm_epsilon", "norm_epsilon"],
     takes: &[TAKEN_NORM],
 };
 
 /// The norms a layer's names place: before the attention, after it (a sandwich), before the feed-forward, after it. `post_attention_layernorm` is the
 /// norm before the feed-forward where the layer has no other (Llama's layout), and the attention's after-norm where it has one before the feed-forward
 /// as well (the sandwich: Gemma's layout).
-const BEFORE_ATTN: &[&str] = &["input_layernorm", "pre_attention_layernorm", "pre_attention_norm"];
-const AFTER_ATTN: &[&str] = &["post_attention_norm"];
-const BEFORE_FFN: &[&str] = &["pre_feedforward_layernorm", "pre_feedforward_norm", "pre_mlp_layernorm"];
-const AFTER_FFN: &[&str] = &["post_feedforward_layernorm", "post_feedforward_norm", "post_mlp_layernorm"];
+/// LFM's names: `operator_norm` before the mixer (its "operator"), `ffn_norm` before the feed-forward, each with its `post_` norm in a sandwich.
+const BEFORE_ATTN: &[&str] = &["input_layernorm", "pre_attention_layernorm", "pre_attention_norm", "operator_norm"];
+const AFTER_ATTN: &[&str] = &["post_attention_norm", "post_operator_norm"];
+const BEFORE_FFN: &[&str] = &["pre_feedforward_layernorm", "pre_feedforward_norm", "pre_mlp_layernorm", "ffn_norm"];
+const AFTER_FFN: &[&str] = &["post_feedforward_layernorm", "post_feedforward_norm", "post_mlp_layernorm", "post_ffn_norm"];
 
 pub(super) const TAKEN_NORM: &str =
     "each norm is x / sqrt(mean(x^2) + eps) times its weight (not one plus it), the RMS norm of transformers' Llama-style classes";
@@ -104,13 +106,28 @@ impl Reading<'_> {
                 self.no.push(format!("{key}: a LayerNorm's epsilon, where this reading takes RMS norms (rms_norm_eps)"));
             }
         }
-        match self.k.opt_f64("rms_norm_eps") {
-            Ok(Some(e)) => Some(e as f32),
-            Ok(None) => {
-                self.no.push("rms_norm_eps: the config does not say the norms' epsilon".into());
+        // (a sandwich, where the config says it: held to the layers' norms)
+        if let Some(s) = self.flag("use_sandwich_norm") {
+            let has = ls.iter().any(|l| AFTER_ATTN.iter().chain(AFTER_FFN).any(|n| l.rest.contains_key(format!("{n}.weight").as_str())));
+            if s != has {
+                self.no.push(format!("use_sandwich_norm says {s}, and the layers have {} norms after their parts", if has { "" } else { "no" }));
+            }
+        }
+        // (LFM's name of the same epsilon, `norm_eps`: the two agree where both are said)
+        let (a, b) = (self.k.opt_f64("rms_norm_eps"), self.k.opt_f64("norm_eps"));
+        match (a, b) {
+            (Ok(Some(a)), Ok(Some(b))) if a != b => {
+                self.no.push(format!("rms_norm_eps {a} and norm_eps {b}: the norms' epsilon said twice, differently"));
                 None
             }
-            Err(e) => {
+            (Ok(a), Ok(b)) => match a.or(b) {
+                Some(e) => Some(e as f32),
+                None => {
+                    self.no.push("rms_norm_eps: the config does not say the norms' epsilon".into());
+                    None
+                }
+            },
+            (Err(e), _) | (_, Err(e)) => {
                 self.no.push(e.msg);
                 None
             }
