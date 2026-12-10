@@ -10,7 +10,7 @@
 | macOS, Apple silicon | The engine on the CPU backend: `run`, `serve`, `fit`, `doctor`, at the lossless level, correct and slow (below). The Metal backend is planned ([#186](https://github.com/surya-koritala/Glyd/issues/186)). From the release after v0.37.0, the Mac's tarball holds `glyd` with the engine linked. |
 | Windows x86_64, NVIDIA Ampere or newer, driver 535 or newer | From v0.34.0 a zip with `glyd.exe` (the engine linked in; its kernels are in the program, so no GPU library), and `install.ps1` (below). The release workflow builds it and installs it on a runner with no GPU; a first chat on a Windows GPU is still to be shown ([#159](https://github.com/surya-koritala/Glyd/issues/159)). [Ibis](ibis.md) has PowerShell scripts for its own model. |
 | AMD (RDNA 3 and 4) | A development build: `GLYD_HIP=1 cargo build --release -p glyd --features engine`. Not in releases. |
-| No GPU (Linux x86_64 or aarch64) | The engine on the CPU backend, as on a Mac (below): the engine's bundle, `GLYD_CPU_ENGINE=1` with the release script. |
+| No GPU (Linux x86_64 or aarch64) | The engine on the CPU backend, as on a Mac (below): the engine's bundle, `--engine=cpu` with the release script. |
 
 The refusals are what `glyd run` prints (exit 3). `glyd doctor` says what the machine has.
 
@@ -26,8 +26,19 @@ also sets up the background service as a user unit of your account (see [Serving
 `sh` leaves that out. Nothing it installs is Python, and no command of this guide starts Python.
 
 On a Mac it installs the release's `glyd` for the Mac, which from the release after v0.37.0 has the engine linked and runs models on the CPU
-backend. On Linux with no NVIDIA GPU it installs the file compression program, and with `GLYD_CPU_ENGINE=1` in front of `sh` the engine too,
+backend. On Linux with no NVIDIA GPU, or one older than Ampere, it installs the file compression program, and with `--engine=cpu` the engine too,
 which runs models there on the CPU backend.
+
+On Linux its first line says the GPU it found and what it installs for it, from `nvidia-smi`: the GPU's name, its driver and its compute capability.
+
+```text
+==> GPU: NVIDIA GeForce RTX 4080 SUPER, driver 580.95.05, compute capability 8.9: installing the compression program and Glyd's engine for this GPU.
+```
+
+`--engine=gpu`, `--engine=cpu` or `--engine=none` chooses instead (`curl -LsSf https://getglyd.com/install.sh | sh -s -- --engine=cpu`, or
+`GLYD_ENGINE=cpu` in front of `sh`): `gpu` installs the engine for an NVIDIA GPU, with the background service and `glyd doctor`, even where no GPU
+answers yet (a driver you install after); `cpu` the engine for the CPU backend; `none` the compression program alone. `glyd doctor` names the
+same GPU on its `GPU` line. (`GLYD_CPU_ENGINE=1`, from earlier releases, is `--engine=cpu` where no GPU answers.)
 
 ## No GPU: the CPU backend
 
