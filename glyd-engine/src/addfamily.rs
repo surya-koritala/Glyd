@@ -55,7 +55,9 @@ pub fn fixture_configs(engine: &Path) -> Result<Vec<(String, Value)>> {
     for f in files(&root.join("fixtures/headers"))?.into_iter().filter(|f| f.ends_with(".json")) {
         let h = read_json(&root.join("fixtures/headers").join(&f))?;
         let text = h["config"].as_str().ok_or_else(|| Error(format!("headers/{f}: no config in the record")))?;
-        out.push((format!("headers/{f}"), serde_json::from_str(text).map_err(|e| Error(format!("headers/{f}: its config: {e}")))?));
+        let c: Value = serde_json::from_str(text).map_err(|e| Error(format!("headers/{f}: its config: {e}")))?;
+        // (an MLX release's: the config of the 16-bit directory it is decoded into, which the engine reads: src/quantized.rs)
+        out.push((format!("headers/{f}"), crate::quantized::mlx_made_config(&c).unwrap_or(c)));
     }
     for f in files(&root.join("runtime"))?.into_iter().filter(|f| f.ends_with("_model.json")) {
         out.push((format!("runtime/{f}"), read_json(&root.join("runtime").join(&f))?["config"].clone()));

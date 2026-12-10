@@ -26,16 +26,18 @@ in the same run (`gh run rerun RUN --failed`); nothing before it is done again.
 1. **plan**: the tag is on main or a `release-*` branch, spelled `vX.Y.Z` (an rc `vX.Y.ZrcN`), its version files say it, and CI's full
    run passed on its commit (`.github/scripts/ci-passed.sh`).
 2. **build**: the compression program, its libraries and the PyPI wheels (Linux x86_64 and aarch64 at glibc 2.28, macOS arm64), the
-   engine (Linux x86_64 and aarch64, CUDA 13 and 12 kernels) and the Windows x86_64 zip; each checked where it was built, the wheels and
-   the zip installed.
+   engine (Linux x86_64 and aarch64, CUDA 13 and 12 kernels) and the Windows x86_64 zip; each checked where it was built, the zip
+   installed, and the wheels by `cargo xtask wheel-check` (what PyPI takes, RECORD's digests, the program against the wheel's tag), with
+   no Python.
 3. **sign**: provenance, an SBOM and Sigstore signatures; the compression program's by `release.yml`, the engine's by `release-gpu.yml`
    (a piece of the same run, kept under the name every released verifier checks; docs/verify-releases.md).
 4. **release**: the 29 files checked (names, sha256, signatures as the installers check them) and attached to the release page, which
    is published once every file is there.
 5. **pypi**, **docker**: `glyd` to PyPI by trusted publishing; the images built from the release's own files, run, pushed and tagged.
 6. **release-files**: `Formula/glyd.rb` and the winget manifests regenerated from the release's files, as the run's artifact.
-7. **install**: the release installed as users install it (pip with Python 3.8 and 3.14, install.sh on Linux x86_64, aarch64 and
-   macOS, and a first answer on the GPU machine).
+7. **install**: the release installed as users install it (pip install and uninstall with Python 3.8 and 3.14, install.sh on Linux
+   x86_64, aarch64 and macOS, and a first answer on the GPU machine). The only Python a release runs is the PyPI channel's own: pip here,
+   and PyPA's publishing action in **pypi**.
 8. **site**: `gh workflow run ci.yml --ref main -f task=site`, which publishes the tag's guide at `/guide/vX.Y.Z/`.
 
 It runs on GitHub's machines only: its files are signed and published, and the project's own machines keep state between jobs and run
