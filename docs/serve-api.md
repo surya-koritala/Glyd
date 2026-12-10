@@ -577,14 +577,15 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 21 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`; 17: `tool_calls.result_marks` and `tool_calls.list_marks`; 18: `model.recognised_from_files` and `model.note`; 19: `adapters`, the LoRA adapters served with the model, see LoRA adapters; 20: the queue's further bounds and orders in `limits`;
-  21: the KV cache's memory in `memory.pressure`). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 21 and one more for each field added since (The fields and their versions, below,
+  gives each field's). A field added after 21 has no number of its own: a client tells it by its key. Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
   version 6 whether log-probabilities name their tokens by id where a request does not say (`defaults.return_tokens_as_token_ids`), and `prompt_logprobs` leaves
   `refused`; version 7 how the weights were read and held (`load`, below); version 8 the marks found by their ids (`tool_calls.by_id`) and the cap on a place's
-  log-probabilities (`defaults.max_logprobs`). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
+  log-probabilities (`defaults.max_logprobs`). It is one more for each field the answer gains; `api` stays `glyd-serve/1`, since a client of the fields before
+  reads them as before.
 - `load` (version 7): the load mode (`mode`: `auto`, `mmap`, `lock`, `direct`; Load modes, above) and what it chose (`uncached`: the GPU's weights read past the page
   cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now: what `lock` locked, never the pinned memory) and
   `lock_refused_bytes` (what a lock was not taken for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the
@@ -640,6 +641,165 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   bytes a token and a session. The fields are in [docs/cost-profile.md](cost-profile.md). Where the profile cannot be made (a family it does not
   describe), `costs` is `{"status": "unavailable", "error": "..."}`. A model on the dynamic route (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, Muse Spark, Qwen3.8-Flash-Next, and the Qwen3.5
   layout and Nemotron-H at penguin) has no `costs` key: it is there for the models the one-GPU path of the levels loads (Gemma 4, the plain dense kind, the lossy levels of the Qwen3.5 layout and Nemotron-H).
+
+### The fields and their versions
+
+Each field of the answer to its second level (an object's own fields; and the fields of `memory.pressure`) and the `info_version` it came in: 1 is before
+the answer said a version, and a field said `after 21` came after the last version raised by hand, each such field raising the version by one. A client that needs a field looks for its
+key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.rs`), and a field the answer gains has its line there.
+
+<!-- made from INFO_FIELDS (glyd-engine/src/server/info_fields.rs); GLYD_WRITE_DOCS=1 and its test write it -->
+
+| Field | `info_version` |
+| :--- | :--- |
+| `adapters` | 19 |
+| `api` | 1 |
+| `build.commit` | 1 |
+| `build.development` | 1 |
+| `build.version` | 1 |
+| `capabilities` | 2 |
+| `chat_template.bos_token` | 2 |
+| `chat_template.eos_token` | 2 |
+| `chat_template.source` | 2 |
+| `chat_template.system_role` | 2 |
+| `chat_template.text` | 2 |
+| `chat_template.thinking` | 2 |
+| `chat_template.tools` | 2 |
+| `costs` | 1 |
+| `defaults.chat_template_kwargs` | 3 |
+| `defaults.completions_max_tokens` | 2 |
+| `defaults.exact_replies` | 13 |
+| `defaults.frequency_penalty` | 2 |
+| `defaults.max_logprobs` | 8 |
+| `defaults.max_tokens` | 2 |
+| `defaults.min_p` | 2 |
+| `defaults.presence_penalty` | 2 |
+| `defaults.reasoning_budget` | 3 |
+| `defaults.reasoning_effort_map` | 3 |
+| `defaults.repetition_penalty` | 2 |
+| `defaults.return_tokens_as_token_ids` | 6 |
+| `defaults.samplers` | 4 |
+| `defaults.temperature` | 2 |
+| `defaults.thinking` | 2 |
+| `defaults.top_k` | 2 |
+| `defaults.top_p` | 2 |
+| `device.arch` | 19 |
+| `device.compute_capability` | 1 |
+| `device.cuda` | 1 |
+| `device.driver` | 1 |
+| `device.kind` | 19 |
+| `device.name` | 1 |
+| `device.ordinal` | 1 |
+| `device.threads` | 19 |
+| `error` | 1 |
+| `fields.no_effect` | 1 |
+| `fields.read` | 1 |
+| `fields.refused` | 1 |
+| `info_version` | 2 |
+| `instance_id` | 9 |
+| `level.effective` | 1 |
+| `level.lossless` | 1 |
+| `level.requested` | 1 |
+| `limits.admission_aging_seconds` | 20 |
+| `limits.admission_order` | 20 |
+| `limits.concurrency` | 1 |
+| `limits.context_tokens` | 1 |
+| `limits.first_token_target_seconds` | 20 |
+| `limits.key_rules` | 20 |
+| `limits.kv_free_floor` | 20 |
+| `limits.max_body_bytes` | 1 |
+| `limits.max_choices` | 1 |
+| `limits.max_concurrent_requests` | 10 |
+| `limits.max_connections` | 9 |
+| `limits.max_header_bytes` | 1 |
+| `limits.max_headers` | 1 |
+| `limits.max_in_flight` | 10 |
+| `limits.max_output_tokens` | 2 |
+| `limits.max_queued_requests` | 10 |
+| `limits.max_queued_tokens` | 10 |
+| `limits.priority_preemption_threshold` | 20 |
+| `limits.read_timeout_seconds` | 1 |
+| `limits.running_timeout_seconds` | 10 |
+| `limits.scheduling_policy` | 11 |
+| `limits.stored_response_bytes` | 12 |
+| `limits.stored_response_idle_seconds` | 12 |
+| `limits.stored_responses` | 12 |
+| `limits.wait_cap_seconds` | 20 |
+| `limits.waiting_timeout_seconds` | 10 |
+| `load.lock` | 7 |
+| `load.lock_limit` | 7 |
+| `load.lock_limit_bytes` | 7 |
+| `load.lock_refused_bytes` | 7 |
+| `load.locked_bytes` | 7 |
+| `load.mode` | 7 |
+| `load.pinned_bytes` | 7 |
+| `load.uncached` | 7 |
+| `load.warnings` | 7 |
+| `memory.device_free_bytes` | 1 |
+| `memory.device_total_bytes` | 1 |
+| `memory.devices` | 1 |
+| `memory.engine_bytes` | 1 |
+| `memory.gpu` | 1 |
+| `memory.kv_bytes` | 1 |
+| `memory.measured_at` | 1 |
+| `memory.not_counted` | 1 |
+| `memory.peak_at` | 1 |
+| `memory.peak_bytes` | 1 |
+| `memory.peak_since` | 1 |
+| `memory.pressure` | 15 |
+| `memory.pressure.base_bytes` | 15 |
+| `memory.pressure.cache_bytes` | 21 |
+| `memory.pressure.cache_given_back_bytes` | 21 |
+| `memory.pressure.cache_planned_bytes` | 21 |
+| `memory.pressure.cache_resizes` | 21 |
+| `memory.pressure.cache_smaller_since` | 21 |
+| `memory.pressure.ended` | 15 |
+| `memory.pressure.holding` | 15 |
+| `memory.pressure.last_seen` | 15 |
+| `memory.pressure.measured_at` | 15 |
+| `memory.pressure.most_bytes` | 15 |
+| `memory.pressure.sent_back` | 15 |
+| `memory.pressure.short_at` | 15 |
+| `memory.pressure.short_error` | 15 |
+| `memory.pressure.short_steps` | 15 |
+| `memory.pressure.since` | 15 |
+| `memory.pressure.taken_bytes` | 15 |
+| `memory.pressure.words` | 15 |
+| `memory.scratch_bytes` | 1 |
+| `memory.state_bytes` | 1 |
+| `memory.weights_bytes` | 1 |
+| `modalities.input` | 2 |
+| `modalities.output` | 2 |
+| `model.checkpoint_quantized` | 16 |
+| `model.files` | 1 |
+| `model.gguf_quantized` | 14 |
+| `model.id` | 1 |
+| `model.made_by` | 1 |
+| `model.note` | 18 |
+| `model.recognised_from_files` | 18 |
+| `model.repo` | 1 |
+| `model.revision` | 1 |
+| `model.source` | 1 |
+| `object` | 1 |
+| `precision.activations` | 1 |
+| `precision.kv` | 1 |
+| `precision.state` | 1 |
+| `precision.sums` | 1 |
+| `precision.weights` | 1 |
+| `reply_forms` | 2 |
+| `requests.cancelling` | 1 |
+| `requests.running` | 1 |
+| `state` | 1 |
+| `system_fingerprint` | 2 |
+| `tool_calls.by_id` | 8 |
+| `tool_calls.forced` | 2 |
+| `tool_calls.list_marks` | 17 |
+| `tool_calls.reader` | 2 |
+| `tool_calls.refused` | 5 |
+| `tool_calls.result_marks` | 17 |
+| `tool_calls.row` | 5 |
+| `tool_calls.strict` | 5 |
+<!-- end of the table of the fields -->
 
 ### Server properties
 
