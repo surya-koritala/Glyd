@@ -1338,14 +1338,23 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
 }
 
 /// `glyd pull NAME[:LEVEL]`: the model downloaded into the Hub's cache (the level's pre-packed repo where there is one; where there is none the release's own weights, which the first run packs).
-/// A quantized checkpoint is downloaded and decoded into its 16-bit directory (`quantized::pull`).
+/// A repo of GGUF files (`ORG/NAME-GGUF:Q4_K_M`, or with no quantization named the file a run takes) and a quantized checkpoint (AWQ, GPTQ, bitsandbytes,
+/// MLX and the others src/quantized.rs reads) are downloaded and decoded into the 16-bit directory a run reads, as `glyd run` does (`gguf::pull`,
+/// `quantized::pull`), the model's license said as every pull says it.
 pub fn pull(a: &Args) -> i32 {
     let Ok(arg) = a.need(1, "MODEL") else { return 1 };
     // (a short name was made a Hub id by resolve_args; a tag on it is the level)
     let (repo, tag) = levels::split_tag(arg);
-    // (a quantized checkpoint, AWQ, GPTQ, bitsandbytes and the others src/quantized.rs reads: downloaded and decoded into the 16-bit directory a run reads)
-    if let Some(code) = crate::quantized::pull(repo) {
-        return code;
+    match pull_decoded(arg, repo, &crate::hub::hub_cache(), &|s| eprintln!("{s}")) {
+        Ok(Some(line)) => {
+            println!("{line}");
+            return 0;
+        }
+        Ok(None) => {}
+        Err(r) => {
+            ui::Ui::new().refuse(&r);
+            return r.code;
+        }
     }
     let level = tag.as_deref().and_then(levels::by_name).filter(|l| l.layout.is_some());
     let mut b = a.clone();
@@ -1374,6 +1383,30 @@ pub fn pull(a: &Args) -> i32 {
         }
     }
     crate::cli::fetch(&b)
+}
+
+/// `pull` of a model a run decodes before it loads it (`arg`: as given; `repo`: without its level): a GGUF, else a quantized checkpoint, downloaded and
+/// decoded as a run does. Some(the line that says what was made) where it is one, None for another model. The model's license line is said once: where
+/// nothing was downloaded the download did not say it, and it is read from the model card in the Hub's cache `cache` (said where the card is there).
+fn pull_decoded(arg: &str, repo: &str, cache: &Path, log: &dyn Fn(&str)) -> Result<Option<String>, ui::Refusal> {
+    let said = std::cell::Cell::new(false);
+    let heard = |s: &str| {
+        said.set(said.get() || s.starts_with("License: "));
+        log(s);
+    };
+    let Some(line) = (match crate::gguf::pull(arg, &heard)? {
+        Some(l) => Some(l),
+        None => crate::quantized::pull(repo, &heard)?,
+    }) else {
+        return Ok(None);
+    };
+    let name = crate::gguf::split_quant(repo).0;
+    if !said.get() {
+        if let Some(l) = card_license(&cache.join(dir_of_repo(name))) {
+            log(&crate::license::line(name, &l, &crate::hub::endpoint()));
+        }
+    }
+    Ok(Some(line))
 }
 
 /// `glyd rm NAME[:LEVEL] | ORG/NAME[:LEVEL | :QUANT] | PLACE`: the model's copies out of the Hub's cache, and what Glyd made from them in its own (packs, decoded
