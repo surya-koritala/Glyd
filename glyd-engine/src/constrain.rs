@@ -586,6 +586,23 @@ pub fn lark_str(s: &str) -> String {
     o
 }
 
+/// `text` as a Lark regex matches it, between the regex's slashes: the characters that mean something there escaped (not `<` and `>`, whose escapes are the
+/// word boundaries of the regex syntax).
+fn rx_lit(text: &str) -> String {
+    let mut o = String::with_capacity(text.len() + 4);
+    for c in text.chars() {
+        match c {
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '/' => {
+                o.push('\\');
+                o.push(c);
+            }
+            '\n' => o.push_str("\\n"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
 /// The JSON schema of a tool's parameters (an object with any properties where the tool names none).
 fn parameters_of(tool: &glyd_gpu::json::Value) -> String {
     tool.get("function")
@@ -847,28 +864,43 @@ fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &cra
     };
     // (a text value limited to its values, each one a literal)
     let one_of = |values: &[String]| format!("({})", values.iter().map(|v| lark_str(v)).collect::<Vec<_>>().join(" | "));
-    // (the lazy rules of text values, one for each text that ends them: the end of the value and what the template writes after it (the row's `sep`, a new line or nothing),
-    // which a token may run past; where that end has a special token, the value is any text and the special token ends it, since no text has the token: the text before the
-    // token is the value's too, and the special token and the rest are written as they are)
+    // (the lazy rules of text values, one for each text that ends them and what the text may hold: the end of the value and what the template writes after it (the row's
+    // `sep`, a new line or nothing), which a token may run past; where that end has a special token, the value is any text and the special token ends it, since no text has
+    // the token: the text before the token is the value's too, and the special token and the rest are written as they are)
     let sep = row.sep.as_str();
-    let stops: std::cell::RefCell<Vec<String>> = Default::default();
+    let stops: std::cell::RefCell<Vec<(String, String)>> = Default::default();
     let any_text = std::cell::Cell::new(false);
-    let text_rule = |stop: String| -> String {
+    let text_rule = |stop: String, body: &str| -> String {
         if let Some(i) = first_special(&stop, ids) {
             any_text.set(true);
             return format!("anytext {}", lark_lit(&stop[i..], ids));
         }
         let mut stops = stops.borrow_mut();
-        let i = stops.iter().position(|s| *s == stop).unwrap_or_else(|| {
-            stops.push(stop);
+        let i = stops.iter().position(|(s, b)| *s == stop && b == body).unwrap_or_else(|| {
+            stops.push((stop, body.to_string()));
             stops.len() - 1
         });
         format!("text{i}")
     };
+    // (what a text value may hold, #1010: none of the marks the reader of calls ends a value, a function or a block at (`tools::extract`: a value ends at the first of
+    // them), so that the grammar and the reader read the same call, where a value the grammar let run on past its closing mark was read as a value cut there and a call
+    // after it; and where the reader takes one new line off each end of a value (`Typing::Schema`'s `trim`), the new line before the closing mark is the value's, which
+    // the reader takes off, so that the value may end at the mark with or without it)
+    let (trim, value_marks): (bool, Vec<&str>) = match &row.call {
+        Shape::Tagged(tg) => (matches!(tg.typing, Typing::Schema { trim: true, .. }), vec![&tg.param, &tg.param_end, &tg.func_end, &tg.close]),
+        Shape::Pairs { key, value_end, close, .. } => (false, vec![key, value_end, close]),
+        _ => (false, Vec::new()),
+    };
+    let value_marks: Vec<String> = value_marks.into_iter().filter(|m| !m.is_empty() && first_special(m, ids).is_none()).map(rx_lit).collect();
+    let value_body = match value_marks.is_empty() {
+        true => "/(?s:.*)/".to_string(),
+        false => format!("/(?s:.*)/ & ~/(?s:.*({}).*)/", value_marks.join("|")),
+    };
+    let value_rule = |end: &str| text_rule(format!("{}{sep}", if trim { end.strip_prefix('\n').unwrap_or(end) } else { end }), &value_body);
     // (a parameter: its head, and its value up to and with its end)
     let param = |head: String, end: &str, string: bool, schema: &str, values: Option<Vec<String>>| match (string, values) {
         (true, Some(vs)) => format!("{} {} {} ws", lit(&head), one_of(&vs), lit(end)),
-        (true, None) => format!("{} {} ws", lit(&head), text_rule(format!("{end}{sep}"))),
+        (true, None) => format!("{} {} ws", lit(&head), value_rule(end)),
         (false, _) => format!("{} %json{schema} {} ws", lit(&head), lit(end)),
     };
     // (a tool whose arguments follow its schema: all of them, else those that say `"strict": true`)
@@ -909,11 +941,11 @@ fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &cra
                     match &tg.typing {
                         Typing::Schema { key_end, trim } => {
                             let nl = if *trim { "\n" } else { "" };
-                            let key = text_rule(key_end.clone());
+                            let key = text_rule(key_end.clone(), "/(?s:.*)/");
                             params.push(format!("{} {key} {}", lit(&tg.param), param(nl.to_string(), &format!("{nl}{}", tg.param_end), true, "", None)));
                         }
                         Typing::Flag { attr, end, json, text } => {
-                            let key = text_rule(attr.clone());
+                            let key = text_rule(attr.clone(), "/(?s:.*)/");
                             let mut values = vec![param(format!("{text}{end}"), &tg.param_end, true, "", None)];
                             let flags: Vec<(&str, &str)> = if json == "{json-type}" {
                                 ["number", "boolean", "object", "array", "null"].iter().map(|f| (*f, *f)).collect()
@@ -978,7 +1010,7 @@ fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &cra
                 let mut params = Vec::new();
                 if !pinned(t) {
                     // (free arguments: a key is text up to its end, a value text up to its closing mark)
-                    let k = text_rule(key_end.clone());
+                    let k = text_rule(key_end.clone(), "/(?s:.*)/");
                     params.push(format!("ws {} {k} ws {}", lit(key), param(value.clone(), value_end, true, "", None)));
                 }
                 let mut held = Vec::new();
@@ -1011,8 +1043,8 @@ fn table_grammar(tools: &[glyd_gpu::json::Value], named: Option<&str>, row: &cra
     rules.push("ws: (\"\\n\" | \" \")*".to_string());
     // (a text value ends with its closing text as a suffix, which stays in the lexeme: as a stop it would be hidden, and llguidance would ask for the tokens that
     // wrote it to be taken back, which the engine does not do, and warn on the standard error at each call)
-    for (i, stop) in stops.borrow().iter().enumerate() {
-        rules.push(format!("text{i}[suffix={}]: /(?s:.*)/", lark_str(stop)));
+    for (i, (stop, body)) in stops.borrow().iter().enumerate() {
+        rules.push(format!("text{i}[suffix={}]: {body}", lark_str(stop)));
     }
     if any_text.get() {
         rules.push("anytext: /(?s:.*)/".to_string());
@@ -1754,6 +1786,63 @@ mod tests {
             assert!(e.calls[0].arguments.contains("São Paulo") || e.calls[0].arguments.contains("Zürich"), "{}: {e:?}", format.name);
             let e = read(&ToolChoice::Required, &required_text);
             assert!(e.called && e.calls[0].name == "get_weather" && e.calls[0].arguments.contains("Paris"), "{}: {e:?}", format.name);
+        }
+    }
+
+    /// #1010: a forced call's text value is what the reader of calls reads. Cosmos3-Edge's required call, recorded on an L4 (v0.40.0, temperature 0), wrote
+    /// `<parameter=city>\n\nParis</parameter>` and on past it (`<description>...`, another `<parameter=city>`) to a `\n</parameter>\n`, all one value to the
+    /// grammar and a value cut at the first `</parameter>` to the reader, which then read what followed as more of the call (a second call, in the issue's run).
+    /// Now the value holds none of the marks the reader ends a value, a function or a block at, and ends at its closing mark with or without the new line before
+    /// it (the reader takes that new line off): the grammar ends the value where the reader does. The model's blank line before the value stays the value's, as
+    /// the release's parser (vLLM's `qwen3_coder`, one new line off each end) reads it: a grammar that refused it had the model end the value at once (`""`).
+    #[test]
+    fn a_forced_value_is_what_the_reader_reads() {
+        use crate::tools::{extract, ToolChoice};
+        let row = crate::chat::Chat::from_template(include_str!("../tests/fixtures/chat_cosmos3.jinja")).unwrap().row().clone();
+        let tools = glyd_gpu::json::parse(
+            r#"[{"type":"function","function":{"name":"get_weather","description":"Get the current weather in a city","parameters":{"type":"object","properties":{"city":{"type":"string","description":"The city"}},"required":["city"]}}}]"#,
+        )
+        .unwrap();
+        let tools = tools.as_array().unwrap();
+        let g =
+            Grammars::new((0..=255u8).map(|b| vec![b]).chain([[&[TokTrie::SPECIAL_TOKEN_MARKER][..], b"<|end|>"].concat()]).collect(), &[256], 300).unwrap();
+        let opening = row.forced(&ToolChoice::Required).unwrap();
+        assert_eq!(opening, "\n<tool_call>\n<function=");
+        let lark = grammar_of(tools, None, &row).unwrap();
+        let c = g.compile(&Spec::Grammar(lark.clone())).unwrap_or_else(|e| panic!("{e}\n{lark}"));
+        // (how far the grammar takes a text: the bytes it allows in turn, and whether it is whole there)
+        let walk = |text: &str| -> (usize, bool) {
+            let mut gram = c.start();
+            for (i, &b) in text.as_bytes().iter().enumerate() {
+                if !gram.allowed()[b as usize] {
+                    return (i, false);
+                }
+                gram.consume(b as u32);
+            }
+            (text.len(), gram.accepting())
+        };
+        // the recorded reply, its tokens joined: the value ends at its closing mark, and what follows it is the call's, not more of the value
+        let recorded =
+            ["get", "_", "weather", ">\n", "<", "parameter", "=", "city", ">", "\n\n", "Paris", "</", "parameter", ">\n", "<", "description", ">"].concat();
+        assert_eq!(walk(&recorded), ("get_weather>\n<parameter=city>\n\nParis</parameter>\n<".len(), false), "{lark}");
+        // a value holds none of the reader's marks
+        for mark in ["<parameter=", "</function>", "</tool_call>"] {
+            let text = format!("get_weather>\n<parameter=city>\nPa{mark}");
+            assert!(!walk(&text).1 && walk(&text).0 < text.len(), "{mark}");
+        }
+        // what it takes, with and without the new line before the closing mark, and a value of several lines: the reader reads the value the grammar held
+        for (reply, city) in [
+            ("get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>", "Paris"),
+            ("get_weather>\n<parameter=city>\n\nParis</parameter>\n</function>\n</tool_call>", "\\nParis"),
+            ("get_weather>\n<parameter=city>\nParis</parameter>\n</function>\n</tool_call>", "Paris"),
+            ("get_weather>\n<parameter=city>\nSão\nPaulo <b>\n</parameter>\n</function>\n</tool_call>", "São\\nPaulo <b>"),
+        ] {
+            assert_eq!(walk(reply), (reply.len(), true), "{reply:?}");
+            let e = extract(&format!("{opening}{reply}"), &row, tools);
+            assert_eq!(
+                e.calls.iter().map(|c| (c.name.as_str(), c.arguments.clone())).collect::<Vec<_>>(),
+                [("get_weather", format!("{{\"city\": \"{city}\"}}"))]
+            );
         }
     }
 
