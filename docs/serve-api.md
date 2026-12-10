@@ -842,8 +842,12 @@ How the model is served, so that a client does not have to guess it (`info_versi
   are special tokens of the model's tokenizer, which the reader, the sampler and the grammar find by their ids (Tool calls and thinking by family, above); `[]` where
   none is.
   `result_marks` and `list_marks` (`info_version` 17) are what the template writes around a tool's answer in a conversation and around a tool in the list of tools,
-  found by rendering the template with and without one (`{"open": ..., "close": ...}`; a tool's name in a mark is `{name}`). They are said and not used:
-  the reader, the sampler and the grammar do not read them, and a request is answered as it was. Null where the template takes no tools or writes no such marks.
+  found by rendering the template with and without one (`{"open": ..., "close": ...}`; a tool's name in a mark is `{name}`). Null where the template takes no
+  tools or writes no such marks. Where an opening is one of a pair of one name (`<tool_response>`, `<tools>`, `<tool_result>`; not the marks of a turn, nor a fence)
+  and the template writes it in no turn of the model's own, it ends a reply to a request with tools: a model that writes a tool's answer or the list of tools
+  in its answer is writing what the client gives it, so the reply is what came before (its calls read, the finish reason theirs, no `stop` string matched).
+  Its thinking may name the mark. Gemma 4's `<|tool_response>` is not one (the model writes it after its calls: an end of its turn, read as one), nor Kimi-K3's
+  `<|sep|>` (in every tag it writes).
 - `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, vLLM's `regex`, `choice` and `grammar`, and llama.cpp's
   `gbnf`, since `info_version` 4).
 
@@ -1559,8 +1563,10 @@ counts those found on the GPU, and tells them by the same rule (a request with a
   a chain goes from its end back (the tails of old answers first); the least recently used goes first, and of blocks of the same age a reply's before a prompt's.
 - A block is found only in its scope (`cache_salt`): its name hashes the scope's root.
 - `/stats` has `kv_host` where it was asked for: `{"state":"on","limit_bytes":...,"held_bytes":...,"blocks":...,"stored":...,"returned":...,"evicted":...,"refused":...,
-  "declined":...,"owed":...,"waited":...,"out_bytes_per_s":...,"back_bytes_per_s":...}` (`declined`: copies back not made for their price; `owed`: blocks taken
-  whose copy to the host is still to be made; `waited`: blocks a step waited for the copy of before it wrote them; the rates the copies have gone at, 0 before any),
+  "declined":...,"owed":...,"waited":...,"out_bytes_per_s":...,"back_bytes_per_s":...,"images":...,"image_bytes":...}` (`declined`: copies back not made for their
+  price; `owed`: blocks taken whose copy to the host is still to be made; `waited`: blocks a step waited for the copy of before it wrote them; the rates the
+  copies have gone at, 0 before any; `images`: sequences sent back for room whose keys, values and states the same store holds now, and `image_bytes` the memory
+  it holds for them, which counts against the same limit: the tier's blocks give theirs up for them),
   or `{"state":"off","why":"..."}`; `/metrics` has `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` (gauges),
   `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total` and `glyd_kv_host_evictions_total` (counters) where it is on.
 - On the description executor (every family served today) a block leaves the GPU when its pools take a named block that no sequence holds for another

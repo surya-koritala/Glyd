@@ -1,0 +1,2 @@
+outcome: refused: config keys norm_eps, conv_L_cache, conv_bias
+why: the gated short convolution (conv_L_cache), a mixer the class does not take, as the release's header is

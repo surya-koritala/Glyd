@@ -1,0 +1,2 @@
+outcome: refused: config keys model_max_length, d_rel
+why: relative-position logits, short convolutions and an L2 clip: the family's own keys

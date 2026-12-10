@@ -1,0 +1,2 @@
+outcome: refused: config keys embed_scale, ffn_clamp_threshold
+why: a value residual and a clamped MLP: the family's own keys

@@ -1,0 +1,1 @@
+- A request sent back for room is swapped into the same host store as the KV host tier's blocks, within one limit: its pages no longer sit in a separate pinned area, the tier's blocks give way to it when that limit is reached, and memory no swapped request holds goes back to the computer before a tier block is dropped. `/stats` `kv_host` now has `images` and `image_bytes`.

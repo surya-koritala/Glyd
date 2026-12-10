@@ -1,0 +1,2 @@
+outcome: refused: config keys llama_4_scaling, pooling
+why: Ministral 3's queries scaled by position (llama_4_scaling) and a retrieval release's pooling: the family's own keys

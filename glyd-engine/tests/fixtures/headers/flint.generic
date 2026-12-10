@@ -1,0 +1,2 @@
+outcome: refused: config keys no_rope_layer_indices, router_score_function
+why: layers with no rotary (no_rope_layer_indices), a sink a head under its own key and a router score of its own

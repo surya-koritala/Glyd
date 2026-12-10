@@ -1,0 +1,2 @@
+outcome: refused: config keys n_group, topk_group
+why: experts chosen in groups (n_group, topk_group) and a soft-capped head
