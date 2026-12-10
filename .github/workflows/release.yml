@@ -4,7 +4,8 @@ name: Release
 #   plan            the tag, its commit (on main or a release-* branch), its version files (cargo xtask bump-version --check TAG), and CI's full run passed on
 #                   that commit (.github/scripts/ci-passed.sh, as this workflow's commit has it; -f untested_ok=true in an emergency only)
 #   cli             the compression program and its libraries for Linux x86_64 and aarch64 (manylinux_2_28: glibc 2.28) and macOS arm64 (with the engine
-#                   linked: the CPU backend), and the PyPI wheels of the glyd program (cargo xtask wheel: no Python code), each wheel installed and run
+#                   linked: the CPU backend), and the PyPI wheels of the glyd program (cargo xtask wheel: no Python code), each wheel checked (cargo xtask
+#                   wheel-check: no Python either) and its program run
 #   engine          Glyd's engine (glyd with the engine linked, CUDA 13 and CUDA 12 kernels) for Linux x86_64 and aarch64 (glibc 2.28), and engine-bundle
 #                   packs and checks its tarballs; engine-windows-exe and engine-windows the Windows x86_64 glyd.exe and zip, installed by install.ps1
 #   sign            provenance, SBOM and Sigstore signatures of the compression program's files (this file's identity); sign-engine the engine's, in
@@ -17,7 +18,7 @@ name: Release
 #   release-files   Formula/glyd.rb (cargo xtask bump-formula) and the winget manifests (scripts/winget_manifest.sh) regenerated from the release's
 #                   files and checked, kept as the run's artifact `release-files`: scripts/release.sh files and tap propose them (RELEASING.md)
 #   install         the release installed as users install it, on fresh machines: pip install glyd==VERSION (Python 3.8 and 3.14) and scripts/install.sh on
-#                   Linux x86_64, aarch64 and macOS; install-gpu the install and a first answer on the GPU machine (GPU_RUNNER)
+#                   Linux x86_64, aarch64 and macOS; install-gpu the install and a first answer on a GPU machine (the GPU pool: GPU_TEST_RUNNER)
 #   site            the site rebuilt on main with this tag's guide at /guide/vX.Y.Z/ (gh workflow run ci.yml --ref main -f task=site: a tag's run may not
 #                   deploy to the github-pages environment)
 # No crates.io publish: nothing has ever been published there, and no registry token is configured.
@@ -227,7 +228,7 @@ jobs:
 
   cli:
     # The compression program, its libraries and the PyPI wheel of each platform. Linux in the manylinux_2_28 image (AlmaLinux 8, glibc 2.28, its gcc-toolset),
-    # so they run on any glibc 2.28 system and auditwheel checks the wheel's tag. The Mac's tarball holds glyd with the engine linked (the CPU backend); its wheel
+    # so they run on any glibc 2.28 system, and the wheel's check holds the program to the wheel's tag (cargo xtask wheel-check: what auditwheel checked). The Mac's tarball holds glyd with the engine linked (the CPU backend); its wheel
     # is the compression program alone, as on Linux (PyPI takes at most 100 MB a file, and the engine is install.sh's).
     name: CLI ${{ matrix.name }}
     needs: plan
@@ -243,16 +244,13 @@ jobs:
             name: linux-x86_64
             wheel: manylinux_2_28_x86_64
             container: quay.io/pypa/manylinux_2_28_x86_64
-            python: /opt/python/cp312-cp312/bin/python
           - os: ubuntu-24.04-arm
             name: linux-aarch64
             wheel: manylinux_2_28_aarch64
             container: quay.io/pypa/manylinux_2_28_aarch64
-            python: /opt/python/cp312-cp312/bin/python
           - os: macos-latest
             name: macos-arm64
             wheel: macosx_11_0_arm64
-            python: python
     runs-on: ${{ matrix.name == 'macos-arm64' && fromJSON(needs.plan.outputs.mac) || matrix.name == 'linux-x86_64' && fromJSON(needs.plan.outputs.x64) || matrix.os }}
     container: ${{ matrix.container }}
     env:
@@ -273,18 +271,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: stable
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
-        with:
-          python-version: "3.12"
-      # (setup-python's macOS builds install only under /Users/runner, which the owner's Mac has not: there, Homebrew's Python in a virtual environment of the job's own)
-      - name: Python (the owner's Mac)
-        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
-        run: |
-          py=$(command -v python3.12 || command -v python3)
-          "$py" -m venv "$RUNNER_TEMP/py"
-          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/py/bin/python" -V
       - name: The rehearsal's version (in this run only)
         if: needs.plan.outputs.publish != 'true'
         run: cargo xtask bump-version "$VERSION" && cargo xtask bump-version --check "v$VERSION"
@@ -327,29 +313,15 @@ jobs:
           ls -l wheels
           # plan checked the version files (a release's against its tag); this, that the wheel is of that version
           [ "$(ls wheels)" = "glyd-$VERSION-py3-none-$PLATFORM.whl" ] || { echo "the wheel is not glyd-$VERSION-py3-none-$PLATFORM.whl"; exit 1; }
-      - name: Check the wheel's tag (auditwheel)
-        if: runner.os == 'Linux'
-        run: |
-          set -e
-          auditwheel show wheels/*.whl | tee auditwheel.txt
-          # The oldest tag the program allows: at most manylinux_2_28 (or an older alias).
-          tag=$(grep -oE 'platform tag: "[^"]+"' auditwheel.txt | head -1 | sed 's/.*"\(.*\)"/\1/')
-          v=$(echo "$tag" | sed -n 's/^manylinux_\([0-9]*\)_\([0-9]*\)_.*/\1.\2/p')
-          case "$tag" in manylinux1_*|manylinux2010_*|manylinux2014_*) v=2.17 ;; esac
-          [ -n "$v" ] && [ "$(printf '%s\n' "$v" 2.28 | sort -V | tail -1)" = 2.28 ] || { echo "the wheel needs $tag, past manylinux_2_28"; exit 1; }
       - name: Test the wheel
-        env:
-          PY: ${{ matrix.python }}
         run: |
           set -e
-          # what it holds: the program as its one script, executable, and the metadata; nothing of Python (cargo xtask wheel-check). And what PyPI refuses at upload (twine check --strict)
-          cargo xtask wheel-check wheels/*.whl --version "$VERSION"
-          "$PY" -m pip install --quiet "twine==7.0.0"
-          "$PY" -m twine check --strict wheels/*.whl
-          # installed as a user installs it, in a fresh environment: its glyd is the release's program
-          "$PY" -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet wheels/*.whl
-          g="$RUNNER_TEMP/venv/bin/glyd"
+          # (cargo xtask wheel-check, no Python) what it holds: the program as its one script, executable, and the metadata, nothing of Python; what PyPI
+          # refuses at upload (twine check --strict's checks, and the index's of this metadata) and RECORD's digests; the program against the wheel's tag (on
+          # Linux what auditwheel checked: the libraries and the glibc it needs, at most manylinux_2_28's; on the Mac, macOS 11 and arm64); then the program
+          # put where pip puts a wheel's script. pip's own install and uninstall of it are the install job's (the PyPI channel's test, as users install it).
+          cargo xtask wheel-check wheels/*.whl --version "$VERSION" --install "$RUNNER_TEMP/env"
+          g="$RUNNER_TEMP/env/bin/glyd"
           "$g" --version | head -3
           "$g" --version | grep -qx "glyd $(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)" || { echo "glyd --version does not say Cargo.toml's version"; exit 1; }
           printf 'glyd wheel check %.0s' $(seq 1 500) > "$RUNNER_TEMP/a.txt"
@@ -363,9 +335,6 @@ jobs:
           says='not installed here.*https://getglyd.com/install.sh'
           echo "$out" | grep -qE "$says" || { echo "glyd run did not say how to get the engine"; exit 1; }
           ! echo "$out" | grep -qiE 'vllm|pip install' || { echo "glyd run names another way to run the model"; exit 1; }
-          # and pip takes it out again, by its RECORD
-          "$RUNNER_TEMP/venv/bin/python" -m pip uninstall --yes --quiet glyd
-          [ ! -e "$g" ] || { echo "pip uninstall left $g"; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tarballs-${{ matrix.name }}
@@ -870,7 +839,8 @@ jobs:
           skip-existing: true
 
   pypi-dry-run:
-    # A rehearsal's PyPI: the three wheels, their names and versions, PyPI's own checks (twine check --strict), and that the version is not on PyPI; nothing
+    # A rehearsal's PyPI: the three wheels, their names and versions, what PyPI refuses at upload (cargo xtask wheel-check: twine check --strict's checks and the
+    # index's of this metadata, no Python), and that the version is not on PyPI; nothing
     # is uploaded (TestPyPI is public too). Trusted publishing itself (the token PyPI gives this workflow in the `pypi` environment) runs only on a tag.
     name: PyPI (dry run)
     needs: [plan, release]
@@ -880,26 +850,30 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: wheels-*
-          path: wheels
+          path: "${{ runner.temp }}/wheels"
           merge-multiple: true
       - name: What would be uploaded
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
+          wheels=$RUNNER_TEMP/wheels
           want=$(printf 'glyd-%s-py3-none-%s.whl\n' "$VERSION" macosx_11_0_arm64 "$VERSION" manylinux_2_28_aarch64 "$VERSION" manylinux_2_28_x86_64)
-          [ "$(ls wheels)" = "$want" ] || { echo "::error::the wheels are not: $want"; ls wheels; exit 1; }
-          python -m pip install --quiet "twine==7.0.0"
-          python -m twine check --strict wheels/*.whl
+          [ "$(ls "$wheels")" = "$want" ] || { echo "::error::the wheels are not: $want"; ls "$wheels"; exit 1; }
+          for w in "$wheels"/*.whl; do cargo xtask wheel-check "$w" --version "$VERSION"; done
           if curl -fsS -o /dev/null "https://pypi.org/pypi/glyd/$VERSION/json"; then echo "::error::glyd $VERSION is on PyPI already"; exit 1; fi
           echo "a release would upload, by trusted publishing (pypi.org: this repository, release.yml, environment pypi):"
-          ls -l wheels
+          ls -l "$wheels"
 
   docker:
     # The images, from the release's own files (docker/Dockerfile, docker/fetch.sh: each list's Sigstore signature and each tarball's sha256 checked), each on a
@@ -1064,7 +1038,8 @@ jobs:
           if-no-files-found: error
 
   install:
-    # The release installed as a user installs it, on a fresh machine of each platform: pip install glyd==VERSION with Python 3.8 and 3.14 (the program's wheel),
+    # The release installed as a user installs it, on a fresh machine of each platform: pip install glyd==VERSION with Python 3.8 and 3.14 (the program's wheel;
+    # pip, the PyPI channel's own installer, and its uninstall by the wheel's RECORD),
     # then scripts/install.sh (the release's tarball, its sha256 and signature checked). Each time: the version, a file through glyd and back, and what glyd run
     # says with no GPU. A release's from PyPI and the GitHub release, right after they have it; a rehearsal's from this run's files (pip from a folder,
     # install.sh with GLYD_RELEASE_URL=file:// and the signer at this run's ref); by hand (-f task=install-check) a published release's.
@@ -1129,7 +1104,10 @@ jobs:
             # (the engine is not in the wheel: glyd run says how to get it)
             rc=0; out=$("$g" run Qwen/Qwen3.8-27B 2>&1) || rc=$?
             [ "$rc" = 127 ] && grep -qE 'not installed here.*getglyd.com/install.sh' <<< "$out" || { echo "$out" | head -4; echo "::error::glyd run (exit $rc) did not say how to get the engine"; exit 1; }
-            echo "pip, $("$py" -V): glyd $SEMVER, a round trip, glyd run says what it needs"
+            # (and pip takes it out again, by its RECORD)
+            "$RUNNER_TEMP/venv/bin/python" -m pip uninstall --yes --quiet glyd
+            [ ! -e "$g" ] || { echo "::error::pip uninstall (Python $("$py" -V)) left $g"; exit 1; }
+            echo "pip, $("$py" -V): glyd $SEMVER, a round trip, glyd run says what it needs, pip uninstall takes it out"
           done
       - name: sh scripts/install.sh
         env:
@@ -1153,14 +1131,17 @@ jobs:
           echo "install.sh: glyd $SEMVER, a round trip, glyd run says what it needs"
 
   install-gpu:
-    # The Rust-only install on the GPU machine (GPU_RUNNER), as a user with an NVIDIA GPU runs it: scripts/install.sh with its defaults, which installs the
+    # The Rust-only install on the GPU machine (GPU_TEST_RUNNER's pool, else GPU_RUNNER), as a user with an NVIDIA GPU runs it: scripts/install.sh with its defaults, which installs the
     # compression program and Glyd's engine (sha256 and signature checked) and no Python, then glyd run of a small recent model to a first answer. In a fresh
     # container of the CUDA image, with the Hub cache of the GPU jobs, no background service and a cap on its memory. A rehearsal installs this run's files (the
     # engine's tarball by GLYD_ENGINE_TARBALL: its signature was checked by the release job). It only installs and runs: it makes nothing that is published.
     name: Install on the GPU machine (first answer)
     needs: [plan, release, pypi, pypi-dry-run]
-    if: ${{ !cancelled() && vars.GPU_RUNNER != '' && needs.plan.result == 'success' && (needs.plan.outputs.task == 'install-check' || needs.release.result == 'success' && (needs.pypi.result == 'success' || needs.pypi-dry-run.result == 'success')) }}
-    runs-on: ${{ fromJSON(vars.GPU_RUNNER) }}
+    if: ${{ !cancelled() && (vars.GPU_TEST_RUNNER != '' || vars.GPU_RUNNER != '') && needs.plan.result == 'success' && (needs.plan.outputs.task == 'install-check' || needs.release.result == 'success' && (needs.pypi.result == 'success' || needs.pypi-dry-run.result == 'success')) }}
+    # (the pool of GPU runners, as ci.yml's GPU tests take it: the PC's card and the AWS L4 runners where some are up, whichever is free first, so that the job does
+    # not queue behind a pull request's GPU job for the PC's card while an L4 is idle; with none up it waits for the PC's, as GPU_RUNNER names it alone. A runner is not
+    # started from here.)
+    runs-on: ${{ fromJSON(vars.GPU_TEST_RUNNER || vars.GPU_RUNNER) }}
     timeout-minutes: 90
     container:
       image: nvidia/cuda:13.0.3-devel-ubuntu24.04

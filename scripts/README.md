@@ -16,8 +16,8 @@ run them.
 | `winget_manifest.sh` | Writes the winget manifests (version, installer, en-US locale) of a release's Windows zip into `winget/manifests/g/Glyd/Glyd/VERSION/`, from the release's `SHA256SUMS-engine`. | Network (cosign, optional: the list's signature) | `release.yml`, `ci.yml` |
 | `check_winget.sh` | Checks the three winget manifests of a release (the files, the package and version, the schema each names, the zip's address and its sha256 against the release's `SHA256SUMS-engine`). | Network | `release.yml`, `ci.yml` |
 | `../docker/fetch.sh`, `../docker/check.sh` | The Docker images' download of a release's tarballs (the signature of `SHA256SUMS` and `SHA256SUMS-engine`, each tarball's sha256), and the build and check of an image. | Network, Docker | `release.yml`, `ci.yml` |
-| `release.sh` | The steps of a release done by hand (RELEASING.md): the tag and its draft release page, the pull request of the formula and winget manifests, the tap, the install check. `--dry-run` writes nothing. | git, cargo, curl, `gh` signed in | |
-| `release_ready.sh` | Says whether a commit is ready to be tagged: CI's result on it, the version files, the tag, and whether the version is on PyPI. | git, cargo, curl, `gh` signed in | `release.sh` |
+| `release.sh` | The steps of a release done by hand (RELEASING.md): the tag and its draft release page, the pull request of the formula and winget manifests, the tap, the install check. `--dry-run` writes nothing. | git, curl, `gh` signed in | |
+| `release_ready.sh` | Says whether a commit is ready to be tagged: CI's result on it, the version files, the tag, and whether the version is on PyPI. Compiles nothing. | git, curl, `gh` signed in | `release.sh` |
 | `check_tree.sh` | Fails where a tracked file is over 1 MiB, or a data file under `benchmarks/`, `research/` or `ibis/results/` is over 64 KB, unless `large-files.allow` lists it. | git | `tree.yml`, `ci.yml` |
 | `large-files.allow` | The list `check_tree.sh` reads: the files that may be over its limits, each with its reason. Not a script. | | |
 | `test_ignored.sh` | Runs the `#[ignore]`d tests that `glyd-engine/tests/ignored-in-gate.txt` names, each once. | cargo | `ci.yml` |
@@ -41,8 +41,8 @@ run them.
 | :--- | :--- | :--- | :--- |
 | `download_corpus.sh` | Downloads the Silesia corpus and the other files the codec's tests and examples read, into `corpus/`. | Network | `ci.yml` |
 | `download_bench_corpus.sh` | Downloads the benchmark corpus (logs, JSON, database exports, Parquet; about 7 GB) into `corpus/bench/`. Best-effort. | Network, 7 GB of disk | |
-| `download_ext_corpus.sh` | Downloads the telemetry set for record mode (slices of public datasets) into `corpus/ext2/`, with JSON-lines twins. Best-effort. | Network, python3 | |
-| `ext2_jsonl.py` | Turns CSV rows into JSON objects, one a line; `download_ext_corpus.sh` calls it. | python3 | |
+| `download_ext_corpus.sh` | Downloads the telemetry set for record mode (slices of public datasets) into `corpus/ext2/`, with JSON-lines twins (`cargo xtask csv-jsonl`). Best-effort; the taxi trips' CSV only where Python's pyarrow is installed. | Network, cargo | |
+| `ext2_jsonl.py` | Turns CSV rows into JSON objects, one a line: `cargo xtask csv-jsonl` does it now, byte for byte, and nothing calls this. | python3 | |
 | `download_versions.sh` | Downloads pairs of consecutive versions of real objects (Wikipedia dumps, Linux releases, Ubuntu images; about 5 GB) into `corpus/versions/`. Best-effort. | Network | |
 | `download_chain.sh` | Downloads the Linux 6.10 point releases 2 to 14 (about 20 GB) into `corpus/versions/`. Best-effort. | Network | |
 | `download_bucket.sh` | Builds a realistic bucket of near-copies over time (about 35 GB) in `corpus/bucket/`. Best-effort. | Network, the two scripts above first | |
