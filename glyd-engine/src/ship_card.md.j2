@@ -1,5 +1,13 @@
 ---
+{% if license %}
 license: {{ license }}
+{% endif %}
+{% if license_name %}
+license_name: {{ license_name }}
+{% endif %}
+{% if license_link %}
+license_link: {{ license_link }}
+{% endif %}
 base_model:
 - {{ base }}
 base_model_relation: quantized
@@ -71,7 +79,7 @@ and small reasoning, code and long-context tasks; greedy, thinking off), on {{ q
 
 ## Base model
 
-[{{ base }}](https://huggingface.co/{{ base }}), {{ license }}.
+[{{ base }}](https://huggingface.co/{{ base }}), {% if said %}{{ said }}, as its card states it{% else %}no license stated on the Hub{% endif %}. Its LICENSE, use policy and NOTICE files, where it has them, are in this repo.
 {% if draft %}
 Draft model (in draft/, unchanged): [{{ draft }}](https://huggingface.co/{{ draft }}).
 {% endif %}

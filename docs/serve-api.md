@@ -53,9 +53,8 @@ HF_HUB_OFFLINE=1 GLYD_API_KEY=... glyd-engine serve /path/to/models--glyd--Qwen3
   of its own (one request at a time across GPUs, as the release did). On one GPU its published packs are `glyd serve`'s own:
   `glyd serve qwen3.8-flash-next` (or `:best`, `:fast`: the modes are tags on the name) downloads the weights outside the experts and that
   mode's pack and serves them at the hummingbird level, as `qwenserve` did.
-- `--page DIR` serves the chat page in `DIR` (its `chat.html`, and the files in its `web/` under `/web/`) in place of the page built in, and
-  keeps the computer's live numbers for it at `GET /v1/glyd/status` (the GPU's load, memory and temperature, the CPU, the RAM). Ibis's
-  page is one: `--page ibis/tools`.
+- `--page DIR` serves the chat page in `DIR` (its `chat.html`, and the files in its `web/` under `/web/`) in place of the page built in. Ibis's
+  page is one: `--page ibis/tools`. Either page reads the live numbers at `GET /v1/glyd/status` (The chat page, below).
 - The chat template is the model's own unless `--chat-template FILE` (`--chat-template-file`, llama.cpp's name, is the same) gives a Jinja file in its place, which
   also gives a model that ships none its template. The file is parsed and rendered once, for a conversation of one user message, before the model loads: one that
   does not parse or render is refused with the file and the line (exit 1). `--chat-template-kwargs JSON` (`--default-chat-template-kwargs`, vLLM's name) sets default
@@ -113,8 +112,10 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   `glyd doctor` says the limit (`memlock`).
 - `direct` drops the pages of the model's files after the load where the system takes the advice (Linux; the pages a mapping still holds stay), which takes those of
   a file mapped for its upload (a GGUF's) too. On macOS and Windows a file mapped for its upload keeps its pages until the system needs the room.
-- `glyd fit` says what each mode leaves: the bytes locked in RAM (and of them the pinned), and what stays in the page cache (`fit --json`'s `load`:
-  `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). `/v1/glyd/info` says what the load did (`load`, below).
+- `glyd fit` says what each mode leaves: the bytes the driver pins, the bytes `lock` locks, and what stays in the page cache (`fit --json`'s `load`:
+  `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). Two numbers, and they do not overlap: `pinned_bytes` is the
+  host tier's experts and dense layers, which the driver page-locks in every mode; `locked_bytes` is what the mode `lock` locks (`lockable_bytes`, the files
+  mapped for the host's reads), and 0 under every other mode. `/v1/glyd/info` has the same two names and says what the load did (`load`, below).
 
 ## The key and the address checks
 
@@ -196,6 +197,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /props` | yes | the same properties in the shape llama.cpp's clients read (see /v1/glyd/info) |
 | `GET /v1/glyd/requests/ID` | yes | how a request stands |
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
+| `GET /v1/glyd/status` | yes | the chat pages' live numbers: what the engine is doing, the requests running and waiting, the tokens written a second, the GPU, CPU and RAM (see The chat page) |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
 | `GET /stats` | no | the scheduler's counts |
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
@@ -249,6 +251,25 @@ for as long as their memory has not been needed for something else; the Qwen3.5 
 states it keeps at every chunk of a prompt, in a pool of fixed size made at load (512 MB by default, boundaries every chunk; a development build's `GLYD_ENGINE_STATE_SNAP_MB` and `GLYD_ENGINE_STATE_EVERY` set them), and so does Nemotron-H with its Mamba-2 states.
 A request that comes while another still runs the start waits for it rather than running the same tokens beside it. `GLYD_ENGINE_KEEP=0` empties a finished request's slot at once, so
 nothing is kept for a conversation's next turn.
+
+## The chat page
+
+`GET /` is a chat page, the one `glyd run` opens: a conversation with the model served, its thinking folded away, and Markdown with tables,
+quotes and lists, drawn as text and never as HTML. A code block has Copy; a finished ` ```mermaid ` flowchart is drawn as a diagram (Diagram and
+Code switch between them); a finished ` ```html ` or ` ```svg ` block has Preview, which runs it in a frame sandboxed to its scripts alone: no
+same origin (it reaches neither the page, its storage nor the server), no network (`connect-src 'none'`, under the page's own policy of inline
+scripts and styles), no forms. A script error in it is said under it, with Ask to fix. Each answer says how long its first words took and its
+tokens a second. Stats shows, once a second while it is open, the tokens written a second, the GPU's load, memory, temperature and power
+(through nvidia-smi), the CPU, the RAM and the disk's reads (through /proc, on Linux), each with its last two minutes, and the requests running
+and waiting.
+
+`GET /v1/glyd/status` (every server; the key guards it as it guards `/v1`) is what the page reads: `engine.state` (`loading`, `writing` while a
+request runs, `idle`) with `engine.seconds` in it and `engine.made` (the tokens written since it began writing), `running`, `waiting`,
+`live_tok_s`, `machine` (`gpu_load` in %, `vram_used` and `vram_total` in MiB, `gpu_temp`, `power` and `power_limit`, `cpu` in %, `ram_used`
+and `ram_total` in GiB, `disk_read` in MB/s, and `gpu`, `pcie`, `cores`; a number the computer does not give is null), `history` (the last
+120 of each, a second apart), `gpu_pressure` (as `memory.pressure` of `/v1/glyd/info`), `mode` (the level, or the mode of Ibis's packs), `ctx`
+and `places` (the experts' places on the GPU, where a load made them). The numbers are sampled only while a page reads them: the first read
+starts the sampling and it stops a minute after the last, so a server no page watches runs no nvidia-smi.
 
 ## Connecting tools
 
@@ -340,7 +361,12 @@ model's own). 0, or none, is the server's context; below 4 is 4, as Ollama holds
 (`completion`, `tools`, `thinking`, `vision`, `insert`: the list `/v1/glyd/info` has), its `context_length`, the server's defaults as `parameters` (`num_ctx`, `temperature`, `top_p`, `repeat_penalty`, and `top_k` and `min_p` where set, a line each) and the chat template's own text in `model_info` under `tokenizer.chat_template`, where a GGUF's metadata has it (`template` stays `{{ .Prompt }}`: the server has no Go template, a prompt is written by the model's own). `/api/pull` of that model says `success`, of another is 404 with what to run; `/api/delete` of the served model is refused.
 Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`. `glyd service` pulls a model with its progress and deletes one through `/api/pull` and `/api/delete`
 (with the account's secret, and a pull where the operator turned pulls on; the pull's first line is what `glyd fit` says of the model on this computer), and
-loads one and follows every change of state over `/v1/glyd/load` and `/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. An
+loads one and follows every change of state over `/v1/glyd/load` and `/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. A
+pull follows the Hugging Face Hub's own rules for a model's license and gate, as `glyd pull` does: a line of the pull says the model's license as the Hub
+states it, `{"status": "License: NAME. Model card: URL", "glyd": {"license": {...}}}` (`no license stated on the Hub` where it states none), the size line's
+`glyd` carries the same `license` and the Hub's `gated`, and a gated model the operator's token cannot reach is refused 403 with how to get access (accept its
+terms on its page, then `glyd login` in the service's account). The service's `/api/tags` and `/v1/models` give each downloaded model's `license` as its
+downloaded model card states it: `{"name", "id", "link", "card"}`, `name` null where the card states none, the whole null where no card of it is here. An
 unmodified Ollama client (`OLLAMA_HOST=127.0.0.1:PORT ollama pull NAME`, `ollama rm NAME`), which cannot sign, pulls and deletes there when the service is started
 with `--allow-unsigned-local`: Ollama's own routes alone, from this computer's own address alone (the service's page, An Ollama client). A pull whose client
 leaves (Ctrl-C in `ollama pull`) stops there, as Ollama's does, and the next goes on from what it fetched. `tests/clients/ollama_manage_check.py` runs Ollama's
@@ -551,8 +577,8 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 20 and one more for each field added since (The fields and their versions, below,
-  gives each field's). A field added after 20 has no number of its own: a client tells it by its key. Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 21 and one more for each field added since (The fields and their versions, below,
+  gives each field's). A field added after 21 has no number of its own: a client tells it by its key. Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -561,8 +587,9 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   log-probabilities (`defaults.max_logprobs`). It is one more for each field the answer gains; `api` stays `glyd-serve/1`, since a client of the fields before
   reads them as before.
 - `load` (version 7): the load mode (`mode`: `auto`, `mmap`, `lock`, `direct`; Load modes, above) and what it chose (`uncached`: the GPU's weights read past the page
-  cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now) and `lock_refused_bytes` (what a lock was not taken
-  for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the driver's, page-locked whatever the mode),
+  cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now: what `lock` locked, never the pinned memory) and
+  `lock_refused_bytes` (what a lock was not taken for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the
+  driver's, page-locked whatever the mode, and not counted in `locked_bytes`; `fit --json`'s `load` names the plan's two numbers the same),
   `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
   raise the limit).
 - `model.recognised_from_files` (version 18): true for a model no description builder takes whose files were recognised by their structure (a pre-norm
@@ -617,8 +644,8 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
 
 ### The fields and their versions
 
-Each field of the answer to its second level (an object's own fields) and the `info_version` it came in: 1 is before the answer said a version, and a
-field said `after 20` came after the last version raised by hand, each such field raising the version by one. A client that needs a field looks for its
+Each field of the answer to its second level (an object's own fields; and the fields of `memory.pressure`) and the `info_version` it came in: 1 is before
+the answer said a version, and a field said `after 21` came after the last version raised by hand, each such field raising the version by one. A client that needs a field looks for its
 key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.rs`), and a field the answer gains has its line there.
 
 <!-- made from INFO_FIELDS (glyd-engine/src/server/info_fields.rs); GLYD_WRITE_DOCS=1 and its test write it -->
@@ -838,10 +865,11 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   the least they held since serving began (`base_bytes`), read once a second (`measured_at`), with requests running or none; `since`: when that passed 256 MiB (null:
   it is under that now), `most_bytes` the most since then, `last_seen` the last reading that found it; `short_steps`, `short_at`,
   `short_error`: the steps that found no memory, the last one's time and the driver's words; `sent_back`, `ended`: the requests sent back to
-  wait for it and those it ended; `holding`: whether fewer requests run together for it now; `words`: all of it as a line (null where
+  wait for it and those it ended; `holding`: whether fewer requests run together for it now; `cache_bytes`, `cache_planned_bytes`,
+  `cache_given_back_bytes`, `cache_resizes`, `cache_smaller_since` (`info_version` 21): the KV cache's GPU memory now, as the plan made it (0: an engine whose cache
+  is not made another size), what it gave back, how many times it was made another size, and since when it holds less than the plan's (null: all of it); `words`: all of it as a line (null where
   nothing was ever taken), what `glyd ps` prints under its table, e.g. `GPU memory taken by another process: 6144 MiB since
-  2026-12-06T21:04:10Z`. `/v1/glyd/status`, which a server with `--page` (or a mode of Ibis's packs) answers, has the same object as `gpu_pressure` (a plain `glyd serve`
-  answers it 404: its `/v1/glyd/info` has `memory.pressure`), and `glyd ps --json` as each model's `gpu_pressure`.
+  2026-12-06T21:04:10Z`. `/v1/glyd/status` has the same object as `gpu_pressure`, and `glyd ps --json` as each model's `gpu_pressure`.
 
 ## Requests
 
@@ -869,9 +897,10 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets, with
   requests still batched and kept prompts still gone on from, for the models it is held for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` does it another way, for every model on one GPU: prompts run one a pass, and a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
   experts' products differ in the last bits at several rows). There is one exception: a model whose expert cache has the host compute
-  some misses (Kimi-K3 at penguin, a Ibis codes pack). There, which pairs the host computes follows the copy link's timing. Such a
-  reply holds within the kind's bound from one run to the next, not to the bit (docs/design/runtime.md, the expert cache's
-  "Run to run").
+  some misses in its own order (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's release-format experts beside a GPU whose tensor
+  cores do not add as an A10's and an L4's do, compute capability 8.6 and 8.9, which a probe at load finds and the server says in
+  a line). There, which pairs the host computes follows the copy link's timing. Such a reply holds within the kind's bound from one
+  run to the next, not to the bit (docs/design/runtime.md, the expert cache's "Run to run").
 - How many likeliest tokens a place's log-probabilities may list (`top_logprobs`, a plain completion's `logprobs`, `prompt_logprobs`): 20 unless the server
   was started with `--max-logprobs N` (vLLM's flag; `max_logprobs` in the config file, `GLYD_MAX_LOGPROBS`), which `/v1/glyd/info` says in
   `defaults.max_logprobs`. A request past it is refused in vLLM's words (`Requested sample logprobs of 30, which is greater than max allowed: 20`), as is
@@ -1624,6 +1653,15 @@ and states, the workspaces, the rooms the draws take), so memory taken after tha
   memory this request needs: it waited 30 seconds for the memory to be free; try again later` (counted in `glyd_requests_refused_total` as `gpu_memory`;
   a stream that has begun ends with that error as its last event). A request whose own work finds no memory (an image's tower) ends the same way, 503 with
   `Retry-After: 5`, and the others go on.
+
+Where the other program leaves the GPU with less than 512 MiB free (it wants more), and where a step finds no memory, the server gives the KV cache's
+memory back: every request that runs is sent back to wait as above, the cache's pools are made again at half their share of the plan's memory (at most
+once every 5 seconds, down to a sixteenth of it, and never less than one request's whole context), and the requests run again from their tokens in the
+smaller cache, slower and whole. The blocks the cache held for later prompts go with the old pools (they are not copied to the host tier). Once the
+program has held no memory past 256 MiB for 10 seconds and no step went short, the cache is made at the plan's size again: at once where nothing
+runs, else 30 seconds after it was last made smaller, the requests that run sent back for it as before. `memory.pressure` and `glyd ps` say what the
+cache gave back (`the KV cache gave 3072 MiB of its 6144 MiB back to the GPU since ...`). This is the description executor's KV cache, the engine
+of a model on one GPU; the expert cache of a mixture of experts keeps its GPU places, and a model in stages over GPUs keeps its cache.
 
 The server's `state` stays `ready` throughout: a step without memory is not a failure of the engine (a lost GPU context still is).
 

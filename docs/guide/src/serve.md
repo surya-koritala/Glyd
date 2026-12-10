@@ -4,7 +4,9 @@
 glyd serve granite4.2:3b
 ```
 
-`serve` loads the model and answers on `http://127.0.0.1:8000`. The chat page is at `/`. `run` starts the same server.
+`serve` loads the model and answers on `http://127.0.0.1:8000`. The chat page is at `/`. `run` starts the same server. The page draws
+tables, code and flowcharts, runs the HTML a model writes in a sandboxed frame (Preview: no network, no reach into the page), and its Stats
+show the writing speed and the GPU, CPU and RAM live ([the API reference](api.md#the-chat-page)).
 
 After the release script, a background service is also running on `127.0.0.1:11434`. It loads a model when a request names it
 and unloads it when idle, and holds two at a time by default:

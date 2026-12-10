@@ -4170,7 +4170,11 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 None => respond_with(&mut *s, 404, "application/json", &cors, error_body("not found", 404).as_bytes()),
             }
         }
-        ("GET", "/v1/glyd/status") if crate::monitor::on() => respond_with(&mut *s, 200, "application/json", &cors, crate::monitor::json(name).as_bytes()),
+        // (the chat pages' live numbers, on every server: the built-in page's Stats and Ibis's Monitor read them; src/monitor.rs)
+        ("GET", "/v1/glyd/status") => {
+            let body = crate::monitor::json(name, window, loading.load(Ordering::Relaxed), &ctx.rt);
+            respond_with(&mut *s, 200, "application/json", &cors, body.as_bytes())
+        }
         ("GET", p) if INFO_PATHS.contains(&p) => match ctx.rt.info.get() {
             Some(i) => respond_with(&mut *s, 200, "application/json", &cors, info_json(i, &ctx.rt).as_bytes()),
             None => respond_with(&mut *s, 404, "application/json", &cors, error_body("this server has no description (glyd serve gives one)", 404).as_bytes()),
@@ -4373,7 +4377,7 @@ pub struct Info {
 pub const API: &str = "glyd-serve/1";
 
 /// The version of /v1/glyd/info's answer within `API` (`info_version`): one more for each field the answer gains, which breaks no client of the fields before.
-/// It is counted, not raised by hand: 20, the last version raised so, and one for each field `INFO_FIELDS` (src/server/info_fields.rs) says was added since.
+/// It is counted, not raised by hand: 21, the last version raised so, and one for each field `INFO_FIELDS` (src/server/info_fields.rs) says was added since.
 /// Each field and the version it came in are said there, once, and docs/serve-api.md's table of the fields is made from it.
 pub const INFO_VERSION: usize = info_fields::version();
 
@@ -5459,6 +5463,37 @@ pub(crate) mod tests {
         let (tx2, _rx2) = std::sync::mpsc::channel();
         let open = listen("127.0.0.1:0", "m", 4096, None, false, tx2).unwrap();
         assert!(get(open, "/v1/models", None).starts_with("HTTP/1.1 200"));
+    }
+
+    /// The built-in chat page (#163) runs the HTML a model writes in a frame sandboxed to its scripts alone (no same origin: neither this page, its storage
+    /// nor the server), with no network of its own, draws a finished flowchart, and reads its live figures from `/v1/glyd/status`, which every server answers
+    /// now (not only one given a page): loading while the model loads, then the requests running and waiting, the tokens written a second and two minutes of
+    /// each number. The key guards it as it guards the rest of /v1.
+    #[test]
+    fn the_built_in_page_runs_html_sandboxed_and_every_server_says_its_live_figures() {
+        assert!(PAGE.contains("frame.setAttribute('sandbox', 'allow-scripts');") && !PAGE.contains("allow-same-origin"), "the preview: scripts alone");
+        assert!(PAGE.contains("connect-src \\'none\\'") && PAGE.contains("glydPreviewError"), "the preview: no network, its errors said under it");
+        assert!(PAGE.contains("function flowchart(src)") && PAGE.contains("fetch('/v1/glyd/status')"), "diagrams and the live figures");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let loading = Arc::new(AtomicBool::new(true));
+        let addr = listen_with_life("127.0.0.1:0", "m", 4096, Some("k".into()), true, tx, loading.clone(), Arc::default()).unwrap();
+        assert_eq!(ask(addr, "GET", "/v1/glyd/status", &[]).0, 401);
+        let read = || {
+            let (st, _, text) = ask(addr, "GET", "/v1/glyd/status", &[("Authorization", "Bearer k")]);
+            assert_eq!(st, 200, "{text}");
+            json::parse(&text).unwrap()
+        };
+        assert_eq!(at(&read(), &["engine", "state"]).as_str(), Some("loading"));
+        loading.store(false, Ordering::Relaxed);
+        let v = read();
+        assert!(matches!(at(&v, &["engine", "state"]).as_str(), Some("idle" | "writing")), "{v:?}");
+        assert_eq!(at(&v, &["model"]).as_str(), Some("m"));
+        for k in ["running", "waiting", "live_tok_s"] {
+            assert!(matches!(at(&v, &[k]), Value::Number(_)), "{k}: {v:?}");
+        }
+        for k in ["tok_s", "gpu_load", "vram_used", "cpu", "ram_used"] {
+            assert!(at(&v, &["history", k]).as_array().is_some(), "{k}: {v:?}");
+        }
     }
 
     /// A server that listens while its model loads: /health is 503 `loading` until the flag is cleared, then 200 `ok`; the model list answers throughout, and the key still guards /v1/health only.
@@ -10548,7 +10583,7 @@ pub(crate) mod tests {
         json::parse(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
     }
 
-    /// /v1/glyd/info's fields to their second level are the table's (`info_fields::INFO_FIELDS`), each and no other: a field the answer gains is said there, which
+    /// /v1/glyd/info's fields to their second level (and their third in an object the table opens) are the table's (`info_fields::INFO_FIELDS`), each and no other: a field the answer gains is said there, which
     /// raises `info_version` by one, and a line of the table is a field the answer has. The fields the command gives the server (the model's, its level's, its
     /// precision's, its device's and the costs: `cli::about`) are a made-up server's in part, and the table's lines of them are not asked of it.
     #[test]
@@ -10557,11 +10592,20 @@ pub(crate) mod tests {
         let template = qwen3_template();
         let d = whole_get(serve_described(Some(&template)), "/v1/glyd/info");
         let Value::Object(top) = &d else { panic!("{d:?}") };
+        // (to the second level, and to the third in an object of the second whose fields the table lists: `memory.pressure`)
+        let listed = |p: &str| INFO_FIELDS.iter().any(|(f, _)| f.starts_with(&format!("{p}.")));
         let mut paths = Vec::new();
         for (k, v) in top {
-            match v {
-                Value::Object(inner) => paths.extend(inner.iter().map(|(k2, _)| format!("{k}.{k2}"))),
-                _ => paths.push(k.clone()),
+            let Value::Object(inner) = v else {
+                paths.push(k.clone());
+                continue;
+            };
+            for (k2, v2) in inner {
+                let p = format!("{k}.{k2}");
+                if let (Value::Object(third), true) = (v2, listed(&p)) {
+                    paths.extend(third.iter().map(|(k3, _)| format!("{p}.{k3}")));
+                }
+                paths.push(p);
             }
         }
         let unsaid: Vec<&String> = paths.iter().filter(|p| !INFO_FIELDS.iter().any(|(f, _)| f == p)).collect();

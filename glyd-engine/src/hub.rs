@@ -74,6 +74,20 @@ pub struct Remote {
     pub files: Vec<Entry>,
     /// The checkpoint's parameters by dtype ("BF16": 8190735360), where the Hub counts them.
     pub dtypes: Vec<(String, u64)>,
+    /// The license the Hub states for it (#243: its card's; empty where it states none).
+    pub license: crate::license::License,
+    /// How the Hub gates it, where it does (`auto`: its terms accepted on its page give access at once; `manual`: its authors grant it by hand): its
+    /// files are given only to an account with access, which a token of that account carries.
+    pub gated: Option<String>,
+}
+
+/// How the Hub's answer about a repo says it is gated (its `gated`: false, or `auto` or `manual`); None where it is not.
+fn gate_of(v: &Value) -> Option<String> {
+    match v.get("gated")? {
+        Value::Bool(true) => Some("yes".to_string()),
+        Value::String(s) if !s.is_empty() && s != "false" => Some(s.clone()),
+        _ => None,
+    }
 }
 
 pub struct Hub {
@@ -406,7 +420,25 @@ impl Hub {
             .and_then(Value::as_object)
             .map(|o| o.iter().filter_map(|(k, n)| n.as_u64().map(|n| (k.clone(), n))).collect())
             .unwrap_or_default();
-        Ok(Remote { repo: repo.to_string(), revision: revision.to_string(), commit, files, dtypes })
+        let (license, gated) = (crate::license::License::from_hub(&v), gate_of(&v));
+        Ok(Remote { repo: repo.to_string(), revision: revision.to_string(), commit, files, dtypes, license, gated })
+    }
+
+    /// What the Hub says of a repo it lists, without its files: how it is gated (`Remote::gated`) and its license. Asked where a file of it was refused,
+    /// to say why.
+    pub fn about(&self, repo: &str) -> Res<(Option<String>, crate::license::License)> {
+        let v = self.json(&format!("{}/api/models/{repo}", self.endpoint))?;
+        Ok((gate_of(&v), crate::license::License::from_hub(&v)))
+    }
+
+    /// Whether the token here may download `remote`'s files: the smallest of them asked for (a byte of it, as a download's first request asks), Denied
+    /// where the Hub refuses it. A gated repo lists its files to anyone and gives them only to an account with access; this is asked before a download
+    /// of one begins, so that it is refused in words before anything is fetched.
+    pub fn reach(&self, remote: &Remote) -> Res<()> {
+        match remote.files.iter().min_by_key(|e| e.size) {
+            Some(e) => self.resolve(remote, e).map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     /// A small file of a repo as text (config.json of the model's main branch, to see what it is before anything is downloaded).
@@ -1034,10 +1066,18 @@ pub fn wanted_reading(remote: &Remote, folders: &[&Entry]) -> Vec<Entry> {
             // a Dense module's weights, `2_Dense/model.safetensors`: the products after the pooling, a reranker's score head)
             let module =
                 e.path.split_once('/').is_some_and(|(d, f)| st_module(d) && (f == "config.json" || (f == "model.safetensors" && d.ends_with("_Dense"))));
-            weight || small || draft || compat || module
+            // (the model card, which states its license, and its LICENSE, use policy and NOTICE files, which go beside what Glyd makes of it: #243)
+            let card = crate::license::card_file(&e.path, e.size);
+            weight || small || draft || compat || module || card
         })
         .cloned()
         .collect()
+}
+
+/// The files of `remote` that a download of some of its files takes too: its model card and license files at its top (`license::card_file`), which a
+/// GGUF repo's download of one quantization takes beside its parts.
+pub fn card_files(remote: &Remote) -> Vec<Entry> {
+    remote.files.iter().filter(|e| crate::license::card_file(&e.path, e.size)).cloned().collect()
 }
 
 /// Whether `folder` is a sentence-transformers module's folder: its index, `_`, its name (`1_Pooling`, `2_Normalize`).
@@ -1151,6 +1191,10 @@ pub(crate) mod tests {
         pub(crate) slow: Arc<Mutex<u64>>,
         /// The byte from which on the storage holds ranges until `open` (`hold_from`): a download stopped in the middle with no clock in it.
         hold: Arc<(Mutex<Option<usize>>, std::sync::Condvar)>,
+        /// What the Hub's answer about the repo says besides its files (`"gated": "manual", "cardData": {...}`: JSON members, each after a comma).
+        pub(crate) about: Arc<Mutex<String>>,
+        /// Whether the repo's files are refused (a gated repo the token has no access to): 403 to a request with a token, 401 to one without.
+        pub(crate) closed: Arc<Mutex<bool>>,
     }
 
     impl Mock {
@@ -1202,7 +1246,15 @@ pub(crate) mod tests {
             let _ = s.write_all(body);
         };
         let find = |name: &str| mock.files.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone());
-        if path.starts_with("/api/models/org/model/revision/main") {
+        let about = mock.about.lock().unwrap().clone();
+        if path == "/api/models/org/model" {
+            let body = format!("{{\"id\":\"org/model\"{about}}}");
+            reply(&mut s, "200 OK", "Content-Type: application/json\r\n", body.as_bytes());
+        } else if *mock.closed.lock().unwrap() && path.starts_with("/org/model/resolve/") {
+            // (the Hub's answer to a gated repo's file the token cannot reach: X-Error-Code GatedRepo, 401 without a token and 403 with one)
+            let code = if auth { "403 Forbidden" } else { "401 Unauthorized" };
+            reply(&mut s, code, "X-Error-Code: GatedRepo\r\n", b"Access to model org/model is restricted.");
+        } else if path.starts_with("/api/models/org/model/revision/main") {
             let sibs: Vec<String> = mock
                 .files
                 .iter()
@@ -1214,7 +1266,8 @@ pub(crate) mod tests {
                     }
                 })
                 .collect();
-            let body = format!("{{\"sha\":\"{}\",\"siblings\":[{}],\"safetensors\":{{\"parameters\":{{\"BF16\":1000}}}}}}", "c".repeat(40), sibs.join(","));
+            let body =
+                format!("{{\"sha\":\"{}\",\"siblings\":[{}],\"safetensors\":{{\"parameters\":{{\"BF16\":1000}}}}{about}}}", "c".repeat(40), sibs.join(","));
             reply(&mut s, "200 OK", "Content-Type: application/json\r\n", body.as_bytes());
         } else if let Some(name) = path.strip_prefix(&format!("/org/model/resolve/{}/", "c".repeat(40))) {
             // the storage is another host name: localhost, not 127.0.0.1
@@ -1269,11 +1322,23 @@ pub(crate) mod tests {
             corrupt: Arc::new(Mutex::new(false)),
             slow: Arc::new(Mutex::new(0)),
             hold: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
+            about: Arc::new(Mutex::new(String::new())),
+            closed: Arc::new(Mutex::new(false)),
         };
         let (log, files, corrupt, slow, hold) = (m.log.clone(), m.files.clone(), m.corrupt.clone(), m.slow.clone(), m.hold.clone());
+        let (about, closed) = (m.about.clone(), m.closed.clone());
         std::thread::spawn(move || {
             for s in listener.incoming().flatten() {
-                let mm = Mock { port, log: log.clone(), files: files.clone(), corrupt: corrupt.clone(), slow: slow.clone(), hold: hold.clone() };
+                let mm = Mock {
+                    port,
+                    log: log.clone(),
+                    files: files.clone(),
+                    corrupt: corrupt.clone(),
+                    slow: slow.clone(),
+                    hold: hold.clone(),
+                    about: about.clone(),
+                    closed: closed.clone(),
+                };
                 std::thread::spawn(move || serve(&mm, s));
             }
         });
@@ -1455,6 +1520,46 @@ pub(crate) mod tests {
         assert!(matches!(forced.list("org/model", "main"), Err(HubError::Network(_))));
     }
 
+    /// #243: the Hub's listing says the repo's license and how it is gated, and a download takes its model card and license files with the weights; a
+    /// gated repo whose files the token cannot reach is told by `reach` before anything is fetched (401 without a token, 403 with one), and `about` says
+    /// it is gated where a file was refused.
+    #[test]
+    fn the_listing_says_the_license_and_the_gate_and_a_download_takes_the_license_files() {
+        let files = vec![
+            ("config.json".to_string(), b"{\"a\": 1}".to_vec()),
+            ("model.safetensors".to_string(), bytes_of(1, 5000)),
+            ("LICENSE".to_string(), b"the terms".to_vec()),
+            ("USE_POLICY.md".to_string(), b"the policy".to_vec()),
+            ("README.md".to_string(), b"---\nlicense: llama3.2\n---\n".to_vec()),
+            ("original/LICENSE".to_string(), b"a copy".to_vec()),
+            ("notes.md".to_string(), b"not read".to_vec()),
+        ];
+        let (m, hub, dir) = mock_with(files);
+        let remote = hub.list("org/model", "main").unwrap();
+        assert_eq!((remote.license.named(), remote.gated.as_deref()), (None, None), "a repo whose card states nothing, not gated");
+        *m.about.lock().unwrap() = r#","gated":"manual","cardData":{"license":"llama3.2"},"tags":["license:llama3.2"]"#.to_string();
+        let remote = hub.list("org/model", "main").unwrap();
+        assert_eq!((remote.license.named(), remote.gated.as_deref()), (Some("llama3.2"), Some("manual")));
+        let want: Vec<String> = wanted(&remote).into_iter().map(|e| e.path).collect();
+        assert_eq!(want, ["config.json", "model.safetensors", "LICENSE", "USE_POLICY.md", "README.md"]);
+        assert_eq!(card_files(&remote).into_iter().map(|e| e.path).collect::<Vec<_>>(), ["LICENSE", "USE_POLICY.md", "README.md"]);
+        // the token here has access: the files come
+        assert!(hub.reach(&remote).is_ok());
+        let snap = hub.fetch(&remote, &wanted(&remote), &|_, _| {}).unwrap();
+        assert_eq!(std::fs::read_to_string(snap.join("USE_POLICY.md")).unwrap(), "the policy");
+        assert_eq!(crate::license::License::from_card(&std::fs::read_to_string(snap.join("README.md")).unwrap()).named(), Some("llama3.2"));
+        // the gate closed to this token: refused before a download, 403 with the token and 401 without; `about` says it is gated
+        *m.closed.lock().unwrap() = true;
+        assert!(matches!(hub.reach(&remote), Err(HubError::Denied(403))));
+        let anon = Hub::new(hub.endpoint(), None, dir.clone(), 1024, 2);
+        assert!(matches!(anon.reach(&remote), Err(HubError::Denied(401))));
+        assert!(matches!(anon.text("org/model", &remote.commit, "config.json"), Err(HubError::Denied(401))));
+        let (gate, license) = anon.about("org/model").unwrap();
+        assert_eq!((gate.as_deref(), license.said()), (Some("manual"), "llama3.2"));
+        assert!(matches!(anon.about("org/other"), Err(HubError::Denied(404))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_repo_that_is_not_there() {
         let (_m, hub, dir) = mock();
@@ -1486,6 +1591,8 @@ pub(crate) mod tests {
             commit: "c".into(),
             files: files.iter().map(|p| Entry { path: p.to_string(), size: 10, blob: String::new(), sha256: None }).collect(),
             dtypes: Vec::new(),
+            license: Default::default(),
+            gated: None,
         };
         let twice = remote(&["config.json", "model-00001-of-000001.safetensors", "model.safetensors", "model.safetensors.index.json"]);
         assert_eq!(second_copy(&twice), Some("model.safetensors"));

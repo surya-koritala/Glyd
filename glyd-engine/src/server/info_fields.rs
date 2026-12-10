@@ -1,13 +1,13 @@
 //! The fields of /v1/glyd/info's answer, each said once, with the `info_version` it came in: docs/serve-api.md's table of the fields is made from this one.
-//! `info_version` is not a number raised by hand: it is 20, the last one raised so, and one more for each field said `Added`. A change that adds a field adds
+//! `info_version` is not a number raised by hand: it is 21, the last one raised so, and one more for each field said `Added`. A change that adds a field adds
 //! its line here, at its place in the order; two such changes add two lines, and the version counts both.
 
 /// When a field came into the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Since {
-    /// In the answer of this `info_version` and of every one after it: 1 is before the answer said a version, 2 to 20 the versions raised by hand.
+    /// In the answer of this `info_version` and of every one after it: 1 is before the answer said a version, 2 to 21 the versions raised by hand.
     V(usize),
-    /// Added after version 20. It has no number of its own: a client tells it by its key. Each one raises `info_version` by one.
+    /// Added after version 21. It has no number of its own: a client tells it by its key. Each one raises `info_version` by one.
     #[allow(dead_code)] // (until the first field is added)
     Added,
 }
@@ -16,10 +16,11 @@ pub(crate) enum Since {
 use Since::{Added, V};
 
 /// The last `info_version` raised by hand: every field that came after it is `Added`.
-pub(crate) const BY_HAND: usize = 20;
+pub(crate) const BY_HAND: usize = 21;
 
-/// Every field of the answer to its second level (an object's own fields, `limits.max_in_flight`; the object itself where it is none), sorted by the path, one a
-/// line: two changes that each add a field touch two lines. A field the answer gains is a line here with `Added`; the server's tests fail without it
+/// Every field of the answer to its second level (an object's own fields, `limits.max_in_flight`; the object itself where it is none), and to its third in an
+/// object of the second level whose fields are listed (`memory.pressure.cache_bytes`: then each of its fields is), sorted by the path, one a line: two
+/// changes that each add a field touch two lines. A field the answer gains is a line here with `Added`; the server's tests fail without it
 /// (`the_answer_has_the_fields_of_its_table_and_no_other`).
 pub(crate) const INFO_FIELDS: &[(&str, Since)] = &[
     ("adapters", V(19)),
@@ -117,6 +118,24 @@ pub(crate) const INFO_FIELDS: &[(&str, Since)] = &[
     ("memory.peak_bytes", V(1)),
     ("memory.peak_since", V(1)),
     ("memory.pressure", V(15)),
+    ("memory.pressure.base_bytes", V(15)),
+    ("memory.pressure.cache_bytes", V(21)),
+    ("memory.pressure.cache_given_back_bytes", V(21)),
+    ("memory.pressure.cache_planned_bytes", V(21)),
+    ("memory.pressure.cache_resizes", V(21)),
+    ("memory.pressure.cache_smaller_since", V(21)),
+    ("memory.pressure.ended", V(15)),
+    ("memory.pressure.holding", V(15)),
+    ("memory.pressure.last_seen", V(15)),
+    ("memory.pressure.measured_at", V(15)),
+    ("memory.pressure.most_bytes", V(15)),
+    ("memory.pressure.sent_back", V(15)),
+    ("memory.pressure.short_at", V(15)),
+    ("memory.pressure.short_error", V(15)),
+    ("memory.pressure.short_steps", V(15)),
+    ("memory.pressure.since", V(15)),
+    ("memory.pressure.taken_bytes", V(15)),
+    ("memory.pressure.words", V(15)),
     ("memory.scratch_bytes", V(1)),
     ("memory.state_bytes", V(1)),
     ("memory.weights_bytes", V(1)),
@@ -200,7 +219,10 @@ mod tests {
                 matches!(since, Since::Added) || matches!(since, Since::V(n) if (1..=BY_HAND).contains(n)),
                 "{path}: {since:?}: a field added now is `Added` (no number is taken by hand after {BY_HAND})"
             );
-            assert!(path.split('.').count() <= 2 && !path.is_empty(), "{path}: a field to its second level");
+            // (a field of the third level is one of an object of the second whose own line there is)
+            let parts: Vec<&str> = path.split('.').collect();
+            assert!(!path.is_empty() && parts.len() <= 3, "{path}: a field to its second level, or its third in a listed object");
+            assert!(parts.len() < 3 || INFO_FIELDS.iter().any(|(p, _)| *p == parts[..2].join(".")), "{path}: its object has no line of its own");
         }
         assert_eq!(
             super::super::INFO_VERSION,

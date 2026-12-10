@@ -57,6 +57,47 @@ pub fn hub_refusal(model: &str) -> Refusal {
     )
 }
 
+/// The words that say a refusal is of a gated model the token cannot reach (`gated_refusal`): the service answers such a pull 403.
+pub const GATED: &str = "is a gated model on the Hugging Face Hub";
+
+/// A gated model whose files the token here cannot reach, refused in words (#243: the Hub's gate is the one that holds, and Glyd asks nothing of its own):
+/// that the Hub gates it, and how access is had, its terms accepted on its page by an account whose token Glyd then sends (`glyd login`). `gate`: the
+/// Hub's `gated` (`manual`: its authors grant access by hand); `token`: whether a token was sent; `endpoint`: the Hub's address.
+pub fn gated_refusal(model: &str, gate: &str, token: bool, endpoint: &str) -> Refusal {
+    let what = if token {
+        format!("{model} {GATED}, and the Hugging Face token here has no access to it")
+    } else {
+        format!("{model} {GATED}: its files are given only to an account that has accepted its terms, and no Hugging Face token is set here")
+    };
+    let wait = if gate == "manual" { " (its authors grant access by hand: its page says when they have)" } else { "" };
+    Refusal::new(
+        what,
+        format!(
+            "Accept its terms on its page, {}, signed in to the Hub{wait}; then run: glyd login   (with a read token of that account, from {}/settings/tokens)",
+            crate::license::card_url(model, endpoint),
+            endpoint.trim_end_matches('/')
+        ),
+    )
+}
+
+/// Whether a refusal is a gated model's (`gated_refusal`).
+pub fn is_gated(r: &Refusal) -> bool {
+    r.what.contains(GATED)
+}
+
+/// Why the Hub refused a file of `model` (`HubError::Denied`): where it says the repo is gated, a gated model's words (`gated_refusal`); else
+/// `hub_refusal`'s. `remote`: the repo as listed, where it was, which says whether it is gated; else the Hub is asked.
+pub fn refused(hub: &Hub, model: &str, remote: Option<&Remote>) -> Refusal {
+    let gate = match remote {
+        Some(r) => r.gated.clone(),
+        None => hub.about(model).ok().and_then(|(g, _)| g),
+    };
+    match gate {
+        Some(g) => gated_refusal(model, &g, hub.has_token(), hub.endpoint()),
+        None => hub_refusal(model),
+    }
+}
+
 /// A checkpoint that is not bf16 (the Hub counts the parameters of each dtype; `weights` is the safetensors' bytes), refused in words: Glyd packs bf16 weights. `packed`: a repo whose glyd.json says
 /// glyd-v7, whose buffers are bytes and words of packs, not weights.
 pub fn check_dtypes(model: &str, weights: u64, dtypes: &[(String, u64)], packed: bool) -> Option<Refusal> {
@@ -116,8 +157,19 @@ pub fn plan_on(hub: Hub, model: &str, exact: bool) -> Done<(Hub, Remote, Vec<Ent
         Err(HubError::Denied(_)) => return Err(hub_refusal(model)),
         Err(e) => return Err(Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection and run this again")),
     };
+    // (a gated repo lists its files to anyone and gives them to an account with access alone: one the token here cannot reach is refused now, in words,
+    // before anything is fetched)
+    if remote.gated.is_some() {
+        match hub.reach(&remote) {
+            Err(HubError::Denied(_)) => return Err(refused(&hub, model, Some(&remote))),
+            Err(e) => {
+                return Err(Refusal::new(format!("cannot read {model} from the Hugging Face Hub ({e})"), "Check the network connection and run this again"))
+            }
+            Ok(()) => {}
+        }
+    }
     let cannot = |e: HubError| match e {
-        HubError::Denied(_) => hub_refusal(model),
+        HubError::Denied(_) => refused(&hub, model, Some(&remote)),
         e => Refusal::new(
             format!("cannot read {model}'s index of its shards from the Hugging Face Hub ({e})"),
             "Check the network connection and run this again",
@@ -186,7 +238,9 @@ fn packed_files(remote: &Remote, glyd_json: Option<&str>, level: &str) -> Option
     (remote.files.iter().any(|e| e.path == "glyd.json") && glyd_v7_level(glyd_json?).as_deref() == Some(level)).then(|| hub::wanted(remote))
 }
 
-/// `entries` of `remote` in the cache, with one bar; where they are all there already, nothing is read.
+/// `entries` of `remote` in the cache, with one bar; where they are all there already, nothing is read. A download that fetched something (a pull, or the
+/// first run of a model that was not here) ends with the line of the model's license as the Hub states it (`license::line`, #243); `glyd pull` says it
+/// where nothing was fetched too.
 pub fn download(hub: &Hub, remote: &Remote, entries: &[Entry], model: &str, ui: &RefCell<Ui>) -> Done<()> {
     let need = hub.missing(remote, entries);
     let total: u64 = entries.iter().map(|e| e.size).sum();
@@ -213,7 +267,7 @@ pub fn download(hub: &Hub, remote: &Remote, entries: &[Entry], model: &str, ui: 
     });
     match r {
         Ok(_) => {}
-        Err(HubError::Denied(_)) => return Err(hub_refusal(model)),
+        Err(HubError::Denied(_)) => return Err(refused(hub, model, Some(remote))),
         Err(HubError::Network(e)) => {
             return Err(Refusal::new(
                 format!("the download of {model} stopped ({e})"),
@@ -226,6 +280,7 @@ pub fn download(hub: &Hub, remote: &Remote, entries: &[Entry], model: &str, ui: 
     if shown.get() {
         bar.borrow_mut().update(&mut ui.borrow_mut(), total, true);
         ui.borrow_mut().line(&format!("Downloaded {name} ({}).", gb(total)));
+        ui.borrow_mut().line(&crate::license::line(&remote.repo, &remote.license, hub.endpoint()));
     } else {
         ui.borrow_mut().line(&format!("{name} is downloaded already."));
     }
@@ -355,6 +410,8 @@ fn pack_in(
     let v7 = !matches!(layout, Layout::Twelve | Layout::Compact);
     let have = |d: &Path| if v7 { saved(d, layout) } else { is_packed(d) };
     if have(&dir) && lacking_in(root, source, config, layout).is_empty() {
+        // (a copy made before its license files were kept, or before they were downloaded, has them from now: #243)
+        crate::license::keep(&source.dir, &dir);
         return Ok(dir);
     }
     if let Some(free) = hub::disk_free(root) {
@@ -401,6 +458,8 @@ fn pack_in(
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(cannot(format!("packing {model} stopped: {e}")));
     }
+    // (the release's LICENSE, use policy and NOTICE go with the pack, and out with it: #243)
+    crate::license::keep(&source.dir, &tmp);
     bar.update(&mut ui.borrow_mut(), expect, true);
     if old {
         replace_old(&dir, &tmp).map_err(cannot)?;
@@ -433,6 +492,7 @@ pub fn save_experts(
     std::fs::create_dir_all(&root)
         .map_err(|e| Refusal::unsupported(format!("{}: {e}", root.display()), "Check that the folder can be written, or set GLYD_CACHE to another"))?;
     if let Some(d) = experts_saved(source, layout) {
+        crate::license::keep(&source.dir, &d);
         return Ok(Some(d));
     }
     let name = &crate::plan::said_name(model);
@@ -477,6 +537,7 @@ pub fn save_experts(
             return Err(cannot(format!("packing {model}'s experts at {level} stopped: {}", e.msg)));
         }
     };
+    crate::license::keep(&source.dir, &tmp);
     bar.update(&mut ui.borrow_mut(), expect, true);
     if dir.exists() {
         replace_old(&dir, &tmp).map_err(cannot)?;
@@ -512,6 +573,7 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
     };
     io(std::fs::create_dir_all(&root))?;
     if let Some(d) = hb_made(source) {
+        crate::license::keep(&source.dir, &d);
         return Ok(d);
     }
     if let Some(free) = hub::disk_free(&root) {
@@ -573,6 +635,7 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
     }
     bar.update(&mut ui.borrow_mut(), expect, true);
     io(std::fs::rename(&usage, tmp.join("usage.json")))?;
+    crate::license::keep(&source.dir, &tmp);
     if dir.exists() {
         // (a directory of that name that is no hummingbird directory, or one half made by a glyd that left it: made again)
         replace_old(&dir, &tmp).map_err(cannot)?;
@@ -678,6 +741,90 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// #243: a gated model whose files the token here cannot reach is refused before anything is fetched, in words that say it is gated and how access
+    /// is had (its terms accepted on its page, then glyd login), with a token and without; a file refused later says the same. One the token may reach is
+    /// planned and downloaded with its card and license files, and the download ends with its license as the Hub states it, in one line with the card's
+    /// link. A refusal of a model the Hub does not say is gated keeps its words.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_gated_model_the_token_cannot_reach_is_refused_in_words_and_one_it_can_is_downloaded_with_its_license() {
+        let files = vec![
+            ("config.json".to_string(), b"{}".to_vec()),
+            ("model.safetensors".to_string(), vec![7u8; 2000]),
+            ("LICENSE.txt".to_string(), b"the terms".to_vec()),
+            ("USE_POLICY.md".to_string(), b"the policy".to_vec()),
+            ("README.md".to_string(), b"---\nlicense: llama3.2\n---\n".to_vec()),
+        ];
+        let (m, hub, dir) = crate::hub::tests::mock_with(files);
+        let endpoint = hub.endpoint().to_string();
+        let fresh = |token: Option<&str>| Hub::new(&endpoint, token.map(str::to_string), dir.clone(), 1024, 2);
+        *m.about.lock().unwrap() = r#","gated":"manual","cardData":{"license":"llama3.2"}"#.into();
+        *m.closed.lock().unwrap() = true;
+        let r = plan_on(fresh(Some("t")), "org/model", false).err().unwrap();
+        assert!(is_gated(&r) && r.what == format!("org/model {GATED}, and the Hugging Face token here has no access to it"), "{r}");
+        assert!(
+            r.fix.starts_with(&format!("Accept its terms on its page, {endpoint}/org/model, signed in to the Hub (its authors grant access by hand"))
+                && r.fix.contains("then run: glyd login"),
+            "{r}"
+        );
+        let r = plan_on(fresh(None), "org/model", false).err().unwrap();
+        assert!(is_gated(&r) && r.what.ends_with("and no Hugging Face token is set here"), "{r}");
+        // (nothing fetched: the listing, and a byte of its smallest file asked for)
+        assert!(m.log.lock().unwrap().iter().all(|(p, _, _)| !p.starts_with("/store/")));
+        assert!(!dir.join("models--org--model").exists());
+        // a file refused later (its config read before a run plans it) says the same, the Hub asked whether it is gated
+        assert!(is_gated(&refused(&fresh(None), "org/model", None)));
+        // a model the Hub does not say is gated: the words as they were (a wrong name, or a private model)
+        *m.about.lock().unwrap() = String::new();
+        let r = refused(&fresh(None), "org/model", None);
+        assert!(!is_gated(&r) && r.what.contains("would not show org/model"), "{r}");
+        // the gate open to the token: planned, downloaded with its card and license files, and the line of its license said at the end
+        *m.about.lock().unwrap() = r#","gated":"auto","cardData":{"license":"llama3.2"}"#.into();
+        *m.closed.lock().unwrap() = false;
+        let (hub, remote, wanted) = plan_on(fresh(Some("t")), "org/model", false).ok().unwrap();
+        let ui = RefCell::new(Ui::listening());
+        download(&hub, &remote, &wanted, "org/model", &ui).ok().unwrap();
+        assert_eq!(ui.borrow().heard().last().map(String::as_str), Some(format!("License: llama3.2. Model card: {endpoint}/org/model").as_str()));
+        let snap = hub.snapshot(&remote);
+        assert!(snap.join("LICENSE.txt").exists() && snap.join("USE_POLICY.md").exists() && snap.join("README.md").exists());
+        // (downloaded already: the download says so, and `glyd pull` says the license itself)
+        let ui = RefCell::new(Ui::listening());
+        download(&hub, &remote, &wanted, "org/model", &ui).ok().unwrap();
+        assert!(ui.borrow().heard().iter().all(|l| !l.starts_with("License:")), "{:?}", ui.borrow().heard());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #243: a pack made of a release keeps its LICENSE, use policy and NOTICE files beside its weights (a copy made before they were kept is given them
+    /// at its next use, not packed again), and `glyd rm` takes them out with it.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_pack_keeps_the_releases_license_files_and_rm_takes_them_out_with_it() {
+        let root = std::env::temp_dir().join(format!("glyd-store-license-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, cache) = (root.join("mine"), root.join("cache").join("engine"));
+        crate::logits::random_model("granite", &src).unwrap();
+        std::fs::write(src.join("LICENSE"), "the terms").unwrap();
+        std::fs::write(src.join("NOTICE"), "notices").unwrap();
+        std::fs::write(src.join("USE_POLICY.md"), "the policy").unwrap();
+        let config = crate::runtime::config::ModelConfig::load(&src).unwrap();
+        let source = Source::find(src.to_str().unwrap()).unwrap();
+        let ui = RefCell::new(Ui::silent());
+        let dir = pack_in(&cache, &source, "mine", &config, Layout::Tiered, 0, &ui).ok().unwrap();
+        for f in ["LICENSE", "NOTICE", "USE_POLICY.md"] {
+            assert_eq!(std::fs::read(dir.join(f)).unwrap(), std::fs::read(src.join(f)).unwrap(), "{f}");
+        }
+        // (a copy made before: given them at its next use, and kept)
+        std::fs::remove_file(dir.join("NOTICE")).unwrap();
+        std::fs::write(dir.join("kept"), "x").unwrap();
+        assert_eq!(pack_in(&cache, &source, "mine", &config, Layout::Tiered, 0, &ui).ok(), Some(dir.clone()));
+        assert!(dir.join("NOTICE").exists() && dir.join("kept").exists());
+        // glyd rm of the pack takes them out with it
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let gone = crate::models::remove_in(&name, &crate::models::Manifest::load(), &root.join("hub"), &cache).unwrap();
+        assert!(gone.iter().any(|g| g.packed.as_deref() == Some(name.as_str())) && !dir.exists(), "{gone:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn checkpoints_that_are_not_bf16_are_refused() {
         let d = |v: &[(&str, u64)]| v.iter().map(|(k, n)| (k.to_string(), *n)).collect::<Vec<_>>();
@@ -739,7 +886,15 @@ mod tests {
         let q4 = check_dtypes("x-AWQ", 5_700_000_000, &d(&[("I32", 1_100_000_000), ("F16", 600_000_000)]), false).unwrap();
         assert!(q4.what.contains("4-bit"), "{}", q4.what);
         let e = |p: &str, size| Entry { path: p.to_string(), size, blob: p.to_string(), sha256: None };
-        let remote = |files: Vec<Entry>| Remote { repo: "glyd/m-linnet".into(), revision: "main".into(), commit: "c".repeat(40), files, dtypes: vec![] };
+        let remote = |files: Vec<Entry>| Remote {
+            repo: "glyd/m-linnet".into(),
+            revision: "main".into(),
+            commit: "c".repeat(40),
+            files,
+            dtypes: vec![],
+            license: Default::default(),
+            gated: None,
+        };
         let files = vec![e("glyd.json", 9), e("config.json", 9), e("model-00001-of-00002.safetensors", 100), e("sub/x.safetensors", 5)];
         let v7 = |level: &str| format!("{{\"format\": \"glyd-v7\", \"layout\": \"i5\", \"level\": \"{level}\"}}");
         let paths = |w: Option<Vec<Entry>>| w.map(|w| w.iter().map(|e| e.path.clone()).collect::<Vec<_>>());
