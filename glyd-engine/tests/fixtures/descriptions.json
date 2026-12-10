@@ -495,6 +495,11 @@
     "plan": "60460eefb9c352e5",
     "family": "Layers"
   },
+  "headers/Muse-Spark-Open-816B-A42B-NVFP4.json": {
+    "refused": "muse_spark_text: a Muse Spark checkpoint quantized as modelopt NVFP4: the description reads Muse Spark's bf16 release (its quantization_config is not read); `glyd run` and `serve` decode ModelOpt's NVFP4 release to bf16 first",
+    "plan": "fd15606c3a0dbfff",
+    "family": "Muse"
+  },
   "headers/Muse-Spark-Open-816B-A42B.json": {
     "blocks": 124,
     "tensors": 1928,

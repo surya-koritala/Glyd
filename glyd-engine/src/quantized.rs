@@ -477,7 +477,9 @@ pub fn outs(s: &Scheme, t: &Tensors, label: &str) -> Done<Option<Vec<Out>>> {
     if s.method == Method::Nvfp4 {
         for (name, (dtype, shape)) in t {
             let beside = |sfx: &str| format!("{name}_{sfx}");
-            let (true, Some(("F8_E4M3", sc)), Some(("F32", g))) = (dtype == "U8", dims(&beside("weight_scale")), dims(&beside("weight_scale_2"))) else { continue };
+            let (true, Some(("F8_E4M3", sc)), Some(("F32", g))) = (dtype == "U8", dims(&beside("weight_scale")), dims(&beside("weight_scale_2"))) else {
+                continue;
+            };
             let [e, n, half] = shape[..] else { return Err(bad(name, format!("NVFP4 codes of a stack of shape {shape:?}"))) };
             let parts = match g {
                 [ge] if *ge == e => 1,
@@ -1424,7 +1426,10 @@ mod tests {
         let ck = Checkpoint::open(&made).unwrap();
         let names: Vec<&str> = ck.names().collect();
         assert_eq!(names, ["m.experts.gate_up_proj", "m.norm.weight"]);
-        assert_eq!((ck.get("m.experts.gate_up_proj").unwrap().1.dtype.as_str(), &ck.get("m.experts.gate_up_proj").unwrap().1.shape), ("BF16", &vec![2u64, 4, 32]));
+        assert_eq!(
+            (ck.get("m.experts.gate_up_proj").unwrap().1.dtype.as_str(), &ck.get("m.experts.gate_up_proj").unwrap().1.shape),
+            ("BF16", &vec![2u64, 4, 32])
+        );
         let got: Vec<u16> = ck.read("m.experts.gate_up_proj").unwrap().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let mut want = Vec::new();
         for x in 0..e {
