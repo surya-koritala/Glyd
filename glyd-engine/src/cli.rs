@@ -2806,7 +2806,7 @@ fn dynamic_line(name: &str, family: &str, p: &LoadPlan) -> String {
     let sp = p.spread.as_ref().expect("the dynamic route's plan spreads the model");
     let level = p.level;
     // (the tables its description reads on the host: src/dynamic/tables.rs)
-    let tables = if sp.tables > 0 { format!(", {} of tables read by rows from the checkpoint's files", gib(sp.tables)) } else { String::new() };
+    let tables = if p.tables > 0 { format!(", {} of tables read by rows from the checkpoint's files", gib(p.tables)) } else { String::new() };
     if sp.host_bytes > 0 && level == "hummingbird" {
         return format!(
             "{name} ({family}): about {} on {} GPUs at the hummingbird level, {} of experts in the computer's memory and {} on the disk{tables}",
