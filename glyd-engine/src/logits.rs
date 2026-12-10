@@ -5901,9 +5901,9 @@ pub fn grid_bound(kind: &Bound, want: &[Row]) -> (Bound, f64) {
 /// The bound `usercheck --ref` holds the rows of a level to: the lossless level's, the kind's (`KIND_BOUND`; `grid_bound` of it, on the rows of a model
 /// whose logits are large); a lossy level's, its threshold from the
 /// lossless level (`LEVEL_KL`; Gemma 4's `LEVEL_KL_GEMMA4`, as `levelcheck` takes them): KL mean and max, with no floor of the best token (the levels
-/// record none).
+/// record none). An Ibis mode's case at its own level is held to the kind's bound, as at penguin: its model is on that level's grid (`qwen4x_mode_random`).
 pub fn level_bound(case: &str, level: &str) -> Result<Bound> {
-    if level == "penguin" {
+    if level == "penguin" || MODE_CASES.iter().any(|&(m, id)| id == case && mode_level(m) == level) {
         return Ok(KIND_BOUND);
     }
     level_kl(case)
@@ -9324,6 +9324,7 @@ mod tests {
             let levels: Vec<(&str, Bound)> = fx.bounds.iter().map(|b| (b.level.as_str(), b.bound.clone())).collect();
             assert_eq!(levels, [("penguin", KIND_BOUND), (mode_level(mode), KIND_BOUND)], "{id}");
             assert!(fx.gpu.is_none() && fx.provenance.get("source").is_some_and(|s| s.starts_with(KINDS_REF)), "{id}");
+            assert_eq!(level_bound(id, mode_level(mode)).unwrap(), KIND_BOUND, "{id}: `usercheck --ref` at its level");
             let dir = std::env::temp_dir().join(format!("glyd-mode-{id}-{}", std::process::id()));
             let Weights::Random(make) = c.weights else { panic!("{id}: a Hub model") };
             make(&dir).unwrap();
