@@ -4,8 +4,13 @@
 //! whose folder's `config.json` gives the mode, and a Normalize module after it), or the config's own `pooling` key (Nemotron Embed's `"avg"`, which
 //! vLLM's embedding pooler normalises). Its attention reads every token from every other where its config says `is_causal: false` (`Spec::both_ways`):
 //! the engine runs such an input in one pass, every row reading every key of it (src/dynamic/rows.rs `Dyn::hidden`). The engine gives each token's final
-//! normed hidden state (`sched::ModelStep::hidden`); the pooling, the normalisation and a cut to fewer dimensions are done here, on the host, in f32 with
-//! f64 sums, as sentence-transformers' modules do them.
+//! normed hidden state (`sched::ModelStep::hidden`); the pooling, the Dense modules after it, the normalisation and a cut to fewer dimensions are done
+//! here, on the host, in f32 with f64 sums, as sentence-transformers' modules do them.
+//!
+//! A reranker is the same with a score head: sentence-transformers' CrossEncoder (`config_sentence_transformers.json`'s `model_type`), whose Dense
+//! module after the pooling gives one score a label (`Rank`). Its input is a query and a document laid out as the release says: its Transformer module
+//! takes them as messages (`sentence_bert_config.json`'s `message` modality), a `query` and a `document`, rendered by the release's chat template
+//! (Nemotron 3.5 Rerank's `query: ...` / `passage: ...`) and tokenized with no special tokens added, as transformers' `apply_chat_template` does.
 
 use crate::ffi::{err, Error, Result};
 use serde_json::Value;
@@ -66,17 +71,106 @@ const MODE_FLAGS: [(&str, Pooling); 6] = [
     ("pooling_mode_lasttoken", Pooling::LastToken),
 ];
 
-/// An embedding model as its release says it: the pooling, the normalisation, the attention's direction, the vector's width, the widths it may be cut to,
-/// the prompt put before every input.
+/// What a Dense module does to each value after its product (sentence-transformers' `activation_function`, a torch module), or a reranker to its scores
+/// (a CrossEncoder's `activation_fn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    Identity,
+    Tanh,
+    Sigmoid,
+    /// Over the scores of one input together (a reranker's of several labels).
+    Softmax,
+}
+
+impl Act {
+    /// The activation by the torch module's name a sentence-transformers config gives (`torch.nn.modules.linear.Identity`, `torch.nn.Tanh`, ...): None
+    /// where it is none of these.
+    pub fn named(n: &str) -> Option<Act> {
+        Some(match n.rsplit('.').next().unwrap_or(n) {
+            "Identity" => Act::Identity,
+            "Tanh" => Act::Tanh,
+            "Sigmoid" => Act::Sigmoid,
+            "Softmax" => Act::Softmax,
+            _ => return None,
+        })
+    }
+
+    /// `v` through the activation, in place: each value alone, or (softmax) the values of one input together.
+    pub fn apply(self, v: &mut [f32]) {
+        match self {
+            Act::Identity => {}
+            Act::Tanh => v.iter_mut().for_each(|x| *x = x.tanh()),
+            Act::Sigmoid => v.iter_mut().for_each(|x| *x = (1.0 / (1.0 + (-*x as f64).exp())) as f32),
+            Act::Softmax => {
+                let top = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let sum: f64 = v.iter().map(|&x| (x as f64 - top).exp()).sum();
+                v.iter_mut().for_each(|x| *x = ((*x as f64 - top).exp() / sum) as f32);
+            }
+        }
+    }
+}
+
+/// sentence-transformers' Dense module after the pooling: `act(W x + b)`, W [out, in] as its folder's `model.safetensors` holds it (as f32), its products
+/// in f64 sums rounded once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dense {
+    pub inputs: usize,
+    pub outputs: usize,
+    w: Vec<f32>,
+    b: Option<Vec<f32>>,
+    pub act: Act,
+}
+
+impl Dense {
+    /// `x` (`inputs` values) through the module.
+    pub fn apply(&self, x: &[f32]) -> Vec<f32> {
+        let mut y: Vec<f32> = (0..self.outputs)
+            .map(|j| {
+                let row = &self.w[j * self.inputs..(j + 1) * self.inputs];
+                let s: f64 = row.iter().zip(x).map(|(&a, &b)| a as f64 * b as f64).sum();
+                (s + self.b.as_ref().map_or(0.0, |b| b[j] as f64)) as f32
+            })
+            .collect();
+        self.act.apply(&mut y);
+        y
+    }
+}
+
+/// How a reranker's query and document make one input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairForm {
+    /// Two messages, roles `query` and `document`, rendered by the release's chat template, tokenized with no special tokens added (sentence-transformers'
+    /// `message` modality, as the release's own recipe renders them with transformers' `apply_chat_template`).
+    Messages,
+}
+
+/// A reranker's score head, as its release says it (sentence-transformers' CrossEncoder): the labels its last Dense module gives a score each, the
+/// activation of its scores (`activation_fn`), how a query and a document are laid out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rank {
+    /// The labels, in the order of the scores (config.json's `id2label`; `LABEL_0` ... where it names none).
+    pub labels: Vec<String>,
+    /// What the release puts its raw scores through (`activation_fn`; where it says none, sentence-transformers' and vLLM's default: sigmoid for one
+    /// label, softmax for more).
+    pub act: Act,
+    pub pairs: PairForm,
+}
+
+/// An embedding model as its release says it: the pooling, the Dense modules after it, the normalisation, the attention's direction, the vector's width, the
+/// widths it may be cut to, the prompt put before every input; a reranker's score head.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spec {
     pub pooling: Pooling,
+    /// sentence-transformers' Dense modules after the pooling, in order: their last one's outputs are the vector (a reranker's, its raw scores).
+    pub dense: Vec<Dense>,
     /// The vector is divided by its Euclidean length (sentence-transformers' Normalize module after the pooling).
     pub normalize: bool,
     /// Every token reads every other, the tokens after it as well (the config's `is_causal: false`): an input is run in one pass.
     pub both_ways: bool,
-    /// The vector's width (the model's hidden width).
+    /// The width of a token's hidden state, which the pooling keeps (the model's hidden width).
     pub width: usize,
+    /// A reranker (sentence-transformers' CrossEncoder): its labels, the activation of its scores, how its pairs are laid out. None: an embedding model.
+    pub rank: Option<Rank>,
     /// The widths a vector may be cut to (Matryoshka: `matryoshka_dimensions`, or any for `is_matryoshka: true`, as vLLM reads them from the config); None:
     /// it may not be cut.
     pub matryoshka: Option<Vec<usize>>,
@@ -88,6 +182,22 @@ pub struct Spec {
     pub release_most: Option<usize>,
     /// The most tokens an input may have on the engine that serves it (`set_most`).
     most: OnceLock<usize>,
+}
+
+/// What sentence-transformers' modules say of an embedding model: the pooling, whether it pools a prompt's tokens, the width it pools, the Dense modules
+/// after it, whether the vector is normalised, the file the pooling was read from.
+struct Modules {
+    pooling: Pooling,
+    include_prompt: bool,
+    width: usize,
+    dense: Vec<Dense>,
+    normalize: bool,
+    from: String,
+}
+
+/// A JSON value as compact text, for the words of an error.
+fn json_text(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_default()
 }
 
 /// A JSON file of `dir` (None where it is not there).
@@ -117,8 +227,13 @@ impl Spec {
             Some(v) => !v.as_bool().ok_or_else(|| Error("config.json: is_causal is not true or false".into()))?,
         };
         let hidden = key("hidden_size").and_then(Value::as_u64).map(|n| n as usize);
+        let st = json_file(dir, "config_sentence_transformers.json")?;
+        let cross = st.as_ref().and_then(|s| s.get("model_type")).and_then(Value::as_str) == Some("CrossEncoder");
         let said = match json_file(dir, "modules.json")? {
-            Some(m) => Self::modules(dir, &m)?,
+            Some(m) => Self::modules(dir, &m, cross)?,
+            None if cross => {
+                return err("config_sentence_transformers.json says a CrossEncoder and the release has no modules.json: its score head is not said")
+            }
             None => match key("pooling") {
                 Some(p) => {
                     let p = p.as_str().ok_or_else(|| Error("config.json: pooling is not a string".into()))?;
@@ -126,12 +241,12 @@ impl Spec {
                         Pooling::named(p).ok_or_else(|| Error(format!("config.json: pooling {p:?} is none of the modes read (cls, mean, max, lasttoken)")))?;
                     let width = hidden.ok_or_else(|| Error("config.json: a pooling and no hidden_size".into()))?;
                     // (vLLM's pooler normalises an embedding model's vector unless told otherwise; the config says no more)
-                    Some((mode, true, width, true, "config.json".to_string()))
+                    Some(Modules { pooling: mode, include_prompt: true, width, dense: Vec::new(), normalize: true, from: "config.json".to_string() })
                 }
                 None => None,
             },
         };
-        let Some((pooling, include_prompt, width, normalize, from)) = said else {
+        let Some(Modules { pooling, include_prompt, width, dense, normalize, from }) = said else {
             if both_ways {
                 return err(
                     "config.json says is_causal false (each token reads the tokens after it too) and the release says no pooling (no modules.json with \
@@ -144,7 +259,6 @@ impl Spec {
             return err(format!("{from}: vectors of {width} dimensions, where the model's hidden width is {h}"));
         }
         // (the prompt sentence-transformers puts before every input where the release names one: its tokens pooled with the text's unless include_prompt says not)
-        let st = json_file(dir, "config_sentence_transformers.json")?;
         let prompt = match st.as_ref().and_then(|s| s.get("default_prompt_name")).filter(|v| !v.is_null()) {
             Some(n) => {
                 let n = n.as_str().ok_or_else(|| Error("config_sentence_transformers.json: default_prompt_name is not a string".into()))?;
@@ -165,7 +279,15 @@ impl Spec {
             (None, Some(true)) => Some(Vec::new()),
             _ => None,
         };
-        let seq = json_file(dir, "sentence_bert_config.json")?.and_then(|b| b.get("max_seq_length").and_then(Value::as_u64)).map(|n| n as usize);
+        let bert = json_file(dir, "sentence_bert_config.json")?;
+        let seq = bert.as_ref().and_then(|b| b.get("max_seq_length").and_then(Value::as_u64)).map(|n| n as usize);
+        let rank = match cross {
+            true => Some(Self::rank(&cfg, st.as_ref(), bert.as_ref(), dense.last().map_or(width, |d| d.outputs))?),
+            false => None,
+        };
+        if rank.is_some() && (normalize || matryoshka.is_some()) {
+            return err("a CrossEncoder with a Normalize module or Matryoshka widths: its scores are neither normalised nor cut");
+        }
         // (Ministral 3's queries are scaled by position past `original_max_position_embeddings` (its `llama_4_scaling`), which the engine does not make: an
         // input is held below it, where the scale is 1)
         let scaled = key("llama_4_scaling")
@@ -176,15 +298,73 @@ impl Spec {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        Ok(Some(Spec { pooling, normalize, both_ways, width, matryoshka, prompt, from, release_most, most: OnceLock::new() }))
+        let dense_said = dense.last().map(|d| d.outputs);
+        if let (Some(w), None) = (dense_said, &rank) {
+            if matryoshka.as_ref().is_some_and(|m| m.iter().any(|&d| d > w)) {
+                return err(format!("config.json: matryoshka_dimensions past the vector's {w} dimensions (its last Dense module's)"));
+            }
+        }
+        Ok(Some(Spec { pooling, dense, normalize, both_ways, width, rank, matryoshka, prompt, from, release_most, most: OnceLock::new() }))
+    }
+
+    /// A CrossEncoder's score head (`scores`: its last module's outputs, one a label): the labels from the config's `id2label` (the text model's, else the
+    /// top level's), the activation from config_sentence_transformers.json's `activation_fn`, the pairs' layout from sentence_bert_config.json's modalities.
+    fn rank(cfg: &Value, st: Option<&Value>, bert: Option<&Value>, scores: usize) -> Result<Rank> {
+        let id2label = cfg.get("text_config").and_then(|t| t.get("id2label")).or_else(|| cfg.get("id2label")).and_then(Value::as_object);
+        let labels: Vec<String> = match id2label {
+            Some(o) => {
+                let mut l: Vec<(u64, String)> = Vec::with_capacity(o.len());
+                for (k, v) in o.iter() {
+                    let i = k.parse::<u64>().map_err(|_| Error(format!("config.json: id2label key {k:?} is not a number")))?;
+                    l.push((i, v.as_str().unwrap_or("").to_string()));
+                }
+                l.sort();
+                if l.iter().enumerate().any(|(i, (k, _))| *k != i as u64) {
+                    return err("config.json: id2label's keys are not 0, 1, ...");
+                }
+                l.into_iter().map(|x| x.1).collect()
+            }
+            None => (0..scores).map(|i| format!("LABEL_{i}")).collect(),
+        };
+        if labels.len() != scores {
+            return err(format!("a CrossEncoder of {scores} scores (its last module's width) and {} labels in config.json's id2label", labels.len()));
+        }
+        let act = match st.and_then(|s| s.get("activation_fn")).filter(|v| !v.is_null()) {
+            Some(a) => {
+                let a = a.as_str().ok_or_else(|| Error("config_sentence_transformers.json: activation_fn is not a string".into()))?;
+                Act::named(a).filter(|_| a.starts_with("torch.nn.")).ok_or_else(|| {
+                    Error(format!("config_sentence_transformers.json: activation_fn {a:?} is none of torch's Identity, Sigmoid, Softmax or Tanh"))
+                })?
+            }
+            None if scores == 1 => Act::Sigmoid,
+            None => Act::Softmax,
+        };
+        // (sentence-transformers' message modality: the pair as a `query` and a `document` message through the chat template, as vLLM reads it too)
+        let modalities = bert.and_then(|b| b.get("modality_config")).and_then(Value::as_object);
+        if !modalities.is_some_and(|m| m.iter().any(|(k, _)| k == "message")) {
+            return err(
+                "a CrossEncoder whose pairs are its tokenizer's two texts (sentence_bert_config.json names no `message` modality): this pair layout is not \
+                 read yet; a CrossEncoder that takes its pairs as query and document messages through its chat template is",
+            );
+        }
+        if let Some(k) = bert.and_then(|b| b.get("processing_kwargs")).and_then(|p| p.get("chat_template")).filter(|v| !v.is_null()) {
+            let named = k.get("chat_template").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != "default");
+            if named.is_some() || k.as_object().is_some_and(|o| o.iter().any(|(n, _)| n != "chat_template")) {
+                return err(format!(
+                    "sentence_bert_config.json: processing_kwargs.chat_template {}: a named template or settings of the template are not read yet",
+                    json_text(k)
+                ));
+            }
+        }
+        Ok(Rank { labels, act, pairs: PairForm::Messages })
     }
 
     /// The pooling of sentence-transformers' layout (`m`: modules.json): a Transformer module, a Pooling module (its mode, whether it pools a prompt's tokens,
-    /// its width, from its folder's config.json), a Normalize module after it or none. None where no Pooling module is named.
-    #[allow(clippy::type_complexity)]
-    fn modules(dir: &Path, m: &Value) -> Result<Option<(Pooling, bool, usize, bool, String)>> {
+    /// its width, from its folder's config.json), the Dense modules after it (each its folder's config.json and weights), a Normalize module after them or
+    /// none (a CrossEncoder's (`cross`) has none: its last Dense module gives the scores). None where no Pooling module is named.
+    fn modules(dir: &Path, m: &Value, cross: bool) -> Result<Option<Modules>> {
         let list = m.as_array().ok_or_else(|| Error("modules.json is not a list".into()))?;
-        let (mut pool, mut normalize) = (None, false);
+        let (mut pool, mut dense, mut normalize) = (None, Vec::new(), false);
         for (i, e) in list.iter().enumerate() {
             let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
             let path = e.get("path").and_then(Value::as_str).unwrap_or("");
@@ -194,16 +374,30 @@ impl Spec {
                     return err(format!("modules.json: the Pooling module's folder {path:?} is not a folder of the release"))
                 }
                 "Pooling" if pool.is_none() => pool = Some(path),
-                "Normalize" if pool.is_some() && !normalize => normalize = true,
+                "Dense" if pool.is_some() && !normalize && !plain_folder(path) => {
+                    return err(format!("modules.json: the Dense module's folder {path:?} is not a folder of the release"))
+                }
+                "Dense" if pool.is_some() && !normalize => dense.push(Self::dense(dir, path)?),
+                "Normalize" if pool.is_some() && !normalize && !cross => normalize = true,
                 other => {
                     return err(format!(
-                        "modules.json: module {i} is sentence-transformers' {other} ({path:?}), which is not read yet: an embedding model of a Transformer, \
-                         a Pooling and a Normalize module is"
+                        "modules.json: module {i} is sentence-transformers' {other} ({path:?}), which is not read yet here: an embedding model of a \
+                         Transformer, a Pooling module, Dense modules and a Normalize module is, and a CrossEncoder of a Transformer, a Pooling module and \
+                         Dense modules"
                     ))
                 }
             }
         }
-        let Some(path) = pool else { return Ok(None) };
+        let Some(path) = pool else {
+            if cross {
+                return err("modules.json names no Pooling module in a CrossEncoder: its score head is the checkpoint's own (sentence-transformers' \
+                     sequence-classification Transformer), which is not read yet");
+            }
+            return Ok(None);
+        };
+        if cross && dense.is_empty() {
+            return err("a CrossEncoder with no Dense module after its pooling: no score head is said");
+        }
         let f = format!("{path}/config.json");
         let pc = json_file(dir, &f)?.ok_or_else(|| Error(format!("modules.json names a Pooling module in {path}, which has no config.json")))?;
         let modes: Vec<Pooling> = match pc.get("pooling_mode") {
@@ -225,7 +419,59 @@ impl Spec {
             .and_then(Value::as_u64)
             .ok_or_else(|| Error(format!("{f}: no word_embedding_dimension")))? as usize;
         let include_prompt = pc.get("include_prompt").and_then(Value::as_bool).unwrap_or(true);
-        Ok(Some((mode, include_prompt, width, normalize, f)))
+        // (each Dense module takes the one before it's outputs, the first the pooled vector)
+        let mut into = width;
+        for d in &dense {
+            if d.inputs != into {
+                return err(format!("modules.json: a Dense module of {} inputs after {into} values", d.inputs));
+            }
+            into = d.outputs;
+        }
+        Ok(Some(Modules { pooling: mode, include_prompt, width, dense, normalize, from: f }))
+    }
+
+    /// A Dense module of the release, from its folder `path`: its `config.json` (in and out features, the bias, the activation) and its weights
+    /// (`model.safetensors`: `linear.weight` [out, in], `linear.bias` [out] where it has one; f32, bf16 or f16, read as f32).
+    fn dense(dir: &Path, path: &str) -> Result<Dense> {
+        let f = format!("{path}/config.json");
+        let c = json_file(dir, &f)?.ok_or_else(|| Error(format!("modules.json names a Dense module in {path}, which has no config.json")))?;
+        let n = |k: &str| c.get(k).and_then(Value::as_u64).map(|x| x as usize).filter(|&x| x > 0).ok_or_else(|| Error(format!("{f}: no {k}")));
+        let (inputs, outputs) = (n("in_features")?, n("out_features")?);
+        let bias = c.get("bias").and_then(Value::as_bool).unwrap_or(true);
+        // (sentence-transformers' default activation of a Dense module is Tanh)
+        let a = c.get("activation_function").and_then(Value::as_str).unwrap_or("torch.nn.modules.activation.Tanh");
+        let act = Act::named(a)
+            .filter(|x| *x != Act::Softmax && a.starts_with("torch.nn."))
+            .ok_or_else(|| Error(format!("{f}: activation_function {a:?} is none of torch's Identity, Tanh or Sigmoid")))?;
+        let file = dir.join(path).join("model.safetensors");
+        if !file.exists() {
+            return err(format!("{path}: no model.safetensors (a Dense module's weights in another form are not read)"));
+        }
+        let st = glyd_gpu::safetensors::File::open(&file).map_err(|e| Error(e.to_string()))?;
+        let read = |name: &str, shape: &[u64]| -> Result<Option<Vec<f32>>> {
+            let Some(t) = st.get(name) else { return Ok(None) };
+            if t.shape != shape {
+                return err(format!("{path}/model.safetensors: {name} of shape {:?}, where its config says {shape:?}", t.shape));
+            }
+            let b = st.read(t).map_err(|e| Error(e.to_string()))?;
+            Ok(Some(match t.dtype.as_str() {
+                "F32" => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+                "BF16" => b.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
+                "F16" => b.chunks_exact(2).map(|c| crate::gguf::f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+                d => return err(format!("{path}/model.safetensors: {name} is {d}, not f32, bf16 or f16")),
+            }))
+        };
+        let w = read("linear.weight", &[outputs as u64, inputs as u64])?.ok_or_else(|| Error(format!("{path}/model.safetensors: no linear.weight")))?;
+        let b = match bias {
+            true => Some(
+                read("linear.bias", &[outputs as u64])?.ok_or_else(|| Error(format!("{path}/model.safetensors: no linear.bias, where its config says one")))?,
+            ),
+            false => None,
+        };
+        if st.tensors.len() != 1 + b.is_some() as usize {
+            return err(format!("{path}/model.safetensors: tensors besides linear.weight and linear.bias"));
+        }
+        Ok(Dense { inputs, outputs, w, b, act })
     }
 
     /// The most tokens an input may have on the engine that serves the model (`engine`: a pass's rows where the model reads both ways, else its context), and
@@ -239,13 +485,22 @@ impl Spec {
         self.most.get().copied().unwrap_or(usize::MAX)
     }
 
-    /// One vector of `rows` (each token's final hidden state, `width` values a token, in order), as the release pools them, normalised where it says so.
+    /// The vector's width: the last Dense module's outputs (a reranker's, its labels), else the pooled width.
+    pub fn dims(&self) -> usize {
+        self.dense.last().map_or(self.width, |d| d.outputs)
+    }
+
+    /// One vector of `rows` (each token's final hidden state, `width` values a token, in order), as the release pools them, through its Dense modules,
+    /// normalised where it says so. A reranker's: its raw scores, one a label (the activation is the request's to ask: `Rank::act`).
     pub fn pool(&self, rows: &[f32]) -> Result<Vec<f32>> {
         let w = self.width;
         if w == 0 || rows.is_empty() || rows.len() % w != 0 {
             return err(format!("{} values of hidden states, where a token has {w}", rows.len()));
         }
         let mut v = pool(self.pooling, rows, w);
+        for d in &self.dense {
+            v = d.apply(&v);
+        }
         if self.normalize {
             normalize(&mut v);
         }
@@ -263,8 +518,8 @@ impl Spec {
                  it may be cut to (matryoshka_dimensions or is_matryoshka in config.json)."
             ));
         };
-        if dims < 1 || dims as usize > self.width {
-            return Err(format!("Model {name:?} only supports dimensions in range [1, {}], got {dims}.", self.width));
+        if dims < 1 || dims as usize > self.dims() {
+            return Err(format!("Model {name:?} only supports dimensions in range [1, {}], got {dims}.", self.dims()));
         }
         if !allowed.is_empty() && !allowed.contains(&(dims as usize)) {
             return Err(format!("Model {name:?} only supports Matryoshka dimensions {allowed:?}, got {dims}."));
@@ -345,7 +600,7 @@ pub fn base64(v: &[f32]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Three tokens of two dimensions each: [1, 2], [3, 4], [5, 6].
@@ -375,9 +630,11 @@ mod tests {
     fn spec(pooling: Pooling, normalize: bool) -> Spec {
         Spec {
             pooling,
+            dense: Vec::new(),
             normalize,
             both_ways: false,
             width: 2,
+            rank: None,
             matryoshka: None,
             prompt: String::new(),
             from: "test".into(),
@@ -490,9 +747,9 @@ mod tests {
     #[test]
     fn what_is_not_read_is_refused_in_words() {
         let pooling = r#"{"word_embedding_dimension":4,"pooling_mode_mean_tokens":true}"#;
-        let dense = MODULES.replace("2_Normalize", "2_Dense").replace("models.Normalize", "models.Dense");
-        let e = Spec::read(&release(&[("config.json", r#"{"hidden_size":4}"#), ("modules.json", &dense), ("1_Pooling/config.json", pooling)])).unwrap_err();
-        assert!(e.msg.contains("Dense") && e.msg.contains("not read yet"), "{e}");
+        let other = MODULES.replace("2_Normalize", "2_LayerNorm").replace("models.Normalize", "models.LayerNorm");
+        let e = Spec::read(&release(&[("config.json", r#"{"hidden_size":4}"#), ("modules.json", &other), ("1_Pooling/config.json", pooling)])).unwrap_err();
+        assert!(e.msg.contains("LayerNorm") && e.msg.contains("not read yet"), "{e}");
         let two = r#"{"word_embedding_dimension":4,"pooling_mode_mean_tokens":true,"pooling_mode_max_tokens":true}"#;
         let e = Spec::read(&release(&[("config.json", r#"{"hidden_size":4}"#), ("modules.json", MODULES), ("1_Pooling/config.json", two)])).unwrap_err();
         assert!(e.msg.contains("2 pooling modes"), "{e}");
@@ -511,5 +768,152 @@ mod tests {
         let away = MODULES.replace("1_Pooling", "../x");
         let e = Spec::read(&release(&[("config.json", r#"{"hidden_size":4}"#), ("modules.json", &away)])).unwrap_err();
         assert!(e.msg.contains("not a folder of the release"), "{e}");
+    }
+
+    /// A safetensors file of f32 tensors (name, shape, values), as sentence-transformers saves a Dense module's weights.
+    pub(crate) fn safetensors(tensors: &[(&str, &[u64], &[f32])]) -> Vec<u8> {
+        let (mut head, mut data) = (Vec::new(), Vec::new());
+        for (name, shape, v) in tensors {
+            let at = data.len();
+            data.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+            head.push(format!("\"{name}\":{{\"dtype\":\"F32\",\"shape\":{shape:?},\"data_offsets\":[{at},{}]}}", data.len()));
+        }
+        let head = format!("{{{}}}", head.join(","));
+        let mut out = (head.len() as u64).to_le_bytes().to_vec();
+        out.extend(head.as_bytes());
+        out.extend(data);
+        out
+    }
+
+    /// `release` with binary files beside the text ones.
+    fn release_with(files: &[(&str, &str)], bins: &[(&str, Vec<u8>)]) -> std::path::PathBuf {
+        let d = release(files);
+        for (f, b) in bins {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        }
+        d
+    }
+
+    const POOL2: &str = r#"{"embedding_dimension":2,"pooling_mode":"mean","include_prompt":true}"#;
+
+    /// sentence-transformers' Dense module after the pooling, worked by hand: the mean [3, 4] through W [[1, 0], [0, 1], [1, 1]] and the bias [0, 0, -7] is
+    /// [3, 4, 0], normalised [0.6, 0.8, 0]; with no activation said, torch's Tanh (sentence-transformers' default) of [3, 4, 0 + 0]; the vector's width
+    /// is the module's outputs, and a cut is held to it.
+    #[test]
+    fn a_dense_module_after_the_pooling_is_read_and_run() {
+        let modules = r#"[{"path":"","type":"sentence_transformers.models.Transformer"},{"path":"1_Pooling","type":"sentence_transformers.models.Pooling"},
+            {"path":"2_Dense","type":"sentence_transformers.models.Dense"},{"path":"3_Normalize","type":"sentence_transformers.models.Normalize"}]"#;
+        let w: &[f32] = &[1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let dense = r#"{"in_features":2,"out_features":3,"bias":true,"activation_function":"torch.nn.modules.linear.Identity"}"#;
+        let files = [
+            ("config.json", r#"{"hidden_size":2,"is_matryoshka":true}"#),
+            ("modules.json", modules),
+            ("1_Pooling/config.json", POOL2),
+            ("2_Dense/config.json", dense),
+        ];
+        let st = safetensors(&[("linear.weight", &[3, 2], w), ("linear.bias", &[3], &[0.0, 0.0, -7.0])]);
+        let s = Spec::read(&release_with(&files, &[("2_Dense/model.safetensors", st.clone())])).unwrap().unwrap();
+        assert_eq!((s.width, s.dims(), s.dense.len(), s.dense[0].act, s.rank.is_none()), (2, 3, 1, Act::Identity, true));
+        close(&s.pool(&ROWS).unwrap(), &[0.6, 0.8, 0.0]);
+        assert!(s.cut_check(3, "m").is_ok() && s.cut_check(4, "m").unwrap_err().contains("range [1, 3]"));
+        // (the activation left out: Tanh)
+        let tanh = files.map(|(f, t)| (f, if f == "2_Dense/config.json" { r#"{"in_features":2,"out_features":3,"bias":true}"# } else { t }));
+        let s = Spec::read(&release_with(&tanh, &[("2_Dense/model.safetensors", st.clone())])).unwrap().unwrap();
+        let mut want = [3f32.tanh(), 4f32.tanh(), (-7f32 + 7.0).tanh()];
+        normalize(&mut want);
+        close(&s.pool(&ROWS).unwrap(), &want);
+        // (refused: weights of another shape, no weights, an activation that is not torch's, inputs that are not the pooled width)
+        let wrong = safetensors(&[("linear.weight", &[2, 3], w), ("linear.bias", &[3], &[0.0; 3])]);
+        let e = Spec::read(&release_with(&files, &[("2_Dense/model.safetensors", wrong)])).unwrap_err();
+        assert!(e.msg.contains("of shape [2, 3]"), "{e}");
+        assert!(Spec::read(&release(&files)).unwrap_err().msg.contains("no model.safetensors"));
+        let odd =
+            files.map(|(f, t)| (f, if f == "2_Dense/config.json" { r#"{"in_features":2,"out_features":3,"activation_function":"mine.Gelu"}"# } else { t }));
+        assert!(Spec::read(&release_with(&odd, &[("2_Dense/model.safetensors", st.clone())])).unwrap_err().msg.contains("none of torch's"));
+        let three = files.map(|(f, t)| (f, if f == "2_Dense/config.json" { r#"{"in_features":3,"out_features":2}"# } else { t }));
+        let st3 = safetensors(&[("linear.weight", &[2, 3], w), ("linear.bias", &[2], &[0.0; 2])]);
+        assert!(Spec::read(&release_with(&three, &[("2_Dense/model.safetensors", st3)])).unwrap_err().msg.contains("of 3 inputs after 2 values"));
+    }
+
+    const CROSS_MODULES: &str = r#"[{"idx":0,"name":"0","path":"","type":"sentence_transformers.base.modules.transformer.Transformer"},
+        {"idx":1,"name":"1","path":"1_Pooling","type":"sentence_transformers.sentence_transformer.modules.pooling.Pooling"},
+        {"idx":2,"name":"2","path":"2_Dense","type":"sentence_transformers.base.modules.dense.Dense"}]"#;
+    const CROSS_ST: &str = r#"{"activation_fn":"torch.nn.modules.linear.Identity","default_prompt_name":null,"model_type":"CrossEncoder","prompts":{}}"#;
+    const CROSS_BERT: &str = r#"{"max_seq_length":32768,"modality_config":{"text":{"method":"forward"},"message":{"method":"forward","format":"structured"}}}"#;
+    const SCORE: &str = r#"{"in_features":2,"out_features":1,"bias":false,"activation_function":"torch.nn.modules.linear.Identity"}"#;
+
+    /// A reranker as Nemotron 3.5 Rerank is released: a CrossEncoder of a Transformer that reads both ways, a mean Pooling and a Dense module of one output
+    /// and no bias, its scores raw (`activation_fn` Identity), its pairs query and document messages. Its raw score of the mean [3, 4] by [0.5, -1] is
+    /// -2.5; where the release says no activation, sigmoid for one label and softmax for two.
+    #[test]
+    fn a_reranker_is_read_from_its_cross_encoder_files() {
+        let config = r#"{"model_type":"mistral3","text_config":{"model_type":"ministral3","hidden_size":2,"is_causal":false,"id2label":{"0":"LABEL_0"}},"is_causal":false}"#;
+        let files = [
+            ("config.json", config),
+            ("modules.json", CROSS_MODULES),
+            ("1_Pooling/config.json", POOL2),
+            ("2_Dense/config.json", SCORE),
+            ("config_sentence_transformers.json", CROSS_ST),
+            ("sentence_bert_config.json", CROSS_BERT),
+        ];
+        let head = || vec![("2_Dense/model.safetensors", safetensors(&[("linear.weight", &[1, 2], &[0.5, -1.0])]))];
+        let s = Spec::read(&release_with(&files, &head())).unwrap().unwrap();
+        let r = s.rank.as_ref().unwrap();
+        assert_eq!(
+            (r.labels.as_slice(), r.act, &r.pairs, s.both_ways, s.normalize, s.dims()),
+            (&["LABEL_0".to_string()][..], Act::Identity, &PairForm::Messages, true, false, 1)
+        );
+        close(&s.pool(&ROWS).unwrap(), &[-2.5]);
+        // (no activation said: sigmoid of one label; two labels, softmax over them)
+        let bare = files.map(|(f, t)| (f, if f == "config_sentence_transformers.json" { r#"{"model_type":"CrossEncoder"}"# } else { t }));
+        assert_eq!(Spec::read(&release_with(&bare, &head())).unwrap().unwrap().rank.unwrap().act, Act::Sigmoid);
+        let two = bare.map(|(f, t)| match f {
+            "2_Dense/config.json" => (f, r#"{"in_features":2,"out_features":2,"bias":false,"activation_function":"torch.nn.modules.linear.Identity"}"#),
+            "config.json" => (f, r#"{"hidden_size":2,"is_causal":false,"id2label":{"1":"yes","0":"no"}}"#),
+            _ => (f, t),
+        });
+        let s2 = Spec::read(&release_with(&two, &[("2_Dense/model.safetensors", safetensors(&[("linear.weight", &[2, 2], &[1.0, 0.0, 0.0, 1.0])]))]))
+            .unwrap()
+            .unwrap();
+        let r2 = s2.rank.unwrap();
+        assert_eq!((r2.labels, r2.act), (vec!["no".to_string(), "yes".to_string()], Act::Softmax));
+        let mut p = vec![1.0f32, 2.0];
+        Act::Softmax.apply(&mut p);
+        close(&p, &[1.0 / (1.0 + 1f32.exp()), 1f32.exp() / (1.0 + 1f32.exp())]);
+        let mut q = vec![0.0f32, -2.5];
+        Act::Sigmoid.apply(&mut q);
+        close(&q, &[0.5, 1.0 / (1.0 + 2.5f32.exp())]);
+        // (refused in words: pairs as the tokenizer's two texts, a named template, no Dense module, a Normalize module, labels that are not its scores,
+        // an activation that is not torch's)
+        let refused = |swap: &[(&str, &str)], said: &str, with_head: bool| {
+            let f: Vec<(&str, &str)> = files.iter().map(|&(f, t)| (f, swap.iter().find(|s| s.0 == f).map_or(t, |s| s.1))).collect();
+            let e = Spec::read(&release_with(&f, &if with_head { head() } else { Vec::new() })).unwrap_err();
+            assert!(e.msg.contains(said), "{said}: {e}");
+        };
+        refused(&[("sentence_bert_config.json", r#"{"max_seq_length":512}"#)], "its tokenizer's two texts", true);
+        refused(
+            &[("sentence_bert_config.json", r#"{"modality_config":{"message":{}},"processing_kwargs":{"chat_template":{"chat_template":"rerank"}}}"#)],
+            "a named template",
+            true,
+        );
+        refused(
+            &[(
+                "modules.json",
+                &CROSS_MODULES.replace(
+                    r#",
+        {"idx":2,"name":"2","path":"2_Dense","type":"sentence_transformers.base.modules.dense.Dense"}"#,
+                    "",
+                ),
+            )],
+            "no Dense module",
+            false,
+        );
+        let with_norm = CROSS_MODULES.replace("}]", r#"},{"path":"3_Normalize","type":"sentence_transformers.models.Normalize"}]"#);
+        refused(&[("modules.json", &with_norm)], "Normalize", true);
+        refused(&[("config.json", r#"{"hidden_size":2,"id2label":{"0":"a","1":"b"}}"#)], "1 scores", true);
+        refused(&[("config_sentence_transformers.json", r#"{"model_type":"CrossEncoder","activation_fn":"my.Act"}"#)], "activation_fn", true);
+        refused(&[("modules.json", r#"[{"path":"","type":"sentence_transformers.models.Transformer"}]"#)], "no Pooling module in a CrossEncoder", false);
     }
 }

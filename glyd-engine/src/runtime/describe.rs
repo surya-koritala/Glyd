@@ -725,7 +725,8 @@ fn shape_roles(shapes: &mut std::collections::BTreeMap<String, Vec<usize>>, r: &
 }
 
 /// The model types the `llama` builder reads: the pre-norm dense decoders of one attention and one gated MLP a layer. Ministral 3's (`ministral3`) is read
-/// alone, as its embedding releases have it (Nemotron 3 Embed's Ministral3Model): `ministral3_rope`.
+/// as its retrieval releases have it, which read both ways: alone (Nemotron 3 Embed's Ministral3Model) or inside Mistral 3's wrapper, its text model alone
+/// (Nemotron 3.5 Rerank's): `ministral3_rope`.
 pub const LLAMA: &[&str] = &["llama", "mistral", "qwen2", "qwen3", "ministral3"];
 
 /// Why a Ministral 3 that writes text is not read (`ministral3` with `is_causal` true or unsaid).
@@ -887,13 +888,14 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
     if c.text_type == "mistral_large4_text" {
         return mistral_large4(c);
     }
-    // (Ministral 3 is read alone, as its embedding releases have it, and not inside Mistral 3's vision-language wrapper)
+    // (Ministral 3 inside Mistral 3's vision-language wrapper: its retrieval releases', which read both ways (Nemotron 3.5 Rerank's and Embed's), the text
+    // model alone, its tower, projector and score head left by name; one that writes text is refused as Ministral 3 alone is)
     if c.nested && c.text_type == "ministral3" {
-        return err(format!(
-            "{}: Ministral 3 inside its vision-language wrapper is not read yet (its vision tower and projector, and a text model that writes text): \
-             it is read alone, as an embedding release has it (Ministral3Model)",
-            c.model_type
-        ));
+        if c.model_type != "mistral3" {
+            return err(format!("{}: Ministral 3 inside a wrapper other than Mistral 3's (mistral3) is not read", c.model_type));
+        }
+        let tied_top = c.top.get("tie_word_embeddings").and_then(|v| v.as_bool());
+        return llama_in(tc, prefix, "ministral3", tied_top, &names::MISTRAL3_RETRIEVAL);
     }
     match c.model_type.as_str() {
         "muse_spark" => return muse(c),
