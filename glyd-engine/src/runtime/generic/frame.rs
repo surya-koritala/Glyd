@@ -88,13 +88,23 @@ impl Reading<'_> {
         if t[&embed].1 != [vocab, d] {
             self.no.push(format!("{embed}: {:?}, where vocab_size and hidden_size make [{vocab}, {d}]", t[&embed].1));
         }
-        // (the final norm: the one norm of the hidden width at the text model's top)
-        let finals: Vec<String> =
-            ["norm.weight", "final_layernorm.weight", "final_norm.weight"].iter().map(|f| format!("{prefix}{f}")).filter(|n| t.contains_key(n)).collect();
+        // (the final norm: the one norm of the hidden width at the text model's top; under another name where the family's options file names it)
+        let named = self.o.final_norm.as_ref().map(|f| format!("{}.weight", f.is));
+        let finals: Vec<String> = ["norm.weight", "final_layernorm.weight", "final_norm.weight"]
+            .into_iter()
+            .chain(named.as_deref())
+            .map(|f| format!("{prefix}{f}"))
+            .filter(|n| t.contains_key(n))
+            .collect();
+        if let (Some(n), [f]) = (&named, &finals[..]) {
+            if f.ends_with(n.as_str()) {
+                self.used("final_norm", format!("{n:?}"));
+            }
+        }
         let final_norm = match &finals[..] {
             [f] => self.claim(f.clone()),
             [] => {
-                self.no.push(format!("no final norm ({prefix}norm.weight)"));
+                self.no.push(format!("no final norm ({prefix}norm.weight){}", options::add("final_norm")));
                 String::new()
             }
             _ => {

@@ -30,9 +30,16 @@ pub const OPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "attention_gate",
-        "\"sigmoid_in_query\"",
-        "the attention's output gate in its queries' product: each head's query rows then its gate rows, the output times the sigmoid of the gate; \
-         its presence is the config's `attn_output_gate`",
+        "\"sigmoid_in_query\" | \"sigmoid_a_head\"",
+        "the attention's output gate: in its queries' product (each head's query rows then its gate rows, the output times the sigmoid of the gate; \
+         present where the config's `attn_output_gate` says), or a value a head of its own product of the layer's normed input (`gate_proj` [heads, \
+         hidden]), each head's output times its sigmoid",
+    ),
+    ("activation", "an activation (\"silu\", ...)", "the MLPs' and the experts' activation, where the config names none (`hidden_act`)"),
+    (
+        "final_norm",
+        "a tensor's name under the text model",
+        "the norm after the last layer, where the checkpoint names it otherwise than `norm`, `final_norm` or `final_layernorm` (LFM's `embedding_norm`)",
     ),
     (
         "linear_gate",
@@ -86,6 +93,7 @@ pub enum NormWeight {
 #[serde(rename_all = "snake_case")]
 pub enum AttentionGate {
     SigmoidInQuery,
+    SigmoidAHead,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -134,6 +142,8 @@ pub struct Options {
     pub norm_weight: Option<Said<NormWeight>>,
     pub attention_gate: Option<Said<AttentionGate>>,
     pub linear_gate: Option<Said<String>>,
+    pub activation: Option<Said<String>>,
+    pub final_norm: Option<Said<String>>,
     pub linear_rounding: Option<Said<LinearRounding>>,
     pub router_renorm: Option<Said<bool>>,
     pub rotary: Option<Said<Rotary>>,
@@ -185,7 +195,7 @@ impl Options {
                 }
             )*};
         }
-        each!(norm_weight, attention_gate, linear_gate, linear_rounding, router_renorm, rotary, draft_layers, tied_head, unread);
+        each!(norm_weight, attention_gate, linear_gate, activation, final_norm, linear_rounding, router_renorm, rotary, draft_layers, tied_head, unread);
         self.model_types.extend(o.model_types.iter().cloned());
         self.files.extend(o.files.iter().copied());
         Ok(())
@@ -214,8 +224,15 @@ impl Options {
                 return Err(format!("unread.is = {:?}: not prefixes of tensors' names, each ending in a dot", u.is));
             }
         }
-        if let Some(g) = &self.linear_gate {
-            super::super::describe::act(&g.is).map_err(|e| format!("linear_gate.is: {}", e.msg))?;
+        for (name, a) in [("linear_gate", &self.linear_gate), ("activation", &self.activation)] {
+            if let Some(g) = a {
+                super::super::describe::act(&g.is).map_err(|e| format!("{name}.is: {}", e.msg))?;
+            }
+        }
+        if let Some(f) = &self.final_norm {
+            if f.is.is_empty() || f.is.contains('.') {
+                return Err(format!("final_norm.is = {:?}: not a norm's name under the text model (its weight's, without .weight)", f.is));
+            }
         }
         Ok(())
     }
@@ -230,7 +247,7 @@ impl Options {
                 }
             )*};
         }
-        each!(norm_weight, attention_gate, linear_gate, linear_rounding, router_renorm, rotary, draft_layers, tied_head, unread);
+        each!(norm_weight, attention_gate, linear_gate, activation, final_norm, linear_rounding, router_renorm, rotary, draft_layers, tied_head, unread);
         v
     }
 

@@ -1,2 +1,2 @@
-outcome: refused: config keys norm_eps, conv_L_cache, conv_bias
-why: the gated short convolution (conv_L_cache), a mixer the class does not take, as the release's header is
+outcome: equal
+why: the config LFM3's GGUF row makes of the file's metadata, with families/lfm3.toml, reads as the builder reads it, as the release's header does

@@ -8,7 +8,7 @@
 use super::super::describe::{act, Source};
 use super::super::kinds::*;
 use super::options::{self, LinearRounding as Rounds};
-use super::{Layer, Reading, Recogniser};
+use super::{Layer, MixKind, Reading, Recogniser};
 
 pub(super) const RECOGNISER: Recogniser = Recogniser {
     kind: "Gated DeltaNet: a linear attention of one decay a value head",
@@ -186,9 +186,10 @@ impl Reading<'_> {
         })
     }
 
-    /// Which layers are linear by the config, held to the checkpoint (`linear`: the layers whose tensors are a Gated DeltaNet): `layer_types` (read by
-    /// the attention's options), or every layer but each `full_attention_interval`-th, which `layer_types` must agree with where both are said.
-    pub(super) fn delta_layers(&mut self, types: Option<&[String]>, linear: &[bool]) {
+    /// Each layer's mixer by the config, held to the checkpoint's (`kinds`: what each layer's tensors are): `layer_types` (read by the attention's
+    /// options: "linear_attention" a Gated DeltaNet, "conv" a short convolution, else an attention), or every layer but each
+    /// `full_attention_interval`-th linear, which `layer_types` must agree with where both are said.
+    pub(super) fn mixer_layers(&mut self, types: Option<&[String]>, kinds: &[MixKind]) {
         let interval = match self.k.opt_usize("full_attention_interval") {
             Ok(i) => i,
             Err(e) => {
@@ -196,15 +197,20 @@ impl Reading<'_> {
                 return;
             }
         };
-        let by_interval: Option<Vec<bool>> = match interval {
+        let by_interval: Option<Vec<MixKind>> = match interval {
             Some(0) => {
                 self.no.push("full_attention_interval = 0: no layer of full attention".into());
                 return;
             }
-            Some(i) => Some((0..linear.len()).map(|l| (l + 1) % i != 0).collect()),
+            Some(i) => Some((0..kinds.len()).map(|l| if (l + 1) % i != 0 { MixKind::Delta } else { MixKind::Attention }).collect()),
             None => None,
         };
-        let by_types: Option<Vec<bool>> = types.map(|t| t.iter().map(|s| s == "linear_attention").collect());
+        let of = |s: &String| match s.as_str() {
+            "linear_attention" => MixKind::Delta,
+            "conv" => MixKind::Conv,
+            _ => MixKind::Attention,
+        };
+        let by_types: Option<Vec<MixKind>> = types.map(|t| t.iter().map(of).collect());
         if let (Some(a), Some(b)) = (&by_interval, &by_types) {
             if a != b {
                 self.no.push("full_attention_interval and layer_types place the linear layers differently".into());
@@ -212,16 +218,14 @@ impl Reading<'_> {
             }
         }
         let Some(said) = by_types.or(by_interval) else {
-            if linear.iter().any(|x| *x) {
-                self.no.push("which layers are linear attentions, the config does not say (layer_types, full_attention_interval)".into());
+            if kinds.iter().any(|k| *k != MixKind::Attention) {
+                self.no.push("which layers are linear attentions or convolutions, the config does not say (layer_types, full_attention_interval)".into());
             }
             return;
         };
-        for (l, &is) in linear.iter().enumerate() {
-            let want = said[l];
-            if want != is {
-                let (a, b) = if want { ("a linear attention", "an attention") } else { ("an attention", "a linear attention") };
-                self.layer_no(l, format!("the config makes it {a}, the checkpoint {b}"));
+        for (l, &is) in kinds.iter().enumerate() {
+            if said[l] != is {
+                self.layer_no(l, format!("the config makes it {}, the checkpoint {}", said[l].said(), is.said()));
             }
         }
     }
