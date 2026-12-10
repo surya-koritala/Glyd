@@ -111,9 +111,9 @@ model:
 request whose prompt and reply cannot both fit ("Context length exceeded" in Hermes's words). `hermes chat -q "TASK" -Q -t file` runs one task with its file
 tools. At its first run it downloads a command scanner of its own into `~/.hermes/bin`.
 
-**Reasoning efforts.** A client that sends OpenAI's efforts (`reasoning_effort`, or the Responses API's `reasoning.effort`) to a model whose template takes
-others is refused by the template: Qwen4's takes `off`, `low`, `high` and `xhigh`, and refuses `none`, `minimal` and `medium`. Give the server a table from
-the one to the other: `--reasoning-effort-map '{"none":{"enable_thinking":false},"minimal":{"enable_thinking":false},"medium":"high"}'`.
+**Reasoning efforts.** A client may send any of OpenAI's efforts (`reasoning_effort`, or the Responses API's `reasoning.effort`) to a model whose template
+takes others: the server gives each the nearest the template takes (Qwen4's takes `low`, `high` and `xhigh`: `none` and `minimal` are thinking off, `medium`
+is `high`, `max` is `xhigh`). `--reasoning-effort-map` changes it effort by effort (the API reference, The chat template's arguments).
 
 ## What is checked
 

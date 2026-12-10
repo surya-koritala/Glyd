@@ -952,6 +952,20 @@ impl Operator {
     fn json(&self) -> (Value, Value) {
         (Value::Object(self.template_kwargs.clone()), Value::Object(self.effort_map.clone()))
     }
+
+    /// What requests are served with for the chat template `chat`: the operator's settings, its table from an effort to what the template is given made whole
+    /// by the template's own (`Chat::effort_table`: each effort the template refuses given the nearest it takes), the operator's entry first where both name an
+    /// effort.
+    pub fn for_template(&self, chat: Option<&Chat>) -> std::borrow::Cow<'_, Operator> {
+        let named = |e: &str| self.effort_map.iter().any(|(k, _)| k == e);
+        let more: Vec<(String, Value)> = chat.map_or(&[][..], Chat::effort_table).iter().filter(|(e, _)| !named(e)).cloned().collect();
+        if more.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut op = self.clone();
+        op.effort_map.extend(more);
+        std::borrow::Cow::Owned(op)
+    }
 }
 
 /// `request_of` on a server with the operator's defaults `op` for the chat template. The template's arguments, the later over the earlier: the operator's defaults, the
@@ -2695,7 +2709,7 @@ fn prepare_as(sh: &Shared, o: &Value, chat: bool) -> std::result::Result<Prepare
         return Err(bad(why));
     }
     let window = window_of(sh, o);
-    let mut r = request_with(o, window, &sh.defaults, &sh.operator);
+    let mut r = request_with(o, window, &sh.defaults, &sh.operator.for_template(sh.chat.as_ref()));
     r.params.logit_bias = logit_bias_of(o, sh.vocab).unwrap_or_default();
     with_breakers(sh, o, &mut r.params);
     r.params.bad_words = bad_words_of(sh, o).map_err(bad)?;
@@ -2829,7 +2843,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
         return bad(s, &why);
     }
     let priority = priority_in(sh, &v, caller()).unwrap_or(0);
-    let mut r = request_with(&v, sh.window, &sh.defaults, &sh.operator);
+    let mut r = request_with(&v, sh.window, &sh.defaults, &sh.operator.for_template(sh.chat.as_ref()));
     // (the whole row is read for a draw with a bias: its tokens are the vocabulary's, which the engine's logits are as wide as)
     r.params.logit_bias = logit_bias_of(&v, sh.vocab).unwrap_or_default();
     with_breakers(sh, &v, &mut r.params);
@@ -4476,7 +4490,7 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
                 ("thinking", sh.operator.thinking().map_or(Value::Null, Value::Bool)),
                 // (the operator's: the template arguments a request that names none gets, and what its table gives each `reasoning_effort`)
                 ("chat_template_kwargs", sh.operator.json().0),
-                ("reasoning_effort_map", sh.operator.json().1),
+                ("reasoning_effort_map", sh.operator.for_template(sh.chat.as_ref()).json().1),
                 // (the most tokens a reply's thinking may be where the request names no budget; null: no bound)
                 ("reasoning_budget", sh.operator.reasoning_budget.map_or(Value::Null, |b| Value::from(b as u64))),
                 // (log-probabilities name their tokens `token_id:N` where a request does not say: `--return-tokens-as-token-ids`)
@@ -10842,6 +10856,54 @@ pub(crate) mod tests {
         assert_eq!(
             at(&post_k(plain, "/apply-template", r#"{"messages":[{"role":"user","content":"hi"}]}"#), &["prompt"]).as_str(),
             Some("hi|think=|effort=|lang=|budget=")
+        );
+    }
+
+    /// #1005: Qwen4's template (its release's, recorded) takes the efforts xhigh, high and low and raises on any other. Each of OpenAI's efforts reaches it as the
+    /// table made from the template says, with no flag: none and minimal as thinking off (the template's `off`), medium as high, max as xhigh, the others as they
+    /// are; the operator's `--reasoning-effort-map` goes over the table effort by effort; /v1/glyd/info says the table requests are served with. A template that
+    /// takes every effort (the made-up one of #567) has no table.
+    #[test]
+    fn qwen4s_template_is_given_the_nearest_effort_it_takes() {
+        let qwen4 = || Chat::from_template(include_str!("../tests/fixtures/chat_qwen4.jinja")).unwrap();
+        let table = |c: &Chat| json::to_compact(&Value::Object(c.effort_table().to_vec()));
+        assert_eq!(table(&qwen4()), r#"{"none":{"enable_thinking":false},"minimal":{"enable_thinking":false},"medium":"high","max":"xhigh"}"#);
+        assert_eq!(table(&Chat::from_template(SAYS).unwrap()), "{}");
+        let said = |addr: std::net::SocketAddr, effort: &str| {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"reasoning_effort":"{effort}"}}"#);
+            let d = post_k(addr, "/apply-template", &body);
+            let p = at(&d, &["prompt"]).as_str().unwrap_or_else(|| panic!("{effort}: {}", json::to_compact(&d))).to_string();
+            let line = p.split('\n').nth(1).unwrap_or("").trim_end_matches("<|im_end|>").to_string();
+            (line, !p.ends_with("<think></think>"))
+        };
+        let addr = serve_operator(Some(qwen4()), Operator::default());
+        for (effort, want, thinks) in [
+            ("none", "Reasoning effort is set to off.", false),
+            ("minimal", "Reasoning effort is set to off.", false),
+            ("low", "Reasoning effort is set to low.", true),
+            ("medium", "Reasoning effort is set to high.", true),
+            ("high", "Reasoning effort is set to high.", true),
+            ("xhigh", "Reasoning effort is set to xhigh.", true),
+            ("max", "Reasoning effort is set to xhigh.", true),
+        ] {
+            assert_eq!(said(addr, effort), (want.to_string(), thinks), "{effort}");
+        }
+        // a chat with each is answered (the release's template refused none, minimal, medium and max with a 400 before)
+        for effort in EFFORTS {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":2,"reasoning_effort":"{effort}"}}"#);
+            assert_eq!(at(&post_k(addr, "/v1/chat/completions", &body), &["object"]).as_str(), Some("chat.completion"), "{effort}");
+        }
+        let d = whole_get(addr, "/v1/glyd/info");
+        assert_eq!(json::to_compact(at(&d, &["defaults", "reasoning_effort_map"])), table(&qwen4()));
+        // the operator's table over the template's: medium as low; minimal is then still thinking off
+        let op = Operator { effort_map: vec![("medium".to_string(), Value::from("low"))], ..Operator::default() };
+        let addr = serve_operator(Some(qwen4()), op);
+        assert_eq!(said(addr, "medium").0, "Reasoning effort is set to low.");
+        assert_eq!(said(addr, "minimal").0, "Reasoning effort is set to off.");
+        let d = whole_get(addr, "/v1/glyd/info");
+        assert_eq!(
+            json::to_compact(at(&d, &["defaults", "reasoning_effort_map"])),
+            r#"{"medium":"low","none":{"enable_thinking":false},"minimal":{"enable_thinking":false},"max":"xhigh"}"#
         );
     }
 
