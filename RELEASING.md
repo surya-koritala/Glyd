@@ -65,14 +65,17 @@ deploy.
    `gh run watch` follows it. A draft made by hand keeps its notes; without one, the pipeline makes it with the CHANGELOG's section.
 4. When the run's `release-files` job has passed: `scripts/release.sh files X.Y.Z` opens the pull request of `Formula/glyd.rb` and
    `winget/manifests/g/Glyd/Glyd/X.Y.Z/` (from the run's artifact, signed off by you, auto-merge on), and `scripts/release.sh tap X.Y.Z`
-   puts the formula in the tap. Then `scripts/release.sh check X.Y.Z`: the install check by hand, Homebrew included
-   (`gh workflow run release.yml --ref main -f task=install-check -f tag=vX.Y.Z`).
+   puts the formula in the tap (the tap's clone is given this clone's `user.name` and `user.email`). Then
+   `scripts/release.sh check X.Y.Z`: the install check by hand, Homebrew included (`gh workflow run release.yml --ref main -f task=install-check
+   -f tag=vX.Y.Z`), its run asked after every 3 minutes until it ends.
 5. winget: once the files' pull request has merged, a pull request to microsoft/winget-pkgs that adds that folder as it is
    (`wingetcreate submit winget/manifests/g/Glyd/Glyd/X.Y.Z`, or a fork and a pull request by hand).
-6. getglyd.com: the owner puts the tag's `scripts/install.sh` and `scripts/install.ps1` at the site's root (content type `text/plain`,
-   `Cache-Control: no-cache`) and invalidates `/install.sh` and `/install.ps1` in its CDN; then
-   `curl -fsSL https://getglyd.com/install.sh | cmp - <(git show vX.Y.Z:scripts/install.sh)`, and the same for `install.ps1`.
-   The site repository's pull request (release data, post) is the owner's to approve.
+6. getglyd.com: a pull request to the site's repository, which the owner approves (its own RELEASING.md has the steps): the tag's
+   `scripts/install.sh` and `scripts/install.ps1` copied into its `public/` byte for byte, the release data and the post set to X.Y.Z.
+   The site's deploy puts them at its root (content type `text/plain`, `Cache-Control: no-cache`). Not a copy into the bucket by hand: each
+   deploy writes what the repository holds over the bucket and removes an installer it does not hold, so a hand copy lasts until the next one.
+   Once the pull request has merged and deployed: `curl -fsSL https://getglyd.com/install.sh | cmp - <(git show vX.Y.Z:scripts/install.sh)`,
+   and the same for `install.ps1`.
 7. Post (r/LocalLLaMA etc.) only after 1-6 are live and a clean install works.
 
 The consumer benchmarks are by hand, never part of a release: `gh workflow run release.yml --ref main -f task=consumer-bench`.
