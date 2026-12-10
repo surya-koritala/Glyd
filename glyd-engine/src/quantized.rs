@@ -1774,7 +1774,12 @@ fn resolve_in(
         return Ok(dir.map(|d| format!("{}{level}", d.display())));
     }
     check(&text, path)?;
-    let wanted = hub::wanted(&remote);
+    // (the shards in folders a root index names, where it names any, that hold a tensor the description reads, as the download of a release takes
+    // them (src/store.rs `folder_shards`): Cosmos3-Edge-FP8's text model in `transformer/`, which `wanted` alone, the files at the top, left out)
+    let wanted = match hub.folder_index(&remote) {
+        Ok(Some(index)) => hub::wanted_reading(&remote, &crate::store::folder_shards(&remote, &index, Some(&text)).unwrap_or_default()),
+        _ => hub::wanted(&remote),
+    };
     let need = hub.missing(&remote, &wanted);
     if need > 0 {
         log(&format!("glyd: {path} is a quantized checkpoint: downloading it ({:.1} GB)", need as f64 / 1e9));
