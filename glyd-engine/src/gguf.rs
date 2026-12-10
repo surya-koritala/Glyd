@@ -954,11 +954,53 @@ fn quantized_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>)
     Ok(())
 }
 
+/// `rows_of` for a release's tensor the file stores turned (`Out::turn`) or spreads over tensors (`Out::gather`): each stored tensor's values whole
+/// (decoded where quantized), then each row of the release's from them.
+fn gathered_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
+    let mut whole: std::collections::BTreeMap<usize, Vec<f32>> = std::collections::BTreeMap::new();
+    for s in o.sources() {
+        let t = &f.gguf.tensors[s];
+        let v = values_of(f, t)?;
+        // (a turned tensor is the release's rows by its columns; a spread one's rows are whole rows of the release's columns)
+        let fits = match o.turn {
+            Some(_) => v.len() as u64 == o.rows * o.cols,
+            None => v.len() as u64 % o.cols == 0 && o.gather.iter().filter(|g| g.0 == s).all(|g| (g.1 + 1) * o.cols <= v.len() as u64),
+        };
+        if !fits {
+            return Err(Refusal::new(format!("{}: {} values, which do not hold {}'s rows of {}", t.name, v.len(), o.name, o.cols), ""));
+        }
+        whole.insert(s, v);
+    }
+    let mut row: Vec<f32> = Vec::with_capacity(o.cols as usize);
+    for i in 0..o.rows {
+        row.clear();
+        match o.turn {
+            Some(flip) => {
+                let (v, r) = (&whole[&o.src], if flip { o.rows - 1 - i } else { i });
+                for j in 0..o.cols {
+                    row.push(undone(o.values, v[(j * o.rows + r) as usize], &o.name)?);
+                }
+            }
+            None => {
+                let (s, r) = o.gather[i as usize];
+                for x in &whole[&s][(r * o.cols) as usize..((r + 1) * o.cols) as usize] {
+                    row.push(undone(o.values, *x, &o.name)?);
+                }
+            }
+        }
+        each(&row, None)?;
+    }
+    Ok(())
+}
+
 /// The release's tensor `o` of the file `f`, a row at a time: `each(row, values)` with its values (as f32, the converter's changes undone), or for a BF16
 /// tensor stored as released, its bytes (`raw`).
 fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     if !o.join.is_empty() {
         return joined_rows(f, o, each);
+    }
+    if o.turn.is_some() || !o.gather.is_empty() {
+        return gathered_rows(f, o, each);
     }
     let t = &f.gguf.tensors[o.src];
     if gguf_quant::block(t.ty).is_some() {
@@ -1008,8 +1050,8 @@ fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Don
 /// `lossy`: the file is a quantized one, whose matrices are rounded to bf16 (a quantized tensor's decoded values, and a matrix it keeps in F16 or F32).
 fn in_bf16(f: &File, o: &Out, lossy: bool) -> Done<bool> {
     let t = &f.gguf.tensors[o.src];
-    // (a tensor joined from parts is stored as released where every part is BF16)
-    if o.values == Values::Stored && std::iter::once(o.src).chain(o.join.iter().map(|p| p.src)).all(|s| f.gguf.tensors[s].ty == BF16) {
+    // (a tensor joined from parts or rows of several is stored as released where every one is BF16)
+    if o.values == Values::Stored && o.sources().iter().all(|&s| f.gguf.tensors[s].ty == BF16) {
         return Ok(true);
     }
     if matches!(o.values, Values::LogNeg | Values::Log) {
@@ -1045,7 +1087,14 @@ fn in_bf16(f: &File, o: &Out, lossy: bool) -> Done<bool> {
 /// Whether llama.cpp's converter stores the tensor `name` of `dims` dimensions in f32 whatever the file's type (a vector, a norm, a router, a convolution, a
 /// name not ending in `.weight`): such a tensor's f32 values may be the release's own f32 ones (a router a release keeps in f32), which are kept so.
 fn kept_wide(name: &str, dims: usize) -> bool {
-    dims <= 1 || name.ends_with("_norm.weight") || !name.ends_with(".weight") || name.contains(".ffn_gate_inp") || name.contains(".ssm_conv1d")
+    dims <= 1
+        || name.ends_with("_norm.weight")
+        || !name.ends_with(".weight")
+        || name.contains(".ffn_gate_inp")
+        || name.contains(".ssm_conv1d")
+        // (Inkling 2's depth mix's queries and its loop's cross-pass queries, which its release keeps in f32)
+        || name.ends_with("_res_query.weight")
+        || name.ends_with(".loop_msg_query.weight")
 }
 
 /// The bf16 value nearest `v`, ties to the even one (a bf16 value is itself; a finite value past the largest bf16 is the largest).
