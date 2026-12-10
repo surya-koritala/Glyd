@@ -20,8 +20,8 @@ pools' in `.github/scripts/aws/runners.sh`); the repository variables say only w
 | `AWS_CI` | `on` (set by the scaler) | The AWS pools are used: the PC's overflow (`ci-cpu`), `aws-linux-x64`, aarch64 Linux (`aws-linux-arm64`) and Windows (`aws-windows-x64`). `capped` (near a spending cap), `fallback` (no machine could be started) or anything else: the PC's jobs wait for the PC, the platform jobs go to GitHub's runners. |
 | `MACOS_RUNNER` | `["self-hosted","glyd-mac"]` | The owner's Mac takes the macOS jobs when a runner with these labels is online at the run's start (`mac-route`). Unset: GitHub's `macos-latest`. |
 | `MACOS_FALLBACK` | run ids between spaces (written by the scaler) | A run listed here sends its macOS job to GitHub's `macos-latest`: the scaler lists a run whose `glyd-mac` job waited 10 minutes (the Mac went to sleep), cancels it and runs its failed jobs again. |
-| `GPU_TEST_RUNNER` | `["self-hosted","linux","gpu-pool"]` | The GPU tests (`gpu-tests.yml`): the PC's GPU and the AWS L4 runners started by hand. Unset: `GPU_RUNNER`'s machine. |
-| `GPU_RUNNER` | `["self-hosted","linux","gpu"]` | The PC's GPU: the speed gate (`task=gpu-bench`), and `release.yml`'s install on a GPU and consumer bench. Unset: no GPU job runs (`task=gpu` and `task=gpu-bench` fail and say so). |
+| `GPU_TEST_RUNNER` | `["self-hosted","linux","gpu-pool"]` | The GPU tests (`gpu-tests.yml`) and `release.yml`'s install on a GPU: the PC's GPU and the AWS L4 runners started by hand, whichever is free first (the release's job does not queue behind a pull request's GPU job while an L4 runner is up; with none up it waits for the PC's card; the workflow starts no machine). Unset: `GPU_RUNNER`'s machine. |
+| `GPU_RUNNER` | `["self-hosted","linux","gpu"]` | The PC's GPU: the speed gate (`task=gpu-bench`) and `release.yml`'s consumer bench, and the GPU jobs where `GPU_TEST_RUNNER` is unset. Unset: no GPU job runs (`task=gpu` and `task=gpu-bench` fail and say so). |
 | `SCALER_RUNNER` | `["self-hosted","scaler"]` | `runners.yml`'s scaler loop, on the PC's one scaler runner. Unset: GitHub's `ubuntu-latest`. |
 
 The AWS pools' own settings (`AWS_SCALER`, `AWS_OVERFLOW_AFTER`, `AWS_MAX_MACHINES`, `AWS_MAX_POOL`, the caps, the images, `AWS_CI_CPU_TYPE`) are the
@@ -73,8 +73,8 @@ breaks after a merge, fixing it comes first. GitHub's merge queue needs an organ
 
 | Jobs of `ci.yml` (and others) | Runners | Container |
 |---|---|---|
-| `gpu` (the GPU tests, `gpu-tests.yml`) | `GPU_TEST_RUNNER`'s pool, the PC's GPU runner among them | CUDA devel image, `--gpus all`, memory capped |
-| `gpu-bench` (by hand), and `release.yml`'s install on a GPU and consumer bench | `GPU_RUNNER` (the PC's GPU runner) | the same, capped |
+| `gpu` (the GPU tests, `gpu-tests.yml`), and `release.yml`'s install on a GPU | `GPU_TEST_RUNNER`'s pool, the PC's GPU runner among them | CUDA devel image, `--gpus all`, memory capped |
+| `gpu-bench` (by hand), and `release.yml`'s consumer bench | `GPU_RUNNER` (the PC's GPU runner) | the same, capped |
 | `codec`, `engine`, `plans`, `engine-release`, `msrv` | the PC's four CPU runners (`ci-cpu`; 8 cores and 12 GiB each, systemd's limits) | none (on the host: `.github/actions/pc-job` gives each its own home, 8 cargo jobs, and the engine's tests as many at once as 12 GiB holds) |
 | `changes`, `check`, `site`, `tree`, `signoff`, `gate`, `full`, `result`, `main-state`, `site-deploy` | the PC's two light runners (`ci-light`; 4 cores and 8 GiB each) | none |
 | `kernels`, `starlings`; `starlings-ci.yml`'s Linux jobs; `release.yml`'s rehearsal of the Linux x86_64 builds | the PC's CPU runners (`CI_RUNNER`) | `kernels`: CUDA 13.0.3 devel image, `--memory=28g --memory-swap=28g`, nvcc processes limited to 2 |
