@@ -684,7 +684,7 @@ pub fn read(g: &Gguf, data: gguf_arch::Data) -> Done<(&'static gguf_arch::Row, s
     let arch = g.str("general.architecture").ok_or_else(|| Refusal::new("the GGUF's metadata has no general.architecture", ""))?;
     let row = gguf_arch::row_for(g)?;
     if let Some(s) = g.str(&format!("{arch}.rope.scaling.type")).filter(|s| *s != "none") {
-        if !row.keys.iter().flat_map(|g| g.iter()).any(|(_, k)| matches!(k, gguf_arch::Get::Scaling)) {
+        if !gguf_arch::keys_of(row).iter().any(|(_, k, _)| matches!(k, gguf_arch::Get::Scaling)) {
             return Err(Refusal::unsupported(format!("rope scaling ({s}): not supported yet for GGUF architecture {arch}"), ""));
         }
     }
@@ -694,9 +694,20 @@ pub fn read(g: &Gguf, data: gguf_arch::Data) -> Done<(&'static gguf_arch::Row, s
     if layers > g.tensors.len() as u64 {
         return Err(Refusal::new(format!("{layers} layers in the GGUF's metadata, and {} tensors in the file", g.tensors.len()), ""));
     }
-    let d =
-        crate::runtime::describe::describe(&cfg).map_err(|e| Refusal::unsupported(format!("the config made of the GGUF ({}): {}", row.family, e.msg), ""))?;
-    let mut outs = gguf_arch::plan(g, row, &cfg, &d.names())?;
+    let d = crate::runtime::describe::describe(&cfg).map_err(|e| {
+        if gguf_arch::is_generic(row) {
+            // (an architecture no row names, whose standard keys make a config no family's description takes: the keys it left said)
+            let keys = gguf_arch::unread_keys(g, row);
+            let left = if keys.is_empty() { String::new() } else { format!("; the metadata keys nothing reads: {}", keys.join(", ")) };
+            Refusal::unsupported(
+                format!("GGUF architecture {arch}: no family the engine runs has this GGUF form (the config made of its standard keys: {}){left}", e.msg),
+                "Run the model's Hugging Face checkpoint (safetensors) instead",
+            )
+        } else {
+            Refusal::unsupported(format!("the config made of the GGUF ({}): {}", row.family, e.msg), "")
+        }
+    })?;
+    let mut outs = gguf_arch::plan(g, row, &cfg, &d)?;
     gguf_arch::hold(&mut outs, &d)?;
     Ok((row, cfg, outs))
 }
