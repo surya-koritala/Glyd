@@ -73,6 +73,7 @@ one. The table is made from the rows by a test and checked against them, so it c
 | Inkling 2 | `inkling` (turn markup) | `<\|message_model\|>` NAME `<\|content_invoke_tool_json\|>` compact JSON of `name` and `args` `<\|end_message\|>` (the name before the block and in it) | `<\|content_thinking\|>` ... `<\|end_message\|>` | its calls' markup (`raw`) |
 | Gemma 4 | `gemma` (turn markup) | `<\|tool_call>` `call:`NAME{...} `<tool_call\|>` | `<\|channel>` ... `<channel\|>` | none |
 | Muse | `atem` (turn markup) | `<atem:function_calls>` `<atem:invoke name="` NAME`">` ... `</atem:invoke>` `</atem:function_calls>` | `self<\|message\|>` ... `<\|eom\|>` | none |
+| Muse Spark | `atem` (turn markup) | `<atem:function_calls>` `<atem:invoke name="` NAME`">` ... `</atem:invoke>` `</atem:function_calls>` | `self<\|message\|>` ... `<\|eom\|>` | none |
 | Kimi-K3 | `xtml` (turn markup) | `<\|open\|>tools<\|sep\|>` `<\|open\|>call tool="` NAME`" index="1"<\|sep\|>` ... `<\|close\|>call<\|sep\|>` `<\|close\|>tools<\|sep\|>` | `<\|open\|>think<\|sep\|>` ... `<\|close\|>think<\|sep\|>` | none |
 | North | `hermes` | `<tool_call>` JSON of `name` and `arguments` `</tool_call>` | none | none |
 <!-- end of the generated table -->

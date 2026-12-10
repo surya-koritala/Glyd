@@ -1,0 +1,12 @@
+wide: the engine's patches 413952 values, the processor's 413952, the same bits 413952
+wide: cosines a row: the class's bf16 to its f32 mean 0.996615 least 0.865468; the engine to the class's bf16 mean 0.996827 least 0.870872
+wide: the tower's output (before the adapter): the engine from the class in f32 3.343e-01, cosine mean 0.994158 least 0.859693
+wide: grid [1, 16, 22], 88 tokens (the engine's 88); the rows: the engine from the class in bf16 1.345e-01, from the class in f32 1.453e-01, the class's bf16 from its f32 1.436e-01; normed as the text reads them: the engine from f32 3.675e-01, the class's bf16 from f32 3.143e-01, the rows' mean cosine 0.995547 (least 0.837122)
+tall: the engine's patches 352800 values, the processor's 352800, the same bits 352800
+tall: cosines a row: the class's bf16 to its f32 mean 0.994709 least 0.867237; the engine to the class's bf16 mean 0.996578 least 0.870520
+tall: the tower's output (before the adapter): the engine from the class in f32 1.671e-01, cosine mean 0.995506 least 0.932168
+tall: grid [1, 30, 10], 75 tokens (the engine's 75); the rows: the engine from the class in bf16 2.589e-01, from the class in f32 1.408e-01, the class's bf16 from its f32 2.600e-01; normed as the text reads them: the engine from f32 1.578e-01, the class's bf16 from f32 2.347e-01, the rows' mean cosine 0.996818 (least 0.936226)
+shapes: the engine's patches 1039584 values, the processor's 1039584, the same bits 1039584
+shapes: cosines a row: the class's bf16 to its f32 mean 0.994002 least 0.829525; the engine to the class's bf16 mean 0.995782 least 0.801753
+shapes: the tower's output (before the adapter): the engine from the class in f32 6.282e-01, cosine mean 0.990656 least 0.488880
+shapes: grid [1, 26, 34], 221 tokens (the engine's 221); the rows: the engine from the class in bf16 3.180e-01, from the class in f32 3.006e-01, the class's bf16 from its f32 2.022e-01; normed as the text reads them: the engine from f32 2.273e-01, the class's bf16 from f32 2.984e-01, the rows' mean cosine 0.993901 (least 0.817704)

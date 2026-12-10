@@ -985,6 +985,36 @@ pub(crate) mod tests {
         assert_eq!((v8[0], v8[129]), (2.0, 0.5));
     }
 
+    /// Muse Spark's small model, with its small vision tower, packed at the hummingbird level (the one level its family is saved at; penguin reads the
+    /// release): every tensor of the tower, its adapter and its projection is copied byte for byte beside the experts' codes, so the tower reads its
+    /// tensors from the directory as it reads them from the release.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_hummingbird_directory_keeps_muse_sparks_tower() {
+        let dir = std::env::temp_dir().join(format!("glyd-hbpack-muse-tower-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        crate::muse_ref::random(&src).unwrap();
+        let (d, _) = crate::runtime::describe::describe_dir(&src).unwrap();
+        let roles = d.vision.as_ref().expect("the small model's tower");
+        let up = dir.join("usage.json");
+        std::fs::write(&up, usage_for(&d, 5).to_json()).unwrap();
+        let out = dir.join("out");
+        run(src.to_str().unwrap(), &out, 3, &up).unwrap();
+        let (ck, packed) = (Checkpoint::open(&src).unwrap(), Checkpoint::open(&out).unwrap());
+        let mut tower = 0;
+        for (_, s) in roles.own.iter().chain(roles.blocks.iter().flatten()) {
+            for n in s.names() {
+                assert_eq!(packed.read(&n).unwrap(), ck.read(&n).unwrap(), "{n}");
+                tower += 1;
+            }
+        }
+        assert_eq!(tower, 6 + 3 * 16 + 3);
+        let (dd, _) = crate::runtime::describe::describe_dir(&out).unwrap();
+        assert_eq!(dd.tower, d.tower);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A tiny GLM-5.3-Flash and a tiny DeepSeek-V4 (transformers' fixtures, bf16) packed at the hummingbird level from a usage file and read
     /// back: each expert's bits are the recipe's, its rows decode, unrotated, to the release's matrix within the rounding, the signs are the
     /// layer's, the other tensors are the release's byte for byte, the config is there; refused: counts of another layer's size, a model

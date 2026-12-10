@@ -1,0 +1,9 @@
+stage 0: 4.546e-03, cosine mean 0.999997 least 0.999976
+stage 1: 6.385e-03, cosine mean 0.999988 least 0.999946
+stage 2: 7.694e-03, cosine mean 0.999982 least 0.999852
+stage 3: 7.266e-03, cosine mean 0.999981 least 0.999830
+stage 4: 6.900e-03, cosine mean 0.999980 least 0.999793
+stage 8: 1.161e-02, cosine mean 0.999975 least 0.999731
+stage 16: 1.428e-02, cosine mean 0.999965 least 0.999749
+stage 32: 2.261e-01, cosine mean 0.999666 least 0.981528
+stage 50: 4.834e-01, cosine mean 0.998885 least 0.872961

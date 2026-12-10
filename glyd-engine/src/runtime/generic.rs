@@ -1640,6 +1640,11 @@ mod tests {
         ("headers/MiniMax-M3.1-Flash.json", "refused: config keys use_gemma_norm, attention_output_gate", "norms of one plus their weight (use_gemma_norm) and an output gate: the family's own keys"),
         ("headers/Mistral-Large-4-1T-A52B.json", "refused: config keys final_logit_softcapping, first_k_dense_replace", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/Muse-Glimmer-30B.json", "refused: config keys final_logit_softcapping, hidden_activation", "a soft-capped head, an output multiplier, norms of one plus their weight: the family's own keys"),
+        (
+            "headers/Muse-Spark-Open-816B-A42B.json",
+            "refused: config keys final_logit_softcapping, layer_rope_the",
+            "a soft-capped head, an output multiplier, gated residuals and experts in a latent: the family's own keys",
+        ),
         ("headers/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16.json", "refused: config keys vit_hidden_size, downsample_ratio", "the Nemotron omni wrapper (llm_config, a vision tower) over Mamba-2 layers"),
         ("headers/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16.json", "refused: config keys chunk_size, conv_kernel", "Mamba-2 layers (hybrid_override_pattern), a mixer the class does not take"),
         ("headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json", "refused: config keys vit_hidden_size, downsample_ratio", "the Nemotron omni wrapper (llm_config, a vision tower) over Mamba-2 layers"),
