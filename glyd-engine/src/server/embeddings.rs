@@ -17,18 +17,23 @@ pub(crate) fn not_embedding(name: &str) -> String {
 }
 
 /// Why `name`, an embedding model, writes no reply.
-pub(crate) fn not_text(name: &str) -> String {
-    format!("{name} is an embedding model: it gives vectors and writes no text. Ask POST /v1/embeddings, or Ollama's POST /api/embed, for its vectors.")
+pub(crate) fn not_text(name: &str, rank: bool) -> String {
+    match rank {
+        true => format!("{name} is a reranker: it scores documents and writes no text. Ask POST /v1/rerank (or /score, /classify) for its scores."),
+        false => {
+            format!("{name} is an embedding model: it gives vectors and writes no text. Ask POST /v1/embeddings, or Ollama's POST /api/embed, for its vectors.")
+        }
+    }
 }
 
 /// One input of a request: a text, or its token ids.
-enum Input {
+pub(super) enum Input {
     Text(String),
     Ids(Vec<u32>),
 }
 
 /// The inputs of OpenAI's `input`: a string, a list of strings, a list of token ids (one input) or a list of lists of ids.
-fn openai_inputs(v: Option<&Value>) -> std::result::Result<Vec<Input>, String> {
+pub(super) fn openai_inputs(v: Option<&Value>) -> std::result::Result<Vec<Input>, String> {
     let ids = |a: &[Value]| a.iter().map(|x| x.as_u64().filter(|&n| n <= u32::MAX as u64).map(|n| n as u32)).collect::<Option<Vec<u32>>>();
     let shapes = "'input' must be a string, a list of strings, a list of token ids or a list of lists of token ids";
     match v {
@@ -83,8 +88,9 @@ fn tokens_of(sh: &Shared, spec: &Spec, inputs: Vec<Input>, special: bool, trunca
         .collect()
 }
 
-/// The inputs' vectors as the release makes them (`Spec::pool`): the hidden states of each from the engine's thread, pooled here.
-fn vectors(tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32>>) -> std::result::Result<Vec<Vec<f32>>, (u16, String)> {
+/// The inputs' vectors as the release makes them (`Spec::pool`): the hidden states of each from the engine's thread, pooled here (a reranker's: its raw
+/// scores).
+pub(super) fn vectors(tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32>>) -> std::result::Result<Vec<Vec<f32>>, (u16, String)> {
     let (out, back) = std::sync::mpsc::channel();
     tx.send(Job::Embed(crate::sched::Embed { inputs, both_ways: spec.both_ways, out })).map_err(|_| (503, "the engine is not running".to_string()))?;
     let rows = match back.recv() {
@@ -104,8 +110,22 @@ pub(super) fn openai(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req)
     }
 }
 
+/// Why `name`, a reranker, gives no vectors.
+pub(crate) fn not_vectors(name: &str) -> String {
+    format!("{name} is a reranker: its score head gives scores, not vectors. Ask POST /v1/rerank (or /score, /classify) for its scores.")
+}
+
+/// The model's pooling where it is an embedding model: a model that writes text and a reranker are refused in words.
+fn embedding_spec(sh: &Shared) -> std::result::Result<&Spec, (u16, String)> {
+    match sh.rt.embedding.get() {
+        None => Err((400, not_embedding(&sh.name))),
+        Some(s) if s.rank.is_some() => Err((400, not_vectors(&sh.name))),
+        Some(s) => Ok(s),
+    }
+}
+
 fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<String, (u16, String)> {
-    let Some(spec) = sh.rt.embedding.get() else { return Err((400, not_embedding(&sh.name))) };
+    let spec = embedding_spec(sh)?;
     let body = json_body(req)?;
     let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_)));
     let v = v.ok_or((400, "the body is not a JSON object".to_string()))?;
@@ -158,7 +178,7 @@ pub(super) fn ollama(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
 
 fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std::result::Result<String, (u16, String)> {
     let began = std::time::Instant::now();
-    let Some(spec) = sh.rt.embedding.get() else { return Err((400, not_embedding(&sh.name))) };
+    let spec = embedding_spec(sh)?;
     let body = body_of(req)?;
     let v = match std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()) {
         Some(v @ Value::Object(_)) => v,
@@ -215,7 +235,7 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::embed::Pooling;
     use crate::sched::tests::{hidden_of, FAKE_WIDTH};
@@ -247,7 +267,7 @@ mod tests {
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn floats(v: &Value) -> Vec<f32> {
+    pub(in crate::server) fn floats(v: &Value) -> Vec<f32> {
         v.as_array().unwrap().iter().map(|x| f64_of(x) as f32).collect()
     }
 

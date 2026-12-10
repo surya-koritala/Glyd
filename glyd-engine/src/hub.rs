@@ -1030,8 +1030,10 @@ pub fn wanted_reading(remote: &Remote, folders: &[&Entry]) -> Vec<Entry> {
             let draft = e.path.starts_with("draft/") && !e.path[6..].contains('/');
             // (the Jinja template a release whose chat format is code keeps for other engines: Qwen4's, which the engine reads it by)
             let compat = e.path == crate::chat::COMPAT_TEMPLATE;
-            // (an embedding release's sentence-transformers module configs, `1_Pooling/config.json` and the like: how its rows are pooled, src/embed.rs)
-            let module = e.path.split_once('/').is_some_and(|(d, f)| f == "config.json" && st_module(d));
+            // (an embedding release's sentence-transformers module configs, `1_Pooling/config.json` and the like: how its rows are pooled, src/embed.rs; and
+            // a Dense module's weights, `2_Dense/model.safetensors`: the products after the pooling, a reranker's score head)
+            let module =
+                e.path.split_once('/').is_some_and(|(d, f)| st_module(d) && (f == "config.json" || (f == "model.safetensors" && d.ends_with("_Dense"))));
             weight || small || draft || compat || module
         })
         .cloned()
@@ -1460,10 +1462,20 @@ pub(crate) mod tests {
         assert_eq!(read, ["model-00001-of-000001.safetensors"]);
         let want: Vec<String> = wanted(&twice).into_iter().map(|e| e.path).collect();
         assert_eq!(want, ["config.json", "model-00001-of-000001.safetensors", "model.safetensors.index.json"]);
-        // (an embedding release: its sentence-transformers module configs are read, not the modules' weights or another folder's files)
-        let st = remote(&["config.json", "modules.json", "1_Pooling/config.json", "2_Dense/config.json", "2_Dense/model.safetensors", "onnx/config.json"]);
+        // (an embedding release: its sentence-transformers module configs are read, and a Dense module's weights; not another module's weights or another
+        // folder's files)
+        let st = remote(&[
+            "config.json",
+            "modules.json",
+            "1_Pooling/config.json",
+            "2_Dense/config.json",
+            "2_Dense/model.safetensors",
+            "3_Other/model.safetensors",
+            "onnx/config.json",
+            "onnx/model.safetensors",
+        ]);
         let want: Vec<String> = wanted(&st).into_iter().map(|e| e.path).collect();
-        assert_eq!(want, ["config.json", "modules.json", "1_Pooling/config.json", "2_Dense/config.json"]);
+        assert_eq!(want, ["config.json", "modules.json", "1_Pooling/config.json", "2_Dense/config.json", "2_Dense/model.safetensors"]);
         for files in [
             &["config.json", "model.safetensors"][..],
             &["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json"],
