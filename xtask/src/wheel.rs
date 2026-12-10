@@ -89,7 +89,7 @@ pub fn write(bin: &Path, version: &str, platform: &str, license: &Path, dir: &Pa
 }
 
 /// The wheel's bytes: `program` as the script named `script`, the metadata of `version` (Python's spelling) for `platform`, and the license.
-fn wheel(program: &[u8], script: &str, version: &str, platform: &str, license: &[u8]) -> Res<Vec<u8>> {
+pub(crate) fn wheel(program: &[u8], script: &str, version: &str, platform: &str, license: &[u8]) -> Res<Vec<u8>> {
     let info = format!("glyd-{version}.dist-info");
     let mut entries = vec![
         Entry { name: format!("glyd-{version}.data/scripts/{script}"), data: program.to_vec(), exec: true },
@@ -139,7 +139,7 @@ fn metadata(version: &str) -> String {
 }
 
 /// Base64 with the URL's alphabet and no padding, as RECORD holds a digest.
-fn base64url(data: &[u8]) -> String {
+pub(crate) fn base64url(data: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut s = String::new();
     for chunk in data.chunks(3) {

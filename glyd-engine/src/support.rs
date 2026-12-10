@@ -23,10 +23,10 @@ pub enum Family {
     /// Intern-S2-Mobius (`interns2_mobius_text`, the text model of `interns2_mobius`) is in this row by its description: the same layers, each with
     /// its own gated shared expert, and its routers and routed experts in banks beside the layers, each read by several of them. The layout's loader runs
     /// a bank held once (its later readers' blocks their shared experts alone: `dynamic::experts::Reader`, `dynamic::MoeOp::bank`), every expert of it
-    /// on the GPU of its readers: the planner counts each bank once, in its first reader's layer, keeps a bank and its readers in one stage
-    /// (`plan::sizing::stage_starts`) and keeps none in the expert cache, so the release runs at penguin on a GPU that holds it whole; at the lossy levels a
-    /// save holds each bank's experts a pack an expert, each expert's rows cut from the bank's stacks (`pack::walk`, read back as `Described::as_saved`
-    /// names them), every expert on the GPU.
+    /// on the GPU of its readers or, where the GPU does not hold them, in the expert cache as one layer of it (the holder's places and host tier, which
+    /// every reader's call goes through): the planner counts each bank once, in its first reader's layer, on the GPU and in the cache alike, and keeps a
+    /// bank and its readers in one stage (`plan::sizing::stage_starts`); at the lossy levels a save holds each bank's experts a pack an expert, each
+    /// expert's rows cut from the bank's stacks (`pack::walk`, read back as `Described::as_saved` names them), on the GPU or in the expert cache.
     /// MiniCPM-V (`minicpmv4_6`, `minicpmv4_7`, `minicpm_ocr`: MiniCPM-V 4.6 and 4.7, MiniCPM-OCR) is in this row by its wrapper's model type, its text model
     /// alone: the Qwen3.5 layout, dense or with experts, under `model.language_model.`, read as that layout is. Its vision tower and the merger into the
     /// text model's width are left by name: it reads no images.
@@ -930,6 +930,9 @@ mod tests {
         let text = kolibri.get("config").and_then(Value::as_str).unwrap();
         assert_eq!(family(text, "k").unwrap(), Family::Layers);
         assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Kolibri-1", "Kolibri-1", l).is_ok()));
+        // (the Hub renamed the repository Bienenelfe-1 in December 2026, its config.json, files and header the same: the row is by model type, never by the
+        // repository's name, so the old id and the new are the one row, and the Hub's redirect from the old id to the new one reaches the same files)
+        assert!(PENGUIN_LOSSY.iter().all(|l| check(text, "Aleph-Alpha/Bienenelfe-1", "Bienenelfe-1", l).is_ok()));
         // (Ripple by its model type, Ricursive's: a family of described layers too)
         let ripple: Value = json::parse(&fixture("headers/Ripple-65B-Preview.json")).unwrap();
         let text = ripple.get("config").and_then(Value::as_str).unwrap();

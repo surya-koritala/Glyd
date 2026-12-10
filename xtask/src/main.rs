@@ -8,7 +8,7 @@
 //!     cargo xtask ci-restore-mtimes MANIFEST.json          # a kept target directory: a checkout's files get their old times (ci_restore_mtimes.rs)
 //!     cargo xtask site-release RELEASE.json v0.26.0        # the site's data/release.json names the release (site_release.rs)
 //!     cargo xtask wheel --bin target/release/glyd --version 0.36.0 --platform TAG --out DIR   # the PyPI package: the glyd program as a binary wheel (wheel.rs)
-//!     cargo xtask wheel-check WHEEL --version 0.36.0       # the wheel holds the program as its one script and the metadata, and nothing else (wheel_check.rs)
+//!     cargo xtask wheel-check WHEEL --version 0.36.0 [--install PREFIX]   # the wheel holds the program and its metadata and nothing else, PyPI takes it, the program runs where its tag says (wheel_check.rs)
 //!     cargo xtask pack-listing PACKED_DIR OUT_DIR          # the sha256 of every tensor and file of a pack (cpu_pack.rs; the CPU pack action's listing)
 //!     cargo xtask pack-check GLYD_JSON MODEL REVISION LEVEL   # a pod's pack is of this model, revision and level (cpu_pack.rs)
 //!     cargo xtask peak COMMAND [ARGS...]                   # a command run, and its peak resident memory and its time said (cpu_pack.rs)
@@ -21,9 +21,12 @@
 //!     cargo xtask fuzz-seed [TARGET...]                    # fuzz/corpus's seeds (fuzz_seed.rs)
 //!     cargo xtask starlings-candidate DIR                  # a private native Starlings candidate checked, not run (starlings_candidate.rs)
 //!     cargo xtask corrupt IN OUT SEED                      # one mutation of a file, the round trip's corruption checks (corrupt.rs)
+//!     cargo xtask csv-jsonl IN.csv OUT.jsonl NAME,...      # CSV rows as JSON lines, the telemetry sets' twins (csv_jsonl.rs)
+//!     cargo xtask day0 add NIGHT.tsv RECORD.tsv --checked DAY | day0 page RECORD.tsv OUT.md   # the day-0 record and its guide table (day0.rs)
 //!
 //! A task prints what it did, or says what is wrong on stderr and exits 1 (2: the command line was not understood).
 
+mod binfmt;
 mod bump_formula;
 mod bump_version;
 mod changelog_insert;
@@ -32,6 +35,8 @@ mod ci_plan_check;
 mod ci_restore_mtimes;
 mod corrupt;
 mod cpu_pack;
+mod csv_jsonl;
+mod day0;
 mod fuzz_seed;
 mod gate_docs;
 mod gen_fit_models;
@@ -84,7 +89,7 @@ const TASKS: &str = "tasks:
   ci-restore-mtimes MANIFEST.json
   site-release RELEASE.json TAG
   wheel --bin PATH --version V --platform TAG --out DIR [--license FILE]
-  wheel-check WHEEL --version V
+  wheel-check WHEEL --version V [--install PREFIX]
   pack-listing PACKED_DIR OUT_DIR
   pack-check GLYD_JSON MODEL REVISION LEVEL
   peak COMMAND [ARGS...]
@@ -96,7 +101,9 @@ const TASKS: &str = "tasks:
   kernel-regs PTXAS_OUTPUT KERNELS_DIR
   fuzz-seed [TARGET...]
   starlings-candidate DIR
-  corrupt IN OUT SEED";
+  corrupt IN OUT SEED
+  csv-jsonl IN.csv OUT.jsonl NAME,NAME,...
+  day0 add NIGHT.tsv RECORD.tsv --checked YYYY-MM-DD | day0 page RECORD.tsv|- OUT.md";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -123,6 +130,8 @@ fn main() {
         Some("fuzz-seed") => fuzz_seed::main(&repo(), &args[1..], &mut out),
         Some("starlings-candidate") => starlings_candidate::main(&args[1..], &mut out),
         Some("corrupt") => corrupt::main(&args[1..]),
+        Some("csv-jsonl") => csv_jsonl::main(&args[1..], &mut out),
+        Some("day0") => day0::main(&args[1..], &mut out),
         Some("-h" | "--help") | None => {
             println!("usage: cargo xtask TASK ...\n{TASKS}");
             return;

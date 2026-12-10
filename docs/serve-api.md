@@ -113,8 +113,10 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
   `glyd doctor` says the limit (`memlock`).
 - `direct` drops the pages of the model's files after the load where the system takes the advice (Linux; the pages a mapping still holds stay), which takes those of
   a file mapped for its upload (a GGUF's) too. On macOS and Windows a file mapped for its upload keeps its pages until the system needs the room.
-- `glyd fit` says what each mode leaves: the bytes locked in RAM (and of them the pinned), and what stays in the page cache (`fit --json`'s `load`:
-  `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). `/v1/glyd/info` says what the load did (`load`, below).
+- `glyd fit` says what each mode leaves: the bytes the driver pins, the bytes `lock` locks, and what stays in the page cache (`fit --json`'s `load`:
+  `pinned_bytes`, `locked_bytes`, `lockable_bytes`, `page_cache_bytes`, `lock_limit_bytes`). Two numbers, and they do not overlap: `pinned_bytes` is the
+  host tier's experts and dense layers, which the driver page-locks in every mode; `locked_bytes` is what the mode `lock` locks (`lockable_bytes`, the files
+  mapped for the host's reads), and 0 under every other mode. `/v1/glyd/info` has the same two names and says what the load did (`load`, below).
 
 ## The key and the address checks
 
@@ -185,6 +187,8 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `POST /v1/responses/ID/cancel` | yes | 400 `Cannot cancel a synchronous response.` for a kept one (vLLM's answer: none runs in the background here); a running one is cancelled at `/v1/glyd/requests/ID/cancel` |
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/create` and `/api/copy` make a variant over the model served, with the account's secret (below); `/api/push` answers 501 |
 | `POST /v1/embeddings`, `/api/embed`, `/api/embeddings` | yes | an embedding model's vectors: OpenAI's and Ollama's forms (see Embeddings); a model that writes text refuses them, 400 in words |
+| `POST /v1/rerank`, `/rerank`, `/v2/rerank`, `/reranking`, `/v1/reranking` | yes | a reranker's scores of documents against a query, highest first: Jina's and Cohere's form (`documents`) or TEI's (`texts`), as llama.cpp tells them apart (see Rerankers); an embedding model's are the cosines of its vectors |
+| `POST /score`, `/v1/score`, `/classify`, `/v1/classify` | yes | vLLM's scores of text pairs, and vLLM's and SGLang's scores of inputs by label (see Rerankers) |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | yes | Anthropic's Messages API, JSON or SSE (see below; not tracked by id) |
 | `POST /v1/glyd/tokenize`, `/tokenize` | yes | a request's prompt counted and, where asked for, its token ids listed, nothing run (see Counting a prompt) |
 | `POST /apply-template` | yes | a chat's rendered prompt with its ids: the same answer, for a body with `messages` |
@@ -211,9 +215,8 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 A method an API path does not take is 405 (the health, readiness, metrics, stats and events paths answer 404 to it), a path there is not 404.
 
 A route another server has and Glyd will not is 501, behind the key as the API is, with one sentence of why and what to use instead (`NOT_HERE` in
-`glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): raw pooling, classification, scores and reranking
-(`/embeddings`, `/v2/embed`, `/pooling`, `/encode`, `/classify`, `/score`, `/rerank` and their `/v1` and `/v2` forms, `/generative_scoring`,
-`/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters
+`glyd-engine/src/server.rs`; `glyd service` answers them the same, before it loads a model): raw pooling, Cohere's embed and generative scoring
+(`/embeddings`, `/v2/embed`, `/pooling`, `/encode`, `/generative_scoring`, `/v1/decisions`, `/v1/systemone`); audio and realtime (`/v1/audio/...`, `/v1/realtime`); images and videos (`/v1/images/...`, `/v1/videos`); LoRA adapters
 loaded or unloaded while the server runs (they are given as it starts: see LoRA adapters), weight updates, sleep and memory release (vLLM's and SGLang's
 `load_lora_adapter` and `unload_lora_adapter`, `/update_weights...`, `/sleep`, `/wake_up`,
 `/is_sleeping`, `/release_memory...`, `/resume_memory...`, `/checkpoint/...`); cache resets (`/reset_prefix_cache`, `/reset_mm_cache`,
@@ -366,8 +369,11 @@ folder's `config.json` gives the mode, and a Normalize module after it, as `1_Po
 `pooling` key in its `config.json`. The modes are sentence-transformers' (`cls`, `mean`, `max`, `mean_sqrt_len_tokens`, `weightedmean`, `lasttoken`); a
 `default_prompt_name` puts its prompt before every input. A model whose config says `is_causal: false` reads every token of an input from every other, after
 it too: such an input runs in one pass of at most the prompt chunk's tokens. The engine gives each token's final normed hidden state; the pooling, the
-normalisation and a cut are made on the host in f32. Releases read: the plain dense kind (Llama, Mistral, Qwen layouts, and Ministral 3 alone as Nemotron 3
-Embed has it). Not read yet: a Dense or other module after the pooling, several modes side by side, encoders (BERT-style models) and rerankers.
+normalisation and a cut are made on the host in f32. sentence-transformers' Dense modules after the pooling are read too (each its folder's `config.json`
+and `model.safetensors`: `in_features`, `out_features`, `bias`, `activation_function` Identity, Tanh (its default) or Sigmoid), run on the host in f32 with
+f64 sums; the vector's width is the last one's outputs. Releases read: the plain dense kind (Llama, Mistral, Qwen layouts, and Ministral 3 alone or inside
+Mistral 3's wrapper, its text model alone, where it reads both ways). Not read yet: several modes side by side, a pooling that leaves a prompt's tokens out,
+encoders (BERT-style models).
 
 - `/v1/embeddings`: `input` a string, a list of strings, a list of token ids or a list of such lists; `encoding_format` `float` (the default) or `base64`
   (each vector's little-endian f32 bytes); `dimensions` where the release says its vector may be cut (`matryoshka_dimensions` or `is_matryoshka` in
@@ -382,6 +388,41 @@ Embed has it). Not read yet: a Dense or other module after the pooling, several 
 An embedding model writes no text: a chat, a completion, a Messages or Responses request and Ollama's chat and generate are 400 in words, in each API's
 form. A model that writes text refuses the embedding routes the same way: its hidden states are not pooled for it. The start says the pooling, the
 direction and the most tokens an input may have.
+
+## Rerankers
+
+A reranker is a release whose files say a score head: sentence-transformers' CrossEncoder (`config_sentence_transformers.json` says `model_type`
+`CrossEncoder`) of a Transformer module, a Pooling module and Dense modules after it, the last giving one score a label (config.json's `id2label`). Its
+scores are put through the release's `activation_fn` (torch's Identity, Sigmoid, Softmax or Tanh; where the release says none, a sigmoid for one label and a
+softmax for more, as sentence-transformers and vLLM take them) unless a request asks for them raw. A query and a document are laid out as the release says:
+where its Transformer module takes messages (`sentence_bert_config.json`'s `message` modality), a `query` message and a `document` message are rendered by
+the release's chat template and tokenized with no special tokens added, as its transformers recipe does; the pair is one input, read in one pass where the
+model reads both ways, pooled, and scored on the host in f32. Releases read: the layouts of Embeddings above, Ministral 3 inside Mistral 3's wrapper among
+them (its vision tower, its projector and the class's own copy of the score head are left unread: the head is the Dense module's). Not read yet: a
+CrossEncoder whose pairs are its tokenizer's two texts (BERT-style), one whose head is the checkpoint's own (a sequence-classification Transformer module
+alone), images in a query or a document.
+
+- Reranking (`/v1/rerank`, `/rerank`, `/v2/rerank`, `/reranking`, `/v1/reranking`; the shape by the key that carries the documents, as llama.cpp's server
+  reads it): Jina's and Cohere's (`query`, `documents`; a text is a string or `{"text": ...}`) answered `{"id", "object": "list", "model", "usage":
+  {"prompt_tokens", "total_tokens"}, "results": [{"index", "document": {"text"}, "relevance_score"}]}`, the document left out where `return_documents` is
+  false; TEI's (`query`, `texts`) answered with the list of `{"index", "score"}` alone, each with its `text` where `return_text` is true. The results are
+  ordered by score, the highest first (equal scores in the documents' order); `top_n` keeps that many (0 or none: every document, as vLLM reads it; below
+  0: 400). `use_activation: false` (vLLM's) or `raw_scores: true` (TEI's) gives the raw scores; `truncate: true` (TEI's) cuts a pair past what the model
+  takes to it, which is 400 otherwise. SGLang's answer to `/v1/rerank` (a bare list of `score`, `document` and `index`) is not given: its clients read the
+  Jina form.
+- `/score` and `/v1/score` (vLLM's): the pairs of `text_1` and `text_2` (or `queries` with `documents` or `items`, or `data_1` with `data_2`), each a string
+  or a list: one against each of the other, or as many on each side, each with its own. The answer is `{"id", "object": "list", "created", "model",
+  "data": [{"index", "object": "score", "score"}], "usage"}` in the pairs' order; `use_activation` as above. SGLang's scoring of a generative model's
+  label tokens (`label_token_ids`) is 400 with what to use instead (`logprob_token_ids` on `/v1/completions`).
+- `/classify` and `/v1/classify` (vLLM's and SGLang's): each input's scores by label. `input` a string, a list of strings, token ids or lists of them (the
+  tokenizer's special tokens added to a text unless `add_special_tokens` is false), or a chat's `messages` rendered by the template (none added unless
+  asked: a reranker's `query` and `document` messages are its pair). The answer is `{"id", "object": "list", "created", "model", "data": [{"index",
+  "label", "probs", "num_classes"}], "usage"}`, `label` the best one; `probs` are the activated scores unless `use_activation` is false.
+
+An embedding model answers the reranking and `/score` routes too, with the cosine of the two texts' vectors (vLLM's bi-encoder scoring; each text read
+once), and refuses `/classify` (it has no labels). A reranker gives no vectors (the embedding routes are 400 in words) and writes no text; `/api/show` says
+its `capabilities` are `rerank`. A model that writes text refuses all of these, 400 in words. The start says the layout, the pooling, the labels and the
+activation, and the most tokens a pair may have.
 
 ## Tool calls and thinking by family
 
@@ -525,8 +566,9 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
   `refused`; version 7 how the weights were read and held (`load`, below); version 8 the marks found by their ids (`tool_calls.by_id`) and the cap on a place's
   log-probabilities (`defaults.max_logprobs`). It is raised when the answer gains fields; `api` stays `glyd-serve/1`, since a client of the fields before reads them as before.
 - `load` (version 7): the load mode (`mode`: `auto`, `mmap`, `lock`, `direct`; Load modes, above) and what it chose (`uncached`: the GPU's weights read past the page
-  cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now) and `lock_refused_bytes` (what a lock was not taken
-  for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the driver's, page-locked whatever the mode),
+  cache; `lock`: the host tier's mapped weights locked), `locked_bytes` (what the load's locks hold in RAM now: what `lock` locked, never the pinned memory) and
+  `lock_refused_bytes` (what a lock was not taken for: the limit, or the system's refusal), `pinned_bytes` (the pinned host memory the process holds now: the
+  driver's, page-locked whatever the mode, and not counted in `locked_bytes`; `fit --json`'s `load` names the plan's two numbers the same),
   `lock_limit_bytes` (null where the system sets no limit) with `lock_limit` (what sets it, in words), and `warnings` (each lock that did not take, why, and how to
   raise the limit).
 - `model.recognised_from_files` (version 18): true for a model no description builder takes whose files were recognised by their structure (a pre-norm

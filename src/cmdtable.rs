@@ -885,16 +885,23 @@ pub const CMDS: &[Cmd] = &[
     },
     Cmd {
         name: "update",
-        args: "[VERSION] [--check]",
+        args: "[VERSION] [--check | --download]",
         summary: "move this glyd to the latest release, or to the one named (to go back)",
-        detail: "For a glyd that install.sh or install.ps1 installed: the release's files for this system, each checked against the release's SHA256SUMS and its \
-                 Sigstore signature (cosign, as install.sh checks it), put in place in one step; models and the config file are not touched. A glyd that Homebrew, \
-                 pip, uv or cargo installed is not replaced: the command that updates it is said. --check says what is installed and what is newest and changes \
-                 nothing. Offline (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run and glyd serve \
-                 look for a newer release when they start, at most once a day, and say in one line where one is out; GLYD_NO_UPDATE_CHECK=1 or update_check = false \
-                 in the config file stops that, and it is never made offline, where CI is set, or for more than two seconds.",
+        detail: "For a glyd that install.sh or install.ps1 installed: the release's files for this system downloaded into a staging folder beside the install (a \
+                 download that is cut off goes on from where it stopped), each checked there against the release's SHA256SUMS and its Sigstore signature (cosign, \
+                 as install.sh checks it), and put in place in one step; the build it replaces is kept (going back to it downloads nothing), and the background \
+                 service is restarted on the new build when it answers no request. Models and the config file are not touched. A glyd that Homebrew, pip, uv or cargo \
+                 installed is not replaced: the command that updates it is said. --check says what is installed, what is staged and what is newest, and changes \
+                 nothing; --download downloads and checks the release and stops there (glyd update then puts it in place with no download, offline too). Offline \
+                 (GLYD_OFFLINE, HF_HUB_OFFLINE) it is refused, unless a release is staged or GLYD_RELEASE_URL=file:///DIR holds the named release's files. glyd run \
+                 and glyd serve look for a newer release when they start, at most once a day, say in one line where one is out, and start glyd update --download in \
+                 the background (GLYD_NO_UPDATE_DOWNLOAD=1 stops the download alone); GLYD_NO_UPDATE_CHECK=1 or update_check = false in the config file stops both, \
+                 and the look is never made offline, where CI is set, or for more than two seconds. glyd ps says when a release is staged.",
         flags: &["offline"],
-        own: &[Flag::new("check", "", "say what is installed and what is newest, and change nothing")],
+        own: &[
+            Flag::new("check", "", "say what is installed, what is staged and what is newest, and change nothing"),
+            Flag::new("download", "", "download and check the release into the staging folder, and change nothing of the install"),
+        ],
     },
     Cmd { name: "login", args: "", summary: "save a Hugging Face token (for a gated model)", detail: "The token is kept in the Hub client's own file.", flags: &[],
         own: &[] },
@@ -1486,6 +1493,7 @@ pub fn man() -> String {
     }
     s.push_str(".SH ENVIRONMENT\n.TP\n.B GLYD_API_KEY\nThe API key that guards /v1 of glyd serve and the service.\n.TP\n.B GLYD_CACHE\nWhere packed models are kept.\n.TP\n.B HF_TOKEN\nA Hugging Face token.\n.TP\n.B GLYD_SERVICE_PORT\nThe service's port, for glyd ps, stop and run.\n");
     s.push_str(".TP\n.B GLYD_NO_UPDATE_CHECK\n1 stops glyd run and glyd serve from looking for a newer release when they start (update_check = false in the config file does too).\n");
+    s.push_str(".TP\n.B GLYD_NO_UPDATE_DOWNLOAD\n1 stops glyd run and glyd serve from downloading a newer release in the background when they find one (the notice is still said; glyd update downloads it).\n");
     s.push_str(".TP\n.B GLYD_NO_CRASH_RECORD\n1 stops glyd run, serve and service from writing a record of a crash (a panic, or an engine error nothing can go on after) in the state folder. A record is sent nowhere; glyd doctor \\-\\-report includes the latest.\n");
     s.push_str(".TP\n.B GLYD_FLAG_NAME\nEvery flag of glyd serve and glyd service: GLYD_ and the flag's name in capitals, _ for \\- (GLYD_KEEP_ALIVE is \\-\\-keep\\-alive). A flag goes over it, and it goes over the config file.\n");
     s.push_str(".SH FILES\n.TP\n.B glyd/config.toml\nThe config file of glyd serve and glyd service, in $XDG_CONFIG_HOME, else ~/.config (on Windows, %APPDATA%); \\-\\-config FILE names another. docs/config.md.\n");
