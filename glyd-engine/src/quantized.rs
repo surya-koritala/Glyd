@@ -16,6 +16,10 @@
 //! | GPTQ (AutoGPTQ, GPTQModel; 2, 4 or 8 bits) | `X.qweight` I32 [K/pack, N], `X.qzeros` I32 [G, N/pack], `X.scales` [G, N], `X.g_idx` I32 [K] | `(q - (z[g, n] + 1)) * s[g, n]`; `gptq_v2` stores z itself; g = g_idx[k], or k / group_size |
 //! | ModelOpt NVFP4 | `X.weight` U8 [N, K/2], `X.weight_scale` F8_E4M3 [N, K/16], `X.weight_scale_2` F32 | `e2m1(code) * (e4m3(scale) * scale_2)` |
 //! | compressed-tensors `pack-quantized` (2, 4 or 8 bits) | `X.weight_packed` I32 [N, K/pack], `X.weight_scale` [N, G], `X.weight_zero_point` I32 [N/pack, G], `X.weight_shape`, `X.weight_g_idx` | `((u - 2^(bits-1)) - zp[n, g]) * s[n, g]` |
+//! | compressed-tensors FP8 (`float-quantized`) or 8-bit integers (`int-quantized`) | `X.weight` F8_E4M3 or I8 [N, K], `X.weight_scale` [] / [N, 1] / [N, G] / [N/B, K/B], `X.weight_zero_point` | `(q - zp) * s` of the element's tensor, channel, group or block |
+//! | compressed-tensors MXFP8 (`mxfp8-quantized`) | `X.weight` F8_E4M3 [N, K], `X.weight_scale` U8 [N, K/32] | `e4m3(q) * 2^(s - 127)` |
+//! | compressed-tensors NVFP4 (`nvfp4-pack-quantized`) | `X.weight_packed` U8 [N, K/2], `X.weight_scale` F8_E4M3 [N, K/16], `X.weight_global_scale` F32 | `e2m1(code) * e4m3(s) / global` (`formats::nvfp4`) |
+//! | compressed-tensors MXFP4 (`mxfp4-pack-quantized`) | `X.weight_packed` U8 [N, K/2], `X.weight_scale` U8 [N, K/32] | `e2m1(code) * 2^(s - 127)` (`formats::mxfp4`) |
 //! | MLX affine (mlx-lm; 1 to 6 or 8 bits, groups of 32, 64 or 128) | `X.weight` U32 [N, K * bits / 32], `X.scales` [N, G], `X.biases` [N, G] | `s[n, g] * q + b[n, g]` |
 //! | bitsandbytes 4-bit (NF4 or FP4, blocks of B, double quantization) | `X.weight` U8 [N K / 2, 1], `X.weight.absmax` (F32, or U8 codes), `X.weight.quant_map` F32 [16], `X.weight.nested_absmax`, `X.weight.nested_quant_map` F32 [256], `X.weight.quant_state.bitsandbytes__nf4` | `quant_map[code] * absmax[j / B]` |
 //! | bitsandbytes 8-bit (LLM.int8) | `X.weight` I8 [N, K], `X.SCB` F32 [N], `X.weight_format` | `q * SCB[n] / 127` |
@@ -44,7 +48,8 @@
 //! modules a config leaves in 16 bits (`llm_int8_skip_modules`: the head, routers, towers) are float tensors and kept as they are.
 //!
 //! Refused, by name: AWQ at other than 4 bits, in another layout than GEMM or without zero points; GPTQ at 3 bits or in the Marlin layout;
-//! compressed-tensors' other integer forms, quantized activations, sparsity and transforms; MLX's other modes (mxfp4, mxfp8, nvfp4), its experts
+//! compressed-tensors' other forms (integers other than 8 bits unpacked, blocks that are not square), sparsity and transforms (its quantized
+//! activations are not applied: the weights are decoded and the activations run in bf16, as a weight-only reading does); MLX's other modes (mxfp4, mxfp8, nvfp4), its experts
 //! stacked as mlx-lm's switch layers and mlx-vlm's names of a vision-language release (`language_model.model.`), which are not mapped to the release's;
 //! bitsandbytes' 4-bit codes stored in another type than bytes (`bnb_4bit_quant_storage`) or a module whose quant_state is not read; and any tensor
 //! left over that is not a float one.
