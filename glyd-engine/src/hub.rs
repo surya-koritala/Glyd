@@ -763,6 +763,19 @@ impl Hub {
         Ok((out, 8 + n))
     }
 
+    /// Bytes `a .. b` of a file of the repo, by one range (a small tensor's data: a bitsandbytes matrix's quant_state).
+    pub(crate) fn range(&self, remote: &Remote, e: &Entry, a: u64, b: u64) -> Res<Vec<u8>> {
+        if b <= a {
+            return Ok(Vec::new());
+        }
+        let url = self.resolve(remote, e)?;
+        let mut resp = self.get(&url, Some((a, b - 1)))?;
+        if resp.status().as_u16() != 206 {
+            return Err(net(format!("{}: {} for a range", e.path, resp.status().as_u16())));
+        }
+        resp.body_mut().with_config().limit(b - a + 1).read_to_vec().map_err(net)
+    }
+
     /// A checkpoint cut to its first `layers` layers, fetched by ranges: of each safetensors file its header, then the bytes of the tensors `keep` takes (by name and
     /// shape: the shape it keeps, the same or fewer rows, which are the first ones), into `out` as one model.safetensors (each tensor in pieces of the ranges' size, by
     /// the threads). The tensors and bytes it holds.
@@ -1198,13 +1211,13 @@ pub(crate) mod tests {
     }
 
     impl Mock {
-        /// The storage answers ranges that start before byte `at` and holds the others until `open`.
-        fn hold_from(&self, at: usize) {
+        /// The storage answers ranges that start before byte `at` (of any file) and holds the others until `open`.
+        pub(crate) fn hold_from(&self, at: usize) {
             *self.hold.0.lock().unwrap() = Some(at);
         }
 
         /// The held ranges are answered, and the storage holds no more.
-        fn open(&self) {
+        pub(crate) fn open(&self) {
             *self.hold.0.lock().unwrap() = None;
             self.hold.1.notify_all();
         }

@@ -13,11 +13,12 @@ use crate::weights::PackBuf;
 pub use crate::kern::qwen35::Kern35;
 
 /// A matrix of the model: packed, bf16 as the checkpoint has it (rows, cols) where the library does not pack it, or FP8 as released with its block scales
-/// (src/f8.rs: the E4M3 bytes bit for bit, multiplied as they are).
+/// (src/f8.rs: the E4M3 bytes bit for bit, multiplied as they are), or codebook rows in a rotated basis at the hummingbird level of a dense model (src/hbd_mat.rs).
 pub enum Mat {
     Packed(PackBuf),
     Dense(Buf, usize, usize),
     F8(crate::f8::F8Mat),
+    Hb(crate::hbd_mat::HbMat),
 }
 
 impl Mat {
@@ -26,6 +27,7 @@ impl Mat {
             Mat::Packed(p) => p.bytes,
             Mat::Dense(b, _, _) => b.bytes,
             Mat::F8(m) => m.bytes,
+            Mat::Hb(h) => h.bytes(),
         }
     }
 
@@ -34,6 +36,7 @@ impl Mat {
             Mat::Packed(p) => p.pack.rows as usize,
             Mat::Dense(_, r, _) => *r,
             Mat::F8(m) => m.n,
+            Mat::Hb(h) => h.rows,
         }
     }
 
@@ -43,13 +46,14 @@ impl Mat {
             Mat::Packed(p) => p.whole_rows(),
             Mat::Dense(_, r, _) => *r,
             Mat::F8(m) => m.whole_n(),
+            Mat::Hb(h) => h.rows,
         }
     }
 
     pub(crate) fn packed_opt(&self) -> Option<&PackBuf> {
         match self {
             Mat::Packed(p) => Some(p),
-            Mat::Dense(..) | Mat::F8(_) => None,
+            Mat::Dense(..) | Mat::F8(_) | Mat::Hb(_) => None,
         }
     }
 }

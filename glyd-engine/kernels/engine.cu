@@ -1479,6 +1479,7 @@ __device__ __forceinline__ void next_pf(const NextPf& p, int b, int nb) {
 #include "moe_rows.cu"  // the sparse experts' (the second product for the neurons that are not zero)
 #include "moe_hb.cu"    // the Hummingbird experts' (codebook rows: the rotation, the two products, the weighted sum and the rotation back)
 #include "moe_hbg.cu"   // the Hummingbird experts' for every mixture of experts (any width, gated or not, a block of 32 to 1,024; after moe_hb.cu: its helpers)
+#include "dense_hb.cu"   // Hummingbird for dense models: a matrix of codebook rows of any width, its input rotated (after moe_hbg.cu: its helpers)
 #include "nemotron.cu"  // Nemotron 3 Super's kernels (after qwen35.cu: they use its helpers)
 #include "short_conv.cu"  // the gated short convolution's (LFM's conv layers)
 #include "lora.cu"  // LoRA adapters added at a product's output, a row's adapter each (after the helpers: block_sum)
