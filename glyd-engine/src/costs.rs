@@ -1707,7 +1707,8 @@ mod tests {
                 (_, Err(e)) => panic!("{name}: {}", e.msg),
             }
         }
-        // (and the plain dense kind of a Llama layout, beside the one fixture config of the kind, MiniCPM5's MLX release decoded)
+        // (and the plain dense kind of a Llama layout, beside the fixture configs of the kind: Ministral 3 inside Mistral 3's wrapper, and MiniCPM5's MLX
+        // release decoded)
         let plain = serde_json::json!({"architectures": ["LlamaForCausalLM"], "model_type": "llama", "hidden_size": 256, "intermediate_size": 512,
             "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 1024, "rms_norm_eps": 1e-5,
             "rope_theta": 10000.0, "max_position_embeddings": 4096, "hidden_act": "silu", "tie_word_embeddings": false});
