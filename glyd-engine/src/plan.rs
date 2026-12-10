@@ -926,6 +926,12 @@ impl Shape {
     /// The same model with a hummingbird directory's routed experts counted (src/hb_pack.rs: in files of their own, which no table of its tensors lists, so
     /// `with_table` counts none): each layer's experts' two matrices from its record, the first `2 inter` rows where gated (gate and up) else `inter`, the
     /// second `inter`, each its record's width.
+    /// The same model with a dense hummingbird directory's coded matrices counted among its dense parameters (its table lists only the tensors it copied).
+    pub fn with_hb_dense(mut self, d: &crate::hb_dense::DenseDir) -> Shape {
+        self.dense += d.mats.iter().map(|r| (r.rows * r.cols) as f64).sum::<f64>();
+        self
+    }
+
     pub fn with_hb_experts(mut self, hb: &crate::hb_pack::HbDir) -> Shape {
         self.routed += hb.layers.iter().map(|r| (r.bits.len() * (if r.gated { 3 } else { 2 }) * r.inter * r.width) as f64).sum::<f64>();
         self
@@ -2832,8 +2838,10 @@ impl Ladder {
 /// question, so the line is what tells a first run that its weights are not the release's. None at the lossless level, which is what no tag asks for.
 pub fn unnamed_words(name: &str, model: &str, level: &str, above: &[String]) -> Option<String> {
     let l = crate::levels::by_name(level).filter(|l| !l.lossless)?;
+    // (a dense model's hummingbird directory: its matrices, src/hb_dense.rs)
+    let dense = crate::hb_dense::DenseDir::open(std::path::Path::new(levels::split_tag(model).0)).ok().flatten().is_some();
     let bits = match l.bits.strip_suffix(" on experts") {
-        Some(b) => format!("its experts at {b} bits"),
+        Some(b) => format!("its {} at {b} bits", if dense { "matrices" } else { "experts" }),
         None => format!("about {} bits a weight", l.bits),
     };
     let why = if above.is_empty() { String::new() } else { format!(" ({})", above.join("; ")) };
@@ -3516,7 +3524,7 @@ pub(crate) fn exact_options(
     let (main, target, devs, reach) = sizing_inputs(machine, probed)?;
     let tries: Vec<&'static str> = match level {
         Some(l) => vec![l],
-        None => fam.levels_now(model),
+        None => dense_levels(fam, model, sh.is_moe()),
     };
     let (mut refusals, mut options, mut sized) = (Vec::new(), Vec::new(), false);
     for l in tries {
@@ -3540,6 +3548,12 @@ pub(crate) fn exact_options(
     sized.then_some((options, refusals))
 }
 
+/// The levels `fit` lists of `model` (`Support::levels_now`), but hummingbird for a model with experts (`moe`) of a row whose hummingbird is a dense model's
+/// (`Support::hummingbird_dense`): that level is not one of its, as it is not of a dense model in a row of experts'.
+fn dense_levels(fam: &crate::support::Support, model: &str, moe: bool) -> Vec<&'static str> {
+    fam.levels_now(model).into_iter().filter(|l| *l != "hummingbird" || !fam.hummingbird_dense() || !moe).collect()
+}
+
 /// What `fit` and `run` say of the release MODEL (its config.json parsed once) before anything is asked of a machine: the row of the support table that runs
 /// it, and the levels `fit` lists of it, in its order (each it tries, `Support::levels_now`, as `exact_options` lists them: once each level the release
 /// loads as), each Ok where it runs wherever a machine holds it (how much memory it takes, at what context and on which machine, `fit` says), else the
@@ -3559,7 +3573,8 @@ pub fn release_levels(
     let a = crate::args::Args::from(["fit".to_string(), model.to_string()]);
     let whole = Shape::from_model(config).map(drop);
     let mut verdicts: Vec<(&'static str, Result<(), Refusal>)> = Vec::new();
-    for l in fam.levels_now(model) {
+    let moe = Shape::from_model(config).is_ok_and(|s| s.is_moe());
+    for l in dense_levels(fam, model, moe) {
         let shape = whole.clone().map_err(|e| Refusal::unsupported(format!("{name}: {e}"), ""));
         match shape.and_then(|()| sizing::release_at(&a, model, config, l)) {
             Ok(Some(at)) if !verdicts.iter().any(|v| v.0 == at) => verdicts.push((at, Ok(()))),
@@ -3584,12 +3599,15 @@ pub fn shape_of(model: &str, config: &ModelConfig) -> Result<Shape, String> {
     }
     // (a hummingbird directory's routed experts are files of their own, which its table does not list: counted from its records)
     let hb = crate::hb_pack::HbDir::open(std::path::Path::new(levels::split_tag(model).0)).ok().flatten();
+    // (a dense model's hummingbird directory's coded matrices are files of their own too: src/hb_dense.rs)
+    let hbd = crate::hb_dense::DenseDir::open(std::path::Path::new(levels::split_tag(model).0)).ok().flatten();
     Ok(match crate::sizes::Table::find(model) {
         Some(t) => {
             let sh = sh.with_table(&t).with_tables(&t, &crate::dynamic::tables::ngram_names(config));
-            match &hb {
-                Some(hb) => sh.with_hb_experts(hb),
-                None => sh,
+            match (&hb, &hbd) {
+                (Some(hb), _) => sh.with_hb_experts(hb),
+                (None, Some(d)) => sh.with_hb_dense(d),
+                (None, None) => sh,
             }
         }
         None => match index_total(model) {
@@ -9516,7 +9534,8 @@ mod tests {
         let dir = model_dir("described", name, &text);
         for (machine, want) in [("a100-80g", Some("penguin")), ("rtx4090", Some("linnet")), ("rtx4080s", Some("wren"))] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            // (penguin, the three block levels and a dense model's hummingbird, #636)
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
             let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
             assert_eq!(chosen.map(|p| (p.level, p.kind, p.experts.is_none())), want.map(|l| (l, Kind::Qwen3, true)), "{machine}: {chosen:?}");
         }
@@ -9754,7 +9773,8 @@ mod tests {
         let dir = model_dir("described", name, &text);
         for machine in ["rtx4060-laptop", "rtx4080s", "rtx4090", "l4", "h100"] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            // (penguin, the three block levels and a dense model's hummingbird, #636)
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
             assert_eq!((p.level, p.kind, p.spread.is_none(), p.experts.is_none(), p.context), ("penguin", Kind::Qwen3, true, true, 32_768), "{machine}: {p:?}");
         }
@@ -9840,7 +9860,8 @@ mod tests {
         let dir = model_dir("described", name, &text);
         for (machine, want) in [("a100-80g", Some("kestrel")), ("h100", Some("kestrel")), ("l4", None), ("rtx4060-laptop", None)] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            // (penguin, the three block levels and a dense model's hummingbird, #636)
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
             assert_eq!(
                 p.map(|p| (p.level, p.kind, p.family, p.users, p.context, p.bf16, p.kv, p.spread.is_none(), p.experts.is_none())),
@@ -9945,7 +9966,8 @@ mod tests {
             ("rtx4060-laptop", "kestrel", 14_477, 2_609_102_848),
         ] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            // (penguin, the three block levels and a dense model's hummingbird, #636)
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
             assert_eq!(
                 p.map(|p| (p.level, p.kind, p.family, p.users, p.context, p.bf16, p.kv, p.spread.is_none(), p.experts.is_none())),
@@ -9990,7 +10012,8 @@ mod tests {
             [("a100-80g", "penguin"), ("h100", "penguin"), ("rtx4090", "penguin"), ("rtx4080s", "penguin"), ("l4", "penguin"), ("rtx4060-laptop", "kestrel")]
         {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            // (penguin, the three block levels and a dense model's hummingbird, #636)
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
             assert_eq!(
                 p.map(|p| (p.level, p.kind, p.family, p.users, p.context, p.bf16, p.kv, p.spread.is_none(), p.experts.is_none())),

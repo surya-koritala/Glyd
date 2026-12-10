@@ -828,6 +828,12 @@ mod tests {
         let c2 = crate::runtime::config::ModelConfig::load(&out).unwrap();
         let d2 = crate::dynamic::dense::lowered_of(&out, &c2).unwrap();
         assert_eq!(format!("{:?}", d2.mats), format!("{:?}", d.mats));
+        // (the planner's words and shape of the directory: its matrices at 2-3 bits, and every weight of the release counted, the coded ones from the records)
+        let words = crate::plan::unnamed_words("m", out.to_str().unwrap(), "hummingbird", &[]).unwrap();
+        assert!(words.contains("its matrices at 2-3 bits"), "{words}");
+        let (a, b) = (crate::plan::shape_of(src.to_str().unwrap(), &c).unwrap(), crate::plan::shape_of(out.to_str().unwrap(), &c2).unwrap());
+        let all = |s: &crate::plan::Shape| s.embed + s.head + s.dense + s.routed;
+        assert!((all(&a) - all(&b)).abs() < 1e-6 * all(&a), "{} against {}", all(&b), all(&a));
         // refused: a product without statistics; a model with experts
         let mut less = stats.clone();
         less.mats.pop();
