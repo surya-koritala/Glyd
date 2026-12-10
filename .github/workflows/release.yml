@@ -17,7 +17,7 @@ name: Release
 #   release-files   Formula/glyd.rb (cargo xtask bump-formula) and the winget manifests (scripts/winget_manifest.sh) regenerated from the release's
 #                   files and checked, kept as the run's artifact `release-files`: scripts/release.sh files and tap propose them (RELEASING.md)
 #   install         the release installed as users install it, on fresh machines: pip install glyd==VERSION (Python 3.8 and 3.14) and scripts/install.sh on
-#                   Linux x86_64, aarch64 and macOS; install-gpu the install and a first answer on the GPU machine (GPU_RUNNER)
+#                   Linux x86_64, aarch64 and macOS; install-gpu the install and a first answer on a GPU machine (the GPU pool: GPU_TEST_RUNNER)
 #   site            the site rebuilt on main with this tag's guide at /guide/vX.Y.Z/ (gh workflow run ci.yml --ref main -f task=site: a tag's run may not
 #                   deploy to the github-pages environment)
 # No crates.io publish: nothing has ever been published there, and no registry token is configured.
@@ -1153,14 +1153,17 @@ jobs:
           echo "install.sh: glyd $SEMVER, a round trip, glyd run says what it needs"
 
   install-gpu:
-    # The Rust-only install on the GPU machine (GPU_RUNNER), as a user with an NVIDIA GPU runs it: scripts/install.sh with its defaults, which installs the
+    # The Rust-only install on the GPU machine (GPU_TEST_RUNNER's pool, else GPU_RUNNER), as a user with an NVIDIA GPU runs it: scripts/install.sh with its defaults, which installs the
     # compression program and Glyd's engine (sha256 and signature checked) and no Python, then glyd run of a small recent model to a first answer. In a fresh
     # container of the CUDA image, with the Hub cache of the GPU jobs, no background service and a cap on its memory. A rehearsal installs this run's files (the
     # engine's tarball by GLYD_ENGINE_TARBALL: its signature was checked by the release job). It only installs and runs: it makes nothing that is published.
     name: Install on the GPU machine (first answer)
     needs: [plan, release, pypi, pypi-dry-run]
-    if: ${{ !cancelled() && vars.GPU_RUNNER != '' && needs.plan.result == 'success' && (needs.plan.outputs.task == 'install-check' || needs.release.result == 'success' && (needs.pypi.result == 'success' || needs.pypi-dry-run.result == 'success')) }}
-    runs-on: ${{ fromJSON(vars.GPU_RUNNER) }}
+    if: ${{ !cancelled() && (vars.GPU_TEST_RUNNER != '' || vars.GPU_RUNNER != '') && needs.plan.result == 'success' && (needs.plan.outputs.task == 'install-check' || needs.release.result == 'success' && (needs.pypi.result == 'success' || needs.pypi-dry-run.result == 'success')) }}
+    # (the pool of GPU runners, as ci.yml's GPU tests take it: the PC's card and the AWS L4 runners where some are up, whichever is free first, so that the job does
+    # not queue behind a pull request's GPU job for the PC's card while an L4 is idle; with none up it waits for the PC's, as GPU_RUNNER names it alone. A runner is not
+    # started from here.)
+    runs-on: ${{ fromJSON(vars.GPU_TEST_RUNNER || vars.GPU_RUNNER) }}
     timeout-minutes: 90
     container:
       image: nvidia/cuda:13.0.3-devel-ubuntu24.04

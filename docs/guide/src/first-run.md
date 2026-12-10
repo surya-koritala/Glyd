@@ -87,7 +87,7 @@ llama.cpp computes from the same blocks, and held as bf16, rounded to the neares
 ### Quantized safetensors checkpoints
 
 A Hugging Face checkpoint whose `config.json` has a `quantization_config` of one of these stored forms runs too, given by its repo or its
-directory:
+directory, and so does an MLX checkpoint (mlx-lm's, as the Hub's MLX repos hold them) whose `config.json` has MLX's `quantization` block:
 
 | Stored form | `quant_method` | What is read |
 | :--- | :--- | :--- |
@@ -95,9 +95,13 @@ directory:
 | GPTQ, 2, 4 or 8 bits (AutoGPTQ, GPTQModel; `gptq` and `gptq_v2`) | `gptq` | `qweight`, `qzeros`, `scales`, `g_idx` where there is one |
 | ModelOpt NVFP4 | `modelopt` (`quant_algo` NVFP4) | `weight` (codes), `weight_scale`, `weight_scale_2` |
 | compressed-tensors integer weights, `pack-quantized`, 2, 4 or 8 bits | `compressed-tensors` | `weight_packed`, `weight_scale`, `weight_zero_point`, `weight_g_idx` |
+| MLX affine, 1 to 6 or 8 bits, groups of 32, 64 or 128 (mlx-lm) | none: the `quantization` block (`group_size`, `bits`, `mode` affine, and a module's own setting) | `weight` (32-bit words of codes), `scales`, `biases` |
 
 Each matrix is decoded to the values the format's own readers compute from its codes, scales and zero points (in the order of `g_idx`
-where the checkpoint has one) and held as bf16, rounded to the nearest; the model then loads as a 16-bit one does. As with a GGUF file:
+where the checkpoint has one; an MLX weight is `scale * code + bias` of its group, a row's codes one little-endian stream of bits) and held as
+bf16, rounded to the nearest; the model then loads as a 16-bit one does. An MLX checkpoint's embedding and head are stored so too and are
+decoded as the other matrices are; a module the block gives its own bits (the mixed recipes, 8 bits for the embedding and some projections)
+is read at those. As with a GGUF file:
 
 - The weights are the checkpoint's quantized ones: the model is as lossy as the checkpoint is, and no command calls it lossless. `run`,
   `serve` and `fit` say so when they read it; `fit`'s quality lines and `/v1/glyd/info` (`model.checkpoint_quantized`, `level.lossless`)
@@ -105,8 +109,10 @@ where the checkpoint has one) and held as bf16, rounded to the nearest; the mode
 - Memory and speed are a 16-bit model's at the level it runs at: nothing runs from the packed integers on the GPU yet. The first run
   decodes the checkpoint into a directory of the cache (`$GLYD_CACHE/quantized/`, 2 bytes a weight).
 - Refused, by name: AWQ at other than 4 bits, in another layout than GEMM, or without zero points; GPTQ at 3 bits or in the Marlin
-  layout; compressed-tensors' other integer forms, quantized activations, sparsity and transforms. Float forms other than ModelOpt NVFP4
-  (FP8, MXFP4, compressed-tensors' NVFP4) are the engine's other readers' to load or refuse.
+  layout; compressed-tensors' other integer forms, quantized activations, sparsity and transforms; MLX's other modes (`mxfp4`, `mxfp8`,
+  `nvfp4`), its experts stacked as mlx-lm's switch layers and mlx-vlm's names of a vision-language release (`language_model.model.`),
+  which are not mapped to the release's names yet. Float forms other than ModelOpt NVFP4 (FP8, MXFP4, compressed-tensors' NVFP4) are
+  the engine's other readers' to load or refuse.
 
 ## doctor
 
