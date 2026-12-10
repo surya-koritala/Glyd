@@ -407,6 +407,14 @@
     "plan": "c5774f57179d71a1",
     "family": "Layers"
   },
+  "headers/Ling-3.2-air-yarn.json": {
+    "blocks": 84,
+    "tensors": 127131,
+    "kinds": "8e1b488bcae01935",
+    "weights": "18dfad69171b7fdb",
+    "plan": "03d3237e670e8a1c",
+    "family": "Ling"
+  },
   "headers/Ling-3.2-air.json": {
     "blocks": 84,
     "tensors": 127131,
@@ -505,9 +513,9 @@
   },
   "headers/Muse-Spark-Open-816B-A42B.json": {
     "blocks": 124,
-    "tensors": 1928,
-    "kinds": "f9889eaff1d9f120",
-    "weights": "30bb1b117a71fba0",
+    "tensors": 2000,
+    "kinds": "5439b8723203deca",
+    "weights": "37b0e6eb7071f81c",
     "plan": "fd15606c3a0dbfff",
     "family": "Muse"
   },

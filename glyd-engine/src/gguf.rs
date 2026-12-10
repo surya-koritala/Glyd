@@ -954,11 +954,53 @@ fn quantized_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>)
     Ok(())
 }
 
+/// `rows_of` for a release's tensor the file stores turned (`Out::turn`) or spreads over tensors (`Out::gather`): each stored tensor's values whole
+/// (decoded where quantized), then each row of the release's from them.
+fn gathered_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
+    let mut whole: std::collections::BTreeMap<usize, Vec<f32>> = std::collections::BTreeMap::new();
+    for s in o.sources() {
+        let t = &f.gguf.tensors[s];
+        let v = values_of(f, t)?;
+        // (a turned tensor is the release's rows by its columns; a spread one's rows are whole rows of the release's columns)
+        let fits = match o.turn {
+            Some(_) => v.len() as u64 == o.rows * o.cols,
+            None => v.len() as u64 % o.cols == 0 && o.gather.iter().filter(|g| g.0 == s).all(|g| (g.1 + 1) * o.cols <= v.len() as u64),
+        };
+        if !fits {
+            return Err(Refusal::new(format!("{}: {} values, which do not hold {}'s rows of {}", t.name, v.len(), o.name, o.cols), ""));
+        }
+        whole.insert(s, v);
+    }
+    let mut row: Vec<f32> = Vec::with_capacity(o.cols as usize);
+    for i in 0..o.rows {
+        row.clear();
+        match o.turn {
+            Some(flip) => {
+                let (v, r) = (&whole[&o.src], if flip { o.rows - 1 - i } else { i });
+                for j in 0..o.cols {
+                    row.push(undone(o.values, v[(j * o.rows + r) as usize], &o.name)?);
+                }
+            }
+            None => {
+                let (s, r) = o.gather[i as usize];
+                for x in &whole[&s][(r * o.cols) as usize..((r + 1) * o.cols) as usize] {
+                    row.push(undone(o.values, *x, &o.name)?);
+                }
+            }
+        }
+        each(&row, None)?;
+    }
+    Ok(())
+}
+
 /// The release's tensor `o` of the file `f`, a row at a time: `each(row, values)` with its values (as f32, the converter's changes undone), or for a BF16
 /// tensor stored as released, its bytes (`raw`).
 fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     if !o.join.is_empty() {
         return joined_rows(f, o, each);
+    }
+    if o.turn.is_some() || !o.gather.is_empty() {
+        return gathered_rows(f, o, each);
     }
     let t = &f.gguf.tensors[o.src];
     if gguf_quant::block(t.ty).is_some() {
@@ -1008,8 +1050,8 @@ fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Don
 /// `lossy`: the file is a quantized one, whose matrices are rounded to bf16 (a quantized tensor's decoded values, and a matrix it keeps in F16 or F32).
 fn in_bf16(f: &File, o: &Out, lossy: bool) -> Done<bool> {
     let t = &f.gguf.tensors[o.src];
-    // (a tensor joined from parts is stored as released where every part is BF16)
-    if o.values == Values::Stored && std::iter::once(o.src).chain(o.join.iter().map(|p| p.src)).all(|s| f.gguf.tensors[s].ty == BF16) {
+    // (a tensor joined from parts or rows of several is stored as released where every one is BF16)
+    if o.values == Values::Stored && o.sources().iter().all(|&s| f.gguf.tensors[s].ty == BF16) {
         return Ok(true);
     }
     if matches!(o.values, Values::LogNeg | Values::Log) {
@@ -1045,7 +1087,14 @@ fn in_bf16(f: &File, o: &Out, lossy: bool) -> Done<bool> {
 /// Whether llama.cpp's converter stores the tensor `name` of `dims` dimensions in f32 whatever the file's type (a vector, a norm, a router, a convolution, a
 /// name not ending in `.weight`): such a tensor's f32 values may be the release's own f32 ones (a router a release keeps in f32), which are kept so.
 fn kept_wide(name: &str, dims: usize) -> bool {
-    dims <= 1 || name.ends_with("_norm.weight") || !name.ends_with(".weight") || name.contains(".ffn_gate_inp") || name.contains(".ssm_conv1d")
+    dims <= 1
+        || name.ends_with("_norm.weight")
+        || !name.ends_with(".weight")
+        || name.contains(".ffn_gate_inp")
+        || name.contains(".ssm_conv1d")
+        // (Inkling 2's depth mix's queries and its loop's cross-pass queries, which its release keeps in f32)
+        || name.ends_with("_res_query.weight")
+        || name.ends_with(".loop_msg_query.weight")
 }
 
 /// The bf16 value nearest `v`, ties to the even one (a bf16 value is itself; a finite value past the largest bf16 is the largest).
@@ -1174,6 +1223,8 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
             if repo.is_some() && t != recorded {
                 let _ = std::fs::write(dir.join(SOURCE), &recorded);
             }
+            // (a copy made before its license files were kept has them from now: #243)
+            crate::license::keep(&release_dir(path), &dir);
             return Ok(dir);
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1210,6 +1261,8 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
             std::fs::write(tmp.join(name), text).map_err(io)?;
         }
         std::fs::write(tmp.join(SOURCE), &recorded).map_err(io)?;
+        // (the release's LICENSE, use policy and NOTICE go with the copy, and out with it: #243)
+        crate::license::keep(&release_dir(path), &tmp);
         write_safetensors(&f, &outs, &tmp.join("model.safetensors"), lossy.is_some())
     })();
     if let Err(e) = made {
@@ -1224,6 +1277,13 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
         }
     }
     Ok(dir)
+}
+
+/// Where the release of the GGUF file at `path` keeps its license files: the top of its snapshot in the Hub's cache (a quantization's parts may be in a
+/// folder of it), else the file's own folder.
+fn release_dir(path: &Path) -> PathBuf {
+    let top = path.ancestors().find(|a| a.parent().and_then(Path::file_name).is_some_and(|n| n == "snapshots"));
+    top.or_else(|| path.parent()).unwrap_or(Path::new(".")).to_path_buf()
 }
 
 // ---- a model given as a GGUF ----------------------------------------------------------------------------------------------------------------------
@@ -1498,6 +1558,8 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
         if wanted.len() > 1 { format!(" and its {} parts", wanted.len() - 1) } else { String::new() },
         wanted.iter().map(|e| e.size).sum::<u64>() as f64 / 1e9
     ));
+    // (the repo's model card and license files with the parts: #243)
+    let wanted: Vec<hub::Entry> = wanted.into_iter().chain(hub::card_files(&remote)).collect();
     let last = std::cell::Cell::new(std::time::Instant::now());
     let snap = hub
         .fetch(&remote, &wanted, &|done, total| {
@@ -1506,7 +1568,11 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
                 log(&format!("glyd: {pick}: {:.1} of {:.1} GB", done as f64 / 1e9, total as f64 / 1e9));
             }
         })
-        .map_err(Refusal::from)?;
+        .map_err(|e| match e {
+            hub::HubError::Denied(_) => crate::store::refused(&hub, path, Some(&remote)),
+            e => Refusal::from(e),
+        })?;
+    log(&crate::license::line(path, &remote.license, hub.endpoint()));
     made(&snap.join(pick))
 }
 
@@ -2003,6 +2069,37 @@ mod tests {
         std::fs::copy(&file, &mine).unwrap();
         let out = materialize(&mine, &dir.join("cache2"), &|_| {}).unwrap();
         assert_eq!(record(&out).get("repo"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #243: a decoded copy keeps its release's LICENSE, use policy and NOTICE files: those at the top of the file's snapshot in the Hub's cache (a
+    /// quantization's file may be in a folder of it), or beside a file elsewhere; a copy made before they were kept is given them at its next use, and is
+    /// not decoded again. The model card is not one of them.
+    #[test]
+    fn a_decoded_copy_keeps_the_releases_license_files() {
+        let dir = temp("license");
+        let snap = dir.join("hub/models--org--Tiny-GGUF/snapshots/0123abcd");
+        std::fs::create_dir_all(snap.join("BF16")).unwrap();
+        std::fs::write(snap.join("LICENSE"), "the terms").unwrap();
+        std::fs::write(snap.join("NOTICE.txt"), "notices").unwrap();
+        std::fs::write(snap.join("README.md"), "---\nlicense: other\n---\n").unwrap();
+        let file = snap.join("BF16/tiny-BF16.gguf");
+        std::fs::write(&file, tiny_qwen3(BF16, F32)).unwrap();
+        let out = materialize(&file, &dir.join("cache"), &|_| {}).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("LICENSE")).unwrap(), "the terms");
+        assert!(out.join("NOTICE.txt").exists() && !out.join("README.md").exists());
+        // (a copy made before: given them, kept as it is)
+        std::fs::remove_file(out.join("LICENSE")).unwrap();
+        std::fs::write(out.join("marker"), "kept").unwrap();
+        assert_eq!(materialize(&file, &dir.join("cache"), &|_| {}).unwrap(), out);
+        assert!(out.join("LICENSE").exists() && out.join("marker").exists());
+        // a file that is not in the Hub's cache: the license files beside it
+        let mine = dir.join("mine/tiny-BF16.gguf");
+        std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        std::fs::copy(&file, &mine).unwrap();
+        std::fs::write(dir.join("mine/USE_POLICY.md"), "the policy").unwrap();
+        let out = materialize(&mine, &dir.join("cache2"), &|_| {}).unwrap();
+        assert!(out.join("USE_POLICY.md").exists() && !out.join("LICENSE").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

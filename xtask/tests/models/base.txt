@@ -130,5 +130,12 @@
 |- Every GPU that meets the first rule runs the engine, whether or not it was measured on; a slice of a GPU (MIG) is refused.
 |- AMD GPUs run in development builds only (`GLYD_HIP=1`). Apple GPUs and a machine with no GPU are refused with the reason. Windows x86_64 is a preview ([Install](install.md)).
 |
+|## Licenses and gated models
+|
+|- Glyd follows the Hugging Face Hub: a model your token may download is a model Glyd runs. There is no step of Glyd's own to accept and no license it refuses.
+|- `glyd pull`, and the `run` or `serve` that first downloads a model, say its license in one line as the Hub states it, with the model card's link: `License: apache-2.0. Model card: https://huggingface.co/ORG/NAME`. Where the Hub states none, the line says `no license stated on the Hub`. `glyd ls --license` lists each downloaded model's, read from its model card; `glyd service` gives it in its pulls and its listings.
+|- A gated model your token cannot reach is refused before anything is downloaded, saying it is gated and how to get access: accept its terms on its page on the Hub, then run `glyd login` with a read token of that account.
+|- A model's LICENSE, use policy and NOTICE files are downloaded with it and kept beside everything Glyd makes of it (a packed copy, a copy decoded from a GGUF file or quantized weights, its saved experts, its hummingbird directory); `glyd rm` takes them out with it.
+|
 --- EXIT
 |0

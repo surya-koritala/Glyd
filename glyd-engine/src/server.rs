@@ -4168,7 +4168,11 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
                 None => respond_with(&mut *s, 404, "application/json", &cors, error_body("not found", 404).as_bytes()),
             }
         }
-        ("GET", "/v1/glyd/status") if crate::monitor::on() => respond_with(&mut *s, 200, "application/json", &cors, crate::monitor::json(name).as_bytes()),
+        // (the chat pages' live numbers, on every server: the built-in page's Stats and Ibis's Monitor read them; src/monitor.rs)
+        ("GET", "/v1/glyd/status") => {
+            let body = crate::monitor::json(name, window, loading.load(Ordering::Relaxed), &ctx.rt);
+            respond_with(&mut *s, 200, "application/json", &cors, body.as_bytes())
+        }
         ("GET", p) if INFO_PATHS.contains(&p) => match ctx.rt.info.get() {
             Some(i) => respond_with(&mut *s, 200, "application/json", &cors, info_json(i, &ctx.rt).as_bytes()),
             None => respond_with(&mut *s, 404, "application/json", &cors, error_body("this server has no description (glyd serve gives one)", 404).as_bytes()),
@@ -4393,7 +4397,9 @@ pub const API: &str = "glyd-serve/1";
 /// 19: the LoRA adapters served with the model (`adapters`: each one's name, source, rank, alpha, scale, modules and bytes, and which is the default).
 /// 20: the queue's further bounds and orders (#578 to #580: `limits.first_token_target_seconds`, `kv_free_floor`, `wait_cap_seconds`,
 /// `priority_preemption_threshold`, `admission_order`, `admission_aging_seconds`, `key_rules`).
-pub const INFO_VERSION: usize = 20;
+/// 21: the KV cache's GPU memory as the server made it smaller for memory another program took (#247: `memory.pressure`'s `cache_bytes`,
+/// `cache_planned_bytes`, `cache_given_back_bytes`, `cache_resizes`, `cache_smaller_since`).
+pub const INFO_VERSION: usize = 21;
 
 /// The forms a reply can be held to (`constraint_spec`): `response_format`'s two, vLLM's `structured_outputs` and `guided_*`, and llama.cpp's GBNF `grammar`.
 const REPLY_FORMS: [&str; 6] = ["json_object", "json_schema", "regex", "choice", "grammar", "gbnf"];
@@ -5477,6 +5483,37 @@ pub(crate) mod tests {
         let (tx2, _rx2) = std::sync::mpsc::channel();
         let open = listen("127.0.0.1:0", "m", 4096, None, false, tx2).unwrap();
         assert!(get(open, "/v1/models", None).starts_with("HTTP/1.1 200"));
+    }
+
+    /// The built-in chat page (#163) runs the HTML a model writes in a frame sandboxed to its scripts alone (no same origin: neither this page, its storage
+    /// nor the server), with no network of its own, draws a finished flowchart, and reads its live figures from `/v1/glyd/status`, which every server answers
+    /// now (not only one given a page): loading while the model loads, then the requests running and waiting, the tokens written a second and two minutes of
+    /// each number. The key guards it as it guards the rest of /v1.
+    #[test]
+    fn the_built_in_page_runs_html_sandboxed_and_every_server_says_its_live_figures() {
+        assert!(PAGE.contains("frame.setAttribute('sandbox', 'allow-scripts');") && !PAGE.contains("allow-same-origin"), "the preview: scripts alone");
+        assert!(PAGE.contains("connect-src \\'none\\'") && PAGE.contains("glydPreviewError"), "the preview: no network, its errors said under it");
+        assert!(PAGE.contains("function flowchart(src)") && PAGE.contains("fetch('/v1/glyd/status')"), "diagrams and the live figures");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let loading = Arc::new(AtomicBool::new(true));
+        let addr = listen_with_life("127.0.0.1:0", "m", 4096, Some("k".into()), true, tx, loading.clone(), Arc::default()).unwrap();
+        assert_eq!(ask(addr, "GET", "/v1/glyd/status", &[]).0, 401);
+        let read = || {
+            let (st, _, text) = ask(addr, "GET", "/v1/glyd/status", &[("Authorization", "Bearer k")]);
+            assert_eq!(st, 200, "{text}");
+            json::parse(&text).unwrap()
+        };
+        assert_eq!(at(&read(), &["engine", "state"]).as_str(), Some("loading"));
+        loading.store(false, Ordering::Relaxed);
+        let v = read();
+        assert!(matches!(at(&v, &["engine", "state"]).as_str(), Some("idle" | "writing")), "{v:?}");
+        assert_eq!(at(&v, &["model"]).as_str(), Some("m"));
+        for k in ["running", "waiting", "live_tok_s"] {
+            assert!(matches!(at(&v, &[k]), Value::Number(_)), "{k}: {v:?}");
+        }
+        for k in ["tok_s", "gpu_load", "vram_used", "cpu", "ram_used"] {
+            assert!(at(&v, &["history", k]).as_array().is_some(), "{k}: {v:?}");
+        }
     }
 
     /// A server that listens while its model loads: /health is 503 `loading` until the flag is cleared, then 200 `ok`; the model list answers throughout, and the key still guards /v1/health only.

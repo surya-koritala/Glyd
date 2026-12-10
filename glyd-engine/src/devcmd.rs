@@ -17,12 +17,15 @@
 //!   glyd-engine tiercheck MODEL [--places 2] [--tokens 24] [--mode copy] [--layout i6] [--dense N] [--device-plan] [--against copy]   the dynamic route's model with every expert on GPU 0, then in the expert cache (src/tiering.rs; --dense: its last N layers'
 //!                                                             dense matrices in the computer's memory too, src/dense_ram.rs): every position's logits compared, the same bits in copy mode
 //!                                                             (--device-plan: the decode calls planned on the GPU, src/devplan.rs, and the decode step one graph, checked; --pairs: each host pair against
-//!                                                             the GPU's; --join: each call through a host half against copy mode from the same inputs)
+//!                                                             the GPU's; --join: each call through a host half against copy mode from the same inputs; --held: each load's GPU weights, the
+//!                                                             cache's layers and its experts' bytes against the planner's: within 5% at a block level, at most its bound at penguin)
 //!   glyd-engine stackcheck [--dirs EACH,STACKED] [--levels penguin,kestrel,linnet,wren] [--places 4] [--tokens 16] | --load DIR [--layout i6] [--places N]   the Qwen3.5 layout's random
 //!                                                             model with experts a tensor an expert's matrix and with each layer's experts stacked (Qwen3.8-2.4T-A95B's form, logitsmodel qwen35moe DIR --stacked):
 //!                                                             the same logits bits resident and through the expert cache at each level, the same save at each lossy level (src/stacked.rs);
 //!                                                             --load: a model through the cache alone, the process's peak memory against the experts packed
 //!   glyd-engine actcheck   the activations the expert cache's host computes beside the GPU (situ, the release's SiLU), the host's against the GPU kernels' on every bf16 input up to 64 (src/cpu_fp4.rs)
+//!   glyd-engine mmacheck [--tiles 20000] [--seed S]   the tensor cores' sums of GPU 0 (mma.sync m16n8k16, bf16, fp32) against the rule the expert cache's host replays them by
+//!                                                             (src/cpu_fp4.rs mma8): the sums apart, an error where any is
 //!   glyd-engine storebench MODEL [--places 16] [--rows 1,8,32] [--steps 8] [--mode auto] [--device-plan] [--out FILE]   batched decode through the expert cache: each count of rows' step time and layer statistics (bytes read for
 //!                                                             the misses against the distinct missed experts'), FILE's JSON lines for ceiling --stats (src/tiering.rs)
 //!   glyd-engine storecheck MODEL [--places 16] [--rows 1,8,32] [--steps 6] [--prompt 16] [--modes copy,auto:device] [--against resident|copy]   batched decode through the expert cache
@@ -220,6 +223,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "prodcheck" => glyd_engine::dynamic::prodcheck(a),
         "fp4bench" => glyd_engine::cpu_fp4::bench(&a),
         "actcheck" => glyd_engine::cpu_fp4::act_check(&a),
+        "mmacheck" => glyd_engine::cpu_fp4::mma_check(&a),
         "rangecheck" => glyd_engine::dynamic::range::rangecheck(a),
         "codescheck" => glyd_engine::logits::codes_check(a),
         "cb2check" => glyd_engine::cpu_cb::check_pack(Path::new(a.need(1, "PACK_DIR")?), a.num("layer", 3usize)?, a.num("expert", 0usize)?),

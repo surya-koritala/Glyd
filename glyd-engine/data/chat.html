@@ -46,6 +46,16 @@ header {
 #meter.full .bar i { background: #c0392b; }
 .ghost { border: 1px solid var(--line); background: transparent; border-radius: 8px; padding: 5px 12px; font-size: 14px; }
 .ghost:hover { background: var(--surface); }
+.ghost[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+#stats { flex-basis: 100%; }
+#stats[hidden] { display: none; }
+.figs { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 8px; }
+.fig { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); padding: 6px 10px 4px; min-width: 0; }
+.fig > span { display: block; color: var(--muted); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fig b { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.fig small { color: var(--muted); font-size: 12.5px; margin-left: 3px; }
+.fig canvas { display: block; width: 100%; height: 22px; margin-top: 2px; }
+#statsLine { color: var(--muted); font-size: 13px; margin-top: 6px; }
 #log { overflow-y: auto; padding: 18px 16px 8px; }
 .wrap { max-width: 780px; margin: 0 auto; }
 .msg { margin: 0 0 18px; }
@@ -61,6 +71,34 @@ header {
 .answer pre { background: var(--code); border-radius: 10px; padding: 12px 14px; overflow-x: auto; margin: 0 0 .9em; }
 .answer pre code { background: none; padding: 0; white-space: pre; }
 .answer a { color: var(--accent); }
+.answer blockquote { margin: 0 0 .8em; padding: 0 0 0 12px; border-left: 3px solid var(--line); color: var(--muted); }
+.answer hr { border: 0; border-top: 1px solid var(--line); margin: 1.1em 0; }
+.answer .table { overflow-x: auto; margin: 0 0 .9em; border: 1px solid var(--line); border-radius: 10px; }
+.answer table { border-collapse: collapse; width: 100%; font-size: 15px; }
+.answer th, .answer td { padding: 6px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.answer th { background: var(--surface); font-weight: 600; }
+.answer tr:last-child td { border-bottom: 0; }
+.answer td { font-variant-numeric: tabular-nums; }
+.code { margin: 0 0 .9em; border-radius: 10px; background: var(--code); overflow: hidden; }
+.code .bar-code { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 8px 5px 14px; border-bottom: 1px solid var(--line); color: var(--muted); font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.code .bar-code span { display: flex; gap: 6px; }
+.code .bar-code button { border: 1px solid var(--line); background: var(--bg); border-radius: 7px; padding: 1px 10px; font: 13px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--text); }
+.code .bar-code button:hover, .code .bar-code button.on { border-color: var(--accent); color: var(--accent); }
+.answer .code pre { margin: 0; border-radius: 0; }
+.code.pic pre, .code.pic.src .diagram { display: none; }
+.code.pic.src pre { display: block; }
+.tk-k { color: var(--accent); } .tk-s, .tk-n { color: var(--warn-text); } .tk-c { color: var(--muted); font-style: italic; } .tk-f { font-weight: 600; }
+.diagram { background: var(--bg); padding: 16px; overflow-x: auto; text-align: center; }
+.diagram svg { max-width: 100%; height: auto; }
+.flow .nd { fill: var(--user); stroke: var(--accent); stroke-width: 1.3; }
+.flow .q .nd { fill: var(--surface); stroke: var(--muted); }
+.flow text { font: 13.5px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: var(--text); text-anchor: middle; dominant-baseline: central; }
+.flow .ed { fill: none; stroke: var(--muted); stroke-width: 1.4; }
+.flow .ed.dot { stroke-dasharray: 4 4; } .flow .ed.thick { stroke-width: 2.6; }
+.flow .ah { fill: var(--muted); } .flow .el { fill: var(--bg); }
+.code iframe.run { display: block; width: 100%; height: 420px; border: 0; border-top: 1px solid var(--line); background: #fff; resize: vertical; }
+.run-error { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; font-size: 14px; background: var(--warn-bg); color: var(--warn-text); border-top: 1px solid var(--warn-line); }
+.run-error button { flex: none; border: 1px solid var(--warn-line); background: transparent; border-radius: 7px; padding: 2px 10px; font-size: 13px; color: var(--warn-text); }
 details.think { margin: 0 0 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
 details.think summary { cursor: pointer; padding: 6px 12px; color: var(--muted); font-size: 14px; }
 details.think .body { padding: 2px 14px 10px; color: var(--muted); font-size: 14px; max-height: 320px; overflow-y: auto; }
@@ -93,8 +131,10 @@ textarea { flex: 1; border: 0; outline: 0; resize: none; background: transparent
   <div class="tools">
     <span id="meter" title="Tokens of this conversation, against the model's window"><span id="used"></span><span class="bar"><i id="fill"></i></span></span>
     <label title="Let the model think before it answers (models that support it)"><input type="checkbox" id="think" checked> Thinking</label>
+    <button class="ghost" id="statsOpen" type="button" aria-expanded="false" aria-controls="stats" title="The model's writing speed and this computer's GPU, CPU and RAM, live">Stats</button>
     <button class="ghost" id="new" type="button">New chat</button>
   </div>
+  <div id="stats" hidden><div class="figs" id="figs"></div><div id="statsLine"></div></div>
 </header>
 <main id="log" role="log" aria-label="Conversation">
   <div class="wrap" id="msgs">
@@ -128,13 +168,14 @@ const log = $('#log'), msgs = $('#msgs'), box = $('#box'), EMPTY = $('#empty');
 
 // ---- model text to DOM: as text nodes, never as HTML ----
 function inline(parent, text) {
-  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\s][^*\n]*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;
+  const re = /(`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*[^*\s][^*\n]*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;
   let last = 0, m;
   while ((m = re.exec(text))) {
     if (m.index > last) parent.append(text.slice(last, m.index));
     const t = m[0];
     if (t[0] === '`') parent.append(el('code', null, t.slice(1, -1)));
     else if (t.startsWith('**')) parent.append(el('strong', null, t.slice(2, -2)));
+    else if (t.startsWith('~~')) parent.append(el('del', null, t.slice(2, -2)));
     else if (t[0] === '*') parent.append(el('em', null, t.slice(1, -1)));
     else {
       const k = t.indexOf('](');
@@ -146,35 +187,379 @@ function inline(parent, text) {
   }
   if (last < text.length) parent.append(text.slice(last));
 }
-function markdown(root, text) {
-  root.textContent = '';
-  const lines = text.split('\n');
+
+// ---- code: a light highlighter (keywords, strings, comments, numbers, calls), each token a text node in a span ----
+const KEYWORDS = {
+  py: 'and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield None True False self match case',
+  js: 'async await break case catch class const continue debugger default delete do else export extends finally for from function if import in instanceof let new of return static super switch this throw try typeof var void while with yield null undefined true false',
+  rs: 'as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while Some None Ok Err',
+  go: 'break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var nil true false',
+  c: 'auto break case char const continue default do double else enum extern float for goto if inline int long return short signed sizeof static struct switch typedef union unsigned void volatile while class public private protected template typename namespace using new delete true false nullptr bool virtual override final import package extends implements interface throws throw try catch finally this super',
+  sh: 'if then else elif fi for while do done case esac in function return export local readonly echo cd set unset source exit',
+  sql: 'select from where and or not insert into values update set delete create table drop alter add join left right inner outer on group by order having limit offset as distinct union all null is like in between case when then else end primary key foreign references index',
+};
+const FAMILY = { python: 'py', py: 'py', javascript: 'js', js: 'js', jsx: 'js', typescript: 'js', ts: 'js', tsx: 'js', json: 'js', rust: 'rs', rs: 'rs', go: 'go',
+  c: 'c', h: 'c', cpp: 'c', 'c++': 'c', java: 'c', kotlin: 'c', cs: 'c', csharp: 'c', bash: 'sh', sh: 'sh', shell: 'sh', zsh: 'sh', console: 'sh', sql: 'sql' };
+const KW = {};
+for (const k in KEYWORDS) KW[k] = new Set(KEYWORDS[k].split(' '));
+function highlight(parent, code, lang) {
+  const fam = FAMILY[(lang || '').toLowerCase()];
+  if (!fam) { parent.textContent = code; return; }
+  const hash = fam === 'py' || fam === 'sh';
+  const re = new RegExp([
+    fam === 'py' ? '"""[\\s\\S]*?"""|\'\'\'[\\s\\S]*?\'\'\'' : null, hash ? '#[^\\n]*' : null, fam === 'sql' ? '--[^\\n]*' : null,
+    !hash ? '//[^\\n]*|/\\*[\\s\\S]*?\\*/' : null, '"(?:\\\\.|[^"\\\\\\n])*"', '\'(?:\\\\.|[^\'\\\\\\n])*\'', fam === 'js' || fam === 'go' ? '`[^`]*`' : null,
+    '\\b\\d[\\d_.]*(?:e[+-]?\\d+)?[a-z]*\\b', '[A-Za-z_]\\w*', '[^A-Za-z_\\d"\'`#/-]+', '[\\s\\S]',
+  ].filter(Boolean).join('|'), 'gi');
+  let m;
+  while ((m = re.exec(code))) {
+    const t = m[0], c0 = t[0];
+    let cls = null;
+    if ((hash && c0 === '#') || t.startsWith('//') || t.startsWith('/*') || (fam === 'sql' && t.startsWith('--'))) cls = 'c';
+    else if (c0 === '"' || c0 === "'" || c0 === '`') cls = 's';
+    else if (/^\d/.test(t)) cls = 'n';
+    else if (/^[A-Za-z_]/.test(t)) cls = KW[fam].has(fam === 'sql' ? t.toLowerCase() : t) ? 'k' : code[re.lastIndex] === '(' ? 'f' : null;
+    parent.append(cls ? el('span', 'tk-' + cls, t) : t);
+  }
+}
+
+// ---- diagrams: a finished ```mermaid flowchart drawn as SVG in layers (flowchart or graph, TD, TB, BT, LR or RL); any other diagram stays as its code ----
+const SVGNS = 'http://www.w3.org/2000/svg';
+const svg = (tag, attrs, text) => { const e = document.createElementNS(SVGNS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text != null) e.textContent = text; return e; };
+const SHAPES = [['([', '])', 'stadium'], ['[[', ']]', 'sub'], ['[(', ')]', 'db'], ['((', '))', 'circle'], ['{{', '}}', 'hex'],
+  ['[/', '/]', 'para'], ['[\\', '\\]', 'para'], ['[', ']', 'rect'], ['(', ')', 'round'], ['{', '}', 'diamond'], ['>', ']', 'flag']];
+const ARROW = '-{2,}>|-{3,}|={2,}>|={3,}|-\\.+->|-\\.+-|--o|--x|~~~';
+const EDGE = new RegExp('^\\s*(<)?(' + ARROW + ')\\s*(?:\\|([^|]*)\\|)?');
+const EDGE_TEXT = /^\s*(--|==|-\.)\s+(.+?)\s+(-{2,}>|-{3,}|={2,}>|={3,}|\.+->|\.+-)/;
+const SKIP = /^(classDef|class|style|linkStyle|click|subgraph|end|direction|%%)\b/;
+const edgeKind = (t) => ({ dot: t.includes('.'), thick: t.includes('='), arrow: />$|o$|x$/.test(t), hidden: t === '~~~' });
+const LH = 18;
+let measurer = null;
+function textWidth(t) {
+  measurer = measurer || document.createElement('canvas').getContext('2d');
+  measurer.font = '13.5px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+  return measurer.measureText(t).width;
+}
+function textLines(text) {
+  const out = [];
+  for (const part of text.replace(/#quot;/g, '"').replace(/[`*]/g, '').split(/<br\s*\/?>|\\n/i)) {
+    let cur = '';
+    for (const w of part.trim().split(/\s+/)) {
+      if (cur && (cur + ' ' + w).length > 26) { out.push(cur); cur = w; } else cur = cur ? cur + ' ' + w : w;
+    }
+    out.push(cur);
+  }
+  return out;
+}
+function flowNode(s, g) {
+  const m = s.match(/^\s*([\w$À-￿]+)/);
+  if (!m) return null;
+  let rest = s.slice(m[0].length), text = null, shape = null;
+  for (const [o, c, sh] of SHAPES) {
+    if (!rest.startsWith(o)) continue;
+    const body = rest.slice(o.length);
+    let end;
+    if (body.startsWith('"')) { const q = body.indexOf('"', 1); if (q < 0) return null; text = body.slice(1, q); end = body.indexOf(c, q); }
+    else { end = body.indexOf(c); text = body.slice(0, end); }
+    if (end < 0) return null;
+    rest = body.slice(end + c.length); shape = sh; break;
+  }
+  rest = rest.replace(/^:::[\w-]+/, '');
+  const id = m[1];
+  if (!g.nodes[id]) { g.nodes[id] = { id, text: id, shape: 'rect' }; g.order.push(id); }
+  if (text !== null) { g.nodes[id].text = text.trim() || ' '; g.nodes[id].shape = shape; }
+  return { id, rest };
+}
+function flowStatement(line, g) {
+  let s = line, prev = null;
+  for (;;) {
+    const ids = [];
+    for (;;) {
+      const r = flowNode(s, g);
+      if (!r) return;
+      ids.push(r.id); s = r.rest;
+      const amp = s.match(/^\s*&/);
+      if (!amp) break;
+      s = s.slice(amp[0].length);
+    }
+    if (prev) for (const a of prev.ids) for (const b of ids) g.edges.push(Object.assign({ a, b }, prev.edge));
+    if (!s.trim()) return;
+    let m = s.match(EDGE), e;
+    if (m) e = Object.assign({ label: (m[3] || '').trim() }, edgeKind(m[2]));
+    else if ((m = s.match(EDGE_TEXT))) e = Object.assign({ label: m[2].trim() }, edgeKind(m[1] + m[3]));
+    else return;
+    s = s.slice(m[0].length); prev = { ids, edge: e };
+  }
+}
+function flowParse(src) {
+  const rows = src.replace(/\r/g, '').split('\n').map((l) => l.replace(/%%.*$/, '').trim().replace(/;$/, '')).filter(Boolean);
+  const head = rows.length && rows[0].match(/^(flowchart|graph)(?:\s+(TD|TB|BT|LR|RL))?\s*$/i);
+  if (!head) return null;
+  const g = { dir: (head[2] || 'TD').toUpperCase(), nodes: {}, order: [], edges: [] };
+  for (const l of rows.slice(1)) if (!SKIP.test(l)) flowStatement(l, g);
+  return g.order.length && g.order.length <= 120 ? g : null;
+}
+function flowLayout(g) {
+  const N = g.order.map((id) => g.nodes[id]), lr = g.dir === 'LR' || g.dir === 'RL';
+  for (const n of N) {
+    n.lines = textLines(n.text);
+    const tw = Math.max(...n.lines.map(textWidth)), th = n.lines.length * LH;
+    [n.w, n.h] = n.shape === 'diamond' ? [tw * 1.35 + 40, th * 1.5 + 30] : n.shape === 'circle' ? [Math.max(tw, th) + 30, Math.max(tw, th) + 30]
+      : [tw + (n.shape === 'hex' || n.shape === 'para' || n.shape === 'flag' ? 50 : 32), th + (n.shape === 'db' ? 34 : 20)];
+    n.su = lr ? n.h : n.w; n.sv = lr ? n.w : n.h;  // (its size across its layer, and along the layers)
+  }
+  // (layers: the longest path, the edges that close a cycle left out)
+  const out = {}, inn = {};
+  N.forEach((n) => { out[n.id] = []; inn[n.id] = 0; });
+  const E = g.edges.filter((e) => e.a !== e.b);
+  E.forEach((e) => { out[e.a].push(e); inn[e.b]++; });
+  const seen = {};
+  const walk = (id) => { seen[id] = 1; for (const e of out[id]) { if (seen[e.b] === 1) e.back = true; else if (!seen[e.b]) walk(e.b); } seen[id] = 2; };
+  N.filter((n) => !inn[n.id]).concat(N).forEach((n) => { if (!seen[n.id]) walk(n.id); });
+  const rank = {};
+  N.forEach((n) => { rank[n.id] = 0; });
+  for (let i = 0; i < N.length; i++) for (const e of E) if (!e.back && rank[e.b] < rank[e.a] + 1) rank[e.b] = rank[e.a] + 1;
+  const last = Math.max(0, ...N.map((n) => rank[n.id]));
+  N.forEach((n) => { if (!E.some((e) => e.a === n.id || e.b === n.id)) rank[n.id] = last; });
+  const layers = [];
+  N.forEach((n) => (layers[rank[n.id]] = layers[rank[n.id]] || []).push(n));
+  // (the order in a layer: sweeps toward the mean place of each node's neighbours, for fewer crossings)
+  const nb = {}, pos = {};
+  N.forEach((n) => { nb[n.id] = []; });
+  E.forEach((e) => { nb[e.a].push(e.b); nb[e.b].push(e.a); });
+  layers.forEach((L) => L.forEach((n, i) => { pos[n.id] = i - (L.length - 1) / 2; }));
+  for (let it = 0; it < 6; it++) {
+    const down = it % 2 === 0;
+    for (let k = 0; k < layers.length; k++) {
+      const r = down ? k : layers.length - 1 - k, L = layers[r] || [];
+      const key = (n) => { const o = nb[n.id].filter((id) => (down ? rank[id] < r : rank[id] > r)); return o.length ? o.reduce((s, id) => s + pos[id], 0) / o.length : pos[n.id]; };
+      const keys = new Map(L.map((n) => [n, key(n)]));
+      L.sort((a, b) => keys.get(a) - keys.get(b));
+      L.forEach((n, i) => { pos[n.id] = i - (L.length - 1) / 2; });
+    }
+  }
+  // (places across a layer: packed and centred, then pulled toward the neighbours so chains run straight)
+  const GAP = 34, u = {};
+  layers.forEach((L) => { let x = -L.reduce((s, n) => s + n.su + GAP, -GAP) / 2; L.forEach((n) => { u[n.id] = x + n.su / 2; x += n.su + GAP; }); });
+  for (let it = 0; it < 8; it++) {
+    const down = it % 2 === 0;
+    for (let k = 1; k < layers.length; k++) {
+      const r = down ? k : layers.length - 1 - k, L = layers[r] || [];
+      const want = L.map((n) => { const o = nb[n.id].filter((id) => (down ? rank[id] < r : rank[id] > r)); return o.length ? o.reduce((s, id) => s + u[id], 0) / o.length : u[n.id]; });
+      const a = want.slice(), b = want.slice();
+      for (let i = 1; i < L.length; i++) a[i] = Math.max(a[i], a[i - 1] + (L[i - 1].su + L[i].su) / 2 + GAP);
+      for (let i = L.length - 2; i >= 0; i--) b[i] = Math.min(b[i], b[i + 1] - (L[i + 1].su + L[i].su) / 2 - GAP);
+      L.forEach((n, i) => { u[n.id] = (a[i] + b[i]) / 2; });
+      for (let i = 1; i < L.length; i++) u[L[i].id] = Math.max(u[L[i].id], u[L[i - 1].id] + (L[i - 1].su + L[i].su) / 2 + GAP);
+    }
+  }
+  const v = {}, RGAP = E.some((e) => e.label) ? 70 : 54;
+  let y = 0;
+  layers.forEach((L) => { const h = Math.max(...L.map((n) => n.sv)); L.forEach((n) => { v[n.id] = y + h / 2; }); y += h + RGAP; });
+  const minU = Math.min(...N.map((n) => u[n.id] - n.su / 2)), maxU = Math.max(...N.map((n) => u[n.id] + n.su / 2)), maxV = y - RGAP;
+  const back = E.filter((e) => e.back || rank[e.b] <= rank[e.a]), PAD = 12;
+  const side = back.length ? 40 + 14 * back.length + Math.max(0, ...back.map((e) => (e.label ? Math.max(...textLines(e.label).map(textWidth)) / 2 + 10 : 0))) : 0;
+  const flip = g.dir === 'BT' || g.dir === 'RL';
+  N.forEach((n) => { n.u = u[n.id] - minU + PAD; n.v = flip ? maxV - v[n.id] + PAD : v[n.id] + PAD; });
+  return { N, E, lr, flip, W: maxU - minU + 2 * PAD + side, H: maxV + 2 * PAD, rank, R: maxU - minU + PAD };
+}
+let flows = 0;
+function flowchart(src) {
+  let g;
+  try { g = flowParse(src); } catch (e) { return null; }
+  if (!g) return null;
+  const { N, E, lr, flip, W, H, rank, R } = flowLayout(g), id = 'flow' + (++flows);
+  const xy = (a, b) => (lr ? [b, a] : [a, b]);  // (across, along) to (x, y)
+  const f = (x) => x.toFixed(1);
+  const P = (a, b) => xy(a, b).map(f).join(' ');
+  const [SW, SH] = xy(W, H);
+  const root = svg('svg', { class: 'flow', viewBox: '0 0 ' + SW.toFixed(0) + ' ' + SH.toFixed(0), width: SW.toFixed(0), role: 'img', 'aria-label': 'flowchart' });
+  const marker = svg('marker', { id: id + 'a', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' });
+  marker.append(svg('path', { class: 'ah', d: 'M0 0 L10 5 L0 10 z' }));
+  const defs = svg('defs', {}); defs.append(marker); root.append(defs);
+  const labels = [], words = (x, y0, lines) => { const t = svg('text', { x: f(x), y: f(y0) }); lines.forEach((s, i) => t.append(svg('tspan', { x: f(x), dy: i ? LH : 0 }, s))); return t; };
+  let k = 0;
+  for (const e of E) {
+    if (e.hidden) continue;
+    const a = g.nodes[e.a], b = g.nodes[e.b], dir = flip ? -1 : 1;
+    let d, mid;
+    if (!e.back && rank[e.b] > rank[e.a]) {
+      const s = [a.u, a.v + dir * a.sv / 2], t = [b.u, b.v - dir * b.sv / 2], c = (s[1] + t[1]) / 2;
+      d = 'M' + P(s[0], s[1]) + ' C' + P(s[0], c) + ' ' + P(t[0], c) + ' ' + P(t[0], t[1]);
+      mid = [(s[0] + t[0]) / 2, c];
+    } else {  // (back to an earlier layer: out to the side, past everything, and in)
+      const off = 24 + 14 * (k++), s = [a.u + a.su / 2, a.v], t = [b.u + b.su / 2, b.v], x = R + off;
+      d = 'M' + P(s[0], s[1]) + ' L' + P(x - 12, s[1]) + ' Q' + P(x, s[1]) + ' ' + P(x, s[1] - 12 * dir) + ' L' + P(x, t[1] + 12 * dir) + ' Q' + P(x, t[1]) + ' ' + P(x - 12, t[1]) + ' L' + P(t[0], t[1]);
+      mid = [x, (s[1] + t[1]) / 2];
+    }
+    const path = svg('path', { class: 'ed' + (e.dot ? ' dot' : '') + (e.thick ? ' thick' : ''), d });
+    if (e.arrow) path.setAttribute('marker-end', 'url(#' + id + 'a)');
+    root.append(path);
+    if (e.label) {
+      const t = textLines(e.label), w = Math.max(...t.map(textWidth)) + 12, h = t.length * LH + 4, [mx, my] = xy(mid[0], mid[1]);
+      labels.push(svg('rect', { class: 'el', x: f(mx - w / 2), y: f(my - h / 2), width: f(w), height: h, rx: 4 }), words(mx, my - (t.length - 1) * LH / 2, t));
+    }
+  }
+  for (const n of N) {
+    const [cx, cy] = xy(n.u, n.v), w = n.w, h = n.h, l = cx - w / 2, t = cy - h / 2;
+    const poly = (pts) => svg('polygon', { class: 'nd', points: pts.map((p) => p.map(f).join(',')).join(' ') });
+    const shapes = [];
+    switch (n.shape) {
+      case 'diamond': shapes.push(poly([[cx, t], [l + w, cy], [cx, t + h], [l, cy]])); break;
+      case 'hex': shapes.push(poly([[l + 16, t], [l + w - 16, t], [l + w, cy], [l + w - 16, t + h], [l + 16, t + h], [l, cy]])); break;
+      case 'para': shapes.push(poly([[l + 14, t], [l + w, t], [l + w - 14, t + h], [l, t + h]])); break;
+      case 'flag': shapes.push(poly([[l, t], [l + w, t], [l + w, t + h], [l, t + h], [l + 14, cy]])); break;
+      case 'circle': shapes.push(svg('circle', { class: 'nd', cx: f(cx), cy: f(cy), r: f(w / 2) })); break;
+      case 'db': shapes.push(svg('path', { class: 'nd', d: 'M' + f(l) + ' ' + f(t + 8) + ' a' + f(w / 2) + ' 8 0 0 1 ' + f(w) + ' 0 v' + f(h - 16) + ' a' + f(w / 2) + ' 8 0 0 1 ' + f(-w) + ' 0 z m0 0 a' + f(w / 2) + ' 8 0 0 0 ' + f(w) + ' 0' })); break;
+      case 'sub': shapes.push(svg('rect', { class: 'nd', x: f(l), y: f(t), width: f(w), height: f(h), rx: 4 }), svg('path', { class: 'nd', d: 'M' + f(l + 8) + ' ' + f(t) + ' v' + f(h) + ' M' + f(l + w - 8) + ' ' + f(t) + ' v' + f(h) })); break;
+      default: shapes.push(svg('rect', { class: 'nd', x: f(l), y: f(t), width: f(w), height: f(h), rx: n.shape === 'stadium' ? f(h / 2) : n.shape === 'round' ? 14 : 6 }));
+    }
+    const grp = svg('g', n.shape === 'diamond' ? { class: 'q' } : {});
+    grp.append(...shapes, words(cx, cy - (n.lines.length - 1) * LH / 2 + (n.shape === 'db' ? 4 : 0), n.lines));
+    root.append(grp);
+  }
+  root.append(...labels);
+  return root;
+}
+
+// ---- the HTML the model writes, run in a sandboxed frame: scripts only (no same origin: it reaches neither this page, its storage, nor the server), and no
+// network (connect-src 'none'; this page's own policy, which the frame inherits, holds it to inline scripts and styles); a script error is said under it ----
+const FRAME_HEAD = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data:; ' +
+  'font-src data:; media-src data:; connect-src \'none\'; form-action \'none\'">' +
+  '<script>addEventListener("error",function(e){parent.postMessage({glydPreviewError:String(e.message)+(e.lineno?" (line "+e.lineno+")":"")},"*")});' +
+  // (a sandboxed frame has no storage, and a page that reads it would stop: one in memory in its place)
+  '["localStorage","sessionStorage"].forEach(function(n){try{window[n].length}catch(e){var d={};Object.defineProperty(window,n,{value:{getItem:function(k){return k in d?d[k]:null},' +
+  'setItem:function(k,v){d[k]=String(v)},removeItem:function(k){delete d[k]},clear:function(){d={}},key:function(i){return Object.keys(d)[i]||null},get length(){return Object.keys(d).length}}})}})<\/script>';
+function framed(src) {
+  const m = src.match(/^\s*<!doctype[^>]*>/i);
+  return m ? m[0] + FRAME_HEAD + src.slice(m[0].length) : FRAME_HEAD + src;
+}
+function preview(wrap, src, button) {
+  const open = wrap.querySelector('iframe.run');
+  if (open) {
+    open.remove();
+    for (const x of wrap.querySelectorAll('.run-error, [data-full]')) x.remove();
+    button.textContent = 'Preview'; button.classList.remove('on');
+    return;
+  }
+  const frame = el('iframe', 'run');
+  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.setAttribute('referrerpolicy', 'no-referrer');
+  frame.title = 'Preview of the page above';
+  frame.srcdoc = framed(src);
+  wrap.append(frame);
+  button.textContent = 'Hide preview'; button.classList.add('on');
+  const full = el('button', null, 'Full screen'); full.type = 'button'; full.dataset.full = '1';
+  full.addEventListener('click', () => { if (frame.requestFullscreen) frame.requestFullscreen(); });
+  button.after(full);
+}
+window.addEventListener('message', (e) => {
+  const frame = [...document.querySelectorAll('iframe.run')].find((x) => x.contentWindow === e.source);
+  if (!frame || !e.data || typeof e.data.glydPreviewError !== 'string' || frame.nextElementSibling) return;
+  const why = e.data.glydPreviewError.slice(0, 300);
+  const bar = el('div', 'run-error'); bar.append(el('span', null, 'The page stopped: ' + why));
+  const fix = el('button', null, 'Ask to fix'); fix.type = 'button';
+  fix.addEventListener('click', () => { box.value = 'The preview stops with this error: ' + why + '. Fix it and reply with the whole file in one code block.'; grow(); box.focus(); });
+  bar.append(fix); frame.after(bar);
+});
+
+// ---- a fenced block: its language, Copy, and for a finished one a Preview (html, svg) or its diagram (a mermaid flowchart) ----
+function codeBlock(lang, src, finished) {
+  const wrap = el('div', 'code'), bar = el('div', 'bar-code'), tools = el('span');
+  bar.append(el('span', null, lang || 'text'), tools);
+  const pre = el('pre'), code = el('code');
+  highlight(code, src, lang); pre.append(code);
+  const button = (text, on) => { const b = el('button', null, text); b.type = 'button'; b.addEventListener('click', on); tools.append(b); return b; };
+  wrap.append(bar);
+  if (finished && /^mermaid$/i.test(lang)) {
+    const drawn = flowchart(src);
+    if (drawn) {
+      const pic = el('div', 'diagram'); pic.append(drawn); wrap.append(pic); wrap.classList.add('pic');
+      const show = button('Diagram', () => { wrap.classList.remove('src'); show.classList.add('on'); source.classList.remove('on'); });
+      const source = button('Code', () => { wrap.classList.add('src'); source.classList.add('on'); show.classList.remove('on'); });
+      show.classList.add('on');
+    }
+  }
+  if (finished && (/^(html?|svg)$/i.test(lang) || (/^xml$/i.test(lang) && /^\s*<svg/i.test(src)))) {
+    const run = button('Preview', () => preview(wrap, src, run));
+  }
+  const copy = button('Copy', () => {
+    if (navigator.clipboard) navigator.clipboard.writeText(src).then(() => { copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1200); }, () => {});
+  });
+  wrap.append(pre);
+  return wrap;
+}
+
+const isRule = (l) => /^\s*([-*_])(\s*\1){2,}\s*$/.test(l);
+const isTableSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
+const cells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+const isTable = (lines, i) => lines[i].includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1]);
+
+// The blocks of `text` as elements, each with its key (its kind and its source): `markdown` keeps those that did not change.
+function blocks(text) {
+  const lines = text.split('\n'), out = [];
   let i = 0, para = [], list = null;
-  const flush = () => { if (para.length) { const p = el('p'); inline(p, para.join('\n')); root.append(p); para = []; } };
+  const add = (e, key) => { e.dataset.key = key; out.push(e); };
+  const flush = () => { if (para.length) { const p = el('p'); inline(p, para.join('\n')); add(p, 'p' + para.join('\n')); para = []; } };
   while (i < lines.length) {
     const line = lines[i];
-    if (/^```/.test(line)) {
+    const fence = line.match(/^\s*(```+|~~~+)\s*([\w+#.-]*)/);
+    if (fence) {
       flush(); list = null;
       const code = [];
-      for (i++; i < lines.length && !/^```\s*$/.test(lines[i]); i++) code.push(lines[i]);
+      for (i++; i < lines.length && !lines[i].trim().startsWith(fence[1]); i++) code.push(lines[i]);
+      const finished = i < lines.length;
       i++;
-      const pre = el('pre'); pre.append(el('code', null, code.join('\n'))); root.append(pre);
+      add(codeBlock(fence[2], code.join('\n'), finished), 'code' + (finished ? '+' : '-') + fence[2] + '\n' + code.join('\n'));
       continue;
     }
-    const h = line.match(/^(#{1,4})\s+(.*)$/);
-    if (h) { flush(); list = null; const e = el('h' + (h[1].length + 1)); inline(e, h[2]); root.append(e); i++; continue; }
+    const h = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if (h) { flush(); list = null; const e = el('h' + Math.min(h[1].length + 1, 6)); inline(e, h[2]); add(e, 'h' + line); i++; continue; }
+    if (isRule(line)) { flush(); list = null; add(el('hr'), 'hr' + i); i++; continue; }
+    if (/^\s*>/.test(line)) {
+      flush(); list = null;
+      const quote = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) quote.push(lines[i++].replace(/^\s*>\s?/, ''));
+      const q = el('blockquote'); q.append(...blocks(quote.join('\n'))); add(q, 'q' + quote.join('\n'));
+      continue;
+    }
+    if (isTable(lines, i)) {
+      flush(); list = null;
+      const head = cells(line), align = cells(lines[i + 1]).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : ''));
+      const wrap = el('div', 'table'), table = el('table'), thead = el('thead'), tbody = el('tbody'), row = el('tr');
+      const cell = (tag, text, j) => { const c = el(tag); inline(c, text); if (align[j]) c.style.textAlign = align[j]; return c; };
+      head.forEach((c, j) => row.append(cell('th', c, j)));
+      thead.append(row);
+      const src = [line, lines[i + 1]];
+      for (i += 2; i < lines.length && lines[i].includes('|') && lines[i].trim(); i++) {
+        const tr = el('tr'); cells(lines[i]).forEach((c, j) => tr.append(cell('td', c, j))); tbody.append(tr); src.push(lines[i]);
+      }
+      table.append(thead, tbody); wrap.append(table); add(wrap, 't' + src.join('\n'));
+      continue;
+    }
     const li = line.match(/^\s*([-*+]|\d+[.)])\s+(.*)$/);
     if (li) {
       flush();
       const ordered = /\d/.test(li[1]);
-      if (!list || list.ordered !== ordered) { list = { ordered, el: el(ordered ? 'ol' : 'ul') }; root.append(list.el); }
-      const item = el('li'); inline(item, li[2]); list.el.append(item); i++;
+      if (!list || list.ordered !== ordered) { list = { ordered, el: el(ordered ? 'ol' : 'ul'), src: '' }; add(list.el, ''); }
+      const item = el('li'); inline(item, li[2]); list.el.append(item); list.src += line + '\n'; list.el.dataset.key = 'l' + list.src; i++;
       continue;
     }
     if (!line.trim()) { flush(); list = null; i++; continue; }
     list = null; para.push(line); i++;
   }
   flush();
+  return out;
+}
+
+// `text` drawn into `root`: the blocks before the first that changed are kept as they are (an open preview of a finished block stays open while the
+// answer goes on), the rest drawn anew.
+function markdown(root, text) {
+  const fresh = blocks(text), old = [...root.children];
+  let i = 0;
+  while (i < old.length && i < fresh.length && old[i].dataset.key === fresh[i].dataset.key) i++;
+  for (const o of old.slice(i)) o.remove();
+  root.append(...fresh.slice(i));
 }
 
 // ---- <think>...</think> inline, for a server with no reasoning parser (the same rule as glyd.gpu.chat.Think) ----
@@ -261,7 +646,7 @@ async function send(text) {
   const userEl = addUser(text);
   const bot = addBot();
   const ctl = new AbortController(); S.abort = ctl; setBusy(true); say('The model is answering');
-  let reasoning = '', content = '', usage = 0, finish = '', t0 = Date.now(), tThink = 0, frame = 0;
+  let reasoning = '', content = '', usage = 0, made = 0, finish = '', t0 = Date.now(), tFirst = 0, tThink = 0, frame = 0;
   const split = new Think();
   const waiting = el('span', 'note', '\u2026'); bot.answer.append(waiting);
   const draw = () => {
@@ -275,6 +660,7 @@ async function send(text) {
   const feed = (kind, piece) => {
     if (!(kind === 'reasoning' ? reasoning : content)) piece = piece.replace(/^\n+/, '');  // (the template's newlines after <think> and </think> are not text)
     if (!piece) return;
+    if (!tFirst) tFirst = Date.now();
     if (kind === 'reasoning') { if (!reasoning) bot.details.open = true; reasoning += piece; }
     else {
       if (!content && reasoning) { tThink = Math.round((Date.now() - t0) / 1000); bot.summary.textContent = 'Thought for ' + tThink + ' s'; bot.details.open = false; }
@@ -305,6 +691,7 @@ async function send(text) {
         try { j = JSON.parse(data); } catch (e) { cut('a message arrived cut in two'); return; }
         if (j.error) { failure = { status: 0, cut: true, serverError: true, message: (j.error && j.error.message) || String(j.error) }; return; }
         if (j.usage && j.usage.total_tokens) usage = j.usage.total_tokens;
+        if (j.usage && j.usage.completion_tokens) made = j.usage.completion_tokens;
         // (how far the prompt is read: said in place of the dots until the answer begins)
         const pp = j.prompt_progress;
         if (pp && pp.total > 0 && !reasoning && !content) waiting.textContent = 'Reading the prompt: ' + Math.floor(100 * pp.processed / pp.total) + '% of ' + pp.total + ' tokens';
@@ -330,6 +717,7 @@ async function send(text) {
   } catch (e) {
     if (e.name !== 'AbortError') failure = { status: 0, message: String(e && e.message || e) };
   }
+  const tEnd = Date.now();
   if (frame) clearTimeout(frame);
   draw(); waiting.remove();
   const stopped = ctl.signal.aborted;
@@ -354,6 +742,8 @@ async function send(text) {
   else S.messages.pop();  // (thinking that never ended: no answer to keep, and no empty assistant turn)
   if (reasoning && !content) { bot.summary.textContent = 'Thinking'; }
   if (usage) { S.used = usage; meter(); }
+  // (the answer's own figures: how long its first words took, and its tokens a second after them)
+  if (tFirst && made > 1) bot.answer.append(el('div', 'note', 'First words in ' + ((tFirst - t0) / 1000).toFixed(1) + ' s · ' + fmt(Math.round((made - 1) / Math.max((tEnd - tFirst) / 1000, 1e-3))) + ' tokens/s'));
   if (finish === 'length') {
     bot.answer.append(el('div', 'note', content ? '(The answer was cut off: the conversation reached the model’s window.)' : '(The model was still thinking when the conversation reached its window.)'));
     fullNotice();
@@ -368,10 +758,67 @@ box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey &&
 box.addEventListener('input', grow);
 $('#stop').addEventListener('click', () => { if (S.abort) S.abort.abort(); });
 $('#new').addEventListener('click', newChat);
+$('#statsOpen').addEventListener('click', () => stats($('#stats').hidden));
 $('#noticeNew').addEventListener('click', newChat);
 for (const c of document.querySelectorAll('.chip')) c.addEventListener('click', () => { box.value = c.textContent; grow(); $('#form').requestSubmit(); });
 try { if (localStorage.getItem('glyd.think') === '0') $('#think').checked = false; } catch (e) { /* storage blocked */ }
 $('#think').addEventListener('change', () => { try { localStorage.setItem('glyd.think', $('#think').checked ? '1' : '0'); } catch (e) { /* storage blocked */ } });
+
+// ---- Stats: the model's writing speed and this computer's GPU, CPU and RAM, read once a second while the panel is open (GET /v1/glyd/status) ----
+const FIGS = [['tok_s', 'Writing speed', 'tokens/s', 0], ['gpu_load', 'GPU load', '%', 0], ['vram_used', 'GPU memory', 'GB', 1], ['gpu_temp', 'GPU temperature', '°C', 0],
+  ['power', 'GPU power', 'W', 0], ['cpu', 'CPU', '%', 0], ['ram_used', 'RAM in use', 'GB', 1], ['disk_read', 'Disk reads', 'MB/s', 1]];
+for (const [k, label] of FIGS) {
+  const f = el('div', 'fig'); f.id = 'fig-' + k; f.hidden = true;
+  const value = el('b'); value.id = 'val-' + k;
+  const unit = el('small');
+  const line = el('canvas'); line.id = 'line-' + k;
+  f.append(el('span', null, label), value, unit, line);
+  $('#figs').append(f);
+}
+let statsTimer = 0;
+function stats(open) {
+  $('#stats').hidden = !open;
+  $('#statsOpen').setAttribute('aria-expanded', open ? 'true' : 'false');
+  clearInterval(statsTimer); statsTimer = 0;
+  if (open) { readStats(); statsTimer = setInterval(() => { if (!document.hidden) readStats(); }, 1000); }
+}
+function spark(canvas, data) {
+  const w = canvas.clientWidth, h = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
+  if (!w || !h) return;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  const g = canvas.getContext('2d'); g.scale(dpr, dpr);
+  const v = data.map((x) => x || 0), top = Math.max(1e-9, ...v) * 1.1, color = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+  g.beginPath();
+  v.forEach((y, i) => { const X = i / Math.max(v.length - 1, 1) * w, Y = h - 1 - (y / top) * (h - 3); if (i) g.lineTo(X, Y); else g.moveTo(X, Y); });
+  g.strokeStyle = color; g.lineWidth = 1.5; g.lineJoin = 'round'; g.stroke();
+}
+const num = (x, d) => (x == null ? '–' : (+x).toLocaleString('en-US', { maximumFractionDigits: d, minimumFractionDigits: d }));
+async function readStats() {
+  let s;
+  try {
+    const r = await fetch('/v1/glyd/status');
+    if (r.status === 401) { $('#statsLine').textContent = 'This server wants an API key, and this page does not send one.'; return; }
+    if (!r.ok) { $('#statsLine').textContent = 'This server does not say its live figures (a Glyd before this page).'; return; }
+    s = await r.json();
+  } catch (e) { $('#statsLine').textContent = 'Cannot reach the model server.'; return; }
+  const M = s.machine || {}, H = s.history || {}, gb = (x) => (x == null ? null : x / 1024);
+  const val = { tok_s: s.live_tok_s, gpu_load: M.gpu_load, vram_used: gb(M.vram_used), gpu_temp: M.gpu_temp, power: M.power, cpu: M.cpu, ram_used: M.ram_used, disk_read: M.disk_read };
+  const of = { vram_used: M.vram_total ? 'of ' + num(M.vram_total / 1024, 1) : '', power: M.power_limit ? 'of ' + num(M.power_limit, 0) : '', ram_used: M.ram_total ? 'of ' + num(M.ram_total, 1) : '' };
+  for (const [k, , unit, d] of FIGS) {
+    const seen = val[k] != null || (H[k] || []).some((x) => x != null);
+    $('#fig-' + k).hidden = !seen && k !== 'tok_s';  // (a number this computer has not got: a GPU's without nvidia-smi, the CPU's and the disk's without /proc)
+    $('#val-' + k).textContent = num(val[k], d);
+    $('#val-' + k).nextElementSibling.textContent = (of[k] ? of[k] + ' ' : '') + unit;
+    if (H[k]) spark($('#line-' + k), k === 'vram_used' ? H[k].map(gb) : H[k]);
+  }
+  const e = s.engine || {}, what = { loading: 'Loading the model', idle: 'Ready', writing: 'Writing' }[e.state] || e.state;
+  const parts = [what + (e.seconds != null && e.state !== 'writing' ? ' for ' + num(e.seconds, 0) + ' s' : '')];
+  if (s.running) parts.push(s.running + ' running');
+  if (s.waiting) parts.push(s.waiting + ' waiting');
+  if (M.gpu) parts.push(M.gpu + (M.pcie ? ' (' + M.pcie + ')' : ''));
+  if (M.cores) parts.push(M.cores + ' CPU threads');
+  $('#statsLine').textContent = parts.join(' · ');
+}
 
 (async () => {
   try {

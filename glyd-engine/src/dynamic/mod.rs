@@ -2393,6 +2393,9 @@ pub struct Dyn {
     /// The host tier of KV pages where the scheduler keeps one (#569: src/dynamic/kvhost.rs): the shape of this engine's blocks there, those copied out and not
     /// taken yet, and those owed. None: the named blocks the pools let go are gone.
     host_kv: Option<kvhost::HostKv>,
+    /// The bytes the pools of keys and values held as the plan made them for serving (`serve_rows`): what they are made again at under no GPU memory pressure
+    /// (#247: `ModelStep::resize_cache`). None: not paged, or not made yet.
+    cache_full: Option<u64>,
     /// A served model's room for steps launched before the step before them is read (src/dynamic/rows.rs `Lanes`, `ModelStep::overlaps`); None: a step runs to its end.
     lanes: Option<rows::Lanes>,
     /// GLYD_ENGINE_STEP_PROF=1 or GLYD_PROF=1 on a served model: the GPU's time of each step and its idle time before it (src/dynamic/rows.rs `Gaps`).
@@ -3490,6 +3493,7 @@ impl Dyn {
             lossless: None,
             swap: None,
             host_kv: None,
+            cache_full: None,
             lanes: None,
             gaps: None,
             draws: Vec::new(),
@@ -4578,11 +4582,14 @@ impl Dyn {
         self.mark("mixture of experts")
     }
 
-    /// A block that reads a bank (`MoeOp::bank`: block `j` of the part holds its router and routed experts, every expert on the GPU) on n rows: the bank's
-    /// router and experts on the block's own `x` (its own normed input), their sum into `y`, the block's own shared expert added (`experts::Reader`), as the
-    /// holder's own block computes its layer (`MoeLayer::forward`) with its shared expert in the place of the holder's. Plain experts alone (no norm of
-    /// their outputs, by the latent's or by a weight of each expert's own (`MoeOp::out_norm`), their weights not in the activation, no hash routing or logit
-    /// scale), the shared expert of the bank's shape, whose scratch the holder's made.
+    /// A block that reads a bank (`MoeOp::bank`: block `j` of the part holds its router and routed experts, every expert on the GPU or in the expert cache)
+    /// on n rows: the bank's router and experts on the block's own `x` (its own normed input), their sum into `y`, the block's own shared expert added
+    /// (`experts::Reader`), as the holder's own block computes its layer (`MoeLayer::forward`) with its shared expert in the place of the holder's. A bank
+    /// in the expert cache is one layer of it, the holder's (`MoeLayer::cache`): a reader's call is that layer's call (`MoeLayer::experts` through the
+    /// store: its choices read, its misses copied into the holder's places), so the bank's experts are held once, on the GPU and in the computer's memory.
+    /// Plain experts alone (no norm of their outputs, by the latent's or by a weight of each expert's own (`MoeOp::out_norm`), their weights not in the
+    /// activation, no hash routing or logit scale), the shared expert of the bank's shape, whose scratch the holder's made; not a bank of a hummingbird
+    /// directory's or FP8 experts.
     unsafe fn moe_bank(&self, p: &Part, m: &MoeOp, j: usize, n: usize) -> Result<()> {
         let s = self.dev.stream;
         if m.expert_norm.is_some() || m.out_norm.is_some() || m.weigh_act || m.hash.is_some() || m.fp8 > 0 || m.logit_scale != 1.0 {
@@ -4594,7 +4601,7 @@ impl Dyn {
         let bank = p.moe.get(j).filter(|b| b.reads_bank().is_none());
         let Some((layer, None)) = bank.and_then(|b| b.resident()) else {
             return err(format!(
-                "{m:?}: block {j} is not a bank's block whose every expert is on this GPU ({})",
+                "{m:?}: block {j} is not a bank's block whose every expert is on this GPU or in the expert cache ({})",
                 crate::runtime::kinds::Moe::BANK_HELD_NOT_RUN
             ));
         };
@@ -4603,10 +4610,12 @@ impl Dyn {
         let same = layer.shared.as_ref().is_some_and(|h| (h.inter, h.up.pack.cols as usize, h.down.whole_rows()) == own && h.act == sx.act)
             && layer.shared8.is_none()
             && layer.shared.as_ref().is_some_and(|h| h.up.pack.is_twelve() == sx.up.pack.is_twelve());
-        let held_otherwise = layer.reads_host() || layer.cache.is_some() || layer.hb.is_some() || layer.hb_cache.is_some() || layer.f8.is_some();
+        // (the expert cache's places of the holder's stacks (`MoeLayer::cache`) are the bank's; a hummingbird directory's or FP8 experts are not run here)
+        let held_otherwise = layer.hb.is_some() || layer.hb_cache.is_some() || layer.f8.is_some();
         if c.router_hidden != c.hidden || held_otherwise || !same || p.moe[m.block].top_k() != Some(c.router.top_k) {
             return err(format!(
-                "{m:?}: a bank's reader whose shared expert is not of the bank's shape {:?}, or a bank of experts on another width or in the expert cache",
+                "{m:?}: a bank's reader whose shared expert is not of the bank's shape {:?}, or a bank of experts on another width, a hummingbird \
+                 directory's or FP8 as released",
                 layer.shape().shared
             ));
         }
