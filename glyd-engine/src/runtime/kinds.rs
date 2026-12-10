@@ -1596,12 +1596,12 @@ impl Moe {
     /// reference computes it, and the executor runs it in the Qwen3.5 layout's layers (`dynamic::lower::qwen35`, `split::GATED_DELTA_RUNS`: a reader's
     /// `MoeOp::bank`), its other lowerings' blocks of experts each holding their own.
     pub const BANK_NOT_RUN: &'static str = "a router and experts that several layers read (a bank), which the executor does not run yet";
-    /// The refusal of a bank (`Moe::experts_from`) whose experts are not all on the GPU of its readers at a level of the core's layer: the executor runs a
-    /// bank's readers beside the block that holds it (`MoeOp::bank`), and holds no bank in the expert cache, as a hummingbird directory's or a codes pack's
-    /// experts, FP8 as released or across GPUs.
-    pub const BANK_HELD_NOT_RUN: &'static str = "a router and experts that several layers read (a bank) whose experts are not all on the GPU (in the expert \
-                                                  cache, a hummingbird directory's or a codes pack's, FP8 as released, across GPUs), which the executor does \
-                                                  not run yet";
+    /// The refusal of a bank (`Moe::experts_from`) whose experts are held otherwise than at a level of the core's layer, every one on the GPU of its
+    /// readers or in the expert cache: the executor runs a bank's readers beside the block that holds it (`MoeOp::bank`), through the holder's own layer
+    /// (its places and its layer of the expert cache where its experts are there, one layer of the cache a bank), and holds no bank as a hummingbird
+    /// directory's or a codes pack's experts, FP8 as released or across GPUs.
+    pub const BANK_HELD_NOT_RUN: &'static str = "a router and experts that several layers read (a bank) held as a hummingbird directory's or a codes pack's \
+                                                  experts, FP8 as released or across GPUs, which the executor does not run yet";
     /// The refusal of a stage that holds a reader of a bank and not the block that holds the bank (a split over GPUs between them): the executor runs a
     /// bank's readers on the GPU that holds it.
     pub const BANK_APART_NOT_RUN: &'static str =
