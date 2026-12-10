@@ -5,12 +5,16 @@
 #   main-checks.sh gate    on a push to main whose gate failed: opens the one issue "Main: slow checks failing", or adds to it, with the failing jobs and
 #                          the two latest merges (each passed its own gate; pull requests need not be up to date with main).
 #   main-checks.sh full    on main, when a full run ended: a failure opens or adds to that issue with the commits since main's last full run that passed;
-#                          a full run that passed closes it.
+#                          a full run that passed closes it, unless the GPU job failed on main and has not passed there since (a full run does not run it).
+#   main-checks.sh gpu     on main, when the GPU job passed (a push's, or task=gpu by hand): an issue whose every report was a GPU failure alone closes; else
+#                          the pass is noted, for the full run's close.
 #   main-checks.sh state   on a pull request: when main's last finished fast gate failed, a warning naming the commit main is red since and the
 #                          issue. Never fails.
 #
-# Environment: GH_TOKEN, GH_REPO (owner/name); gate and full: RUN_ID, SHA; full: FULL (the result of the run's `Full tier` job). DRY_RUN=1 prints what it
-# would do to the issue and changes nothing.
+# Environment: GH_TOKEN, GH_REPO (owner/name); gate, full and gpu: RUN_ID, SHA; full: FULL (the result of the run's `Full tier` job); gpu: GATE (the
+# result of the run's `Fast gate` job: skipped for task=gpu). DRY_RUN=1 prints what it would do to the issue and changes nothing.
+# Each report on the issue ends with a mark the reader does not see: `<!-- main-checks: gpu -->` (the GPU job alone failed), `gpu+` (it and others), `other`
+# (others alone), `gpu-passed` (the GPU job passed on main since).
 # By hand, reading only: GH_REPO=surya-koritala/Glyd bash .github/scripts/main-checks.sh state
 set -uo pipefail
 
@@ -53,6 +57,23 @@ post() {
 
 run_url() { echo "$server/$GH_REPO/actions/runs/$RUN_ID"; }
 
+# a report's mark from its failed jobs (failed_jobs' lines on stdin): gpu (the GPU job alone, with the result jobs that fail with it), gpu+ or other
+mark_of() {
+  awk '/^- / { name = substr($0, 3); sub(/ \((failure|cancelled|timed_out)\): .*$/, "", name)
+               if (name == "Fast gate" || name == "Full tier" || name == "CI result") next
+               if (name ~ /^GPU \//) gpu = 1; else other = 1 }
+       END { print (gpu && !other) ? "gpu" : (gpu ? "gpu+" : "other") }'
+}
+
+# the marks of the open issue's reports, oldest first, one a line
+marks() {
+  gh issue view "$1" --repo "$GH_REPO" --json body,comments --jq '[.body] + [.comments[].body] | .[]' | grep -o '<!-- main-checks: [a-z+-]* -->' |
+    sed 's/<!-- main-checks: \(.*\) -->/\1/'
+}
+
+# whether the GPU job failed on main after its last pass there, by the open issue's marks
+gpu_owed() { marks "$1" | awk '$1 == "gpu" || $1 == "gpu+" { owed = 1 } $1 == "gpu-passed" { owed = 0 } END { exit owed ? 0 : 1 }'; }
+
 # the commit of main's newest run whose `Full tier` job passed (a timer's or one by hand on main that names no other commit), or nothing
 last_full() {
   local id sha
@@ -79,7 +100,10 @@ case "${1:-}" in
       echo "The two latest merges (each passed its own gate; pull requests need not be up to date with main, so two that passed apart can fail together):"
       echo "$merges"
       echo
-      echo "Fixing main comes first. This issue closes on the next full run of main that passes."
+      echo "Fixing main comes first. This issue closes on the next full run of main that passes (one the GPU job has also passed since its failure here, as a"
+      echo "full run does not run it; a failure of the GPU job alone closes on its next pass on main)."
+      echo
+      echo "<!-- main-checks: $(printf '%s\n' "$failed" | mark_of) -->"
     } > "$tmp/body.md"
     post "$tmp/body.md"
     ;;
@@ -88,6 +112,16 @@ case "${1:-}" in
     if [ "$FULL" = success ]; then
       open=$(open_issue | cut -d' ' -f1)
       if [ -z "$open" ]; then echo "main's full run passed at ${SHA:0:10}; no issue is open"; exit 0; fi
+      # (a full run does not run the GPU job: a GPU failure on main stays open until the GPU job passes there)
+      if gpu_owed "$open"; then
+        {
+          echo "Main's full run passed at ${SHA:0:10}: $(run_url). The GPU job failed on main and has not passed there since, and a full run does not run it:"
+          echo "this stays open until it does (the next push to main that changes the engine runs it; by hand: gh workflow run ci.yml --ref main -f task=gpu)."
+        } > "$tmp/body.md"
+        if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would add to issue #$open:"; cat "$tmp/body.md"; exit 0; fi
+        gh issue comment "$open" --repo "$GH_REPO" --body-file "$tmp/body.md"
+        exit 0
+      fi
       if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would close issue #$open"; exit 0; fi
       gh issue close "$open" --repo "$GH_REPO" --comment "Main's full run passed at ${SHA:0:10}: $(run_url). Closing; a failure on main opens it again."
       exit 0
@@ -112,8 +146,28 @@ case "${1:-}" in
       fi
       echo
       echo "A pull request does not run these checks unless it is labeled full-ci (or, for the recorded plans, the kernels and Starlings, unless it changes them). This issue closes on the next full run of main that passes."
+      echo
+      echo "<!-- main-checks: other -->"
     } > "$tmp/body.md"
     post "$tmp/body.md"
+    ;;
+
+  gpu)
+    open=$(open_issue | cut -d' ' -f1)
+    if [ -z "$open" ]; then echo "the GPU job passed on main at ${SHA:0:10}; no issue is open"; exit 0; fi
+    # (an issue whose every report was the GPU job's alone closes on its pass, where this run's gate did not fail: a full run would not test it again)
+    if [ "${GATE:-}" != failure ] && [ -n "$(marks "$open")" ] && ! marks "$open" | grep -qvx 'gpu\|gpu-passed'; then
+      if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would close issue #$open"; exit 0; fi
+      gh issue close "$open" --repo "$GH_REPO" --comment "The GPU job passed on main at ${SHA:0:10}: $(run_url). Every report here was a failure of the GPU job alone: closing; a failure on main opens it again."
+      exit 0
+    fi
+    {
+      echo "The GPU job passed on main at ${SHA:0:10}: $(run_url). This stays open for the other failures here: it closes on the next full run of main that passes."
+      echo
+      echo "<!-- main-checks: gpu-passed -->"
+    } > "$tmp/body.md"
+    if [ "${DRY_RUN:-}" = 1 ]; then echo "DRY_RUN: would add to issue #$open:"; cat "$tmp/body.md"; exit 0; fi
+    gh issue comment "$open" --repo "$GH_REPO" --body-file "$tmp/body.md"
     ;;
 
   state)
@@ -141,5 +195,5 @@ case "${1:-}" in
     exit 0
     ;;
 
-  *) sed -n '2,16p' "$0"; exit 2 ;;
+  *) sed -n '2,20p' "$0"; exit 2 ;;
 esac
