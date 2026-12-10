@@ -884,6 +884,10 @@ pub fn describe_config_in(c: &ModelConfig, have: Option<&BTreeSet<String>>) -> R
     if c.arch == "DSparkDraftModel" {
         return err(format!("{}: {DSPARK_DRAFTER_NOT_DESCRIBED}", c.model_type));
     }
+    // (a DFlash draft model released apart from the model it drafts for (Nanbeige4.3-3B-Dflash2's, its config of the `qwen3` type): refused by name)
+    if c.arch == "DFlash2DraftModel" {
+        return err(format!("{}: {DFLASH_DRAFTER_NOT_DESCRIBED}", c.model_type));
+    }
     // (the Kimi-K3 layout by its text model's, not the wrapper's release name: Kimi-K3's wrapper is `kimi_k3`, Kimi-K3.1's `kimi_k31`)
     if c.nested && c.text_type == "kimi_linear" {
         return kimi(c);
@@ -1229,12 +1233,50 @@ fn llama_parts(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option
 ///    counts its passes from them and the others from `num_loops`, so a config in which the two differ is another model to each, and is refused;
 ///  - `loop_share_kv`, `enable_double_loop_split`, `enable_depth_attention`: forms of the class with no tensors of their own that no release sets;
 ///    true is refused by name;
-///  - `kv_channels`, which a release writes and no reader takes: held to the head's width, which it restates.
+///  - `kv_channels`, which a release writes and no reader takes: held to the head's width, which it restates;
+///  - `embd_pdrop`, `resid_pdrop` (Nanbeige4.3's): training's dropout, which no reader takes (not SGLang's class, mlx-lm's, llama.cpp's converter or the
+///    release's own code): set aside, a probability from 0 to 1;
+///  - the parts the 4.2 class's own code builds where its config turns them on (`NANBEIGE_OFF`, the first-party FP8 release's config writes them all,
+///    each off), which no reference engine reads: each must be off as released, and is refused by name where it is on; the settings of a part that is
+///    off (`NANBEIGE_SETTINGS`) are set aside, a value each;
+///  - `quantization_config`: FP8 E4M3 in square blocks (`fp8`, the 4.3 FP8 release's: every product but the modules of `modules_to_not_convert`, its
+///    scales `X.weight_scale_inv`, as `Fp8` reads every family's). Any other stored form is refused by name (`nanbeige_quant`).
 fn nanbeige(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bool>) -> Result<Described> {
     use crate::runtime::kinds::{Between, Looped};
-    const OWN: [&str; 7] =
-        ["num_loops", "skip_loop_final_norm", "loop_loss_weights", "loop_share_kv", "enable_double_loop_split", "enable_depth_attention", "kv_channels"];
+    const OWN: [&str; 10] = [
+        "num_loops",
+        "skip_loop_final_norm",
+        "loop_loss_weights",
+        "loop_share_kv",
+        "enable_double_loop_split",
+        "enable_depth_attention",
+        "kv_channels",
+        "embd_pdrop",
+        "resid_pdrop",
+        "quantization_config",
+    ];
     let k = Keys::new(tc, mt);
+    for key in ["embd_pdrop", "resid_pdrop"] {
+        if let Some(p) = k.opt_f64(key)? {
+            if !(0.0..=1.0).contains(&p) {
+                return err(format!("{mt}: {key} = {p}, where a dropout is a probability from 0 to 1"));
+            }
+        }
+    }
+    for (key, off) in NANBEIGE_OFF {
+        match tc.get(*key) {
+            None | Some(Value::Null) => {}
+            // (the layers the n-gram embeddings are fused into: none, as an empty list)
+            Some(v) if v == off || (*key == "insert_ngram_layer_idx" && v.as_array().is_some_and(Vec::is_empty)) => {}
+            Some(v) => return err(format!("{mt}: {key} = {v}: {}, which no reader of the family but the release's own code builds", nanbeige_part(key))),
+        }
+    }
+    for key in NANBEIGE_SETTINGS {
+        if tc.get(*key).is_some_and(|v| v.is_array() || v.is_object()) {
+            return err(format!("{mt}: {key} = {}, where a setting of {} is one value", tc[*key], nanbeige_part(key)));
+        }
+    }
+    let quant = nanbeige_quant(tc.get("quantization_config"), mt)?;
     // (must be said: the family's readers default it to 2 and to 1)
     let passes = k.usize("num_loops")?;
     if passes == 0 {
@@ -1261,7 +1303,7 @@ fn nanbeige(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
     }
     // (the Llama keys, the class's values where the config says none)
     let mut plain = tc.clone();
-    OWN.iter().for_each(|key| {
+    OWN.iter().chain(NANBEIGE_OFF.iter().map(|(key, _)| key)).chain(NANBEIGE_SETTINGS).for_each(|key| {
         plain.remove(*key);
     });
     for (key, v) in [
@@ -1290,7 +1332,88 @@ fn nanbeige(tc: &Map<String, Value>, prefix: &str, mt: &str, tied_top: Option<bo
     if passes > 1 && !out.desc.blocks.is_empty() {
         out.looped = Some(Looped::whole(out.desc.blocks.len(), passes, if skip { Between::AsIs } else { Between::FinalNorm }));
     }
+    // (the stored formats: each product FP8 with its block scales beside it, but the modules the config leaves in bf16)
+    if let Some(f) = &quant {
+        for (role, src) in out.blocks.iter().flatten() {
+            if let Source::Tensor(w) = src {
+                if ["q", "k", "v", "o", "gate", "up", "down"].contains(&role.as_str()) && f.holds(w) {
+                    out.scales.insert(w.clone(), format!("{w}_scale_inv"));
+                }
+            }
+        }
+        out.fp8_block = Some(f.block);
+    }
     Ok(out)
+}
+
+/// The parts of Nanbeige's 4.2 class that its own code builds where its config turns them on, each key with the value it has when the part is off (null:
+/// absent, and an empty list). No reference engine reads them: SGLang's class, mlx-lm's arguments and llama.cpp's converter know none of them, and the
+/// release's config (Nanbeige4.2-3B-FP8's) writes each one off. A part is the class's: n-gram embeddings (built only where `emb_neighbor_num`,
+/// `emb_split_num` and `ngram_vocab_size_ratio` are all said) and their fusion into the layers, hyper-connections (`enable_hyper_connection`, under which
+/// mHC and its identity forms are), the queries' and keys' norms (`qk_layernorm`), and the middle run of the double-loop split.
+pub(crate) const NANBEIGE_OFF: &[(&str, Value)] = &[
+    ("emb_neighbor_num", Value::Null),
+    ("emb_split_num", Value::Null),
+    ("ngram_vocab_size_ratio", Value::Null),
+    ("insert_ngram_layer_idx", Value::Null),
+    ("ngram_insert_all_layers", Value::Bool(false)),
+    ("enable_hyper_connection", Value::Bool(false)),
+    ("enable_mhc", Value::Bool(false)),
+    ("enable_h_res_identity", Value::Bool(false)),
+    ("mhc_identity_nohresparam", Value::Bool(false)),
+    ("mhc_diff_for_loop", Value::Bool(false)),
+    ("mhc_double_stream_position_for_loop", Value::Null),
+    ("qk_layernorm", Value::Bool(false)),
+    ("loop_middle_layers", Value::Null),
+];
+
+/// The settings of the parts of `NANBEIGE_OFF`, which the release's code reads only where the part is on: set aside, as it sets them aside.
+const NANBEIGE_SETTINGS: &[&str] = &[
+    "ngram_mod_force_prime",
+    "ngram_embedding_hidden_size",
+    "ngram_fused_mode",
+    "emb_tp_num",
+    "ngram_compressed_tokenizer",
+    "skip_ngram_for_input",
+    "ngram_layer_downproject_size",
+    "num_residual_streams",
+    "mhc_sinkhorn_iterations",
+    "mhc_init_gating_factor",
+    "depth_attention_stride",
+    "depth_attention_recent_window",
+    "depth_attention_static_anchor_once",
+];
+
+/// The part of Nanbeige's 4.2 class a key of `NANBEIGE_OFF` or `NANBEIGE_SETTINGS` turns on or sets.
+fn nanbeige_part(key: &str) -> &'static str {
+    match key {
+        "insert_ngram_layer_idx" | "ngram_insert_all_layers" | "ngram_layer_downproject_size" => "the n-gram embeddings' fusion into the layers",
+        k if k.starts_with("emb_") || k.contains("ngram") => "n-gram embeddings beside the token embedding",
+        k if k.starts_with("depth_attention") => "depth attention (a layer's keys and values reading an earlier layer's)",
+        "qk_layernorm" => "an RMS norm a head on the queries and the keys",
+        "loop_middle_layers" => "the middle run of the double-loop split",
+        _ => "hyper-connections (residual streams mixed by learned weights, mHC)",
+    }
+}
+
+/// A Nanbeige release's stored form (`quantization_config`): FP8 E4M3 in square blocks, as `Fp8` reads every family's, or none. Each other form is
+/// refused by its name: SGLang's `w8a8_int8` (int8 weights with a scale a row, the 4.3 INT8 release's), compressed-tensors' (the 4.2 FP8 release's FP8
+/// with a scale a channel, the 4.3 INT4 release's packed integers: what `quantized` decodes before a description is made, a form it takes).
+fn nanbeige_quant(q: Option<&Value>, mt: &str) -> Result<Option<Fp8>> {
+    let Some(o) = q.and_then(Value::as_object) else { return Ok(None) };
+    match o.get("quant_method").and_then(Value::as_str) {
+        Some("fp8") => Fp8::parse(q, mt),
+        Some("w8a8_int8") => err(format!(
+            "{mt}: quantization_config w8a8_int8 (int8 weights with a scale a row, int8 activations a token), which the engine does not decode: its \
+             bf16 release runs"
+        )),
+        Some("compressed-tensors") => err(format!(
+            "{mt}: quantization_config compressed-tensors ({}), which the description does not read: the engine decodes the integer forms it takes \
+             before the description is made, and its bf16 release runs",
+            o.get("format").and_then(Value::as_str).unwrap_or("no format")
+        )),
+        m => err(format!("{mt}: quantization_config of quant_method {}, which the description does not read: its bf16 release runs", m.unwrap_or("none"))),
+    }
 }
 
 /// Nemotron-Labs Dory (`dory`, DoryForCausalLM; NVIDIA-Nemotron-Labs-Dory1.0): a decoder on the normalized GPT design (nGPT: hidden states held on
@@ -1800,6 +1923,15 @@ pub const DSPARK_DRAFTER_NOT_DESCRIBED: &str = "a DSpark draft model released ap
      blocks of `block_size` tokens from that model's layers' outputs (`target_layer_ids`), with a Markov head and a confidence head, and it holds no \
      embedding and no head of its own; a description holds a DSpark drafter as the draft head of the model it drafts for, inside that model's \
      checkpoint (DeepSeek-V4's), and none apart from it yet";
+
+/// The refusal of a DFlash draft model released as a checkpoint of its own (`DFlash2DraftModel`: Nanbeige4.3-3B-Dflash2, its config of the `qwen3` type):
+/// llama.cpp runs one only beside the model it drafts for (`draft-dflash`, `draft-dflash2`), denoising a block of `block_size` positions at once with
+/// attention that is not causal, from that model's hidden states at the layers `dflash_config.target_layer_ids` (its `fc` reads them side by side) and
+/// that model's embedding and head, of which it holds neither.
+pub const DFLASH_DRAFTER_NOT_DESCRIBED: &str = "a DFlash draft model released apart from the model it drafts for (DFlash2DraftModel): it drafts a block \
+     of `block_size` tokens at once from that model's hidden states at the layers `dflash_config.target_layer_ids`, with attention that is not causal, \
+     and holds no embedding and no head of its own; it runs only beside the model it drafts for, as speculative decoding, which no description \
+     holds yet: run the model it drafts for";
 
 /// DASH sparse attention's settings (`sparse_attention_config` of Unlimited OCR's second release) for a model of `layers` layers of heads of `hd`: the
 /// attention's rotary, each layer's router (`kinds::Dash`) and the local window in positions. Read as the family's two readers read them (vLLM's
