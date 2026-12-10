@@ -1,0 +1,15 @@
+# Granite Docling (its text model is Granite's dense layout, read from its files): what its files do not settle.
+
+model_types = ["granite_docling", "granite_docling_text"]
+
+[draft_layers]
+is = "unread"
+source = "transformers src/transformers/models/granite_docling/modeling_granite_docling.py:839-840 (the checkpoint's mtp.* layers, for serving engines, which the model does not load)"
+
+[tied_head]
+is = "embedding"
+source = "transformers src/transformers/models/granite_docling/modeling_granite_docling.py:1212 (lm_head is tied to the text model's embedding; a checkpoint's lm_head is a copy of it)"
+
+[unread]
+is = ["model.vision_model.", "model.density_router."]
+source = "transformers src/transformers/models/granite_docling/modeling_granite_docling.py:1017-1021 (the vision model and the density router, which only an image's tiles run)"

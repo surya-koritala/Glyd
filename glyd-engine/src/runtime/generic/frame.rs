@@ -4,7 +4,7 @@
 //! after the layers) and a wrapper's parts the text model does not run are left unread where the family's options file says so (`draft_layers`,
 //! `unread`), as the family's text model leaves them; else a model with them is refused.
 
-use super::options::{self, Draft};
+use super::options::{self, Draft, TiedHead};
 use super::{layer_of, Reading, Recogniser};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -21,6 +21,7 @@ pub(super) const RECOGNISER: Recogniser = Recogniser {
         "num_nextn_predict_layers",
         "mtp_num_hidden_layers",
         "mtp_use_dedicated_embeddings",
+        "num_mtp_layers",
         "quantization_config",
         "is_causal",
         "embd_pdrop",
@@ -105,7 +106,7 @@ impl Reading<'_> {
             self.no.push(format!("{final_norm}: {s:?}, where the hidden width is {d}"));
         }
         // (the head: its own matrix, or none where it is the embedding; a config that says otherwise is not read past)
-        let head = t.contains_key("lm_head.weight").then(|| self.claim("lm_head.weight".into()));
+        let mut head = t.contains_key("lm_head.weight").then(|| self.claim("lm_head.weight".into()));
         if let Some(h) = &head {
             if t[h].1 != [vocab, d] {
                 self.no.push(format!("{h}: {:?}, where vocab_size and hidden_size make [{vocab}, {d}]", t[h].1));
@@ -119,20 +120,30 @@ impl Reading<'_> {
                 None
             }
         };
-        match (tie, &head) {
-            (Some(true), Some(_)) => self.no.push(
-                "tie_word_embeddings is true and the checkpoint holds lm_head.weight: whether the head is the embedding or its own matrix, the readers differ"
-                    .into(),
-            ),
-            (Some(false), None) => self.no.push("tie_word_embeddings is false and the checkpoint holds no lm_head.weight: no head".into()),
+        match (tie, &head, self.o.tied_head.as_ref().map(|h| h.is)) {
+            // (the family's options file says which: the embedding, the checkpoint's lm_head a copy of it, left unread; or the head its own matrix)
+            (Some(true), Some(h), Some(TiedHead::Embedding)) => {
+                let h = h.clone();
+                self.claimed.remove(&h);
+                self.set_aside(&h, vec![h.clone()]);
+                self.used("tied_head", "Embedding".into());
+                head = None;
+            }
+            (Some(true), Some(_), Some(TiedHead::Own)) => self.used("tied_head", "Own".into()),
+            (Some(true), Some(_), None) => self.no.push(format!(
+                "tie_word_embeddings is true and the checkpoint holds lm_head.weight: whether the head is the embedding or its own matrix, the readers differ{}",
+                options::add("tied_head")
+            )),
+            (Some(false), None, _) => self.no.push("tie_word_embeddings is false and the checkpoint holds no lm_head.weight: no head".into()),
             _ => {}
         }
         Some(Frame { prefix, hidden: d, layers, vocab, heads, embed, final_norm, head })
     }
 
-    /// The draft layers the config counts (`num_nextn_predict_layers`, `mtp_num_hidden_layers`): their count, their tensors (under `mtp.`, or the
-    /// layers after the model's `layers`, under the text model's prefix) left unread where the family's options file says so (`draft_layers`), else
-    /// refused. A wrapper's parts its options file names (`unread`) are left unread too.
+    /// The draft layers the config counts (`num_nextn_predict_layers`, `mtp_num_hidden_layers`, or a family's own `num_mtp_layers`): their tensors
+    /// (under `mtp.`, or the layers after the model's `layers`, under the text model's prefix) left unread where the family's options file says so
+    /// (`draft_layers`), else refused; their count, by the two keys the engine counts draft layers by (`Shared::mtp_layers`, the plan's). A wrapper's parts
+    /// its options file names (`unread`) are left unread too.
     pub(super) fn drafts(&mut self, prefix: &str, layers: usize) -> usize {
         let t = self.t;
         if let Some(u) = self.o.unread.clone() {
@@ -147,13 +158,16 @@ impl Reading<'_> {
         }
         // (the mtp key's companion: whether the draft layers have an embedding of their own, theirs)
         self.flag("mtp_use_dedicated_embeddings");
-        let mut count = 0;
-        for key in ["num_nextn_predict_layers", "mtp_num_hidden_layers"] {
+        let (mut count, mut layers_after) = (0, 0);
+        for key in ["num_nextn_predict_layers", "mtp_num_hidden_layers", "num_mtp_layers"] {
             match self.k.opt_usize(key) {
                 Ok(Some(n)) if n > 0 => match self.o.draft_layers.as_ref().map(|o| o.is) {
                     Some(Draft::Unread) => {
                         self.used("draft_layers", "Unread".into());
-                        count = count.max(n);
+                        if key != "num_mtp_layers" {
+                            count = count.max(n);
+                        }
+                        layers_after = layers_after.max(n);
                     }
                     None => self.no.push(format!("{key} = {n}: draft layers, which this reading does not take{}", options::add("draft_layers"))),
                 },
@@ -161,9 +175,9 @@ impl Reading<'_> {
                 Err(e) => self.no.push(e.msg),
             }
         }
-        if count > 0 {
+        if layers_after > 0 {
             self.set_aside("mtp.", t.keys().filter(|n| n.starts_with("mtp.")).cloned().collect());
-            for l in layers..layers + count {
+            for l in layers..layers + layers_after {
                 let at = format!("{prefix}layers.{l}.");
                 let names = t.keys().filter(|n| layer_of(n).is_some_and(|(p, x, _)| p == prefix && x == l)).cloned().collect();
                 self.set_aside(&at, names);
