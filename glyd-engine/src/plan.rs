@@ -2310,9 +2310,6 @@ pub struct Spread {
     /// The last layers whose dense matrices are in the computer's memory (src/dense_ram.rs: one stage, P2d's rung after the experts), and their bytes there.
     pub dense: usize,
     pub dense_bytes: u64,
-    /// The tables read by rows its description holds on the host (src/dynamic/tables.rs: the embedding's, the n-gram tables'): the checkpoint's files mapped,
-    /// the rows a pass reads in the page cache; no GPU holds them.
-    pub tables: u64,
     /// Each of `devices`' bytes of the plan: its stage's weights, its share of the sequences' keys, values and states and its places of the experts (where
     /// `across`, each GPU's share: an estimate); empty where the plan does not count them a GPU. What `fit` prints a GPU (`placement_text`).
     pub stage_bytes: Vec<u64>,
@@ -2370,6 +2367,11 @@ pub struct LoadPlan {
     pub experts: Option<crate::offload::CachePlan>,
     /// The GPUs a model on the dynamic route is spread over (`free`, `work` and `reserve` are then the sums over them).
     pub spread: Option<Spread>,
+    /// The tables read by rows its description holds on the host at every level and on every route (src/dynamic/tables.rs: the embedding's, the n-gram
+    /// tables'), at the bytes they are stored in: the checkpoint's files mapped, the rows a pass reads in the page cache, locked where the load mode locks
+    /// (`host_load`); no GPU holds them. Among `weights` (#970: a lossy level's plan left them out, and `lock` locked 39.1 GiB of Qwen4's that it
+    /// did not count).
+    pub tables: u64,
 }
 
 impl LoadPlan {
@@ -2380,12 +2382,20 @@ impl LoadPlan {
         self.spread.as_ref().and_then(|s| s.devices.first().copied()).or(sized_for.map(|p| p.first_gpu() as i32)).unwrap_or(0)
     }
 
-    /// The weights the GPU holds: all of them, or all but the experts the computer's memory holds, and the expert cache.
+    /// The weights the GPU holds: all of them but the tables read on the host, or all but those and the experts the computer's memory holds, and the
+    /// expert cache.
     pub fn weights_on_gpu(&self) -> u64 {
         if let Some(s) = &self.spread {
             return s.gpu_bytes;
         }
-        self.experts.map_or(self.weights, |c| self.weights.saturating_sub(c.host_bytes()) + c.gpu_bytes())
+        let own = self.weights.saturating_sub(self.tables);
+        self.experts.map_or(own, |c| own.saturating_sub(c.host_bytes()) + c.gpu_bytes())
+    }
+
+    /// The plan with `tables` bytes of tables read by rows on the host (`tables`) besides its weights: a lossy level's, whose GPU's rule sizes the
+    /// weights the GPU holds (`sizing::LevelOf::tables`).
+    pub fn with_tables(self, tables: u64) -> LoadPlan {
+        LoadPlan { weights: self.weights + tables, tables: self.tables + tables, ..self }
     }
 
     /// Everything the plan puts on the GPU, and the reserve.
@@ -2405,15 +2415,15 @@ impl LoadPlan {
     /// The weights the plan keeps in the computer's memory (#577's host tier): the experts there and the dense layers there (pinned), and the tables read by
     /// rows on the host (mapped).
     pub fn host_tier(&self) -> u64 {
-        let (dense, tables) = self.spread.as_ref().map_or((0, 0), |s| (s.dense_bytes, s.tables));
-        self.ram_bytes() + dense + tables
+        let dense = self.spread.as_ref().map_or(0, |s| s.dense_bytes);
+        self.ram_bytes() + dense + self.tables
     }
 
     /// What a load leaves in the computer's memory under a load mode's choice (#577): the host tier's pinned bytes, page-locked by the driver whatever the
     /// mode; its mapped tables, locked where the mode locks (`locked` counts these alone: the pinned bytes are `pinned`); and the page cache: the GPU's
     /// weights as read where they are not read past it, and the tables where they are not locked.
     pub fn host_load(&self, choice: crate::load_mode::Choice) -> crate::load_mode::HostLoad {
-        let tables = self.spread.as_ref().map_or(0, |s| s.tables);
+        let tables = self.tables;
         let pinned = self.host_tier() - tables;
         let locked = if choice.lock { tables } else { 0 };
         // (the weights read for the GPU: all but the host tier's and the disk tier's, which the experts' reads take past the cache in every mode)
@@ -2430,7 +2440,7 @@ impl LoadPlan {
                 "gpu_bytes": c.gpu_bytes(), "ram_bytes": self.ram_bytes(), "host_own_bytes": host_own(self.ram_bytes()), "disk_bytes": self.disk_bytes(),
             })
         });
-        serde_json::json!({
+        let mut plan = serde_json::json!({
             "schema": SCHEMA, "model": model, "family": self.family, "level": self.level,
             "context": self.context, "users": self.users, "chunk": self.chunk,
             "gpu": self.gpu, "free_bytes": self.free,
@@ -2443,9 +2453,10 @@ impl LoadPlan {
                     "cuts": s.cuts, "devices": s.devices, "across": s.across, "coded": s.coded, "twelve": s.twelve,
                     "places": s.places, "experts_per_layer": s.experts_per_layer, "host_bytes": s.host_bytes, "host_per_stage": s.host_per_stage,
                 });
-                // (the tables read by rows on the host, where a description holds any there: the other plans read as they did before the field)
-                if s.tables > 0 {
-                    v["tables_bytes"] = s.tables.into();
+                // (the tables read by rows on the host, where a description holds any there: the other plans read as they did before the field; the
+                // plan's own `tables_bytes` says them of a plan with no spread too)
+                if self.tables > 0 {
+                    v["tables_bytes"] = self.tables.into();
                 }
                 // (a dense model's last layers in the computer's memory, `Spread::dense_only`: as above, the other plans read as they did)
                 if s.dense_only() {
@@ -2455,8 +2466,12 @@ impl LoadPlan {
                 }
                 v
             }),
-        })
-        .to_string()
+        });
+        // (the tables read by rows on the host, of every plan that has any: the other plans read as they did before the field)
+        if self.tables > 0 {
+            plan["tables_bytes"] = self.tables.into();
+        }
+        plan.to_string()
     }
 
     /// The plan and what the load took (`glyd-plan/1`'s `loaded`): the weights the engine counts and the GPU's memory the load used; for calibrating the
@@ -2511,12 +2526,12 @@ impl LoadPlan {
             if sp.dense > 0 {
                 s += &format!(", the last {} layers' dense matrices ({}) in the computer's memory", sp.dense, gb(sp.dense_bytes));
             }
-            if sp.tables > 0 {
-                s += &format!(", its tables read by rows ({}) from the checkpoint's files", gb(sp.tables));
-            }
             if sp.coded {
                 s += ", FP8 matrices coded";
             }
+        }
+        if self.tables > 0 {
+            s += &format!("; its tables read by rows ({}) from the checkpoint's files", gb(self.tables));
         }
         if let Some(c) = &self.experts {
             s += &format!(
@@ -2987,7 +3002,7 @@ pub fn ladder(
 /// them at every level, a token reading a few rows of each). With them in (and a hummingbird directory's experts not counted among its parameters,
 /// `Shape::with_hb_experts`), Qwen4's hummingbird directory was said at 21.7 bits a weight, its experts at 2 and 3 bits.
 fn bits_a_weight(lp: &LoadPlan, sh: &Shape) -> f64 {
-    let held = lp.spread.as_ref().map_or(0.0, |s| s.tables as f64);
+    let held = lp.tables as f64;
     let (bytes, params) = if held > 0.0 && sh.tables > 0.0 {
         ((lp.weights as f64 - sh.tables_bytes.min(held)).max(0.0), sh.params() - sh.tables)
     } else {
@@ -4163,7 +4178,7 @@ pub fn placement_text(c: Option<&Candidate>, m: &Machine, nl: usize) -> String {
             "  a stage hands its rows to the next through the computer's memory; the stages work at once on different chunks or users\n".to_string()
         };
     }
-    let (dense, tables) = lp.spread.as_ref().map_or((0, 0), |sp| (sp.dense_bytes, sp.tables));
+    let (dense, tables) = (lp.spread.as_ref().map_or(0, |sp| sp.dense_bytes), lp.tables);
     let ram: Vec<String> = [(lp.ram_bytes(), "experts"), (dense, "the last layers' dense matrices"), (tables, "tables read by rows")]
         .into_iter()
         .filter(|(b, _)| *b > 0)
@@ -5225,6 +5240,7 @@ pub mod sizing {
                 gpu: gpu.to_string(),
                 experts: None,
                 spread: None,
+                tables: 0,
             }
         }
     }
@@ -5725,6 +5741,10 @@ pub mod sizing {
         pub experts: Option<Result<CacheOf, String>>,
         /// Its layers' bytes, where a stage of the layers loads at this level (`lossy_stages`; None where its loader loads it whole alone).
         pub layers: Option<LayerBytes>,
+        /// The tables its description reads by rows on the host, at the bytes they are stored in (`host_tables`; none of `weights`, which are the GPU's
+        /// rule's), and the GPU memory its vision tower takes for an image of the most pixels (`tower_room`), which the executor keeps free beside its pools.
+        pub tables: u64,
+        pub tower: u64,
     }
 
     /// What cuts a lossy level's layers into stages (`lossy_stages`), by the description: each layer's bytes at the level, all of them (`whole`) and besides its
@@ -5768,7 +5788,8 @@ pub mod sizing {
                 users,
                 fewer: true,
                 draft,
-                chunks: vec![(self.chunk, LOSSY_WORK)],
+                // (the engine's work, and its vision tower's room where it reads images)
+                chunks: vec![(self.chunk, LOSSY_WORK + self.tower)],
                 want: LOSSY_CTX,
                 least: LOSSY_MIN_CTX,
                 cap: self.max_pos.max(LOSSY_MIN_CTX),
@@ -5917,6 +5938,9 @@ pub mod sizing {
         // (the tables its description reads by rows on the host take none of the GPU's memory: the checkpoint's files mapped, the page cache's, as the dynamic
         // route holds them (`tables::off_gpu`): Qwen4's n-gram table and its embedding)
         let host: std::collections::HashSet<String> = crate::dynamic::tables::host_names(c).into_iter().collect();
+        // (which the plan counts in the computer's memory at the bytes they are stored in, #970; and what an image takes of the GPU while the tower reads it,
+        // which the executor keeps free beside its pools, #996)
+        let (tables, tower_gpu) = (host_tables(model, packed, &host, &d), tower_room(&d, c));
         let kept: Vec<_> = kept.into_iter().filter(|t| !tower.contains(&t.name) && !host.contains(&t.name)).collect();
         let packs: Vec<_> = packs.into_iter().filter(|p| !p.parts.iter().all(|(n, _)| host.contains(n))).collect();
         let typed = a.pos.get(1).map_or(name, |m| level(m, false).map_or(m.as_str(), |(m, _)| m));
@@ -6003,7 +6027,75 @@ pub mod sizing {
             smaller,
             experts,
             layers: Some(LayerBytes { whole, dense, ram, ram_refused, low }),
+            tables,
+            tower: tower_gpu,
         })
+    }
+
+    /// The bytes the tables a description reads by rows on the host (`host`: `tables::host_names`, of the description `d`) are stored in, which a load maps
+    /// and the load mode `lock` locks (src/dynamic/tables.rs): the glyd-v7 directory's own where `packed` is one that holds them, else the release's files'
+    /// headers where they are had (`sizes::Table::find`: here, or the Hub's by ranges), else their shapes, a value in bf16 (a table stored in FP8 a byte, with
+    /// its scales' four).
+    fn host_tables(model: &str, packed: Option<&Path>, host: &std::collections::HashSet<String>, d: &crate::runtime::describe::Described) -> u64 {
+        if host.is_empty() {
+            return 0;
+        }
+        // (a table at 4 bits stands for its bf16 name: `formats::stands_for`)
+        let of =
+            |t: &crate::sizes::Table| -> u64 { t.rows.iter().filter(|r| host.contains(crate::formats::stands_for(&r.name).as_ref())).map(|r| r.bytes).sum() };
+        if let Some(b) = packed.and_then(|p| crate::sizes::Table::from_dir(p).ok()).map(|t| of(&t)).filter(|&b| b > 0) {
+            return b;
+        }
+        if let Some(b) = crate::sizes::Table::find(model).map(|t| of(&t)).filter(|&b| b > 0) {
+            return b;
+        }
+        let scales: std::collections::HashSet<&String> = d.scales.values().collect();
+        host.iter()
+            .filter_map(|n| {
+                let values = d.shapes.get(n)?.iter().product::<usize>() as u64;
+                Some(
+                    values
+                        * if d.scales.contains_key(n) {
+                            1
+                        } else if scales.contains(n) {
+                            4
+                        } else {
+                            2
+                        },
+                )
+            })
+            .sum()
+    }
+
+    /// The GPU memory the vision tower of the description `d` (of the config `m`) takes while it reads an image of the most pixels a run takes
+    /// (`--image-pixels`, else 1,048,576: src/dynamic/images.rs `MAX_PIXELS`), which the executor keeps free beside its pools from the load on (src/dynamic/
+    /// images.rs `Images::reserve`, src/dynamic/rows.rs) and takes for each image: the buffer of one step's weights, copied from the files mapped, and the
+    /// image's rows (`vision::Tower::bytes`, `tower::Stages::bytes`). No GPU holds the tower's weights between images (Qwen4's tower is 0.83 GiB in its
+    /// files; an image of 1,024 tokens took 148 MiB at its peak on an RTX 4080 SUPER). The most pixels are the processor's reading's (src/vision.rs
+    /// `Prep::load_stages`): a tower of slices' thumbnail and slices, a tower of tiles' largest grid and its base tile, else the run's bound (a processor
+    /// whose own is lower makes the room smaller). 0 where the description has no tower the executor runs (`Images::open`'s choice, `takes`).
+    pub(crate) fn tower_room(d: &crate::runtime::describe::Described, m: &ModelConfig) -> u64 {
+        if !m.has_vision() || d.vision.is_none() {
+            return 0;
+        }
+        let most = crate::dynamic::images::MAX_PIXELS.get().copied().unwrap_or(1 << 20);
+        if let Some(t) = &d.tower {
+            if crate::tower::takes(t).is_err() {
+                return 0;
+            }
+            let pixels = match (&t.slices, &t.tiles) {
+                _ if t.patches.frame_major => most,
+                (Some(s), _) => (s.most + 1) * 2 * s.scale * s.scale,
+                (None, Some(tiles)) => tiles.grids.iter().map(|g| g.0 * g.1).max().unwrap_or(0) + tiles.side * tiles.side,
+                (None, None) => most,
+            };
+            let side = t.patches.patch.max(1);
+            return crate::tower::Stages::bytes(t, pixels / (side * side)) as u64;
+        }
+        match &d.desc.vision {
+            Some(v) if crate::vision::Tower::takes(v).is_ok() => crate::vision::Tower::bytes(v, most / (v.patch.max(1) * v.patch.max(1))) as u64,
+            _ => 0,
+        }
     }
 
     /// The rings of the lowered description `l` at `ctx` tokens of context and prompt chunks of `chunk`, each in bf16 and at the 12-bit pages' bytes where they
@@ -6052,9 +6144,63 @@ pub mod sizing {
         devs: &[Target],
     ) -> Done<LoadPlan> {
         let name = crate::levels::short_name(model);
-        let tag = level_name(layout);
         let asked = if a.has("context") || a.has("ctx") { Some(a.either("context", "ctx", 0usize)?) } else { None };
         let lv = level_of(a, model, &name, layout, c, gen, packed, asked)?;
+        // (the GPU's rule sizes the weights the GPUs hold; the tables read by rows on the host are the plan's too, #970)
+        let p = lossy_plan_of(a, &name, layout, c, free, gpu, host, devs, asked, &lv)?.with_tables(lv.tables);
+        tables_locked(a, &name, &p, host)?;
+        Ok(p)
+    }
+
+    /// Under `--load-mode lock` (#970), the computer's memory the plan `p` of the model `name` takes with the tables it reads by rows locked there: those, the
+    /// experts and dense layers it keeps there, the server's own besides those (`host_own`) and the margin kept for the system; refused in words where `host`
+    /// (the computer's free memory; None: it does not say, and is taken to have enough) holds less. The other modes leave the tables in the page cache, which
+    /// the system takes back as it needs.
+    pub(crate) fn tables_locked(a: &Args, name: &str, p: &LoadPlan, host: Option<u64>) -> Done<()> {
+        let Some(h) = host.filter(|_| p.tables > 0) else { return Ok(()) };
+        if crate::load_mode::of(a)? != crate::load_mode::Mode::Lock {
+            return Ok(());
+        }
+        let held = p.host_tier().saturating_sub(p.tables);
+        let need = p.host_tier() + super::host_own(held) + super::host_margin();
+        if need <= h {
+            return Ok(());
+        }
+        // (beside the experts and dense layers it keeps there, and the server's own besides those, where it keeps any)
+        let besides = match held {
+            0 => String::new(),
+            _ => format!(" beside the {} of weights it keeps there and {} the server's own", gib(held), gib(super::host_own(held))),
+        };
+        Err(Refusal::unsupported(
+            format!(
+                "{name} at the {} level with --load-mode lock locks its {} of tables read by rows in the computer's memory{besides}: {} with {} kept \
+                 for the system (--host-margin GIB sets that), and this computer has {} free",
+                p.level,
+                gib(p.tables),
+                gib(need),
+                gib(super::host_margin()),
+                gib(h)
+            ),
+            "Leave out --load-mode lock: the tables are then read through the page cache, which the system takes back as it needs; or free the computer's memory",
+        ))
+    }
+
+    /// `lossy_plan_inner` of the level `lv` of the model `name`, at the context `asked` (None: the most that fits).
+    #[allow(clippy::too_many_arguments)]
+    fn lossy_plan_of(
+        a: &Args,
+        name: &str,
+        layout: Layout,
+        c: &ModelConfig,
+        free: u64,
+        gpu: &str,
+        host: Option<u64>,
+        devs: &[Target],
+        asked: Option<usize>,
+        lv: &LevelOf,
+    ) -> Done<LoadPlan> {
+        let name = name.to_string();
+        let tag = level_name(layout);
         crate::support::context_check(&name, lv.row, lv.max_pos, asked)?;
         // (its layers in stages at this level: where its row cuts them and its loader loads a stage, `LevelOf::layers`; the GPUs, this one where none are given)
         let stages = lv.layers.as_ref().filter(|_| lv.row.split_levels.contains(&tag));
@@ -6106,11 +6252,9 @@ pub mod sizing {
         if let Some(src) = lv.experts.as_ref().filter(|_| fitted.is_err() || cache.is_some()) {
             // (its context the one asked, else LOSSY_CTX, every one of its users holding it)
             let ctx = asked.unwrap_or(LOSSY_CTX).min(lv.max_pos.max(LOSSY_MIN_CTX));
-            match src
-                .as_ref()
-                .map_err(String::clone)
-                .and_then(|src| experts_in_ram(src, n.kv(n.users as u64, ctx), layout, free, host, cache, host_asked, gpu).map(|plan| (plan, src)))
-            {
+            match src.as_ref().map_err(String::clone).and_then(|src| {
+                experts_in_ram(src, n.kv(n.users as u64, ctx), n.chunks[0].1, layout, free, host, cache, host_asked, gpu).map(|plan| (plan, src))
+            }) {
                 Ok((plan, src)) => {
                     let p = LoadPlan { experts: Some(plan), ..n.plan_at(ctx, n.chunks[0], free, gpu) };
                     // (lossless, its weights are the experts as the cache holds them, each a place's bytes, and the rest: the GPU's are the rest and the places)
@@ -6145,7 +6289,7 @@ pub mod sizing {
         fitted.map_err(|s| {
             // (a level that does not fit, of a model with a smaller download that does: that one first, with its draft model, at the shortest context a plan takes)
             let alt = lv.smaller.as_ref().and_then(|d| {
-                let need = d.weights + n.per_seq + d.draft + LOSSY_WORK + reserve_of(free) + LOSSY_MIN_CTX as u64 * n.per_token;
+                let need = d.weights + n.per_seq + d.draft + n.chunks[0].1 + reserve_of(free) + LOSSY_MIN_CTX as u64 * n.per_token;
                 (need <= free)
                     .then(|| format!("glyd run {} fits: the {} level, about {} at {LOSSY_MIN_CTX} tokens of context ({})", d.repo, d.level, gib(need), d.what))
             });
@@ -6261,7 +6405,6 @@ pub mod sizing {
             gpu_bytes: on_gpu(k),
             dense: k,
             dense_bytes: all,
-            tables: 0,
             stage_bytes: vec![on_gpu(k) + p.kv],
         });
         Ok(p)
@@ -6286,14 +6429,15 @@ pub mod sizing {
         asked_host: Option<u64>,
     ) -> Result<LoadPlan, String> {
         let nl = cut.whole.len();
-        let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, t.free.saturating_sub(LOSSY_WORK + reserve_of(t.free)))).collect();
+        // (each GPU's room less its engine's work; and less the vision tower's room, which the GPU of the first stage keeps: any of them may be that one)
+        let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, t.free.saturating_sub(LOSSY_WORK + lv.tower + reserve_of(t.free)))).collect();
         let (starts, rest) = (stage_starts(c, nl), lv.weights.saturating_sub(cut.whole.iter().sum()));
         let top = LOSSY_CTX.min(lv.max_pos.max(LOSSY_MIN_CTX));
         let tries: Vec<usize> = match asked {
             Some(x) => vec![x],
             None => std::iter::successors(Some(top), |&x| (x / 2 >= LOSSY_MIN_CTX).then_some(x / 2)).collect(),
         };
-        let (free, fixed) = (devs.iter().map(|t| t.free).sum::<u64>(), devs.iter().map(|t| LOSSY_WORK + reserve_of(t.free)).sum::<u64>());
+        let (free, fixed) = (devs.iter().map(|t| t.free).sum::<u64>(), lv.tower + devs.iter().map(|t| LOSSY_WORK + reserve_of(t.free)).sum::<u64>());
         let mut why = String::new();
         for ctx in tries {
             let kv = crate::dynamic::layer_rooms(&cut.low, ctx, lv.chunk);
@@ -6390,8 +6534,9 @@ pub mod sizing {
                         + if k + 1 == devices.len() { rest - rest / 2 } else { 0 }
                 })
                 .sum();
-            // (each stage its own engine's work: a GPU named twice holds two)
-            let room = t.free.saturating_sub(on * LOSSY_WORK + reserve_of(t.free));
+            // (each stage its own engine's work: a GPU named twice holds two; the first stage's GPU the vision tower's room too)
+            let tower = if devices.first() == Some(&t.ordinal) { lv.tower } else { 0 };
+            let room = t.free.saturating_sub(on * LOSSY_WORK + tower + reserve_of(t.free));
             if held > room {
                 return Err(Refusal::unsupported(
                     format!(
@@ -6461,8 +6606,8 @@ pub mod sizing {
             bf16: lv.bf16,
             kv: seq,
             kv12: false,
-            // (each stage its engine's work: a GPU named twice works for two)
-            work: devices.len() as u64 * LOSSY_WORK,
+            // (each stage its engine's work: a GPU named twice works for two; the first stage's the vision tower's room too, `LevelOf::tower`)
+            work: devices.len() as u64 * LOSSY_WORK + lv.tower,
             draft: 0,
             reserve: used.iter().map(|t| reserve_of(t.free)).sum(),
             free: used.iter().map(|t| t.free).sum(),
@@ -6481,9 +6626,9 @@ pub mod sizing {
                 gpu_bytes,
                 dense: 0,
                 dense_bytes: 0,
-                tables: 0,
                 stage_bytes,
             }),
+            tables: 0,
         }
     }
 
@@ -6497,6 +6642,7 @@ pub mod sizing {
     fn experts_in_ram(
         src: &CacheOf,
         kv: u64,
+        work: u64,
         layout: Layout,
         free: u64,
         host: Option<u64>,
@@ -6507,7 +6653,7 @@ pub mod sizing {
         let k = src.top_k;
         // (the weights besides the experts: each layer's and the rest)
         let held = src.base + src.dense.iter().sum::<u64>();
-        let rest = held + LOSSY_WORK + reserve_of(free) + kv;
+        let rest = held + work + reserve_of(free) + kv;
         let least = if cache.is_some() { k } else { 2 * k };
         let need = rest + src.places_bytes(0..src.moe.len(), least);
         if let Some(b) = cache.filter(|&b| rest.saturating_add(b) > free) {
@@ -6518,7 +6664,7 @@ pub mod sizing {
                 gib(free)
             ));
         }
-        let room = cache.map_or(free.saturating_sub(LOSSY_WORK + reserve_of(free)), |b| held + kv + b);
+        let room = cache.map_or(free.saturating_sub(work + reserve_of(free)), |b| held + kv + b);
         let (host_need, least_ram) = (src.all + super::host_keep(src.all), src.places_bytes(0..src.moe.len(), 2 * k));
         let ask = CacheAsk { least: Some(least), ram_least: Some(2 * k), host_memory: asked_host };
         let mut kvs = vec![0; src.dense.len().max(1)];
@@ -7135,7 +7281,9 @@ pub mod sizing {
             places: None,
             host_memory: host_flag(a)?,
         };
-        codes_plan_with(name, table, c, row, pack, devs, host, &ask)
+        let p = codes_plan_with(name, table, c, row, pack, devs, host, &ask)?;
+        tables_locked(a, name, &p, host)?;
+        Ok(p)
     }
 
     /// What a codes pack's plan is asked (`codes_plan_with`): the context, the users (a server's: `served`), the prompt chunk, the always-on matrices' layout
@@ -7268,12 +7416,14 @@ pub mod sizing {
         if used.is_empty() {
             return Err(Refusal::unsupported(format!("{name}: no GPU to plan it on"), ""));
         }
-        // (each part's room: its GPU's free memory less the floor, shared by the parts named on it, less a part's scratch)
+        // (each part's room: its GPU's free memory less the floor, shared by the parts named on it, less a part's scratch and the vision tower's room for an
+        // image, which the first part's GPU keeps (#996): any of them may be that one)
+        let tower = crate::runtime::describe::describe_config(c).map_or(0, |d| tower_room(&d, c));
         let room: Vec<(i32, u64)> = used
             .iter()
             .map(|t| {
                 let on = used.iter().filter(|x| x.ordinal == t.ordinal).count().max(1) as u64;
-                (t.ordinal, (t.free.saturating_sub(floor) / on).saturating_sub(work))
+                (t.ordinal, (t.free.saturating_sub(floor) / on).saturating_sub(work + tower))
             })
             .collect();
         let ask = CacheAsk { least: Some(k.places.unwrap_or(1)), ram_least: None, host_memory: k.host_memory };
@@ -7359,7 +7509,7 @@ pub mod sizing {
             bf16: 0,
             kv,
             kv12: false,
-            work: work * cache.devices.len() as u64,
+            work: work * cache.devices.len() as u64 + tower,
             draft: 0,
             reserve: floor * gpus.len() as u64,
             free: gpus.iter().map(|t| t.free).sum(),
@@ -7387,9 +7537,9 @@ pub mod sizing {
                 gpu_bytes,
                 dense: 0,
                 dense_bytes: 0,
-                tables,
                 stage_bytes: Vec::new(),
             }),
+            tables,
         })
     }
 
@@ -7616,7 +7766,9 @@ pub mod sizing {
         let row = crate::support::row_named(family).ok_or_else(|| {
             Refusal::unsupported(format!("{name}: the engine has no family named {family:?} to size it as"), "Run a model of a family this engine runs")
         })?;
-        size_dynamic_row(a, name, table, dir, c, row, devs, host, reach)
+        let p = size_dynamic_row(a, name, table, dir, c, row, devs, host, reach)?;
+        tables_locked(a, name, &p, host)?;
+        Ok(p)
     }
 
     /// The prompt chunk the dynamic route's engines take (`LoadPlan::chunk`).
@@ -7963,7 +8115,10 @@ pub mod sizing {
         let hb = hb_dir.is_some();
         // (a family whose layers are not cut over GPUs at this level (`Support::split_levels`) loads on one GPU: the one with the most room)
         let one_gpu = !row.split_levels.contains(&level);
-        let room: Vec<(i32, u64)> = if one_gpu { crate::plan::first_most(room.iter().copied(), |r| r.1).into_iter().collect() } else { room };
+        let mut room: Vec<(i32, u64)> = if one_gpu { crate::plan::first_most(room.iter().copied(), |r| r.1).into_iter().collect() } else { room };
+        // (the vision tower's room for an image, which the GPU of the first stage keeps free beside its pools (#996): any of them may be that one)
+        let tower = crate::runtime::describe::describe_config(c).map_or(0, |d| tower_room(&d, c));
+        room.iter_mut().for_each(|r| r.1 = r.1.saturating_sub(tower));
         let hb_experts = match hb_dir {
             Some(d) => crate::dynamic::split::hb_layer_bytes(d, nl).map_err(cannot)?,
             None => Vec::new(),
@@ -8232,7 +8387,7 @@ pub mod sizing {
             (users, kv_layers.iter().sum::<u64>())
         } else if let Some(seq) = seq.as_ref().filter(|_| whole && served) {
             let gpu = devs.iter().find(|t| t.ordinal == devices[0]);
-            let left = gpu.map_or(0, |t| crate::plan::dynamic_room_of(t.free)).saturating_sub(total);
+            let left = gpu.map_or(0, |t| crate::plan::dynamic_room_of(t.free)).saturating_sub(total + tower);
             seq.plan(users, left).ok_or_else(|| {
                 Refusal::unsupported(
                     format!(
@@ -8249,7 +8404,7 @@ pub mod sizing {
             (1, one_seq * if across { devices.len() as u64 } else { 1 })
         };
         let used: Vec<&Target> = devs.iter().filter(|t| devices.contains(&t.ordinal)).collect();
-        let (free, work) = (used.iter().map(|t| t.free).sum::<u64>(), used.iter().map(|t| crate::plan::dynamic_work_of(t.free)).sum::<u64>());
+        let (free, work) = (used.iter().map(|t| t.free).sum::<u64>(), tower + used.iter().map(|t| crate::plan::dynamic_work_of(t.free)).sum::<u64>());
         let host_bytes = cache.as_ref().map_or(0, |k| k.all);
         // (the expert cache: its places, the experts' bytes at their mean, the memory and the disk they take)
         let experts = cache.as_ref().map(|k| {
@@ -8330,9 +8485,9 @@ pub mod sizing {
                 gpu_bytes: total,
                 dense: dense_ram.0,
                 dense_bytes: dense_ram.1,
-                tables,
                 stage_bytes,
             }),
+            tables,
         })
     }
 
@@ -8951,10 +9106,12 @@ mod tests {
     /// model; `fit` plans its penguin on the dynamic route, one GPU, over 32,768 tokens on the 16 and 24 GB cards, an L4 and a laptop's RTX 4060 (its
     /// matrices in the 12-bit layout, 1.49 GB) and an H100 (1.61 GB), its keys and values 422 MB. MiniCPM-V 4.7 35B-A3B: 70.4 GB of files, 69.3 GB of bf16;
     /// penguin on one H100 or A100 of 80 GB (68.3 GB), on one GPU of a machine of eight H100s, and on an RTX 4080 SUPER with its 40 layers of 256 experts
-    /// in the computer's memory and 44 places a layer on the GPU; wren on an RTX 4090 (21.1 GB).
+    /// in the computer's memory and 38 places a layer on the GPU; wren on an RTX 4090 (21.1 GB) over 13,722 tokens. Its tower of slices takes the room of
+    /// an image of the most pixels (its thumbnail and its slices) while it reads one, which the executor keeps free beside its pools (#996): 44 places and
+    /// 32,768 tokens before that room was planned.
     #[test]
     fn minicpm_v_is_planned_as_its_text_model() {
-        type Got = (&'static str, u64, Option<(usize, usize, usize, u64)>, Vec<i32>);
+        type Got = (&'static str, usize, u64, Option<(usize, usize, usize, u64)>, Vec<i32>);
         let plan = |name: &str, machines: &[&str]| -> (u64, u64, u64, Vec<Got>) {
             let (text, table) = recorded_release(name);
             assert_eq!(crate::support::family(&text, name).unwrap(), crate::support::Family::Qwen35);
@@ -8969,9 +9126,9 @@ mod tests {
                     let f = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{name} on {m}: {e:?}"));
                     assert_eq!(f.plan.options.iter().map(|o| o.level).collect::<Vec<_>>(), ["penguin", "kestrel", "linnet", "wren"], "{name} on {m}");
                     let lp = f.plan.chosen.and_then(|c| c.load).unwrap_or_else(|| panic!("{name} on {m}: no plan"));
-                    assert_eq!((lp.family, lp.users, lp.context), ("Qwen3.5", 1, 32_768), "{name} on {m}");
+                    assert_eq!((lp.family, lp.users), ("Qwen3.5", 1), "{name} on {m}");
                     let ex = lp.experts.as_ref().map(|x| (x.layers, x.experts, x.slots, x.ram));
-                    (lp.level, lp.weights, ex, lp.spread.map_or_else(Vec::new, |s| s.devices))
+                    (lp.level, lp.context, lp.weights, ex, lp.spread.map_or_else(Vec::new, |s| s.devices))
                 })
                 .collect();
             let _ = std::fs::remove_dir_all(dir.parent().unwrap());
@@ -8979,11 +9136,11 @@ mod tests {
         };
         let (files, tower, text, got) = plan("MiniCPM-V-4.7-1B", &["rtx4080s", "rtx4090", "l4", "rtx4060-laptop", "h100"]);
         assert_eq!((files, tower, text), (3_108_952_544, 1_096_532_832, 2_012_419_712));
-        let twelve = ("penguin", 1_486_952_530, None, vec![0]);
-        assert_eq!(got, [twelve.clone(), twelve.clone(), twelve.clone(), twelve, ("penguin", 1_610_681_364, None, vec![0])]);
+        let twelve = ("penguin", 32_768, 1_486_952_530, None, vec![0]);
+        assert_eq!(got, [twelve.clone(), twelve.clone(), twelve.clone(), twelve, ("penguin", 32_768, 1_610_681_364, None, vec![0])]);
         let (files, tower, text, got) = plan("MiniCPM-V-4.7-35B-A3B", &["8xh100", "h100", "a100-80g", "rtx4080s", "rtx4090"]);
         assert_eq!((files, tower, text), (70_425_751_648, 1_105_972_064, 69_319_779_584));
-        let whole = |gpu: i32| ("penguin", 68_292_974_766, None, vec![gpu]);
+        let whole = |gpu: i32| ("penguin", 32_768, 68_292_974_766, None, vec![gpu]);
         // (of eight equal H100s the first, as at every other level: `first_most`)
         assert_eq!(
             got,
@@ -8991,8 +9148,8 @@ mod tests {
                 whole(0),
                 whole(0),
                 whole(0),
-                ("penguin", 57_929_868_756, Some((40, 256, 44, 46_385_646_760)), vec![0]),
-                ("wren", 21_120_913_574, None, Vec::new())
+                ("penguin", 32_768, 56_842_705_236, Some((40, 256, 38, 46_385_646_760)), vec![0]),
+                ("wren", 13_722, 21_120_913_574, None, Vec::new())
             ]
         );
     }
@@ -9008,7 +9165,7 @@ mod tests {
     /// models (the vision encoder, the router, the draft layers and the 2B's copy of its tied head held at no level), penguin over 32,768 tokens everywhere.
     /// Granite Vision 5.0 4B: 7.99 GB of files, 6.81 GB of them its text model (the SigLIP tower, the newline row and the window projectors are a
     /// tower of stages', read from the save for each image and held on no GPU between images; penguin 4.59 GB, wren 1.93), penguin on every preset
-    /// GPU, over 17,321 tokens on the laptop's RTX 4060.
+    /// GPU, over 14,068 tokens on the laptop's RTX 4060 (17,321 before the room its tower takes for an image of the most pixels was planned, #996).
     #[test]
     fn granite_dense_releases_are_sized_as_their_text_models() {
         use crate::weights::Layout;
@@ -9109,7 +9266,7 @@ mod tests {
                 40,
                 [81_920, 81_920],
                 [
-                    Ok(("penguin", 17_321, 4_593_964_032)),
+                    Ok(("penguin", 14_068, 4_593_964_032)),
                     Ok(("penguin", 32_768, 4_593_964_032)),
                     Ok(("penguin", 32_768, 4_593_964_032)),
                     Ok(("penguin", 32_768, 4_593_964_032)),
@@ -10927,6 +11084,7 @@ mod tests {
             gpu: String::new(),
             experts: None,
             spread: None,
+            tables: 0,
         }
     }
 
@@ -10952,9 +11110,9 @@ mod tests {
             gpu_bytes: 40 << 30,
             dense: 2,
             dense_bytes: 4 << 30,
-            tables: 6 << 30,
             stage_bytes: Vec::new(),
         });
+        p.tables = 6 << 30;
         assert_eq!(p.host_tier(), 70 << 30);
         // (#569: where --kv-host-memory asks for the host tier of KV pages, `fit` counts it after these 70 GiB: 8 GiB of 128 free, the 70 and the tier held in all;
         // of 80 free, what the weights leave less the margin, 4 GiB)
@@ -11990,6 +12148,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
+    /// #970: Qwen4's release at a block level (its recorded headers) counts the tables it reads by rows on the host, its n-gram table (128 members of 305 MiB)
+    /// and its embedding, 41,978,036,224 bytes as stored, as its penguin and hummingbird levels do: among its weights and not the GPU's, `lockable_bytes` what
+    /// a load maps and `lock` locks (a load under a limit of 64 KiB refused a lock of exactly these bytes), in the page cache where they are not locked. Under
+    /// `--load-mode lock` the plan's memory check counts them: on the 16 GB card's machine (56 GiB free) wren is refused, its 39.1 GiB of tables beside its
+    /// 16.9 GiB of experts, where without the mode it loads; on an H100's machine they are locked. Before, a block level's plan had no tables: 0 lockable.
+    #[test]
+    fn a_block_level_of_qwen4_counts_its_tables_on_the_host() {
+        let (config, table) = recorded_release("Qwen4-35B-A3B");
+        let dir = model_dir("qwen4-tables", "Qwen4-35B-A3B", &config);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let host: std::collections::HashSet<String> = crate::dynamic::tables::host_names(&mc(&config)).into_iter().collect();
+        let tables: u64 = table.rows.iter().filter(|r| host.contains(&r.name)).map(|r| r.bytes).sum();
+        assert_eq!((host.len(), tables), (129, 40_960_917_504 + 1_017_118_720));
+        let fit = |level: &str, machine: &str, more: &[&str]| {
+            let mut words: Vec<String> = ["fit", &format!("{}:{level}", dir.to_str().unwrap()), "--machine", machine].map(String::from).to_vec();
+            words.extend(more.iter().map(|s| s.to_string()));
+            fit_report(&crate::args::Args::from(words))
+        };
+        for level in ["kestrel", "linnet", "wren"] {
+            let f = fit(level, "rtx4080s", &[]).unwrap_or_else(|r| panic!("{level}: {}", r.what));
+            let (j, load) = (&f.json, &f.json["load"]);
+            let n = |v: &serde_json::Value, k: &str| v[k].as_u64().unwrap_or_else(|| panic!("{level}: {k} in {v}"));
+            assert_eq!((j["level"].as_str(), n(j, "tables_bytes"), n(load, "lockable_bytes")), (Some(level), tables, tables), "{}", f.text);
+            // (the weights the GPU holds are the text model's and the places' alone; the experts pinned; the tables in the page cache under auto)
+            let (ram, places) = (n(&j["experts"], "ram_bytes"), n(&j["experts"], "gpu_bytes"));
+            assert_eq!(n(j, "weights_bytes") - n(j, "weights_on_gpu_bytes"), tables + ram - places, "{}", f.text);
+            assert_eq!((n(load, "pinned_bytes"), n(load, "locked_bytes")), (ram, 0), "{level}");
+            assert!(n(load, "page_cache_bytes") >= tables && f.text.contains("its tables read by rows (39.1 GiB)"), "{}", f.text);
+        }
+        // (under lock, on the 16 GB card's machine: what it locks beside the experts is more than the computer has free)
+        let said = match fit("wren", "rtx4080s", &["--load-mode", "lock"]) {
+            Err(r) => r.what,
+            Ok(f) => format!("{} {}", f.text, f.refusal.map_or(String::new(), |r| r.what)),
+        };
+        assert!(said.contains("with --load-mode lock locks its 39.1 GiB of tables read by rows") && said.contains("56.0 GiB free"), "{said}");
+        let f = fit("wren", "h100", &["--load-mode", "lock"]).unwrap();
+        assert!(f.refusal.is_none(), "{:?}", f.refusal.map(|r| r.what));
+        assert_eq!((f.json["load"]["locked_bytes"].as_u64(), f.json["load"]["lockable_bytes"].as_u64()), (Some(tables), Some(tables)), "{}", f.text);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// #996: Qwen4's vision tower (333 tensors, 893,142,496 bytes of bf16 in its files) is read from its files for each image, one block's weights at a time
+    /// (src/vision.rs `Tower::run_seen`), so no GPU holds its weights; what an image takes while the tower reads it, the room the executor keeps free beside
+    /// its pools from the load on (src/dynamic/rows.rs), is the plan's at every level that loads it: the engine's work and the tower's room for an image of
+    /// the most pixels (1,048,576: 1,024 image tokens; on an RTX 4080 SUPER such an image took 148 MiB at its peak). Before, a block level's plan counted the
+    /// engine's work alone and the tower fit only by the plan's slack.
+    #[test]
+    fn every_level_of_qwen4_counts_its_vision_towers_room() {
+        let (config, table) = recorded_release("Qwen4-35B-A3B");
+        let c = mc(&config);
+        let d = crate::runtime::describe::describe_config(&c).unwrap();
+        let room = sizing::tower_room(&d, &c);
+        let v = d.desc.vision.as_ref().expect("a Qwen-VL tower");
+        assert_eq!(room, crate::vision::Tower::bytes(v, (1 << 20) / (v.patch * v.patch)) as u64);
+        assert!(((100 << 20)..(300 << 20)).contains(&room), "{room}");
+        let tower: u64 = table.rows.iter().filter(|r| matches!(crate::sizes::classify(&r.name, 40), crate::sizes::Part::Vision)).map(|r| r.bytes).sum();
+        assert_eq!(tower, 893_142_496);
+        let dir = model_dir("qwen4-tower", "Qwen4-35B-A3B", &config);
+        table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+        for (level, machine) in [("kestrel", "rtx4080s"), ("linnet", "rtx4080s"), ("wren", "rtx4080s"), ("wren", "rtx4090")] {
+            let words = ["fit", &format!("{}:{level}", dir.to_str().unwrap()), "--machine", machine].map(String::from);
+            let f = fit_report(&crate::args::Args::from(words)).unwrap_or_else(|r| panic!("{level} on {machine}: {}", r.what));
+            let j = &f.json;
+            assert_eq!((j["level"].as_str(), j["work_bytes"].as_u64()), (Some(level), Some(LOSSY_WORK + room)), "{level} on {machine}: {}", f.text);
+            assert!(j["gpu_total_bytes"].as_u64() <= j["free_bytes"].as_u64(), "{}", f.text);
+        }
+        // (a model with no tower: none)
+        let dense = mc(DENSE_36L);
+        assert_eq!(crate::runtime::describe::describe_config(&dense).map_or(0, |d| sizing::tower_room(&d, &dense)), 0);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
     /// A Qwen4 hummingbird directory as `glyd fit` plans it: its release's recorded headers less each decoder layer's routed experts, and each layer's record
     /// as `pack --layout hummingbird --usage` writes it (256 experts of 2,048 x 512, a third of them and more at three bits, the rest at two). On the 16 GB card
     /// (rtx4080s, 64 GB of memory): the hummingbird level, which the dynamic route sizes from the directory (its experts' bytes, the n-gram table and the
@@ -12618,7 +12848,7 @@ mod tests {
         let p = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).unwrap_or_else(|| panic!("{:?}", f.refusal));
         let sp = p.spread.as_ref().unwrap();
         assert_eq!((p.family, p.level, sp.devices.as_slice(), sp.cuts.len()), ("Qwen3.8-Flash-Next", "penguin", &[0, 1][..], 1));
-        assert_eq!(sp.tables, size(&cut, &|n| host.contains(n)), "the cut model's tables, the computer's");
+        assert_eq!(p.tables, size(&cut, &|n| host.contains(n)), "the cut model's tables, the computer's");
         let bf16 = if sp.twelve { crate::dynamic::split::TWELVE_PCT } else { crate::dynamic::split::TIERED_PCT };
         let (per, base) = crate::dynamic::split::layer_bytes_where(&dir, nl, crate::dynamic::split::CODED_PCT, bf16, &|n| !host.contains(n)).unwrap();
         let c = sp.cuts[0];
@@ -12626,7 +12856,7 @@ mod tests {
             assert!(held <= crate::plan::dynamic_room_of(m.devices[k].free), "stage {k} holds {held}");
         }
         assert_eq!(per.iter().sum::<u64>() + base, p.weights_on_gpu(), "the stages hold the model but its tables");
-        assert!(p.gpu_total() <= p.free && p.weights == p.weights_on_gpu() + sp.tables);
+        assert!(p.gpu_total() <= p.free && p.weights == p.weights_on_gpu() + p.tables);
         // (the cut asked for is the one loaded: the same plan)
         let asked = fit(two.to_str().unwrap(), &["--split", &c.to_string(), "--devices", "0,1"]);
         assert_eq!(asked.plan.chosen.and_then(|x| x.load), Some(p.clone()));
@@ -12638,7 +12868,7 @@ mod tests {
         let f = release("8xh100");
         let p = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).unwrap_or_else(|| panic!("{:?}", f.refusal));
         let sp = p.spread.as_ref().unwrap();
-        assert!(sp.tables == tables && sp.devices.len() > 1 && p.gpu_total() <= p.free, "{p:?}");
+        assert!(p.tables == tables && sp.devices.len() > 1 && p.gpu_total() <= p.free, "{p:?}");
         assert!(p.weights_on_gpu() + tables <= size(&released, &|_| true), "the tables are not among the GPUs' bytes");
         let rest = (size(&released, &|_| true) - tables) as f64 / (1u64 << 30) as f64;
         for machine in ["rtx4080s", "l4"] {
@@ -12685,7 +12915,7 @@ mod tests {
                     ("Qwen3.8-Flash-Next", "hummingbird", &[0][..], 0, 512)
                 );
                 assert!(c.slots >= 1 && c.slots < 512 && sp.places == [c.slots], "{pack} on {machine}: {} places a layer", c.slots);
-                assert_eq!((sp.host_bytes, sp.gpu_bytes - (nl * c.slots) as u64 * place), (held, p.weights - held - sp.tables), "{pack} on {machine}");
+                assert_eq!((sp.host_bytes, sp.gpu_bytes - (nl * c.slots) as u64 * place), (held, p.weights - held - p.tables), "{pack} on {machine}");
                 assert!(p.gpu_total() <= p.free && p.free == m.devices[0].free, "{pack} on {machine}: {p:?}");
                 // (one more place a layer does not fit)
                 assert!(p.gpu_total() + nl as u64 * place > p.free, "{pack} on {machine}: room for more places");
@@ -12745,7 +12975,9 @@ mod tests {
         let src = sizing::codes_experts(&crate::dynamic::tables::off_gpu(&table, &c).0, &c, &cb, nl, crate::dynamic::split::TIERED_PCT, None).unwrap();
         let mut kv = vec![0; nl];
         kv[0] = p.kv;
-        let room = [(0, (22u64 << 30) - CONTEXT_FLOOR - sizing::CACHE_SCRATCH)];
+        // (the GPU's room past its floor, the scratch and its vision tower's room for an image, #996)
+        let tower = sizing::tower_room(&crate::runtime::describe::describe_config(&c).unwrap(), &c);
+        let room = [(0, (22u64 << 30) - CONTEXT_FLOOR - sizing::CACHE_SCRATCH - tower)];
         let ask = sizing::CacheAsk { least: Some(1), ..Default::default() };
         let rule = sizing::expert_cache_with(&src, ask, &room, &kv, Some(host)).unwrap();
         let sp = p.spread.as_ref().unwrap();
@@ -14614,7 +14846,6 @@ mod tests {
             gpu_bytes: base.weights,
             dense,
             dense_bytes,
-            tables: 0,
             stage_bytes: Vec::new(),
         };
         let without = go("linnet", base.context, vec![("linnet", Ok(Some(LoadPlan { spread: Some(spread(0, 0)), ..base.clone() })))]);
@@ -14743,7 +14974,7 @@ mod tests {
         let p = plan(m.ram_free).unwrap_or_else(|r| panic!("{r:?}"));
         let (sp, c) = (p.spread.as_ref().unwrap(), p.experts.expect("its experts in the computer's memory"));
         assert!(!sp.cuts.is_empty() && sp.cuts.iter().all(|&l| starts[l]), "{:?}", sp.cuts);
-        assert!(sp.tables == host && sp.devices.len() == sp.cuts.len() + 1 && sp.places.iter().all(|&x| (6..=384).contains(&x)), "{sp:?}");
+        assert!(p.tables == host && sp.devices.len() == sp.cuts.len() + 1 && sp.places.iter().all(|&x| (6..=384).contains(&x)), "{sp:?}");
         assert!((c.experts, c.layers) == (384, 40) && sp.host_bytes > 260 << 30, "{c:?}");
         assert!(p.gpu_total() <= p.free, "{p:?}");
         // (its experts, 40 layers of 384, 268.9 GiB: the computer's memory must hold them)
