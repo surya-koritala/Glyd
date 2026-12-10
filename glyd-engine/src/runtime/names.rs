@@ -1312,6 +1312,22 @@ pub mod part {
     pub const MUSE_TOWER_AT: &str = "model.vision_tower";
     pub const MUSE_ADAPTER_AT: &str = "model";
 
+    // ---- Muse Spark's audio tower (`kinds::AudioDesc`), under `model.audio_tower`: its own, a stage's (under `layers.{k}`) and a stage's block's (under
+    // `layers.{k}.conv_blocks.{j}`, its roles `b{j}.` before them)
+    pub const MUSE_AUDIO: Roles = &[("norm", "norm.weight"), ("proj", "proj.weight"), ("proj_bias", "proj.bias"), ("post_norm", "post_proj_norm.weight")];
+    pub const MUSE_AUDIO_STAGE: Roles =
+        &[("patch", "patch_embedder.proj.weight"), ("patch_bias", "patch_embedder.proj.bias"), ("patch_norm", "patch_embedder.norm.weight")];
+    pub const MUSE_AUDIO_BLOCK: Roles = &[
+        ("conv", "conv.weight"),
+        ("conv_bias", "conv.bias"),
+        ("norm", "norm.weight"),
+        ("up", "mlp.fc1.weight"),
+        ("up_bias", "mlp.fc1.bias"),
+        ("down", "mlp.fc2.weight"),
+        ("down_bias", "mlp.fc2.bias"),
+    ];
+    pub const MUSE_AUDIO_AT: &str = "model.audio_tower";
+
     // ---- Gemma 4: sandwich norms and the layer's scalar
     pub const GEMMA_ATTN_OUT: Roles = &[("norm_out", "post_attention_layernorm.weight")];
     /// A layer's per-layer input branch (Gemma 4's E2B, E4B), and the model's tables of the inputs.

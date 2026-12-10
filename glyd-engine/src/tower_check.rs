@@ -11,7 +11,8 @@
 //! the stages one crop after another, the window merge a layer of its own; the patches written are every crop's, the thumbnail first, and the
 //! grid's file names the crops and the image's tokens in the text. A model whose tower is the Qwen-VL kind (`runtime::kinds::VisionDesc`, North's)
 //! is held by the vision check's case (`vision_check::tower_case`): the patch stage, each block, the merger and each deepstack merger, on the engine's
-//! own input at the same bounds. A tower of windowed layers (Muse Spark's: `runtime::kinds::TowerMixer::Windowed`, its adapter `runtime::kinds::Adapter`):
+//! own input at the same bounds. A model with an audio tower (`runtime::kinds::AudioDesc`, Muse Spark's) given WAV files: each step of the tower (each
+//! stage's patch stage and blocks, the projection) on the engine's own input against its CPU reference. A tower of windowed layers (Muse Spark's: `runtime::kinds::TowerMixer::Windowed`, its adapter `runtime::kinds::Adapter`):
 //! the patch stage with its table and norm, each layer over its windows or its image, the adapter, likewise.
 
 use crate::args::Args;
@@ -55,6 +56,103 @@ fn grid_json(img: &crate::vision::Image) -> String {
     format!("{{\"grid_thw\":[1,{},{}],\"tokens\":{}{tiles}{slices}}}\n", img.gh, img.gw, img.tokens())
 }
 
+/// An audio tower (`runtime::kinds::AudioDesc`) on each clip (`files`, WAV at the tower's rate): every step on the engine's own input against its CPU
+/// reference (src/runtime/reference/audio.rs), a stage's patch stage and the projection at a product's bound and a block at a layer's (or twice the
+/// reference's own noise on that input, where that is larger), and the whole tower beside the reference's noise floor. True where every step is within.
+fn audio_case(
+    label: &str,
+    dir: &Path,
+    a: &crate::runtime::kinds::AudioDesc,
+    roles: &crate::runtime::describe::VisionRoles,
+    files: &[String],
+    out: Option<&Path>,
+) -> Result<bool> {
+    use crate::runtime::reference::audio::{RefAudio, Step};
+    let dev = Dev::new(0)?;
+    let kern = Kern::load(&dev)?;
+    let tower = crate::audio::AudioTower::open(dir, a, roles, &dev)?;
+    let ck = glyd_gpu::safetensors::Checkpoint::open(dir).map_err(|e| Error(e.to_string()))?;
+    let reference = RefAudio::load(a, roles, &|n| crate::runtime::reference::model::checkpoint_tensor(&ck, n))?;
+    println!(
+        "{label}: an audio tower of {} stages (patches of {:?}, widths {:?}), {} samples a token, rows of {}; {} steps",
+        a.stages.len(),
+        a.stages.iter().map(|s| s.patch).collect::<Vec<_>>(),
+        a.stages.iter().map(|s| s.width).collect::<Vec<_>>(),
+        a.samples_per_token(),
+        a.out,
+        tower.steps.len()
+    );
+    let mut ok = true;
+    for path in files {
+        let bytes = std::fs::read(path).map_err(|e| Error(format!("{path}: {e}")))?;
+        let wave = crate::audio::wav_samples(&bytes, a.rate).map_err(|e| e.context(path))?;
+        let tokens = a.tokens(wave.len());
+        // (the processor pads the clip with zeros to whole tokens; the model reads its samples in bf16)
+        let mut samples: Vec<u16> = wave.iter().map(|&v| (f32::to_bits(v).wrapping_add(0x7fff + ((f32::to_bits(v) >> 16) & 1)) >> 16) as u16).collect();
+        samples.resize(tokens * a.samples_per_token(), 0);
+        let mut stages: Vec<Vec<u16>> = Vec::new();
+        let t0 = std::time::Instant::now();
+        let rows = tower.run_seen(
+            &dev,
+            &kern,
+            &samples,
+            Some(&mut |_, r| {
+                stages.push(r);
+                Ok(())
+            }),
+        )?;
+        let gpu_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let px = f32s(&samples);
+        let t1 = std::time::Instant::now();
+        let (once, f) = (reference.run(&px, Rounding::Once)?, reference.run(&px, Rounding::F32)?);
+        let ref_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let mut worst = (0f32, String::new());
+        let mut judge = |name: String, x: f32, bound: f32| {
+            println!("  {name}: {x:.3e} (bound {bound:.0e})");
+            if x.is_nan() || x > bound {
+                ok = false;
+                println!("FAIL {path}: {name}: {x:.3e} past its bound {bound:.0e}");
+            }
+            if x / bound > worst.0 {
+                worst = (x / bound, format!("{name} {x:.3e} (bound {bound:.0e})"));
+            }
+        };
+        let steps = reference.steps();
+        for (i, step) in steps.iter().enumerate() {
+            let input = if i == 0 { px.clone() } else { f32s(&stages[i - 1]) };
+            let got: &[u16] = if i + 1 == steps.len() { &rows } else { &stages[i] };
+            let (want, exact) = (reference.step_at(*step, &input, Rounding::Once)?, reference.step_at(*step, &input, Rounding::F32)?);
+            let noise = noise_of(&want, &exact);
+            let (name, bound) = match step {
+                Step::Patch(s) => (format!("stage {s}'s patch stage"), PRODUCT_BOUND),
+                Step::Block(s, j) => (format!("stage {s}'s block {j} (the reference's own noise {noise:.1e})"), LAYER_BOUND.max(2.0 * noise)),
+                Step::Out => ("the projection".to_string(), PRODUCT_BOUND),
+            };
+            judge(name, far(got, &want), bound);
+        }
+        let scale = f.out.iter().fold(0f32, |m, x| m.max(x.abs())).max(f32::MIN_POSITIVE);
+        let floor = once.out.iter().zip(&f.out).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max) / scale;
+        println!(
+            "{path}: {} samples, {tokens} tokens; each step on the engine's own input within its bound, the nearest {:.2} of it ({}); the whole tower {:.3e} from the reference and {:.3e} from the reference in f32, the reference's own noise floor {floor:.3e}; the tower {gpu_ms:.0} ms, the reference {ref_ms:.0} ms",
+            wave.len(),
+            worst.0,
+            worst.1,
+            far(&rows, &once.out),
+            far(&rows, &f.out)
+        );
+        // (with --out: the clip's samples as read, in bf16, and its rows for the text, bf16 [tokens, out])
+        if let Some(out) = out {
+            let name = Path::new(path).file_stem().map_or("clip".into(), |s| s.to_string_lossy().to_string());
+            let bytes_of = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+            let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", out.display())));
+            io(std::fs::create_dir_all(out))?;
+            io(std::fs::write(out.join(format!("{name}.samples.bf16")), bytes_of(&samples)))?;
+            io(std::fs::write(out.join(format!("{name}.rows.bf16")), bytes_of(&rows)))?;
+        }
+    }
+    Ok(ok)
+}
+
 pub fn run(a: &Args) -> Result<()> {
     let dir = Path::new(a.need(1, "DIR")?);
     let images: Vec<String> = a.pos.iter().skip(2).cloned().collect();
@@ -64,6 +162,14 @@ pub fn run(a: &Args) -> Result<()> {
     let pixels = a.flag("pixels").map(|v| v.parse::<usize>().map_err(|_| Error(format!("--pixels {v}: a number")))).transpose()?;
     let out = a.flag("out").map(Path::new);
     let (d, label) = crate::runtime::describe::describe_dir(dir)?;
+    // (an audio tower's clips, WAV files: each step of the tower held to its CPU reference, `audio_case`)
+    if let (Some((a, roles)), true) = (d.audio.as_ref(), images.iter().all(|p| p.to_ascii_lowercase().ends_with(".wav"))) {
+        if !audio_case(&label, dir, a, roles, &images, out)? {
+            return err("towercheck: a step past its bound");
+        }
+        println!("PASS towercheck");
+        return Ok(());
+    }
     // (the Qwen-VL tower kind, North's (`kinds::VisionDesc`): its patch stage, each block, the merger and each deepstack merger held as stages by the
     // vision check's case, `vision_check::tower_case`)
     if let (None, Some(v), Some(roles)) = (d.tower.as_ref(), d.desc.vision.as_ref(), d.vision.as_ref()) {
