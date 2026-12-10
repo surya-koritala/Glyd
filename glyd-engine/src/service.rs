@@ -4905,23 +4905,42 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&cache);
     }
 
+    /// Waits until the service has said a pull's progress twice (it says it every 200 ms while the pull runs, whether or not a byte came in) to a watcher that joins now:
+    /// each time it says it, it looks whether the pull's client is still there, and the second time was begun after this call, so after whoever was to leave had left.
+    fn wait_for_two_looks(addr: SocketAddr) {
+        let rx = watch_events(addr);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap()["event"], "status", "a watcher is told the state first");
+        let mut said = 0;
+        while said < 2 {
+            let v = rx.recv_timeout(Duration::from_secs(20)).expect("the pull said no more of its progress");
+            said += (v["event"] == "pulling" && v["file"] == "model.safetensors") as u32;
+        }
+    }
+
     /// #563: a pull whose client leaves (an `ollama pull` stopped with Ctrl-C) stops, as Ollama's does, whether it streams or not: the events say
     /// `pull_cancelled`, the Hub is asked for nothing more, the model may be pulled again at once, and that pull goes on from what the first one fetched.
+    ///
+    /// No clock in it: the storage answers the weights' first 25 ranges and holds the others, so the pull waits, its connections held in the ranges after
+    /// those, until the client has left and the service has looked at it again; then the storage lets go, and the ranges it held are cut short, whenever the
+    /// workers were scheduled: the same 25 ranges are kept every time.
     #[test]
     fn a_pull_whose_client_leaves_stops_and_the_next_goes_on_from_there() {
         let tiny = r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 128, "intermediate_size": 128, "num_hidden_layers": 1,
 "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64, "vocab_size": 128, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "max_position_embeddings": 4096,
 "tie_word_embeddings": true, "hidden_act": "silu"}"#;
-        // (bf16 weights of 1,000 parameters, fetched in 16 ranges of 128 bytes on two connections, each range 150 ms late)
+        // (bf16 weights of 1,000 parameters, fetched in 100 ranges of 20 bytes on two connections: more than the 25 the storage answers and the most connections a
+        // download opens (66) together, so that some are never asked for however its workers are timed; config.json's 18 ranges are all before the byte held from)
         let weights: Vec<u8> = (0..2000u32).map(|i| (i * 11 % 251) as u8).collect();
         let files = vec![("config.json".to_string(), tiny.as_bytes().to_vec()), ("model.safetensors".to_string(), weights.clone())];
+        let held_from = 25 * 20;
+        assert!(tiny.len() < held_from, "config.json comes before the ranges the storage holds");
         let (mock, hub, cache) = crate::hub::tests::mock_with(files);
         let _ = std::fs::remove_dir_all(&cache);
         let (endpoint, at) = (hub.endpoint().to_string(), cache.clone());
         let store = Store {
             cache: cache.clone(),
             packed: cache.with_extension("packed"),
-            hub: Box::new(move || Ok(crate::hub::Hub::new(&endpoint, None, at.clone(), 128, 2))),
+            hub: Box::new(move || Ok(crate::hub::Hub::new(&endpoint, None, at.clone(), 20, 2))),
             fit: Box::new(made_up_fit),
         };
         let f = Fakes::new();
@@ -4942,51 +4961,61 @@ pub(crate) mod tests {
         assert_eq!(events.recv_timeout(Duration::from_secs(10)).unwrap()["event"], "status");
         let ranges =
             || mock.log.lock().unwrap().iter().filter(|(p, r, _)| p == "/store/model.safetensors" && r.as_deref().is_some_and(|r| r != "bytes=0-0")).count();
+        let blobs = cache.join("models--org--model").join("blobs");
+        let kept = || {
+            let part = std::fs::read_dir(&blobs).unwrap().flatten().find(|e| e.path().to_string_lossy().ends_with(".ranges")).unwrap().path();
+            std::fs::metadata(&part).unwrap().len() as usize / 4
+        };
         let open = |body: &str| {
             let mut s = TcpStream::connect(addr).unwrap();
             let req = format!("POST /api/pull HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
             s.write_all(req.as_bytes()).unwrap();
             s
         };
-        *mock.slow.lock().unwrap() = 150;
-        // a streamed pull, left once the weights' first bytes are in
+        // a streamed pull, left once the 25 ranges the storage answers are in (its line of progress says so)
+        mock.hold_from(held_from);
         let s = open(r#"{"model":"org/model"}"#);
-        for l in std::io::BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok) {
+        let reached = std::io::BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok).any(|l| {
             let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_default();
-            if v["status"] == "pulling model.safetensors" && v["completed"].as_u64().is_some_and(|n| n > 0) {
-                break;
-            }
-        }
+            v["status"] == "pulling model.safetensors" && v["completed"].as_u64().is_some_and(|n| n >= held_from as u64)
+        });
+        assert!(reached, "the weights' first ranges never came in");
         drop(s);
+        // (the pull is held where it is: it stops when the service looks at its client, and the storage lets go of the held ranges after that)
+        wait_for_two_looks(addr);
+        mock.open();
         let seen = events_until(&events, "pull_cancelled");
         assert!(!seen.iter().any(|(e, _)| e == "pulled" || e == "pull_failed"), "{seen:?}");
         let asked = ranges();
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(asked < 16 && ranges() == asked, "{asked} of 16 ranges, then {}: the pull went on", ranges());
-        let blobs = cache.join("models--org--model").join("blobs");
-        let part = std::fs::read_dir(&blobs).unwrap().flatten().find(|e| e.path().to_string_lossy().ends_with(".ranges")).unwrap().path();
-        let kept = std::fs::metadata(&part).unwrap().len() as usize / 4;
-        assert!((1..16).contains(&kept), "{kept} ranges kept");
+        assert!(asked < 100, "{asked} of the 100 ranges asked for: the pull went on");
+        let kept_now = kept();
+        assert_eq!(kept_now, 25, "{kept_now} ranges kept, of the 25 the storage answered: a range it held was fetched after the pull stopped");
         // pulled again at once (not refused as running): it asks for the ranges that are not kept, and the model is whole
-        *mock.slow.lock().unwrap() = 0;
         mock.log.lock().unwrap().clear();
         let (c, b) = http(addr, "POST", "/api/pull", &[], r#"{"model":"org/model","stream":false}"#);
-        assert_eq!((c, b.as_str(), ranges()), (200, "{\"status\":\"success\"}", 16 - kept));
+        assert_eq!((c, b.as_str(), ranges()), (200, "{\"status\":\"success\"}", 100 - kept_now));
         let snap = cache.join("models--org--model").join("snapshots").join("c".repeat(40));
         assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), weights);
         let _ = events_until(&events, "pulled");
-        // a pull that does not stream, whose client leaves while it waits for the one answer, stops too
+        // a pull that does not stream, whose client leaves while it waits for the one answer, stops too (no line says what is in: the events do, with the bytes
+        // of config.json before the weights')
         assert_eq!(http(addr, "DELETE", "/api/delete", &[], r#"{"model":"org/model"}"#).0, 200);
-        *mock.slow.lock().unwrap() = 150;
+        mock.hold_from(held_from);
         mock.log.lock().unwrap().clear();
         let s = open(r#"{"model":"org/model","stream":false}"#);
-        std::thread::sleep(Duration::from_millis(600));
+        let want = (tiny.len() + held_from) as u64;
+        let reached = std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(20)).ok())
+            .any(|v| v["event"] == "pulling" && v["file"] == "model.safetensors" && v["completed"].as_u64().is_some_and(|n| n >= want));
+        assert!(reached, "the weights' first ranges never came in");
         drop(s);
+        wait_for_two_looks(addr);
+        mock.open();
         let seen = events_until(&events, "pull_cancelled");
         assert!(!seen.iter().any(|(e, _)| e == "pulled"), "{seen:?}");
         let asked = ranges();
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(asked < 16 && ranges() == asked, "{asked} of 16 ranges, then {}", ranges());
+        assert!(asked < 100, "{asked} of the 100 ranges asked for: the pull went on");
+        let kept_now = kept();
+        assert_eq!(kept_now, 25, "{kept_now} ranges kept, of the 25 the storage answered: a range it held was fetched after the pull stopped");
         sv.pool.shutdown();
         let _ = std::fs::remove_dir_all(&cache);
     }

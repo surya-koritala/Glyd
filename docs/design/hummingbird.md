@@ -136,3 +136,27 @@ this layout once Nemotron-H is described (R3b).
 5. Support rows and the planner's per-part release bits.
 6. The expert store's two groups per layer for the described families (R12), then the GPU checks of the testing phase: each family's
    layer against its CPU reference, KL against the release on a rented machine (#235).
+
+## Dense models
+
+Written 2026-12-10 for #636: a dense model larger than the card, run from the GPU at 2 and 3 bits a weight rather than with layers in the
+computer's memory. The same codebook rows, directory format and commands as the experts'; `src/hb_dense.rs` holds the codec's use, the
+statistics and the packer.
+
+- **What is coded.** Each matrix of the dense lowering (`lower::dense`) that a layer multiplies by through the executor's product alone
+  (`Op::Linear`, `Op::LinearAt`, `Op::GateUpSilu`: the attention's projections and the MLP's three, joined as the lowering joins them), as
+  rows of its input width in the basis of a rotation of its own: R = (I x H_b) diag(s), b the rotation's block of that width (`block_of`), s
+  drawn from `glyd-hbd/<first member>`. A product is y_n = <R w_n, R x>: the input is rotated once a product and the output is in the model's
+  basis, so nothing is rotated back and the MLP's second matrix is rows of the intermediate width like any other.
+- **What stays at a block level.** The embedding, the LM head and any matrix another operation reads, at kestrel's six-bit codes (the head
+  at six bits as exllamav3 converts it; llama.cpp's Q2_K_L keeps head and embedding at q8_0); norms and other small tensors as released.
+- **Which matrices get three bits (recipe `hbd40`).** The corpus pass (`calibrate-experts` on a dense model) sums each product's input
+  squared by column over the calibration corpus, E[x_j^2]: llama.cpp's importance matrix. The packer codes up to 256 rows of each matrix at
+  both widths and weighs the error by it, e(b) = sum of E[x_j^2] (w - w_b)^2 in the model's basis, then puts at three bits the matrices whose
+  error falls most for each byte the third bit costs, until 40% of the coded weights are, as exllamav3 measures each tensor's error to
+  share a bit budget. Rounding is to nearest; GPTQ would need each input's full second moment, which the pass does not collect.
+- **The directory.** `glyd.json` of `glyd-hbg/1` with a `dense` record (recipe, rounding, the rest's level, the statistics' tokens and
+  hash, each coded matrix's members, decoder layer, file, prefix, shape, rotation block and bits, and each file's bytes and sha256); a
+  `dense-LLLL.safetensors` a decoder layer holding each coded matrix's `.signs`, `.codes`, `.scales` and `.codebook`; the release's other
+  tensors copied byte for byte with an index, and its other files. A directory with a `dense` record and no `experts` one is not an
+  experts' directory (`HbDir::open` says None).

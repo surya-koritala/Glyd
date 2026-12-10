@@ -327,6 +327,14 @@
     "plan": "9d1fc03778fac2ba",
     "family": "Layers"
   },
+  "headers/GLM-5.3-Flash.json": {
+    "blocks": 90,
+    "tensors": 74001,
+    "kinds": "1842d14bae5bee9e",
+    "weights": "2b72f317d2b16789",
+    "plan": "05af9ef5b1a5ec2a",
+    "family": "Glm"
+  },
   "headers/GLM-5.3.json": {
     "blocks": 156,
     "tensors": 118629,
@@ -638,6 +646,14 @@
     "weights": "8220db925f51857e",
     "plan": "8250caa8c44acf13",
     "family": "Qwen35"
+  },
+  "headers/Qwen3.8-Flash-Next.json": {
+    "blocks": 97,
+    "tensors": 1658,
+    "kinds": "16b6aa55df57947c",
+    "weights": "752d76fa3cdc0164",
+    "plan": "f9d4f83870b03b00",
+    "family": "FlashNext"
   },
   "headers/Qwen4-35B-A3B.json": {
     "blocks": 81,
