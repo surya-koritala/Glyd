@@ -46,7 +46,12 @@ fn fnv1a(s: &[u8]) -> u64 {
 /// The signs of the MoE layer at the model's block `layer`, for rows of `w` values: +1 or -1 from xorshift64* seeded with the FNV-1a hash of
 /// `glyd-hb/<layer>`. A directory saves them; a reader takes the saved ones.
 pub fn signs(layer: usize, w: usize) -> Vec<i8> {
-    let mut x = fnv1a(format!("glyd-hb/{layer}").as_bytes()) | 1;
+    signs_keyed(&format!("glyd-hb/{layer}"), w)
+}
+
+/// `signs` seeded with the FNV-1a hash of `key` (a dense matrix's: src/hb_dense.rs `key_of`).
+pub fn signs_keyed(key: &str, w: usize) -> Vec<i8> {
+    let mut x = fnv1a(key.as_bytes()) | 1;
     (0..w)
         .map(|_| {
             x ^= x >> 12;

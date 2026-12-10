@@ -1903,6 +1903,25 @@ fn load_part(
     if sl.is_some() && placing.ram.count() > 0 {
         return err(format!("{}: dense layers in the computer's memory: a stage on one GPU, not sliced across GPUs", d.family));
     }
+    // (a dense model's hummingbird directory, src/hb_dense.rs: its coded matrices as codebook rows (src/hbd_mat.rs), the rest at `layout` as the release's are;
+    // every coded matrix whole on this GPU)
+    let hbd = crate::hb_dense::DenseDir::open(dir)?;
+    let coded: Vec<Option<&crate::hb_dense::DenseRec>> = (0..d.mats.len()).map(|k| hbd.as_ref().and_then(|h| h.of(&d.mats[k].members))).collect();
+    if let Some(h) = &hbd {
+        if let Some(r) = h.mats.iter().find(|r| !d.mats.iter().any(|it| it.members == r.members)) {
+            return err(format!(
+                "{}: its hummingbird directory codes {}, which the model's description does not multiply by: pack it again",
+                dir.display(),
+                r.members.join(" + ")
+            ));
+        }
+        if sl.is_some() || placing.ram.count() > 0 {
+            return err(format!(
+                "{}: the hummingbird level of a dense model holds every matrix on one GPU (not sliced across GPUs, no layers in the computer's memory)",
+                d.family
+            ));
+        }
+    }
     let slice = |k: usize| sl.filter(|t| k != d.embed && t.slices(d.mats[k].rows, d.mats[k].cols));
     // (the layer whose operations multiply by each matrix: a layer in the computer's memory keeps its packed matrices there, src/dense_ram.rs)
     let mut layer_of: Vec<Option<usize>> = vec![None; d.mats.len()];
@@ -1962,13 +1981,13 @@ fn load_part(
             )),
         }
     };
-    let saved: Vec<bool> = (0..d.mats.len()).map(|k| as_f8(k).is_none() && held_as_saved(&d, k, &rows_of)).collect();
+    let saved: Vec<bool> = (0..d.mats.len()).map(|k| coded[k].is_none() && as_f8(k).is_none() && held_as_saved(&d, k, &rows_of)).collect();
     let mut packed: Vec<Option<PackBuf>> = (0..d.mats.len()).map(|_| None).collect();
     let mut hosted: Vec<Option<crate::weights::Packed>> = (0..d.mats.len()).map(|_| None).collect();
     let mut f8s: Vec<Option<crate::f8::F8Mat>> = (0..d.mats.len()).map(|_| None).collect();
     let lib = if (0..d.mats.len()).any(|k| want.is_none_or(|w| w[k]) && as_f8(k).is_some()) { Some(Lib::find()?) } else { None };
     // (a stage of a split model loads only the matrices its layers multiply by; a table on the host is not packed)
-    let ks: Vec<usize> = (0..d.mats.len()).filter(|&k| want.is_none_or(|w| w[k]) && !saved[k] && !tables::on_host(&d, k)).collect();
+    let ks: Vec<usize> = (0..d.mats.len()).filter(|&k| want.is_none_or(|w| w[k]) && !saved[k] && !tables::on_host(&d, k) && coded[k].is_none()).collect();
     let read = |k: usize| -> Result<Read> {
         match as_f8(k) {
             Some((rows, cols)) => {
@@ -2020,6 +2039,28 @@ fn load_part(
                 host.push((k, tables::HostTable::open(&ck, &d.mats[k], &mut maps)?));
             }
             mats.push(Mat::Dense(Buf::new(2)?, 0, 0));
+            continue;
+        }
+        if let (Some(r), Some(h)) = (coded[k], &hbd) {
+            let it = &d.mats[k];
+            if !want.is_none_or(|w| w[k]) {
+                mats.push(Mat::Dense(Buf::new(2)?, 0, 0));
+                continue;
+            }
+            if (r.rows, r.cols) != (it.rows, it.cols) {
+                return err(format!(
+                    "{}: {} is {} x {} in its hummingbird directory, {} x {} in the model",
+                    dir.display(),
+                    r.members.join(" + "),
+                    r.rows,
+                    r.cols,
+                    it.rows,
+                    it.cols
+                ));
+            }
+            let (signs, rows) = h.read(r)?;
+            mats.push(Mat::Hb(crate::hbd_mat::HbMat::upload(&signs, &rows, r.rot)?));
+            crate::status::STATUS.beat();
             continue;
         }
         match (x, h, in_ram(k)) {
@@ -2192,6 +2233,10 @@ pub struct Dyn {
     blas: Option<crate::ffi::Blas>,
     own: bool,
     scratch_w: Buf,
+    /// The products by a dense model's matrices at the hummingbird level (src/hbd_mat.rs), where it has any, and their scratch.
+    hbd: Option<crate::hbd_mat::HbdKern>,
+    /// The kernels a corpus pass reads each product's input with (src/hb_dense.rs `recording`), made at its first product.
+    hbd_rec: std::cell::OnceCell<crate::hbd_mat::HbdKern>,
     gpu_code: i64,
     decode_from: Option<usize>,
     /// A prompt's delta rule in chunks of 64 (else one token after another).
@@ -2890,9 +2935,11 @@ impl Dyn {
             .map(|(i, n)| ck.get(n).map_or(0, |(_, t)| t.shape.iter().product::<u64>() * small_width(&d, i, &t.dtype)))
             .sum();
         let (matrix_bytes, other) = (packed.into_iter().map(bytes).sum(), saved.into_iter().map(bytes).sum::<u64>() + small);
-        let layout = match stored(dir)? {
-            Some((l, _)) => l,
-            None => choose_layout(o.layout, dev.cc_pair(), dev.total_mem as u64, matrix_bytes, other).0,
+        // (a dense model's hummingbird directory: the matrices it does not code at its level, src/hb_dense.rs)
+        let layout = match (stored(dir)?, crate::hb_dense::DenseDir::open(dir)?) {
+            (_, Some(h)) => h.rest,
+            (Some((l, _)), None) => l,
+            (None, None) => choose_layout(o.layout, dev.cc_pair(), dev.total_mem as u64, matrix_bytes, other).0,
         };
         let ch = o.chunk.max(1);
         let rows_out = draft.as_ref().map_or(1, |x| x.k + 1);
@@ -3161,6 +3208,13 @@ impl Dyn {
         let block_shapes: Vec<(i64, i64, bool)> = big.moe.iter().flat_map(|b| b.pack_shapes()).collect();
         let biggest = packed.iter().map(|p| (p.pack.rows * p.pack.cols) as usize).chain(block_shapes.iter().map(|s| (s.0 * s.1) as usize)).max().unwrap_or(8);
         let scratch_w = if blas.is_some() || own { Buf::new(biggest * 2)? } else { Buf::new(16)? };
+        // (a dense model's matrices at the hummingbird level: their products' kernels and scratch, the decoded way's for a prompt's chunk where the GPU runs the
+        // engine's own dense product)
+        let hb_shapes: Vec<(usize, usize)> = big.mats.iter().filter_map(|m| if let Mat::Hb(h) = m { Some((h.rows, h.cols)) } else { None }).collect();
+        let hbd = match hb_shapes.is_empty() {
+            true => None,
+            false => Some(crate::hbd_mat::HbdKern::new(&dev, &hb_shapes, ch, dev.cc.0 >= 8 && !cfg!(glyd_hip))?),
+        };
         // the library's workspace: every row count a layer's product takes, the heads' at the rows they read, the draft model's at one row
         let mut shapes: Vec<(i64, i64, bool)> = packed.iter().map(|p| (p.pack.rows, p.pack.cols, p.pack.is_twelve())).collect();
         shapes.extend(block_shapes.iter().copied());
@@ -3338,6 +3392,8 @@ impl Dyn {
             blas,
             own,
             scratch_w,
+            hbd,
+            hbd_rec: std::cell::OnceCell::new(),
             gpu_code,
             decode_from,
             chunked: crate::tune!("GLYD_ENGINE_GDN").as_deref() != Some("recurrent"),
@@ -3626,12 +3682,17 @@ impl Dyn {
     }
 
     unsafe fn lin(&self, w: &Mat, x: u64, m: usize, y: u64) -> Result<()> {
+        // (a dense model's corpus pass: each product's input summed by column, src/hb_dense.rs)
+        if crate::hb_dense::recording() {
+            self.record_input(w, x, m)?;
+        }
         let s = self.dev.stream;
         let p = match w {
             Mat::Packed(p) => p,
             Mat::Dense(b, rows, cols) => return self.k35.small_linear(s, x, *cols as i32, b.ptr, y, *rows as i32, m as u32, *rows as i32, *cols as i32),
             // (FP8 as released: the library's product, its grid from the matrix's shape alone; this GPU's slice gathered where it holds one)
             Mat::F8(f) => return f.linear(&self.lib, x, m, y, self.ws.ptr, self.ws.bytes, self.done.ptr, s),
+            Mat::Hb(h) => return self.hb_lin(h, x, m, y),
         };
         if rows::exact() {
             return self.lin_exact(p, x, m, y);
@@ -3645,6 +3706,38 @@ impl Dyn {
             return c.gather(s, t, m, sl, y, p.tp_rows);
         }
         self.lin_whole(p, x, m, y)
+    }
+
+    /// `lin` of a dense model's matrix at the hummingbird level (src/hbd_mat.rs): the few-token product, in launches of 16 tokens; a prompt's chunk the
+    /// decoded way where it takes it (not where replies are exact: the few-token product's sums are a row's alone at any number of tokens).
+    unsafe fn hb_lin(&self, h: &crate::hbd_mat::HbMat, x: u64, m: usize, y: u64) -> Result<()> {
+        let k = self.hbd.as_ref().ok_or_else(|| Error("a matrix of codebook rows, and no kernels made for it".into()))?;
+        let s = self.dev.stream;
+        if !rows::exact() && k.decoded_takes(h, m) {
+            let gemm = |x16: u64, w16: u64, out: u64, m: usize, n: usize, kk: usize| self.kern.gemm_fill(s, x16, w16, out, m as i32, n as i32, kk as i32);
+            return k.decoded(s, h, x, m, y, &gemm);
+        }
+        k.few(s, h, x, m, y)
+    }
+
+    /// A corpus pass's sums of the input `x` of `m` rows of the product by `w` (src/hb_dense.rs `record`), by the matrix's place in the model's description;
+    /// a matrix that is not the model's own (a draft model's) is not summed.
+    unsafe fn record_input(&self, w: &Mat, x: u64, m: usize) -> Result<()> {
+        let Some(k) = self.big.mats.iter().position(|v| std::ptr::eq(v, w)) else { return Ok(()) };
+        let it = &self.big.d.mats[k];
+        if it.cols == 0 || m == 0 {
+            return Ok(());
+        }
+        let kern = match self.hbd_rec.get() {
+            Some(x) => x,
+            None => {
+                let widest = self.big.d.mats.iter().map(|i| i.cols).max().unwrap_or(it.cols);
+                let _ = self.hbd_rec.set(crate::hbd_mat::HbdKern::new(&self.dev, &[(1, widest)], 1, false)?);
+                self.hbd_rec.get().expect("set")
+            }
+        };
+        let sq = kern.colsq(self.dev.stream, x, m, it.cols)?;
+        crate::hb_dense::record(k, &it.members, m, &sq)
     }
 
     /// `lin` where replies are exact (`rows::exact`): each row by the kernel of what it is, in launches whose plan no row count changes. The pass's leading rows that
@@ -3979,6 +4072,10 @@ impl Dyn {
                         && pk.pack.rows as usize == 2 * inter
                         && inter.is_multiple_of(128)
                     {
+                        // (a dense model's corpus pass: this product's input too, which `lin` does not see here)
+                        if crate::hb_dense::recording() {
+                            self.record_input(&p.mats[w], p.slot(Slot::H), n)?;
+                        }
                         self.lib.unpack(&pk.pack, 0, pk.pack.rows, self.scratch_w.ptr, s)?;
                         self.mark(DECODED)?;
                         self.kern.gemm_silu(s, p.slot(Slot::H), self.scratch_w.ptr, p.slot(Slot::M), nu as i32, pk.pack.rows as i32, pk.pack.cols as i32)?;

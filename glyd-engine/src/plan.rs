@@ -7650,7 +7650,7 @@ pub mod sizing {
             let layout = levels::layout_of(level).filter(|l| *l != Layout::Tiered);
             let sp = lp.spread.as_ref();
             let (cuts, devices) = sp.filter(|s| !s.devices.is_empty()).map_or((Vec::new(), vec![t.ordinal]), |s| (s.cuts.clone(), s.devices.clone()));
-            let at = |places| crate::hb_usage::At { layout, places };
+            let at = |places| crate::hb_usage::At { layout, places, dense: 0 };
             let plan = |at, words: String| crate::hb_usage::Plan { at, devices: devices.clone(), cuts: cuts.clone(), tokens, words };
             // (the pass loads as the run's loaders load: no layer across GPUs, no dense layer in the computer's memory)
             if sp.is_some_and(|s| s.across || s.dense > 0) {
