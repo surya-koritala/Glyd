@@ -7,6 +7,8 @@ name: CI
 # THE GATE, on every pull request, merge-queue entry and push to main (never cancelled on main): `Checks` (formatting, clippy, the dependency policy, the
 # versions, the tree's size, every commit's sign-off and the workflow files, each a step of its own; the required checks `Tree size` and `signoff` report two of
 # them), Build & Test (the codec, the store and the glyd-gpu crate) and the engine's Linux x86_64 tests (development build, three parts side by side); and where
+# (ONCE a change: a same-repository pull request that is not a landing batch, a branch `land/...`, runs only the checks that read the tree, and the push a
+# batch's merge makes does not build or test again: see `batched` in the job `changes`)
 # a change touches their files: the recorded plans, the kernels' compile (nvcc and HIP), the installers, the site (deployed from main), the container images,
 # the CPU pack, the release signing, the winget manifests, Ibis, the fuzz targets that read the changed parsers, Starlings, and the real-GPU tests (a pull
 # request labeled `gpu`, a push to main that changes the engine). `Fast gate` passes when each of these passed or was skipped by design.
@@ -123,6 +125,7 @@ jobs:
     outputs:
       checks: ${{ steps.diff.outputs.checks }}
       code: ${{ steps.diff.outputs.code }}
+      tests: ${{ steps.diff.outputs.tests }}
       versions: ${{ steps.diff.outputs.versions }}
       workflows: ${{ steps.diff.outputs.workflows }}
       installers: ${{ steps.diff.outputs.installers }}
@@ -157,6 +160,7 @@ jobs:
           FULL_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           GPU_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'gpu') && github.event.pull_request.head.repo.full_name == github.repository }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          HEAD_REF: ${{ github.head_ref }}
           # (the GPU machines and the site's deploy, as the repository is set up)
           GPU_ON: ${{ vars.GPU_RUNNER != '' }}
           PAGES: ${{ vars.PAGES_FROM_ACTIONS == 'true' }}
@@ -182,7 +186,7 @@ jobs:
               fuzz) [[ "$SECONDS_EACH" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::task=fuzz: seconds is a whole number from 1 to 9999"; exit 1; } ;;
               site) [ "$GITHUB_REF" = refs/heads/main ] || echo "::notice::task=site on $GITHUB_REF: the site is built, and deployed only from main" ;;
             esac
-            for k in checks code versions workflows installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpubench platforms full nightly; do
+            for k in checks code tests versions workflows installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpubench platforms full nightly; do
               v=false
               case "$task/$k" in
                 site/site | gpu/gpu | gpu-bench/gpubench | cpu-pack/cpupack | fuzz/fuzz) v=true ;;
@@ -196,11 +200,31 @@ jobs:
           out() {
             local v=$2
             case " code versions workflows installers plans kernels site sign ibis " in *" $1 "*) [ "${full:-false}" = true ] && v=true ;; esac
+            # (the builds and tests run once, on the landing batch: `batched`, set below)
+            case " $batched " in *" $1 "*) v=false ;; esac
             # (the signing check needs the repository's token to sign with: never on a fork's pull request)
             [ "$1" = sign ] && [ "$FORK" = true ] && v=false
             echo "$1=$v" >> "$GITHUB_OUTPUT"; echo "$1=$v"
           }
           full=false; nightly=false; diff=true
+          # The builds and tests run ONCE for a change, on its landing batch: pull requests land together from a branch `land/...`, built on main's head
+          # and gated as one. So a same-repository pull request that is not a batch runs the checks that read the tree (formatting, clippy, the
+          # dependency policy, versions, the workflow files, the installers: `code` still says its code changed) and no build, test (`tests`), kernel compile, site build or GPU job (label it
+          # `full-ci` to run them on it); and the push a batch's merge makes runs none of them again (its tree is the batch's: main requires the
+          # branch up to date), only the site's build and deploy where the site changed. A fork's pull request is gated whole, as before.
+          batched=""
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              if [ "$FORK" != true ] && [ "$FULL_LABEL" != true ] && [[ "$HEAD_REF" != land/* ]]; then
+                batched="tests plans kernels site ibis starlings docker cpupack fuzz gpu platforms"
+                echo "::notice::a pull request outside a landing batch: the checks that read the tree; its builds and tests run on its batch"
+              fi ;;
+            push)
+              if git log -1 --format=%s HEAD | grep -Eq '^Merge pull request #[0-9]+ from [^ ]+/land/'; then
+                batched="tests plans kernels ibis starlings gpu"
+                echo "::notice::a landing batch's merge: its builds and tests ran on the batch"
+              fi ;;
+          esac
           case "$GITHUB_EVENT_NAME" in
             pull_request) [ "$FULL_LABEL" = true ] && full=true ;;
             workflow_dispatch) full=true; diff=false ;;
@@ -242,7 +266,7 @@ jobs:
           out full "$full"; out nightly "$nightly"; out checks true; out gpubench false
           if [ "$diff" = false ]; then
             # (a full run: everything but the checks of files that only a pull request changes; a timer's run with nothing new: nothing)
-            for k in code versions workflows installers plans kernels site sign ibis; do out "$k" "$full"; done
+            for k in code tests versions workflows installers plans kernels site sign ibis; do out "$k" "$full"; done
             for k in deploy docker cpupack winget starlings gpu; do out "$k" false; done
             out fuzz "$nightly"; out platforms "$full"
             exit 0
@@ -272,6 +296,8 @@ jobs:
             esac
           done < "$RUNNER_TEMP/changed"
           out code "$code"
+          # (the builds and tests of code: not on a pull request outside its landing batch, nor again on the batch's merge)
+          out tests "$code"
           # (the Versions agree step also runs the route tables' check, xtask's tests: gpu/route_tables.h against its record in benchmarks/gpu/autotune-2026-10-06)
           if [ "$code" = true ] || has '^benchmarks/gpu/autotune-2026-10-06/'; then out versions true; else out versions false; fi
           # (a workflow file, an action or a script of theirs: actionlint, the fork guard and the one-workflow rule read them all)
@@ -463,7 +489,7 @@ jobs:
   codec:
     name: Build & Test
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.tests == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || vars.CI_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
@@ -511,7 +537,7 @@ jobs:
     # is built without its kernels); and the Rust glyd's routing of glyd run and glyd serve to the engine.
     name: The Rust engine (tests, the Rust glyd's routing)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.tests == 'true'
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER && fromJSON(vars.AWS_CI == 'on' && '["self-hosted","ci-cpu"]' || vars.CI_RUNNER) || 'ubuntu-latest' }}  # (as codec)
     timeout-minutes: 45
     # Three jobs side by side, each test run once: `tests-a` the tests whose names hold one of SHARD_A's words, `tests-b` every other test of every target of
