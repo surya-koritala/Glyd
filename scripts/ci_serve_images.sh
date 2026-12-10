@@ -56,6 +56,8 @@ for c in lfm3-vl granite-vision minicpm-v north muse; do
     # (a reader of slices: a picture it cuts into a thumbnail and slices too)
     [ "$c" = minicpm-v ] && pictures+=("$tmp/img/large.png")
     "$E" towercheck "$tmp/$c" "${pictures[@]}"
+    # (Muse Spark's audio tower too: each step on a clip against its CPU reference)
+    [ "$c" = muse ] && "$E" towercheck "$tmp/$c" "$tmp/img/tone.wav"
     served "$c" see "$tmp/$c"
     # (the server said what it reads images as)
     grep -q "^images: " "$tmp/serve-$c.log" || { echo "$c: the server did not say it reads images"; tail -40 "$tmp/serve-$c.log"; exit 1; }

@@ -52,6 +52,7 @@
 //! distance from the router's own is by the router's ranks (`ffn::margin_between`).
 
 pub mod attention;
+pub mod audio;
 pub mod comp;
 pub mod ffn;
 pub mod linear;

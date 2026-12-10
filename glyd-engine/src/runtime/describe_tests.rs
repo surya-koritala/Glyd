@@ -10601,8 +10601,8 @@ fn muse_spark_describes_its_tower_of_windows() {
     ] {
         assert_eq!(d.shapes.get(name), Some(&shape), "{name}");
     }
-    // (the audio tower is left by name; the vision tower, its adapter and its projection no longer)
-    assert_eq!(d.unread, vec!["model.audio_tower.".to_string()]);
+    // (the vision tower, its adapter and its projection are no longer left by name, nor the audio tower)
+    assert!(d.unread.is_empty(), "{:?}", d.unread);
     let refused = |edit: &dyn Fn(&mut serde_json::Value), words: &str| {
         let mut c = base.clone();
         edit(&mut c);
@@ -10617,4 +10617,70 @@ fn muse_spark_describes_its_tower_of_windows() {
     text_alone.as_object_mut().unwrap().remove("vision_config");
     let d = describe(&text_alone).unwrap_or_else(|e| panic!("{}", e.msg));
     assert!(d.tower.is_none() && d.unread.contains(&"model.vision_tower.".to_string()));
+}
+
+/// Muse Spark's audio tower (the release's recorded header): four stages folding 16, 6, 5 and 4 rows (1,920 samples a token, 80 ms at 24,000 a second),
+/// widths 256, 512, 1,024 and 2,048, two blocks each of a depthwise causal convolution of 7 taps and an MLP of four times the width with the GELU, the
+/// projection into the text's 8,192; the clip's tokens between the tokenizer's marks. Its 72 tensors are the release's, by name and shape, and the
+/// kernels take it. Refused in words: lists of other lengths than the stages', a projection that is not the text's width. A config with no audio_config
+/// leaves the audio tower by name.
+#[test]
+fn muse_spark_describes_its_audio_tower() {
+    use super::kinds::{Act, AudioDesc, AudioStage};
+    let h = fixture("headers/Muse-Spark-Open-816B-A42B.json");
+    let base: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+    let d = describe(&base).unwrap_or_else(|e| panic!("{}", e.msg));
+    let (a, roles) = d.audio.as_ref().expect("its audio tower");
+    let stage = |patch, width| AudioStage { patch, width, depth: 2, kernel: 7, inter: 4 * width };
+    assert_eq!(
+        *a,
+        AudioDesc {
+            stages: vec![stage(16, 256), stage(6, 512), stage(5, 1024), stage(4, 2048)],
+            eps: 1e-6,
+            act: Act::Gelu,
+            out: 8192,
+            rate: 24_000,
+            audio_token: 200_038,
+            place: "<|audio|>",
+            marks: ["<|soft_audio_start|>", "<|soft_audio_end|>"],
+        }
+    );
+    assert_eq!((a.samples_per_token(), a.tokens(24_000), a.tokens(1)), (1920, 13, 1));
+    crate::audio::takes(a).unwrap_or_else(|e| panic!("{}", e.msg));
+    for (stage, role, name) in [
+        (None, "post_norm", "model.audio_tower.post_proj_norm.weight"),
+        (Some(0), "patch", "model.audio_tower.layers.0.patch_embedder.proj.weight"),
+        (Some(3), "b1.down_bias", "model.audio_tower.layers.3.conv_blocks.1.mlp.fc2.bias"),
+    ] {
+        assert_eq!(roles.tensor(stage, role).unwrap(), name, "{stage:?} {role}");
+    }
+    let named: std::collections::BTreeSet<String> = roles
+        .own
+        .iter()
+        .chain(roles.blocks.iter().flatten())
+        .map(|(_, s)| match s {
+            super::describe::Source::Tensor(n) => n.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let table = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+    let released: Vec<_> = table.rows.iter().filter(|r| r.name.starts_with("model.audio_tower.")).collect();
+    assert_eq!((named.len(), released.len()), (72, 72));
+    for r in released {
+        let want: Vec<usize> = r.shape.iter().map(|&x| x as usize).collect();
+        assert!(named.contains(&r.name), "{}", r.name);
+        assert_eq!(d.shapes.get(&r.name), Some(&want), "{}", r.name);
+    }
+    let refused = |edit: &dyn Fn(&mut serde_json::Value), words: &str| {
+        let mut c = base.clone();
+        edit(&mut c);
+        let e = describe(&c).map(|_| ()).unwrap_err().msg;
+        assert!(e.contains(words), "{words}: {e}");
+    };
+    refused(&|c| c["audio_config"]["depths"] = serde_json::json!([2, 2, 2]), "one of each a stage");
+    refused(&|c| c["audio_config"]["out_hidden_size"] = 4096.into(), "out_hidden_size 4096");
+    let mut alone = base.clone();
+    alone.as_object_mut().unwrap().remove("audio_config");
+    let d = describe(&alone).unwrap_or_else(|e| panic!("{}", e.msg));
+    assert!(d.audio.is_none() && d.unread == vec!["model.audio_tower.".to_string()]);
 }

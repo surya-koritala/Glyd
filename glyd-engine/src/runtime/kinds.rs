@@ -1596,12 +1596,12 @@ impl Moe {
     /// reference computes it, and the executor runs it in the Qwen3.5 layout's layers (`dynamic::lower::qwen35`, `split::GATED_DELTA_RUNS`: a reader's
     /// `MoeOp::bank`), its other lowerings' blocks of experts each holding their own.
     pub const BANK_NOT_RUN: &'static str = "a router and experts that several layers read (a bank), which the executor does not run yet";
-    /// The refusal of a bank (`Moe::experts_from`) whose experts are not all on the GPU of its readers at a level of the core's layer: the executor runs a
-    /// bank's readers beside the block that holds it (`MoeOp::bank`), and holds no bank in the expert cache, as a hummingbird directory's or a codes pack's
-    /// experts, FP8 as released or across GPUs.
-    pub const BANK_HELD_NOT_RUN: &'static str = "a router and experts that several layers read (a bank) whose experts are not all on the GPU (in the expert \
-                                                  cache, a hummingbird directory's or a codes pack's, FP8 as released, across GPUs), which the executor does \
-                                                  not run yet";
+    /// The refusal of a bank (`Moe::experts_from`) whose experts are held otherwise than at a level of the core's layer, every one on the GPU of its
+    /// readers or in the expert cache: the executor runs a bank's readers beside the block that holds it (`MoeOp::bank`), through the holder's own layer
+    /// (its places and its layer of the expert cache where its experts are there, one layer of the cache a bank), and holds no bank as a hummingbird
+    /// directory's or a codes pack's experts, FP8 as released or across GPUs.
+    pub const BANK_HELD_NOT_RUN: &'static str = "a router and experts that several layers read (a bank) held as a hummingbird directory's or a codes pack's \
+                                                  experts, FP8 as released or across GPUs, which the executor does not run yet";
     /// The refusal of a stage that holds a reader of a bank and not the block that holds the bank (a split over GPUs between them): the executor runs a
     /// bank's readers on the GPU that holds it.
     pub const BANK_APART_NOT_RUN: &'static str =
@@ -2806,6 +2806,51 @@ impl TowerDesc {
         let (t, w) = (self.tiles.as_ref()?, self.projector.windows()?);
         let side = t.side / self.patches.patch;
         Some((side, side / w.window * w.queries))
+    }
+}
+
+/// An audio tower of causal convolutions over the waveform (Muse Spark's: transformers' `MuseSparkAudioModel`), no attention and no spectrogram. The waveform
+/// is mono at `rate` samples a second, each sample a bf16 value, padded with zeros to a whole number of tokens. It goes through `stages` in order, each:
+/// its patch stage (each `patch` consecutive rows of the stage before as one row, the waveform's samples the first stage's rows of one, a product with a
+/// bias into `width` (roles `patch`, `patch_bias`), then an RMS norm with a weight (`patch_norm`)), then `depth` blocks, each x += down(act(up(rms(conv(x)))))
+/// (block j's roles `b{j}.conv`, `b{j}.conv_bias`: each channel's own `kernel` taps over its own past, zeros before the waveform's start, with a bias;
+/// `b{j}.norm`; `b{j}.up`, `b{j}.up_bias` of `inter` neurons, `act`, `b{j}.down`, `b{j}.down_bias`). Then an RMS norm with a weight (role `norm`), a product
+/// with a bias into the text's width `out` (`proj`, `proj_bias`) and an RMS norm with a weight (`post_norm`): a row a token, a token every product of the
+/// stages' patches samples. Every RMS norm takes `eps` and rounds once (the square mean in f32, the row times its weight). The release norms the rows
+/// again with no weight, as its embedding norms a token's row: the text model's own norm of its embedding, which reads them in their tokens' place. In the
+/// text a clip is `place` (the template's), made the first mark, as many `audio_token` as its tokens, the second mark (`marks`, the tokenizer's tokens of
+/// these texts), at their places in the sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioDesc {
+    pub stages: Vec<AudioStage>,
+    pub eps: f32,
+    pub act: Act,
+    pub out: usize,
+    pub rate: usize,
+    pub audio_token: u32,
+    pub place: &'static str,
+    pub marks: [&'static str; 2],
+}
+
+/// A stage of an audio tower (`AudioDesc`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioStage {
+    pub patch: usize,
+    pub width: usize,
+    pub depth: usize,
+    pub kernel: usize,
+    pub inter: usize,
+}
+
+impl AudioDesc {
+    /// The waveform's samples a token: the product of the stages' patches.
+    pub fn samples_per_token(&self) -> usize {
+        self.stages.iter().map(|s| s.patch).product()
+    }
+
+    /// The tokens a clip of `samples` samples is: its samples over a token's, rounded up (the processor's).
+    pub fn tokens(&self, samples: usize) -> usize {
+        samples.div_ceil(self.samples_per_token().max(1))
     }
 }
 
