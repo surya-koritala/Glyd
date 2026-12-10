@@ -1174,6 +1174,8 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
             if repo.is_some() && t != recorded {
                 let _ = std::fs::write(dir.join(SOURCE), &recorded);
             }
+            // (a copy made before its license files were kept has them from now: #243)
+            crate::license::keep(&release_dir(path), &dir);
             return Ok(dir);
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1210,6 +1212,8 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
             std::fs::write(tmp.join(name), text).map_err(io)?;
         }
         std::fs::write(tmp.join(SOURCE), &recorded).map_err(io)?;
+        // (the release's LICENSE, use policy and NOTICE go with the copy, and out with it: #243)
+        crate::license::keep(&release_dir(path), &tmp);
         write_safetensors(&f, &outs, &tmp.join("model.safetensors"), lossy.is_some())
     })();
     if let Err(e) = made {
@@ -1224,6 +1228,13 @@ pub fn materialize(path: &Path, root: &Path, log: &dyn Fn(&str)) -> Done<PathBuf
         }
     }
     Ok(dir)
+}
+
+/// Where the release of the GGUF file at `path` keeps its license files: the top of its snapshot in the Hub's cache (a quantization's parts may be in a
+/// folder of it), else the file's own folder.
+fn release_dir(path: &Path) -> PathBuf {
+    let top = path.ancestors().find(|a| a.parent().and_then(Path::file_name).is_some_and(|n| n == "snapshots"));
+    top.or_else(|| path.parent()).unwrap_or(Path::new(".")).to_path_buf()
 }
 
 // ---- a model given as a GGUF ----------------------------------------------------------------------------------------------------------------------
@@ -1498,6 +1509,8 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
         if wanted.len() > 1 { format!(" and its {} parts", wanted.len() - 1) } else { String::new() },
         wanted.iter().map(|e| e.size).sum::<u64>() as f64 / 1e9
     ));
+    // (the repo's model card and license files with the parts: #243)
+    let wanted: Vec<hub::Entry> = wanted.into_iter().chain(hub::card_files(&remote)).collect();
     let last = std::cell::Cell::new(std::time::Instant::now());
     let snap = hub
         .fetch(&remote, &wanted, &|done, total| {
@@ -1506,7 +1519,11 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
                 log(&format!("glyd: {pick}: {:.1} of {:.1} GB", done as f64 / 1e9, total as f64 / 1e9));
             }
         })
-        .map_err(Refusal::from)?;
+        .map_err(|e| match e {
+            hub::HubError::Denied(_) => crate::store::refused(&hub, path, Some(&remote)),
+            e => Refusal::from(e),
+        })?;
+    log(&crate::license::line(path, &remote.license, hub.endpoint()));
     made(&snap.join(pick))
 }
 
@@ -2003,6 +2020,37 @@ mod tests {
         std::fs::copy(&file, &mine).unwrap();
         let out = materialize(&mine, &dir.join("cache2"), &|_| {}).unwrap();
         assert_eq!(record(&out).get("repo"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #243: a decoded copy keeps its release's LICENSE, use policy and NOTICE files: those at the top of the file's snapshot in the Hub's cache (a
+    /// quantization's file may be in a folder of it), or beside a file elsewhere; a copy made before they were kept is given them at its next use, and is
+    /// not decoded again. The model card is not one of them.
+    #[test]
+    fn a_decoded_copy_keeps_the_releases_license_files() {
+        let dir = temp("license");
+        let snap = dir.join("hub/models--org--Tiny-GGUF/snapshots/0123abcd");
+        std::fs::create_dir_all(snap.join("BF16")).unwrap();
+        std::fs::write(snap.join("LICENSE"), "the terms").unwrap();
+        std::fs::write(snap.join("NOTICE.txt"), "notices").unwrap();
+        std::fs::write(snap.join("README.md"), "---\nlicense: other\n---\n").unwrap();
+        let file = snap.join("BF16/tiny-BF16.gguf");
+        std::fs::write(&file, tiny_qwen3(BF16, F32)).unwrap();
+        let out = materialize(&file, &dir.join("cache"), &|_| {}).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("LICENSE")).unwrap(), "the terms");
+        assert!(out.join("NOTICE.txt").exists() && !out.join("README.md").exists());
+        // (a copy made before: given them, kept as it is)
+        std::fs::remove_file(out.join("LICENSE")).unwrap();
+        std::fs::write(out.join("marker"), "kept").unwrap();
+        assert_eq!(materialize(&file, &dir.join("cache"), &|_| {}).unwrap(), out);
+        assert!(out.join("LICENSE").exists() && out.join("marker").exists());
+        // a file that is not in the Hub's cache: the license files beside it
+        let mine = dir.join("mine/tiny-BF16.gguf");
+        std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        std::fs::copy(&file, &mine).unwrap();
+        std::fs::write(dir.join("mine/USE_POLICY.md"), "the policy").unwrap();
+        let out = materialize(&mine, &dir.join("cache2"), &|_| {}).unwrap();
+        assert!(out.join("USE_POLICY.md").exists() && !out.join("LICENSE").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

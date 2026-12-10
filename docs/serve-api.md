@@ -339,7 +339,12 @@ model's own). 0, or none, is the server's context; below 4 is 4, as Ollama holds
 (`completion`, `tools`, `thinking`, `vision`, `insert`: the list `/v1/glyd/info` has), its `context_length`, the server's defaults as `parameters` (`num_ctx`, `temperature`, `top_p`, `repeat_penalty`, and `top_k` and `min_p` where set, a line each) and the chat template's own text in `model_info` under `tokenizer.chat_template`, where a GGUF's metadata has it (`template` stays `{{ .Prompt }}`: the server has no Go template, a prompt is written by the model's own). `/api/pull` of that model says `success`, of another is 404 with what to run; `/api/delete` of the served model is refused.
 Errors are `{"error": "..."}`. The key guards `/api` as it guards `/v1`. `glyd service` pulls a model with its progress and deletes one through `/api/pull` and `/api/delete`
 (with the account's secret, and a pull where the operator turned pulls on; the pull's first line is what `glyd fit` says of the model on this computer), and
-loads one and follows every change of state over `/v1/glyd/load` and `/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. An
+loads one and follows every change of state over `/v1/glyd/load` and `/v1/glyd/events`: [the service's page](service.md), Managing the models over HTTP. A
+pull follows the Hugging Face Hub's own rules for a model's license and gate, as `glyd pull` does: a line of the pull says the model's license as the Hub
+states it, `{"status": "License: NAME. Model card: URL", "glyd": {"license": {...}}}` (`no license stated on the Hub` where it states none), the size line's
+`glyd` carries the same `license` and the Hub's `gated`, and a gated model the operator's token cannot reach is refused 403 with how to get access (accept its
+terms on its page, then `glyd login` in the service's account). The service's `/api/tags` and `/v1/models` give each downloaded model's `license` as its
+downloaded model card states it: `{"name", "id", "link", "card"}`, `name` null where the card states none, the whole null where no card of it is here. An
 unmodified Ollama client (`OLLAMA_HOST=127.0.0.1:PORT ollama pull NAME`, `ollama rm NAME`), which cannot sign, pulls and deletes there when the service is started
 with `--allow-unsigned-local`: Ollama's own routes alone, from this computer's own address alone (the service's page, An Ollama client). A pull whose client
 leaves (Ctrl-C in `ollama pull`) stops there, as Ollama's does, and the next goes on from what it fetched. `tests/clients/ollama_manage_check.py` runs Ollama's

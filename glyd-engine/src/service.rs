@@ -1665,6 +1665,17 @@ fn client_left(s: &TcpStream) -> bool {
     left
 }
 
+/// The name a downloaded model is listed by (`/v1/models`, `/api/tags`): its manifest name, with its level where it is not penguin, else its repo.
+fn local_id(l: &models::Local) -> String {
+    l.name.clone().map(|n| if l.level == "penguin" { n } else { format!("{n}:{}", l.level) }).unwrap_or_else(|| l.repo.clone())
+}
+
+/// The license a downloaded model's card states, as the listings give it (`License::json`: `name` null where the card states none); null where no card
+/// of it is here (#243).
+fn local_license(l: &models::Local) -> serde_json::Value {
+    l.license.as_ref().map_or(serde_json::Value::Null, |x| x.json(&l.repo, &crate::hub::endpoint()))
+}
+
 /// A line of a pull's progress, as Ollama's clients read one: a status, and for a file its digest, its size and the bytes of it that are here.
 fn progress_line(status: &str, file: Option<(&crate::hub::Entry, u64)>) -> serde_json::Value {
     let mut v = serde_json::json!({ "status": status });
@@ -1682,7 +1693,15 @@ fn pull_plan(
     repo: &str,
     level: Option<&str>,
 ) -> Result<(crate::hub::Hub, crate::hub::Remote, Vec<crate::hub::Entry>, bool), (u16, String)> {
-    let said = |r: crate::ui::Refusal| (if r.code == 3 { 422 } else { 502 }, if r.fix.is_empty() { r.what } else { format!("{}. {}", r.what, r.fix) });
+    // (a gated model the token cannot reach is refused 403, in words that say how to get access: #243)
+    let said = |r: crate::ui::Refusal| {
+        let code = match r.code {
+            3 => 422,
+            _ if store::is_gated(&r) => 403,
+            _ => 502,
+        };
+        (code, if r.fix.is_empty() { r.what } else { format!("{}. {}", r.what, r.fix) })
+    };
     let lossy = level.and_then(crate::levels::by_name).filter(|l| l.layout.is_some());
     if let Some(l) = lossy {
         let packed = crate::levels::packed_repo(repo, l.name);
@@ -1693,7 +1712,7 @@ fn pull_plan(
     // (the model's own weights: a lossy level is packed from them by the first run, as `glyd pull` leaves it)
     let (hub, remote, wanted) = store::plan_on(hub_of().map_err(|e| (503, e))?, repo, true).map_err(said)?;
     let config = hub.text(repo, &remote.commit, "config.json").map_err(|e| match e {
-        crate::hub::HubError::Denied(_) => said(store::hub_refusal(repo)),
+        crate::hub::HubError::Denied(_) => said(store::refused(&hub, repo, Some(&remote))),
         e => (502, format!("cannot read {repo}'s config.json from the Hugging Face Hub ({e})")),
     })?;
     let name = crate::levels::short_name(repo);
@@ -1772,7 +1791,7 @@ impl Server {
         };
         let mut ids: Vec<String> = Vec::new();
         for l in &local {
-            let id = l.name.clone().map(|n| if l.level == "penguin" { n } else { format!("{n}:{}", l.level) }).unwrap_or_else(|| l.repo.clone());
+            let id = local_id(l);
             if !ids.contains(&id) {
                 ids.push(id);
             }
@@ -1782,8 +1801,12 @@ impl Server {
                 ids.push(n.clone());
             }
         }
-        let mut data: Vec<serde_json::Value> =
-            ids.iter().map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd", "status": status(id)})).collect();
+        // (each downloaded model with the license its card states, #243: null where no card of it is here, or for a model that is not one of the store's)
+        let license = |id: &str| local.iter().find(|l| local_id(l) == id).map_or(serde_json::Value::Null, local_license);
+        let mut data: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "object": "model", "created": 0, "owned_by": "glyd", "status": status(id), "license": license(id)}))
+            .collect();
         // (the variants, each marked as one, with the model it is over as its `parent`, as an adapter's is in vLLM's list)
         for v in self.variants() {
             data.push(serde_json::json!({"id": v.name, "object": "model", "created": 0, "owned_by": "glyd", "parent": v.from, "variant": true, "status": status(&v.name)}));
@@ -1799,21 +1822,15 @@ impl Server {
     /// `GET /api/tags` as Ollama's API has it: the downloaded models by the names a request takes, and the variants, each with its base as `parent_model` and
     /// `variant` true.
     fn ollama_tags(&self) -> String {
-        let entry = |name: &str, size: u64, parent: &str, variant: bool| {
+        let entry = |name: &str, size: u64, parent: &str, variant: bool, license: serde_json::Value| {
             serde_json::json!({
                 "name": name, "model": name, "modified_at": crate::server::rfc3339(now_secs()), "size": size, "digest": sha_hex(name.as_bytes()),
                 "details": {"parent_model": parent, "format": "glyd", "family": "", "families": null, "parameter_size": "", "quantization_level": ""},
-                "variant": variant,
+                "variant": variant, "license": license,
             })
         };
-        let mut models: Vec<serde_json::Value> = (self.local)()
-            .iter()
-            .map(|l| {
-                let id = l.name.clone().map(|n| if l.level == "penguin" { n } else { format!("{n}:{}", l.level) }).unwrap_or_else(|| l.repo.clone());
-                entry(&id, l.bytes, "", false)
-            })
-            .collect();
-        models.extend(self.variants().iter().map(|v| entry(&format!("{}:latest", v.name), 0, &v.from, true)));
+        let mut models: Vec<serde_json::Value> = (self.local)().iter().map(|l| entry(&local_id(l), l.bytes, "", false, local_license(l))).collect();
+        models.extend(self.variants().iter().map(|v| entry(&format!("{}:latest", v.name), 0, &v.from, true, serde_json::Value::Null)));
         serde_json::json!({ "models": models }).to_string()
     }
 
@@ -1984,8 +2001,8 @@ impl Server {
             return;
         }
         match result {
-            Ok(fetched) => {
-                self.pool.events.emit("pulled", &name, &fetched, serde_json::json!({}));
+            Ok((fetched, license)) => {
+                self.pool.events.emit("pulled", &name, &fetched, serde_json::json!({ "license": license }));
                 if stream {
                     say(s, progress_line("success", None));
                 } else {
@@ -2003,8 +2020,8 @@ impl Server {
         }
     }
 
-    /// A pull's work: `repo` at `level` planned (`pull_plan`), its size and the disk's room said and checked, then each file fetched with its progress said; the repo
-    /// fetched. Err: (status, why).
+    /// A pull's work: `repo` at `level` planned (`pull_plan`), its size and the disk's room said and checked, its license as the Hub states it said (#243), then
+    /// each file fetched with its progress said; the repo fetched, and its license as the answers give it (`License::json`). Err: (status, why).
     fn fetch(
         &self,
         name: &str,
@@ -2012,10 +2029,11 @@ impl Server {
         level: Option<&str>,
         stop: &Arc<std::sync::atomic::AtomicBool>,
         say: &mut dyn FnMut(serde_json::Value),
-    ) -> Result<String, (u16, String)> {
+    ) -> Result<(String, serde_json::Value), (u16, String)> {
         say(progress_line("pulling manifest", None));
         let (hub, remote, wanted, packed) = pull_plan(&*self.admin.store.hub, repo, level)?;
         let hub = hub.stop_on(stop.clone());
+        let license = remote.license.json(&remote.repo, hub.endpoint());
         let total: u64 = wanted.iter().map(|e| e.size).sum();
         let missing = hub.missing(&remote, &wanted);
         let free = crate::hub::disk_free(&store::existing_ancestor(hub.cache()));
@@ -2031,10 +2049,15 @@ impl Server {
             ),
             None,
         );
-        line["glyd"] = serde_json::json!({"repo": remote.repo, "level": level, "pre_packed": packed, "total": total, "missing": missing, "disk_free": free});
+        line["glyd"] = serde_json::json!({"repo": remote.repo, "level": level, "pre_packed": packed, "total": total, "missing": missing, "disk_free": free,
+            "license": license, "gated": remote.gated});
         say(line);
+        // (the license in one line, as `glyd pull` says it: an Ollama client shows the status)
+        let mut said = progress_line(&crate::license::line(&remote.repo, &remote.license, hub.endpoint()), None);
+        said["glyd"] = serde_json::json!({ "license": license });
+        say(said);
         let ev = &self.pool.events;
-        ev.emit("pulling", name, &remote.repo, serde_json::json!({"completed": total - missing, "total": total}));
+        ev.emit("pulling", name, &remote.repo, serde_json::json!({"completed": total - missing, "total": total, "license": license}));
         if let Some(f) = free.filter(|&f| missing > 0 && f < missing + (1 << 30)) {
             return Err((
                 507,
@@ -2059,7 +2082,7 @@ impl Server {
                 };
                 hub.fetch(&remote, one, &shown).map_err(|err| match err {
                     crate::hub::HubError::Denied(_) => {
-                        let r = store::hub_refusal(&remote.repo);
+                        let r = store::refused(&hub, &remote.repo, Some(&remote));
                         (403, format!("{}. {}", r.what, r.fix))
                     }
                     crate::hub::HubError::Network(m) => {
@@ -2075,7 +2098,7 @@ impl Server {
         (say.borrow_mut())(progress_line("verifying sha256 digest", None));
         hub.pin(&remote).map_err(|e| (500, e.to_string()))?;
         (say.borrow_mut())(progress_line("writing manifest", None));
-        Ok(remote.repo)
+        Ok((remote.repo, license))
     }
 
     /// `DELETE /api/delete` and `POST /v1/glyd/delete` (`{"model": NAME}`): the model's files taken out of the store (`models::remove_in`: the Hub cache's
@@ -3501,7 +3524,7 @@ pub(crate) mod tests {
     fn a_request_names_a_downloaded_model_or_is_refused_with_what_to_do() {
         let m = Manifest::load();
         let local = |repos: &[&str]| -> Vec<models::Local> {
-            repos.iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None }).collect()
+            repos.iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }).collect()
         };
         let have = local(&["Qwen/Qwen3-8B", "glyd/Qwen3-8B-linnet", "someone/else"]);
         let ok = |n: &str| spec_of(n, &m, &have).unwrap();
@@ -3767,7 +3790,7 @@ pub(crate) mod tests {
         let x = fixed.own("a/x:wren", &id);
         assert_eq!((x.flags[0].clone(), x.keep_alive, x.pin), (("context".to_string(), Some("4096".to_string())), None, true));
         // a request that names no level is for the level its section gives; one that names a level keeps it
-        let have = [models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None }];
+        let have = [models::Local { repo: "a/x".to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }];
         let m = Manifest::load();
         assert_eq!(models.spec("a/x", &m, &have, &id).map(|s| (s.arg, s.own.pin)), Ok(("a/x:wren".to_string(), true)));
         assert_eq!(models.spec("a/x:linnet", &m, &have, &id).map(|s| s.arg), Ok("a/x:linnet".to_string()));
@@ -4214,7 +4237,9 @@ pub(crate) mod tests {
 
     /// `live_service` with what it serves its models with (`models`: the config file's sections, the variants).
     fn live_with(f: &Arc<Fakes>, keep: Option<Duration>, key: Option<&str>, local_only: bool, models: Models) -> (SocketAddr, Arc<Server>) {
-        let have = || ["a/x", "a/y", "a/z"].iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None }).collect();
+        let have = || {
+            ["a/x", "a/y", "a/z"].iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }).collect()
+        };
         let none = Store {
             cache: PathBuf::from("no-cache"),
             packed: PathBuf::from("no-packed"),
@@ -4699,6 +4724,88 @@ pub(crate) mod tests {
         let asked = ranges();
         std::thread::sleep(Duration::from_millis(500));
         assert!(asked < 16 && ranges() == asked, "{asked} of 16 ranges, then {}", ranges());
+        sv.pool.shutdown();
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// #243 and #563: a pull over HTTP follows the Hub's gate and says the license. A gated model the operator's token cannot reach is refused 403
+    /// before anything is fetched, in words that say it is gated and how to get access (whether the pull streams or not); one it may reach is pulled,
+    /// its license said in a line of its own, as `glyd pull` says it, and given in the size line, the events and the listings (`/v1/models`,
+    /// `/api/tags`), with its license files downloaded beside its weights.
+    #[test]
+    fn a_pull_follows_the_hubs_gate_and_says_the_license_which_the_listings_give() {
+        let tiny = r#"{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 128, "intermediate_size": 128, "num_hidden_layers": 1,
+"num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64, "vocab_size": 128, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0, "max_position_embeddings": 4096,
+"tie_word_embeddings": true, "hidden_act": "silu"}"#;
+        let weights: Vec<u8> = (0..2000u32).map(|i| (i * 5 % 251) as u8).collect();
+        let files = vec![
+            ("config.json".to_string(), tiny.as_bytes().to_vec()),
+            ("model.safetensors".to_string(), weights),
+            ("LICENSE".to_string(), b"the terms".to_vec()),
+            ("README.md".to_string(), b"---\nlicense: other\nlicense_name: open-model-license\n---\n".to_vec()),
+        ];
+        let (mock, hub, cache) = crate::hub::tests::mock_with(files);
+        let _ = std::fs::remove_dir_all(&cache);
+        *mock.about.lock().unwrap() = r#","gated":"auto","cardData":{"license":"other","license_name":"open-model-license"}"#.to_string();
+        *mock.closed.lock().unwrap() = true;
+        let (endpoint, at, scan_at) = (hub.endpoint().to_string(), cache.clone(), cache.clone());
+        let store = Store {
+            cache: cache.clone(),
+            packed: cache.with_extension("packed"),
+            hub: Box::new(move || Ok(crate::hub::Hub::new(&endpoint, None, at.clone(), 1024, 2))),
+            fit: Box::new(made_up_fit),
+        };
+        let (addr, _stop, sv) = serve(
+            "127.0.0.1:0",
+            pool(&Fakes::new(), None, 2),
+            Manifest::load(),
+            Box::new(move || models::scan(&scan_at, &Manifest::load())),
+            None,
+            SECRET.to_string(),
+            true,
+            Models::default(),
+            Admin { store, allow_pull: true, remote: false, unsigned_local: true },
+        )
+        .unwrap();
+        let events = watch_events(addr);
+        assert_eq!(events.recv_timeout(Duration::from_secs(10)).unwrap()["event"], "status");
+        // the gate closed to the operator's token (none here): refused 403, saying it is gated and how to get access; streamed, the last line says it
+        let (c, b) = http(addr, "POST", "/api/pull", &[], r#"{"model":"org/model","stream":false}"#);
+        let e: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let words = e["error"].as_str().unwrap_or_default().to_string();
+        assert!(c == 403 && words.contains(store::GATED) && words.contains("Accept its terms on its page") && words.contains("glyd login"), "{c} {b}");
+        let (c, b) = http(addr, "POST", "/api/pull", &[], r#"{"model":"org/model"}"#);
+        let last: serde_json::Value = serde_json::from_str(b.lines().last().unwrap_or("{}")).unwrap();
+        assert!(c == 200 && last["error"].as_str().is_some_and(|t| t.contains(store::GATED)), "{b}");
+        assert!(mock.log.lock().unwrap().iter().all(|(p, _, _)| !p.starts_with("/store/")), "nothing fetched");
+        assert!(events_until(&events, "pull_failed").iter().all(|(e, _)| e != "pulled"));
+        // the gate open: pulled, the license said in its own line and given in the size line and the events
+        *mock.closed.lock().unwrap() = false;
+        let (c, b) = http(addr, "POST", "/api/pull", &[], r#"{"model":"org/model"}"#);
+        assert_eq!(c, 200, "{b}");
+        let lines: Vec<serde_json::Value> = b.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let card = format!("{}/org/model", hub.endpoint());
+        let said = lines.iter().find(|l| l["status"].as_str().is_some_and(|t| t.starts_with("License: "))).unwrap_or_else(|| panic!("{b}"));
+        assert_eq!(said["status"].as_str().unwrap(), format!("License: open-model-license. Model card: {card}"));
+        let size = lines.iter().find(|l| l["glyd"]["total"].is_u64()).unwrap();
+        assert_eq!((size["glyd"]["license"]["name"].as_str(), size["glyd"]["gated"].as_str()), (Some("open-model-license"), Some("auto")), "{size}");
+        assert_eq!(size["glyd"]["license"]["card"].as_str(), Some(card.as_str()));
+        assert_eq!(lines.last().unwrap()["status"], "success");
+        let pulled = loop {
+            let v = events.recv_timeout(Duration::from_secs(20)).unwrap();
+            if v["event"] == "pulled" {
+                break v;
+            }
+        };
+        assert_eq!(pulled["license"]["name"], "open-model-license", "{pulled}");
+        let snap = cache.join("models--org--model").join("snapshots").join("c".repeat(40));
+        assert_eq!(std::fs::read(snap.join("LICENSE")).unwrap(), b"the terms");
+        // the listings give it, as the downloaded card states it
+        let list: serde_json::Value = serde_json::from_str(&http(addr, "GET", "/v1/models", &[], "").1).unwrap();
+        let m = list["data"].as_array().unwrap().iter().find(|m| m["id"] == "org/model").unwrap().clone();
+        assert_eq!((m["license"]["name"].as_str(), m["license"]["id"].as_str()), (Some("open-model-license"), Some("other")), "{m}");
+        let tags: serde_json::Value = serde_json::from_str(&http(addr, "GET", "/api/tags", &[], "").1).unwrap();
+        assert_eq!(tags["models"][0]["license"]["name"], "open-model-license", "{tags}");
         sv.pool.shutdown();
         let _ = std::fs::remove_dir_all(&cache);
     }

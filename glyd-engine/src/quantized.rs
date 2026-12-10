@@ -976,9 +976,15 @@ pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<Strin
                 log(&format!("glyd: {path}: {:.1} of {:.1} GB", done as f64 / 1e9, total as f64 / 1e9));
             }
         })
-        .map_err(Refusal::from)?;
+        .map_err(|e| match e {
+            hub::HubError::Denied(_) => crate::store::refused(&hub, path, Some(&remote)),
+            e => Refusal::from(e),
+        })?;
     // (the snapshot named by its revision once every file is in, so that a later run, offline too, finds it)
     hub.pin(&remote).map_err(Refusal::from)?;
+    if need > 0 {
+        log(&crate::license::line(path, &remote.license, hub.endpoint()));
+    }
     local(&snap, path)
 }
 
