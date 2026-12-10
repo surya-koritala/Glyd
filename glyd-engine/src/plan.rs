@@ -13730,8 +13730,9 @@ mod tests {
 
     /// Granite 4.2 30B at the hummingbird level (#636, src/hb_dense.rs): its products at the recipe's share of three bits and the embedding and head at
     /// kestrel, sized before its directory is made. Named on a 16 GB card it loads on the GPU whole, nothing in the computer's memory; with no level named the
-    /// planner keeps wren with its last layers in the computer's memory (the directory is made by a first run that names the level). The described layers'
-    /// row is the dense hummingbird's, Nemotron-H's the one-GPU route's export.
+    /// planner keeps wren with its last layers in the computer's memory (the directory is made by a first run that names the level); where the computer's
+    /// memory does not hold those layers, the ladder's step is the lower level, hummingbird, asked first. The described layers' row is the dense
+    /// hummingbird's, Nemotron-H's the one-GPU route's export.
     #[test]
     fn a_dense_model_at_hummingbird_is_sized_by_the_recipe_and_loads_whole_on_a_16_gb_card() {
         use crate::hb_dense::recipe_bytes;
@@ -13750,6 +13751,17 @@ mod tests {
         let g = planned(&args(&["fit", granite, "--machine", "rtx4080s"])).unwrap();
         assert_eq!(g.plan.chosen.as_ref().and_then(|c| c.load.as_ref()).map(|l| l.level), Some("wren"));
         assert!(g.plan.options.iter().any(|o| o.level == "hummingbird"), "{:?}", g.plan.options);
+        // (a computer whose memory does not hold wren's layers: the ladder's step is the lower level, hummingbird, asked first)
+        let base = std::env::temp_dir().join(format!("glyd-plan-hbd-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let small = base.join("rtx4080s-small-ram.json");
+        let gpu = r#"{"name": "NVIDIA GeForce RTX 4080 SUPER", "cc": [8, 9], "total_gib": 16, "free_gib": 15.0}"#;
+        std::fs::write(&small, format!(r#"{{"name": "rtx4080s-small-ram", "gpus": [{gpu}], "ram_free_gib": 3, "ram_total_gib": 8}}"#)).unwrap();
+        let s = planned(&args(&["fit", granite, "--machine", small.to_str().unwrap()])).unwrap();
+        let lad = s.ladder.as_ref().expect("a ladder");
+        assert_eq!(lad.plan.as_ref().map(|p| p.level), Some("hummingbird"), "{lad:?}");
+        assert!(lad.steps.iter().any(|st| st.kind == StepKind::LowerLevel && st.confirm) && lad.needs_confirmation(), "{lad:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The GPU a plan names is the GPU its model loads on and is measured on, whichever it is: on two RTX A6000s, a Qwen3.5-layout model one of them holds is
