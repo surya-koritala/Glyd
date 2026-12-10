@@ -714,8 +714,8 @@ pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
 }
 
 /// What `ls` says in place of a level of a Hub cache directory `dir` whose config.json names a quantized form the engine decodes
-/// (`quantized::scheme_of`: AWQ, GPTQ, ModelOpt NVFP4, compressed-tensors' integer packs): the form, and `lossy`, as `fit`, `run`, `serve` and
-/// `/v1/glyd/info` say it (`GPTQ INT4, lossy`: the checkpoint's weights are its codes', not the release's). None for another repo.
+/// (`quantized::scheme_of`: AWQ, GPTQ, ModelOpt NVFP4, compressed-tensors' integer packs, MLX's affine form): the form, and `lossy`, as `fit`,
+/// `run`, `serve` and `/v1/glyd/info` say it (`GPTQ INT4, lossy`: the checkpoint's weights are its codes', not the release's). None for another repo.
 fn quantized_level(dir: &Path, repo: &str) -> Option<String> {
     for snap in std::fs::read_dir(dir.join("snapshots")).ok()?.flatten() {
         let Some(config) = std::fs::read_to_string(snap.path().join("config.json")).ok().and_then(|t| glyd_gpu::json::parse(&t).ok()) else { continue };
@@ -2042,6 +2042,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scan(&d, &m).iter().find(|l| l.repo == "Qwen/Qwen3.5-9B").unwrap().level, "GPTQ INT4, lossy");
+        // (an MLX release: its config's `quantization` block, mlx-lm's)
+        std::fs::write(snap.join("config.json"), br#"{"model_type": "qwen3_5", "quantization": {"group_size": 64, "bits": 4, "mode": "affine"}}"#).unwrap();
+        assert_eq!(scan(&d, &m).iter().find(|l| l.repo == "Qwen/Qwen3.5-9B").unwrap().level, "MLX affine INT4 (groups of 64), lossy");
         std::fs::write(snap.join("config.json"), br#"{"model_type": "qwen3_5"}"#).unwrap();
         assert_eq!(scan(&d, &m).iter().find(|l| l.repo == "Qwen/Qwen3.5-9B").unwrap().level, "penguin");
         std::fs::remove_dir_all(d).ok();
