@@ -117,16 +117,42 @@ impl Seeds {
         self.put("gguf", "small.gguf", &small)?;
         self.put("gguf", "small-header", &small[..small.len().min(2048)])?;
         self.put("gguf", "small-cut", &small[..small.len().min(300)])?;
+        self.put("gguf", "synthetic", &Self::synthetic_gguf("llama", &[]))?;
+        // (an architecture no row names, read from the shared keys and names: a tensor of a shared name, one aligned by its shape, one of neither)
+        self.put(
+            "gguf",
+            "synthetic-no-row",
+            &Self::synthetic_gguf(
+                "qwen2",
+                &[("blk.0.attn_k.weight", &[64, 32], 1, 8992), ("blk.1.query_in.weight", &[64, 64], 1, 0), ("blk.1.mystery", &[7], 0, 0)],
+            ),
+        )?;
+        self.put("gguf", "synthetic-no-family", &Self::synthetic_gguf("olmo9", &[("blk.0.attn_norm.weight", &[64], 0, 0)]))
+    }
+
+    /// A GGUF of the architecture `arch` with the standard keys of a small model (`{arch}.*`), a vocabulary of three tokens, an embedding, a query product
+    /// and the tensors `more` (name, dimensions, type, offset), its data zeros.
+    fn synthetic_gguf(arch: &str, more: &[(&str, &[u64], u32, u64)]) -> Vec<u8> {
         let s = gstr;
+        let k = |key: &str| format!("{arch}.{key}");
+        let (bc, cl, el, hc, hk, ff, fb) = (
+            k("block_count"),
+            k("context_length"),
+            k("embedding_length"),
+            k("attention.head_count"),
+            k("attention.head_count_kv"),
+            k("feed_forward_length"),
+            k("rope.freq_base"),
+        );
         let meta: Vec<(&str, u32, Vec<u8>)> = vec![
-            ("general.architecture", 8, s("llama")),
-            ("llama.block_count", 4, u32le(2)),
-            ("llama.context_length", 4, u32le(2048)),
-            ("llama.embedding_length", 4, u32le(64)),
-            ("llama.attention.head_count", 4, u32le(4)),
-            ("llama.attention.head_count_kv", 4, u32le(2)),
-            ("llama.feed_forward_length", 4, u32le(128)),
-            ("llama.rope.freq_base", 6, 10000.0f32.to_le_bytes().to_vec()),
+            ("general.architecture", 8, s(arch)),
+            (&bc, 4, u32le(2)),
+            (&cl, 4, u32le(2048)),
+            (&el, 4, u32le(64)),
+            (&hc, 4, u32le(4)),
+            (&hk, 4, u32le(2)),
+            (&ff, 4, u32le(128)),
+            (&fb, 6, 10000.0f32.to_le_bytes().to_vec()),
             ("tokenizer.ggml.model", 8, s("gpt2")),
             ("tokenizer.ggml.tokens", 9, cat(&[&u32le(8), &3u64.to_le_bytes(), &s("a"), &s("b"), &s("<|end|>")])),
             ("tokenizer.ggml.token_type", 9, cat(&[&u32le(5), &3u64.to_le_bytes(), &1i32.to_le_bytes(), &1i32.to_le_bytes(), &3i32.to_le_bytes()])),
@@ -134,7 +160,8 @@ impl Seeds {
             ("tokenizer.ggml.eos_token_id", 4, u32le(2)),
             ("tokenizer.chat_template", 8, s("{{ messages[0].content }}")),
         ];
-        let tensors: [(&str, &[u64], u32, u64); 2] = [("token_embd.weight", &[64, 3], 0, 0), ("blk.0.attn_q.weight", &[64, 64], 1, 768)];
+        let mut tensors: Vec<(&str, &[u64], u32, u64)> = vec![("token_embd.weight", &[64, 3], 0, 0), ("blk.0.attn_q.weight", &[64, 64], 1, 768)];
+        tensors.extend(more.iter().copied());
         let mut out = cat(&[b"GGUF", &u32le(3), &(tensors.len() as u64).to_le_bytes(), &(meta.len() as u64).to_le_bytes()]);
         for (k, ty, v) in &meta {
             out.extend(gstr(k));
@@ -151,8 +178,8 @@ impl Seeds {
             out.extend(off.to_le_bytes());
         }
         out.resize(out.len().div_ceil(32) * 32, 0);
-        out.extend([0u8; 9000]);
-        self.put("gguf", "synthetic", &out)
+        out.extend([0u8; 20000]);
+        out
     }
 
     // ---- safetensors --------------------------------------------------------------------------------------------------------------------------
