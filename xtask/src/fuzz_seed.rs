@@ -117,7 +117,7 @@ impl Seeds {
         self.put("gguf", "small.gguf", &small)?;
         self.put("gguf", "small-header", &small[..small.len().min(2048)])?;
         self.put("gguf", "small-cut", &small[..small.len().min(300)])?;
-        self.put("gguf", "synthetic", &Self::synthetic_gguf("llama", &[]))?;
+        self.put("gguf", "synthetic", &Self::synthetic_gguf("llama", &[], 9000))?;
         // (an architecture no row names, read from the shared keys and names: a tensor of a shared name, one aligned by its shape, one of neither)
         self.put(
             "gguf",
@@ -125,14 +125,15 @@ impl Seeds {
             &Self::synthetic_gguf(
                 "qwen2",
                 &[("blk.0.attn_k.weight", &[64, 32], 1, 8992), ("blk.1.query_in.weight", &[64, 64], 1, 0), ("blk.1.mystery", &[7], 0, 0)],
+                13100,
             ),
         )?;
-        self.put("gguf", "synthetic-no-family", &Self::synthetic_gguf("olmo9", &[("blk.0.attn_norm.weight", &[64], 0, 0)]))
+        self.put("gguf", "synthetic-no-family", &Self::synthetic_gguf("olmo9", &[("blk.0.attn_norm.weight", &[64], 0, 0)], 9000))
     }
 
     /// A GGUF of the architecture `arch` with the standard keys of a small model (`{arch}.*`), a vocabulary of three tokens, an embedding, a query product
-    /// and the tensors `more` (name, dimensions, type, offset), its data zeros.
-    fn synthetic_gguf(arch: &str, more: &[(&str, &[u64], u32, u64)]) -> Vec<u8> {
+    /// and the tensors `more` (name, dimensions, type, offset), its data `pad` zeros.
+    fn synthetic_gguf(arch: &str, more: &[(&str, &[u64], u32, u64)], pad: usize) -> Vec<u8> {
         let s = gstr;
         let k = |key: &str| format!("{arch}.{key}");
         let (bc, cl, el, hc, hk, ff, fb) = (
@@ -178,7 +179,7 @@ impl Seeds {
             out.extend(off.to_le_bytes());
         }
         out.resize(out.len().div_ceil(32) * 32, 0);
-        out.extend([0u8; 20000]);
+        out.extend(vec![0u8; pad]);
         out
     }
 
