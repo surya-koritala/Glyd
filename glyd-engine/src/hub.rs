@@ -1043,8 +1043,10 @@ pub fn wanted_reading(remote: &Remote, folders: &[&Entry]) -> Vec<Entry> {
             let draft = e.path.starts_with("draft/") && !e.path[6..].contains('/');
             // (the Jinja template a release whose chat format is code keeps for other engines: Qwen4's, which the engine reads it by)
             let compat = e.path == crate::chat::COMPAT_TEMPLATE;
-            // (an embedding release's sentence-transformers module configs, `1_Pooling/config.json` and the like: how its rows are pooled, src/embed.rs)
-            let module = e.path.split_once('/').is_some_and(|(d, f)| f == "config.json" && st_module(d));
+            // (an embedding release's sentence-transformers module configs, `1_Pooling/config.json` and the like: how its rows are pooled, src/embed.rs; and
+            // a Dense module's weights, `2_Dense/model.safetensors`: the products after the pooling, a reranker's score head)
+            let module =
+                e.path.split_once('/').is_some_and(|(d, f)| st_module(d) && (f == "config.json" || (f == "model.safetensors" && d.ends_with("_Dense"))));
             weight || small || draft || compat || module
         })
         .cloned()
@@ -1160,6 +1162,21 @@ pub(crate) mod tests {
         corrupt: Arc<Mutex<bool>>,
         /// Milliseconds the storage waits before it answers for a range: a download slow enough to be stopped in the middle.
         pub(crate) slow: Arc<Mutex<u64>>,
+        /// The byte from which on the storage holds ranges until `open` (`hold_from`): a download stopped in the middle with no clock in it.
+        hold: Arc<(Mutex<Option<usize>>, std::sync::Condvar)>,
+    }
+
+    impl Mock {
+        /// The storage answers ranges that start before byte `at` and holds the others until `open`.
+        fn hold_from(&self, at: usize) {
+            *self.hold.0.lock().unwrap() = Some(at);
+        }
+
+        /// The held ranges are answered, and the storage holds no more.
+        fn open(&self) {
+            *self.hold.0.lock().unwrap() = None;
+            self.hold.1.notify_all();
+        }
     }
 
     fn bytes_of(seed: u8, n: usize) -> Vec<u8> {
@@ -1226,6 +1243,12 @@ pub(crate) mod tests {
             if *mock.corrupt.lock().unwrap() && name == "model.safetensors" {
                 b[10] ^= 1;
             }
+            // (a held range waits for `open`; 30 s at most, after which it is answered and a test that waits on it fails rather than hangs)
+            if let Some(a) = range.as_deref().and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')).and_then(|(a, _)| a.parse::<usize>().ok())
+            {
+                let (held, opened) = &*mock.hold;
+                drop(opened.wait_timeout_while(held.lock().unwrap(), Duration::from_secs(30), |h| h.is_some_and(|at| a >= at)).unwrap());
+            }
             let slow = *mock.slow.lock().unwrap();
             if slow > 0 && range.as_deref() != Some("bytes=0-0") {
                 std::thread::sleep(Duration::from_millis(slow));
@@ -1255,12 +1278,18 @@ pub(crate) mod tests {
     pub(crate) fn mock_with(files: Vec<(String, Vec<u8>)>) -> (Mock, Hub, PathBuf) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let m =
-            Mock { port, log: Arc::new(Mutex::new(Vec::new())), files: Arc::new(files), corrupt: Arc::new(Mutex::new(false)), slow: Arc::new(Mutex::new(0)) };
-        let (log, files, corrupt, slow) = (m.log.clone(), m.files.clone(), m.corrupt.clone(), m.slow.clone());
+        let m = Mock {
+            port,
+            log: Arc::new(Mutex::new(Vec::new())),
+            files: Arc::new(files),
+            corrupt: Arc::new(Mutex::new(false)),
+            slow: Arc::new(Mutex::new(0)),
+            hold: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
+        };
+        let (log, files, corrupt, slow, hold) = (m.log.clone(), m.files.clone(), m.corrupt.clone(), m.slow.clone(), m.hold.clone());
         std::thread::spawn(move || {
             for s in listener.incoming().flatten() {
-                let mm = Mock { port, log: log.clone(), files: files.clone(), corrupt: corrupt.clone(), slow: slow.clone() };
+                let mm = Mock { port, log: log.clone(), files: files.clone(), corrupt: corrupt.clone(), slow: slow.clone(), hold: hold.clone() };
                 std::thread::spawn(move || serve(&mm, s));
             }
         });
@@ -1353,36 +1382,40 @@ pub(crate) mod tests {
     /// next download asks only for the others.
     #[test]
     fn a_download_told_to_stop_ends_and_the_next_goes_on_from_where_it_stopped() {
-        let (m, hub, dir) = mock();
+        // 100 ranges of 1,024 bytes: more than the 3 answered and the most workers a download runs (64) together, so that some are never asked for
+        // however its workers are timed
+        let (m, hub, dir) = mock_with(vec![("model.safetensors".to_string(), bytes_of(1, 100 * 1024))]);
         let stop = Arc::new(AtomicBool::new(false));
         let hub = hub.stop_on(stop.clone());
         let remote = hub.list("org/model", "main").unwrap();
         let big = remote.files.iter().find(|e| e.path == "model.safetensors").unwrap().clone();
-        *m.slow.lock().unwrap() = 150;
         let ranges =
             || m.log.lock().unwrap().iter().filter(|(p, r, _)| p == "/store/model.safetensors" && r.as_deref().is_some_and(|r| r != "bytes=0-0")).count();
+        // the storage answers the first 3 ranges and holds the others until the download is told to stop, which is once the 3 are in: the ranges held
+        // when it stops are cut short, and the ones not yet asked for are not asked for (no clock: the stop waits on the bytes, the held ranges on the stop)
+        m.hold_from(3 * 1024);
         let e = hub
             .fetch(&remote, std::slice::from_ref(&big), &|done, _| {
                 if done >= 3 * 1024 {
                     stop.store(true, Ordering::SeqCst);
+                    m.open();
                 }
             })
             .unwrap_err();
         assert!(e.to_string() == STOPPED, "{e}");
         let asked = ranges();
-        assert!(asked < 10, "{asked} of the 10 ranges asked for: the download did not stop");
+        assert!(asked < 100, "{asked} of the 100 ranges asked for: the download did not stop");
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(ranges(), asked, "nothing is asked for once it stopped");
         let blobs = dir.join("models--org--model").join("blobs");
         let kept = std::fs::metadata(blobs.join(format!("{}.ranges", big.blob))).unwrap().len() as usize / 4;
-        assert!(blobs.join(format!("{}.incomplete", big.blob)).exists() && (1..10).contains(&kept), "{kept} ranges kept");
+        assert!(blobs.join(format!("{}.incomplete", big.blob)).exists() && kept == 3, "{kept} ranges kept");
         // the next download (not told to stop) asks for the ranges that are not kept, and the file is whole
-        *m.slow.lock().unwrap() = 0;
         stop.store(false, Ordering::SeqCst);
         m.log.lock().unwrap().clear();
         let snap = hub.fetch(&remote, std::slice::from_ref(&big), &|_, _| {}).unwrap();
-        assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), m.files[1].1);
-        assert_eq!(ranges(), 10 - kept);
+        assert_eq!(std::fs::read(snap.join("model.safetensors")).unwrap(), m.files[0].1);
+        assert_eq!(ranges(), 100 - kept);
         // and one told to stop before it begins asks for nothing
         std::fs::remove_dir_all(&dir).unwrap();
         stop.store(true, Ordering::SeqCst);
@@ -1476,10 +1509,20 @@ pub(crate) mod tests {
         assert_eq!(read, ["model-00001-of-000001.safetensors"]);
         let want: Vec<String> = wanted(&twice).into_iter().map(|e| e.path).collect();
         assert_eq!(want, ["config.json", "model-00001-of-000001.safetensors", "model.safetensors.index.json"]);
-        // (an embedding release: its sentence-transformers module configs are read, not the modules' weights or another folder's files)
-        let st = remote(&["config.json", "modules.json", "1_Pooling/config.json", "2_Dense/config.json", "2_Dense/model.safetensors", "onnx/config.json"]);
+        // (an embedding release: its sentence-transformers module configs are read, and a Dense module's weights; not another module's weights or another
+        // folder's files)
+        let st = remote(&[
+            "config.json",
+            "modules.json",
+            "1_Pooling/config.json",
+            "2_Dense/config.json",
+            "2_Dense/model.safetensors",
+            "3_Other/model.safetensors",
+            "onnx/config.json",
+            "onnx/model.safetensors",
+        ]);
         let want: Vec<String> = wanted(&st).into_iter().map(|e| e.path).collect();
-        assert_eq!(want, ["config.json", "modules.json", "1_Pooling/config.json", "2_Dense/config.json"]);
+        assert_eq!(want, ["config.json", "modules.json", "1_Pooling/config.json", "2_Dense/config.json", "2_Dense/model.safetensors"]);
         for files in [
             &["config.json", "model.safetensors"][..],
             &["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json"],

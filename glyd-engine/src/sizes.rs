@@ -734,10 +734,11 @@ pub(crate) mod tests {
 
     /// Records the headers of the recent models by ranges from the Hub (the files' headers and the small files; no weights) into tests/fixtures/headers:
     /// `GLYD_RECORD_HEADERS=1 cargo test -p glyd-engine --lib -- --ignored record_header_fixtures` (or GLYD_RECORD_HEADERS=REPO,REPO: those of the list alone).
-    /// Recorded and committed so far: nineteen of the twenty repos listed below (MiniCPM5-2B's MLX release at 4 bits, the plain dense kind in MLX's
-    /// affine form, which `quantized` decodes; Cosmos3-Edge's bitsandbytes NF4 release, whose matrices' shapes its quant_states say; a release of
-    /// each of compressed-tensors' other forms, FP8, MXFP8, NVFP4, MXFP4 and 8-bit integers, and ModelOpt's NVFP4, each held as the 16-bit
-    /// directory `quantized` decodes it into; Nemotron 3.5 Lightning, the Nemotron-H layout's release whose config says
+    /// Recorded and committed so far: twenty of the twenty-one repos listed below (Nemotron 3.5 Rerank's 1B, Ministral 3 inside Mistral 3's wrapper read
+    /// both ways; MiniCPM5-2B's MLX release at 4 bits, the plain dense kind in MLX's affine form, which `quantized` decodes; Cosmos3-Edge's bitsandbytes
+    /// NF4 release, whose matrices' shapes its quant_states say; a release of each of compressed-tensors' other forms, FP8, MXFP8, NVFP4, MXFP4 and
+    /// 8-bit integers, and ModelOpt's NVFP4, each held as the 16-bit directory `quantized` decodes it into; Nemotron 3.5 Lightning, the Nemotron-H
+    /// layout's release whose config says
     /// `mtp_layers_block_type`; gemma-4-12B-it, Kimi-K3, DeepSeek-V4-Flash-0731, Qwen3.8-27B, and
     /// DeepSeek-V4.1-Flash-1017, the family's newest release, whose config, index and inference code are the first DeepSeek-V4.1-Flash's byte for byte;
     /// #333's Kimi-K3.1-Pro and Qwen3.8-2.4T-A95B; and GLM-5.3 and DeepSeek-V4-Flash's and DeepSeek-V4-Pro's DSpark drafters). Muse Spark's repo is gated: its header is
@@ -766,6 +767,7 @@ pub(crate) mod tests {
             "deepseek-ai/DeepSeek-V4-Flash-DSpark",
             "deepseek-ai/DeepSeek-V4-Pro-DSpark",
             "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+            "nvidia/Nemotron-3.5-Rerank-1B-BF16",
             "mlx-community/MiniCPM5-2B-mlx-4Bit",
             "ubr-physical-ai/Cosmos3-Edge-NF4-bnb",
             "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8",

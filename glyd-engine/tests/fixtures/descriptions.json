@@ -583,6 +583,14 @@
     "plan": "6770121e19128043",
     "family": "Layers"
   },
+  "headers/Nemotron-3.5-Rerank-1B-BF16.json": {
+    "blocks": 32,
+    "tensors": 146,
+    "kinds": "9cc0003e7d73c1ee",
+    "weights": "6fde8446b2ba3e64",
+    "plan": "ffef67a10522ba8c",
+    "family": "Qwen3"
+  },
   "headers/North-Micro-Vision-Instruct.json": {
     "blocks": 56,
     "tensors": 577,
