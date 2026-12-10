@@ -2668,7 +2668,15 @@ impl Dyn {
     /// there is no near tie. The whole pools are those the pick chose among (kernels/mla.cu `idx_pick`'s): beside a window of the row's last `win` tokens (a latent
     /// attention's, `MlaParts::window`; 0: none) those before it, and where the pick keeps the query's own entry whatever it scores (`IdxPick::own`) those before that
     /// entry; the open pool's tokens and the window's are picks of no pool.
-    fn trace_row_picked(&self, p: &Part, l: usize, x: &mla::IdxPick, at: &mla::PickAt, (rows, first): (usize, usize), (tokens, win): (bool, usize)) -> Result<()> {
+    fn trace_row_picked(
+        &self,
+        p: &Part,
+        l: usize,
+        x: &mla::IdxPick,
+        at: &mla::PickAt,
+        (rows, first): (usize, usize),
+        (tokens, win): (bool, usize),
+    ) -> Result<()> {
         if !std::ptr::eq(p, &self.big) || self.row_routes.borrow().is_none() {
             return Ok(());
         }

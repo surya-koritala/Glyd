@@ -8555,7 +8555,11 @@ mod tests {
             // (each indexer's state of the sequence keeps its queries' choices, as `ref_pass`'s)
             for &(b, _) in &self.picking {
                 let comp = matches!(m.layers[b].block.body, crate::runtime::kinds::Body::Mixer(crate::runtime::kinds::Mixer::Compressed(_)));
-                match m.layers[b].seqs.entry(0).or_insert_with(|| if comp { SeqState::Comp(CompState::default()) } else { SeqState::Mla(LatentCache::default()) }) {
+                match m.layers[b]
+                    .seqs
+                    .entry(0)
+                    .or_insert_with(|| if comp { SeqState::Comp(CompState::default()) } else { SeqState::Mla(LatentCache::default()) })
+                {
                     SeqState::Mla(c) => c.picked = Some(Vec::new()),
                     SeqState::Comp(c) => c.picked = Some(Vec::new()),
                     _ => panic!("block {b}: no indexer's state"),
@@ -8745,10 +8749,9 @@ mod tests {
                 for (i, c) in cs.iter().enumerate().filter(|(_, c)| c.kind == ChoiceKind::Pick) {
                     let ChoiceFrom::Scores(sc) = &c.from else { continue };
                     let out: Vec<usize> = (0..sc.len()).filter(|q| !c.chosen.contains(&(*q as i64))).collect();
-                    let (Some(&top), Some(&low)) = (
-                        c.chosen.iter().max_by(|a, b| sc[**a as usize].total_cmp(&sc[**b as usize])),
-                        out.iter().min_by(|a, b| sc[**a].total_cmp(&sc[**b])),
-                    ) else {
+                    let (Some(&top), Some(&low)) =
+                        (c.chosen.iter().max_by(|a, b| sc[**a as usize].total_cmp(&sc[**b as usize])), out.iter().min_by(|a, b| sc[**a].total_cmp(&sc[**b])))
+                    else {
                         continue;
                     };
                     let gap = (sc[top as usize] - sc[low]) / sc.iter().fold(0f32, |m, x| m.max(x.abs()));
@@ -13323,8 +13326,19 @@ fn users_ref(
         bound
     };
     let (served, mut fails) = served_at_once(step, k, prompts, reply, taking, true, Some(&given))?;
-    let floors =
-        floor_beside(floor, step, k, prompts, reply, (taking, !moe.is_empty() || !picks.is_empty()), Some(&given), &served, &bound, routers.as_ref(), &mut fails)?;
+    let floors = floor_beside(
+        floor,
+        step,
+        k,
+        prompts,
+        reply,
+        (taking, !moe.is_empty() || !picks.is_empty()),
+        Some(&given),
+        &served,
+        &bound,
+        routers.as_ref(),
+        &mut fails,
+    )?;
     // (the engine's own best token against the token given: where it is the reference's at every row, the engine would have chosen the same tokens)
     let own: usize =
         served.iter().zip(&given).map(|(s, g)| s.rows.iter().zip(g).filter(|(r, &t)| Row::from_logits(&r.0).is_ok_and(|x| x.ids[0] == t)).count()).sum();
@@ -13932,7 +13946,11 @@ pub(crate) fn held_to_ref(
     // (the reference's indexed blocks, and those of them whose picks the histories hold: the engine's layers `picks`, in order)
     let (indexed, held) = (ref_indexed_blocks(m), ref_held_picks(m));
     if taking && held.len() != picks.len() {
-        return err(format!("{} blocks with an indexer of their own in the description, {} layers of the executor's that keep their picks", held.len(), picks.len()));
+        return err(format!(
+            "{} blocks with an indexer of their own in the description, {} layers of the executor's that keep their picks",
+            held.len(),
+            picks.len()
+        ));
     }
     let (mut want, mut at): (Vec<Row>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
     let (mut passes, mut unseen, mut apart_n, mut far) = (0usize, 0usize, 0usize, Vec::new());
