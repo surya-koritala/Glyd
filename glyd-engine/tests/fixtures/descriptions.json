@@ -575,6 +575,22 @@
     "plan": "6770121e19128043",
     "family": "Layers"
   },
+  "headers/Nanbeige4.3-3B-FP8.json": {
+    "blocks": 44,
+    "tensors": 355,
+    "kinds": "1db416264f819cde",
+    "weights": "4f83fdbc8be052c8",
+    "plan": "9745d24259b01df3",
+    "family": "Layers"
+  },
+  "headers/Nanbeige4.3-3B.json": {
+    "blocks": 44,
+    "tensors": 201,
+    "kinds": "1db416264f819cde",
+    "weights": "c43da3d4371a30c5",
+    "plan": "4a5820863792448e",
+    "family": "Layers"
+  },
   "headers/Nemotron-3.5-Rerank-1B-BF16.json": {
     "blocks": 32,
     "tensors": 146,

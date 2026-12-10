@@ -10094,6 +10094,100 @@ fn nanbeige_requires_what_its_readers_default_differently() {
     refused_in(&config_with(&c, serde_json::json!({"attention_bias": true})), "attention_bias = true");
 }
 
+/// Nanbeige4.3 as released on 2026-12-08 (its recorded headers): the 4.2 layout at a rotary base of 120,000,000, its config writing training's dropout
+/// (`embd_pdrop`, `resid_pdrop`), which no reader takes; every tensor read once. Its FP8 release is the same model with each product FP8 E4M3 in blocks
+/// of 128, its scales beside it, the embedding and the head bf16 as its config leaves them. The forms its INT8 and INT4 releases are stored in, and its
+/// DFlash drafter, are refused by name.
+#[test]
+fn nanbeige43_releases_describe() {
+    use super::kinds::{Between, Body, Looped, Mixer, Rope};
+    for (name, tensors, scales) in [("Nanbeige4.3-3B", 201, 0), ("Nanbeige4.3-3B-FP8", 355, 154)] {
+        let (h, c) = (fixture(&format!("headers/{name}.json")), release_config(name));
+        let d = describe(&c).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!((d.desc.blocks.len(), d.looped, d.named_layers(44)), (44, Some(Looped::whole(44, 2, Between::FinalNorm)), 22), "{name}");
+        let Body::Mixer(Mixer::Attention(a)) = &d.desc.blocks[0].body else { panic!("{name}") };
+        assert_eq!((a.heads, a.kv_heads, a.head_dim, a.rope.clone()), (48, 8, 128, Some(Rope::plain(120_000_000.0, 128))), "{name}");
+        let have = header_names(&h);
+        d.check(&have, true).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        assert_eq!((d.names().len(), have.len(), d.scales.len()), (tensors, tensors, scales), "{name}");
+        // (the same model either way: the FP8 release's description is the bf16 one's, its stored formats aside)
+        assert_eq!(d.desc, describe(&release_config("Nanbeige4.3-3B")).unwrap().desc, "{name}");
+    }
+    let fp8 = describe(&release_config("Nanbeige4.3-3B-FP8")).unwrap();
+    assert_eq!(fp8.fp8_block, Some(128));
+    assert_eq!(fp8.scales.get("model.layers.21.mlp.down_proj.weight").map(String::as_str), Some("model.layers.21.mlp.down_proj.weight_scale_inv"));
+    assert!(!fp8.scales.contains_key("lm_head.weight") && !fp8.scales.contains_key("model.embed_tokens.weight"));
+    // (dropout: set aside where it is a probability, refused in another form)
+    let c = release_config("Nanbeige4.3-3B");
+    assert_eq!(described_text(&config_with(&c, serde_json::json!({"embd_pdrop": 0.1, "resid_pdrop": null}))), described_text(&c));
+    refused_in(&config_with(&c, serde_json::json!({"resid_pdrop": 1.5})), "resid_pdrop = 1.5, where a dropout is a probability from 0 to 1");
+    refused_in(&config_with(&c, serde_json::json!({"embd_pdrop": "0"})), "embd_pdrop is not a number");
+    // (the INT8 and INT4 releases' forms, each by its name)
+    let int8 = serde_json::json!({"quantization_config": {"quant_method": "w8a8_int8", "is_dynamic": true, "ignore": ["lm_head"]}});
+    refused_in(&config_with(&c, int8), "quantization_config w8a8_int8 (int8 weights with a scale a row, int8 activations a token)");
+    let int4 = serde_json::json!({"quantization_config": {"quant_method": "compressed-tensors", "format": "pack-quantized"}});
+    refused_in(&config_with(&c, int4), "quantization_config compressed-tensors (pack-quantized)");
+    // (its DFlash drafter, a `qwen3` config of the keys that say what it is, small: by name, in the words `glyd run` and `glyd fit` give it too)
+    let drafter = serde_json::json!({
+        "architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "head_dim": 16, "intermediate_size": 96, "vocab_size": 61, "block_size": 8, "draft_vocab_size": 61,
+        "num_target_layers": 4, "layer_types": ["full_attention", "full_attention"],
+        "dflash_config": {"attention_mode": "gqa", "mask_token_id": 60, "target_layer_ids": [1, 2]},
+    });
+    assert_eq!(describe(&drafter).unwrap_err().msg, format!("qwen3: {}", super::describe::DFLASH_DRAFTER_NOT_DESCRIBED));
+    let run = crate::cli::supported("Nanbeige4.3-3B-Dflash2", &drafter.to_string()).map(|_| ()).unwrap_err().what;
+    assert_eq!(run, format!("Nanbeige4.3-3B-Dflash2: qwen3: {}", super::describe::DFLASH_DRAFTER_NOT_DESCRIBED));
+}
+
+/// Nanbeige4.2's first-party FP8 release (Nanbeige4.2-3B-FP8 at e0c88bc0): its config is the bf16 release's and the 4.2 class's every part, each off
+/// (n-gram embeddings, hyper-connections, depth attention, the queries' and keys' norms), which no reference engine reads. Read off, they leave the 4.2
+/// release's model; each turned on is refused by name, and a part's setting in another form than one value. Its stored form, FP8 with a scale a channel
+/// under compressed-tensors, is refused by name.
+#[test]
+fn nanbeige42_fp8_reads_its_parts_switched_off() {
+    // (the keys the FP8 release's config writes besides the bf16 release's, each as written: nulls held, not taken out)
+    let written = serde_json::json!({"depth_attention_recent_window": 0, "depth_attention_static_anchor_once": true, "depth_attention_stride": null,
+        "emb_neighbor_num": null, "emb_split_num": null, "emb_tp_num": null, "enable_depth_attention": false, "enable_double_loop_split": false,
+        "enable_h_res_identity": false, "enable_hyper_connection": false, "enable_mhc": false, "insert_ngram_layer_idx": [], "loop_middle_layers": null,
+        "loop_share_kv": false, "mhc_diff_for_loop": false, "mhc_double_stream_position_for_loop": null, "mhc_identity_nohresparam": false,
+        "mhc_init_gating_factor": 0.01, "mhc_sinkhorn_iterations": 20, "mlp_bias": false, "ngram_compressed_tokenizer": false,
+        "ngram_embedding_hidden_size": null, "ngram_fused_mode": "average", "ngram_insert_all_layers": false, "ngram_layer_downproject_size": null,
+        "ngram_mod_force_prime": false, "ngram_vocab_size_ratio": null, "num_residual_streams": 4, "qk_layernorm": false, "skip_ngram_for_input": false,
+        "dtype": "bfloat16"});
+    let bf16 = release_config("Nanbeige4.2-3B");
+    let mut plain = bf16.clone();
+    plain.as_object_mut().unwrap().extend(written.as_object().unwrap().clone());
+    assert_eq!(described_text(&plain), described_text(&bf16));
+    let quant = serde_json::json!({"quantization_config": {"quant_method": "compressed-tensors", "format": "float-quantized"}});
+    refused_in(&config_with(&plain, quant), "quantization_config compressed-tensors (float-quantized)");
+    let on = [
+        ("emb_neighbor_num", serde_json::json!(3), "n-gram embeddings beside the token embedding"),
+        ("emb_split_num", serde_json::json!(2), "n-gram embeddings"),
+        ("ngram_vocab_size_ratio", serde_json::json!(4), "n-gram embeddings"),
+        ("insert_ngram_layer_idx", serde_json::json!([0, 3]), "the n-gram embeddings' fusion into the layers"),
+        ("ngram_insert_all_layers", serde_json::json!(true), "the n-gram embeddings' fusion"),
+        ("enable_hyper_connection", serde_json::json!(true), "hyper-connections"),
+        ("enable_mhc", serde_json::json!(true), "hyper-connections"),
+        ("enable_h_res_identity", serde_json::json!(true), "hyper-connections"),
+        ("mhc_identity_nohresparam", serde_json::json!(true), "hyper-connections"),
+        ("mhc_diff_for_loop", serde_json::json!(true), "hyper-connections"),
+        ("mhc_double_stream_position_for_loop", serde_json::json!("mid"), "hyper-connections"),
+        ("qk_layernorm", serde_json::json!(true), "an RMS norm a head on the queries and the keys"),
+        ("loop_middle_layers", serde_json::json!(11), "the middle run of the double-loop split"),
+    ];
+    assert_eq!(on.len(), super::describe::NANBEIGE_OFF.len());
+    for (key, v, part) in on {
+        let mut keys = serde_json::Map::new();
+        keys.insert(key.into(), v.clone());
+        refused_in(&config_with(&plain, serde_json::Value::Object(keys)), &format!("{key} = {v}: {part}"));
+    }
+    refused_in(&config_with(&plain, serde_json::json!({"num_residual_streams": [4]})), "num_residual_streams = [4], where a setting of hyper-connections");
+    refused_in(&config_with(&plain, serde_json::json!({"depth_attention_stride": {"a": 1}})), "a setting of depth attention");
+    // (a part's settings are set aside whatever one value they hold)
+    let set = config_with(&plain, serde_json::json!({"num_residual_streams": 8, "ngram_fused_mode": "concat", "depth_attention_stride": 4}));
+    assert_eq!(described_text(&set), described_text(&plain));
+}
+
 /// Inkling: a config that gives `dense_intermediate_size` and no `intermediate_size` has experts of the class's own `intermediate_size`, 24,576, as
 /// transformers' class makes them.
 #[test]
