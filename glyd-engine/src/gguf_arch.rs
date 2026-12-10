@@ -2000,7 +2000,8 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
         "its GGUF form is not mapped yet: the latent attention's kv_b stored as two products, the residual streams' mixing (hc fn, base and scale), the \
          indexer and its compressor at the layers the file lists, the experts' gate and up stored apart, and Hy4 Flash's n-gram memory (its tables, \
          token map and hash constants as metadata); the Hub's hyv4 files are written by the maker's own converter, and hy_v4_flash is not an \
-         architecture of the llama.cpp converter this reading follows, so what either changes is said by no source at hand",
+         architecture of the llama.cpp converter this reading follows, so what either changes is said by no source at hand; the Hub's hy_v4 \
+         files are of Hy4's vision-language release (`hy_v4_vl`), whose text model's config the engine does not describe yet",
     ),
     // (a recent family the engine does not run, whose GGUF form is on the Hub: said by name)
     (
