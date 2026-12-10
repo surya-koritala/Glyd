@@ -69,6 +69,28 @@ fn write_kernel_types() {
     std::fs::write(std::path::Path::new(&dir).join("kernel_types.rs"), out).expect("kernel_types.rs written");
 }
 
+/// `runtime::generic::options::FILES` (src/runtime/generic/options.rs): each family's options file of families/ (what its files do not settle), its name
+/// and its text, in name order, written to OUT_DIR on every build. A family is added by adding its file: no list names them.
+fn write_family_options() {
+    println!("cargo:rerun-if-changed=families");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir("families")
+        .expect("families/")
+        .map(|e| e.expect("an entry of families/").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+        .collect();
+    files.sort();
+    let mut out = String::from(
+        "/// Each options file of glyd-engine/families/: its name and its text, in name order (written by build.rs).\npub const FILES: &[(&str, &str)] = &[\n",
+    );
+    for p in &files {
+        let name = p.file_name().expect("a name").to_string_lossy().into_owned();
+        out.push_str(&format!("    ({name:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/families/{name}\"))),\n"));
+    }
+    out.push_str("];\n");
+    let dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    std::fs::write(std::path::Path::new(&dir).join("family_options.rs"), out).expect("family_options.rs written");
+}
+
 fn main() {
     // R9's MLX spike (src/runtime/mlx.rs): mlx-c, where the `mlx` feature is on
     if env::var_os("CARGO_FEATURE_MLX").is_some() {
@@ -77,6 +99,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed=MLX_PREFIX");
     }
     write_kernel_types();
+    write_family_options();
     println!("cargo:rerun-if-changed=kernels/engine.cu");
     println!("cargo:rerun-if-changed=kernels/qwen35.cu");
     println!("cargo:rerun-if-changed=kernels/moe.cu");

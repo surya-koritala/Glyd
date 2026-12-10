@@ -10,11 +10,15 @@
 //!  - the factors (`factors`): the embedding's, each part's output's, the scores' and the logits' factors where the config names them (Granite's
 //!    `embedding_multiplier`, `residual_multiplier`, `attention_multiplier`, `logits_scaling`);
 //!  - the looped depth (`looped`): the whole stack of layers run `num_loops` times, the final norm between passes unless `skip_loop_final_norm`;
-//!  - the norms (`norms`): pre-norm layers (a norm before each part, or a norm before and after it), every norm an RMS norm with a weight;
+//!  - the norms (`norms`): pre-norm layers (a norm before each part, or a norm before and after it), every norm an RMS norm with a weight (or one plus
+//!    it, where the family's options file says so);
 //!  - the attention (`attention`): a module of `q_proj`, `k_proj`, `v_proj` and `o_proj` (their biases where the checkpoint has them), queries and keys
 //!    normed a head where it has `q_norm` and `k_norm` of a head's width, a learned sink a head where it has `sinks`; the heads, key-value heads and head
 //!    width from the config, held to the products' rows; the rotary from `rope_parameters` (one, or one a layer type), `rope_scaling`, `rope_theta` and
-//!    `partial_rotary_factor` (M-RoPE where its sections are said), windows from `layer_types` and `sliding_window`;
+//!    `partial_rotary_factor` (M-RoPE where its sections are said), windows from `layer_types` and `sliding_window`, an output gate in the queries'
+//!    product where `attn_output_gate` says one;
+//!  - Gated DeltaNet (`gated_delta`): a linear attention of `in_proj_qkv`, `in_proj_z`, `in_proj_b`, `in_proj_a`, `conv1d`, `A_log`, `dt_bias`, `norm` and
+//!    `out_proj`, its heads and widths the config's `linear_*`, on the layers `layer_types` or `full_attention_interval` make linear;
 //!  - the MLP (`mlp`): a gated MLP (`gate_proj`, `up_proj`, `down_proj`) or an MLP of no gate (`up_proj`, `down_proj`) of the config's `hidden_act`, which
 //!    must be said;
 //!  - the experts (`experts`): a router (`gate` [experts, hidden]), each expert a gated MLP (a tensor an expert's matrix, or the layer's experts stacked
@@ -26,15 +30,21 @@
 //! the rotary's pairs (i, i + d/2), the RMS norm x / sqrt(mean(x^2) + eps) times its weight, and where the config names no factor, scores scaled by
 //! 1 / sqrt(head width), the embedding and the logits unscaled, residuals added as they are. Rounding is the written builders' for the same kinds (`AttnRounding::FlashTable`).
 //!
+//! What the files do not settle and a family's own code does is the family's options file's (`options`, `glyd-engine/families/*.toml`, by the config's
+//! model types): the reading takes the files, then the options; an option the files settle and the options contradict is refused, and an option a
+//! recogniser needs that neither settles is refused by the option's name.
+//!
 //! A model read this way is said to be so wherever it runs (`LABEL`), is claimed no more than the release's weights, and has no row in the README.
 
 mod attention;
 mod experts;
 mod factors;
 mod frame;
+mod gated_delta;
 mod looped;
 mod mlp;
 mod norms;
+pub mod options;
 
 use super::config::ModelConfig;
 use super::describe::{Described, Keys, Source};
@@ -71,8 +81,16 @@ pub struct Recogniser {
 }
 
 /// The recognisers the reading is composed of: the frame, then the kinds of a layer's parts in the order a layer's tensors are looked through.
-pub const RECOGNISERS: &[&Recogniser] =
-    &[&frame::RECOGNISER, &factors::RECOGNISER, &looped::RECOGNISER, &norms::RECOGNISER, &attention::RECOGNISER, &experts::RECOGNISER, &mlp::RECOGNISER];
+pub const RECOGNISERS: &[&Recogniser] = &[
+    &frame::RECOGNISER,
+    &factors::RECOGNISER,
+    &looped::RECOGNISER,
+    &norms::RECOGNISER,
+    &attention::RECOGNISER,
+    &gated_delta::RECOGNISER,
+    &experts::RECOGNISER,
+    &mlp::RECOGNISER,
+];
 
 /// Whether some recogniser reads the config key `k`.
 fn read_by_some_kind(k: &str) -> bool {
@@ -111,16 +129,37 @@ pub fn of_table(t: &crate::sizes::Table) -> Tensors {
     t.rows.iter().map(|r| (r.name.clone(), (r.dtype.clone(), r.shape.iter().map(|&x| x as usize).collect()))).collect()
 }
 
-/// What the files `t` say of the model of the config `c`, read by structure (the module's words). The config's type names are not read.
+/// What the files `t` say of the model of the config `c`, read by structure (the module's words), then the options of its family's options file
+/// (`options::Options::of`, by the config's model types). The type names are read for nothing else.
 pub fn recognise(c: &ModelConfig, t: &Tensors) -> FromFiles {
-    recognise_with(c, t, true)
+    match options::Options::of(c) {
+        Ok(o) => recognise_as(c, t, &o),
+        Err(e) => FromFiles::Refused(vec![e]),
+    }
 }
 
-/// `recognise`, the config keys it does not understand refusing the model where `keys` (always but in the check of why they must:
+/// `recognise` with the options `o` (a family's, whose type names the config `c` may not carry: the checks that the reading, and not a builder, reads
+/// a model).
+pub fn recognise_as(c: &ModelConfig, t: &Tensors, o: &options::Options) -> FromFiles {
+    recognise_with(c, t, true, o)
+}
+
+/// `recognise_as`, the config keys it does not understand refusing the model where `keys` (always but in the check of why they must:
 /// `keys_it_does_not_know_are_what_keeps_these_from_being_read_wrong`).
-fn recognise_with(c: &ModelConfig, t: &Tensors, keys: bool) -> FromFiles {
-    let mut r =
-        Reading { c, t, k: Keys::new(&c.text, what_of(c)), claimed: BTreeSet::new(), no: Vec::new(), by_layer: BTreeMap::new(), taken: BTreeSet::new() };
+fn recognise_with(c: &ModelConfig, t: &Tensors, keys: bool, o: &options::Options) -> FromFiles {
+    let mut r = Reading {
+        c,
+        t,
+        o,
+        k: Keys::new(&c.text, what_of(c)),
+        claimed: BTreeSet::new(),
+        unread: BTreeSet::new(),
+        unread_at: Vec::new(),
+        no: Vec::new(),
+        by_layer: BTreeMap::new(),
+        taken: BTreeSet::new(),
+        used: BTreeMap::new(),
+    };
     let d = r.read();
     let mut no = std::mem::take(&mut r.no);
     // (the keys no kind reads: said whether or not the reading got as far as a key one does)
@@ -133,9 +172,15 @@ fn recognise_with(c: &ModelConfig, t: &Tensors, keys: bool) -> FromFiles {
     for (what, layers) in &r.by_layer {
         no.push(format!("{what} ({})", layers_said(layers)));
     }
-    no.extend(unclaimed(t, &r.claimed));
+    let seen: BTreeSet<String> = r.claimed.union(&r.unread).cloned().collect();
+    no.extend(unclaimed(t, &seen));
+    // (what the family's options file settled, each option as it was taken, after what was taken as every reader of the class takes it)
+    let files = o.files.join(", ");
+    let from_options = r.used.iter().map(|(name, is)| format!("{name} = {is}: the family's options file ({files})"));
     match d {
-        Some(d) if no.is_empty() => FromFiles::Recognised(Box::new(Recognised { described: d, taken: r.taken.into_iter().map(String::from).collect() })),
+        Some(d) if no.is_empty() => {
+            FromFiles::Recognised(Box::new(Recognised { described: d, taken: r.taken.iter().map(|x| x.to_string()).chain(from_options).collect() }))
+        }
         _ if no.is_empty() => FromFiles::Refused(vec!["the files are not of the class this reading takes".into()]),
         _ => FromFiles::Refused(no),
     }
@@ -221,6 +266,12 @@ enum Find<T> {
     Found(Option<T>),
 }
 
+/// A layer's mixer, as its tensors make it: an attention (`attention`) or a Gated DeltaNet (`gated_delta`).
+enum Mix {
+    Attention(attention::Attention),
+    Delta(gated_delta::Delta),
+}
+
 /// A layer's feed-forward, as its tensors make it: an MLP (`mlp`) or experts (`experts`).
 #[derive(Clone, Debug, PartialEq)]
 enum Feed {
@@ -240,25 +291,45 @@ impl Feed {
     }
 }
 
-/// A layer's norms (`norms::Norms`), its attention and its feed-forward, each where its tensors make one.
-type Parts = (Option<norms::Norms>, Option<attention::Attention>, Option<Feed>);
+/// A layer's norms (`norms::Norms`), its mixer and its feed-forward, each where its tensors make one.
+type Parts = (Option<norms::Norms>, Option<Mix>, Option<Feed>);
 
 /// The reading of one config and its checkpoint's tensors: what the kinds claimed, the refusals said, and what was taken.
 struct Reading<'a> {
     c: &'a ModelConfig,
     t: &'a Tensors,
+    /// The family's options (`options`): what the files do not settle.
+    o: &'a options::Options,
     k: Keys<'a>,
     claimed: BTreeSet<String>,
+    /// The tensors left unread where the options say (draft layers, a wrapper's tower), and their prefixes (`Described::unread`).
+    unread: BTreeSet<String>,
+    unread_at: Vec<String>,
     no: Vec<String>,
     /// A problem said once for the layers that have it.
     by_layer: BTreeMap<String, Vec<usize>>,
     taken: BTreeSet<&'static str>,
+    /// Each option of the family's options file the reading took, and its value.
+    used: BTreeMap<&'static str, String>,
 }
 
 impl Reading<'_> {
     fn claim(&mut self, n: String) -> String {
         self.claimed.insert(n.clone());
         n
+    }
+
+    /// The tensors `names`, under `prefix`, left unread.
+    fn set_aside(&mut self, prefix: &str, names: Vec<String>) {
+        self.unread.extend(names);
+        if !self.unread_at.iter().any(|p| p == prefix) {
+            self.unread_at.push(prefix.to_string());
+        }
+    }
+
+    /// An option of the family's options file, taken.
+    fn used(&mut self, name: &'static str, is: String) {
+        self.used.insert(name, is);
     }
 
     fn layer_no(&mut self, l: usize, what: String) {
@@ -315,19 +386,30 @@ impl Reading<'_> {
             }
         }
         let ls: Vec<Layer> = by.into_iter().enumerate().map(|(l, rest)| Layer { at: format!("{}layers.{l}.", f.prefix), rest }).collect();
+        let drafts = self.drafts(&f.prefix, layers);
         let nums = self.attention_numbers(d, f.heads)?;
-        // (the structure, layer by layer: its norms, its attention, its feed-forward, each part's tensors claimed where the part is found, whatever the
+        let linear: Vec<bool> = ls.iter().map(gated_delta::is_delta).collect();
+        let dn = self.delta_numbers(linear.contains(&true));
+        // (the structure, layer by layer: its norms, its mixer, its feed-forward, each part's tensors claimed where the part is found, whatever the
         // other parts and the config's options say)
         let mut layout: Vec<Parts> = Vec::new();
         for (l, layer) in ls.iter().enumerate() {
-            let (n, a, fd) = (self.norms(l, layer, d), self.attention(l, layer, d, &nums), self.feed(l, layer, d));
+            let n = self.norms(l, layer, d);
+            let a = match &dn {
+                _ if !linear[l] => self.attention(l, layer, d, &nums).map(Mix::Attention),
+                Some(dn) => self.delta(l, layer, d, dn).map(Mix::Delta),
+                None => None,
+            };
+            let fd = self.feed(l, layer, d);
             if let Some(n) = &n {
                 for x in n.names() {
                     self.claimed.insert(layer.name(x));
                 }
             }
-            if let Some(a) = &a {
-                self.claimed.extend(a.roles.iter().map(|(_, r)| layer.name(r)));
+            match &a {
+                Some(Mix::Attention(a)) => self.claimed.extend(a.roles.iter().map(|(_, r)| layer.name(r))),
+                Some(Mix::Delta(x)) => self.claimed.extend(x.roles().into_iter().map(|(_, r)| layer.name(&r))),
+                None => {}
             }
             if let Some(fd) = &fd {
                 self.claimed.extend(fd.roles(layer).iter().flat_map(|(_, src)| src.names()));
@@ -338,6 +420,13 @@ impl Reading<'_> {
         let eps = self.eps(&ls);
         let act = self.activation();
         let opts = self.attention_options(layers, nums.hd);
+        if let Some(o) = &opts {
+            self.delta_layers(o.types.as_deref(), &linear);
+        }
+        let lin = match (&dn, eps) {
+            (Some(dn), Some(eps)) => self.delta_kind(dn, eps),
+            _ => None,
+        };
         let mlp_said = self.mlp_options();
         self.frame_options();
         let factors = self.factors();
@@ -347,33 +436,48 @@ impl Reading<'_> {
         let moe_said = self.moe(&feeds);
         let any_moe = feeds.iter().flatten().any(|f| matches!(f, Feed::Moe { .. }));
         let (Some(eps), Some(act), Some(opts), Some(factors), Ok(looped)) = (eps, act, opts, factors, looped) else { return None };
+        if linear.contains(&true) && lin.is_none() {
+            return None;
+        }
+        let norm = self.norm_of(eps);
         let (mut blocks, mut roles) = (Vec::new(), Vec::new());
         let mut first: Option<attention::Shape> = None;
         for (l, (n, a, fd)) in layout.into_iter().enumerate() {
             let (Some(n), Some(a), Some(fd)) = (n, a, fd) else { continue };
             let layer = &ls[l];
             let mut ar = vec![("norm_in".to_string(), Source::Tensor(layer.name(&n.before_attn)))];
-            ar.extend(a.roles.iter().map(|(role, r)| (role.to_string(), Source::Tensor(layer.name(r)))));
+            let mixer = match &a {
+                Mix::Attention(a) => {
+                    ar.extend(a.roles.iter().map(|(role, r)| (role.to_string(), Source::Tensor(layer.name(r)))));
+                    Mixer::Attention(self.attn(l, a, &nums, &opts, &mut first, norm, factors.scores.unwrap_or((nums.hd as f32).powf(-0.5))))
+                }
+                Mix::Delta(x) => {
+                    ar.extend(gated_delta::sources(layer, x));
+                    Mixer::Linear(lin.clone()?)
+                }
+            };
             ar.extend(n.after_attn.iter().map(|x| ("norm_out".to_string(), Source::Tensor(layer.name(x)))));
             let mut fr = vec![("norm_in".to_string(), Source::Tensor(layer.name(&n.before_ffn)))];
             fr.extend(fd.roles(layer));
             fr.extend(n.after_ffn.iter().map(|x| ("norm_out".to_string(), Source::Tensor(layer.name(x)))));
-            let norm_out = n.sandwich().then(|| Norm::rms(eps));
-            let at = self.attn(l, &a, &nums, &opts, &mut first, eps, factors.scores.unwrap_or((nums.hd as f32).powf(-0.5)));
-            blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Mixer(Mixer::Attention(at)), norm_out, residual: factors.residual.clone() });
+            let norm_out = n.sandwich().then_some(norm);
+            blocks.push(Block { norm_in: norm, body: Body::Mixer(mixer), norm_out, residual: factors.residual.clone() });
             roles.push(ar);
             let body = match &fd {
                 Feed::Dense(_, inter, gated) => self.mlp_of(l, *inter, *gated, act, &mlp_said),
                 Feed::Moe { experts, stacked, shared, .. } => self.moe_of(*experts, *stacked, shared.as_ref(), act, &moe_said),
             };
-            blocks.push(Block { norm_in: Norm::rms(eps), body: Body::Ffn(body), norm_out, residual: factors.residual.clone() });
+            blocks.push(Block { norm_in: norm, body: Body::Ffn(body), norm_out, residual: factors.residual.clone() });
             roles.push(fr);
         }
         if blocks.len() != 2 * layers || !self.no.is_empty() || !self.by_layer.is_empty() {
             return None;
         }
         let shapes: BTreeMap<String, Vec<usize>> = self.claimed.iter().map(|n| (n.clone(), self.t[n].1.clone())).collect();
-        self.taken.extend([attention::TAKEN_ROTARY, norms::TAKEN_NORM]);
+        self.taken.insert(attention::TAKEN_ROTARY);
+        if linear.contains(&true) {
+            self.taken.insert(gated_delta::TAKEN_DELTA);
+        }
         self.factors_taken(&factors);
         if opts.windows.iter().any(Option::is_some) {
             self.taken.insert(attention::TAKEN_WINDOW);
@@ -388,7 +492,7 @@ impl Reading<'_> {
             vocab: f.vocab,
             embed: Embed { scale: factors.embed, norm: None, streams: 1, per_layer: None, table: TableAt::Gpu, ngram: None },
             blocks,
-            final_norm: Norm::rms(eps),
+            final_norm: norm,
             head: Head {
                 tied: f.head.is_none(),
                 softcap: None,
@@ -410,12 +514,12 @@ impl Reading<'_> {
             head: f.head,
             blocks: roles,
             extra: Vec::new(),
-            mtp_layers: 0,
+            mtp_layers: drafts,
             scales: Default::default(),
             fp8_block: None,
             shapes,
             convention: CONVENTION,
-            unread: Vec::new(),
+            unread: self.unread_at.clone(),
             mtp: Vec::new(),
             vision: None,
             tower: None,
@@ -627,10 +731,75 @@ mod tests {
         // (a layer the config's keys make dense and the checkpoint sparse: refused)
         cfg["mlp_only_layers"] = serde_json::json!([0, 1]);
         assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("mlp_only_layers and decoder_sparse_step make it an MLP, the checkpoint experts (layer 1)")));
-        // (no word on renormalization with more than one expert a token: refused)
+        // (no word on renormalization with more than one expert a token: refused, naming the option that settles it; the option where the config does not
+        // say it, and the two where they disagree, refused)
         cfg["mlp_only_layers"] = serde_json::json!([0]);
         cfg.as_object_mut().unwrap().remove("norm_topk_prob");
-        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("norm_topk_prob")));
+        assert!(refused(read(&cfg, &t)).iter().any(|l| l.contains("norm_topk_prob") && l.contains("(router_renorm, glyd-engine/families/)")));
+        let o = options::Options { router_renorm: Some(options::Said { is: true, source: String::new() }), ..Default::default() };
+        let c = ModelConfig::from_value(&cfg).unwrap();
+        let FromFiles::Recognised(r) = recognise_as(&c, &t, &o) else { panic!() };
+        assert!(matches!(&r.described.desc.blocks[3].body, Body::Ffn(Ffn::Moe(m)) if m.router.renorm));
+        assert!(r.taken.iter().any(|t| t.starts_with("router_renorm = true: the family's options file")), "{:?}", r.taken);
+        cfg["norm_topk_prob"] = serde_json::json!(false);
+        let c = ModelConfig::from_value(&cfg).unwrap();
+        assert!(refused(recognise_as(&c, &t, &o))
+            .iter()
+            .any(|l| l.contains("norm_topk_prob = false, and the family's options file says router_renorm = true")));
+    }
+
+    /// A small model's manifest of tests/fixtures (its config and its tensors), as `fixture_files` reads it.
+    fn manifest(f: &str) -> (Value, Tensors) {
+        let m: Value = serde_json::from_str(&std::fs::read_to_string(crate::addfamily::tree().join("tests/fixtures").join(f)).unwrap()).unwrap();
+        let cfg: Value = match &m["config"] {
+            Value::String(t) => serde_json::from_str(t).unwrap(),
+            v => v.clone(),
+        };
+        let t = m["tensors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e[0].as_str().unwrap().to_string(),
+                    (e[1].as_str().unwrap().to_string(), e[2].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect()),
+                )
+            })
+            .collect();
+        (cfg, t)
+    }
+
+    /// The family's options file is what reads the Qwen3.5 layout as its builder does (Gated DeltaNet layers, a gate in the queries' product, (1+w)
+    /// norms, a draft layer): with no options, each option the files leave open refuses the model by its name; with the norms' weight left out, which a
+    /// reading of the class takes plain, the model is read, and wrong, at its first block; an option a key contradicts refuses it.
+    #[test]
+    fn the_options_file_settles_what_the_files_do_not() {
+        for (f, open) in [
+            ("qwen35_tiny_manifest.json", &["attention_gate", "linear_gate", "linear_rounding", "rotary.turns"][..]),
+            ("qwen35_wide_tiny_manifest.json", &["attention_gate", "linear_rounding", "draft_layers", "rotary.turns"][..]),
+        ] {
+            let (cfg, t) = manifest(f);
+            let written = super::super::describe::describe_held(&cfg, &t.keys().cloned().collect()).unwrap();
+            let c = ModelConfig::from_value(&nameless(&cfg)).unwrap();
+            let all = options::Options::of(&ModelConfig::from_value(&cfg).unwrap()).unwrap();
+            let FromFiles::Recognised(g) = recognise_as(&c, &t, &all) else { panic!("{f}: {:?}", recognise_as(&c, &t, &all)) };
+            assert_eq!(parted(&written, &g.described), None, "{f}");
+            assert!(g.taken.iter().any(|x| x.starts_with("norm_weight = OnePlus: the family's options file (qwen3_5.toml")), "{f}: {:?}", g.taken);
+            let no = refused(recognise_as(&c, &t, &options::Options::default()));
+            for o in open {
+                assert!(no.iter().any(|l| l.contains(&format!("({o}, glyd-engine/families/)"))), "{f}: {o}: {no:?}");
+            }
+            let o = options::Options { norm_weight: None, ..all.clone() };
+            let FromFiles::Recognised(g) = recognise_as(&c, &t, &o) else { panic!("{f}") };
+            assert!(parted(&written, &g.described).is_some_and(|p| p.starts_with("block 0's kind")), "{f}");
+            assert!(g.taken.iter().any(|x| x.contains("(not one plus it)")), "{f}");
+            // (a key that says what an option says otherwise)
+            let mut cfg = nameless(&cfg);
+            let text = if cfg.get("text_config").is_some() { &mut cfg["text_config"] } else { &mut cfg };
+            text["attn_output_gate"] = serde_json::json!(false);
+            let no = refused(recognise_as(&ModelConfig::from_value(&cfg).unwrap(), &t, &all));
+            assert!(no.iter().any(|l| l.contains("attn_output_gate is false, and the family's options file gives the attention's gate")), "{f}: {no:?}");
+        }
     }
 
     /// The factors a config names are the description's: the embedding's, each part's output's, the scores' and the logits'; one it does not name is
@@ -797,7 +966,7 @@ mod tests {
             };
             let have: BTreeSet<String> = t.keys().cloned().collect();
             let written = if header { super::super::describe::describe_held(&cfg, &have) } else { super::super::describe::describe(&cfg) };
-            let read = recognise(&ModelConfig::from_value(&nameless(&cfg)).unwrap(), &t);
+            let read = read_nameless(&cfg, &t);
             let outcome = match (written, read) {
                 (Err(e), _) => format!("no builder: {}", e.msg.chars().take(100).collect::<String>()),
                 (Ok(w), FromFiles::Recognised(g)) => match parted(&w, &g.described) {
@@ -852,6 +1021,13 @@ mod tests {
             count("no files"),
             count("no builder")
         );
+    }
+
+    /// The generic reading of a fixture's files, its config with its type's names taken out (`nameless`) and its family's options file (by the names
+    /// the config has: `options::Options::of`).
+    fn read_nameless(cfg: &Value, t: &Tensors) -> FromFiles {
+        let o = options::Options::of(&ModelConfig::from_value(cfg).unwrap()).unwrap();
+        recognise_as(&ModelConfig::from_value(&nameless(cfg)).unwrap(), t, &o)
     }
 
     /// Where a fixture's expectation is (`the_generic_reading_against_every_written_builder`), and the fixture's file: beside it, its name with `.generic` for
@@ -921,8 +1097,9 @@ mod tests {
             }
             assert!(n > 0, "{name}: none of {keys:?}");
             let c = ModelConfig::from_value(&renamed).unwrap();
-            assert!(matches!(recognise(&c, t), FromFiles::Refused(_)), "{name}");
-            let FromFiles::Recognised(g) = recognise_with(&c, t, false) else { panic!("{name}: {:?}", recognise_with(&c, t, false)) };
+            let o = options::Options::of(&ModelConfig::from_value(cfg).unwrap()).unwrap();
+            assert!(matches!(recognise_as(&c, t, &o), FromFiles::Refused(_)), "{name}");
+            let FromFiles::Recognised(g) = recognise_with(&c, t, false, &o) else { panic!("{name}: {:?}", recognise_with(&c, t, false, &o)) };
             let p = parted(&written, &g.described).unwrap_or_default();
             assert!(p.starts_with(part), "{name}: {p}");
         }
