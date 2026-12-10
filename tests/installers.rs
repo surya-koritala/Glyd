@@ -314,3 +314,25 @@ fn the_release_signs_each_file_under_the_name_every_verifier_checks() {
         "release-gpu.yml starts on nothing of its own: {on}"
     );
 }
+
+/// What install.sh says it installs: on a Mac the release's glyd, whose engine is linked in and runs models on the CPU backend, not "the compression
+/// program" (which the audit of 2026-12-09 read there); on Linux the compression program, which the engine's install follows. `cli_said` is run by sh.
+#[cfg(unix)]
+#[test]
+fn install_sh_says_a_mac_gets_the_engine_not_the_compression_program_alone() {
+    let install = script("install.sh");
+    let start = install.find("\ncli_said() {").expect("install.sh has cli_said");
+    let body = &install[start..start + install[start..].find("\n}\n").expect("cli_said ends with a brace at the start of a line") + 3];
+    assert!(install.contains(r#"say "Installing $(cli_said "$plat") (the release's tarball"#), "install_cli says what cli_said says");
+    let said = |plat: &str| {
+        let out = std::process::Command::new("sh").arg("-c").arg(format!("GLYD_VERSION=0.39.0\n{body}\ncli_said {plat}")).output().expect("sh runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let mac = said("macos-arm64");
+    assert!(mac.starts_with("glyd 0.39.0 for macos-arm64") && mac.contains("engine linked in") && mac.contains("CPU backend"), "{mac}");
+    assert!(!mac.contains("compression program"), "{mac}");
+    for plat in ["linux-x86_64", "linux-aarch64"] {
+        assert_eq!(said(plat), format!("the compression program, glyd 0.39.0 for {plat}"));
+    }
+}

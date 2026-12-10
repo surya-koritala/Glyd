@@ -2300,6 +2300,13 @@ fn adapter_of(sh: &Shared, v: &Value) -> u32 {
     sh.rt.adapters.get().map_or(0, |set| set.select(v.get("model").and_then(Value::as_str)))
 }
 
+/// The name a reply gives as its `model`: the LoRA adapter the request `v` runs with (`adapter_of`), as vLLM's replies name it; else the model served. Every
+/// API's reply says it so: chat and completions, Anthropic's Messages, the Responses API and Ollama's chat and generate.
+pub(crate) fn reply_name<'a>(sh: &'a Shared, v: &Value) -> &'a str {
+    let adapter = adapter_of(sh, v);
+    sh.rt.adapters.get().and_then(|a| a.name(adapter)).unwrap_or(sh.name.as_str())
+}
+
 /// `o`, an OpenAI-shaped request another API's request `v` was turned into (Anthropic's, Ollama's, the Responses API's), with `v`'s `model` where `o` has none:
 /// the adapter a request names is selected by it on every API (`adapter_of`).
 pub(crate) fn with_model(mut o: Value, v: &Value) -> Value {
@@ -2926,7 +2933,7 @@ fn handle_completion(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req,
     let mut fault = 400;
     // (the reply names the adapter it ran with as its model, as vLLM's does; else the model served)
     let adapter = adapter_of(sh, &v);
-    let (name, tok) = (sh.rt.adapters.get().and_then(|a| a.name(adapter)).unwrap_or(sh.name.as_str()), &sh.tok);
+    let (name, tok) = (reply_name(sh, &v), &sh.tok);
     // the whole of a reply, where it is not streamed: each choice's log-probabilities, and how it ended with its thinking and its text
     let mut acc: Vec<Whole> = (0..api.total).map(|_| Whole::default()).collect();
     let (kind, stream_kind) = if chat { ("chat.completion", "chat.completion.chunk") } else { ("text_completion", "text_completion") };
@@ -5385,6 +5392,46 @@ pub(crate) mod tests {
         assert_eq!((at(&info, &["0", "default"]), at(&info, &["1", "default"])), (&Value::Bool(false), &Value::Bool(true)));
         assert_eq!(json::to_compact(at(&info, &["1", "target_modules"])), r#"["q_proj","v_proj"]"#);
         assert_eq!((f64_of(at(&info, &["0", "rank"])), f64_of(at(&info, &["0", "scale"]))), (16.0, 2.0));
+    }
+
+    /// A reply's `model` names the LoRA adapter its request ran with on every API, as chat's and completions' did: Anthropic's Messages, the Responses API and
+    /// Ollama's chat and generate named the model served though the adapter ran (the audit of 2026-12-09). A request that names no adapter is named as before.
+    #[test]
+    fn every_api_names_the_adapter_a_request_ran_with() {
+        let rt = crate::runtime::context::Context::new();
+        let served = crate::lora::Served {
+            name: "phish".into(),
+            source: "org/phish".into(),
+            dir: "/cache/phish".into(),
+            rank: 8,
+            alpha: 16.0,
+            rslora: false,
+            scale: 2.0,
+            modules: 4,
+            targets: vec!["q_proj".into()],
+            bytes: 1024,
+        };
+        let _ = rt.adapters.set(crate::lora::Set { list: vec![served], default: 0 });
+        let mut f = Fake::new(64, 32);
+        f.adapters = 1;
+        let addr = serve_fake_in(f, Some(&qwen3_template()), 2, false, None, &[], rt);
+        for (path, q) in [
+            ("/v1/completions", r#"{"model":"M","prompt":"w1 w2 w3","max_tokens":4,"temperature":0}"#),
+            ("/v1/chat/completions", r#"{"model":"M","messages":[{"role":"user","content":"w1 w2"}],"max_tokens":4,"temperature":0}"#),
+            ("/v1/messages", r#"{"model":"M","max_tokens":4,"temperature":0,"messages":[{"role":"user","content":"w1 w2"}]}"#),
+            ("/v1/responses", r#"{"model":"M","input":"w1 w2","max_output_tokens":4,"temperature":0}"#),
+            ("/api/chat", r#"{"model":"M","stream":false,"options":{"temperature":0,"num_predict":4},"messages":[{"role":"user","content":"w1 w2"}]}"#),
+            ("/api/generate", r#"{"model":"M","stream":false,"options":{"temperature":0,"num_predict":4},"prompt":"w1 w2"}"#),
+        ] {
+            let named = |model: &str| {
+                let (st, b) = call(addr, path, &q.replace("\"M\"", &jstr(model)));
+                assert_eq!(st, 200, "{path} {model}: {b}");
+                at(&json::parse(&b).unwrap(), &["model"]).as_str().unwrap_or_else(|| panic!("{path}: {b}")).to_string()
+            };
+            assert_eq!(named("phish"), "phish", "{path}");
+            let base = named("other");
+            assert!(base.starts_with("fake"), "{path}: {base}");
+        }
     }
 
     fn get(addr: std::net::SocketAddr, path: &str, auth: Option<&str>) -> String {

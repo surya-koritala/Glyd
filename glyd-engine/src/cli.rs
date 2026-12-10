@@ -12,6 +12,7 @@ use crate::levels::{self, is_qat, layout_for, QAT_WREN};
 pub use crate::levels::{packed_repo, ship_layout, short_name};
 use crate::machine;
 use crate::offload::ExpertStore;
+use crate::plan::said_name;
 use crate::plan::sizing::{bits, lossy_plan_over, qwen3_plan, rooms, size, size_dynamic, static_family, target};
 use crate::plan::{LoadPlan, Target, LOSSY_CTX};
 use crate::runtime::config::ModelConfig;
@@ -140,7 +141,7 @@ fn row_level(model: &str) -> Option<Layout> {
 /// The refusal of MODEL where no engine of this build takes it (`run_level` gives it no level): what `supported` says of its config, in the words the program that hands
 /// a model to another runner reads.
 fn unrun(model: &str) -> Refusal {
-    let name = short_name(model);
+    let name = said_name(model);
     match config_text(model).and_then(|text| supported(&name, &text)) {
         Err(r) => r,
         Ok(()) => Refusal::unsupported(format!("{name}: no engine of this build runs it"), unrun_fix()),
@@ -410,7 +411,7 @@ fn first_run_checks(name: &str, pack: u64, layout: Layout, source: Option<&Sourc
 /// experts stacked in one tensor a layer, Granite Swash's with experts, Ergo's, Inkling's) is the release's directory, read as stored, and nothing is packed.
 /// The directory, the glyd-v7 directory it is (none for a release read as stored), and the layout as packed (wren of a QAT checkpoint is the exact four-bit one).
 fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui: &RefCell<Ui>) -> Done<(PathBuf, Option<PathBuf>, Layout)> {
-    let name = short_name(model);
+    let name = said_name(model);
     let mut packed = v7_layout(model)?.map(|_| PathBuf::from(model));
     let first = match packed {
         None => Some(plan_level(a, model, layout, &*model_config(model)?, None, gpu, gpus, None)?),
@@ -467,7 +468,7 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
     if layout == Layout::Hummingbird {
         return Err(Refusal::unsupported(
             format!("{name} at the hummingbird level comes as a finished download or directory only: its experts' codes are made apart"),
-            format!("Download the pre-packed model: glyd/{name}-hummingbird"),
+            format!("Download the pre-packed model: glyd/{}-hummingbird", short_name(model)),
         ));
     }
     let source = Source::find(model).map_err(cannot)?;
@@ -496,7 +497,7 @@ fn prepare(a: &Args, ui: &RefCell<Ui>) -> Done<PathBuf> {
     let (a, layout) = served(a, ui)?;
     let model = a.need(1, "MODEL")?.to_string();
     let Some(layout) = layout else { return Err(unrun(&model)) };
-    let name = short_name(&model);
+    let name = said_name(&model);
     hb_dir_at(&model, layout)?;
     if let Some(family) = dynamic_family(&model).filter(|f| !lossy_route(f, layout)) {
         let layout = hb_level(&model, layout);
@@ -679,6 +680,20 @@ fn nv_version(text: &str) -> Option<String> {
 /// the model it was made from and the Glyd that made it (glyd.json); each file's size and SHA-256 (a large one's the cache's blob name, which the download checked; one of up to 64 MiB read now; else null); the level
 /// asked for and the one that runs; the precision of the weights, the activations, the sums, the keys and values and the states; and the GPU.
 #[allow(clippy::too_many_arguments)]
+/// The Hub repo whose snapshot in the Hub's cache `dir` is (`models--ORG--NAME/snapshots/REV`: `ORG/NAME`), else None.
+fn snapshot_repo(dir: &Path) -> Option<String> {
+    dir.parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "snapshots"))
+        .and_then(Path::parent)
+        .and_then(|p| p.file_name()?.to_str()?.strip_prefix("models--").map(|r| r.replacen("--", "/", 1)))
+}
+
+/// A directory of a model as a line a user reads names it: the Hub repo whose snapshot it is (`snapshot_repo`), else its path with `~` for the home
+/// folder (`os::tilde`): never a path under the home folder.
+fn dir_said(dir: &Path) -> String {
+    snapshot_repo(dir).unwrap_or_else(|| crate::os::tilde(dir))
+}
+
 /// The name a model is served by: where `name` is a folder of the cache that stands for a model given as a GGUF or a quantized checkpoint
 /// (`plan::note_folder`), the name it was given (`REPO-GGUF:Q4_K_M`, `ORG/NAME-GPTQ`), never that folder, a path under the home directory: in every
 /// answer, the start line and what /v1/glyd/info says (`info`). Else `name`. Ollama's names are made from the folder still (`server::ollama`).
@@ -743,11 +758,7 @@ fn about(
     };
     let of_kind = |k: &str| source.as_ref().filter(|(_, kind)| *kind == k).map(|(q, _)| q.clone());
     let manifest = std::fs::read_to_string(dir.join("glyd.json")).ok().and_then(|t| json::parse(&t).ok());
-    let repo = dir
-        .parent()
-        .filter(|p| p.file_name().is_some_and(|n| n == "snapshots"))
-        .and_then(Path::parent)
-        .and_then(|p| p.file_name()?.to_str()?.strip_prefix("models--").map(|r| r.replacen("--", "/", 1)));
+    let repo = snapshot_repo(dir);
     let revision = repo.as_ref().and(dir.file_name().and_then(|n| n.to_str()).map(str::to_string));
     let mut paths: Vec<PathBuf> =
         std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect()).unwrap_or_default();
@@ -891,7 +902,7 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
         return same();
     }
     let Ok(c) = model_config(model) else { return same() };
-    let name = short_name(model);
+    let name = said_name(model);
     let Ok(family) = crate::support::family_in(&c, &name) else { return same() };
     let row = crate::support::row(family);
     // (the machine the planner that picks an untagged run's level plans for: --machine's preset, else this one)
@@ -914,8 +925,10 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
     let named = *how == Asked::Named;
     // (no level named and a lossy one chosen for this machine: which, that it is lossy, and why. The level is taken without a question, here and where no
     // one can be asked, so this line is what says the weights are not the release's)
+    // (MODEL as a user types it with a level: the name a GGUF's or a quantized checkpoint's folder was given by, never the folder)
+    let typed = crate::plan::typed_name(model);
     if let Asked::Chosen(above) = how {
-        if let Some(words) = crate::plan::unnamed_words(&name, model, asked, above) {
+        if let Some(words) = crate::plan::unnamed_words(&name, &typed, asked, above) {
             ui.borrow_mut().line(&words);
         }
     }
@@ -924,7 +937,7 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
     if let (None, Some((lower, ctx)), Some(r)) = (&ladder.plan, ladder.lower, &ladder.refusal) {
         return Err(Refusal::unsupported(
             r.what.clone(),
-            format!("{}. It loads at the {lower} level ({ctx} tokens of context): glyd run {model}:{lower}", crate::plan::NAMED_HOLDS),
+            format!("{}. It loads at the {lower} level ({ctx} tokens of context): glyd run {typed}:{lower}", crate::plan::NAMED_HOLDS),
         ));
     }
     if ladder.is_as_asked() || ladder.plan.is_none() || ladder.steps.is_empty() {
@@ -959,10 +972,7 @@ pub(crate) fn degrade_gate(a: &Args, model: &str, layout: Option<Layout>, how: &
             if chosen == asked {
                 "Take them: add --yes (or set GLYD_DEGRADE=yes)".to_string()
             } else {
-                format!(
-                    "Take them: add --yes (or set GLYD_DEGRADE=yes); or name the level yourself: glyd run {}:{chosen}",
-                    level(model, false).map_or(model, |m| m.0)
-                )
+                format!("Take them: add --yes (or set GLYD_DEGRADE=yes); or name the level yourself: glyd run {typed}:{chosen}")
             },
         ));
     }
@@ -2083,7 +2093,7 @@ fn pre_packed(model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<Option<Path
         return Ok(Some(d));
     }
     let Some((hub, remote, wanted)) = store::hub_plan_packed(&repo, level, ui)? else {
-        ui.borrow_mut().line(&no_pre_packed(&short_name(model), level));
+        ui.borrow_mut().line(&no_pre_packed(&said_name(model), level));
         return Ok(None);
     };
     store::download(&hub, &remote, &wanted, &repo, ui)?;
@@ -2100,7 +2110,7 @@ fn plan_level(a: &Args, model: &str, layout: Layout, c: &ModelConfig, gen: Optio
         let devs: Vec<crate::plan::Target> = gpus.iter().map(target).collect();
         return lossy_plan_over(a, model, layout, c, gen, gpu.free, &gpu.name, packed, crate::offload::host_memory(), &devs);
     }
-    let name = short_name(model);
+    let name = said_name(model);
     supported_in(&name, c)?;
     let cfg = Config::of(c, "config.json", gen).map_err(cannot)?;
     let users = if a.pos.first().is_some_and(|c| c == "serve") { users_of(a)? } else { 1 };
@@ -2138,7 +2148,7 @@ fn load_lossy(
         Some(family) => return load_dynamic(a, &model, family, hb_level(&model, layout), served, ui),
         None => {}
     }
-    let name = short_name(&model);
+    let name = said_name(&model);
     let (gpu, gpus) = gpus_pick()?;
     if let Some(r) = machine::gpu_refusal(&gpu, std::env::consts::ARCH) {
         return Err(r);
@@ -2295,7 +2305,7 @@ fn lora_on(e: &mut dyn Gen, dir: &Path, c: &ModelConfig, set: Vec<crate::lora::A
         ui.borrow_mut().line(&format!(
             "LoRA adapter {} ({}): rank {}, alpha {}{}, {} modules, {:.1} MiB on the GPU{}.",
             x.name,
-            x.source,
+            crate::os::tilde(Path::new(&x.source)),
             x.rank,
             x.alpha,
             if x.rslora { " (rsLoRA)" } else { "" },
@@ -2347,7 +2357,7 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     }
     let (t0, started) = (Instant::now(), crate::monitor::clock());
     let model = a.need(1, "MODEL")?.to_string();
-    let name = short_name(&model);
+    let name = said_name(&model);
     let base = levels::split_tag(&model).0.to_string();
     if layout != Layout::Tiered {
         return Err(Refusal::unsupported(
@@ -2380,7 +2390,8 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     let fit = crate::plan::cpu_fit(&sh, free, asked, most).map_err(|why| crate::plan::cpu_refusal(&name, &why))?;
     let why = if crate::plan::device_asked(a)? == Some(crate::plan::RunsOn::Cpu) { "--device cpu" } else { "no GPU was found" };
     ui.borrow_mut().line(&format!("{name} runs on {} ({why}).", crate::runtime::cpu::SLOW_WORDS));
-    ui.borrow_mut().line(&format!("Plan: penguin (lossless) on the CPU: {}.", fit.text()));
+    // (a directory made of a quantized GGUF file or checkpoint: its weights are the file's, decoded, as lossy as it is, never the release's)
+    ui.borrow_mut().line(&cpu_plan_line(crate::quantized::lossy_source(&base).as_ref(), &fit.text()));
     // (the release's own directory: here, in the cache, else downloaded, the disks checked first)
     let dir = if Path::new(&model).join("config.json").exists() {
         PathBuf::from(&model)
@@ -2427,6 +2438,18 @@ fn load_cpu(a: &Args, layout: Layout, served: &str, ui: &RefCell<Ui>) -> Done<(B
     Ok((Box::new(e), tok, chat, defaults, vocab, line, info))
 }
 
+/// The CPU backend's plan line: penguin, lossless where the weights are the release's; where they are a quantized GGUF file's or checkpoint's, decoded
+/// (`source`: `quantized::lossy_source`), as lossy as it is, as the line before it and `/v1/glyd/info` say.
+fn cpu_plan_line(source: Option<&(String, &'static str)>, fit: &str) -> String {
+    match source {
+        None => format!("Plan: penguin (lossless) on the CPU: {fit}."),
+        Some((q, kind)) => {
+            let what = if *kind == "GGUF file" { "file" } else { "checkpoint" };
+            format!("Plan: penguin on the CPU, the quantized {kind}'s weights ({q}) decoded, as lossy as the {what}: {fit}.")
+        }
+    }
+}
+
 /// What a refusal of a model on the CPU backend says to do instead.
 const ANOTHER_ON_CPU: &str = "Run another model on the CPU, or this one on an NVIDIA GPU";
 
@@ -2443,7 +2466,7 @@ fn embedding_of(model: &str, dir: &Path, served: &str) -> Done<()> {
     };
     let Some(spec) = crate::embed::Spec::read(&source).map_err(cannot)? else { return Ok(()) };
     if served.is_empty() {
-        let name = short_name(model);
+        let name = said_name(model);
         return Err(match spec.rank {
             Some(_) => Refusal::new(
                 format!("{name} is a reranker: it scores documents and writes no text"),
@@ -2503,7 +2526,12 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
     let draft =
         draft_dir(a, Some(dir)).filter(|_| one.drafts && plan.draft > 0).map(|d| (d, a.num("draft-tokens", 8usize).unwrap_or(8).clamp(1, plan.chunk - 1)));
     if let Some((d, k)) = &draft {
-        ui.borrow_mut().line(&format!("Drafting with {} ({k} tokens a round; --no-draft runs without it).", d.display()));
+        // (the draft model by its name: --draft's directory, else the one packed with the model, by its repo; never a folder of the cache)
+        let drafter = match a.flag("draft") {
+            Some(_) => dir_said(d),
+            None => levels::draft_repo(name).unwrap_or_else(|| "the draft model packed with it".to_string()),
+        };
+        ui.borrow_mut().line(&format!("Drafting with {drafter} ({k} tokens a round; --no-draft runs without it)."));
     }
     let store = ExpertStore::new();
     let experts = match one.kept {
@@ -2730,7 +2758,7 @@ fn make_hb(model: &str, name: &str, ui: &RefCell<Ui>) -> Done<PathBuf> {
 /// A hummingbird directory (src/hb_pack.rs) asked at a block level of the one-GPU route (Qwen4's kestrel, linnet or wren): refused in words, for its routed
 /// experts are packed at the hummingbird level alone (the planner refuses the same: `plan::sizing::hb_dir_lossy`).
 fn hb_dir_at(model: &str, layout: Layout) -> Done<()> {
-    match crate::plan::sizing::hb_dir_lossy(&short_name(model), model, layout) {
+    match crate::plan::sizing::hb_dir_lossy(&said_name(model), model, layout) {
         Some(r) => Err(r),
         None => Ok(()),
     }
@@ -2788,7 +2816,7 @@ fn dynamic_line(name: &str, family: &str, p: &LoadPlan) -> String {
 }
 
 fn check_dynamic(a: &Args, model: &str, family: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<String> {
-    let name = short_name(model);
+    let name = said_name(model);
     if !matches!(layout, Layout::Tiered | Layout::Hummingbird) {
         return Err(penguin_only(&name, family, model));
     }
@@ -2871,11 +2899,9 @@ fn check_dynamic(a: &Args, model: &str, family: &str, layout: Layout, ui: &RefCe
         }
         None => Err(Refusal::unsupported(
             format!(
-                "{name} needs about {} of GPU memory at {level}, and the {} GPU{} here have {} free",
+                "{name} needs about {} of GPU memory at {level}, and {}",
                 gib(bytes),
-                gpus.len(),
-                if gpus.len() == 1 { "" } else { "s" },
-                gib(gpus.iter().map(|g| g.free).sum::<u64>())
+                crate::plan::gpus_free_words(gpus.len(), &gib(gpus.iter().map(|g| g.free).sum::<u64>()))
             ),
             "A machine whose GPUs have that much memory free runs it (nvidia-smi lists what uses them)",
         )),
@@ -2942,7 +2968,7 @@ fn load_dynamic(
     ui: &RefCell<Ui>,
 ) -> Done<(Box<dyn Gen>, Tok, Option<Chat>, Params, usize, String, Option<server::Info>)> {
     let (t0, started) = (Instant::now(), crate::monitor::clock());
-    let name = short_name(model);
+    let name = said_name(model);
     if !matches!(layout, Layout::Tiered | Layout::Hummingbird) {
         return Err(penguin_only(&name, family, model));
     }
@@ -2975,7 +3001,7 @@ fn load_dynamic(
     // (a mode of the published packs: said, with the form it is served in, and its places told to the server's live numbers)
     if let (true, Some(mode), Some(pack)) = (hb, crate::plan::sizing::mode_named(), crate::plan::sizing::codes_of(&dir)) {
         let form = crate::dynamic::qwen4x::Form::of_mode(mode, &pack);
-        let sides: Vec<String> = form.sides.iter().map(|p| p.display().to_string()).collect();
+        let sides: Vec<String> = form.sides.iter().map(|p| p.file_name().map_or_else(|| crate::os::tilde(p), |n| n.to_string_lossy().into_owned())).collect();
         ui.borrow_mut().line(&format!(
             "Mode: {}; the experts' sidecars: {}; the matrices at {:?}{}.",
             mode.name(),
@@ -3254,7 +3280,7 @@ fn supports_check(tagged: &str, lossy: bool) -> Done<()> {
     let (model, layout) = level(tagged, lossy)?;
     // (a level is asked by a tag or --lossy; the lossless one has no layout, so a tag's presence says it)
     let asked = (model.len() != tagged.len() || layout.is_some()).then(|| layout.map_or("penguin", level_name));
-    let name = short_name(model);
+    let name = said_name(model);
     config_text(model)?;
     if v7_layout(model)?.is_some() || levels::repo_level(model).is_some() {
         return Ok(());
@@ -3370,7 +3396,7 @@ fn check_lossy(a: &Args, model: &str, layout: Layout, ui: &RefCell<Ui>) -> Done<
             }
         }
     }
-    Ok(format!("{}: {}, {} tokens of context, {} level", gpu.name, short_name(model), plan.context, level_name(layout)))
+    Ok(format!("{}: {}, {} tokens of context, {} level", gpu.name, said_name(model), plan.context, level_name(layout)))
 }
 
 /// MODEL made ready at its level (downloaded, packed for this GPU): what `run` does first, for any model it runs. The directory is printed.
@@ -4754,7 +4780,10 @@ mod tests {
         for tag in [":kestrel", ":penguin"] {
             for yes in [true, false] {
                 let r = gate(tag, yes).0.unwrap_err();
-                assert!(r.code == CANNOT && r.fix.contains(crate::plan::NAMED_HOLDS) && r.fix.contains(&format!("glyd run {m}:linnet")), "{tag} {yes}: {r}");
+                assert!(
+                    r.code == CANNOT && r.fix.contains(crate::plan::NAMED_HOLDS) && r.fix.contains(&format!("glyd run {}:linnet", crate::plan::typed_name(m))),
+                    "{tag} {yes}: {r}"
+                );
             }
         }
         assert!(gate(":kestrel", true).0.unwrap_err().what.contains("of the computer's memory"));
@@ -4770,7 +4799,38 @@ mod tests {
                 ),
             "{heard}"
         );
-        assert!(heard.contains(&format!("Name a level to hold it: {m}:linnet")), "{heard}");
+        assert!(heard.contains(&format!("Name a level to hold it: {}:linnet", crate::plan::typed_name(m))), "{heard}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A model given as a GGUF repo's file, read from a folder of the cache: the line that says which lossy level a run takes names it as it was given, with
+    /// the level's tag after its file's (`ORG/NAME-GGUF:Q8_0:linnet`, a name `glyd run` takes), and so does the refusal of a level that does not load; never
+    /// the folder, a path under the home folder (the audit of 2026-12-09 read `Name a level to hold it: /home/USER/.cache/glyd/gguf/...:kestrel`).
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_gguf_s_level_lines_name_it_as_it_was_given() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/headers/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16.json")).unwrap();
+        let dir = dir_with("said-bolt", v["config"].as_str().unwrap());
+        crate::sizes::Table::expand(&crate::sizes::groups_of(&v).unwrap()).write(&dir.join(crate::sizes::GGUF_TENSORS));
+        let m = dir.to_str().unwrap();
+        let given = "said-org/Bolt-GGUF:Q8_0";
+        crate::plan::note_folder(m, given);
+        let gate = |tag: &str| {
+            let model = format!("{m}{tag}");
+            let words = ["serve", model.as_str(), "--users", "1", "--ctx", "4096", "--no-draft", "--machine", "rtx4080s", "--yes"];
+            let ui = RefCell::new(Ui::listening());
+            let a = Args::from(words.iter().map(|s| s.to_string()));
+            let r = tagged(&a).and_then(|(a, l, how)| degrade_gate(&a, m, l, &how, false, &ui).map(|x| x.1));
+            let heard = ui.borrow().heard().join("\n");
+            (r, heard)
+        };
+        let (r, heard) = gate("");
+        assert_eq!(r.unwrap(), Some(Layout::Int5));
+        assert!(heard.contains(&format!("No level was named: {given} runs at the linnet level")), "{heard}");
+        assert!(heard.contains(&format!("Name a level to hold it: {given}:linnet")), "{heard}");
+        assert!(!heard.contains(m), "{heard}");
+        let r = gate(":kestrel").0.unwrap_err();
+        assert!(r.fix.contains(&format!("glyd run {given}:linnet")) && !r.fix.contains(m) && !r.what.contains(m), "{r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5428,6 +5488,81 @@ mod tests {
             assert!(is_empty_input(&std::fs::File::open("/dev/null").unwrap()) && !is_empty_input(&std::fs::File::open("/dev/zero").unwrap()));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The lines a user reads of a model given as a GGUF repo's file or a quantized checkpoint name it as it was given (`plan::said_name`, and with a level's
+    /// tag `plan::typed_name`), never by the folder of the cache that stands for it, a path under the home folder: the audit of 2026-12-09 read
+    /// `Ready in 2s: Aion-1.0-Instruct-2.3B-Q4_K_M-831d86bca948`, `Ready in 3s: 16309dc60b1e` and `Name a level to hold it: /home/USER/.cache/glyd/gguf/...:kestrel`.
+    /// A path under the home folder that a line says is written with `~` for it (`os::tilde_in`), and a draft model's directory by its repo (`dir_said`).
+    #[test]
+    fn the_lines_a_user_reads_name_a_gguf_or_a_quantized_checkpoint_as_given() {
+        let root = std::env::temp_dir().join(format!("glyd-engine-cli-said-{}", std::process::id()));
+        let gguf = root.join("gguf").join("Said-1B-Q4_K_M-636e3b211411");
+        let quantized = root.join("quantized").join("16309dc60b1e");
+        for (folder, given) in [(&gguf, "said-org/Said-1B-GGUF:Q4_K_M"), (&quantized, "said-org/Said-2B-GPTQ")] {
+            let path = folder.display().to_string();
+            let own = folder.file_name().unwrap().to_str().unwrap();
+            // (a folder no model was given for is said by its last part, as before)
+            assert_eq!(said_name(&path), own);
+            crate::plan::note_folder(&path, given);
+            for model in [path.clone(), format!("{path}:kestrel")] {
+                assert_eq!(said_name(&model), given, "{model}");
+                assert_eq!(crate::plan::typed_name(&model), given, "{model}");
+                assert!(!said_name(&model).contains(own) && !crate::plan::typed_name(&model).contains(&path));
+            }
+            // (given with a level, its folder with the same: the name without the level, which the lines say beside it)
+            crate::plan::note_folder(&format!("{path}:wren"), &format!("{given}:wren"));
+            assert_eq!(said_name(&format!("{path}:wren")), given);
+        }
+        // (a Hub id is its name after the org, as before; a directory given by its path, its last part)
+        assert_eq!(said_name("google/gemma-4-12B-it"), "gemma-4-12B-it");
+        assert_eq!(crate::plan::typed_name("google/gemma-4-12B-it:kestrel"), "google/gemma-4-12B-it");
+        if cfg!(unix) {
+            let tilde = |p: &str, home: &str| crate::os::tilde_in(Path::new(p), Path::new(home));
+            assert_eq!(tilde("/home/u/.cache/glyd/engine/x-mma", "/home/u"), "~/.cache/glyd/engine/x-mma");
+            assert_eq!(tilde("/home/u", "/home/u"), "~");
+            assert_eq!(tilde("/home/uv/x", "/home/u"), "/home/uv/x");
+            assert_eq!(tilde("/data/models/x", "/home/u"), "/data/models/x");
+            assert_eq!(tilde("/home/u/x", ""), "/home/u/x");
+            assert_eq!(tilde("/home/u/x", "/"), "/home/u/x");
+        }
+        let snapshot = Path::new("hub").join("models--google--gemma-4-12B-it-assistant").join("snapshots").join("0123abcd");
+        assert_eq!(dir_said(&snapshot), "google/gemma-4-12B-it-assistant");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The CPU backend's plan line says lossless only of the release's weights: of a quantized GGUF file's or checkpoint's, decoded, it says they are as
+    /// lossy as the file (the audit of 2026-12-09 read `Plan: penguin (lossless) on the CPU` of LFM3-1.7B-GGUF:Q4_K_M, after the line that said it was lossy).
+    #[test]
+    fn the_cpu_plan_line_says_lossless_only_of_the_releases_weights() {
+        assert_eq!(cpu_plan_line(None, "F"), "Plan: penguin (lossless) on the CPU: F.");
+        let gguf = cpu_plan_line(Some(&("Q4_K".to_string(), "GGUF file")), "F");
+        assert!(!gguf.contains("lossless") && gguf.contains("quantized GGUF file's weights (Q4_K)") && gguf.contains("as lossy as the file"), "{gguf}");
+        let ckpt = cpu_plan_line(Some(&("GPTQ int4".to_string(), "checkpoint")), "F");
+        assert!(!ckpt.contains("lossless") && ckpt.contains("as lossy as the checkpoint"), "{ckpt}");
+    }
+
+    /// The start lines of run, serve and prepare name a model by `plan::said_name`: no function of this file takes `short_name` of MODEL for the name its
+    /// lines say, which of a GGUF's or a quantized checkpoint's folder of the cache is that folder's name.
+    #[test]
+    fn no_line_names_a_model_by_the_folder_that_stands_for_it() {
+        let src = include_str!("cli.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(!src.contains("let name = short_name("), "name the model by plan::said_name");
+        assert!(!src.contains("Drafting with {} ("), "the draft model by its name");
+    }
+
+    /// `glyd fit --machine 8xh100` and `glyd run` take GPU 0 of GPUs with equal room, at every level (`plan::first_most`): penguin's plan was on GPU 7 and the
+    /// lossy levels' on GPU 0 of the same eight H100s (the audit of 2026-12-09).
+    #[test]
+    fn of_equal_gpus_the_first_is_taken() {
+        let room = [(0, 79u64), (1, 79), (2, 79), (7, 79)];
+        assert_eq!(crate::plan::first_most(room.iter().copied(), |r| r.1), Some((0, 79)));
+        assert_eq!(crate::plan::first_most([(0, 10u64), (1, 79), (2, 79)], |r| r.1), Some((1, 79)));
+        assert_eq!(crate::plan::first_most(Vec::<(i32, u64)>::new(), |r| r.1), None);
+        assert_eq!(crate::plan::sizing::plan_cuts(&[10, 10], 5, &room), Some((Vec::new(), vec![0])));
+        assert_eq!(crate::plan::gpus_free_words(1, "15.2 GiB"), "the GPU here has 15.2 GiB free");
+        assert_eq!(crate::plan::gpus_free_words(8, "632.0 GiB"), "the 8 GPUs here have 632.0 GiB free");
     }
 
     /// A GGUF repo's file (`REPO-GGUF:Q4_K_M`) and a quantized checkpoint (`ORG/NAME-GPTQ`) are served from a folder of the cache that stands for each

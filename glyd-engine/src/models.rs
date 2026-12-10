@@ -705,7 +705,7 @@ pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
             // as its own)
             let bytes = dir_bytes(&e.path().join("blobs")) + shared_blobs(&e.path(), cache).iter().map(|(_, n)| n).sum::<u64>();
             let (level, name) = describe(&repo, m);
-            let level = gguf_level(&e.path()).unwrap_or(level);
+            let level = gguf_level(&e.path()).or_else(|| quantized_level(&e.path(), &repo)).unwrap_or(level);
             Some(Local { repo, bytes, level, name })
         })
         .collect();
@@ -713,8 +713,23 @@ pub fn scan(cache: &Path, m: &Manifest) -> Vec<Local> {
     out
 }
 
+/// What `ls` says in place of a level of a Hub cache directory `dir` whose config.json names a quantized form the engine decodes
+/// (`quantized::scheme_of`: AWQ, GPTQ, ModelOpt NVFP4, compressed-tensors' integer packs): the form, and `lossy`, as `fit`, `run`, `serve` and
+/// `/v1/glyd/info` say it (`GPTQ INT4, lossy`: the checkpoint's weights are its codes', not the release's). None for another repo.
+fn quantized_level(dir: &Path, repo: &str) -> Option<String> {
+    for snap in std::fs::read_dir(dir.join("snapshots")).ok()?.flatten() {
+        let Some(config) = std::fs::read_to_string(snap.path().join("config.json")).ok().and_then(|t| glyd_gpu::json::parse(&t).ok()) else { continue };
+        let hf = std::fs::read_to_string(snap.path().join("hf_quant_config.json")).ok().and_then(|t| glyd_gpu::json::parse(&t).ok());
+        if let Ok(Some(s)) = crate::quantized::scheme_of(&config, hf.as_ref(), repo) {
+            return Some(format!("{}, lossy", s.name()));
+        }
+    }
+    None
+}
+
 /// What `ls` says in place of a level of a Hub cache directory `dir` that holds GGUF files and no config.json: `gguf` and the files' quantizations as
-/// their names say them (`gguf q4_k_m,q8_0`: a quantized file's weights are the file's, not the release's). None for another repo.
+/// their names say them, and `lossy` where one of them is quantized (`gguf q4_k_m,q8_0, lossy`: a quantized file's weights are the file's, not the
+/// release's; `gguf bf16` holds the release's values). None for another repo.
 fn gguf_level(dir: &Path) -> Option<String> {
     let mut quants: Vec<String> = Vec::new();
     let mut any = false;
@@ -731,7 +746,12 @@ fn gguf_level(dir: &Path) -> Option<String> {
         }
     }
     quants.sort();
-    any.then(|| if quants.is_empty() { "gguf".to_string() } else { format!("gguf {}", quants.join(",")) })
+    let lossy = quants.iter().any(|q| !matches!(q.as_str(), "bf16" | "f16" | "f32"));
+    any.then(|| match (quants.is_empty(), lossy) {
+        (true, _) => "gguf".to_string(),
+        (false, false) => format!("gguf {}", quants.join(",")),
+        (false, true) => format!("gguf {}, lossy", quants.join(",")),
+    })
 }
 
 /// Whether `dir` (a name in the cache of packed copies) is the packed copy of `repo`: `ORG--NAME`, the revision's first eight characters where it has one, and the layout
@@ -2004,8 +2024,26 @@ mod tests {
             std::fs::write(snap.join(f), b"x").unwrap();
         }
         let got = scan(&d, &m);
-        assert_eq!(got.iter().find(|l| l.repo == "someone/else").unwrap().level, "gguf q4_k_m,q8_0");
+        assert_eq!(got.iter().find(|l| l.repo == "someone/else").unwrap().level, "gguf q4_k_m,q8_0, lossy");
         assert_eq!(got.iter().find(|l| l.repo == "Qwen/Qwen3.5-9B").unwrap().level, "penguin");
+        // (16-bit files alone hold the release's values: not lossy)
+        for f in ["m-Q4_K_M.gguf", "m-Q8_0.gguf"] {
+            std::fs::remove_file(snap.join(f)).unwrap();
+        }
+        std::fs::write(snap.join("m-BF16.gguf"), b"x").unwrap();
+        assert_eq!(scan(&d, &m).iter().find(|l| l.repo == "someone/else").unwrap().level, "gguf bf16");
+        // a quantized checkpoint (its config.json's quantization_config, a form the engine decodes) is said by its form and lossy, not penguin; a
+        // config with no quantization_config stays penguin
+        let snap = d.join("models--Qwen--Qwen3.5-9B/snapshots/abc");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(
+            snap.join("config.json"),
+            br#"{"model_type": "qwen3_5", "quantization_config": {"quant_method": "gptq", "bits": 4, "group_size": 128}}"#,
+        )
+        .unwrap();
+        assert_eq!(scan(&d, &m).iter().find(|l| l.repo == "Qwen/Qwen3.5-9B").unwrap().level, "GPTQ INT4, lossy");
+        std::fs::write(snap.join("config.json"), br#"{"model_type": "qwen3_5"}"#).unwrap();
+        assert_eq!(scan(&d, &m).iter().find(|l| l.repo == "Qwen/Qwen3.5-9B").unwrap().level, "penguin");
         std::fs::remove_dir_all(d).ok();
     }
 
