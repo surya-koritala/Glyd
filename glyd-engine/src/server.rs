@@ -36,8 +36,11 @@ mod frontend {
     }
 }
 mod ollama;
+mod rerank;
 /// `GET /api/version`'s answer, which the service gives too (src/service.rs).
 pub(crate) use ollama::version_json as ollama_version_json;
+/// The reranking, scoring and classification routes (src/server/rerank.rs), which the service passes to the model named as it passes /v1's.
+pub(crate) use rerank::PATHS as RANK_PATHS;
 mod overflow;
 mod responses;
 pub(crate) mod stored;
@@ -3849,11 +3852,12 @@ fn guarded(path: &str) -> bool {
         || TOKEN_PATHS.contains(&path)
         || INFO_PATHS.contains(&path)
         || OTHER_GUARDED.contains(&path)
+        || RANK_PATHS.contains(&path)
         || not_here(path).is_some()
 }
 
-const POOLING: &str = "Glyd serves an embedding model's vectors at POST /v1/embeddings (and Ollama's /api/embed): it has no classification, score, \
-     rerank or raw pooling route.";
+const POOLING: &str = "Glyd serves an embedding model's vectors at POST /v1/embeddings (and Ollama's /api/embed), and a reranker's scores at POST \
+     /v1/rerank, /score and /classify: it has no raw pooling, Cohere embed or generative scoring route.";
 const AUDIO: &str = "Glyd serves text and images in: it has no audio, transcription or realtime API.";
 const PICTURES: &str = "Glyd writes text: it makes no images or videos.";
 const ADAPTERS: &str = "Glyd loads LoRA adapters as it starts (glyd serve MODEL --lora NAME=PATH, or a variant's ADAPTER), not while it runs: start the server again with the adapter.";
@@ -3876,13 +3880,6 @@ const NOT_HERE: &[(&str, &str)] = &[
     ("/v2/embed", POOLING),
     ("/pooling", POOLING),
     ("/encode", POOLING),
-    ("/classify", POOLING),
-    ("/v1/classify", POOLING),
-    ("/score", POOLING),
-    ("/v1/score", POOLING),
-    ("/rerank", POOLING),
-    ("/v1/rerank", POOLING),
-    ("/v2/rerank", POOLING),
     ("/generative_scoring", POOLING),
     ("/v1/decisions", POOLING),
     ("/v1/systemone", POOLING),
@@ -4096,7 +4093,8 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         && matches!(
             path.as_str(),
             "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" | "/v1/messages/count_tokens" | "/v1/embeddings"
-        ))
+        )
+        || (req.method == "POST" && RANK_PATHS.contains(&path.as_str())))
         || path.starts_with("/api/")
         || (req.method == "GET" && path == "/health_generate");
     if to_engine {
@@ -4124,7 +4122,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     }
     // (an embedding model writes no text: a request for a reply is refused in words, in its API's own form, before anything runs)
     if ctx.rt.embedding.get().is_some() && generates(&req.method, &path) {
-        let why = embeddings::not_text(name);
+        let why = embeddings::not_text(name, ctx.rt.embedding.get().is_some_and(|e| e.rank.is_some()));
         ctx.rt.figures.refused(400);
         let body = if path.starts_with("/v1/messages") {
             anthropic::anthropic_body(400, &why)
@@ -4279,7 +4277,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             let body = format!("{{\"object\":\"list\",\"data\":[{data}],\"has_more\":false,\"first_id\":{},\"last_id\":{}}}", jstr(name), jstr(last));
             respond_with(&mut *s, 200, "application/json", &cors, body.as_bytes());
         }
-        ("POST", p) if matches!(p, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings") || counts(p) || decodes(p) => {
+        ("POST", p) if matches!(p, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings") || counts(p) || decodes(p) || RANK_PATHS.contains(&p) => {
             let chat = p == "/v1/chat/completions";
             if let Err(mut s) = send_job(tx, Job::Http { s, req, chat, id }) {
                 respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
@@ -4325,6 +4323,7 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         (_, "/v1/chat/completions") | (_, "/v1/completions") | (_, "/v1/models") | (_, "/v1/responses") | (_, "/v1/embeddings") => {
             respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
         }
+        (_, p) if RANK_PATHS.contains(&p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
         (_, p) if INFO_PATHS.contains(&p) => respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes()),
         // (the server's properties as llama.cpp's clients ask for them: the template is the model's thread's to read)
         ("GET", "/props") => {
@@ -5052,6 +5051,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                 as_caller(req.auth.as_deref(), || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
                     Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
+                    Some(p) if RANK_PATHS.contains(&p) => rerank::handle(&sh, &tx, s, &req, p),
                     Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
                     Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
                     Some("/health_generate") => health_generate(&sh, &tx, s, &req),
@@ -5961,9 +5961,25 @@ pub(crate) mod tests {
     ) -> std::net::SocketAddr {
         let words: Vec<String> = (1..=1100).map(|i| format!(" w{i}")).collect();
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        serve_fake_tok(f, crate::tok::tests::toy(&refs), chat, operator, users, local_only, key, refused, rt)
+    }
+
+    /// `serve_fake_as` with the tokenizer `tok` (a toy one whose words a text's are: `tok::tests::toy`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn serve_fake_tok(
+        f: Fake,
+        tok: Tok,
+        chat: Option<Chat>,
+        operator: Operator,
+        users: usize,
+        local_only: bool,
+        key: Option<&str>,
+        refused: &'static [(&'static str, &'static str)],
+        rt: Arc<crate::runtime::context::Context>,
+    ) -> std::net::SocketAddr {
         let window = f.store.len() * crate::kv::PAGE;
         let shared = Arc::new(Shared {
-            tok: crate::tok::tests::toy(&refs),
+            tok,
             chat,
             name: "fake".to_string(),
             defaults: Params { temperature: 1.0, ..Params::default() },
@@ -10033,10 +10049,17 @@ pub(crate) mod tests {
         assert_eq!(post("/invocations", "{}", true).0, 400);
         assert_eq!(ask(addr, "GET", "/invocations", &[("Host", "x"), key]).0, 405);
         // another server's route that Glyd has not: 501 with what to use, behind the key as the API is
-        for p in ["/v1/rerank", "/generate", "/v2/models/m/infer", "/sleep", "/v1/audio/transcriptions", "/cohere/v2/chat"] {
+        for p in ["/pooling", "/generate", "/v2/models/m/infer", "/sleep", "/v1/audio/transcriptions", "/cohere/v2/chat"] {
             assert_eq!(post(p, "{}", false).0, 401, "{p}");
             let (st, b) = post(p, "{}", true);
             assert!(st == 501 && at(&json::parse(&b).unwrap(), &["error", "message"]).as_str().is_some_and(|m| m.starts_with("Glyd")), "{p}: {st} {b}");
+        }
+        // (the reranking, scoring and classification routes: behind the key, and a model that writes text refuses them in words)
+        for p in RANK_PATHS {
+            assert_eq!(post(p, r#"{"query":"q","documents":["d"]}"#, false).0, 401, "{p}");
+            let (st, b) = post(p, r#"{"query":"q","documents":["d"]}"#, true);
+            assert!(st == 400 && b.contains("not a reranker or an embedding model"), "{p}: {st} {b}");
+            assert_eq!(ask(addr, "GET", p, &[("Host", "x"), key]).0, 405, "{p}");
         }
         assert_eq!(ask(addr, "GET", "/v2/health/live", &[("Host", "x")]).0, 200, "KServe's health is not among them");
         // SGLang's readers of a text: behind the key, and a body with no text is 400
