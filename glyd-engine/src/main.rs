@@ -1,6 +1,6 @@
 //! glyd-engine: Glyd's own inference engine (the families of src/support.rs on CUDA).
 //!
-//!   glyd-engine run MODEL[:LEVEL] [--prompt TEXT] [--no-think] [--context N] [--users N] [--port N] [--host H] [--temp T] [--layout auto|mma|mma12] [--expert-cache GIB] [--host-memory GIB]
+//!   glyd-engine run MODEL[:LEVEL] [--prompt TEXT] [--no-think] [--context N] [--temp T] [--expert-cache GIB] [--host-memory GIB]   (glyd help run: every flag)
 //!                                                             what `glyd run` starts: the model made ready on the first run (downloaded, packed for this GPU,
 //!                                                             its KV tables made), then a chat in the terminal and at one URL, or one answer with --prompt
 //!                                                             LEVEL: penguin (lossless; with no level named, the first that loads on this computer), kestrel (about 6.5 bits per weight; --lossy is the same), linnet (about 5.5), wren (about 4.5)
@@ -11,7 +11,7 @@
 //!                                                             experts in the packed directory, on the SSD, and reads one when the router asks for it
 //!   glyd-engine serve MODEL [--port N] [--host H] [--context N] [--users N] [--host-memory GIB]   the OpenAI-compatible API and the chat page
 //!   glyd-engine fetch MODEL                                      the model's files downloaded into the Hugging Face cache (no GPU)
-//!   glyd-engine prepare MODEL [--layout ...]                     downloaded and packed for this GPU, the KV tables left for the first run
+//!   glyd-engine prepare MODEL[:LEVEL]                            downloaded and packed for this GPU, the KV tables left for the first run
 //!   glyd-engine doctor | login | supports MODEL                  what this computer has for it; a Hugging Face token saved; whether the engine runs MODEL (exit 3: no)
 //!   glyd-engine preflight [MODEL[:LEVEL]] [--costs]               whether the engine will certainly run MODEL on this computer, said before anything is downloaded (exit 3: no, and why on stderr); --costs: its cost profile
 //!   glyd-engine costs MODEL[:LEVEL] [--predict [--rates FILE]]    the model's cost profile at the level (what each layer holds, what a token reads; docs/cost-profile.md), and predicted decode speed

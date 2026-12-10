@@ -615,7 +615,8 @@ pub(crate) fn start_server(model: &str, a: &Args, users: usize) -> Result<Server
     // (the bench is its server's one caller: the server may tell what its prompts found in the cache, for `prefix_hit_rate`)
     cmd.env("GLYD_ENGINE_CACHED_USAGE", "1");
     cmd.args(["serve", model, "--host", "127.0.0.1", "--port", &port.to_string()]);
-    for f in ["ctx", "layout", "chunk", "expert-cache", "host-memory"] {
+    // (the flags of the bench that are its server's too: `serve` refuses one it does not take)
+    for f in ["ctx", "context", "expert-cache", "host-memory"] {
         if let Some(v) = a.flag(f) {
             cmd.args([format!("--{f}"), v.to_string()]);
         }
