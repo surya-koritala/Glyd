@@ -135,7 +135,7 @@ fn no_engine_in(cmd: &str, image: Option<&str>) -> String {
     let why = if cfg!(target_os = "linux") && image == Some("cpu") {
         "Glyd's engine is not installed here: this is the image of the compression program alone (ghcr.io/surya-koritala/glyd:cpu). The engine is in the image ghcr.io/surya-koritala/glyd, which runs models on the CPU backend without a GPU (correct and slow): docker run --rm ghcr.io/surya-koritala/glyd doctor; and on an NVIDIA GPU given to it: docker run --rm --gpus all ghcr.io/surya-koritala/glyd doctor"
     } else if cfg!(target_os = "linux") {
-        "Glyd's engine is not installed here: this glyd has the compression commands alone (as the PyPI package's has), and there is no glyd-engine beside it or on PATH. On Linux (an NVIDIA GPU, or the CPU backend where there is none): curl -LsSf https://getglyd.com/install.sh | sh"
+        "Glyd's engine is not installed here: this glyd has the compression commands alone (as the PyPI package's has), and there is no glyd-engine beside it or on PATH. On Linux with an NVIDIA GPU: curl -LsSf https://getglyd.com/install.sh | sh (with none, the CPU backend: sh -s -- --engine=cpu)"
     } else if cfg!(windows) {
         "Glyd's engine is not installed here: this glyd has the compression commands alone, and there is no glyd-engine beside it or on PATH. On Windows with an NVIDIA GPU, in PowerShell: irm https://getglyd.com/install.ps1 | iex"
     } else if cfg!(target_os = "macos") {
