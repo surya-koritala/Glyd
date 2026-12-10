@@ -4478,7 +4478,7 @@ pub fn cases() -> Vec<Case> {
         },
         Case {
             id: "dense-generic",
-            family: "the plain dense kind's case with its config's type names taken out: no builder takes it, its description read from its files (runtime/generic.rs), on the executor",
+            family: "the plain dense kind's case with its config's type names taken out: no builder takes it, its description read from its files (runtime/generic/), on the executor",
             weights: Weights::Random(dense_generic_random),
             engine: dense_engine,
             cpu: Some(described_cpu),
@@ -4488,7 +4488,7 @@ pub fn cases() -> Vec<Case> {
         },
         Case {
             id: "mellum-generic",
-            family: "Mellum 2's case with its config's type names taken out: no builder takes it, its description read from its files (runtime/generic.rs), on the executor",
+            family: "Mellum 2's case with its config's type names taken out: no builder takes it, its description read from its files (runtime/generic/), on the executor",
             weights: Weights::Random(mellum_generic_random),
             engine: dense_engine,
             cpu: Some(described_cpu),
