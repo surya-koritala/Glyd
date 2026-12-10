@@ -87,16 +87,18 @@ runs:
       shell: bash
       run: |
         # (the cores and the memory this job may use: the machine's, or less where a cgroup on the way up from the job's limits them, as the PC's runner
-        # services do: CPUQuota=800%, MemoryMax=12G)
+        # services do: CPUQuota=800%, MemoryMax=12G. In a container the job's cgroup is "/": the walk reads /sys/fs/cgroup itself, the container's own
+        # limits, and stops there; it climbed past it to / and never ended, which hung the release's CLI jobs in their manylinux containers)
         cores=$(nproc)
         mem=$(( $(awk '/^MemTotal:/ { print $2 }' /proc/meminfo) / 1024 ))
         d=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup 2> /dev/null)
-        while [ -d "$d" ] && [ "$d" != /sys/fs/cgroup ]; do
+        d=${d%/}
+        while [ -d "$d" ]; do
           if [ -r "$d/memory.max" ] && v=$(cat "$d/memory.max") && [ "$v" != max ] && [ $((v / 1048576)) -lt "$mem" ]; then mem=$((v / 1048576)); fi
           if [ -r "$d/cpu.max" ] && read -r quota period < "$d/cpu.max" && [ "$quota" != max ] && [ $(( (quota + period - 1) / period )) -lt "$cores" ]; then
             cores=$(( (quota + period - 1) / period ))
           fi
-          d=$(dirname "$d")
+          case "$d" in /sys/fs/cgroup/?*) d=$(dirname "$d") ;; *) break ;; esac
         done
         n=$(( (mem - 3072) / 1536 ))
         [ "$n" -le "$cores" ] || n=$cores

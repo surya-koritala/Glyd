@@ -693,18 +693,21 @@ pub const CMDS: &[Cmd] = &[
         name: "ls",
         args: "",
         summary: "the models downloaded, with their level and size on disk",
-        detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size. The packed copies made for this GPU \
-                 are totalled below.",
+        detail: "A model's 16-bit copies decoded from its GGUF files or quantized weights are listed under it, with their size, and LoRA adapters apart, with \
+                 their base model. The packed copies made for this GPU are totalled below, and what was made for models that are not downloaded (their Hub files \
+                 gone) is listed by the name glyd rm takes.",
         flags: &["json", "all"],
         own: &[],
     },
     Cmd {
         name: "rm",
         args: "MODEL[:LEVEL]",
-        summary: "take a model out of the cache, and its packed copies",
-        detail: "A name with no level takes every level of the model, and the copies decoded from its GGUF files or quantized weights. A file the Hub cache's \
-                 shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes out the copies decoded from that file (the file stays). \
-                 No other model's files are touched.",
+        summary: "take a model out of the cache, and what was made from it",
+        detail: "A name with no level takes every level of the model, and what glyd made from it: the copies decoded from its GGUF files or quantized weights, \
+                 its packed copies, saved experts and hummingbird directory, whether or not its files are still in the Hub's cache. REPO:Q4_K_M takes one of a \
+                 GGUF repo's files and its copies. A file the Hub cache's shared blob store holds goes where no other repo links to it. glyd rm FILE.gguf takes \
+                 out the copies decoded from that file (the file stays), and a name glyd ls lists under what was made for models that are not downloaded \
+                 (gguf/STEM-KEY) that copy. No other model's files are touched.",
         flags: &["offline"],
         own: &[],
     },
