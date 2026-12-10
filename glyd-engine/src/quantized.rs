@@ -2554,6 +2554,47 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A release of each of compressed-tensors' other forms and of ModelOpt's NVFP4, recorded (tests/fixtures/headers), each against its family's
+    /// bf16 release: the form its config names, every matrix it decodes of the release's name and shape, and the description made of the directory
+    /// it decodes into the release's own (its blocks, roles and shapes). Aion's NVFP4 (`PureTensorAI/Aion-1.0-Instruct-2.3B-NVFP4A16`,
+    /// 2026-11-20), Dory's MXFP8 and NVFP4 (`nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8` and `-NVFP4`, 2026-10-16), Granite 4.2's MXFP4
+    /// (`quark75/granite-4.2-3b-MXFP4A16-GPTQ`, 2026-09-24), Granite Docling's FP8 a channel (`UntrainedExperts/granite-docling-v2-2b-FP8`,
+    /// 2026-12-05) and 8-bit integers (`Beling86/granite-docling-v2-2b-W8A8-INT8`, 2026-12-09, its activations quantized too: not applied).
+    #[test]
+    fn a_release_of_each_form_decodes_to_its_bf16_release() {
+        let header = |f: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers").join(f)).unwrap()).unwrap()
+        };
+        let table = |h: &serde_json::Value| crate::sizes::Table::expand(&crate::sizes::groups_of(h).unwrap());
+        for (q, bf, form, matrices) in [
+            ("Aion-1.0-Instruct-2.3B-NVFP4A16.json", "Aion-1.0-Instruct-2.3B.json", "compressed-tensors NVFP4", 196),
+            ("NVIDIA-Nemotron-Labs-Dory1.0-4B-MXFP8.json", "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json", "compressed-tensors MXFP8", 288),
+            ("NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4.json", "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json", "ModelOpt NVFP4", 288),
+            ("granite-4.2-3b-MXFP4A16-GPTQ.json", "granite-4.2-3b.json", "compressed-tensors MXFP4", 280),
+            ("granite-docling-v2-2b-FP8.json", "granite-docling-v2-2b.json", "compressed-tensors FP8", 168),
+            ("granite-docling-v2-2b-W8A8-INT8.json", "granite-docling-v2-2b.json", "compressed-tensors INT8", 330),
+        ] {
+            let (h, b) = (header(q), header(bf));
+            let t: Tensors = table(&h).rows.into_iter().map(|r| (r.name, (r.dtype, r.shape))).collect();
+            let c = json::parse(h["config"].as_str().unwrap()).unwrap();
+            let s = scheme_of(&c, None, q).unwrap_or_else(|r| panic!("{q}: {}", r.what)).unwrap_or_else(|| panic!("{q}: no form"));
+            assert_eq!(s.name(), form, "{q}");
+            let o = outs(&s, &t, q).unwrap_or_else(|r| panic!("{q}: {}", r.what)).unwrap();
+            let decoded = o.iter().filter(|x| x.from != From::Copy).count();
+            assert_eq!(decoded, matrices, "{q}");
+            let released: BTreeMap<String, Vec<u64>> = table(&b).rows.into_iter().map(|r| (r.name, r.shape)).collect();
+            for x in o.iter().filter(|x| x.from != From::Copy) {
+                assert_eq!(released.get(&x.name), Some(&x.shape), "{q}: {}", x.name);
+            }
+            let (made, t16) = decoded(&serde_json::from_str(h["config"].as_str().unwrap()).unwrap(), &t).unwrap();
+            let have: std::collections::BTreeSet<String> = t16.into_keys().collect();
+            let d = crate::runtime::describe::describe_held(&made, &have).unwrap_or_else(|e| panic!("{q}: {}", e.msg));
+            let rel: serde_json::Value = serde_json::from_str(b["config"].as_str().unwrap()).unwrap();
+            let r = crate::runtime::describe::describe(&rel).unwrap_or_else(|e| panic!("{bf}: {}", e.msg));
+            assert_eq!(format!("{:?}", (&d.desc, &d.blocks, &d.shapes)), format!("{:?}", (&r.desc, &r.blocks, &r.shapes)), "{q}");
+        }
+    }
+
     /// NF4's 16 levels, as bitsandbytes' quant_map stores them.
     const NF4: [f32; 16] = [
         -1.0,
