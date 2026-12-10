@@ -8,7 +8,7 @@
 //!     cargo xtask ci-restore-mtimes MANIFEST.json          # a kept target directory: a checkout's files get their old times (ci_restore_mtimes.rs)
 //!     cargo xtask site-release RELEASE.json v0.26.0        # the site's data/release.json names the release (site_release.rs)
 //!     cargo xtask wheel --bin target/release/glyd --version 0.36.0 --platform TAG --out DIR   # the PyPI package: the glyd program as a binary wheel (wheel.rs)
-//!     cargo xtask wheel-check WHEEL --version 0.36.0       # the wheel holds the program as its one script and the metadata, and nothing else (wheel_check.rs)
+//!     cargo xtask wheel-check WHEEL --version 0.36.0 [--install PREFIX]   # the wheel holds the program and its metadata and nothing else, PyPI takes it, the program runs where its tag says (wheel_check.rs)
 //!     cargo xtask pack-listing PACKED_DIR OUT_DIR          # the sha256 of every tensor and file of a pack (cpu_pack.rs; the CPU pack action's listing)
 //!     cargo xtask pack-check GLYD_JSON MODEL REVISION LEVEL   # a pod's pack is of this model, revision and level (cpu_pack.rs)
 //!     cargo xtask peak COMMAND [ARGS...]                   # a command run, and its peak resident memory and its time said (cpu_pack.rs)
@@ -24,6 +24,7 @@
 //!
 //! A task prints what it did, or says what is wrong on stderr and exits 1 (2: the command line was not understood).
 
+mod binfmt;
 mod bump_formula;
 mod bump_version;
 mod changelog_insert;
@@ -84,7 +85,7 @@ const TASKS: &str = "tasks:
   ci-restore-mtimes MANIFEST.json
   site-release RELEASE.json TAG
   wheel --bin PATH --version V --platform TAG --out DIR [--license FILE]
-  wheel-check WHEEL --version V
+  wheel-check WHEEL --version V [--install PREFIX]
   pack-listing PACKED_DIR OUT_DIR
   pack-check GLYD_JSON MODEL REVISION LEVEL
   peak COMMAND [ARGS...]
