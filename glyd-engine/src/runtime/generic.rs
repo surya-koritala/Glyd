@@ -1633,6 +1633,7 @@ mod tests {
         ("headers/Hy4-flash.json", "refused: config keys bitwise_backward_align, compressed_indexer_candidate_topk", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/Hy4-preview.json", "refused: config keys bitwise_backward_align, enable_ihc", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/Inkling-2-Small-MXFP8.json", "refused: config keys model_max_length, d_rel", "relative-position logits, short convolutions and an L2 clip: the family's own keys"),
+        ("headers/Inkling-2-Mini.json", "refused: config keys model_max_length, d_rel", "Inkling 2 Mini, its NVFP4 and MXFP8 stacks held as the 16-bit directory they decode into: relative-position logits, short convolutions and an L2 clip"),
         ("headers/Inkling-Small.json", "refused: config keys model_max_length, d_rel", "relative-position logits, short convolutions and an L2 clip: the family's own keys"),
         ("headers/Inkling.json", "refused: config keys model_max_length, d_rel", "relative-position logits, short convolutions and an L2 clip: the family's own keys"),
         ("headers/Intern-S2-Mobius.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
