@@ -114,6 +114,10 @@ pub struct Table {
 impl Table {
     /// A directory's safetensors files, by their headers.
     pub fn from_dir(dir: &Path) -> Result<Table, String> {
+        // (a hummingbird directory's planning directory, held in memory: src/hb_pack.rs `plan_dir`)
+        if let Some(t) = crate::hb_pack::planned_table(dir) {
+            return Ok(t);
+        }
         // (the files' own headers first: a table file beside real weights is not believed. A planning directory made from a GGUF (`gguf::plan_dir`) has no weights, and holds its
         // tensors in a file of its own)
         let ck = match glyd_gpu::safetensors::Checkpoint::open(dir) {

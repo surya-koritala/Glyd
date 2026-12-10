@@ -4,7 +4,8 @@
 //!
 //! A request is JSON. `{"lists": true}` gives the presets as `--machine FILE` reads them, and the levels' names. A plan's is `{"model": "ORG/NAME",
 //! "record": RECORD, "level": "kestrel", "context": 8192, "users": 4, "machine": "rtx4080s"}`: RECORD is the release's recorded header
-//! (`sizes::header_record`: its config.json and its tensors as groups), or `{"config": "..."}` alone (the planner's estimate from the config), and the
+//! (`sizes::header_record`: its config.json and its tensors as groups, and where its hummingbird level is a published codes pack, those packs' meta.json
+//! in their recorded form as `codes_packs`: `plan::Given::packs`), or `{"config": "..."}` alone (the planner's estimate from the config), and the
 //! machine is a preset's name or `{"preset": "rtx4080s", "gpus": 2, "gpu_gib": 24, "ram_free_gib": 64}` (the preset with its GPUs' count, their
 //! memory or the computer's free memory changed). The answer is JSON too: `fit`'s exit status (0, 3 where `run` would refuse, 1), its `--json` and its
 //! text, the refusal it says after them, the command that says the same on a computer, the machine file a changed machine is (null for a preset), and
@@ -86,7 +87,9 @@ fn plan_of(r: &Value) -> Result<Value, String> {
         }
     }
     let command = format!("glyd {}", words.join(" "));
-    let _given = GivenFor::new(Given { model: model.clone(), config, table, machine: file.as_ref().map(Value::to_string) });
+    // (a release whose hummingbird level is a published codes pack: its packs' meta.json in their recorded form, `codes_packs`, as gen-fit-models gives them)
+    let packs = record.get("codes_packs").filter(|p| p.is_object()).cloned();
+    let _given = GivenFor::new(Given { model: model.clone(), config, table, machine: file.as_ref().map(Value::to_string), packs });
     let (code, json, text, refusal) = match fit_report(&Args::from(words)) {
         Ok(f) => (f.refusal.as_ref().map_or(0, |r| r.code), f.json, f.text, f.refusal),
         Err(r) => (r.code, Value::Null, String::new(), Some(r)),

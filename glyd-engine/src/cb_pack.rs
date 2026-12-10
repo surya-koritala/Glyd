@@ -83,11 +83,33 @@ pub struct LayerMap {
     pub descs: Vec<ExpertDesc>,
 }
 
+/// The meta.json of packs a plan reads that no disk holds (`hold_meta`): a published pack's, read from the Hub or given with a release (the guide's
+/// calculator, src/calculator.rs), by the directory that stands for each.
+static HELD: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Holds `text` in memory as the meta.json of the pack `dir`, which no disk needs to hold (#449: `fit` wrote a published pack's into the cache, and the
+/// calculator's WebAssembly writes no file): `open_dims` reads it there. The first text held for a directory stays.
+pub fn hold_meta(dir: &Path, text: &str) {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.iter().any(|(d, _)| d == dir) {
+        held.push((dir.to_path_buf(), text.to_string()));
+    }
+}
+
+/// The meta.json of the pack `dir` held in memory (`hold_meta`); None where none is.
+pub fn held_meta(dir: &Path) -> Option<String> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(d, _)| d == dir).map(|(_, t)| t.clone())
+}
+
 impl CbPack {
-    /// A pack of experts of `inter` neurons over `hidden` (the signs of its rotation `hidden` of them).
+    /// A pack of experts of `inter` neurons over `hidden` (the signs of its rotation `hidden` of them): its meta.json, the file's or the one held in memory
+    /// (`hold_meta`).
     pub fn open_dims(dir: &Path, hidden: usize, inter: usize) -> Result<CbPack> {
         let path = dir.join("meta.json");
-        let text = std::fs::read_to_string(&path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        let text = match held_meta(dir) {
+            Some(t) => t,
+            None => std::fs::read_to_string(&path).map_err(|e| Error(format!("{}: {e}", path.display())))?,
+        };
         let v = json::parse(&text).map_err(|e| Error(format!("{}: {e}", path.display())))?;
         if v.get("format").and_then(Value::as_str) != Some("glyd-x/1") {
             return err(format!("{}: not a glyd-x/1 directory", dir.display()));
