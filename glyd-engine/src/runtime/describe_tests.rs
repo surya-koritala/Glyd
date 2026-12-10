@@ -961,8 +961,14 @@ fn every_recorded_release_describes_or_says_what_it_lacks() {
         let name = f.trim_end_matches(".json");
         let h = fixture(&format!("headers/{f}"));
         let cfg: serde_json::Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap_or_else(|e| panic!("{f}: its config: {e}"));
-        // (each held to its own index: where a config does not say how its checkpoint stores something, the index does)
-        let have = header_names(&h);
+        // (each held to its own index: where a config does not say how its checkpoint stores something, the index does; a checkpoint the engine decodes
+        // to 16 bits at load, an MLX release's, to the directory it is decoded into)
+        let stored: crate::quantized::Tensors =
+            header_tensors(&h).into_iter().map(|(n, (d, shape, _))| (n, (d, shape.iter().map(|x| *x as u64).collect()))).collect();
+        let (cfg, have) = match crate::quantized::decoded(&cfg, &stored) {
+            Some((made, t)) => (made, t.into_keys().collect()),
+            None => (cfg, header_names(&h)),
+        };
         match (super::describe::describe_held(&cfg, &have), LACKS.iter().find(|l| l.0 == name)) {
             (Ok(d), None) => d.check(&have, true).unwrap_or_else(|e| panic!("{f}: {}", e.msg)),
             (Err(e), Some((_, why))) => assert!(e.msg.contains(why), "{f}: {}", e.msg),
