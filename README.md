@@ -92,7 +92,7 @@ with `--device cpu`, a model runs on the CPU backend: the engine's reference ari
 
 ## Supported model families
 
-Glyd supports model families, not individual models: any size or fine-tune of these families runs, from the Hub or from GGUF files (16-bit ones as released; quantized ones such as Q4_K_M and Q8_0 decoded and held as 16-bit, as lossy as the file), and from AWQ, GPTQ, NVFP4 and compressed-tensors checkpoints decoded the same way.
+Glyd supports model families, not individual models: any size or fine-tune of these families runs, from the Hub or from GGUF files (16-bit ones as released; quantized ones such as Q4_K_M and Q8_0 decoded and held as 16-bit, as lossy as the file), and from AWQ, GPTQ, NVFP4, compressed-tensors and MLX (affine) checkpoints decoded the same way.
 
 | Family | Levels |
 | :--- | :--- |
