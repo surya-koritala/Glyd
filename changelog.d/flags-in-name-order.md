@@ -1,1 +1,0 @@
-- `glyd help COMMAND`, `glyd man`, `glyd config show`, docs/config.md and docs/config.schema.json list the flags in the order of their names, and the man page lists a command's shared flags one to a line. Every flag is read as before.
