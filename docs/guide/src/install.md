@@ -128,9 +128,10 @@ says which file, and stopping glyd and running it again takes it out.
 ## Updating: `glyd update`
 
 ```bash
-glyd update            # the latest release
-glyd update 0.36.1     # a named release, to go back
-glyd update --check    # what is installed and what is newest; nothing is changed
+glyd update             # the latest release
+glyd update 0.36.1      # a named release, to go back
+glyd update --check     # what is installed, what is staged and what is newest; nothing is changed
+glyd update --download  # download and check the latest release, and stop there; the next glyd update puts it in place
 ```
 
 For a `glyd` that `install.sh` or `install.ps1` installed, `glyd update` downloads the same files the installer would for this computer (the
@@ -138,11 +139,23 @@ compression program's tarball; on Linux with the engine, the engine's bundle bes
 `SHA256SUMS` (`SHA256SUMS-engine` for the engine's), fetched over TLS, and checks its Sigstore signature with cosign as `install.sh` does: the cosign
 on your PATH, else the release of cosign the installer pins, downloaded and checked against its sha256. The file must be signed by the release
 workflow that built it, at the release's tag; `GLYD_SKIP_VERIFY=1` leaves the signature out (the sha256 is still checked). On Windows, with no cosign
-on the PATH, the signature is not checked (as `install.ps1` does not check it) and `glyd update` says so. The new build is laid out beside the install
-and started once, then put in place in one step (on Windows `glyd.exe` is renamed aside and replaced, since a running program cannot be
-overwritten); a failed download or check changes nothing. On Linux the background service is restarted where it is running. Models, the cache and
-the config file are not touched. It moves to releases from 0.34.0 on; a release older than the one that brought `glyd update` has no `glyd update`
-of its own, so going forward from it again is `install.sh`'s.
+on the PATH, the signature is not checked (as `install.ps1` does not check it) and `glyd update` says so.
+
+The files are downloaded into a staging folder beside the install (`~/.local/share/glyd/.cli.update`, on Windows `%LOCALAPPDATA%\.Glyd.update`). A
+download that is cut off (the network drops, the computer sleeps, Ctrl-C) leaves what it got, and the next `glyd update` asks for the rest alone. Each
+file is checked there, and the new build is laid out in full and started once before anything of the install changes; a failed download or check
+changes nothing. Then it is put in place in one step: each file renamed over the installed one, so that `glyd` runs at every moment (on Windows
+`glyd.exe` is renamed aside and replaced, since a running program cannot be overwritten). A swap that is cut off is finished by the next `glyd update`.
+The build it replaced is kept beside the install (`cli.previous`, `Glyd.previous`): `glyd update OLD` puts it back with no download.
+
+The background service (`glyd service install`: launchd on macOS, a scheduled task on Windows, the systemd user unit on Linux, or install.sh's unit) runs
+the old build until it starts again: `glyd update` restarts it on the new build when it is answering no request. Where it is busy it waits for those
+requests to end, ten minutes at the most; still busy then, it leaves the service on the old build and says the command that restarts it. A service that
+is not running starts the new build when it next starts. Models, the cache and the config file are not touched. It moves to releases from 0.34.0 on; a
+release older than the one that brought `glyd update` has no `glyd update` of its own, so going forward from it again is `install.sh`'s.
+
+`glyd update --download` downloads and checks a release into the staging folder and stops there: `glyd update` then puts it in place with no download,
+offline too, and `glyd update --check` and `glyd ps` say that it is staged. One `glyd update` at a time works in the staging folder.
 
 A `glyd` that Homebrew, pip, uv or `cargo install` installed is not replaced: `glyd update` says the command that updates it (`brew upgrade glyd`,
 `uv tool upgrade glyd`, `python3 -m pip install --upgrade glyd`, ...). Offline (`GLYD_OFFLINE=1` or `HF_HUB_OFFLINE=1`) it refuses, unless
@@ -151,10 +164,13 @@ A `glyd` that Homebrew, pip, uv or `cargo install` installed is not replaced: `g
 `GLYD_UPDATE_DIR=FOLDER` updates the install in that folder in place of the one the running `glyd` is in.
 
 `glyd run` and `glyd serve` also look for a newer release when they start, at most once a day, and say in one line on the standard error where one is
-out (`glyd 0.38.0 is out (this is 0.37.0): glyd update moves to it.`). The look asks one thing, where the repository's `releases/latest` sends, and
-downloads nothing; it holds a start up for two seconds at the most, and nothing that goes wrong with it is said. `GLYD_NO_UPDATE_CHECK=1`, or
-`update_check = false` in `[global]` of [the config file](config.md), turns it off. It is not made with `--offline`, `GLYD_OFFLINE` or `HF_HUB_OFFLINE`, nor
-where `CI` is set. The day's stamp is the file `update.checked` in the cache folder (`GLYD_CACHE`).
+out. The look asks one thing, where the repository's `releases/latest` sends; it holds a start up for two seconds at the most, and nothing that goes
+wrong with it is said. Where a newer release is out and this `glyd` is `install.sh`'s or `install.ps1`'s, it starts `glyd update --download` in the
+background, which downloads and checks the release into the staging folder (and goes on where an earlier one was cut off) while you work, and changes
+nothing of the install (`glyd 0.38.0 is out (this is 0.37.0): it is downloaded and checked in the background ..., and glyd update puts it in place in one
+step.`); its words are in `update.log` in the cache folder. `GLYD_NO_UPDATE_DOWNLOAD=1` keeps the notice and stops the download. `GLYD_NO_UPDATE_CHECK=1`, or
+`update_check = false` in `[global]` of [the config file](config.md), turns both off. The look is not made with `--offline`, `GLYD_OFFLINE` or
+`HF_HUB_OFFLINE`, nor where `CI` is set. The day's stamp is the file `update.checked` in the cache folder (`GLYD_CACHE`).
 
 ## Behind a proxy, or with no network
 
