@@ -713,8 +713,8 @@ mod tests {
 
     /// A release no builder takes whose files are of the class the generic reading takes is recognised from them (`runtime::generic`): Mellum 2.1's recorded
     /// header with its config's type names taken out describes, every tensor read, says so in the words it carries everywhere, says what it took that no
-    /// file says, and runs in the row of the described layers. Granite 4.2's, its type's names taken out too, is refused by the keys only its builder
-    /// reads (its multipliers), every one named; with its names it is its builder's.
+    /// file says, and runs in the row of the described layers; so does Granite 4.2's (its multipliers are the factors' recogniser's). Flint's, its type's
+    /// names taken out too, is refused by the keys only its builder reads, every one named; with its names it is its builder's.
     #[test]
     fn a_release_no_builder_takes_is_recognised_from_its_files_or_refused_by_what() {
         let nameless = |config: &str| crate::runtime::generic::nameless(&serde_json::from_str(config).unwrap()).to_string();
@@ -726,11 +726,13 @@ mod tests {
         let page = render(&repo, &r);
         assert!(page.contains("Verdict: recognised generically\n") && page.contains(crate::runtime::generic::LABEL) && page.contains("rotate_half"), "{page}");
         let (config, table, repo) = recorded("granite-4.2-3b.json");
+        assert_eq!(inspect(&repo, &nameless(&config), &table).unwrap().verdict(), Verdict::Recognised);
+        let (config, table, repo) = recorded("flint.json");
         let r = inspect(&repo, &nameless(&config), &table).unwrap();
         assert_eq!(r.verdict(), Verdict::Refused);
         let page = render(&repo, &r);
         assert!(page.contains("Verdict: refused\n") && page.contains("Not recognised from its files either"), "{page}");
-        assert!(page.contains("config keys attention_multiplier, embedding_multiplier, logits_scaling, residual_multiplier are not understood"), "{page}");
+        assert!(page.contains("config keys no_rope_layer_indices, router_score_function, softmax_type are not understood"), "{page}");
         let r = inspect(&repo, &config, &table).unwrap();
         assert_eq!((r.verdict(), r.generic.is_none()), (Verdict::Builder, true));
         assert!(render(&repo, &r).contains("Verdict: recognised by its own builder\n"));

@@ -1,2 +1,2 @@
-outcome: refused: config keys attention_multiplier, embedding_multiplier
-why: Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them
+outcome: equal
+why: Granite's layers (Llama's layout) with its four multipliers, which the factors' recogniser reads: every key a kind's

@@ -1,2 +1,2 @@
-outcome: refused: config keys attention_multiplier, embedding_multiplier
-why: Granite's multipliers, which the GGUF's metadata holds as the release's config does
+outcome: equal
+why: Granite's layers and multipliers, which the GGUF's metadata holds as the release's config does

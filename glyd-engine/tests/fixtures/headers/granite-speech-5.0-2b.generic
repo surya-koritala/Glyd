@@ -1,2 +1,2 @@
-outcome: refused: config keys attention_multiplier, embedding_multiplier
-why: Granite's multipliers (the embedding's, the residual's, the scores', the logits'): they change the arithmetic, and no file of the class says them
+outcome: refused: tensors stored as other than bf16, f16 or f32
+why: the speech encoder beside the text model (a table of integers among its tensors), and the head under the wrapper's name
