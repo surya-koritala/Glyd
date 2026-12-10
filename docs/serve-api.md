@@ -577,7 +577,8 @@ From the record (served by its Hub name; the file list cut to two of sixteen):
            "not_counted":["the CUDA context and the kernels' code","cuBLAS's own workspace","the computer's memory"]}}
 ```
 
-- `info_version` (not in the record above; an answer without it is version 1) is 19 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`; 17: `tool_calls.result_marks` and `tool_calls.list_marks`; 18: `model.recognised_from_files` and `model.note`; 19: `adapters`, the LoRA adapters served with the model, see LoRA adapters). Version 2 gave the answer the fields of Server properties, below, and
+- `info_version` (not in the record above; an answer without it is version 1) is 21 (9: `instance_id` and `limits.max_connections`; 10: the operator's bounds of the requests in `limits`, below; 11: `limits.scheduling_policy`; 12: the bounds of the Responses API's store in `limits`; 13: `defaults.exact_replies`; 14: `model.gguf_quantized`; 15: `memory.pressure`; 16: `model.checkpoint_quantized`; 17: `tool_calls.result_marks` and `tool_calls.list_marks`; 18: `model.recognised_from_files` and `model.note`; 19: `adapters`, the LoRA adapters served with the model, see LoRA adapters; 20: the queue's further bounds and orders in `limits`;
+  21: the KV cache's memory in `memory.pressure`). Version 2 gave the answer the fields of Server properties, below, and
   `system_fingerprint`; version 3 adds the operator's defaults for the chat template (`defaults.chat_template_kwargs`, `defaults.reasoning_effort_map`), the default
   budget of a reply's thinking (`defaults.reasoning_budget`) and `operator` among the values of `chat_template.source`; version 4 the order of the samplers (`defaults.samplers`) and `gbnf` among the `reply_forms`;
   version 5 whose row reads the tool calls (`tool_calls.row`), why a request with tools is refused (`tool_calls.refused`) and the strict level (`tool_calls.strict`);
@@ -722,7 +723,9 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   the least they held since serving began (`base_bytes`), read once a second (`measured_at`), with requests running or none; `since`: when that passed 256 MiB (null:
   it is under that now), `most_bytes` the most since then, `last_seen` the last reading that found it; `short_steps`, `short_at`,
   `short_error`: the steps that found no memory, the last one's time and the driver's words; `sent_back`, `ended`: the requests sent back to
-  wait for it and those it ended; `holding`: whether fewer requests run together for it now; `words`: all of it as a line (null where
+  wait for it and those it ended; `holding`: whether fewer requests run together for it now; `cache_bytes`, `cache_planned_bytes`,
+  `cache_given_back_bytes`, `cache_resizes`, `cache_smaller_since` (`info_version` 21): the KV cache's GPU memory now, as the plan made it (0: an engine whose cache
+  is not made another size), what it gave back, how many times it was made another size, and since when it holds less than the plan's (null: all of it); `words`: all of it as a line (null where
   nothing was ever taken), what `glyd ps` prints under its table, e.g. `GPU memory taken by another process: 6144 MiB since
   2026-12-06T21:04:10Z`. `/v1/glyd/status` has the same object as `gpu_pressure`, and `glyd ps --json` as each model's `gpu_pressure`.
 
@@ -1508,6 +1511,15 @@ and states, the workspaces, the rooms the draws take), so memory taken after tha
   memory this request needs: it waited 30 seconds for the memory to be free; try again later` (counted in `glyd_requests_refused_total` as `gpu_memory`;
   a stream that has begun ends with that error as its last event). A request whose own work finds no memory (an image's tower) ends the same way, 503 with
   `Retry-After: 5`, and the others go on.
+
+Where the other program leaves the GPU with less than 512 MiB free (it wants more), and where a step finds no memory, the server gives the KV cache's
+memory back: every request that runs is sent back to wait as above, the cache's pools are made again at half their share of the plan's memory (at most
+once every 5 seconds, down to a sixteenth of it, and never less than one request's whole context), and the requests run again from their tokens in the
+smaller cache, slower and whole. The blocks the cache held for later prompts go with the old pools (they are not copied to the host tier). Once the
+program has held no memory past 256 MiB for 10 seconds and no step went short, the cache is made at the plan's size again: at once where nothing
+runs, else 30 seconds after it was last made smaller, the requests that run sent back for it as before. `memory.pressure` and `glyd ps` say what the
+cache gave back (`the KV cache gave 3072 MiB of its 6144 MiB back to the GPU since ...`). This is the description executor's KV cache, the engine
+of a model on one GPU; the expert cache of a mixture of experts keeps its GPU places, and a model in stages over GPUs keeps its cache.
 
 The server's `state` stays `ready` throughout: a step without memory is not a failure of the engine (a lost GPU context still is).
 
