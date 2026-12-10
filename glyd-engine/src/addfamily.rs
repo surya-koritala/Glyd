@@ -112,6 +112,9 @@ pub const NOT_KINDCHECKED: &[(&str, &str)] = &[
         "qwen4x-cb",
         "its experts are read from a codes pack at two bits, not from the checkpoint the CPU reference of the layer kinds reads: its logits case holds the expert cache",
     ),
+    ("qwen4x-precise", "Ibis's precise mode: its experts are read from a codes pack, as qwen4x-cb's; its logits case holds the mode through the expert cache"),
+    ("qwen4x-best", "Ibis's best mode: its experts are read from a codes pack, as qwen4x-cb's; its logits case holds the mode through the expert cache"),
+    ("qwen4x-fast", "Ibis's fast mode: its experts are read from a codes pack, as qwen4x-cb's; its logits case holds the mode through the expert cache"),
 ];
 
 /// The cases whose small model holds tensors its description does not read, each with why. Any other may not: a save holds only what a description reads,
