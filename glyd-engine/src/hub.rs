@@ -1154,13 +1154,13 @@ pub(crate) mod tests {
     }
 
     impl Mock {
-        /// The storage answers ranges that start before byte `at` and holds the others until `open`.
-        fn hold_from(&self, at: usize) {
+        /// The storage answers ranges that start before byte `at` (of any file) and holds the others until `open`.
+        pub(crate) fn hold_from(&self, at: usize) {
             *self.hold.0.lock().unwrap() = Some(at);
         }
 
         /// The held ranges are answered, and the storage holds no more.
-        fn open(&self) {
+        pub(crate) fn open(&self) {
             *self.hold.0.lock().unwrap() = None;
             self.hold.1.notify_all();
         }
