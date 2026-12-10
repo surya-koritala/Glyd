@@ -23,6 +23,7 @@ Each recogniser is one file of `runtime/generic/` and one unit (`Recogniser` in 
 | Recogniser | Claims | Reads |
 | --- | --- | --- |
 | the frame (`frame.rs`) | `embed_tokens`, the final norm, `lm_head` (or none: tied) | `hidden_size`, `num_hidden_layers`, `vocab_size`, `tie_word_embeddings`; refuses draft layers, an encoder, a quantized form |
+| the factors (`factors.rs`) | no tensor | `embedding_multiplier`, `residual_multiplier`, `attention_multiplier`, `logits_scaling` (Granite's multipliers): the embedding's, each part's output's, the scores' and the logits' factors |
 | the norms (`norms.rs`) | a norm before each part, or before and after it (a sandwich): RMS norms with a weight | `rms_norm_eps` |
 | attention (`attention.rs`) | `q_proj`, `k_proj`, `v_proj`, `o_proj`, their biases, `q_norm` and `k_norm` a head, `sinks` | heads, key-value heads, `head_dim`, the rotary's keys, `layer_types` and `sliding_window` |
 | MLP (`mlp.rs`) | `gate_proj` (where gated), `up_proj`, `down_proj` | `hidden_act`, `intermediate_size` |
@@ -60,3 +61,4 @@ The fixtures the comparison reads (165 expectation files: recorded headers, smal
 | After | Equal | Refused | No files |
 | --- | ---: | ---: | ---: |
 | the first recognisers (attention, MLP, experts) | 8 | 147 | 10 |
+| the factors (Granite's multipliers) | 17 | 138 | 10 |
