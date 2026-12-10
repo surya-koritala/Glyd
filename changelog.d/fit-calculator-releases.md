@@ -1,0 +1,1 @@
+- The guide's page "What fits on a machine" offers every release of the model catalog of the last six months: GLM-5.3-Flash, Qwen3.8-Flash-Next and Muse-Spark-Open are there now.
