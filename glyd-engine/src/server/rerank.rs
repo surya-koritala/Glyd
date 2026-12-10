@@ -1,0 +1,631 @@
+//! The reranking, scoring and classification routes (#175), for a reranker (a release whose files say a score head: src/embed.rs `Rank`) and, where the
+//! routes take one, an embedding model:
+//!
+//! - Reranking, in the two shapes llama.cpp's server reads, told apart by the key that carries the documents: Jina's and Cohere's (`query`, `documents`,
+//!   `top_n`, `return_documents`; answered `{"results": [{"index", "document", "relevance_score"}], "usage", ...}` as vLLM and llama.cpp answer it) and
+//!   TEI's (`query`, `texts`, `return_text`, `raw_scores`, `truncate`; answered with the list of `{"index", "score"}` alone), at `/rerank`, `/v1/rerank`,
+//!   `/v2/rerank`, `/reranking` and `/v1/reranking`. The results are ordered by score, the highest first.
+//! - vLLM's `/score` and `/v1/score`: the pairs of `text_1` and `text_2` (or `queries` with `documents` or `items`, or `data_1` with `data_2`), one
+//!   against each or each with its own; answered `{"data": [{"index", "object": "score", "score"}], ...}` in the pairs' order.
+//! - vLLM's and SGLang's `/classify` and `/v1/classify`: each input's scores, one a label (`input` texts or token ids, or a chat's `messages` rendered by
+//!   the template); answered `{"data": [{"index", "label", "probs", "num_classes"}], ...}`.
+//!
+//! A reranker's pair is laid out as its release says (`PairForm::Messages`: a `query` and a `document` message through its chat template, tokenized with
+//! no special tokens added); its scores are its score head's, put through the release's activation unless the request asks for them raw (vLLM's
+//! `use_activation: false`, TEI's `raw_scores: true`). An embedding model scores a pair by the cosine of the two inputs' vectors, as vLLM's bi-encoder
+//! scoring does; it has no labels to classify by. A model that writes text is refused in words.
+
+use super::embeddings::{openai_inputs, vectors, Input};
+use super::*;
+use crate::embed::{PairForm, Spec as Pooled};
+
+/// The routes of this file, by path.
+pub(crate) const PATHS: [&str; 9] = ["/rerank", "/v1/rerank", "/v2/rerank", "/reranking", "/v1/reranking", "/score", "/v1/score", "/classify", "/v1/classify"];
+
+/// Why `name`, a model that writes text, scores nothing.
+pub(crate) fn not_reranker(name: &str) -> String {
+    format!(
+        "{name} is a model that writes text, not a reranker or an embedding model: its release says no score head (no sentence-transformers CrossEncoder \
+         with a Dense module) and no pooling, so it scores no documents. Serve a reranker (or an embedding model, whose scores are its vectors' cosines)."
+    )
+}
+
+/// The ids of this file's answers: `rerank-N`, `score-N`, `classify-N`, N counting the server's answers.
+fn next_id(kind: &str) -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!("{kind}-{}", N.fetch_add(1, Ordering::Relaxed) + 1)
+}
+
+/// A text of a request: a string, or llama.cpp's `{"text": ...}` (a string or a list of strings put together); an image is refused (no reranker here
+/// reads one).
+fn text_of(v: &Value, what: &str) -> std::result::Result<String, String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Object(_) => {
+            if v.get("image").is_some_and(|i| !matches!(i, Value::Null)) {
+                return Err(format!("{what}: an image: this server's rerankers read text alone"));
+            }
+            match v.get("text") {
+                Some(Value::String(s)) => Ok(s.clone()),
+                Some(Value::Array(a)) => a.iter().map(|t| t.as_str().ok_or_else(|| format!("{what}: \"text\" array elements must be strings"))).collect(),
+                None | Some(Value::Null) => Ok(String::new()),
+                Some(_) => Err(format!("{what}: \"text\" must be a string or an array of strings")),
+            }
+        }
+        _ => Err(format!("{what} must be a string or an object of the form {{\"text\": ...}}")),
+    }
+}
+
+/// A list of texts (`key` of the body): a string (one) or a list of them.
+fn texts_of(v: &Value, key: &str) -> std::result::Result<Vec<String>, String> {
+    match v.get(key) {
+        Some(Value::Array(a)) if a.is_empty() => Err(format!("\"{key}\" must be a non-empty list")),
+        Some(Value::Array(a)) => a.iter().enumerate().map(|(i, d)| text_of(d, &format!("{key}[{i}]"))).collect(),
+        Some(d @ (Value::String(_) | Value::Object(_))) => Ok(vec![text_of(d, key)?]),
+        Some(_) => Err(format!("\"{key}\" must be a string or a list of strings")),
+        None => Err(format!("\"{key}\" is required")),
+    }
+}
+
+/// The tokens of a reranker's pair as its release lays it out: the chat template's `query` and `document` messages, tokenized with no special tokens
+/// added. Past what an input may have: cut to it where `truncate`, else refused.
+fn pair_tokens(sh: &Shared, spec: &Pooled, query: &str, doc: &str, truncate: bool) -> std::result::Result<Vec<u32>, (u16, String)> {
+    let Some(PairForm::Messages) = spec.rank.as_ref().map(|r| &r.pairs) else { return Err((500, "the model lays out no pairs".to_string())) };
+    let chat = sh.chat.as_ref().ok_or((500, format!("{} has no chat template, which lays out its query and document", sh.name)))?;
+    let text = chat.render(&[Message::new("query", query), Message::new("document", doc)], false, None).map_err(|e| (400, e.msg))?;
+    let mut t = sh.tok.encode_with(&text, false).map_err(|e| (400, e.msg))?;
+    held(&mut t, spec.most(), truncate)?;
+    Ok(t)
+}
+
+/// `t` within `most` tokens: cut to it where `truncate`, else refused (400) in vLLM's words.
+fn held(t: &mut Vec<u32>, most: usize, truncate: bool) -> std::result::Result<(), (u16, String)> {
+    if t.is_empty() {
+        return Err((400, "an input of no tokens".to_string()));
+    }
+    if t.len() > most {
+        if !truncate {
+            return Err((
+                400,
+                format!(
+                    "This model's maximum context length is {most} tokens. However, you requested {} tokens in the input. Please reduce the length of the \
+                     input.",
+                    t.len()
+                ),
+            ));
+        }
+        t.truncate(most);
+    }
+    Ok(())
+}
+
+/// The tokens of a text an embedding model reads alone (its prompt before it, the tokenizer's special tokens added, as `/v1/embeddings` reads it).
+fn text_tokens(sh: &Shared, spec: &Pooled, text: &str, truncate: bool) -> std::result::Result<Vec<u32>, (u16, String)> {
+    let mut t = sh.tok.encode_with(&format!("{}{text}", spec.prompt), true).map_err(|e| (400, e.msg))?;
+    held(&mut t, spec.most(), truncate)?;
+    Ok(t)
+}
+
+/// The cosine of two vectors (f64 sums), 0 where one is all zeros.
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+    let len = |v: &[f32]| v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
+    let n = len(a) * len(b);
+    if n == 0.0 {
+        0.0
+    } else {
+        (dot / n) as f32
+    }
+}
+
+/// The score of each pair (query, document), the first label's where the model has several, and the tokens read: a reranker's through its head (put
+/// through its activation where `activate`), an embedding model's the cosine of the two vectors.
+fn pair_scores(
+    sh: &Shared,
+    tx: &Sender<Job>,
+    spec: &Pooled,
+    pairs: &[(&str, &str)],
+    activate: bool,
+    truncate: bool,
+) -> std::result::Result<(Vec<f32>, usize), (u16, String)> {
+    match &spec.rank {
+        Some(rank) => {
+            let inputs: Vec<Vec<u32>> = pairs.iter().map(|(q, d)| pair_tokens(sh, spec, q, d, truncate)).collect::<std::result::Result<_, _>>()?;
+            let used = inputs.iter().map(Vec::len).sum();
+            let scores = vectors(tx, spec, inputs)?
+                .into_iter()
+                .map(|mut s| {
+                    if activate {
+                        rank.act.apply(&mut s);
+                    }
+                    s[0]
+                })
+                .collect();
+            Ok((scores, used))
+        }
+        None => {
+            // (each text once: a query against many documents is read once)
+            let mut texts: Vec<&str> = Vec::new();
+            for (q, d) in pairs {
+                for t in [q, d] {
+                    if !texts.contains(t) {
+                        texts.push(t);
+                    }
+                }
+            }
+            let inputs: Vec<Vec<u32>> = texts.iter().map(|t| text_tokens(sh, spec, t, truncate)).collect::<std::result::Result<_, _>>()?;
+            let used = inputs.iter().map(Vec::len).sum();
+            let v = vectors(tx, spec, inputs)?;
+            let at = |t: &str| texts.iter().position(|x| *x == t).unwrap_or(0);
+            Ok((pairs.iter().map(|(q, d)| cosine(&v[at(q)], &v[at(d)])).collect(), used))
+        }
+    }
+}
+
+/// Whether the request asks for the release's activation of the scores: vLLM's `use_activation` (default yes), TEI's `raw_scores` (default no).
+fn activation(v: &Value) -> std::result::Result<bool, (u16, String)> {
+    let flag = |k: &str| match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err((400, format!("\"{k}\" must be true or false"))),
+    };
+    Ok(match (flag("use_activation")?, flag("raw_scores")?) {
+        (Some(u), _) => u,
+        (None, Some(raw)) => !raw,
+        (None, None) => true,
+    })
+}
+
+/// A whole-number field of the body, None where absent or null.
+fn count(v: &Value, k: &str) -> std::result::Result<Option<i64>, (u16, String)> {
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(x) => x.as_i64().map(Some).ok_or((400, format!("\"{k}\" must be an integer"))),
+    }
+}
+
+/// A true-or-false field of the body, `default` where absent or null.
+fn flag(v: &Value, k: &str, default: bool) -> std::result::Result<bool, (u16, String)> {
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err((400, format!("\"{k}\" must be true or false"))),
+    }
+}
+
+/// The scores as JSON numbers (the shortest decimal that reads back as the same f32).
+fn num(x: f32) -> String {
+    if x.is_finite() {
+        x.to_string()
+    } else {
+        "null".to_string()
+    }
+}
+
+/// A route of this file, on the request's own thread: the answer, or a refusal in vLLM's error form.
+pub(super) fn handle(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, path: &str) {
+    let cors = req.cors.as_str();
+    let answer = match path {
+        "/score" | "/v1/score" => score(sh, tx, req),
+        "/classify" | "/v1/classify" => classify(sh, tx, req),
+        _ => rerank(sh, tx, req),
+    };
+    match answer {
+        Ok(body) => respond_with(s, 200, "application/json", cors, body.as_bytes()),
+        Err((code, msg)) => respond_with(s, code, "application/json", &retry_headers(cors, code, &msg), error_body(&msg, code).as_bytes()),
+    }
+}
+
+/// The body as a JSON object, and the model's pooling (a model that writes text is refused).
+fn body_and_spec<'a>(sh: &'a Shared, req: &Req) -> std::result::Result<(Value, &'a Pooled), (u16, String)> {
+    let Some(spec) = sh.rt.embedding.get() else { return Err((400, not_reranker(&sh.name))) };
+    let body = json_body(req)?;
+    let v = std::str::from_utf8(&body).ok().and_then(|t| json::parse(t).ok()).filter(|v| matches!(v, Value::Object(_)));
+    Ok((v.ok_or((400, "the body is not a JSON object".to_string()))?, spec))
+}
+
+/// `/rerank` and its other names: Jina's shape where the documents are `documents`, TEI's where they are `texts` (llama.cpp's rule).
+fn rerank(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<String, (u16, String)> {
+    let (v, spec) = body_and_spec(sh, req)?;
+    let tei = v.get("texts").is_some() && v.get("documents").is_none();
+    let query = text_of(v.get("query").ok_or((400, "\"query\" must be provided".to_string()))?, "query").map_err(|m| (400, m))?;
+    let docs = texts_of(&v, if tei { "texts" } else { "documents" })
+        .map_err(|m| (400, if tei { m } else { m.replace("\"documents\" is required", "\"documents\" must be a non-empty list of strings or objects") }))?;
+    let top = match count(&v, "top_n")? {
+        Some(n) if n < 0 => return Err((400, "\"top_n\" must be >= 0".to_string())),
+        // (vLLM's: 0, or none, is every document)
+        Some(0) | None => docs.len(),
+        Some(n) => (n as usize).min(docs.len()),
+    };
+    let pairs: Vec<(&str, &str)> = docs.iter().map(|d| (query.as_str(), d.as_str())).collect();
+    let (scores, used) = pair_scores(sh, tx, spec, &pairs, activation(&v)?, flag(&v, "truncate", false)?)?;
+    let mut order: Vec<usize> = (0..docs.len()).collect();
+    // (the highest first; equal scores in the documents' order)
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    order.truncate(top);
+    if tei {
+        let text = flag(&v, "return_text", false)?;
+        let list: Vec<String> = order
+            .iter()
+            .map(|&i| {
+                let t = if text { format!(",\"text\":{}", jstr(&docs[i])) } else { String::new() };
+                format!("{{\"index\":{i},\"score\":{}{t}}}", num(scores[i]))
+            })
+            .collect();
+        return Ok(format!("[{}]", list.join(",")));
+    }
+    let with_docs = flag(&v, "return_documents", true)?;
+    let results: Vec<String> = order
+        .iter()
+        .map(|&i| {
+            let d = if with_docs { format!(",\"document\":{{\"text\":{}}}", jstr(&docs[i])) } else { String::new() };
+            format!("{{\"index\":{i}{d},\"relevance_score\":{}}}", num(scores[i]))
+        })
+        .collect();
+    let model = v.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or(&sh.name);
+    Ok(format!(
+        "{{\"id\":{},\"object\":\"list\",\"model\":{},\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used}}},\"results\":[{}]}}",
+        jstr(&next_id("rerank")),
+        jstr(model),
+        results.join(",")
+    ))
+}
+
+/// vLLM's `/score`: pairs of the two sides (one against each of the other, or each with its own), each pair's score in order.
+fn score(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<String, (u16, String)> {
+    let (v, spec) = body_and_spec(sh, req)?;
+    if v.get("label_token_ids").is_some() {
+        return Err((
+            400,
+            "label_token_ids: SGLang's scoring of a generative model's label tokens is not served here; a model that writes text gives the \
+             log-probabilities of named tokens through logprob_token_ids on /v1/completions"
+                .to_string(),
+        ));
+    }
+    let sides = [("text_1", "text_2"), ("queries", "documents"), ("queries", "items"), ("data_1", "data_2")];
+    let Some((a, b)) = sides.iter().find(|(a, b)| v.get(a).is_some() && v.get(b).is_some()) else {
+        return Err((
+            400,
+            "the pairs to score: \"text_1\" and \"text_2\" (or \"queries\" with \"documents\" or \"items\", or \"data_1\" and \"data_2\")".to_string(),
+        ));
+    };
+    let (one, two) = (texts_of(&v, a).map_err(|m| (400, m))?, texts_of(&v, b).map_err(|m| (400, m))?);
+    let pairs: Vec<(&str, &str)> = match (one.len(), two.len()) {
+        (1, _) => two.iter().map(|d| (one[0].as_str(), d.as_str())).collect(),
+        (n, m) if n == m => one.iter().zip(&two).map(|(q, d)| (q.as_str(), d.as_str())).collect(),
+        (n, m) => return Err((400, format!("{a} has {n} texts and {b} {m}: one against many, or as many on each side"))),
+    };
+    let (scores, used) = pair_scores(sh, tx, spec, &pairs, activation(&v)?, false)?;
+    let data: Vec<String> = scores.iter().enumerate().map(|(i, s)| format!("{{\"index\":{i},\"object\":\"score\",\"score\":{}}}", num(*s))).collect();
+    Ok(format!(
+        "{{\"id\":{},\"object\":\"list\",\"created\":{},\"model\":{},\"data\":[{}],\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used},\"completion_tokens\":0}}}}",
+        jstr(&next_id("score")),
+        now(),
+        jstr(&sh.name),
+        data.join(",")
+    ))
+}
+
+/// vLLM's and SGLang's `/classify`: each input's scores, one a label, the best label named. The inputs: `input` (texts, token ids; the tokenizer's
+/// special tokens added to a text unless `add_special_tokens` is false) or `messages` (one chat, rendered by the template; none added unless asked).
+fn classify(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Result<String, (u16, String)> {
+    let (v, spec) = body_and_spec(sh, req)?;
+    let Some(rank) = &spec.rank else {
+        return Err((
+            400,
+            format!("{} is an embedding model: it gives vectors and has no labels to classify by. Ask POST /v1/embeddings for its vectors.", sh.name),
+        ));
+    };
+    let inputs: Vec<Vec<u32>> = match (v.get("messages"), v.get("input")) {
+        (Some(m), None) => {
+            let chat = sh.chat.as_ref().ok_or((400, format!("{} has no chat template to render messages by", sh.name)))?;
+            let text = chat.render_json(m, &crate::chat::Options::new(false)).map_err(|e| (400, e.msg))?;
+            let mut t = sh.tok.encode_with(&text, flag(&v, "add_special_tokens", false)?).map_err(|e| (400, e.msg))?;
+            held(&mut t, spec.most(), false)?;
+            vec![t]
+        }
+        (None, Some(_)) => {
+            let special = flag(&v, "add_special_tokens", true)?;
+            openai_inputs(v.get("input"))
+                .map_err(|m| (400, m))?
+                .into_iter()
+                .map(|i| {
+                    let mut t = match i {
+                        Input::Text(text) => sh.tok.encode_with(&text, special).map_err(|e| (400, e.msg))?,
+                        Input::Ids(t) => match t.iter().find(|&&x| x as usize >= sh.vocab) {
+                            Some(x) => return Err((400, format!("token id {x} is outside the model's vocabulary of {}", sh.vocab))),
+                            None => t,
+                        },
+                    };
+                    held(&mut t, spec.most(), false)?;
+                    Ok(t)
+                })
+                .collect::<std::result::Result<_, _>>()?
+        }
+        (Some(_), Some(_)) => return Err((400, "either \"input\" or \"messages\", not both".to_string())),
+        (None, None) => return Err((400, "\"input\" (or a chat's \"messages\") is required".to_string())),
+    };
+    let used: usize = inputs.iter().map(Vec::len).sum();
+    let activate = activation(&v)?;
+    let data: Vec<String> = vectors(tx, spec, inputs)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut s)| {
+            if activate {
+                rank.act.apply(&mut s);
+            }
+            let best = (0..s.len()).fold(0, |b, j| if s[j] > s[b] { j } else { b });
+            let probs: Vec<String> = s.iter().map(|x| num(*x)).collect();
+            format!("{{\"index\":{i},\"label\":{},\"probs\":[{}],\"num_classes\":{}}}", jstr(&rank.labels[best]), probs.join(","), rank.labels.len())
+        })
+        .collect();
+    Ok(format!(
+        "{{\"id\":{},\"object\":\"list\",\"created\":{},\"model\":{},\"data\":[{}],\"usage\":{{\"prompt_tokens\":{used},\"total_tokens\":{used},\"completion_tokens\":0}}}}",
+        jstr(&next_id("classify")),
+        now(),
+        jstr(&sh.name),
+        data.join(",")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embed::Pooling;
+    use crate::sched::tests::{hidden_of, FAKE_WIDTH};
+    use crate::server::embeddings::tests::floats;
+    use crate::server::tests::{at, call, f64_of, serve_fake_in, serve_fake_tok, Fake};
+
+    /// A template that lays a pair out as Nemotron 3.5 Rerank's does, `query: Q` and `passage: D` (one line here).
+    const PAIR: &str = "query: {{ messages[0]['content'] }} passage: {{ messages[1]['content'] }}";
+
+    /// The score head of the made-up reranker: the first dimension of the mean, less half the second.
+    const W: [f32; FAKE_WIDTH] = [1.0, -0.5, 0.0, 0.0];
+
+    /// The made-up tokenizer of these tests: `w1` ... `w40` are the ids 1 ... 40, `query:` 41 and `passage:` 42 (a text read by its whitespace).
+    fn tok() -> Tok {
+        let mut words: Vec<String> = (1..=40).map(|i| format!("w{i}")).collect();
+        words.extend(["query:".to_string(), "passage:".to_string()]);
+        crate::tok::tests::toy(&words.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    fn toks(text: &str) -> Vec<u32> {
+        tok().encode(text).unwrap()
+    }
+
+    /// The made-up model served with the release files `files` (text) and `bins` in its directory, an input at most `most` tokens, the template `template`.
+    fn serve_release(files: &[(&str, String)], bins: &[(&str, Vec<u8>)], most: usize, template: Option<&str>) -> std::net::SocketAddr {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let rt = crate::runtime::context::Context::new();
+        let dir = std::env::temp_dir().join(format!("glyd-rerank-serve-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let put = |f: &str, b: &[u8]| {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        };
+        files.iter().for_each(|(f, t)| put(f, t.as_bytes()));
+        bins.iter().for_each(|(f, b)| put(f, b));
+        let spec = Pooled::read(&dir).unwrap().unwrap();
+        spec.set_most(most);
+        let _ = rt.embedding.set(spec);
+        let chat = template.map(|t| crate::chat::Chat::from_template(t).unwrap());
+        serve_fake_tok(Fake::new(64, 32), tok(), chat, Operator::default(), 2, false, None, &[], rt)
+    }
+
+    /// The made-up model served as a reranker of one label, reading both ways (as Nemotron 3.5 Rerank's files say it: a CrossEncoder of a Transformer, a
+    /// mean Pooling and a Dense module of one output and no bias), its scores put through `act` (None: the release says none, so a sigmoid); an input at
+    /// most `most` tokens; its pairs laid out by `template`.
+    fn serve_reranker(act: Option<&str>, most: usize, template: Option<&str>) -> std::net::SocketAddr {
+        let act = act.map_or(String::new(), |a| format!(",\"activation_fn\":\"{a}\""));
+        let files = [
+            ("config.json", format!("{{\"hidden_size\":{FAKE_WIDTH},\"is_causal\":false,\"id2label\":{{\"0\":\"LABEL_0\"}}}}")),
+            (
+                "modules.json",
+                r#"[{"path":"","type":"sentence_transformers.base.modules.transformer.Transformer"},{"path":"1_Pooling","type":"sentence_transformers.sentence_transformer.modules.pooling.Pooling"},{"path":"2_Dense","type":"sentence_transformers.base.modules.dense.Dense"}]"#.to_string(),
+            ),
+            ("1_Pooling/config.json", format!("{{\"embedding_dimension\":{FAKE_WIDTH},\"pooling_mode\":\"mean\"}}")),
+            ("2_Dense/config.json", format!("{{\"in_features\":{FAKE_WIDTH},\"out_features\":1,\"bias\":false,\"activation_function\":\"torch.nn.modules.linear.Identity\"}}")),
+            ("config_sentence_transformers.json", format!("{{\"model_type\":\"CrossEncoder\"{act}}}")),
+            ("sentence_bert_config.json", r#"{"modality_config":{"text":{},"message":{"format":"structured"}}}"#.to_string()),
+        ];
+        let head = crate::embed::tests::safetensors(&[("linear.weight", &[1, FAKE_WIDTH as u64], &W)]);
+        serve_release(&files, &[("2_Dense/model.safetensors", head)], most, template)
+    }
+
+    /// The made-up model served as an embedding model: the mean of its rows read in order, normalised.
+    fn serve_embedder() -> std::net::SocketAddr {
+        let files = [
+            ("config.json", format!("{{\"hidden_size\":{FAKE_WIDTH}}}")),
+            ("modules.json", r#"[{"path":"","type":"sentence_transformers.models.Transformer"},{"path":"1_Pooling","type":"sentence_transformers.models.Pooling"},{"path":"2_Normalize","type":"sentence_transformers.models.Normalize"}]"#.to_string()),
+            ("1_Pooling/config.json", format!("{{\"embedding_dimension\":{FAKE_WIDTH},\"pooling_mode\":\"mean\"}}")),
+        ];
+        serve_release(&files, &[], 32, None)
+    }
+
+    /// The text the template lays the pair (`q`, `d`) out as.
+    fn pair(q: &str, d: &str) -> String {
+        format!("query: {q} passage: {d}")
+    }
+
+    /// The made-up reranker's raw score of the tokens `t` (read both ways, their mean through `W`).
+    fn raw_of(t: &[u32]) -> f32 {
+        let v = crate::embed::pool(Pooling::Mean, &hidden_of(t, true), FAKE_WIDTH);
+        W.iter().zip(&v).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() as f32
+    }
+
+    /// The made-up reranker's raw score of the pair (`q`, `d`).
+    fn raw(q: &str, d: &str) -> f32 {
+        raw_of(&toks(&pair(q, d)))
+    }
+
+    fn sigmoid(x: f32) -> f32 {
+        (1.0 / (1.0 + (-x as f64).exp())) as f32
+    }
+
+    fn parse(b: &str) -> Value {
+        json::parse(b).unwrap_or_else(|e| panic!("{e}: {b}"))
+    }
+
+    /// A refusal's words (`error.message`).
+    fn said(b: &str) -> String {
+        at(&parse(b), &["error", "message"]).as_str().unwrap_or("").to_string()
+    }
+
+    /// Jina's shape (`documents`) and TEI's (`texts`) at every name of the route: each document's score the head's of the pair as the template lays it
+    /// out, the highest first, the document echoed where asked, the tokens counted; `top_n` keeps the first; TEI's answer is the list alone, its text
+    /// where `return_text`. Refusals in words: no query, no documents, a negative `top_n`, an image, a pair past what the model takes.
+    #[test]
+    fn rerank_in_jina_and_tei_shapes_on_the_made_up_reranker() {
+        let addr = serve_reranker(Some("torch.nn.modules.linear.Identity"), 32, Some(PAIR));
+        let docs = ["w7", "w2 w9", "w4", "w11 w12 w13"];
+        let want: Vec<f32> = docs.iter().map(|d| raw("w3 w5", d)).collect();
+        let mut order: Vec<usize> = (0..docs.len()).collect();
+        order.sort_by(|&a, &b| want[b].total_cmp(&want[a]).then(a.cmp(&b)));
+        assert!(order != [0, 1, 2, 3] && want.windows(2).all(|w| w[0] != w[1]), "the made-up scores: {want:?}");
+        let used: usize = docs.iter().map(|d| toks(&pair("w3 w5", d)).len()).sum();
+        for path in ["/v1/rerank", "/rerank", "/v2/rerank", "/reranking", "/v1/reranking"] {
+            let (st, b) = call(addr, path, r#"{"model":"fake","query":"w3 w5","documents":["w7","w2 w9","w4","w11 w12 w13"]}"#);
+            assert_eq!(st, 200, "{path}: {b}");
+            let v = parse(&b);
+            assert_eq!((at(&v, &["object"]).as_str(), at(&v, &["model"]).as_str()), (Some("list"), Some("fake")), "{path}");
+            assert!(at(&v, &["id"]).as_str().is_some_and(|i| i.starts_with("rerank-")), "{b}");
+            assert_eq!((f64_of(at(&v, &["usage", "prompt_tokens"])), f64_of(at(&v, &["usage", "total_tokens"]))), (used as f64, used as f64));
+            let results = at(&v, &["results"]).as_array().unwrap();
+            assert_eq!(results.len(), 4);
+            for (k, r) in results.iter().enumerate() {
+                let i = order[k];
+                assert_eq!(f64_of(at(r, &["index"])) as usize, i, "{path}: {b}");
+                assert_eq!(f64_of(at(r, &["relevance_score"])) as f32, want[i], "{path}: {b}");
+                assert_eq!(at(r, &["document", "text"]).as_str(), Some(docs[i]));
+            }
+        }
+        // (top_n, the documents left out, llama.cpp's {"text": ...} objects)
+        let (_, b) = call(
+            addr,
+            "/v1/rerank",
+            r#"{"query":{"text":"w3 w5"},"documents":[{"text":"w7"},"w2 w9",{"text":["w4"]},"w11 w12 w13"],"top_n":2,"return_documents":false}"#,
+        );
+        let v = parse(&b);
+        let results = at(&v, &["results"]).as_array().unwrap();
+        assert_eq!(results.len(), 2, "{b}");
+        assert_eq!((f64_of(at(&results[1], &["index"])) as usize, f64_of(at(&results[1], &["relevance_score"])) as f32), (order[1], want[order[1]]));
+        assert!(results.iter().all(|r| r.get("document").is_none()), "{b}");
+        // (TEI's: the list alone, `score`, the text where asked)
+        let (st, b) = call(addr, "/rerank", r#"{"query":"w3 w5","texts":["w7","w2 w9","w4","w11 w12 w13"],"return_text":true}"#);
+        assert_eq!(st, 200, "{b}");
+        let list = parse(&b);
+        let list = list.as_array().unwrap();
+        assert_eq!(
+            list.iter()
+                .map(|r| (f64_of(at(r, &["index"])) as usize, f64_of(at(r, &["score"])) as f32, at(r, &["text"]).as_str().unwrap().to_string()))
+                .collect::<Vec<_>>(),
+            order.iter().map(|&i| (i, want[i], docs[i].to_string())).collect::<Vec<_>>()
+        );
+        let (_, b) = call(addr, "/rerank", r#"{"query":"w3 w5","texts":["w7"]}"#);
+        assert!(!b.contains("\"text\"") && b.starts_with("[{\"index\":0,\"score\":"), "{b}");
+        for (body, words) in [
+            (r#"{"documents":["w7"]}"#, "\"query\" must be provided"),
+            (r#"{"query":"w3"}"#, "\"documents\" must be a non-empty list"),
+            (r#"{"query":"w3","documents":[]}"#, "must be a non-empty list"),
+            (r#"{"query":"w3","documents":["w7"],"top_n":-1}"#, "\"top_n\" must be >= 0"),
+            (r#"{"query":"w3","documents":[{"image":"http://x/y.png"}]}"#, "an image"),
+            (r#"{"query":"w3","documents":[5]}"#, "must be a string or an object"),
+        ] {
+            let (st, b) = call(addr, "/v1/rerank", body);
+            assert!(st == 400 && said(&b).contains(words), "{body}: {st} {b}");
+        }
+        // (a pair past what an input may have: refused, or cut to it where TEI's `truncate` asks)
+        let short = serve_reranker(Some("torch.nn.modules.linear.Identity"), 5, Some(PAIR));
+        let (st, b) = call(short, "/v1/rerank", r#"{"query":"w3 w5","documents":["w7 w8"]}"#);
+        assert!(st == 400 && said(&b).contains("maximum context length is 5 tokens"), "{st} {b}");
+        let (st, b) = call(short, "/rerank", r#"{"query":"w3 w5","texts":["w7 w8"],"truncate":true}"#);
+        assert_eq!(st, 200, "{b}");
+        assert_eq!(f64_of(at(&parse(&b), &["0", "score"])) as f32, raw_of(&toks(&pair("w3 w5", "w7 w8"))[..5]));
+    }
+
+    /// vLLM's `/score` (one against many, or as many on each side, under each pair of names) and `/classify` (`input` texts and ids, a chat's
+    /// `messages`): the release's activation unless `use_activation` is false (a release that says none: the sigmoid of one label). Refusals in words.
+    #[test]
+    fn score_and_classify_on_the_made_up_reranker() {
+        let addr = serve_reranker(None, 32, Some(PAIR));
+        let (st, b) = call(addr, "/score", r#"{"model":"fake","text_1":"w3 w5","text_2":["w7","w4 w6"]}"#);
+        assert_eq!(st, 200, "{b}");
+        let v = parse(&b);
+        assert!(at(&v, &["id"]).as_str().is_some_and(|i| i.starts_with("score-")) && f64_of(at(&v, &["created"])) > 0.0, "{b}");
+        let scores = |v: &Value| at(v, &["data"]).as_array().unwrap().iter().map(|d| f64_of(at(d, &["score"])) as f32).collect::<Vec<_>>();
+        assert_eq!(scores(&v), [sigmoid(raw("w3 w5", "w7")), sigmoid(raw("w3 w5", "w4 w6"))]);
+        assert_eq!((at(&v, &["data", "1", "object"]).as_str(), f64_of(at(&v, &["data", "1", "index"]))), (Some("score"), 1.0));
+        let (_, b) = call(addr, "/v1/score", r#"{"queries":["w3","w5 w6"],"documents":["w7","w4"],"use_activation":false}"#);
+        assert_eq!(scores(&parse(&b)), [raw("w3", "w7"), raw("w5 w6", "w4")]);
+        let (_, b) = call(addr, "/score", r#"{"queries":"w3","items":["w7"]}"#);
+        assert_eq!(scores(&parse(&b)), [sigmoid(raw("w3", "w7"))]);
+        for (body, words) in [
+            (r#"{"text_1":["w1","w2"],"text_2":["w3","w4","w5"]}"#, "one against many"),
+            (r#"{"text_1":"w3"}"#, "the pairs to score"),
+            (r#"{"query":"w3","items":["w7"],"label_token_ids":[1,2]}"#, "label_token_ids"),
+            (r#"{"text_1":"w3","text_2":["w7"],"use_activation":"yes"}"#, "must be true or false"),
+        ] {
+            let (st, b) = call(addr, "/score", body);
+            assert!(st == 400 && said(&b).contains(words), "{body}: {st} {b}");
+        }
+        // (classify: texts, ids, a chat's messages through the template; probs the activated scores, the best label named)
+        let (st, b) = call(addr, "/classify", r#"{"model":"fake","input":["w3 w5 w7","w2"]}"#);
+        assert_eq!(st, 200, "{b}");
+        let v = parse(&b);
+        assert!(at(&v, &["id"]).as_str().is_some_and(|i| i.starts_with("classify-")), "{b}");
+        assert_eq!(
+            (at(&v, &["data", "0", "label"]).as_str(), f64_of(at(&v, &["data", "0", "num_classes"])), f64_of(at(&v, &["usage", "prompt_tokens"]))),
+            (Some("LABEL_0"), 1.0, 4.0)
+        );
+        assert_eq!(floats(at(&v, &["data", "0", "probs"])), [sigmoid(raw_of(&toks("w3 w5 w7")))]);
+        assert_eq!(floats(at(&v, &["data", "1", "probs"])), [sigmoid(raw_of(&toks("w2")))]);
+        let (_, b) = call(addr, "/v1/classify", r#"{"input":[3,5,7],"use_activation":false}"#);
+        assert_eq!(floats(at(&parse(&b), &["data", "0", "probs"])), [raw_of(&[3, 5, 7])]);
+        let (_, b) = call(addr, "/classify", r#"{"messages":[{"role":"query","content":"w3 w5"},{"role":"document","content":"w7"}],"use_activation":false}"#);
+        assert_eq!(floats(at(&parse(&b), &["data", "0", "probs"])), [raw("w3 w5", "w7")]);
+        for (body, words) in
+            [(r#"{}"#, "is required"), (r#"{"input":"w3","messages":[]}"#, "not both"), (r#"{"input":[[999999]]}"#, "outside the model's vocabulary")]
+        {
+            let (st, b) = call(addr, "/classify", body);
+            assert!(st == 400 && said(&b).contains(words), "{body}: {st} {b}");
+        }
+    }
+
+    /// An embedding model scores a pair by the cosine of the two texts' vectors (vLLM's bi-encoder scoring) and has no labels to classify by; a reranker
+    /// gives no vectors and writes no text; a model that writes text scores nothing; a reranker with no template refuses its pairs in words.
+    #[test]
+    fn each_kind_of_model_answers_the_routes_it_has() {
+        let embedding = serve_embedder();
+        let (st, b) = call(embedding, "/v1/rerank", r#"{"query":"w3 w5","documents":["w7","w3 w5"]}"#);
+        assert_eq!(st, 200, "{b}");
+        let v = parse(&b);
+        let vector = |t: &str| {
+            let mut v = crate::embed::pool(Pooling::Mean, &hidden_of(&toks(t), false), FAKE_WIDTH);
+            crate::embed::normalize(&mut v);
+            v
+        };
+        let c = cosine(&vector("w3 w5"), &vector("w7"));
+        assert!(c < 0.99, "the made-up vectors differ: {c}");
+        // (the query against itself first: a cosine of 1)
+        assert_eq!(f64_of(at(&v, &["results", "0", "index"])), 1.0, "{b}");
+        assert!((f64_of(at(&v, &["results", "0", "relevance_score"])) - 1.0).abs() < 1e-6, "{b}");
+        assert_eq!(f64_of(at(&v, &["results", "1", "relevance_score"])) as f32, c);
+        // (each text read once: the query's tokens and the other document's)
+        assert_eq!(f64_of(at(&v, &["usage", "prompt_tokens"])), 3.0, "{b}");
+        let (st, b) = call(embedding, "/classify", r#"{"input":"w3"}"#);
+        assert!(st == 400 && said(&b).contains("no labels to classify by"), "{st} {b}");
+        let reranker = serve_reranker(None, 32, Some(PAIR));
+        for (path, body) in [("/v1/embeddings", r#"{"input":"w3"}"#), ("/api/embed", r#"{"input":"w3"}"#)] {
+            let (st, b) = call(reranker, path, body);
+            assert!(st == 400 && b.contains("is a reranker: its score head gives scores, not vectors"), "{path}: {st} {b}");
+        }
+        let (st, b) = call(reranker, "/v1/chat/completions", r#"{"messages":[{"role":"user","content":"w1"}]}"#);
+        assert!(st == 400 && b.contains("is a reranker: it scores documents and writes no text"), "{st} {b}");
+        let chat = serve_fake_in(Fake::new(64, 32), None, 2, false, None, &[], crate::runtime::context::Context::new());
+        let (st, b) = call(chat, "/v1/rerank", r#"{"query":"q","documents":["d"]}"#);
+        assert!(st == 400 && b.contains("not a reranker or an embedding model"), "{st} {b}");
+        let bare = serve_reranker(None, 32, None);
+        let (st, b) = call(bare, "/v1/rerank", r#"{"query":"w3","documents":["w7"]}"#);
+        assert!(st == 500 && b.contains("has no chat template"), "{st} {b}");
+    }
+}

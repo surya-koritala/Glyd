@@ -1661,6 +1661,7 @@ mod tests {
         ("headers/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16.json", "refused: config keys vit_hidden_size, downsample_ratio", "the Nemotron omni wrapper (llm_config, a vision tower) over Mamba-2 layers"),
         ("headers/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16.json", "refused: config keys ngpt_alpha_init, attention_output_gate_logit_scale_init", "nGPT's normalized residual and a looped middle: the family's own keys"),
         ("headers/Nanbeige4.2-3B.json", "refused: config keys kv_channels, loop_loss_weights", "looped depth (num_loops): its layers are the class's, the loop is in no tensor"),
+        ("headers/Nemotron-3.5-Rerank-1B-BF16.json", "refused: config keys llama_4_scaling, pooling", "Ministral 3's queries scaled by position (llama_4_scaling) and a retrieval release's pooling: the family's own keys"),
         ("headers/North-Micro-Vision-Instruct.json", "refused: config keys logit_scale, score_shift_a", "Cohere's parallel blocks and a logit scale"),
         ("headers/North-Mini-Code-1.0.json", "refused: config keys expert_selection_fn, first_k_dense_replace", "Cohere's parallel blocks and experts averaged with a shared one"),
         ("headers/Qwen3.8-2.4T-A95B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
