@@ -1131,6 +1131,27 @@ pub fn run(a: &Args) -> Result<bool> {
     let dump = a.flag("dump").map(Path::new);
     let mut tally = Tally { failed: Vec::new() };
     if !a.has("no-check") {
+        // (the tensor cores' sums against the rule the expert cache's host replays them by for its FP4 experts, `cpu_fp4::mma_probe`: every sum to the bit on sm86
+        // and sm89, where it was measured; another class's result is said, not judged: the host keeps its own order there)
+        let p = crate::cpu_fp4::mma_probe(2048, 0x2026_1210)?;
+        let judged = matches!(dev.cc, (8, 6) | (8, 9));
+        println!(
+            "{} the tensor cores' sums against the rule the host replays (cpu_fp4::mma8): {} of {} sums apart (a chain of fused multiply-adds: {} apart){}",
+            if p.apart == 0 {
+                "PASS"
+            } else if judged {
+                "FAIL"
+            } else {
+                "NOTE"
+            },
+            p.apart,
+            p.outputs,
+            p.fma_apart,
+            p.first.as_ref().map_or(String::new(), |f| format!("; the first: {f}"))
+        );
+        if p.apart > 0 && judged {
+            tally.failed.push(format!("the tensor cores' sums: {} of {} apart from the host's rule", p.apart, p.outputs));
+        }
         for c in cases().iter().filter(|c| want.is_empty() || want.contains(&c.name)) {
             // (each block layout, then the experts held lossless; not in the row layout; the FP4 layouts of an MX FP4 checkpoint for the situ case, Kimi-K3's)
             for f in FMTS.iter().chain((!c.rows).then_some(&LOSSLESS)).chain(if c.name.starts_with("situ") { vec![&FP4, &FP4R] } else { Vec::new() }) {

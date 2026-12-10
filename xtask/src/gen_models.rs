@@ -3,8 +3,9 @@
 //!     cargo xtask gen-models [OUT.md]        (default: docs/guide/src/models.md)
 //!
 //! Reads glyd-engine/src/support.rs (the table of families), levels.rs (the levels), machine.rs (the machine side), kvcal.rs and plan.rs
-//! (two constants), runtime/config.rs (`family_by`: which config.json is which family) and runtime/describe.rs (`LLAMA`). Nothing on the page is
-//! typed by hand except the column words. The Rust is read as a literal: comments are dropped, a struct's fields are read by name (so any
+//! (two constants), runtime/config.rs (`family_by`: which config.json is which family) and runtime/describe.rs (`LLAMA`). No figure on the page is
+//! typed by hand: the words are the columns', the notes' and the section on licenses (`LICENSES`). The Rust is read as a literal: comments are
+//! dropped, a struct's fields are read by name (so any
 //! order, any extra field, any line breaks), and the task stops with an error where a source no longer has the shape it reads, so a refactor
 //! cannot leave a page that is quietly wrong: fix this task in the same change (scripts/check_tree.sh runs it on every pull request).
 //!
@@ -679,8 +680,24 @@ fn page(root: &Path, commit: &str) -> Res<(String, String)> {
             .into(),
     );
     o.push(String::new());
+    o.extend(LICENSES.iter().map(|l| l.to_string()));
+    o.push(String::new());
     Ok((o.join("\n") + "\n", format!("({} families, {} levels)", rows.len(), levels.len())))
 }
+
+/// The page's section on licenses and gated models (#243): the Hub's rules, which glyd follows, and what glyd adds. Words, not read from a source.
+const LICENSES: &[&str] = &[
+    "## Licenses and gated models\n",
+    "- Glyd follows the Hugging Face Hub: a model your token may download is a model Glyd runs. There is no step of Glyd's own to accept and no license it \
+     refuses.",
+    "- `glyd pull`, and the `run` or `serve` that first downloads a model, say its license in one line as the Hub states it, with the model card's link: \
+     `License: apache-2.0. Model card: https://huggingface.co/ORG/NAME`. Where the Hub states none, the line says `no license stated on the Hub`. \
+     `glyd ls --license` lists each downloaded model's, read from its model card; `glyd service` gives it in its pulls and its listings.",
+    "- A gated model your token cannot reach is refused before anything is downloaded, saying it is gated and how to get access: accept its terms on its page \
+     on the Hub, then run `glyd login` with a read token of that account.",
+    "- A model's LICENSE, use policy and NOTICE files are downloaded with it and kept beside everything Glyd makes of it (a packed copy, a copy decoded from a \
+     GGUF file or quantized weights, its saved experts, its hummingbird directory); `glyd rm` takes them out with it.",
+];
 
 pub fn main(repo: &Path, args: &[String], out: &mut String) -> Res<()> {
     let to = match args {
@@ -719,7 +736,8 @@ mod tests {
     }
 
     /// tests/models: a small tree of the sources' shapes, and what scripts/gen_models.py wrote of it and of it changed a line here and there (its page, or
-    /// its error and exit code; recorded from the script once). The task's page is the script's but for the sentence that names it.
+    /// its error and exit code; recorded from the script once). The task's page is the script's but for the sentence that names it, and the section on
+    /// licenses (#243) added to the pages recorded since.
     #[test]
     fn does_what_the_script_did() {
         let base = crate::record::read(&crate::record::folder("models").join("base.txt"));

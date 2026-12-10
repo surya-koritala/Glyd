@@ -56,13 +56,11 @@ pub fn run(a: &Args) -> Result<()> {
                 }
             }
             "draft" => {
-                // (the source's LICENSE and NOTICE go with the weights; a Gemma 4 model's draft model goes in draft/ unchanged, as the engine reads it there)
+                // (the source's LICENSE, use policy and NOTICE files go with the weights (#243); a Gemma 4 model's draft model goes in draft/ unchanged, as
+                // the engine reads it there)
                 let src = source_dir(model)?;
-                for f in ["LICENSE", "NOTICE"] {
-                    if src.join(f).exists() {
-                        link(&src.join(f), &repo.join(f))?;
-                    }
-                }
+                std::fs::create_dir_all(&repo).map_err(|e| Error(format!("{}: {e}", repo.display())))?;
+                crate::license::keep(&src, &repo);
                 if let Some(d) = &draft {
                     let from = source_dir(d)?;
                     std::fs::create_dir_all(repo.join("draft")).map_err(|e| Error(format!("{}: {e}", repo.display())))?;
@@ -299,18 +297,21 @@ fn gb(dir: &Path, skip: Option<&str>) -> f64 {
     n as f64 / 1e9
 }
 
-/// The source's license as the Hub's model page has it (`cardData.license`, which a gated model shows too), else as its README's front matter says, else "other".
-fn license(model: &str) -> String {
-    let hub = crate::net::get(&format!("https://huggingface.co/api/models/{model}"))
-        .and_then(|r| r.call())
-        .ok()
-        .and_then(|r| r.into_body().read_to_string().ok())
-        .and_then(|t| json::parse(&t).ok());
-    if let Some(l) = hub.as_ref().and_then(|v| v.get("cardData")).and_then(|c| c.get("license")).and_then(Value::as_str) {
-        return l.to_string();
+/// The source's license as the Hub states it (#243): its answer about the model (the card's `license`, `license_name` and `license_link`, which a gated
+/// model shows too), else the downloaded card's front matter, which the Hub reads them from. None stated is none: no name is put in its place.
+fn license(model: &str) -> crate::license::License {
+    if let Ok((_, l)) = crate::hub::Hub::from_env().about(model) {
+        return l;
     }
     let card = source_dir(model).ok().and_then(|d| std::fs::read_to_string(d.join("README.md")).ok()).unwrap_or_default();
-    card.lines().take_while(|l| !l.starts_with("# ")).find_map(|l| l.strip_prefix("license:").map(|v| v.trim().to_string())).unwrap_or_else(|| "other".into())
+    crate::license::License::from_card(&card)
+}
+
+/// The card's context of a license: the card's three fields as the Hub states them (each empty where it states none, which the card then leaves out) and
+/// its name as said in the card's text.
+fn license_ctx(l: &crate::license::License) -> [(&'static str, minijinja::Value); 4] {
+    let v = |x: &Option<String>| minijinja::Value::from(x.clone().unwrap_or_default());
+    [("license", v(&l.id)), ("license_name", v(&l.name)), ("license_link", v(&l.link)), ("said", minijinja::Value::from(l.named().unwrap_or_default()))]
 }
 
 /// One machine's measurements, as the card shows them.
@@ -367,19 +368,18 @@ fn card(a: &Args, model: &str, level: &str, draft: Option<&str>, repo: &Path, me
     }
     let name = model.rsplit('/').next().unwrap_or(model);
     let minor = env!("CARGO_PKG_VERSION").rsplitn(2, '.').nth(1).unwrap_or(env!("CARGO_PKG_VERSION")).to_string();
-    let ctx = minijinja::Value::from_pairs([
+    let ctx = minijinja::Value::from_pairs(license_ctx(&license(model)).into_iter().chain([
         ("base", minijinja::Value::from(model.to_string())),
         ("title", minijinja::Value::from(a.flag("title").unwrap_or(name).to_string())),
         ("repo", minijinja::Value::from(a.flag("repo").map_or_else(|| crate::levels::packed_repo(model, level), str::to_string))),
         ("level", minijinja::Value::from(level.to_string())),
-        ("license", minijinja::Value::from(license(model))),
         ("glyd", minijinja::Value::from(a.flag("glyd").map_or(minor, str::to_string))),
         ("disk", minijinja::Value::from(format!("{:.1} GB", gb(repo, Some("draft"))))),
         ("draft", minijinja::Value::from(draft.map(str::to_string))),
         ("draft_disk", minijinja::Value::from(format!("{:.2} GB", gb(&repo.join("draft"), None)))),
         ("machines", minijinja::Value::from(machines)),
         ("quality", quality_lines(repo).unwrap_or(minijinja::Value::from(()))),
-    ]);
+    ]));
     let mut env = minijinja::Environment::new();
     env.set_syntax(minijinja::syntax::SyntaxConfig::builder().trim_blocks(true).build().map_err(|e| Error(e.to_string()))?);
     env.add_template("card", CARD).map_err(|e| Error(format!("ship_card.md.j2: {e}")))?;
@@ -418,7 +418,21 @@ mod tests {
         env.set_syntax(minijinja::syntax::SyntaxConfig::builder().trim_blocks(true).build().unwrap());
         env.add_template("card", CARD).unwrap();
         let t = env.get_template("card").unwrap().render(&ctx).unwrap();
-        assert!(t.starts_with("---\nlicense: apache-2.0\n"), "{t}");
+        assert!(t.starts_with("---\nlicense: apache-2.0\nbase_model:\n"), "{t}");
+        // #243: the card says the license the Hub states, an `other` one with its name and link, and none where it states none (no name put in its place)
+        let card_of = |l: crate::license::License| {
+            let c = minijinja::Value::from_pairs(
+                license_ctx(&l).into_iter().chain([("base", minijinja::Value::from("org/m")), ("level", minijinja::Value::from("penguin"))]),
+            );
+            env.get_template("card").unwrap().render(minijinja::context! { ..c, ..ctx.clone() }).unwrap()
+        };
+        let nv =
+            card_of(crate::license::License { id: Some("other".into()), name: Some("nvidia-open-model-license".into()), link: Some("https://n/x".into()) });
+        assert!(nv.starts_with("---\nlicense: other\nlicense_name: nvidia-open-model-license\nlicense_link: https://n/x\nbase_model:\n"), "{nv}");
+        assert!(nv.contains("[org/m](https://huggingface.co/org/m), nvidia-open-model-license, as its card states it."), "{nv}");
+        let none = card_of(crate::license::License::default());
+        assert!(none.starts_with("---\nbase_model:\n") && !none.contains("license:") && !none.contains("apache"), "{none}");
+        assert!(none.contains("[org/m](https://huggingface.co/org/m), no license stated on the Hub."), "{none}");
         // (a lossy pack's card has the quality section of its quality.json)
         let dir = std::env::temp_dir().join(format!("glyd-ship-quality-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

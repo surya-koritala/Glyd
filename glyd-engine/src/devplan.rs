@@ -234,6 +234,8 @@ pub struct HostFp4 {
     pub packed: bool,
     pub act: crate::cpu_fp4::Act,
     pub experts: usize,
+    /// The GPU's order the host adds the products in (`cpu_fp4::gpu_order`; None: the host's own).
+    pub order: Option<crate::cpu_fp4::GpuOrder>,
 }
 
 impl HostFp4 {
@@ -402,7 +404,7 @@ pub unsafe fn answer(
     let z = std::slice::from_raw_parts(req.add(XP_HDR + 3 * XP_PAIRS) as *const u16, tokens * width);
     out.clear();
     out.resize(n * width, 0.0);
-    crate::cpu_fp4::experts(kernel, z, &pairs, out, l.act, threads, pin)?;
+    crate::cpu_fp4::experts(kernel, z, &pairs, out, l.act, threads, pin, l.order)?;
     if rows {
         std::slice::from_raw_parts_mut(sums, n * width).copy_from_slice(out);
         return Ok((layer, t0.elapsed().as_secs_f64() * 1e3));
@@ -638,6 +640,7 @@ mod tests {
             packed: true,
             act,
             experts,
+            order: Some(crate::cpu_fp4::GpuOrder { experts, slots: 58 }),
         };
         let z: Vec<u16> = (0..tokens * latent).map(|i| (crate::cpu_fp4::bf16(((i * 13 % 29) as f32 - 14.0) / 64.0).to_bits() >> 16) as u16).collect();
         // (expert, pair, weight), two choices a token: the tokens 0, 1, 2, 2, 0
@@ -653,7 +656,7 @@ mod tests {
         // SAFETY: as above.
         let fp: Vec<_> = pairs.iter().map(|&(e, p, weight)| crate::cpu_fp4::Fp4Pair { expert: unsafe { h.expert(e) }, token: p / 2, weight }).collect();
         let mut want_out = vec![0f32; pairs.len() * latent];
-        crate::cpu_fp4::experts(k, &z, &fp, &mut want_out, act, 1, false).unwrap();
+        crate::cpu_fp4::experts(k, &z, &fp, &mut want_out, act, 1, false, h.order).unwrap();
         let mut want = vec![0f32; tokens * latent];
         for (row, p) in want_out.chunks_exact(latent).zip(&pairs) {
             want[p.1 / 2 * latent..][..latent].iter_mut().zip(row).for_each(|(a, b)| *a += *b);
