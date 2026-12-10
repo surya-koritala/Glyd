@@ -523,6 +523,11 @@ struct Seen {
 
 /// `reply` (the text a family's model writes, from where its generation prompt ends) as tokens of `n` characters, through the choice the server makes (its reader, its reasoning split, its tool parser, streaming).
 fn seen(kind: Option<crate::reader::ReaderKind>, row: Row, in_thinking: bool, reply: &str, n: usize) -> Seen {
+    seen_ending(kind, row, in_thinking, reply, n, &[])
+}
+
+/// `seen`, the reply ending where its answer writes one of `ends` (`choice::Cfg::ends`, as the server gives a reply with tools its template's `Chat::reply_ends`).
+fn seen_ending(kind: Option<crate::reader::ReaderKind>, row: Row, in_thinking: bool, reply: &str, n: usize, ends: &[String]) -> Seen {
     use crate::choice::{Cfg, Choice, ToolsCfg};
     use crate::sched::Finish;
     use crate::tools::ToolChoice;
@@ -538,7 +543,7 @@ fn seen(kind: Option<crate::reader::ReaderKind>, row: Row, in_thinking: bool, re
     // (a family whose thinking's marks are not `<think>`'s: its row's, as the server gives them)
     let marks = Some(row.split_marks()).filter(|m| m.0 != "<think>");
     let tools = ToolsCfg { choice: ToolChoice::Auto, parallel: true, row, list: tools(), prefix: String::new(), stream: true };
-    let mut c = Choice::new(Cfg { chat: true, in_thinking, tools: Some(tools), reader: kind, marks, ..Cfg::default() });
+    let mut c = Choice::new(Cfg { chat: true, in_thinking, tools: Some(tools), reader: kind, marks, ends: ends.to_vec(), ..Cfg::default() });
     let mut seen = Seen { reasoning: Vec::new(), content: String::new(), calls: Vec::new(), finish: "" };
     let take = |d: crate::choice::Delta, seen: &mut Seen| {
         if !d.reasoning.is_empty() {
@@ -802,6 +807,96 @@ fn every_family_token_by_token() {
             assert_eq!(s.finish, "tool_calls", "{family}, tokens of {n}");
         }
     }
+}
+
+/// A reply with tools ends where its answer opens a tool's answer or the list of tools as its template writes them (`Chat::reply_ends`): each family's recorded
+/// call, then a tool's answer the model made up, written as its template writes the tool's answer of `rendered`, and the call again, read as the server reads
+/// it in tokens of 1, 3, 7 and 1000 characters: the first call alone, the reply a call's (without the marks, a family read by the table's parser reads the
+/// second call too). A made-up answer with no call before it is not sent as text. A thinking that names the mark is not cut. Every template fixture's
+/// marks are its own: the opening of a pair of one name the template writes around the tool's answer or a tool of the list, and nowhere in an assistant's turn
+/// of a call (the conversation of `rendered` with no answer and a user's question after it). A family with none is read as before (Kimi-K3: its answer's marks
+/// are `<|sep|>` and `<|close|>`, which every one of its turns writes; Ergo: control tokens of two names and a fence).
+#[test]
+fn a_reply_ends_where_it_writes_a_tools_answer() {
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+    let qwen = s(&["<tool_response>", "<tools>"]);
+    let cases: [(&str, &str, Vec<String>); 8] = [
+        ("qwen", QWEN38, qwen.clone()),
+        ("glm", GLM53, qwen.clone()),
+        ("minicpm5", MINICPM5, qwen),
+        ("gemma", GEMMA4, s(&["<|tool>"])),
+        ("muse", MUSE, s(&["<tool_output name=\""])),
+        ("dsv4", crate::chat::DSV4_CHAT, s(&["<tool_result>"])),
+        ("kimi", crate::chat::KIMI_CHAT, Vec::new()),
+        ("ergo", ERGO, Vec::new()),
+    ];
+    for (family, src, want) in cases {
+        let chat = Chat::from_template(src).unwrap();
+        assert_eq!(chat.reply_ends(), &want[..], "{family}");
+        let Some(open) = want.iter().find(|m| chat.derive_tool_result().is_some_and(|r| r.0.starts_with(m.as_str()))) else { continue };
+        // (the tool's answer as the template writes it, from its opening mark to its closing one)
+        let t = rendered(src, vec![("preserve_thinking", Value::Bool(true))]);
+        let close = chat.derive_tool_result().unwrap().1;
+        let a = t.rfind(open.as_str()).unwrap();
+        let made_up = &t[a..a + t[a..].find(close.as_str()).unwrap() + close.len()];
+        assert!(made_up.contains("ok"), "{family}: {made_up}");
+        let (kind, row, in_thinking, call) = recorded(family);
+        let reply = format!("{call}\n{}\n{call}", made_up.replace("ok", "sunny, made up"));
+        for n in [1, 3, 7, 1000] {
+            let seen = seen_ending(kind, row.clone(), in_thinking, &reply, n, &want);
+            assert_eq!(seen.calls.len(), 1, "{family}, tokens of {n}: {:?}", seen.calls);
+            same_json(&seen.calls[0].1.concat(), ARGS);
+            assert!(!seen.content.contains("made up") && seen.content.trim().is_empty(), "{family}, tokens of {n}: {:?}", seen.content);
+            assert_eq!(seen.finish, "tool_calls", "{family}, tokens of {n}");
+            // (without the marks: the call after the made-up answer is read too, where the table's parser reads the family)
+            let all = seen_ending(kind, row.clone(), in_thinking, &reply, n, &[]);
+            assert!(kind.is_some() || all.calls.len() == 2, "{family}, tokens of {n}: {:?}", all.calls);
+        }
+        // (a made-up answer and no call: nothing of it is sent, where without the marks it is the reply's text)
+        if kind.is_none() {
+            let lone = made_up.replace("ok", "sunny, made up");
+            let think = if in_thinking { format!("{THOUGHT}{}", row.split_marks().1) } else { String::new() };
+            let reply = format!("{think}{lone}");
+            let s = seen_ending(kind, row.clone(), in_thinking, &reply, 3, &want);
+            assert!(s.content.trim().is_empty() && s.calls.is_empty() && s.finish == "stop", "{family}: {:?}", s.content);
+            assert!(seen_ending(kind, row.clone(), in_thinking, &reply, 3, &[]).content.contains("made up"), "{family}");
+        }
+    }
+    // (a thinking that names the mark goes on: the mark ends an answer)
+    let (_, row, _, _) = recorded("qwen");
+    let reply = "I will not write <tool_response> myself.\n</think>\n\nThree days.";
+    let seen = seen_ending(None, row, true, reply, 3, Chat::from_template(QWEN38).unwrap().reply_ends());
+    assert_eq!((seen.reasoning.concat().trim(), seen.content.trim(), seen.finish), ("I will not write <tool_response> myself.", "Three days.", "stop"));
+    // (every template fixture's marks: openings of a pair of one name the template writes, none in an assistant's turn of a call)
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures");
+    let mut srcs = vec![("kimi".to_string(), crate::chat::KIMI_CHAT.to_string()), ("dsv4".to_string(), crate::chat::DSV4_CHAT.to_string())];
+    for f in std::fs::read_dir(&dir).unwrap() {
+        let name = f.unwrap().file_name().to_string_lossy().to_string();
+        if name.starts_with("chat_") && name.ends_with(".jinja") {
+            srcs.push((name.clone(), std::fs::read_to_string(dir.join(&name)).unwrap()));
+        }
+    }
+    let mut with_ends = 0;
+    for (name, src) in srcs {
+        let chat = Chat::from_template(&src).unwrap();
+        let ends = chat.reply_ends();
+        with_ends += !ends.is_empty() as usize;
+        let derived: Vec<String> = [chat.derive_tool_result(), chat.derive_tool_list()].into_iter().flatten().map(|p| p.0).collect();
+        let next = parse(&format!(
+            r#"{{"messages":[{{"role":"user","content":"Plan a trip."}},{{"role":"assistant","content":"Done.","reasoning_content":{reason},"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"plan_trip","arguments":{args}}}}}]}},{{"role":"user","content":"Thanks."}}],"tools":[{TOOL}]}}"#,
+            reason = crate::server::jstr(THOUGHT),
+            args = crate::server::jstr(ARGS)
+        ));
+        let mut o = Options::new(false);
+        o.tools = next.get("tools").and_then(|t| t.as_array()).map(<[Value]>::to_vec);
+        let Ok(t) = chat.render_json(&Value::Array(tools::template_messages(&next).unwrap()), &o) else { continue };
+        let (Some(a), Some(b)) = (t.find("Plan a trip."), t.rfind("Thanks.")) else { continue };
+        for e in ends {
+            assert!(derived.iter().any(|d| d.starts_with(e.as_str())), "{name}: {e} is not an opening the template writes: {derived:?}");
+            assert!(!t[a..b].contains(e.as_str()), "{name}: {e} is in an assistant's turn");
+        }
+    }
+    assert!(with_ends >= 10, "{with_ends} templates with marks that end a reply");
 }
 
 // ---- marks that are special tokens, read by their ids ----

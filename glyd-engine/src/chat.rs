@@ -24,6 +24,8 @@ pub struct Chat {
     typed: std::sync::OnceLock<[bool; 3]>,
     /// What the template writes for an image part of a user's message (`image_part`), found once.
     image: std::sync::OnceLock<Option<String>>,
+    /// The marks a reply with tools ends at (`reply_ends`), found once.
+    ends: std::sync::OnceLock<Vec<String>>,
 }
 
 /// One turn of a conversation: its role (system, user, assistant) and its text.
@@ -519,6 +521,7 @@ impl Chat {
             row: std::sync::OnceLock::new(),
             typed: std::sync::OnceLock::new(),
             image: std::sync::OnceLock::new(),
+            ends: std::sync::OnceLock::new(),
         })
     }
 
@@ -938,6 +941,30 @@ impl Chat {
         let close = with[last..b].find("```")?;
         let open = with[fence..first].split_whitespace().next()?;
         (close > 0).then(|| (open.to_string(), "```".to_string()))
+    }
+
+    /// The marks a reply with tools ends at where the model writes them in its answer: the openings the template writes before a tool's answer and before the
+    /// list of tools (`derive_tool_result`, `derive_tool_list`; one that names the tool, up to the name), each where it is one of a pair of one name (`<tool_response>`
+    /// and `</tool_response>`, not the nearest marks of a turn or a fence) and the template writes it nowhere from the user's question to the next question (the
+    /// probe's assistant turn with its thinking, a call and an answer: Gemma 4 writes its `<|tool_response>` there to hand its calls back, Kimi-K3 its `<|sep|>`
+    /// everywhere). A model that writes one is writing what its caller gives it (a tool's answer) or what its prompt holds (the tools): the reply is the model's up
+    /// to it, its calls read (`choice::Cfg::ends`). Found once; none where the template takes no tools.
+    pub fn reply_ends(&self) -> &[String] {
+        self.ends.get_or_init(|| {
+            if !self.mentions("tools") {
+                return Vec::new();
+            }
+            let Ok(t) = self.probe(&[PROBE_TEXT.1], Some(PROBE_THOUGHT), "glyd_probe_answer", true) else { return Vec::new() };
+            let (Some(a), Some(b)) = (t.find("glyd_probe_question"), t.rfind("glyd_probe_next")) else { return Vec::new() };
+            let turn = &t[a..b.max(a)];
+            [self.derive_tool_result(), self.derive_tool_list()]
+                .into_iter()
+                .flatten()
+                .filter(|(open, close)| open.starts_with('<') && !mark_name(open).is_empty() && mark_name(open) == mark_name(close))
+                .map(|(open, _)| open.split("{name}").next().unwrap_or_default().to_string())
+                .filter(|open| open.len() > 2 && !turn.contains(open.as_str()))
+                .collect()
+        })
     }
 
     /// The tool of the probe: a function of a text and an integer parameter.

@@ -682,8 +682,12 @@ How the model is served, so that a client does not have to guess it (`info_versi
   are special tokens of the model's tokenizer, which the reader, the sampler and the grammar find by their ids (Tool calls and thinking by family, above); `[]` where
   none is.
   `result_marks` and `list_marks` (`info_version` 17) are what the template writes around a tool's answer in a conversation and around a tool in the list of tools,
-  found by rendering the template with and without one (`{"open": ..., "close": ...}`; a tool's name in a mark is `{name}`). They are said and not used:
-  the reader, the sampler and the grammar do not read them, and a request is answered as it was. Null where the template takes no tools or writes no such marks.
+  found by rendering the template with and without one (`{"open": ..., "close": ...}`; a tool's name in a mark is `{name}`). Null where the template takes no
+  tools or writes no such marks. Where an opening is one of a pair of one name (`<tool_response>`, `<tools>`, `<tool_result>`; not the marks of a turn, nor a fence)
+  and the template writes it in no turn of the model's own, it ends a reply to a request with tools: a model that writes a tool's answer or the list of tools
+  in its answer is writing what the client gives it, so the reply is what came before (its calls read, the finish reason theirs, no `stop` string matched).
+  Its thinking may name the mark. Gemma 4's `<|tool_response>` is not one (the model writes it after its calls: an end of its turn, read as one), nor Kimi-K3's
+  `<|sep|>` (in every tag it writes).
 - `reply_forms`: the forms a reply can be held to (`response_format`'s `json_object` and `json_schema`, vLLM's `regex`, `choice` and `grammar`, and llama.cpp's
   `gbnf`, since `info_version` 4).
 
