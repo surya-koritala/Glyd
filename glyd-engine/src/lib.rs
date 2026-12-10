@@ -94,6 +94,7 @@ pub mod gguf_base;
 pub mod gguf_pre;
 pub mod gguf_quant;
 pub mod gguf_tok;
+pub mod ggufmap;
 pub mod glm;
 pub mod gpu_ops;
 pub mod hb_codec;

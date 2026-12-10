@@ -763,6 +763,24 @@ impl Hub {
         Ok((out, 8 + n))
     }
 
+    /// Where a file of the repo's bytes are read from (the storage's address the Hub sends a request to): for many ranges of one file, each asked of it
+    /// with `range_at` and not of the Hub again.
+    pub fn location(&self, remote: &Remote, e: &Entry) -> Res<String> {
+        self.resolve(remote, e)
+    }
+
+    /// Bytes `a .. b` of the file at `url` (an address `location` gave), by one range.
+    pub fn range_at(&self, url: &str, a: u64, b: u64) -> Res<Vec<u8>> {
+        if b <= a {
+            return Ok(Vec::new());
+        }
+        let mut resp = self.get(url, Some((a, b - 1)))?;
+        if resp.status().as_u16() != 206 {
+            return Err(net(format!("{} for a range", resp.status().as_u16())));
+        }
+        resp.body_mut().with_config().limit(b - a + 1).read_to_vec().map_err(net)
+    }
+
     /// Bytes `a .. b` of a file of the repo, by one range (a small tensor's data: a bitsandbytes matrix's quant_state).
     pub(crate) fn range(&self, remote: &Remote, e: &Entry, a: u64, b: u64) -> Res<Vec<u8>> {
         if b <= a {
