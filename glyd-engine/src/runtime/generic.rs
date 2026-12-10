@@ -1631,6 +1631,11 @@ mod tests {
         ("headers/ERNIE-5.5-Flash-Preview-BF16.json", "refused: config keys activation_situ_beta, activation_situ_linear_beta", "compressed attention and residual streams, kinds the class does not take"),
         ("headers/Ergo-bf16.json", "refused: config keys first_dense_intermediate_size, global_attention_every_n_layers", "a residual gate a channel and experts each normed: the family's own keys"),
         ("headers/Ergo-mxfp8.json", "refused: config keys first_dense_intermediate_size, global_attention_every_n_layers", "a residual gate a channel and experts each normed: the family's own keys"),
+        (
+            "headers/GLM-5.3-Flash.json",
+            "refused: config keys first_k_dense_replace, hc_eps",
+            "linear attention layers beside the latent attention (kv_lora_rank) with an indexer, and residual streams (hc_*): kinds the class does not take",
+        ),
         ("headers/GLM-5.3.json", "refused: config keys ep_size, first_k_dense_replace", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/Hy4-flash.json", "refused: config keys bitwise_backward_align, compressed_indexer_candidate_topk", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
         ("headers/Hy4-preview.json", "refused: config keys bitwise_backward_align, enable_ihc", "the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take"),
@@ -1670,6 +1675,11 @@ mod tests {
         ("headers/North-Micro-Vision-Instruct.json", "refused: config keys logit_scale, score_shift_a", "Cohere's parallel blocks and a logit scale"),
         ("headers/North-Mini-Code-1.0.json", "refused: config keys expert_selection_fn, first_k_dense_replace", "Cohere's parallel blocks and experts averaged with a shared one"),
         ("headers/Qwen3.8-2.4T-A95B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
+        (
+            "headers/Qwen3.8-Flash-Next.json",
+            "refused: config keys full_attention_interval, hc_count",
+            "Gated DeltaNet layers, residual streams, an indexer and the hashed n-gram embedding, kinds the class does not take",
+        ),
         ("headers/Qwen3.8-27B.json", "refused: config keys attn_output_gate, full_attention_interval", "Gated DeltaNet layers (linear_*), a mixer the class does not take"),
         ("headers/Ripple-65B-Preview.json", "refused: config keys embed_scale, ffn_clamp_threshold", "a value residual and a clamped MLP: the family's own keys"),
         ("headers/Step-5-Preview.json", "refused: config keys sparse_config, att_impl_type", "attention groups of its own and a sparse indexer"),
