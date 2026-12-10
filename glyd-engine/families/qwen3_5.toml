@@ -1,0 +1,31 @@
+# Qwen3.5, Qwen3.6 and Qwen3.8 (the Qwen3.5 layout's text model, dense or with experts): what its files do not settle.
+
+model_types = ["qwen3_5_text", "qwen3_5_moe_text"]
+
+[norm_weight]
+is = "one_plus"
+source = "transformers src/transformers/models/qwen3_5/modeling_qwen3_5.py:835-849 (Qwen3_5RMSNorm: a zero weight, the normed value times one plus it)"
+
+[attention_gate]
+is = "sigmoid_in_query"
+source = "transformers src/transformers/models/qwen3_5/modeling_qwen3_5.py:781-784,812 (q_proj's rows a head: its query, then its gate; the output times the gate's sigmoid)"
+
+[linear_gate]
+is = "silu"
+source = "transformers src/transformers/models/qwen3_5/modeling_qwen3_5.py:204-221 (Qwen3_5RMSNormGated: the normed output times the SiLU of z)"
+
+[linear_rounding]
+is = "stored"
+source = "transformers src/transformers/models/qwen3_5/modeling_qwen3_5.py:565-616,211-221 (the products, the convolution and beta in the stored type; the rule and the gated norm in f32, rounded once)"
+
+[router_renorm]
+is = true
+source = "transformers src/transformers/models/qwen3_5_moe/modeling_qwen3_5_moe.py:902-910 (Qwen3_5MoeTopKRouter: the top-k probabilities divided by their sum, with no key)"
+
+[rotary]
+is = { partial = 0.25, turns = "first" }
+source = "transformers src/transformers/models/qwen3_5/configuration_qwen3_5.py:110 (the class's partial_rotary_factor where a config says none); modeling_qwen3_5.py:170,691-696 (the first share of a head turned, at exponents over that share)"
+
+[draft_layers]
+is = "unread"
+source = "transformers src/transformers/models/qwen3_5/modeling_qwen3_5.py:919 (the text model leaves the checkpoint's mtp.* unread)"

@@ -1,6 +1,9 @@
 //! The norms' recogniser: a norm before each part of a layer (Llama's layout), or one before and one after each part (the sandwich: Gemma's), every
-//! norm an RMS norm with a weight of the hidden width and no bias, its epsilon `rms_norm_eps`.
+//! norm an RMS norm with a weight of the hidden width and no bias, its epsilon `rms_norm_eps`. Whether a norm multiplies by its weight or by one plus it
+//! (a zero-centred weight) no file says: the family's options file does (`norm_weight`), else the plain weight is taken, and said.
 
+use super::super::kinds::Norm;
+use super::options::NormWeight;
 use super::{Layer, Reading, Recogniser};
 
 pub(super) const RECOGNISER: Recogniser = Recogniser {
@@ -68,6 +71,24 @@ impl Reading<'_> {
                 let said: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
                 self.layer_no(l, format!("norms {said:?}: not a norm before each part (and one after each, a sandwich)"));
                 None
+            }
+        }
+    }
+
+    /// The model's RMS norm of epsilon `eps`: times its weight, or times one plus it where the family's options file says so (`norm_weight`).
+    pub(super) fn norm_of(&mut self, eps: f32) -> Norm {
+        match self.o.norm_weight.as_ref().map(|w| w.is) {
+            Some(w) => {
+                self.used("norm_weight", format!("{w:?}"));
+                if w == NormWeight::OnePlus {
+                    Norm::rms_plus_one(eps)
+                } else {
+                    Norm::rms(eps)
+                }
+            }
+            None => {
+                self.taken.insert(TAKEN_NORM);
+                Norm::rms(eps)
             }
         }
     }

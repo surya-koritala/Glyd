@@ -1,2 +1,2 @@
-outcome: refused: config keys attn_output_gate, full_attention_interval
-why: Gated DeltaNet layers (linear_*), a mixer the class does not take
+outcome: refused: unrecognised: model.merger.
+why: the vision tower and its merger, which MiniCPM-V 4.7's builder reads (minicpm_v_tower) and no recogniser does; its text model reads as the builder's
