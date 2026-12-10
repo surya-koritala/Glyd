@@ -1,0 +1,60 @@
+# Nanbeige, c-long: each engine given the prompt and Glyd's first K made tokens as one prompt (scripts/force.sh), one token asked; its three likeliest tokens and log-probabilities.
+c-long@0   nanbf-glyd         10265 -1.292  5064 -1.792  4702 -1.917
+c-long@0   nanbf-llama        10265 -1.124  5064 -1.751  4702 -2.112
+c-long@0   nanbf-llama-f32kv  10265 -1.249  5064 -1.653  4702 -2.13
+c-long@0   nanbf-sglang       4702 -1.269  10265 -1.519  5064 -1.894
+c-long@26  nanbf-glyd         269 -0.145  261 -3.395  1495 -4.52
+c-long@26  nanbf-llama        269 -0.147  261 -3.425  1495 -4.572
+c-long@26  nanbf-llama-f32kv  269 -0.148  261 -3.417  1495 -4.541
+c-long@26  nanbf-sglang       269 -0.144  261 -3.519  1495 -4.519
+c-long@50  nanbf-glyd         152363 -0.001  1148 -7.501  13 -8.876
+c-long@50  nanbf-llama        152363 -0.001  1148 -7.684  152382 -8.954
+c-long@50  nanbf-llama-f32kv  152363 -0.001  1148 -7.678  152382 -8.943
+c-long@50  nanbf-sglang       152363 -0.001  1148 -7.876  152382 -9.126
+c-long@51  nanbf-glyd         289 -0.175  1495 -1.925  269 -6.675
+c-long@51  nanbf-llama        289 -0.168  1495 -1.965  1162 -6.715
+c-long@51  nanbf-llama-f32kv  289 -0.16  1495 -2.01  1162 -6.707
+c-long@51  nanbf-sglang       289 -0.158  1495 -2.033  269 -6.658
+c-long@52  nanbf-glyd         269 -0  13 -9.125  289 -9.125
+c-long@52  nanbf-llama        269 -0.002  289 -6.797  13 -8.699
+c-long@52  nanbf-llama-f32kv  269 -0.001  289 -6.992  13 -8.8
+c-long@52  nanbf-sglang       269 -0.001  289 -7.001  13 -8.751
+c-long@53  nanbf-glyd         27769 -0.839  1472 -1.839  1495 -2.089
+c-long@53  nanbf-llama        27769 -1.347  1472 -1.644  1495 -1.999
+c-long@53  nanbf-llama-f32kv  27769 -1.317  1472 -1.607  1495 -1.97
+c-long@53  nanbf-sglang       27769 -1.249  1472 -1.624  1495 -2.249
+c-long@56  nanbf-glyd         152350 -0.081  13 -2.706  7255 -6.581
+c-long@56  nanbf-llama        152350 -0.075  13 -2.772  7255 -6.625
+c-long@56  nanbf-llama-f32kv  152350 -0.074  13 -2.787  7255 -6.6
+c-long@56  nanbf-sglang       152350 -0.08  13 -2.705  7255 -6.58
+c-long@60  nanbf-glyd         1655 -0.566  363 -2.941  323 -4.316
+c-long@60  nanbf-llama        1655 -0.589  363 -2.853  323 -4.375
+c-long@60  nanbf-llama-f32kv  1655 -0.591  363 -2.865  323 -4.382
+c-long@60  nanbf-sglang       1655 -0.573  363 -2.823  323 -4.323
+c-long@61  nanbf-glyd         3282 -0.006  269 -5.631  1705 -7.381
+c-long@61  nanbf-llama        3282 -0.008  269 -5.463  261 -7.417
+c-long@61  nanbf-llama-f32kv  3282 -0.009  269 -5.301  261 -7.249
+c-long@61  nanbf-sglang       3282 -0.012  269 -5.012  261 -7.012
+c-long@62  nanbf-glyd         2772 -0.33  2999 -1.83  152350 -2.955
+c-long@62  nanbf-llama        152350 -0.861  2999 -1.061  270 -2.561
+c-long@62  nanbf-llama-f32kv  2999 -0.923  152350 -1.061  2772 -2.511
+c-long@62  nanbf-sglang       2999 -0.74  152350 -1.24  2772 -2.74
+c-long@63  nanbf-glyd         152363 -0  1148 -9.125  152382 -9.375
+c-long@63  nanbf-llama        152363 -0  1148 -9.119  152382 -9.375
+c-long@63  nanbf-llama-f32kv  152363 -0  1148 -9.085  152382 -9.347
+c-long@63  nanbf-sglang       152363 -0  1148 -9  152382 -9.25
+
+# Glyd as made step by step (the comparison's own run, nanb-glyd-ids), the same places:
+c-long@0  nanb-glyd-ids  10265 -1.292  5064 -1.792  4702 -1.917
+c-long@26  nanb-glyd-ids  269 -0.149  261 -3.399  1495 -4.524
+c-long@50  nanb-glyd-ids  152363 -0.001  1148 -7.501  13 -8.876
+c-long@51  nanb-glyd-ids  289 -0.219  1495 -1.719  1162 -6.344
+c-long@52  nanb-glyd-ids  269 -0.001  13 -8.626  289 -9.126
+c-long@53  nanb-glyd-ids  27769 -0.38  1472 -2.505  166101 -2.88
+c-long@56  nanb-glyd-ids  152350 -0.081  13 -2.706  7255 -6.456
+c-long@60  nanb-glyd-ids  1655 -0.553  363 -2.928  323 -4.428
+c-long@61  nanb-glyd-ids  3282 -0.007  269 -5.632  261 -7.507
+c-long@62  nanb-glyd-ids  2772 -0.262  2999 -1.887  152350 -3.512
+c-long@63  nanb-glyd-ids  152363 -0  1148 -8.875  152382 -9.25
+
+# tokens: 2772 " models", 2999 " section", 152350 and 270 "s", 27769 " GPU", 1472 " **", 10265 " random", 4702 " hold", 5064 " level"

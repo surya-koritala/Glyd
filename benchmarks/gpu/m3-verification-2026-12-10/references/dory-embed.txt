@@ -1,0 +1,3 @@
+tensors: ['backbone.embeddings.weight']
+rows 131072 width 2560 L2 norm min/1%/median/99%/max [0.9996, 0.9998, 1.0, 1.0002, 1.0013]
+the prompts tokens: 862 distinct; L2 norm min/median/max 0.9997 1.0 1.0007

@@ -1,0 +1,2 @@
+outcome: refused: config keys kv_channels, loop_loss_weights, num_loops, skip_loop_final_norm, embd_pdrop, resid_pdrop
+why: looped depth (num_loops) and training's dropout: its layers are the class's, the loop is in no tensor

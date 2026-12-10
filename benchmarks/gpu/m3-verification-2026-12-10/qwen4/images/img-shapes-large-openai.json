@@ -1,0 +1,72 @@
+{
+ "picture": "shapes-large",
+ "size": [
+  1024,
+  1024
+ ],
+ "png_bytes": 9892,
+ "api": "openai",
+ "status": 200,
+ "seconds": 1.5,
+ "prompt_and_reply_tokens": [
+  1068,
+  22
+ ],
+ "stop": "stop",
+ "reply": "There are three shapes in this picture: a red circle, a blue square, and a green triangle.",
+ "right": true,
+ "card_after": {
+  "used_mib": "14618",
+  "processes": "707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252"
+ },
+ "request": {
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,<9892 bytes of PNG, base64>"
+      }
+     },
+     {
+      "type": "text",
+      "text": "What shapes are in this picture, and what colour is each? Answer in one short sentence."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 64,
+  "temperature": 0,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "response": {
+  "id": "chatcmpl-10",
+  "object": "chat.completion",
+  "created": 1796877979,
+  "model": "Qwen/Qwen4-35B-A3B:kestrel",
+  "system_fingerprint": "glyd-0.39.0-1b57676b",
+  "choices": [
+   {
+    "index": 0,
+    "message": {
+     "role": "assistant",
+     "content": "There are three shapes in this picture: a red circle, a blue square, and a green triangle."
+    },
+    "logprobs": null,
+    "finish_reason": "stop"
+   }
+  ],
+  "usage": {
+   "prompt_tokens": 1068,
+   "completion_tokens": 22,
+   "total_tokens": 1090,
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  }
+ }
+}

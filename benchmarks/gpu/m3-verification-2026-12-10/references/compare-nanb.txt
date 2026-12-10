@@ -1,0 +1,146 @@
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+nanb-ref | nanb-ref-again | 8/8 | 7/8 | 487/488 | 2440 | 0.00545438285313198 | 0 | 0.18040752410888672 | 0.3747873306274414
+nanb-llama | nanb-llama-again | 8/8 | 8/8 | 512/512 | 2560 | 0 | 0 | 0 | 0
+nanb-llama-f32 | nanb-llama | 8/8 | 8/8 | 512/512 | 2553 | 0.016201619573129853 | 0.006471157073974609 | 0.22617149353027344 | 0.5093917846679688
+nanb-llama-f32kv | nanb-llama | 8/8 | 8/8 | 512/512 | 2550 | 0.016105914509732526 | 0.006321907043457031 | 0.2166004180908203 | 0.5000076293945312
+nanb-llama-f32kv | nanb-llama-f32 | 8/8 | 8/8 | 512/512 | 2555 | 0.004057387667923565 | 0.001438140869140625 | 0.04915499687194824 | 0.31905651092529297
+nanb-llama-f32kv | nanb-ref | 8/8 | 5/8 | 416/419 | 2068 | 0.07977707818581134 | 0.060581207275390625 | 0.31569862365722656 | 0.8615397214889526
+nanb-ref | nanb-llama | 8/8 | 5/8 | 416/419 | 2068 | 0.07636962516594023 | 0.05602455139160156 | 0.30735015869140625 | 0.8430589437484741
+nanb-ref | nanb-glyd-ids | 8/8 | 5/8 | 427/430 | 2124 | 0.08089127970313294 | 0.003148189430916659 | 0.37500019124795614 | 0.75
+nanb-llama | nanb-glyd-ids | 8/8 | 5/8 | 491/494 | 2431 | 0.07979661002663631 | 0.052549267946346845 | 0.36774308927360266 | 2.483583215599328
+nanb-llama-f32 | nanb-glyd-ids | 8/8 | 5/8 | 491/494 | 2432 | 0.0813895144287791 | 0.05469899552335988 | 0.37986288352051645 | 2.4522255696108637
+nanb-llama-f32kv | nanb-glyd-ids | 8/8 | 5/8 | 491/494 | 2429 | 0.08113114416351011 | 0.05437195090577518 | 0.3793383590675319 | 2.4397407807162104
+nanb-glyd-text | nanb-glyd-ids | 8/8 | 8/8 | 512/512 | 2560 | 0 | 0 | 0 | 0
+
+## nanb-ref (A) against nanb-ref-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob    at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      6              yes              64        64        39          40               39/40      0.3747873306274414  27        0.25              0                 -0.9017935395240784  -0.7654552459716797
+c-code       19             yes              64        64        none        64               64/64      0                   63        -                 -                 -                    -
+c-list       16             yes              64        64        none        64               64/64      0                   63        -                 -                 -                    -
+c-long       1809           yes              64        64        none        64               64/64      0                   63        -                 -                 -                    -
+chat-short   47             yes              64        64        none        64               64/64      0                   63        -                 -                 -                    -
+chat-system  32             yes              64        64        none        64               64/64      0                   63        -                 -                 -                    -
+chat-turns   69             yes              64        64        none        64               64/64      0                   63        -                 -                 -                    -
+chat-long    1819           yes              64        64        none        64               64/64      0                   63        -                 -                 -                    -
+
+## nanb-llama (A) against nanb-llama-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      6              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       19             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-list       16             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1809           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   47             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-system  32             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-turns   69             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-long    1819           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+
+## nanb-llama-f32 (A) against nanb-llama (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob      at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      6              yes              64        64        none        64               64/64      0.06711006164550781   0         -                 -                 -                 -
+c-code       19             yes              64        64        none        64               64/64      0.0857086181640625    20        -                 -                 -                 -
+c-list       16             yes              64        64        none        64               64/64      0.5093917846679688    23        -                 -                 -                 -
+c-long       1809           yes              64        64        none        64               64/64      0.42662572860717773   61        -                 -                 -                 -
+chat-short   47             yes              64        64        none        64               64/64      0.046031951904296875  5         -                 -                 -                 -
+chat-system  32             yes              64        64        none        64               64/64      0.07507610321044922   12        -                 -                 -                 -
+chat-turns   69             yes              64        64        none        64               64/64      0.06249427795410156   0         -                 -                 -                 -
+chat-long    1819           yes              64        64        none        64               64/64      0.10875892639160156   47        -                 -                 -                 -
+
+## nanb-llama-f32kv (A) against nanb-llama (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob      at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      6              yes              64        64        none        64               64/64      0.07341909408569336   0         -                 -                 -                 -
+c-code       19             yes              64        64        none        64               64/64      0.06928157806396484   20        -                 -                 -                 -
+c-list       16             yes              64        64        none        64               64/64      0.5000076293945312    23        -                 -                 -                 -
+c-long       1809           yes              64        64        none        64               64/64      0.43599891662597656   54        -                 -                 -                 -
+chat-short   47             yes              64        64        none        64               64/64      0.055617332458496094  0         -                 -                 -                 -
+chat-system  32             yes              64        64        none        64               64/64      0.06757736206054688   25        -                 -                 -                 -
+chat-turns   69             yes              64        64        none        64               64/64      0.06599235534667969   0         -                 -                 -                 -
+chat-long    1819           yes              64        64        none        64               64/64      0.13724517822265625   47        -                 -                 -                 -
+
+## nanb-llama-f32kv (A) against nanb-llama-f32 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob       at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      6              yes              64        64        none        64               64/64      0.0073642730712890625  18        -                 -                 -                 -
+c-code       19             yes              64        64        none        64               64/64      0.016836166381835938   60        -                 -                 -                 -
+c-list       16             yes              64        64        none        64               64/64      0.018465042114257812   20        -                 -                 -                 -
+c-long       1809           yes              64        64        none        64               64/64      0.31905651092529297    61        -                 -                 -                 -
+chat-short   47             yes              64        64        none        64               64/64      0.0117034912109375     0         -                 -                 -                 -
+chat-system  32             yes              64        64        none        64               64/64      0.02484750747680664    12        -                 -                 -                 -
+chat-turns   69             yes              64        64        none        64               64/64      0.012378692626953125   8         -                 -                 -                 -
+chat-long    1819           yes              64        64        none        64               64/64      0.05765533447265625    47        -                 -                 -                 -
+
+## nanb-llama-f32kv (A) against nanb-ref (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      6              yes              64        64        none        64               64/64      0.43167972564697266  27        -                    -                 -                    -
+c-code       19             yes              64        64        none        64               64/64      0.4453144073486328   18        -                    -                 -                    -
+c-list       16             yes              64        64        47          48               47/48      0.42588138580322266  17        0.2174452543258667   0                 -1.725027322769165   -1.5971976518630981
+c-long       1809           yes              64        64        0           1                0/1        0.8615397214889526   0         0.40425121784210205  0.25              -2.130098819732666   -1.5185590982437134
+chat-short   47             yes              64        64        none        64               64/64      0.3345603942871094   4         -                    -                 -                    -
+chat-system  32             yes              64        64        49          50               49/50      0.6080408096313477   2         0.1483040452003479   0                 -1.0875575542449951  -1.0167601108551025
+chat-turns   69             yes              64        64        none        64               64/64      0.3775634765625      31        -                    -                 -                    -
+chat-long    1819           yes              64        64        none        64               64/64      0.32273101806640625  56        -                    -                 -                    -
+
+## nanb-ref (A) against nanb-llama (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff    a_lp_of_b_choice     b_lp_of_a_choice
+c-short      6              yes              64        64        none        64               64/64      0.42072010040283203  27        -                 -                   -                    -
+c-code       19             yes              64        64        none        64               64/64      0.4588584899902344   18        -                 -                   -                    -
+c-list       16             yes              64        64        47          48               47/48      0.6208333969116211   16        0                 0.2144317626953125  -1.5971976518630981  -1.728040099143982
+c-long       1809           yes              64        64        0           1                0/1        0.8430589437484741   0         0.25              0.6277980804443359  -1.5185590982437134  -2.1116180419921875
+chat-short   47             yes              64        64        none        64               64/64      0.3295574188232422   4         -                 -                   -                    -
+chat-system  32             yes              64        64        49          50               49/50      0.6331453323364258   2         0                 0.157501220703125   -1.0167601108551025  -1.0924690961837769
+chat-turns   69             yes              64        64        none        64               64/64      0.36324310302734375  31        -                 -                   -                    -
+chat-long    1819           yes              64        64        none        64               64/64      0.37293434143066406  56        -                 -                   -                    -
+
+## nanb-ref (A) against nanb-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      6              yes              64        64        60          61               60/61      0.2500043502112561   51        0.25              0                 -1.3574914932250977  -1.252082658785234
+c-code       19             yes              64        64        none        64               64/64      0.48388887489896604  27        -                 -                 -                    -
+c-list       16             yes              64        64        47          48               47/48      0.4999993550109991   17        0                 0.25              -1.5971976518630981  -1.7725181682739546
+c-long       1809           yes              64        64        0           1                0/1        0.6487421084805192   0         0.25              0.5               -1.5185590982437134  -1.9173012067242325
+chat-short   47             yes              64        64        none        64               64/64      0.37500019124795614  4         -                 -                 -                    -
+chat-system  32             yes              64        64        none        64               64/64      0.75                 59        -                 -                 -                    -
+chat-turns   69             yes              64        64        none        64               64/64      0.5000000581807313   31        -                 -                 -                    -
+chat-long    1819           yes              64        64        none        64               64/64      0.4812074044243957   33        -                 -                 -                    -
+
+## nanb-llama (A) against nanb-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff   b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      6              yes              64        64        60          61               60/61      0.2899665728605356   40        0.325347900390625  0                 -1.4370272159576416  -1.252082658785234
+c-code       19             yes              64        64        none        64               64/64      0.30199757651640624  6         -                  -                 -                    -
+c-list       16             yes              64        64        none        64               64/64      0.5389999675233312   16        -                  -                 -                    -
+c-long       1809           yes              64        64        62          63               62/63      2.483583215599328    62        0.123260498046875  1.625             -2.683415412902832   -1.88724005592373
+chat-short   47             yes              64        64        none        64               64/64      0.30003416136325     44        -                  -                 -                    -
+chat-system  32             yes              64        64        49          50               49/50      0.38141148222825905  17        0.157501220703125  0                 -1.0924690961837769  -1.0075792216910244
+chat-turns   69             yes              64        64        none        64               64/64      0.32569488330111085  42        -                  -                 -                    -
+chat-long    1819           yes              64        64        none        64               64/64      0.34919185217692217  52        -                  -                 -                    -
+
+## nanb-llama-f32 (A) against nanb-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      6              yes              64        64        60          61               60/61      0.28786372099285984  40        0.31366729736328125  0                 -1.4298051595687866  -1.252082658785234
+c-code       19             yes              64        64        none        64               64/64      0.3186258418972656   6         -                    -                 -                    -
+c-list       16             yes              64        64        none        64               64/64      0.437810042333993    20        -                    -                 -                    -
+c-long       1809           yes              64        64        62          63               62/63      2.4522255696108637   62        0.15394216775894165  1.625             -2.5695149898529053  -1.88724005592373
+chat-short   47             yes              64        64        none        64               64/64      0.2881647308212578   44        -                    -                 -                    -
+chat-system  32             yes              64        64        49          50               49/50      0.3920993102922239   17        0.1502113938331604   0                 -1.0877468585968018  -1.0075792216910244
+chat-turns   69             yes              64        64        none        64               64/64      0.342773282959314    42        -                    -                 -                    -
+chat-long    1819           yes              64        64        none        64               64/64      0.3543664890177425   52        -                    -                 -                    -
+
+## nanb-llama-f32kv (A) against nanb-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      6              yes              64        64        60          61               60/61      0.2886972323453989   40        0.3164328336715698   0                 -1.4315745830535889  -1.252082658785234
+c-code       19             yes              64        64        none        64               64/64      0.3225263698513672   6         -                    -                 -                    -
+c-list       16             yes              64        64        none        64               64/64      0.4193450002197352   20        -                    -                 -                    -
+c-long       1809           yes              64        64        62          63               62/63      2.4397407807162104   62        0.13895797729492188  1.625             -2.42031192779541    -1.88724005592373
+chat-short   47             yes              64        64        none        64               64/64      0.2880417068344414   44        -                    -                 -                    -
+chat-system  32             yes              64        64        49          50               49/50      0.3962516082658567   17        0.1483040452003479   0                 -1.0875575542449951  -1.0075792216910244
+chat-turns   69             yes              64        64        none        64               64/64      0.3392828349612671   42        -                    -                 -                    -
+chat-long    1819           yes              64        64        none        64               64/64      0.35282153662516436  52        -                    -                 -                    -
+
+## nanb-glyd-text (A) against nanb-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      6              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       19             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-list       16             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1809           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   47             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-system  32             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-turns   69             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-long    1819           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -

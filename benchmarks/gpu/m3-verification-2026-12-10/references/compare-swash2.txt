@@ -1,0 +1,62 @@
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+swash2-vllm | swash2-vllm-again | 8/8 | 8/8 | 448/448 | 2240 | 0 | 0 | 0 | 0
+swash2-vllm-f32 | swash2-vllm | 8/8 | 5/8 | 383/386 | 1893 | 0.04481745634501501 | 0.032993435859680176 | 0.18696117401123047 | 0.31656646728515625
+swash2-vllm | swash2-glyd-ids | 8/8 | 5/8 | 387/390 | 1925 | 0.04448922114748982 | 0.008870390731445355 | 0.24974475886116565 | 0.49921253634111906
+swash2-vllm-f32 | swash2-glyd-ids | 8/8 | 7/8 | 419/420 | 2065 | 0.04521669960436847 | 0.033515827747070404 | 0.19081375081484353 | 0.33066838028411283
+swash2-glyd-text | swash2-glyd-ids | 8/8 | 8/8 | 448/448 | 2240 | 0 | 0 | 0 | 0
+
+## swash2-vllm (A) against swash2-vllm-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       13             yes              61        61        none        61               61/61      0                 60        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1646           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   18             yes              3         3         none        3                3/3        0                 2         -                 -                 -                 -
+chat-system  23             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-turns   29             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-long    1652           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+
+## swash2-vllm-f32 (A) against swash2-vllm (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        35          36               35/36      0.15903329849243164  14        0.014404296875       0                 -1.9347295761108398  -1.974771499633789
+c-code       13             yes              61        61        none        61               61/61      0.23420333862304688  30        -                    -                 -                    -
+c-list       15             yes              64        64        62          63               62/63      0.31656646728515625  4         0.03268623352050781  0                 -1.1661744117736816  -1.10928213596344
+c-long       1646           yes              64        64        30          31               30/31      0.12372112274169922  6         0.09705924987792969  0                 -2.1852381229400635  -2.10335373878479
+chat-short   18             yes              3         3         none        3                3/3        0.14535140991210938  2         -                    -                 -                    -
+chat-system  23             yes              64        64        none        64               64/64      0.195159912109375    47        -                    -                 -                    -
+chat-turns   29             yes              64        64        none        64               64/64      0.19521331787109375  50        -                    -                 -                    -
+chat-long    1652           yes              64        64        none        64               64/64      0.2660961151123047   44        -                    -                 -                    -
+
+## swash2-vllm (A) against swash2-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        39          40               39/40      0.17739804789430025  39        0.125             0                 -0.8994361162185669  -0.8268340449035776
+c-code       13             yes              61        61        none        61               61/61      0.3749705641744754   19        -                 -                 -                    -
+c-list       15             yes              64        64        62          63               62/63      0.3736290215972282   58        0                 0                 -1.10928213596344    -1.2287689655778387
+c-long       1646           yes              64        64        30          31               30/31      0.15701138561827932  8         0                 0.125             -2.10335373878479    -2.1925525312835923
+chat-short   18             yes              3         3         none        3                3/3        0.21916166268035298  2         -                 -                 -                    -
+chat-system  23             yes              64        64        none        64               64/64      0.187409245685366    47        -                 -                 -                    -
+chat-turns   29             yes              64        64        none        64               64/64      0.24938869676601172  1         -                 -                 -                    -
+chat-long    1652           yes              64        64        none        64               64/64      0.49921253634111906  44        -                 -                 -                    -
+
+## swash2-vllm-f32 (A) against swash2-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        35          36               35/36      0.12518758993502743  20        0.014404296875    0                 -1.9347295761108398  -1.9747306361141668
+c-code       13             yes              61        61        none        61               61/61      0.33066838028411283  34        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.24418871398004072  58        -                 -                 -                    -
+c-long       1646           yes              64        64        none        64               64/64      0.15785966171585386  58        -                 -                 -                    -
+chat-short   18             yes              3         3         none        3                3/3        0.09384148308994256  0         -                 -                 -                    -
+chat-system  23             yes              64        64        none        64               64/64      0.2177894837185974   22        -                 -                 -                    -
+chat-turns   29             yes              64        64        none        64               64/64      0.20531889512568213  26        -                 -                 -                    -
+chat-long    1652           yes              64        64        none        64               64/64      0.23311642122881437  44        -                 -                 -                    -
+
+## swash2-glyd-text (A) against swash2-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       13             yes              61        61        none        61               61/61      0                 60        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1646           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   18             yes              3         3         none        3                3/3        0                 2         -                 -                 -                 -
+chat-system  23             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-turns   29             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-long    1652           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -

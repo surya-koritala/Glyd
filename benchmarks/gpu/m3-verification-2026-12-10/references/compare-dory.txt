@@ -1,0 +1,107 @@
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+dory-ref | dory-ref-again | 8/8 | 8/8 | 512/512 | 2560 | 0 | 0 | 0 | 0
+dory-ref | dory-l4-ref | 8/8 | 8/8 | 512/512 | 2554 | 0.013252883253693323 | 0 | 0.19878196716308594 | 0.4175891876220703
+dory-l4-ref-f32all | dory-l4-ref | 7/7 | 5/7 | 370/372 | 1836 | 0.04768496198652323 | 0.031887054443359375 | 0.23209476470947266 | 0.8338747024536133
+dory-ref | dory-glyd-ids | 8/8 | 4/8 | 339/343 | 1676 | 0.08501278369364622 | 0.06036402728862811 | 0.3833999525145586 | 0.6847736270602844
+dory-l4-ref | dory-l4-glyd | 8/8 | 3/8 | 299/304 | 1478 | 0.081797505414233 | 0.05423933044378515 | 0.42775015284705376 | 0.6222732603154526
+dory-l4-ref-f32all | dory-l4-glyd | 7/7 | 5/7 | 346/348 | 1702 | 0.07082860373348994 | 0.04686934863200776 | 0.3742212606183699 | 0.9234808027348862
+dory-l4-ref-f32all | dory-glyd-ids | 7/7 | 4/7 | 306/309 | 1515 | 0.06581649855408636 | 0.04653078105998887 | 0.3219914671579964 | 0.985981169479718
+dory-glyd-ids | dory-l4-glyd | 8/8 | 5/8 | 443/446 | 2187 | 0.06806150579700099 | 0.03969173851847785 | 0.39646972162398697 | 1.3121310189480688
+dory-glyd-text | dory-glyd-ids | 8/8 | 8/8 | 512/512 | 2560 | 0 | 0 | 0 | 0
+
+## dory-ref (A) against dory-ref-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1730           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   32             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-system  33             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-turns   51             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-long    1732           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+
+## dory-ref (A) against dory-l4-ref (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+c-code       15             yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+c-long       1730           yes              64        64        none        64               64/64      0.30548620223999023  61        -                 -                 -                 -
+chat-short   32             yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+chat-system  33             yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+chat-turns   51             yes              64        64        none        64               64/64      0                    63        -                 -                 -                 -
+chat-long    1732           yes              64        64        none        64               64/64      0.4175891876220703   6         -                 -                 -                 -
+
+## dory-l4-ref-f32all (A) against dory-l4-ref (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff      a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        26          27               26/27      0.15490388870239258  7         0.016767501831054688  0.017240524291992188  -1.138060212135315   -1.133955478668213
+c-code       15             yes              64        64        none        64               64/64      0.3012075424194336   51        -                     -                     -                    -
+c-list       15             yes              64        64        none        64               64/64      0.39951229095458984  50        -                     -                     -                    -
+c-long       1730           yes              64        64        none        64               64/64      0.1379842758178711   25        -                     -                     -                    -
+chat-short   32             yes              64        64        24          25               24/25      0.6192302703857422   2         0.024845123291015625  0.11810493469238281   -0.7509877681732178  -0.8006271123886108
+chat-system  33             yes              64        64        none        64               64/64      0.23527812957763672  59        -                     -                     -                    -
+chat-turns   51             yes              64        64        none        64               64/64      0.8338747024536133   54        -                     -                     -                    -
+
+## dory-ref (A) against dory-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        26          27               26/27      0.20221288570193607  24        0.017240524291992188  0                 -1.133955478668213   -1.154467312413086
+c-code       15             yes              64        64        none        64               64/64      0.6847736270602844   51        -                     -                 -                    -
+c-list       15             yes              64        64        23          24               23/24      0.43289232982228043  4         0.1163787841796875    0                 -0.7533562183380127  -0.6934721062523828
+c-long       1730           yes              64        64        3           4                3/4        0.16605504643648317  0         0.05172443389892578   0.0625            -1.863814353942871   -1.837133064370006
+chat-short   32             yes              64        64        none        64               64/64      0.5353887015900085   2         -                     -                 -                    -
+chat-system  33             yes              64        64        none        64               64/64      0.4523170318994332   56        -                     -                 -                    -
+chat-turns   51             yes              64        64        none        64               64/64      0.5171079634068434   45        -                     -                 -                    -
+chat-long    1732           yes              64        64        31          32               31/32      0.5100595872539984   10        0.06551933288574219   0                 -0.7902403473854065  -0.7575824246076976
+
+## dory-l4-ref (A) against dory-l4-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        26          27               26/27      0.203011728681453    18        0.017240524291992188  0                 -1.133955478668213   -1.152810585989677
+c-code       15             yes              64        64        none        64               64/64      0.6222732603154526   51        -                     -                 -                    -
+c-list       15             yes              64        64        23          24               23/24      0.43287936355206824  4         0.1163787841796875    0                 -0.7533562183380127  -0.6934644780879893
+c-long       1730           yes              64        64        3           4                3/4        0.1402028430834399   0         0.05172443389892578   0.0625            -1.8525606393814087  -1.838278924611446
+chat-short   32             yes              64        64        24          25               24/25      0.5246998366973834   0         0.11810493469238281   0.125             -0.8006271123886108  -0.8004021259576248
+chat-system  33             yes              64        64        none        64               64/64      0.6097789692684827   0         -                     -                 -                    -
+chat-turns   51             yes              64        64        none        64               64/64      0.5169213218640571   0         -                     -                 -                    -
+chat-long    1732           yes              64        64        31          32               31/32      0.5798195600344052   4         0.06551933288574219   0                 -0.7940434217453003  -0.7615441963534266
+
+## dory-l4-ref-f32all (A) against dory-l4-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.28278146711780394  40        -                    -                 -                    -
+c-code       15             yes              64        64        none        64               64/64      0.9234808027348862   51        -                    -                 -                    -
+c-list       15             yes              64        64        23          24               23/24      0.18261240019782576  12        0.11314010620117188  0                 -0.7516484260559082  -0.6934644780879893
+c-long       1730           yes              64        64        3           4                3/4        0.11486872515356872  3         0.1049051284790039   0.0625            -1.8906476497650146  -1.838278924611446
+chat-short   32             yes              64        64        none        64               64/64      0.6581406540867683   2         -                    -                 -                    -
+chat-system  33             yes              64        64        none        64               64/64      0.712076752166432    0         -                    -                 -                    -
+chat-turns   51             yes              64        64        none        64               64/64      0.8552583534596181   54        -                    -                 -                    -
+
+## dory-l4-ref-f32all (A) against dory-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.3583789892772806   40        -                     -                 -                    -
+c-code       15             yes              64        64        none        64               64/64      0.985981169479718    51        -                     -                 -                    -
+c-list       15             yes              64        64        23          24               23/24      0.19474468963983682  3         0.11314010620117188   0                 -0.7516484260559082  -0.6934721062523828
+c-long       1730           yes              64        64        3           4                3/4        0.11601458539500875  3         0.1049051284790039    0.0625            -1.8906476497650146  -1.837133064370006
+chat-short   32             yes              64        64        24          25               24/25      0.3905137894063344   21        0.024845123291015625  0                 -0.7509877681732178  -0.7439462686286014
+chat-system  33             yes              64        64        none        64               64/64      0.37470796970460896  56        -                     -                 -                    -
+chat-turns   51             yes              64        64        none        64               64/64      0.8552583533303739   54        -                     -                 -                    -
+
+## dory-glyd-ids (A) against dory-l4-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0.6243667285203287   40        -                 -                 -                    -
+c-code       15             yes              64        64        none        64               64/64      0.4292850050121757   38        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      1.3121310189480688   24        -                 -                 -                    -
+c-long       1730           yes              64        64        59          60               59/60      0.18698784299688853  24        0                 0.0625            -3.2162262607147287  -3.288865206954373
+chat-short   32             yes              64        64        24          25               24/25      0.5742990852910346   2         0                 0.125             -0.7439462686286014  -0.8004021259576248
+chat-system  33             yes              64        64        none        64               64/64      0.8746310589123567   0         -                 -                 -                    -
+chat-turns   51             yes              64        64        none        64               64/64      0.49998918371592893  0         -                 -                 -                    -
+chat-long    1732           yes              64        64        40          41               40/41      0.3749992772660704   7         0                 0.125             -1.1843794388426936  -1.2905988491088216
+
+## dory-glyd-text (A) against dory-glyd-ids (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1730           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-short   32             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-system  33             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-turns   51             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-long    1732           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -

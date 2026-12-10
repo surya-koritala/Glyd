@@ -1,0 +1,72 @@
+{
+ "picture": "word",
+ "size": [
+  644,
+  164
+ ],
+ "png_bytes": 1346,
+ "api": "openai",
+ "status": 200,
+ "seconds": 0.64,
+ "prompt_and_reply_tokens": [
+  138,
+  6
+ ],
+ "stop": "stop",
+ "reply": "MANGO 42",
+ "right": true,
+ "card_after": {
+  "used_mib": "14618",
+  "processes": "707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252"
+ },
+ "request": {
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,<1346 bytes of PNG, base64>"
+      }
+     },
+     {
+      "type": "text",
+      "text": "What is written in this picture? Answer with the text only."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 64,
+  "temperature": 0,
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "response": {
+  "id": "chatcmpl-6",
+  "object": "chat.completion",
+  "created": 1796877976,
+  "model": "Qwen/Qwen4-35B-A3B:kestrel",
+  "system_fingerprint": "glyd-0.39.0-1b57676b",
+  "choices": [
+   {
+    "index": 0,
+    "message": {
+     "role": "assistant",
+     "content": "MANGO 42"
+    },
+    "logprobs": null,
+    "finish_reason": "stop"
+   }
+  ],
+  "usage": {
+   "prompt_tokens": 138,
+   "completion_tokens": 6,
+   "total_tokens": 144,
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  }
+ }
+}

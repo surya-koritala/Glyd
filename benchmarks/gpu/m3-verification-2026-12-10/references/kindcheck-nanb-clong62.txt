@@ -1,0 +1,4 @@
+$ glyd-engine kindcheck nanbeige --dir /w/hub/models--Nanbeige--Nanbeige4.2-3B/snapshots/b82e54bd609793562a75cbf9337970a93369eab5 --scratch /w/kc --ctx 2048 --chunk 1872 --steps 4 --sequence --tokens (c-long@62, 1,871 ids)
+start 2026-12-10T08:31:02Z; gpu: 489 MiB
+exit 143; seconds 2046
+done

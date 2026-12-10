@@ -1,0 +1,46 @@
+== lock taken 2026-12-10T04:43:15Z
+card: 489 MiB, 16376 MiB; processes: 
+ram (GiB): total 60, used 23, free 16, cache 21, available 37
+
+=== images 04:43:15
+serve k-img (Qwen/Qwen4-35B-A3B:kestrel ): up=1 after 175.52 s
+card: 14616 MiB, 16376 MiB; processes: 707759, /w/target/release/glyd, 13814 MiB;761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252 MiB;
+ram (GiB): total 60, used 46, free 10, cache 28, available 14
+VmLck: 0 kB VmPin: 0 kB VmHWM: 27444996 kB VmRSS: 26970816 kB RssAnon: 1213056 kB RssFile: 88896 kB RssShmem: 25668864 kB 
+smaps Locked total: 0 kB
+reply in 1.754 s: "content":"Paris"
+before any image: {"used_mib": "14618", "processes": "707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252"}
+[shapes 320x230 openai] RIGHT status 200 in 1.71 s; tokens (114, 16); stop; 'There is a red circle, a blue square, and a green triangle.'; card 14618 MiB (707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252)
+[shapes 320x230 anthropic] RIGHT status 200 in 0.78 s; tokens (114, 16); end_turn; 'There is a red circle, a blue square, and a green triangle.'; card 14618 MiB (707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252)
+[word 644x164 openai] RIGHT status 200 in 0.64 s; tokens (138, 6); stop; 'MANGO 42'; card 14618 MiB (707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252)
+[word 644x164 anthropic] RIGHT status 200 in 0.59 s; tokens (138, 6); end_turn; 'MANGO 42'; card 14618 MiB (707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252)
+[circles 256x256 openai] RIGHT status 200 in 0.53 s; tokens (102, 2); stop; '3'; card 14618 MiB (707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252)
+[circles 256x256 anthropic] RIGHT status 200 in 0.45 s; tokens (102, 2); end_turn; '3'; card 14618 MiB (707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252)
+[shapes-large 1024x1024 openai] RIGHT status 200 in 1.50 s; tokens (1068, 22); stop; 'There are three shapes in this picture: a red circle, a blue square, and a green triangle.'; card 14618 MiB (707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252)
+[shapes-large 1024x1024 anthropic] RIGHT status 200 in 1.60 s; tokens (1068, 22); end_turn; 'There are three shapes in this picture: a red circle, a blue square, and a green triangle.'; card 14618 MiB (707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252)
+8 of 8 right
+card: 14618 MiB, 16376 MiB; processes: 707759, /w/target/release/glyd, 13816 MiB;761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252 MiB;
+ram (GiB): total 60, used 49, free 7, cache 29, available 11
+The ladder, from kestrel at 8192 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the kestrel level, 32768 tokens, with
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+There is no pre-packed download of Qwen4-35B-A3B at the kestrel level.
+Packing Qwen4-35B-A3B's experts for this GPU (kestrel), once; every later start reads them from there: ~/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i6
+Packed in 1m55s (26.2 GB).
+Qwen4-35B-A3B at the kestrel level is read from the release's own files, its routed experts from their packed copy in the cache, the rest of its matrices packed as it loads.
+Qwen4-35B-A3B: about 9.0 GiB on the GPU at the kestrel level (about 6.5 bits per weight, not lossless), in place of 64.3 GiB of bf16.
+Plan: kestrel level, 32768 tokens of context for each of 4 users: 9.0 GiB of weights on the GPU, 3.9 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free; experts: 70 places a layer of 256 on the GPU, 24.4 GiB in the computer's memory (2.2 GiB more there for the server's own), 0.0 GiB on the disk.
+images: up to 1048576 pixels each (1024 tokens)
+Ready in 2m54s: Qwen4-35B-A3B on the NVIDIA GeForce RTX 4080 SUPER, 8.5 GiB of weights loaded (the plan counted 9.0 GiB), 32768 tokens of context.
+an image of 14 x 20 patches, 70 tokens: the vision tower 818 ms
+an image of 14 x 20 patches, 70 tokens: the vision tower 92 ms
+an image of 10 x 40 patches, 100 tokens: the vision tower 74 ms
+an image of 10 x 40 patches, 100 tokens: the vision tower 64 ms
+an image of 16 x 16 patches, 64 tokens: the vision tower 68 ms
+an image of 16 x 16 patches, 64 tokens: the vision tower 70 ms
+an image of 64 x 64 patches, 1024 tokens: the vision tower 146 ms
+an image of 64 x 64 patches, 1024 tokens: the vision tower 169 ms
+
+=== rm 04:46:28
+deleting $W/home/.cache/glyd/engine/Qwen--Qwen4-35B-A3B-c93e56b8-i6 (25G)
+/dev/nvme1n1p2  915G  785G   84G  91% /
+== lock given back 2026-12-10T04:46:28Z

@@ -1,0 +1,18 @@
+== lock taken 2026-12-10T07:09:32Z
+card: 489 MiB, 16376 MiB; processes: 
+ram (GiB): total 60, used 19, free 25, cache 17, available 41
+serve ibis-fast banana (): up=1 after 20.871 s
+whole_alone {"words": 38, "tokens": 39, "finish": "stop", "last_tokens": [[" banana", -0.4309, [[" banana", -0.4309], ["<|im_end|>", -1.0559], ["\n", -6.4309], ["banana", -9.4309], [" ban", -9.6809]]], [" banana", -0.4767, [[" banana", -0.4767], ["<|im_end|>", -0.9767], ["\n", -6.3517], ["banana", -9.0392], ["\n\n", -9.2892]]], ["<|im_end|>", -0.579, [["<|im_end|>", -0.579], [" banana", -0.829], ["\n", -6.329], ["\n\n", -8.7665], ["banana", -8.954]]]]}
+whole_alone {"words": 38, "tokens": 39, "finish": "stop", "last_tokens": [[" banana", -0.3508, [[" banana", -0.3508], ["<|im_end|>", -1.2258], ["\n", -6.4758], ["\n\n", -8.6008], [" ban", -9.4133]]], [" banana", -0.351, [[" banana", -0.351], ["<|im_end|>", -1.226], ["\n", -6.476], ["\n\n", -8.101], [" ban", -9.2885]]], ["<|im_end|>", -0.6364, [["<|im_end|>", -0.6364], [" banana", -0.7614], ["\n", -6.2614], ["\n\n", -7.3864], [" ban", -8.8239]]]]}
+whole_alone {"words": 39, "tokens": 40, "finish": "stop", "last_tokens": [[" banana", -0.3519, [[" banana", -0.3519], ["<|im_end|>", -1.2269], ["\n", -5.9769], [" ban", -9.2269], ["banana", -9.2269]]], [" banana", -0.6968, [[" banana", -0.6968], ["<|im_end|>", -0.6968], ["\n", -6.1343], [" ban", -8.8218], ["banana", -8.8843]]], ["<|im_end|>", -0.0929, [["<|im_end|>", -0.0929], [" banana", -2.4679], ["\n", -6.5304], ["\n\n", -8.7179], ["banana", -8.7804]]]]}
+streamed_alone {"words": 39, "finish": "stop", "end": "banana banana banana"}
+streamed_alone {"words": 39, "finish": "stop", "end": "banana banana banana"}
+streamed_alone {"words": 39, "finish": "stop", "end": "banana banana banana"}
+streamed_with_three_others {"words": 39, "finish": "stop", "end": "banana banana banana"}
+streamed_with_three_others {"words": 39, "finish": "stop", "end": "banana banana banana"}
+glyd: qwen3.8-flash-next:fast is Qwen/Qwen3.8-Flash-Next at level hummingbird, its fast pack
+Plan: hummingbird level, 32768 tokens of context for each of 4 users: 7.8 GiB of weights on the GPU, 4.8 GiB of cache (keys and values in bf16), 1.5 GiB for the engine's work, 0.8 GiB kept free; 14.8 GiB of the NVIDIA GeForce RTX 4080 SUPER's 14.8 GiB free; stages from layer [0] on GPUs [0], 81 experts a layer of 512 on the GPUs, 28.2 GiB in the computer's memory, its tables read by rows (25.6 GiB) from the checkpoint's files; experts: 81 places a layer of 512 on the GPU, 28.2 GiB in the computer's memory (2.4 GiB more there for the server's own), 0.0 GiB on the disk.
+Mode: fast; the experts' sidecars: none; the matrices at i4, the attention's and the LM head at i5.
+Ready in 20s: Qwen3.8-Flash-Next on the NVIDIA GeForce RTX 4080 SUPER, 7.8 GiB of weights, 32768 tokens of context.
+Up to 4 users at once.
+== lock given back 2026-12-10T07:10:22Z

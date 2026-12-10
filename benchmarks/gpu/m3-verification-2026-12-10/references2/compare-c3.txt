@@ -1,0 +1,63 @@
+# c3
+
+## The token ids each engine makes of the eight prompts (A: Glyd, B: vLLM; /tokenize)
+prompt       tokens_a  tokens_b  same  first_diff  a_ids_there  b_ids_there
+c-short      5         5         yes   -           -            -
+c-code       15        15        yes   -           -            -
+c-list       15        15        yes   -           -            -
+c-long       1730      1730      yes   -           -            -
+chat-short   33        33        yes   -           -            -
+chat-system  34        34        yes   -           -            -
+chat-turns   52        52        yes   -           -            -
+chat-long    1733      1733      yes   -           -            -
+
+## Over all prompts
+A | B | prompt ids same | all made tokens same | likeliest same / places compared | log-probabilities compared | mean abs difference | median | 99th percentile | largest
+c3-vllm-f32 | c3-vllm-bf16 | 8/8 | 4/8 | 290/294 | 1438 | 0.05071563778900251 | 0.03499317169189453 | 0.2637441158294678 | 0.5645513534545898
+c3-vllm-bf16 | c3-vllm-bf16-again | 8/8 | 8/8 | 454/454 | 2270 | 0 | 0 | 0 | 0
+c3-vllm-f32 | c3-glyd | 8/8 | 5/8 | 303/306 | 1499 | 0.05125108937424404 | 0.03607435178013674 | 0.2674866941102678 | 0.4720069166746228
+c3-vllm-bf16 | c3-glyd | 8/8 | 5/8 | 308/311 | 1521 | 0.0548000930367498 | 0.018294982261284787 | 0.3124991795445027 | 0.718339627192254
+
+## c3-vllm-f32 (A) against c3-vllm-bf16 (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff     b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              13        64        4           5                4/5        0.5003461837768555   0         0.11730003356933594  0.3125            -3.1589579582214355  -3.3054020404815674
+c-code       15             yes              64        64        none        64               64/64      0.18329429626464844  63        -                    -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.22420501708984375  29        -                    -                 -                    -
+c-long       1730           yes              6         6         none        6                6/6        0.14005780220031738  3         -                    -                 -                    -
+chat-short   33             yes              64        64        18          19               18/19      0.28740501403808594  3         0.06421661376953125  0                 -0.9248809218406677  -0.9030710458755493
+chat-system  34             yes              64        64        40          41               40/41      0.25847482681274414  17        0.15802001953125     0                 -1.01069974899292    -0.9268828630447388
+chat-turns   52             yes              64        64        none        64               64/64      0.5645513534545898   51        -                    -                 -                    -
+chat-long    1733           yes              64        64        30          31               30/31      0.22714996337890625  3         0.06501388549804688  0                 -0.9228232502937317  -0.8911470174789429
+
+## c3-vllm-bf16 (A) against c3-vllm-bf16-again (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob  at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice  b_lp_of_a_choice
+c-short      5              yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-code       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-list       15             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+c-long       1730           yes              6         6         none        6                6/6        0                 5         -                 -                 -                 -
+chat-short   33             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-system  34             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-turns   52             yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+chat-long    1733           yes              64        64        none        64               64/64      0                 63        -                 -                 -                 -
+
+## c3-vllm-f32 (A) against c3-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff      b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              13        13        none        13               13/13      0.3294967914127298   1         -                     -                 -                    -
+c-code       15             yes              64        64        none        64               64/64      0.13482788182370697  63        -                     -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.20310734504926842  17        -                     -                 -                    -
+c-long       1730           yes              6         6         none        6                6/6        0.08611154986840575  4         -                     -                 -                    -
+chat-short   33             yes              64        64        2           3                2/3        0.2446278759548548   0         0.026445388793945312  0.125             -1.0438992977142334  -1.1092893520194522
+chat-system  34             yes              64        64        60          61               60/61      0.27398247808253373  43        0.015897750854492188  0.25              -0.8761296272277832  -1.0069005403891182
+chat-turns   52             yes              64        64        none        64               64/64      0.4720069166746228   40        -                     -                 -                    -
+chat-long    1733           yes              64        64        30          31               30/31      0.32076060391289474  3         0.06501388549804688   0                 -0.9228232502937317  -0.8972915765499963
+
+## c3-vllm-bf16 (A) against c3-glyd (B)
+prompt       prompt_tokens  prompt_ids_same  tokens_a  tokens_b  first_diff  places_compared  best_same  max_abs_dlogprob     at_place  a_margin_at_diff  b_margin_at_diff  a_lp_of_b_choice     b_lp_of_a_choice
+c-short      5              yes              64        13        4           5                4/5        0.718339627192254    3         0.3125            0.25              -3.3054020404815674  -3.209762481574362
+c-code       15             yes              64        64        none        64               64/64      0.18413205620469597  47        -                 -                 -                    -
+c-list       15             yes              64        64        none        64               64/64      0.30262755150068443  17        -                 -                 -                    -
+c-long       1730           yes              6         6         none        6                6/6        0.18856020277044117  3         -                 -                 -                    -
+chat-short   33             yes              64        64        2           3                2/3        0.24858610120509894  0         0                 0.125             -1.027951955795288   -1.1092893520194522
+chat-system  34             yes              64        64        40          41               40/41      0.3750001332188191   10        0                 0.125             -0.9268828630447388  -1.0038782415989616
+chat-turns   52             yes              64        64        none        64               64/64      0.4999996360103296   50        -                 -                 -                    -
+chat-long    1733           yes              64        64        none        64               64/64      0.24999925271980672  7         -                 -                 -                    -

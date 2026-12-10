@@ -1,0 +1,66 @@
+{
+ "picture": "shapes-large",
+ "size": [
+  1024,
+  1024
+ ],
+ "png_bytes": 9892,
+ "api": "anthropic",
+ "status": 200,
+ "seconds": 1.6,
+ "prompt_and_reply_tokens": [
+  1068,
+  22
+ ],
+ "stop": "end_turn",
+ "reply": "There are three shapes in this picture: a red circle, a blue square, and a green triangle.",
+ "right": true,
+ "card_after": {
+  "used_mib": "14618",
+  "processes": "707759, /w/target/release/glyd, 13816; 761609, ~/actions-runners/cpu-4/_work/Glyd/Glyd/target/ci/deps/glyd_engine-36b610a43fb4c087, 252"
+ },
+ "request": {
+  "model": "x",
+  "max_tokens": 64,
+  "temperature": 0,
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image",
+      "source": {
+       "type": "base64",
+       "media_type": "image/png",
+       "data": "<9892 bytes of PNG, base64>"
+      }
+     },
+     {
+      "type": "text",
+      "text": "What shapes are in this picture, and what colour is each? Answer in one short sentence."
+     }
+    ]
+   }
+  ]
+ },
+ "response": {
+  "id": "msg_07a4b1d7191b3c7e0000000b",
+  "type": "message",
+  "role": "assistant",
+  "model": "Qwen/Qwen4-35B-A3B:kestrel",
+  "content": [
+   {
+    "type": "text",
+    "text": "There are three shapes in this picture: a red circle, a blue square, and a green triangle."
+   }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+   "input_tokens": 1068,
+   "output_tokens": 22,
+   "cache_creation_input_tokens": 0,
+   "cache_read_input_tokens": 0
+  }
+ }
+}

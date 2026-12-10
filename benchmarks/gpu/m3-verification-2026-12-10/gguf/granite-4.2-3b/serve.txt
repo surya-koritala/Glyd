@@ -1,0 +1,16 @@
+## serve-glyd-granite-4.2-3b-Q4_K_M.log
+glyd: the file's sampling defaults are the model's here: top_p 0.95, temperature 1.0 (a request's own values come first)
+glyd: granite-4.2-3b-Q4_K_M.gguf holds quantized weights: Q6_K (41 tensors), Q4_K (241 tensors). Each is decoded to the values llama.cpp computes from it and held as bf16 (rounded to the nearest), so the model is as lossy as the file is, not the release's weights, and takes a 16-bit model's memory at the level it runs at
+glyd: decoding granite-4.2-3b-Q4_K_M.gguf as a Hugging Face checkpoint (7.3 GB of bf16 weights) in ~/.cache/glyd/gguf/granite-4.2-3b-Q4_K_M-90c3ed3e56ff
+Packed in 1m03s (5.4 GB).
+granite-4.2-3b-Q4_K_M.gguf: about 4.6 GiB on the GPU at the penguin level (about 10.8 bits per weight, every weight is the quantized GGUF file's, decoded: as lossy as the file), in place of 6.8 GiB of bf16.
+Plan: penguin level, 8192 tokens of context: 4.6 GiB of weights on the GPU, 0.6 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 7.2 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 1m06s: granite-4.2-3b-Q4_K_M.gguf on the NVIDIA L4, 4.6 GiB of weights, 8192 tokens of context.
+## serve-glyd-granite-4.2-3b-Q8_0.log
+glyd: the file's sampling defaults are the model's here: top_p 0.95, temperature 1.0 (a request's own values come first)
+glyd: granite-4.2-3b-Q8_0.gguf holds quantized weights: Q8_0 (282 tensors). Each is decoded to the values llama.cpp computes from it and held as bf16 (rounded to the nearest), so the model is as lossy as the file is, not the release's weights, and takes a 16-bit model's memory at the level it runs at
+glyd: decoding granite-4.2-3b-Q8_0.gguf as a Hugging Face checkpoint (7.3 GB of bf16 weights) in ~/.cache/glyd/gguf/granite-4.2-3b-Q8_0-131f26f7b52b
+Packed in 1m08s (5.4 GB).
+granite-4.2-3b-Q8_0.gguf: about 4.6 GiB on the GPU at the penguin level (about 10.8 bits per weight, every weight is the quantized GGUF file's, decoded: as lossy as the file), in place of 6.8 GiB of bf16.
+Plan: penguin level, 8192 tokens of context: 4.6 GiB of weights on the GPU, 0.6 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 7.2 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 1m12s: granite-4.2-3b-Q8_0.gguf on the NVIDIA L4, 4.6 GiB of weights, 8192 tokens of context.

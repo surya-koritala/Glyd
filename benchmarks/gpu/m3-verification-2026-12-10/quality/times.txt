@@ -1,0 +1,16 @@
+2026-12-10T07:33:56Z pull ibm-granite/granite-4.2-3b: 465 s
+2026-12-10T07:35:35Z prepare ibm-granite/granite-4.2-3b:penguin rc=0: 95 s
+2026-12-10T07:40:28Z quality ibm-granite/granite-4.2-3b:penguin rc=0: 289 s
+2026-12-10T07:50:24Z prepare ibm-granite/granite-4.2-3b:kestrel rc=0: 405 s
+2026-12-10T08:05:01Z quality ibm-granite/granite-4.2-3b:kestrel rc=0: 164 s
+2026-12-10T08:14:17Z prepare ibm-granite/granite-4.2-3b:linnet rc=0: 556 s
+2026-12-10T08:16:43Z quality ibm-granite/granite-4.2-3b:penguin-again rc=0: 146 s
+2026-12-10T08:32:11Z quality ibm-granite/granite-4.2-3b:linnet rc=0: 91 s
+2026-12-10T08:48:58Z prepare ibm-granite/granite-4.2-3b:wren rc=0: 1007 s
+2026-12-10T09:03:20Z quality ibm-granite/granite-4.2-3b:wren rc=0: 74 s
+2026-12-10T09:06:13Z download granite-4.2-3b-Q4_K_M.gguf: 5 s
+2026-12-10T09:23:57Z quality llama.cpp granite-4.2-3b-Q4_K_M.gguf rc=0: 114 s
+2026-12-10T09:24:04Z download granite-4.2-3b-Q6_K.gguf: 7 s
+2026-12-10T09:34:44Z download granite-4.2-3b-bf16.gguf: 26 s
+2026-12-10T09:41:17Z quality llama.cpp granite-4.2-3b-Q6_K.gguf rc=0: 132 s
+2026-12-10T09:46:46Z quality llama.cpp granite-4.2-3b-bf16.gguf rc=0: 198 s

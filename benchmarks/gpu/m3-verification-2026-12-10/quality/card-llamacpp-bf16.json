@@ -1,0 +1,81 @@
+{
+  "schema": "glyd-quality-card/1",
+  "model": "/m/granite-4.2-3b-bf16.gguf",
+  "level": "bf16",
+  "bits": 16.0,
+  "engine": "llama.cpp",
+  "reference": {
+    "model": "ibm-granite/granite-4.2-3b:penguin",
+    "level": "penguin",
+    "label": ""
+  },
+  "measured": {
+    "gpu": "",
+    "recorded_unix": 1796896005,
+    "glyd_engine": "0.39.0",
+    "git": null
+  },
+  "kl": {
+    "mean": 0.001032,
+    "max": 0.012987,
+    "top1": 0.973958,
+    "prefixes": 192,
+    "by_text": {
+      "prose": {
+        "mean": 0.001228,
+        "max": 0.004699,
+        "top1": 0.9583333333333334,
+        "prefixes": 48
+      },
+      "code": {
+        "mean": 0.000251,
+        "max": 0.001708,
+        "top1": 1.0,
+        "prefixes": 48
+      },
+      "howto": {
+        "mean": 0.000742,
+        "max": 0.00349,
+        "top1": 0.9375,
+        "prefixes": 48
+      },
+      "dialogue": {
+        "mean": 0.001907,
+        "max": 0.012987,
+        "top1": 1.0,
+        "prefixes": 48
+      }
+    }
+  },
+  "tasks": {
+    "reasoning": {
+      "n": 40,
+      "reference": 1.0,
+      "candidate": 1.0,
+      "drop": 0.0,
+      "same_answer": 40
+    },
+    "code": {
+      "n": 40,
+      "reference": 0.75,
+      "candidate": 0.75,
+      "drop": 0.0,
+      "same_answer": 30
+    },
+    "long": {
+      "n": 8,
+      "reference": 1.0,
+      "candidate": 1.0,
+      "drop": 0.0,
+      "same_answer": 8
+    }
+  },
+  "bar": {
+    "level": "kestrel",
+    "kl_mean": 0.02,
+    "top1": 0.94,
+    "task_drop": 0.05
+  },
+  "verdict": "publish",
+  "reasons": []
+}

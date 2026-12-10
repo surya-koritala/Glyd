@@ -1,0 +1,46 @@
+# per prompt: prompt, log-probabilities compared, mean and largest absolute difference (nats), over the places compare.sh counts
+## nanb-ref (A) against nanb-ref-again (B)
+c-short      200  0.0665  0.3748
+c-code       320  0       0
+c-list       320  0       0
+c-long       320  0       0
+chat-short   320  0       0
+chat-system  320  0       0
+chat-turns   320  0       0
+chat-long    320  0       0
+## nanb-llama-f32kv (A) against nanb-llama (B)
+c-short      319  0.0053  0.0734
+c-code       318  0.0093  0.0693
+c-list       318  0.0561  0.5
+c-long       316  0.0225  0.436
+chat-short   320  0.0071  0.0556
+chat-system  320  0.0095  0.0676
+chat-turns   320  0.0074  0.066
+chat-long    319  0.012   0.1372
+## nanb-llama-f32kv (A) against nanb-ref (B)
+c-short      318  0.0697  0.4317
+c-code       313  0.0809  0.4453
+c-list       237  0.0974  0.4259
+c-long       5    0.4032  0.8615
+chat-short   318  0.0744  0.3346
+chat-system  246  0.0788  0.608
+chat-turns   316  0.0753  0.3776
+chat-long    315  0.0811  0.3227
+## nanb-ref (A) against nanb-glyd-ids (B)
+c-short      303  0.0661  0.25
+c-code       312  0.0862  0.4839
+c-list       238  0.0691  0.5
+c-long       5    0.3858  0.6487
+chat-short   317  0.0709  0.375
+chat-system  316  0.1044  0.75
+chat-turns   317  0.0666  0.5
+chat-long    316  0.0948  0.4812
+## nanb-llama-f32kv (A) against nanb-glyd-ids (B)
+c-short      303  0.0682  0.2887
+c-code       315  0.0672  0.3225
+c-list       318  0.0808  0.4193
+c-long       302  0.1226  2.4397
+chat-short   319  0.0708  0.288
+chat-system  243  0.0845  0.3963
+chat-turns   315  0.0727  0.3393
+chat-long    314  0.0843  0.3528
