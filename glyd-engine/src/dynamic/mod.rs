@@ -2348,6 +2348,9 @@ pub struct Dyn {
     /// The host tier of KV pages where the scheduler keeps one (#569: src/dynamic/kvhost.rs): the shape of this engine's blocks there, those copied out and not
     /// taken yet, and those owed. None: the named blocks the pools let go are gone.
     host_kv: Option<kvhost::HostKv>,
+    /// The bytes the pools of keys and values held as the plan made them for serving (`serve_rows`): what they are made again at under no GPU memory pressure
+    /// (#247: `ModelStep::resize_cache`). None: not paged, or not made yet.
+    cache_full: Option<u64>,
     /// A served model's room for steps launched before the step before them is read (src/dynamic/rows.rs `Lanes`, `ModelStep::overlaps`); None: a step runs to its end.
     lanes: Option<rows::Lanes>,
     /// GLYD_ENGINE_STEP_PROF=1 or GLYD_PROF=1 on a served model: the GPU's time of each step and its idle time before it (src/dynamic/rows.rs `Gaps`).
@@ -3434,6 +3437,7 @@ impl Dyn {
             lossless: None,
             swap: None,
             host_kv: None,
+            cache_full: None,
             lanes: None,
             gaps: None,
             draws: Vec::new(),

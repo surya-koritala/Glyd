@@ -442,6 +442,8 @@ impl Machine {
                     .collect()
             })
             .unwrap_or_default();
+        let mut devices = devices;
+        with_room(&mut devices, std::env::var(crate::service::PLAN_ROOM).ok().and_then(|v| v.trim().parse::<u64>().ok()));
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         // (the driver's word for every pair of its GPUs: one GPU, or none, reaches all the others it has)
         let ordinals: Vec<i32> = (0..devices.len() as i32).collect();
@@ -455,6 +457,14 @@ impl Machine {
             cores,
             arch: std::env::consts::ARCH.into(),
         }
+    }
+}
+
+/// The service's word to the plan it asks for before a load (`service::PLAN_ROOM`, `room` bytes): the GPU with the most free will have that much, the idle
+/// models the service unloads first gone (a model is put on that GPU, as a run puts it); never more than the GPU has in all, nor less than is free now.
+pub(crate) fn with_room(devices: &mut [Device], room: Option<u64>) {
+    if let (Some(room), Some(d)) = (room, devices.iter_mut().max_by_key(|d| d.free)) {
+        d.free = d.free.max(room).min(d.total);
     }
 }
 
@@ -10355,6 +10365,23 @@ mod tests {
 
     /// The swap area (R4d) is twice the GPU cache it backs, no more than the computer has free less its margin (what the expert store's host tier pinned is not free), and none
     /// where that margin is all there is.
+    /// #247: the service plans a model before its load for the room its idle models would leave (`service::PLAN_ROOM`): the GPU with the most free is planned
+    /// with that much, never past its memory in all nor below what is free; the others as they are.
+    #[test]
+    fn a_plan_before_a_service_load_is_made_for_the_room_said() {
+        let gib = 1u64 << 30;
+        let mut d = vec![gpu("a", Vendor::Nvidia, (8, 9), 24.0, 2.0, 13000), gpu("b", Vendor::Nvidia, (8, 9), 24.0, 6.0, 13000)];
+        with_room(&mut d, Some(20 * gib));
+        assert_eq!((d[0].free, d[1].free), (2 * gib, 20 * gib));
+        with_room(&mut d, Some(40 * gib));
+        assert_eq!(d[1].free, 24 * gib, "no more than the GPU has");
+        with_room(&mut d, Some(gib));
+        assert_eq!(d[1].free, 24 * gib, "no less than is free");
+        let mut e = vec![gpu("c", Vendor::Nvidia, (8, 9), 16.0, 3.0, 13000)];
+        with_room(&mut e, None);
+        assert_eq!(e[0].free, 3 * gib);
+    }
+
     #[test]
     fn the_swap_area_is_twice_the_cache_within_what_the_host_left() {
         let gib = 1u64 << 30;
