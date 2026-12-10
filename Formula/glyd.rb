@@ -6,7 +6,7 @@
 class Glyd < Formula
   desc "Compression for object storage: record mode, packs, a cross-object store"
   homepage "https://getglyd.com"
-  version "0.39.0"
+  version "0.40.0"
   # Apache-2.0 from the release after v0.32.1 (v0.29.0 to v0.32.1: BUSL-1.1; v0.28.0 and earlier: glyd BSD-3-Clause or GPL-2.0, glyd-store BUSL-1.1).
   license "Apache-2.0"
 
@@ -17,23 +17,23 @@ class Glyd < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.39.0/glyd-v0.39.0-macos-arm64.tar.gz"
-      sha256 "952dfb9b466dfc3863f8464bcbce8ffdf0da4f14f759ec7e71ea89a411a2ecf7"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.40.0/glyd-v0.40.0-macos-arm64.tar.gz"
+      sha256 "649221fb5a96b84faa1bdbd913da3d569f9dccff463ea9adbdfa2ba9d0241216"
     end
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.39.0.tar.gz"
-      sha256 "d2782f69e6cfa81caeeddc43a175dae7c610396563e53300156f40d380eb95c5"
+      url "https://github.com/surya-koritala/Glyd/archive/refs/tags/v0.40.0.tar.gz"
+      sha256 "edd587a37e1a89cb3a0a1f068b5002d513005c877668aed68b84e1e8103da66d"
       depends_on "rust" => :build
     end
   end
   on_linux do
     on_intel do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.39.0/glyd-v0.39.0-linux-x86_64.tar.gz"
-      sha256 "41fecf3ddeaa3351a47fa5e2e0737120797192ecff1efba53df3828f54cf3527"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.40.0/glyd-v0.40.0-linux-x86_64.tar.gz"
+      sha256 "7952af31fdf681ca92d8301bc0b031424d43d800306e615da3e31d774b35481d"
     end
     on_arm do
-      url "https://github.com/surya-koritala/Glyd/releases/download/v0.39.0/glyd-v0.39.0-linux-aarch64.tar.gz"
-      sha256 "66bc45a482e2aa8468acd4eecde31f699e012364b62de53c871b63fc5ac9871a"
+      url "https://github.com/surya-koritala/Glyd/releases/download/v0.40.0/glyd-v0.40.0-linux-aarch64.tar.gz"
+      sha256 "5392d60e8a28fae58e6e6b4c8075804cbb22c66f2a69711b5ef9ac80f865e056"
     end
   end
 
