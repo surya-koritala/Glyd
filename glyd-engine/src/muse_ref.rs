@@ -330,10 +330,17 @@ pub(crate) const RANDOM_CONFIG: &str = r#"{"architectures": ["MuseSparkForCondit
         "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "sliding_attention"], "layer_rope_theta": [500000.0, 0, 500000.0, 500000.0],
         "mlp_layer_types": ["sparse", "sparse", "sparse", "sparse"], "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "rms_norm_eps": 1e-05, "post_norm_eps": 1e-08,
         "qk_scale_factor": 1.5, "output_multiplier": 0.5, "final_logit_softcapping": 20.0, "residual_gate_temperature": 0.3, "routed_scaling_factor": 1.0,
-        "bos_token_id": 0, "eos_token_id": 1, "tie_word_embeddings": false}}"#;
+        "bos_token_id": 0, "eos_token_id": 1, "tie_word_embeddings": false},
+    "image_token_id": 4092, "out_hidden_size": 1536, "projector_hidden_size": 256, "projector_hidden_act": "gelu",
+    "vision_config": {"model_type": "muse_spark_vision", "hidden_size": 384, "intermediate_size": 512, "num_hidden_layers": 3, "num_attention_heads": 4,
+        "hidden_act": "gelu", "patch_size": 14, "patch_temporal": 2, "merge_size": 2, "pos_emb_height": 4, "pos_emb_width": 4, "max_position_embeddings": 16,
+        "layer_norm_eps": 1e-05, "layer_types": ["window_attention", "full_attention", "window_attention"], "rope_parameters": {"rope_theta": 10000, "rope_type": "axial"}}}"#;
 
 /// A small Muse Spark of the release's layout in `out` (bf16, the routers fp32; random weights): four layers (the window's, every position's, the window's twice), a window of 32, 16 experts of which 4,
-/// a latent of 512.
+/// a latent of 512; and after its tensors, which are the ones they were, a small vision tower of the release's kind (patches of 14 pixels two frames deep in
+/// blocks of 2 x 2, a table of 4 x 4 places, three layers 384 wide of 4 heads of 96 and an MLP of 512, over windows of 4 x 4 patches, the image, and windows
+/// again; the adapter of 256 into the text's 1024: widths the executor's products take), its image token 4092. The family's case, no release's: its logits
+/// case is of text.
 pub fn random(out: &Path) -> Result<()> {
     let text = RANDOM_CONFIG;
     let c = ConfigMuse::parse(text, "random", None)?;
@@ -385,6 +392,33 @@ pub fn random(out: &Path) -> Result<()> {
         put(&mut t, format!("{m}.experts.post_expert_norm.weight"), vec![lat], -0.1, 0.1, false, &mut uni);
         put(&mut t, format!("{m}.post_expert_proj.weight"), vec![d, lat], -a(lat), a(lat), false, &mut uni);
     }
+    // (the vision tower, its adapter and its projection: drawn after the text model's tensors, which are as they were)
+    let (vh, vi, vl, pdim, side, ph) = (384u64, 512u64, 3, 2 * 3 * 14 * 14u64, 4u64, 256u64);
+    let vt = "model.vision_tower";
+    put(&mut t, format!("{vt}.patch_embedder.patch_embedding.weight"), vec![vh, pdim], -a(pdim), a(pdim), false, &mut uni);
+    put(&mut t, format!("{vt}.patch_embedder.position_embedding_table.weight"), vec![side * side, vh], -0.5, 0.5, false, &mut uni);
+    for n in ["ln_pre", "ln_post"] {
+        put(&mut t, format!("{vt}.{n}.weight"), vec![vh], 0.8, 1.2, false, &mut uni);
+        put(&mut t, format!("{vt}.{n}.bias"), vec![vh], -0.1, 0.1, false, &mut uni);
+    }
+    for l in 0..vl {
+        let p = format!("{vt}.layers.{l}");
+        for n in ["norm1", "norm2"] {
+            put(&mut t, format!("{p}.{n}.weight"), vec![vh], 0.8, 1.2, false, &mut uni);
+            put(&mut t, format!("{p}.{n}.bias"), vec![vh], -0.1, 0.1, false, &mut uni);
+        }
+        for n in ["q_proj", "k_proj", "v_proj", "proj"] {
+            put(&mut t, format!("{p}.attn.{n}.weight"), vec![vh, vh], -a(vh), a(vh), false, &mut uni);
+            put(&mut t, format!("{p}.attn.{n}.bias"), vec![vh], -0.1, 0.1, false, &mut uni);
+        }
+        put(&mut t, format!("{p}.mlp.fc1.weight"), vec![vi, vh], -a(vh), a(vh), false, &mut uni);
+        put(&mut t, format!("{p}.mlp.fc1.bias"), vec![vi], -0.1, 0.1, false, &mut uni);
+        put(&mut t, format!("{p}.mlp.fc2.weight"), vec![vh, vi], -a(vi), a(vi), false, &mut uni);
+        put(&mut t, format!("{p}.mlp.fc2.bias"), vec![vh], -0.1, 0.1, false, &mut uni);
+    }
+    put(&mut t, "model.vision_adapter.fc1.weight".into(), vec![ph, 4 * vh], -a(4 * vh), a(4 * vh), false, &mut uni);
+    put(&mut t, "model.vision_adapter.fc2.weight".into(), vec![ph, ph], -a(ph), a(ph), false, &mut uni);
+    put(&mut t, "model.vision_projection.weight".into(), vec![d, ph], -a(ph), a(ph), false, &mut uni);
     io(std::fs::create_dir_all(out))?;
     io(std::fs::write(out.join("config.json"), text))?;
     let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = t.iter().map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), &b[..])).collect();

@@ -212,6 +212,7 @@ pub(crate) fn tower_case(what: &str, dir: &Path, v: &VisionDesc, roles: &VisionR
         place: v.place,
         tiles: None,
         slices: None,
+        tokens: None,
     };
     println!(
         "{what}: {} blocks of {} heads of {} ({}), {} neurons, a table of {} a side, rows of {}{}",

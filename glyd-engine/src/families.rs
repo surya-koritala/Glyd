@@ -989,6 +989,14 @@ fn every_template_is_derived_or_its_difference_listed() {
             Some(("<|tool>", "<tool|>")),
         ),
         ("Muse", "chat_muse_atem.jinja", MUSE.to_string(), Refused("no marks between"), Some(("<tool_output name=\"{name}\">", "</tool_output>")), None),
+        (
+            "Muse Spark",
+            "chat_muse_spark.jinja",
+            file("chat_muse_spark.jinja"),
+            Refused("no marks between"),
+            Some(("<tool_output name=\"{name}\">", "</tool_output>")),
+            None,
+        ),
         ("Kimi-K3", "", crate::chat::KIMI_CHAT.to_string(), Refused("no marks between"), Some(("<|sep|>", "<|close|>")), Some(("```json", "```"))),
         ("North", "chat_north.jinja", file("chat_north.jinja"), Refused("writes no tool call"), None, None),
     ];

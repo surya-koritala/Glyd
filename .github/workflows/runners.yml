@@ -5,10 +5,11 @@ name: Runners
 # scale: the scaler of the CI runner pools on AWS (.github/scripts/aws/runners.sh): a machine is started for each job queued for a pool (aws-linux-x64,
 # aws-ci-cpu (the PC's overflow, label ci-cpu), aws-linux-arm64, aws-windows-x64) and ends itself when idle; the spend of the whole AWS account is counted
 # (the ledger AWS_CI_LEDGER), and near the cap AWS_CI turns to `capped`, which sends new jobs to GitHub's runners; a run whose macOS job has waited 10
-# minutes for the owner's Mac is moved to GitHub's macOS (MACOS_FALLBACK). One loop that never stops: a pass a minute for 25 minutes (the AWS role's
-# session is 30), then it starts itself again (a run by hand, job: scaler, starts it too; dry-run decides and prints, and changes nothing). Off until the
-# repository variable AWS_SCALER is `on`. It runs on the PC's `scaler` runner (SCALER_RUNNER, a label list; GitHub's ubuntu-latest when unset), which
-# nothing else uses.
+# minutes for the owner's Mac is moved to GitHub's macOS (MACOS_FALLBACK); a job whose spot machine AWS took back mid-job ("the self-hosted runner lost
+# communication") is run again once its run has ended, once, on an on-demand machine (the ledger's `reclaimed`). One loop that never stops: a pass a
+# minute for 25 minutes (the AWS role's session is 30), then it starts itself again (a run by hand, job: scaler, starts it too; dry-run decides and
+# prints, and changes nothing). Off until the repository variable AWS_SCALER is `on`. It runs on the PC's `scaler` runner (SCALER_RUNNER, a label
+# list; GitHub's ubuntu-latest when unset), which nothing else uses.
 #
 # loop: the safety net of a loop that stopped (a run that could not start the next, a cancelled run, AWS_SCALER turned on again): every 30 minutes a
 # seconds-long job on GitHub's runner looks for a scaler run that runs or waits, and starts one where there is none. Its runs are of a concurrency group
@@ -27,8 +28,8 @@ name: Runners
 # AWS_REGION. Configuration (repository variables): AWS_SUBNET_IDS, AWS_SG_ID, AWS_LINUX_X64_AMI, AWS_LINUX_ARM64_AMI, AWS_WINDOWS_AMI, AWS_CAP_MONTH
 # (1500, the account), AWS_CAP_CI_MONTH (1200, CI's share), AWS_CAP_DAY (60, CI's day), AWS_OVERFLOW_AFTER (seconds a PC job waits before an AWS machine
 # is started for it: 120), AWS_SPOT_MAX (CI's spot machines at most: 3), AWS_MAX_MACHINES (CPU machines at once: 12), AWS_MAX_POOL (of one pool: 8),
-# AWS_CI_CPU_TYPE (the PC's overflow pool's instance type: c7i.2xlarge), AWS_MARKETS ("spot on-demand", or "on-demand"); secret GH_RUNNER_TOKEN
-# (Administration and Variables, read and write, on this repository: it registers and removes the runners, reads the ledger and writes AWS_CI,
+# AWS_CI_CPU_TYPE (the PC's overflow pool's instance type: c7i.2xlarge), AWS_MARKETS ("spot on-demand", or "on-demand": no spot machine); secret
+# GH_RUNNER_TOKEN (Administration and Variables, read and write, on this repository: it registers and removes the runners, reads the ledger and writes AWS_CI,
 # AWS_CI_LEDGER, MACOS_FALLBACK and the image variables).
 # (each run says what it is: the scaler's loop "Runners", the image "Runners (the image)", the timer's look at the loop "Runners (is the scaler on)")
 run-name: ${{ (github.event.schedule == '23 2 * * *' || inputs.job == 'image') && 'Runners (the image)' || github.event_name == 'schedule' && 'Runners (is the scaler on)' || 'Runners' }}
@@ -74,7 +75,8 @@ jobs:
     timeout-minutes: 35
     permissions:
       contents: read
-      # (a run whose pool gets no machine, or whose macOS job the Mac does not take, is cancelled and its failed jobs run again; the next loop is started)
+      # (a run whose pool gets no machine, or whose macOS job the Mac does not take, is cancelled and its failed jobs run again; a job whose spot machine
+      # AWS took back is run again; the next loop is started)
       actions: write
       id-token: write
     steps:

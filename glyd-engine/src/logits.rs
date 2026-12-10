@@ -6027,10 +6027,10 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
             "granite" | "unlimited-ocr" | "unlimited-ocr-2" | "mellum" | "cohere2-moe" | "dense" => SERVED_PLAIN,
             // (the small models that read images: the release's own chat template, the image's tokens at the config's ids and the image processor's
             // settings of the small tower)
-            "lfm3-vl" | "granite-vision" | "minicpm-v" | "north" => return write_seeing_files(dir, base),
+            "lfm3-vl" | "granite-vision" | "minicpm-v" | "north" | "muse" => return write_seeing_files(dir, base),
             id => {
                 return err(format!(
-                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, north), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
+                    "--servable: only the cases whose family's chat template is made (qwen35, qwen35-wide, qwen35moe, qwen38moe, qwen4x, qwen4x-s2, qwen4x-cb, qwen4x-rel, glm, glm-dsa, glm-dsa-f8, kimi, kimi-dsa, kimi-k31, deepseek-v41, lfm3-vl, granite-vision, minicpm-v, north, muse), and granite, unlimited-ocr, unlimited-ocr-2, mellum, cohere2-moe and dense with a plain one; not {id}"
                 ))
             }
         };
@@ -6039,10 +6039,11 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
     Ok(())
 }
 
-/// A small model that reads images (`lfm3-vl`, `granite-vision`, `minicpm-v`, `north`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
+/// A small model that reads images (`lfm3-vl`, `granite-vision`, `minicpm-v`, `north`, `muse`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
 /// image token, and the marks around it, are the tokens config.json names by id, and `processor_config.json` with the image processor's settings of
 /// the small tower (LFM3-VL's and North's: the release's bounds and steps with the tower's patches; Granite Vision's: the tile processor's with the
-/// config's grids and tile). With them `serve` reads an image part of a chat, and `towercheck` an image file.
+/// config's grids and tile; Muse Spark's: the release's processor with at most 256 tokens an image). With them `serve` reads an image part of a chat,
+/// and `towercheck` an image file.
 pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
     let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", dir.display())));
     let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(format!("{}: {e}", dir.join("config.json").display())))?;
@@ -6056,6 +6057,25 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
             "resample": 3, "rescale_factor": 1.0 / 255.0, "size": {"longest_edge": 16_777_216, "shortest_edge": 65536}}))
     };
     let (template, marks, processor) = match case {
+        // (Muse Spark's: the release's template writes an image part as its token alone, the processor puts the image's tokens between its two marks;
+        // the template's turns' marks tokens of their own too)
+        "muse" => (
+            include_str!("../tests/fixtures/chat_muse_spark.jinja"),
+            vec![
+                ("<|start|>", 4080),
+                ("<|message|>", 4081),
+                ("<|eom|>", 4082),
+                ("<|eot|>", 4083),
+                ("<|audio|>", 4084),
+                ("<|video|>", 4085),
+                ("<|image_start|>", 4090),
+                ("<|image_end|>", 4091),
+                ("<|patch|>", id("image_token_id")?),
+            ],
+            json!({"do_convert_rgb": true, "do_normalize": true, "do_rescale": true, "do_resize": true, "image_mean": halves, "image_std": halves,
+                "image_processor_type": "MuseGlimmerImageProcessor", "max_image_tokens": 256, "merge_size": tower("merge_size")?,
+                "patch_size": tower("patch_size")?, "resample": 1, "rescale_factor": 1.0 / 255.0, "temporal_patch_size": tower("patch_temporal")?}),
+        ),
         // (North's: the release's template writes an image part as its marks and its pad; its turns' marks tokens of their own too)
         "north" => (
             include_str!("../tests/fixtures/chat_north.jinja"),
