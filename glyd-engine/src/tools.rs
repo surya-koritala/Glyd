@@ -1398,7 +1398,8 @@ fn xml_params<'a>(f: &'a str, closed: bool, tags: &Tagged) -> Vec<&'a str> {
     out
 }
 
-/// The functions of a block's text: each `<function=` to the first `</function>` after it (else to the end of the block, which ends it where `ended`), kept where its `>` is written.
+/// The functions of a block's text: each `<function=` to the first `</function>` after it (else to the end of the block, which ends it where `ended`), kept where its `>` is written
+/// and what stands before it is a name: no `<` and no line break in it (Cosmos3-Edge's NF4 checkpoint wrote `<function=weather_in_paris():\n<parameter>...`).
 fn xml_funcs<'a>(block: &'a str, ended: bool, tags: &Tagged) -> Vec<XmlFn<'a>> {
     let (mut out, mut pos) = (Vec::new(), 0);
     while let Some(r) = block[pos..].find(tags.func.as_str()) {
@@ -1409,7 +1410,7 @@ fn xml_funcs<'a>(block: &'a str, ended: bool, tags: &Tagged) -> Vec<XmlFn<'a>> {
         };
         pos = next;
         let f = &block[start..end];
-        if let Some(gt) = f.find(tags.name_end.as_str()) {
+        if let Some(gt) = f.find(tags.name_end.as_str()).filter(|&gt| !f[..gt].contains(['<', '\n'])) {
             out.push(XmlFn { name: &f[..gt], params: xml_params(&f[gt + tags.name_end.len()..], closed, tags), closed });
         }
     }
@@ -1417,8 +1418,14 @@ fn xml_funcs<'a>(block: &'a str, ended: bool, tags: &Tagged) -> Vec<XmlFn<'a>> {
 }
 
 /// The blocks of an XML reply as vLLM's `qwen3_coder` parser finds them: each `<tool_call>` to its `</tool_call>`, or to the end of the text. `last`: the text is the whole reply, so a block, a function or a parameter that has
-/// no end runs to the end of the text (less its last new line, for a block), and a reply with no `<tool_call>` is one block (the parser reads the functions of such a text too).
+/// no end runs to the end of the text (less its last new line, for a block). A function written before any `<tool_call>` (Cosmos3-Edge writes its calls with no block around them)
+/// begins one block of functions that runs to the end of the text, whole or not, as vLLM's parser reads a `<function=` outside a block as a call's start, whole and streamed alike.
 fn xml_scan<'a>(text: &'a str, last: bool, tags: &Tagged) -> Vec<XmlBlock<'a>> {
+    // (a function before any block: a function of a row whose functions stand with no block is a block of its own, below)
+    let first = (!tags.bare).then(|| text.find(tags.func.as_str())).flatten();
+    if let Some(at) = first.filter(|&at| !text[..at].contains(tags.open.as_str())) {
+        return vec![XmlBlock { from: at, to: text.len(), funcs: xml_funcs(&text[at..], last, tags) }];
+    }
     let (mut out, mut pos) = (Vec::new(), 0);
     while let Some(r) = text[pos..].find(tags.open.as_str()) {
         let (from, body) = (pos + r, pos + r + tags.open.len());
@@ -1436,9 +1443,6 @@ fn xml_scan<'a>(text: &'a str, last: bool, tags: &Tagged) -> Vec<XmlBlock<'a>> {
                 break;
             }
         }
-    }
-    if out.is_empty() && last {
-        out.push(XmlBlock { from: 0, to: text.len(), funcs: xml_funcs(text, true, tags) });
     }
     out
 }
@@ -1468,7 +1472,7 @@ fn extract_tagged(text: &str, tools: &[Value], tags: &Tagged, gap: &str) -> Extr
     if calls.is_empty() {
         return plain();
     }
-    let first = text.find(tags.open.as_str()).or_else(|| text.find(tags.func.as_str())).unwrap_or(0);
+    let first = text.find(tags.open.as_str()).into_iter().chain(text.find(tags.func.as_str())).min().unwrap_or(0);
     let before = if gap.is_empty() { &text[..first] } else { text[..first].strip_suffix(gap).unwrap_or(&text[..first]) };
     let content = Some(before.to_string()).filter(|c| !c.trim().is_empty());
     Extracted { called: true, calls, content }
@@ -1613,11 +1617,16 @@ impl ToolStream {
     fn step(&mut self, last: bool) -> Vec<ToolEv> {
         let mut out = Vec::new();
         let open = self.row.call.open();
-        let found = self.text.find(open);
+        // (XML's functions read where no block is around them, `xml_scan`: the text ends at the first function's mark too, and what may be its start waits)
+        let func = match &self.row.call {
+            Shape::Tagged(t) if !t.bare => Some(t.func.as_str()),
+            _ => None,
+        };
+        let found = self.text.find(open).into_iter().chain(func.and_then(|f| self.text.find(f))).min();
         let mut sendable = match found {
             Some(i) => i,
             None if last => self.text.len(),
-            None => self.text.len() - partial_tag_overlap(&self.text, open),
+            None => self.text.len() - partial_tag_overlap(&self.text, open).max(func.map_or(0, |f| partial_tag_overlap(&self.text, f))),
         };
         // (the row's gap before a block is not text, so what may be it waits)
         let gap = self.row.gap.as_str();
@@ -1632,7 +1641,7 @@ impl ToolStream {
         }
         match &self.row.call {
             Shape::Json { .. } => self.json_calls(&mut out),
-            Shape::Tagged(_) => self.tagged_calls(&mut out),
+            Shape::Tagged(_) => self.tagged_calls(&mut out, last),
             Shape::Pairs { .. } => self.pairs_calls(&mut out),
             Shape::Func { .. } => {}
         }
@@ -1665,10 +1674,11 @@ impl ToolStream {
     }
 
     /// The XML calls so far: each function when its `<function=NAME>` is written, the `{` of its arguments a step later (as vLLM sends the name and the `{` in two chunks) or with whatever else is new, then its
-    /// parameters, each when its end is written, and the `}` when the function ends.
-    fn tagged_calls(&mut self, out: &mut Vec<ToolEv>) {
+    /// parameters, each when its end is written, and the `}` when the function ends. At the reply's end (`last`) a function, a block or a parameter with no end ends with the text, as the whole reply's
+    /// reader ends them (`xml_scan`), so a call begun is sent whole: its arguments one JSON object.
+    fn tagged_calls(&mut self, out: &mut Vec<ToolEv>, last: bool) {
         let Shape::Tagged(tags) = &self.row.call else { return };
-        let blocks = xml_scan(&self.text, false, tags);
+        let blocks = xml_scan(&self.text, last, tags);
         for (i, f) in blocks.iter().flat_map(|b| &b.funcs).enumerate() {
             let fresh = i >= self.calls.len();
             if fresh {
@@ -2208,8 +2218,8 @@ pub(crate) mod tests {
         );
         assert_eq!(
             run_in(&Row::xml(), &tools, &["<tool_call>\n<function=bare>\n"]).0,
-            vec!["start 0 bare", "args 0 \"{\""],
-            "the reply's end is the next piece"
+            vec!["start 0 bare", "args 0 \"{}\""],
+            "the reply's end is the next piece, and ends the function"
         );
         // the tag split between pieces is held, not sent as content; so is a function's tag, which is not content either
         assert_eq!(
@@ -2217,16 +2227,16 @@ pub(crate) mod tests {
             vec!["content \"Hi \"", "start 0 bare", "args 0 \"{}\""]
         );
         assert_eq!(run_in(&Row::xml(), &tools, &["a <tool", " b"]).0, vec!["content \"a \"", "content \"<tool b\""]);
-        // plain text with tools offered: content, no call (an ordinary answer); a function with no block is text, as the stream of vLLM's parser has it
+        // plain text with tools offered: content, no call (an ordinary answer); a function with no block is a call, as vLLM's parser reads a `<function=` in the text (#1010)
         assert_eq!(
             run_in(&Row::xml(), &tools, &["The weather ", "is fine."]),
             (vec!["content \"The weather \"".to_string(), "content \"is fine.\"".to_string()], false)
         );
-        assert_eq!(run_in(&Row::xml(), &tools, &["<function=bare>\n</function>"]), (vec!["content \"<function=bare>\\n</function>\"".to_string()], false));
+        assert_eq!(run_in(&Row::xml(), &tools, &["<function=bare>\n</function>"]), (vec!["start 0 bare".to_string(), "args 0 \"{}\"".to_string()], true));
         // the arguments wait for a parameter's end: its value is typed by then
         assert_eq!(
             run_in(&Row::xml(), &tools, &["<tool_call>\n<function=forecast>\n<parameter=days>\n12", "\n</para", "meter>\n"]).0,
-            vec!["start 0 forecast", "args 0 \"{\"", "args 0 \"\\\"days\\\": 12\""]
+            vec!["start 0 forecast", "args 0 \"{\"", "args 0 \"\\\"days\\\": 12\"", "args 0 \"}\""]
         );
     }
 
@@ -2238,9 +2248,13 @@ pub(crate) mod tests {
         assert_eq!(run_in(&Row::xml(), &tools, &[&format!("Ok {json_call}")]), (vec!["content \"Ok \"".to_string(), format!("content {json_call:?}")], false));
         // cut off in the middle of the name
         assert_eq!(run_in(&Row::xml(), &tools, &["<tool_call>\n<function=fore"]), (vec!["content \"<tool_call>\\n<function=fore\"".to_string()], false));
-        // cut off in a parameter: the function and the parameters whose end was written were sent, not the rest and not the `}`
+        // cut off in a parameter: the function and the parameters whose end was written are sent as they are written, then at the end the rest as the whole reply's
+        // reader reads it, and the `}` (#1010: the arguments are one JSON object)
         let (evs, emitted) = run_in(&Row::xml(), &tools, &["<tool_call>\n<function=forecast>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3"]);
-        assert_eq!((evs, emitted), (vec!["start 0 forecast".to_string(), "args 0 \"{\\\"city\\\": \\\"Paris\\\"\"".to_string()], true));
+        assert_eq!(
+            (evs, emitted),
+            (vec!["start 0 forecast".to_string(), "args 0 \"{\\\"city\\\": \\\"Paris\\\"\"".to_string(), "args 0 \", \\\"days\\\": 3}\"".to_string()], true)
+        );
         // a function with no `</function>` ends with its block, and a parameter with no `</parameter>` where the next begins or the function ends
         let (_, calls) = sum(&Row::xml(), &tools, &["<tool_call>\n<function=forecast>\n<parameter=city>\nParis\n<parameter=days>\n2\n</tool_call>"]);
         assert_eq!(calls, vec![call("forecast", r#"{"city": "Paris", "days": 2}"#)]);
@@ -2424,6 +2438,123 @@ pub(crate) mod tests {
         }
         assert_eq!(row.forced(&ToolChoice::Named("forecast".into())).as_deref(), Some("<<calls>>\n<<fn forecast>>\n"));
         assert_eq!(extract("No calls <<here>>.", &row, &[]), text_only("No calls <<here>>."));
+    }
+
+    /// #1010: Cosmos3-Edge's replies with a tool, recorded on an L4 (v0.40.0, temperature 0, the bf16 release and the NF4 checkpoint), read by the row derived from
+    /// its template. The model writes its call with no `<tool_call>` around it and its arguments in markups of its own (`<parameter>city</parameter>\nvalue=Paris`,
+    /// `<parameter>\ncity=Paris`), not its template's `<parameter=city>`: the function is a call with no arguments, as vLLM's `qwen3_coder` reads it, whole and
+    /// streamed alike (the stream read no call of a function outside a block, and sent its markup as text with the finish reason `stop`). A reply whose function
+    /// has no `<` (the NF4 checkpoint's `function=get_weather`) is text, whole and streamed.
+    #[test]
+    fn cosmos3_edge_replies_are_read_the_same_whole_and_streamed() {
+        let row = Chat::from_template(include_str!("../tests/fixtures/chat_cosmos3.jinja")).unwrap().row().clone();
+        let tools = vec![json::parse(r#"{"type":"function","function":{"name":"get_weather","description":"Get the current weather in a city","parameters":{"type":"object","properties":{"city":{"type":"string","description":"The city"}},"required":["city"]}}}"#).unwrap()];
+        let replies: [(&str, Vec<&str>, Option<&str>); 6] = [
+            // the bf16 release, chat completions, the reply after its thinking (a completion of the same prompt, its tokens)
+            (
+                "bf16 auto",
+                vec![
+                    "\n",
+                    "<",
+                    "function",
+                    "=",
+                    "get",
+                    "_",
+                    "weather",
+                    ">\n",
+                    "<",
+                    "parameter",
+                    ">",
+                    "city",
+                    "</",
+                    "parameter",
+                    ">\n",
+                    "value",
+                    "=",
+                    "Paris",
+                    "\n",
+                    "</",
+                    "parameter",
+                    ">\n",
+                    "<",
+                    "description",
+                    ">The",
+                    " current",
+                    " weather",
+                    " in",
+                    " Paris",
+                    ".\n",
+                    "```",
+                ],
+                Some("get_weather"),
+            ),
+            // streamed: the pieces the stream sent as text
+            (
+                "bf16 auto streamed",
+                vec!["<function=", "get", "_", "weather", ">", "\n<parameter", ">", "\ncity", "=", "Paris", "\n</", "parameter", ">", "\n</", "function", ">"],
+                Some("get_weather"),
+            ),
+            // the Anthropic route, streamed (thinking off)
+            (
+                "bf16 messages streamed",
+                vec![
+                    "<function=get",
+                    "_",
+                    "weather",
+                    ">",
+                    "\n<parameter",
+                    ">",
+                    "Paris",
+                    "</",
+                    "parameter",
+                    ">",
+                    "\n</",
+                    "parameters",
+                    ">",
+                    "\n<parameter",
+                    ">",
+                    "cloud",
+                    "y",
+                    "</",
+                    "box",
+                    ">",
+                    "\n<description",
+                    ">The",
+                    " current",
+                    " weather",
+                    " in",
+                    " Paris",
+                    ".</",
+                    "description",
+                    ">",
+                    "\n</",
+                    "function",
+                    ">",
+                ],
+                Some("get_weather"),
+            ),
+            // the NF4 checkpoint: as the issue has it, and its streams
+            ("nf4 auto", vec!["function=get_weather\n", "<parameter>city</parameter>\n", "value=Paris\n", "</parameter>\n", "</function>"], None),
+            (
+                "nf4 messages streamed",
+                vec!["<function=get_weather>", "\n<parameter>\n<city>Paris</city>\n<optional>weather</parameter>", "\n</parameter>\n</function>"],
+                Some("get_weather"),
+            ),
+            ("nf4 auto streamed", vec!["<function=weather_in_paris():", "\n<parameter>city=Paris</parameter>"], None),
+        ];
+        for (what, pieces, called) in replies {
+            let whole = extract(&pieces.concat(), &row, &tools);
+            let (content, calls) = sum(&row, &tools, &pieces);
+            assert_eq!((whole.content.clone().unwrap_or_default(), whole.calls.clone()), (content.clone(), calls.clone()), "{what}: whole and streamed");
+            match called {
+                Some(name) => assert_eq!((whole.called, calls), (true, vec![call(name, "{}")]), "{what}"),
+                None => assert!(!whole.called && calls.is_empty() && content == pieces.concat(), "{what}: {calls:?} {content:?}"),
+            }
+            // (a character at a time, the same)
+            let cs = chars(&pieces.concat());
+            let refs: Vec<&str> = cs.iter().map(String::as_str).collect();
+            assert_eq!(sum(&row, &tools, &refs), (content, whole.calls), "{what}: a character at a time");
+        }
     }
 
     /// GLM's calls, whole and streamed in pieces of any size: the name, each value typed by the tool's schema (a string as it is, an integer read, an object as JSON),
