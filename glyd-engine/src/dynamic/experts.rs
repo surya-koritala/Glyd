@@ -1732,12 +1732,13 @@ pub struct Reader {
 impl Reader {
     /// The reader of the block of experts `m` (its roles `roles`, over a model `hidden` wide): its shared expert as `held` packs one, at the stage's layout of
     /// the block's other matrices (`Held::dense`), else at the level asked (penguin's lossless layouts or a block level; a glyd-v7 directory's packs as saved).
-    /// Refused in words where the stage holds its experts otherwise than every one on its GPU at a level of the core's layer (`Moe::BANK_HELD_NOT_RUN`: the
-    /// expert cache, a hummingbird directory's or a codes pack's, FP8 as released, across GPUs), and for a kind whose reader adds more than its shared expert.
+    /// A stage whose experts are in the expert cache holds the bank there, its holder's layer of the cache (`held`), which a reader's call goes through; the
+    /// reader holds its shared expert on the GPU as ever. Refused in words where the stage holds its experts otherwise than at a level of the core's layer
+    /// (`Moe::BANK_HELD_NOT_RUN`: a hummingbird directory's or a codes pack's, FP8 as released, across GPUs), and for a kind whose reader adds more than
+    /// its shared expert.
     pub fn load(m: &kinds::Moe, roles: &[(String, Source)], hidden: usize, ck: &Checkpoint, level: Layout, h: &Held) -> Result<Reader> {
         let lossless = matches!(level, Layout::Tiered | Layout::Twelve);
-        let cached = h.cache.is_some_and(|(cg, _)| cg.places < m.experts);
-        if h.hb.is_some() || h.codes.is_some() || cached || h.f8.is_some() || super::tp::slicer().is_some() || level == Layout::Hummingbird {
+        if h.hb.is_some() || h.codes.is_some() || h.f8.is_some() || super::tp::slicer().is_some() || level == Layout::Hummingbird {
             return err(kinds::Moe::BANK_HELD_NOT_RUN);
         }
         if !lossless && !matches!(level, Layout::Int6 | Layout::Int5 | Layout::Int4) {
