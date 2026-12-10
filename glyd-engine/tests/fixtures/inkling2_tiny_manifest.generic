@@ -1,0 +1,2 @@
+outcome: refused: config keys swa_num_attention_heads, swa_num_key_value_heads
+why: relative-position logits, short convolutions and an L2 clip: the family's own keys

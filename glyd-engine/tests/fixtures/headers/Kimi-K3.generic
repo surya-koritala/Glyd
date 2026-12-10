@@ -1,0 +1,2 @@
+outcome: refused: config keys activation_situ_beta, activation_situ_linear_beta
+why: the Kimi delta attention and the latent attention, mixers the class does not take

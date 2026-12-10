@@ -1,0 +1,2 @@
+outcome: refused: config keys kv_channels, loop_loss_weights
+why: looped depth (num_loops): its layers are the class's, the loop is in no tensor

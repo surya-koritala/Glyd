@@ -15389,7 +15389,7 @@ mod tests {
     fn intake_says_what_fit_says() {
         let headers = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers");
         let mut names: Vec<String> =
-            std::fs::read_dir(&headers).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().trim_end_matches(".json").to_string()).collect();
+            std::fs::read_dir(&headers).unwrap().filter_map(|e| e.unwrap().file_name().to_string_lossy().strip_suffix(".json").map(str::to_string)).collect();
         names.sort();
         let any = {
             let mut d = gpu("NVIDIA H100 80GB HBM3", Vendor::Nvidia, (9, 0), 80.0, 79.0, 13000);

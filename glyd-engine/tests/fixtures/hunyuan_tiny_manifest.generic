@@ -1,0 +1,2 @@
+outcome: refused: config keys qk_nope_head_dim, qk_rope_head_dim
+why: the latent attention (kv_lora_rank) with an indexer, a mixer the class does not take

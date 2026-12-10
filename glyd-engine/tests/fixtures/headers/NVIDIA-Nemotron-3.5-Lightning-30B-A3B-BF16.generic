@@ -1,0 +1,2 @@
+outcome: refused: config keys chunk_size, conv_kernel
+why: Mamba-2 layers (hybrid_override_pattern), a mixer the class does not take

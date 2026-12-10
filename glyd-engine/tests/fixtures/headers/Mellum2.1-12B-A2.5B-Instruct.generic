@@ -1,0 +1,2 @@
+outcome: equal
+why: Qwen3-style attention, a rotary a layer type, and a layer's experts or MLP as mlp_layer_types says: every key the class's

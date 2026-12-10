@@ -1,0 +1,2 @@
+outcome: refused: config keys unpadded_vocab_size, swa_num_attention_heads
+why: the Kimi delta attention and the latent attention, mixers the class does not take

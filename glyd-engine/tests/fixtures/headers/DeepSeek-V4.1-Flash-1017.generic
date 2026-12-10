@@ -1,0 +1,2 @@
+outcome: refused: config keys dspark_num_experts_per_tok, qk_rope_head_dim
+why: compressed attention and residual streams, kinds the class does not take

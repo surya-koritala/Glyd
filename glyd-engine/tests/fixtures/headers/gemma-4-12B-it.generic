@@ -1,0 +1,2 @@
+outcome: refused: config keys attention_k_eq_v, enable_moe_block
+why: Gemma's own options: a scaled embedding, values that are the keys, soft-caps, per-layer inputs

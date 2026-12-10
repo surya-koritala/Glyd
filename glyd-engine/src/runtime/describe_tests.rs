@@ -954,7 +954,9 @@ fn conventions_name_the_checkpoints_tensors_exactly() {
 fn every_recorded_release_describes_or_says_what_it_lacks() {
     const LACKS: &[(&str, &str)] = &[];
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers");
-    let mut files: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    // (the headers' records; a `.generic` file beside one is the generic reading's expectation of it)
+    let mut files: Vec<String> =
+        std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|f| f.ends_with(".json")).collect();
     files.sort();
     assert!(files.len() >= 4, "{files:?}");
     for f in files {

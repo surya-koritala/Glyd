@@ -1,0 +1,2 @@
+outcome: refused: config keys add_full_attention_sink_bias, add_swa_attention_sink_bias
+why: sinks, a value scale and one stored q, k, v matrix: the family's own keys

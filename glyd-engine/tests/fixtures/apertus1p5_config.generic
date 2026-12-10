@@ -1,0 +1,2 @@
+outcome: refused: config keys output_vocab_size, post_norm
+why: the xIELU activation and a norm after each part: the family's own keys
