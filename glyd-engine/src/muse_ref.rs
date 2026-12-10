@@ -386,14 +386,8 @@ pub fn random(out: &Path) -> Result<()> {
         }
         put(&mut t, format!("{p}.self_attn.o_proj.weight"), vec![d, nh * hd], -a(nh * hd), a(nh * hd), false, &mut uni);
         let m = format!("{p}.mlp");
-        // (a decisive router, as Kimi-K3's random model's, so that the GPU's own rounding does not flip a choice: weights twenty times a product's, the
-        // scores near 0 or 1, and among those near 1 the bias picks, its values 0.05 apart in the order of as many draws as before, so that every tensor
-        // after it is the one it was. A router of four times a product's and a bias of U(0, 0.1) took near ties the other way between one GPU run and
-        // another (usercheck --ref --floor: 23 of 40 rows of 8 users after a choice apart, an L4, 2026-12-10))
-        put(&mut t, format!("{m}.gate.weight"), vec![e, d], -a(d) * 20.0, a(d) * 20.0, true, &mut uni);
-        let u: Vec<f32> = (0..e).map(|_| uni(0.0, 1.0)).collect();
-        let bias = u.iter().enumerate().map(|(i, x)| 0.05 * u.iter().enumerate().filter(|&(j, y)| y < x || (y == x && j < i)).count() as f32);
-        t.push((format!("{m}.gate.e_score_correction_bias"), "F32", vec![e], bias.flat_map(f32::to_le_bytes).collect()));
+        put(&mut t, format!("{m}.gate.weight"), vec![e, d], -a(d) * 4.0, a(d) * 4.0, true, &mut uni);
+        put(&mut t, format!("{m}.gate.e_score_correction_bias"), vec![e], 0.0, 0.1, true, &mut uni);
         put(&mut t, format!("{m}.pre_expert_proj.weight"), vec![lat, d], -a(d), a(d), false, &mut uni);
         put(&mut t, format!("{m}.pre_expert_norm.weight"), vec![lat], -0.1, 0.1, false, &mut uni);
         put(&mut t, format!("{m}.experts.gate_up_proj"), vec![e, 2 * inter, lat], -a(lat), a(lat), false, &mut uni);

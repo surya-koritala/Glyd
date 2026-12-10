@@ -13303,6 +13303,8 @@ fn users_ref(
             (f, Some(m))
         }
     };
+    // (the model's routers, for the floor's words on a choice the two runs make apart: none where they cannot be read)
+    let routers = if floor && !moe.is_empty() { Routers::load(from, e).ok() } else { None };
     let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     if k < users {
         return err(format!("the step holds {k} sequences at once, where {users} are asked: they would not all be served at once"));
@@ -13321,7 +13323,8 @@ fn users_ref(
         bound
     };
     let (served, mut fails) = served_at_once(step, k, prompts, reply, taking, true, Some(&given))?;
-    let floors = floor_beside(floor, step, k, prompts, reply, (taking, !moe.is_empty() || !picks.is_empty()), Some(&given), &served, &bound, &mut fails)?;
+    let floors =
+        floor_beside(floor, step, k, prompts, reply, (taking, !moe.is_empty() || !picks.is_empty()), Some(&given), &served, &bound, routers.as_ref(), &mut fails)?;
     // (the engine's own best token against the token given: where it is the reference's at every row, the engine would have chosen the same tokens)
     let own: usize =
         served.iter().zip(&given).map(|(s, g)| s.rows.iter().zip(g).filter(|(r, &t)| Row::from_logits(&r.0).is_ok_and(|x| x.ids[0] == t)).count()).sum();
@@ -13381,6 +13384,7 @@ fn floor_beside(
     forced: Option<&[Vec<u32>]>,
     served: &[Served],
     bound: &Bound,
+    routers: Option<&Routers>,
     fails: &mut Vec<String>,
 ) -> Result<Option<Vec<Vec<Option<f64>>>>> {
     if !floor {
@@ -13402,6 +13406,21 @@ fn floor_beside(
         })
         .collect::<Result<_>>()?;
     let (ok, kl) = draw_floor(&alone, base, bound)?;
+    // (where the two runs part at a choice: the first one, its position, layer and kind, and how near a tie it is on each run's own input (`first_apart`;
+    // a router's by `routers`, the model's own, where they could be read): what the rows after it are not judged for)
+    let mut parted = 0;
+    for (i, (a, b)) in alone.iter().zip(base).enumerate() {
+        let (Some(Some(ha)), Some(Some(hb))) = (a.rows.last().map(|r| r.1.as_ref()), b.rows.last().map(|r| r.1.as_ref())) else { continue };
+        if let (Some(f), _) = first_apart(routers, ha, hb)? {
+            parted += 1;
+            if parted <= 6 {
+                println!("  sequence {i} parts at a choice alone and at once, {}: {}", if f.near() { "a near tie" } else { "NOT a near tie" }, f.words());
+            }
+        }
+    }
+    if parted > 6 {
+        println!("  ({parted} sequences part at a choice; the first six above)");
+    }
     if !ok {
         fails.push("the draw's floor is past a tenth of the bound: the rows cannot tell a fault from the GPU's own rounding".to_string());
     }
