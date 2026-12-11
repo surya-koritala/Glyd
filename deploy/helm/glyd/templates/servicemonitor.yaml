@@ -1,0 +1,32 @@
+{{- if .Values.metrics.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "glyd.fullname" . }}
+  labels:
+    {{- include "glyd.labels" . | nindent 4 }}
+    {{- with .Values.metrics.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "glyd.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.metrics.serviceMonitor.interval }}
+      {{- if .Values.tls.secretName }}
+      scheme: https
+      tlsConfig:
+        {{- toYaml .Values.metrics.serviceMonitor.tlsConfig | nindent 8 }}
+      {{- end }}
+      {{- if .Values.apiKey.secretName }}
+      # (/metrics is guarded by the API key: the scrape reads it from the same Secret)
+      authorization:
+        type: Bearer
+        credentials:
+          name: {{ .Values.apiKey.secretName }}
+          key: {{ .Values.apiKey.secretKey }}
+      {{- end }}
+{{- end }}

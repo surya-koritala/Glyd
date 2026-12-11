@@ -1,0 +1,129 @@
+# Kubernetes: the Helm chart
+
+The chart in `deploy/helm/glyd` runs one model as `glyd serve` in pods on GPU nodes, behind a Service. Install it once for each model you serve.
+It is in the repository; no chart repository is published yet.
+
+```bash
+kubectl create namespace llm
+kubectl -n llm create secret generic glyd-key --from-literal=key="$(openssl rand -hex 32)"
+helm install granite deploy/helm/glyd -n llm --set model.name=granite4.2:3b --set apiKey.secretName=glyd-key
+kubectl -n llm get pods -w                       # ready once the model is downloaded and loaded
+helm test granite -n llm                         # a completion through the Service
+```
+
+No secret is ever a value of the chart: the API key, a Hub token (`hubToken.secretName`) and the TLS files are named by the Secret that holds them, and
+the values' schema refuses a key it does not know, so a key's value pasted into the values stops the install.
+
+## What it makes
+
+| Object | When | What |
+| :--- | :--- | :--- |
+| Deployment | always (or the LeaderWorkerSet below) | `glyd serve MODEL --host 0.0.0.0` in each pod, the key from its Secret, the cache volume at `/home/glyd/.cache` |
+| Service | always | the API on one port (`service.port`, 8000): OpenAI's `/v1`, Anthropic's `/v1/messages`, Ollama's `/api` |
+| PersistentVolumeClaim | `cache.type: persistentVolumeClaim` (the default) | the downloads and packed copies, 200 GiB; kept when the release is uninstalled, so a model is not downloaded again |
+| PodDisruptionBudget | `podDisruptionBudget.enabled` (default) | a node drained for maintenance takes one replica at a time, and each drains its requests first |
+| ServiceMonitor | `metrics.serviceMonitor.enabled` | Prometheus scrapes `/metrics` with the API key from the same Secret |
+| PrometheusRule | `metrics.prometheusRule.enabled` | the alerts of the runbook below |
+| ConfigMap | `metrics.dashboard.enabled` | the Grafana dashboard, labelled `grafana_dashboard: "1"` for Grafana's sidecar |
+| LeaderWorkerSet | `leaderWorkerSet.enabled` | the pods as groups of one (below) |
+| test Pod | `helm test` | a completion of 4 tokens through the Service (plain HTTP; none with TLS on) |
+
+The settings an operator changes most:
+
+| Value | Default | What |
+| :--- | :--- | :--- |
+| `model.name` | (required) | a catalog name (`granite4.2:3b`), `ORG/NAME:LEVEL`, or a directory under the cache volume |
+| `model.context`, `model.users` | the server's choice | `--ctx`, `--users` |
+| `model.acceptSteps` | false | `--yes`: take a lower level or a slower layout where the one asked for does not load (else the start is refused, exit 3, and the log says why) |
+| `replicas` | 1 | pods; `updateStrategy` says how they are replaced |
+| `gpu.count`, `gpu.resourceName` | 1, `nvidia.com/gpu` | GPUs a pod asks for; 0 runs the model on the CPU backend (`--device cpu`: correct and slow) |
+| `resources` | 4 CPUs and 32 GiB asked, 64 GiB at most | the pod's CPU and memory |
+| `server.hostMarginGiB` | 1 | `--host-margin`, given where the pod has a memory limit: below |
+| `nodeSelector`, `tolerations`, `affinity`, `gpu.runtimeClassName` | NVIDIA's taint tolerated | which nodes; the tolerations are given only where the pod asks for a GPU |
+| `server.drainTimeoutSeconds`, `server.preStopSleepSeconds` | 30, 10 | the drain on SIGTERM, and the wait before it |
+| `server.extraArgs`, `server.extraEnv` | none | any other `glyd serve` flag or environment variable (`OTEL_EXPORTER_OTLP_ENDPOINT` for traces) |
+
+`deploy/helm/glyd/values.yaml` has every setting with what it does.
+
+## The image
+
+`ghcr.io/surya-koritala/glyd:X.Y.Z` is glyd with the engine (Install: Docker), for linux/amd64 and linux/arm64, on NVIDIA's CUDA 12.9 base with
+cuBLAS; it runs on every NVIDIA driver from 535 on, so one image serves every CUDA version a node has. The chart runs the release of its
+`appVersion` unless `image.tag` names another (a digest pins it: `0.40.0@sha256:...`). The `-cpu` tags are the compression program alone and do not
+serve. An image for AMD's ROCm comes when the engine runs on AMD cards.
+
+## Memory in a pod
+
+The server reads the pod's memory limit as the computer's memory, and by default keeps 6 GiB of it (or a tenth, at most 16 GiB) for the system, which in a
+pod lives outside the limit. The chart gives `--host-margin 1` where the pod has a memory limit, so the limit goes to the model and the server's own
+memory; with no limit the server sees the node's memory and keeps its own default. A pod's limit must still hold what `glyd fit` says the model needs
+in the computer's memory: a model refused for memory says so in its log, with what it needs.
+
+## Probes, drain and upgrades
+
+- The port is bound once the model is loaded, so the startup probe (`/health`) waits up to an hour (`probes.startup`), a first download included.
+- Readiness is `/ready`: 503 while the server drains, so a draining pod takes no new requests. Liveness is `/health`: the process is up.
+- The deep probe (`probes.deep.enabled`): liveness by `GET /health_generate`, one token run through the model (its answer is kept 5 s, so probes add
+  little work), asked in the pod over plain HTTP with the key from the environment. It is refused with TLS on. Where the release has the step
+  watchdog (`--watchdog-timeout`), a hung step ends the process with its own status and the pod is started again without the deep probe.
+- A pod being removed keeps serving for `server.preStopSleepSeconds` (10 s) while the Service takes it out of its endpoints, then gets SIGTERM: the
+  server answers new requests 503 with `Retry-After: 1`, lets those in flight finish within `server.drainTimeoutSeconds` (30 s) and exits. The pod's
+  grace period is the sum and 15 s more.
+- An upgrade (a new `image.tag`, or any change of the values) replaces the pods one at a time: a new pod is ready before an old one drains
+  (`updateStrategy` maxSurge 1, maxUnavailable 0). That needs room for one more pod, a spare GPU; with none, set maxSurge 0 and maxUnavailable 1, and
+  one replica is down while it is replaced.
+
+## HTTPS
+
+`tls.secretName` names a Secret of type `kubernetes.io/tls` (as cert-manager writes one); the server serves HTTPS on its port and reads the files
+again when the Secret is renewed, with no restart and no reply cut. `tls.clientCA.secretName` asks each client for a certificate that authority
+signed (`tls.clientAuth`: required, optional or off). The kubelet's probes present no certificate: under required they are TCP checks, which see
+that the server listens (loaded) but not that it drains. A ServiceMonitor with TLS on needs `metrics.serviceMonitor.tlsConfig` to say how Prometheus
+checks the server's certificate (and its own client certificate under required): the chart turns no check off.
+
+## Monitoring
+
+`/metrics` (Operations in the [API reference](api.md)) is guarded by the API key; the ServiceMonitor reads it from the key's Secret. The dashboard
+(`deploy/helm/glyd/files/glyd-dashboard.json`, importable into Grafana by hand too) has, for the replicas of a namespace and service: ready, draining,
+in flight and the versions they run; requests by API, refusals by reason, sequences by how they ended; the time to a first token, between tokens and of
+a whole request (p50, p90, p99); prompt and reply tokens a second; waiting and running sequences, prompt tokens waiting (and those the cache does not
+hold), the prompt queue's estimated seconds, tokens in the KV cache, sequences sent back; the KV cache's use and pages, and GPU memory. Every metric
+it and the alerts name is checked against a server's `/metrics` by the engine's tests.
+
+Not there yet: each engine step's time (prompt and decode apart), its prompt tokens, decode rows and KV tokens, and a replica's capacity. They come with
+the per-step metrics.
+
+## Runbook
+
+| Alert | What it means | What to do |
+| :--- | :--- | :--- |
+| GlydReplicaNotAnswering | a replica's `/metrics` has not answered for 30 minutes: it is still loading (the port is bound after the load), or not running | its log: a download in progress, a refusal (`does not fit`, a level that does not load: exit 3), or a crash; `kubectl describe pod` for the image or the volume |
+| GlydReplicaNotReady | a replica answers but `/ready` is not 200 and it is not draining | `/ready` says why; `/v1/glyd/info` has the state and the engine's first failure (`"state":"failed"` stays failed: delete the pod) |
+| GlydDrainingTooLong | a replica has drained for 10 minutes | a drain ends within `--drain-timeout`; a pod still draining was signalled outside Kubernetes, or its grace period was raised: delete it |
+| GlydRefusingRequests | requests answered 429 or 503 for want of room, by reason (not the drain's) | `in_flight`, `queue_full`, `queued_tokens`, `kv_floor`, `concurrency`: more replicas, or a higher bound where the GPU has room |
+| GlydSequencesFailing | sequences end in an error | the replicas' logs and `/v1/glyd/info`'s `error` |
+| GlydSlowFirstToken | the time to a first token, p95, is over `ttftP95Seconds` (10 s) | the dashboard's queue and KV cache panels: more replicas, fewer users a replica, a shorter context |
+| GlydKVCacheFull | a replica's KV cache is over `kvCacheUsage` (95%) full for 10 minutes | sequences wait for pages or are sent back: more replicas, a shorter context, or the host tier of KV pages (`--kv-host-memory`) |
+| GlydQueueBacklog | more than `queueDepth` (16) sequences wait in a replica | more replicas; `--max-queued-requests` to refuse early rather than wait |
+| GlydPreempting | a replica sends sequences back for room | its sequences do not fit the KV cache together: fewer users a replica, or more replicas |
+
+A support bundle of a replica: `kubectl exec POD -- glyd doctor --report`.
+
+## Several nodes: LeaderWorkerSet
+
+`leaderWorkerSet.enabled` makes the pods a LeaderWorkerSet (its controller must be installed): one group a replica, restarted whole, its leader
+serving. A group is one pod today: Glyd runs a model instance in one process on one node (a node's several GPUs included). A group of several nodes,
+whose workers hold parts of a model, waits for glyd cluster; the chart refuses a size other than 1.
+
+## What has run
+
+- Without a cluster, on every change of `deploy/`: `deploy/check.sh` (`helm lint --strict` and `helm template` of four sets of values, each object
+  checked by kubeconform against Kubernetes 1.34's schemas and the Prometheus Operator's, and the chart's refusals), and the engine's test that holds
+  every metric the chart names to a server's `/metrics`.
+- On a throwaway single-node cluster (k3s 1.34, no GPU): the 0.40.0 image installed by the chart with the CPU backend and a small random model in a
+  directory of the node, ready, `helm test`, a completion through a port-forward, and every metric the chart names in the pod's `/metrics`
+  (`deploy/cluster_check.sh`, which runs against any cluster). The same with the key from a Secret (`/metrics` 401 without it) and the deep probe
+  for 90 s (no failed probe, no restart); and as a LeaderWorkerSet of two groups (the LeaderWorkerSet controller 1.1.0). A Prometheus 3.17
+  scraping the pod under load: every query of the dashboard parsed, 32 of its 35 returned data (the refusals and the GPU's memory had none to
+  show), and the chart's nine alert rules loaded healthy (`promtool check rules` too).
+- No GPU node and no cloud cluster has run the chart yet, and no Grafana has drawn the dashboard.

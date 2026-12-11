@@ -63,6 +63,8 @@ mod cpu_simd;
 pub mod crash;
 pub mod deepseek_v4;
 pub mod dense_ram;
+#[cfg(test)]
+mod deploy;
 pub mod dev;
 pub mod devplan;
 /// A type for each of the engine's kernels, with its arguments' types (R15; made by build.rs from kernels/*.cu: build/kernel_types.rs).
