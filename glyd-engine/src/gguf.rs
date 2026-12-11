@@ -2191,6 +2191,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The IQ types decoded are quantized types like the others: a file of them is said to be quantized, naming them, and none of its tensors is refused.
+    #[test]
+    fn a_gguf_of_iq_types_is_said_quantized() {
+        let mut b = Build::new();
+        b.s("general.architecture", "qwen3");
+        b.tensor("blk.0.attn_q.weight", &[256], 23, &[0; 136]).tensor("blk.0.attn_k.weight", &[32], 20, &[0; 18]);
+        b.tensor("blk.0.attn_v.weight", &[256], 18, &[0; 98]).tensor("blk.0.attn_output.weight", &[256], 21, &[0; 110]);
+        let g = Gguf::parse(&b.bytes()).unwrap();
+        assert_eq!(quantized(&g).as_deref(), Some("IQ4_XS (1 tensors), IQ4_NL (1 tensors), IQ3_XXS (1 tensors), IQ3_S (1 tensors)"));
+        assert!(unsupported_types(&g).is_empty());
+    }
+
     /// Bytes for a test's quantized blocks: a fixed sequence, the half floats in them (the two bytes at each of `halves` in a block of `size`) made finite.
     fn block_bytes(seed: u64, blocks: usize, size: usize, halves: &[usize]) -> Vec<u8> {
         let mut x = seed;
