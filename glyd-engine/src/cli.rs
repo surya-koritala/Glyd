@@ -663,6 +663,18 @@ fn also_on_ollamas_port(a: &Args, host: &str, name: &str, window: usize, local_o
     }
 }
 
+/// The line that says a server is up: where it answers, and what to ask of it. A model that writes text has a chat page; an embedding model (`embedding`:
+/// Some(false)) and a reranker (Some(true)) write none, and say the route to ask for their vectors or scores instead (a chat request to a reranker is refused).
+/// `glyd service` reads the port from the start of it (`NAME is served at http://127.0.0.1:PORT:`).
+fn served_line(name: &str, addr: &str, embedding: Option<bool>) -> String {
+    let what = match embedding {
+        None => "the chat page at /, the API at /v1 (OpenAI-compatible)",
+        Some(false) => "the API at /v1 (OpenAI-compatible: POST /v1/embeddings; it writes no text, so no chat page)",
+        Some(true) => "the API at /v1 (POST /v1/rerank, /v1/score; it writes no text, so no chat page)",
+    };
+    format!("{name} is served at http://{addr}: {what}. Ctrl-C stops it.")
+}
+
 /// What the address and the key leave open, said where the server starts: an address that is not this computer's own opens the model to the network, and the origins the user let in are named.
 fn access_notes(ui: &RefCell<Ui>, a: &Args) {
     let key = api_key(a).is_some();
@@ -1638,7 +1650,7 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         None => STATUS.ready(),
     }
     access_notes(ui, a);
-    ui.borrow_mut().line(&format!("{name} is served at http://{addr}: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it."));
+    ui.borrow_mut().line(&served_line(&name, &addr.to_string(), embedding.map(|s| s.rank.is_some())));
     match e.as_step(users) {
         Ok(Some((k, step))) => {
             // (the host tier of KV pages, #569: within what the computer has free after the experts' memory; where the engine does not copy its blocks to the host
@@ -3638,6 +3650,22 @@ mod tests {
     use crate::plan::sizing::{expert_cache, expert_cache_for, hb_dir_experts, held_in_memory, lossy_plan, lossy_plan_with};
     use crate::plan::{Kind, GEMMA_CHUNK, LOSSY_MIN_CTX, LOSSY_WORK};
     use crate::runtime::config::mc;
+
+    /// The audit of 2026-12-10: a reranker's start line ended "the chat page at /, the API at /v1", though it writes no text and a chat request to it is refused.
+    /// A model that writes text still says its chat page; an embedding model and a reranker name the route they answer instead; every line keeps the words
+    /// `glyd service` reads the port from.
+    #[test]
+    fn the_start_line_offers_a_chat_page_only_to_a_model_that_writes_text() {
+        let chat = served_line("granite4.2:3b", "127.0.0.1:8000", None);
+        assert_eq!(chat, "granite4.2:3b is served at http://127.0.0.1:8000: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.");
+        let rerank = served_line("nvidia/Nemotron-3.5-Rerank-1B-BF16", "127.0.0.1:8000", Some(true));
+        assert!(rerank.contains("POST /v1/rerank") && !rerank.contains("the chat page at /,") && rerank.ends_with("Ctrl-C stops it."), "{rerank}");
+        let embed = served_line("org/embedder", "127.0.0.1:8000", Some(false));
+        assert!(embed.contains("POST /v1/embeddings") && !embed.contains("the chat page at /,"), "{embed}");
+        for line in [&chat, &rerank, &embed] {
+            assert!(line.contains(" is served at http://127.0.0.1:8000: "), "{line}");
+        }
+    }
 
     /// #567: what the operator sets for the chat template is read from the flags (llama.cpp's and vLLM's names for the default arguments, `--no-think` as the one
     /// argument it is, the table from an effort), and a value a flag does not take, or a template file that does not parse, stops the start in words before the model loads.

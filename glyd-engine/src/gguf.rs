@@ -1419,6 +1419,34 @@ pub(crate) fn split_level(model: &str) -> (&str, &str) {
 /// A planning command's directory for a GGUF's headers (what `fit`, `supports`, `preflight` and `costs` read of a model: its config.json and generation_config.json), made under `root` where it is
 /// not there: the same refusals as a run's (the architecture, the types not decoded), and no weights, so that nothing is read of the data. `label` names the model in a refusal.
 pub fn plan_dir(g: &Gguf, label: &str, root: &Path, data: gguf_arch::Data) -> Done<PathBuf> {
+    plan_dir_of(g, label, None, root, data)
+}
+
+/// The file of a planning directory that names the Hub repo its GGUF file is of (`plan_dir_of`): what `glyd rm REPO` finds the directory by.
+pub const PLAN_REPO: &str = "plan-repo.txt";
+
+/// The planning directories under `root` (`gguf-plan`) that `plan_dir_of` made of repo `repo`'s files: by the repo each records, and for one made before they
+/// recorded it by its name, which begins with the repo's (`ORG_NAME_` for a file the Hub listed).
+pub fn plans_of(root: &Path, repo: &str) -> Vec<PathBuf> {
+    let stem = |s: &str| -> String { s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') { c } else { '_' }).collect() };
+    let begins = format!("{}_", stem(repo));
+    let mut out: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().to_string_lossy().starts_with('.'))
+        .filter(|e| match std::fs::read_to_string(e.path().join(PLAN_REPO)) {
+            Ok(r) => r.trim() == repo,
+            Err(_) => e.file_name().to_string_lossy().starts_with(&begins),
+        })
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
+/// `plan_dir` of a file of the Hub repo `repo` (None: a file of this computer's, or a directory's): the repo is recorded in the directory (`PLAN_REPO`).
+pub fn plan_dir_of(g: &Gguf, label: &str, repo: Option<&str>, root: &Path, data: gguf_arch::Data) -> Done<PathBuf> {
     gguf_arch::row_for(g)?;
     let q = unsupported_types(g);
     if !q.is_empty() {
@@ -1452,6 +1480,10 @@ pub fn plan_dir(g: &Gguf, label: &str, root: &Path, data: gguf_arch::Data) -> Do
         if std::fs::rename(&tmp, &dir).is_err() {
             let _ = std::fs::remove_dir_all(&tmp);
         }
+    }
+    // (said of a directory made before, too: the next `fit` of the repo records it)
+    if let Some(repo) = repo.filter(|_| !dir.join(PLAN_REPO).exists()) {
+        let _ = std::fs::write(dir.join(PLAN_REPO), repo);
     }
     Ok(dir)
 }
@@ -1504,11 +1536,11 @@ fn pinned(cache: &Path, repo: &str) -> Option<PathBuf> {
 fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cache: &Path, hub: &dyn Fn() -> Hub, offline: bool) -> Done<Option<String>> {
     let (path, level) = split_level(model);
     let (path, want) = if Path::new(path).exists() { (path, None) } else { split_quant(path) };
-    let made = |p: &Path| -> Done<Option<String>> {
+    let made = |p: &Path, repo: Option<&str>| -> Done<Option<String>> {
         let dir = if plan {
             let f = File::open(p)?;
             let label = f.path.file_name().map_or_else(|| "model".into(), |n| n.to_string_lossy().into_owned());
-            let dir = plan_dir(&f.gguf, &label, &cache.join("gguf-plan"), &|t| floats(t.ty, f.data(t).ok()?))?;
+            let dir = plan_dir_of(&f.gguf, &label, repo, &cache.join("gguf-plan"), &|t| floats(t.ty, f.data(t).ok()?))?;
             if let Some(types) = quantized(&f.gguf) {
                 log(&quantized_said(&label, &types));
             }
@@ -1521,7 +1553,7 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
     };
     let p = Path::new(path);
     if p.is_file() && path.to_ascii_lowercase().ends_with(".gguf") {
-        return made(p);
+        return made(p, None);
     }
     if p.is_dir() {
         if p.join("config.json").exists() {
@@ -1532,7 +1564,7 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
             return Ok(None);
         }
         let pick = choose(&names.iter().map(String::as_str).collect::<Vec<_>>(), want)?;
-        return made(&p.join(pick));
+        return made(&p.join(pick), None);
     }
     if !crate::store::looks_like_repo(path) {
         return Ok(None);
@@ -1549,7 +1581,7 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
         let pick = choose(&all, want)?;
         let more = parts_of(&all, pick).map_or(0, |p| p.len() - 1);
         log(&format!("glyd: {path} is GGUF files: {pick}{} downloaded already", if more > 0 { format!(" and its {more} parts") } else { String::new() }));
-        made(&here.as_deref().unwrap_or(Path::new("")).join(pick))
+        made(&here.as_deref().unwrap_or(Path::new("")).join(pick), Some(path))
     };
     if !names.is_empty() {
         // (a file of the quantization named is here, or nothing is to be asked of the network: what is here is what is read, with no word to the Hub. Where
@@ -1582,7 +1614,7 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
             let end = start.checked_add(t.bytes?)?;
             (t.part == 0 && end <= bytes.len() as u64).then(|| floats(t.ty, &bytes[start as usize..end as usize])).flatten()
         };
-        let dir = plan_dir(&g, &label, &cache.join("gguf-plan"), &data)?;
+        let dir = plan_dir_of(&g, &label, Some(path), &cache.join("gguf-plan"), &data)?;
         if let Some(types) = quantized(&g) {
             log(&quantized_said(&label, &types));
         }
@@ -1612,7 +1644,7 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cac
     // (the snapshot is the repo's by name from here on: `Hub::pin`, which a lookup with no network finds it by)
     hub.pin(&remote).map_err(Refusal::from)?;
     log(&crate::license::line(path, &remote.license, hub.endpoint()));
-    made(&snap.join(pick))
+    made(&snap.join(pick), Some(path))
 }
 
 /// `glyd pull MODEL` of a GGUF (see `resolve`; a repo by either name, `ORG/NAME-GGUF:Q4_K_M` or `ORG/NAME-GGUF`): what `glyd run` does with it before it

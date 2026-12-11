@@ -64,7 +64,12 @@ pub type Dev<'a> = Option<&'a dyn Fn(&str, &Args) -> Result<()>>;
 pub fn main(prog: &str, args: Vec<String>, dev: Dev) -> ! {
     keep_buffers();
     if let Err(e) = run(prog, Args::from(args), dev) {
-        eprintln!("{prog}: {e}");
+        // (a refusal that names the program and the command already, as a flag's, is said as it is: `glyd run: --x is not a flag of this command`)
+        if e.msg.starts_with(&format!("{prog} ")) {
+            eprintln!("{e}");
+        } else {
+            eprintln!("{prog}: {e}");
+        }
         std::process::exit(1);
     }
     std::process::exit(0);
@@ -263,7 +268,7 @@ mod tests {
         assert!(["run", "serve", "service", "fit", "prepare"].iter().all(|c| all.contains(c)));
         for c in all {
             let e = run("glyd", words(&[c, "org/model", "--no-such-flag"]), None).unwrap_err().msg;
-            assert!(e.starts_with(&format!("{c}: --no-such-flag is not a flag of glyd's, and nothing was started.")), "{c}: {e}");
+            assert!(e.starts_with(&format!("glyd {c}: --no-such-flag is not a flag of this command, nor of any other, and nothing was started.")), "{c}: {e}");
             let e = run("glyd", words(&[c, "org/model", "--exact-reply", "--context", "4096"]), None).unwrap_err().msg;
             assert!(e.contains("--exact-reply is not a flag") && e.contains("Did you mean --exact-replies?"), "{c}: {e}");
             // (said where to read the flags: the command's own page where the table has one)

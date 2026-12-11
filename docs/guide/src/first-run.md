@@ -125,8 +125,9 @@ llama.cpp computes from the same blocks, and held as bf16, rounded to the neares
   directory of the cache (`$GLYD_CACHE/gguf/`, 2 bytes a weight), and later runs find it there; `glyd pull REPO:Q4_K_M` (or
   `glyd pull REPO`, the file a run takes) downloads the file and decodes it there at once, as that first run does. `glyd ls` shows that copy under its
   repo, and `glyd rm REPO` (`glyd rm REPO:Q4_K_M` for one of its files, or `glyd rm FILE.gguf` for a file of your own, which stays) takes it
-  out with its packed copies. The copy records its repo, so `glyd rm REPO` finds it after the repo's files are gone from the Hub's cache too;
-  `glyd ls` lists what is left of models that are not downloaded under the name `glyd rm` takes.
+  out with its packed copies, and the planning folders `glyd fit` made for the repo (a few kilobytes each, not listed). The copy records its repo, so
+  `glyd rm REPO` finds it after the repo's files are gone from the Hub's cache too; `glyd ls` lists what is left of models that are not downloaded under
+  the name `glyd rm` takes.
 - A file with a type that is not decoded (the IQ types, the ternary ones, MXFP4, NVFP4) is refused, naming the types it holds.
 - Where the release is on the Hub, its own weights are the better choice: the same memory, and lossless.
 
@@ -147,8 +148,9 @@ directory, and so does an MLX checkpoint (mlx-lm's, as the Hub's MLX repos hold 
 | bitsandbytes 4-bit, NF4 or FP4, with or without double quantization (transformers' `load_in_4bit`, unsloth's `-bnb-4bit` repos) | `bitsandbytes` | `weight` (codes), `weight.absmax`, `weight.quant_map`, `weight.nested_absmax`, `weight.nested_quant_map`, `weight.quant_state.bitsandbytes__nf4` |
 | bitsandbytes 8-bit (`load_in_8bit`, LLM.int8) | `bitsandbytes` | `weight` (8-bit codes), `SCB` |
 
-Each matrix is decoded to the values the format's own readers compute from its codes, scales and zero points (in the order of `g_idx`
-where the checkpoint has one; an MLX weight is `scale * code + bias` of its group, a row's codes one little-endian stream of bits) and held as
+Each matrix is decoded to the values the format's own readers compute from its codes and what its form stores beside them (scales and zero points; an MLX
+weight's scales and biases; a bitsandbytes weight's block maxima), in the order of `g_idx` where the checkpoint has one (an MLX weight is `scale * code + bias`
+of its group, a row's codes one little-endian stream of bits), and held as
 bf16, rounded to the nearest; the model then loads as a 16-bit one does. An MLX checkpoint's embedding and head are stored so too and are
 decoded as the other matrices are; a module the block gives its own bits (the mixed recipes, 8 bits for the embedding and some projections)
 is read at those. A bitsandbytes 4-bit weight is its code's value in the 16 of `quant_map` times its block's maximum (itself decoded from a

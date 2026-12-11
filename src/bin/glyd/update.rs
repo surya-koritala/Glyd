@@ -746,6 +746,22 @@ mod online {
     /// The staging folder, held by one `glyd update` at a time (a lock on its file `lock`, which the system lets go of when the process ends, however it ends).
     pub(crate) struct Held(#[allow(dead_code)] std::fs::File);
 
+    /// The lines that say what downloads in the staging folder of the install `dir` were cut off, none where another `glyd update` is downloading into it now: a
+    /// part it is writing is not cut off, and the refusal that follows (`hold`) says what runs. (A second `glyd update` once said "A download was cut off" of the
+    /// first one's, then refused.)
+    pub(crate) fn cut_off_lines(dir: &Path) -> Vec<String> {
+        if in_use(&staging_of(dir)) {
+            return Vec::new();
+        }
+        cut_off(dir).into_iter().map(|(name, have)| format!("A download was cut off: {name}, {} so far; glyd update goes on from there", size(have))).collect()
+    }
+
+    /// Whether another `glyd update` holds the staging folder `w` now (`hold`'s lock is taken, so this one would be refused).
+    pub(crate) fn in_use(w: &Path) -> bool {
+        let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(w.join("lock")) else { return false };
+        matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    }
+
     pub(crate) fn hold(w: &Path) -> Result<Held, String> {
         std::fs::create_dir_all(w).map_err(|e| format!("could not make {}: {e}", w.display()))?;
         let p = w.join("lock");
@@ -826,8 +842,8 @@ mod online {
         if let (Some(v), None) = (&ready, &unfinished) {
             say(&format!("Staged: glyd {} (downloaded and checked, in {}): glyd update puts it in place with no download", v.text, w.display()));
         }
-        for (name, have) in cut_off(&dir) {
-            say(&format!("A download was cut off: {name}, {} so far; glyd update goes on from there", size(have)));
+        for line in cut_off_lines(&dir) {
+            say(&line);
         }
         let target = match (&unfinished, to) {
             (Some(v), _) => v.clone(),
@@ -1280,7 +1296,14 @@ mod online {
                     mode = m;
                 }
                 "--offline" => offline = true,
-                f if f.starts_with('-') => return Err(format!("{f} is not a flag of glyd update (glyd help update lists them)")),
+                // (a flag that is not this command's is refused in the words every command refuses one in, naming the commands that take it: `--users` is serve's)
+                f if f.starts_with('-') => {
+                    let name = f.trim_start_matches('-').split('=').next().unwrap_or_default();
+                    return Err(match glyd::cmdtable::refuse_flag("glyd", "update", &[name]) {
+                        Some(why) => why.strip_prefix("glyd update: ").map_or_else(|| why.clone(), str::to_string),
+                        None => format!("{f} is not a flag of this command (glyd help update lists them)"),
+                    });
+                }
                 v if to.is_none() => to = Some(Version::parse(v).ok_or_else(|| format!("{v} is not a release's version (as 0.36.2)"))?),
                 v => return Err(format!("one version at most: {v} is a second")),
             }
@@ -1628,6 +1651,29 @@ mod tests {
         held.join().unwrap();
         let _kept = super::hold(&t.0).unwrap();
         assert!(super::hold(&t.0).err().unwrap_or_default().contains("another glyd update is downloading"));
+    }
+
+    /// A second `glyd update` while one is downloading said "A download was cut off: cosign, 114.2 MB so far" of the download that was running, then refused:
+    /// the part of a download another update is making is not cut off, and only the refusal is said. A part left by one that ended is cut off still.
+    #[cfg(feature = "update")]
+    #[test]
+    fn the_download_another_update_is_making_is_not_said_to_be_cut_off() {
+        let t = Tmp::new("running");
+        let cli = t.0.join("cli");
+        let w = staging_of(&cli);
+        let part = w.join("v0.36.2").join("cosign.part");
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, vec![0u8; 3 << 20]).unwrap();
+        assert_eq!(super::cut_off_lines(&cli), ["A download was cut off: cosign, 3.0 MB so far; glyd update goes on from there"]);
+        // (one that ended: its lock is let go with its process)
+        drop(super::hold(&w).unwrap());
+        assert_eq!(super::cut_off_lines(&cli).len(), 1);
+        // (one that runs: nothing is said of its part, and this one is refused in words)
+        let running = super::hold(&w).unwrap();
+        assert!(super::in_use(&w) && super::cut_off_lines(&cli).is_empty());
+        assert!(super::hold(&w).err().unwrap_or_default().contains("another glyd update is downloading"));
+        drop(running);
+        assert!(!super::in_use(&w) && super::cut_off_lines(&cli).len() == 1);
     }
 
     #[cfg(feature = "update")]
@@ -2034,7 +2080,14 @@ mod tests {
             assert_eq!((to.unwrap().text, mode, off), ("0.36.1".to_string(), Mode::Check, true));
             assert_eq!(a(&["--download"]).unwrap().1, Mode::Download);
             assert!(a(&["--check", "--download"]).unwrap_err().contains("one of them"));
-            assert!(a(&["--force"]).unwrap_err().contains("--force is not a flag of glyd update"));
+            assert!(a(&["--force"]).unwrap_err().starts_with("--force is not a flag of this command"));
+            // (a flag another command takes names it, as `glyd run --port` does; and `--flag=value` is the flag)
+            let users = a(&["--users", "2"]).unwrap_err();
+            assert!(
+                users.starts_with("--users is not a flag of this command (") && users.contains("Those that take it: ") && users.contains("serve"),
+                "{users}"
+            );
+            assert!(a(&["--users=2"]).unwrap_err().contains("Those that take it: "));
             assert!(a(&["latest"]).unwrap_err().contains("is not a release's version"));
             assert!(a(&["0.36.1", "0.36.2"]).unwrap_err().contains("one version at most"));
         }
