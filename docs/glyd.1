@@ -134,6 +134,10 @@ Flags:
 .br
 \-\-enable\-force\-include\-usage
 .br
+\-\-enable\-log\-outputs
+.br
+\-\-enable\-log\-requests
+.br
 \-\-exact\-replies
 .br
 \-\-fingerprint\-mode MODE
@@ -177,6 +181,8 @@ Flags:
 \-\-max\-image\-fetch\-size N
 .br
 \-\-max\-in\-flight N
+.br
+\-\-max\-log\-len N
 .br
 \-\-max\-logprobs N
 .br
@@ -991,6 +997,12 @@ how long a SIGTERM waits for the requests in flight
 .B \-\-enable\-force\-include\-usage
 every streamed reply has the usage, in its last chunk and in each chunk, as if its request said stream_options with include_usage and continuous_usage_stats (vLLM's flag)
 .TP
+.B \-\-enable\-log\-outputs
+a line on the standard error with each answer's body (the users' text: replies, tool calls), its first \-\-max\-log\-len characters (vLLM's flag)
+.TP
+.B \-\-enable\-log\-requests
+a line on the standard error with each request's body (the users' text: prompts, messages), its first \-\-max\-log\-len characters; never a header (vLLM's flag)
+.TP
 .B \-\-exact\-replies
 a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve\-api.md)
 .TP
@@ -1071,6 +1083,9 @@ the most requests for the engine in flight at once, waiting or running (each hol
 .TP
 .B \-\-max\-loaded N
 how many models the service holds at once
+.TP
+.B \-\-max\-log\-len N
+the most characters of a body \-\-enable\-log\-requests and \-\-enable\-log\-outputs say (vLLM's flag)
 .TP
 .B \-\-max\-logprobs N
 the most likeliest tokens a request's log\-probabilities may list at a place (top_logprobs, a completion's logprobs, prompt_logprobs; vLLM's flag): past 64 a step reads the model's whole row; \-1, the whole vocabulary, is not served

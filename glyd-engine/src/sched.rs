@@ -5542,9 +5542,8 @@ pub(crate) mod tests {
     /// tests' sequences send spans there too, so the sequence is found by its prompt's length).
     #[test]
     fn a_sequence_is_traced_to_a_local_collector() {
-        use crate::otel::{self, Config, Exporter};
-        let col = otel::testing::collector();
-        otel::install(Exporter::start(Config { url: col.url.clone(), headers: vec![], service: "glyd-sched-test".into() }));
+        use crate::otel;
+        let col = otel::testing::installed();
         let _ = crate::runtime::context::Context::process().figures.model.set("fake/model".into());
         let mut s = Sched::new(Fake::new(64, 32), 4);
         let (rx, _) = add(&mut s, prompt(5, 57), 6);
