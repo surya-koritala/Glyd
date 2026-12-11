@@ -800,6 +800,12 @@ impl MoeBlock for ResidentMoe {
     fn resident(&self) -> Option<(&crate::moe::MoeLayer, Option<(&Mat, &Mat)>)> {
         Some((&self.0, None))
     }
+    fn cache_places(&self) -> Option<crate::moe::Places> {
+        self.0.cache_places()
+    }
+    fn resize_places(&mut self, slots: usize) -> Result<()> {
+        self.0.resize_places(slots)
+    }
 }
 
 /// A block's start in the depth mix (kernels/residual.cu `depth_mix`, one kernel): X = bf16(X + O) where `add`; the mix of the first `nb` completed sources (Blk)

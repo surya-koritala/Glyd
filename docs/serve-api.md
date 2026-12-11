@@ -756,6 +756,8 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `memory.pressure.cache_resizes` | 21 |
 | `memory.pressure.cache_smaller_since` | 21 |
 | `memory.pressure.ended` | 15 |
+| `memory.pressure.expert_cache_bytes` | after 21 |
+| `memory.pressure.expert_cache_planned_bytes` | after 21 |
 | `memory.pressure.holding` | 15 |
 | `memory.pressure.last_seen` | 15 |
 | `memory.pressure.measured_at` | 15 |
@@ -895,7 +897,9 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   `short_error`: the steps that found no memory, the last one's time and the driver's words; `sent_back`, `ended`: the requests sent back to
   wait for it (by a step that found no memory, or for the cache made another size) and those it ended; `holding`: whether fewer requests run together for it now; `cache_bytes`, `cache_planned_bytes`,
   `cache_given_back_bytes`, `cache_resizes`, `cache_smaller_since` (`info_version` 21): the KV cache's GPU memory now, as the plan made it (0: an engine whose cache
-  is not made another size), what it gave back, how many times it was made another size, and since when it holds less than the plan's (null: all of it); `words`: all of it as a line (null where
+  is not made another size), what it gave back, how many times it was made another size, and since when it holds less than the plan's (null: all of it);
+  `expert_cache_bytes`, `expert_cache_planned_bytes` (after 21): the expert cache's places on the GPU now and as loaded, given back before the KV cache
+  (0: a model with no such places); `words`: all of it as a line (null where
   nothing was ever taken), what `glyd ps` prints under its table, e.g. `GPU memory taken by another process: 6144 MiB since
   2026-12-06T21:04:10Z`. `/v1/glyd/status` has the same object as `gpu_pressure`, and `glyd ps --json` as each model's `gpu_pressure`.
 
@@ -1737,7 +1741,23 @@ smaller cache, slower and whole. The blocks the cache held for later prompts go 
 program has held no memory past 256 MiB for 10 seconds and no step went short, the cache is made at the plan's size again: at once where nothing
 runs, else 30 seconds after it was last made smaller, the requests that run sent back for it as before. `memory.pressure` and `glyd ps` say what the
 cache gave back (`the KV cache gave 3072 MiB of its 6144 MiB back to the GPU since ...`). This is the description executor's KV cache, the engine
-of a model on one GPU; the expert cache of a mixture of experts keeps its GPU places, and a model in stages over GPUs keeps its cache.
+of a model on one GPU; a model in stages over GPUs keeps its cache.
+
+A mixture of experts whose experts are in the expert cache (every expert in the computer's memory, places for some of each layer's on the GPU) gives its
+places back first, before the KV cache: half the number it was loaded with, then a quarter, and so on (at most once every 5 seconds, rounded up, never
+fewer than the experts a token takes, as the planner gives a smaller GPU), between two steps and with no request sent back. The experts the places no
+longer hold are copied in from the computer's memory as the router asks for them, as on a GPU with less memory, and the products over the places are the
+same kernels, so every reply is the one it was to be: slower while the places are fewer, the same tokens. Only once the places are at their least is the
+KV cache made smaller, as above (and where the GPU has no memory left even for a layer's fewer places, the KV cache gives its memory first). Once the
+program has held no memory past 256 MiB for 10 seconds the places are as many as loaded again at once, the requests running on. `memory.pressure` says
+what the places hold now and as loaded (`expert_cache_bytes`, `expert_cache_planned_bytes`), and `glyd ps` says it in words (`the expert cache holds
+3105 MiB of its 6142 MiB on the GPU since ... (the other experts are copied in from the computer's memory as they are asked for)`, then `the expert cache
+was made smaller (down to 540 MiB) and holds its 6142 MiB on the GPU again since ...`). These places are those of the Moe kind's block at a block level
+(kestrel, linnet, wren: Qwen4 and the other families whose experts the kind's block holds) and at penguin (a tiered pack's places). Places kept as they
+are, whatever another program wants: FP8 experts as released (GLM-5.3 and GLM-5.3-Flash in FP8), hummingbird directories and Ibis's codes packs,
+Kimi-K3's and DeepSeek-V4's blocks, a layer whose calls are planned on the GPU, and every layer across GPUs. A request sent back for the KV cache runs
+again from its tokens; on a model with experts that pass is not the decode's arithmetic, so its reply may part from the reply alone at a near tie
+(the places are not the cause: they send no request back).
 
 The server's `state` stays `ready` throughout: a step without memory is not a failure of the engine (a lost GPU context still is).
 

@@ -48,7 +48,7 @@ pub fn cached_stacks(
         &[PackIn { bytes: [&up.data, &up.scales], stride: ud, dev: us }, PackIn { bytes: down.bytes(), stride: dd, dev: ds }],
         cpu,
     )?;
-    Ok((u, d, ExpertCache { store: store.clone(), layer, ordinal }))
+    Ok((u, d, ExpertCache { store: store.clone(), layer, ordinal, places: slots }))
 }
 
 /// A layer's FP8 experts as released (`up` and `down`, `F8Places::pack`'s: each expert packed on its own) in the expert cache `store` as its layer `layer`: `slots` places of each matrix on the GPU (`F8Places::places`), every
@@ -61,7 +61,7 @@ pub fn cached_f8(up: &F8Places, down: &F8Places, slots: usize, store: &Rc<Expert
     let (u, d) = (up.places(slots)?, down.places(slots)?);
     let ([a, b], [c, e]) = (up.packs(&u), down.packs(&d));
     store.add_layer(layer, up.experts, slots, &[a, b, c, e], None)?;
-    Ok((F8Experts { up: u, down: d, experts: up.experts }, ExpertCache { store: store.clone(), layer, ordinal }))
+    Ok((F8Experts { up: u, down: d, experts: up.experts }, ExpertCache { store: store.clone(), layer, ordinal, places: slots }))
 }
 
 /// A stack of experts in the tiered layout (penguin's lossless bf16: Muse Spark's experts) for the expert cache: the stack's one pack (its tiers every expert's, as a product call takes one set) cut per expert. An expert's data is
@@ -176,7 +176,7 @@ pub fn cached_tiered(
         ],
         None,
     )?;
-    Ok((u, d, ExpertCache { store: store.clone(), layer, ordinal }))
+    Ok((u, d, ExpertCache { store: store.clone(), layer, ordinal, places: slots }))
 }
 
 /// `glyd-engine tiercheck MODEL [--places N] [--tokens N] [--mode copy|cpu|auto] [--device-plan] [--against copy] [--layout i6|i5|i4] [--dense N] [--report] [--pairs | --join] [--held] [--split CUTS --devices GPUS]`: the model of the dynamic route (a release whose experts the cache takes, or a hummingbird

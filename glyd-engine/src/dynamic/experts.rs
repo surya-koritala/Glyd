@@ -91,6 +91,15 @@ pub trait MoeBlock {
     fn reads_bank(&self) -> Option<&Shared> {
         None
     }
+    /// Its layer's places in the expert cache where they can be made another number (`MoeLayer::cache_places`, #247: `Dyn::resize_experts`). None: its
+    /// experts are all on the GPU, or kept in places that are not made again.
+    fn cache_places(&self) -> Option<crate::moe::Places> {
+        None
+    }
+    /// Its layer's places made again for `slots` experts (`MoeLayer::resize_places`).
+    fn resize_places(&mut self, _slots: usize) -> Result<()> {
+        err("this block's experts are not in places of the expert cache that are made another number")
+    }
 }
 
 /// What a block of experts asks of the engine it runs in (this one, or the dynamic engine): the GPU, the library, two buffers a mixture-of-experts layer leaves free (`mix` and `xc`, a chunk's rows at the

@@ -12683,6 +12683,8 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     let (batchable, exact, host) = (e.batchable(), e.rows_exact(), host_experts(&e));
     // (the one-row steps that replayed their sequence's graph so far: the replies above, which are no scheduler's; the check below counts the scheduler's alone)
     let ones_before = e.one_replays.get();
+    // (GLYD_ENGINE_PLACES: the expert cache's places the scheduler makes another number, where the engine has such places: held below)
+    let places_made = e.expert_cache_bytes();
     let Some((k, step)) = e.as_step(users)? else { return err(format!("{case}: no scheduler's step")) };
     let chunk = crate::sched::ModelStep::chunk(step);
     // (--ctx plan: the GPU memory the load and the step's sequences took, against the plan's (its weights, sequences and work: `planned_gpu_used_bytes`), and the users it holds)
@@ -13074,6 +13076,31 @@ pub fn users_check(a: &crate::args::Args) -> Result<()> {
     let pauses = (s.stats.paused, s.stats.paused_ns, s.stats.paused_most_ns);
     // (the scheduler's decode steps of one row in every run above)
     let one_steps = s.context().sched[19].load(std::sync::atomic::Ordering::Relaxed);
+    // (GLYD_ENGINE_PLACES=A,B, a development build's: the expert cache's places made a quarter as many at round A and as many as loaded at round B, between
+    // steps, no sequence sent back, in the runs above, whose replies are held above (#247): both were, where the engine has places made another number)
+    if let Some(v) = crate::tune!("GLYD_ENGINE_PLACES") {
+        let p = s.context().pressure();
+        let mib = |b: u64| b >> 20;
+        println!(
+            "the expert cache's places made another number (GLYD_ENGINE_PLACES={v}): {} of {} MiB on the GPU now, the least {} MiB; {} sequences sent back",
+            mib(p.expert_bytes),
+            mib(p.expert_full),
+            mib(p.expert_least),
+            p.sent_back
+        );
+        match places_made {
+            Some((_, full))
+                if p.expert_full == full && p.expert_bytes == full && p.expert_least > 0 && p.expert_least < full && p.expert_whole_at.is_some() => {}
+            Some((_, full)) => {
+                println!("FAIL the expert cache's places were not made fewer and as many as loaded again ({} MiB as loaded)", mib(full));
+                fails += 1;
+            }
+            None => {
+                println!("FAIL GLYD_ENGINE_PLACES: this engine has no expert cache's places made another number");
+                fails += 1;
+            }
+        }
+    }
     s.stop_rows();
     drop(s);
     // (decode steps of several rows replay a CUDA graph of their padded rows where the description takes one (src/dynamic/rows.rs `rows_bucket`), every kind's (`capturable`),

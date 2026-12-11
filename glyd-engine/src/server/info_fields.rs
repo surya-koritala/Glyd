@@ -125,6 +125,8 @@ pub(crate) const INFO_FIELDS: &[(&str, Since)] = &[
     ("memory.pressure.cache_resizes", V(21)),
     ("memory.pressure.cache_smaller_since", V(21)),
     ("memory.pressure.ended", V(15)),
+    ("memory.pressure.expert_cache_bytes", Added),
+    ("memory.pressure.expert_cache_planned_bytes", Added),
     ("memory.pressure.holding", V(15)),
     ("memory.pressure.last_seen", V(15)),
     ("memory.pressure.measured_at", V(15)),

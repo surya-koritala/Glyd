@@ -91,6 +91,14 @@ pub struct Pressure {
     pub smaller_since: Option<f64>,
     pub least: u64,
     pub whole_at: Option<f64>,
+    /// The expert cache's places on the GPU as the scheduler made them for memory other programs took (#247: `sched::Sched::resize_places`): the bytes they
+    /// hold now and as they were loaded (0: an engine with no places made another number), since when they hold fewer (None: as many as loaded), the least
+    /// they held then, and when they were last made as many as loaded again.
+    pub expert_bytes: u64,
+    pub expert_full: u64,
+    pub expert_smaller_since: Option<f64>,
+    pub expert_least: u64,
+    pub expert_whole_at: Option<f64>,
 }
 
 impl Pressure {
@@ -106,6 +114,19 @@ impl Pressure {
         } else {
             self.smaller_since = None;
             self.whole_at = Some(now);
+        }
+    }
+
+    /// The scheduler made the expert cache's places another number at `now`: they hold `bytes` of the `full` they were loaded with.
+    pub fn places_resized(&mut self, bytes: u64, full: u64, now: f64) {
+        (self.expert_bytes, self.expert_full) = (bytes, full);
+        if bytes < full {
+            if self.expert_smaller_since.is_none() {
+                (self.expert_smaller_since, self.expert_least) = (Some(now), bytes);
+            }
+            self.expert_least = self.expert_least.min(bytes);
+        } else if self.expert_smaller_since.take().is_some() {
+            self.expert_whole_at = Some(now);
         }
     }
 
@@ -132,7 +153,7 @@ impl Pressure {
         let t = |t: Option<f64>| t.map_or("null".to_string(), |t| format!("{t:.3}"));
         let words = |w: Option<String>| w.map_or("null".to_string(), |w| crate::server::jstr(&w));
         format!(
-            "{{\"taken_bytes\":{},\"base_bytes\":{},\"measured_at\":{},\"since\":{},\"most_bytes\":{},\"last_seen\":{},\"short_steps\":{},\"short_at\":{},\"short_error\":{},\"sent_back\":{},\"ended\":{},\"holding\":{},\"cache_bytes\":{},\"cache_planned_bytes\":{},\"cache_given_back_bytes\":{},\"cache_resizes\":{},\"cache_smaller_since\":{},\"words\":{}}}",
+            "{{\"taken_bytes\":{},\"base_bytes\":{},\"measured_at\":{},\"since\":{},\"most_bytes\":{},\"last_seen\":{},\"short_steps\":{},\"short_at\":{},\"short_error\":{},\"sent_back\":{},\"ended\":{},\"holding\":{},\"cache_bytes\":{},\"cache_planned_bytes\":{},\"cache_given_back_bytes\":{},\"cache_resizes\":{},\"cache_smaller_since\":{},\"expert_cache_bytes\":{},\"expert_cache_planned_bytes\":{},\"words\":{}}}",
             self.taken,
             self.base.map_or("null".to_string(), |b| b.to_string()),
             t(self.measured_at),
@@ -150,6 +171,8 @@ impl Pressure {
             self.cache_full.saturating_sub(self.cache_bytes),
             self.resizes,
             t(self.smaller_since),
+            self.expert_bytes,
+            self.expert_full,
             words(self.words())
         )
     }
@@ -161,7 +184,7 @@ impl Pressure {
         let mut out = match (self.since, self.last_seen) {
             (Some(since), _) => format!("GPU memory taken by another process: {} MiB since {}", mib(self.taken), at(since)),
             (None, Some(last)) => format!("GPU memory was taken by another process (up to {} MiB), given back by {}", mib(self.most), at(last)),
-            (None, None) if self.shorts == 0 && self.resizes == 0 => return None,
+            (None, None) if self.shorts == 0 && self.resizes == 0 && self.expert_smaller_since.is_none() && self.expert_whole_at.is_none() => return None,
             (None, None) => String::new(),
         };
         if let Some(t) = self.short_at {
@@ -190,6 +213,27 @@ impl Pressure {
                     "{sep}the KV cache was made smaller (down to {} MiB) and holds its {} MiB again since {}",
                     mib(self.least),
                     mib(self.cache_full),
+                    at(t)
+                )
+            }
+            (None, None) => {}
+        }
+        // (the expert cache's places, given back before the KV cache: their own times)
+        let sep = if out.is_empty() { "" } else { "; " };
+        match (self.expert_smaller_since, self.expert_whole_at) {
+            (Some(t), _) => {
+                out += &format!(
+                    "{sep}the expert cache holds {} MiB of its {} MiB on the GPU since {} (the other experts are copied in from the computer's memory as they are asked for)",
+                    mib(self.expert_bytes),
+                    mib(self.expert_full),
+                    at(t)
+                )
+            }
+            (None, Some(t)) => {
+                out += &format!(
+                    "{sep}the expert cache was made smaller (down to {} MiB) and holds its {} MiB on the GPU again since {}",
+                    mib(self.expert_least),
+                    mib(self.expert_full),
                     at(t)
                 )
             }
@@ -320,6 +364,35 @@ mod tests {
         p.resized(6 << 30, 6 << 30, 130.0);
         assert_eq!((p.smaller_since, p.whole_at), (None, Some(130.0)));
         assert!(p.words().unwrap().starts_with("the KV cache was made smaller (down to 1536 MiB) and holds its 6144 MiB again since "), "{:?}", p.words());
+    }
+
+    /// #247: the expert cache's places made fewer, then as many as loaded again: what they hold now and as loaded said after the KV cache's words (its own
+    /// times), and in the fields; an engine whose KV cache was not made another size says the places alone.
+    #[test]
+    fn the_expert_cache_made_smaller_and_whole_again_is_said() {
+        let mut p = Pressure::default();
+        p.places_resized(2 << 30, 4 << 30, 100.0);
+        p.places_resized(1 << 30, 4 << 30, 105.0);
+        assert_eq!((p.expert_smaller_since, p.expert_least), (Some(100.0), 1 << 30));
+        let w = p.words().unwrap();
+        assert!(w.starts_with("the expert cache holds 1024 MiB of its 4096 MiB on the GPU since "), "{w}");
+        assert!(w.ends_with(" (the other experts are copied in from the computer's memory as they are asked for)"), "{w}");
+        assert!(p.json().contains("\"expert_cache_bytes\":1073741824,\"expert_cache_planned_bytes\":4294967296,"), "{}", p.json());
+        // (the KV cache made smaller after the places: both said, the KV cache first)
+        p.resized(3 << 30, 6 << 30, 110.0);
+        let w = p.words().unwrap();
+        assert!(w.starts_with("the KV cache gave 3072 MiB of its 6144 MiB back to the GPU since ") && w.contains("; the expert cache holds 1024 MiB"), "{w}");
+        p.places_resized(4 << 30, 4 << 30, 130.0);
+        assert_eq!((p.expert_smaller_since, p.expert_whole_at), (None, Some(130.0)));
+        assert!(
+            p.words().unwrap().contains("; the expert cache was made smaller (down to 1024 MiB) and holds its 4096 MiB on the GPU again since "),
+            "{:?}",
+            p.words()
+        );
+        // (places as many as loaded and never fewer: nothing to say of them)
+        let mut whole = Pressure::default();
+        whole.places_resized(4 << 30, 4 << 30, 100.0);
+        assert_eq!((whole.words(), whole.expert_whole_at), (None, None));
     }
 
     /// What other programs took is measured from the least they held since serving began, said once it passes the floor, and said as given back after.
