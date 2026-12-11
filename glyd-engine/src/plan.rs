@@ -8388,7 +8388,12 @@ pub mod sizing {
                 Err(_) if room.len() == 1 => {
                     // (one sequence's refusal first, where even one does not fit: the computer's memory, or the GPU's room beside the weights)
                     expert_cache(src, &room, name, &kv_layers, host, hb)?;
-                    let most = (1..users).rev().find(|&k| expert_cache(src, &room, name, &users_kv(k), host, hb).is_ok());
+                    // (each fewer count of users with the executor's work of its own: `dynamic_work_for`)
+                    let room_for = |k: usize| -> Vec<(i32, u64)> {
+                        let more = crate::plan::dynamic_work_for(work_users, ctx).saturating_sub(crate::plan::dynamic_work_for(k, ctx));
+                        room.iter().map(|&(o, r)| (o, r + more)).collect()
+                    };
+                    let most = (1..users).rev().find(|&k| expert_cache(src, &room_for(k), name, &users_kv(k), host, hb).is_ok());
                     let gpu = devs.iter().find(|t| t.ordinal == room[0].0);
                     let free = gpu.map_or(0, |t| t.free);
                     let (weights, all) = (src.dense.iter().sum::<u64>() + src.base, s.plan(users, u64::MAX).map_or(0, |p| p.1));
