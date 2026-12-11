@@ -58,7 +58,8 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                         if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_OPEN {
                             OPEN.fetch_sub(1, Ordering::SeqCst);
                             crate::ops::refused_for(503, "connections");
-                            let out = response_bytes(503, "application/json", "Retry-After: 1\r\n", error_body("too many connections", 503).as_bytes());
+                            let extra = format!("Retry-After: 1\r\nX-Request-Id: {}\r\n", next_id());
+                            let out = response_bytes(503, "application/json", &extra, error_body("too many connections", 503).as_bytes());
                             let _ = timeout(Duration::from_secs(1), sock.write_all(&out)).await;
                             continue;
                         }
@@ -76,8 +77,9 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                                         connection(rd, wr, peer, ctx).await;
                                     }
                                     Err(e) => {
-                                        if access_log() {
-                                            eprintln!("glyd: {}: TLS handshake refused: {e}", peer.map_or("?".to_string(), |p| p.to_string()));
+                                        if super::logs::of(&ctx.rt).access {
+                                            let who = peer.map_or("?".to_string(), |p| p.to_string());
+                                            super::logs::say(&ctx.rt, &format!("glyd: {who}: TLS handshake refused: {e}"));
                                         }
                                     }
                                 },
@@ -117,10 +119,30 @@ async fn read_more<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>, until: t
     }
 }
 
-/// An answer written whole (a request refused before it reached `dispatch`).
-async fn say<W: AsyncWrite + Unpin>(wr: &mut W, code: u16, why: &str) {
-    let out = response_bytes(code, "application/json", "", error_body(why, code).as_bytes());
-    let _ = timeout(WRITE_TIMEOUT, wr.write_all(&out)).await;
+/// A number for a request of the process (`REQUESTS`), as the id its answer carries.
+fn next_id() -> u64 {
+    REQUESTS.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// What a request refused before it reached `dispatch` is said by: where it came from, its method and path where its head was read, and when its connection
+/// began; and the id its answer carries (the client's where its head was read and gave one, else a number of the server's).
+struct Refused<'a> {
+    ctx: &'a Ctx,
+    peer: Option<std::net::IpAddr>,
+    began: std::time::Instant,
+}
+
+impl Refused<'_> {
+    /// The refusal written whole with its id, and said in the access log where it is on.
+    async fn say<W: AsyncWrite + Unpin>(&self, wr: &mut W, code: u16, why: &str, head: Option<&Head>) {
+        let rid = answer_id(head.and_then(|h| h.request_id.as_deref()), next_id());
+        let out = response_bytes(code, "application/json", &format!("X-Request-Id: {rid}\r\n"), error_body(why, code).as_bytes());
+        let _ = timeout(WRITE_TIMEOUT, wr.write_all(&out)).await;
+        if super::logs::of(&self.ctx.rt).access {
+            let (method, path) = head.map_or(("-", "-"), |h| (h.method.as_str(), h.path.split('?').next().unwrap_or("")));
+            super::logs::say(&self.ctx.rt, &access_line(self.peer, method, path, Some(code), self.began.elapsed(), &rid, None));
+        }
+    }
 }
 
 /// After an answer that was sent before the request was read to its end: the end of what this side sends, and what the client still sends read for a few seconds, so that the answer is not lost
@@ -169,6 +191,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
     let mut buf: Vec<u8> = Vec::new();
     let mut first = true;
     loop {
+        let refused = Refused { ctx: &ctx, peer, began: std::time::Instant::now() };
         // the head: a first request has HEAD_TIMEOUT from the connection's opening, and a later one waits for IDLE for its first byte and has HEAD_TIMEOUT from it (what the client sent while
         // the last answer was written is its beginning already)
         let mut started = !buf.is_empty() || first;
@@ -179,7 +202,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
             }
             if buf.len() > MAX_HEAD {
                 crate::ops::refused(431);
-                say(&mut wr, 431, &format!("the request's header block is over {} KiB", MAX_HEAD >> 10)).await;
+                refused.say(&mut wr, 431, &format!("the request's header block is over {} KiB", MAX_HEAD >> 10), None).await;
                 return drain(&mut rd, &mut wr).await;
             }
             match read_more(&mut rd, &mut buf, until).await {
@@ -193,7 +216,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
                     // (an idle connection that is closed after its time is not answered: nothing was asked)
                     if started {
                         crate::ops::refused(code);
-                        say(&mut wr, code, &why).await;
+                        refused.say(&mut wr, code, &why, None).await;
                     }
                     return;
                 }
@@ -205,7 +228,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
             Ok(None) => return,
             Err((code, why)) => {
                 crate::ops::refused(code);
-                say(&mut wr, code, &why).await;
+                refused.say(&mut wr, code, &why, None).await;
                 return drain(&mut rd, &mut wr).await;
             }
         };
@@ -213,7 +236,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
         let most = ctx.rt.admission().max_body;
         if h.len > most {
             crate::ops::refused(413);
-            say(&mut wr, 413, &format!("the request's body is over {}", body_bound(most))).await;
+            refused.say(&mut wr, 413, &format!("the request's body is over {}", body_bound(most)), Some(&h)).await;
             return drain(&mut rd, &mut wr).await;
         }
         let lower = String::from_utf8_lossy(&head_bytes).to_ascii_lowercase();
@@ -238,10 +261,11 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
                     },
                     _ => {
                         crate::ops::refused_for(503, "bodies");
+                        let rid = answer_id(h.request_id.as_deref(), next_id());
                         let out = response_bytes(
                             503,
                             "application/json",
-                            "Retry-After: 1\r\n",
+                            &format!("Retry-After: 1\r\nX-Request-Id: {rid}\r\n"),
                             error_body("the server holds as many request bodies as it takes: try again", 503).as_bytes(),
                         );
                         let _ = timeout(WRITE_TIMEOUT, wr.write_all(&out)).await;
@@ -258,7 +282,7 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
                 Ok(None) => return,
                 Err((code, why)) => {
                     crate::ops::refused(code);
-                    say(&mut wr, code, &why).await;
+                    refused.say(&mut wr, code, &why, Some(&h)).await;
                     return;
                 }
             }
@@ -269,10 +293,19 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
         let mut req = req_of(h, body);
         req.most = most;
         req.peer = peer;
-        let id = REQUESTS.fetch_add(1, Ordering::SeqCst) + 1;
-        // (the id its answer carries: the client's X-Request-Id where it is one to echo, else the server's own number for it, which a reply's id has)
-        let rid = req.request_id.clone().unwrap_or_else(|| id.to_string());
-        let logged = access_log().then(|| (req.method.clone(), req.path.split('?').next().unwrap_or("").to_string(), req.received));
+        let id = next_id();
+        // (the id its answer carries: the client's X-Request-Id where it is one to echo, else the server's own number for it, which a reply's id has; its
+        // spans and its log lines say it too)
+        let rid = answer_id(req.request_id.as_deref(), id);
+        let logs = super::logs::of(&ctx.rt);
+        let (method, path, received) = (req.method.clone(), req.path.split('?').next().unwrap_or("").to_string(), req.received);
+        // (the request's body, where the operator turned that on: it holds the users' text; no header is said)
+        if logs.requests {
+            super::logs::say(&ctx.rt, &super::logs::request_line(&rid, &method, &path, &req.body, &req.coding, logs.max_len));
+        }
+        // (the answer's body as it is written, kept as far as the log says it, where the operator turned that on)
+        let keep_out = if logs.outputs { logs.max_len.saturating_mul(4).saturating_add(256) } else { 0 };
+        let (mut out_body, mut out_chunked) = (Vec::new(), false);
         let mut status: Option<u16> = None;
         let (piped, mut rx, gone) = Piped::new();
         let ctx2 = ctx.clone();
@@ -297,6 +330,10 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
                             keep = f.length.is_some();
                             body_left = f.length.map(|l| l.saturating_sub(all.len() - e));
                             status = std::str::from_utf8(&all[..e]).ok().and_then(|h| h.split(' ').nth(1)).and_then(|c| c.parse().ok());
+                            if keep_out > 0 {
+                                out_chunked = String::from_utf8_lossy(&all[..e]).to_ascii_lowercase().contains("\r\ntransfer-encoding: chunked");
+                                out_body.extend_from_slice(&all[e..all.len().min(e + keep_out)]);
+                            }
                             let mut o = f.head;
                             // (the answer says the request's id, before its head's blank line)
                             o.truncate(o.len().saturating_sub(2));
@@ -311,6 +348,8 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
                             if let Some(l) = body_left.as_mut() {
                                 *l = l.saturating_sub(chunk.len());
                             }
+                            let room = keep_out.saturating_sub(out_body.len());
+                            out_body.extend_from_slice(&chunk[..chunk.len().min(room)]);
                             chunk
                         }
                     };
@@ -339,8 +378,14 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
                 }
             }
         }
-        if let Some((method, path, received)) = &logged {
-            eprintln!("{}", access_line(peer, method, path, status, received.elapsed(), &rid));
+        // (the access line, with the tokens the request's sequences counted; and the answer's body where the operator turned that on)
+        if logs.access {
+            let tokens = super::logs::take(id);
+            super::logs::say(&ctx.rt, &access_line(peer, &method, &path, status, received.elapsed(), &rid, tokens));
+        }
+        if logs.outputs {
+            let text = if out_chunked { super::logs::dechunk(&out_body) } else { out_body };
+            super::logs::say(&ctx.rt, &super::logs::output_line(&rid, status, &text, logs.max_len));
         }
         if !client_ok {
             gone.store(true, Ordering::Relaxed);
