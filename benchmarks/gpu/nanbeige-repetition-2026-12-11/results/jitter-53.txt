@@ -1,0 +1,13 @@
+bf16 plain: 27769 -1.171  1472 -1.546  1495 -1.921
+bf16 rounding jitter 1/4 seed 0: 27769 -1.166  1472 -1.666  1495 -1.791
+bf16 rounding jitter 1/4 seed 1: 27769 -1.111  1472 -1.736  1495 -2.361
+bf16 rounding jitter 1/4 seed 2: 27769 -1.199  1472 -1.574  1495 -2.199
+bf16 rounding jitter 1/4 seed 3: 27769 -1.478  1472 -1.353  1495 -1.478
+bf16 rounding jitter 1/4 seed 4: 27769 -1.072  1472 -1.697  1495 -2.197
+bf16 rounding jitter 1/4 seed 5: 27769 -0.819  1472 -1.694  1495 -2.444
+bf16 rounding jitter 1/4 seed 6: 27769 -1.139  1472 -1.889  1495 -2.264
+bf16 rounding jitter 1/4 seed 7: 27769 -0.923  1472 -1.673  1495 -1.923
+bf16 rounding jitter 1/4 seed 8: 27769 -1.536  1472 -1.661  1495 -1.786
+bf16 rounding jitter 1/4 seed 9: 27769 -1.252  1472 -1.377  1495 -1.752
+bf16 rounding jitter 1/4 seed 10: 27769 -1.674  1472 -1.424  1495 -1.924
+bf16 rounding jitter 1/4 seed 11: 27769 -1.264  1472 -1.889  1495 -2.014
