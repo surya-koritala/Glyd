@@ -18,7 +18,7 @@ fuzz_target!(|data: &[u8]| {
     }
     let h = Hearing { rate: 24_000, per_token: 1920, token: 7, marks: [5, 6], place: "<|audio|>" };
     if let Ok(img) = h.clip(data) {
-        let c = img.clip.expect("a clip");
+        let c = img.clip.as_ref().expect("a clip");
         assert!(c.tokens >= 1 && c.samples.len() == c.tokens * 1920 && img.tokens() == c.tokens);
     }
 });
