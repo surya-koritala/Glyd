@@ -14,6 +14,7 @@ targets_of() {
     glyd-gpu/src/safetensors.rs) echo "safetensors_header checkpoint_index pack_dir" ;;
     src/safetensors.rs) echo "safetensors_header" ;;
     glyd-engine/src/gguf.rs) echo "gguf" ;;
+    glyd-engine/src/server/kvfile.rs) echo "kv_file" ;;
     glyd-engine/src/server.rs | glyd-engine/src/server/*) echo "http_head chat_request" ;;
     glyd-engine/src/chat.rs) echo "chat_template strftime" ;;
     glyd-engine/src/constrain.rs) echo "constraint gbnf tokenizer chat_request" ;;
@@ -50,6 +51,7 @@ if [ "${1:-}" = "--selftest" ]; then
   check "http_head chat_request" glyd-engine/src/server/mod.rs glyd-engine/src/server.rs
   check "gguf" glyd-engine/src/gguf.rs
   check "wav" glyd-engine/src/audio.rs
+  check "kv_file" glyd-engine/src/server/kvfile.rs
   check "strftime" fuzz/fuzz_targets/strftime.rs
   check "all" glyd-engine/src/plan.rs fuzz/Cargo.toml
   check "all" glyd-gpu/src/json.rs

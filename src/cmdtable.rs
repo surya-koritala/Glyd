@@ -218,6 +218,7 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("json", "", "the answer as JSON on the standard output, for a program to read").on(&["ls", "ps", "service", "config", "fit", "doctor", "names", "supports", "preflight", "bench"]),
     Flag::new("keep-alive", "TIME", "how long an idle model stays loaded: 90s, 5m, 2h, 0, never").model("5m").on(&["service"]),
     Flag::new("key-policy", "JSON", "rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY | sha256sum), * the rest: {\"sha256:HEX\": {\"weight\": 2, \"priority\": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin").model("none").on(&["serve", "service"]),
+    Flag::new("kv-file-dir", "DIR", "the directory a conversation's KV blocks are saved to and restored from (POST /v1/glyd/kv/save and /restore, the account's own); none: off").model("none").on(&["serve"]),
     Flag::new("kv-free-floor", "X", "a share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry-After").model("none").on(&["serve", "service"]),
     Flag::new("kv-host-memory", "GIB", "the computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off)").model("8 GiB, within what the computer has free after the experts' memory").on(&["serve", "service", "fit"]),
     Flag::new("license", "", "each model's license as its Hugging Face model card states it").on(&["ls"]),

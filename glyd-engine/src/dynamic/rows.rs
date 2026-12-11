@@ -3583,6 +3583,12 @@ impl ModelStep for Dyn {
     fn host_copies(&self) -> Option<crate::kv_host::Copies> {
         self.host_figures()
     }
+    fn host_save(&mut self, keys: &[u128]) -> Result<()> {
+        self.host_save_of(keys)
+    }
+    fn host_form(&self) -> Option<String> {
+        self.host_form_of()
+    }
     fn host_reach<'a>(&self, keys: &[u128], host: &dyn Fn(u128) -> Option<&'a crate::kv_host::HostBlock>) -> (usize, Vec<usize>) {
         self.host_reach_of(keys, host)
     }

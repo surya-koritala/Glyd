@@ -105,6 +105,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `insecure_no_auth` | `--insecure-no-auth` | `GLYD_INSECURE_NO_AUTH` | true or false | off | Serve an address that is not this computer's own with no API key |
 | `keep_alive` | `--keep-alive TIME` | `GLYD_KEEP_ALIVE` | a string (`"5m"`), or seconds | 5m | How long an idle model stays loaded: 90s, 5m, 2h, 0, never |
 | `key_policy` | `--key-policy JSON` | `GLYD_KEY_POLICY` | a table (or its JSON as a string) | none | Rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY \| sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin |
+| `kv_file_dir` | `--kv-file-dir DIR` | `GLYD_KV_FILE_DIR` | a string | none | The directory a conversation's KV blocks are saved to and restored from (POST /v1/glyd/kv/save and /restore, the account's own); none: off |
 | `kv_free_floor` | `--kv-free-floor X` | `GLYD_KV_FREE_FLOOR` | a number | none | A share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry-After |
 | `kv_host_memory` | `--kv-host-memory GIB` | `GLYD_KV_HOST_MEMORY` | a number | 8 GiB, within what the computer has free after the experts' memory | The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) |
 | `limit_mm_per_prompt` | `--limit-mm-per-prompt JSON` | `GLYD_LIMIT_MM_PER_PROMPT` | a table (or its JSON as a string) | {"image": 16, "audio": 16} | The most images and clips of audio a prompt may carry, as vLLM's flag gives them: {"image": 4, "audio": 2} |
@@ -191,6 +192,7 @@ Each is a flag of `glyd serve` or `glyd service` under its name with `_` for `-`
 | `image_fetch_timeout` | an integer | The most seconds an image URL's fetch may take, its redirects with it |
 | `keep_alive` | a string (`"5m"`), or seconds | How long an idle model stays loaded: 90s, 5m, 2h, 0, never |
 | `key_policy` | a table (or its JSON as a string) | Rules of the API keys, each named by 16 or more hex digits of its SHA-256 (printf %s KEY \| sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin |
+| `kv_file_dir` | a string | The directory a conversation's KV blocks are saved to and restored from (POST /v1/glyd/kv/save and /restore, the account's own); none: off |
 | `kv_free_floor` | a number | A share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry-After |
 | `kv_host_memory` | a number | The computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off) |
 | `limit_mm_per_prompt` | a table (or its JSON as a string) | The most images and clips of audio a prompt may carry, as vLLM's flag gives them: {"image": 4, "audio": 2} |

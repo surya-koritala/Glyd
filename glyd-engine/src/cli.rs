@@ -1552,6 +1552,15 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
         Ok(b) => crate::runtime::context::Context::current().responses.set_bounds(b),
         Err(r) => return fail(ui, &r),
     }
+    // (and the directory of its KV files, #594)
+    if let Some(d) = a.flag("kv-file-dir") {
+        match crate::server::kv_file_dir(d) {
+            Ok(p) => {
+                let _ = crate::runtime::context::Context::current().kv_files.set(p);
+            }
+            Err(why) => return fail(ui, &Refusal::new(format!("--kv-file-dir {d}: {why}"), "Give a directory that exists, for this account's KV files")),
+        }
+    }
     let (mut e, tok, chat, defaults, vocab, line, mut info) = match load_lossy(a, layout, &name, ui) {
         Ok(x) => x,
         Err(r) => return fail(ui, &r),

@@ -43,6 +43,7 @@ mod rerank;
 pub(crate) use ollama::version_json as ollama_version_json;
 /// The reranking, scoring and classification routes (src/server/rerank.rs), which the service passes to the model named as it passes /v1's.
 pub(crate) use rerank::PATHS as RANK_PATHS;
+mod kvfile;
 /// What the server says of each request on the standard error: the access log, and the requests' and answers' bodies where turned on (src/server/logs.rs).
 pub mod logs;
 mod overflow;
@@ -115,6 +116,8 @@ pub enum Job {
     Seq(Submit),
     /// An embedding request's inputs, run on the engine's thread between the scheduler's rounds (`Sched::embed`).
     Embed(crate::sched::Embed),
+    /// A conversation's KV blocks saved for a file, or a file's put back (#594: `kvfile`), between the scheduler's rounds.
+    Kv(kvfile::KvJob),
     /// The engine's thread returns.
     Stop,
 }
@@ -4300,6 +4303,22 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
             Some(i) => respond_with(&mut *s, 200, "application/json", &cors, info_json(i, &ctx.rt).as_bytes()),
             None => respond_with(&mut *s, 404, "application/json", &cors, error_body("this server has no description (glyd serve gives one)", 404).as_bytes()),
         },
+        // (a conversation's KV blocks saved to a file and restored from one, #594: they write and read files, so they are the account's own, as the cancel of
+        // every request is: this computer's own address and the account's secret in X-Glyd-Auth)
+        ("POST", p @ ("/v1/glyd/kv/save" | "/v1/glyd/kv/restore")) => {
+            if let Err(why) =
+                crate::service::manage_check_of("a request that saves or restores KV files", req.peer, ctx.port, "POST", p, &req.body, req.control.as_deref())
+            {
+                ctx.rt.figures.refused_for(403, "secret");
+                return respond_with(&mut *s, 403, "application/json", &cors, error_body(&why, 403).as_bytes());
+            }
+            if let Err(mut s) = send_job(tx, Job::Http { s, req, chat: false, id }) {
+                respond(&mut *s, 503, "application/json", error_body("the engine is not running", 503).as_bytes());
+            }
+        }
+        (_, "/v1/glyd/kv/save" | "/v1/glyd/kv/restore") => {
+            respond_with(&mut *s, 405, "application/json", &cors, error_body("method not allowed", 405).as_bytes())
+        }
         (m @ ("GET" | "POST"), p) if p.starts_with("/v1/glyd/requests/") => {
             let rest = &p["/v1/glyd/requests/".len()..];
             let answer = match (m, rest.strip_suffix("/cancel")) {
@@ -5173,6 +5192,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
                     Some("/props") => respond_with(s, 200, "application/json", &req.cors, props_json(&sh).as_bytes()),
                     Some("/tokenizer_info") => respond_with(s, 200, "application/json", &req.cors, tokenizer_info(&sh).as_bytes()),
                     Some("/health_generate") => health_generate(&sh, &tx, s, &req),
+                    Some(p @ ("/v1/glyd/kv/save" | "/v1/glyd/kv/restore")) => kvfile::handle(&sh, &tx, s, &req, p.ends_with("restore")),
                     Some(p @ ("/parse_function_call" | "/separate_reasoning")) => {
                         match body_of(&req).map_err(|e| e.1).and_then(|b| read_text(&sh, &b, p == "/parse_function_call")) {
                             Ok(b) => respond_with(s, 200, "application/json", &req.cors, b.as_bytes()),
@@ -5304,6 +5324,19 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                             }
                         }
                         let _ = e.out.send(failed.map_or(Ok(rows), Err));
+                    }
+                    // (a save copies the blocks of one conversation, a restore puts a file's in the host tier: each one round of the watchdog, bounded by the
+                    // context and the tier's bytes)
+                    Job::Kv(k) => {
+                        let _timed = rt.watch.round();
+                        match k {
+                            kvfile::KvJob::Save { tokens, salt, out } => {
+                                let _ = out.send(sched.kv_save(&tokens, salt));
+                            }
+                            kvfile::KvJob::Restore { form, blocks, out } => {
+                                let _ = out.send(sched.kv_restore(&form, blocks));
+                            }
+                        }
                     }
                     _ => {} // (the requests' own jobs went to their threads at the dispatcher)
                 }
@@ -11957,7 +11990,17 @@ pub(crate) mod tests {
     }
 }
 
-/// The translations of the other APIs' request bodies into the completions form, as the fuzz targets (fuzz/) call them: Anthropic's Messages, OpenAI's Responses, Ollama's chat and generate.
+/// `--kv-file-dir DIR` (#594) made absolute, its links resolved, where it is a directory: what the KV files' routes keep their files in, and nothing outside it.
+pub fn kv_file_dir(d: &str) -> std::result::Result<std::path::PathBuf, String> {
+    let p = std::fs::canonicalize(d).map_err(|e| e.to_string())?;
+    if !p.is_dir() {
+        return Err("not a directory".into());
+    }
+    Ok(p)
+}
+
+/// The translations of the other APIs' request bodies into the completions form, as the fuzz targets (fuzz/) call them: Anthropic's Messages, OpenAI's Responses, Ollama's chat and generate;
+/// and the reader of a KV file.
 #[doc(hidden)]
 pub mod fuzzing {
     use glyd_gpu::json::Value;
@@ -11976,5 +12019,10 @@ pub mod fuzzing {
 
     pub fn ollama_generate(v: &Value) -> Result<(Value, bool), String> {
         super::ollama::generate_of(v)
+    }
+
+    /// A KV file's bytes read as a restore reads them (#594): the token count and block count where they are one.
+    pub fn kv_file(bytes: &[u8]) -> Result<(usize, usize), String> {
+        super::kvfile::read(bytes).map(|f| (f.tokens.len(), f.blocks.len()))
     }
 }

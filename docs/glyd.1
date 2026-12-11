@@ -160,6 +160,8 @@ Flags:
 .br
 \-\-key\-policy JSON
 .br
+\-\-kv\-file\-dir DIR
+.br
 \-\-kv\-free\-floor X
 .br
 \-\-kv\-host\-memory GIB
@@ -1053,6 +1055,9 @@ how long an idle model stays loaded: 90s, 5m, 2h, 0, never
 .TP
 .B \-\-key\-policy JSON
 rules of the API keys, each named by 16 or more hex digits of its SHA\-256 (printf %s KEY | sha256sum), * the rest: {"sha256:HEX": {"weight": 2, "priority": [0, 10]}}; given, each priority's turns are shared among the keys by deficit round robin
+.TP
+.B \-\-kv\-file\-dir DIR
+the directory a conversation's KV blocks are saved to and restored from (POST /v1/glyd/kv/save and /restore, the account's own); none: off
 .TP
 .B \-\-kv\-free\-floor X
 a share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry\-After
