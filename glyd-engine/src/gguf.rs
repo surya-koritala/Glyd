@@ -1487,11 +1487,21 @@ fn hub_headers(hub: &Hub, remote: &hub::Remote, parts: &[hub::Entry]) -> Done<(G
 /// is taken where none is named). Some(the directory, with MODEL's `:level` kept), or None where MODEL is not one of these. `plan`: for a
 /// planning command (`plan_dir`): the directory has the config alone, and a repo that is not downloaded is read by its files' headers, not downloaded.
 pub fn resolve(model: &str, log: &dyn Fn(&str), plan: bool) -> Done<Option<String>> {
-    resolve_in(model, log, plan, &crate::store::cache_root(), &Hub::from_env)
+    resolve_in(model, log, plan, &crate::store::cache_root(), &hub::hub_cache(), &Hub::from_env, hub::offline())
 }
 
-/// `resolve` with the engine's cache `cache` and the Hub `hub` (the environment's, or a test's).
-fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub: &dyn Fn() -> Hub) -> Done<Option<String>> {
+/// The snapshot of `repo` in the Hub's cache `cache` that its `refs/main` names (`Hub::pin` writes it once a download is whole), where there is one.
+fn pinned(cache: &Path, repo: &str) -> Option<PathBuf> {
+    let folder = hub::repo_folder(cache, repo);
+    let rev = std::fs::read_to_string(folder.join("refs").join("main")).ok()?;
+    let rev = rev.trim();
+    let dir = folder.join("snapshots").join(rev);
+    (!rev.is_empty() && rev.bytes().all(|b| b.is_ascii_hexdigit()) && dir.is_dir()).then_some(dir)
+}
+
+/// `resolve` with the engine's cache `cache`, the Hub's cache `hub_cache` and the Hub `hub` (the environment's, or a test's: made only where it is asked);
+/// `offline`: nothing is asked of the network.
+fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub_cache: &Path, hub: &dyn Fn() -> Hub, offline: bool) -> Done<Option<String>> {
     let (path, level) = split_level(model);
     let (path, want) = if Path::new(path).exists() { (path, None) } else { split_quant(path) };
     let made = |p: &Path| -> Done<Option<String>> {
@@ -1527,24 +1537,35 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub: &d
     if !crate::store::looks_like_repo(path) {
         return Ok(None);
     }
-    // a repo in the Hub cache (a GGUF-only one has no config.json in its snapshot)
-    if let Ok(s) = glyd_gpu::save::Source::find(path) {
-        if s.dir.join("config.json").exists() {
-            return Ok(None);
-        }
-        let names = ggufs_in(&s.dir);
-        if names.is_empty() {
-            return Ok(None);
-        }
-        let pick = choose(&names.iter().map(String::as_str).collect::<Vec<_>>(), want)?;
-        return made(&s.dir.join(pick));
-    }
-    if hub::offline() {
+    // a repo in the Hub cache (a GGUF-only one has no config.json in its snapshot): its snapshot is the one `refs/main` names, which a download of its files
+    // pins (a download that did not left the repo unfound offline: #1019)
+    let here = pinned(hub_cache, path);
+    if here.as_ref().is_some_and(|d| d.join("config.json").exists()) {
         return Ok(None);
     }
-    // not downloaded: the Hub's listing says whether it is GGUF files (a Hub that does not answer is the usual path's to report)
+    let names = here.as_deref().map(ggufs_in).unwrap_or_default();
+    let from_here = || -> Done<Option<String>> {
+        let all: Vec<&str> = names.iter().map(String::as_str).collect();
+        let pick = choose(&all, want)?;
+        let more = parts_of(&all, pick).map_or(0, |p| p.len() - 1);
+        log(&format!("glyd: {path} is GGUF files: {pick}{} downloaded already", if more > 0 { format!(" and its {more} parts") } else { String::new() }));
+        made(&here.as_deref().unwrap_or(Path::new("")).join(pick))
+    };
+    if !names.is_empty() {
+        // (a file of the quantization named is here, or nothing is to be asked of the network: what is here is what is read, with no word to the Hub. Where
+        // no quantization is named the Hub's listing says which file a run takes, as for a repo with one file of several here)
+        let named = want.is_some() && choose(&names.iter().map(String::as_str).collect::<Vec<_>>(), want).is_ok();
+        if offline || named {
+            return from_here();
+        }
+    }
+    if offline {
+        return Ok(None);
+    }
+    // not downloaded: the Hub's listing says whether it is GGUF files (a Hub that does not answer is the usual path's to report, or where files are here, what
+    // is here is what is read)
     let hub = hub();
-    let Ok(remote) = hub.list(path, "main") else { return Ok(None) };
+    let Ok(remote) = hub.list(path, "main") else { return if names.is_empty() { Ok(None) } else { from_here() } };
     let has = |ext: &str| remote.files.iter().any(|e| e.path.ends_with(ext));
     if has(".safetensors") || !has(".gguf") {
         return Ok(None);
@@ -1588,6 +1609,8 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub: &d
             hub::HubError::Denied(_) => crate::store::refused(&hub, path, Some(&remote)),
             e => Refusal::from(e),
         })?;
+    // (the snapshot is the repo's by name from here on: `Hub::pin`, which a lookup with no network finds it by)
+    hub.pin(&remote).map_err(Refusal::from)?;
     log(&crate::license::line(path, &remote.license, hub.endpoint()));
     made(&snap.join(pick))
 }
@@ -1596,12 +1619,12 @@ fn resolve_in(model: &str, log: &dyn Fn(&str), plan: bool, cache: &Path, hub: &d
 /// loads, the same file chosen, downloaded with its parts and the repo's card and license files, and decoded into the same 16-bit directory. Some(the
 /// line that says what was made, as lossy as the file where it is quantized) where MODEL is a GGUF, None for another model; Err: the run's refusal.
 pub fn pull(model: &str, log: &dyn Fn(&str)) -> Done<Option<String>> {
-    pull_in(model, log, &crate::store::cache_root(), &Hub::from_env)
+    pull_in(model, log, &crate::store::cache_root(), &hub::hub_cache(), &Hub::from_env, hub::offline())
 }
 
-/// `pull` with the engine's cache `cache` and the Hub `hub`.
-fn pull_in(model: &str, log: &dyn Fn(&str), cache: &Path, hub: &dyn Fn() -> Hub) -> Done<Option<String>> {
-    let Some(dir) = resolve_in(model, log, false, cache, hub)? else { return Ok(None) };
+/// `pull` with the engine's cache `cache`, the Hub's cache `hub_cache` and the Hub `hub`; `offline`: nothing is asked of the network.
+fn pull_in(model: &str, log: &dyn Fn(&str), cache: &Path, hub_cache: &Path, hub: &dyn Fn() -> Hub, offline: bool) -> Done<Option<String>> {
+    let Some(dir) = resolve_in(model, log, false, cache, hub_cache, hub, offline)? else { return Ok(None) };
     let dir = Path::new(split_level(&dir).0);
     let file = json::parse(&std::fs::read_to_string(dir.join(SOURCE)).unwrap_or_default())
         .ok()
@@ -2879,6 +2902,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #1019: a GGUF repo that was pulled once is found with no network, under both forms of its name, by `pull`, by `run` and `serve` (`resolve`) and by `fit`
+    /// (a planning command's directory): its download pins the repo's snapshot (`refs/main`, as `Hub::pin` writes it), which is what a lookup by name reads, and
+    /// nothing is asked of the Hub where a file of the quantization named is there or nothing may be asked. Before, the download pinned nothing, and offline
+    /// `pull ORG/NAME-GGUF:Q4_K_M` said "not a Hugging Face name" and `pull ORG/NAME-GGUF` said the repo was not on this computer. The Hub here refuses every connection.
+    #[test]
+    fn a_pulled_gguf_repo_is_found_offline_under_both_names() {
+        use crate::gguf_quant as q;
+        let dir = temp("offline");
+        let quantized = tiny_model(1, 256, &|name, x| {
+            if name == "blk.0.attn_v.weight" {
+                let (values, size) = q::block(q::Q8_0).unwrap();
+                (q::Q8_0, block_bytes(1, x.len() / values, size, &[0]))
+            } else {
+                (F32, x.iter().flat_map(|v| v.to_le_bytes()).collect())
+            }
+        })
+        .remove(0);
+        let files = vec![
+            ("tiny-Q8_0.gguf".to_string(), quantized),
+            ("README.md".to_string(), b"---\nlicense: apache-2.0\n---\n".to_vec()),
+            ("LICENSE".to_string(), b"the terms".to_vec()),
+        ];
+        let (m, _, hub_dir) = crate::hub::tests::mock_with(files);
+        let hub = || Hub::new(&format!("http://127.0.0.1:{}", m.port), None, hub_dir.clone(), 1024, 4);
+        // (a Hub whose every connection is refused: nothing listens on port 1; and one that must not be made at all)
+        let refused = || Hub::new("http://127.0.0.1:1", None, hub_dir.clone(), 1024, 4);
+        let never = || -> Hub { panic!("the Hub was asked where nothing may be asked of the network") };
+        let cache = dir.join("cache");
+        let said = std::cell::RefCell::new(Vec::<String>::new());
+        let log = |l: &str| said.borrow_mut().push(l.to_string());
+        let main = hub_dir.join("models--org--model").join("refs").join("main");
+        assert!(!main.exists());
+        let line = pull_in("org/model:Q8_0", &log, &cache, &hub_dir, &hub, false).unwrap_or_else(|r| panic!("{}", r.what)).unwrap();
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), "c".repeat(40), "the download pins the snapshot it made");
+        let asked = m.log.lock().unwrap().len();
+        // offline, `pull` by either name says the same as it did: the file that is here, decoded already
+        assert_eq!(pull_in("org/model:Q8_0", &log, &cache, &hub_dir, &never, true).unwrap().unwrap(), line);
+        let bare = pull_in("org/model", &log, &cache, &hub_dir, &never, true).unwrap().unwrap();
+        assert!(bare.starts_with("Pulled org/model: tiny-Q8_0.gguf (Q8_0 (1 tensors)) decoded into ") && bare.ends_with("as lossy as the file"), "{bare}");
+        // `run` and `serve` read the decoded copy, `fit` and the planning commands the headers' directory alone
+        for name in ["org/model:Q8_0", "org/model"] {
+            let copy = resolve_in(name, &log, false, &cache, &hub_dir, &never, true).unwrap().expect("a GGUF repo");
+            assert!(Path::new(&copy).join("model.safetensors").exists() && copy.contains("gguf"), "{name}: {copy}");
+            let planned = resolve_in(name, &log, true, &cache, &hub_dir, &never, true).unwrap().expect("a GGUF repo");
+            assert!(Path::new(&planned).join("config.json").exists() && !Path::new(&planned).join("model.safetensors").exists(), "{name}: {planned}");
+            // (the same where the network is not asked for and does not answer: a file of the quantization named is read with no word to the Hub, and with no
+            // quantization named the Hub's listing is asked, and what is here is read where it gives none)
+            let live = resolve_in(name, &log, false, &cache, &hub_dir, &refused, false);
+            assert_eq!(live.unwrap().as_deref(), Some(copy.as_str()), "{name}");
+        }
+        // a quantization that is not here is said so, in words, and nothing is downloaded
+        let e = pull_in("org/model:Q4_K_M", &log, &cache, &hub_dir, &never, true).unwrap_err();
+        assert!(e.what.contains("none of the GGUF files here is Q4_K_M"), "{}", e.what);
+        // a network that does not answer, with no `--offline`: what is here is what is read, and a name that is not a GGUF repo is not one
+        assert_eq!(pull_in("org/model", &log, &cache, &hub_dir, &refused, false).unwrap().unwrap(), bare);
+        assert_eq!(resolve_in("org/other", &log, false, &cache, &hub_dir, &never, true).unwrap(), None);
+        assert_eq!(m.log.lock().unwrap().len(), asked, "the Hub was not asked");
+        // a repo downloaded by a glyd that pinned nothing is not found offline, and one pull with the network pins it
+        std::fs::remove_file(&main).unwrap();
+        assert_eq!(resolve_in("org/model:Q8_0", &log, false, &cache, &hub_dir, &never, true).unwrap(), None);
+        assert_eq!(pull_in("org/model:Q8_0", &log, &cache, &hub_dir, &hub, false).unwrap().unwrap(), line);
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), "c".repeat(40));
+        assert_eq!(pull_in("org/model:Q8_0", &log, &cache, &hub_dir, &never, true).unwrap().unwrap(), line);
+        let _ = std::fs::remove_dir_all(&hub_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #1008: `glyd pull` of a repo of GGUF files does what `glyd run` does with it, under either of its names: `ORG/NAME-GGUF:QUANT` downloads that file
     /// with the repo's card and license files (nothing else) and decodes it into the directory a run reads, which records its repo, the license and how
     /// lossy it is said; `ORG/NAME-GGUF` takes the file a run takes (the 16-bit one first). A quantization the repo does not have is refused in words
@@ -2911,7 +3001,7 @@ mod tests {
         let log = |l: &str| said.borrow_mut().push(l.to_string());
         let stored = || -> Vec<String> { m.log.lock().unwrap().iter().filter_map(|(p, ..)| p.strip_prefix("/store/").map(str::to_string)).collect() };
         // `ORG/NAME-GGUF:QUANT`: that file, decoded
-        let line = pull_in("org/model:Q8_0", &log, &cache, &hub).unwrap_or_else(|r| panic!("{}", r.what)).unwrap();
+        let line = pull_in("org/model:Q8_0", &log, &cache, &hub_dir, &hub, false).unwrap_or_else(|r| panic!("{}", r.what)).unwrap();
         let mut got = stored();
         got.sort();
         got.dedup();
@@ -2926,26 +3016,26 @@ mod tests {
         let record = json::parse(&std::fs::read_to_string(copy.join(SOURCE)).unwrap()).unwrap();
         assert_eq!(record.get("repo").and_then(J::as_str), Some("org/model"));
         assert!(copy.join("model.safetensors").exists() && copy.join("LICENSE").exists());
-        // the same again: nothing more is downloaded, the copy is the same
-        let n = stored().len();
-        assert_eq!(pull_in("org/model:Q8_0", &log, &cache, &hub).unwrap().unwrap(), line);
-        assert_eq!(stored().len(), n);
+        // the same again: nothing more is downloaded, the copy is the same, and the Hub is not asked: the repo's snapshot is pinned (#1019)
+        let (n, asked) = (stored().len(), m.log.lock().unwrap().len());
+        assert_eq!(pull_in("org/model:Q8_0", &log, &cache, &hub_dir, &hub, false).unwrap().unwrap(), line);
+        assert_eq!((stored().len(), m.log.lock().unwrap().len()), (n, asked));
         assert!(said.borrow().iter().any(|l| l.ends_with("is GGUF files: tiny-Q8_0.gguf downloaded already")), "{said:?}");
         // `ORG/NAME-GGUF`: the file a run takes, the 16-bit one
-        let line = pull_in("org/model", &log, &cache, &hub).unwrap().unwrap();
+        let line = pull_in("org/model", &log, &cache, &hub_dir, &hub, false).unwrap().unwrap();
         assert!(line.starts_with("Pulled org/model: tiny-BF16.gguf read into ") && !line.contains("lossy"), "{line}");
         assert!(stored().iter().any(|p| p == "tiny-BF16.gguf") && !stored().iter().any(|p| p == "parser.py"));
         assert_eq!(copies(&cache).len(), 2);
         // a quantization the repo does not have: refused, nothing downloaded
         let n = stored().len();
-        let e = pull_in("org/model:Q4_K_M", &log, &cache, &hub).unwrap_err();
+        let e = pull_in("org/model:Q4_K_M", &log, &cache, &hub_dir, &hub, false).unwrap_err();
         assert!(e.what.contains("none of the GGUF files here is Q4_K_M") && e.fix.contains("MODEL:Q4_K_M"), "{}", e.what);
         assert_eq!(stored().len(), n);
         let _ = std::fs::remove_dir_all(&hub_dir);
         // a repo of safetensors: not a GGUF's to pull
         let (m, _, hub_dir) = crate::hub::tests::mock_with(vec![("config.json".to_string(), b"{}".to_vec()), ("model.safetensors".to_string(), vec![0; 64])]);
         let hub = || Hub::new(&format!("http://127.0.0.1:{}", m.port), None, hub_dir.clone(), 1024, 4);
-        assert_eq!(pull_in("org/model", &log, &cache, &hub).unwrap(), None);
+        assert_eq!(pull_in("org/model", &log, &cache, &hub_dir, &hub, false).unwrap(), None);
         assert!(!m.log.lock().unwrap().iter().any(|(p, ..)| p.starts_with("/store/")));
         let _ = std::fs::remove_dir_all(&hub_dir);
         let _ = std::fs::remove_dir_all(&dir);
