@@ -613,6 +613,20 @@ fn key_of(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<St
     flag.map(str::to_string).or_else(|| ["GLYD_API_KEY", "VLLM_API_KEY"].iter().find_map(|k| env(k))).filter(|k| !k.is_empty())
 }
 
+/// What the server says of each request (`server::logs`): `--access-log`, vLLM's `--enable-log-requests` and `--enable-log-outputs` (the requests' and the answers'
+/// bodies, which hold the users' text; off unless given), each body cut at `--max-log-len N` characters (2,048 where not given). A length that is not a number
+/// is a refusal, before the model loads.
+fn logs_of(a: &Args) -> Done<server::logs::Logs> {
+    let max_len = match a.flag("max-log-len") {
+        None => server::logs::MAX_LEN,
+        Some(t) => t
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| Refusal::new(format!("--max-log-len {t}: not a number of characters"), "Give the most characters of a body the log says, as 2048"))?,
+    };
+    Ok(server::logs::Logs { access: a.has("access-log"), requests: a.has("enable-log-requests"), outputs: a.has("enable-log-outputs"), max_len })
+}
+
 /// What `--host`, the key and `--insecure-no-auth` allow, and what the user let in (`--allowed-origins`, `--allowed-hosts`): the refusal where the server must not start. Called before the model is loaded, and again where the
 /// server listens (`listen`); it also sets the lists the server's checks read.
 fn access_check(a: &Args) -> std::result::Result<(), Refusal> {
@@ -1386,8 +1400,11 @@ const EXACT_ON: &str =
 pub fn serve(a: &Args) -> i32 {
     // (log-probabilities name their tokens by id where a request does not say, and list at most so many at a place: the operator's word)
     crate::server::set_token_ids(a.has("return-tokens-as-token-ids"));
-    // (a line on the standard error for each request answered: the operator's word)
-    crate::server::set_access_log(a.has("access-log"));
+    // (a line on the standard error for each request answered, and the requests' and answers' bodies: the operator's word)
+    match logs_of(a) {
+        Ok(l) => crate::server::logs::set(l),
+        Err(r) => return fail(&RefCell::new(Ui::new()), &r),
+    }
     match max_logprobs_of(a) {
         Ok(n) => crate::server::set_max_logprobs(n),
         Err(r) => return fail(&RefCell::new(Ui::new()), &r),
