@@ -5,10 +5,13 @@
 //! `ui::STEP_HUNG` for its supervisor (`glyd service`, systemd, Kubernetes) to start it again. SGLang's watchdog (`--watchdog-timeout`, 300 s) ends a server
 //! whose forward pass passes its bound; TensorRT-LLM has a hang detector on its step.
 //!
-//! The bound is `--watchdog-timeout SECS` (0: off), else the longer of 300 seconds and twenty times the plan's predicted time of a step's longest prompt chunk
-//! (its tokens at the rate the plan's runs measured on this GPU: `bound_of`). The timer runs only around the scheduler's rounds, which begin after the load and
-//! the graphs its start captures: neither is timed. What the timer decides is a function of the times it is given (`Watch::over`), so that the tests hold it to
-//! a made-up clock; the watcher thread gives it the process's.
+//! The bound is `--watchdog-timeout SECS` (0: off), else the longer of 300 seconds and twenty times the predicted time of the longest pass one round may hold:
+//! the context's tokens (a scheduler's round reads at most a prompt chunk, an embedding's round one input, and neither is longer than the context) at the
+//! rate this model's prompts run here (`Context::prefill_rate`: the server's own passes once they have read 2,048 tokens, else the plan's kept runs on this
+//! GPU, else an assumed 20 tokens a second). It is sized again at each look, as the server measures its rate (`bound_of`). So no request a healthy server
+//! takes can make a round pass it: every round is bounded by a pass of the context, and the bound is twenty such passes. The timer runs only around the
+//! scheduler's rounds, which begin after the load and the graphs its start captures: neither is timed. What the timer decides is a function of the times it
+//! is given (`Watch::over`), so that the tests hold it to a made-up clock; the watcher thread gives it the process's.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,8 +20,12 @@ use std::time::{Duration, Instant};
 /// The bound where neither the operator nor the plan says a longer one (SGLang's `watchdog_timeout`).
 pub const FLOOR: Duration = Duration::from_secs(300);
 
-/// How many times the plan's predicted step the bound is at least.
+/// How many times the predicted longest pass the bound is at least.
 pub const TIMES: u32 = 20;
+
+/// The prompt rate, tokens a second, the bound assumes where neither the server's own passes nor the plan's runs say one: a slow computer's, so that the bound
+/// is long until the server knows better.
+pub const ASSUMED_RATE: f64 = 20.0;
 
 /// How long the deep probe's answer is kept (`Watch::kept`): probes that come within it are given it, not a token of their own.
 pub const KEEP: Duration = Duration::from_secs(5);
@@ -35,6 +42,10 @@ pub struct Watch {
     began: AtomicU64,
     /// The bound in milliseconds; 0: off.
     bound: AtomicU64,
+    /// The operator's bound in milliseconds (`--watchdog-timeout`; 0: off), or `u64::MAX` where none is given and the bound is sized (`resize`).
+    fixed: AtomicU64,
+    /// The tokens of the longest pass one round may hold (the context).
+    pass: AtomicU64,
     /// The round passed the bound, and the watchdog fired (once).
     fired: AtomicBool,
     /// The longest round so far, in milliseconds.
@@ -45,7 +56,15 @@ pub struct Watch {
 
 impl Default for Watch {
     fn default() -> Watch {
-        Watch { began: AtomicU64::new(0), bound: AtomicU64::new(ms(FLOOR)), fired: AtomicBool::new(false), longest: AtomicU64::new(0), probe: Mutex::new(None) }
+        Watch {
+            began: AtomicU64::new(0),
+            bound: AtomicU64::new(ms(FLOOR)),
+            fixed: AtomicU64::new(u64::MAX),
+            pass: AtomicU64::new(0),
+            fired: AtomicBool::new(false),
+            longest: AtomicU64::new(0),
+            probe: Mutex::new(None),
+        }
     }
 }
 
@@ -54,8 +73,29 @@ fn ms(d: Duration) -> u64 {
 }
 
 impl Watch {
+    /// A bound of its own, whatever is sized (a test's).
     pub fn set_bound(&self, bound: Duration) {
-        self.bound.store(ms(bound), Relaxed);
+        self.set_operator(Some(bound));
+    }
+
+    /// The operator's bound (`--watchdog-timeout`; zero: off), or None: the bound is sized (`resize`).
+    pub fn set_operator(&self, bound: Option<Duration>) {
+        self.fixed.store(bound.map_or(u64::MAX, ms), Relaxed);
+        if let Some(b) = bound {
+            self.bound.store(ms(b), Relaxed);
+        }
+    }
+
+    /// The tokens of the longest pass one round may hold: the context.
+    pub fn set_longest_pass(&self, tokens: usize) {
+        self.pass.store(tokens as u64, Relaxed);
+    }
+
+    /// The bound sized again at the prompt rate `rate` (tokens a second; None: none known), where the operator gave none.
+    pub fn resize(&self, rate: Option<f64>) {
+        if self.fixed.load(Relaxed) == u64::MAX {
+            self.bound.store(ms(bound_of(None, self.pass.load(Relaxed) as usize, rate)), Relaxed);
+        }
     }
 
     /// The bound (zero: off).
@@ -135,16 +175,14 @@ impl Drop for Round<'_> {
     }
 }
 
-/// The bound: the operator's (`--watchdog-timeout`; zero, off), else the longer of `FLOOR` and `TIMES` the plan's predicted time of a step that reads `chunk`
-/// prompt tokens at `rate` tokens a second (None: the plan has no rate; `FLOOR`).
-pub fn bound_of(operator: Option<Duration>, chunk: usize, rate: Option<f64>) -> Duration {
+/// The bound: the operator's (`--watchdog-timeout`; zero, off), else the longer of `FLOOR` and `TIMES` the predicted time of the longest pass a round may
+/// hold, `tokens` at `rate` tokens a second (None, or no rate that is one: `ASSUMED_RATE`).
+pub fn bound_of(operator: Option<Duration>, tokens: usize, rate: Option<f64>) -> Duration {
     if let Some(d) = operator {
         return d;
     }
-    match rate.filter(|r| r.is_finite() && *r > 0.0) {
-        Some(r) => FLOOR.max(Duration::from_secs_f64(chunk.max(1) as f64 / r) * TIMES),
-        None => FLOOR,
-    }
+    let rate = rate.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(ASSUMED_RATE);
+    FLOOR.max(Duration::from_secs_f64(tokens.max(1) as f64 / rate) * TIMES)
 }
 
 /// How often the watcher looks at the round in flight: a quarter of the bound, between 10 ms and a second.
@@ -165,6 +203,8 @@ pub fn watch(rt: Arc<crate::runtime::context::Context>, alive: Arc<AtomicBool>) 
     let _ = std::thread::Builder::new().name("glyd-watchdog".into()).spawn(move || {
         while alive.load(Relaxed) {
             std::thread::sleep(tick(rt.watch.bound()));
+            // (sized again as the server measures the rate its prompts run at)
+            rt.watch.resize(rt.prefill_rate());
             if let Some(ran) = rt.watch.poll(now()) {
                 fire(&rt, ran);
             }
@@ -250,18 +290,32 @@ mod tests {
         assert_eq!(w.running(Duration::from_millis(7)), Some(Duration::from_millis(7)));
     }
 
-    /// The bound: the operator's where given (zero off), else 300 s, or twenty times the plan's predicted step where that is longer.
+    /// The bound: the operator's where given (zero off), else 300 s, or twenty times the predicted longest pass (the context at the prompt rate) where that
+    /// is longer; where no rate is known, an assumed slow one. The watch sizes it again as the rate is learnt, and keeps the operator's.
     #[test]
-    fn the_bound_is_the_operators_or_sized_from_the_plans_step() {
+    fn the_bound_is_the_operators_or_sized_from_the_longest_pass() {
         assert_eq!(bound_of(Some(S(30)), 2048, Some(100.0)), S(30));
         assert_eq!(bound_of(Some(Duration::ZERO), 2048, Some(100.0)), Duration::ZERO);
-        assert_eq!(bound_of(None, 2048, None), FLOOR);
-        // (2,048 tokens at 4,000 a second: a step of half a second, the floor the longer)
+        // (2,048 tokens at 4,000 a second: half a second a pass, the floor the longer)
         assert_eq!(bound_of(None, 2048, Some(4000.0)), FLOOR);
-        // (2,048 tokens at 50 a second, a slow computer's: 41 s a step, 819 s)
-        assert_eq!(bound_of(None, 2048, Some(50.0)).as_secs(), 819);
-        assert_eq!(bound_of(None, 2048, Some(0.0)), FLOOR);
-        assert_eq!(bound_of(None, 2048, Some(f64::NAN)), FLOOR);
+        // (a context of 131,072 tokens at 4,000 a second: 33 s a pass, 655 s)
+        assert_eq!(bound_of(None, 131_072, Some(4000.0)).as_secs(), 655);
+        // (no rate known: 20 a second assumed; 2,048 tokens, 102 s a pass, 2,048 s)
+        assert_eq!(bound_of(None, 2048, None).as_secs(), 2048);
+        assert_eq!(bound_of(None, 2048, Some(0.0)), bound_of(None, 2048, None));
+        assert_eq!(bound_of(None, 2048, Some(f64::NAN)), bound_of(None, 2048, None));
+        let w = Watch::default();
+        w.set_longest_pass(8192);
+        w.resize(None);
+        assert_eq!(w.bound().as_secs(), 8192);
+        w.resize(Some(8192.0));
+        assert_eq!(w.bound(), FLOOR, "sized again as the rate is learnt");
+        w.set_operator(Some(S(45)));
+        w.resize(Some(1.0));
+        assert_eq!(w.bound(), S(45), "the operator's is kept");
+        w.set_operator(None);
+        w.resize(Some(1.0));
+        assert_eq!(w.bound().as_secs(), 8192 * 20);
         assert_eq!((tick(FLOOR), tick(Duration::from_millis(200)), tick(Duration::ZERO)), (S(1), Duration::from_millis(50), Duration::from_millis(10)));
         assert!(stuck_words(S(312), FLOOR).starts_with("a step of the scheduler has run 312 s, past the step watchdog's bound of 300 s"));
         assert!(stuck_words(Duration::from_millis(250), Duration::from_millis(200)).contains("run 0.2 s, past the step watchdog's bound of 0.2 s"));
@@ -294,13 +348,14 @@ mod tests {
         assert_eq!(ask(addr, "/ready").0, 200);
         let began = Instant::now();
         std::thread::spawn(move || call(addr, "/v1/completions", r#"{"prompt":"hi","max_tokens":2}"#));
-        while !rt.watch.fired() {
+        // (fired, and done with what it does: the record and the failure said, where a server's process then ends)
+        let done = || FIRED.lock().unwrap().iter().any(|w| w.contains("past the step watchdog's bound of 0.2 s"));
+        while !(rt.watch.fired() && done()) {
             assert!(began.elapsed() < S(20), "the watchdog did not fire");
             std::thread::sleep(Duration::from_millis(5));
         }
         let after = began.elapsed();
         assert!(after < S(3), "fired within the bound and a tick, before the step's end: {after:?}");
-        assert!(FIRED.lock().unwrap().iter().any(|w| w.contains("past the step watchdog's bound of 0.2 s")), "{:?}", FIRED.lock().unwrap());
         assert_eq!(ask(addr, "/ready"), (503, "{\"status\":\"stuck\"}".to_string()));
         assert_eq!(ask(addr, "/health").0, 200, "the process is up");
         let (code, why) = ask(addr, "/health_generate");
@@ -315,9 +370,12 @@ mod tests {
     /// it with its own exit status within seconds, not at the step's end, and leaves the crash record (`glyd doctor --report`'s) that says why.
     #[test]
     fn a_hung_step_ends_the_process_with_its_own_status_and_a_record() {
-        let root = std::env::temp_dir().join(format!("glyd-watchdog-child-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("u")).unwrap();
+        // (a directory of the test's own: a random name, made new and this account's alone)
+        let root = std::env::temp_dir().join(format!("glyd-watchdog-child-{}", crate::service::random_hex(16)));
+        std::fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::create_dir(root.join("u")).unwrap();
         let began = Instant::now();
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "server::watchdog::tests::child_with_a_hung_step", "--nocapture", "--test-threads", "1"])

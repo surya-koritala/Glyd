@@ -4796,11 +4796,13 @@ pub(crate) mod tests {
         fn embeds(&self, _both_ways: bool) -> Result<()> {
             Ok(())
         }
-        /// `hidden_of`'s rows: an input of more tokens than a chunk refused where it reads both ways, as the executor refuses it.
+        /// `hidden_of`'s rows: an input of more tokens than a chunk refused where it reads both ways, as the executor refuses it. Each input's pass takes
+        /// `decode_delay`, as a step does.
         fn hidden(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
             if tokens.is_empty() || (both_ways && tokens.len() > self.chunk) {
                 return Err(crate::ffi::Error(format!("an input of {} tokens, where a pass holds {}", tokens.len(), self.chunk)));
             }
+            std::thread::sleep(self.decode_delay);
             Ok(hidden_of(tokens, both_ways))
         }
         // (as a GPU's totals, bins and tokens of the row the draw sees, where it has candidates: a token taken out in none)

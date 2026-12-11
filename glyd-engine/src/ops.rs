@@ -555,7 +555,17 @@ pub struct Admission {
     pub aging: Duration,
     /// The operator's rules of the API keys (`--key-policy`): their labels, weights and priorities; given, each priority's turns are shared among the keys.
     pub keys: Option<KeyPolicy>,
+    /// The most inputs one request may ask an embedding, rerank, score or classify pass of (`--max-client-batch-size`, TGI's flag), and the most tokens of
+    /// them together (`--max-client-batch-tokens`): past either, 413.
+    pub max_inputs: usize,
+    pub max_input_tokens: usize,
 }
+
+/// The inputs one request may ask a pooling pass of (embeddings, rerank, score, classify) where the operator says no other: OpenAI's embeddings API's bound.
+pub const MAX_INPUTS: usize = 2048;
+
+/// The tokens of those inputs together where the operator says no other: OpenAI's embeddings API's bound of a request.
+pub const MAX_INPUT_TOKENS: usize = 300_000;
 
 impl Default for Admission {
     fn default() -> Admission {
@@ -575,6 +585,8 @@ impl Default for Admission {
             order: Order::Fcfs,
             aging: ORDER_AGING,
             keys: None,
+            max_inputs: MAX_INPUTS,
+            max_input_tokens: MAX_INPUT_TOKENS,
         }
     }
 }

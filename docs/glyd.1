@@ -172,6 +172,10 @@ Flags:
 .br
 \-\-max\-body\-bytes N
 .br
+\-\-max\-client\-batch\-size N
+.br
+\-\-max\-client\-batch\-tokens N
+.br
 \-\-max\-concurrent\-requests N
 .br
 \-\-max\-image\-fetch\-size N
@@ -434,6 +438,10 @@ Flags:
 \-\-long\-prefill\-token\-threshold\-adaptive
 .br
 \-\-max\-body\-bytes N
+.br
+\-\-max\-client\-batch\-size N
+.br
+\-\-max\-client\-batch\-tokens N
 .br
 \-\-max\-concurrent\-requests N
 .br
@@ -1043,6 +1051,12 @@ plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not th
 .TP
 .B \-\-max\-body\-bytes N
 the most bytes a request's body may be, as it comes and once inflated (TGI's \-\-payload\-limit): past it 413
+.TP
+.B \-\-max\-client\-batch\-size N
+the most inputs one embedding, rerank, score or classify request may ask for (TGI's flag): past it 413
+.TP
+.B \-\-max\-client\-batch\-tokens N
+the most tokens of one embedding, rerank, score or classify request's inputs together: past it 413
 .TP
 .B \-\-max\-concurrent\-requests N
 the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits

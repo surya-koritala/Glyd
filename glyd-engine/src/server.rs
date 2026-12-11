@@ -5178,6 +5178,9 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
         }
     }
     let alive = Alive(Arc::new(AtomicBool::new(true)));
+    // (its bound sized from the longest pass one round may hold: a prompt chunk, or an embedding's input, neither past the context)
+    rt.watch.set_longest_pass(shared.window);
+    rt.watch.resize(rt.prefill_rate());
     watchdog::watch(rt.clone(), alive.0.clone());
     std::thread::scope(|scope| {
         scope.spawn(move || {
@@ -5223,9 +5226,30 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                         return;
                     }
                     Job::Seq(sub) => sched.submit(sub),
+                    // (an embedding request's inputs, each its own pass and its own round of the watchdog: a request of many inputs is many rounds, none
+                    // longer than one input's pass, which the context bounds)
                     Job::Embed(e) => {
-                        let _timed = rt.watch.round();
-                        sched.embed(e)
+                        let mut rows = Vec::with_capacity(e.inputs.len());
+                        let mut failed = None;
+                        for input in e.inputs {
+                            let (one, back) = std::sync::mpsc::channel();
+                            {
+                                let _timed = rt.watch.round();
+                                sched.embed(crate::sched::Embed { inputs: vec![input], both_ways: e.both_ways, out: one });
+                            }
+                            match back.recv() {
+                                Ok(Ok(mut r)) => rows.append(&mut r),
+                                Ok(Err(err)) => {
+                                    failed = Some(err);
+                                    break;
+                                }
+                                Err(_) => {
+                                    failed = Some(crate::ffi::Error("the engine dropped the input".into()));
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = e.out.send(failed.map_or(Ok(rows), Err));
                     }
                     _ => {} // (the requests' own jobs went to their threads at the dispatcher)
                 }

@@ -1222,6 +1222,12 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     b.max_queued_tokens = count(&["max-queued-tokens", "max-num-queued-tokens"], "prompt tokens waiting")?;
     b.waiting_timeout = secs("waiting-timeout")?;
     b.running_timeout = secs("running-timeout")?;
+    if let Some(n) = count(&["max-client-batch-size"], "inputs of a request")? {
+        b.max_inputs = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = count(&["max-client-batch-tokens"], "tokens of a request's inputs")? {
+        b.max_input_tokens = usize::try_from(n).unwrap_or(usize::MAX);
+    }
     if let Some(n) = count(&["max-body-bytes", "payload-limit"], "bytes of a request's body")? {
         b.max_body = usize::try_from(n).unwrap_or(usize::MAX);
     }
@@ -1676,9 +1682,8 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             let asked = crate::kv_host::asked(a).unwrap_or(None);
             // (and the operator's settings of the scheduler, checked before the load)
             let knobs = knobs_of(a).unwrap_or_default();
-            // (the step watchdog's bound: the operator's, else sized from the plan's rate for a step of the engine's longest prompt chunk)
-            let rt = crate::runtime::context::Context::current();
-            rt.watch.set_bound(server::watchdog::bound_of(watchdog_of(a).unwrap_or(None), crate::sched::ModelStep::chunk(&*step), rt.prefill_rate()));
+            // (the step watchdog's bound: the operator's, else sized where the engine runs from the longest pass a round may hold)
+            crate::runtime::context::Context::current().watch.set_operator(watchdog_of(a).unwrap_or(None));
             let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
             if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
                 ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));

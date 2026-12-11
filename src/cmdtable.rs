@@ -228,6 +228,8 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("lora", "NAME=PATH", "a LoRA adapter served beside the model: a PEFT adapter's directory or its Hub id; a request whose model is NAME runs with it (once for each adapter)").on(&["serve"]),
     Flag::new("machine", "NAME|FILE", "plan for another computer: a preset (rtx4080s, h100, ...) or a JSON file, not the one this runs on").on(&["fit", "doctor", "bench"]),
     Flag::new("max-body-bytes", "N", "the most bytes a request's body may be, as it comes and once inflated (TGI's --payload-limit): past it 413").also(&["payload-limit"]).model("16777216 (16 MiB)").on(&["serve", "service"]),
+    Flag::new("max-client-batch-size", "N", "the most inputs one embedding, rerank, score or classify request may ask for (TGI's flag): past it 413").model("2048 (OpenAI's embeddings API's)").on(&["serve", "service"]),
+    Flag::new("max-client-batch-tokens", "N", "the most tokens of one embedding, rerank, score or classify request's inputs together: past it 413").model("300000 (OpenAI's embeddings API's)").on(&["serve", "service"]),
     Flag::new("max-concurrent-requests", "N", "the most requests for a reply in flight at once (TGI's flag): the next is answered 429 at once, `Model is overloaded`, and never waits").model("none (TGI's is 128)").on(&["serve", "service"]),
     Flag::new("max-image-fetch-size", "N", "the most bytes an image may be, fetched or in a data: URL (TGI's flag)").model("67108864 (64 MiB)").on(&["serve", "service"]),
     Flag::new("max-in-flight", "N", "the most requests for the engine in flight at once, waiting or running (each holds a thread while its reply is made): the next is answered 503 with Retry-After").model("8192").on(&["serve", "service"]),
