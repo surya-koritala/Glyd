@@ -271,9 +271,10 @@ GH
     bad() { echo "main-checks selftest: $*" >&2; exit 1; }
     head_sha=4ee98dab12da27b378ba118f58ed738c0c45324c
     # (run 48555046481 on 2026-12-10: tests-a's machine taken back at 13:25 UTC; the gate and the result failed after it)
-    lost_run() { # run tests-a's step conclusion, its annotation, its log's last line
-      jq -n --arg r "$1" '{jobs: [
-        {id: 1, name: "The Rust engine (tests, the Rust glyd'"'"'s routing) (tests-a)", conclusion: "failure", html_url: "https://github.com/owner/repo/actions/runs/\($r)/job/1"},
+    tests_a="The Rust engine (tests, the Rust glyd's routing) (tests-a)"
+    lost_run() { # run tests-a's step conclusion, its annotation, its log's last line [the job's name, where it is not tests-a]
+      jq -n --arg r "$1" --arg n "${5:-$tests_a}" '{jobs: [
+        {id: 1, name: $n, conclusion: "failure", html_url: "https://github.com/owner/repo/actions/runs/\($r)/job/1"},
         {id: 2, name: "Fast gate", conclusion: "failure", html_url: "https://github.com/owner/repo/actions/runs/\($r)/job/2"},
         {id: 3, name: "CI result", conclusion: "failure", html_url: "https://github.com/owner/repo/actions/runs/\($r)/job/3"},
         {id: 4, name: "Build & Test", conclusion: "success", html_url: "https://github.com/owner/repo/actions/runs/\($r)/job/4"}]}' > "$(put "repos/owner/repo/actions/runs/$1/jobs?per_page=100")"
@@ -297,7 +298,17 @@ GH
         || bad "$mode: the failed run ended $?: $out"
       case "$out" in *"would open"*"tests-a) (failure)"*"<!-- main-checks: other -->"*) ;; *) bad "$mode: a test failed of itself did not open the issue: $out" ;; esac
     done
-    echo "main-checks selftest: run 48555046481 (a job lost with its spot machine) opens nothing, at the gate and in a full run; a test failed of itself opens the issue"
+    # (the GPU tests in two parts, each a job of the run named "GPU / GPU (sm_89, N of 2, ...)": a part lost with its L4 machine opens nothing; a part that
+    # failed of itself opens the issue marked as the GPU job's alone)
+    gpu1="GPU / GPU (sm_89, 1 of 2, the kernels and every family's logits)"
+    lost_run 48555046483 cancelled "The operation was canceled." "2026-12-10T13:25:14.4147467Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped" "$gpu1"
+    out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=48555046483 SHA=$head_sha DRY_RUN=1 bash "$0" gate 2>&1) || bad "gate: the GPU part lost ended $?: $out"
+    case "$out" in *"died with its runner"*"no issue"*) ;; *) bad "gate: a GPU part lost with its machine was not let pass: $out" ;; esac
+    lost_run 48555046484 failure "Process completed with exit code 1." "moecheck peak GPU memory: 12410 MiB (0 MiB before it) of the card's 16376 MiB" "$gpu1"
+    out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=48555046484 SHA=$head_sha DRY_RUN=1 bash "$0" gate 2>&1) || bad "gate: the GPU part failed ended $?: $out"
+    case "$out" in *"would open"*"1 of 2"*"<!-- main-checks: gpu -->"*) ;; *) bad "gate: a GPU part failed of itself did not open the issue as the GPU job's: $out" ;; esac
+    echo "main-checks selftest: run 48555046481 (a job lost with its spot machine) opens nothing, at the gate and in a full run; a test failed of itself opens the issue;"
+    echo "  a part of the GPU tests lost with its machine opens nothing, and one failed of itself opens it marked as the GPU job's"
     ;;
 
   *) sed -n '2,23p' "$0"; exit 2 ;;
