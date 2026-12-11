@@ -1,0 +1,125 @@
+//! Qwen4's release on the presets and its hummingbird directory.
+//! A part of src/plan.rs's tests (`plan::tests`), kept in a file of its own.
+
+use super::*;
+
+/// The released tensors of a fixture model of the dynamic route's families whose penguin is planned from its files' headers (GLM-5.3-Flash's, Qwen3.8-Flash-Next's).
+/// Qwen4's release (its recorded headers, 105.8 GiB of files) as `glyd fit` plans it on the presets. Its n-gram table (128 shards, 39 GiB) and its
+/// embedding are read by rows from the checkpoint's files on every route, on no GPU (`tables::host_names`). The 16 GB card (rtx4080s, 64 GB of RAM):
+/// kestrel, the first of its levels that loads, its experts in the computer's memory at the level's block layout and a cache of them on the GPU; a
+/// 24 GB card: wren on the GPU, every expert on it; an H100: penguin on the dynamic route, every expert on it.
+#[test]
+fn qwen4_on_the_presets() {
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let dir = model_dir("qwen4", "Qwen4-35B-A3B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let fit = |m: &str| {
+        let words = ["fit", dir.to_str().unwrap(), "--machine", m].map(String::from);
+        fit_report(&crate::args::Args::from(words)).unwrap_or_else(|r| panic!("{m}: {}", r.what))
+    };
+    let f = fit("rtx4080s");
+    let j = &f.json;
+    assert_eq!((j["family"].as_str(), j["level"].as_str()), (Some("Qwen4"), Some("kestrel")), "{}", f.text);
+    let host = j["experts"]["host_bytes"].as_u64().or(j["experts"]["ram_bytes"].as_u64()).unwrap_or(0);
+    assert!(!j["experts"].is_null() && host > 20 << 30 && j["gpu_total_bytes"].as_u64().unwrap() <= 16 << 30, "{}", f.text);
+    assert!(f.text.contains("penguin        0.0 GiB  does not fit"), "{}", f.text);
+    let f = fit("rtx4090");
+    assert_eq!(f.json["level"].as_str(), Some("wren"), "{}", f.text);
+    assert!(f.json["experts"].is_null(), "{}", f.text);
+    let f = fit("h100");
+    assert_eq!(f.json["level"].as_str(), Some("penguin"), "{}", f.text);
+    assert!(f.text.contains("its tables read by rows"), "{}", f.text);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// A Qwen4 hummingbird directory as `glyd fit` plans it: its release's recorded headers less each decoder layer's routed experts, and each layer's record
+/// as `pack --layout hummingbird --usage` writes it (256 experts of 2,048 x 512, a third of them and more at three bits, the rest at two). On the 16 GB card
+/// (rtx4080s, 64 GB of memory): the hummingbird level, which the dynamic route sizes from the directory (its experts' bytes, the n-gram table and the
+/// embedding read on the host), the experts in the computer's memory with places of them on the GPU. A block level is refused for it.
+#[test]
+fn a_qwen4_hummingbird_directory_on_the_16_gb_card() {
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let dir = model_dir("qwen4-hb", "Qwen4-35B-A3B-hummingbird", &config);
+    let d = crate::runtime::describe::describe_config(&mc(&config)).unwrap();
+    let moe = crate::hb_pack::moe_layers(&d).unwrap();
+    let routed: std::collections::BTreeSet<String> = moe
+        .iter()
+        .flat_map(|l| [&l.gate_up, &l.down])
+        .flat_map(|x| match x {
+            crate::hb_pack::Experts::Each(v) => v.iter().flatten().cloned().collect::<Vec<_>>(),
+            crate::hb_pack::Experts::Stacked(n) => vec![n.clone()],
+        })
+        .collect();
+    let rest = crate::sizes::Table { rows: table.rows.into_iter().filter(|r| !routed.contains(&r.name)).collect() };
+    rest.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let bits: Vec<u64> = (0..256).map(|e| if e < 103 { 3 } else { 2 }).collect();
+    let layers: Vec<serde_json::Value> = moe
+        .iter()
+        .map(|l| {
+            serde_json::json!({"block": l.block, "layer": l.layer, "file": format!("experts-{:04}.safetensors", l.block), "width": 2048, "rot": 1024,
+                "inter": 512, "gated": true, "expert_bits": bits})
+        })
+        .collect();
+    let manifest = serde_json::json!({"format": crate::hb_pack::FORMAT, "level": "hummingbird",
+        "experts": {"format": crate::hb_pack::FORMAT, "recipe": "hb40", "rounding": "nearest", "layers": layers}});
+    std::fs::write(dir.join("glyd.json"), manifest.to_string()).unwrap();
+    let hb = crate::hb_pack::HbDir::open(&dir).unwrap().unwrap();
+    assert_eq!(hb.layers.len(), 40);
+    let fit = |m: &str, level: Option<&str>| {
+        let model = match level {
+            Some(l) => format!("{}:{l}", dir.display()),
+            None => dir.display().to_string(),
+        };
+        fit_report(&crate::args::Args::from(["fit", &model, "--machine", m].map(String::from)))
+    };
+    let f = fit("rtx4080s", None).unwrap_or_else(|r| panic!("{}", r.what));
+    let j = &f.json;
+    assert_eq!((j["family"].as_str(), j["level"].as_str()), (Some("Qwen4"), Some("hummingbird")), "{}", f.text);
+    let host = j["experts"]["host_bytes"].as_u64().or(j["experts"]["ram_bytes"].as_u64()).unwrap_or(0);
+    assert!(host > 8 << 30 && host <= hb.experts_bytes() * 11 / 10, "{host} of {}: {}", hb.experts_bytes(), f.text);
+    assert!(j["gpu_total_bytes"].as_u64().unwrap() <= 16 << 30, "{}", f.text);
+    // (its parameters the release's, its experts' counted from the records (files of their own, which its table does not list); the bits a weight of the
+    // plan its experts' 2 and 3 and the rest's lossless, the n-gram table read by rows left out: it said 24.2B parameters and 21.7 bits)
+    let sh = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap().shape;
+    let routed = 40.0 * 256.0 * 3.0 * 512.0 * 2048.0;
+    assert!((sh.routed - routed).abs() < 1.0 && sh.params() > 50e9, "{} parameters, {} routed: {}", sh.params(), sh.routed, f.text);
+    let said = f.text.split("Plan: hummingbird (").nth(1).and_then(|t| t.split(" bits)").next()).and_then(|b| b.parse::<f64>().ok());
+    assert!(said.is_some_and(|b| (3.0..7.0).contains(&b)), "{said:?} bits a weight: {}", f.text);
+    let r = fit("rtx4080s", Some("kestrel")).map(|f| f.text).unwrap_or_else(|r| r.what);
+    assert!(r.contains("is a hummingbird directory"), "{r}");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// The Qwen4 release asked at hummingbird where no directory of it is made (its recorded headers in a model directory): `fit` plans the level by the
+/// directory its first run makes (`sizing::hb_planned`: the release's tensors but its routed experts, each layer's experts at the recipe's bits), the
+/// experts in the computer's memory with places of them on the 16 GB card, and says what that run does: the corpus pass at kestrel with that plan's
+/// places, then the pack, about how long each takes and the directory's bytes. It planned penguin, the release as stored, and refused it there. With no
+/// level named it is kestrel, as before: a run does not start the pass of its own accord.
+#[test]
+fn a_qwen4_release_at_hummingbird_is_planned_by_the_directory_its_first_run_makes() {
+    let (config, table) = recorded_release("Qwen4-35B-A3B");
+    let dir = model_dir("qwen4-hb-make", "Qwen4-35B-A3B", &config);
+    table.write(&dir.join(crate::sizes::GGUF_TENSORS));
+    let model = format!("{}:hummingbird", dir.display());
+    let f = fit_report(&args(&["fit", &model, "--machine", "rtx4080s"])).unwrap_or_else(|r| panic!("{}", r.what));
+    let j = &f.json;
+    assert_eq!((j["family"].as_str(), j["level"].as_str()), (Some("Qwen4"), Some("hummingbird")), "{}", f.text);
+    assert!(j["experts"]["ram_bytes"].as_u64().or(j["experts"]["host_bytes"].as_u64()).is_some_and(|b| b > 8 << 30), "{}", f.text);
+    assert!(j["gpu_total_bytes"].as_u64().unwrap() <= 16 << 30, "{}", f.text);
+    let m = &j["hummingbird_make"];
+    assert_eq!((m["pass_level"].as_str(), m["pass_tokens"].as_u64()), (Some("kestrel"), Some(32768)), "{}", f.text);
+    assert!(m["pass_places"].as_u64().is_some_and(|p| p > 0 && p < 256), "{}", f.text);
+    // (the directory packed from the release on the PC was 57 GB)
+    assert!(m["bytes"].as_u64().is_some_and(|b| (50e9..65e9).contains(&(b as f64))), "{}", f.text);
+    assert!(m["pass_seconds"].as_f64().is_some_and(|s| s > 60.0) && m["pack_seconds"].as_f64().is_some_and(|s| s > 60.0), "{}", f.text);
+    assert!(f.text.contains("makes its hummingbird directory here, once (about") && f.text.contains("with the release at kestrel, "), "{}", f.text);
+    // (a planning directory is no directory a run loads)
+    let (plan_dir, made) = sizing::hb_planned(dir.to_str().unwrap()).unwrap().unwrap();
+    assert!(!made && crate::hb_pack::is_planned(&plan_dir));
+    // (held in memory, #449: `fit` writes nothing in the cache, and the guide's calculator, which writes no file, plans the level so too)
+    assert!(!plan_dir.exists() && plan_dir.starts_with(crate::hb_pack::PLANNED_ROOT), "{}", plan_dir.display());
+    // (no level named: kestrel, as before)
+    let un = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", "rtx4080s"])).unwrap();
+    assert_eq!(un.plan.chosen.as_ref().map(|c| c.level), Some("kestrel"), "{:?}", un.plan.options.iter().map(|o| o.level).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}

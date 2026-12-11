@@ -1,0 +1,438 @@
+//! The keys and values a plan reserves against the pools the executor makes: bytes a token, 12-bit pages, compressed rings, a shared pool, the swap area.
+//! A part of src/plan.rs's tests (`plan::tests`), kept in a file of its own.
+
+use super::*;
+
+/// The rows a step's draws see fit the dynamic route's work many times over at the most users a step takes and the largest vocabulary of the dynamic route's families
+/// (Gemma 4's 262,144): 64 MiB of the 3 GiB the work holds before the GPU's share.
+#[test]
+fn the_draws_rows_are_a_part_of_the_work() {
+    let most = draw_rows_bytes(262_144, crate::sched::MAX_USERS);
+    assert_eq!(most, 64 << 20);
+    assert!(most * 16 <= dynamic_work_of(0), "{most} of {}", dynamic_work_of(0));
+}
+
+/// The planner's keys and values a token (`Shape::kv_full`, `kv_sliding`) against what the executor's pools take a token (each ring's `token_bytes`, bf16), for a random case of each
+/// attention kind: plain and sliding attention (Gemma 4's), the gated attention beside recurrent layers (Qwen3.5's layout), latent attention with its indexer's sparse keys
+/// (GLM-5.3-Flash's toy case, as glmrandom makes it), compressed entries beside a window and an indexer (DeepSeek-V4's small random case). The same bytes, exactly.
+#[cfg(feature = "dev")]
+#[test]
+fn the_planners_keys_and_values_a_token_are_the_pools() {
+    use crate::dynamic::Stage;
+    let fixture = |f: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(f)).unwrap();
+    let qwen35: serde_json::Value = serde_json::from_str(&fixture("qwen35_tiny_manifest.json")).unwrap();
+    let q35 = qwen35["config"].as_str().unwrap().to_string();
+    let glm = fixture("glm5_next_toy_config.json");
+    // (a manifest's config: the text its `config` holds)
+    let fixture_config = |f: &str| serde_json::from_str::<serde_json::Value>(&fixture(f)).unwrap()["config"].as_str().unwrap().to_string();
+    let cases: Vec<(&str, String, crate::dynamic::ModelDesc)> = vec![
+        ("plain and sliding attention", crate::logits::GEMMA4_RANDOM_CONFIG.to_string(), {
+            crate::dynamic::gemma4::describe(&crate::gemma4::ConfigG4::parse(crate::logits::GEMMA4_RANDOM_CONFIG, None, false).unwrap())
+        }),
+        ("gated attention beside recurrent layers", q35.clone(), {
+            let c = crate::qwen35::Config35::parse(&q35, "qwen35", None).unwrap();
+            crate::dynamic::qwen35::describe(&c, &Stage::whole(c.layers)).unwrap()
+        }),
+        ("latent attention and its indexer's keys", glm.clone(), {
+            let c = crate::glm::ConfigGlm::parse(&glm, "GLM-5.3-Flash", None).unwrap();
+            crate::dynamic::glm::describe(&c, &Stage::whole(c.layers)).unwrap()
+        }),
+        ("plain attention in layers run twice (looped depth)", fixture_config("nanbeige_tiny_manifest.json"), {
+            let text = fixture_config("nanbeige_tiny_manifest.json");
+            let kinds = crate::runtime::describe::describe(&serde_json::from_str(&text).unwrap()).unwrap();
+            crate::dynamic::lower::dense(&kinds, vec![2], 4096).unwrap()
+        }),
+        ("compressed entries, a window and an indexer", crate::dsv4_ref::SMALL_CONFIG.to_string(), {
+            let c = crate::deepseek_v4::ConfigV4::parse(crate::dsv4_ref::SMALL_CONFIG, "random", None).unwrap();
+            let vo = crate::dynamic::deepseek_v4::V4Opts::of(crate::weights::Layout::Tiered, 1024);
+            let kinds = crate::runtime::describe::describe(&serde_json::from_str(crate::dsv4_ref::SMALL_CONFIG).unwrap()).unwrap();
+            crate::dynamic::lower::deepseek_v4(&kinds, vec![1], 1 << 20, &Stage::whole(c.layers), &vo).unwrap()
+        }),
+    ];
+    let mut bad = Vec::new();
+    for (kind, text, d) in &cases {
+        let sh = Shape::from_config(text).unwrap();
+        let full: usize = d.rings.iter().filter(|r| r.window == 0).map(|r| r.token_bytes()).sum();
+        let sliding: usize = d.rings.iter().filter(|r| r.window > 0).map(|r| r.token_bytes()).sum();
+        eprintln!("{kind}: the pools {full} + {sliding} (sliding) bytes a token, the planner {} + {}", sh.kv_full, sh.kv_sliding);
+        if (sh.kv_full, sh.kv_sliding) != (full as f64, sliding as f64) {
+            bad.push(format!("{kind}: the pools {full} + {sliding}, the planner {} + {}", sh.kv_full, sh.kv_sliding));
+        }
+        // (in 12-bit pages: each ring the pages take (kv12::shapes) at the planner's bytes a token there, which kv12check holds to the pages' own; the others as bf16)
+        let taken: Vec<Option<crate::dynamic::kv12::KvShape>> = (0..d.rings.len()).map(|r| crate::dynamic::kv12::pages_shape(d, r)).collect();
+        let bytes = |i: usize| taken[i].as_ref().map_or(d.rings[i].token_bytes(), |k| sizing::kv12_token_bytes(k.heads, k.channels, k.one) as usize);
+        let full12: usize = (0..d.rings.len()).filter(|&i| d.rings[i].window == 0).map(bytes).sum();
+        let sliding12: usize = (0..d.rings.len()).filter(|&i| d.rings[i].window > 0).map(bytes).sum();
+        eprintln!("{kind}: in 12-bit pages the pools {full12} + {sliding12}, the planner {} + {}", sh.kv12_full, sh.kv12_sliding);
+        if (sh.kv12_full, sh.kv12_sliding) != (full12 as f64, sliding12 as f64) {
+            bad.push(format!("{kind}: in 12-bit pages the pools {full12} + {sliding12}, the planner {} + {}", sh.kv12_full, sh.kv12_sliding));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// The rings of each family whose description the 12-bit pages take, as the planner reads them from the config and as the executor's pools take them
+/// (`kv12::pages_shape`): a random case of Gemma 4 (sliding rings of 256 channels, K = V global ones of 512) and the gemma-4-12B release's config, the Qwen3.5
+/// layout's gated attention (and its wide case), the plain dense kind, Kimi-K3's and GLM-5.3-Flash's latents: (heads, channels, one stream, window) each.
+#[cfg(feature = "dev")]
+fn twelve_bit_cases() -> Vec<(&'static str, String, Vec<(usize, usize, bool, usize)>)> {
+    use crate::dynamic::Stage;
+    let manifest = |f: &str| -> String {
+        let v: serde_json::Value = serde_json::from_str(&fixture(f)).unwrap();
+        v["config"].as_str().map(String::from).unwrap_or_else(|| v["config"].to_string())
+    };
+    let rings = |d: &crate::dynamic::ModelDesc| -> Vec<(usize, usize, bool, usize)> {
+        let mut v: Vec<_> =
+            (0..d.rings.len()).filter_map(|r| crate::dynamic::kv12::pages_shape(d, r)).map(|s| (s.heads, s.channels, s.one, s.window)).collect();
+        v.sort_unstable();
+        v
+    };
+    let gemma = |text: &str| rings(&crate::dynamic::gemma4::describe(&crate::gemma4::ConfigG4::parse(text, None, false).unwrap()));
+    let q35 = |text: &str| {
+        let c = crate::qwen35::Config35::parse(text, "qwen35", None).unwrap();
+        rings(&crate::dynamic::qwen35::describe(&c, &Stage::whole(c.layers)).unwrap())
+    };
+    let dense = |text: &str| {
+        let dir = std::env::temp_dir().join(format!("glyd-plan-twelve-dense-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), text).unwrap();
+        let d = crate::dynamic::dense::lowered(&dir).unwrap_or_else(|e| panic!("{}", e.msg));
+        let _ = std::fs::remove_dir_all(&dir);
+        rings(&d)
+    };
+    let kimi: serde_json::Value = serde_json::from_str(&fixture("headers/Kimi-K3.json")).unwrap();
+    let kimi = kimi["config"].as_str().unwrap().to_string();
+    let kc = crate::kimi::ConfigKimi::parse(&kimi, "Kimi-K3", None).unwrap();
+    let kd = crate::dynamic::kimi::describe(&kc, &Stage::whole(kc.layers), &vec![(true, true); kc.layers], false).unwrap();
+    let glm = fixture("glm5_next_toy_config.json");
+    let gc = crate::glm::ConfigGlm::parse(&glm, "GLM-5.3-Flash", None).unwrap();
+    let gd = crate::dynamic::glm::describe(&gc, &Stage::whole(gc.layers)).unwrap();
+    // (GLM-5.3's full-size layout, its random case's config: the latent attention on every layer, its indexer's ring bf16)
+    let dsa = fixture("glm_moe_dsa_toy_config.json");
+    let dk = crate::runtime::describe::describe(&serde_json::from_str(&dsa).unwrap()).unwrap();
+    let dd = crate::dynamic::lower::latent_moe(&dk, Vec::new(), 4096, &Stage::whole(dk.desc.blocks.len() / 2)).unwrap_or_else(|e| panic!("{}", e.msg));
+    let (g4, g12, q, qw, dn) = (
+        crate::logits::GEMMA4_RANDOM_CONFIG.to_string(),
+        fixture("gemma4_12b_config.json"),
+        manifest("qwen35_tiny_manifest.json"),
+        manifest("qwen35_wide_tiny_manifest.json"),
+        manifest("dense_tiny_manifest.json"),
+    );
+    vec![
+        ("gemma4 (random)", g4.clone(), gemma(&g4)),
+        ("gemma-4-12B", g12.clone(), gemma(&g12)),
+        ("qwen35 (random)", q.clone(), q35(&q)),
+        ("qwen35-wide (random)", qw.clone(), q35(&qw)),
+        ("dense (random)", dn.clone(), dense(&dn)),
+        ("Kimi-K3", kimi, rings(&kd)),
+        ("glm (random)", glm, rings(&gd)),
+        ("glm-dsa (random)", dsa, rings(&dd)),
+    ]
+}
+
+/// The planner's 12-bit rings from a config hold the executor's pools' (`twelve_bit_cases`), every family whose description the pages take, each at the pool's
+/// bytes a token and once-only bytes (`kv12::token_bytes`, `kv12::once_bytes`, the pool's own functions): the load plans of the families whose runs put their
+/// keys and values in the pages (Gemma 4's `ConfigG4::rings12`, the plain dense kind's `sizing::dense_rings`) are the pools' rings exactly; the general plan's
+/// (`Shape::kv12_rings`) every pool ring at least (Kimi-K3's config names its delta-attention layers in its own key, which the general plan does not read: it
+/// counts every layer a latent attention, more bytes and never fewer).
+#[cfg(feature = "dev")]
+#[test]
+fn the_planners_twelve_bit_rings_are_the_pools() {
+    let tuples = |v: &[crate::dynamic::kv12::KvShape]| {
+        let mut t: Vec<_> = v.iter().map(|s| (s.heads, s.channels, s.one, s.window)).collect();
+        t.sort_unstable();
+        t
+    };
+    let cases = twelve_bit_cases();
+    for (name, text, pools) in &cases {
+        assert!(!pools.is_empty(), "{name}: no ring in 12-bit pages");
+        let mut planned = tuples(&Shape::from_config(text).unwrap().kv12_rings);
+        eprintln!("{name}: {} rings in 12-bit pages, the general plan counts {}", pools.len(), planned.len());
+        for r in pools {
+            let at = planned.iter().position(|x| x == r).unwrap_or_else(|| panic!("{name}: the general plan does not count a ring {r:?}"));
+            planned.remove(at);
+        }
+        if name.contains("gemma") {
+            assert_eq!(&tuples(&crate::gemma4::ConfigG4::parse(text, None, false).unwrap().rings12()), pools, "{name}: Gemma 4's load plan's rings");
+        }
+        if name.starts_with("dense") {
+            assert_eq!(
+                &tuples(&sizing::dense_rings(&crate::weights::Config::parse(text, "c", None).unwrap(), true)),
+                pools,
+                "{name}: the dense load plan's rings"
+            );
+        }
+    }
+    assert_eq!(cases.len(), 8);
+}
+
+/// The rule (R4b, #332): a plan never promises more tokens than the pool it sizes holds, in bf16 pages and in 12-bit pages. Gemma 4's load plan (the random case's
+/// config and gemma-4-12B's: sliding rings of 256, K = V global ones of 512) and the plain dense kind's (the random case's config and the 36-layer shape), for one user
+/// and eight, served, on GPUs whose memory binds the context: a pool made by the executor's rule (`Dyn::page` of a plan's bytes: what the 12-bit pages spend once
+/// and each group's block 0 off the top, then `rows::pool_blocks` over each group's bytes a token, every sliding group a window and a chunk a sequence) from the
+/// plan's keys and values holds one sequence's planned context (the plan's users share the pool: `fewer`), and the plan's reserve over the executor's
+/// (`Dyn::page`'s 512 MiB) holds the block tables.
+#[cfg(feature = "dev")]
+#[test]
+fn a_plan_never_promises_more_tokens_than_its_pool_holds() {
+    use crate::dynamic::kv12;
+    let gib = 1u64 << 30;
+    // (the pool of a plan: groups (bytes a token, its sliding window or 0) of 12-bit rings where `twelve`, else bf16; what the pages spend once; one sequence's context
+    // held, every group)
+    let pool_holds = |p: &LoadPlan, groups: &[(u64, usize)], rings: &[kv12::KvShape], zero: u64| -> bool {
+        // (the loader's budget: the plan's bytes less what the 12-bit pages spend once and each group's block 0, `rows::SeqRoom::pool_budget`)
+        let (once, chunk) = (kv12::once_bytes(rings, p.context, p.chunk) + zero, p.chunk);
+        let per: Vec<usize> = groups.iter().map(|g| g.0 as usize).collect();
+        let keep: Vec<Option<usize>> = groups.iter().map(|g| (g.1 > 0).then_some(g.1 + chunk)).collect();
+        let covers = vec![16; groups.len()];
+        let most: Vec<usize> = keep.iter().map(|&k| p.users * crate::dynamic::seq_blocks(k, p.context, 16)).collect();
+        let tables = (p.users * groups.len() * p.context.div_ceil(16) * 4) as u64;
+        let budget = p.kv.saturating_sub(once) as usize;
+        let least: Vec<usize> = keep.iter().map(|&k| crate::dynamic::seq_blocks(k, p.context, 16)).collect();
+        let blocks = crate::dynamic::pool_blocks(budget, &per, &covers, &keep, &most, &least);
+        tables <= reserve_of(0) - (512 << 20)
+            && blocks.iter().zip(&keep).all(|(&b, k)| match k {
+                Some(k) => b >= crate::dynamic::seq_blocks(Some(*k), p.context, 16),
+                None => b * 16 >= p.context,
+            })
+    };
+    let mut checked: Vec<(u32, bool, usize)> = Vec::new();
+    for text in [crate::logits::GEMMA4_RANDOM_CONFIG.to_string(), fixture("gemma4_12b_config.json")] {
+        let cfg = crate::gemma4::ConfigG4::parse(&text, None, false).unwrap();
+        for (twelve, users) in [(false, 1), (true, 1), (false, 8), (true, 8)] {
+            for room in [2u64 << 20, 8 << 20, 32 << 20, 64 << 20, 256 << 20, gib, 6 * gib, 16 * gib] {
+                let lv = sizing::level_of(&args(&["run", "g"]), "g", "g", crate::weights::Layout::Tiered, &mc(&text), None, None, Some(LOSSY_CTX)).unwrap();
+                let n = sizing::LevelOf { weights: 0, bf16: 0, ..lv }.needs(crate::weights::Layout::Tiered, users, twelve, true, 0);
+                let free = reserve_of(0) + LOSSY_WORK + room;
+                let Ok(p) = sizing::one_gpu(&n, free, None, "g") else { continue };
+                let bytes = |k: crate::gemma4::KindG4| {
+                    let (d, nk, _) = cfg.attn_of(k);
+                    let s = kv12::ring_shape(nk, d, cfg.heads, 0, false).filter(|_| twelve);
+                    s.map_or((nk * d * 4) as u64, |s| kv12::token_bytes(s.heads, s.channels, s.one))
+                };
+                let count = |k: crate::gemma4::KindG4| cfg.kinds.iter().filter(|&&x| x == k).count() as u64;
+                let groups = [
+                    (count(crate::gemma4::KindG4::Sliding) * bytes(crate::gemma4::KindG4::Sliding), cfg.window),
+                    (count(crate::gemma4::KindG4::Global) * bytes(crate::gemma4::KindG4::Global), 0),
+                ];
+                let rings = if twelve { cfg.rings12() } else { Vec::new() };
+                assert!(
+                    pool_holds(&p, &groups, &rings, sizing::block_zero(&cfg.group_token_bytes())),
+                    "Gemma 4 ({} layers), {} pages, {users} users, {room} bytes: {p:?}",
+                    cfg.layers,
+                    if twelve { "12-bit" } else { "bf16" }
+                );
+                checked.push((cfg.layers as u32, twelve, users));
+            }
+        }
+    }
+    let dense_case: serde_json::Value = serde_json::from_str(&fixture("dense_tiny_manifest.json")).unwrap();
+    for text in [dense_case["config"].as_str().map(String::from).unwrap_or_else(|| dense_case["config"].to_string()), DENSE_36L.to_string()] {
+        let cfg = crate::weights::Config::parse(&text, "c", None).unwrap_or_else(|e| panic!("{}", e.msg));
+        for (twelve, users) in [(false, 1), (true, 1), (false, 8), (true, 8)] {
+            for room in [2u64 << 20, 8 << 20, 32 << 20, 64 << 20, 256 << 20, gib, 6 * gib, 16 * gib] {
+                let n = sizing::dense_needs(&cfg, "dense", crate::weights::Layout::Tiered, users, false, twelve, true);
+                let free = n.weights + reserve_of(0) + n.chunks.last().unwrap().1 + room;
+                let Ok(p) = sizing::one_gpu(&n, free, None, "g") else { continue };
+                let groups = [(sizing::kv_per_token(&cfg, twelve), 0)];
+                assert!(
+                    pool_holds(&p, &groups, &sizing::dense_rings(&cfg, twelve), sizing::block_zero(&[sizing::kv_per_token(&cfg, false)])),
+                    "dense ({} layers), {} pages, {users} users, {room} bytes: {p:?}",
+                    cfg.layers,
+                    if twelve { "12-bit" } else { "bf16" }
+                );
+                checked.push((1000 + cfg.layers as u32, twelve, users));
+            }
+        }
+    }
+    checked.dedup();
+    // (every config, page format and user count: some plan of each checked)
+    assert_eq!(checked.len(), 16, "{checked:?}");
+}
+
+/// Both formats of the keys and values are lossless, so a plan takes the 12-bit pages GLYD_KV=lossless asks for only where they reserve no more than bf16
+/// (`sizing::one_gpu_pages`). One user at gemma-4-12B's whole context (262,144 tokens) reserves more in them than in bf16 (their worst case beside the tokens:
+/// a raw slab for every page of the sequence and the rows a pass unpacks): on an L4 and an RTX 4080 SUPER the plan is bf16's, its level bf16's (penguin on
+/// the L4, as the plan was before that worst case was counted; linnet on the 4080 SUPER, where the 12-bit pages were planned at kestrel in fewer bytes than
+/// their pools take). Eight users share the worst case: on the L4 the 12-bit pages plan more tokens each than bf16, at the same level. The plan says which.
+#[test]
+fn the_twelve_bit_pages_are_planned_only_where_they_reserve_no_more_than_bf16() {
+    let text = fixture("gemma4_12b_config.json");
+    let cfg = crate::gemma4::ConfigG4::parse(&text, None, false).unwrap();
+    let (w, bf16) = cfg.weight_bytes(crate::weights::Layout::Tiered);
+    let kv = |twelve: bool, users: usize, ctx: usize| {
+        let lv = sizing::level_of(&args(&["run", "g"]), "g", "g", crate::weights::Layout::Tiered, &mc(&text), None, None, Some(ctx)).unwrap();
+        assert_eq!((lv.weights, lv.bf16), (w, bf16));
+        lv.needs(crate::weights::Layout::Tiered, users, twelve, true, 0).kv(users as u64, ctx)
+    };
+    assert!(kv(true, 1, 262_144) > kv(false, 1, 262_144) && kv(true, 8, 19_680) < kv(false, 8, 19_680));
+    let dir = model_dir("kvformat", "gemma-4-12B", &text);
+    let m = dir.to_str().unwrap();
+    let plan = |lossless: bool, words: &[&str]| -> LoadPlan {
+        sizing::asking_lossless(lossless, || planned(&args(words))).unwrap().plan.chosen.and_then(|c| c.load).expect("a plan")
+    };
+    for (preset, level) in [("l4", "penguin"), ("rtx4080s", "linnet")] {
+        let words = ["serve", m, "--machine", preset, "--users", "1", "--no-draft", "--context", "262144"];
+        let (b, t) = (plan(false, &words), plan(true, &words));
+        assert_eq!(t, b, "{preset}: one user at the whole context is planned as in bf16");
+        assert_eq!((t.level, t.context, t.kv_format()), (level, 262_144, "bf16"), "{preset}");
+        assert!(t.json(m).contains(r#""kv_format":"bf16""#) && t.text().contains("keys and values in bf16"), "{}", t.text());
+    }
+    let words = ["serve", m, "--machine", "l4", "--users", "8", "--no-draft"];
+    let (b, t) = (plan(false, &words), plan(true, &words));
+    assert!(t.kv12 && !b.kv12 && t.level == b.level && t.context > b.context, "bf16 {b:?}, 12-bit {t:?}");
+    assert!(t.json(m).contains(r#""kv_format":"12-bit""#) && t.text().contains("keys and values in 12-bit pages"), "{}", t.text());
+}
+
+/// A check that runs the 12-bit pages where a server's plan is bf16's asks for the plan made for them (`sizing::twelve_always`): one user at 32,768 tokens of
+/// gemma-4-12B on an L4 is planned in bf16 for a server (the pages' worst case beside the tokens reserves more), and in 12-bit pages of more bytes for the
+/// check, which the loader's pools then take. Without the pages asked for (no GLYD_KV=lossless) the plan stays bf16's.
+#[test]
+fn a_check_asks_for_the_twelve_bit_plan_where_a_servers_is_bf16() {
+    let text = fixture("gemma4_12b_config.json");
+    let dir = model_dir("kvalways", "gemma-4-12B", &text);
+    let m = dir.to_str().unwrap();
+    let words = ["serve", m, "--machine", "l4", "--users", "1", "--no-draft", "--context", "32768"];
+    let plan = |lossless: bool, always: bool| -> LoadPlan {
+        sizing::always_twelve(always, || sizing::asking_lossless(lossless, || planned(&args(&words))))
+            .unwrap()
+            .plan
+            .chosen
+            .and_then(|c| c.load)
+            .expect("a plan")
+    };
+    let (server, check, plain) = (plan(true, false), plan(true, true), plan(false, true));
+    assert_eq!((server.kv_format(), server.context), ("bf16", 32_768), "{server:?}");
+    assert_eq!((check.kv_format(), check.context, check.level), ("12-bit", 32_768, server.level), "{check:?}");
+    assert!(check.kv > server.kv, "the 12-bit pages of one user reserve more: {} against {}", check.kv, server.kv);
+    assert_eq!(plain, plan(false, false), "no pages asked for: bf16's plan whatever the check's switch");
+    assert_eq!(plain.kv_format(), "bf16");
+}
+
+/// The swap area (R4d) is twice the GPU cache it backs, no more than the computer has free less its margin (what the expert store's host tier pinned is not free), and none
+/// where that margin is all there is.
+/// #247: the service plans a model before its load for the room its idle models would leave (`service::PLAN_ROOM`): the GPU with the most free is planned
+/// with that much, never past its memory in all nor below what is free; the others as they are.
+#[test]
+fn a_plan_before_a_service_load_is_made_for_the_room_said() {
+    let gib = 1u64 << 30;
+    let mut d = vec![gpu("a", Vendor::Nvidia, (8, 9), 24.0, 2.0, 13000), gpu("b", Vendor::Nvidia, (8, 9), 24.0, 6.0, 13000)];
+    with_room(&mut d, Some(20 * gib));
+    assert_eq!((d[0].free, d[1].free), (2 * gib, 20 * gib));
+    with_room(&mut d, Some(40 * gib));
+    assert_eq!(d[1].free, 24 * gib, "no more than the GPU has");
+    with_room(&mut d, Some(gib));
+    assert_eq!(d[1].free, 24 * gib, "no less than is free");
+    let mut e = vec![gpu("c", Vendor::Nvidia, (8, 9), 16.0, 3.0, 13000)];
+    with_room(&mut e, None);
+    assert_eq!(e[0].free, 3 * gib);
+}
+
+#[test]
+fn the_swap_area_is_twice_the_cache_within_what_the_host_left() {
+    let gib = 1u64 << 30;
+    assert_eq!(swap_area(4 * gib, Some(64 * gib)), 8 * gib);
+    assert_eq!(swap_area(4 * gib, Some(10 * gib)), 4 * gib, "10 GiB free, 6 kept");
+    // (32 GiB free before 20 GiB of experts were pinned: 12 left, 6 kept)
+    assert_eq!(swap_area(8 * gib, Some(12 * gib)), 6 * gib);
+    assert_eq!(swap_area(4 * gib, Some(5 * gib)), 0);
+    assert_eq!(swap_area(3 * gib, None), 6 * gib);
+    // #569: the host tier of KV pages: what is asked, else 8 GiB, within what is free less the margin and the swap area (the experts' share spent already)
+    assert_eq!(kv_host_tier(None, Some(64 * gib), 8 * gib), KV_HOST_DEFAULT);
+    assert_eq!(kv_host_tier(Some(40 * gib), Some(64 * gib), 8 * gib), 40 * gib);
+    assert_eq!(kv_host_tier(Some(60 * gib), Some(64 * gib), 8 * gib), 50 * gib, "64 free, 6 kept, 8 for the swap area");
+    assert_eq!((kv_host_tier(Some(0), Some(64 * gib), 0), kv_host_tier(None, Some(5 * gib), 0), kv_host_tier(Some(gib), None, 0)), (0, 0, gib));
+    // what `fit` counts of it where --kv-host-memory asks: with no weights in the computer's memory, the ask within what is free less the margin; the line says so
+    assert_eq!(kv_host_of(8 * gib, 64 * gib, None), (8 * gib, 8 * gib));
+    assert_eq!(kv_host_of(80 * gib, 64 * gib, None), (58 * gib, 58 * gib));
+    let t = kv_host_text(80 * gib, 58 * gib, 58 * gib, 64 * gib);
+    assert!(t.contains("58.0 GiB of the 80.0 GiB asked") && t.ends_with("58.0 GiB of it in all with the plan's weights there, of 64.0 GiB free."), "{t}");
+    assert!(!kv_host_text(8 * gib, 8 * gib, 8 * gib, 64 * gib).contains("asked"));
+}
+
+/// A plan whose users share pools of blocks holds at most what the GPU has left for them (at least one's context): on an A10 (23 GB) a dense model of 8B parameters served to 8 at
+/// 16,384 tokens was planned at 31,867 MiB, eight full contexts, where the server took 21,889. And its decode reads penguin's weights in the layout it loads
+/// (the 12-bit one off Ada: 11.10 GB measured on the A10 and the A100, where the level's tiered 10.75 bits counted 10.17), at that layout's share.
+#[test]
+fn a_shared_pool_is_planned_within_the_gpu() {
+    let dir = model_dir("pool", "dense-36l", DENSE_36L);
+    let m = dir.to_str().unwrap();
+    for machine in ["l4", "rtx4090", "a6000"] {
+        let p = planned(&args(&["serve", m, "--users", "8", "--ctx", "16384", "--machine", machine])).unwrap().plan.chosen.and_then(|c| c.load).unwrap();
+        let one = p.kv / 8;
+        assert!(p.gpu_total() <= p.free && p.users == 8 && p.context == 16384, "{machine}: {}", p.text());
+        assert!(p.kv >= 16384 * crate::plan::sizing::kv_per_token(&crate::weights::Config::parse(DENSE_36L, "c", None).unwrap(), false) && one > 0);
+    }
+    let sh = Shape::from_config(DENSE_36L).unwrap();
+    let m = Machine::preset("a6000").unwrap();
+    let mut lp = one_gpu_plan(Kind::Qwen3, "penguin");
+    lp.layout = crate::weights::Layout::Twelve;
+    let f = features(&sh, &m, 0, &lp, 1088.0, 1);
+    assert_eq!((f["lossless"].as_bool(), f["twelve"].as_bool()), (Some(true), Some(true)));
+    let (w12, _) = reads_of(&sh, 12.04, 12.04, 1088.0, 1.0);
+    assert_eq!(f["weight_bytes"].as_f64(), Some(w12));
+    lp.layout = crate::weights::Layout::Tiered;
+    assert_eq!(features(&sh, &m, 0, &lp, 1088.0, 1)["twelve"].as_bool(), Some(false));
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// A served lossy level's pools hold the context its plan gives where a ring is compressed (Qwen4's indexer: an entry every 4 tokens). The executor's
+/// rule (`Dyn::page`: the plan's bytes less the sequence's states and each group's block 0, then `rows::pool_blocks` over each group's bytes a token)
+/// holds one sequence's whole context in every group from the plan's keys and values. A group's block 0 is 16 of its rows, a compressed ring's row an
+/// entry: the plan had counted it at a token's bytes, 30,720 bytes short, and `serve` of the release stopped at its pools a block short of the context.
+#[test]
+fn a_served_lossy_levels_pools_hold_a_compressed_rings_context() {
+    let (config, _) = recorded_release("Qwen4-35B-A3B");
+    let c = mc(&config);
+    for (layout, ctx) in [(crate::weights::Layout::Int6, 8192usize), (crate::weights::Layout::Int4, 32768)] {
+        let at = ctx.to_string();
+        let a = args(&["serve", "Qwen/Qwen4-35B-A3B", "--context", &at, "--users", "1"]);
+        let lv = sizing::level_of(&a, "Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B", layout, &c, None, None, Some(ctx)).unwrap_or_else(|r| panic!("{}", r.what));
+        let kv = lv.needs(layout, 1, false, true, 0).kv(1, ctx);
+        // (the sequence's rings and states as the loader lowers the model for the context: `qwen4x::stage_held`)
+        let low = crate::dynamic::split::lowered_of(&c, ctx + lv.chunk + 16).unwrap();
+        assert!(low.rings.iter().any(|r| r.ratio > 1) && low.rings.iter().all(|r| r.window == 0), "{:?}", low.rings);
+        let sr = crate::dynamic::SeqRoom::of(&low, ctx, lv.chunk);
+        let keep = vec![None; sr.per.len()];
+        let blocks = crate::dynamic::pool_blocks(sr.pool_budget(1, kv, 0), &sr.per, &sr.covers, &keep, &sr.least, &sr.least);
+        for (g, &b) in blocks.iter().enumerate() {
+            assert!(b >= ctx.div_ceil(sr.covers[g]), "{layout:?} at {ctx}: group {g} ({} tokens a block) holds {b} blocks of {blocks:?}", sr.covers[g]);
+        }
+    }
+}
+
+/// The 12-bit pages by kind on the dynamic route, at the releases' shapes (#332: Qwen3.8-27B's heads of 256, Kimi-K3's latents of 512 + 64, GLM-5.3-Flash's
+/// latents): every ring the pages take is fewer bytes a token in them than in bf16 (`SeqRoom::pages`; the latent's 576 values as 5 heads of 128, one stream),
+/// so 32 users at 8,192 tokens each reserve less in them than in bf16 (`SeqRoom::most_bytes`, the rule's figure), and one user at the context more (what the
+/// pages spend once: a raw slab for every page of the sequence and the rows a pass unpacks).
+#[test]
+fn the_releases_attention_kinds_reserve_less_in_twelve_bit_pages_for_many_users() {
+    let q35 = json::parse(&fixture("qwen35_configs.json")).unwrap();
+    let kimi: serde_json::Value = serde_json::from_str(&fixture("headers/Kimi-K3.json")).unwrap();
+    let cases = [
+        ("Qwen3.8-27B", json::to_compact(q35.get("Qwen/Qwen3.8-27B").unwrap())),
+        ("Kimi-K3", kimi["config"].as_str().unwrap().to_string()),
+        ("GLM-5.3-Flash", fixture("glm5_next_config.json")),
+    ];
+    let ctx = 8192;
+    for (name, text) in cases {
+        let c = crate::runtime::config::ModelConfig::parse(&text).unwrap();
+        let low = crate::dynamic::split::lowered_of(&c, ctx + sizing::DYN_CHUNK + 16).unwrap_or_else(|e| panic!("{name}: {}", e.msg));
+        let b = crate::dynamic::SeqRoom::of(&low, ctx, sizing::DYN_CHUNK);
+        let t = crate::dynamic::SeqRoom::pages(&low, ctx, sizing::DYN_CHUNK).unwrap_or_else(|| panic!("{name}: no ring in 12-bit pages"));
+        let taken = crate::dynamic::twelve_bit_rings(&low).into_iter().flatten().count();
+        eprintln!(
+            "{name}: {taken} rings in 12-bit pages, {:?} bytes a token against bf16's {:?}; once {} bytes; 32 users {} against {}, one {} against {}",
+            t.per,
+            b.per,
+            t.once,
+            t.most_bytes(32),
+            b.most_bytes(32),
+            t.most_bytes(1),
+            b.most_bytes(1)
+        );
+        assert!(taken > 0 && t.once > 0 && t.per.iter().zip(&b.per).all(|(x, y)| x <= y) && t.per != b.per, "{name}");
+        assert!(t.most_bytes(32) < b.most_bytes(32), "{name}: 32 users reserve less in 12-bit pages");
+        assert!(t.most_bytes(1) > b.most_bytes(1), "{name}: one user reserves more in 12-bit pages");
+    }
+}
