@@ -111,6 +111,11 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
             }
         }
     }
+    // `--offline` (GLYD_OFFLINE, HF_HUB_OFFLINE): nothing is asked of the network by any command (src/net.rs). Said before a model's name is read, so that a GGUF
+    // repo or a quantized checkpoint (read below) is looked for in the Hub's cache alone: `fit MODEL --offline` listed the Hub for a GGUF repo
+    if a.has("offline") {
+        crate::net::set_offline();
+    }
     // a model given by its short name (qwen3.5:27b) is its Hub repo from here on (src/models.rs)
     if let Err(e) = crate::models::resolve_args(&mut a) {
         eprintln!("{prog}: {e}");
@@ -140,10 +145,6 @@ pub fn run(prog: &str, mut a: Args, dev: Dev) -> Result<()> {
     if let Some(t) = a.flag("hf-token").filter(|t| !t.is_empty()) {
         crate::hub::set_token(t);
         eprintln!("{prog}: the Hugging Face token is on this program's command line, which ps shows: next time set HF_TOKEN=TOKEN in the environment, or run glyd login.");
-    }
-    // `--offline` (GLYD_OFFLINE, HF_HUB_OFFLINE): nothing is asked of the network by any command (src/net.rs)
-    if a.has("offline") {
-        crate::net::set_offline();
     }
     let cmd = a.pos.first().map(String::as_str);
     if a.has("version") || matches!(cmd, Some("version" | "-V" | "-v")) {

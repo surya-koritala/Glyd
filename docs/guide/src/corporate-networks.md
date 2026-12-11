@@ -143,6 +143,11 @@ computer, which needs no network. At a lossy level, `glyd pull MODEL:LEVEL` fetc
 that repo, and its folder is the one to copy), and the release's own weights, which the first run packs, where it has none.
 `glyd ls` on the second computer shows what arrived.
 
+A repo of GGUF files moves the same way (`glyd pull ORG/NAME-GGUF:Q4_K_M`, its folder `models--ORG--NAME-GGUF`), and `pull`, `run`, `serve` and `fit` with `--offline` find
+it by either of its names, `ORG/NAME-GGUF:Q4_K_M` or `ORG/NAME-GGUF` (without a quantization, the file `glyd run` takes of those that are there). A quantization that is not
+there is refused in words. The folder of a repo pulled by v0.40.0 or before names no snapshot, which is what a lookup with no network reads: run `glyd pull` of it once more
+where there is a connection (it downloads nothing again) before copying the folder.
+
 ### Installing without a network
 
 The install scripts take the release's files from a folder. On a computer with a connection, download from the
