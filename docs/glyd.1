@@ -1016,7 +1016,7 @@ a line on the standard error with each answer's body (the users' text: replies, 
 a line on the standard error with each request's body (the users' text: prompts, messages), its first \-\-max\-log\-len characters; never a header (vLLM's flag)
 .TP
 .B \-\-exact\-replies
-a request's reply is the same bits whether it runs alone, beside other requests, goes on from what the cache kept or is sent back and run again; slower prompts (one a pass, nothing kept, for a model the batched way does not hold), and a model it is not held for is refused at the start (docs/serve\-api.md)
+a request's reply is the same bits whether it runs alone, beside other requests or goes on from what the cache kept; slower prompts, and a model it is not held for is refused at the start (docs/serve\-api.md)
 .TP
 .B \-\-fingerprint\-mode MODE
 what a reply's system_fingerprint is (vLLM's flag): full or hash (the fingerprint of the build, the model and the settings), custom (\-\-fingerprint\-value), none (null)
