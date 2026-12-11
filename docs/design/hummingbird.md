@@ -97,17 +97,27 @@ A model released at a bit width at or below hummingbird's has nothing to gain an
 
 Two steps, both Rust, replacing `nemotron_hbr.py`:
 
-1. `glyd-engine calibrate-experts MODEL OUT.json`: the model runs on the engine (any level and placement that runs it) over the built-in
+1. `glyd-engine calibrate-experts MODEL OUT.json [--inputs]`: the model runs on the engine (any level and placement that runs it) over the built-in
    calibration corpus (`calib.rs`, chat-templated, 32,768 tokens by default), prompt passes only; each MoE layer's router choices are
-   read back and counted per expert. The codec takes each expert's E[x' x'^T] and E[h h^T] where they are given, for GPTQ (`hb_codec::ExpertHessians`); this command does not collect them.
+   read back and counted per expert. With `--inputs` (and always where a run makes the directory, `store::hummingbird`) each layer's experts'
+   inputs are kept beside the counts (`OUT.inputs/`: the tokens' inputs in bf16, their choices and their weights as the experts' sum takes them,
+   `hb_usage::keep`), where every expert of the layer is on the GPU and the experts read the router's input (no latent); 2 x W + 6 k bytes a
+   token a layer, 2.3 GB for granite-swash-3b-a600m, 4.0 GB for Mellum 2.1.
 2. `glyd-engine pack MODEL OUT --layout hummingbird --usage OUT.json`: for each MoE layer, the experts ranked by use; the recipe hb40
    puts the 40% most used at 3 bits and the rest at 2 (ties to the lower index; an expert never chosen stays, at 2 bits). Each expert's
    matrices are read from the release exactly (bf16, FP8 with its block scales, FP4 and MXFP4 decoded to f32), rotated, and rounded
-   row by row: to the nearest codebook entry, or with GPTQ act-order (over the columns for `gate_up`, over the neurons for `down_t`)
-   where Hessians are given and the expert has at least 2,048 tokens. The rest of the release is copied byte for byte.
+   row by row. Where the inputs are kept (`OUT.inputs/`), by GPTQ: `gate_up` over its columns (act-order by runs of 32), weighted by the second
+   moment of the rotated inputs of the tokens that chose the expert, each token by its router weight squared, with 256 tokens' worth of the
+   layer's own moment beside it (an expert few tokens chose is held by the layer's); `down` over its neurons, weighted by the second moment of the
+   expert's activations on those tokens, damped by its mean diagonal in full (at GPTQ's usual 1% it fits the calibration tokens and loses on
+   others), to nearest where fewer than 128 tokens chose the expert. Else to the nearest codebook entry. The rest of the release is copied byte
+   for byte. `glyd.json`'s `experts.rounding` says which (`gptq` or `nearest`; a directory that does not say is a nearest one, made before),
+   `fit` and `ls` say it, and every rounding is read the same way (the same codes, scales and codebooks).
 
-Nearest rounding needs only the counts, which is what a corpus pass on a single machine gives cheaply. Whether a family needs GPTQ is
-the quality bar's question (#235): Nemotron 3 Super shipped with it (+10.3% perplexity at 2.99 bits, KL 0.095).
+Whether a family needs GPTQ is the quality bar's question (#235): Nemotron 3 Super shipped with it (+10.3% perplexity at 2.99 bits, KL 0.095).
+`glyd-engine hbstudy` (src/hb_study.rs) measures where the level's error is: each expert's output error at 2 and 3 bits by rounding, on the
+kept inputs' first tokens held out of the moments, and a copy of the release whose experts are what a rounding makes of them (decoded back to
+the release's dtype, run at penguin), coded in part (`--only gate_up|down`, `--layers A-B`, `--experts 2|3`) or at other bits (`--bits`, `--share`).
 
 ## The directory
 
@@ -175,7 +185,8 @@ the dense loader on one GPU) runs a model with experts at hummingbird the expert
 dynamic route's families:
 
 - **The directory** is the experts' (`glyd-hbg/1` with an `experts` record, `src/hb_pack.rs`): each layer's routed experts coded from the corpus
-  pass's counts (recipe hb40, nearest rounding), every other tensor (attention, routers, shared experts, dense MLPs) copied as released.
+  pass's counts (recipe hb40; GPTQ rounding from the pass's kept inputs, nearest where none were kept), every other tensor (attention,
+  routers, shared experts, dense MLPs) copied as released.
 - **The corpus pass** runs the release on the dense loader (`hb_usage::run_watched` takes the dense lowering's layers): every expert on the GPU, or
   a block level's expert cache of the plan's places on one GPU.
 - **The loader** (`dynamic::dense::load_part`) reads the directory: every matrix but the routed experts lossless, at penguin's layout; the experts

@@ -81,11 +81,12 @@ fn a_loaders_own_packs_are_planned_from_the_description() {
 }
 
 /// The lossy route's levels are planned by one rule (`sizing::lossy_plan_inner`, what the description says: `sizing::level_of`), Gemma 4's too: a refusal
-/// gives one user's figure and says it as one user's (the server holds fewer users where the GPU holds fewer: `Needs::fewer`), whatever the users asked; and a
-/// model with no experts to keep in the computer's memory is refused `--expert-cache` and `--host-memory` in words. Gemma 4's own planner, before, said
-/// "for each of 4 users" of one user's figure, and ignored both flags.
+/// gives one user's context (the users share the pools of one context: `Needs::fewer`) and, where the model has recurrent states, every user's states, which
+/// the engine holds for each user beside the pools (`Needs::kv_shared`, #1076), and then says the users; and a model with no experts to keep in the
+/// computer's memory is refused `--expert-cache` and `--host-memory` in words. Gemma 4's own planner, before, said "for each of 4 users" of one user's
+/// figure, and ignored both flags.
 #[test]
-fn a_lossy_levels_refusal_is_one_users_figure_and_its_flags_are_held_to_its_experts() {
+fn a_lossy_levels_refusal_counts_every_users_states_and_its_flags_are_held_to_its_experts() {
     let c = mc(&fixture("gemma4_12b_config.json"));
     let plan = |w: &[&str]| {
         sizing::lossy_plan_with(&args(w), "g", crate::weights::Layout::Tiered, &c, None, 15 << 30, "NVIDIA GeForce RTX 4080 SUPER", None, Some(64 << 30))
@@ -96,11 +97,17 @@ fn a_lossy_levels_refusal_is_one_users_figure_and_its_flags_are_held_to_its_expe
         let r = plan(&["serve", "g", flag, "8"]).unwrap_err();
         assert!(r.code == 1 && r.what == format!("{flag}: g has no experts to keep in the computer's memory"), "{flag}: {r}");
     }
-    // (the Qwen3.5 layout's, as before: the same words of one user's figure, and the flags refused)
+    // (the Qwen3.5 layout's, its Gated DeltaNet layers' states every user's: the four users' figure more than one's by three users' states, said as
+    // theirs; the flags refused)
     let q = mc(&json::to_compact(json::parse(&fixture("qwen35_configs.json")).unwrap().get("Qwen/Qwen3.8-27B").unwrap()));
     // (on 2 GiB free: on 8 GiB it loads now, its last layers' matrices in the computer's memory, #636)
     let qp = |w: &[&str]| sizing::lossy_plan_with(&args(w), "q", crate::weights::Layout::Int4, &q, None, 2 << 30, "NVIDIA L4", None, Some(64 << 30));
-    assert_eq!(qp(&["serve", "q", "--users", "4"]).unwrap_err().what, qp(&["serve", "q", "--users", "1"]).unwrap_err().what);
+    let (q1, q4) = (qp(&["serve", "q", "--users", "1"]).unwrap_err().what, qp(&["serve", "q", "--users", "4"]).unwrap_err().what);
+    assert!(q1.starts_with("q at the wren level takes about ") && q1.contains(" of GPU memory at 4096 tokens of context"), "{q1}");
+    assert!(q4.starts_with("q at the wren level takes about ") && q4.contains(" of GPU memory for 4 users at 4096 tokens of context"), "{q4}");
+    let gib_of = |w: &str| w.split("takes about ").nth(1).and_then(|t| t.split(" GiB").next()).and_then(|x| x.parse::<f64>().ok()).unwrap();
+    let state = sizing::level_of(&args(&["serve", "q"]), "q", "q", crate::weights::Layout::Int4, &q, None, None, Some(4096)).unwrap().state;
+    assert!(state > 0 && gib_of(&q4) > gib_of(&q1), "{q1} / {q4}");
     assert_eq!(qp(&["serve", "q", "--expert-cache", "8"]).unwrap_err().code, 1);
 }
 
