@@ -43,6 +43,10 @@ impl Clock {
     pub fn token(&mut self) {
         self.first.get_or_insert_with(Instant::now);
     }
+    /// When the sequence began, was first taken in and wrote its first token (the metrics' phases: `ops::Figures::finished`).
+    pub fn marks(&self) -> (Instant, Option<Instant>, Option<Instant>) {
+        (self.began, self.admitted, self.first)
+    }
 }
 
 fn unix_ns() -> u64 {

@@ -146,6 +146,13 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | `glyd_sequences_admitted_total{priority,key}`, `glyd_queue_depth_by_class{priority,key}` | counter, gauge | sequences let in to run, and those waiting, by their request's priority (`0` unless served by priority; the first 16 values seen, then `other`) and key (`--key-policy`'s label of its key, `other` for one it does not name, `none` for a request with no key) |
 | `glyd_key_tokens_total{key}` | counter | with `--key-policy`: what each key's requests cost in the fairness among keys, their prompt tokens not found in the cache and their tokens made (The scheduler) |
 | `glyd_sequences_preempted_total`, `glyd_sequences_swapped_total` | counter | sequences sent back to wait for room (their tokens run again, or their cache swapped to the host), and of them the swapped ones (`/stats`' `preemptions` and `swapped`) |
+| `glyd_sequences_sent_back_total{reason}` | counter | the same sequences sent back by why: `room` (the KV cache ran out), `priority` (a request of a higher priority, `--priority-scheduling-preemption-threshold`), `memory` (another program took the GPU's memory, or the KV cache was made smaller for it), `taken_back` (12-bit pages a step could not store exactly); they add up to `glyd_sequences_preempted_total` (`/stats`' `sent_back`) |
+| `glyd_request_queue_time_seconds`, `glyd_request_prefill_time_seconds`, `glyd_request_decode_time_seconds`, `glyd_request_inference_time_seconds` | histogram | a sequence's time by phase, as vLLM names them: waiting before it was first let in to run, from then to its first token, from its first token to its end, and from being let in to its end (observed as it ends) |
+| `glyd_step_duration_seconds` | histogram | each scheduler step (one model pass of rows that decode and prompt chunks), from its launch to its results read; its `_count` is the steps |
+| `glyd_iteration_tokens_total` | histogram | each step's tokens: its prompt tokens and its rows that decode (vLLM's name) |
+| `glyd_step_prefill_tokens_total`, `glyd_step_decode_rows_total`, `glyd_step_decode_kv_tokens_total` | counter | over the steps: the prompt tokens run, the rows that decode (a token of a sequence each; a drafting round is one row), and the tokens in the KV cache those rows read (each row's sequence's length at its step) |
+| `glyd_kv_cache_bytes`, `glyd_kv_cache_planned_bytes`, `glyd_expert_cache_bytes`, `glyd_expert_cache_planned_bytes` | gauge | the KV cache's pools now and as planned (smaller while another program wants the GPU's memory), the expert cache's places on the GPU now and as loaded (where a model has them) |
+| `glyd_sequences_most`, `glyd_capacity_sequences{tokens}` | gauge | the sequences the scheduler runs at once at most, and how many more sequences of `tokens` tokens fit now (Capacity, below) |
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
 | `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` | gauge | the host tier of KV pages: its bound, the bytes and blocks it holds (where it is on: The host tier of KV pages, below) |
 | `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` | counter | blocks kept on the host as they left the GPU, copied back for a prompt, and let go for room |
@@ -154,6 +161,31 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | `glyd_grammar_compiles_total{outcome}`, `glyd_grammar_cache_hits_total` | counter | grammars of replies compiled (`compiled`, `failed`), and those found in the cache and not compiled again (from the first grammar on) |
 
 `glyd service` answers `/ready` and `/metrics` with its own state (`glyd_service_models_loaded`, requests, refusals, in flight); a model's tokens and latencies are on that model's own `glyd serve`.
+
+Steps. Each step of the scheduler is one model pass: the rows that decode (a token of a sequence each) and the prompt chunks that run with them. Its
+figures are what a fleet planner fits a model of a step's time to (Dynamo's planner reads the same of each step: its time, its prompt tokens and the
+KV tokens its rows read), and they add up, over a run, to the requests' own: the steps' prompt tokens to the prompt tokens run (`glyd_prompt_tokens_total`
+less what the cache held; a sequence sent back and run again from its tokens runs them again), their rows to the tokens written less each sequence's first
+(its prompt's pass writes it). They are atomics added to as a step lands, with no lock on the step. `/stats` has them as `step`: `count`, `ms` (their time
+in all), `prefill_tokens`, `decode_rows`, `decode_kv_tokens`, and `last`, the last step's own (`ms`, `prefill_tokens`, `decode_rows`, `decode_kv_tokens`,
+and the sequences `queued` and their `queued_uncached_tokens` as it ended); and `sent_back` by why.
+
+Capacity. `GET /v1/glyd/status` (with the key) has `capacity`, how many more sequences fit now, as the scheduler's last round left it (null before its
+first round):
+
+```json
+{"sequences_most": 8, "running": 3, "waiting": 0,
+ "by_length": [{"tokens": 32768, "more_sequences": 1}, {"tokens": 8192, "more_sequences": 5}, {"tokens": 2048, "more_sequences": 5}],
+ "kv_cache": {"bytes": 2147483648, "planned_bytes": 2147483648}, "expert_cache": null}
+```
+
+`by_length` is for the longest sequence one holds (`limits.context_tokens`, or less where the GPU's memory holds less for one), then 32,768, 8,192
+and 2,048 tokens below it: the more sequences of that many tokens, prompt and reply, that the KV cache holds beside the running ones (the blocks free, kept
+by name and held by no sequence, or held only by a finished sequence kept for a next turn, which gives them up when room is wanted; in every group of the
+cache, a sliding window's group for its window and a chunk) and the scheduler's places allow (`--users` less those running). Waiting sequences take that
+room first. A sliding window's count is a floor, never more than can run. `/metrics` says the
+same as `glyd_capacity_sequences{tokens}`. Not here yet: the prefill rate and the decode step's time by rows and context as a profile of this machine and
+model (the step figures above are the raw input for one), a self-benchmark run on request, and the token-level API's registration with capacity (#260).
 
 SIGTERM drains: the server stops taking requests (every new one for an API is `503` with `Retry-After: 1`, `/ready` is `503 draining`; `/health`, the model list and `/metrics` still answer), lets the requests in flight end, and exits 0 when the last has ended, or 1 when `--drain-timeout SECS` (default 30) passes with some still running (they end with the process). A second SIGTERM exits at once (143). Ctrl-C is not a drain. `glyd service` drains the same way and then unloads its models. Not done yet: the experts' cache usage.
 
@@ -197,9 +229,9 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /props` | yes | the same properties in the shape llama.cpp's clients read (see /v1/glyd/info) |
 | `GET /v1/glyd/requests/ID` | yes | how a request stands |
 | `POST /v1/glyd/requests/ID/cancel` | yes | a request asked to end |
-| `GET /v1/glyd/status` | yes | the chat pages' live numbers: what the engine is doing, the requests running and waiting, the tokens written a second, the GPU, CPU and RAM (see The chat page) |
+| `GET /v1/glyd/status` | yes | the chat pages' live numbers: what the engine is doing, the requests running and waiting, the tokens written a second, the GPU, CPU and RAM (see The chat page); and `capacity`, how many more sequences fit now (see Operations) |
 | `GET /v1/glyd/kv/events` | yes | the cache's blocks stored and removed by name, with their tokens (see below; 404 unless the operator turns them on) |
-| `GET /stats` | no | the scheduler's counts |
+| `GET /stats` | no | the scheduler's counts, its steps' figures (`step`) and the sequences sent back by why (`sent_back`): see Operations |
 | `GET /v2/health/live`, `/v2/health/ready` | no | KServe's v2 health: live is 200 while the process is up; ready is 200 where `/ready` is, and 400 while the model loads or the server drains (the protocol's false is a 4xx); the body is empty, as the protocol has it |
 | `GET /v2` | no | KServe's server metadata: `{"name": "glyd", "version", "extensions": []}` (none of the protocol's extensions) |
 | `GET`, `POST /ping` | no | SageMaker's health check (vLLM's, SGLang's and TGI's route): what `/health` answers |

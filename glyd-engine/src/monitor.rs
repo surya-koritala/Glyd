@@ -53,6 +53,26 @@ fn with<T>(f: impl FnOnce(&mut Mon) -> T) -> T {
     }))
 }
 
+/// How many more sequences fit now (#589, `ops::Capacity`), for a planner: the scheduler's most at once, those running and waiting, and for a few lengths
+/// (the longest one holds first) the more sequences of that many tokens the KV cache and the free places hold beside the running ones (waiting ones take
+/// that room first); the KV cache's and the expert cache's bytes now and as planned (null where there are none). Null before the scheduler's first round.
+fn capacity(rt: &Context, running: u64, waiting: u64) -> String {
+    let c = &rt.figures.capacity;
+    let lengths = c.lengths();
+    if lengths.is_empty() {
+        return "null".into();
+    }
+    let pair = |now: u64, planned: u64| if planned > 0 { format!("{{\"bytes\":{now},\"planned_bytes\":{planned}}}") } else { "null".into() };
+    let by: Vec<String> = lengths.iter().map(|(t, n)| format!("{{\"tokens\":{t},\"more_sequences\":{n}}}")).collect();
+    format!(
+        "{{\"sequences_most\":{},\"running\":{running},\"waiting\":{waiting},\"by_length\":[{}],\"kv_cache\":{},\"expert_cache\":{}}}",
+        c.users.load(Relaxed),
+        by.join(","),
+        pair(c.kv_bytes.load(Relaxed), c.kv_planned_bytes.load(Relaxed)),
+        pair(c.expert_bytes.load(Relaxed), c.expert_planned_bytes.load(Relaxed))
+    )
+}
+
 /// The server's mode (a level, or a mode of Ibis's packs) and its context, as the pages say them.
 pub fn start(mode: &str, ctx: usize) {
     with(|m| (m.mode, m.ctx) = (mode.to_string(), ctx));
@@ -140,10 +160,11 @@ pub fn json(name: &str, window: usize, loading: bool, rt: &Arc<Context>) -> Stri
             KEYS.iter().zip(&m.hist).map(|(k, h)| format!("\"{k}\":[{}]", h.iter().map(|v| num(*v)).collect::<Vec<_>>().join(","))).collect();
         let mode = if m.mode.is_empty() { "null".to_string() } else { jstr(&m.mode) };
         format!(
-            "{{\"gpu_pressure\":{},\"model\":{},\"mode\":{mode},\"ctx\":{},\"engine\":{{\"state\":\"{state}\",\"seconds\":{secs},\"progress\":0,\"prompt_tokens\":0,\"made\":{made}}},\"running\":{running},\"waiting\":{waiting},\"stats\":{{}},\"places\":{},\"machine\":{{{fixed}{}}},\"history\":{{{}}},\"requests\":[],\"live_tok_s\":{}}}",
+            "{{\"gpu_pressure\":{},\"model\":{},\"mode\":{mode},\"ctx\":{},\"engine\":{{\"state\":\"{state}\",\"seconds\":{secs},\"progress\":0,\"prompt_tokens\":0,\"made\":{made}}},\"running\":{running},\"waiting\":{waiting},\"capacity\":{},\"stats\":{{}},\"places\":{},\"machine\":{{{fixed}{}}},\"history\":{{{}}},\"requests\":[],\"live_tok_s\":{}}}",
             rt.pressure().json(),
             jstr(name),
             if m.ctx > 0 { m.ctx } else { window },
+            capacity(rt, running, waiting),
             m.places,
             now.join(","),
             hist.join(","),
