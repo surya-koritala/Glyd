@@ -1664,12 +1664,36 @@ pub const LOSSY_CHUNK: usize = 2048;
 /// The Qwen3 path's fixed workspaces: the CUDA context and the library's own buffers, cuBLAS's and the pool's, 1,400 MiB (600 + 400 + 400) measured
 /// as the path's total before the reserve was one model, less that reserve; a prompt chunk's activations are on top (`sizing::work`).
 pub const QWEN3_WORK: u64 = (1400 << 20) - CONTEXT_FLOOR;
-/// The dynamic route's work on each GPU: the activations, the scratch, the graphs and the KV cache of its context together, which this route has not
-/// split apart yet (3 GiB and 5% of the GPU's free memory in all with the reserve, as it kept before the planner drove it). The rows a step's draws see
-/// are a named part of it (`draw_rows_bytes`), which the engine makes with its head's rows.
-pub fn dynamic_work_of(free: u64) -> u64 {
-    (3 << 30) - CONTEXT_FLOOR + free / 20
+/// The dynamic route's work on a GPU of one sequence at no context (`dynamic_work_for`), whatever its free memory: what the room for weights is counted by
+/// where the sequences are not known yet (`dynamic_room_of`) and what `glyd doctor` says. The rows a step's draws see are a named part of it
+/// (`draw_rows_bytes`), which the engine makes with its head's rows.
+pub fn dynamic_work_of(_free: u64) -> u64 {
+    dynamic_work_for(1, 0)
 }
+
+/// The dynamic route's work on each GPU for `users` sequences of `ctx` tokens (#1081): the executor's own buffers beside its weights, its sequences'
+/// keys, values and states (planned apart: `rows::SeqRoom`) and its vision tower's room for an image (`sizing::tower_room`): what it makes when it is
+/// built (`DYNAMIC_WORK`) and, a user, its rows' share of the step's buffers and of the decode's workspace, which grows with the context
+/// (`WORK_PER_USER`, `WORK_PER_USER_TOKEN`). The engine takes no more at a request than it was built with (`/v1/glyd/info`'s `scratch_bytes` the same at
+/// rest and after the requests).
+pub fn dynamic_work_for(users: usize, ctx: usize) -> u64 {
+    DYNAMIC_WORK + users.max(1) as u64 * (WORK_PER_USER + ctx as u64 * WORK_PER_USER_TOKEN)
+}
+
+/// The executor's work a plan holds whatever its users (#1081): the most it held of any model, 1,423,060,216 bytes (Qwen3.8-Flash-Next at hummingbird
+/// for 4 users of 32,768 tokens, RTX 4080 SUPER; Qwen4 at wren for 4 users of 4,096 on an L4, 1,409,085,736), rounded up to the half GiB, the reserve
+/// (`CONTEXT_FLOOR`) the margin, as for the plan's other parts. The CUDA context, the kernels' code and cuBLAS's own workspace, which the engine does not
+/// count (364 MiB beside MiniCPM-V-4.7-1B's on an L4), are the reserve's: the probe a plan is made from finds the GPU's free memory with its context
+/// made. Before, the route kept 3 GiB less the reserve and a twentieth of the GPU's free memory (3,591,487,488 bytes on an L4), what it kept free beside
+/// the pools it made of the rest before the planner drove it and counted its keys and values apart.
+pub const DYNAMIC_WORK: u64 = 3 << 29;
+
+/// A user's share of the executor's work, and a token of its context's (`dynamic_work_for`): MiniCPM-V-4.7-1B at penguin on an L4 (prompts in chunks of
+/// 256) held 451,931,420 bytes for 4 users of 32,768 tokens, 496,246,044 for 4 of 262,144 and 774,772,204 for 16 of 262,144, the same after its users'
+/// prompts at once: about 10.5 MB a user and 48 bytes a user's token beside 403 MB. Rounded up, to 16 MiB and 64 bytes. Measured on that model alone: a
+/// model of more attention heads takes more a token.
+pub const WORK_PER_USER: u64 = 16 << 20;
+pub const WORK_PER_USER_TOKEN: u64 = 64;
 
 /// The rows a step's draws see, made on the GPU where a request changes its row (src/kern/mod.rs `ProcGpu`: penalties, a bias, a grammar's mask put on the model's row), in
 /// floats: 4 bytes a token of the vocabulary for each of the step's `rows` head rows (64 MiB at 64 rows of 262,144). Taken from the dynamic route's work (`dynamic_work_of`) when
@@ -1681,6 +1705,11 @@ pub fn draw_rows_bytes(vocab: usize, rows: usize) -> u64 {
 /// What a GPU has for the dynamic route's weights: its free memory less the reserve and the route's work.
 pub fn dynamic_room_of(free: u64) -> u64 {
     room_of(free).saturating_sub(dynamic_work_of(free))
+}
+
+/// `dynamic_room_of` for `users` sequences of `ctx` tokens (`dynamic_work_for`).
+pub fn dynamic_room_for(free: u64, users: usize, ctx: usize) -> u64 {
+    room_of(free).saturating_sub(dynamic_work_for(users, ctx))
 }
 
 /// The context the lossy paths take where none is asked, if it fits, and the least a plan takes.
@@ -7827,8 +7856,9 @@ pub mod sizing {
         PACK.get().and_then(|p| codes_at(p)).or_else(|| codes_beside(dir))
     }
 
-    /// Each GPU's room for weights on the dynamic route: its free memory less the reserve and the route's work (the KV, the scratch and the graphs together;
-    // ponytail: that work is a fixed margin, 3 GiB and 5% with the reserve; the description's own numbers where it proves too little or too much)
+    /// Each GPU's room for weights on the dynamic route: its free memory less the reserve and the route's work for one sequence (`dynamic_work_of`; a
+    // plan's own counts its users at its context, `dynamic_work_for`. ponytail: measured figures for every model; the description's own numbers where a
+    // model proves them too little)
     pub(crate) fn rooms(gpus: &[Gpu]) -> Vec<(i32, u64)> {
         gpus.iter().map(|g| (g.ordinal, crate::plan::dynamic_room_of(g.free))).collect()
     }
@@ -8213,7 +8243,9 @@ pub mod sizing {
         let (table, tables) = crate::dynamic::tables::off_gpu(table, c);
         let table = &table;
         let nl = c.layers().unwrap_or(0);
-        let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, crate::plan::dynamic_room_of(t.free))).collect();
+        // (the executor's work on each GPU for the sequences a server holds, each its share at the context; a run's one: `dynamic_work_for`)
+        let work_users = if served(a) && seq.is_some() { users } else { 1 };
+        let room: Vec<(i32, u64)> = devs.iter().map(|t| (t.ordinal, crate::plan::dynamic_room_for(t.free, work_users, ctx))).collect();
         let hbm = hbm_of(devs);
         // (a hummingbird directory, src/hb_pack.rs: its routed experts are files of their own, which no table of tensors lists)
         let (hb_dir, level) = dynamic_level(dir);
@@ -8492,7 +8524,7 @@ pub mod sizing {
             (users, kv_layers.iter().sum::<u64>())
         } else if let Some(seq) = seq.as_ref().filter(|_| whole && served) {
             let gpu = devs.iter().find(|t| t.ordinal == devices[0]);
-            let left = gpu.map_or(0, |t| crate::plan::dynamic_room_of(t.free)).saturating_sub(total + tower);
+            let left = gpu.map_or(0, |t| crate::plan::dynamic_room_for(t.free, work_users, ctx)).saturating_sub(total + tower);
             seq.plan(users, left).ok_or_else(|| {
                 Refusal::unsupported(
                     format!(
@@ -8509,7 +8541,7 @@ pub mod sizing {
             (1, one_seq * if across { devices.len() as u64 } else { 1 })
         };
         let used: Vec<&Target> = devs.iter().filter(|t| devices.contains(&t.ordinal)).collect();
-        let (free, work) = (used.iter().map(|t| t.free).sum::<u64>(), tower + used.iter().map(|t| crate::plan::dynamic_work_of(t.free)).sum::<u64>());
+        let (free, work) = (used.iter().map(|t| t.free).sum::<u64>(), tower + used.len() as u64 * crate::plan::dynamic_work_for(work_users, ctx));
         let host_bytes = cache.as_ref().map_or(0, |k| k.all);
         // (the expert cache: its places, the experts' bytes at their mean, the memory and the disk they take)
         let experts = cache.as_ref().map(|k| {
