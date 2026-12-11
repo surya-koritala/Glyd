@@ -1174,6 +1174,30 @@ fn listing(m: &Manifest, cache: &Path, packed: &Path) -> Listing {
     Listing { local, copies, adapters, left }
 }
 
+/// The lines of `ls`'s table of the models downloaded (`local`, each with its decoded copies in `copies`) and of those `--all` adds (`missing`: name and repo):
+/// the header, then a model and its copies at a time. Every column is as wide as its longest cell, the level's too (`gguf q4_k_m, lossy` and `MLX affine INT4
+/// (groups of 64), lossy` are wider than a level's name: the audit of 2026-12-10 found the size and the repo out of line after them), so that the columns of
+/// every line are where the header's are.
+fn model_rows(local: &[Local], copies: &[Vec<(PathBuf, u64)>], missing: &[(String, String)], license: bool, root: &Path) -> Vec<String> {
+    let w = local.iter().map(|l| l.name.as_deref().unwrap_or("-").len()).chain(missing.iter().map(|(n, _)| n.len())).max().unwrap_or(4).max(4);
+    let lw = local.iter().map(|l| l.level.chars().count()).chain(["LEVEL", "decoded"].map(str::len)).max().unwrap_or(0).max(11);
+    let rw = local.iter().map(|l| l.repo.len()).chain(missing.iter().map(|(_, r)| r.len())).max().unwrap_or(4).max(4);
+    let repo_col = |r: &str, lic: &str| if license { format!("{r:<rw$}  {lic}") } else { r.to_string() };
+    let mut out = vec![format!("{:<w$}  {:<lw$}  {:>10}  {}", "NAME", "LEVEL", "SIZE", repo_col("REPO", "LICENSE"))];
+    for (l, c) in local.iter().zip(copies) {
+        let lic = l.license.as_ref().map_or("-", |x| x.said());
+        out.push(format!("{:<w$}  {:<lw$}  {:>10}  {}", l.name.as_deref().unwrap_or("-"), l.level, size(l.bytes), repo_col(&l.repo, lic)));
+        // (a 16-bit copy decoded from its GGUF file or its quantized weights, which a run reads: by its place in the engine's cache)
+        for (p, n) in c {
+            out.push(format!("{:<w$}  {:<lw$}  {:>10}    {}", "", "decoded", size(*n), copy_name(root, p)));
+        }
+    }
+    for (n, r) in missing {
+        out.push(format!("{:<w$}  {:<lw$}  {:>10}  {}", n, "-", "not pulled", repo_col(r, "-")));
+    }
+    out
+}
+
 /// `ls` over the Hub's cache `cache` and the packed copies in `packed` (the copies decoded from GGUF files and quantized checkpoints are beside them, in
 /// the engine's cache: `store::cache_root`). What the engine's cache holds for a model that is not downloaded (its Hub files taken out by `huggingface-cli
 /// delete-cache`, another install or by hand) is listed apart, by the name `glyd rm` takes it out by.
@@ -1309,25 +1333,10 @@ fn ls_in(a: &Args, m: &Manifest, cache: &Path, packed: &Path) -> i32 {
         rest();
         return 0;
     }
-    let w = local.iter().map(|l| l.name.as_deref().unwrap_or("-").len()).chain(missing.iter().map(|(n, _)| n.len())).max().unwrap_or(4).max(4);
     // (`--license`: each model's license as its card states it, after its repo; `-` where no card of it is here)
     let license = a.has("license");
-    let rw = local.iter().map(|l| l.repo.len()).chain(missing.iter().map(|(_, r)| r.len())).max().unwrap_or(4).max(4);
-    let repo_col = |r: &str, lic: Option<&str>| match (license, lic) {
-        (true, Some(t)) => format!("{r:<rw$}  {t}"),
-        _ => r.to_string(),
-    };
-    println!("{:<w$}  {:<11}  {:>10}  {}", "NAME", "LEVEL", "SIZE", repo_col("REPO", Some("LICENSE")));
-    for (l, c) in local.iter().zip(&copies) {
-        let lic = l.license.as_ref().map_or("-", |x| x.said());
-        println!("{:<w$}  {:<11}  {:>10}  {}", l.name.as_deref().unwrap_or("-"), l.level, size(l.bytes), repo_col(&l.repo, Some(lic)));
-        // (a 16-bit copy decoded from its GGUF file or its quantized weights, which a run reads: by its place in the engine's cache)
-        for (p, n) in c {
-            println!("{:<w$}  {:<11}  {:>10}    {}", "", "decoded", size(*n), copy_name(&root, p));
-        }
-    }
-    for (n, r) in &missing {
-        println!("{:<w$}  {:<11}  {:>10}  {}", n, "-", "not pulled", repo_col(r, Some("-")));
+    for line in model_rows(&local, &copies, &missing, license, &root) {
+        println!("{line}");
     }
     if license && local.iter().any(|l| l.license.is_none()) {
         println!("\n- : no model card of it is here; glyd pull NAME fetches the card (and nothing that is here already)");
@@ -1627,6 +1636,10 @@ pub fn remove_with(
         remove_made(r, packs.iter(), packed_root, &mut gone);
         // (a quantized checkpoint's folder of copies, empty now)
         let _ = std::fs::remove_dir(root.join("quantized").join(dir_of_repo(r)));
+        // (what `fit` made to plan the whole repo by, a few kilobytes: not a model and not listed, taken out with the repo)
+        if quant.is_none() {
+            drop_plans(root, r);
+        }
     }
     if gone.is_empty() {
         let unrecorded = if unattributed > 0 {
@@ -1643,6 +1656,15 @@ pub fn remove_with(
         return Err(format!("{arg} is not downloaded, and nothing made from it is kept (glyd ls shows what is){unrecorded}"));
     }
     Ok(gone)
+}
+
+/// The planning directories `fit` and the commands that plan made in the engine's cache `root` for `repo` (`gguf-plan/` for its GGUF files, `quantized-plan/`
+/// for its quantized checkpoint), taken out. They hold a config and a list of tensors, no weights, and are made again by the next `fit`.
+fn drop_plans(root: &Path, repo: &str) {
+    for d in crate::gguf::plans_of(&root.join("gguf-plan"), repo) {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    let _ = std::fs::remove_dir_all(root.join("quantized-plan").join(dir_of_repo(repo)));
 }
 
 /// The GGUF files of quantization `quant` (lowercase, `q4_k_m`) of the repo `repo` (its directory `dir` in the Hub's cache `cache`) taken out:
@@ -2304,6 +2326,87 @@ mod tests {
         assert_eq!(gone.iter().map(|g| (g.decoded.is_some(), g.packed.is_some())).collect::<Vec<_>>(), [(false, true), (true, false)]);
         assert!(file.exists() && !other.exists() && !packed.join("gguf--m-Q4_K_M-ffffffffffff-mma").exists());
         assert!(remove_in(&f, &m, &cache, &packed).unwrap_err().contains("no copy decoded from it"));
+        std::fs::remove_dir_all(cache).ok();
+    }
+
+    /// The audit of 2026-12-10: `ls`'s level column was 11 wide, and `gguf q4_k_m, lossy` or `MLX affine INT4 (groups of 64), lossy` are wider, so the size and the
+    /// repo of their lines were out of line with the others'. Every column of every line starts where the header's does.
+    #[test]
+    fn ls_columns_stay_in_line_under_a_level_wider_than_a_levels_name() {
+        let local = |repo: &str, level: &str, name: Option<&str>| Local {
+            repo: repo.into(),
+            bytes: 3 << 30,
+            level: level.into(),
+            name: name.map(Into::into),
+            license: None,
+        };
+        let lines = |l: &[Local], c: &[Vec<(PathBuf, u64)>], missing: &[(String, String)]| model_rows(l, c, missing, false, Path::new("/x"));
+        let wide = [
+            local("a/b-GGUF", "gguf q4_k_m, lossy", None),
+            local("c/d", "penguin", Some("d:1b")),
+            local("e/f-mlx", "MLX affine INT4 (groups of 64), lossy", None),
+        ];
+        let rows = lines(&wide, &[vec![], vec![(PathBuf::from("/x/gguf/y-0123"), 100)], vec![]], &[("g:1b".to_string(), "g/h".to_string())]);
+        let at = rows[0].find("REPO").unwrap();
+        let size = rows[0].find("SIZE").unwrap() + "SIZE".len();
+        assert_eq!(rows.len(), 6, "{rows:#?}");
+        for (row, repo) in rows[1..].iter().zip(["a/b-GGUF", "c/d", "gguf/y-0123", "e/f-mlx", "g/h"]) {
+            let want = if repo == "gguf/y-0123" { at + 2 } else { at };
+            assert_eq!(row.find(repo), Some(want), "{repo}: {rows:#?}");
+            // (and the size ends where the header's does)
+            assert!(row[..size].ends_with("iB") || row[..size].ends_with("pulled"), "{row}");
+        }
+        // (a level's own name: the width it always had)
+        let narrow = lines(&[local("a/b", "wren", None)], &[vec![]], &[]);
+        assert_eq!(narrow[0].find("REPO"), Some(narrow[0].find("LEVEL").unwrap() + 11 + 2 + 10 + 2), "{narrow:#?}");
+    }
+
+    /// The audit of 2026-12-10: `glyd rm REPO` left the folders `fit` made to plan the repo by (`gguf-plan/` for its GGUF files, one for each file, and
+    /// `quantized-plan/` for a quantized checkpoint), the second half of #917. They are found by the repo they record (`plan-repo.txt`), or for one made before they
+    /// did by the repo's name, taken out with the repo, and another repo's stay; `rm REPO:QUANT` leaves them.
+    #[test]
+    fn rm_takes_out_the_planning_folders_fit_made_for_the_repo() {
+        let m = manifest();
+        let cache = fake_cache("plans", &[("org/m-GGUF", 40), ("org/q-GPTQ", 50), ("org/m-GGUF-2", 30)]);
+        let root = cache.join("glyd");
+        let packed = root.join("engine");
+        let make = |p: &str, record: Option<&str>| {
+            let d = root.join(p);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("config.json"), "{}").unwrap();
+            if let Some(r) = record {
+                std::fs::write(d.join(crate::gguf::PLAN_REPO), r).unwrap();
+            }
+            d
+        };
+        // (the Hub's listing of the repo's files: its name begins the folder's; the file of the repo in the Hub's cache: the folder records the repo; a folder
+        // of another repo whose name begins with this one's, and of a file of this computer's)
+        let listed = make("gguf-plan/org_m-GGUF_m-Q4_K_M-0123456789ab", None);
+        let recorded = make("gguf-plan/m-Q8_0-111111111111", Some("org/m-GGUF"));
+        let longer = make("gguf-plan/org_m-GGUF-2_m-Q4_K_M-222222222222", None);
+        let longer_recorded = make("gguf-plan/m-Q4_K_M-333333333333", Some("org/m-GGUF-2"));
+        let local = make("gguf-plan/mine-Q4_K_M-444444444444", None);
+        let quantized = make("quantized-plan/models--org--q-GPTQ/555555555555", None);
+        let quantized_other = make("quantized-plan/models--org--q-GPTQ-v2/666666666666", None);
+        // a quantization's removal leaves them
+        remove_in("org/m-GGUF:Q4_K_M", &m, &cache, &packed).ok();
+        assert!(listed.exists() && recorded.exists());
+        // the repo's: its folders go with it, the folders of no other repo
+        let gone = remove_in("org/m-GGUF", &m, &cache, &packed).unwrap();
+        assert_eq!(gone.len(), 1, "the planning folders are not listed: {gone:?}");
+        assert!(
+            !listed.exists() && !recorded.exists(),
+            "{:?}",
+            std::fs::read_dir(root.join("gguf-plan")).unwrap().flatten().map(|e| e.path()).collect::<Vec<_>>()
+        );
+        assert!(longer.exists() && longer_recorded.exists() && local.exists(), "another repo's and a file's stay");
+        let gone = remove_in("org/q-GPTQ", &m, &cache, &packed).unwrap();
+        assert_eq!(gone.len(), 1, "{gone:?}");
+        assert!(!quantized.exists() && !root.join("quantized-plan/models--org--q-GPTQ").exists() && quantized_other.exists());
+        // a repo that is not downloaded has its folders taken out too, and says so as it always did
+        let e = remove_in("org/m-GGUF-2", &m, &cache.join("none"), &packed).unwrap_err();
+        assert!(e.contains("is not downloaded"), "{e}");
+        assert!(!longer.exists() && !longer_recorded.exists() && local.exists());
         std::fs::remove_dir_all(cache).ok();
     }
 

@@ -137,7 +137,9 @@ fn the_help_the_man_page_and_the_flag_refusals_are_made_from_the_command_table()
     for c in ["run", "serve", "service", "fit", "prepare", "pull", "ls", "doctor"] {
         let o = run(&g, &[c, "granite4.2:3b", "--exact-reply"], &d, &[]);
         assert_eq!(o.status.code(), Some(1), "{c}");
-        let said = format!("glyd: {c}: --exact-reply is not a flag of glyd's, and nothing was started. Did you mean --exact-replies? glyd help {c} lists this command's flags\n");
+        let said = format!(
+            "glyd {c}: --exact-reply is not a flag of this command, nor of any other, and nothing was started. Did you mean --exact-replies? glyd help {c} lists this command's flags\n"
+        );
         assert_eq!((text(&o.stderr), text(&o.stdout)), (said, String::new()), "{c}");
     }
     // and `ls --json` is JSON

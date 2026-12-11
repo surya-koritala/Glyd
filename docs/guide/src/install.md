@@ -37,7 +37,8 @@ On Linux its first line says the GPU it found and what it installs for it, from 
 
 `--engine=gpu`, `--engine=cpu` or `--engine=none` chooses instead (`curl -LsSf https://getglyd.com/install.sh | sh -s -- --engine=cpu`, or
 `GLYD_ENGINE=cpu` in front of `sh`): `gpu` installs the engine for an NVIDIA GPU, with the background service and `glyd doctor`, even where no GPU
-answers yet (a driver you install after); `cpu` the engine for the CPU backend; `none` the compression program alone. `glyd doctor` names the
+answers yet (a driver you install after; where none answers, the install ends on a line that says so and that `glyd run` uses the CPU backend until one does,
+not on the `glyd run granite4.2:3b` of a machine with a GPU); `cpu` the engine for the CPU backend; `none` the compression program alone. `glyd doctor` names the
 same GPU on its `GPU` line. (`GLYD_CPU_ENGINE=1`, from earlier releases, is `--engine=cpu` where no GPU answers.)
 
 ## No GPU: the CPU backend
