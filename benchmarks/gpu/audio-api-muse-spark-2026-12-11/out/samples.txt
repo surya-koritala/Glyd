@@ -1,0 +1,4 @@
+clips/tone.wav: 31200 samples at 24000 a second, 1 channels: 32640 samples at 24000, 17 tokens; a prompt of 170 ids
+clips/stereo.wav: 144000 samples at 24000 a second, 2 channels: 144000 samples at 24000, 75 tokens; a prompt of 228 ids
+clips/low.wav: 16000 samples at 16000 a second, 1 channels: 24960 samples at 24000, 13 tokens; a prompt of 166 ids
+clips/cd.wav: 88200 samples at 44100 a second, 2 channels: 48000 samples at 24000, 25 tokens; a prompt of 178 ids

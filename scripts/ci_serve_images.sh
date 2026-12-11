@@ -8,7 +8,8 @@
 # small tower), `towercheck` on two pictures (every stage of the tower on this GPU against its CPU reference; MiniCPM-V's on a third, large
 # enough to be sliced), then `serve DIR:penguin` and tests/clients/image_check.py: an image's tokens in the prompt against its size and the
 # model's settings, the same request twice, a large image, two images, an image in a later turn, a stream, the Anthropic image block and
-# Ollama's `images`; and
+# Ollama's `images`; for Muse Spark's, clips of audio too (its audio tower on two clips, one resampled from 16 kHz; then `input_audio` and
+# `audio_url` parts and Ollama's `images` carrying a clip, a clip's tokens between its marks, MP3 and a clip past its bound refused); and
 # `serve --exact-replies`, which a model that reads images is refused at the start. Then a model that reads text alone (the `granite`
 # case): an image is refused in words. No release is downloaded and no picture fetched: the pictures are made by the check and sent as
 # data: URLs.
@@ -56,11 +57,14 @@ for c in lfm3-vl granite-vision minicpm-v north muse; do
     # (a reader of slices: a picture it cuts into a thumbnail and slices too)
     [ "$c" = minicpm-v ] && pictures+=("$tmp/img/large.png")
     "$E" towercheck "$tmp/$c" "${pictures[@]}"
-    # (Muse Spark's audio tower too: each step on a clip against its CPU reference)
-    [ "$c" = muse ] && "$E" towercheck "$tmp/$c" "$tmp/img/tone.wav"
+    # (Muse Spark's audio tower too: each step on a clip against its CPU reference, one clip at 16 kHz resampled to the tower's 24 kHz first)
+    [ "$c" = muse ] && "$E" towercheck "$tmp/$c" "$tmp/img/tone.wav" "$tmp/img/low.wav"
     served "$c" see "$tmp/$c"
     # (the server said what it reads images as)
     grep -q "^images: " "$tmp/serve-$c.log" || { echo "$c: the server did not say it reads images"; tail -40 "$tmp/serve-$c.log"; exit 1; }
+    if [ "$c" = muse ]; then
+        grep -q "^audio: " "$tmp/serve-$c.log" || { echo "$c: the server did not say it reads audio"; tail -40 "$tmp/serve-$c.log"; exit 1; }
+    fi
     # (exact replies are not held for a model that reads images: `serve --exact-replies` ends at its start and says so)
     if timeout 120 "$E" serve "$tmp/$c:penguin" --port "$PORT" --ctx 2048 --users 2 --exact-replies > "$tmp/exact-$c.log" 2>&1; then
         echo "$c: serve --exact-replies did not end with an error"

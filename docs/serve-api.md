@@ -290,7 +290,7 @@ the address stays this computer's own. A server on another interface (`--host 0.
 
 The GPU job runs the clients against a random model made there (`glyd-engine logitsmodel qwen35 DIR --servable`: Qwen3.8's layout, a character-level tokenizer and Qwen3.8's chat template; `tests/clients/tiny_check.py`): the weights write random characters, so it checks what a client can rely on whatever they write (the shape of every reply, stream and count, and, where a grammar holds the reply, a JSON schema's document and a forced tool call's arguments being valid) through the OpenAI SDK (chat and Responses), the Anthropic SDK, the `ollama` library and LangChain, and through two agent frameworks that each take a forced call to its end (the call, the tool run with its arguments, the result sent back, the model's reply): the OpenAI Agents SDK (on chat completions and on Responses) and LlamaIndex's FunctionAgent (streamed and not), and LlamaIndex's streamed call read from chunks of 64 tokens (`stream_interval`), whose first chunk holds the call's start and its arguments. The tool each is given is the schema the check holds the call to, which it reads off the request the framework sent. Open WebUI and Continue against a real model are run in the testing phase.
 
-It sends images too, to small random models that read them (`logitsmodel lfm3-vl DIR --servable`, `granite-vision`, `minicpm-v`, `north` and `muse`: each family's own chat template and a small vision tower of its kind; `scripts/ci_serve_images.sh`, `tests/clients/image_check.py`): an image's place in the prompt is as many tokens as its size and the model's settings make it, worked out by the check apart from the engine; the same request twice is the same reply; two images, an image in a later turn and a stream are answered; an Anthropic `image` block and Ollama's `images` reach the same prompt as the `image_url` part; `--exact-replies` is refused at the start; and a model that reads text alone refuses an image in words. The pictures are made by the check and sent as data: URLs.
+It sends images too, to small random models that read them (`logitsmodel lfm3-vl DIR --servable`, `granite-vision`, `minicpm-v`, `north` and `muse`: each family's own chat template and a small vision tower of its kind; `scripts/ci_serve_images.sh`, `tests/clients/image_check.py`): an image's place in the prompt is as many tokens as its size and the model's settings make it, worked out by the check apart from the engine; the same request twice is the same reply; two images, an image in a later turn and a stream are answered; an Anthropic `image` block and Ollama's `images` reach the same prompt as the `image_url` part; `--exact-replies` is refused at the start; and a model that reads text alone refuses an image in words. The pictures are made by the check and sent as data: URLs. The `muse` model reads clips of audio too (a small audio tower of the release's kind): a clip's place is its tokens between its two marks, as many as the processor's arithmetic says (one at 16 kHz and one at 44.1 kHz in two channels resampled first); the same clip twice is the same reply and another clip of the same length another; two clips and an image in one message, an `audio_url` part, a stream and Ollama's `images` carrying a clip are answered; MP3, bytes that are no WAV file, a clip past 60 seconds and a system message's clip are refused in words; and a model that reads text alone refuses an `input_audio` part.
 
 The clients are checked in `tests/clients/`: `run.sh URL [KEY]` runs the OpenAI, Anthropic, Ollama, LangChain and Open Responses checks (the HTTP tests of the Open Responses compliance suite, with every response and stream event checked against the specification's schema in `tests/clients/openresponses/`), each with the newest release of its library, against a running server; `openwebui_check.py`
 checks an Open WebUI container. Claude Code and Open WebUI were run against Qwen3-8B on an RTX 4080 SUPER for v0.34.0 (the numbers are in the pull request).
@@ -298,7 +298,7 @@ checks an Open WebUI container. Claude Code and Open WebUI were run against Qwen
 ## /v1/responses
 
 The request is read as the chat request it is the same as and run as any chat request is, so its refusals, its grammar and its tools are the chat path's. Read: `input` (a string, or a list
-of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts), `instructions`, `tools` (`function` only),
+of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts; an audio part is refused, as vLLM's Responses route reads none), `instructions`, `tools` (`function` only),
 `tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `truncation` (`auto`: an input too long for the context loses its oldest turns, A prompt longer than the context, below), `stream`, `priority` (The scheduler, below), `store`, `previous_response_id`.
 `conversation`, `background`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason. The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
 `function_call`; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the length cut it. A stream is the events `response.created`, `response.in_progress`,
@@ -338,7 +338,7 @@ their store on: `VLLM_ENABLE_RESPONSES_API_STORE`, `--enable-response-store`):
 ## /v1/messages
 
 Anthropic's Messages API for the Anthropic SDKs and Claude Code (`ANTHROPIC_BASE_URL=http://127.0.0.1:8238 ANTHROPIC_API_KEY=any`; with a server key, `x-api-key: KEY` or a bearer token). The request is read as the chat
-request it is the same as and run as any chat request is. Read: `system` (a string or blocks), `messages` (`text`, `image`, `tool_use`, `tool_result` blocks; `thinking` blocks of an earlier turn are skipped),
+request it is the same as and run as any chat request is. Read: `system` (a string or blocks), `messages` (`text`, `image`, `tool_use`, `tool_result` blocks; `thinking` blocks of an earlier turn are skipped; Anthropic's API has no block of audio, and a block of a type it does not define is skipped),
 `tools` (custom tools; the ones Anthropic runs, `web_search` and the like, are left out), `tool_choice` (`auto`, `any`, `tool`, `none`, `disable_parallel_tool_use`), `thinking` (`enabled` or `adaptive` shows the model's thinking in
 a `thinking` block with an empty signature, which this server cannot make; else it is off; `budget_tokens` of an `enabled` thinking is the most tokens it may be, as `thinking_token_budget`), `stop_sequences`, `max_tokens` (required), `temperature`, `top_p`, `top_k`, `stream`, `truncate_prompt_tokens` (not Anthropic's: a chat too long for the context loses its oldest turns, A prompt longer than the context, below); `cache_control` does not choose what is cached: a request finds what the
 server holds of its prompt whatever it marks. A request with a marker has what it leaves held before other requests' for the marker's time (5 minutes, an hour with
@@ -349,7 +349,7 @@ server holds of its prompt whatever it marks. A request with a marker has what i
 ## /api (Ollama)
 
 For the programs that talk to Ollama (Open WebUI, Continue, LangChain, the `ollama` libraries). `POST /api/chat` and `/api/generate` stream JSON lines (`application/x-ndjson`; `stream` is on unless it is false) and end with
-`done`, `done_reason`, the durations (nanoseconds) and `prompt_eval_count` and `eval_count`; with `tools` the reply comes whole (a call is sent at once, its arguments an object). Read: `messages` (with `images` in base64, `tool_calls`,
+`done`, `done_reason`, the durations (nanoseconds) and `prompt_eval_count` and `eval_count`; with `tools` the reply comes whole (a call is sent at once, its arguments an object). Read: `messages` (with `images` in base64, where a model that reads audio takes a clip too, told apart by its bytes as Ollama tells it: a WAV file is a clip, Audio in a chat below; `tool_calls`,
 and `tool` messages by `tool_name`), `prompt`, `system`, `suffix` (fill in the middle) and `raw`, `tools`, `format` (`"json"` or a JSON schema), `think` (a boolean or a level; the thinking comes in `thinking`),
 `truncate` and `shift` (a chat too long for the context loses its oldest turns unless `truncate` is false; `shift` lets a reply go on past the context: A prompt longer than the context, below), and `options`: `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `stop`, `num_predict`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, and the later samplers' (`repeat_last_n`, `typical_p`, `mirostat`, `mirostat_tau`, `mirostat_eta` and the rest: The samplers and their order, below), and `num_ctx`
 (the others have no effect). `num_ctx` at most the server's context (`--context`) holds the request to it, as Ollama's runner would be held: a chat too long for it
@@ -769,6 +769,7 @@ key. The table is made from `INFO_FIELDS` (`glyd-engine/src/server/info_fields.r
 | `memory.scratch_bytes` | 1 |
 | `memory.state_bytes` | 1 |
 | `memory.weights_bytes` | 1 |
+| `modalities.audio` | after 21 |
 | `modalities.input` | 2 |
 | `modalities.output` | 2 |
 | `model.checkpoint_quantized` | 16 |
@@ -821,10 +822,12 @@ How the model is served, so that a client does not have to guess it (`info_versi
   `eos_token`, gets the `prompt` that `/tokenize` answers for the same messages); `source` is `model` (the model's own files give it), `builtin` (Glyd's, for a
   release whose files give none) or `operator` (the file given at the start with `--chat-template`); `tools`, `thinking` and `system_role` say whether the template takes tools, has a thinking to turn on or show, and writes a system
   message (a conversation that begins with one renders, and its text is in the prompt). Null where the model has no template: a chat is then lines of `role: text`.
-- `capabilities`: `completion`, and `tools`, `thinking`, `vision` (the model reads images) and `insert` (it has fill-in-the-middle tokens) where so. The list is
+- `capabilities`: `completion`, and `tools`, `thinking`, `vision` (the model reads images), `audio` (it reads clips of audio) and `insert` (it has fill-in-the-middle tokens) where so. The list is
   `/api/show`'s. A model with no tools or no thinking has no such entry, and `chat_template.tools` or `.thinking` is false
   (`a_model_with_no_tools_or_no_thinking_says_so`).
-- `modalities`: what a request may carry (`text`, and `image` where the model reads images) and what a reply is.
+- `modalities`: what a request may carry (`text`, and `image` where the model reads images, `audio` where it reads clips) and what a reply is; `audio`
+  says how a clip is read where the model reads them (null where it does not): `formats` (`wav`), the audio tower's `sample_rate` and
+  `samples_per_token`, `max_seconds` and `max_bytes` a clip may be, and `per_prompt`, the most clips a prompt may carry (Audio in a chat, below).
 - `defaults`: what a request that sets none gets: the sampling; `max_tokens` null (a chat runs to the context's end; a plain completion stops at
   `completions_max_tokens`); `thinking` null where the template's own default holds, else the operator's (`--no-think`, or `enable_thinking` among the default
   arguments); `chat_template_kwargs`, the operator's default template arguments as they were given, and `reasoning_effort_map`, the table from a
@@ -1188,6 +1191,31 @@ below 0 they are refused in words. Ollama's own default `num_keep` of 4 is not t
 The tests: `a_chat_longer_than_the_context_loses_its_oldest_turns_where_it_asks`, `a_reply_shifted_past_the_context_goes_on`, `a_chat_is_cut_by_whole_turns`, `a_shift_keeps_and_drops_what_the_request_says`
 (`glyd-engine/src/server/overflow.rs`).
 
+### Audio in a chat
+
+A model whose family has an audio tower the engine runs (Muse Spark's: its raw waveform at 24,000 samples a second, 1,920 samples a token) reads clips
+of audio in a user's message; the server says so at its start (`audio: clips of up to 60 s ...`), in `capabilities` and in `modalities.audio`.
+
+- OpenAI's part `{"type": "input_audio", "input_audio": {"data": BASE64, "format": "wav"}}` (the data may be a data: URL too), and vLLM's
+  `{"type": "audio_url", "audio_url": {"url": URL}}` (a data: URL, or an http(s) URL fetched as an image's is, within the same hosts and time and
+  25 MB). Ollama's `images` carry a clip the same way (a WAV file's base64). Anthropic's Messages API has no audio block. A system message carries none
+  (`System message cannot contain audio.`).
+- A clip is a WAV file: PCM of 8, 16, 24 or 32 bits or float of 32 or 64 bits, the extensible format too, any number of channels (averaged into one,
+  as librosa's `to_mono`). `format` is not needed: the bytes say what they are. MP3 is refused in words (no decoder here yet), and so is any other file.
+- A clip at another rate than the tower's is resampled in the engine's own code: band-limited interpolation by a windowed sinc (a Hann window over 6
+  zero crossings, the cut-off at 0.99 of the lower rate's half), which is torchaudio's `resample` with its defaults, the resampler vLLM gives a clip.
+  A rate whose ratio to 24,000 reduces to large numbers is refused (8,000, 11,025, 16,000, 22,050, 32,000, 44,100 and 48,000 all resample).
+- Its tokens are its samples at 24,000 a second over 1,920, rounded up; the samples are padded with zeros to whole tokens and cast to bf16, as the
+  release's feature extractor and model do. The template writes the part as `<|audio|>`, and the prompt has `<|soft_audio_start|>`, that many
+  `<|audio|>` tokens and `<|soft_audio_end|>` there, as the release's processor puts them. The tower's rows are written over those tokens'
+  embeddings at their places in the sequence when the prompt is read.
+- Bounds: a clip of at most 60 seconds and 25 MB (vLLM's bound of an uploaded clip); at most 16 clips a prompt unless
+  `--limit-mm-per-prompt '{"audio": N}'` says another (`At most N audio(s) may be provided in one prompt.`). Past them, 400 in words. The audio
+  tower's room on the GPU for a clip of 60 seconds is kept beside the sequences' memory from the start.
+- A model that reads no audio refuses an `input_audio` or `audio_url` part, 400 (`a message part of type "input_audio": this model reads text only`,
+  or `... text and image_url parts` for a model that reads images).
+- Not here: `/v1/audio/transcriptions` and `/v1/audio/translations` (multipart uploads), `/v1/realtime`, audio in a reply, video.
+
 ### Counting a prompt, its ids and its text
 
 ```
@@ -1228,7 +1256,8 @@ curl -s -H "Authorization: Bearer $GLYD_API_KEY" -H 'Content-Type: application/j
   prompt's block names from `tokens` and finds the server that holds its start. The tests
   `the_ids_of_a_tokenize_are_the_ids_the_engine_runs` (each family's chat template on a made-up model: the usage, the events'
   tokens and the names against the events) and `detokenize_of_tokenize_is_the_text` hold this.
-- A model that reads images has each image's place in `tokens` as long as its tokens; `prompt` is the text before that.
+- A model that reads images has each image's place in `tokens` as long as its tokens, and one that reads audio each clip's between its two marks;
+  `prompt` is the text before that.
 - A prompt longer than the context is counted and listed, not refused: the request it stands for would be.
 - llama.cpp's body is read too: `{"content": "text"}` is a plain prompt with no special tokens added unless `"add_special": true`,
   and `"with_pieces": true` gives `tokens` as `[{"id", "piece"}]`.
@@ -1762,10 +1791,11 @@ past them); the request's head is read within 30 s and its body within 120 s. No
   MiB, its redirects one at a time, each hop's host checked; a host on this computer or its network is never fetched, nor a file; a prompt carries at most 16.
   The operator sets them (each a flag, its `GLYD_` variable and its config key, as the table has them): `--allowed-media-domains a.org,b.org` (vLLM's:
   only these hosts, else `The URL must be from one of the allowed domains: [...]. Input URL domain: ...`), `--media-allow-private-urls` (llama.cpp's: hosts
-  on this computer or its network too), `--limit-mm-per-prompt '{"image": 4}'` (vLLM's: `At most 4 image(s) may be provided in one prompt.`; another
-  modality is refused at the start), `--image-fetch-timeout SECS`, `--max-image-fetch-size BYTES` (a data: URL's image too). A model with no vision tower
+  on this computer or its network too), `--limit-mm-per-prompt '{"image": 4, "audio": 2}'` (vLLM's: `At most 4 image(s) may be provided in one prompt.`;
+  a modality other than these two is refused at the start), `--image-fetch-timeout SECS`, `--max-image-fetch-size BYTES` (a data: URL's image too). A model with no vision tower
   fetches none: an `image_url` part and Ollama's `images` are refused (400, `a message part of type "image_url": this model reads text only`), and an
   Anthropic `image` block too (400, `a content block of type "image": this model reads text only`).
+- The clips of a model that reads audio: at most 60 seconds and 25 MB a clip, 16 a prompt unless `--limit-mm-per-prompt` says another (Audio in a chat, above).
 
 ## Differences from Glyd-Compute's service adapter
 

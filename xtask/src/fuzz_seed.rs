@@ -455,6 +455,52 @@ impl Seeds {
         Ok(())
     }
 
+    /// A WAV file: `format` at `bits` bits, `channels` and `rate`, `more` chunks before the data, its data chunk saying `said` bytes (None: its own).
+    fn wav_file(format: u16, channels: u16, rate: u32, bits: u16, more: &[u8], data: &[u8], said: Option<u32>) -> Vec<u8> {
+        let mut fmt = cat(&[&format.to_le_bytes(), &channels.to_le_bytes(), &u32le(rate), &u32le(rate * channels as u32 * bits as u32 / 8)]);
+        fmt.extend((channels * bits / 8).to_le_bytes());
+        fmt.extend(bits.to_le_bytes());
+        if format == 0xfffe {
+            // (the extensible format: 22 more bytes, the valid bits, a channel mask and the PCM sub-format's GUID)
+            fmt.extend(cat(&[&22u16.to_le_bytes(), &bits.to_le_bytes(), &u32le(4), &[1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]]));
+        }
+        let body = cat(&[b"WAVEfmt ", &u32le(fmt.len() as u32), &fmt, more, b"data", &u32le(said.unwrap_or(data.len() as u32)), data]);
+        cat(&[b"RIFF", &u32le(body.len() as u32), &body])
+    }
+
+    /// Clips of audio as a request sends them: each format and size the reader takes, other rates, channels, the extensible format, an odd chunk
+    /// before the data, a data chunk that says more than the file holds, and an MP3's first bytes.
+    fn wav(&self) -> Res<()> {
+        let tone: Vec<i16> = (0..480).map(|i| ((i as f64 * 0.2).sin() * 12_000.0) as i16).collect();
+        let pcm16: Vec<u8> = tone.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let f32s: Vec<u8> = tone.iter().flat_map(|&x| (x as f32 / 32_768.0).to_le_bytes()).collect();
+        let f64s: Vec<u8> = tone.iter().flat_map(|&x| (x as f64 / 32_768.0).to_le_bytes()).collect();
+        let pcm8: Vec<u8> = tone.iter().map(|&x| ((x >> 8) + 128) as u8).collect();
+        let pcm24: Vec<u8> = tone
+            .iter()
+            .flat_map(|&x| {
+                let b = ((x as i32) << 8).to_le_bytes();
+                [b[0], b[1], b[2]]
+            })
+            .collect();
+        let list = cat(&[b"LIST", &u32le(3), &[1, 2, 3, 0]]);
+        let seeds: [(&str, Vec<u8>); 9] = [
+            ("pcm16", Self::wav_file(1, 1, 24_000, 16, &[], &pcm16, None)),
+            ("pcm8", Self::wav_file(1, 1, 8_000, 8, &[], &pcm8, None)),
+            ("pcm24", Self::wav_file(1, 2, 44_100, 24, &[], &pcm24, None)),
+            ("float32", Self::wav_file(3, 1, 16_000, 32, &[], &f32s, None)),
+            ("float64", Self::wav_file(3, 2, 48_000, 64, &[], &f64s, None)),
+            ("extensible", Self::wav_file(0xfffe, 1, 22_050, 16, &[], &pcm16, None)),
+            ("odd-chunk", Self::wav_file(1, 1, 24_000, 16, &list, &pcm16, None)),
+            ("streamed", Self::wav_file(1, 1, 24_000, 16, &[], &pcm16, Some(u32::MAX))),
+            ("mp3-head", cat(&[b"ID3\x04\0\0\0\0\0\0", &[0xff, 0xfb, 0x90, 0x64], &[0; 60]])),
+        ];
+        for (name, data) in seeds {
+            self.put("wav", name, &data)?;
+        }
+        Ok(())
+    }
+
     /// A safetensors file of U8 tensors of four bytes each, back to back.
     fn st_tiny(names: &[String], metadata: Option<Json>) -> Vec<u8> {
         let mut header: Vec<(String, Json)> = metadata.map(|m| vec![("__metadata__".to_string(), m)]).unwrap_or_default();
@@ -542,7 +588,7 @@ pub fn run(root: &Path, want: &[String]) -> Res<String> {
     let want: BTreeSet<&str> = want.iter().map(String::as_str).collect();
     // (a target whose seeds another's make: constraint's with the requests, checkpoint_index's with safetensors, machine's with the configs, strftime's with the templates)
     type Make = fn(&Seeds) -> Res<()>;
-    let makers: [(&str, Option<&str>, Make); 10] = [
+    let makers: [(&str, Option<&str>, Make); 11] = [
         ("json", None, Seeds::json),
         ("gguf", None, Seeds::gguf),
         ("safetensors_header", Some("checkpoint_index"), Seeds::safetensors),
@@ -553,6 +599,7 @@ pub fn run(root: &Path, want: &[String]) -> Res<String> {
         ("chat_template", Some("strftime"), Seeds::templates),
         ("tool_calls", None, Seeds::tool_calls),
         ("pack_dir", None, Seeds::pack_dir),
+        ("wav", None, Seeds::wav),
     ];
     for (name, also, make) in makers {
         if want.is_empty() || want.contains(name) || also.is_some_and(|a| want.contains(a)) {

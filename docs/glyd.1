@@ -1020,7 +1020,7 @@ the computer's memory that keeps the KV blocks of finished conversations when th
 each model's license as its Hugging Face model card states it
 .TP
 .B \-\-limit\-mm\-per\-prompt JSON
-the most images a prompt may carry, as vLLM's flag gives it: {"image": 4}
+the most images and clips of audio a prompt may carry, as vLLM's flag gives them: {"image": 4, "audio": 2}
 .TP
 .B \-\-load\-mode MODE
 how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct
