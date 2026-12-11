@@ -927,8 +927,9 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
   (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets, with
-  requests still batched and kept prompts still gone on from, for the models it is held for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` does it another way, for every model on one GPU: prompts run one a pass, and a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
-  experts' products differ in the last bits at several rows). There is one exception: a model whose expert cache has the host compute
+  requests still batched and kept prompts still gone on from, for the models it is held for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` does it another way, for every model on one GPU: prompts run one a pass, a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
+  experts' products differ in the last bits at several rows), and a request sent back to wait (for room, or for the KV cache made smaller while another
+  program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
   some misses in its own order (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's release-format experts beside a GPU whose tensor
   cores do not add as an A10's and an L4's do, compute capability 8.6 and 8.9, which a probe at load finds and the server says in
   a line). There, which pairs the host computes follows the copy link's timing. Such a reply holds within the kind's bound from one
@@ -1517,7 +1518,10 @@ What it is refused for, at the start and in words: a model with experts (a produ
 recurrent layers, latent or compressed attention, a sliding window, images, or a matrix held as released in FP8; a draft model
 (`--no-draft` serves without it); a model on more than one GPU or with layers in the computer's memory; keys and values in 12-bit pages
 (`GLYD_KV=lossless`). For those, `GLYD_ENGINE_BATCH_PREFILL=0` holds every reply to the reply alone another way (Requests, above), with
-prompts one a pass and nothing kept. Held today: the plain dense family (a decoder of dense attention over every key and gated MLPs)
+prompts one a pass, nothing kept, and a request sent back run again as it first ran. With neither, a request sent back to wait and run again from
+its tokens reads the tokens it wrote in one prompt pass, whose kernels can round their sums otherwise than its decode steps did (those of the Qwen3.5
+layout and of latent attention do); every token after it can then differ in its last bits, and the reply part from the reply alone where two tokens
+are near level. Held today: the plain dense family (a decoder of dense attention over every key and gated MLPs)
 at every level.
 
 `glyd-engine roundcheck CASE --exact` and `usercheck CASE --exact` hold it on every pull request (a random plain dense model at each
@@ -1756,8 +1760,9 @@ was made smaller (down to 540 MiB) and holds its 6142 MiB on the GPU again since
 (kestrel, linnet, wren: Qwen4 and the other families whose experts the kind's block holds) and at penguin (a tiered pack's places). Places kept as they
 are, whatever another program wants: FP8 experts as released (GLM-5.3 and GLM-5.3-Flash in FP8), hummingbird directories and Ibis's codes packs,
 Kimi-K3's and DeepSeek-V4's blocks, a layer whose calls are planned on the GPU, and every layer across GPUs. A request sent back for the KV cache runs
-again from its tokens; on a model with experts that pass is not the decode's arithmetic, so its reply may part from the reply alone at a near tie
-(the places are not the cause: they send no request back).
+again from its tokens: by default the tokens it wrote are then read in one prompt pass, not as its decode steps read them, so its reply may part
+from the reply alone at a near tie (Exact replies, below); with `--exact-replies` or `GLYD_ENGINE_BATCH_PREFILL=0` it reads each token it wrote a
+step, and its reply is the reply alone. The places are not the cause: they send no request back.
 
 The server's `state` stays `ready` throughout: a step without memory is not a failure of the engine (a lost GPU context still is).
 
