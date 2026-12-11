@@ -421,7 +421,8 @@ mod tests {
             ("connect.rs", "", &["connect"], &[]),
             ("costs.rs", "costs_json", &["costs", "preflight"], &[]),
             ("costs.rs", "tiers_cmd", &["rates"], &[]),
-            ("batch.rs", "", &["batch"], &[]),
+            // (the server a batch run starts is given the TLS flags empty: plain HTTP on 127.0.0.1, whatever the config file sets for serve)
+            ("batch.rs", "", &["batch"], &["tls-cert", "tls-client-auth", "tls-client-ca", "tls-key"]),
             ("bench.rs", "", &["bench"], &[]),
             ("plan.rs", "", &["fit"], &[]),
             ("load_mode.rs", "", &["run", "serve", "service", "fit"], &[]),
