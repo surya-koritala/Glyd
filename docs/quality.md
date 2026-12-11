@@ -66,7 +66,7 @@ step and the upload's refusal are every lossy level's.
 The bars above are for released models, measured with the suite. The GPU job holds every level's arithmetic on a small random model of each family
 with `glyd-engine levelcheck` (`glyd-engine/src/logits.rs`): the model at penguin and at each lossy level its family runs, the same tokens, and the
 KL of the level's logits from penguin's against a threshold of that family and level, twice the family's first measured run. Qwen3.5, Gemma 4 and
-the state-space case are held at kestrel, linnet and wren; DeepSeek-V4, Muse Spark, Kimi-K3, GLM-5.3-Flash, Qwen4 and the described layers' families with experts (Flint, Mellum, Command A+, Kolibri, Beam, MiMo, MiniMax) at hummingbird, on a directory the check makes with the two
+the state-space case are held at kestrel, linnet and wren; DeepSeek-V4, Muse Spark, Kimi-K3, GLM-5.3-Flash, Qwen4 and the described layers' families with experts (Flint, Mellum, Command A+, Kolibri, Beam, MiMo, MiniMax, and Granite Swash beside its block levels) at hummingbird, on a directory the check makes with the two
 commands above (the corpus pass over made-up documents). A level that does not load fails the check. A random model's weights do not compress as a
 trained model's do, so these thresholds say nothing of a release: they catch a level whose kernels or packer changed.
 
