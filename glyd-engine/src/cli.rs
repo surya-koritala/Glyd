@@ -624,6 +624,15 @@ fn access_check(a: &Args) -> std::result::Result<(), Refusal> {
     Ok(())
 }
 
+/// The address the first server of this process listens on, set once it does. `glyd batch` starts its server on port 0 (the system's choice, bound once by
+/// the server itself) and learns the port here, in this process: never a port bound and let go of first, which another program could take (src/batch.rs).
+static LISTENING: std::sync::OnceLock<std::net::SocketAddr> = std::sync::OnceLock::new();
+
+/// `LISTENING`: None until this process's first server listens.
+pub(crate) fn listening() -> Option<std::net::SocketAddr> {
+    LISTENING.get().copied()
+}
+
 /// The server of a model on --port (8000 where none is given, else the first free one after it), or where no --port is given the port after `after` (the first model's of
 /// `serve --with`).
 fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, after: Option<u16>) -> Done<std::net::SocketAddr> {
@@ -638,6 +647,7 @@ fn listen_after(a: &Args, name: &str, window: usize, tx: mpsc::Sender<Job>, afte
     for p in port..=port.saturating_add(if explicit { 0 } else { 20 }) {
         match server::listen(&format!("{host}:{p}"), name, window, api_key(a), local_only, tx.clone()) {
             Ok(addr) => {
+                let _ = LISTENING.set(addr);
                 also_on_ollamas_port(a, &host, name, window, local_only, &tx);
                 return Ok(addr);
             }

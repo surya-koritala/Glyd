@@ -876,6 +876,93 @@ Flags:
 .br
 \-\-z X: with \-\-compare, the deviations of the spread that are noise (3)
 .TP
+.B glyd batch MODEL[:LEVEL] IN OUT
+Run a file of requests in OpenAI's batch format and write their answers to a file.
+.br
+IN holds one JSON object a line: custom_id (each line its own), method POST, url (/v1/chat/completions, /v1/completions, /v1/responses, /v1/embeddings, /v1/rerank or /v1/score) and body, the request as the API takes it. MODEL is loaded as glyd serve loads it (its flags, GLYD_ variables and config file), on a port of 127.0.0.1 under a key only the run has, and each line goes to that server's own handler: its answer is the API's for the same request, and its scheduler runs as many lines at once as its plan holds (\-\-users N asks for more). OUT gets a line for each request answered (custom_id, response with status_code, request_id and body), in the order the answers come; a request answered with an error, or not sent (a url it does not take, stream true), is a line of the errors file (\-\-errors FILE, else OUT's name with .errors.jsonl), and the run goes on. A run that was stopped (Ctrl\-C, a kill, a server gone) and is started again with the same files sends only the lines neither file answers, so no custom_id is written twice. A line on the standard error says how far it is. Exit status 0: every line answered; 2: every line has a line, some in the errors file; 1: the run did not finish. \-\-against URL sends the file to a server that is running, any OpenAI\-compatible one (its key from GLYD_API_KEY, VLLM_API_KEY or OPENAI_API_KEY), in place of loading MODEL: glyd batch \-\-against URL IN OUT.
+.br
+Flags:
+.br
+\-\-chat\-template FILE
+.br
+\-\-chat\-template\-kwargs JSON
+.br
+\-\-context N
+.br
+\-\-device WHERE
+.br
+\-\-devices LIST
+.br
+\-\-exact\-replies
+.br
+\-\-frequency\-penalty X
+.br
+\-\-host\-margin GIB
+.br
+\-\-host\-memory GIB
+.br
+\-\-kv\-host\-memory GIB
+.br
+\-\-load\-mode MODE
+.br
+\-\-lora NAME=PATH
+.br
+\-\-max\-logprobs N
+.br
+\-\-min\-p X
+.br
+\-\-no\-think
+.br
+\-\-offline
+.br
+\-\-presence\-penalty X
+.br
+\-\-reasoning\-budget N
+.br
+\-\-repetition\-penalty X
+.br
+\-\-samplers LIST
+.br
+\-\-temperature X
+.br
+\-\-tool\-strict LEVEL
+.br
+\-\-top\-k N
+.br
+\-\-top\-p X
+.br
+\-\-users N
+.br
+\-\-yes
+.br
+\-\-against URL: send the file to a server that is running (http://HOST:PORT), in place of a model loaded here
+.br
+\-\-by\-prefix: send the lines in the order of their prompts' text, so that lines that begin alike run together and reuse what the cache keeps
+.br
+\-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two)
+.br
+\-\-draft DIR: a draft model's directory for speculative decoding, in place of the one found beside the model
+.br
+\-\-draft\-tokens N: the tokens the draft model proposes a round (8)
+.br
+\-\-errors FILE: where the lines that failed are written (OUT's name with .errors.jsonl in place of .jsonl)
+.br
+\-\-expert\-cache GIB: the GPU's memory given to the cache of a mixture of experts' experts that the computer's memory holds
+.br
+\-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
+.br
+\-\-image\-pixels N: the most pixels an image is resized to, for a model that reads images
+.br
+\-\-in\-flight N: the requests sent at once (twice what the server runs at once, as it says; 16 where it does not)
+.br
+\-\-lossy: the kestrel level, as MODEL:kestrel names it
+.br
+\-\-no\-draft: no speculative decoding where the model has a draft model
+.br
+\-\-pack MODE|DIR: the hummingbird level's pack of codes: a mode of the model's published packs (fast, best, precise) or a pack's directory
+.br
+\-\-split CUTS: the layers a model is cut at to run over several GPUs, \-\-devices naming the GPU of each part (docs/guide/src/multi\-gpu.md)
+.TP
 .B glyd connect [TOOL]
 What to give a program so that it talks to the server on this computer.
 .br

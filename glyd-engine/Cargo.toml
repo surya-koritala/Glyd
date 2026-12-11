@@ -43,6 +43,10 @@ rustls-native-certs = "0.8"
 # the front end of the server (src/frontend.rs): the connections, their keep-alive and their timeouts are tasks; the handlers of the answers stay on threads of their own
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 
+# Unix: O_NOFOLLOW and geteuid, for `glyd batch`'s results files, opened once and never through a link (src/batch.rs); the crate is in the tree already (tokio's)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # WebAssembly: the library as the user guide's fit calculator (src/calculator.rs, scripts/build_fitcalc.sh), which reads no file, asks no network and
 # serves nothing. What builds there: the tokenizer's regular expressions in Rust (onig's are C), ureq's types without its TLS (ring's C; no request is
 # made there), no system certificate store, and tokio without sockets.

@@ -421,6 +421,7 @@ mod tests {
             ("connect.rs", "", &["connect"], &[]),
             ("costs.rs", "costs_json", &["costs", "preflight"], &[]),
             ("costs.rs", "tiers_cmd", &["rates"], &[]),
+            ("batch.rs", "", &["batch"], &[]),
             ("bench.rs", "", &["bench"], &[]),
             ("plan.rs", "", &["fit"], &[]),
             ("load_mode.rs", "", &["run", "serve", "service", "fit"], &[]),
