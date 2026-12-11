@@ -2611,7 +2611,11 @@ impl<B: ModelStep> Sched<B> {
         self.memory.floor = share < 1.0 && now >= before;
         (self.memory.share, self.memory.resized_at, self.memory.unmade) = (share, Some(std::time::Instant::now()), None);
         let t = crate::monitor::clock();
-        self.rt.press(|p| p.resized(now, full, t));
+        // (the requests sent back for it are counted as those a step that found no memory sends back are: the log below says the same number)
+        self.rt.press(|p| {
+            p.resized(now, full, t);
+            p.sent_back += sent;
+        });
         let how = match now.cmp(&before) {
             std::cmp::Ordering::Less => "was made smaller",
             std::cmp::Ordering::Greater => "was made larger",
@@ -5748,6 +5752,8 @@ pub(crate) mod tests {
         assert_eq!(s.be.budget, Some(1024));
         let p = rt.pressure();
         assert_eq!((p.cache_bytes, p.cache_full, p.resizes), (1024 << 20, 2048 << 20, 1), "{p:?}");
+        // (the four that ran were sent back to wait for it, and the status says so as the log does: it said 0)
+        assert_eq!(p.sent_back, 4, "{p:?}");
         assert!(
             p.smaller_since.is_some() && p.words().unwrap().contains("the KV cache gave 1024 MiB of its 2048 MiB back to the GPU since"),
             "{:?}",

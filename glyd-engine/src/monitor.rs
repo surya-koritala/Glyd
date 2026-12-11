@@ -99,6 +99,14 @@ fn num(x: Option<f64>) -> String {
     x.map_or("null".into(), |v| format!("{v}"))
 }
 
+/// The machine's fixed fields where the computer gives none (no nvidia-smi): the keys are there, null, as the page says a number the computer does not give is.
+const NO_GPU: &str = "\"gpu\":null,\"vram_total\":null,\"power_limit\":null,\"pcie\":null";
+const NO_RAM: &str = "\"ram_total\":null";
+
+fn cores() -> String {
+    format!("\"cores\":{}", std::thread::available_parallelism().map_or(0, |n| n.get()))
+}
+
 /// The status as the pages read it, for the model `name` served in `rt` with a context of `window` tokens; `loading` while its model loads. A read starts
 /// the sampling where it is not running.
 pub fn json(name: &str, window: usize, loading: bool, rt: &Arc<Context>) -> String {
@@ -126,7 +134,8 @@ pub fn json(name: &str, window: usize, loading: bool, rt: &Arc<Context>) -> Stri
         let secs = ((t - m.since) * 10.0).round() / 10.0;
         let made = if state == "writing" { out.saturating_sub(m.made_from) } else { 0 };
         let now: Vec<String> = KEYS.iter().zip(&m.now).map(|(k, v)| format!("\"{k}\":{}", num(*v))).collect();
-        let fixed = if m.fixed.is_empty() { String::new() } else { format!("{},", m.fixed) };
+        // (the first read comes before the first sample: the same keys, null until the sample has them)
+        let fixed = if m.fixed.is_empty() { format!("{NO_GPU},{NO_RAM},{},", cores()) } else { format!("{},", m.fixed) };
         let hist: Vec<String> =
             KEYS.iter().zip(&m.hist).map(|(k, h)| format!("\"{k}\":[{}]", h.iter().map(|v| num(*v)).collect::<Vec<_>>().join(","))).collect();
         let mode = if m.mode.is_empty() { "null".to_string() } else { jstr(&m.mode) };
@@ -151,10 +160,10 @@ struct Machine {
 }
 
 impl Machine {
-    /// KEYS' values now (tok_s aside) and the fields that do not change (empty where nvidia-smi did not answer).
+    /// KEYS' values now (tok_s aside) and the fields that do not change, every one of them: null for what the computer does not give (no nvidia-smi).
     fn sample(&mut self) -> (Vec<Option<f64>>, String) {
         let mut v = vec![None; KEYS.len()];
-        let mut fixed = Vec::new();
+        let (mut gpu, mut ram) = (NO_GPU.to_string(), NO_RAM.to_string());
         let q = "name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,pcie.link.gen.current,pcie.link.width.current";
         if let Ok(o) = std::process::Command::new("nvidia-smi").args([&format!("--query-gpu={q}"), "--format=csv,noheader,nounits"]).output() {
             let text = String::from_utf8_lossy(&o.stdout);
@@ -162,13 +171,13 @@ impl Machine {
             if f.len() == 9 {
                 let n = |i: usize| f[i].parse::<f64>().ok();
                 (v[0], v[1], v[2], v[3]) = (n(1), n(2), n(4), n(5));
-                fixed.push(format!(
+                gpu = format!(
                     "\"gpu\":{},\"vram_total\":{},\"power_limit\":{},\"pcie\":{}",
                     jstr(f[0]),
                     num(n(3)),
                     num(n(6)),
                     jstr(&format!("Gen{} x{}", f[7], f[8]))
-                ));
+                );
             }
         }
         if let Some(line) = std::fs::read_to_string("/proc/stat").ok().and_then(|t| t.lines().next().map(str::to_string)) {
@@ -185,7 +194,7 @@ impl Machine {
             let kb = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.trim().trim_end_matches("kB").trim().parse::<f64>().ok());
             if let (Some(total), Some(avail)) = (kb("MemTotal:"), kb("MemAvailable:")) {
                 v[5] = Some(((total - avail) / 1048576.0 * 10.0).round() / 10.0);
-                fixed.push(format!("\"ram_total\":{:.1}", total / 1048576.0));
+                ram = format!("\"ram_total\":{:.1}", total / 1048576.0);
             }
         }
         if let Ok(t) = std::fs::read_to_string("/proc/diskstats") {
@@ -209,8 +218,7 @@ impl Machine {
             }
             self.disk = Some((sectors, now));
         }
-        fixed.push(format!("\"cores\":{}", std::thread::available_parallelism().map_or(0, |n| n.get())));
-        (v, fixed.join(","))
+        (v, format!("{gpu},{ram},{}", cores()))
     }
 }
 
@@ -226,7 +234,16 @@ mod tests {
         let rt = Context::new();
         let read = |loading: bool| glyd_gpu::json::parse(&super::json("m", 1000, loading, &rt)).unwrap();
         let state = |v: &glyd_gpu::json::Value| v.get("engine").and_then(|e| e.get("state")).and_then(|s| s.as_str()).map(str::to_string);
-        assert_eq!(state(&read(true)).as_deref(), Some("loading"));
+        let first = read(true);
+        assert_eq!(state(&first).as_deref(), Some("loading"));
+        // (the first read comes before the first sample: the machine has every key all the same, null where it has no number yet or the computer gives none)
+        let machine = first.get("machine").expect("the machine");
+        for key in ["gpu", "vram_total", "power_limit", "pcie", "ram_total", "cores"] {
+            assert!(machine.get(key).is_some(), "{key}: {machine:?}");
+        }
+        for key in super::KEYS {
+            assert!(machine.get(key).is_some(), "{key}: {machine:?}");
+        }
         rt.sched[5].store(2, Relaxed);
         rt.sched[6].store(1, Relaxed);
         let v = read(false);

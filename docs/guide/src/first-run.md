@@ -61,8 +61,12 @@ layer is not run (the model runs without its own drafter), and its vision tower 
 An Inkling 2 GGUF holds the floats the converter decoded from the release's FP8 and FP4 experts (in a BF16 file each rounded to bf16), so it runs as
 a bf16 copy of the release does; its draft layers and its vision tower are not in the file.
 
+An A.X-K2 GGUF holds the product of the queries and their gate as its two blocks that are not zeros (the release's product reads the
+normed query latent in the query rows and the raw one in the gate rows); they are put back in their columns of the release's product, zeros
+between them, and the latent attention's kv_b is joined back as GLM-5.3's is.
+
 A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark and Mistral Large's GGUFs hold values the converter changed past
-undoing; the GGUF forms of Hy4, Ergo, A.X-K2 and ERNIE 5.5 are refused by name as not read yet, each saying what is missing, and AliceAI's
+undoing; the GGUF forms of Hy4, Ergo and ERNIE 5.5 are refused by name as not read yet, each saying what is missing, and AliceAI's
 files written under the name `aliceai` (another converter's) as not holding the release's tensors.
 MiniCPM5's mixture of experts is refused by name: the engine does not run that family. Run their Hugging Face checkpoints instead.
 
@@ -95,7 +99,7 @@ form mapped (such a file is refused as an architecture of no family).
 | Cohere | read: `cohere2moe` |
 | Kolibri | read: `kolibri1` |
 | Beam | read: `beam` |
-| A.X | refused: `axk2` |
+| A.X | read: `axk2` |
 | AliceAI | read: `alice_ai`; refused: `aliceai` |
 | Ricursive | read: `ricursive` |
 | Nanbeige | read: `nanbeige` |
@@ -131,6 +135,7 @@ rounded to the nearest. What that means:
 - A file with a type that is not decoded (the ternary ones, MXFP4, NVFP4) is refused, naming the
   types it holds.
 - Where the release is on the Hub, its own weights are the better choice: the same memory, and lossless.
+- `glyd rm REPO` also takes out the planning folders `glyd fit` made for the repo (a few kilobytes each, not listed).
 
 ### Quantized safetensors checkpoints
 
@@ -149,8 +154,9 @@ directory, and so does an MLX checkpoint (mlx-lm's, as the Hub's MLX repos hold 
 | bitsandbytes 4-bit, NF4 or FP4, with or without double quantization (transformers' `load_in_4bit`, unsloth's `-bnb-4bit` repos) | `bitsandbytes` | `weight` (codes), `weight.absmax`, `weight.quant_map`, `weight.nested_absmax`, `weight.nested_quant_map`, `weight.quant_state.bitsandbytes__nf4` |
 | bitsandbytes 8-bit (`load_in_8bit`, LLM.int8) | `bitsandbytes` | `weight` (8-bit codes), `SCB` |
 
-Each matrix is decoded to the values the format's own readers compute from its codes, scales and zero points (in the order of `g_idx`
-where the checkpoint has one; an MLX weight is `scale * code + bias` of its group, a row's codes one little-endian stream of bits) and held as
+Each matrix is decoded to the values the format's own readers compute from its codes and what its form stores beside them (scales and zero points; an MLX
+weight's scales and biases; a bitsandbytes weight's block maxima), in the order of `g_idx` where the checkpoint has one (an MLX weight is `scale * code + bias`
+of its group, a row's codes one little-endian stream of bits), and held as
 bf16, rounded to the nearest; the model then loads as a 16-bit one does. An MLX checkpoint's embedding and head are stored so too and are
 decoded as the other matrices are; a module the block gives its own bits (the mixed recipes, 8 bits for the embedding and some projections)
 is read at those. A bitsandbytes 4-bit weight is its code's value in the 16 of `quant_map` times its block's maximum (itself decoded from a

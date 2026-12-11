@@ -1,0 +1,10 @@
+- Small faults of an end-to-end audit of v0.39.0, made right:
+  - `glyd ls`: the level column is as wide as its widest level (`gguf q4_k_m, lossy`, `MLX affine INT4 (groups of 64), lossy`), so the size and the repo stay in line.
+  - The line `fit`, `run` and `serve` say of a quantized checkpoint names what its own form stores: a bitsandbytes checkpoint's said "zero points (MLX's: biases)", which it has neither of; it says its 4-bit codes and the block maxima that scale them (8-bit: its codes and each row's scale), MLX's its scales and biases, AWQ's and GPTQ's their zero points.
+  - install.sh no longer says it installs the engine "and its GPU library" (the engine runs its own kernels, and `--engine=cpu` has no GPU in it). With `--engine=gpu` where no GPU answers, it ends saying that, and that `glyd run` uses the CPU backend until one does, in place of "Next: glyd run granite4.2:3b".
+  - A second `glyd update` while one is downloading says only that another update is downloading; it first called the running download "cut off".
+  - A flag a command does not take is refused in words that begin the same whether another command takes it or none does (`glyd run: --port is not a flag of this command ...`); `glyd update --users` names the commands that take the flag, and `--offline`'s help says what it does to `glyd update`, not only to models.
+  - `/v1/glyd/info`'s `memory.pressure.sent_back` and `/v1/glyd/status`'s `gpu_pressure.sent_back` count the requests sent back to wait when the KV cache is made another size (they stayed 0 while the log said so).
+  - The first `/v1/glyd/status` read has every key of `machine` (null until the first sample), not six fewer.
+  - The start line of a reranker or an embedding model names the route it answers (`POST /v1/rerank`, `/v1/embeddings`) in place of a chat page, which a model that writes no text has no use for.
+  - `glyd rm REPO` takes out the planning folders `glyd fit` made for the repo (`gguf-plan/` and `quantized-plan/`).

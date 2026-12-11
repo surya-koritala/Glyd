@@ -3,7 +3,9 @@
 //! The file's tensors are aligned to the release's description as the reading aligns them (`gguf_base`: the shared names, then the shape at the layer, or
 //! the shape turned), and each pair is compared by range reads of both files (a few rows of each: no file is downloaded): the stored values as they
 //! are, or as one of the changes a row can undo (`gguf_arch::Op`: a norm stored as 1 + w, a decay as exp or -exp, rows turned for the rotary, a matrix
-//! stored turned, its rows reversed, an expert's gate and up rows in two halves). The config the shared keys make of the file's metadata is compared
+//! stored turned, its rows reversed, an expert's gate and up rows in two halves). A stored tensor not of its release tensor's size, or a tensor of the
+//! description no stored tensor gave, is looked for as a join of the stored tensors there that aligned to nothing (`Op::Join`, each part's rows a head
+//! in every column; `Op::Block`, each in its own columns and zeros in the others). The config the shared keys make of the file's metadata is compared
 //! with the release's, key by key, and each that differs is looked for among the file's own keys. Printed: the row's exceptions as the table's data,
 //! and a verdict: the file reads with no row, reads with these exceptions, or has tensors and keys that match nothing the tool knows (said with why: a
 //! block type the engine does not decode is said as such, not as a failure to map).
@@ -302,15 +304,296 @@ struct Target {
     names: BTreeSet<String>,
 }
 
-/// The tool's work: the pairs, the stored tensors that align to nothing, the description's tensors nothing gave, and the config's keys.
+/// The tool's work: the pairs, the release's tensors the file stores in parts, the stored tensors that align to nothing, the description's tensors
+/// nothing gave, and the config's keys.
 struct Report {
     pairs: Vec<Pair>,
+    joined: Vec<Joined>,
     /// Stored tables the converter makes, of no tensor of the release.
     made: Vec<String>,
     unaligned: Vec<String>,
     missing: Vec<String>,
     keys: Vec<(String, String, &'static str)>,
     unread_types: BTreeMap<String, usize>,
+}
+
+/// A part of a release's tensor of heads as the tool finds it (`Op::Join`, `Op::Block`): the stored tensor, its rows a head, whether each head of it is
+/// stored turned, and the release's columns it fills (`cols` of them from `col`; `block`: only those, the others of its rows zeros in the release).
+#[derive(Clone, Debug, PartialEq)]
+struct Part {
+    stored: String,
+    rows: u64,
+    turned: bool,
+    col: u64,
+    cols: u64,
+    block: bool,
+}
+
+/// A release's tensor the file stores in parts, at every layer of a pattern: the release's pattern, each part's stored pattern with its change as a
+/// row writes it and the config keys its numbers are, how the values compared, and the layers.
+struct Joined {
+    release: String,
+    parts: Vec<(String, String, String)>,
+    found: Found,
+    layers: usize,
+}
+
+/// Every pick of `k` of `0..n`, in order.
+fn picks(n: usize, k: usize) -> Vec<Vec<usize>> {
+    if k == 0 {
+        return vec![Vec::new()];
+    }
+    (0..n)
+        .flat_map(|first| {
+            picks(n, k - 1).into_iter().filter(move |rest| rest.iter().all(|&r| r > first)).map(move |mut rest| {
+                rest.insert(0, first);
+                rest
+            })
+        })
+        .collect()
+}
+
+/// Every order of `v`.
+fn orders<T: Clone>(v: &[T]) -> Vec<Vec<T>> {
+    if v.len() <= 1 {
+        return vec![v.to_vec()];
+    }
+    (0..v.len())
+        .flat_map(|i| {
+            let mut rest = v.to_vec();
+            let x = rest.remove(i);
+            orders(&rest).into_iter().map(move |mut o| {
+                o.insert(0, x.clone());
+                o
+            })
+        })
+        .collect()
+}
+
+/// Rows `x0 .. x0 + n` of head `h` of the part `p` as the release's rows (n rows of its `cols` values): a head of a part stored turned is read whole and
+/// read down its columns.
+fn part_rows(src: &Source, p: &Part, h: u64, x0: u64, n: u64) -> std::result::Result<Vec<f32>, String> {
+    let st = src.g.tensor(&p.stored).ok_or_else(|| format!("{}: not in the file", p.stored))?;
+    if !p.turned {
+        return src.rows(st, h * p.rows + x0, n);
+    }
+    // ([heads, cols, rows]: head h's stored rows are the release's columns)
+    let all = src.rows(st, h * p.cols, p.cols)?;
+    let mut out = Vec::with_capacity((n * p.cols) as usize);
+    for x in x0..x0 + n {
+        for c in 0..p.cols {
+            out.push(*all.get((c * p.rows + x) as usize).ok_or("short")?);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the parts `parts`, in order, of `h` heads are the release's tensor `rn` ([h · per, rc]): at the first and the last head, the first and the
+/// last `k` rows of each part equal to the release's in the part's columns (as near as the stored type holds them), and, for a part of its own columns,
+/// the release's other columns of those rows zeros exactly. How they compared, or None.
+fn joined_as(src: &Source, rel: &Release, rn: &str, parts: &[Part], h: u64, rc: u64, k: u64) -> Option<Found> {
+    let per: u64 = parts.iter().map(|p| p.rows).sum();
+    let (mut worst_e, mut worst_c, mut all_same) = (0f64, 1f64, true);
+    let mut heads = vec![0, h - 1];
+    heads.dedup();
+    for hh in heads {
+        let mut off = 0;
+        for p in parts {
+            let n = k.min(p.rows);
+            let mut at = vec![0, p.rows - n];
+            at.dedup();
+            let quantized = src.g.tensor(&p.stored).is_some_and(|t| crate::gguf_quant::block(t.ty).is_some());
+            for x0 in at {
+                let r = rel.rows(rn, hh * per + off + x0, n).ok()?;
+                let g = part_rows(src, p, hh, x0, n).ok()?;
+                if r.len() as u64 != n * rc || g.len() as u64 != n * p.cols {
+                    return None;
+                }
+                let mut mine = Vec::with_capacity(g.len());
+                for i in 0..n {
+                    let row = &r[(i * rc) as usize..((i + 1) * rc) as usize];
+                    mine.extend_from_slice(&row[p.col as usize..(p.col + p.cols) as usize]);
+                    if p.block && row[..p.col as usize].iter().chain(&row[(p.col + p.cols) as usize..]).any(|x| *x != 0.0) {
+                        return None;
+                    }
+                }
+                match compare(&g, &mine, quantized) {
+                    Found::Same { .. } => {}
+                    Found::Near(e, c) => {
+                        all_same = false;
+                        worst_e = worst_e.max(e);
+                        worst_c = worst_c.min(c);
+                    }
+                    _ => return None,
+                }
+            }
+            off += p.rows;
+        }
+    }
+    Some(if all_same { Found::Same { rounded: false } } else { Found::Near(worst_e, worst_c) })
+}
+
+/// The parts among `cands` (stored names at one layer) that are the release's matrix `rn` as a join: two or three of them in an order, of a count of
+/// heads the config has (the most first), each of its rows a head, in every column of the release's or in its own (from the first, after another part's
+/// columns, or to the last); the first arrangement whose values are the release's (`joined_as`). None where none is.
+fn find_join(src: &Source, rel: &Release, cfg: &Value, rn: &str, cands: &[String], k: u64) -> Option<(Vec<Part>, u64, Found)> {
+    let &[rr, rc] = &rel.shape(rn)?[..] else { return None };
+    let mut heads: Vec<u64> = ["num_attention_heads", "num_key_value_heads"].iter().filter_map(|x| gguf_arch::cfg_u(cfg, x).ok()).chain([1]).collect();
+    heads.sort_unstable_by(|a, b| b.cmp(a));
+    heads.dedup();
+    let cands = &cands[..cands.len().min(8)];
+    for h in heads.into_iter().filter(|h| *h > 0 && rr % h == 0) {
+        let per = rr / h;
+        // (each candidate's forms at h heads: its rows a head and its columns, as stored or each head turned)
+        let forms: Vec<Vec<Part>> = cands
+            .iter()
+            .map(|n| {
+                let Some(st) = src.g.tensor(n) else { return Vec::new() };
+                let form = |rows: u64, cols: u64, turned: bool| Part { stored: n.clone(), rows, turned, col: 0, cols, block: cols < rc };
+                match st.shape()[..] {
+                    [m, c] if m % h == 0 && m > 0 && c <= rc => vec![form(m / h, c, false)],
+                    [hh, a, b] if hh == h => {
+                        [(a, b, false), (b, a, true)].into_iter().filter(|(r, c, _)| *c <= rc && *r > 0).map(|(r, c, t)| form(r, c, t)).collect()
+                    }
+                    _ => Vec::new(),
+                }
+            })
+            .collect();
+        for size in 2..=3usize.min(cands.len()) {
+            for pick in picks(cands.len(), size) {
+                // (one form of each, their rows a head's)
+                let mut choices: Vec<Vec<Part>> = vec![Vec::new()];
+                for &i in &pick {
+                    choices = choices.into_iter().flat_map(|c| forms[i].iter().map(move |f| [c.clone(), vec![f.clone()]].concat())).collect();
+                }
+                for choice in choices.into_iter().filter(|c| c.iter().map(|p| p.rows).sum::<u64>() == per) {
+                    for order in orders(&choice) {
+                        // (each part of its own columns at the first, after another part's, or at the end)
+                        let mut placed: Vec<Vec<Part>> = vec![Vec::new()];
+                        for p in &order {
+                            let mut at: Vec<u64> = if p.block { [0, rc - p.cols].into_iter().chain(order.iter().map(|q| q.cols)).collect() } else { vec![0] };
+                            at.sort_unstable();
+                            at.dedup();
+                            let at: Vec<u64> = at.into_iter().filter(|c| c + p.cols <= rc).collect();
+                            placed = placed
+                                .into_iter()
+                                .flat_map(|done| at.iter().map(move |&c| [done.clone(), vec![Part { col: c, ..p.clone() }]].concat()))
+                                .collect();
+                        }
+                        for parts in placed {
+                            if let Some(f) = joined_as(src, rel, rn, &parts, h, rc, k) {
+                                return Some((parts, h, f));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The config keys whose value is `n` (one, else two summed), for a row's text: the number where none is, and whether one key alone says it.
+fn keys_for(cfg: &Value, n: u64) -> (Vec<String>, String) {
+    let mut leaf = BTreeMap::new();
+    leaves(cfg, "", &mut leaf);
+    let counts: Vec<(&String, u64)> = leaf.iter().filter(|(k, _)| !k.contains('.')).filter_map(|(k, v)| v.as_u64().map(|x| (k, x))).collect();
+    let mut one: Vec<String> = counts.iter().filter(|(_, x)| *x == n).map(|(k, _)| format!("{k:?}")).collect();
+    // (of two keys summed, widths first: a head's rows are widths, not counts)
+    let mut two: Vec<(usize, String)> = Vec::new();
+    for (i, (a, x)) in counts.iter().enumerate() {
+        for (b, y) in &counts[i + 1..] {
+            if x + y == n && *x > 0 && *y > 0 {
+                two.push((usize::from(!a.ends_with("_dim")) + usize::from(!b.ends_with("_dim")), format!("{a:?}, \"+\", {b:?}")));
+            }
+        }
+    }
+    two.sort_by_key(|t| t.0);
+    let mut two: Vec<String> = two.into_iter().map(|t| t.1).collect();
+    one.truncate(4);
+    two.truncate(4);
+    let said = if one.is_empty() { two.clone() } else { one.clone() };
+    (said, format!("{n}"))
+}
+
+/// A part's change as a row writes it, its numbers as the config keys of their value where there are any (the first; the others said in the note).
+fn part_text(cfg: &Value, p: &Part) -> (String, String) {
+    let (rows, rn) = keys_for(cfg, p.rows);
+    let first = |v: &[String], n: &str| v.first().cloned().unwrap_or(format!("{n:?}"));
+    let mut note = format!("rows a head {rn}: {}", if rows.is_empty() { "no config key of that value".into() } else { rows.join(" or ") });
+    let text = if p.block {
+        let at = if p.col == 0 {
+            String::new()
+        } else {
+            let (cols, cn) = keys_for(cfg, p.col);
+            note += &format!("; first column {cn}: {}", if cols.is_empty() { "no config key of that value".into() } else { cols.join(" or ") });
+            first(&cols, &cn)
+        };
+        format!("Op::Block {{ rows: &[{}], at: &[{at}] }}", first(&rows, &rn))
+    } else {
+        format!("Op::Join {{ rows: &[{}], turned: {} }}", first(&rows, &rn), p.turned)
+    };
+    (text, note + " (keys by value: check each by hand)")
+}
+
+/// The release's tensors the file stores in parts (a join), found where a stored tensor is not its release tensor's size or a tensor of the description is
+/// given by none: at the pattern's first layer among the stored tensors there that aligned to nothing (and the one of the wrong size), then the same
+/// arrangement at its middle and last layers, and said of every layer: the parts taken out of what is said to match nothing, their release tensor given.
+#[allow(clippy::too_many_arguments)]
+fn joins(
+    src: &Source,
+    rel: &Release,
+    cfg: &Value,
+    names: &BTreeSet<String>,
+    pairs: &mut Vec<Pair>,
+    left: &mut Vec<String>,
+    given: &mut BTreeSet<String>,
+    k: u64,
+) -> Vec<Joined> {
+    let layer_of = |n: &str| gguf_base::layered(n).map(|(_, l, _)| l);
+    let stored_layer = |n: &str| n.strip_prefix("blk.").and_then(|r| r.split_once('.')).and_then(|(l, _)| l.parse::<u64>().ok());
+    // (each release pattern's layers and its name there)
+    let mut targets: BTreeMap<String, BTreeMap<u64, String>> = BTreeMap::new();
+    let wrong_size: Vec<(String, String)> = pairs.iter().filter(|p| matches!(p.found, Found::Size(_))).map(|p| (p.stored.clone(), p.release.clone())).collect();
+    for rn in wrong_size.iter().map(|(_, r)| r.clone()).chain(names.iter().filter(|n| !given.contains(*n) && !n.contains(".experts.")).cloned()) {
+        if let Some(l) = layer_of(&rn).filter(|_| rel.shape(&rn).is_some_and(|s| s.len() == 2)) {
+            targets.entry(rn.replacen(&format!("layers.{l}."), "layers.{L}.", 1)).or_default().insert(l, rn);
+        }
+    }
+    let mut out = Vec::new();
+    for (pat, at) in targets {
+        let ls: Vec<u64> = at.keys().copied().collect();
+        let cands = |l: u64| -> Vec<String> {
+            let mut c: Vec<String> = wrong_size.iter().filter(|(s, r)| stored_layer(s) == Some(l) && *r == at[&l]).map(|(s, _)| s.clone()).collect();
+            c.extend(left.iter().filter(|n| stored_layer(n) == Some(l)).cloned());
+            c
+        };
+        let l0 = ls[0];
+        let Some((parts, h, found)) = find_join(src, rel, cfg, &at[&l0], &cands(l0), k) else { continue };
+        let at_layer = |l: u64| -> Vec<Part> {
+            parts.iter().map(|p| Part { stored: p.stored.replacen(&format!("blk.{l0}."), &format!("blk.{l}."), 1), ..p.clone() }).collect()
+        };
+        let rc = rel.shape(&at[&l0]).map_or(0, |s| s[1]);
+        let mut checks = vec![ls[ls.len() / 2], ls[ls.len() - 1]];
+        checks.dedup();
+        if !checks.iter().all(|&l| src.g.tensor(&at_layer(l)[0].stored).is_some() && joined_as(src, rel, &at[&l], &at_layer(l), h, rc, k).is_some()) {
+            continue;
+        }
+        let mut layers = 0;
+        for (&l, rn) in &at {
+            let ps = at_layer(l);
+            if !ps.iter().all(|p| src.g.tensor(&p.stored).is_some()) {
+                continue;
+            }
+            layers += 1;
+            given.insert(rn.clone());
+            left.retain(|n| !ps.iter().any(|p| p.stored == *n));
+            pairs.retain(|q| !(matches!(q.found, Found::Size(_)) && ps.iter().any(|p| p.stored == q.stored)));
+        }
+        let parts = parts.iter().map(|p| (pattern(&p.stored, "").0, part_text(cfg, p).0, part_text(cfg, p).1)).collect();
+        out.push(Joined { release: pat, parts, found, layers });
+    }
+    out
 }
 
 /// The release's config with no quantization (a GGUF holds the decoded floats), its towers and draft model apart.
@@ -416,6 +699,7 @@ fn key_from_metadata(g: &Gguf, arch: &str, path: &str, want: &Value) -> (String,
     let _ = last;
     hits.sort_by_key(|(k, _)| std::cmp::Reverse(words(k).iter().filter(|x| w.iter().any(|y| alike(x, y))).count()));
     match hits.first() {
+        Some((_, get)) if hits.len() > 1 => (get.clone(), "the file's key, picked by its name among others of the same value: check it by hand"),
         Some((_, get)) => (get.clone(), "the file's key"),
         None => (format!("Get::Lit({:?})", want.to_string()), "not in the file: the value every release has"),
     }
@@ -596,6 +880,8 @@ fn map(src: &Source, rel: &Release, rows: u64) -> Result<Report> {
             pairs[i].found = found.clone();
         }
     }
+    // the release's tensors the file stores in parts (a join), found among the stored tensors of the wrong size and those that aligned to nothing
+    let joined = joins(src, rel, &cfg, &t.names, &mut pairs, &mut left, &mut given, rows);
     // (an expert's tensor is given where the stack's first expert's is)
     let first_expert = |n: &str| match n.split_once(".experts.") {
         Some((a, b)) => match b.split_once('.') {
@@ -608,7 +894,7 @@ fn map(src: &Source, rel: &Release, rows: u64) -> Result<Report> {
     // the config: the release's description against the one the shared keys make of the file; the release's keys that make up the difference, each looked for
     // in the file's metadata, the fewest that do (each tried away in turn)
     let keys = config_exceptions(g, &arch, &cfg)?;
-    Ok(Report { pairs, made, unaligned: left, missing, keys, unread_types })
+    Ok(Report { pairs, joined, made, unaligned: left, missing, keys, unread_types })
 }
 
 /// A description as text: what two configs are compared by (the tests' `text` of `gguf_arch`).
@@ -634,12 +920,18 @@ fn set(cfg: &mut Value, path: &str, v: Value) {
     }
 }
 
+/// The shared reading with the rope scaling of DeepSeek's converter (`Get::ScalingMla`).
+const GENERIC_MLA: gguf_arch::Row = gguf_arch::Row { keys: &[&[("rope_scaling", gguf_arch::Get::ScalingMla)]], ..gguf_arch::GENERIC };
+
 /// The config keys a row must give for the file's config to describe as the release's: the release's class and model type where the shared keys' do
 /// not do (`model_type` the architecture's name), then each release key whose value the shared keys do not give, the fewest of them that make the two
 /// descriptions the same (each taken away in turn and kept where the descriptions then differ). Each with its reading from the file's metadata.
 fn config_exceptions(g: &Gguf, arch: &str, release: &Value) -> Result<Vec<(String, String, &'static str)>> {
     let want = described(release).ok_or_else(|| Error("the release's config does not describe".into()))?;
-    let base = gguf_arch::config(g, &gguf_arch::GENERIC, &|_| None).unwrap_or(Value::Object(Map::new()));
+    // (a file whose rope scaling the shared reading refuses (DeepSeek's converter's mscale_all_dim, which another converter writes otherwise): read
+    // as DeepSeek's, so that the shared keys still give what they give)
+    let base =
+        gguf_arch::config(g, &gguf_arch::GENERIC, &|_| None).or_else(|_| gguf_arch::config(g, &GENERIC_MLA, &|_| None)).unwrap_or(Value::Object(Map::new()));
     let (mut wanted, mut have) = (BTreeMap::new(), BTreeMap::new());
     leaves(release, "", &mut wanted);
     leaves(&base, "", &mut have);
@@ -662,17 +954,29 @@ fn config_exceptions(g: &Gguf, arch: &str, release: &Value) -> Result<Vec<(Strin
         };
         fixes.push((path.clone(), v.clone(), get, why));
     }
-    // the config a row of these keys makes: the base's, less each base key whose metadata key a row key reads (the row's reading takes its place, as
-    // `gguf_base::keys_with` has it), with the row's keys set
+    // (the base's keys whose metadata key a row key reads: the row's reading takes their place, as `gguf_base::keys_with` has it; a key of these the
+    // release has and no row key sets is one the row must name itself, as the base reads it)
+    let displaced = |fs: &[(String, Value, String, &'static str)]| -> Vec<(&'static str, gguf_arch::Get)> {
+        gguf_base::KEYS
+            .iter()
+            .filter(|(_, get)| {
+                let primary = gguf_base::reads(get).into_iter().next().unwrap_or_default();
+                fs.iter().any(|f| f.2.contains(&format!("\"{primary}\"")) || (primary == "#scaling" && f.2.contains("\"rope.scaling.")))
+            })
+            .copied()
+            .collect()
+    };
+    let named = |fs: &[(String, Value, String, &'static str)], path: &str| !fs.iter().any(|f| f.0 == path) && wanted.contains_key(path);
+    // the config a row of these keys makes: the base's, less the keys they displace (put back at the release's value where the row must name them), with
+    // the row's keys set
     let with = |fs: &[(String, Value, String, &'static str)]| {
         let mut c = base.clone();
-        for (path, get) in gguf_base::KEYS {
-            let primary = gguf_base::reads(get).into_iter().next().unwrap_or_default();
-            let read = fs.iter().any(|f| f.2.contains(&format!("\"{primary}\"")) || (primary == "#scaling" && f.2.contains("\"rope.scaling.")));
-            if read {
-                for p in [path.to_string(), format!("text_config.{path}")] {
-                    take_path(&mut c, &p);
-                }
+        for (path, _) in displaced(fs) {
+            for p in [path.to_string(), format!("text_config.{path}")] {
+                take_path(&mut c, &p);
+            }
+            if named(fs, path) {
+                set(&mut c, path, wanted[path].clone());
             }
         }
         for (p, v, _, _) in fs {
@@ -700,6 +1004,9 @@ fn config_exceptions(g: &Gguf, arch: &str, release: &Value) -> Result<Vec<(Strin
         } else {
             i += 1;
         }
+    }
+    for (path, get) in displaced(&fixes).into_iter().filter(|(p, _)| named(&fixes, p)) {
+        out.push((path.to_string(), format!("Get::{get:?}"), "the base's reading, which the row must name: a key of the row reads its metadata key"));
     }
     out.extend(fixes.into_iter().map(|(p, _, get, why)| (p, get, why)));
     Ok(out)
@@ -873,6 +1180,8 @@ fn op_text(op: &Op) -> String {
         Op::Rope(k) => format!("Op::Rope({k:?})"),
         Op::Interleave(k) => format!("Op::Interleave({k:?})"),
         Op::Turn { flip } => format!("Op::Turn {{ flip: {flip} }}"),
+        Op::Join { rows, turned } => format!("Op::Join {{ rows: &{rows:?}, turned: {turned} }}"),
+        Op::Block { rows, at } => format!("Op::Block {{ rows: &{rows:?}, at: &{at:?} }}"),
         o => format!("Op::{o:?}"),
     }
 }
@@ -894,11 +1203,12 @@ fn render(src: &Source, rel_name: &str, rel: &Release, r: &Report) -> String {
     let unread = r.pairs.iter().filter(|p| matches!(p.found, Found::Unread(_))).count();
     let nothing: Vec<&Pair> = r.pairs.iter().filter(|p| matches!(p.found, Found::Nothing | Found::NoOp(_) | Found::Size(_))).collect();
     o += &format!(
-        "tensors: {} aligned ({} by the shared names), {same} the release's bit for bit, {near} near (a quantized type's rounding, or another copy of the weights), {unread} not compared, {} matching nothing; {} aligned to nothing\n",
+        "tensors: {} aligned ({} by the shared names), {same} the release's bit for bit, {near} near (a quantized type's rounding, or another copy of the weights), {unread} not compared, {} matching nothing; {} aligned to nothing; {} of the release joined from parts\n",
         r.pairs.len(),
         r.pairs.iter().filter(|p| p.by == "name").count(),
         nothing.len(),
-        r.unaligned.len()
+        r.unaligned.len(),
+        r.joined.iter().map(|j| j.layers).sum::<usize>()
     );
     let exceptions: Vec<&Pair> = r.pairs.iter().filter(|p| p.by != "name" || p.ops.iter().any(|x| !matches!(x, Op::Experts))).collect();
     o += "\nThe row's exceptions (gguf_arch::ROWS):\n";
@@ -927,6 +1237,16 @@ fn render(src: &Source, rel_name: &str, rel: &Release, r: &Report) -> String {
         let n = said.len();
         let at = if n > 1 { format!("{n} tensors, three layers' compared: ") } else { String::new() };
         o += &format!("            ({a:?}, {b:?}, &[{ops}]), // {at}{}\n", kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>().join("; "));
+    }
+    for j in &r.joined {
+        for (stored, op, note) in &j.parts {
+            o += &format!(
+                "            ({stored:?}, {:?}, &[{op}]), // {} tensors, a part of a join, three layers' compared: {}; {note}\n",
+                j.release,
+                j.layers,
+                describe_found(&j.found)
+            );
+        }
     }
     for m in &r.made {
         o += &format!("            ({m:?}, \"\", &[]), // made by the converter (a rotary's table): no tensor of the release\n");
@@ -963,12 +1283,13 @@ fn render(src: &Source, rel_name: &str, rel: &Release, r: &Report) -> String {
         "these tensors match nothing the tool knows: a row needs what it cannot find (an Op not listed, a tensor joined, split or spread) by hand"
     } else if config_off {
         "the tensors align, but no choice of the release's keys makes the file's config describe as the release's: the file says other values than the release (its run follows the file), or a key the shared keys write is not the release's (the tool does not try keys away: the row's keys are written by hand)"
-    } else if lines.is_empty() && r.made.is_empty() && r.keys.is_empty() {
+    } else if lines.is_empty() && r.joined.is_empty() && r.made.is_empty() && r.keys.is_empty() {
         "reads with no row"
     } else {
         "reads with these exceptions"
     };
-    o += &format!("\nVerdict: {verdict} ({} keys, {lit} of them values the file does not hold; {} tensor exceptions).\n", r.keys.len(), lines.len());
+    let parts: usize = r.joined.iter().map(|j| j.parts.len()).sum();
+    o += &format!("\nVerdict: {verdict} ({} keys, {lit} of them values the file does not hold; {} tensor exceptions).\n", r.keys.len(), lines.len() + parts);
     o
 }
 
@@ -1030,6 +1351,84 @@ mod tests {
             pattern("blk.12.attn_q.weight", "model.layers.12.self_attn.q_proj.weight"),
             ("blk.{L}.attn_q.weight".into(), "model.layers.{L}.self_attn.q_proj.weight".into())
         );
+    }
+
+    /// The search's picks and orders, and a part's change written as a row writes it, its numbers the config keys of their value.
+    #[test]
+    fn parts_are_tried_in_every_pick_and_order_and_written_as_a_row() {
+        assert_eq!(picks(4, 2), vec![vec![0, 1], vec![0, 2], vec![0, 3], vec![1, 2], vec![1, 3], vec![2, 3]]);
+        assert_eq!(picks(3, 3), vec![vec![0, 1, 2]]);
+        assert_eq!(orders(&[1, 2, 3]).len(), 6);
+        let cfg = serde_json::json!({"q_lora_rank": 1536, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128, "num_attention_heads": 64});
+        let part = |rows, col, block, turned| Part { stored: "blk.0.x.weight".into(), rows, turned, col, cols: 1536, block };
+        let (text, note) = part_text(&cfg, &part(192, 0, true, false));
+        assert_eq!(text, "Op::Block { rows: &[\"qk_nope_head_dim\", \"+\", \"qk_rope_head_dim\"], at: &[] }");
+        assert!(note.contains("check each by hand"), "{note}");
+        // (two keys of the value: the first written, both said)
+        let (text, note) = part_text(&cfg, &part(128, 1536, true, false));
+        assert_eq!(text, "Op::Block { rows: &[\"qk_nope_head_dim\"], at: &[\"q_lora_rank\"] }");
+        assert!(note.contains("\"qk_nope_head_dim\" or \"v_head_dim\""), "{note}");
+        assert_eq!(part_text(&cfg, &part(128, 0, false, true)).0, "Op::Join { rows: &[\"qk_nope_head_dim\"], turned: true }");
+        // (no key of the value: the number)
+        assert_eq!(part_text(&cfg, &part(7, 0, false, false)).0, "Op::Join { rows: &[\"7\"], turned: false }");
+    }
+
+    /// Release tensors read from a GGUF as the engine reads it (its family's row, `gguf::read`: the joins of parts with their zeros) against the release's
+    /// own, every value, the release's by range reads (`GLYD_TEST_GGUF` a GGUF file, which may be its header with the named tensors' parts written in place
+    /// in a file of its length; `GLYD_TEST_RELEASE` the Hub repo it was made from; `GLYD_TEST_NAMES` the release's names, comma-separated). Said of each:
+    /// the values the release holds as zeros and the reading's of them (each must be zero exactly), the others' relative RMS error and correlation, and how
+    /// many of them the reading gives as zeros.
+    #[test]
+    #[ignore = "needs GLYD_TEST_GGUF, GLYD_TEST_RELEASE and GLYD_TEST_NAMES"]
+    fn tensors_read_from_a_gguf_against_the_release() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+        let (file, repo, names) = (var("GLYD_TEST_GGUF"), var("GLYD_TEST_RELEASE"), var("GLYD_TEST_NAMES"));
+        let f = gguf::File::open(Path::new(&file)).unwrap();
+        let (_, _, outs) = gguf::read(&f.gguf, &|t| f.data(t).ok().and_then(|b| gguf::floats(t.ty, b))).unwrap_or_else(|e| panic!("{}", e.what));
+        let rel = Release::open(&Hub::from_env(), &repo, "main").unwrap();
+        for name in names.split(',') {
+            let o = outs.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("{name}: not a tensor the file is read as"));
+            assert_eq!(rel.shape(name), Some(&o.shape), "{name}");
+            let mut all: Vec<f32> = Vec::with_capacity((o.rows * o.cols) as usize);
+            gguf::rows_of(&f, o, &mut |vals, raw| {
+                match raw {
+                    Some(b) => all.extend(b.chunks_exact(2).map(|x| f32::from_bits((u16::from_le_bytes([x[0], x[1]]) as u32) << 16))),
+                    None => all.extend_from_slice(vals),
+                }
+                Ok(())
+            })
+            .unwrap();
+            // (outside a part's own columns of its rows: the zeros the reading puts there, which the release must hold as zeros)
+            let (mut outside, mut release_zero, mut read_zero, mut zero_inside) = (0u64, 0u64, 0u64, 0u64);
+            let (mut g, mut r): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+            // (128 rows at a time: a block of the release's FP8 scales)
+            for (k, mine) in all.chunks((128 * o.cols) as usize).enumerate() {
+                let theirs = rel.rows(name, k as u64 * 128, mine.len() as u64 / o.cols).unwrap();
+                assert_eq!(theirs.len(), mine.len(), "{name}");
+                for (x, (a, b)) in mine.iter().zip(&theirs).enumerate() {
+                    let (i, j) = (k as u64 * 128 + x as u64 / o.cols, x as u64 % o.cols);
+                    let own = o.joined(i).map(|(p, _, _)| &o.join[p]).is_none_or(|p| j >= p.col && j < p.col + p.cols);
+                    if own {
+                        zero_inside += u64::from(*b == 0.0);
+                        g.push(*a);
+                        r.push(*b);
+                    } else {
+                        outside += 1;
+                        release_zero += u64::from(*b == 0.0);
+                        read_zero += u64::from(*a == 0.0);
+                    }
+                }
+            }
+            let (e, c) = near(&g, &r);
+            eprintln!(
+                "{name} {:?}: {} values; outside the parts' own columns {outside}, of them zeros in the release {release_zero} and in the reading \
+                 {read_zero}; in them {}, relative RMS error {e:.4}, correlation {c:.5} ({zero_inside} of them zeros in the release)",
+                o.shape,
+                o.rows * o.cols,
+                g.len()
+            );
+            assert!(release_zero == outside && read_zero == outside, "{name}: the release's zero blocks are not the reading's");
+        }
     }
 
     #[test]

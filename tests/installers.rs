@@ -352,6 +352,33 @@ fn install_sh_says_a_mac_gets_the_engine_not_the_compression_program_alone() {
     }
 }
 
+/// The audit of 2026-12-10: install.sh said "Installing Glyd's engine and its GPU library" where the engine runs its own kernels (doctor says "GPU library none"), and
+/// with `--engine=cpu` no GPU is involved at all; and `--engine=gpu` where no GPU answers ended on doctor's "Everything glyd run needs is here" and "Next: glyd run
+/// granite4.2:3b", the missing GPU shown only as a note above. `next_said` is the ending: run by sh with and without a GPU found.
+#[cfg(unix)]
+#[test]
+fn install_sh_names_no_gpu_library_and_ends_on_the_cpu_where_no_gpu_answered() {
+    let install = script("install.sh");
+    assert!(install.contains(r#"say "Installing Glyd's engine, $GLYD_VERSION for $eplat (the release's tarball, checked against its sha256)""#));
+    assert!(!install.contains("Installing Glyd's engine and its GPU library"), "the engine loads no GPU library");
+    assert!(install.contains(r#"say "Installing Glyd on Linux${found:+ with an NVIDIA GPU}: "#), "no GPU is named where none answered");
+    assert!(install.contains("      say \"$(next_said)\"\n"), "main ends an install for a GPU by `next_said`");
+    let body = sh_function(&install, "next_said");
+    let said = |found: &str| {
+        let out = std::process::Command::new("sh").arg("-c").arg(format!("DRIVER_MIN=580\nfound='{found}'\n{body}\nnext_said")).output().expect("sh runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let none = said("");
+    assert!(none.starts_with("No NVIDIA GPU answered here (nvidia-smi), so glyd run uses the CPU backend"), "{none}");
+    assert!(
+        none.contains("sudo apt install nvidia-driver-580") && none.contains("then run: glyd doctor") && !none.contains("Next: glyd run granite4.2:3b"),
+        "{none}"
+    );
+    let gpu = said("NVIDIA L4|580.1|8.9");
+    assert!(gpu.starts_with("Next: glyd run granite4.2:3b ("), "{gpu}");
+}
+
 /// The text of the sh function `NAME() { ... }` of a script: from its line to the closing brace at the start of a line.
 fn sh_function(text: &str, name: &str) -> String {
     let start = text.find(&format!("\n{name}() {{")).unwrap_or_else(|| panic!("no sh function {name}"));
