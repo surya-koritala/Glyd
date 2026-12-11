@@ -11,6 +11,9 @@ use tokio::sync::mpsc::Sender;
 pub trait Conn: Write + Send {
     /// Whether the client has closed its end (a request that waited in line for a reply nobody reads).
     fn gone(&self) -> bool;
+    /// The answer is whole: the client has all of it now (a client that reads to the end of the connection is let go), though the handler goes on (a
+    /// response run in the background). Nothing more is written.
+    fn end(&mut self) {}
 }
 
 impl Conn for std::net::TcpStream {
@@ -27,6 +30,10 @@ impl Conn for std::net::TcpStream {
         let _ = self.set_nonblocking(false);
         gone
     }
+
+    fn end(&mut self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 /// How many chunks an answer may have written that the client has not taken: past it a write waits (a client that reads slowly holds its request's thread, which is what keeps the engine's
@@ -36,7 +43,8 @@ pub const PIPE_DEPTH: usize = 64;
 /// The pipe from a handler's thread to the front end's task that writes to the client's socket: what is written goes through in order, a write waits where the pipe is full, and ends with an
 /// error once the client is gone, which is how a request is cancelled when its client disconnects.
 pub struct Piped {
-    tx: Sender<Vec<u8>>,
+    /// None once the answer is whole (`Conn::end`): the front end's side then sees the pipe end.
+    tx: Option<Sender<Vec<u8>>>,
     gone: Arc<AtomicBool>,
 }
 
@@ -45,7 +53,7 @@ impl Piped {
     pub fn new() -> (Piped, tokio::sync::mpsc::Receiver<Vec<u8>>, Arc<AtomicBool>) {
         let (tx, rx) = tokio::sync::mpsc::channel(PIPE_DEPTH);
         let gone = Arc::new(AtomicBool::new(false));
-        (Piped { tx, gone: gone.clone() }, rx, gone)
+        (Piped { tx: Some(tx), gone: gone.clone() }, rx, gone)
     }
 }
 
@@ -58,7 +66,8 @@ impl Write for Piped {
             return Ok(0);
         }
         // (called from a thread of its own, never from the async runtime: this waits for room)
-        self.tx.blocking_send(buf.to_vec()).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let Some(tx) = &self.tx else { return Err(io::ErrorKind::BrokenPipe.into()) };
+        tx.blocking_send(buf.to_vec()).map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         Ok(buf.len())
     }
 
@@ -69,7 +78,11 @@ impl Write for Piped {
 
 impl Conn for Piped {
     fn gone(&self) -> bool {
-        self.gone.load(Ordering::Relaxed) || self.tx.is_closed()
+        self.gone.load(Ordering::Relaxed) || self.tx.as_ref().is_none_or(Sender::is_closed)
+    }
+
+    fn end(&mut self) {
+        self.tx = None;
     }
 }
 
@@ -91,6 +104,12 @@ mod tests {
         drop(rx);
         assert!(q.gone());
         assert_eq!(q.write(b"x").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        // an answer that is whole: the other end sees the pipe end, and nothing more is written
+        let (mut e, mut rx, _) = Piped::new();
+        e.write_all(b"all").unwrap();
+        e.end();
+        assert_eq!((rx.blocking_recv(), rx.blocking_recv()), (Some(b"all".to_vec()), None));
+        assert_eq!(e.write(b"x").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]

@@ -906,6 +906,21 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
         );
         family(&mut o, "glyd_kv_host_evictions_total", "counter", "KV blocks the host tier let go for room.", &one(h.evicted.load(Relaxed)));
     }
+    // (the Responses API's store of responses, where it keeps any: src/server/stored.rs)
+    if rt.responses.on() {
+        let r = rt.responses.figures();
+        family(&mut o, "glyd_responses_stored", "gauge", "Responses the Responses API's store keeps.", &one(r.kept));
+        family(
+            &mut o,
+            "glyd_responses_stored_bytes",
+            "gauge",
+            "Bytes the store holds: the responses it keeps and those running in the background.",
+            &one(r.bytes),
+        );
+        family(&mut o, "glyd_responses_background", "gauge", "Responses running in the background.", &one(r.running));
+        let why = vec![("{why=\"idle\"}".to_string(), r.idle.to_string()), ("{why=\"room\"}".to_string(), r.room.to_string())];
+        family(&mut o, "glyd_responses_evicted_total", "counter", "Stored responses let go by a bound: not used for the idle time, or for room.", &why);
+    }
     if let Some((sent, dropped)) = crate::otel::counts() {
         family(&mut o, "glyd_trace_spans_exported_total", "counter", "Spans sent to the OTLP collector.", &one(sent));
         family(&mut o, "glyd_trace_spans_dropped_total", "counter", "Spans not sent: the collector did not take them, or the queue was full.", &one(dropped));

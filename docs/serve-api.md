@@ -179,6 +179,8 @@ glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem -
 | `glyd_kv_cache_pages`, `glyd_kv_cache_pages_used`, `glyd_kv_cache_usage_ratio` | gauge | the KV cache's pages (for a model whose sequences are slots, its slots) |
 | `glyd_kv_host_limit_bytes`, `glyd_kv_host_bytes`, `glyd_kv_host_blocks` | gauge | the host tier of KV pages: its bound, the bytes and blocks it holds (where it is on: The host tier of KV pages, below) |
 | `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` | counter | blocks kept on the host as they left the GPU, copied back for a prompt, and let go for room |
+| `glyd_responses_stored`, `glyd_responses_stored_bytes`, `glyd_responses_background` | gauge | the Responses API's store (where it keeps any: /v1/responses, below): the responses it keeps, the bytes it holds (theirs and those of the ones running in the background), and those running in the background |
+| `glyd_responses_evicted_total{why}` | counter | stored responses let go by a bound: `idle` (`--responses-store-ttl`), `room` (`--responses-store`, `--responses-store-bytes`) |
 | `glyd_gpu_memory_used_bytes{gpu}`, `glyd_gpu_memory_total_bytes{gpu}` | gauge | the computer's GPU memory by `nvidia-smi` (read at most every 5 s; left out where there is none) |
 | `glyd_ready`, `glyd_draining`, `glyd_uptime_seconds`, `glyd_build_info{version,model}` | gauge | the server's own state |
 | `glyd_step_seconds`, `glyd_watchdog_bound_seconds` | gauge | how long the scheduler's round in flight has run (0: none runs), and the step watchdog's bound past which the server ends (0: off) |
@@ -226,10 +228,10 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET /v1/models`, `GET /v1/models/ID` | yes | the model: `id` is MODEL as typed (with its tag, or the directory's path), `max_model_len` the context; then each LoRA adapter served with it (`--lora`, see LoRA adapters), `id` its name, `parent` the model, `root` its directory, as vLLM lists its adapters; another id is 404 |
 | `POST /v1/chat/completions` | yes | a chat, JSON or SSE |
 | `POST /v1/completions` | yes | a plain completion, JSON or SSE; `suffix` makes it a fill in the middle (see below) |
-| `POST /v1/responses` | yes | OpenAI's Responses API: JSON or SSE, its finished responses kept for `previous_response_id` (see below) |
-| `GET`, `DELETE /v1/responses/ID` | yes | a kept response as it was answered, or let go (`{"id", "object": "response", "deleted": true}`); 404 where it is not kept for the request's key (see /v1/responses) |
+| `POST /v1/responses` | yes | OpenAI's Responses API: JSON or SSE, or run in the background (`background: true`); its finished responses kept for `previous_response_id` (see below) |
+| `GET`, `DELETE /v1/responses/ID` | yes | a kept response as it was answered (one in the background as it stands), or let go (`{"id", "object": "response", "deleted": true}`; one in the background is stopped); 404 where it is not kept for the request's key, with why where a bound let it go (see /v1/responses) |
 | `GET /v1/responses/ID/input_items` | yes | its own input items, OpenAI's list (`limit`, `order`, `after`) |
-| `POST /v1/responses/ID/cancel` | yes | 400 `Cannot cancel a synchronous response.` for a kept one (vLLM's answer: none runs in the background here); a running one is cancelled at `/v1/glyd/requests/ID/cancel` |
+| `POST /v1/responses/ID/cancel` | yes | stops one that runs in the background and answers it `cancelled`; 400 `Cannot cancel a synchronous response.` for one that does not run (vLLM's answer); any running request is cancelled at `/v1/glyd/requests/ID/cancel` too |
 | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/api/pull`, `/api/delete` | yes | Ollama's API (see below); `/api/create` and `/api/copy` make a variant over the model served, with the account's secret (below); `/api/push` answers 501 |
 | `POST /v1/embeddings`, `/api/embed`, `/api/embeddings` | yes | an embedding model's vectors: OpenAI's and Ollama's forms (see Embeddings); a model that writes text refuses them, 400 in words |
 | `POST /v1/rerank`, `/rerank`, `/v2/rerank`, `/reranking`, `/v1/reranking` | yes | a reranker's scores of documents against a query, highest first: Jina's and Cohere's form (`documents`) or TEI's (`texts`), as llama.cpp tells them apart (see Rerankers); an embedding model's are the cosines of its vectors |
@@ -346,8 +348,8 @@ checks an Open WebUI container. Claude Code and Open WebUI were run against Qwen
 
 The request is read as the chat request it is the same as and run as any chat request is, so its refusals, its grammar and its tools are the chat path's. Read: `input` (a string, or a list
 of `message`, `function_call`, `function_call_output` items; `reasoning` items are skipped; `input_text`, `output_text` and `input_image` parts; an audio part is refused, as vLLM's Responses route reads none), `instructions`, `tools` (`function` only),
-`tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `truncation` (`auto`: an input too long for the context loses its oldest turns, A prompt longer than the context, below), `stream`, `priority` (The scheduler, below), `store`, `previous_response_id`.
-`conversation`, `background`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason. The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
+`tool_choice`, `parallel_tool_calls`, `text.format` (`json_schema`, `json_object`, `text`), `max_output_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `reasoning.effort`, `thinking_token_budget`, `truncation` (`auto`: an input too long for the context loses its oldest turns, A prompt longer than the context, below), `stream`, `priority` (The scheduler, below), `store`, `previous_response_id`, `background`.
+`conversation`, `item_reference` and the tools that run at OpenAI's end (search, code, computer) are 400 with the reason. The response has the thinking as a `reasoning` item (`content[].reasoning_text`), the answer as a `message`, each call as a
 `function_call`; `status` is `incomplete` with `incomplete_details.reason` `max_output_tokens` where the length cut it. A stream is the events `response.created`, `response.in_progress`,
 `response.output_item.added`, `response.content_part.added`, `response.output_text.delta`, `.done`, `response.reasoning_text.delta`, `.done`, `response.function_call_arguments.delta`, `.done`,
 `response.output_item.done`, then `response.completed` (or `response.incomplete`, `response.failed`), each numbered by `sequence_number`.
@@ -359,26 +361,47 @@ their store on: `VLLM_ENABLE_RESPONSES_API_STORE`, `--enable-response-store`):
   the request says `store: false`; the response says `store: true` where it is kept. A response that failed, or whose client went, is not.
 - `previous_response_id: ID` goes on from a kept response: the turns it went on from, its input and its output come before the request's own input, and the
   whole is run as one chat request (its `instructions` are not carried: the new request's are its system message, as OpenAI has it; its `reasoning` items are
-  not read, as any input's are not). The KV prefix cache finds the earlier turns' blocks as it finds any prompt's, so they are not run again where the cache
-  still holds them. One that is not kept is 404, `Previous response with id 'ID' not found.`
+  not read, as any input's are not). What is reused of the earlier turns is what the KV prefix cache holds of them: their blocks (16 tokens each) are found
+  as any prompt's are, in the request's `cache_salt` scope, so the earlier turns are not run again where the cache still holds them, and the usage's
+  `input_tokens_details.cached_tokens` says how many were found (where the request has a `cache_salt`, or `GLYD_ENGINE_CACHED_USAGE` is set: Endpoints,
+  above). One that is not kept is 404, `Previous response with id 'ID' not found.`; one that runs in the background,
+  or ended cancelled or failed, is 400 (`cannot be continued: its status is ...`).
+- `background: true` (vLLM's) answers at once with the response `queued` (`background: true`), and the request runs on with no client: `GET
+  /v1/responses/ID` reads it as it stands (`queued`, `in_progress` from its first token, then `completed`, `incomplete`, `failed` with its `error`, or
+  `cancelled`), and `POST /v1/responses/ID/cancel` stops it and answers it `cancelled` (vLLM's answer: the output made until then is not kept). It needs the
+  response to be kept (`store: false`, or a server that keeps none, is 400), and is not streamed (`background` with `stream` is 400: read it by its id). At
+  most 256 run at once (503 past it), 64 from one client's address and 64 under one key (429 past either): each holds a thread and a sequence until it
+  ends, with no connection to bound it. Its bytes (its response object and its input items as it stands, and the request it came in, counted twice:
+  its bytes and what was read from them, which its run holds once its client has its answer and the connection is let go) count toward
+  `--responses-store-bytes` from its start: the finished responses used longest ago go for its room, and where the running ones' bytes alone would pass
+  the bound it is 503 (and a finished response is not kept while they hold the room); its end, its cancel (by its id here, or of its request by
+  `/v1/glyd/requests/ID/cancel`), its delete each give them back. A bound never lets go of one that runs. A response in the background is a request in
+  flight until it ends (`--max-in-flight`; the bounds of the queue hold its sequence as any), and a drain takes no new one and waits for it.
 - `GET /v1/responses/ID` answers the response object as it was answered; `GET /v1/responses/ID/input_items` its own input items (a string input as a
   user's `message` of one `input_text` part; each item with an `id`, `msg_...` where it came with none), not the turns it went on from, in OpenAI's list
   (`data`, `first_id`, `last_id`, `has_more`; `limit` 1 to 100, 20 where not given; `order` `desc`, the default, or `asc`; `after` an item's id);
-  `DELETE /v1/responses/ID` lets it go (`{"id", "object": "response", "deleted": true}`). `POST /v1/responses/ID/cancel` of a kept one is 400
-  `Cannot cancel a synchronous response.`, vLLM's answer: no response runs in the background here (`background` is refused), so none is cancelled by this
-  route; a running one is cancelled at `/v1/glyd/requests/ID/cancel` (A request by its id, below). One that is not kept is 404, `Response with id 'ID'
-  not found.`
+  `DELETE /v1/responses/ID` lets it go (`{"id", "object": "response", "deleted": true}`; one in the background is stopped). `POST /v1/responses/ID/cancel`
+  of one that does not run in the background is 400 `Cannot cancel a synchronous response.`, vLLM's answer; any running request, a Responses one too, is
+  also cancelled at `/v1/glyd/requests/ID/cancel` (A request by its id, below). One that is not kept is 404, `Response with id 'ID' not found.`, and where
+  a bound of the store let it go the answer says which: `It was let go after 30 minutes unused (--responses-store-ttl).` or `It was let go for the room of
+  newer responses (--responses-store, --responses-store-bytes).` (as many ids are remembered so as the store keeps responses; one deleted, never kept, or
+  another key's says nothing more).
 - A response is found only by a request with the same bearer key as the one that made it (the digest of its `Authorization: Bearer` key; requests with none
   are a scope of their own), as a block of the KV cache is found only in its `cache_salt`'s scope: a server with a key takes that key alone, so its callers
-  are one scope and the id is what finds a response; a server with none answers any key, and each key finds its own. `cache_salt` does not scope the store.
-  Another key's response is 404, as one that is not kept.
-- Bounded, in memory only (a restart forgets every one): `--responses-store N` responses (1,024 where not set; 0 keeps none, and every response says
-  `store: false`), `--responses-store-bytes N` of their text (the response objects, their input items and their turns; 256 MiB) and
-  `--responses-store-ttl TIME` since one was last stored or read (30m; `never`: until the other bounds push it out), each a flag, its `GLYD_` variable and
-  its config key (`glyd service` passes them to each model, and sends a request by id to the model `?model=NAME` names, else the one used last). The one used
-  longest ago goes first when a new one needs the room; one larger than the bound of bytes is not kept. vLLM's store has no bound (it keeps every
-  response until the process ends); mistral.rs keeps 128 sessions, the least recently used going first, for 30 idle minutes. `/v1/glyd/info` says the
-  bounds in `limits`.
+  are one scope and the id is what finds it; a server with none answers any key, and each key finds its own. Another key's response is 404 to `GET`,
+  `input_items`, `DELETE`, the cancel and `previous_response_id`, as one that is not kept, and nothing of it changes. `cache_salt` does not scope the store.
+- Bounded, in memory only (a restart forgets every one, and nothing of it is written to a disk): `--responses-store N` responses (1,024 where not set; 0
+  keeps none, and every response says `store: false`), `--responses-store-bytes N` of their text (the response objects, their input items and their turns;
+  256 MiB) and `--responses-store-ttl TIME` since one was last stored or read (30m; `never`: until the other bounds push it out), each a flag, its `GLYD_`
+  variable and its config key (`glyd service` passes them to each model, and sends a request by id to the model `?model=NAME` names, else the one used
+  last). The one used longest ago goes first when a new one needs the room; one larger than the bound of bytes is not kept. vLLM's store has no bound (it
+  keeps every response until the process ends); mistral.rs keeps 128 sessions, the least recently used going first, for 30 idle minutes. `/v1/glyd/info`
+  says the bounds in `limits`; `/metrics` says what is held (`glyd_responses_stored`, `glyd_responses_stored_bytes` of the finished and the running ones,
+  `glyd_responses_background`) and what
+  the bounds let go (`glyd_responses_evicted_total{why="idle"|"room"}`).
+- The store is the process's own: with several replicas of a model behind a load balancer or gateway, a response is kept by the replica that answered it, so
+  the gateway must send a conversation's requests (and each read, delete and cancel of its id) to the same replica, by the key or a session's affinity; a
+  replica that did not answer it says 404.
 - A conversation's turn is kept whole each time (its turns before it with it), so a long conversation's turns count its earlier turns again in the bytes;
   the turns it is no longer going on from are the first to go.
 
