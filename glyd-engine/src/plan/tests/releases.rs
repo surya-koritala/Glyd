@@ -572,7 +572,8 @@ fn a_described_family_is_sized_from_its_description() {
     // machine's memory kept for the system, wren's)
     for (machine, want) in [("a100-80g", Some("wren")), ("8xh100", Some("penguin")), ("rtx4080s", None), ("rtx4090", None)] {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-        assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+        // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+        assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
         let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
         assert_eq!(chosen.map(|p| p.level), want, "{machine}: {chosen:?}");
         if let Some(p) = chosen {
@@ -615,7 +616,8 @@ fn a_described_family_is_sized_from_its_description() {
     let dir = model_dir("described", "MiniMax-M3.1-Flash", &text);
     for (machine, want) in [("8xh100", Some("penguin")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None)] {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-        assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+        // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+        assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
         let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
         assert_eq!(chosen.map(|p| p.level), want, "{machine}: {chosen:?}");
         if let Some(p) = chosen {
@@ -718,7 +720,8 @@ fn flint_is_sized_and_planned_from_its_release() {
     let dir = model_dir("described", name, &text);
     for (machine, want, in_ram) in [("a100-80g", "penguin", false), ("rtx4090", "kestrel", true), ("rtx4080s", "kestrel", true)] {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-        assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+        // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+        assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
         let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
         assert_eq!((p.level, p.kind, p.spread.is_none(), p.experts.is_some()), (want, Kind::Qwen3, true, in_ram), "{machine}: {p:?}");
         if let Some(x) = &p.experts {
@@ -758,7 +761,8 @@ fn granite_swash_moe_is_sized_and_planned_from_its_release() {
         let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
         assert_eq!((p.level, p.kind, p.experts.is_none()), ("penguin", Kind::Qwen3, true), "{machine}: {p:?}");
         let levels: Vec<(&str, bool)> = plan.options.iter().map(|o| (o.level, o.load.is_some())).collect();
-        assert_eq!(levels, [("penguin", true), ("kestrel", true), ("linnet", true), ("wren", true)], "{machine}: {plan:?}");
+        // (and its experts' hummingbird, #429, which the planner takes where it is named alone)
+        assert_eq!(levels, [("penguin", true), ("kestrel", true), ("linnet", true), ("wren", true), ("hummingbird", true)], "{machine}: {plan:?}");
     }
 }
 
@@ -836,8 +840,11 @@ fn ergo_is_sized_and_refused_from_its_releases() {
     table4.write(&fp4.join(crate::sizes::GGUF_TENSORS));
     for (form, machine) in [(&fp8, "h100"), (&fp8, "8xh100"), (&fp4, "h100"), (&fp4, "8xh100")] {
         let plan = planned(&args(&["fit", form.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-        assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
-        assert!(plan.options.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+        assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
+        // (hummingbird refused in words: its experts' outputs normed by their own weights, which the level's experts are not, #429)
+        let (hb, blocks): (Vec<_>, Vec<_>) = plan.options.iter().partition(|o| o.level == "hummingbird");
+        assert!(blocks.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+        assert!(hb.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("normed by a weight of their own"))), "{machine}: {hb:?}");
         assert!(plan.options[0].why.as_deref().is_some_and(|w| w.contains("at the penguin level takes about 1393.1 GiB of GPU memory")), "{machine}: {plan:?}");
     }
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
@@ -875,7 +882,8 @@ fn cohere2_moe_is_sized_and_planned_from_its_release() {
         [("a100-80g", "penguin", false), ("h100", "penguin", false), ("rtx4090", "linnet", false), ("rtx4080s", "penguin", true), ("l4", "wren", false)]
     {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-        assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+        // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+        assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
         let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
         assert_eq!((p.level, p.kind, p.spread.is_none(), p.experts.is_some()), (want, Kind::Qwen3, true, in_ram), "{machine}: {p:?}");
         if let Some(x) = &p.experts {
@@ -956,14 +964,18 @@ fn kolibri_is_sized_and_planned_from_its_release() {
         ("rtx4060-laptop", None, false),
     ] {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-        assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+        // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+        assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
         let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
         assert_eq!(p.map(|p| (p.level, p.kind, p.spread.is_none(), p.experts.is_some())), want.map(|w| (w, Kind::Qwen3, true, in_ram)), "{machine}: {p:?}");
         if let Some(x) = p.and_then(|p| p.experts.as_ref()) {
             assert_eq!((x.layers, x.experts), (50, 384), "{machine}: {p:?}");
         }
         if want.is_none() {
-            assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            // (its experts' hummingbird (#429) loads there, taken where it is named alone: its experts at 2 to 3 bits in the computer's memory and on the disk)
+            let (hb, others): (Vec<_>, Vec<_>) = plan.options.iter().partition(|o| o.level == "hummingbird");
+            assert!(others.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            assert!(hb.iter().all(|o| o.load.is_some() && matches!(o.placement, Some(Placement::ExpertsInRam { disk, .. }) if disk > 0)), "{machine}: {hb:?}");
         }
     }
 }
@@ -1251,14 +1263,21 @@ fn beam_is_sized_and_planned_from_its_release() {
         [("8xh100", Some("penguin")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None), ("l4", None), ("rtx4060-laptop", None)]
     {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-        assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+        // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+        assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
         let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
         assert_eq!(p.map(|p| (p.level, p.kind, p.spread.is_none(), p.experts.is_some())), want.map(|w| (w, Kind::Qwen3, true, true)), "{machine}: {p:?}");
         if let Some(x) = p.and_then(|p| p.experts.as_ref()) {
             assert_eq!((x.layers, x.experts), (49, 256), "{machine}: {p:?}");
         }
         if want.is_none() {
-            assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            // (its experts' hummingbird (#429), taken where it is named alone, loads on an A100 and an H100 of 80 GB, its experts at 2 to 3 bits in the
+            // computer's memory; on the others its weights besides the experts are past the GPU's memory)
+            let (hb, others): (Vec<_>, Vec<_>) = plan.options.iter().partition(|o| o.level == "hummingbird");
+            assert!(others.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            let loads = ["a100-80g", "h100"].contains(&machine);
+            assert!(hb.iter().all(|o| o.load.is_some() == loads), "{machine}: {hb:?}");
+            assert!(loads || hb.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {hb:?}");
         }
     }
 }
@@ -1297,8 +1316,11 @@ fn inkling_is_sized_and_planned_from_its_release() {
     let dir = model_dir("described", name, &text);
     for machine in ["8xh100", "a100-80g", "h100", "rtx4090", "rtx4080s", "l4"] {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-        assert_eq!((plan.options.len(), plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none()), (4, true), "{machine}: {plan:?}");
+        assert_eq!((plan.options.len(), plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none()), (5, true), "{machine}: {plan:?}");
         assert!(plan.options[0].why.as_deref().is_some_and(|w| w.contains("at the penguin level takes about 335.4 GiB of GPU memory")), "{machine}: {plan:?}");
-        assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+        // (hummingbird refused in words: experts every token takes beside the routed ones, which the level's experts are not, #429)
+        let (hb, blocks): (Vec<_>, Vec<_>) = plan.options.iter().partition(|o| o.level == "hummingbird");
+        assert!(blocks.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+        assert!(hb.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("experts every token takes"))), "{machine}: {hb:?}");
     }
 }

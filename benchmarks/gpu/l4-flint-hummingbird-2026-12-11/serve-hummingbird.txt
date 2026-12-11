@@ -1,0 +1,36 @@
+There is no pre-packed download of flint at the hummingbird level.
+flint at the hummingbird level: its directory is made here first, once (about 7 minutes): it counts its experts' use over 32768 tokens of text with the release at linnet, 184 of its 256 experts a layer on the GPU and the rest copied in from the computer's memory (about 1 minutes), then codes each expert at 2 or 3 bits by its use and copies the rest (about 6 minutes), 17.8 GB on the disk in the engine's cache.
+Making flint's hummingbird level here, once: $GLYD_CACHE/engine/RecursiveSI--flint-2a247be0-hb
+Counting its experts' use over 32768 tokens of text: loaded at linnet, 184 of its 256 experts a layer on the GPU and the rest copied in from the computer's memory in 12m26s.
+  4096 of 32768 tokens counted (12m35s).
+  8192 of 32768 tokens counted (12m43s).
+  12174 of 32768 tokens counted (12m51s).
+  16270 of 32768 tokens counted (12m58s).
+  19798 of 32768 tokens counted (13m05s).
+  23059 of 32768 tokens counted (13m12s).
+  26009 of 32768 tokens counted (13m17s).
+  27470 of 32768 tokens counted (13m21s).
+  28109 of 32768 tokens counted (13m22s).
+  29640 of 32768 tokens counted (13m25s).
+  31227 of 32768 tokens counted (13m29s).
+  32627 of 32768 tokens counted (13m32s).
+  32768 of 32768 tokens counted (13m32s).
+Counted 47 layers' experts in 13m38s.
+Packing flint's experts by their use: 10% (1.8 GB of 17.8 GB)
+Packing flint's experts by their use: 20% (3.9 GB of 17.8 GB)
+Packing flint's experts by their use: 30% (5.6 GB of 17.8 GB)
+Packing flint's experts by their use: 40% (7.4 GB of 17.8 GB)
+Packing flint's experts by their use: 50% (9.2 GB of 17.8 GB)
+Packing flint's experts by their use: 60% (11.0 GB of 17.8 GB)
+Packing flint's experts by their use: 70% (12.6 GB of 17.8 GB)
+Packing flint's experts by their use: 80% (14.7 GB of 17.8 GB)
+Packing flint's experts by their use: 90% (16.8 GB of 17.8 GB)
+Packing flint's experts by their use: 100% (17.8 GB of 17.8 GB)
+Made in 24m02s: the count 13m38s, the pack 10m23s (17.8 GB).
+flint: about 15.4 GiB on the GPU at the hummingbird level (about 3.0 bits per weight, not lossless), in place of 74.1 GiB of bf16.
+Plan: hummingbird level, 32768 tokens of context for each of 4 users: 15.4 GiB of weights on the GPU, 4.2 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 21.6 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 24m42s: flint on the NVIDIA L4, 15.5 GiB of weights loaded (the plan counted 15.4 GiB), 32768 tokens of context.
+Up to 4 users at once.
+RecursiveSI/flint:hummingbird is served at http://127.0.0.1:8601: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+glyd: SIGTERM: not taking requests; 0 in flight, waited for up to 30s
+glyd: drained: every request ended

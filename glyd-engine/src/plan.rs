@@ -2133,8 +2133,8 @@ pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
         .map(|l| l.name)
         .filter(|n| ask.level.map_or(levels::names_now().contains(n), |a| a == *n))
         .filter(|n| fam.is_none_or(|f| f.allows(n)))
-        // (a dense model's hummingbird is its row's alone (`Support::hummingbird_dense`), and that row's is a dense model's alone)
-        .filter(|n| *n != "hummingbird" || fam.map_or(sh.is_moe(), |f| f.hummingbird_dense() != sh.is_moe()))
+        // (a dense model's hummingbird is its row's alone (`Support::hummingbird_dense`), whose models with experts take the experts' too)
+        .filter(|n| *n != "hummingbird" || fam.map_or(sh.is_moe(), |f| f.hummingbird_dense() || sh.is_moe()))
         .collect();
     let mut options = Vec::new();
     for &level in &levels {
@@ -3575,10 +3575,10 @@ pub(crate) fn exact_options(
     sized.then_some((options, refusals))
 }
 
-/// The levels `fit` lists of `model` (`Support::levels_now`), but hummingbird for a model with experts (`moe`) of a row whose hummingbird is a dense model's
-/// (`Support::hummingbird_dense`): that level is not one of its, as it is not of a dense model in a row of experts'.
-fn dense_levels(fam: &crate::support::Support, model: &str, moe: bool) -> Vec<&'static str> {
-    fam.levels_now(model).into_iter().filter(|l| *l != "hummingbird" || !fam.hummingbird_dense() || !moe).collect()
+/// The levels `fit` lists of `model` (`Support::levels_now`): a row whose hummingbird is made here by the dense loader (`Support::hummingbird_dense`) lists
+/// it for a dense model (its matrices coded) and for one with experts (its routed experts coded, src/hb_pack.rs) alike.
+fn dense_levels(fam: &crate::support::Support, model: &str, _moe: bool) -> Vec<&'static str> {
+    fam.levels_now(model)
 }
 
 /// What `fit` and `run` say of the release MODEL (its config.json parsed once) before anything is asked of a machine: the row of the support table that runs
@@ -5912,15 +5912,18 @@ pub mod sizing {
         if let Some(x) = moe.as_mut() {
             x.lossless = lossy.lossless_experts;
         }
-        // (the hummingbird level of a dense model, src/hb_dense.rs: its products coded, the rest at kestrel; a model with experts is not one)
-        let hb_dense = layout == Layout::Hummingbird && row.hummingbird_dense();
-        if hb_dense && moe.is_some() {
-            return Err(Refusal::unsupported(
-                format!("{name}: the hummingbird level of this path codes a dense model's matrices, and this model's layers hold a mixture of experts"),
-                format!("Run it at wren: glyd run {model}:wren"),
-            ));
-        }
-        if let Some(Err(e)) = moe.as_ref().map(|x| x.place(layout)) {
+        // (the hummingbird level of this path (`Support::hummingbird_dense`): a dense model's products coded, the rest at kestrel (src/hb_dense.rs); a model
+        // with experts' routed experts coded (src/hb_pack.rs), every other matrix lossless as penguin holds it, its experts the directory's (`hb_experts_of`))
+        let hb_here = layout == Layout::Hummingbird && row.hummingbird_dense();
+        let hb_dense = hb_here && moe.is_none();
+        let hb_experts = match (hb_here, &moe) {
+            (true, Some(x)) => Some(
+                hb_experts_of(model, &d, x, packed)
+                    .map_err(|why| Refusal::unsupported(format!("{name}: {why}"), format!("Run it at wren: glyd run {}:wren", levels::split_tag(model).0)))?,
+            ),
+            _ => None,
+        };
+        if let Some(Err(e)) = moe.as_ref().filter(|_| hb_experts.is_none()).map(|x| x.place(layout)) {
             let fix = match layout {
                 Layout::Hummingbird => format!("Run it at the linnet or kestrel level: glyd run {model}:linnet"),
                 _ => format!("Run it at kestrel: glyd run {model}:kestrel"),
@@ -5961,16 +5964,24 @@ pub mod sizing {
         // (none there at a lossless level of a layer's matrices released in FP8, read from the release: the loader refuses them, src/dense_ram.rs
         // `refuse_released_f8`)
         let f8_layer = |p: &Pack35| p.packable() && p.parts.iter().any(|(n, _)| d.scales.contains_key(n) && crate::sizes::layer_of(n).is_some());
-        let lossless = matches!(layout, Layout::Tiered | Layout::Twelve);
+        let lossless = matches!(layout, Layout::Tiered | Layout::Twelve) || hb_experts.is_some();
         let ram_refused = if hb_dense {
             Some(crate::hb_dense::RAM_NOT_RUN)
+        } else if hb_experts.is_some() {
+            Some(crate::hb_pack::RAM_NOT_RUN)
         } else if d.looped.is_some() {
             // (nor of looped depth, whose passes run the same matrices again as other layers: src/dynamic/mod.rs `load_part`)
             Some(crate::runtime::kinds::Looped::RAM_NOT_RUN)
         } else {
             (lossless && packed.is_none() && d.fp8_block.is_some() && packs.iter().any(f8_layer)).then_some(RAM_F8_LOSSLESS)
         };
-        let at = if hb_dense { crate::hb_dense::REST } else { layout };
+        let at = if hb_dense {
+            crate::hb_dense::REST
+        } else if hb_experts.is_some() {
+            Layout::Tiered
+        } else {
+            layout
+        };
         let mut items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(at, |f| f(at, k)))?;
         // (each coded matrix at its bytes: the directory's where `packed` is one (src/hb_dense.rs `DenseDir`), else at the recipe's share)
         if hb_dense {
@@ -5991,8 +6002,16 @@ pub mod sizing {
                 x.1 = w;
             }
         }
-        let (weights, bf16) = items.iter().fold((0, 0), |(w, b), x| (w + x.1, b + x.2));
-        let (whole, dense) = layer_items(&items, low.layers.len(), &d.bank_tensors(low.layers.len()));
+        let (mut weights, bf16) = items.iter().fold((0, 0), |(w, b), x| (w + x.1, b + x.2));
+        let (mut whole, dense) = layer_items(&items, low.layers.len(), &d.bank_tensors(low.layers.len()));
+        // (the experts at their codes' bytes, a layer's in its place of the items' lossless ones)
+        if let Some(hb) = &hb_experts {
+            for (l, w) in whole.iter_mut().enumerate() {
+                let coded = hb.layers.get(l).copied().unwrap_or(0);
+                weights = (weights + coded).saturating_sub(*w - dense[l]);
+                *w = dense[l] + coded;
+            }
+        }
         let packs_alone: Vec<(String, u64, u64)> = items.iter().zip(&packable).filter(|(_, p)| **p).map(|(x, _)| x.clone()).collect();
         let ram = layer_items(&packs_alone, low.layers.len(), &Default::default()).1;
         // (a model not on this computer yet comes as its pre-packed repo, which holds its draft model: planned with it, the larger of the two plans)
@@ -6002,9 +6021,13 @@ pub mod sizing {
         // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them, `experts::held`)
         let sink = d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.sink > 0));
         // (a bank several layers read is one layer of the cache, its holder's: `MoeShape::moe` names the holders' layers alone, each bank's experts once)
-        let experts = moe.map(|x| match sink {
-            true => Err("the expert cache places no expert every token takes beside the routed ones (shared experts in the router)".to_string()),
-            false => x.cache_of(c, layout, weights, &dense).map_err(|e| e.msg),
+        let experts = moe.map(|x| match (sink, &hb_experts) {
+            (true, _) => Err("the expert cache places no expert every token takes beside the routed ones (shared experts in the router)".to_string()),
+            // (a hummingbird directory's: places at the mean of its experts' bytes, those the computer's memory does not hold read from its expert files)
+            (false, Some(hb)) => {
+                x.cache_of(c, Layout::Tiered, weights, &dense).map(|k| CacheOf { place: hb.place, all: hb.all, disk: true, ..k }).map_err(|e| e.msg)
+            }
+            (false, None) => x.cache_of(c, layout, weights, &dense).map_err(|e| e.msg),
         });
         // (lossless, a place is the tiered layout's bound (`MoeShape::place`) where the level's items count the experts at its mean bits: the rest is what the
         // layers leave of the weights, the embedding, the head and the final norm, not the weights less the places' bytes of every expert)
@@ -7180,6 +7203,81 @@ pub mod sizing {
         (n - held.min(n)..n).map(|l| ram[l].min(dense[l])).sum()
     }
 
+    /// The routed experts of a model at the hummingbird level of the dense loader's row (`Support::hummingbird_dense`; src/hb_pack.rs): each decoder layer's
+    /// experts' bytes as the expert store holds them (`hbg_store::layer_store_bytes`), a place's bytes their mean, and all of them.
+    pub(crate) struct HbExperts {
+        pub layers: Vec<u64>,
+        pub place: u64,
+        pub all: u64,
+    }
+
+    /// Why the hummingbird block (`dynamic::experts::held` over src/moe_hbg.rs) does not take the experts of the description `d`, in words; None where it does.
+    pub(crate) fn hb_experts_refused(d: &crate::runtime::describe::Described) -> Option<String> {
+        use crate::runtime::kinds::{Body, Ffn};
+        d.desc.blocks.iter().find_map(|b| match &b.body {
+            Body::Ffn(Ffn::Moe(m)) if m.out_norm.is_some() => {
+                Some("its experts' outputs are each normed by a weight of their own, which the hummingbird level's experts are not".to_string())
+            }
+            Body::Ffn(Ffn::Moe(m)) if m.sink > 0 => {
+                Some("experts every token takes sit beside its routed ones in the router, which the hummingbird level's experts do not".to_string())
+            }
+            Body::Ffn(Ffn::Moe(m)) if m.experts_from.is_some() => {
+                Some("its layers read banks of experts other layers hold, which a hummingbird directory's layers do not".to_string())
+            }
+            _ => None,
+        })
+    }
+
+    /// The experts of the model `model` (its description `d`, their shape `x`) at the hummingbird level of the dense loader's row: the directory's where `packed`
+    /// is one made, or `model` is its path, else the planning directory of the one its first run makes (`hb_planned`: its release's headers, here or the Hub's),
+    /// else the recipe's (hb40: a layer's 40% at 3 bits, the rest at 2) of its shape. Refused in words where the hummingbird block does not take its experts
+    /// (`hb_experts_refused`), its layers' experts differ, or their width is not in runs of the rotation's.
+    pub(crate) fn hb_experts_of(model: &str, d: &crate::runtime::describe::Described, x: &MoeShape, packed: Option<&Path>) -> Result<HbExperts, String> {
+        if let Some(why) = hb_experts_refused(d) {
+            return Err(why);
+        }
+        if x.differ() {
+            return Err(crate::runtime::kinds::Mamba2::MOE_LAYERS_DIFFER_HB_NOT_RUN.to_string());
+        }
+        let Some(rot) = crate::hb_codec::block_of(x.width) else {
+            return Err(format!(
+                "its experts read a width of {}, and the hummingbird level's rotation takes widths in runs of {}",
+                x.width,
+                crate::hb_codec::MIN_BLOCK
+            ));
+        };
+        let own = packed.map(Path::to_path_buf).or_else(|| local_dir(levels::split_tag(model).0));
+        let made = own.and_then(|p| crate::hb_pack::HbDir::open(&p).ok().flatten());
+        let planned = || hb_planned(model).ok().flatten().and_then(|(p, _)| crate::hb_pack::HbDir::open(&p).ok().flatten());
+        let recs = match made.or_else(planned) {
+            Some(h) => h.layers,
+            None => (0..x.moe.len())
+                .filter(|&l| x.moe[l])
+                .map(|l| crate::hb_pack::LayerRec {
+                    block: l,
+                    layer: l,
+                    file: String::new(),
+                    width: x.width,
+                    rot,
+                    inter: x.inter,
+                    gated: x.gated,
+                    bits: crate::hb_codec::bits_by_use(&vec![0; x.experts], crate::hb_codec::HB40_PERCENT),
+                })
+                .collect(),
+        };
+        let mut layers = vec![0u64; x.moe.len()];
+        let (mut all, mut count) = (0u64, 0usize);
+        for r in &recs {
+            let b = crate::hbg_store::layer_store_bytes(r).map_err(|e| e.msg)?;
+            if let Some(v) = layers.get_mut(r.layer) {
+                *v += b;
+            }
+            all += b;
+            count += r.bits.len();
+        }
+        Ok(HbExperts { layers, place: all / count.max(1) as u64, all })
+    }
+
     /// A hummingbird directory's experts (src/hbg_store.rs), for any family (`m`: its config, parsed once): places at the mean of the experts' bytes, those the
     /// computer's memory does not hold read from the expert files as the router asks for them (the disk). The tables its description reads on the host
     /// (`dynamic::tables::host_names`: Qwen4's n-gram table, an embedding read there) take none of the GPU's memory.
@@ -7876,9 +7974,9 @@ pub mod sizing {
     /// Whether `model` is a release whose hummingbird directory a run makes (`Support::hummingbird_made_here` of its row `row`), not such a directory itself.
     pub(crate) fn hb_release(model: &str, row: &Support) -> bool {
         let local = local_dir(levels::split_tag(model).0);
-        // (a dense model's, src/hb_dense.rs: a release, not its directory; one with experts is refused at the level before this is asked, `level_of`)
+        // (the dense loader's row's: a release, not its directory, a dense model's (src/hb_dense.rs) or one with experts' (src/hb_pack.rs))
         if row.hummingbird_dense() {
-            return local.as_deref().is_none_or(|d| crate::hb_dense::DenseDir::open(d).ok().flatten().is_none());
+            return local.as_deref().is_none_or(|d| crate::hb_dense::DenseDir::open(d).ok().flatten().is_none() && dynamic_level(Some(d)).0.is_none());
         }
         row.hummingbird_made_here() && dynamic_level(local.as_deref()).0.is_none()
     }
@@ -7898,11 +7996,18 @@ pub mod sizing {
         Ok(Some((dir, false)))
     }
 
-    /// Whether `model` at the hummingbird level is a dense model's level that only a run naming it takes (`Support::hummingbird_dense`; a dense hummingbird
-    /// directory given by its path is at that level already): its quality is not held to a published bar yet (Granite 4.2 30B: KL 0.64 from wren), so the
-    /// planner never chooses it, nor steps down to it, of its own accord; `fit` lists it.
+    /// Whether `model` at the hummingbird level is a level of the dense loader's row that only a run naming it takes (`Support::hummingbird_dense`: a dense
+    /// model's, or one with experts'; a hummingbird directory given by its path is at that level already): its quality is not held to a published bar yet
+    /// (Granite 4.2 30B: KL 0.64 from wren), so the planner never chooses it, nor steps down to it, of its own accord; `fit` lists it.
     pub(crate) fn dense_hb_by_name(model: &str, row: &Support) -> bool {
-        row.hummingbird_dense() && crate::hb_dense::DenseDir::open(Path::new(levels::split_tag(model).0)).ok().flatten().is_none()
+        let dir = Path::new(levels::split_tag(model).0);
+        row.hummingbird_dense() && crate::hb_dense::DenseDir::open(dir).ok().flatten().is_none() && dynamic_level(Some(dir)).0.is_none()
+    }
+
+    /// Whether the model of config `c` is dense (no block of the Moe kind): the dense loader's row makes its hummingbird directory of its products
+    /// (src/hb_dense.rs), and of its routed experts where it has experts (src/hb_pack.rs).
+    pub(crate) fn hb_dense_model(c: &ModelConfig) -> bool {
+        crate::runtime::describe::describe_config(c).ok().and_then(|d| crate::hb_pack::moe_layers(&d).ok()).is_none_or(|v| v.is_empty())
     }
 
     /// Whether `model` is a release whose hummingbird directory a run makes (`hb_release`) and has not made here (`store::hb_made`).
@@ -7947,7 +8052,7 @@ pub mod sizing {
             let at = |places| crate::hb_usage::At { layout, places, dense: 0 };
             let plan = |at, words: String| crate::hb_usage::Plan { at, devices: devices.clone(), cuts: cuts.clone(), tokens, words };
             // (a dense model's pass, src/hb_dense.rs `pass_watched`: one GPU, its last layers' matrices in the computer's memory where the plan keeps them there)
-            if row.hummingbird_dense() {
+            if row.hummingbird_dense() && hb_dense_model(c) {
                 if sp.is_some_and(|s| s.across || !s.cuts.is_empty() || !s.dense_only() && s.dense > 0) {
                     continue;
                 }
@@ -8005,7 +8110,7 @@ pub mod sizing {
     pub(crate) fn hb_make(model: &str, c: &ModelConfig, devs: &[Target], t: &Target, reach: &dyn Fn(&[i32]) -> bool, cores: usize) -> Done<Option<HbMake>> {
         // (a dense model's, src/hb_dense.rs: its products coded from the description, the rest copied; the bytes from the release's header and the recipe's share)
         let row = crate::support::row(crate::support::family_in(c, &short_name(model))?);
-        if row.hummingbird_dense() {
+        if row.hummingbird_dense() && hb_dense_model(c) {
             let Some(table) = crate::sizes::Table::find(levels::split_tag(model).0) else { return Ok(None) };
             let pass = corpus_plan(model, c, devs, t, reach)?;
             let d = crate::runtime::describe::describe_config(c).map_err(cannot)?;
@@ -9063,7 +9168,8 @@ mod tests {
     /// and (2026-12-02) two whose releases stack their experts a layer, whose lossy levels are saves of them a pack an expert: granite-swash-3b-a600m and
     /// Intern-S2-Mobius (its banks), from their recorded headers (Intern-S2-Mobius's table of tensors too, its penguin the dynamic route's); and (2026-12-07)
     /// DeepSeek-V4's DSpark releases, DeepSeek-V4-Flash-DSpark and DeepSeek-V4-Pro-DSpark, the model with its drafter, from their recorded headers.
-    /// Written anew 2026-12-10 for Intern-S2-Mobius's plans alone: its banks of experts in the expert cache, each once, where the GPU does not hold them.
+    /// Written anew 2026-12-10 for Intern-S2-Mobius's plans alone: its banks of experts in the expert cache, each once, where the GPU does not hold them;
+    /// and 2026-12-11 for granite-swash-3b-a600m's hummingbird plans alone (#429: its experts' level, refused before as the dense level's).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {

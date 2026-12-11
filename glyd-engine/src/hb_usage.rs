@@ -2,6 +2,7 @@
 //! (docs/design/hummingbird.md, #429). The model runs on the engine over the built-in calibration corpus (`calib::corpus_docs`, the chat
 //! sections through the model's template), prompt passes only, and each mixture-of-experts layer's router choices are read back and counted
 //! per expert; OUT is the usage file (`hb_codec::Usage`) that `pack MODEL OUT --layout hummingbird --usage FILE` gives each expert its bits by.
+//! A model of the dynamic route's rows, or of the dense lowering's layers with experts (the described layers' row: Flint's), by its loader.
 //!
 //! The counts are kept by the model's decoder layer while the pass runs (`record`, from the executor's MoE operations: src/dynamic) and
 //! written by the description's block (`usage_of`: a decoder layer's experts are its feed-forward block, the layer the feed-forward blocks
@@ -251,8 +252,13 @@ pub fn run_watched(
     if moe_layers(&d)?.is_empty() {
         return err(format!("{model}: no mixture of experts to count"));
     }
+    // (a model of the dynamic route's rows, or of the dense lowering's layers with experts (the described layers' row: Flint's), which its one-GPU loader
+    // loads whole, every expert on the GPU or in its expert cache, and in stages as the route's loaders do: `split::open`)
     let family = crate::dynamic::split::family_in(&cfg)
-        .ok_or_else(|| Error(format!("{model}: not a model of the dynamic route (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, Muse Spark, Qwen4)")))?;
+        .or_else(|| crate::dynamic::split::dense_layers(&cfg).then_some(crate::support::row(crate::support::Family::Layers).name))
+        .ok_or_else(|| {
+            Error(format!("{model}: not a model of the dynamic route (Kimi-K3, GLM-5.3-Flash, DeepSeek-V4, Muse Spark, Qwen4) or of the described layers"))
+        })?;
     let own = match family {
         "DeepSeek-V4" => Some(crate::chat::DSV4_CHAT),
         "Kimi-K3" => Some(crate::chat::KIMI_CHAT),

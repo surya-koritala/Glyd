@@ -1,0 +1,25 @@
+The ladder, from wren at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 32768 tokens, with
+  1. experts in the computer's memory: 19.8 GiB there, a cache of them on the GPU (slower, by how much is not estimated until it has run here: they are copied to the GPU as they are read): asks first (--yes takes it)
+  `run` asks before the steps marked; `serve`, the service and a run with no terminal take them only with --yes (or GLYD_DEGRADE=yes), else they refuse.
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+There is no pre-packed download of flint at the wren level.
+Packing flint for this GPU (i4), once: $GLYD_CACHE/engine/RecursiveSI--flint-2a247be0-i4
+Packing flint: 10% (2.7 GB of 22.6 GB)
+Packing flint: 20% (4.5 GB of 22.6 GB)
+Packing flint: 30% (7.4 GB of 22.6 GB)
+Packing flint: 40% (9.1 GB of 22.6 GB)
+Packing flint: 50% (11.4 GB of 22.6 GB)
+Packing flint: 60% (13.8 GB of 22.6 GB)
+Packing flint: 70% (15.8 GB of 22.6 GB)
+Packing flint: 80% (18.3 GB of 22.6 GB)
+Packing flint: 90% (20.3 GB of 22.6 GB)
+Packing flint: 100% (22.6 GB of 22.6 GB)
+Packed in 10m21s (22.6 GB).
+flint: about 15.7 GiB on the GPU at the wren level (about 4.5 bits per weight, not lossless), in place of 74.1 GiB of bf16.
+187 experts of 256 a layer are on the GPU, chosen as the router asks for them; all of them are in the computer's memory (19.8 GiB).
+Plan: wren level, 32768 tokens of context for each of 4 users: 15.7 GiB of weights on the GPU, 4.2 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 21.9 GiB of the NVIDIA L4's 21.9 GiB free; experts: 187 places a layer of 256 on the GPU, 19.8 GiB in the computer's memory (2.0 GiB more there for the server's own), 0.0 GiB on the disk.
+Ready in 11m23s: flint on the NVIDIA L4, 15.5 GiB of weights loaded (the plan counted 15.7 GiB), 32768 tokens of context.
+Up to 4 users at once.
+RecursiveSI/flint:wren is served at http://127.0.0.1:8602: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+glyd: SIGTERM: not taking requests; 0 in flight, waited for up to 30s
+glyd: drained: every request ended

@@ -774,3 +774,52 @@ fn the_host_need_is_the_experts_the_servers_own_and_the_margin() {
     assert!(e.what.contains("--host-margin lots: not a number of GiB") && e.fix.contains("--host-margin 12"), "{e}");
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
 }
+
+/// Flint's release (RecursiveSI/flint, 2026-10-21; its recorded config) at the hummingbird level of the described layers' row (#429, src/hb_pack.rs): its
+/// routed experts at the recipe's share of three bits (hb40), about 2.9 bits a weight, every other matrix lossless, sized before its directory is made.
+/// Named on an L4 (24 GB, 14 GiB of RAM free) it loads whole on the GPU, where no block level loads; on an RTX 4080 SUPER (16 GB) its experts are in the
+/// expert cache, places of them on the GPU and the rest in the computer's memory; with no level named the planner does not take it, and lists it. A
+/// model with experts the hummingbird block does not take (experts every token takes beside the routed ones: Inkling's) is refused at it in words.
+#[test]
+fn a_release_of_experts_of_the_described_layers_at_hummingbird_is_sized_by_the_recipe() {
+    use crate::weights::Layout;
+    let (text, _) = recorded_release("flint");
+    let dir = model_dir("hb-flint", "flint", &text);
+    let model = dir.to_str().unwrap();
+    let level = |l: Layout| sizing::level_of(&args(&["run", model]), model, "flint", l, &mc(&text), None, None, Some(LOSSY_CTX));
+    let (hb, penguin, wren) = (level(Layout::Hummingbird).unwrap(), level(Layout::Tiered).unwrap(), level(Layout::Int4).unwrap());
+    let c = hb.experts.as_ref().unwrap().as_ref().unwrap();
+    // (47 layers of 256 experts of 3 x 2,048 x 512, the first two layers' MLPs dense)
+    let weights = 47.0 * 256.0 * 3.0 * 2048.0 * 512.0;
+    assert_eq!((c.experts, c.top_k, c.moe.iter().filter(|m| **m).count(), c.disk), (256, 6, 47, true));
+    let bits = c.all as f64 * 8.0 / weights;
+    assert!((2.85..3.1).contains(&bits) && c.place == c.all / (47 * 256), "{bits} bits a weight, a place of {}", c.place);
+    // (every matrix but the routed experts as penguin holds it)
+    let rest = |lv: &sizing::LevelOf| {
+        let layers = lv.layers.as_ref().unwrap();
+        lv.weights - layers.whole.iter().zip(&layers.dense).map(|(w, d)| w - d).sum::<u64>()
+    };
+    assert_eq!(rest(&hb), rest(&penguin));
+    assert!(hb.weights < wren.weights && hb.weights == rest(&hb) + c.all, "{} {}", hb.weights, wren.weights);
+    let fit = |m: &str, machine: &str| planned(&args(&["fit", m, "--machine", machine])).unwrap();
+    let named = format!("{model}:hummingbird");
+    let l4 = fit(&named, "l4");
+    let ch = l4.plan.chosen.as_ref().unwrap_or_else(|| panic!("{:?}", l4.refusal));
+    let lp = ch.load.as_ref().unwrap();
+    assert!(lp.level == "hummingbird" && matches!(ch.placement, Some(Placement::Gpu(0))) && lp.experts.is_none(), "{:?} {lp:?}", ch.placement);
+    let r = fit(&named, "rtx4080s");
+    let ch = r.plan.chosen.as_ref().unwrap_or_else(|| panic!("{:?}", r.refusal));
+    let lp = ch.load.as_ref().unwrap();
+    let k = lp.experts.as_ref().unwrap();
+    assert!(lp.level == "hummingbird" && matches!(ch.placement, Some(Placement::ExpertsInRam { .. })), "{:?}", ch.placement);
+    assert!(k.slots < 256 && k.layers == 47 && k.expert_bytes == c.place, "{k:?}");
+    // (with no level named: none of its levels on the L4 but hummingbird, which the planner lists and does not take of its own accord)
+    let none = fit(model, "l4");
+    assert!(none.plan.chosen.is_none() && none.plan.options.iter().any(|o| o.level == "hummingbird" && o.load.is_some()), "{:?}", none.plan);
+    // (experts every token takes beside the routed ones: refused at the level, in words)
+    let ink = json::parse(&fixture("inkling_tiny_manifest.json")).unwrap();
+    let ink = ink.get("config").and_then(Value::as_str).unwrap().to_string();
+    let e = sizing::level_of(&args(&["run", "i"]), "i", "inkling", Layout::Hummingbird, &mc(&ink), None, None, Some(LOSSY_CTX)).err().unwrap();
+    assert!(e.what.contains("experts every token takes"), "{e:?}");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
