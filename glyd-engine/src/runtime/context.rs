@@ -38,6 +38,9 @@ pub struct Context {
     /// What the operator bounds the model's requests by (`--max-in-flight`, `--max-queued-requests`, the waiting and running times ...: `ops::Admission`), set once
     /// where its server starts; the defaults where it is not (`admission`).
     pub admission: OnceLock<crate::ops::Admission>,
+    /// The managed platforms' routes the operator or the platform's environment turned on (`--platform-routes`, `AIP_PREDICT_ROUTE`; #593,
+    /// `server::platforms`): none, the routes as before.
+    pub platforms: std::sync::OnceLock<crate::server::platforms::Platforms>,
     /// The Responses API's finished responses, kept for `previous_response_id` and `GET /v1/responses/ID` (`server::stored`): each model's own, bounded
     /// by what the operator set where its server starts (`--responses-store` ...), the defaults where it is not.
     pub responses: crate::server::stored::Responses,
@@ -265,6 +268,7 @@ impl Context {
             kv_events: std::env::var_os("GLYD_ENGINE_KV_EVENTS").is_some_and(|v| v == "1").then(crate::kv_events::Log::new),
             tracks: Mutex::new(std::collections::VecDeque::new()),
             admission: OnceLock::new(),
+            platforms: Default::default(),
             responses: Default::default(),
             pressure: Mutex::new(Pressure::default()),
             recorded_prefill: OnceLock::new(),

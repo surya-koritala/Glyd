@@ -330,6 +330,13 @@ impl Drop for Inflight {
     }
 }
 
+impl Inflight {
+    /// The requests in flight now, this one among them, and whether the server drains (what a request of several, run one after another, reads before each).
+    pub fn now(&self) -> (usize, bool) {
+        (self.0.inflight(), self.0.draining())
+    }
+}
+
 impl Life {
     /// The process's own: what SIGTERM drains.
     pub fn global() -> Arc<Life> {

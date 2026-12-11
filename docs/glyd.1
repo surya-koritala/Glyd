@@ -208,6 +208,8 @@ Flags:
 .br
 \-\-ollama\-port N
 .br
+\-\-platform\-routes LIST
+.br
 \-\-port N
 .br
 \-\-prefill\-schedule\-interval N
@@ -1143,6 +1145,9 @@ ask nothing of the network: a model that is on this computer runs, one that is n
 .TP
 .B \-\-ollama\-port N
 also listen on this port, where it is free (Ollama's own is 11434)
+.TP
+.B \-\-platform\-routes LIST
+a managed platform's routes beside the API, between commas: vertex (its prediction and health routes, and its port: on too where AIP_PREDICT_ROUTE is set), kserve (KServe v2's model metadata, readiness and inference); sagemaker's are always on
 .TP
 .B \-\-port N
 the port (a port in use is an error, not a move, where it is the service's)
