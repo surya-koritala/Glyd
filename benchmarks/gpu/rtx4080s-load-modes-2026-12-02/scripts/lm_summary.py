@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""The table of load-modes.jsonl: for each load mode and state of the page cache before the load, the load times, the time a token and what the load left."""
+"""The table of the loads' records (load-modes/*.jsonl, a file a round): for each load mode and state of the page cache before the load, the load times, the time a
+token and what the load left. usage: lm_summary.py FILE..."""
 import json
 import statistics
 import sys
 
-rows = [json.loads(l) for l in open(sys.argv[1])]
+rows = [json.loads(l) for f in sys.argv[1:] for l in open(f)]
 gib = lambda b: f"{b / 2**30:.2f}"
 
 
