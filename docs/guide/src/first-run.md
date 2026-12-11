@@ -113,8 +113,9 @@ form mapped (such a file is refused as an architecture of no family).
 ### Quantized GGUF files
 
 A quantized file (Q4_K_M, Q5_K_M, Q6_K, Q8_0, Q4_0, IQ4_XS ...) of those families runs too. Each tensor is read by its own type (a Q4_K_M file
-mixes Q4_K and Q6_K, and keeps some tensors in F32): Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS and
-IQ3_S are decoded, to the values llama.cpp computes from the same blocks, and held as bf16, rounded to the nearest. What that means:
+mixes Q4_K and Q6_K, and keeps some tensors in F32): Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K and every IQ type (IQ4_NL,
+IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M) are decoded, to the values llama.cpp computes from the same blocks, and held as bf16,
+rounded to the nearest. What that means:
 
 - The weights are the file's quantized ones: the model is as lossy as the file is. Glyd's penguin level then keeps those values exactly; it
   does not bring the release's weights back, and no command calls such a model lossless. `run`, `serve` and `fit` say so in a line when
@@ -127,7 +128,7 @@ IQ3_S are decoded, to the values llama.cpp computes from the same blocks, and he
   repo, and `glyd rm REPO` (`glyd rm REPO:Q4_K_M` for one of its files, or `glyd rm FILE.gguf` for a file of your own, which stays) takes it
   out with its packed copies. The copy records its repo, so `glyd rm REPO` finds it after the repo's files are gone from the Hub's cache too;
   `glyd ls` lists what is left of models that are not downloaded under the name `glyd rm` takes.
-- A file with a type that is not decoded (the IQ2 and IQ1 types, the ternary ones, MXFP4, NVFP4) is refused, naming the
+- A file with a type that is not decoded (the ternary ones, MXFP4, NVFP4) is refused, naming the
   types it holds.
 - Where the release is on the Hub, its own weights are the better choice: the same memory, and lossless.
 
