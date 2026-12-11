@@ -1,0 +1,78 @@
+{
+  "schema": "glyd-quality-card/1",
+  "model": "RecursiveSI/flint:hummingbird",
+  "level": "hummingbird",
+  "bits": 2.99,
+  "engine": "",
+  "reference": {
+    "model": "RecursiveSI/flint:wren",
+    "level": "penguin",
+    "label": "RecursiveSI/flint:wren"
+  },
+  "measured": {
+    "gpu": "NVIDIA L4",
+    "recorded_unix": 1796965379,
+    "glyd_engine": "0.40.0",
+    "git": null
+  },
+  "kl": {
+    "mean": 0.862815,
+    "max": 8.123659,
+    "top1": 0.661458,
+    "prefixes": 192,
+    "by_text": {
+      "prose": {
+        "mean": 0.795429,
+        "max": 4.483059,
+        "top1": 0.625,
+        "prefixes": 48
+      },
+      "code": {
+        "mean": 0.603037,
+        "max": 4.608804,
+        "top1": 0.8125,
+        "prefixes": 48
+      },
+      "howto": {
+        "mean": 1.33055,
+        "max": 8.123659,
+        "top1": 0.5833333333333334,
+        "prefixes": 48
+      },
+      "dialogue": {
+        "mean": 0.722244,
+        "max": 3.98104,
+        "top1": 0.625,
+        "prefixes": 48
+      }
+    }
+  },
+  "tasks": {
+    "reasoning": {
+      "n": 10,
+      "reference": 1.0,
+      "candidate": 1.0,
+      "drop": 0.0,
+      "same_answer": 10
+    },
+    "code": {
+      "n": 10,
+      "reference": 0.7,
+      "candidate": 0.2,
+      "drop": 0.5,
+      "same_answer": 5
+    }
+  },
+  "bar": {
+    "level": "hummingbird",
+    "kl_mean": 0.12,
+    "top1": 0.9,
+    "task_drop": 0.1
+  },
+  "verdict": "refuse",
+  "reasons": [
+    "KL 0.8628 is past the bar's 0.12",
+    "the best token is the lossless level's at 66.1% of the prefixes, under the bar's 90%",
+    "code: 20.0% right against the lossless level's 70.0%, a drop past the bar's 10.0 points"
+  ]
+}
