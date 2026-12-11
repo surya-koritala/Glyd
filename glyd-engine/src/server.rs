@@ -43,12 +43,16 @@ mod rerank;
 pub(crate) use ollama::version_json as ollama_version_json;
 /// The reranking, scoring and classification routes (src/server/rerank.rs), which the service passes to the model named as it passes /v1's.
 pub(crate) use rerank::PATHS as RANK_PATHS;
+/// What the server says of each request on the standard error: the access log, and the requests' and answers' bodies where turned on (src/server/logs.rs).
+pub mod logs;
 mod overflow;
 mod responses;
 pub(crate) mod stored;
 /// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
+/// The step watchdog: a timer on the scheduler's rounds, and the deep probe's kept answer (src/server/watchdog.rs).
+pub mod watchdog;
 /// (WebAssembly, the guide's calculator: no server listens there, so none serves TLS)
 #[cfg(target_arch = "wasm32")]
 pub mod tls {
@@ -88,8 +92,9 @@ pub struct Req {
     peer: Option<std::net::IpAddr>,
     /// The `X-Glyd-Auth` header: what a request that manages the server carries of this account's secret (`service::manage_check`).
     control: Option<String>,
-    /// The caller's span it came under (`traceparent`): its sequences' spans are its children.
+    /// The caller's span it came under (`traceparent`): its sequences' spans are its children; and the trace's state (`tracestate`), as it came.
     trace: Option<crate::otel::Parent>,
+    tracestate: Option<String>,
     /// The client's `X-Request-Id`, where it is one to echo: its answer carries it (else the server's own number for it).
     request_id: Option<String>,
     /// The most bytes its body may be once inflated: the operator's bound of a body (`ops::Admission::max_body`).
@@ -154,8 +159,9 @@ pub struct Head {
     ctype: String,
     coding: String,
     control: Option<String>,
-    /// W3C's `traceparent`, where it is one (`otel::parse_traceparent`).
+    /// W3C's `traceparent`, where it is one (`otel::parse_traceparent`), and its `tracestate` lines as they came, between commas.
     trace: Option<crate::otel::Parent>,
+    tracestate: Option<String>,
     /// The client's `X-Request-Id`, where it is one the server echoes (`request_id_of`).
     request_id: Option<String>,
 }
@@ -194,6 +200,7 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
         coding: String::new(),
         control: None,
         trace: None,
+        tracestate: None,
         request_id: None,
     };
     let (mut headers, mut length_seen) = (0, false);
@@ -235,6 +242,12 @@ pub fn read_head(r: &mut impl BufRead) -> std::result::Result<Option<Head>, Reje
             h.control = Some(value);
         } else if low.starts_with("traceparent:") {
             h.trace = crate::otel::parse_traceparent(&value);
+        } else if low.starts_with("tracestate:") {
+            // (a list may come in several lines: one list, in their order)
+            h.tracestate = Some(match h.tracestate.take() {
+                Some(t) => format!("{t},{value}"),
+                None => value,
+            });
         } else if low.starts_with("x-request-id:") {
             h.request_id = request_id_of(&value);
         } else if low.starts_with("expect:") && low.contains("100-continue") {
@@ -251,25 +264,39 @@ pub(crate) fn request_id_of(v: &str) -> Option<String> {
     (!v.is_empty() && v.len() <= 128 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))).then(|| v.to_string())
 }
 
-/// Whether each request is said on the standard error as it is answered (`--access-log`).
-static ACCESS_LOG: AtomicBool = AtomicBool::new(false);
-
-/// `--access-log` for this process.
-pub fn set_access_log(on: bool) {
-    ACCESS_LOG.store(on, Ordering::Relaxed);
-}
-
-pub(crate) fn access_log() -> bool {
-    ACCESS_LOG.load(Ordering::Relaxed)
-}
-
 /// A line of the access log: where the request came from, its method and its path (no query, no header, no body: no prompt text, no key), the status it was
-/// answered with (`-` where the client went before the answer began), how long it took, and its id (the `X-Request-Id` its answer carries).
-pub(crate) fn access_line(peer: Option<std::net::IpAddr>, method: &str, path: &str, status: Option<u16>, took: Duration, id: &str) -> String {
+/// answered with (`-` where the client went before the answer began), how long it took, its id (the `X-Request-Id` its answer carries), and its tokens:
+/// prompt/generated, its sequences' together (`-` where it ran none).
+pub(crate) fn access_line(
+    peer: Option<std::net::IpAddr>,
+    method: &str,
+    path: &str,
+    status: Option<u16>,
+    took: Duration,
+    id: &str,
+    tokens: Option<(u64, u64)>,
+) -> String {
     let (peer, status) = (peer.map_or("-".to_string(), |p| p.to_string()), status.map_or("-".to_string(), |s| s.to_string()));
     // (the method and the path as they came, but for what could break the line: a request line has no space in them)
     let clean = |t: &str| t.chars().map(|c| if c.is_ascii_graphic() { c } else { '?' }).collect::<String>();
-    format!("glyd: access {peer} \"{} {}\" {status} {:.3}s id={id}", clean(method), clean(path), took.as_secs_f64())
+    let tokens = tokens.map_or("-".to_string(), |(p, g)| format!("{p}/{g}"));
+    format!("glyd: access {peer} \"{} {}\" {status} {:.3}s id={id} tokens={tokens}", clean(method), clean(path), took.as_secs_f64())
+}
+
+/// The id a request's answer carries: the client's `X-Request-Id` where it is one to echo, else the server's own number for it (which a reply's id has); its
+/// spans and its log lines say the same.
+pub(crate) fn answer_id(request_id: Option<&str>, n: u64) -> String {
+    request_id.map_or_else(|| n.to_string(), str::to_string)
+}
+
+/// The request `req` (the server's number `n`) as its sequences' spans and counts name it (`otel::Caller`): the caller's span and trace state, its id.
+fn traced(req: &Req, n: u64) -> crate::otel::Caller {
+    crate::otel::Caller {
+        parent: req.trace,
+        state: req.trace.and(req.tracestate.as_deref()).and_then(crate::otel::parse_tracestate),
+        request: Some(answer_id(req.request_id.as_deref(), n).into()),
+        n,
+    }
 }
 
 /// How long a client has to send its request line and headers, and then its body, and how long a write may wait on a client that reads nothing: a connection that sends a byte a minute is not let
@@ -327,6 +354,7 @@ fn req_of(h: Head, body: Vec<u8>) -> Req {
         peer: None,
         control: h.control,
         trace: h.trace,
+        tracestate: h.tracestate,
         request_id: h.request_id,
         most: crate::ops::MAX_BODY,
     }
@@ -3510,6 +3538,19 @@ fn health_generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     if let Some((_, e)) = sh.rt.failed.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return unhealthy(s, &format!("the engine has failed: {e}"));
     }
+    // (a round that has run longer than the probe would wait is a stuck engine, said at once with how long, before the watchdog's bound ends the server)
+    if let Some(ran) = sh.rt.watch.running(watchdog::now()).filter(|ran| *ran >= HEALTH_GENERATE) {
+        return unhealthy(s, &watchdog::stuck_words(ran, sh.rt.watch.bound()));
+    }
+    // (one probe runs at a time and its answer is kept a few seconds: probes that come meanwhile are given it, and add no work)
+    match sh.rt.watch.probe_with(&watchdog::now, || generate_one(sh, tx)) {
+        Ok(()) => respond_with(s, 200, "application/json", &req.cors, b"{\"status\":\"ok\"}"),
+        Err(why) => unhealthy(s, &why),
+    }
+}
+
+/// The deep probe's token: Ok once it comes, or once the engine has stepped while it waited; Err says why not.
+fn generate_one(sh: &Shared, tx: &Sender<Job>) -> std::result::Result<(), String> {
     let steps = || sh.rt.sched[3].load(Ordering::Relaxed) + sh.rt.sched[27].load(Ordering::Relaxed);
     let before = steps();
     let one = Reply {
@@ -3521,10 +3562,7 @@ fn health_generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
         progress: false,
         adapter: 0,
     };
-    let h = match (Remote { tx: tx.clone(), window: sh.window }).start(&[0], &one) {
-        Ok(h) => h,
-        Err(e) => return unhealthy(s, &e.to_string()),
-    };
+    let h = (Remote { tx: tx.clone(), window: sh.window }).start(&[0], &one).map_err(|e| e.to_string())?;
     let until = std::time::Instant::now() + HEALTH_GENERATE;
     let verdict = loop {
         match h.events.recv_timeout(Duration::from_millis(100)) {
@@ -3541,10 +3579,7 @@ fn health_generate(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req) {
     };
     // (the sequence is ended where it has not: its events are no longer read, and the engine lets it go at its next round)
     h.abort.store(true, Ordering::Relaxed);
-    match verdict {
-        Ok(()) => respond_with(s, 200, "application/json", &req.cors, b"{\"status\":\"ok\"}"),
-        Err(why) => unhealthy(s, &why),
-    }
+    verdict
 }
 
 /// What a `POST /abort_request` body asks to end: the requests its `rid` names (a request's id, or a list of them), or every request (None: no `rid`, an empty one,
@@ -4321,10 +4356,12 @@ pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
         // (ready: the model is loaded and the server is not draining; `/health` says only that the process is up)
         ("GET" | "HEAD", "/ready") if loading.load(Ordering::Relaxed) => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"loading\"}"),
         ("GET" | "HEAD", "/ready") if life.draining() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"draining\"}"),
+        // (the step watchdog fired: the server is ending, for its supervisor to start it again)
+        ("GET" | "HEAD", "/ready") if ctx.rt.watch.fired() => respond_with(&mut *s, 503, "application/json", &cors, b"{\"status\":\"stuck\"}"),
         ("GET" | "HEAD", "/ready") => respond_with(&mut *s, 200, "application/json", &cors, b"{\"status\":\"ready\"}"),
         // (KServe's v2 protocol, as TGI's kserve build has it: the server live, and ready (a false is 400, as the protocol has it; the body empty), and its metadata)
         ("GET", "/v2/health/live") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
-        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.draining() => {
+        ("GET", "/v2/health/ready") if loading.load(Ordering::Relaxed) || life.draining() || ctx.rt.watch.fired() => {
             respond_with(&mut *s, 400, "text/plain; charset=utf-8", &cors, b"")
         }
         ("GET", "/v2/health/ready") => respond_with(&mut *s, 200, "text/plain; charset=utf-8", &cors, b""),
@@ -5128,7 +5165,7 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
     let (sh, tx) = (shared.clone(), tx.clone());
     match job {
         Job::Http { s, req, chat, id } => spawn_handler(s, move |s| {
-            crate::otel::with_parent(req.trace, || {
+            crate::otel::with_caller(Some(traced(&req, id)), || {
                 as_caller(req.auth.as_deref(), || match req.path.split('?').next() {
                     Some(p) if decodes(p) => detokenize(&sh, s, &req),
                     Some("/v1/embeddings") => embeddings::openai(&sh, &tx, s, &req),
@@ -5147,10 +5184,10 @@ pub fn detach(job: Job, shared: &Arc<Shared>, tx: &Sender<Job>) {
             })
         }),
         Job::Messages { s, req, count, id } => spawn_handler(s, move |s| {
-            crate::otel::with_parent(req.trace, || as_caller(req.auth.as_deref(), || anthropic::handle(&sh, &tx, s, &req, count, id)))
+            crate::otel::with_caller(Some(traced(&req, id)), || as_caller(req.auth.as_deref(), || anthropic::handle(&sh, &tx, s, &req, count, id)))
         }),
-        Job::Api { s, req, kind, id: _ } => spawn_handler(s, move |s| {
-            crate::otel::with_parent(req.trace, || {
+        Job::Api { s, req, kind, id } => spawn_handler(s, move |s| {
+            crate::otel::with_caller(Some(traced(&req, id)), || {
                 as_caller(req.auth.as_deref(), || match kind {
                     Endpoint::Responses => responses::handle(&sh, &tx, s, &req),
                     Endpoint::Ollama => ollama::handle(&sh, &tx, s, &req),
@@ -5187,6 +5224,18 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
     // SAFETY: a Receiver may move to another thread (its jobs are Send); only the thread given this reads it while the scope runs, and the scope ends before `rx` is used again.
     unsafe impl Send for OnlyReader<'_> {}
     let reader = OnlyReader(rx);
+    // (the step watchdog: a thread that watches this engine's rounds for as long as it runs, and ends the process where one passes its bound)
+    struct Alive(Arc<AtomicBool>);
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+    let alive = Alive(Arc::new(AtomicBool::new(true)));
+    // (its bound sized from the longest pass one round may hold: a prompt chunk, or an embedding's input, neither past the context)
+    rt.watch.set_longest_pass(shared.window);
+    rt.watch.resize(rt.prefill_rate());
+    watchdog::watch(rt.clone(), alive.0.clone());
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let reader = reader;
@@ -5231,12 +5280,40 @@ pub fn work_with<B: ModelStep>(sched: &mut Sched<B>, shared: Arc<Shared>, rx: &R
                         return;
                     }
                     Job::Seq(sub) => sched.submit(sub),
-                    Job::Embed(e) => sched.embed(e),
+                    // (an embedding request's inputs, each its own pass and its own round of the watchdog: a request of many inputs is many rounds, none
+                    // longer than one input's pass, which the context bounds)
+                    Job::Embed(e) => {
+                        let mut rows = Vec::with_capacity(e.inputs.len());
+                        let mut failed = None;
+                        for input in e.inputs {
+                            let (one, back) = std::sync::mpsc::channel();
+                            {
+                                let _timed = rt.watch.round();
+                                sched.embed(crate::sched::Embed { inputs: vec![input], both_ways: e.both_ways, out: one });
+                            }
+                            match back.recv() {
+                                Ok(Ok(mut r)) => rows.append(&mut r),
+                                Ok(Err(err)) => {
+                                    failed = Some(err);
+                                    break;
+                                }
+                                Err(_) => {
+                                    failed = Some(crate::ffi::Error("the engine dropped the input".into()));
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = e.out.send(failed.map_or(Ok(rows), Err));
+                    }
                     _ => {} // (the requests' own jobs went to their threads at the dispatcher)
                 }
                 next = wrx.try_recv().ok();
             }
-            if let Err(err) = sched.tick() {
+            let round = {
+                let _timed = rt.watch.round();
+                sched.tick()
+            };
+            if let Err(err) = round {
                 if err.out_of_memory() && !err.sticky() {
                     // (GPU memory another program took: the sequences wait for it and run again, the server goes on and is not failed; `Sched::squeeze`)
                     sched.squeeze(&err);
@@ -10307,9 +10384,10 @@ pub(crate) mod tests {
         let (head, b) = raw.split_once("\r\n\r\n").unwrap();
         let n = head.split("\r\nX-Request-Id: ").nth(1).and_then(|t| t.split("\r\n").next()).unwrap();
         assert_eq!(at(&json::parse(b).unwrap(), &["id"]).as_str(), Some(format!("chatcmpl-{n}").as_str()));
-        let line = access_line(Some("127.0.0.1".parse().unwrap()), "POST", "/v1/chat/completions", Some(200), Duration::from_millis(1500), "job-7");
-        assert_eq!(line, "glyd: access 127.0.0.1 \"POST /v1/chat/completions\" 200 1.500s id=job-7");
-        assert!(access_line(None, "GET", "/x\ny z", None, Duration::ZERO, "1").ends_with("\"GET /x?y?z\" - 0.000s id=1"));
+        let line =
+            access_line(Some("127.0.0.1".parse().unwrap()), "POST", "/v1/chat/completions", Some(200), Duration::from_millis(1500), "job-7", Some((12, 40)));
+        assert_eq!(line, "glyd: access 127.0.0.1 \"POST /v1/chat/completions\" 200 1.500s id=job-7 tokens=12/40");
+        assert!(access_line(None, "GET", "/x\ny z", None, Duration::ZERO, "1", None).ends_with("\"GET /x?y?z\" - 0.000s id=1 tokens=-"));
     }
 
     /// #237: two models' servers in one process keep their requests apart (each its context's tracks): a request's id is found and cancelled on the server that runs it,

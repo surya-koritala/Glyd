@@ -613,6 +613,20 @@ fn key_of(flag: Option<&str>, env: &dyn Fn(&str) -> Option<String>) -> Option<St
     flag.map(str::to_string).or_else(|| ["GLYD_API_KEY", "VLLM_API_KEY"].iter().find_map(|k| env(k))).filter(|k| !k.is_empty())
 }
 
+/// What the server says of each request (`server::logs`): `--access-log`, vLLM's `--enable-log-requests` and `--enable-log-outputs` (the requests' and the answers'
+/// bodies, which hold the users' text; off unless given), each body cut at `--max-log-len N` characters (2,048 where not given). A length that is not a number
+/// is a refusal, before the model loads.
+fn logs_of(a: &Args) -> Done<server::logs::Logs> {
+    let max_len = match a.flag("max-log-len") {
+        None => server::logs::MAX_LEN,
+        Some(t) => t
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| Refusal::new(format!("--max-log-len {t}: not a number of characters"), "Give the most characters of a body the log says, as 2048"))?,
+    };
+    Ok(server::logs::Logs { access: a.has("access-log"), requests: a.has("enable-log-requests"), outputs: a.has("enable-log-outputs"), max_len })
+}
+
 /// What `--host`, the key and `--insecure-no-auth` allow, and what the user let in (`--allowed-origins`, `--allowed-hosts`): the refusal where the server must not start. Called before the model is loaded, and again where the
 /// server listens (`listen`); it also sets the lists the server's checks read.
 fn access_check(a: &Args) -> std::result::Result<(), Refusal> {
@@ -1172,7 +1186,20 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
     admission_of(a)?;
     responses_of(a)?;
     knobs_of(a)?;
+    watchdog_of(a)?;
     operator_of(a).map(|_| ())
+}
+
+/// The operator's bound of the step watchdog (`--watchdog-timeout SECS`, SGLang's flag; 0: off), None where not given (the bound is then sized from the plan's
+/// step: `server::watchdog::bound_of`). A value that is not a number of seconds is a refusal, before the model loads.
+pub(crate) fn watchdog_of(a: &Args) -> Done<Option<std::time::Duration>> {
+    let Some(t) = a.flag("watchdog-timeout") else { return Ok(None) };
+    t.trim().parse::<u64>().map(|n| Some(std::time::Duration::from_secs(n))).map_err(|_| {
+        Refusal::new(
+            format!("--watchdog-timeout {t}: not a number of seconds"),
+            "Give the seconds a step may run before the server ends (0: the watchdog off), or leave the flag out for 300 (docs/serve-api.md)",
+        )
+    })
 }
 
 /// The operator's settings of the scheduler (`sched::Knobs`): vLLM's `--max-num-active-seqs N`, `--long-prefill-token-threshold N` (0: none) and
@@ -1233,6 +1260,12 @@ pub(crate) fn admission_of(a: &Args) -> Done<crate::ops::Admission> {
     b.max_queued_tokens = count(&["max-queued-tokens", "max-num-queued-tokens"], "prompt tokens waiting")?;
     b.waiting_timeout = secs("waiting-timeout")?;
     b.running_timeout = secs("running-timeout")?;
+    if let Some(n) = count(&["max-client-batch-size"], "inputs of a request")? {
+        b.max_inputs = usize::try_from(n).unwrap_or(usize::MAX);
+    }
+    if let Some(n) = count(&["max-client-batch-tokens"], "tokens of a request's inputs")? {
+        b.max_input_tokens = usize::try_from(n).unwrap_or(usize::MAX);
+    }
     if let Some(n) = count(&["max-body-bytes", "payload-limit"], "bytes of a request's body")? {
         b.max_body = usize::try_from(n).unwrap_or(usize::MAX);
     }
@@ -1377,8 +1410,11 @@ const EXACT_ON: &str =
 pub fn serve(a: &Args) -> i32 {
     // (log-probabilities name their tokens by id where a request does not say, and list at most so many at a place: the operator's word)
     crate::server::set_token_ids(a.has("return-tokens-as-token-ids"));
-    // (a line on the standard error for each request answered: the operator's word)
-    crate::server::set_access_log(a.has("access-log"));
+    // (a line on the standard error for each request answered, and the requests' and answers' bodies: the operator's word)
+    match logs_of(a) {
+        Ok(l) => crate::server::logs::set(l),
+        Err(r) => return fail(&RefCell::new(Ui::new()), &r),
+    }
     match max_logprobs_of(a) {
         Ok(n) => crate::server::set_max_logprobs(n),
         Err(r) => return fail(&RefCell::new(Ui::new()), &r),
@@ -1687,6 +1723,8 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             let asked = crate::kv_host::asked(a).unwrap_or(None);
             // (and the operator's settings of the scheduler, checked before the load)
             let knobs = knobs_of(a).unwrap_or_default();
+            // (the step watchdog's bound: the operator's, else sized where the engine runs from the longest pass a round may hold)
+            crate::runtime::context::Context::current().watch.set_operator(watchdog_of(a).unwrap_or(None));
             let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
             if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
                 ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));

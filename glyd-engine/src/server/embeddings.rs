@@ -90,7 +90,8 @@ fn tokens_of(sh: &Shared, spec: &Spec, inputs: Vec<Input>, special: bool, trunca
 
 /// The inputs' vectors as the release makes them (`Spec::pool`): the hidden states of each from the engine's thread, pooled here (a reranker's: its raw
 /// scores).
-pub(super) fn vectors(tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32>>) -> std::result::Result<Vec<Vec<f32>>, (u16, String)> {
+pub(super) fn vectors(sh: &Shared, tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32>>) -> std::result::Result<Vec<Vec<f32>>, (u16, String)> {
+    held_to(sh.rt.admission(), &inputs)?;
     let (out, back) = std::sync::mpsc::channel();
     tx.send(Job::Embed(crate::sched::Embed { inputs, both_ways: spec.both_ways, out })).map_err(|_| (503, "the engine is not running".to_string()))?;
     let rows = match back.recv() {
@@ -99,6 +100,28 @@ pub(super) fn vectors(tx: &Sender<Job>, spec: &Spec, inputs: Vec<Vec<u32>>) -> s
         Err(_) => return Err((500, "the engine dropped the request".to_string())),
     };
     rows.iter().map(|r| spec.pool(r).map_err(|e| (500, e.msg))).collect()
+}
+
+/// The operator's bounds of one request's inputs (`ops::Admission::max_inputs`, `max_input_tokens`): 413 in words past either. Each input is its own pass
+/// (and its own round of the step watchdog), bounded by the context; these bound how long one request holds the engine.
+pub(super) fn held_to(a: &crate::ops::Admission, inputs: &[Vec<u32>]) -> std::result::Result<(), (u16, String)> {
+    if inputs.len() > a.max_inputs {
+        return Err((
+            413,
+            format!("{} inputs in one request, where the server takes {} (--max-client-batch-size): send them in several requests", inputs.len(), a.max_inputs),
+        ));
+    }
+    let tokens: usize = inputs.iter().map(Vec::len).sum();
+    if tokens > a.max_input_tokens {
+        return Err((
+            413,
+            format!(
+                "{tokens} tokens of inputs in one request, where the server takes {} (--max-client-batch-tokens): send them in several requests",
+                a.max_input_tokens
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// OpenAI's `POST /v1/embeddings`.
@@ -145,7 +168,7 @@ fn openai_answer(sh: &Shared, tx: &Sender<Job>, req: &Req) -> std::result::Resul
     let special = v.get("add_special_tokens").and_then(Value::as_bool).unwrap_or(true);
     let tokens = tokens_of(sh, spec, inputs, special, false)?;
     let used: usize = tokens.iter().map(Vec::len).sum();
-    let data: Vec<String> = vectors(tx, spec, tokens)?
+    let data: Vec<String> = vectors(sh, tx, spec, tokens)?
         .into_iter()
         .enumerate()
         .map(|(i, e)| {
@@ -193,7 +216,7 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
             return Ok("{\"embedding\":[]}".to_string());
         }
         let tokens = tokens_of(sh, spec, vec![Input::Text(text.to_string())], true, true)?;
-        let e = vectors(tx, spec, tokens)?.pop().unwrap_or_default();
+        let e = vectors(sh, tx, spec, tokens)?.pop().unwrap_or_default();
         return Ok(format!("{{\"embedding\":{}}}", json_floats(&e)));
     }
     let inputs: Vec<Input> = match v.get("input") {
@@ -213,7 +236,7 @@ fn ollama_answer(sh: &Shared, tx: &Sender<Job>, req: &Req, legacy: bool) -> std:
     let tokens = tokens_of(sh, spec, inputs, true, truncate)
         .map_err(|(c, m)| (c, if m.contains("maximum context length") { "the input length exceeds the context length".into() } else { m }))?;
     let used: usize = tokens.iter().map(Vec::len).sum();
-    let found = if tokens.is_empty() { Vec::new() } else { vectors(tx, spec, tokens)? };
+    let found = if tokens.is_empty() { Vec::new() } else { vectors(sh, tx, spec, tokens)? };
     let list: Vec<String> = found
         .into_iter()
         .map(|mut e| {
@@ -244,7 +267,19 @@ pub(super) mod tests {
     /// The made-up model served as an embedding model of `pooling` (its width `FAKE_WIDTH`), its vectors normalised where `normalize`, reading both ways
     /// where `both_ways`, an input at most `most` tokens.
     fn serve_embedding(pooling: Pooling, normalize: bool, both_ways: bool, matryoshka: Option<Vec<usize>>, most: usize) -> std::net::SocketAddr {
-        let rt = crate::runtime::context::Context::new();
+        serve_embedding_in(pooling, normalize, both_ways, matryoshka, most, crate::runtime::context::Context::new(), Fake::new(64, 32))
+    }
+
+    /// `serve_embedding` as the model of `rt`, on the made-up model `fake`.
+    fn serve_embedding_in(
+        pooling: Pooling,
+        normalize: bool,
+        both_ways: bool,
+        matryoshka: Option<Vec<usize>>,
+        most: usize,
+        rt: std::sync::Arc<crate::runtime::context::Context>,
+        fake: Fake,
+    ) -> std::net::SocketAddr {
         let dir = std::env::temp_dir().join(format!("glyd-embed-serve-{}-{}", std::process::id(), rand_tag()));
         let _ = std::fs::create_dir_all(dir.join("1_Pooling"));
         let modules = if normalize {
@@ -259,7 +294,42 @@ pub(super) mod tests {
         let spec = Spec::read(&dir).unwrap().unwrap();
         spec.set_most(most);
         let _ = rt.embedding.set(spec);
-        serve_fake_in(Fake::new(64, 32), None, 2, false, None, &[], rt)
+        serve_fake_in(fake, None, 2, false, None, &[], rt)
+    }
+
+    /// One request of eight inputs, each pass 0.1 s, against a step watchdog of 0.3 s: each input is a round of its own (the longest 0.1 s and some), so the
+    /// request, 0.8 s in all, is answered and the watchdog does not fire. (Timed as one round, as before, the request fired it: one large request could end a
+    /// healthy server.)
+    #[test]
+    fn a_request_of_many_inputs_is_many_rounds_and_never_fires_the_watchdog() {
+        let rt = crate::runtime::context::Context::new();
+        rt.watch.set_bound(std::time::Duration::from_millis(300));
+        let mut fake = Fake::new(64, 32);
+        fake.decode_delay = std::time::Duration::from_millis(100);
+        let addr = serve_embedding_in(Pooling::Mean, true, false, None, 32, rt.clone(), fake);
+        let t = std::time::Instant::now();
+        let (st, b) = call(addr, "/v1/embeddings", r#"{"model":"fake","input":[" w1"," w2"," w3"," w4"," w5"," w6"," w7"," w8"]}"#);
+        assert_eq!(st, 200, "{b}");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(800), "{:?}", t.elapsed());
+        assert!(!rt.watch.fired(), "a request a healthy server takes fired the watchdog");
+        assert!(rt.watch.longest() < std::time::Duration::from_millis(300), "the longest round: {:?}", rt.watch.longest());
+    }
+
+    /// The inputs of one request, and their tokens together, are bounded (`--max-client-batch-size`, `--max-client-batch-tokens`): past either, 413 in words;
+    /// within both, answered.
+    #[test]
+    fn the_inputs_of_a_request_are_bounded() {
+        let rt = crate::runtime::context::Context::new();
+        rt.admission.set(crate::ops::Admission { max_inputs: 3, max_input_tokens: 10, ..Default::default() }).unwrap();
+        let addr = serve_embedding_in(Pooling::Mean, true, false, None, 32, rt, Fake::new(64, 32));
+        let (st, b) = call(addr, "/v1/embeddings", r#"{"model":"fake","input":[" w1"," w2"," w3"," w4"]}"#);
+        assert!(st == 413 && b.contains("4 inputs in one request, where the server takes 3 (--max-client-batch-size)"), "{st} {b}");
+        let (st, b) = call(addr, "/v1/embeddings", r#"{"model":"fake","input":[" w1 w2 w3 w4"," w1 w2 w3 w4"," w1 w2 w3 w4"]}"#);
+        assert!(st == 413 && b.contains("12 tokens of inputs in one request, where the server takes 10 (--max-client-batch-tokens)"), "{st} {b}");
+        let (st, b) = call(addr, "/v1/embeddings", r#"{"model":"fake","input":[" w1 w2"," w3"," w4 w5"]}"#);
+        assert_eq!(st, 200, "{b}");
+        let (st, b) = call(addr, "/api/embed", r#"{"model":"fake","input":[" w1"," w2"," w3"," w4"]}"#);
+        assert!(st == 413 && b.contains("--max-client-batch-size"), "Ollama's route too: {st} {b}");
     }
 
     fn rand_tag() -> usize {

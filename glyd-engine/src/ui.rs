@@ -12,6 +12,10 @@ pub const CANNOT: i32 = 3;
 /// nothing more runs on that context, so the server ends. The service sees the program gone and starts the model again at the next request for it (src/service.rs `Pool::acquire`).
 pub const DEVICE_LOST: i32 = 4;
 
+/// The exit status of a server whose step watchdog fired: a round of its scheduler ran past the bound (`--watchdog-timeout`; src/server/watchdog.rs), so the
+/// engine is stuck. The service starts the model again at the next request for it, as after `DEVICE_LOST`.
+pub const STEP_HUNG: i32 = 5;
+
 /// Why a command stops, in words, and what to do about it.
 #[derive(Debug)]
 pub struct Refusal {

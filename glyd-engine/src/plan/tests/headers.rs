@@ -46,7 +46,7 @@ fn a_mistral_large_release_is_planned_from_its_header() {
     let d = crate::runtime::describe::describe_config(&mc(&text)).unwrap();
     assert_eq!((text_bf16(&d), d.desc.mtp.len()), (2_098_714_731_072, 0));
     let plans = release_plans("Mistral-Large-4-1T-A52B", &["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s"]);
-    assert_eq!(plans[0].1, Ok(("penguin", Some((71, 128, 15, 1_029_432_803_328)), vec![35], vec![0, 1])), "{plans:?}");
+    assert_eq!(plans[0].1, Ok(("penguin", Some((71, 128, 17, 1_029_432_803_328)), vec![35], vec![0, 1])), "{plans:?}");
     for (m, p) in &plans[1..] {
         assert!(p.as_ref().is_err_and(|w| w.contains("they take 958.7 GiB")), "{m}: {p:?}");
     }
@@ -57,7 +57,8 @@ fn a_mistral_large_release_is_planned_from_its_header() {
 /// tower, 3.1 GB the draft layer), 248.8 GB of bf16; on the GPUs its FP8 matrices take layout H's packs, 9 bits a value on an HBM GPU, so the model
 /// holds more than its files' bytes there (140.9 GB on eight H100s). `fit` plans its penguin on the dynamic route: on a machine of H100s its layers
 /// cut over seven of them, every expert on the GPUs; on one A100 or H100 of 80 GB with 200 GiB of memory, its 40 layers of 512 experts (112.5 GiB) in
-/// the computer's memory with 310 places a layer on the GPU; the cards of 16 and 24 GB with 56 GiB of memory hold none.
+/// the computer's memory with 332 places a layer on the GPU (310 before the route's work was the executor's measured one, #1081); the cards of 16 and
+/// 24 GB with 56 GiB of memory hold none.
 #[test]
 fn a_ling_release_is_planned_from_its_header() {
     use crate::sizes::Part;
@@ -70,7 +71,7 @@ fn a_ling_release_is_planned_from_its_header() {
     let plans = release_plans("Ling-3.2-air", &["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s"]);
     assert_eq!(plans[0].1, Ok(("penguin", None, vec![7, 13, 19, 25, 31, 37], vec![0, 1, 2, 3, 4, 5, 6])), "{plans:?}");
     for (m, p) in &plans[1..3] {
-        assert_eq!(p, &Ok(("penguin", Some((40, 512, 310, 120_825_446_400)), vec![], vec![0])), "{m}");
+        assert_eq!(p, &Ok(("penguin", Some((40, 512, 332, 120_825_446_400)), vec![], vec![0])), "{m}");
     }
     for (m, p) in &plans[3..] {
         assert!(p.as_ref().is_err_and(|w| w.contains("they take 112.5 GiB")), "{m}: {p:?}");
@@ -87,7 +88,7 @@ fn a_ling_release_with_the_wrappers_yarn_is_planned_as_before_and_keeps_its_posi
     let plans = release_plans("Ling-3.2-air-yarn", &["8xh100", "h100", "a100-80g", "rtx4090", "rtx4080s"]);
     assert_eq!(plans[0].1, Ok(("penguin", None, vec![7, 13, 19, 25, 31, 37], vec![0, 1, 2, 3, 4, 5, 6])), "{plans:?}");
     for (m, p) in &plans[1..3] {
-        assert_eq!(p, &Ok(("penguin", Some((40, 512, 310, 120_825_446_400)), vec![], vec![0])), "{m}");
+        assert_eq!(p, &Ok(("penguin", Some((40, 512, 332, 120_825_446_400)), vec![], vec![0])), "{m}");
     }
     for (m, p) in &plans[3..] {
         assert!(p.as_ref().is_err_and(|w| w.contains("they take 112.5 GiB")), "{m}: {p:?}");
@@ -111,7 +112,8 @@ fn a_ling_release_with_the_wrappers_yarn_is_planned_as_before_and_keeps_its_posi
 /// cache holds each bank once, as one layer of it, its first reader's (layers 0 to 3): 4 layers of 2,560 experts, 43.2 GiB at penguin, not the 40
 /// layers of their own a token reads from. `fit` plans its penguin on one GPU that holds it whole, 64.7 GiB of weights (its stacked experts counted at
 /// their bf16 bytes): an H100 (one of a machine of eight), an A100 of 80 GB, a DGX Spark; elsewhere with its banks in the expert cache, places a bank on
-/// the GPU: 2,159 on an A6000, 819 on two RTX 3090s (one GPU's, the banks not cut over them), 807 on an RTX 4090, 368 on an RTX 4080 SUPER; an L4's
+/// the GPU: 2,341 on an A6000, 931 on two RTX 3090s (one GPU's, the banks not cut over them), 919 on an RTX 4090, 457 on an RTX 4080 SUPER (2,159, 819,
+/// 807 and 368 before the route's work was the executor's measured one, #1081); an L4's
 /// machine of 14 GiB of memory free is refused with the cache's numbers. Its lossy levels are saves of each bank's experts a pack an expert: kestrel
 /// 28.3 GB of weights, linnet 24.0, wren 19.7, every expert on one GPU where it holds them, else in the expert cache, each bank once (its packs' bytes
 /// four times 2,560): kestrel and linnet in the cache on two RTX 3090s, an RTX 4090 and an RTX 4080 SUPER, wren too on the RTX 4080 SUPER, which then
@@ -155,10 +157,10 @@ fn an_interns2_mobius_release_is_planned_from_its_header() {
         ("h100", whole()),
         ("a100-80g", whole()),
         ("dgx-spark", whole()),
-        ("a6000", (Some(2159), [Some(0); 3], "kestrel")),
-        ("2x3090", (Some(819), [Some(1943), Some(2331), Some(0)], "wren")),
-        ("rtx4090", (Some(807), [Some(1922), Some(2306), Some(0)], "wren")),
-        ("rtx4080s", (Some(368), [Some(1103), Some(1338), Some(1679)], "penguin")),
+        ("a6000", (Some(2341), [Some(0); 3], "kestrel")),
+        ("2x3090", (Some(931), [Some(1943), Some(2331), Some(0)], "wren")),
+        ("rtx4090", (Some(919), [Some(1922), Some(2306), Some(0)], "wren")),
+        ("rtx4080s", (Some(457), [Some(1103), Some(1338), Some(1679)], "penguin")),
         ("l4", (None, [None, None, Some(0)], "wren")),
     ] {
         let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", m])).unwrap_or_else(|e| panic!("{m}: {e:?}")).plan;
@@ -211,7 +213,7 @@ fn an_interns2_mobius_release_is_planned_from_its_header() {
 /// AliceAI as released, by its recorded header: bf16, each layer's 512 experts stacked in two tensors, its draft layer (`mtp.`) left by name. 162.6 GB
 /// of files (3.3 GB of them the draft layer), 159.3 GB of bf16 in the text model. `fit` plans its penguin (the row's one level) on the dynamic route:
 /// on a machine of H100s its 48 layers cut over seven of them, every expert on the GPUs; on one A100 or H100 of 80 GB with 200 GiB of memory, its 48
-/// layers of 512 experts (103.7 GiB) in the computer's memory with 311 places a layer on the GPU; on an A6000, 188 places a layer; on two RTX 3090s
+/// layers of 512 experts (103.7 GiB) in the computer's memory with 333 places a layer on the GPU (311 before #1081); on an A6000, 188 places a layer; on two RTX 3090s
 /// its layers cut at layer 24 with 171 places a layer; an RTX 4090, an RTX 4080 SUPER and an L4 hold none: the experts take 103.7 GiB.
 #[test]
 fn an_alice_ai_release_is_planned_from_its_header() {
@@ -225,7 +227,7 @@ fn an_alice_ai_release_is_planned_from_its_header() {
     let plans = release_plans("AliceAI-Foundation-80B-A3B-Base", &["8xh100", "h100", "a100-80g", "a6000", "2x3090", "rtx4090", "rtx4080s", "l4"]);
     assert_eq!(plans[0].1, Ok(("penguin", None, vec![6, 13, 20, 27, 34, 41], vec![0, 1, 2, 3, 4, 5, 6])), "{plans:?}");
     for (m, p) in &plans[1..3] {
-        assert_eq!(p, &Ok(("penguin", Some((48, 512, 311, 120_602_681_616)), vec![], vec![0])), "{m}");
+        assert_eq!(p, &Ok(("penguin", Some((48, 512, 333, 120_602_681_616)), vec![], vec![0])), "{m}");
     }
     // (an A6000 or two 3090s with 120 GiB of memory free held the 103.7 GiB of experts with 6 GiB kept; the server's own (6.2 GiB) and a tenth
     // of the machine's memory (13.7 GiB) are now counted, and 123.6 GiB are needed: refused with the parts and the flag)
@@ -242,7 +244,8 @@ fn an_alice_ai_release_is_planned_from_its_header() {
 /// config lowers by its own lowering, the planner's: 4 layers, a ring each, its 14 states (a sliding layer's keys and values side by side, a full
 /// layer's apart, each output's and each feed-forward's convolution). The release's experts are FP8 in stacks of interleaved gate and up rows with a
 /// byte's scale a run of 32, which the loader decodes to bf16 an expert at a time: sized as bf16 stacks are, their scales on no GPU. `fit` plans its
-/// penguin on a machine of H100s, its 48 layers cut over seven of them, 214 places of its 384 experts a layer on the GPUs; one H100 and an RTX 4080
+/// penguin on a machine of H100s, its 48 layers cut over eight of them, 259 places of its 384 experts a layer on the GPUs (seven and 214 before the
+/// route's work was the executor's measured one, #1081); one H100 and an RTX 4080
 /// SUPER hold too few of the experts in the computer's memory.
 #[test]
 fn an_inkling2_release_is_planned_from_its_header() {
@@ -266,7 +269,7 @@ fn an_inkling2_release_is_planned_from_its_header() {
             "8xh100" => {
                 let l = p.load.as_ref().unwrap_or_else(|| panic!("{m}: {:?}", p.why));
                 let (sp, x) = (l.spread.as_ref().unwrap(), l.experts.unwrap());
-                assert_eq!((l.weights, &sp.cuts[..], sp.devices.len(), x.slots, x.experts), (1_456_311_891_452, &[6, 13, 20, 27, 34, 41][..], 7, 214, 384));
+                assert_eq!((l.weights, &sp.cuts[..], sp.devices.len(), x.slots, x.experts), (1_574_317_977_327, &[6, 12, 18, 24, 30, 36, 42][..], 8, 259, 384));
             }
             _ => {
                 let held = if m == "h100" { "they take 852.9 GiB, and 200.0 GiB is free" } else { "they take 787.3 GiB, and 56.0 GiB is free" };
@@ -280,7 +283,8 @@ fn an_inkling2_release_is_planned_from_its_header() {
 /// A.X-K2 as released, by its recorded header: its products FP8 with fp32 scales a block of 128 (`X.weight_scale_inv`), held as released; the gated
 /// norms' two products, the indexer's head weights, the routers, the embedding and the head bf16. 694.4 GB of files, 1,383.4 GB of bf16; no draft
 /// layer and no tower. `fit` plans its penguin (the row's one level) on the dynamic route: on a machine of H100s with 1,800 GiB of memory its 61
-/// layers cut over the eight GPUs, its 60 layers of 256 experts (630.2 GiB) in the computer's memory with 214 places a layer on the GPUs; one A100 or
+/// layers cut over the eight GPUs, its 60 layers of 256 experts (630.2 GiB) in the computer's memory with 228 places a layer on the GPUs (214 before
+/// #1081); one A100 or
 /// H100 of 80 GB with 200 GiB of memory, an A6000, two RTX 3090s and the cards of 16 and 24 GB hold none: the experts take 630.2 GiB.
 #[test]
 fn an_axk2_release_is_planned_from_its_header() {
@@ -290,7 +294,7 @@ fn an_axk2_release_is_planned_from_its_header() {
     assert_eq!((table.total_bytes(), text_bf16(&d), d.desc.mtp.len(), d.mtp_layers), (694_374_210_752, 1_383_380_462_080, 0, 0));
     let plans = release_plans("A.X-K2", &["8xh100", "h100", "a100-80g", "a6000", "2x3090", "rtx4090", "rtx4080s", "l4"]);
     let cuts = vec![8, 16, 24, 32, 40, 48, 56];
-    assert_eq!(plans[0].1, Ok(("penguin", Some((60, 256, 214, 676_622_499_840)), cuts, (0..8).collect())), "{plans:?}");
+    assert_eq!(plans[0].1, Ok(("penguin", Some((60, 256, 228, 676_622_499_840)), cuts, (0..8).collect())), "{plans:?}");
     for (m, p) in &plans[1..] {
         assert!(p.as_ref().is_err_and(|w| w.contains("they take 630.2 GiB")), "{m}: {p:?}");
     }
