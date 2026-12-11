@@ -160,7 +160,7 @@ changes nothing. Then it is put in place in one step: each file renamed over the
 `glyd.exe` is renamed aside and replaced, since a running program cannot be overwritten). A swap that is cut off is finished by the next `glyd update`.
 The build it replaced is kept beside the install (`cli.previous`, `Glyd.previous`): `glyd update OLD` puts it back with no download.
 
-The background service (`glyd service install`: launchd on macOS, a scheduled task on Windows, the systemd user unit on Linux, or install.sh's unit) runs
+The background service (`glyd service install`: launchd on macOS, a scheduled task of your own account on Windows (no administrator), the systemd user unit on Linux, or install.sh's unit) runs
 the old build until it starts again: `glyd update` restarts it on the new build when it is answering no request. Where it is busy it waits for those
 requests to end, ten minutes at the most; still busy then, it leaves the service on the old build and says the command that restarts it. A service that
 is not running starts the new build when it next starts. Models, the cache and the config file are not touched. It moves to releases from 0.34.0 on; a

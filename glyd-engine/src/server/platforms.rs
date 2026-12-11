@@ -228,7 +228,7 @@ fn run_one(sh: &Shared, tx: &Sender<Job>, s: &mut dyn Conn, req: &Req, path: &st
         received: req.received,
         peer: req.peer,
         control: None,
-        trace: req.trace.clone(),
+        trace: req.trace,
         tracestate: req.tracestate.clone(),
         request_id: None,
         most: req.most,
