@@ -1,0 +1,8 @@
+There is no pre-packed download of flint at the hummingbird level.
+flint: about 15.4 GiB on the GPU at the hummingbird level (about 3.0 bits per weight, not lossless), in place of 74.1 GiB of bf16.
+Plan: hummingbird level, 32768 tokens of context for each of 4 users: 15.4 GiB of weights on the GPU, 4.2 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 21.6 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 47s: flint on the NVIDIA L4, 15.5 GiB of weights loaded (the plan counted 15.4 GiB), 32768 tokens of context.
+Up to 4 users at once.
+RecursiveSI/flint:hummingbird is served at http://127.0.0.1:8603: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+glyd: SIGTERM: not taking requests; 0 in flight, waited for up to 30s
+glyd: drained: every request ended

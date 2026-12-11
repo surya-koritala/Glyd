@@ -165,5 +165,26 @@ Run (2026-12-10): `glyd run MODEL:hummingbird`, `serve` and `fit` take a dense m
 the planner sizes the level from the description before the directory exists (each coded matrix at the recipe's share of three bits) and
 by the directory's own bytes once it does, and the first run that names the level makes the directory into the engine's cache (the corpus
 pass at the first level whose plan loads, its last layers in RAM where that plan keeps them there, then the pack). A model of that row
-with experts is refused at the level. Granite 4.2 30B on an RTX 4080 SUPER: 10.3 GiB on the GPU, ready in 22 s, about 40 tokens a
+with experts takes the experts' level instead (below). Granite 4.2 30B on an RTX 4080 SUPER: 10.3 GiB on the GPU, ready in 22 s, about 40 tokens a
 second for one user, KL 0.64 from wren (benchmarks/gpu/rtx4080s-granite-4.2-30b-hummingbird-2026-12-10).
+
+## The described layers' families with experts
+
+Written 2026-12-11 for #429. The described layers' row (`support::Family::Layers`: the families whose description is the whole of them, loaded by
+the dense loader on one GPU) runs a model with experts at hummingbird the experts' way, with the same directory, commands and block as the
+dynamic route's families:
+
+- **The directory** is the experts' (`glyd-hbg/1` with an `experts` record, `src/hb_pack.rs`): each layer's routed experts coded from the corpus
+  pass's counts (recipe hb40, nearest rounding), every other tensor (attention, routers, shared experts, dense MLPs) copied as released.
+- **The corpus pass** runs the release on the dense loader (`hb_usage::run_watched` takes the dense lowering's layers): every expert on the GPU, or
+  a block level's expert cache of the plan's places on one GPU.
+- **The loader** (`dynamic::dense::load_part`) reads the directory: every matrix but the routed experts lossless, at penguin's layout; the experts
+  the generic block's (`experts::held` over `moe_hbg.rs`), on the GPU or in the directory's expert cache (`hbg_store.rs`: places on the GPU, the
+  rest in the computer's memory or read from the expert files). No layer's matrices go to the computer's memory beside it.
+- **The planner** (`plan::sizing::level_of`) sizes the level on the one-GPU route: the rest at penguin's bytes, the experts at the directory's (the
+  one made, else the planning directory of the release's headers, else the recipe's share of its shape), a place the mean of an expert's bytes,
+  the disk for what the computer's memory does not hold. `fit` lists the level; as the dense level, the planner takes it only where it is named.
+- **Refused in words:** experts every token takes beside the routed ones (Inkling's), experts normed by their own weights (Ergo's), banks of
+  experts other layers read, layers whose experts differ, and a width not in runs of 128.
+
+`levelcheck` holds the row's random models with experts at this level (Flint, Mellum, Command A+, Kolibri, Beam, MiMo, MiniMax).

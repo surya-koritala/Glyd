@@ -7,6 +7,7 @@
 use super::{Dyn, ModelDesc, Opts};
 use crate::ffi::Result;
 use crate::runtime::config::ModelConfig;
+use crate::weights::Layout;
 use std::path::Path;
 
 /// The executor description's family name.
@@ -79,6 +80,20 @@ pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::
         };
     }
     let store = caching.map(crate::hbg_store::store_for);
+    // (a hummingbird directory of its experts, src/hb_pack.rs: each layer's routed experts codebook rows of 2 or 3 bits by their use, read by the generic
+    // block (`experts::held`, src/moe_hbg.rs) on the GPU or in the expert cache as `caching` says; every other tensor the release's, held lossless)
+    let hb = crate::hb_pack::HbDir::open(dir)?;
+    let hb_o;
+    let o = match &hb {
+        Some(_) => {
+            if caching.is_some_and(|c| c.dense > 0) {
+                return crate::ffi::err(format!("{label}: {}", crate::hb_pack::RAM_NOT_RUN));
+            }
+            hb_o = Opts { layout: Some(o.layout.filter(|l| matches!(l, Layout::Tiered | Layout::Twelve)).unwrap_or(Layout::Tiered)), ..o.clone() };
+            &hb_o
+        }
+        None => o,
+    };
     // (experts a release stores quantized, by the scales its description names: dequantised as they are read, then held at the level as bf16 ones are;
     // but stacks in FP8 with an fp32 scale a block of each expert's matrix (Step5's release), whose weights no bf16 holds: held as released at
     // penguin, the bytes bit for bit and the scales in the product (`experts::F8`), and refused at a block level in words)
@@ -89,7 +104,7 @@ pub fn load_part(dir: &Path, m: &ModelConfig, o: &Opts, caching: Option<&crate::
     };
     let f8 = f8_on.as_ref().map(|(dev, lib)| super::experts::F8 { scales: &kinds.scales, dev, lib });
     let held = super::experts::Held {
-        hb: None,
+        hb: hb.as_ref(),
         cache: caching.zip(store.as_ref()),
         ordinal: o.device,
         f8,

@@ -107,7 +107,7 @@ Glyd supports model families, not individual models: any size or fine-tune of th
 | Muse | penguin, kestrel, linnet, wren, hummingbird |
 | Domyn Edge | penguin, kestrel, linnet, wren |
 | Granite | penguin, kestrel, linnet, wren, hummingbird |
-| Mellum | penguin, kestrel, linnet, wren |
+| Mellum | penguin, kestrel, linnet, wren, hummingbird |
 | Aion | penguin, kestrel, linnet, wren |
 | LFM | penguin, kestrel, linnet, wren |
 | MiMo | penguin, kestrel, linnet, wren |
@@ -115,7 +115,7 @@ Glyd supports model families, not individual models: any size or fine-tune of th
 | ERNIE | penguin |
 | Hunyuan | penguin |
 | Ling | penguin |
-| Flint | penguin, kestrel, linnet, wren |
+| Flint | penguin, kestrel, linnet, wren, hummingbird |
 | Cosmos | penguin, kestrel, linnet, wren |
 | Cohere | penguin, kestrel, linnet, wren |
 | Kolibri | penguin, kestrel, linnet, wren |

@@ -1,0 +1,33 @@
+There is no pre-packed download of Mellum2.1-12B-A2.5B-Instruct at the hummingbird level.
+Mellum2.1-12B-A2.5B-Instruct at the hummingbird level: its directory is made here first, once (about 3 minutes): it counts its experts' use over 32768 tokens of text with the release at penguin, every expert on the GPU (about 1 minutes), then codes each expert at 2 or 3 bits by its use and copies the rest (about 2 minutes), 6.2 GB on the disk in the engine's cache.
+Making Mellum2.1-12B-A2.5B-Instruct's hummingbird level here, once: $GLYD_CACHE/engine/JetBrains--Mellum2.1-12B-A2.5B-Instruct-f9626ec6-hb
+Counting its experts' use over 32768 tokens of text: loaded at penguin, every expert on the GPU in 3m07s.
+  4096 of 32768 tokens counted (3m09s).
+  8192 of 32768 tokens counted (3m10s).
+  12269 of 32768 tokens counted (3m12s).
+  16365 of 32768 tokens counted (3m14s).
+  20203 of 32768 tokens counted (3m15s).
+  23751 of 32768 tokens counted (3m17s).
+  26798 of 32768 tokens counted (3m18s).
+  28441 of 32768 tokens counted (3m19s).
+  29162 of 32768 tokens counted (3m19s).
+  30937 of 32768 tokens counted (3m20s).
+  32768 of 32768 tokens counted (3m20s).
+Counted 28 layers' experts in 3m21s.
+Packing Mellum2.1-12B-A2.5B-Instruct's experts by their use: 10% (730 MB of 6.2 GB)
+Packing Mellum2.1-12B-A2.5B-Instruct's experts by their use: 20% (1.3 GB of 6.2 GB)
+Packing Mellum2.1-12B-A2.5B-Instruct's experts by their use: 30% (1.9 GB of 6.2 GB)
+Packing Mellum2.1-12B-A2.5B-Instruct's experts by their use: 40% (2.5 GB of 6.2 GB)
+Packing Mellum2.1-12B-A2.5B-Instruct's experts by their use: 50% (3.2 GB of 6.2 GB)
+Packing Mellum2.1-12B-A2.5B-Instruct's experts by their use: 60% (3.8 GB of 6.2 GB)
+Packing Mellum2.1-12B-A2.5B-Instruct's experts by their use: 80% (5.0 GB of 6.2 GB)
+Packing Mellum2.1-12B-A2.5B-Instruct's experts by their use: 90% (6.1 GB of 6.2 GB)
+Packing Mellum2.1-12B-A2.5B-Instruct's experts by their use: 100% (6.2 GB of 6.2 GB)
+Made in 5m25s: the count 3m21s, the pack 2m04s (6.2 GB).
+Mellum2.1-12B-A2.5B-Instruct: about 5.1 GiB on the GPU at the hummingbird level (about 3.0 bits per weight, not lossless), in place of 22.6 GiB of bf16.
+Plan: hummingbird level, 32768 tokens of context for each of 4 users: 5.1 GiB of weights on the GPU, 2.2 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 9.4 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 5m32s: Mellum2.1-12B-A2.5B-Instruct on the NVIDIA L4, 5.1 GiB of weights, 32768 tokens of context.
+Up to 4 users at once.
+JetBrains/Mellum2.1-12B-A2.5B-Instruct:hummingbird is served at http://127.0.0.1:8601: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+glyd: SIGTERM: not taking requests; 0 in flight, waited for up to 30s
+glyd: drained: every request ended

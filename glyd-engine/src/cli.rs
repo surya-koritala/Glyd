@@ -469,19 +469,21 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
         return Ok((dir, None, layout));
     }
-    // (a dense model's release at the hummingbird level: its directory made here once (src/store.rs `hummingbird`: the corpus pass at the first level that loads
-    // here, then the pack), then read as it is)
+    // (a release of the dense loader's row at the hummingbird level, a dense model's or one with experts': its directory made here once (src/store.rs
+    // `hummingbird`: the corpus pass at the first level that loads here, then the pack), then read as it is)
     if layout == Layout::Hummingbird && row.hummingbird_dense() && crate::plan::sizing::hb_release(model, row) {
         let source = Source::find(model).map_err(cannot)?;
+        // (made here before: read as it is, nothing planned to make it)
+        if let Some(d) = store::hb_made(&source) {
+            crate::license::keep(&source.dir, &d);
+            return Ok((d.clone(), Some(d), layout));
+        }
         let c = model_config(model)?;
         let targets: Vec<Target> = gpus.iter().map(target).collect();
         let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
         let m = crate::plan::sizing::hb_make(model, &c, &targets, &target(gpu), &crate::dynamic::tp::reach, cores)?
             .ok_or_else(|| cannot(format!("{name}: its files' headers cannot be read to plan its hummingbird directory")))?;
-        if store::hb_made(&source).is_none() {
-            ui.borrow_mut()
-                .line(&format!("{name} at the hummingbird level: its directory is made here first, once {}.", crate::plan::sizing::hb_make_steps(&m)));
-        }
+        ui.borrow_mut().line(&format!("{name} at the hummingbird level: its directory is made here first, once {}.", crate::plan::sizing::hb_make_steps(&m)));
         let dir = store::hummingbird(&source, model, &m.pass, m.bytes, ui)?;
         return Ok((dir.clone(), Some(dir), layout));
     }
@@ -2572,7 +2574,9 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         KeptIn::Cache => match (plan.experts, dense_only) {
             (Some(c), _) => {
                 let offload = crate::offload::offload_args(a).map_err(|e| Refusal::new(e.msg, "--cpu-threads takes a number of threads: --cpu-threads 8"))?;
-                Some(Kept::Cache(crate::hbg_store::HbCaching { places: c.slots, ram: None, offload, dense: 0 }))
+                // (a hummingbird directory's experts the computer's memory does not hold, read from its expert files as the router asks: src/hbg_store.rs)
+                let ram = (plan.level == "hummingbird" && c.ram < c.host_bytes()).then(|| crate::offload::HostMemory { bytes: c.ram, total: c.host_bytes() });
+                Some(Kept::Cache(crate::hbg_store::HbCaching { places: c.slots, ram, offload, dense: 0 }))
             }
             // (no experts, the last layers' matrices in the computer's memory: src/dense_ram.rs)
             (None, Some(dense)) => Some(Kept::Cache(crate::hbg_store::HbCaching { places: 0, ram: None, offload: Default::default(), dense })),
