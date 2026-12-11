@@ -61,8 +61,12 @@ layer is not run (the model runs without its own drafter), and its vision tower 
 An Inkling 2 GGUF holds the floats the converter decoded from the release's FP8 and FP4 experts (in a BF16 file each rounded to bf16), so it runs as
 a bf16 copy of the release does; its draft layers and its vision tower are not in the file.
 
+An A.X-K2 GGUF holds the product of the queries and their gate as its two blocks that are not zeros (the release's product reads the
+normed query latent in the query rows and the raw one in the gate rows); they are put back in their columns of the release's product, zeros
+between them, and the latent attention's kv_b is joined back as GLM-5.3's is.
+
 A GGUF of another family is refused with the reason: Kimi, DeepSeek, Muse Spark and Mistral Large's GGUFs hold values the converter changed past
-undoing; the GGUF forms of Hy4, Ergo, A.X-K2 and ERNIE 5.5 are refused by name as not read yet, each saying what is missing, and AliceAI's
+undoing; the GGUF forms of Hy4, Ergo and ERNIE 5.5 are refused by name as not read yet, each saying what is missing, and AliceAI's
 files written under the name `aliceai` (another converter's) as not holding the release's tensors.
 MiniCPM5's mixture of experts is refused by name: the engine does not run that family. Run their Hugging Face checkpoints instead.
 
@@ -95,7 +99,7 @@ form mapped (such a file is refused as an architecture of no family).
 | Cohere | read: `cohere2moe` |
 | Kolibri | read: `kolibri1` |
 | Beam | read: `beam` |
-| A.X | refused: `axk2` |
+| A.X | read: `axk2` |
 | AliceAI | read: `alice_ai`; refused: `aliceai` |
 | Ricursive | read: `ricursive` |
 | Nanbeige | read: `nanbeige` |

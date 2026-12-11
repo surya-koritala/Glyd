@@ -684,7 +684,7 @@ pub fn read(g: &Gguf, data: gguf_arch::Data) -> Done<(&'static gguf_arch::Row, s
     let arch = g.str("general.architecture").ok_or_else(|| Refusal::new("the GGUF's metadata has no general.architecture", ""))?;
     let row = gguf_arch::row_for(g)?;
     if let Some(s) = g.str(&format!("{arch}.rope.scaling.type")).filter(|s| *s != "none") {
-        if !gguf_arch::keys_of(row).iter().any(|(_, k, _)| matches!(k, gguf_arch::Get::Scaling)) {
+        if !gguf_arch::keys_of(row).iter().any(|(_, k, _)| matches!(k, gguf_arch::Get::Scaling | gguf_arch::Get::ScalingMla)) {
             return Err(Refusal::unsupported(format!("rope scaling ({s}): not supported yet for GGUF architecture {arch}"), ""));
         }
     }
@@ -916,7 +916,8 @@ fn values_of(f: &File, t: &Tensor) -> Done<Vec<f32>> {
 }
 
 /// `rows_of` for a release's tensor the file stores as parts of its heads (`Out::join`): each part's values whole (decoded where quantized), then each
-/// row of the release's from its part, a part stored turned read down its columns.
+/// row of the release's from its part, a part stored turned read down its columns, in the part's own columns of the row (`Op::Block`: zeros in the
+/// others).
 fn joined_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     let per: u64 = o.join.iter().map(|p| p.rows).sum();
     let heads = if per == 0 { 0 } else { o.rows / per };
@@ -924,16 +925,20 @@ fn joined_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) ->
     for p in &o.join {
         let t = &f.gguf.tensors[p.src];
         let v = values_of(f, t)?;
-        if Some(v.len() as u64) != heads.checked_mul(p.rows).and_then(|x| x.checked_mul(o.cols)) {
-            return Err(Refusal::new(format!("{}: {} values, where {heads} heads of {} rows of {} are", t.name, v.len(), p.rows, o.cols), ""));
+        if Some(v.len() as u64) != heads.checked_mul(p.rows).and_then(|x| x.checked_mul(p.cols)) || p.col.checked_add(p.cols).is_none_or(|e| e > o.cols) {
+            return Err(Refusal::new(format!("{}: {} values, where {heads} heads of {} rows of {} are", t.name, v.len(), p.rows, p.cols), ""));
         }
         parts.push(v);
     }
     let mut row: Vec<f32> = Vec::with_capacity(o.cols as usize);
     for i in 0..o.rows {
         let (k, first, step) = o.joined(i).ok_or_else(|| Refusal::new(format!("{}: row {i} is in none of its parts", o.name), ""))?;
+        let p = &o.join[k];
         row.clear();
-        row.extend((0..o.cols).map(|j| parts[k][(first + j * step) as usize]));
+        row.resize(o.cols as usize, 0.0);
+        for j in 0..p.cols {
+            row[(p.col + j) as usize] = parts[k][(first + j * step) as usize];
+        }
         each(&row, None)?;
     }
     Ok(())
@@ -1006,7 +1011,7 @@ fn gathered_rows(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) 
 
 /// The release's tensor `o` of the file `f`, a row at a time: `each(row, values)` with its values (as f32, the converter's changes undone), or for a BF16
 /// tensor stored as released, its bytes (`raw`).
-fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
+pub(crate) fn rows_of(f: &File, o: &Out, each: &mut dyn FnMut(&[f32], Option<&[u8]>) -> Done<()>) -> Done<()> {
     if !o.join.is_empty() {
         return joined_rows(f, o, each);
     }
@@ -2188,6 +2193,52 @@ mod tests {
             "{e}"
         );
         assert!(!dir.join("cache").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A release's tensor of heads that the file stores as parts each filling its own columns (`Op::Block`), worked by hand: two heads, each of two query
+    /// rows that read the first three columns and one gate row that reads the last two. Stored: the queries [4, 3] and the gate [2, 2], each head's rows
+    /// in turn. The release's rows are each head's query rows then its gate row, every part's values in its own columns and zeros in the others. A part
+    /// that would run past the release's columns is refused.
+    #[test]
+    fn parts_that_each_fill_their_own_columns_are_joined_with_zeros_between() {
+        let dir = temp("blocks");
+        let q: Vec<f32> = (1..=12).map(|x| x as f32).collect();
+        let gate = [-1.0f32, -2.0, -3.0, -4.0];
+        let mut b = Build::new();
+        b.s("general.architecture", "x").tensor("q", &[3, 4], BF16, &bf16s(&q)).tensor("gate", &[2, 2], BF16, &bf16s(&gate));
+        let file = dir.join("blocks.gguf");
+        std::fs::write(&file, b.bytes()).unwrap();
+        let f = File::open(&file).unwrap();
+        let piece = |src: usize, rows: u64, col: u64, cols: u64| gguf_arch::Piece { src, rows, turned: false, col, cols };
+        let rows = |o: &Out| -> Done<Vec<Vec<f32>>> {
+            let mut got = Vec::new();
+            rows_of(&f, o, &mut |r, _| {
+                got.push(r.to_vec());
+                Ok(())
+            })?;
+            Ok(got)
+        };
+        let o = Out::of_parts("w".into(), vec![piece(0, 2, 0, 3), piece(1, 1, 3, 2)], 6, 5);
+        let want: Vec<Vec<f32>> = [
+            [1.0, 2.0, 3.0, 0.0, 0.0],
+            [4.0, 5.0, 6.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, -1.0, -2.0],
+            [7.0, 8.0, 9.0, 0.0, 0.0],
+            [10.0, 11.0, 12.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, -3.0, -4.0],
+        ]
+        .iter()
+        .map(|r| r.to_vec())
+        .collect();
+        assert_eq!(rows(&o).unwrap(), want);
+        // (the gate first in the columns, the queries after it: the same rows, each part's values moved to its own columns)
+        let o = Out::of_parts("w".into(), vec![piece(0, 2, 2, 3), piece(1, 1, 0, 2)], 6, 5);
+        let got = rows(&o).unwrap();
+        assert_eq!((&got[0], &got[2], &got[5]), (&vec![0.0, 0.0, 1.0, 2.0, 3.0], &vec![-1.0, -2.0, 0.0, 0.0, 0.0], &vec![-3.0, -4.0, 0.0, 0.0, 0.0]));
+        // (the gate's columns past the release's five)
+        let o = Out::of_parts("w".into(), vec![piece(0, 2, 0, 3), piece(1, 1, 4, 2)], 6, 5);
+        assert!(rows(&o).unwrap_err().what.contains("gate"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

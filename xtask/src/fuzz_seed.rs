@@ -129,6 +129,8 @@ impl Seeds {
             ),
         )?;
         self.put("gguf", "synthetic-no-family", &Self::synthetic_gguf("olmo9", &[("blk.0.attn_norm.weight", &[64], 0, 0)], 9000))?;
+        // (a family's row with both joins of parts, read whole: A.X-K2's)
+        self.put("gguf", "synthetic-axk2", &Self::axk2_gguf())?;
         // (blocks cut from released quantized files, the decoders' own test's: one seed a cut, which the target reads as blocks of every type)
         let cuts = String::from_utf8(self.tracked("glyd-engine/tests/fixtures/gguf/quantized-blocks.jsonl")).unwrap_or_default();
         for (i, line) in cuts.lines().filter(|l| !l.trim().is_empty()).enumerate() {
@@ -189,6 +191,124 @@ impl Seeds {
         }
         out.resize(out.len().div_ceil(32) * 32, 0);
         out.extend(vec![0u8; pad]);
+        out
+    }
+
+    /// A micro A.X-K2 (`axk2`) as its maker's converter writes it, its data zeros: two layers (a dense one, one of four experts), the product of the
+    /// queries and their gate as its two blocks that are not zeros, kv_b as each head's key rows turned and its value rows, the gated norms' products,
+    /// YaRN with DeepSeek's mscale_all_dim; a file the reading takes whole (both joins of parts of a row, the rope scaling of DeepSeek's converter).
+    fn axk2_gguf() -> Vec<u8> {
+        // (hidden, heads, query latent, key-value latent, a head's widths with no rotary, of the rotary and of a value, the dense MLP's, experts and
+        // theirs, the indexer's heads and their width, the gated norm's rank, the vocabulary)
+        let (d, h, ql, kvl, nope, rd, v, ff, e, fe, ih, id, rank, vocab) = (32u64, 2, 8, 8, 8, 8, 8, 32, 4, 8, 2, 8, 2, 3);
+        let k = |key: &str| format!("axk2.{key}");
+        let f32le = |x: f32| x.to_le_bytes().to_vec();
+        let meta: Vec<(String, u32, Vec<u8>)> = vec![
+            ("general.architecture".into(), 8, gstr("axk2")),
+            (k("block_count"), 4, u32le(2)),
+            (k("context_length"), 4, u32le(64)),
+            (k("embedding_length"), 4, u32le(d as u32)),
+            (k("feed_forward_length"), 4, u32le(ff as u32)),
+            (k("attention.head_count"), 4, u32le(h as u32)),
+            (k("attention.head_count_kv"), 4, u32le(1)),
+            (k("rope.scaling.type"), 8, gstr("yarn")),
+            (k("rope.scaling.factor"), 6, f32le(2.0)),
+            (k("rope.scaling.original_context_length"), 4, u32le(32)),
+            (k("rope.scaling.yarn_beta_fast"), 6, f32le(32.0)),
+            (k("rope.scaling.yarn_beta_slow"), 6, f32le(1.0)),
+            (k("rope.freq_base"), 6, f32le(10000.0)),
+            (k("attention.layer_norm_rms_epsilon"), 6, f32le(1e-6)),
+            (k("expert_count"), 4, u32le(e as u32)),
+            (k("expert_used_count"), 4, u32le(2)),
+            (k("expert_gating_func"), 4, u32le(2)),
+            (k("attention.key_length"), 4, u32le((kvl + rd) as u32)),
+            (k("attention.value_length"), 4, u32le(kvl as u32)),
+            (k("leading_dense_block_count"), 4, u32le(1)),
+            (k("vocab_size"), 4, u32le(vocab as u32)),
+            (k("attention.q_lora_rank"), 4, u32le(ql as u32)),
+            (k("attention.kv_lora_rank"), 4, u32le(kvl as u32)),
+            (k("attention.key_length_mla"), 4, u32le((nope + rd) as u32)),
+            (k("attention.value_length_mla"), 4, u32le(v as u32)),
+            (k("expert_feed_forward_length"), 4, u32le(fe as u32)),
+            (k("expert_shared_count"), 4, u32le(1)),
+            (k("expert_weights_scale"), 6, f32le(2.5)),
+            (k("expert_weights_norm"), 7, vec![1]),
+            (k("rope.dimension_count"), 4, u32le(rd as u32)),
+            (k("rope.scaling.yarn_log_multiplier"), 6, f32le(0.1)),
+            (k("nextn_predict_layers"), 4, u32le(0)),
+            (k("attention.indexer.head_count"), 4, u32le(ih as u32)),
+            (k("attention.indexer.key_length"), 4, u32le(id as u32)),
+            (k("attention.indexer.top_k"), 4, u32le(4)),
+            (k("gated_norm_rank"), 4, u32le(rank as u32)),
+            ("tokenizer.ggml.model".into(), 8, gstr("gpt2")),
+            ("tokenizer.ggml.pre".into(), 8, gstr("axk2")),
+            ("tokenizer.ggml.tokens".into(), 9, cat(&[&u32le(8), &3u64.to_le_bytes(), &gstr("a"), &gstr("b"), &gstr("<|im_end|>")])),
+            ("tokenizer.ggml.token_type".into(), 9, cat(&[&u32le(5), &3u64.to_le_bytes(), &1i32.to_le_bytes(), &1i32.to_le_bytes(), &3i32.to_le_bytes()])),
+            ("tokenizer.ggml.merges".into(), 9, cat(&[&u32le(8), &1u64.to_le_bytes(), &gstr("a b")])),
+            ("tokenizer.ggml.eos_token_id".into(), 4, u32le(2)),
+            ("tokenizer.chat_template".into(), 8, gstr("{{ messages[0].content }}")),
+        ];
+        // (name, dimensions as llama.cpp writes them, the fastest first, and type: 0 F32, 30 BF16)
+        let mut tensors: Vec<(String, Vec<u64>, u32)> = vec![("token_embd.weight".into(), vec![d, vocab], 30), ("output_norm.weight".into(), vec![d], 0)];
+        tensors.push(("output.weight".into(), vec![d, vocab], 30));
+        for l in 0..2 {
+            let b = |s: &str| format!("blk.{l}.{s}");
+            tensors.extend([
+                (b("attn_norm.weight"), vec![d], 0),
+                (b("attn_norm_gate_a.weight"), vec![d, rank], 30),
+                (b("attn_norm_gate_b.weight"), vec![rank, d], 30),
+                (b("attn_q_a.weight"), vec![d, ql], 30),
+                (b("attn_q_a_norm.weight"), vec![ql], 0),
+                (b("attn_q_b.weight"), vec![ql, h * (nope + rd)], 30),
+                (b("attn_gate.weight"), vec![ql, h * v], 30),
+                (b("attn_kv_a_mqa.weight"), vec![d, kvl + rd], 30),
+                (b("attn_kv_a_norm.weight"), vec![kvl], 0),
+                (b("attn_k_b.weight"), vec![nope, kvl, h], 30),
+                (b("attn_v_b.weight"), vec![kvl, v, h], 30),
+                (b("attn_output.weight"), vec![h * v, d], 30),
+                (b("indexer.attn_q_b.weight"), vec![ql, ih * id], 30),
+                (b("indexer.attn_k.weight"), vec![d, id], 30),
+                (b("indexer.k_norm.weight"), vec![id], 0),
+                (b("indexer.k_norm.bias"), vec![id], 0),
+                (b("indexer.proj.weight"), vec![d, ih], 30),
+                (b("ffn_norm.weight"), vec![d], 0),
+            ]);
+            if l == 0 {
+                tensors.extend([(b("ffn_gate.weight"), vec![d, ff], 30), (b("ffn_up.weight"), vec![d, ff], 30), (b("ffn_down.weight"), vec![ff, d], 30)]);
+            } else {
+                tensors.extend([
+                    (b("ffn_norm_gate_a.weight"), vec![d, rank], 30),
+                    (b("ffn_norm_gate_b.weight"), vec![rank, d], 30),
+                    (b("ffn_gate_inp.weight"), vec![d, e], 0),
+                    (b("exp_probs_b.bias"), vec![e], 0),
+                    (b("ffn_gate_exps.weight"), vec![d, fe, e], 30),
+                    (b("ffn_up_exps.weight"), vec![d, fe, e], 30),
+                    (b("ffn_down_exps.weight"), vec![fe, d, e], 30),
+                    (b("ffn_gate_shexp.weight"), vec![d, fe], 30),
+                    (b("ffn_up_shexp.weight"), vec![d, fe], 30),
+                    (b("ffn_down_shexp.weight"), vec![fe, d], 30),
+                ]);
+            }
+        }
+        let mut out = cat(&[b"GGUF", &u32le(3), &(tensors.len() as u64).to_le_bytes(), &(meta.len() as u64).to_le_bytes()]);
+        for (key, ty, val) in &meta {
+            out.extend(gstr(key));
+            out.extend(u32le(*ty));
+            out.extend(val);
+        }
+        let mut at = 0u64;
+        for (name, dims, ty) in &tensors {
+            out.extend(gstr(name));
+            out.extend(u32le(dims.len() as u32));
+            for x in dims {
+                out.extend(x.to_le_bytes());
+            }
+            out.extend(u32le(*ty));
+            out.extend(at.to_le_bytes());
+            at = (at + dims.iter().product::<u64>() * if *ty == 0 { 4 } else { 2 }).div_ceil(32) * 32;
+        }
+        out.resize(out.len().div_ceil(32) * 32, 0);
+        out.extend(vec![0u8; at as usize]);
         out
     }
 

@@ -87,6 +87,11 @@ pub enum Get {
     /// The rope scaling the file's `rope.scaling.*` keys say, as the keys of `rope_parameters` (merged into the object at the path): linear and YaRN;
     /// another kind is refused by name.
     Scaling,
+    /// `Scaling`'s, of a file whose converter writes YaRN's `mscale_all_dim` as DeepSeek's latent attention's does: `rope.scaling.yarn_log_multiplier`,
+    /// 0.1 times it (another converter writes it as it is, so this is a row's reading, not the base's). The file holds no key of `mscale`: llama.cpp's
+    /// graph for these files turns the rotary at the magnitude `rope.scaling.yarn_attn_factor` says (1 where it says none), which is the release's
+    /// `mscale` over its `mscale_all_dim` where the two are equal: `mscale` is written as `mscale_all_dim`.
+    ScalingMla,
     /// A name for a number where the file gives it (the experts' gating function, which llama.cpp writes as a number); a number with no name here is
     /// refused.
     Named(&'static str, &'static [(u64, &'static str)]),
@@ -159,6 +164,12 @@ pub enum Op {
     /// under the one release name. A part stored [rows, cols] is one head (Qwen 4's indexer's one product of queries and keys, which the converter stores
     /// as two).
     Join { rows: &'static [&'static str], turned: bool },
+    /// One of the stored tensors a release's tensor of heads is cut into where each part fills only its own columns of the release's rows and the
+    /// rest of them are zeros (a product the release holds by blocks, whose zero blocks the converter drops): stored [heads · rows, cols], its rows a
+    /// head the product of the config keys `rows` (as `Join`'s), its columns the release's from the one the product of the config keys `at` says (none
+    /// given: the first). The release's tensor is each head's rows of every part in turn, in the order the row lists them (a `Join` part among them
+    /// fills every column), each part's values in its own columns and zeros in the others; its columns as many as the parts reach.
+    Block { rows: &'static [&'static str], at: &'static [&'static str] },
     /// The stored table is the release's shards (`{S}` in the release's name), as many as the config key `parts` says, each an equal run of its rows, in
     /// order; `{L}` in the name is the one layer of the config's one-based list `layer` (Qwen 4's n-gram table, which the converter joins into one).
     Shards { parts: &'static str, layer: &'static str },
@@ -1018,6 +1029,54 @@ pub const ROWS: &[Row] = &[
         refuse: &[],
         ints: &[],
     },
+    // A.X-K2 (`axk2`, its maker's own llama.cpp converter): DeepSeek-V3.2's latent attention with an indexer, the leading dense layer and the experts
+    // (stacked; sigmoid-routed in groups with a choice bias; a shared expert), with a gated RMS norm (the norm and its two low-rank products) before the
+    // attention and before the experts, and the queries' product one with their output gate's. The release holds that product by blocks (a head's query
+    // rows read the normed query latent, its gate rows the raw one beside it, zeros elsewhere); the converter stores its two blocks that are not zeros
+    // (`attn_q_b`, `attn_gate`) and kv_b as GLM-5.3's: each joined back. It writes a KV head count of 1 (the latent's), the query's key width (its part
+    // with no rotary and its rotary's) as `key_length_mla`, and YaRN's mscale_all_dim as 0.1 times it.
+    Row {
+        archs: &["axk2"],
+        when: None,
+        family: "A.X-K2",
+        architecture: "AXK2ForCausalLM",
+        model_type: "axk2",
+        keys: &[&[
+            ("num_attention_heads", Get::U("attention.head_count")),
+            ("num_key_value_heads", Get::U("attention.head_count")),
+            ("qk_rope_head_dim", Get::U("rope.dimension_count")),
+            ("qk_nope_head_dim", Get::Less("attention.key_length_mla", "rope.dimension_count")),
+            ("v_head_dim", Get::U("attention.value_length_mla")),
+            ("rope_parameters.rope_type", Get::Lit("\"default\"")),
+            ("rope_parameters.rope_theta", Get::F("rope.freq_base")),
+            ("rope_parameters", Get::ScalingMla),
+            ("index_n_heads", Get::U("attention.indexer.head_count")),
+            ("index_head_dim", Get::U("attention.indexer.key_length")),
+            ("index_topk", Get::U("attention.indexer.top_k")),
+            ("gated_norm_rank", Get::U("gated_norm_rank")),
+            ("n_routed_experts", Get::U("expert_count")),
+            ("norm_topk_prob", Get::Flag("expert_weights_norm")),
+        ]],
+        splits: &[],
+        tensors: &[&[
+            ("blk.{L}.attn_norm.weight", "model.layers.{L}.input_layernorm.norm.weight", &[]),
+            ("blk.{L}.attn_norm_gate_a.weight", "model.layers.{L}.input_layernorm.W_down.weight", &[]),
+            ("blk.{L}.attn_norm_gate_b.weight", "model.layers.{L}.input_layernorm.W_up.weight", &[]),
+            ("blk.{L}.ffn_norm.weight", "model.layers.{L}.post_attention_layernorm.norm.weight", &[Op::With("ffn_norm_gate_a.weight")]),
+            ("blk.{L}.ffn_norm_gate_a.weight", "model.layers.{L}.post_attention_layernorm.W_down.weight", &[]),
+            ("blk.{L}.ffn_norm_gate_b.weight", "model.layers.{L}.post_attention_layernorm.W_up.weight", &[]),
+            (
+                "blk.{L}.attn_q_b.weight",
+                "model.layers.{L}.self_attn.q_b_proj.weight",
+                &[Op::Block { rows: &["qk_nope_head_dim", "+", "qk_rope_head_dim"], at: &[] }],
+            ),
+            ("blk.{L}.attn_gate.weight", "model.layers.{L}.self_attn.q_b_proj.weight", &[Op::Block { rows: &["v_head_dim"], at: &["q_lora_rank"] }]),
+            ("blk.{L}.attn_k_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: &["qk_nope_head_dim"], turned: true }]),
+            ("blk.{L}.attn_v_b.weight", "model.layers.{L}.self_attn.kv_b_proj.weight", &[Op::Join { rows: &["v_head_dim"], turned: false }]),
+        ]],
+        refuse: &[],
+        ints: &[],
+    },
     // GLM-5.3-Flash (`glm5-next`): the text model of the release's wrapper on residual streams (hyper-connections, their mixes a block), its
     // layers the Kimi delta attention or a latent attention with no rotary and an indexer over pools of keys, the leading dense layers and the experts
     // (stacked, as GLM-5.3's). The converter writes the layers' kinds as their KV heads (0 at the delta attention's), stores the latent attention's kv_b
@@ -1404,13 +1463,6 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
          Q2_K and Q3_K blocks",
     ),
     (
-        &["axk2"],
-        "A.X-K2",
-        "its GGUF form is not mapped yet: no row reads its names (DeepSeek-V3.2's under llama.cpp's, with the gated norms' two products), and the \
-         file stores the release's one product of the queries and their gate as two tensors of half its columns each (the queries' rows read the \
-         normed latent, the gate's the raw one, the rest zeros), a join the rows cannot write",
-    ),
-    (
         &["ernie5_5"],
         "ERNIE 5.5",
         "its GGUF form is not mapped yet: no row reads its names (residual streams, a compressor of the keys, an indexer, sinks, the output \
@@ -1492,6 +1544,20 @@ pub type Data<'a> = &'a dyn Fn(&Tensor) -> Option<Vec<f32>>;
 
 fn no(arch: &str, k: &str) -> Refusal {
     Refusal::new(format!("the GGUF's metadata has no {arch}.{k}"), "")
+}
+
+/// YaRN's `mscale_all_dim` of the f32 `x` DeepSeek's converter writes for it (the release's decimal times 0.1, in f64, stored as f32): of the f32
+/// values about x / 0.1 whose shortest decimal times 0.1 is stored as `x` (several are: an f32 of a tenth is coarser), the one of the shortest decimal,
+/// the release's; None where none is.
+fn mscale_all_dim(x: f64) -> Option<f64> {
+    let stored = x as f32;
+    let d = (x / 0.1) as f32;
+    (-4i32..=4)
+        .map(|k| f32::from_bits(d.to_bits().wrapping_add_signed(k)))
+        .filter(|m| m.is_finite() && m.is_sign_positive() == d.is_sign_positive())
+        .filter(|m| format!("{m}").parse::<f64>().is_ok_and(|dec| ((0.1 * dec) as f32).to_bits() == stored.to_bits()))
+        .min_by_key(|m| (format!("{m}").len(), (m.to_bits() as i64 - d.to_bits() as i64).abs()))
+        .map(f64::from)
 }
 
 /// A number as JSON: an f32's shortest decimal (what llama.cpp wrote from the release's decimal), else the f64's.
@@ -1832,7 +1898,7 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                     Some(_) => return Err(Refusal::new(format!("{arch}.{k}: not a list"), "")),
                     None => None,
                 },
-                Get::Scaling => {
+                Get::Scaling | Get::ScalingMla => {
                     let ty = key("rope.scaling.type").and_then(M::as_str);
                     match ty {
                         None | Some("none") => None,
@@ -1862,12 +1928,23 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
                             if key("rope.scaling.yarn_ext_factor").and_then(M::as_f64).is_some_and(|x| x != 1.0) {
                                 return Err(Refusal::unsupported("YaRN with an extrapolation factor (rope.scaling.yarn_ext_factor): not supported", ""));
                             }
-                            // (DeepSeek's converter writes mscale_all_dim as 0.1 times it, a value whose release decimal the f32 does not keep)
-                            if key("rope.scaling.yarn_log_multiplier").is_some() {
-                                return Err(Refusal::unsupported(
-                                    "YaRN with mscale_all_dim (rope.scaling.yarn_log_multiplier): not read from GGUF yet",
-                                    "Run the model's Hugging Face checkpoint (safetensors) instead",
-                                ));
+                            // (DeepSeek's converter writes mscale_all_dim as 0.1 times it, and another as it is: read where the row says whose it is)
+                            match (key("rope.scaling.yarn_log_multiplier"), matches!(get, Get::ScalingMla)) {
+                                (None, _) => {}
+                                (Some(x), true) => {
+                                    let all = x.as_f64().ok_or_else(|| Refusal::new(format!("{arch}.rope.scaling.yarn_log_multiplier: not a number"), ""))?;
+                                    let m_all = mscale_all_dim(all).ok_or_else(|| {
+                                        Refusal::new(format!("{arch}.rope.scaling.yarn_log_multiplier: {all:e}, not 0.1 times a number of f32 the file could have made it of"), "")
+                                    })?;
+                                    m.insert("mscale".into(), number(m_all)?);
+                                    m.insert("mscale_all_dim".into(), number(m_all)?);
+                                }
+                                (Some(_), false) => {
+                                    return Err(Refusal::unsupported(
+                                        "YaRN with mscale_all_dim (rope.scaling.yarn_log_multiplier): not read from GGUF yet",
+                                        "Run the model's Hugging Face checkpoint (safetensors) instead",
+                                    ))
+                                }
                             }
                             Some(Value::Object(m))
                         }
@@ -1884,7 +1961,7 @@ pub fn config(g: &Gguf, row: &Row, data: Data) -> Done<Value> {
         if let Some(v) = v {
             put(&mut cfg, path, v);
             // (a rope's scaling is never taken out: a family that does not understand it refuses the file, not reads it unscaled)
-            if base && !matches!(get, Get::Scaling) {
+            if base && !matches!(get, Get::Scaling | Get::ScalingMla) {
                 from_base.push(path.to_string());
             }
         }
@@ -2062,13 +2139,15 @@ pub enum Values {
     Log,
 }
 
-/// A stored tensor that is a part of a release's tensor of heads (`Op::Join`): its index in the file's table, its rows a head, and whether each head of
-/// it is stored turned ([cols, rows]).
+/// A stored tensor that is a part of a release's tensor of heads (`Op::Join`, `Op::Block`): its index in the file's table, its rows a head, whether each
+/// head of it is stored turned ([cols, rows]), and the release's columns it fills (`cols` of them from `col`; the others of its rows are zeros).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Piece {
     pub src: usize,
     pub rows: u64,
     pub turned: bool,
+    pub col: u64,
+    pub cols: u64,
 }
 
 /// One tensor of the release, as the file holds it: rows of a stored tensor (seen as rows of its first dimension's elements, a vector's elements each a
@@ -2116,6 +2195,12 @@ impl Out {
         }
     }
 
+    /// A release's tensor of `rows` rows of `cols` the file stores as the parts `join` of its heads (`Op::Join`, `Op::Block`).
+    pub(crate) fn of_parts(name: String, join: Vec<Piece>, rows: u64, cols: u64) -> Out {
+        let src = join.first().map_or(0, |p| p.src);
+        Out { join, ..Out::of(name, vec![rows, cols], src, rows, cols) }
+    }
+
     /// The stored row of row `i`.
     pub fn row(&self, i: u64) -> u64 {
         self.steps.iter().rev().fold(i, |i, s| s.map(i))
@@ -2147,7 +2232,8 @@ impl Out {
     }
 
     /// Of a tensor joined from parts (`join`): row `i`'s part, and where its values are in the part's values (as stored, row by row): the first value's
-    /// index and the step from a value to the next of the row (1, or the part's rows a head where the part is stored turned).
+    /// index and the step from a value to the next of the row (1, or the part's rows a head where the part is stored turned). The part's values are its
+    /// own columns of the row (`Piece::col`, `Piece::cols`).
     pub fn joined(&self, i: u64) -> Option<(usize, u64, u64)> {
         let per: u64 = self.join.iter().map(|p| p.rows).sum();
         if per == 0 || i >= self.rows {
@@ -2157,7 +2243,7 @@ impl Out {
         for (k, p) in self.join.iter().enumerate() {
             if x < p.rows {
                 // (a head of a part is [rows, cols] as stored, or [cols, rows] turned: row x of head h)
-                return Some(if p.turned { (k, h * p.rows * self.cols + x, p.rows) } else { (k, (h * p.rows + x) * self.cols, 1) });
+                return Some(if p.turned { (k, h * p.rows * p.cols + x, p.rows) } else { (k, (h * p.rows + x) * p.cols, 1) });
             }
             x -= p.rows;
         }
@@ -2255,8 +2341,9 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
             _ => true,
         })
     };
-    // (the parts of a release's tensor of heads, by its name: each part's place in the row's table, the part, its heads and its columns)
-    let mut joins: std::collections::BTreeMap<String, (&str, Vec<(usize, Piece, u64, u64)>)> = std::collections::BTreeMap::new();
+    // (the parts of a release's tensor of heads, by its name: each part's place in the row's table, the part, its heads, and whether it fills only its
+    // own columns)
+    let mut joins: std::collections::BTreeMap<String, (&str, Vec<(usize, Piece, u64, bool)>)> = std::collections::BTreeMap::new();
     // (a release's tensor spread over layers, by its place in the row's table: each layer's stored tensor and its shape)
     let mut spreads: std::collections::BTreeMap<usize, Vec<(u64, usize, Vec<u64>)>> = std::collections::BTreeMap::new();
     let mut out = Vec::new();
@@ -2400,22 +2487,29 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                         }
                         steps.push(Step::Interleave { half });
                     }
-                    Op::Join { rows: key, turned } => {
+                    Op::Join { rows: key, .. } | Op::Block { rows: key, .. } => {
                         // (a part of a split is not joined: the join reads its stored tensor whole)
+                        let (turned, place) = match *op {
+                            Op::Join { turned, .. } => (turned, None),
+                            Op::Block { at: col, .. } => (false, Some(if col.is_empty() { 0 } else { rows_of(cfg, col)? })),
+                            _ => (false, None),
+                        };
+                        let want = rows_of(cfg, key)?;
+                        // (a part that fills its own columns is stored [heads · rows, columns], its heads the rows over the config's)
                         let (h, a, b) = match v.shape[..] {
                             [h, a, b] if steps.is_empty() => (h, a, b),
-                            [a, b] if steps.is_empty() && !turned => (1, a, b),
+                            [n, b] if steps.is_empty() && place.is_some() && want > 0 && n % want == 0 => (n / want, want, b),
+                            [a, b] if steps.is_empty() && !turned && place.is_none() => (1, a, b),
                             _ => {
                                 return Err(Refusal::new(format!("{}: {:?}, where a part of a tensor of heads is [heads, rows, columns]", v.name, v.shape), ""))
                             }
                         };
                         let (r, c) = if turned { (b, a) } else { (a, b) };
-                        let want = rows_of(cfg, key)?;
                         if r != want {
                             return Err(Refusal::new(format!("{}: {:?}, a head's rows not {} {want}", v.name, v.shape, key.join(" ")), ""));
                         }
                         let e = joins.entry(name.clone()).or_insert((names[at].1, Vec::new()));
-                        e.1.push((at, Piece { src: v.src, rows: r, turned }, h, c));
+                        e.1.push((at, Piece { src: v.src, rows: r, turned, col: place.unwrap_or(0), cols: c }, h, place.is_some()));
                     }
                     Op::Experts => {
                         experts = Some(
@@ -2450,7 +2544,7 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
                     }
                 }
             }
-            if ops.iter().any(|op| matches!(op, Op::Join { .. })) {
+            if ops.iter().any(|op| matches!(op, Op::Join { .. } | Op::Block { .. })) {
                 continue;
             }
             if let Some((n, l)) = shards {
@@ -2491,23 +2585,24 @@ pub fn plan(g: &Gguf, row: &Row, cfg: &Value, d: &crate::runtime::describe::Desc
             }
         }
     }
-    // the release's tensors of heads the file stores in parts: every part there, of the same heads and columns, in the row's order
+    // the release's tensors of heads the file stores in parts: every part there, of the same heads, in the row's order; its columns as many as the parts
+    // reach, every one of them a part's that fills every column (`Op::Join`'s)
     for (name, (hf, mut parts)) in joins {
-        let want = names.iter().filter(|(_, x, ops)| *x == hf && ops.iter().any(|op| matches!(op, Op::Join { .. }))).count();
+        let want = names.iter().filter(|(_, x, ops)| *x == hf && ops.iter().any(|op| matches!(op, Op::Join { .. } | Op::Block { .. }))).count();
         parts.sort_by_key(|p| p.0);
-        let (heads, cols) = (parts[0].2, parts[0].3);
+        let heads = parts[0].2;
         if parts.len() != want || parts.windows(2).any(|w| w[0].0 == w[1].0) {
             return Err(Refusal::new(format!("{name}: {} of its {want} parts in the GGUF", parts.len()), ""));
         }
-        if let Some(p) = parts.iter().find(|p| p.2 != heads || p.3 != cols) {
+        let reach: Option<Vec<u64>> = parts.iter().map(|p| p.1.col.checked_add(p.1.cols)).collect();
+        let cols = reach.and_then(|r| r.into_iter().max()).ok_or_else(|| Refusal::new(format!("{name}: its columns overflow"), ""))?;
+        if let Some(p) = parts.iter().find(|p| p.2 != heads || (!p.3 && p.1.cols != cols)) {
             let t = &g.tensors[p.1.src].name;
-            return Err(Refusal::new(format!("{t}: {} heads of {} columns, where the other parts of {name} have {heads} of {cols}", p.2, p.3), ""));
+            return Err(Refusal::new(format!("{t}: {} heads of {} columns, where the other parts of {name} have {heads} of {cols}", p.2, p.1.cols), ""));
         }
         let per = parts.iter().try_fold(0u64, |a, p| a.checked_add(p.1.rows));
         let rows = per.and_then(|p| p.checked_mul(heads)).ok_or_else(|| Refusal::new(format!("{name}: its rows overflow"), ""))?;
-        let join: Vec<Piece> = parts.iter().map(|p| p.1).collect();
-        let src = join[0].src;
-        out.push(Out { join, ..Out::of(name, vec![rows, cols], src, rows, cols) });
+        out.push(Out::of_parts(name, parts.iter().map(|p| p.1).collect(), rows, cols));
     }
     // the release's tensors the file spreads over layers: the stored tensors of the layers from the config's first one on, one after another, each of
     // the same columns and holding the rows the row names
@@ -2838,6 +2933,59 @@ mod tests {
         }
     }
 
+    /// Of a stored name's changes: the part of a release's tensor of heads it is (`Op::Join`, `Op::Block`), its rows a head, whether turned, and where a
+    /// part fills its own columns, the first of them.
+    fn part_of(ops: &[Op]) -> Option<(&'static [&'static str], bool, Option<&'static [&'static str]>)> {
+        ops.iter().find_map(|op| match *op {
+            Op::Join { rows, turned } => Some((rows, turned, None)),
+            Op::Block { rows, at } => Some((rows, false, Some(at))),
+            _ => None,
+        })
+    }
+
+    /// The columns a part of a release's tensor of heads fills, of `width`: every one for a `Join` part; for a `Block` part, from its first to the first
+    /// of the next part's that starts after it (`parts`: every part's name, rows and first column), else to the end.
+    fn block_cols(cfg: &Value, parts: &[(&str, &[&str], Option<&[&str]>)], place: Option<&[&str]>, width: usize) -> (usize, usize) {
+        let col = |a: &[&str]| if a.is_empty() { 0 } else { rows_of(cfg, a).unwrap() as usize };
+        match place {
+            None => (0, width),
+            Some(a) => {
+                let c0 = col(a);
+                (c0, parts.iter().filter_map(|(_, _, x)| x.map(col)).filter(|&c| c > c0).min().unwrap_or(width))
+            }
+        }
+    }
+
+    /// A release's tensors the row reads by blocks (`Op::Block`) as such a release holds them: zeros in each part's rows outside its columns.
+    fn held_by_blocks(row: &Row, cfg: &Value, ts: &mut BTreeMap<String, T>) {
+        let names: Vec<(&str, &str, &[Op])> = row.tensors.iter().flat_map(|g| g.iter().copied()).collect();
+        let blocked: std::collections::BTreeSet<&str> =
+            names.iter().filter(|(_, _, o)| o.iter().any(|op| matches!(op, Op::Block { .. }))).map(|(_, hf, _)| *hf).collect();
+        for hf in blocked {
+            let parts: Vec<(&str, &[&str], Option<&[&str]>)> =
+                names.iter().filter(|(_, x, _)| *x == hf).filter_map(|(p, _, o)| part_of(o).map(|(r, _, a)| (*p, r, a))).collect();
+            let rows: Vec<usize> = parts.iter().map(|(_, k, _)| rows_of(cfg, k).unwrap() as usize).collect();
+            let per: usize = rows.iter().sum();
+            for (n, t) in ts.iter_mut().filter(|(n, _)| crate::gguf_base::layered(n).is_some_and(|(_, l, _)| hf.replace("{L}", &l.to_string()) == **n)) {
+                let width = *t.shape.last().unwrap() as usize;
+                let heads = t.v.len() / width / per;
+                for h in 0..heads {
+                    let mut off = 0;
+                    for (k, (_, _, place)) in parts.iter().enumerate() {
+                        let (c0, c1) = block_cols(cfg, &parts, *place, width);
+                        for x in 0..rows[k] {
+                            let (before, after) = t.v[(h * per + off + x) * width..(h * per + off + x + 1) * width].split_at_mut(c1);
+                            before[..c0].fill(0.0);
+                            after.fill(0.0);
+                        }
+                        off += rows[k];
+                    }
+                }
+                assert!(heads > 0, "{n}");
+            }
+        }
+    }
+
     /// What llama.cpp's converter writes of the release `cfg`, `ts` for `row` (its GGUF form, from its keys and names): the metadata, then the tensors.
     /// `fuse`: the merged tensors the converter makes. `draft`: a draft layer the converter counts with the layers.
     fn convert(row: &Row, cfg: &Value, ts: &BTreeMap<String, T>, fuse: &[&str], draft: bool) -> (Vec<(String, Meta)>, Vec<(String, Vec<u64>, u32, Vec<f32>)>) {
@@ -3026,7 +3174,7 @@ mod tests {
                     (Get::Lit(text), 0) => {
                         let want: Value = serde_json::from_str(text).unwrap();
                         // (a rope's kind where the file's scaling says another)
-                        let scaled = keys.iter().any(|(p, g)| matches!(g, Get::Scaling) && path.starts_with(&format!("{p}.")));
+                        let scaled = keys.iter().any(|(p, g)| matches!(g, Get::Scaling | Get::ScalingMla) && path.starts_with(&format!("{p}.")));
                         assert!(scaled || v.is_none_or(|v| *v == want), "{path}: {v:?}, where the row says every release has {want}");
                     }
                     // (after every count: the one taken off, a draft layer's count, may be any key's)
@@ -3081,8 +3229,12 @@ mod tests {
                         m.insert("attention.key_length".into(), Meta::U32(h as u32));
                         m.insert("attention.value_length".into(), Meta::U32(h as u32));
                     }
-                    (Get::Scaling, 0) => {
+                    (Get::Scaling | Get::ScalingMla, 0) => {
                         let o = v.and_then(Value::as_object);
+                        // (DeepSeek's converter: YaRN's mscale_all_dim as 0.1 times it, mscale not written)
+                        if let (Get::ScalingMla, Some(x)) = (*get, o.and_then(|o| o.get("mscale_all_dim")).and_then(Value::as_f64)) {
+                            m.insert("rope.scaling.yarn_log_multiplier".into(), Meta::F32((0.1 * x) as f32));
+                        }
                         let ty = o.and_then(|o| o.get("rope_type").or(o.get("type"))).and_then(Value::as_str).unwrap_or("default");
                         if ty == "linear" || ty == "yarn" {
                             let o = o.unwrap();
@@ -3174,33 +3326,37 @@ mod tests {
                 continue;
             }
             let per_layer = gp.contains("{L}");
-            // a part of a tensor of heads: its rows of each head, after the parts the row lists before it ([heads, rows, cols], or each head turned)
-            if let Some(&Op::Join { rows: key, turned }) = ops.iter().find(|o| matches!(o, Op::Join { .. })) {
-                let joined: Vec<(&str, &[&str])> = names
-                    .iter()
-                    .filter(|(_, x, _)| x == hf)
-                    .filter_map(|(p, _, o)| o.iter().find_map(|op| if let Op::Join { rows, .. } = op { Some((*p, *rows)) } else { None }))
-                    .collect();
+            // a part of a tensor of heads: its rows of each head, after the parts the row lists before it ([heads, rows, cols], or each head turned; a part
+            // that fills its own columns, [heads · rows, its columns], the release's other columns of its rows zeros, which the converter drops)
+            if let Some((key, turned, place)) = part_of(ops) {
+                let joined: Vec<(&str, &[&str], Option<&[&str]>)> =
+                    names.iter().filter(|(_, x, _)| x == hf).filter_map(|(p, _, o)| part_of(o).map(|(r, _, a)| (*p, r, a))).collect();
                 let rows = |k: &[&str]| rows_of(cfg, k).unwrap() as usize;
-                let parts: Vec<usize> = joined.iter().map(|(_, k)| rows(k)).collect();
-                let mine = joined.iter().position(|(p, _)| p == gp).unwrap();
+                let parts: Vec<usize> = joined.iter().map(|(_, k, _)| rows(k)).collect();
+                let mine = joined.iter().position(|(p, _, _)| p == gp).unwrap();
                 let (off, r, per) = (parts[..mine].iter().sum::<usize>(), rows(key), parts.iter().sum::<usize>());
                 for l in 0..if per_layer { span } else { 1 } {
                     let Some(t) = ts.get(&hf_of(hf, l, None)) else { continue };
-                    let cols = *t.shape.last().unwrap() as usize;
-                    let heads = t.v.len() / cols / per;
+                    let width = *t.shape.last().unwrap() as usize;
+                    let heads = t.v.len() / width / per;
+                    let (c0, c1) = block_cols(cfg, &joined, place, width);
+                    let cols = c1 - c0;
                     let mut v = vec![0.0; heads * r * cols];
                     for h in 0..heads {
                         for x in 0..r {
+                            let row = &t.v[(h * per + off + x) * width..(h * per + off + x + 1) * width];
+                            // (the converter takes only a product held by blocks: what it drops must be zeros)
+                            assert!(row[..c0].iter().chain(&row[c1..]).all(|y| *y == 0.0), "{gp}: the release's product is not held by blocks");
                             for c in 0..cols {
                                 let at = if turned { (h * cols + c) * r + x } else { (h * r + x) * cols + c };
-                                v[at] = t.v[(h * per + off + x) * cols + c];
+                                v[at] = row[c0 + c];
                             }
                         }
                     }
                     // (a part of one head of a matrix the release holds as one: [rows, cols], as the converter writes it)
-                    let shape = match (turned, heads, t.shape.len()) {
-                        (false, 1, 2) => vec![r as u64, cols as u64],
+                    let shape = match (turned, place, heads, t.shape.len()) {
+                        (false, Some(_), ..) => vec![(heads * r) as u64, cols as u64],
+                        (false, None, 1, 2) => vec![r as u64, cols as u64],
                         (true, ..) => vec![heads as u64, cols as u64, r as u64],
                         _ => vec![heads as u64, r as u64, cols as u64],
                     };
@@ -3249,7 +3405,7 @@ mod tests {
                         Op::LogNeg => v.iter_mut().for_each(|x| *x = -(x.exp())),
                         Op::Log => v.iter_mut().for_each(|x| *x = x.exp()),
                         Op::Conv => shape = vec![1, shape[0], 1, *shape.last().unwrap()],
-                        Op::Experts | Op::With(_) | Op::Join { .. } | Op::Shards { .. } | Op::Spread { .. } => {}
+                        Op::Experts | Op::With(_) | Op::Join { .. } | Op::Block { .. } | Op::Shards { .. } | Op::Spread { .. } => {}
                         Op::Rope(k) => v = rope_forward(&v, rows, cols, cu(cfg, k)),
                         Op::Interleave(k) => {
                             // (each expert's rows put in two halves: its gate rows, then its up rows)
@@ -3569,6 +3725,7 @@ mod tests {
             ROWS.iter().find(|r| of(r) && (r.model_type == mt || ROWS.iter().filter(of).count() == 1)).unwrap_or_else(|| panic!("no row of {arch} for {mt}"));
         let dir = temp(arch);
         let mut ts = release_with(&cfg, wide, 0x5eed_0000 + arch.len() as u64, more);
+        held_by_blocks(row, &cfg, &mut ts);
         if exact_logs {
             for (_, t) in ts.iter_mut().filter(|(n, t)| n.ends_with("A_log") && t.wide) {
                 for x in t.v.iter_mut() {
@@ -4268,9 +4425,12 @@ mod tests {
     /// The release `cfg` of `arch` with its matrices stored as Q8_0, read back (`a_quantized_gguf_of_a_new_row_is_read`): how many matrices were decoded.
     fn quantized_round_trip(arch: &str, cfg: &Value) -> usize {
         let dir = temp(&format!("{arch}-q8"));
-        let ts = release(cfg, &[], 0x5eed_0008);
+        let mut ts = release(cfg, &[], 0x5eed_0008);
+        held_by_blocks(row(arch).unwrap(), cfg, &mut ts);
         let (meta, mut tensors) = convert(row(arch).unwrap(), cfg, &ts, &[], false);
-        for t in tensors.iter_mut().filter(|t| t.2 == BF16) {
+        // (a matrix whose rows are not whole blocks stays BF16, as llama.cpp's quantizer keeps it in a type that holds it: A.X-K2's gated norms' products
+        // of rank 16)
+        for t in tensors.iter_mut().filter(|t| t.2 == BF16 && t.1.last().is_some_and(|c| c % 32 == 0)) {
             t.2 = crate::gguf_quant::Q8_0;
         }
         let file = dir.join(format!("{arch}-Q8_0.gguf"));
@@ -4284,7 +4444,7 @@ mod tests {
             let (_, info) = ck.get(n).unwrap();
             assert_eq!(info.shape, t.shape, "{n}");
             let (_, got) = crate::formats::tensor(&ck, n).unwrap();
-            if t.shape.len() >= 2 && !n.ends_with("mlp.gate.weight") && !n.contains(".indexer.") {
+            if t.shape.len() >= 2 && !n.ends_with("mlp.gate.weight") && !n.contains(".indexer.") && t.shape.last().is_some_and(|c| c % 32 == 0) {
                 decoded += 1;
                 assert!(got.iter().zip(&t.v).all(|(g, x)| *g == f32::from(q8(*x)) / 256.0), "{n}: not the values its blocks decode to");
             } else {
@@ -4326,6 +4486,61 @@ mod tests {
         drafted["norm_topk_prob"] = false.into();
         round_trip("glm-dsa", drafted, &["e_score_correction_bias"], &[], false);
         assert!(quantized_round_trip("glm-dsa", &cfg) > 0);
+    }
+
+    /// A.X-K2's GGUF (`axk2`): the one product of the queries and their output gate, which the release holds by blocks (a head's query rows read the
+    /// normed query latent, its gate rows the raw one) and the file as its two blocks that are not zeros, put back in their columns with the zeros between,
+    /// to the bit; kv_b joined back as GLM-5.3's; the gated norms' products; YaRN's mscale_all_dim read from 0.1 times it; and quantized (the parts
+    /// decoded, then joined). Then a release whose two keys the file's values alone would not tell apart are apart: the query's part with no rotary
+    /// wider than a value head (`key_length_mla` less the rotary's, not `value_length_mla`), and an mscale_all_dim of 0.707.
+    #[test]
+    fn an_axk2_gguf_is_its_release() {
+        let cfg = manifest("axk2");
+        round_trip("axk2", cfg.clone(), &["e_score_correction_bias"], &[], false);
+        assert!(quantized_round_trip("axk2", &cfg) > 0);
+        let mut apart = cfg;
+        apart["qk_nope_head_dim"] = 128.into();
+        apart["rope_parameters"]["mscale"] = 0.707.into();
+        apart["rope_parameters"]["mscale_all_dim"] = 0.707.into();
+        round_trip("axk2", apart, &["e_score_correction_bias"], &[], false);
+    }
+
+    /// The file's 0.1 times YaRN's mscale_all_dim (an f32 of the converter's f64 product) read back as the release's decimal; a value no f32 makes is
+    /// refused.
+    #[test]
+    fn mscale_all_dim_is_read_from_its_tenth() {
+        for m in [1.0f64, 0.707, 0.5, 1.25, 0.1, 3.0, 0.0] {
+            let stored = (0.1 * m) as f32 as f64;
+            let back = mscale_all_dim(stored).unwrap_or_else(|| panic!("{m}"));
+            assert_eq!(format!("{}", back as f32), format!("{}", m as f32), "{m}");
+        }
+        assert_eq!(mscale_all_dim(f64::NAN), None);
+    }
+
+    /// A.X-K2's GGUF (its maker's IQ4_XS file, skt/A.X-K2-GGUF), against the release's header: the config the file's metadata makes describes as the
+    /// release's does (the release's FP8 as the floats the file was made of: its config without its quantization_config), it runs under the same row of
+    /// the support table, and its tensors are the release's, name for name at their shapes, but for the FP8 matrices' block scales.
+    #[test]
+    fn the_released_axk2_gguf_is_its_release() {
+        let (g, record) = recorded_gguf_with("A.X-K2-IQ4_XS");
+        let (row, mine, outs) = crate::gguf::read(&g, &|t| Gguf::recorded_values(&record, &t.name)).unwrap_or_else(|e| panic!("{}", e.what));
+        assert_eq!(row.family, "A.X-K2");
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/headers/A.X-K2.json");
+        let h: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let mut cfg: Value = serde_json::from_str(h["config"].as_str().unwrap()).unwrap();
+        cfg.as_object_mut().unwrap().remove("quantization_config");
+        let (a, b) = (crate::runtime::describe::describe(&cfg).unwrap(), crate::runtime::describe::describe(&mine).unwrap_or_else(|e| panic!("{}", e.msg)));
+        assert!(text(&b) == text(&a), "the GGUF's description is not the release's:\n{mine:#}");
+        assert_eq!(crate::support::family(&mine.to_string(), "m").map_err(|r| r.what), crate::support::family(&cfg.to_string(), "m").map_err(|r| r.what));
+        let release = crate::sizes::Table::expand(&crate::sizes::groups_of(&h).unwrap());
+        let want: BTreeMap<String, Vec<u64>> =
+            release.rows.iter().filter(|r| !r.name.ends_with("_scale_inv")).map(|r| (r.name.clone(), r.shape.clone())).collect();
+        let got: BTreeMap<String, Vec<u64>> = outs.iter().map(|o| (o.name.clone(), o.shape.clone())).collect();
+        assert_eq!(got, want, "the tensors");
+        // (the product of the queries and their gate from its two blocks, a head's 192 query rows then its 128 gate rows, the gate's from column 1536)
+        let q = outs.iter().find(|o| o.name == "model.layers.7.self_attn.q_b_proj.weight").unwrap();
+        let parts: Vec<(&str, u64, u64, u64)> = q.join.iter().map(|p| (g.tensors[p.src].name.as_str(), p.rows, p.col, p.cols)).collect();
+        assert_eq!(parts, [("blk.7.attn_q_b.weight", 192, 0, 1536), ("blk.7.attn_gate.weight", 128, 1536, 1536)]);
     }
 
     /// A tensor of heads the file stores in parts is read only whole: a part missing, a part whose heads' rows are not the config's, and parts of
