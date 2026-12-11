@@ -4904,11 +4904,13 @@ pub(crate) mod tests {
         fn embeds(&self, _both_ways: bool) -> Result<()> {
             Ok(())
         }
-        /// `hidden_of`'s rows: an input of more tokens than a chunk refused where it reads both ways, as the executor refuses it.
+        /// `hidden_of`'s rows: an input of more tokens than a chunk refused where it reads both ways, as the executor refuses it. Each input's pass takes
+        /// `decode_delay`, as a step does.
         fn hidden(&mut self, tokens: &[u32], both_ways: bool) -> Result<Vec<f32>> {
             if tokens.is_empty() || (both_ways && tokens.len() > self.chunk) {
                 return Err(crate::ffi::Error(format!("an input of {} tokens, where a pass holds {}", tokens.len(), self.chunk)));
             }
+            std::thread::sleep(self.decode_delay);
             Ok(hidden_of(tokens, both_ways))
         }
         // (as a GPU's totals, bins and tokens of the row the draw sees, where it has candidates: a token taken out in none)
@@ -5745,9 +5747,8 @@ pub(crate) mod tests {
     /// tests' sequences send spans there too, so the sequence is found by its prompt's length).
     #[test]
     fn a_sequence_is_traced_to_a_local_collector() {
-        use crate::otel::{self, Config, Exporter};
-        let col = otel::testing::collector();
-        otel::install(Exporter::start(Config { url: col.url.clone(), headers: vec![], service: "glyd-sched-test".into() }));
+        use crate::otel;
+        let col = otel::testing::installed();
         let _ = crate::runtime::context::Context::process().figures.model.set("fake/model".into());
         let mut s = Sched::new(Fake::new(64, 32), 4);
         let (rx, _) = add(&mut s, prompt(5, 57), 6);

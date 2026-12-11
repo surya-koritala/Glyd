@@ -5,8 +5,9 @@
 //!   `OTEL_SERVICE_NAME` (default `glyd`), `OTEL_SDK_DISABLED=true` (off whatever else is set). Only `http/json` is sent: `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` or `http/protobuf` is said and not honoured.
 //!
 //! The spans of a sequence: `glyd.request` (the whole, from the scheduler getting it to its end) with the children `glyd.queue` (waiting for room), `glyd.prefill` (the prompt, to the first token) and `glyd.decode` (first token to
-//! the end). Attributes: the model, the prompt and generated tokens, why it ended. A request that carries W3C's `traceparent` header has its sequences' `glyd.request`
-//! spans in the caller's trace, the caller's span their parent (`parse_traceparent`, `adopt`). Spans are batched by a thread of their own (up to 100 or a second), a full queue drops spans (counted, `glyd_trace_spans_dropped_total`), and an
+//! the end). Attributes: the model, the prompt and generated tokens, why it ended, and the request's id (`gen_ai.request.id`: its `X-Request-Id` as its answer has
+//! it, vLLM's attribute). A request that carries W3C's `traceparent` header has its sequences' `glyd.request` spans in the caller's trace, the caller's span their
+//! parent, and its `tracestate` as their trace state (`parse_traceparent`, `parse_tracestate`, `adopt`). Spans are batched by a thread of their own (up to 100 or a second), a full queue drops spans (counted, `glyd_trace_spans_dropped_total`), and an
 //! export that fails is counted and said at most every 30 seconds: a collector that is down never slows or fails a request.
 
 use serde_json::{json, Value};
@@ -16,24 +17,32 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The clock of one sequence: when it began (the scheduler got it), when it was first taken in (its queue ends), when its first token was written, its prompt's length,
-/// and the span of the caller's its request came under, where it carried one (`Parent`).
-#[derive(Clone, Copy, Debug)]
+/// and the request it came from, where one was named (`Caller`: the caller's span, its trace state, the request's id).
+#[derive(Clone, Debug)]
 pub struct Clock {
     began: Instant,
     began_unix_ns: u64,
     admitted: Option<Instant>,
     first: Option<Instant>,
     prompt: usize,
-    parent: Option<Parent>,
+    caller: Option<Caller>,
 }
 
 impl Clock {
     pub fn new(prompt: usize) -> Clock {
-        Clock { began: Instant::now(), began_unix_ns: unix_ns(), admitted: None, first: None, prompt, parent: None }
+        Clock { began: Instant::now(), began_unix_ns: unix_ns(), admitted: None, first: None, prompt, caller: None }
     }
-    /// The sequence's spans in the caller's trace, under its span (`parent`), where its request carried one.
-    pub fn under(self, parent: Option<Parent>) -> Clock {
-        Clock { parent, ..self }
+    /// The sequence's spans in the caller's trace, under its span, and named by its request's id, where its request said them (`adopted`).
+    pub fn under(self, caller: Option<Caller>) -> Clock {
+        Clock { caller, ..self }
+    }
+    /// The request the sequence came from, where one was named.
+    pub fn caller(&self) -> Option<&Caller> {
+        self.caller.as_ref()
+    }
+    /// The prompt's tokens.
+    pub fn prompt(&self) -> usize {
+        self.prompt
     }
     /// The sequence is taken in (the first time only: one that was sent back to wait keeps its first).
     pub fn admit(&mut self) {
@@ -64,6 +73,8 @@ pub struct Span {
     pub end_ns: u64,
     pub attrs: Vec<(&'static str, Attr)>,
     pub error: bool,
+    /// W3C's `tracestate` the trace carries (the caller's, on the spans under its span).
+    pub state: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,22 +87,29 @@ pub enum Attr {
 pub fn spans_of(c: &Clock, now: Instant, how: &str, generated: usize, model: &str) -> Vec<Span> {
     let at = |t: Instant| c.began_unix_ns + t.saturating_duration_since(c.began).as_nanos() as u64;
     let end = at(now);
-    // (a request that came with a caller's span: its trace, and that span the whole's parent)
-    let (trace, root) = (c.parent.map_or_else(new_trace, |p| p.trace), new_span());
+    // (a request that came with a caller's span: its trace, and that span the whole's parent; the caller's trace state goes with every span of its trace)
+    let parent = c.caller.as_ref().and_then(|k| k.parent);
+    let state = c.caller.as_ref().and_then(|k| k.state.clone()).filter(|_| parent.is_some());
+    let (trace, root) = (parent.map_or_else(new_trace, |p| p.trace), new_span());
+    let mut attrs = vec![
+        ("gen_ai.request.model", Attr::Str(model.to_string())),
+        ("glyd.prompt_tokens", Attr::Int(c.prompt as i64)),
+        ("glyd.generated_tokens", Attr::Int(generated as i64)),
+        ("glyd.finish_reason", Attr::Str(how.to_string())),
+    ];
+    if let Some(id) = c.caller.as_ref().and_then(|k| k.request.as_deref()) {
+        attrs.push(("gen_ai.request.id", Attr::Str(id.to_string())));
+    }
     let mut v = vec![Span {
         trace,
         id: root,
-        parent: c.parent.map(|p| p.span),
+        parent: parent.map(|p| p.span),
         name: "glyd.request",
         start_ns: c.began_unix_ns,
         end_ns: end,
-        attrs: vec![
-            ("gen_ai.request.model", Attr::Str(model.to_string())),
-            ("glyd.prompt_tokens", Attr::Int(c.prompt as i64)),
-            ("glyd.generated_tokens", Attr::Int(generated as i64)),
-            ("glyd.finish_reason", Attr::Str(how.to_string())),
-        ],
+        attrs,
         error: how == "error",
+        state: state.clone(),
     }];
     let child = |name: &'static str, a: u64, b: u64| Span {
         trace,
@@ -102,6 +120,7 @@ pub fn spans_of(c: &Clock, now: Instant, how: &str, generated: usize, model: &st
         end_ns: b.max(a),
         attrs: Vec::new(),
         error: false,
+        state: state.clone(),
     };
     let admitted = c.admitted.map(at);
     let first = c.first.map(at);
@@ -141,25 +160,71 @@ pub fn parse_traceparent(v: &str) -> Option<Parent> {
     (trace != 0 && span != 0).then_some(Parent { trace, span })
 }
 
+/// A `tracestate` header's value (W3C trace context): up to 32 list members `key=value` between commas, 512 characters at most; a key of lower-case letters, digits
+/// and `_-*/` (a tenant's `@` once), beginning with a letter or digit, up to 256; a value of printable ASCII but `,` and `=`, up to 256, not ending in a space.
+/// The members as they came, the blanks around them dropped. None where it is not one (or holds none): it is then not passed on, as the specification says.
+pub fn parse_tracestate(v: &str) -> Option<Arc<str>> {
+    if v.len() > 512 {
+        return None;
+    }
+    let key = |k: &str| {
+        let mut parts = k.split('@');
+        let (first, second, more) = (parts.next().unwrap_or(""), parts.next(), parts.next());
+        let ok = |t: &str, n: usize| {
+            !t.is_empty()
+                && t.len() <= n
+                && t.as_bytes()[0].is_ascii_lowercase() | t.as_bytes()[0].is_ascii_digit()
+                && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-*/".contains(&b))
+        };
+        more.is_none() && ok(first, if second.is_some() { 241 } else { 256 }) && second.is_none_or(|s| ok(s, 14))
+    };
+    let value = |v: &str| !v.is_empty() && v.len() <= 256 && !v.ends_with(' ') && v.bytes().all(|b| (0x20..=0x7e).contains(&b) && b != b',' && b != b'=');
+    let mut members = Vec::new();
+    for m in v.split(',').map(|m| m.trim_matches([' ', '\t'])).filter(|m| !m.is_empty()) {
+        let (k, val) = m.split_once('=')?;
+        if !key(k) || !value(val) {
+            return None;
+        }
+        members.push(m);
+    }
+    (!members.is_empty() && members.len() <= 32).then(|| Arc::from(members.join(",")))
+}
+
+/// What a request's sequences carry to their spans and to the request's figures: the caller's span (`traceparent`) and the trace's state (`tracestate`, with a
+/// caller's span only), the request's id as its answer has it (`X-Request-Id`), and the server's number for the request (`n`: what the access log's token counts
+/// are kept under).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Caller {
+    pub parent: Option<Parent>,
+    pub state: Option<Arc<str>>,
+    pub request: Option<Arc<str>>,
+    pub n: u64,
+}
+
 thread_local! {
-    /// The span the request this thread answers came under (`with_parent`).
-    static CURRENT: std::cell::Cell<Option<Parent>> = const { std::cell::Cell::new(None) };
+    /// The request this thread answers (`with_caller`).
+    static CURRENT: std::cell::RefCell<Option<Caller>> = const { std::cell::RefCell::new(None) };
 }
 
 /// `f` run with `parent` as the span the request this thread answers came under: the sequences it sends to the scheduler meanwhile are its children (`adopt`).
 pub fn with_parent<T>(parent: Option<Parent>, f: impl FnOnce() -> T) -> T {
-    let before = CURRENT.with(|c| c.replace(parent));
+    with_caller(Some(Caller { parent, ..Caller::default() }), f)
+}
+
+/// `f` run as the request `caller` (`Caller`): the sequences this thread sends to the scheduler meanwhile are its (`adopt`).
+pub fn with_caller<T>(caller: Option<Caller>, f: impl FnOnce() -> T) -> T {
+    let before = CURRENT.with(|c| c.replace(caller));
     let out = f();
-    CURRENT.with(|c| c.set(before));
+    CURRENT.with(|c| *c.borrow_mut() = before);
     out
 }
 
-/// The sequences sent to the scheduler under a caller's span, by their stop flag's address, until the scheduler takes them in (`adopted`): at most `ADOPTED_MAX`,
-/// the oldest let go past it (a sequence the scheduler never took in).
-static ADOPTED: Mutex<Vec<(usize, Parent)>> = Mutex::new(Vec::new());
+/// The sequences sent to the scheduler for a request, by their stop flag's address, until the scheduler takes them in (`adopted`): at most `ADOPTED_MAX`, the
+/// oldest let go past it (a sequence the scheduler never took in).
+static ADOPTED: Mutex<Vec<(usize, Caller)>> = Mutex::new(Vec::new());
 const ADOPTED_MAX: usize = 4096;
 
-fn register(key: usize, p: Parent) {
+fn register(key: usize, p: Caller) {
     let mut a = ADOPTED.lock().unwrap_or_else(|e| e.into_inner());
     if a.len() >= ADOPTED_MAX {
         a.remove(0);
@@ -167,23 +232,31 @@ fn register(key: usize, p: Parent) {
     a.push((key, p));
 }
 
-fn take(key: usize) -> Option<Parent> {
+fn take(key: usize) -> Option<Caller> {
     let mut a = ADOPTED.lock().unwrap_or_else(|e| e.into_inner());
     let i = a.iter().position(|x| x.0 == key)?;
     Some(a.remove(i).1)
 }
 
-/// A sequence sent to the scheduler by this thread (its stop flag `abort`): where traces are on and the request came under a caller's span, the sequence is
-/// its child.
+/// Whether a sequence's request is followed to its end: where traces are sent, or the access log counts its tokens (`server::logs`).
+fn followed() -> bool {
+    on() || crate::server::logs::counting()
+}
+
+/// A sequence sent to the scheduler by this thread (its stop flag `abort`): where its request is followed, the sequence is the request's (its spans under the
+/// caller's, named by the request's id; its tokens counted for the access log).
 pub fn adopt(abort: &Arc<std::sync::atomic::AtomicBool>) {
-    if let Some(p) = CURRENT.with(|c| c.get()).filter(|_| on()) {
-        register(Arc::as_ptr(abort) as usize, p);
+    if !followed() {
+        return;
+    }
+    if let Some(c) = CURRENT.with(|c| c.borrow().clone()) {
+        register(Arc::as_ptr(abort) as usize, c);
     }
 }
 
-/// The caller's span of the sequence the scheduler takes in (its stop flag `abort`), where `adopt` named one.
-pub fn adopted(abort: &Arc<std::sync::atomic::AtomicBool>) -> Option<Parent> {
-    if !on() {
+/// The request of the sequence the scheduler takes in (its stop flag `abort`), where `adopt` named one.
+pub fn adopted(abort: &Arc<std::sync::atomic::AtomicBool>) -> Option<Caller> {
+    if !followed() {
         return None;
     }
     take(Arc::as_ptr(abort) as usize)
@@ -237,6 +310,9 @@ pub fn otlp_json(service: &str, spans: &[Span]) -> String {
             });
             if let Some(p) = s.parent {
                 o["parentSpanId"] = json!(format!("{p:016x}"));
+            }
+            if let Some(t) = &s.state {
+                o["traceState"] = json!(t.as_ref());
             }
             o
         })
@@ -452,10 +528,14 @@ pub fn counts() -> Option<(u64, u64)> {
     exporter().map(|e| (e.exported.load(Relaxed), e.dropped.load(Relaxed)))
 }
 
-/// A sequence of the served model `model` ended (`how`: stop, length, stopped or error) after `generated` tokens: its spans go to the collector, where there is one.
+/// A sequence of the served model `model` ended (`how`: stop, length, stopped or error) after `generated` tokens: its spans go to the collector, where there is one,
+/// and its tokens to its request's count, where the access log counts them (`server::logs::tally`).
 pub fn record(c: &Clock, how: &str, generated: usize, model: &str) {
     if let Some(e) = exporter() {
         e.send(spans_of(c, Instant::now(), how, generated, model));
+    }
+    if let Some(k) = c.caller.as_ref().filter(|k| k.n != 0) {
+        crate::server::logs::tally(k.n, c.prompt as u64, generated as u64);
     }
 }
 
@@ -476,6 +556,17 @@ pub(crate) mod testing {
     pub struct Collector {
         pub url: String,
         pub bodies: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+    }
+
+    /// The process's exporter set to one collector of the tests', once: the tests that read spans share it, each finding its own by what it sent (a test that
+    /// set its own would take the spans of the tests that run beside it).
+    pub fn installed() -> &'static Collector {
+        static C: std::sync::OnceLock<Collector> = std::sync::OnceLock::new();
+        C.get_or_init(|| {
+            let c = collector();
+            super::install(super::Exporter::start(super::Config { url: c.url.clone(), headers: vec![], service: "glyd-test".into() }));
+            c
+        })
     }
 
     pub fn collector() -> Collector {
@@ -559,13 +650,38 @@ mod tests {
         ] {
             assert_eq!(parse_traceparent(bad), None, "{bad}");
         }
-        let c = Clock::new(4).under(Some(p));
+        let caller = Caller { parent: Some(p), state: parse_tracestate("congo=t61rcWkgMzE, rojo=00f067aa0ba902b7"), request: Some("job-7".into()), n: 3 };
+        let c = Clock::new(4).under(Some(caller.clone()));
         let spans = spans_of(&c, at(&c, 10), "stop", 1, "m");
         assert!(spans.iter().all(|s| s.trace == p.trace) && spans[0].parent == Some(p.span), "{spans:?}");
+        assert!(spans.iter().all(|s| s.state.as_deref() == Some("congo=t61rcWkgMzE,rojo=00f067aa0ba902b7")), "{spans:?}");
+        assert!(spans[0].attrs.contains(&("gen_ai.request.id", Attr::Str("job-7".into()))));
+        // (a trace state without a caller's span is not passed on: the trace is the server's own)
+        let alone = Clock::new(4).under(Some(Caller { parent: None, ..caller.clone() }));
+        let spans = spans_of(&alone, at(&alone, 10), "stop", 1, "m");
+        assert!(spans.iter().all(|s| s.state.is_none() && s.trace != p.trace) && spans[0].parent.is_none());
+        assert!(spans[0].attrs.contains(&("gen_ai.request.id", Attr::Str("job-7".into()))), "the request's id with or without a caller's span");
         // (a sequence is found by its stop flag once, and an unknown one is none)
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        register(Arc::as_ptr(&flag) as usize, p);
-        assert_eq!((take(Arc::as_ptr(&flag) as usize), take(Arc::as_ptr(&flag) as usize)), (Some(p), None));
+        register(Arc::as_ptr(&flag) as usize, caller.clone());
+        assert_eq!((take(Arc::as_ptr(&flag) as usize), take(Arc::as_ptr(&flag) as usize)), (Some(caller), None));
+    }
+
+    /// W3C's `tracestate`: list members kept as they came but for the blanks around them; one that breaks the specification's rules drops the whole header.
+    #[test]
+    fn a_tracestate_is_read_by_the_specifications_rules() {
+        assert_eq!(parse_tracestate("congo=t61rcWkgMzE").as_deref(), Some("congo=t61rcWkgMzE"));
+        assert_eq!(parse_tracestate(" rojo=00f067aa0ba902b7 ,\tcongo=t61rcWkgMzE ,, ").as_deref(), Some("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"));
+        // (blanks after a member are the list's, not the value's)
+        assert_eq!(parse_tracestate("congo=x ").as_deref(), Some("congo=x"));
+        assert_eq!(parse_tracestate("fw529a3039@dt=1, a_b-c*d/e=x y").as_deref(), Some("fw529a3039@dt=1,a_b-c*d/e=x y"));
+        let many = (0..33).map(|i| format!("k{i}=v")).collect::<Vec<_>>().join(",");
+        for bad in ["", " , ", "Congo=x", "congo", "congo=", "congo=a,b", "congo=x=y", "-a=x", "a@b@c=x", "a@=x", "congo=\u{e9}", many.as_str()] {
+            assert_eq!(parse_tracestate(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_tracestate(&format!("k={}", "v".repeat(256))).map(|s| s.len()), Some(258));
+        assert_eq!(parse_tracestate(&format!("k={}", "v".repeat(257))), None);
+        assert_eq!(parse_tracestate(&format!("a={},b={}", "v".repeat(254), "w".repeat(254))), None, "over 512 characters");
     }
 
     #[test]
