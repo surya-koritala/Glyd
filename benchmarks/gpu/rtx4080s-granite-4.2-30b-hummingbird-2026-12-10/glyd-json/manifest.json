@@ -1,0 +1,1 @@
+{"format": "glyd-hbg/1", "level": "hummingbird", "source": {"repo": "ibm-granite/granite-4.2-30b", "revision": "9e668ce1c538387ef24d3644e9b0606647762636"}, "dense": {"format": "glyd-hbg/1", "recipe": "hbd40", "rounding": "nearest", "rest": "kestrel", "stats": {"tokens": 32768, "sha256": "11dc0a6e3469fe478a4c7d1371936d368a6dd5af99c8785205f760ce037442d9"}}}
