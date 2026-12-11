@@ -1062,7 +1062,11 @@ pub fn made_in(root: &Path, packed_root: &Path) -> Vec<Made> {
         let v: Option<serde_json::Value> = std::fs::read_to_string(dir.join("glyd.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
         let what = match v.as_ref().and_then(|v| v["format"].as_str()) {
             Some(crate::dynamic::experts::EXPERTS_FORMAT) => "saved experts",
-            Some(crate::hb_pack::FORMAT) => "hummingbird directory",
+            // (which rounding made its experts: error feedback from the corpus pass's inputs, or each value to nearest, every directory before it)
+            Some(crate::hb_pack::FORMAT) => match v.as_ref().and_then(|v| v["experts"]["rounding"].as_str()) {
+                Some(crate::hb_pack::ROUNDING_GPTQ | crate::hb_pack::ROUNDING_GPTQ_SOME) => "hummingbird directory, GPTQ rounding",
+                _ => "hummingbird directory",
+            },
             _ => "packed copy",
         };
         let source = v.as_ref().and_then(|v| v["source"]["repo"].as_str()).map(str::to_string);

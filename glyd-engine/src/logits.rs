@@ -6004,15 +6004,22 @@ fn moe_as_held(id: &str, dir: &Path) -> Result<Box<dyn Run>> {
     }
 }
 
-/// The model in `dir` at the hummingbird level in `out`, as its two commands make it (`calibrate-experts --synthetic`, then
-/// `pack --layout hummingbird --usage`): each expert's use counted on this GPU over made-up documents, its rows coded from the counts.
+/// The model in `dir` at the hummingbird level in `out`, as its two commands make it (`calibrate-experts --synthetic --inputs`, then
+/// `pack --layout hummingbird --usage`): each expert's use counted on this GPU over made-up documents and its inputs kept, its rows coded from
+/// the counts by GPTQ from the inputs (as `glyd run MODEL:hummingbird` makes a release's).
 fn hummingbird_dir(dir: &Path, out: &Path) -> Result<()> {
     if out.join("glyd.json").exists() {
         return Ok(());
     }
     let (model, usage) = (dir.to_string_lossy(), out.with_extension("usage.json"));
-    crate::hb_usage::run_with(&model, &usage, 512, &[0], &[], 256, true, crate::hb_usage::At::default())?;
-    crate::hb_pack::run(&model, out, std::thread::available_parallelism().map_or(8, |n| n.get()), &usage)
+    let inputs = crate::hb_usage::inputs_dir(&usage);
+    crate::hb_usage::keep_start(&inputs)?;
+    let pass = crate::hb_usage::run_with(&model, &usage, 512, &[0], &[], 256, true, crate::hb_usage::At::default());
+    crate::hb_usage::keep_stop()?;
+    pass?;
+    let made = crate::hb_pack::run(&model, out, std::thread::available_parallelism().map_or(8, |n| n.get()), &usage);
+    let _ = std::fs::remove_dir_all(&inputs);
+    made
 }
 
 /// `levelcheck [CASE...] [--level L] [--scratch DIR]`: each family on its random model at penguin and at each lossy level it runs, the

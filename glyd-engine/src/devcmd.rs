@@ -17,6 +17,10 @@
 //!   glyd-engine calibrate-experts MODEL OUT [--tokens 32768] [--devices 0,1 --split CUTS] [--context 4096] [--level wren [--places N | --dense N]] [--synthetic]   hummingbird's corpus pass (src/hb_usage.rs; a dense model's, src/hb_dense.rs: each product's input summed by column, --dense N of its last layers' matrices in RAM): the model on the
 //!                                                             engine over the calibration corpus, each MoE layer's router choices counted per expert into the usage file OUT (--level: a block level
 //!                                                             for a model whose lossless weights the GPUs do not hold; --places: on one GPU, N of a layer's experts there, the rest copied in)
+//!   glyd-engine hbstudy errors MODEL USAGE [--tokens 2048] [--out FILE] | hbstudy fake MODEL USAGE OUT [--share 40] [--rounding nearest|gptq|weighted] [--only gate_up|down]
+//!                                                             [--layers A-B] [--bits 2|3|4] [--experts 2|3]   where hummingbird's error comes from (src/hb_study.rs): each expert's output error at 2 and 3
+//!                                                             bits, to nearest and by GPTQ, on the corpus pass's kept inputs (calibrate-experts --inputs); fake: the release with its experts as a
+//!                                                             rounding makes them, decoded to its own dtype, run at penguin
 //!   glyd-engine tiercheck MODEL [--places 2] [--tokens 24] [--mode copy] [--layout i6] [--dense N] [--device-plan] [--against copy]   the dynamic route's model with every expert on GPU 0, then in the expert cache (src/tiering.rs; --dense: its last N layers'
 //!                                                             dense matrices in the computer's memory too, src/dense_ram.rs): every position's logits compared, the same bits in copy mode
 //!                                                             (--device-plan: the decode calls planned on the GPU, src/devplan.rs, and the decode step one graph, checked; --pairs: each host pair against
@@ -149,6 +153,7 @@ pub fn run(cmd: &str, a: &Args) -> Result<()> {
         "ship" => glyd_engine::ship::run(a),
         "hbtoy" => cmd_hbtoy(a),
         "calibrate-experts" => cmd_calibrate_experts(a),
+        "hbstudy" => cmd_hbstudy(a),
         "hbdcheck" => glyd_engine::hbd_mat::check(a),
         "gpuhold" => cmd_gpuhold(a),
         "tiercheck" => glyd_engine::tiering::check(a),
@@ -450,7 +455,29 @@ fn cmd_pack(a: &Args) -> Result<()> {
     if a.flag("layout") == Some("hummingbird") {
         // (a model the description builder maps, from the corpus pass's counts: src/hb_pack.rs; Nemotron 3 Super from an export: src/hbpack.rs)
         if let Some(usage) = a.flag("usage") {
-            return glyd_engine::hb_pack::run(model, Path::new(a.need(2, "OUT")?), a.num("threads", 16usize)?, Path::new(usage));
+            // (`--rounding nearest`: to nearest where the corpus pass kept the experts' inputs too; `--share P`: P% of a layer's experts at 3 bits)
+            // (`--rounding gptq` with parts: `-gu` its `down` to nearest, `-dN` `down`'s damping N%, `-pN` N tokens of the layer's moment beside an expert's)
+            let mut opts = glyd_engine::hb_pack::Opts { share: a.num("share", glyd_engine::hb_codec::HB40_PERCENT)?, ..Default::default() };
+            let r = a.flag("rounding").unwrap_or("gptq");
+            let bad = || Error(format!("--rounding {r}: nearest, or gptq (where the corpus pass kept the experts' inputs) with parts -gu, -dN, -pN"));
+            let mut parts = r.split('-');
+            match parts.next() {
+                Some("nearest") if r == "nearest" => opts.gptq = false,
+                Some("gptq") => {
+                    for p in parts {
+                        let n = || p[1..].parse::<f64>().map_err(|_| bad());
+                        match p {
+                            "gu" => opts.down = None,
+                            _ if p.starts_with('d') => opts.down = Some(n()? / 100.0),
+                            _ if p.starts_with('p') => opts.prior = n()?,
+                            _ => return Err(bad()),
+                        }
+                    }
+                }
+                _ => return Err(bad()),
+            }
+            let threads = a.num("threads", 16usize)?;
+            return glyd_engine::hb_pack::run_opts(model, Path::new(a.need(2, "OUT")?), threads, Path::new(usage), &opts, &|l| eprintln!("{l}"));
         }
         let codes = a.flag("codes").ok_or_else(|| {
             Error(
@@ -494,15 +521,56 @@ fn cmd_calibrate_experts(a: &Args) -> Result<()> {
         Some(l @ ("kestrel" | "linnet" | "wren")) => glyd_engine::levels::layout_of(l),
         Some(l) => return err(format!("--level {l}: penguin, kestrel, linnet or wren (the level the corpus pass runs the model at)")),
     };
-    glyd_engine::hb_usage::run_with(
+    // (`--inputs`: the experts' inputs, choices and weights kept beside OUT (OUT.inputs/) for the packer's error feedback)
+    let out = Path::new(a.need(2, "OUT")?);
+    if a.has("inputs") {
+        glyd_engine::hb_usage::keep_start(&glyd_engine::hb_usage::inputs_dir(out))?;
+    }
+    let r = glyd_engine::hb_usage::run_with(
         a.need(1, "MODEL")?,
-        Path::new(a.need(2, "OUT")?),
+        out,
         a.num("tokens", glyd_engine::hb_usage::TOKENS)?,
         &devices,
         &cuts,
         a.num("context", 4096usize)?,
         a.has("synthetic"),
         glyd_engine::hb_usage::At { layout, places: a.flag("places").map(|_| a.num("places", 0usize)).transpose()?, dense: a.num("dense", 0usize)? },
+    );
+    let kept = glyd_engine::hb_usage::keep_stop()?;
+    if a.has("inputs") {
+        eprintln!("{}: the inputs of {} layers' experts kept", glyd_engine::hb_usage::inputs_dir(out).display(), kept.len());
+    }
+    r
+}
+
+/// `hbstudy errors MODEL USAGE [--tokens N] [--out FILE]` | `hbstudy fake MODEL USAGE OUT [--share P] [--rounding R] [--only M] [--layers A-B] [--bits B]
+/// [--experts B]`: where hummingbird's error comes from, and a release whose experts are what a rounding makes of them (src/hb_study.rs).
+fn cmd_hbstudy(a: &Args) -> Result<()> {
+    let layers = match a.flag("layers") {
+        None => None,
+        Some(v) => {
+            let (x, y) = v.split_once('-').ok_or_else(|| Error(format!("--layers {v}: A-B")))?;
+            let n = |s: &str| s.trim().parse::<usize>().map_err(|_| Error(format!("--layers {v}: A-B")));
+            Some((n(x)?, n(y)?))
+        }
+    };
+    let plan = glyd_engine::hb_study::Plan {
+        share: a.num("share", glyd_engine::hb_codec::HB40_PERCENT)?,
+        rounding: a.flag("rounding").unwrap_or("nearest").to_string(),
+        only: a.flag("only").map(str::to_string),
+        layers,
+        bits: a.flag("bits").map(|_| a.num("bits", 3u32)).transpose()?,
+        experts_at: a.flag("experts").map(|_| a.num("experts", 3u32)).transpose()?,
+        ..glyd_engine::hb_study::Plan::default()
+    };
+    glyd_engine::hb_study::cmd(
+        a.need(1, "errors|fake")?,
+        a.need(2, "MODEL")?,
+        Path::new(a.need(3, "USAGE")?),
+        a.pos.get(4).map(Path::new).or(a.flag("out").map(Path::new)),
+        &plan,
+        a.num("tokens", 2048usize)?,
+        a.num("threads", 8usize)?,
     )
 }
 

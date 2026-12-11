@@ -4007,6 +4007,10 @@ pub fn planned(a: &crate::args::Args) -> Result<Planned, crate::ui::Refusal> {
     if let Some(l) = packed {
         p.notes.insert(0, format!("{model} {PACK_NOTE} {l} level: this is the plan of that level alone, the one `glyd run {model}` loads"));
     }
+    // (a hummingbird directory given by its path: which rounding made its experts, src/hb_pack.rs `HbDir::rounding`)
+    if let Some(hb) = crate::hb_pack::HbDir::open(std::path::Path::new(levels::split_tag(model).0)).ok().flatten() {
+        p.notes.push(crate::hb_pack::rounding_words(&hb.rounding).to_string());
+    }
     drop(margin_for);
     let recognised = config.recognised();
     Ok(Planned {

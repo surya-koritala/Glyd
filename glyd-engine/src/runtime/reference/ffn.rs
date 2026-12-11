@@ -17,13 +17,18 @@ fn activate(m: &Mlp, g: Option<f32>, u: f32) -> f32 {
 
 /// An MLP from its first product's sums (gate rows then up rows, or up alone) through `down`.
 fn finish(m: &Mlp, first: &[f32], down: impl FnOnce(&[f32]) -> Result<Vec<f32>>) -> Result<Vec<f32>> {
-    let h: Vec<f32> = if m.gated {
+    down(&activated(m, first))
+}
+
+/// The activation of an MLP's first product's sums (gate rows then up rows, or up alone): what `down` multiplies (hummingbird's packer weighs an expert's
+/// `down` by it, src/hb_codec.rs).
+pub(crate) fn activated(m: &Mlp, first: &[f32]) -> Vec<f32> {
+    if m.gated {
         let i = first.len() / 2;
         (0..i).map(|j| activate(m, Some(first[j]), first[i + j])).collect()
     } else {
         first.iter().map(|&u| activate(m, None, u)).collect()
-    };
-    down(&h)
+    }
 }
 
 /// The dense MLP of roles `{prefix}gate`, `{prefix}up` (or `{prefix}gate_up`), `{prefix}down`.
