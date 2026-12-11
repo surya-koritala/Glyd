@@ -186,7 +186,7 @@ fn a_dense_model_at_hummingbird_is_sized_by_the_recipe_and_loads_whole_on_a_16_g
     use crate::hb_dense::recipe_bytes;
     let (layers, dense) = (crate::support::row(crate::support::Family::Layers), crate::support::row(crate::support::Family::NemotronH));
     assert!(layers.hummingbird_dense() && !layers.hummingbird_one_gpu() && dense.hummingbird_one_gpu() && !dense.hummingbird_dense());
-    let granite = model_dir("dense-all", "granite-4.2-30b", GRANITE_42_30B);
+    let granite = model_dir("hbd", "granite-4.2-30b", GRANITE_42_30B);
     let granite = granite.to_str().unwrap();
     let f = planned(&args(&["fit", &format!("{granite}:hummingbird"), "--machine", "rtx4080s"])).unwrap();
     let c = f.plan.chosen.as_ref().unwrap_or_else(|| panic!("{:?}", f.refusal));
