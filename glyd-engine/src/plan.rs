@@ -9201,7 +9201,8 @@ mod tests {
     /// Intern-S2-Mobius (its banks), from their recorded headers (Intern-S2-Mobius's table of tensors too, its penguin the dynamic route's); and (2026-12-07)
     /// DeepSeek-V4's DSpark releases, DeepSeek-V4-Flash-DSpark and DeepSeek-V4-Pro-DSpark, the model with its drafter, from their recorded headers.
     /// Written anew 2026-12-10 for Intern-S2-Mobius's plans alone: its banks of experts in the expert cache, each once, where the GPU does not hold them;
-    /// and 2026-12-11 for granite-swash-3b-a600m's hummingbird plans alone (#429: its experts' level, refused before as the dense level's).
+    /// and 2026-12-11 for granite-swash-3b-a600m's hummingbird plans alone (#429: its experts' level, refused before as the dense level's); and
+    /// (2026-12-11) Qwen4-35B-A3B on the L4 at its block levels, served to 4 and to 8 at 4,096 tokens (#1076: the case `serve` refused after its load).
     /// `GLYD_WRITE_P2A=1` writes the file anew (only where a change in a plan is meant, and the diff of the file is then read).
     #[test]
     fn the_plans_are_the_recorded_ones() {
@@ -9225,6 +9226,7 @@ mod tests {
             ("Intern-S2-Mobius", recorded_release("Intern-S2-Mobius").0),
             ("DeepSeek-V4-Flash-DSpark", recorded_release("DeepSeek-V4-Flash-DSpark").0),
             ("DeepSeek-V4-Pro-DSpark", recorded_release("DeepSeek-V4-Pro-DSpark").0),
+            ("Qwen4-35B-A3B", recorded_release("Qwen4-35B-A3B").0),
         ];
         let mut got = serde_json::Map::new();
         for (name, text) in &configs {
@@ -9249,7 +9251,8 @@ mod tests {
                 | "DeepSeek-V4.1-Flash-1017"
                 | "Intern-S2-Mobius"
                 | "DeepSeek-V4-Flash-DSpark"
-                | "DeepSeek-V4-Pro-DSpark" => recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS)),
+                | "DeepSeek-V4-Pro-DSpark"
+                | "Qwen4-35B-A3B" => recorded_release(name).1.write(&dir.join(crate::sizes::GGUF_TENSORS)),
                 _ => {}
             }
             let model = dir.to_str().unwrap();
@@ -9262,9 +9265,15 @@ mod tests {
                 "GLM-5.3" | "Qwen3.8-2.4T-A95B" | "Kimi-K3.1-Pro" | "DeepSeek-V4.1-Flash-1017" | "DeepSeek-V4-Flash-DSpark" | "DeepSeek-V4-Pro-DSpark"
             );
             let variants: Vec<Vec<&str>> = if big { variants.into_iter().take(2).collect() } else { variants };
-            for preset in Machine::PRESETS.into_iter().filter(|p| !big || ["rtx4080s", "l4", "h100", "8xh100"].contains(p)) {
+            // (#1076: Qwen4's release on the L4 at its block levels, served to 4 and to 8 at 4,096 tokens: every user's states beside one context; its
+            // penguin and hummingbird, the dynamic route's, are the releases' above)
+            let qwen4 = *name == "Qwen4-35B-A3B";
+            let variants: Vec<Vec<&str>> =
+                if qwen4 { vec![vec!["--users", "4", "--context", "4096"], vec!["--users", "8", "--context", "4096"]] } else { variants };
+            let presets = Machine::PRESETS.into_iter().filter(|p| if qwen4 { *p == "l4" } else { !big || ["rtx4080s", "l4", "h100", "8xh100"].contains(p) });
+            for preset in presets {
                 let nvidia = Machine::preset(preset).unwrap().devices.iter().all(|d| d.vendor == Vendor::Nvidia);
-                for level in crate::levels::names_now() {
+                for level in crate::levels::names_now().into_iter().filter(|l| !qwen4 || ["kestrel", "linnet", "wren"].contains(l)) {
                     for v in variants.iter().filter(|v| v.is_empty() || nvidia) {
                         let tag = format!("{model}:{level}");
                         let mut words = vec!["fit", tag.as_str(), "--machine", preset];
