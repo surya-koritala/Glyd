@@ -1,2 +1,2 @@
-outcome: refused: config keys attn_output_gate, full_attention_interval
-why: Gated DeltaNet layers (linear_*), a mixer the class does not take
+outcome: refused: config keys mtp_num_experts, mtp_num_experts_per_tok, num_blocks
+why: routed experts in banks beside the layers (num_blocks) and each part's output times one plus a scale (layer_scale): kinds no recogniser reads yet
