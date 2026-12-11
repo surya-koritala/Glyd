@@ -647,8 +647,9 @@ mod tests {
     }
 
     /// Blocks cut from the middle of tensors of released quantized files (LFM3-1.7B's Q4_K_M, Q5_K_M, Q8_0 and Q4_0 files; Granite 4.2 3B's Q2_K, Q3_K_M,
-    /// Q4_1, Q5_0 and Q5_1 files), each with the values llama.cpp's own dequantization gave it (the same file rewritten in F32 by llama-quantize;
-    /// benchmarks/gpu/rtx4080s-gguf-quantized-2026-12-06 and benchmarks/gpu/m3-verification-2026-12-10/gguf): the same bits, for every type decoded.
+    /// Q4_1, Q5_0 and Q5_1 files; A.X-K2's IQ4_XS file, its IQ4_XS and IQ4_NL tensors), each with the values llama.cpp's own dequantization gave it (the
+    /// same file rewritten in F32 by llama-quantize, benchmarks/gpu/rtx4080s-gguf-quantized-2026-12-06 and benchmarks/gpu/m3-verification-2026-12-10/gguf;
+    /// for the IQ types ggml's `dequantize_row_*` of the tensor's bytes, read whole): the same bits, for every type decoded.
     #[test]
     fn blocks_of_released_files_decode_to_llama_cpps_values() {
         let mut seen: Vec<String> = Vec::new();
@@ -671,7 +672,9 @@ mod tests {
     #[test]
     fn what_is_not_whole_blocks_or_not_a_type_decoded_is_left() {
         let mut v = vec![1.0];
-        assert!(!dequantize(Q4_K, &[0; 143], &mut v) && !dequantize(16, &[0; 66], &mut v) && !dequantize(39, &[0; 17], &mut v) && !dequantize(0, &[0; 4], &mut v));
+        assert!(
+            !dequantize(Q4_K, &[0; 143], &mut v) && !dequantize(16, &[0; 66], &mut v) && !dequantize(39, &[0; 17], &mut v) && !dequantize(0, &[0; 4], &mut v)
+        );
         assert_eq!(v, [1.0]);
         assert!(dequantize(Q8_0, &[], &mut v) && v == [1.0]);
         // every type's block is the table's (src/gguf.rs)

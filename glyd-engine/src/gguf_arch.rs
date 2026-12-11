@@ -1406,9 +1406,9 @@ pub const REFUSED: &[(&[&str], &str, &str)] = &[
     (
         &["axk2"],
         "A.X-K2",
-        "its GGUF form is not mapped yet: no row reads its names (DeepSeek-V3.2's under llama.cpp's, with the gated norms' two products and the \
-         attention's gate apart from its queries), and the one file on the Hub, its maker's, holds its matrices as IQ4_XS and IQ4_NL, which the \
-         engine does not decode",
+        "its GGUF form is not mapped yet: no row reads its names (DeepSeek-V3.2's under llama.cpp's, with the gated norms' two products), and the \
+         file stores the release's one product of the queries and their gate as two tensors of half its columns each (the queries' rows read the \
+         normed latent, the gate's the raw one, the rest zeros), a join the rows cannot write",
     ),
     (
         &["ernie5_5"],
