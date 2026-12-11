@@ -1,0 +1,5 @@
+# The day-0 record: each release the nightly check of new releases took in (scripts/new_releases.sh), with the night it was first taken in and
+# how it loaded then (builder, generic, refused, gated, unread). Written by ci.yml's job new-releases (cargo xtask day0 add); the guide's page
+# "Day-0 support" is its table.
+repo	created	checked	outcome
+tencent/WePocketModel1.0-2B-MLX-4bit	2026-12-09	2026-12-11	builder
