@@ -844,10 +844,7 @@ fn ergo_is_sized_and_refused_from_its_releases() {
         // (hummingbird refused in words: its experts' outputs normed by their own weights, which the level's experts are not, #429)
         let (hb, blocks): (Vec<_>, Vec<_>) = plan.options.iter().partition(|o| o.level == "hummingbird");
         assert!(blocks.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
-        assert!(
-            hb.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("normed by a weight of their own"))),
-            "{machine}: {hb:?}"
-        );
+        assert!(hb.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("normed by a weight of their own"))), "{machine}: {hb:?}");
         assert!(plan.options[0].why.as_deref().is_some_and(|w| w.contains("at the penguin level takes about 1393.1 GiB of GPU memory")), "{machine}: {plan:?}");
     }
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
