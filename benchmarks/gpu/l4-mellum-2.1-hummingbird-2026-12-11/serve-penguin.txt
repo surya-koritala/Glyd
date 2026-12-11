@@ -1,0 +1,9 @@
+There is no pre-packed download of Mellum2.1-12B-A2.5B-Instruct at the penguin level.
+Mellum2.1-12B-A2.5B-Instruct at the penguin level is the release's own files, read as stored: nothing is packed, and every start reads them.
+Mellum2.1-12B-A2.5B-Instruct: about 15.3 GiB on the GPU at the penguin level (about 10.8 bits per weight, lossless: every weight is the original's), in place of 22.6 GiB of bf16.
+Plan: penguin level, 32768 tokens of context for each of 4 users: 15.3 GiB of weights on the GPU, 2.2 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 19.5 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 3m01s: Mellum2.1-12B-A2.5B-Instruct on the NVIDIA L4, 15.2 GiB of weights loaded (the plan counted 15.3 GiB), 32768 tokens of context.
+Up to 4 users at once.
+JetBrains/Mellum2.1-12B-A2.5B-Instruct:penguin is served at http://127.0.0.1:8604: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+glyd: SIGTERM: not taking requests; 0 in flight, waited for up to 30s
+glyd: drained: every request ended

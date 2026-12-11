@@ -1,0 +1,1 @@
+- Mellum runs at the hummingbird level: `glyd run JetBrains/Mellum2.1-12B-A2.5B-Instruct:hummingbird` makes its directory on the first run (about 5 minutes on an L4) and serves it from 5.1 GiB of GPU memory, where wren takes 6.4 GiB. Its quality fails the level's bar: KL 0.99 from wren over the fixed prefixes, the best token wren's at 69%.
