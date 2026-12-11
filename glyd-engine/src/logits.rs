@@ -6173,8 +6173,9 @@ pub fn make_model(a: &crate::args::Args) -> Result<()> {
 /// A small model that reads images (`lfm3-vl`, `granite-vision`, `minicpm-v`, `north`, `muse`) made servable: the release's own chat template (tests/fixtures), a tokenizer whose
 /// image token, and the marks around it, are the tokens config.json names by id, and `processor_config.json` with the image processor's settings of
 /// the small tower (LFM3-VL's and North's: the release's bounds and steps with the tower's patches; Granite Vision's: the tile processor's with the
-/// config's grids and tile; Muse Spark's: the release's processor with at most 256 tokens an image). With them `serve` reads an image part of a chat,
-/// and `towercheck` an image file.
+/// config's grids and tile; Muse Spark's: the release's processor with at most 256 tokens an image, and its feature extractor of audio beside, its
+/// clips' token the config's and their two marks tokens of their own). With them `serve` reads an image part of a chat (and a clip, Muse Spark's), and
+/// `towercheck` an image file.
 pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
     let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", dir.display())));
     let text = std::fs::read_to_string(dir.join("config.json")).map_err(|e| Error(format!("{}: {e}", dir.join("config.json").display())))?;
@@ -6189,7 +6190,7 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
     };
     let (template, marks, processor) = match case {
         // (Muse Spark's: the release's template writes an image part as its token alone, the processor puts the image's tokens between its two marks;
-        // the template's turns' marks tokens of their own too)
+        // a clip's likewise, `<|audio|>` the config's audio token; the template's turns' marks tokens of their own too)
         "muse" => (
             include_str!("../tests/fixtures/chat_muse_spark.jinja"),
             vec![
@@ -6197,8 +6198,10 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
                 ("<|message|>", 4081),
                 ("<|eom|>", 4082),
                 ("<|eot|>", 4083),
-                ("<|audio|>", 4084),
                 ("<|video|>", 4085),
+                ("<|soft_audio_start|>", 4086),
+                ("<|soft_audio_end|>", 4087),
+                ("<|audio|>", id("audio_token_id")?),
                 ("<|image_start|>", 4090),
                 ("<|image_end|>", 4091),
                 ("<|patch|>", id("image_token_id")?),
@@ -6260,7 +6263,13 @@ pub fn write_seeing_files(dir: &Path, case: &str) -> Result<()> {
         other => return err(format!("{other}: not a small model that reads images")),
     };
     write_serving_files_at(dir, template, &marks)?;
-    io(std::fs::write(dir.join("processor_config.json"), json!({"image_processor": processor, "processor_class": "ImageTextProcessor"}).to_string()))
+    let mut pc = json!({"image_processor": processor, "processor_class": "ImageTextProcessor"});
+    // (Muse Spark's feature extractor, the release's: the raw waveform at 24 kHz, 1,920 samples a token, zeros padded on the right)
+    if case == "muse" {
+        pc["feature_extractor"] = json!({"feature_extractor_type": "MuseSparkFeatureExtractor", "feature_size": 1, "padding_side": "right", "padding_value": 0.0,
+            "return_attention_mask": true, "samples_per_token": 1920, "sampling_rate": 24000});
+    }
+    io(std::fs::write(dir.join("processor_config.json"), pc.to_string()))
 }
 
 /// The chat template `logitsmodel --servable` writes for a case whose family's own is not made: each message's text on a line.
