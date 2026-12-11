@@ -11,7 +11,7 @@
 //! A quantized file (Q4_K_M, Q8_0 ...: tensors of the types `gguf_quant` decodes, each tensor by its own type) is read the same way: every quantized tensor is decoded to the values llama.cpp
 //! computes from it and stored as bf16, rounded to the nearest (a matrix the file keeps in F16 or F32 too). The weights are then the file's quantized ones, as lossy as the file is, held at
 //! 16 bits: said when the file is read, kept in the directory's `gguf-source.json` (`quantized_of`) and repeated wherever a command would call the weights the release's. A type not decoded (the
-//! IQ and ternary types, MXFP4, one this does not know) is refused, naming the types the file holds.
+//! IQ types but IQ4_NL and IQ4_XS, the ternary types, MXFP4, one this does not know) is refused, naming the types the file holds.
 
 use crate::args::Args;
 use crate::ffi::{err, Error, Result};
@@ -1342,8 +1342,10 @@ fn is_quant(q: &str) -> bool {
 /// The quantizations a model's file is looked for by where none is asked for, the first there is: the 16-bit ones (the release's weights, where every
 /// value is a bf16 value), then the quantized ones from the nearest to the release to the farthest (each is held as bf16 once decoded, so a smaller
 /// file saves a download and no memory).
-const ORDER: [&str; 17] =
-    ["bf16", "f32", "f16", "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_1", "q5_0", "q4_k_m", "q4_k_s", "q4_1", "q4_0", "q3_k_l", "q3_k_m", "q3_k_s", "q2_k"];
+const ORDER: [&str; 19] = [
+    "bf16", "f32", "f16", "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_1", "q5_0", "q4_k_m", "q4_k_s", "q4_1", "q4_0", "iq4_nl", "iq4_xs", "q3_k_l", "q3_k_m",
+    "q3_k_s", "q2_k",
+];
 
 /// Which of the GGUF files `names` (a directory's or a repo's) to run: the one whose name ends with the quantization `want` (`Q4_K_M`, any case) where
 /// one is asked for; else the BF16 one, else F32, else F16, else the quantized one nearest the release (`ORDER`; as the names say: the file's own header
@@ -2221,27 +2223,38 @@ mod tests {
     #[test]
     fn a_gguf_of_types_not_decoded_is_refused_naming_them() {
         let dir = temp("quant");
-        let file = dir.join("tiny-IQ4_XS.gguf");
+        let file = dir.join("tiny-TQ2_0.gguf");
         let mut b = Build::new();
         b.s("general.architecture", "qwen3");
         b.tensor("token_embd.weight", &[32, 2], 8, &[0; 68]).tensor("blk.0.attn_norm.weight", &[4], 0, &[0; 16]).tensor(
             "blk.0.attn_q.weight",
             &[256],
-            23,
-            &[0; 136],
+            35,
+            &[0; 66],
         );
-        b.tensor("blk.0.attn_k.weight", &[256], 23, &[0; 136]).tensor("blk.0.attn_v.weight", &[32], 39, &[0; 17]).tensor("x", &[4], 77, &[0; 4]);
+        b.tensor("blk.0.attn_k.weight", &[256], 35, &[0; 66]).tensor("blk.0.attn_v.weight", &[32], 39, &[0; 17]).tensor("x", &[4], 77, &[0; 4]);
         std::fs::write(&file, b.bytes()).unwrap();
         let e = materialize(&file, &dir.join("cache"), &|_| {}).unwrap_err();
         assert_eq!(e.code, crate::ui::CANNOT);
         let e = e.to_string();
         // (the Q8_0 tensor is one it decodes: not in the list)
         assert!(
-            e.contains("IQ4_XS (2 tensors), MXFP4 (1 tensors), type 77 (1 tensors), which the engine does not decode") && e.contains("Q4_K, Q5_K and Q6_K"),
+            e.contains("TQ2_0 (2 tensors), MXFP4 (1 tensors), type 77 (1 tensors), which the engine does not decode") && e.contains(gguf_quant::NAMES),
             "{e}"
         );
         assert!(!dir.join("cache").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The IQ types decoded are quantized types like the others: a file of them is said to be quantized, naming them, and none of its tensors is refused.
+    #[test]
+    fn a_gguf_of_iq_types_is_said_quantized() {
+        let mut b = Build::new();
+        b.s("general.architecture", "qwen3");
+        b.tensor("blk.0.attn_q.weight", &[256], 23, &[0; 136]).tensor("blk.0.attn_k.weight", &[32], 20, &[0; 18]);
+        let g = Gguf::parse(&b.bytes()).unwrap();
+        assert_eq!(quantized(&g).as_deref(), Some("IQ4_XS (1 tensors), IQ4_NL (1 tensors)"));
+        assert!(unsupported_types(&g).is_empty());
     }
 
     /// Bytes for a test's quantized blocks: a fixed sequence, the half floats in them (the two bytes at each of `halves` in a block of `size`) made finite.
@@ -2386,8 +2399,9 @@ mod tests {
         assert_eq!(super::choose(&["m-QAD-Q4_0.gguf", "m-Q4_K_M.gguf"], Some("Q4_0")).unwrap(), "m-QAD-Q4_0.gguf");
         let e = super::choose(&["m-Q4_K_M.gguf", "m-Q8_0.gguf"], Some("Q6_K")).unwrap_err().to_string();
         assert!(e.contains("none of the GGUF files here is Q6_K (m-Q4_K_M.gguf, m-Q8_0.gguf)"), "{e}");
-        let e = choose(&["m-IQ4_XS.gguf", "m-NVFP4.gguf"]).unwrap_err().to_string();
-        assert!(e.contains("m-IQ4_XS.gguf, m-NVFP4.gguf") && e.contains("picks by its name"), "{e}");
+        assert_eq!(choose(&["m-IQ4_XS.gguf", "m-NVFP4.gguf", "m-Q3_K_M.gguf"]).unwrap(), "m-IQ4_XS.gguf");
+        let e = choose(&["m-TQ2_0.gguf", "m-NVFP4.gguf"]).unwrap_err().to_string();
+        assert!(e.contains("m-TQ2_0.gguf, m-NVFP4.gguf") && e.contains("picks by its name"), "{e}");
         assert_eq!(
             ["m-Q4_K_M.gguf", "a/m.BF16.gguf", "m-Q5_K_M-00001-of-00002.gguf", "Qwen3-8B-q8_0.gguf", "m-IQ4_XS.gguf", "model.gguf", "m-8b.gguf"].map(quant_of),
             [Some("q4_k_m"), Some("bf16"), Some("q5_k_m"), Some("q8_0"), Some("iq4_xs"), None, None].map(|q| q.map(String::from))
@@ -2653,9 +2667,9 @@ mod tests {
         // refusals, with nothing made
         let before = std::fs::read_dir(&dir).unwrap().count();
         let mut q = Build::new();
-        q.s("general.architecture", "qwen3").tensor("blk.0.attn_q.weight", &[256], 23, &[0; 136]);
+        q.s("general.architecture", "qwen3").tensor("blk.0.attn_q.weight", &[256], 35, &[0; 66]);
         let e = plan_dir(&Gguf::parse(&q.bytes()).unwrap(), "q.gguf", &dir, &|_| None).unwrap_err();
-        assert!(e.code == crate::ui::CANNOT && e.to_string().contains("IQ4_XS (1 tensors)"), "{e}");
+        assert!(e.code == crate::ui::CANNOT && e.to_string().contains("TQ2_0 (1 tensors)"), "{e}");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }

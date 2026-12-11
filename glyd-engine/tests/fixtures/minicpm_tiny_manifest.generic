@@ -1,2 +1,2 @@
-outcome: refused: config keys attn_output_gate, full_attention_interval
-why: Gated DeltaNet layers (linear_*), a mixer the class does not take
+outcome: equal
+why: the Qwen3.5 layout's text model with families/qwen3_5.toml, its vision tower and merger left unread by families/minicpm_v.toml, as the builder leaves them

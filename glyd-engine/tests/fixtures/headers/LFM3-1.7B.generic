@@ -1,2 +1,2 @@
-outcome: refused: config keys conv_L_cache, conv_bias
-why: the gated short convolution (conv_L_cache), a mixer the class does not take
+outcome: equal
+why: short convolutions and attention layers with a gate a head, sandwich norms, the MLP under Meta's names: the files with families/lfm3.toml (the final norm's name, the gate, the activation, the proportional rotary) read as the builder reads them

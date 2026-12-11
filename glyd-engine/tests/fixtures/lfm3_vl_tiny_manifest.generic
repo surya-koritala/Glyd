@@ -1,2 +1,2 @@
-outcome: refused: config keys conv_L_cache, conv_bias
-why: the gated short convolution (conv_L_cache), a mixer the class does not take
+outcome: refused: unrecognised: model.multi_modal_projector.
+why: the vision tower and its projector, which LFM3-VL's builder reads (lfm3_tower) and no recogniser does; its text model reads as LFM3's

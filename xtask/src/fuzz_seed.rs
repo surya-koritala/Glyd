@@ -128,7 +128,16 @@ impl Seeds {
                 13100,
             ),
         )?;
-        self.put("gguf", "synthetic-no-family", &Self::synthetic_gguf("olmo9", &[("blk.0.attn_norm.weight", &[64], 0, 0)], 9000))
+        self.put("gguf", "synthetic-no-family", &Self::synthetic_gguf("olmo9", &[("blk.0.attn_norm.weight", &[64], 0, 0)], 9000))?;
+        // (blocks cut from released quantized files, the decoders' own test's: one seed a cut, which the target reads as blocks of every type)
+        let cuts = String::from_utf8(self.tracked("glyd-engine/tests/fixtures/gguf/quantized-blocks.jsonl")).unwrap_or_default();
+        for (i, line) in cuts.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let cut = Json::parse(line).map_err(|e| fail(format!("quantized-blocks.jsonl line {}: {}", i + 1, e.msg)))?;
+            let (ty, hex) = (cut.get("type").and_then(Json::str).unwrap_or("?"), cut.get("blocks").and_then(Json::str).unwrap_or(""));
+            let bytes: Vec<u8> = hex.as_bytes().chunks_exact(2).filter_map(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()).collect();
+            self.put("gguf", &format!("blocks-{i}-{ty}"), &bytes)?;
+        }
+        Ok(())
     }
 
     /// A GGUF of the architecture `arch` with the standard keys of a small model (`{arch}.*`), a vocabulary of three tokens, an embedding, a query product
