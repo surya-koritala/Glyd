@@ -457,6 +457,25 @@ mod tests {
         }
     }
 
+    /// One block of each IQ4 type worked by hand: the values written out, not computed by the test.
+    #[test]
+    fn iq4_blocks_worked_by_hand() {
+        // IQ4_NL: d = 0.5 (f16 0x3800); byte 0 = 0x80 (value 0 code 0: -127, value 16 code 8: 1), byte 1 = 0xf7 (value 1 code 7: -10, value 17 code 15:
+        // 113), the other bytes 0 (code 0 for both of their values)
+        let mut b = vec![0x00, 0x38, 0x80, 0xf7];
+        b.resize(18, 0);
+        let v = decoded(IQ4_NL, &b);
+        assert_eq!((v[0], v[16], v[1], v[17], v[2], v[31]), (-63.5, 0.5, -5.0, 56.5, -63.5, -63.5));
+        // IQ4_XS: d = 0.25 (0x3400); run 0's scale 33 (low four bits 1 in byte 4's low half, high two 0b10 in bits 0..2 of the two high bytes) stands
+        // for 1, run 1's 31 (low 15 in byte 4's high half, high 0b01 at bits 2..4) for -1, the other runs' 0 for -32
+        let mut b = vec![0x00, 0x34, 0x06, 0x00, 0xf1, 0x00, 0x00, 0x00];
+        b.resize(136, 0);
+        b[8] = 0x8f; // run 0: value 0 code 15 (113), value 16 code 8 (1)
+        b[8 + 16] = 0x09; // run 1: value 32 code 9 (13), value 48 code 0 (-127)
+        let v = decoded(IQ4_XS, &b);
+        assert_eq!((v[0], v[16], v[1], v[32], v[48], v[33], v[64], v[255]), (28.25, 0.25, -31.75, -3.25, 31.75, 31.75, 1016.0, 1016.0));
+    }
+
     /// IQ4_NL and IQ4_XS: codes and scales packed by the format's definition, and the values the definition gives them (a code a level of the 16; an
     /// IQ4_XS run's 6-bit scale standing for -32..32).
     #[test]
