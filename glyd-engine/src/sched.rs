@@ -559,6 +559,12 @@ pub trait ModelStep {
     fn expert_cache_size(&self) -> Option<(u64, u64)> {
         None
     }
+    /// How many more sequences of `tokens` tokens each the step's own cache holds now beside the ones it holds (#589: blocks free, or kept by name and held by
+    /// no sequence, in every group of the cache), the blocks the slots `giving` alone hold (finished sequences kept for a next turn, given up for room) counted as
+    /// had. None: the step's cache is its slots (or the scheduler's pages), each a whole sequence's.
+    fn room_for(&self, _tokens: usize, _giving: &[i32]) -> Option<usize> {
+        None
+    }
     /// The step's expert cache's places made again at `share` of the number it was loaded with (1.0: all of them), at least the experts a token takes: asked
     /// between steps, with no step in flight, and no sequence sent back for it (the experts the places no longer hold are copied in from the computer's
     /// memory as they are asked for, the products over the places the same). The bytes they then hold. A GPU without the memory for a layer's new places
@@ -713,6 +719,17 @@ pub struct Stats {
     pub paused: u64,
     pub paused_ns: u64,
     pub paused_most_ns: u64,
+    /// The sequences sent back to wait, by why (`ops::SENT_BACK`: room, priority, memory, taken back); they add up to `preempted`.
+    pub sent_back: [u64; 4],
+}
+
+/// Why a sequence is sent back to wait (`Stats::sent_back`, `ops::SENT_BACK`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sent {
+    Room = 0,
+    Priority = 1,
+    Memory = 2,
+    TakenBack = 3,
 }
 
 /// How a sequence sent back for room gives its cache up (docs/design/runtime.md section 5, "Preemption").
@@ -748,6 +765,8 @@ pub fn stats_json_of(rt: &Context) -> String {
     let experts = crate::offload::stats_field();
     // (the host tier of KV pages, where it was asked for: on with its figures, or off with why; src/kv_host.rs)
     let experts = format!("{experts}{}", rt.figures.kv_host.stats_field());
+    // (the scheduler's steps and the sequences sent back by why, #589: the same figures as /metrics')
+    let experts = format!("{experts}{}", steps_field(&rt.figures));
     // a development build's figures are all of them; a release build's are the counts a user reads
     if cfg!(feature = "dev") {
         format!(
@@ -760,6 +779,25 @@ pub fn stats_json_of(rt: &Context) -> String {
             v[0], v[2], v[29], v[3], v[4], v[5], v[6], v[34]
         )
     }
+}
+
+/// The scheduler's steps in /stats (#589), as `,"step":{...},"sent_back":{...}`: the steps, their time in all (ms), their prompt tokens, their rows that decode
+/// and those rows' KV tokens, and the last step's figures with the queue it left; the sequences sent back by why.
+pub(crate) fn steps_field(f: &crate::ops::Figures) -> String {
+    let (n, secs, prefill, rows, kv) = f.steps.totals();
+    let l = f.steps.last();
+    let why: Vec<String> = crate::ops::SENT_BACK.iter().zip(&f.sent_back).map(|(r, c)| format!("\"{r}\":{}", c.load(Relaxed))).collect();
+    format!(
+        ",\"step\":{{\"count\":{n},\"ms\":{:.3},\"prefill_tokens\":{prefill},\"decode_rows\":{rows},\"decode_kv_tokens\":{kv},\"last\":{{\"ms\":{:.3},\"prefill_tokens\":{},\"decode_rows\":{},\"decode_kv_tokens\":{},\"queued\":{},\"queued_uncached_tokens\":{}}}}},\"sent_back\":{{{}}}",
+        secs * 1e3,
+        l.ns as f64 / 1e6,
+        l.prefill_tokens,
+        l.decode_rows,
+        l.decode_kv_tokens,
+        l.queued,
+        l.queued_uncached,
+        why.join(",")
+    )
 }
 
 /// A step behind a reference (an engine handed over as `conv::Gen::as_step` gives it).
@@ -946,6 +984,9 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn expert_cache_size(&self) -> Option<(u64, u64)> {
         (**self).expert_cache_size()
+    }
+    fn room_for(&self, tokens: usize, giving: &[i32]) -> Option<usize> {
+        (**self).room_for(tokens, giving)
     }
     fn resize_experts(&mut self, share: f64) -> Result<u64> {
         (**self).resize_experts(share)
@@ -1292,6 +1333,8 @@ struct Flight {
     /// The prompt chunks: sequence, tokens, and whether the chunk ends the prompt (its sample the head's next row after the rows' and the earlier last chunks').
     picks: Vec<(u64, usize, bool)>,
     used: usize,
+    /// Its rows' tokens in the KV cache, each row's sequence's length at its step (`ops::Step::decode_kv_tokens`).
+    kv: u64,
     t: std::time::Instant,
     t0: f64,
     /// Whether every sequence that samples in it takes the step's own largest logit (greedy, no log-probabilities): the next step can then read the tokens on the GPU
@@ -1873,8 +1916,10 @@ impl<B: ModelStep> Sched<B> {
         }
     }
 
+    /// The scheduler at work for a server in `rt` (`server::work_with`): its figures there from now on, the capacity answer before its first round too.
     pub fn set_context(&mut self, rt: Arc<Context>) {
         self.rt = rt;
+        self.gauges();
     }
 
     /// The sequences that run at once at most.
@@ -2262,6 +2307,34 @@ impl<B: ModelStep> Sched<B> {
         waiting + self.active.iter().filter(|s| s.prefilling).map(|s| s.tokens.len().saturating_sub(s.done) as u64).sum::<u64>()
     }
 
+    /// A step landed (#589): its time (ns), its prompt tokens, its rows that decode and their tokens in the KV cache, told to the figures with the queue as
+    /// it stands (`ops::Steps`).
+    fn stepped(&self, ns: u64, prefill: usize, rows: usize, kv: u64) {
+        let (queued, queued_uncached) = (self.waiting.len() as u64, self.queued_uncached());
+        self.rt.figures.steps.step(crate::ops::Step {
+            ns,
+            prefill_tokens: prefill as u64,
+            decode_rows: rows as u64,
+            decode_kv_tokens: kv,
+            queued,
+            queued_uncached,
+        });
+    }
+
+    /// How many more sequences of `tokens` tokens fit now beside the running ones (#589, `ops::Capacity`): the scheduler's places left (its users less
+    /// those running; a kept sequence gives its slot up), and the room the cache has for them: the step's own (`ModelStep::room_for`), else the scheduler's
+    /// pages, else a slot each. Waiting sequences take it first.
+    pub fn room_for(&self, tokens: usize) -> usize {
+        let places = self.users.saturating_sub(self.active.len() + self.loading.len());
+        let kept: Vec<i32> = self.kept.iter().map(|k| k.slot).collect();
+        let room = match (&self.free, self.be.room_for(tokens, &kept)) {
+            (_, Some(n)) => n,
+            (Some(_), None) => places,
+            (None, None) => self.pager.available() / tokens.div_ceil(PAGE).max(1),
+        };
+        room.min(places)
+    }
+
     /// The tokens of a waiting sequence's prompt the cache holds now, without taking them (`Seq::uncached` is the rest): on shared pages the run of named pages
     /// it begins with, on a slot step that finds blocks by name what it holds by them, else the start a kept sequence of its scope holds (at least KEEP_LEAST
     /// tokens and half of what it keeps, as `take_slot` goes on in one). A sequence swapped to the host has its own cache to copy back: none of it is run again.
@@ -2329,6 +2402,20 @@ impl<B: ModelStep> Sched<B> {
             let copies = self.be.host_copies().unwrap_or(crate::kv_host::Copies { rates: h.rates, ..Default::default() });
             self.rt.figures.kv_host.set_copies(&copies);
         }
+        for (a, v) in self.rt.figures.sent_back.iter().zip(st.sent_back) {
+            a.store(v, Relaxed);
+        }
+        // (the caches' sizes and how many more sequences of a few lengths fit now, #589: the longest one holds, and 32,768, 8,192 and 2,048 tokens below it)
+        let c = &self.rt.figures.capacity;
+        c.users.store(self.users as u64, Relaxed);
+        let (kv, kv_full) = self.be.cache_size().unwrap_or((0, 0));
+        let (ex, ex_full) = self.be.expert_cache_size().unwrap_or((0, 0));
+        for (a, v) in [(&c.kv_bytes, kv), (&c.kv_planned_bytes, kv_full), (&c.expert_bytes, ex), (&c.expert_planned_bytes, ex_full)] {
+            a.store(v, Relaxed);
+        }
+        let window = self.be.window();
+        let lengths = std::iter::once(window).chain([32_768, 8_192, 2_048].into_iter().filter(|&t| t < window));
+        c.set_lengths(&lengths.take(crate::ops::CAPACITY_LENGTHS).map(|t| (t as u64, self.room_for(t) as u64)).collect::<Vec<_>>());
         for (a, v) in self.rt.sched.iter().zip([
             st.prompt,
             st.hit,
@@ -2573,6 +2660,7 @@ impl<B: ModelStep> Sched<B> {
             self.replays(&mut s);
             s.resumed.fetch_add(1, Relaxed);
             self.stats.preempted += 1;
+            self.stats.sent_back[Sent::Memory as usize] += 1;
             sent += 1;
             let at = self.place(&s, true);
             self.waiting.insert(at, s);
@@ -3232,7 +3320,7 @@ impl<B: ModelStep> Sched<B> {
             self.land(f)?;
             return Ok(true);
         }
-        self.preempt(v, true)?;
+        self.preempt(v, true, Sent::Priority)?;
         Ok(true)
     }
 
@@ -3578,7 +3666,7 @@ impl<B: ModelStep> Sched<B> {
                     self.relanded = true;
                     continue;
                 }
-                self.preempt(victim, true)?;
+                self.preempt(victim, true, Sent::Room)?;
             }
         }
         loop {
@@ -3596,7 +3684,7 @@ impl<B: ModelStep> Sched<B> {
                 }
                 None => {
                     let victim = self.victim();
-                    self.preempt(victim, true)?;
+                    self.preempt(victim, true, Sent::Room)?;
                 }
             }
         }
@@ -3694,7 +3782,7 @@ impl<B: ModelStep> Sched<B> {
                 continue;
             }
             let solo = !alone && self.active[i].tries >= 2;
-            let at = self.preempt(i, false)?;
+            let at = self.preempt(i, false, Sent::TakenBack)?;
             let s = &mut self.waiting[at];
             s.solo |= solo;
             s.after = if s.solo { Vec::new() } else { others.iter().chain(before.iter()).copied().collect() };
@@ -3706,7 +3794,8 @@ impl<B: ModelStep> Sched<B> {
     /// A sequence sent back to wait, first in the queue (by priority: in its place by `rank`), and its place there. With `swap` (sent back for room, its cache whole), where `swap_pays`: its cache copied to the host (`ModelStep::swap_out`; its full blocks
     /// named first, as `give_back` names them), to be copied back and go on from where it is. Otherwise, or where the host's area has no room: its full pages go to the cache, the rest are cleared,
     /// and it is run again from its tokens.
-    fn preempt(&mut self, i: usize, swap: bool) -> Result<usize> {
+    fn preempt(&mut self, i: usize, swap: bool, why: Sent) -> Result<usize> {
+        self.stats.sent_back[why as usize] += 1;
         // (not one with tokens in the step in flight, whose cache is not what its tokens say until that step lands: `ensure_pages` lands it first where a swap would pay)
         if swap && !self.flying(self.active[i].id) && self.swap_pays(&self.active[i]) {
             let slot = self.active[i].pages[0];
@@ -4210,6 +4299,7 @@ impl<B: ModelStep> Sched<B> {
             );
         }
         drop(jobs);
+        self.stepped(t.elapsed().as_nanos() as u64, used, 0, 0);
         self.stats.prefill_ns += t.elapsed().as_nanos() as u64;
         self.stats.pass_ns += t.elapsed().as_nanos() as u64;
         self.stats.pass_tokens += used as u64;
@@ -4409,9 +4499,10 @@ impl<B: ModelStep> Sched<B> {
         let (t, t0) = (std::time::Instant::now(), crate::monitor::clock());
         self.be.procs(procs);
         self.be.draws(&asks);
+        let kv = rows.iter().map(|r| r.pos as u64 + 1).sum();
         let l = self.be.launch(&rows, &jobs)?;
         drop((rows, jobs));
-        Ok(Flight { l, rows: plan.rows.iter().map(|r| r.0).collect(), picks, used: plan.used, t, t0, on_device })
+        Ok(Flight { l, rows: plan.rows.iter().map(|r| r.0).collect(), picks, used: plan.used, kv, t, t0, on_device })
     }
 
     /// A launched step's samples (`ModelStep::finish`) taken: each decode row's token chosen and sent, each prompt chunk's tokens counted (a prompt's first token at its last), and the sequences
@@ -4435,6 +4526,7 @@ impl<B: ModelStep> Sched<B> {
             );
         }
         let took = f.t.elapsed().as_nanos() as u64;
+        self.stepped(took, f.used, n_rows, f.kv);
         if n_rows > 0 {
             self.stats.decode_ns += took;
             self.stats.steps += 1;
@@ -4523,6 +4615,7 @@ impl<B: ModelStep> Sched<B> {
         let t = std::time::Instant::now();
         self.be.procs(procs);
         let samples = self.be.launch(&rows, &[]).and_then(|l| self.be.finish(l))?.0;
+        self.stepped(t.elapsed().as_nanos() as u64, 0, rows.len(), rows.iter().map(|r| r.pos as u64 + 1).sum());
         self.stats.decode_ns += t.elapsed().as_nanos() as u64;
         self.stats.steps += 1;
         self.stats.rows += rows.len() as u64;
@@ -4560,9 +4653,10 @@ impl<B: ModelStep> Sched<B> {
             return Ok(false);
         }
         let row = Row::new(s.tokens[s.done], s.done, &s.pages);
-        let t = std::time::Instant::now();
+        let (t, kv) = (std::time::Instant::now(), row.pos as u64 + 1);
         let Some(toks) = self.be.draft(&row, if s.greedy { None } else { Some(&mut s.sampler) })? else { return Ok(false) };
         self.stats.before_ns += t.duration_since(tb).as_nanos() as u64;
+        self.stepped(t.elapsed().as_nanos() as u64, 0, 1, kv);
         self.stats.decode_ns += t.elapsed().as_nanos() as u64;
         (self.stats.steps, self.stats.rows) = (self.stats.steps + 1, self.stats.rows + 1);
         self.stats.by_rows[1] += 1;
@@ -5028,6 +5122,115 @@ pub(crate) mod tests {
         run(&mut s);
         assert_eq!((fig(30), fig(31)), (0, 0));
         drop(rx);
+    }
+
+    /// #589: each step's figures (`ops::Steps`) add up, over a run, to the requests' own: the steps' prompt tokens to the prompts' tokens, their rows that
+    /// decode to the tokens written less each sequence's first (its prompt's pass wrote it), their rows' KV tokens to each row's sequence's length at its step;
+    /// every sequence's queue, prompt, decode and whole time observed once; and /stats and /metrics say them. With a prompt's pass apart from the rows that
+    /// decode, and with rounds that are one step of both.
+    #[test]
+    fn the_steps_add_up_to_the_requests() {
+        for one_step in [false, true] {
+            let rt = Context::new();
+            let mut f = Fake::new(128, 32);
+            f.one_step = one_step;
+            let mut s = Sched::new(f, 4).in_context(rt.clone());
+            let lens = [20usize, 45, 7, 70, 33, 12];
+            let rx: Vec<_> = lens.iter().enumerate().map(|(k, &n)| add(&mut s, prompt(k as u32 + 900, n), 9).0).collect();
+            run(&mut s);
+            let outs: Vec<Vec<u32>> = rx.iter().map(|r| collect(r).0).collect();
+            let (steps, secs, prefill, rows, kv) = rt.figures.steps.totals();
+            let written: usize = outs.iter().map(Vec::len).sum();
+            let kv_want: u64 = lens.iter().zip(&outs).map(|(&p, o)| (1..o.len()).map(|j| (p + j) as u64).sum::<u64>()).sum();
+            assert_eq!((prefill, rows, kv), (lens.iter().sum::<usize>() as u64, (written - lens.len()) as u64, kv_want), "one step {one_step}");
+            assert!(steps >= s.stats.steps && steps > 0 && secs >= 0.0, "{steps} {}", s.stats.steps);
+            assert_eq!(rt.figures.steps.tokens.count(), steps);
+            assert_eq!(rt.figures.steps.tokens.sum() as u64, prefill + rows);
+            let f = &rt.figures;
+            assert_eq!(
+                [f.queue_time.count(), f.prefill_time.count(), f.decode_time.count(), f.inference_time.count()],
+                [lens.len() as u64; 4],
+                "a phase each sequence"
+            );
+            // (the last step's queue: none waits at the end)
+            let last = f.steps.last();
+            assert!(last.queued == 0 && last.queued_uncached == 0 && last.ns > 0 || last.ns == 0, "{last:?}");
+            let stats = stats_json_of(&rt);
+            let v: serde_json::Value = serde_json::from_str(&stats).unwrap_or_else(|e| panic!("{e}: {stats}"));
+            assert_eq!(
+                (v["step"]["count"].as_u64(), v["step"]["prefill_tokens"].as_u64(), v["step"]["decode_rows"].as_u64()),
+                (Some(steps), Some(prefill), Some(rows))
+            );
+            assert_eq!(v["sent_back"]["room"].as_u64(), Some(0), "{stats}");
+            let life = crate::ops::Life::default();
+            let text = crate::ops::render_of(&rt, &crate::ops::State { model: "m", ready: true, life: &life, engine: true });
+            for line in [
+                format!("glyd_step_prefill_tokens_total {prefill}\n"),
+                format!("glyd_step_decode_rows_total {rows}\n"),
+                format!("glyd_step_decode_kv_tokens_total {kv}\n"),
+                format!("glyd_step_duration_seconds_count {steps}\n"),
+                format!("glyd_iteration_tokens_total_count {steps}\n"),
+                format!("glyd_request_queue_time_seconds_count {}\n", lens.len()),
+                "glyd_sequences_sent_back_total{reason=\"room\"} 0\n".to_string(),
+            ] {
+                assert!(text.contains(&line), "{line} in {text}");
+            }
+        }
+    }
+
+    /// #589: sequences sent back for room are counted by why (`glyd_sequences_sent_back_total{reason="room"}`), and the reasons add up to the preempted.
+    #[test]
+    fn sequences_sent_back_for_room_are_counted_by_why() {
+        let rt = Context::new();
+        // (12 pages of 16 tokens: four sequences of 60 tokens do not fit at once, each alone does)
+        let mut s = Sched::new(Fake::new(12, 16), 4).in_context(rt.clone());
+        let rx: Vec<_> = (0..4).map(|k| add(&mut s, prompt(k + 300, 30), 30).0).collect();
+        run(&mut s);
+        for r in &rx {
+            collect(r);
+        }
+        let room = s.stats.sent_back[Sent::Room as usize];
+        assert!(
+            room > 0 && room == s.stats.preempted && s.stats.sent_back.iter().sum::<u64>() == s.stats.preempted,
+            "{:?} {}",
+            s.stats.sent_back,
+            s.stats.preempted
+        );
+        assert_eq!(rt.figures.sent_back[0].load(Relaxed), room);
+    }
+
+    /// #589: how many more sequences of a few lengths fit now (`ops::Capacity`, /v1/glyd/status' `capacity`, /metrics' `glyd_capacity_sequences`): the pages the
+    /// scheduler's cache has free over a sequence's pages, at most the places its users leave; the longest a sequence holds first. Each round says it again.
+    #[test]
+    fn the_capacity_is_the_room_and_the_places_left() {
+        let rt = Context::new();
+        // (64 pages of 16 tokens: a sequence holds 1,024 tokens at most; said as the server sets the scheduler to work, before its first round)
+        let mut s = Sched::new(Fake::new(64, 32), 4);
+        s.set_context(rt.clone());
+        let c = &rt.figures.capacity;
+        assert_eq!(c.users.load(Relaxed), 4);
+        // (empty: a sequence of 1,024 tokens takes the 64 pages; one of the scheduler's 4 places for each)
+        assert_eq!(c.lengths(), [(1024, 1)]);
+        assert_eq!(s.room_for(100), 4, "the places bound it");
+        assert_eq!(s.room_for(16 * 20), 3, "64 pages over 20 a sequence");
+        // (a sequence of 100 prompt tokens running, its first chunk run: its pages are not had, and its place)
+        let rx = add(&mut s, prompt(5, 100), 40).0;
+        s.tick().unwrap();
+        let held = s.pager.pages() - s.pager.available();
+        assert!(held > 0, "{held}");
+        assert_eq!(s.room_for(64), ((64 - held) / 4).min(3));
+        assert_eq!(c.lengths(), [(1024, s.room_for(1024) as u64)]);
+        assert_eq!(s.room_for(1024), 0, "a whole sequence's pages are not free beside one");
+        let status = crate::monitor::json("m", 1024, false, &rt);
+        let v: serde_json::Value = serde_json::from_str(&status).unwrap_or_else(|e| panic!("{e}: {status}"));
+        assert_eq!(
+            (v["capacity"]["sequences_most"].as_u64(), v["capacity"]["running"].as_u64(), v["capacity"]["by_length"][0]["tokens"].as_u64()),
+            (Some(4), Some(1), Some(1024)),
+            "{status}"
+        );
+        run(&mut s);
+        collect(&rx);
+        assert_eq!(c.lengths(), [(1024, 1)], "all given back");
     }
 
     /// The tokens a request got and how its sequence ended.
@@ -5775,6 +5978,8 @@ pub(crate) mod tests {
                 assert_eq!(collect(rx), (reference(p, 30), Finish::Length), "slots {slots}: no gap and no repeat");
             }
             assert!(preempted >= 4, "slots {slots}: the four that ran were sent back ({preempted})");
+            // (#589: counted by why, for the GPU's memory)
+            assert_eq!(rt.figures.sent_back[Sent::Memory as usize].load(Relaxed), preempted, "slots {slots}");
             assert_eq!(cap, Some(1), "slots {slots}: half of four, then half of two, run together until the squeeze is over");
             let p = rt.pressure();
             assert_eq!((p.shorts, p.ended, p.holding), (2, 0, true), "slots {slots}: {p:?}");
@@ -8370,7 +8575,7 @@ pub(crate) mod tests {
             s.tick().unwrap();
         }
         assert!(s.active.len() == 4 && s.active.iter().all(|q| q.tokens.len() > q.prompt), "four decoding");
-        s.preempt(0, true).unwrap();
+        s.preempt(0, true, Sent::Room).unwrap();
         assert_eq!((s.stats.swapped, s.waiting.iter().filter(|q| q.swapped.is_some()).count()), (1, 1), "one swapped to the host");
         s.resize_cache(0.25);
         assert_eq!((s.be.resizes.clone(), s.stats.preempted), (vec![0.25], 4));
