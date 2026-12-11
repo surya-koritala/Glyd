@@ -369,6 +369,32 @@ impl Pages {
         (self.pools[g].available(), self.pools[g].blocks as usize - 1)
     }
 
+    /// How many more sequences of `tokens` tokens, grown in passes of at most `slack` tokens, the pools hold now (#589): in each group the blocks that can be had
+    /// (`free`), and those the sequences in the slots `giving` hold and no other does (finished sequences kept for a next turn, which give their blocks up
+    /// when room is wanted), over the entries one such sequence holds at most (a full group's for every token; a sliding group's for its window and a pass,
+    /// and the blocks they straddle), the fewest of the groups'. None where no group has blocks.
+    pub fn room_for(&self, tokens: usize, slack: usize, giving: &[usize]) -> Option<usize> {
+        self.pools
+            .iter()
+            .enumerate()
+            .map(|(g, p)| {
+                let all = tokens.div_ceil(p.covers).max(1);
+                let need = match p.keep {
+                    None => all,
+                    Some(k) => all.min((k + slack).div_ceil(BLOCK) + 1),
+                };
+                let mut held: HashMap<u32, u32> = HashMap::new();
+                for &s in giving.iter().filter(|&&s| s < self.tabs.len()) {
+                    for &b in self.tabs[s][g].iter().filter(|&&b| b != 0) {
+                        *held.entry(b).or_insert(0) += 1;
+                    }
+                }
+                let given = held.iter().filter(|&(&b, &n)| p.refs[b as usize] == n).count();
+                (p.available() + given) / need
+            })
+            .min()
+    }
+
     /// The most tokens one sequence can hold with nothing else holding blocks: a full group's blocks (but block 0) a BLOCK each; a sliding group no limit where it holds a window and a chunk
     /// (and the blocks they straddle), else what its blocks hold less one. None: no group limits it.
     pub fn capacity(&self) -> Option<usize> {
@@ -1639,6 +1665,42 @@ mod tests {
         assert!(cap == 3 * BLOCK && q.grow(0, cap));
         // neither bounds it: none
         assert_eq!(Pages::new(&[1000, 9], &[Some(64), Some(96)], 1, 4096).capacity(), None);
+    }
+
+    /// #589: the room for more sequences of a length is what the pools hold of them: a full group's blocks a token's place each, exactly; a sliding group's for its
+    /// window and a pass at most, so the answer can be grown, pass by pass, and is never more than can. Blocks a sequence holds are not had; blocks it gave back are.
+    #[test]
+    fn the_room_for_more_sequences_is_what_can_be_grown() {
+        // (a full group of 32 usable blocks and a sliding one of 8: sequences of 4 blocks, 2 by the sliding group's 8; of 8 blocks, the full group's 4 and the
+        // sliding group's window and pass, 1)
+        let p = Pages::new(&[33, 9], &[None, Some(96)], 4, 4096);
+        assert_eq!((p.room_for(4 * BLOCK, 32, &[]), p.room_for(8 * BLOCK, 32, &[]), p.room_for(40 * BLOCK, 32, &[])), (Some(2), Some(1), Some(0)));
+        // (the full group alone: exact)
+        let mut q = Pages::new(&[33], &[None], 8, 4096);
+        assert_eq!(q.room_for(5 * BLOCK, 32, &[]), Some(6));
+        for s in 0..6 {
+            assert!(q.grow(s, 5 * BLOCK), "sequence {s}");
+        }
+        assert!(!q.grow(6, 5 * BLOCK) && q.room_for(5 * BLOCK, 32, &[]) == Some(0));
+        // (a sequence kept for a next turn gives its blocks up when room is wanted: counted as had; one whose start another shares, only what it alone holds)
+        assert_eq!((q.room_for(5 * BLOCK, 32, &[1]), q.room_for(5 * BLOCK, 32, &[1, 2])), (Some(1), Some(2)));
+        assert_eq!(q.share(1, 7, 3 * BLOCK, 32), 3 * BLOCK);
+        assert_eq!(q.room_for(BLOCK, 32, &[1]), Some(2 + 2), "two free and the two blocks sequence 1 alone holds");
+        q.release(7);
+        q.release(0);
+        assert_eq!(q.room_for(5 * BLOCK, 32, &[]), Some(1));
+        // (a long window's sliding group: what it says is grown a pass of 32 tokens at a time, every sequence to its end)
+        let (tokens, slack) = (20 * BLOCK, 32);
+        let mut r = Pages::new(&[1001, 30], &[None, Some(96)], 8, 4096);
+        let n = r.room_for(tokens, slack, &[]).unwrap();
+        assert!(n >= 2, "{n}");
+        for s in 0..n {
+            for upto in (slack..=tokens).step_by(slack) {
+                assert!(r.grow(s, upto), "sequence {s} at {upto} of the {n} the room said");
+            }
+        }
+        // (no groups: none)
+        assert_eq!(Pages::new(&[], &[], 1, 64).room_for(64, 32, &[]), None);
     }
 
     /// Many sequences growing, sharing a start, being cut back and ending at random: a block's holders are the table entries that name it, a block with none is free and
