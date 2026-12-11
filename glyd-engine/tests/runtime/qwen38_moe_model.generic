@@ -1,2 +1,2 @@
-outcome: refused: config keys linear_conv_kernel_dim, linear_key_head_dim
-why: Gated DeltaNet layers (linear_*), a mixer the class does not take
+outcome: equal
+why: experts beside Gated DeltaNet layers: the files with families/qwen3_5.toml read as the builder reads them

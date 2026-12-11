@@ -526,11 +526,13 @@ jobs:
           cargo build --profile ci -p glyd --lib
           cc -O2 -o target/c_abi tests/test_c_abi.c -Ltarget/ci -lglyd -Wl,-rpath,$PWD/target/ci
           ./target/c_abi
+      # (the sample in the runner's own temporary directory: the PC's four CPU runners share one /tmp, and glyd maps the file it compresses, so another
+      # job's rewrite of a shared /tmp/sample.bin under it ended a compression with SIGBUS, "Bus error", on 2026-12-10)
       - name: CLI round trip and corruption
         run: |
           cargo build --profile ci -p glyd --bin glyd
-          head -c 3000000 corpus/dickens > /tmp/sample.bin
-          GLYD_BIN=target/ci/glyd scripts/verify_roundtrip.sh /tmp/sample.bin
+          head -c 3000000 corpus/dickens > "$RUNNER_TEMP/sample.bin"
+          GLYD_BIN=target/ci/glyd scripts/verify_roundtrip.sh "$RUNNER_TEMP/sample.bin"
 
   engine:
     # glyd-engine (glyd-engine/) as a development build (the default features; the release build is the next job): its host-side tests, with no nvcc (the crate

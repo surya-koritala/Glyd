@@ -1,0 +1,7 @@
+# MiniCPM-V 4.6 and MiniCPM-OCR (their text model is qwen3_5.toml's): the parts the text model does not run. MiniCPM-V 4.7's tower is read, by its builder.
+
+model_types = ["minicpm_ocr", "minicpmv4_6"]
+
+[unread]
+is = ["model.vision_tower.", "model.merger."]
+source = "transformers src/transformers/models/minicpm_ocr/modeling_minicpm_ocr.py:594-600 (the vision tower and its merger, which only an image's tokens run)"

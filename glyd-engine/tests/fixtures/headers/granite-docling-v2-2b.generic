@@ -1,2 +1,2 @@
-outcome: refused: config key num_mtp_layers is not understood
-why: draft layers under the family's own key (num_mtp_layers), and the vision tower beside the text model
+outcome: equal
+why: Granite's dense layout read from its files, with families/granite_docling.toml: the draft layers (num_mtp_layers), the vision model and the density router left unread, the head the embedding (lm_head its copy), as the builder reads it

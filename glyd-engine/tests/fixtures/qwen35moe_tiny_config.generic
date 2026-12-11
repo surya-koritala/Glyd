@@ -1,2 +1,2 @@
-outcome: refused: config keys attn_output_gate, full_attention_interval
-why: Gated DeltaNet layers (linear_*), a mixer the class does not take
+outcome: equal
+why: experts with a gated shared expert beside Gated DeltaNet layers: the files with families/qwen3_5.toml (router_renorm) read as the builder reads them

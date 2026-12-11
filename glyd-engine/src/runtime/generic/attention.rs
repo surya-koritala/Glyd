@@ -1,12 +1,14 @@
 //! The attention's recogniser: a module of `q_proj`, `k_proj`, `v_proj` and `o_proj` (their biases where the checkpoint has them), queries and keys
 //! normed a head where it has `q_norm` and `k_norm` of a head's width, a learned sink a head where it has `sinks`. Its heads, key-value heads and head
 //! width are the config's, held to the products' rows; its rotary is the config's (`rope_parameters`, one or one a layer type, or `rope_theta`,
-//! `rope_scaling` and `partial_rotary_factor`), its windows `sliding_window` on the layers `layer_types` names sliding.
+//! `rope_scaling` and `partial_rotary_factor`), its windows `sliding_window` on the layers `layer_types` names sliding. An output gate in the queries'
+//! product where the config says one (`attn_output_gate`): its form is the family's options file's (`attention_gate`).
 
 use super::super::describe::{rope, standard_rope};
 use super::super::kinds::*;
+use super::options::{self, AttentionGate, Turns};
 use super::{what_of, Layer, Reading, Recogniser};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 pub(super) const RECOGNISER: Recogniser = Recogniser {
     kind: "attention: q, k, v and o products, with their biases, q and k norms a head and sinks where they are there",
@@ -18,6 +20,8 @@ pub(super) const RECOGNISER: Recogniser = Recogniser {
         "head_dim",
         "kv_channels",
         "attention_bias",
+        "attn_output_gate",
+        "use_attention_gate",
         "use_qk_norm",
         "rope_parameters",
         "rope_scaling",
@@ -45,44 +49,48 @@ pub(super) struct Attention {
     o_bias: bool,
     qk: bool,
     sinks: bool,
+    /// A gate of one value a head, its own product (`gate_proj` [heads, hidden]: LFM's).
+    head_gate: bool,
     pub roles: Vec<(&'static str, String)>,
 }
 
-/// What every layer's attention must have alike: (key-value heads, a value head's width, biases, an output bias, q and k norms, sinks).
-pub(super) type Shape = (usize, usize, bool, bool, bool, bool);
+/// What every layer's attention must have alike: (key-value heads, a value head's width, biases, an output bias, q and k norms, sinks, a gate a head).
+pub(super) type Shape = (usize, usize, bool, bool, bool, bool, bool);
 
-/// The attention's numbers from the config: its heads, key-value heads and head width.
+/// The attention's numbers from the config: its heads, key-value heads and head width, and its output gate in the queries' product where it has one.
 pub(super) struct Numbers {
     pub heads: usize,
     pub kv: usize,
     pub hd: usize,
+    pub gate: Option<OutGate>,
 }
 
 /// The attention's options from the config: each layer's window and rotary, and the keys that restate its tensors.
 pub(super) struct Options {
+    /// `layer_types`, where the config lists them.
+    pub types: Option<Vec<String>>,
     pub windows: Vec<Option<usize>>,
     pub ropes: Ropes,
     bias_said: Option<bool>,
     qk_said: Option<bool>,
+    gate_said: Option<bool>,
 }
 
 /// Each layer's rotary: one for every layer (`uniform`), or one a layer type (`each`, with the full layers' as `full`).
 pub(super) struct Ropes {
-    each: Vec<Rope>,
+    /// Each layer's, none for a linear attention's.
+    each: Vec<Option<Rope>>,
     pub full: Option<Rope>,
     uniform: Option<Rope>,
 }
 
 impl Ropes {
     pub(super) fn first(&self) -> Option<&Rope> {
-        self.uniform.as_ref().or(self.each.first())
+        self.uniform.as_ref().or(self.each.iter().flatten().next())
     }
-}
-
-impl std::ops::Index<usize> for Ropes {
-    type Output = Rope;
-    fn index(&self, l: usize) -> &Rope {
-        self.uniform.as_ref().unwrap_or_else(|| &self.each[l])
+    /// Layer `l`'s.
+    fn at(&self, l: usize) -> Option<&Rope> {
+        self.uniform.as_ref().or(self.each.get(l).and_then(Option::as_ref))
     }
 }
 
@@ -123,7 +131,32 @@ impl Reading<'_> {
             Err(e) => self.no.push(e.msg),
             _ => {}
         }
-        Some(Numbers { heads, kv, hd })
+        // (an output gate in the queries' product: there where the config says it, or where it says nothing and the family's options file gives its form;
+        // a gate whose form is not settled is refused, the reading going on to say what else it finds)
+        let in_query = OutGate { act: Act::Sigmoid, from: GateFrom::InQuery, norm: None };
+        let gate = match (self.flag("attn_output_gate"), self.o.attention_gate.as_ref().map(|g| g.is)) {
+            (Some(false), Some(AttentionGate::SigmoidInQuery)) => {
+                self.no.push("attn_output_gate is false, and the family's options file gives the attention's gate (attention_gate)".into());
+                None
+            }
+            (Some(true), Some(AttentionGate::SigmoidAHead)) => {
+                self.no.push("attn_output_gate is true (a gate in the queries' product), and the family's options file says a gate a head".into());
+                None
+            }
+            (Some(false) | None, None) | (_, Some(AttentionGate::SigmoidAHead)) => None,
+            (Some(true), None) => {
+                self.no.push(format!(
+                    "attn_output_gate is true: the gate's rows in the queries' product and its activation, which no file says{}",
+                    options::add("attention_gate")
+                ));
+                Some(in_query)
+            }
+            (Some(true) | None, Some(AttentionGate::SigmoidInQuery)) => {
+                self.used("attention_gate", "SigmoidInQuery".into());
+                Some(in_query)
+            }
+        };
+        Some(Numbers { heads, kv, hd, gate })
     }
 
     /// Layer `l`'s attention, its numbers held to the config's.
@@ -146,8 +179,11 @@ impl Reading<'_> {
             self.layer_no(l, format!("{m}: not q_proj, k_proj, v_proj and o_proj matrices"));
             return None;
         };
-        if q != (heads * hd, d) {
-            self.layer_no(l, format!("{m}.q_proj: [{}, {}], where {heads} heads of {hd} over a hidden width of {d} make [{}, {d}]", q.0, q.1, heads * hd));
+        // (the queries' product holds a gate's rows as well, where the attention has one)
+        let rows = heads * hd * if n.gate.is_some() { 2 } else { 1 };
+        if q != (rows, d) {
+            let gated = if n.gate.is_some() { " and their gates" } else { "" };
+            self.layer_no(l, format!("{m}.q_proj: [{}, {}], where {heads} heads of {hd}{gated} over a hidden width of {d} make [{rows}, {d}]", q.0, q.1));
             return None;
         }
         if k.1 != d || k.0 % hd != 0 || k.0 / hd != kv_said || heads % kv_said != 0 {
@@ -199,6 +235,25 @@ impl Reading<'_> {
                 return None;
             }
         };
+        // (a gate of one value a head, its own product: its form the family's options file's)
+        let head_gate = match (layer.mat(&format!("{m}.gate_proj.weight")), self.o.attention_gate.as_ref().map(|g| g.is)) {
+            (None, _) => false,
+            (Some(g), Some(AttentionGate::SigmoidAHead)) if g == (heads, d) => {
+                roles.push(("g", format!("{m}.gate_proj.weight")));
+                true
+            }
+            (Some(g), None) if g == (heads, d) => {
+                self.layer_no(
+                    l,
+                    format!("{m}.gate_proj [{heads}, {d}]: a gate a head, whose activation and place no file says{}", options::add("attention_gate")),
+                );
+                return None;
+            }
+            (Some(g), _) => {
+                self.layer_no(l, format!("{m}.gate_proj: [{}, {}], not the gate a head the family's options file says ([{heads}, {d}])", g.0, g.1));
+                return None;
+            }
+        };
         let sinks = match vec_of("sinks", heads) {
             None => false,
             Some(true) => {
@@ -210,7 +265,7 @@ impl Reading<'_> {
                 return None;
             }
         };
-        Some(Attention { kv: kv_said, v_head, bias, o_bias, qk, sinks, roles })
+        Some(Attention { kv: kv_said, v_head, bias, o_bias, qk, sinks, head_gate, roles })
     }
 
     /// The attention's options: the layer types, each layer's window and rotary, and the keys that restate its tensors (`attention_bias`, `use_qk_norm`).
@@ -221,14 +276,15 @@ impl Reading<'_> {
         let ropes = self.ropes(&types, layers, hd);
         let bias_said = self.flag("attention_bias");
         let qk_said = self.flag("use_qk_norm");
-        Some(Options { windows: windows?, ropes: ropes?, bias_said, qk_said })
+        let gate_said = self.flag("use_attention_gate");
+        Some(Options { windows: windows?, ropes: ropes?, bias_said, qk_said, gate_said, types })
     }
 
     /// Layer `l`'s attention as a kind (`Attn`), its scores times `scale`, held to the first layer's and to the keys that restate it (`first`: the first
     /// layer's shape).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn attn(&mut self, l: usize, a: &Attention, n: &Numbers, o: &Options, first: &mut Option<Shape>, eps: f32, scale: f32) -> Attn {
-        let this = (a.kv, a.v_head, a.bias, a.o_bias, a.qk, a.sinks);
+    pub(super) fn attn(&mut self, l: usize, a: &Attention, n: &Numbers, o: &Options, first: &mut Option<Shape>, norm: Norm, scale: f32) -> Attn {
+        let this = (a.kv, a.v_head, a.bias, a.o_bias, a.qk, a.sinks, a.head_gate);
         if *first.get_or_insert(this) != this {
             self.layer_no(l, "a layer's attention of other heads, widths, biases or norms than the first layer's: not in the class".into());
         }
@@ -240,6 +296,17 @@ impl Reading<'_> {
             let has = if a.qk { "q and k norms" } else { "none" };
             self.layer_no(l, format!("use_qk_norm says {}, and the attention has {has}", !a.qk));
         }
+        if a.head_gate {
+            self.used("attention_gate", "SigmoidAHead".into());
+        }
+        let gated = a.head_gate || n.gate.is_some();
+        if let Some(g) = o.gate_said.filter(|g| *g != gated) {
+            self.layer_no(l, format!("use_attention_gate says {g}, and the attention has {} gate", if gated { "a" } else { "no" }));
+        }
+        let rope = o.ropes.at(l).cloned();
+        if rope.is_none() {
+            self.layer_no(l, "an attention whose layer type has no rotary".into());
+        }
         Attn {
             heads: n.heads,
             kv_heads: a.kv,
@@ -247,11 +314,11 @@ impl Reading<'_> {
             v_head_dim: a.v_head,
             window: o.windows[l],
             sinks: a.sinks,
-            rope: Some(o.ropes[l].clone()),
-            q_norm: a.qk.then(|| Norm::rms(eps)),
-            k_norm: a.qk.then(|| Norm::rms(eps)),
+            rope,
+            q_norm: a.qk.then_some(norm),
+            k_norm: a.qk.then_some(norm),
             v_norm: None,
-            gate: None,
+            gate: if a.head_gate { Some(OutGate { act: Act::Sigmoid, from: GateFrom::Head, norm: None }) } else { n.gate },
             softcap: None,
             bias: a.bias,
             scale,
@@ -276,8 +343,9 @@ impl Reading<'_> {
         }
     }
 
-    /// `layer_types`, where the config lists them: each "full_attention" or "sliding_attention".
-    fn layer_types(&mut self, layers: usize) -> Option<Vec<String>> {
+    /// `layer_types`, where the config lists them: each "full_attention", "sliding_attention", "linear_attention" (a Gated DeltaNet's layer) or "conv" (a
+    /// short convolution's).
+    pub(super) fn layer_types(&mut self, layers: usize) -> Option<Vec<String>> {
         let v = self.k.raw("layer_types")?;
         let Some(a) = v.as_array() else {
             self.no.push(format!("layer_types = {v}: not a list"));
@@ -290,7 +358,7 @@ impl Reading<'_> {
         let mut out = Vec::new();
         for (l, x) in a.iter().enumerate() {
             match x.as_str() {
-                Some(s @ ("full_attention" | "sliding_attention")) => out.push(s.to_string()),
+                Some(s @ ("full_attention" | "sliding_attention" | "linear_attention" | "conv")) => out.push(s.to_string()),
                 _ => {
                     self.no.push(format!("layer_types[{l}] = {x}: a layer of another kind than an attention over the whole context or a window"));
                     return None;
@@ -336,6 +404,41 @@ impl Reading<'_> {
         }
     }
 
+    /// A rotary's parameters `m` with the turning of a partial rotary of the default type settled: which channels of a head turn and at which exponents,
+    /// which its readers differ on (transformers' default turns the first share of the head at exponents over that share; its "proportional", and LFM's
+    /// own code, pairs the whole head and turns the first share of the pairs at exponents over the whole head). The family's options file says which
+    /// (`rotary.turns`); unsaid, refused.
+    fn turns(&mut self, mut m: Map<String, Value>) -> Option<Map<String, Value>> {
+        let partial = m.get("partial_rotary_factor").and_then(Value::as_f64).unwrap_or(1.0);
+        let ty = m.get("rope_type").or(m.get("type")).and_then(Value::as_str).unwrap_or("default");
+        if partial >= 1.0 || ty != "default" {
+            return Some(m);
+        }
+        match self.o.rotary.as_ref().and_then(|r| r.is.turns) {
+            Some(Turns::First) => {}
+            Some(Turns::Proportional) => {
+                m.insert("rope_type".into(), Value::from("proportional"));
+            }
+            None => {
+                self.no.push(format!(
+                    "a rotary of the default type on {partial} of a head (partial_rotary_factor): which channels turn and at which exponents, the readers \
+                     differ{}",
+                    options::add("rotary.turns")
+                ));
+                return None;
+            }
+        }
+        self.used_rotary();
+        Some(m)
+    }
+
+    /// The family's rotary option, taken.
+    fn used_rotary(&mut self) {
+        if let Some(r) = self.o.rotary.as_ref().map(|r| r.is) {
+            self.used("rotary", format!("{r:?}"));
+        }
+    }
+
     /// Each layer's rotary (`Ropes`), from the config's keys as transformers' config classes make them: one rotary, or one a layer type.
     fn ropes(&mut self, types: &Option<Vec<String>>, layers: usize, hd: usize) -> Option<Ropes> {
         let tc = &self.c.text;
@@ -361,8 +464,8 @@ impl Reading<'_> {
                 return None;
             }
             let of = |r: &mut Self, ty: &str| -> Option<Rope> {
-                let m = o.get(ty).and_then(Value::as_object)?;
-                match rope(m, hd, max_pos, &format!("{what} rope_parameters.{ty}")) {
+                let m = r.turns(o.get(ty).and_then(Value::as_object)?.clone())?;
+                match rope(&m, hd, max_pos, &format!("{what} rope_parameters.{ty}")) {
                     Ok(x) => Some(x),
                     Err(e) => {
                         r.no.push(e.msg);
@@ -374,8 +477,12 @@ impl Reading<'_> {
             let each: Vec<String> = types.clone().unwrap_or_else(|| vec!["full_attention".into(); layers]);
             let mut v = Vec::new();
             for (l, ty) in each.iter().enumerate() {
+                if ty == "linear_attention" || ty == "conv" {
+                    v.push(None);
+                    continue;
+                }
                 match if ty == "full_attention" { &full } else { &sliding } {
-                    Some(r) => v.push(r.clone()),
+                    Some(r) => v.push(Some(r.clone())),
                     None => {
                         self.no.push(format!("layer {l} is {ty} and rope_parameters has no {ty}"));
                         return None;
@@ -396,7 +503,20 @@ impl Reading<'_> {
             self.no.push(format!("the rotary's base is said twice, differently ({thetas:?})"));
             return None;
         }
-        match rope(&standard_rope(tc, None), hd, max_pos, &format!("{what} rope")) {
+        // (the share of a head the rotary turns: the config's, else the family's options file's; the two must agree where both say it)
+        let partial_in = |key: &str| given(key).and_then(Value::as_object).and_then(|o| o.get("partial_rotary_factor")).and_then(Value::as_f64);
+        let said = partial_in("rope_scaling").or(partial_in("rope_parameters")).or(given("partial_rotary_factor").and_then(Value::as_f64));
+        let partial = self.o.rotary.as_ref().and_then(|r| r.is.partial);
+        match (said, partial) {
+            (Some(s), Some(p)) if s != p => {
+                self.no.push(format!("partial_rotary_factor = {s}, and the family's options file says rotary.partial = {p}"));
+                return None;
+            }
+            (None, Some(_)) => self.used_rotary(),
+            _ => {}
+        }
+        let m = self.turns(standard_rope(tc, partial))?;
+        match rope(&m, hd, max_pos, &format!("{what} rope")) {
             Ok(r) => Some(Ropes { each: Vec::new(), full: None, uniform: Some(r) }),
             Err(e) => {
                 self.no.push(e.msg);

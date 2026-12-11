@@ -1,2 +1,2 @@
-outcome: refused: config keys attn_output_gate, full_attention_interval
-why: Gated DeltaNet layers (linear_*), a mixer the class does not take
+outcome: equal
+why: the release's header (stacked experts) with families/qwen3_5.toml reads as the Qwen3.5 layout's builder reads it
