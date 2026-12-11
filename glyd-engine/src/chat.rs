@@ -24,6 +24,8 @@ pub struct Chat {
     typed: std::sync::OnceLock<[bool; 3]>,
     /// What the template writes for an image part of a user's message (`image_part`), found once.
     image: std::sync::OnceLock<Option<String>>,
+    /// What the template writes for an audio part of a user's message (`audio_part`), found once.
+    audio: std::sync::OnceLock<Option<String>>,
     /// The marks a reply with tools ends at (`reply_ends`), found once.
     ends: std::sync::OnceLock<Vec<String>>,
     /// What the template is given for each reasoning effort it refuses (`effort_table`), found once.
@@ -523,6 +525,7 @@ impl Chat {
             row: std::sync::OnceLock::new(),
             typed: std::sync::OnceLock::new(),
             image: std::sync::OnceLock::new(),
+            audio: std::sync::OnceLock::new(),
             ends: std::sync::OnceLock::new(),
             efforts: std::sync::OnceLock::new(),
         })
@@ -1069,20 +1072,28 @@ impl Chat {
     /// (`server::messages_for`): Granite Vision's writes the content of a string after eight spaces and a list's parts with none, so the two are
     /// different prompts by a token, and the release's processor gives it the list.
     pub fn image_part(&self) -> Option<String> {
-        self.image
-            .get_or_init(|| {
-                if !self.typed_roles()[1] {
-                    return None;
-                }
-                let render = |parts: &str| {
-                    let m = json::parse(&format!(r#"[{{"role":"user","content":[{parts}{{"type":"text","text":"glyd_probe_parts"}}]}}]"#)).ok()?;
-                    self.render_json(&m, &Options::new(false)).ok()
-                };
-                let (text, both) = (render("")?, render(r#"{"type":"image"},"#)?);
-                let (a, b) = (text.find("glyd_probe_parts")?, both.find("glyd_probe_parts")?);
-                (b > a && both[..a] == text[..a] && both[b..] == text[a..] && !both[a..b].contains("\"type\"")).then(|| both[a..b].to_string())
-            })
-            .clone()
+        self.image.get_or_init(|| self.part_of("image")).clone()
+    }
+
+    /// What the template writes for an audio part (`{"type": "audio"}`) of a user's message given as typed parts, as `image_part` finds an image's
+    /// (Muse Spark's writes `<|audio|>`). A message with a clip reaches such a template as its parts where that is the served model's own place for one.
+    pub fn audio_part(&self) -> Option<String> {
+        self.audio.get_or_init(|| self.part_of("audio")).clone()
+    }
+
+    /// What the template writes for a part of type `kind` of a user's message given as typed parts: the probe rendered with a part of text alone and
+    /// with the part before it, what the second has where the first has nothing. None where it reads no typed parts or writes nothing for it.
+    fn part_of(&self, kind: &str) -> Option<String> {
+        if !self.typed_roles()[1] {
+            return None;
+        }
+        let render = |parts: &str| {
+            let m = json::parse(&format!(r#"[{{"role":"user","content":[{parts}{{"type":"text","text":"glyd_probe_parts"}}]}}]"#)).ok()?;
+            self.render_json(&m, &Options::new(false)).ok()
+        };
+        let (text, both) = (render("")?, render(&format!(r#"{{"type":"{kind}"}},"#))?);
+        let (a, b) = (text.find("glyd_probe_parts")?, both.find("glyd_probe_parts")?);
+        (b > a && both[..a] == text[..a] && both[b..] == text[a..] && !both[a..b].contains("\"type\"")).then(|| both[a..b].to_string())
     }
 
     /// What the template writes after an assistant's reply to end its turn (`<|im_end|>` and a new line; `<turn|>` and a new line): the probe

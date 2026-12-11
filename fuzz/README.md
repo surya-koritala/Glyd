@@ -20,6 +20,7 @@ This crate is outside the workspace (`exclude` in the root Cargo.toml), so a nor
 | `chat_template` | a chat template, and messages and tools rendered through it |
 | `strftime` | the format of `strftime_now` |
 | `tool_calls` | a reply's tool calls read back in each format, whole and streamed; the readers of the families whose replies are turns of a markup of their own (Gemma 4, Muse) |
+| `wav` | a clip of audio a request sends: what its bytes are, the WAV reader, the resampler to the audio tower's rate, the clip padded to whole tokens (`audio::Hearing::clip`) |
 
 A target that reads several files takes them in one input, apart by a line holding a NUL (`fuzz/src/lib.rs`: `parts`), in the order its doc comment gives.
 

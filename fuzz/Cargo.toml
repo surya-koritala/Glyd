@@ -125,3 +125,10 @@ path = "fuzz_targets/tool_calls.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "wav"
+path = "fuzz_targets/wav.rs"
+test = false
+doc = false
+bench = false

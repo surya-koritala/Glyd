@@ -870,37 +870,84 @@ pub fn tools_of(v: &Value) -> Result<Option<Tools>, String> {
     Ok(Some(Tools { list: out, choice, parallel }))
 }
 
+/// What a request's messages carry besides their text, for a model that reads it (`server::messages_for`): whether the model reads images (`sees`) and
+/// clips of audio (`hears`), and each image's URL and each clip's source in the order of their parts (each kind apart).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Media {
+    pub sees: bool,
+    pub hears: bool,
+    pub images: Vec<String>,
+    pub clips: Vec<Sound>,
+}
+
+/// A clip as a message part gives it: `input_audio`'s `data` (base64 of the file; OpenAI's `format` is not needed, the bytes say what they are), or a
+/// URL (a data: URL, or http(s): `audio_url`'s `url`, or `input_audio`'s `data` or `url` given as one).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sound {
+    Data(String),
+    Url(String),
+}
+
+/// The clip of an `input_audio` or `audio_url` part (`ty`), else what is missing, in words.
+fn sound_of(p: &Value, ty: &str) -> Result<Sound, String> {
+    let field = p.get(ty);
+    let s = match ty {
+        "input_audio" => field.and_then(|a| a.get("data").or_else(|| a.get("url"))).and_then(Value::as_str).ok_or("an input_audio part with no data")?,
+        _ => field.and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str))).ok_or("an audio_url part with no url")?,
+    };
+    let t = s.trim_start();
+    Ok(if ty == "audio_url" || t.starts_with("data:") || t.starts_with("http://") || t.starts_with("https://") {
+        Sound::Url(s.to_string())
+    } else {
+        Sound::Data(s.to_string())
+    })
+}
+
 /// The text of the content parts of a message, joined by a new line as vLLM joins them for a template that reads a string; a part that is not text is refused (the model reads text).
-/// Where the model reads images (`images`), an image part (`image_url`: a URL, or an object with one) is the template's place for an image, its URL pushed to `images`, and a message
-/// with one has its parts joined as the template joins a list of them (with nothing between).
-fn parts_text(parts: &[Value], mut images: Option<&mut Vec<String>>) -> Result<String, String> {
+/// Where the model reads images (`media`'s `sees`), an image part (`image_url`: a URL, or an object with one) is the template's place for an image, its URL pushed to the images; where
+/// it reads audio (`hears`), an `input_audio` or `audio_url` part is the place for a clip (`audio_place`), its source pushed to the clips; a message with either has its parts joined as
+/// the template joins a list of them (with nothing between).
+fn parts_text(parts: &[Value], mut media: Option<&mut Media>) -> Result<String, String> {
     let mut texts = Vec::new();
-    let mut saw_image = false;
+    let mut saw_media = false;
     for p in parts {
         match p {
             Value::String(s) => texts.push(s.as_str()),
             Value::Object(_) => {
                 let ty = p.get("type").and_then(Value::as_str).unwrap_or(if p.get("text").is_some() { "text" } else { "" });
-                if let (Some(list), "image_url") = (images.as_deref_mut(), ty) {
-                    let url =
-                        p.get("image_url").and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str))).ok_or("an image_url part with no url")?;
-                    list.push(url.to_string());
-                    texts.push(image_place());
-                    saw_image = true;
-                    continue;
+                if let Some(m) = media.as_deref_mut() {
+                    if ty == "image_url" && m.sees {
+                        let url = p
+                            .get("image_url")
+                            .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)))
+                            .ok_or("an image_url part with no url")?;
+                        m.images.push(url.to_string());
+                        texts.push(image_place());
+                        saw_media = true;
+                        continue;
+                    }
+                    if matches!(ty, "input_audio" | "audio_url") && m.hears {
+                        m.clips.push(sound_of(p, ty)?);
+                        texts.push(audio_place());
+                        saw_media = true;
+                        continue;
+                    }
                 }
                 if ty != "text" {
-                    return Err(format!(
-                        "a message part of type {ty:?}: this model reads text{}",
-                        if images.is_some() { " and image_url parts" } else { " only" }
-                    ));
+                    let reads = match media.as_deref().map(|m| (m.sees, m.hears)) {
+                        Some((true, true)) => ", image_url and input_audio parts",
+                        Some((true, false)) => " and image_url parts",
+                        Some((false, true)) => " and input_audio parts",
+                        _ => " only",
+                    };
+                    return Err(format!("a message part of type {ty:?}: this model reads text{reads}"));
                 }
                 texts.push(p.get("text").and_then(Value::as_str).ok_or("a text part with no text")?);
             }
             _ => return Err("a message part that is not an object".to_string()),
         }
     }
-    Ok(texts.join(if saw_image { "" } else { "\n" }))
+    Ok(texts.join(if saw_media { "" } else { "\n" }))
 }
 
 /// Each message of the request that was given as parts of text alone (strings, or `{"type": "text", "text": ...}`; one part or more): those parts, each
@@ -926,24 +973,39 @@ pub fn text_parts(v: &Value) -> Vec<Option<Vec<Value>>> {
 /// Each message of the request that was given as parts with an image among them, every part text or an image (`image_url`): those parts as a
 /// template reads typed parts, a text as `{"type": "text", "text": ...}` and an image as `{"type": "image"}`. None for any other message.
 pub fn image_parts(v: &Value) -> Vec<Option<Vec<Value>>> {
+    media_parts(v, true, false)
+}
+
+/// `image_parts` of the kinds asked for: images (`images`: an `image_url` part a `{"type": "image"}`) and clips (`audio`: an `input_audio` or
+/// `audio_url` part a `{"type": "audio"}`). Each message given as parts with one of them among them, every part text or one of them; None for any other.
+pub fn media_parts(v: &Value, images: bool, audio: bool) -> Vec<Option<Vec<Value>>> {
+    let kind = |p: &Value| -> Option<&'static str> {
+        match p.get("type").and_then(Value::as_str) {
+            Some("image_url") if images => Some("image"),
+            Some("input_audio" | "audio_url") if audio => Some("audio"),
+            _ => None,
+        }
+    };
     let part = |p: &Value| -> Option<Value> {
         match p {
             Value::String(s) => Some(obj(vec![("type", Value::from("text")), ("text", Value::from(s.as_str()))])),
             Value::Object(_) => match p.get("type").and_then(Value::as_str).unwrap_or(if p.get("text").is_some() { "text" } else { "" }) {
                 "text" => p.get("text").and_then(Value::as_str).map(|t| obj(vec![("type", Value::from("text")), ("text", Value::from(t))])),
-                "image_url" => Some(obj(vec![("type", Value::from("image"))])),
-                _ => None,
+                _ => kind(p).map(|k| obj(vec![("type", Value::from(k))])),
             },
             _ => None,
         }
     };
     let of = |m: &Value| match m.get("content") {
-        Some(Value::Array(parts)) if parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("image_url")) => {
-            parts.iter().map(part).collect::<Option<Vec<Value>>>()
-        }
+        Some(Value::Array(parts)) if parts.iter().any(|p| kind(p).is_some()) => parts.iter().map(part).collect::<Option<Vec<Value>>>(),
         _ => None,
     };
     v.get("messages").and_then(Value::as_array).map(|l| l.iter().map(of).collect()).unwrap_or_default()
+}
+
+/// A clip's place in the text for the model served: its audio tower's (`audio::Hearing::place`, Muse Spark's `<|audio|>`).
+pub fn audio_place() -> &'static str {
+    crate::audio::PREP.get().map_or("<|audio|>", |h| h.place)
 }
 
 /// An image's place in the text as Qwen's chat templates write it: the image's tokens are the one `<|image_pad|>` token repeated (the server's, once the image is read).
@@ -982,8 +1044,9 @@ pub fn template_messages(v: &Value) -> Result<Vec<Value>, String> {
     template_messages_with(v, None)
 }
 
-/// `template_messages` where the model reads images too: their places in the messages' text, their URLs pushed to `images` in order (a system message may have none, as the template has it).
-pub fn template_messages_with(v: &Value, mut images: Option<&mut Vec<String>>) -> Result<Vec<Value>, String> {
+/// `template_messages` where the model reads images or audio too: their places in the messages' text, their URLs and clips pushed to `media` in order (a system message may have
+/// none, as the template has it).
+pub fn template_messages_with(v: &Value, mut media: Option<&mut Media>) -> Result<Vec<Value>, String> {
     let list = v.get("messages").and_then(Value::as_array).ok_or("no messages")?;
     if list.is_empty() {
         return Err("no messages".to_string());
@@ -998,10 +1061,15 @@ pub fn template_messages_with(v: &Value, mut images: Option<&mut Vec<String>>) -
             None | Some(Value::Null) => String::new(),
             Some(Value::String(s)) => s.clone(),
             Some(Value::Array(parts)) => {
-                let before = images.as_deref().map_or(0, Vec::len);
-                let t = parts_text(parts, images.as_deref_mut())?;
-                if role == "system" && images.as_deref().map_or(0, Vec::len) > before {
+                let count = |m: Option<&Media>| m.map_or((0, 0), |m| (m.images.len(), m.clips.len()));
+                let before = count(media.as_deref());
+                let t = parts_text(parts, media.as_deref_mut())?;
+                let after = count(media.as_deref());
+                if role == "system" && after.0 > before.0 {
                     return Err("System message cannot contain images.".to_string());
+                }
+                if role == "system" && after.1 > before.1 {
+                    return Err("System message cannot contain audio.".to_string());
                 }
                 t
             }
@@ -1847,13 +1915,47 @@ pub(crate) mod tests {
                 && bad(r#"{"messages":[{"role":"user","content":5}]}"#).contains("not text")
         );
         // where the model reads images: an image part is its place in the text (the parts joined as the template joins them), its URL kept in order
-        let mut urls = Vec::new();
+        let mut urls = Media { sees: true, ..Media::default() };
         let m = template_messages_with(&v(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"Look: "},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}},{"type":"image_url","image_url":"http://x/b.jpg"},{"type":"text","text":"which?"}]}]}"#), Some(&mut urls)).unwrap();
         assert_eq!(m[0].get("content").and_then(Value::as_str), Some(format!("Look: {IMAGE_PLACE}{IMAGE_PLACE}which?").as_str()));
-        assert_eq!(urls, ["data:image/png;base64,AA", "http://x/b.jpg"]);
+        assert_eq!(urls.images, ["data:image/png;base64,AA", "http://x/b.jpg"]);
         assert!(template_messages_with(&v(r#"{"messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}"#), Some(&mut urls))
             .unwrap_err()
             .contains("System message"));
+        // (an audio part where the model reads images alone: refused, naming what it reads)
+        let clip = r#"{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}]}]}"#;
+        assert!(template_messages_with(&v(clip), Some(&mut urls)).unwrap_err().contains(r#"type "input_audio": this model reads text and image_url parts"#));
+        assert!(bad(clip).contains("this model reads text only"));
+    }
+
+    /// Where the model reads audio: an `input_audio` part (base64, or a URL in its data) and an `audio_url` part are each a clip's place in the text,
+    /// their sources kept in order beside the images'; a system message carries none; typed, each is a `{"type": "audio"}`.
+    #[test]
+    fn audio_parts_are_clips_in_order() {
+        let v = |t: &str| json::parse(t).unwrap();
+        let mut m = Media { sees: true, hears: true, ..Media::default() };
+        let r =
+            v(r#"{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}},{"type":"text","text":"and"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}},{"type":"audio_url","audio_url":{"url":"https://x/a.wav"}},
+            {"type":"input_audio","input_audio":{"data":"data:audio/wav;base64,UklGRg=="}}]}]}"#);
+        let out = template_messages_with(&r, Some(&mut m)).unwrap();
+        let place = audio_place();
+        assert_eq!(out[0].get("content").and_then(Value::as_str), Some(format!("{place}and{IMAGE_PLACE}{place}{place}").as_str()));
+        assert_eq!(m.images, ["data:image/png;base64,AA"]);
+        assert_eq!(m.clips, [Sound::Data("UklGRg==".into()), Sound::Url("https://x/a.wav".into()), Sound::Url("data:audio/wav;base64,UklGRg==".into())]);
+        let typed = media_parts(&r, true, true);
+        let kinds: Vec<&str> = typed[0].as_ref().unwrap().iter().filter_map(|p| p.get("type").and_then(Value::as_str)).collect();
+        assert_eq!(kinds, ["audio", "text", "image", "audio", "audio"]);
+        // (images alone typed: the message's clip leaves it as it was)
+        assert_eq!(media_parts(&r, true, false), vec![None]);
+        let sys = v(r#"{"messages":[{"role":"system","content":[{"type":"input_audio","input_audio":{"data":"AA"}}]}]}"#);
+        assert!(template_messages_with(&sys, Some(&mut m)).unwrap_err().contains("System message cannot contain audio"));
+        let empty = v(r#"{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"format":"wav"}}]}]}"#);
+        assert!(template_messages_with(&empty, Some(&mut m)).unwrap_err().contains("an input_audio part with no data"));
+        let hears = Media { hears: true, ..Media::default() };
+        assert!(template_messages_with(&v(r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":"x"}]}]}"#), Some(&mut hears.clone()))
+            .unwrap_err()
+            .contains("this model reads text and input_audio parts"));
     }
 
     /// The prompt's opening of a forced call, which the reply goes on from.
