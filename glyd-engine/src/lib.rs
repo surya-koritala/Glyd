@@ -28,6 +28,7 @@ macro_rules! tmark {
 }
 
 pub mod args;
+pub mod batch;
 pub mod bench;
 /// The user guide's fit calculator: `fit` of a release given by its files, the library built for WebAssembly (docs/guide/src/fit-calculator.md).
 pub mod calculator;
