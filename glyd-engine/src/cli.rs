@@ -1148,7 +1148,20 @@ pub(crate) fn template_check(a: &Args) -> Done<()> {
     admission_of(a)?;
     responses_of(a)?;
     knobs_of(a)?;
+    watchdog_of(a)?;
     operator_of(a).map(|_| ())
+}
+
+/// The operator's bound of the step watchdog (`--watchdog-timeout SECS`, SGLang's flag; 0: off), None where not given (the bound is then sized from the plan's
+/// step: `server::watchdog::bound_of`). A value that is not a number of seconds is a refusal, before the model loads.
+pub(crate) fn watchdog_of(a: &Args) -> Done<Option<std::time::Duration>> {
+    let Some(t) = a.flag("watchdog-timeout") else { return Ok(None) };
+    t.trim().parse::<u64>().map(|n| Some(std::time::Duration::from_secs(n))).map_err(|_| {
+        Refusal::new(
+            format!("--watchdog-timeout {t}: not a number of seconds"),
+            "Give the seconds a step may run before the server ends (0: the watchdog off), or leave the flag out for 300 (docs/serve-api.md)",
+        )
+    })
 }
 
 /// The operator's settings of the scheduler (`sched::Knobs`): vLLM's `--max-num-active-seqs N`, `--long-prefill-token-threshold N` (0: none) and
@@ -1663,6 +1676,9 @@ fn serve_lossy(a: &Args, layout: Layout, name: String, ui: &RefCell<Ui>, pair: O
             let asked = crate::kv_host::asked(a).unwrap_or(None);
             // (and the operator's settings of the scheduler, checked before the load)
             let knobs = knobs_of(a).unwrap_or_default();
+            // (the step watchdog's bound: the operator's, else sized from the plan's rate for a step of the engine's longest prompt chunk)
+            let rt = crate::runtime::context::Context::current();
+            rt.watch.set_bound(server::watchdog::bound_of(watchdog_of(a).unwrap_or(None), crate::sched::ModelStep::chunk(&*step), rt.prefill_rate()));
             let mut sched = crate::sched::Sched::new(step, k).host_tier(crate::plan::kv_host_tier(asked, crate::offload::host_memory(), 0)).knobs(knobs);
             if let ((false, Some(why)), true) = (sched.host_tier_state(), a.has("kv-host-memory")) {
                 ui.borrow_mut().line(&format!("Note: --kv-host-memory: the host tier of KV pages is off: {why}."));

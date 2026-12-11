@@ -784,6 +784,16 @@ pub fn render_of(rt: &crate::runtime::context::Context, s: &State) -> String {
     if !s.engine {
         return o;
     }
+    // (the step watchdog: how long the round in flight has run, against the bound past which the server ends: src/server/watchdog.rs)
+    let running = rt.watch.running(crate::server::watchdog::now()).unwrap_or_default();
+    family(
+        &mut o,
+        "glyd_step_seconds",
+        "gauge",
+        "Seconds the scheduler's round in flight has run (0: none runs); past glyd_watchdog_bound_seconds the server ends, for its supervisor to start it again.",
+        &one(running.as_secs_f64()),
+    );
+    family(&mut o, "glyd_watchdog_bound_seconds", "gauge", "The step watchdog's bound (--watchdog-timeout; 0: off).", &one(rt.watch.bound().as_secs_f64()));
     let v: Vec<u64> = rt.sched.iter().map(|a| a.load(Relaxed)).collect();
     family(&mut o, "glyd_prompt_tokens_total", "counter", "Prompt tokens run or found in the prefix cache.", &one(v[0] + f.prompt_tokens.load(Relaxed)));
     // (told only where the server tells its requests what they found: `Context::tell_cached`, as /stats)

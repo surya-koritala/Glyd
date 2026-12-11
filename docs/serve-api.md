@@ -151,9 +151,19 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 | `glyd_kv_host_blocks_stored_total`, `glyd_kv_host_blocks_returned_total`, `glyd_kv_host_evictions_total` | counter | blocks kept on the host as they left the GPU, copied back for a prompt, and let go for room |
 | `glyd_gpu_memory_used_bytes{gpu}`, `glyd_gpu_memory_total_bytes{gpu}` | gauge | the computer's GPU memory by `nvidia-smi` (read at most every 5 s; left out where there is none) |
 | `glyd_ready`, `glyd_draining`, `glyd_uptime_seconds`, `glyd_build_info{version,model}` | gauge | the server's own state |
+| `glyd_step_seconds`, `glyd_watchdog_bound_seconds` | gauge | how long the scheduler's round in flight has run (0: none runs), and the step watchdog's bound past which the server ends (0: off) |
 | `glyd_grammar_compiles_total{outcome}`, `glyd_grammar_cache_hits_total` | counter | grammars of replies compiled (`compiled`, `failed`), and those found in the cache and not compiled again (from the first grammar on) |
 
 `glyd service` answers `/ready` and `/metrics` with its own state (`glyd_service_models_loaded`, requests, refusals, in flight); a model's tokens and latencies are on that model's own `glyd serve`.
+
+The step watchdog: a round of the scheduler (a step of the model, or an embedding run between steps) that runs past `--watchdog-timeout SECS` means the
+engine is stuck (a kernel that does not return, a GPU that hangs), which `/health` cannot see. The server then says so (`/ready` 503 `{"status":"stuck"}`,
+`/health_generate` 503 with how long the step ran, `/v1/glyd/info` failed), writes the crash record (`glyd doctor --report` includes it), and exits 5 half a second
+later, for its supervisor to start it again (`glyd service` starts the model again at its next request, as after a lost GPU, exit 4). The bound where none is given
+is 300 s (SGLang's), or twenty times the plan's predicted time of a step's longest prompt chunk where that is longer (the chunk's tokens at the rate the plan's
+runs measured on this GPU); `--watchdog-timeout 0` turns it off. The timer runs only around the scheduler's rounds, which begin after the load and the graphs
+its start captures: neither is timed. Each round of a model split across GPUs in one process is timed whole, every stage in it; a model's ranges served by
+processes of their own (`rangeworker`) are not watched. Not run yet: an hour of long prompts on a large node with no watchdog exit.
 
 SIGTERM drains: the server stops taking requests (every new one for an API is `503` with `Retry-After: 1`, `/ready` is `503 draining`; `/health`, the model list and `/metrics` still answer), lets the requests in flight end, and exits 0 when the last has ended, or 1 when `--drain-timeout SECS` (default 30) passes with some still running (they end with the process). A second SIGTERM exits at once (143). Ctrl-C is not a drain. `glyd service` drains the same way and then unloads its models. Not done yet: the experts' cache usage.
 
@@ -174,7 +184,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | | key | |
 | :--- | :--- | :--- |
 | `GET /health` | no | `{"status":"ok"}`: the process is up (a load balancer's liveness probe) |
-| `GET /ready` | no | `{"status":"ready"}` where the model is loaded and the server takes requests; 503 `{"status":"loading"}` while it loads (`qwenserve`, which listens while it loads; `serve` binds its port after the load), 503 `{"status":"draining"}` after SIGTERM (readiness probe) |
+| `GET /ready` | no | `{"status":"ready"}` where the model is loaded and the server takes requests; 503 `{"status":"loading"}` while it loads (`qwenserve`, which listens while it loads; `serve` binds its port after the load), 503 `{"status":"draining"}` after SIGTERM, 503 `{"status":"stuck"}` once the step watchdog fired (readiness probe) |
 | `GET /version` | no | `{"version", "commit", "api"}`: the build's version (vLLM's route and key), the commit it was built from (null where the build was given none) and the API's version |
 | `GET /metrics` | with a key | Prometheus text (version 0.0.4): see Operations |
 | `GET /v1/models`, `GET /v1/models/ID` | yes | the model: `id` is MODEL as typed (with its tag, or the directory's path), `max_model_len` the context; then each LoRA adapter served with it (`--lora`, see LoRA adapters), `id` its name, `parent` the model, `root` its directory, as vLLM lists its adapters; another id is 404 |
@@ -205,7 +215,7 @@ Every API front end (OpenAI's completions, Anthropic's Messages, OpenAI's Respon
 | `GET`, `POST /ping` | no | SageMaker's health check (vLLM's, SGLang's and TGI's route): what `/health` answers |
 | `POST /invocations` | yes | SageMaker's one route, by the body's keys as vLLM and SGLang read them: a body with `messages` is answered as `/v1/chat/completions` (streamed or not), one with `prompt` as `/v1/completions`, one with `input` as `/v1/embeddings`; one with none of them 400 |
 | `GET /load` | yes | vLLM's count of the requests being answered: `{"server_load": N}`, what `glyd_requests_in_flight` says |
-| `GET /health_generate` | yes | SGLang's check that runs the model: one token from a prompt of token 0, greedily. 200 `{"status":"ok"}` once it comes, or once the engine has stepped while it waited (a busy engine is alive); 503 where the engine has failed, or it did neither in 20 s, or the model is loading or the server drains. Its sequence counts in the metrics as any does |
+| `GET /health_generate` | yes | SGLang's check that runs the model: one token from a prompt of token 0, greedily. 200 `{"status":"ok"}` once it comes, or once the engine has stepped while it waited (a busy engine is alive); 503 where the engine has failed, or it did neither in 20 s, or a step in flight has run 20 s or more (said at once, with how long, against the step watchdog's bound), or the model is loading or the server drains. One probe runs at a time and its answer is kept 5 s: probes that come meanwhile are given it and add no work. Its sequence counts in the scheduler's figures as any does (one at most every 5 s) |
 | `GET /tokenizer_info` | yes | vLLM's description of the tokenizer: the special tokens tokenizer_config.json sets (`bos_token`, `eos_token`, `pad_token`, `unk_token`), the context as `model_max_length`, the tokens added to the vocabulary by id (`added_tokens_decoder`: `content`, `special`) and the chat template's text (`chat_template`). It has no `tokenizer_class`: Glyd's tokenizer is no Python class |
 | `POST /chat_tokenize` | yes | TGI's: a chat request's prompt as the template wrote it (`templated_text`) and its tokens (`tokenize_response`: each one's `id`, its `text` and the bytes of `templated_text` it stands for, `start` and `stop`; a prompt with images has each token's `text` empty and its range 0, as TGI's are where it has none) |
 | `POST /parse_function_call` | yes | SGLang's: `text`, a reply as the model would write it, read for its tool calls as the server reads the model's replies (its tokens, its family's reader, its row of the table of parsers; Tool calls and thinking by family). `normal_text` is the text the calls leave, `calls` each call's `tool_index` (its tool's place in `tools`, -1 where the request lists none of its name), `name` and `parameters` (its arguments as JSON text). The model's own row reads it: a `tool_call_parser` named is not looked up |

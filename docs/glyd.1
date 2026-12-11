@@ -248,6 +248,8 @@ Flags:
 .br
 \-\-waiting\-timeout SECS
 .br
+\-\-watchdog\-timeout SECS
+.br
 \-\-yes
 .br
 \-\-cpu\-threads N: the threads that compute the experts the computer's memory holds (its cores less two)
@@ -514,6 +516,8 @@ Flags:
 \-\-wait\-cap SECS
 .br
 \-\-waiting\-timeout SECS
+.br
+\-\-watchdog\-timeout SECS
 .br
 \-\-hf\-token TOKEN: a Hugging Face token for this command (HF_TOKEN in the environment, or glyd login, keeps it out of ps and the shell's history)
 .br
@@ -1168,6 +1172,9 @@ a request that has waited this long is let in next, before every request that ha
 .TP
 .B \-\-waiting\-timeout SECS
 a sequence that has waited this long for its turn and not run is ended 503, `Request waiting timeout reached.` (SGLang's SGLANG_REQ_WAITING_TIMEOUT); 0: none
+.TP
+.B \-\-watchdog\-timeout SECS
+a step of the scheduler that runs this long ends the server: /ready says stuck, the crash record is written and it exits 5, for its supervisor to start it again (SGLang's flag); 0: off
 .TP
 .B \-\-yes
 take the steps a level that does not load as asked needs, without asking
