@@ -1,2 +1,2 @@
-outcome: refused: config keys full_attention_interval, hc_count
-why: Gated DeltaNet layers, residual streams, an indexer and the hashed n-gram embedding, kinds the class does not take
+outcome: refused: config keys hc_count, hc_lowrank
+why: residual streams, an indexer and the hashed n-gram embedding, kinds no recogniser reads yet

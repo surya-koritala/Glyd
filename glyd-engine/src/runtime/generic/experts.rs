@@ -4,6 +4,7 @@
 
 use super::super::describe::Source;
 use super::super::kinds::*;
+use super::options;
 use super::{Feed, Find, Layer, Reading, Recogniser};
 use serde_json::Value;
 
@@ -246,14 +247,23 @@ impl Reading<'_> {
             Some(k) if k > 0 => s.top_k = k,
             _ => self.no.push("num_experts_per_tok: the config does not say how many experts a token takes".into()),
         }
-        s.renorm = match renorm {
-            Some(r) => r,
-            None if s.top_k == 1 => true,
-            None => {
-                self.no.push(
-                    "norm_topk_prob: whether the chosen experts' weights are divided by their sum, the config does not say and the readers' defaults differ"
-                        .into(),
-                );
+        // (the renormalization: the config's, else the family's options file's; the two must agree where both say it)
+        s.renorm = match (renorm, self.o.router_renorm.as_ref().map(|r| r.is)) {
+            (Some(r), Some(o)) if r != o => {
+                self.no.push(format!("norm_topk_prob = {r}, and the family's options file says router_renorm = {o}"));
+                r
+            }
+            (Some(r), _) => r,
+            (None, Some(o)) => {
+                self.used("router_renorm", o.to_string());
+                o
+            }
+            (None, None) if s.top_k == 1 => true,
+            (None, None) => {
+                self.no.push(format!(
+                    "norm_topk_prob: whether the chosen experts' weights are divided by their sum, the config does not say and the readers' defaults differ{}",
+                    options::add("router_renorm")
+                ));
                 true
             }
         };
