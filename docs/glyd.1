@@ -242,6 +242,8 @@ Flags:
 .br
 \-\-tls\-client\-ca FILE
 .br
+\-\-tls\-handshakes\-per\-address N
+.br
 \-\-tls\-key FILE
 .br
 \-\-tool\-strict LEVEL
@@ -516,6 +518,8 @@ Flags:
 \-\-tls\-client\-auth MODE
 .br
 \-\-tls\-client\-ca FILE
+.br
+\-\-tls\-handshakes\-per\-address N
 .br
 \-\-tls\-key FILE
 .br
@@ -1175,6 +1179,9 @@ the clients' certificates: off, optional (checked where one is shown) or require
 .TP
 .B \-\-tls\-client\-ca FILE
 the authority (PEM) the clients' certificates are checked against
+.TP
+.B \-\-tls\-handshakes\-per\-address N
+the most TLS handshakes in flight at once from one address (1,024 in all; at that bound the oldest gives way to a newcomer); 0: no bound of an address's, for a proxy that passes TLS through and is every client's address
 .TP
 .B \-\-tls\-key FILE
 the private key (PEM) of \-\-tls\-cert's certificate

@@ -144,6 +144,12 @@ glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem -
   swapped by its link is seen). Connections that come after get the new one; open connections, and the replies they stream, keep the one they began with.
   Files that do not load (a certificate written and its key not yet, an expired one) leave the certificate in use, and the server says why on the standard error;
   they are tried again when they change. The client CA file is read again with them.
+- Slow and stalled handshakes: a handshake has 10 s in all (the first byte too); then a request's head has 30 s in all and its body 120 s, each the whole and
+  not each read, over TLS as in plain; a kept-alive connection waits 60 s for its next request. At most 32 handshakes are in flight from one address
+  (`--tls-handshakes-per-address N`): a connection past it is let go before its handshake, while other addresses are served. Clients behind one NAT make
+  their handshakes in a round trip each, far fewer than 32 at once; behind a proxy or load balancer that passes TLS through (every client one address),
+  give it more, or 0 for no bound of an address's. At most 1,024 handshakes are in flight in all: at that bound the oldest in flight (a stalled one: an honest
+  handshake takes a round trip or two) is let go for the newcomer, so many addresses that stall theirs cannot keep a new client out.
 - The flags have environment forms (`GLYD_TLS_CERT`, ...) and config-file keys in `[global]` (`tls_cert`, ...; a path that is not absolute is from the file's
   own directory). The key file is a secret: keep it readable by the account that runs the server only.
 - `glyd service` takes the same flags ([its page](service.md)); the model servers it starts listen on loopback without TLS.

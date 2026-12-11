@@ -15,7 +15,7 @@ use rustls::RootCertStore;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -50,6 +50,8 @@ pub struct Files {
     pub key: PathBuf,
     pub client_ca: Option<PathBuf>,
     pub client_auth: ClientAuth,
+    /// The most handshakes in flight from one address (`--tls-handshakes-per-address`; 0: no such bound).
+    pub per_address: usize,
 }
 
 impl Files {
@@ -81,7 +83,13 @@ impl Files {
             (Some(_), None) => ClientAuth::Required,
             (_, a) => a.unwrap_or(ClientAuth::Off),
         };
-        Ok(Some(Files { cert, key, client_ca: ca.map(PathBuf::from), client_auth }))
+        let per_address = match given("tls-handshakes-per-address") {
+            None => PER_ADDRESS,
+            Some(n) => n.trim().parse::<usize>().map_err(|_| {
+                format!("--tls-handshakes-per-address {n}: not a number of handshakes (0: no bound of an address's, as behind a proxy that passes TLS through)")
+            })?,
+        };
+        Ok(Some(Files { cert, key, client_ca: ca.map(PathBuf::from), client_auth, per_address }))
     }
 }
 
@@ -207,6 +215,8 @@ pub struct Tls {
     /// The digest of the files at the last look, and the certificate in use's last second.
     seen: Mutex<([u8; 32], i64)>,
     loads: AtomicU64,
+    /// The handshakes in flight on the listeners this TLS serves, and their bounds.
+    shakes: Handshakes,
 }
 
 /// Seconds since 1970 by this computer's clock.
@@ -223,7 +233,13 @@ impl Tls {
     /// `new` with the clock the checks of validity read.
     pub fn with_clock(files: Files, now: fn() -> i64) -> Result<Tls, String> {
         let l = load(&files, now())?;
-        Ok(Tls { files, now, current: RwLock::new(l.config), seen: Mutex::new((l.digest, l.not_after)), loads: AtomicU64::new(1) })
+        let shakes = Handshakes::new(MAX_HANDSHAKES, files.per_address);
+        Ok(Tls { files, now, current: RwLock::new(l.config), seen: Mutex::new((l.digest, l.not_after)), loads: AtomicU64::new(1), shakes })
+    }
+
+    /// The handshakes in flight (`Handshakes`).
+    pub fn handshakes(&self) -> &Handshakes {
+        &self.shakes
     }
 
     /// The config a connection that comes now is served with.
@@ -276,57 +292,124 @@ impl Tls {
         }
     }
 
-    /// A connection of the front end (`glyd serve`): its handshake, the whole of it within `within` (`server::Times::handshake`), in one of the process's
-    /// `MAX_HANDSHAKES` places; then the stream it is read and written through.
+    /// A connection of the front end (`glyd serve`): its handshake, the whole of it within `within` (`server::Times::handshake`), in a place among the
+    /// handshakes in flight (`Handshakes::place`: none where its address has its bound of them; at the bound of all, the oldest is let go for it); then the
+    /// stream it is read and written through.
     pub async fn accept(&self, sock: tokio::net::TcpStream, within: Duration) -> io::Result<Stream> {
-        let _place = handshake_place().ok_or_else(|| io::Error::other(BUSY))?;
+        let place = self.shakes.place(sock.peer_addr().ok().map(|a| a.ip()), None).ok_or_else(|| io::Error::other(BUSY))?;
         let conn = rustls::ServerConnection::new(self.config()).map_err(io::Error::other)?;
         let mut s = Stream { io: sock, tls: conn, closing: false };
-        match tokio::time::timeout(within, s.handshake()).await {
-            Ok(r) => r.map(|()| s),
-            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "the TLS handshake was not done in time")),
+        tokio::select! {
+            r = tokio::time::timeout(within, s.handshake()) => match r {
+                Ok(r) => r.map(|()| s),
+                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "the TLS handshake was not done in time")),
+            },
+            _ = place.stop.notify.notified() => Err(io::Error::other(LET_GO)),
         }
     }
 
     /// A connection of `glyd service` (a thread a connection): its handshake made now, the whole of it within `until` (each read of the socket is given what is
-    /// left, so a client that sends its handshake a byte at a time is let go at `until`), in one of the process's `MAX_HANDSHAKES` places; then the stream it is
-    /// read and written through.
+    /// left, so a client that sends its handshake a byte at a time is let go at `until`), in a place among the handshakes in flight (`Handshakes::place`); then
+    /// the stream it is read and written through.
     pub fn blocking(&self, sock: std::net::TcpStream, until: Instant) -> io::Result<Blocking> {
-        let _place = handshake_place().ok_or_else(|| io::Error::other(BUSY))?;
+        let place = self.shakes.place(sock.peer_addr().ok().map(|a| a.ip()), sock.try_clone().ok()).ok_or_else(|| io::Error::other(BUSY))?;
         let mut b = Blocking { tls: rustls::ServerConnection::new(self.config()).map_err(io::Error::other)?, sock };
-        b.handshake(until)?;
-        Ok(b)
+        let r = b.handshake(until);
+        if place.stop.stopped.load(Ordering::SeqCst) {
+            return Err(io::Error::other(LET_GO));
+        }
+        r.map(|()| b)
     }
 }
 
-/// The most TLS handshakes in flight at once in the process (its listeners' together): a connection that comes past it is let go before its handshake, so that
-/// clients that open connections and stall their handshakes hold at most this many, each for at most its handshake's time (`server::HANDSHAKE_TIMEOUT`).
+/// The most TLS handshakes in flight at once on a process's listeners (they share one TLS): at the bound, the oldest handshake in flight is let go for the one
+/// that comes. An honest handshake is done in a round trip or two, so the oldest is a stalled one's; a crowd of addresses that stall theirs holds each place
+/// only until newer connections come, and an honest client still gets one.
 pub const MAX_HANDSHAKES: usize = 1024;
 
-static HANDSHAKING: AtomicUsize = AtomicUsize::new(0);
+/// The most TLS handshakes in flight at once from one address where `--tls-handshakes-per-address` does not say (0: no such bound): one address that stalls
+/// its handshakes holds this many places, no more. Clients behind one NAT open their connections' handshakes a round trip each, far fewer than this at once;
+/// a proxy or load balancer that passes TLS through to the server is one address for all its clients, and is given a higher bound, or none.
+pub const PER_ADDRESS: usize = 32;
 
-const BUSY: &str = "too many TLS handshakes at once";
+const BUSY: &str = "too many TLS handshakes at once from this address";
+const LET_GO: &str = "the oldest TLS handshake in flight, let go for a newer one at the bound of handshakes";
+
+/// How a handshake in flight is stopped where a newer one takes its place: the front end's waits on `notify`; the service's socket (a thread's blocking read)
+/// is shut.
+#[derive(Default)]
+pub struct Stop {
+    notify: tokio::sync::Notify,
+    stopped: std::sync::atomic::AtomicBool,
+    sock: Mutex<Option<std::net::TcpStream>>,
+}
+
+impl Stop {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+        if let Some(s) = self.sock.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Whether it was stopped for a newer handshake.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+/// The handshakes in flight on a TLS's listeners: each with its address, when it began, and how it is stopped.
+pub struct Handshakes {
+    inflight: Mutex<Vec<(u64, Option<std::net::IpAddr>, Instant, Arc<Stop>)>>,
+    next: AtomicU64,
+    most: usize,
+    per_address: usize,
+}
 
 /// A place among the handshakes in flight, given back when it goes.
-pub struct Place(&'static AtomicUsize);
+pub struct Place<'a> {
+    of: &'a Handshakes,
+    id: u64,
+    pub stop: Arc<Stop>,
+}
 
-impl Drop for Place {
+impl Drop for Place<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.of.inflight.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.0 != self.id);
     }
 }
 
-/// A place among the process's handshakes in flight, None where `MAX_HANDSHAKES` are.
-fn handshake_place() -> Option<Place> {
-    place_in(&HANDSHAKING, MAX_HANDSHAKES)
-}
-
-fn place_in(count: &'static AtomicUsize, most: usize) -> Option<Place> {
-    if count.fetch_add(1, Ordering::SeqCst) >= most {
-        count.fetch_sub(1, Ordering::SeqCst);
-        return None;
+impl Handshakes {
+    /// At most `most` in flight, and `per_address` from one address (0: no bound of an address's).
+    pub fn new(most: usize, per_address: usize) -> Handshakes {
+        Handshakes { inflight: Mutex::new(Vec::new()), next: AtomicU64::new(1), most: most.max(1), per_address }
     }
-    Some(Place(count))
+
+    /// A place for a handshake from `peer`, None where `peer` has `per_address` in flight already. At `most` in flight, the oldest is stopped and let go, and
+    /// its place is this one's. `sock`: the service's socket, which a stop shuts.
+    pub fn place(&self, peer: Option<std::net::IpAddr>, sock: Option<std::net::TcpStream>) -> Option<Place<'_>> {
+        let mut v = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = peer {
+            if self.per_address > 0 && v.iter().filter(|x| x.1 == Some(p)).count() >= self.per_address {
+                return None;
+            }
+        }
+        if v.len() >= self.most {
+            if let Some(i) = (0..v.len()).min_by_key(|&i| (v[i].2, v[i].0)) {
+                v.remove(i).3.stop();
+            }
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let stop = Arc::new(Stop { sock: Mutex::new(sock), ..Stop::default() });
+        v.push((id, peer, Instant::now(), stop.clone()));
+        Some(Place { of: self, id, stop })
+    }
+
+    /// The handshakes in flight now.
+    pub fn in_flight(&self) -> usize {
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 /// A TLS connection of `glyd service` (a thread a connection), read and written through rustls' connection over the socket, each read within a time of the whole
@@ -937,19 +1020,46 @@ pub(crate) mod tests {
         assert!(text.starts_with("HTTP/1.1 200"), "a slow client sent its request in {sent:?} and was answered: {text}");
     }
 
-    /// The handshakes in flight are bounded: past the bound a connection gets no place, and a place given back is another's.
+    /// The handshakes in flight, bounded fairly: an address with its bound in flight gets no place while another address does; at the bound of all, the oldest
+    /// in flight is stopped and its place is the newcomer's; a place given back is another's.
     #[test]
-    fn the_handshakes_in_flight_are_bounded() {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let (a, b) = (place_in(&COUNT, 2).unwrap(), place_in(&COUNT, 2).unwrap());
-        assert!(place_in(&COUNT, 2).is_none());
-        assert_eq!(COUNT.load(Ordering::SeqCst), 2);
-        drop(a);
-        let c = place_in(&COUNT, 2);
-        assert!(c.is_some());
-        drop((b, c));
-        assert_eq!(COUNT.load(Ordering::SeqCst), 0);
-        assert_eq!(MAX_HANDSHAKES, 1024);
+    fn the_handshakes_in_flight_are_bounded_by_address_and_the_oldest_gives_way() {
+        let ip = |s: &str| Some(s.parse::<std::net::IpAddr>().unwrap());
+        let h = Handshakes::new(4, 2);
+        let a1 = h.place(ip("10.0.0.1"), None).unwrap();
+        let a2 = h.place(ip("10.0.0.1"), None).unwrap();
+        assert!(h.place(ip("10.0.0.1"), None).is_none(), "an address at its bound");
+        let b1 = h.place(ip("10.0.0.2"), None).unwrap();
+        let c1 = h.place(ip("10.0.0.3"), None).unwrap();
+        assert_eq!(h.in_flight(), 4);
+        // (at the bound of all: the oldest, the first address's first, gives way)
+        let d1 = h.place(ip("10.0.0.4"), None).unwrap();
+        assert!(a1.stop.stopped() && !a2.stop.stopped() && !b1.stop.stopped() && !c1.stop.stopped() && !d1.stop.stopped());
+        assert_eq!(h.in_flight(), 4);
+        // (the address that gave way has one in flight now, so one more is its)
+        let a3 = h.place(ip("10.0.0.1"), None).unwrap();
+        assert!(a2.stop.stopped(), "the oldest again: {}", h.in_flight());
+        drop((a1, a2, a3, b1, c1, d1));
+        assert_eq!(h.in_flight(), 0);
+        // (no bound of an address's: one address may take every place)
+        let open = Handshakes::new(3, 0);
+        let all: Vec<_> = (0..3).map(|_| open.place(ip("10.0.0.9"), None).unwrap()).collect();
+        assert_eq!((open.in_flight(), all.len()), (3, 3));
+        assert_eq!((MAX_HANDSHAKES, PER_ADDRESS), (1024, 32));
+        // (a stop shuts the service's socket: its blocked read ends)
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut srv, _) = l.accept().unwrap();
+        let shut = Handshakes::new(1, 0);
+        let p = shut.place(ip("127.0.0.1"), srv.try_clone().ok()).unwrap();
+        srv.set_read_timeout(Some(S(20))).unwrap();
+        let t = Instant::now();
+        let reader = std::thread::spawn(move || srv.read(&mut [0u8; 8]).map(|n| (n, t.elapsed())));
+        let _newer = shut.place(ip("127.0.0.2"), None).unwrap();
+        assert!(p.stop.stopped());
+        let (n, took) = reader.join().unwrap().unwrap();
+        assert!(n == 0 && took < S(5), "{n} {took:?}");
+        drop(c);
     }
 
     /// The front end's slow peers: a handshake that stalls, or drips, is let go at the handshake's time; a request dripped inside one TLS record at the head's;
@@ -977,6 +1087,135 @@ pub(crate) mod tests {
         .unwrap();
         slow_peers_are_let_go_at_their_time(addr, &ca);
         drop(rx);
+    }
+
+    /// A front end of `tls` with handshakes of 5 s (a test's own: no engine runs; `/health` is answered by the front end's handler).
+    fn front_end(tls: Arc<Tls>) -> std::net::SocketAddr {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::mem::forget(rx);
+        super::super::frontend::serve("127.0.0.1:0", move |port| super::super::Ctx {
+            name: Arc::new("m".into()),
+            window: 4096,
+            key: Arc::new(None),
+            local_only: true,
+            port,
+            tx,
+            loading: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            life: Arc::default(),
+            times: crate::server::Times { handshake: S(5), ..crate::server::Times::default() },
+            rt: crate::runtime::context::Context::new(),
+            tls: Some(tls),
+        })
+        .unwrap()
+    }
+
+    /// A TCP connection to `to` sent from the address `from` (a socket bound to it before it connects: Unix), None where this computer has no such address to
+    /// send from.
+    #[cfg(unix)]
+    fn connect_from(from: std::net::Ipv4Addr, to: std::net::SocketAddr) -> Option<std::net::TcpStream> {
+        use std::os::fd::FromRawFd;
+        extern "C" {
+            fn socket(domain: i32, ty: i32, proto: i32) -> i32;
+            fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
+            fn connect(fd: i32, addr: *const u8, len: u32) -> i32;
+            fn close(fd: i32) -> i32;
+        }
+        let std::net::SocketAddr::V4(to) = to else { return None };
+        // (a sockaddr_in: on Linux its family in two bytes; on macOS and the BSDs a length byte, then the family's)
+        let sa = |ip: std::net::Ipv4Addr, port: u16| {
+            let mut b = [0u8; 16];
+            if cfg!(target_os = "linux") {
+                b[..2].copy_from_slice(&2u16.to_ne_bytes());
+            } else {
+                b[0] = 16;
+                b[1] = 2;
+            }
+            b[2..4].copy_from_slice(&port.to_be_bytes());
+            b[4..8].copy_from_slice(&ip.octets());
+            b
+        };
+        let (mine, theirs) = (sa(from, 0), sa(*to.ip(), to.port()));
+        // SAFETY: a new socket (AF_INET, SOCK_STREAM), bound and connected with sockaddr_ins of 16 bytes on the stack; its descriptor is closed where either
+        // fails, else owned by the TcpStream from then on.
+        unsafe {
+            let fd = socket(2, 1, 0);
+            if fd < 0 {
+                return None;
+            }
+            if bind(fd, mine.as_ptr(), 16) != 0 || connect(fd, theirs.as_ptr(), 16) != 0 {
+                close(fd);
+                return None;
+            }
+            Some(std::net::TcpStream::from_raw_fd(fd))
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn connect_from(_from: std::net::Ipv4Addr, _to: std::net::SocketAddr) -> Option<std::net::TcpStream> {
+        None
+    }
+
+    /// One address's stalled handshakes up to its bound: a further connection from it is let go at once, while another address's handshake is made and its
+    /// request answered. (Where this computer has no second loopback address to send from, as macOS has not by default, that half is not run.)
+    #[test]
+    fn one_address_cannot_take_every_handshake_place() {
+        let ca = Authority::new("Test CA");
+        let dir = Dir::new("per-address");
+        let leaf = ca.leaf(&["localhost"], 2020, 2099, false);
+        let mut f = files(&dir, &leaf, None, ClientAuth::Off);
+        f.per_address = 2;
+        let tls = Arc::new(Tls::new(f).unwrap());
+        let addr = front_end(tls.clone());
+        let stalled: Vec<_> = (0..2).map(|_| std::net::TcpStream::connect(addr).unwrap()).collect();
+        let t = Instant::now();
+        while tls.handshakes().in_flight() < 2 {
+            assert!(t.elapsed() < S(10), "the stalled handshakes were not taken in");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut third = std::net::TcpStream::connect(addr).unwrap();
+        third.set_read_timeout(Some(S(30))).unwrap();
+        let t = Instant::now();
+        let _ = third.read_to_end(&mut Vec::new());
+        assert!(t.elapsed() < S(3), "a third handshake from the address was let go at once, not at the handshake's time: {:?}", t.elapsed());
+        assert!(https(addr, &client(&ca, None), "GET", "/health", "").is_err(), "nor is a real one from it taken");
+        if let Some(other) = connect_from(std::net::Ipv4Addr::new(127, 0, 0, 2), addr) {
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut s = rustls::StreamOwned::new(rustls::ClientConnection::new(client(&ca, None), name).unwrap(), other);
+            s.sock.set_read_timeout(Some(S(20))).unwrap();
+            assert_eq!(ask(&mut s, "GET", "/health", "Host: localhost\r\n", "").unwrap().0, 200, "another address is served");
+        } else if cfg!(target_os = "linux") {
+            panic!("Linux has every 127.0.0.0/8 address to send from");
+        }
+        drop(stalled);
+    }
+
+    /// At the bound of all handshakes (here 2, with no bound of an address's, as for many addresses), the oldest stalled one gives way: it is let go at once, and
+    /// the newcomer's handshake is made and its request answered.
+    #[test]
+    fn at_the_bound_of_handshakes_the_oldest_stalled_one_gives_way() {
+        let ca = Authority::new("Test CA");
+        let dir = Dir::new("global");
+        let leaf = ca.leaf(&["localhost"], 2020, 2099, false);
+        let mut tls = Tls::new(files(&dir, &leaf, None, ClientAuth::Off)).unwrap();
+        tls.shakes = Handshakes::new(2, 0);
+        let tls = Arc::new(tls);
+        let addr = front_end(tls.clone());
+        let mut oldest = std::net::TcpStream::connect(addr).unwrap();
+        let t = Instant::now();
+        while tls.handshakes().in_flight() < 1 {
+            assert!(t.elapsed() < S(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _second = std::net::TcpStream::connect(addr).unwrap();
+        while tls.handshakes().in_flight() < 2 {
+            assert!(t.elapsed() < S(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        oldest.set_read_timeout(Some(S(30))).unwrap();
+        let t = Instant::now();
+        assert_eq!(https(addr, &client(&ca, None), "GET", "/health", "").unwrap().0, 200, "the newcomer is served");
+        let _ = oldest.read_to_end(&mut Vec::new());
+        assert!(t.elapsed() < S(3), "the oldest stalled handshake gave way at once, not at its time: {:?}", t.elapsed());
     }
 
     /// A request over HTTPS is answered by the real front end and handler, `/health`, `/ready` and `/metrics` with it on the one listener; the checks of the
@@ -1168,6 +1407,7 @@ pub(crate) mod tests {
             key: dir.put("key.pem", &leaf.key_pem),
             client_ca: ca.map(|a| dir.put("ca.pem", &a.cert_pem)),
             client_auth: auth,
+            per_address: PER_ADDRESS,
         }
     }
 
