@@ -1,7 +1,8 @@
 name: GPU tests (reusable)
 
-# The engine and the GPU library built for the runner's GPU, the kernel checks that need no model, a small model end to end, and every family's logits against its stored reference.
-# Called by ci.yml (a pull request labeled gpu, a push to main that changes the engine, and by hand: gh workflow run ci.yml -f task=gpu -f model=ORG/NAME:LEVEL);
+# The engine and the GPU library built for the runner's GPU, the kernel checks that need no model, a small model end to end, and every family's logits against its stored reference,
+# in two jobs side by side on the pool (below).
+# Called by ci.yml (a landing batch that changes the engine, a pull request labeled gpu, and by hand: gh workflow run ci.yml -f task=gpu -f model=ORG/NAME:LEVEL);
 # starts on nothing itself (.github/scripts/check-one-ci.sh).
 on:
   workflow_call:
@@ -26,8 +27,22 @@ permissions:
   contents: read
 
 jobs:
+  # In two parts side by side, each a job of the pool's on a machine of its own (one card a job: a check's memory bound, moecheck's 12,000 MiB peak among
+  # them, holds as it did), balanced by the checks' measured times (the PC's RTX 4080 SUPER, the median of ten green landing batches of 2026-12-10/11: the
+  # build 305 s, the checks 816 s, of which part 1 408 s and part 2 408 s; the job was 19 minutes). Each part builds; where one machine runs both, one after
+  # the other, the second finds the first's build in the volume's kept target directory (the same files at their kept times) and compiles nothing.
+  # Every step after the wait for the GPU names its part (`if: matrix.part == N`; .github/scripts/gpu-parts.sh holds that each names one the matrix has).
+  # Each part reports, and one lost with its machine is run again alone: no fail-fast.
   gpu:
-    name: GPU (sm_${{ inputs.archs }})
+    name: GPU (sm_${{ inputs.archs }}, ${{ matrix.part }} of 2, ${{ matrix.checks }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: 1
+            checks: the kernels and every family's logits
+          - part: 2
+            checks: serving, the scheduler, the packs and the expert cache
     runs-on: ${{ fromJSON(inputs.runner) }}
     timeout-minutes: 90
     container:
@@ -75,6 +90,7 @@ jobs:
           done
           echo "the GPU has $(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1) MiB in use after $((n * 10)) s of waiting"
       - name: Kernel checks (no model)
+        if: matrix.part == 1
         run: |
           "$E" --version
           "$E" bandwidth
@@ -122,6 +138,7 @@ jobs:
       # (its layers are toy ones: tens of megabytes of weights and scratch a case. The GPU's memory is sampled while it runs, the peak printed, and a peak of more than 12,000 MiB of the card's 16,376 fails it:
       # the margin a 16 GB card needs for the driver and the next step)
       - name: Every pack format in tests/data/packs decodes on this GPU to its release's sha256 and its recorded logits (packcheck.rs)
+        if: matrix.part == 2
         run: |
           # (the row and codebook layouts on the CPU, as verify does)
           cargo build --release --locked -p glyd-gpu --bin glyd-gpu
@@ -135,6 +152,7 @@ jobs:
           # case's reference in tests/logits where one bounds the level; the Hummingbird level to the digest of this GPU's kernel set in tests/packs, which fails where none is recorded)
           "$E" packcheck --engine --scratch "$RUNNER_TEMP/packcheck"
       - name: MoE kernel checks (blocking; the peak GPU memory is printed and held under 12,000 MiB)
+        if: matrix.part == 2
         run: |
           base=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
           ( while :; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1; sleep 0.2; done > /tmp/moecheck-mem.txt ) &
@@ -147,6 +165,7 @@ jobs:
           [ "$status" = 0 ]
           [ -n "$peak" ] && [ "$peak" -lt 12000 ]
       - name: The experts' two kernels give a pair the same bits (the step products and the prompt kernel on small random models of four families at every level, 1 to 2,048 rows, experts of 0 to 300 pairs; kcheck_moe.rs moecheck --kernels)
+        if: matrix.part == 2
         run: |
           set -e
           # (GLYD_GPU_MOE_SLOTS=1: K in one block for the first products of these small layers too, which split it over blocks otherwise and so keep
@@ -154,17 +173,20 @@ jobs:
           GLYD_GPU_MOE_SLOTS=1 "$E" moecheck --kernels
           "$E" moecheck --kernels
       - name: ${{ inputs.model }} end to end
+        if: matrix.part == 2
         run: |
           out=$("$E" run "${{ inputs.model }}" --prompt "What is 17 + 25? Answer with the number only." --no-think)
           echo "$out"
           echo "$out" | grep -q 42
       - name: The plan is what loads (${{ inputs.model }}; fit on this GPU, the plan run took, and the GPU's memory the load used)
+        if: matrix.part == 2
         run: |
           "$E" fit "${{ inputs.model }}" --json > /tmp/fit.json
           cat /tmp/fit.json
           GLYD_PLAN_REPORT=/tmp/loaded.json "$E" run "${{ inputs.model }}" --prompt "Say hello." --no-think > /dev/null
           cargo xtask ci-plan-check /tmp/fit.json /tmp/loaded.json
       - name: The OpenAI, Anthropic and Ollama clients and the Open Responses schema against a served ${{ inputs.client_model }} (chat, streams, tools, thinking, JSON schema; tests/clients)
+        if: matrix.part == 2
         run: |
           python3 -m venv /tmp/clients && /tmp/clients/bin/pip install -q openai anthropic ollama requests jsonschema
           "$E" serve "${{ inputs.client_model }}" --port 8350 --ctx 8192 > /tmp/serve.log 2>&1 &
@@ -184,6 +206,7 @@ jobs:
           [ "$status" = 0 ] || tail -40 /tmp/serve.log
           exit "$status"
       - name: Four users at once on a served ${{ inputs.client_model }} through the scheduler (each reply against the same prompt's alone; glyd-engine concurrentcheck)
+        if: matrix.part == 2
         run: |
           # (prompts one a pass, GLYD_ENGINE_BATCH_PREFILL=0: every reply at once is the reply alone, token for token; then prompts run together: 3 of 4 at least, none failed. --no-draft: a draft model runs one user at a time)
           for mode in same together; do
@@ -202,13 +225,16 @@ jobs:
             [ "$status" = 0 ] || { tail -40 /tmp/serve4.log; exit 1; }
           done
       - name: Health, readiness, metrics and a graceful drain on a served ${{ inputs.client_model }} (/metrics scraped after real requests; SIGTERM with a reply streaming; glyd-engine opscheck)
+        if: matrix.part == 2
         run: |
           "$E" opscheck "${{ inputs.client_model }}"
       - name: glyd doctor on this GPU (the bundle, every check, the sample plan, nothing secret)
+        if: matrix.part == 2
         run: |
           "$E" doctor --bundle /tmp/doctor-bundle.json
           cargo xtask ci-doctor-check /tmp/doctor-bundle.json
       - name: The clients against a random model made here (Qwen3.8's layout, a character-level tokenizer, its chat template; the SDKs, LangChain and the agent frameworks, a forced call to its end; tests/clients/tiny_check.py), whatever its weights write
+        if: matrix.part == 2
         run: |
           [ -x /tmp/clients/bin/python ] || python3 -m venv /tmp/clients
           /tmp/clients/bin/pip install -q openai anthropic ollama requests jsonschema langchain-openai langchain-anthropic langchain-ollama openai-agents llama-index-llms-openai-like
@@ -228,15 +254,19 @@ jobs:
           [ "$status" = 0 ] || tail -40 /tmp/tiny-serve.log
           exit "$status"
       - name: Embeddings on a small random model made here (the plain dense kind with sentence-transformers' files; OpenAI's and Ollama's clients, the first token's row read in order and both ways; scripts/ci_serve_embed.sh, tests/clients/embed_check.py)
+        if: matrix.part == 2
         run: |
           [ -x /tmp/clients/bin/python ] || python3 -m venv /tmp/clients
           /tmp/clients/bin/pip install -q openai ollama
           bash scripts/ci_serve_embed.sh "$E" /tmp/clients/bin/python
       - name: Penguin through serve of small random models of the described layers' row (the run path, which the checks that load a directory themselves do not take; two starts and a completion each; scripts/ci_serve_small.sh)
+        if: matrix.part == 2
         run: bash scripts/ci_serve_small.sh "$E"
       - name: Images on small random models made here (LFM3-VL's vision tower, Granite Vision's, MiniCPM-V 4.7's and North's, each stage against its CPU reference; then through serve an image's tokens in the prompt, the same reply twice, two images, an image in a later turn, the Anthropic and Ollama forms; an image refused by a model of text alone; scripts/ci_serve_images.sh, tests/clients/image_check.py)
+        if: matrix.part == 2
         run: bash scripts/ci_serve_images.sh "$E"
       - name: The 12-bit lossless KV pages of a dense model with recurrent layers between its attention ones (a random Qwen3.5-layout model made here, on the executor; kvpages.rs kv12check, logits.rs usercheck --kv12)
+        if: matrix.part == 2
         run: |
           "$E" kv12check --case qwen35
           "$E" usercheck qwen35 --users 8 --level penguin --kv12
@@ -244,6 +274,7 @@ jobs:
           "$E" kv12check --case dense
           "$E" usercheck dense --users 8 --level penguin --kv12
       - name: The 12-bit lossless KV pages of the latent attention kind (random Kimi-K3 and GLM-5.3-Flash made here; kvpages.rs kv12check, logits.rs usercheck --kv12)
+        if: matrix.part == 2
         run: |
           # (a latent is one stream of the pages, its row in heads of 128; its attention reads a sequence's pages unpacked to bf16, so every token reads back and every reply is the bf16 cache's)
           "$E" kv12check --case kimi
@@ -256,14 +287,17 @@ jobs:
           # under a floor of 68 at their 256 tokens; usercheck fails a run with small pools where none is sent back)
           GLYD_KV12_SHIFT=60 GLYD_KV12_POOL=1,0 "$E" usercheck kimi --users 8 --level penguin --kv12
       - name: Logits of every model family against the stored references (glyd-engine/tests/logits, src/logits.rs)
+        if: matrix.part == 1
         run: |
           # (a random model of each family's layout with its layer kinds, made here: only models released in the last six months are used, and those are larger than a 16 GB card holds; a fixture's bound is the
           # reference's KL, or the same bits as the engine's own recorded output on this GPU's kernel set: compute capability, name words, SMs)
           "$E" logitscheck --fixtures glyd-engine/tests/logits
       - name: Each lossy level's KL from penguin against its threshold (random Qwen3.5, Gemma 4 and state-space models, and Granite Swash's, Ergo's, Inkling's and Intern-S2's of experts stacked a layer, at kestrel, linnet and wren; random DeepSeek-V4, Muse Spark, Kimi-K3, GLM-5.3-Flash and Qwen4 at hummingbird; logits.rs levelcheck)
+        if: matrix.part == 1
         run: |
           "$E" levelcheck --fixtures glyd-engine/tests/logits
       - name: Several sequences at once on the description executor (random Gemma 4, Qwen3.5-layout in both its shapes, plain dense, Muse Spark, Kimi-K3, GLM-5.3-Flash and GLM-5.3 models, GLM-5.3's also in FP8 as released, each reply against the one-at-a-time reply; logits.rs usercheck)
+        if: matrix.part == 2
         run: |
           # (prompts one a pass: every reply at once the reply alone, token for token; prompts together: counted)
           for c in gemma4 qwen35 qwen35-wide dense muse kimi glm glm-dsa glm-dsa-f8; do
@@ -305,6 +339,7 @@ jobs:
           # (R1a: a buffer belongs to its context: one of a second context on the GPU written, read, zeroed and freed while the first is current)
           "$E" bufcheck
       - name: Every layer across two places on this GPU (random models of the families whose loaders slice a group's matrices; tp.rs tpcheck, #195, #198) every pass's logits the one-GPU run's bits, over the GPUs' direct path and through the computer's memory
+        if: matrix.part == 2
         run: |
           # (GLYD_TP_MIN_MB=0: every matrix whose rows divide by 64 a place sliced, a small model's too; a run that gathered nothing fails. GLYD_TP_HOST=1: the staging and flags in
           # pinned host memory every place maps, as GPUs with no peer access gather. Held on one GPU; never run on several here)
@@ -319,6 +354,7 @@ jobs:
           done
           [ -z "$failed" ] || { echo "every layer across two places differs from one GPU for:$failed"; exit 1; }
       - name: Exact replies (--exact-replies; random plain dense models at every level, logits/exact.rs) every logit of a row the same at every row count, chunking and cache state; whole replies through the scheduler the replies alone; the families the mode does not hold refused in words
+        if: matrix.part == 2
         run: |
           # (a row's logits to the bit: decode steps of 2 to 64 rows, passes of rows that decode and a prompt's chunk up to 512 rows, a prompt in chunks of 1 to 255 tokens,
           # prompts together, a prompt's last token again from the kept prompt, a next turn from the kept prompt against the conversation whole)
@@ -337,6 +373,7 @@ jobs:
           # (refused at the start, in words: experts, recurrent layers, latent attention, sliding windows)
           for c in muse qwen35 gemma4 kimi glm; do "$E" usercheck "$c" --exact --refuse; done
       - name: Requests of every sampling at once through the scheduler, the rows their draws see made on the GPU (random Gemma 4, Qwen3.5-layout and plain dense models; logits.rs samplecheck, #138)
+        if: matrix.part == 2
         run: |
           # (prompts one a pass: each request at once its run alone token for token and the host's draws from its whole rows; greedy, a top-k, a JSON schema's grammar, the penalties, a bias,
           # an allowed list and a least length in the same steps)
@@ -344,11 +381,13 @@ jobs:
           # (prompts together and 64 users: every request the host's draws; the replies like alone counted)
           "$E" samplecheck gemma4 --users 64 --vocab 0
       - name: A prompt's log-probabilities against the CPU reference (random Gemma 4, Qwen3.5-layout and plain dense models, prompt_logprobs through the scheduler; logits.rs promptlpcheck, #576)
+        if: matrix.part == 2
         run: |
           # (one log-probability for each of the prompt's tokens after the first, each the engine's own row's; the rows they are read from within the kind's bound of the CPU f32
           # reference's; a second run of the same text, its prompt then in the cache, the same bits)
           for c in gemma4 qwen35 dense; do "$E" promptlpcheck "$c"; done
       - name: Nemotron-H's developer tools on the executor (a random M*ME model made here, and a random puzzle one under the omni wrapper whose layers of experts each have their own count, width and count a token; nhtoy with and without the decode graph, nhoffload through the expert cache, kcheck_nh.rs)
+        if: matrix.part == 2
         run: |
           d="$RUNNER_TEMP/nh"
           rm -rf "$d" && mkdir -p "$d/io"
@@ -364,6 +403,7 @@ jobs:
           "$E" nhoffload "$d/puzzle" "$d/io" --slots 3,8,14
           rm -rf "$d"
       - name: The expert cache against every expert on the GPU (R12 and hummingbird; random DeepSeek-V4, GLM-5.3-Flash, Muse Spark, Kimi-K3, Qwen3.5-with-experts, GLM-5.3 and the described layers' models with experts; tiering.rs tiercheck)
+        if: matrix.part == 2
         run: |
           # (copy mode: the products over the cache's places are the resident layer's. The same bits where the cache's calls are the resident pass's; where they are not, the differences are printed with --report: tiering.rs says which and why)
           # (DeepSeek-V4's FP4 experts: 4 choices a token over 2 places, so every call is waves, a decode step's too)
