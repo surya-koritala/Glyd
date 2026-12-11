@@ -4,7 +4,7 @@
 |checkpoint_index: 1 seeds
 |config: 18 seeds
 |constraint: 10 seeds
-|gguf: 6 seeds
+|gguf: 7 seeds
 |http_head: 4 seeds
 |json: 16 seeds
 |machine: 2 seeds
@@ -78,6 +78,7 @@
 |gguf/small-header 2048 ffd28a4227a452ba3bebd50f6d5d8b0b1279b403875e0bd0750f3fc5f5adb51a
 |gguf/small.gguf 36000 7de8a8dfb118c721c5e55db0374e1747cb6c933c310ffac2b4b2c68b73cc809d
 |gguf/synthetic 9832 8495e25450517f89c9eecc6d91d512fcaa3a542e09e868b37063a0e6989d3a5f
+|gguf/synthetic-axk2 31136 dbb79781d6834f6e40b642df04df15e88f5a43c9994492f2584028b65660589b
 |gguf/synthetic-no-family 9864 4e9051cc328beda45c05cd91891edb970a934e7bb408115d1537b46fbee6fec8
 |gguf/synthetic-no-row 14092 c6598a3ab2856fd99fb3bdc72b4b0fb3d70e76a3727a7d1215afee3e92b973cd
 |http_head/bare 16 120baf780244439a8437c1bcd2a1432c879d29281cdafbecca320295c18f545e

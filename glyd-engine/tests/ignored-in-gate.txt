@@ -23,6 +23,7 @@ run every_case_holds_its_fixture_on_the_cpu_backend
 skip gguf_against_the_checkpoint because it needs a real BF16 GGUF and its checkpoint (GLYD_TEST_GGUF, GLYD_TEST_CKPT)
 skip real_headers_parse_and_are_described because it needs a directory of recorded GGUF headers (GLYD_TEST_GGUF_HEADERS)
 skip tokenizers_against_the_models_own because it needs a directory of the models' tokenizer files (GLYD_TEST_TOKENIZERS)
+skip tensors_read_from_a_gguf_against_the_release because it reads a real GGUF and its release on the Hub (GLYD_TEST_GGUF, GLYD_TEST_RELEASE, GLYD_TEST_NAMES)
 skip record_header_fixtures because it records fixtures from the network (GLYD_RECORD_HEADERS=1)
 skip the_releases_tokenizer_makes_its_compressed_vocabulary because it needs the release's tokenizer.json (GLYD_V41_TOKENIZER)
 skip kimi_tokens_are_tiktokens because it needs the Kimi-K3 tokenizer files (KIMI_DIR)
