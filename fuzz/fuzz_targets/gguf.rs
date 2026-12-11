@@ -17,7 +17,7 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = glyd_engine::gguf::Gguf::parse_header(data, data.len() as u64 + 1000);
     let mut values = Vec::new();
-    for ty in 0..16 {
+    for ty in 0..64 {
         if let Some((_, size)) = glyd_engine::gguf_quant::block(ty) {
             values.clear();
             let _ = glyd_engine::gguf_quant::dequantize(ty, &data[..data.len().min(1 << 14) / size * size], &mut values);
