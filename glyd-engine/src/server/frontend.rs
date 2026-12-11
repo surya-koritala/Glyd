@@ -205,7 +205,16 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
                 refused.say(&mut wr, 431, &format!("the request's header block is over {} KiB", MAX_HEAD >> 10), None).await;
                 return drain(&mut rd, &mut wr).await;
             }
-            match read_more(&mut rd, &mut buf, until).await {
+            // (a kept connection that waits for its next request is closed when the drain begins: its client opens its next one to a ready replica)
+            let more = if started {
+                read_more(&mut rd, &mut buf, until).await
+            } else {
+                tokio::select! {
+                    r = read_more(&mut rd, &mut buf, until) => r,
+                    _ = ctx.life.drain_begun() => return,
+                }
+            };
+            match more {
                 Ok(Some(_)) if !started => {
                     started = true;
                     until = tokio::time::Instant::now() + ctx.times.head;
@@ -326,7 +335,8 @@ async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut 
                             pending.extend_from_slice(&chunk);
                             let Some(e) = head_end(pending) else { continue };
                             let all = std::mem::take(pending);
-                            let f = framing(&all[..e], !wants_close, head_request);
+                            // (while the server leaves, no connection is kept: each answer says Connection: close)
+                            let f = framing(&all[..e], !wants_close && !ctx.life.leaving(), head_request);
                             keep = f.length.is_some();
                             body_left = f.length.map(|l| l.saturating_sub(all.len() - e));
                             status = std::str::from_utf8(&all[..e]).ok().and_then(|h| h.split(' ').nth(1)).and_then(|c| c.parse().ok());

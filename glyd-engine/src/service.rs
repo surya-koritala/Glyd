@@ -2621,11 +2621,11 @@ impl Server {
             // (the build's version, with no key: the service's own, which is the build of every model it starts)
             ("GET", "/version") => respond(&mut s, 200, "application/json", &crate::server::version_json()),
             // (ready: the service takes requests, it loads a model when one asks; not while it drains)
-            ("GET" | "HEAD", "/ready") if self.life.draining() => respond(&mut s, 503, "application/json", "{\"status\":\"draining\"}"),
+            ("GET" | "HEAD", "/ready") if self.life.leaving() => respond(&mut s, 503, "application/json", "{\"status\":\"draining\"}"),
             ("GET" | "HEAD", "/ready") => respond(&mut s, 200, "application/json", "{\"status\":\"ready\"}"),
             // (KServe's v2 protocol: live, ready as /ready (a false is 400, as the protocol has it), the server's metadata)
             ("GET", "/v2/health/live") => respond(&mut s, 200, "text/plain; charset=utf-8", ""),
-            ("GET", "/v2/health/ready") => respond(&mut s, if self.life.draining() { 400 } else { 200 }, "text/plain; charset=utf-8", ""),
+            ("GET", "/v2/health/ready") => respond(&mut s, if self.life.leaving() { 400 } else { 200 }, "text/plain; charset=utf-8", ""),
             ("GET", "/v2") => respond(&mut s, 200, "application/json", &crate::server::kserve_metadata()),
             ("GET", "/metrics") => respond(&mut s, 200, crate::ops::CONTENT_TYPE, &self.metrics()),
             ("GET", "/v1/models") => respond(&mut s, 200, "application/json", &self.models_json()),
@@ -3165,7 +3165,14 @@ pub fn run(a: &Args) -> i32 {
         }
     };
     let held = sv.clone();
-    crate::ops::drain_on_sigterm(sv.life.clone(), drain_bound, move |_| held.pool.shutdown());
+    let drain_delay = match a.num("drain-delay", 0u64) {
+        Ok(n) => Duration::from_secs(n),
+        Err(e) => {
+            eprintln!("glyd service: {e}");
+            return 1;
+        }
+    };
+    crate::ops::drain_on_sigterm(sv.life.clone(), drain_delay, drain_bound, move |_| held.pool.shutdown());
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(200));
     }
