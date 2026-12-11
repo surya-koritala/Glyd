@@ -2926,6 +2926,14 @@ impl ModelStep for Dyn {
     fn exact(&self) -> bool {
         exact()
     }
+    /// With exact replies, and with prompts one a pass (GLYD_ENGINE_BATCH_PREFILL=0, `batch_prefill`), where every reply is the reply alone too: a sequence
+    /// sent back and run again reads what it wrote a step each, its keys and values (and a recurrent layer's states) as its decode steps first made them.
+    /// Read in its prompt pass they are summed by the prompt's kernels, whose last bits differ, every token after differs in its last bits, and the reply
+    /// parts from the reply alone where two tokens are near level (#1075: random models of the Qwen3.5 layout with experts, Kimi-K3, GLM-5.3-Flash and Muse
+    /// Spark parted at the first token after the send-back or some tokens later).
+    fn replays(&self) -> bool {
+        exact() || !batch_prefill()
+    }
     /// The context, or where the pools hold less for one sequence alone, that: a reply that reaches it ends there (its length), and a sequence alone always fits, so one sent back for room
     /// always runs again (an admitted request never fails for the memory).
     fn window(&self) -> usize {
