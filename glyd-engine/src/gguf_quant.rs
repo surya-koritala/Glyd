@@ -532,7 +532,9 @@ mod tests {
     #[test]
     fn what_is_not_whole_blocks_or_not_a_type_decoded_is_left() {
         let mut v = vec![1.0];
-        assert!(!dequantize(Q4_K, &[0; 143], &mut v) && !dequantize(16, &[0; 66], &mut v) && !dequantize(39, &[0; 17], &mut v) && !dequantize(0, &[0; 4], &mut v));
+        assert!(
+            !dequantize(Q4_K, &[0; 143], &mut v) && !dequantize(16, &[0; 66], &mut v) && !dequantize(39, &[0; 17], &mut v) && !dequantize(0, &[0; 4], &mut v)
+        );
         assert_eq!(v, [1.0]);
         assert!(dequantize(Q8_0, &[], &mut v) && v == [1.0]);
         // every type's block is the table's (src/gguf.rs)
