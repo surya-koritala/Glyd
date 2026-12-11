@@ -1729,13 +1729,37 @@ fn error_for(s: &mut Stream, path: &str, code: u16, why: &str) {
     }
 }
 
+thread_local! {
+    /// The id of the request this thread answers (a connection's thread: the service answers one request a connection), which its answer carries.
+    static ANSWER_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The id the request this thread answers is known by (`X-Request-Id`): the client's where it is one to echo (`server::request_id_of`), else the service's own,
+/// `svc-N`; the same is passed to the model's server, which echoes it, and every answer of the service's own carries it.
+fn answer_id(client: Option<&str>) -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    ANSWER_ID.with(|a| {
+        let mut a = a.borrow_mut();
+        if let Some(id) = client.and_then(crate::server::request_id_of) {
+            *a = Some(id);
+        }
+        a.get_or_insert_with(|| format!("svc-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)).clone()
+    })
+}
+
+/// The header line of the id an answer of the service's own carries.
+fn id_line() -> String {
+    format!("X-Request-Id: {}\r\n", answer_id(None))
+}
+
 fn respond(s: &mut Stream, code: u16, ctype: &str, body: &str) {
     // (a 503 is the service's refusal of a request it has no room for now: a client and a load balancer try again, #578)
     let retry = if code == 503 { "Retry-After: 1\r\n" } else { "" };
     let head = format!(
-        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{retry}Connection: close\r\n\r\n",
+        "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{retry}{}Connection: close\r\n\r\n",
         reason(code),
-        body.len()
+        body.len(),
+        id_line()
     );
     let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes()));
     let _ = s.flush();
@@ -2280,9 +2304,11 @@ impl Server {
         let mut now: serde_json::Value = serde_json::from_str(&self.pool.status_json(self.port)).unwrap_or_default();
         now["event"] = "status".into();
         let send = |s: &mut Stream, t: &str| s.write_all(t.as_bytes()).and_then(|_| s.flush()).is_ok();
-        let head =
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
-        if !send(s, head) || !send(s, &format!("data: {now}\n\n")) {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
+            id_line()
+        );
+        if !send(s, &head) || !send(s, &format!("data: {now}\n\n")) {
             return;
         }
         loop {
@@ -2320,7 +2346,14 @@ impl Server {
             return fail(s, 409, &format!("{name} is being pulled or deleted now: GET /v1/glyd/events follows it"));
         }
         let mut alive = !stream
-            || s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+            || s
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
+                        id_line()
+                    )
+                    .as_bytes(),
+                )
                 .is_ok();
         // (a client that left stops the pull, as Ollama's does: seen as each line of progress is said, by the write where the pull streams and by the
         // connection's end where it does not; what it fetched is kept, and the next pull goes on from it)
@@ -2518,6 +2551,8 @@ impl Server {
             Ok(r) => r,
             Err((code, why)) => return error(&mut s, code, &why),
         };
+        // (the request's id: its answer carries it, and the model's server is given it)
+        answer_id(req.header("x-request-id"));
         let (path, query) = req.path.split_once('?').map_or((req.path.as_str(), ""), |(p, q)| (p, q));
         let path = path.to_string();
         // a name that DNS points at this computer, and another web page's script, are refused as `glyd serve` refuses them (an address the user chose with --host turns this off)
@@ -2763,10 +2798,12 @@ fn autoload_of(query: &str) -> Option<bool> {
 /// The request passed to the worker on `port` and its answer streamed back to the end (the connection is closed after it on both sides, so a server-sent stream is passed as it comes).
 fn forward(client: &mut Stream, req: &Request, port: u16) {
     let Ok(mut up) = TcpStream::connect(("127.0.0.1", port)) else { return error(client, 503, "the model's program is not answering") };
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n", req.method, req.path);
+    // (the request's id, the client's or the service's own, which the model's server echoes; the caller's trace context, traceparent and tracestate, passes as
+    // the client sent it, so that the model's spans are the caller's span's children)
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{}", req.method, req.path, id_line());
     for (k, v) in &req.headers {
         // (the worker is on this computer's own address: it takes the service's checks as done; hop-by-hop headers and the length, which is set below, are not passed)
-        if ["host", "origin", "connection", "content-length", "transfer-encoding", "keep-alive", "te", "upgrade", "proxy-connection", "expect"]
+        if ["host", "origin", "connection", "content-length", "transfer-encoding", "keep-alive", "te", "upgrade", "proxy-connection", "expect", "x-request-id"]
             .contains(&k.to_ascii_lowercase().as_str())
         {
             continue;
@@ -4100,10 +4137,15 @@ pub(crate) mod tests {
                             // an event stream, a piece at a time
                             let host = r.header("host").unwrap_or("").to_string();
                             let origin = r.header("origin").is_some();
+                            let passed = serde_json::json!({
+                                "rid": r.header("x-request-id"),
+                                "traceparent": r.header("traceparent"),
+                                "tracestate": r.header("tracestate"),
+                            });
                             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
                             for piece in [
                                 format!(
-                                    "data: {{\"id\":\"{name}\",\"host\":\"{host}\",\"origin\":{origin},\"body\":{}}}\n\n",
+                                    "data: {{\"id\":\"{name}\",\"host\":\"{host}\",\"origin\":{origin},\"passed\":{passed},\"body\":{}}}\n\n",
                                     serde_json::Value::String(String::from_utf8_lossy(&r.body).into_owned())
                                 ),
                                 "data: [DONE]\n\n".to_string(),
@@ -4758,6 +4800,47 @@ pub(crate) mod tests {
         assert_eq!(t::https(addr, &t::client(&ca, Some(&mine)), "GET", "/health", "").unwrap().0, 200);
         let (code, said) = http(addr, "GET", "/health", &[], "");
         assert!(code == 400 && said.contains("serves HTTPS"), "{code} {said}");
+        sv.pool.shutdown();
+    }
+
+    /// Every answer of the service carries a request id (`X-Request-Id`): the client's where it is one to echo, else the service's own; a request passed to a
+    /// model's server is given the same id (which that server echoes and logs) and the caller's trace context as it came, so that the model's spans are the
+    /// caller's span's children.
+    #[test]
+    fn the_service_says_a_request_id_and_passes_it_and_the_trace_context_on() {
+        let f = Fakes::new();
+        let (addr, sv) = live_service(&f, None, None, true);
+        let head_id = |headers: &[(&str, &str)], path: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let mut req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+            for (k, v) in headers {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+            s.write_all(format!("{req}\r\n").as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out.split("\r\nX-Request-Id: ").nth(1).and_then(|t| t.split("\r\n").next()).unwrap_or("").to_string()
+        };
+        assert_eq!(head_id(&[("X-Request-Id", "job-9")], "/health"), "job-9");
+        assert!(head_id(&[], "/health").starts_with("svc-"));
+        assert!(head_id(&[("X-Request-Id", "a b")], "/v1/models").starts_with("svc-"), "an id that is not one to echo");
+        assert!(head_id(&[], "/no-such-route").starts_with("svc-"), "an error carries one too");
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let (c, b) = http(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("Content-Type", "application/json"), ("X-Request-Id", "job-10"), ("traceparent", tp), ("tracestate", "congo=t61rcWkgMzE")],
+            r#"{"model":"a/x","stream":true}"#,
+        );
+        assert_eq!(c, 200, "{b}");
+        assert!(
+            b.contains("\"passed\":{\"rid\":\"job-10\",\"traceparent\":\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\",\"tracestate\":\"congo=t61rcWkgMzE\"}"),
+            "{b}"
+        );
+        // (with no id of the client's, the model's server is given the service's own)
+        let (_, b) = http(addr, "POST", "/v1/chat/completions", &[("Content-Type", "application/json")], r#"{"model":"a/x","stream":true}"#);
+        assert!(b.contains("\"rid\":\"svc-"), "{b}");
         sv.pool.shutdown();
     }
 
