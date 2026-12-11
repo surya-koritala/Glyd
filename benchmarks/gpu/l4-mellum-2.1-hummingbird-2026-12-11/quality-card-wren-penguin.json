@@ -1,0 +1,78 @@
+{
+  "schema": "glyd-quality-card/1",
+  "model": "JetBrains/Mellum2.1-12B-A2.5B-Instruct:wren",
+  "level": "wren",
+  "bits": 4.53,
+  "engine": "",
+  "reference": {
+    "model": "JetBrains/Mellum2.1-12B-A2.5B-Instruct:penguin",
+    "level": "penguin",
+    "label": "JetBrains/Mellum2.1-12B-A2.5B-Instruct:penguin"
+  },
+  "measured": {
+    "gpu": "NVIDIA L4",
+    "recorded_unix": 1796967111,
+    "glyd_engine": "0.40.0",
+    "git": null
+  },
+  "kl": {
+    "mean": 0.380445,
+    "max": 5.592599,
+    "top1": 0.822917,
+    "prefixes": 192,
+    "by_text": {
+      "prose": {
+        "mean": 0.33773,
+        "max": 2.433736,
+        "top1": 0.8125,
+        "prefixes": 48
+      },
+      "code": {
+        "mean": 0.04446,
+        "max": 0.587635,
+        "top1": 0.9583333333333334,
+        "prefixes": 48
+      },
+      "howto": {
+        "mean": 0.191384,
+        "max": 1.671565,
+        "top1": 0.8541666666666666,
+        "prefixes": 48
+      },
+      "dialogue": {
+        "mean": 0.948204,
+        "max": 5.592599,
+        "top1": 0.6666666666666666,
+        "prefixes": 48
+      }
+    }
+  },
+  "tasks": {
+    "reasoning": {
+      "n": 10,
+      "reference": 1.0,
+      "candidate": 1.0,
+      "drop": 0.0,
+      "same_answer": 10
+    },
+    "code": {
+      "n": 10,
+      "reference": 0.7,
+      "candidate": 0.3,
+      "drop": 0.4,
+      "same_answer": 4
+    }
+  },
+  "bar": {
+    "level": "wren",
+    "kl_mean": 0.08,
+    "top1": 0.86,
+    "task_drop": 0.1
+  },
+  "verdict": "refuse",
+  "reasons": [
+    "KL 0.3804 is past the bar's 0.08",
+    "the best token is the lossless level's at 82.3% of the prefixes, under the bar's 86%",
+    "code: 30.0% right against the lossless level's 70.0%, a drop past the bar's 10.0 points"
+  ]
+}

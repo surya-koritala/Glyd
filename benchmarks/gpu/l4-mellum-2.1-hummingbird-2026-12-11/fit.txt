@@ -1,0 +1,19 @@
+JetBrains/Mellum2.1-12B-A2.5B-Instruct: MellumForCausalLM (MoE, 12.1B parameters, 2.4B active; up to 131072 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 28.7 GiB free · 8 cores · backend: CUDA (driver CUDA 13.5)
+Plan: penguin (10.8 bits) · GPU 0 (NVIDIA L4) · 32768 tokens of context · ~58 tokens/s (57-83) · prompts ~908 tokens/s
+  penguin level, 32768 tokens of context: 15.3 GiB of weights on the GPU, 0.6 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 17.8 GiB of the NVIDIA L4's 21.9 GiB free
+  speeds: predicted, and scaled by what the runs kept on this GPU, any model's, reached against their predictions (p10-p90 of their error +14% to +34%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  penguin       15.3 GiB    32768 ctx  ~  58 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+  kestrel        9.2 GiB    32768 ctx  ~  90 tok/s  GPU 0 (NVIDIA L4)
+  linnet         7.8 GiB    32768 ctx  ~ 102 tok/s  GPU 0 (NVIDIA L4)
+  wren           6.4 GiB    32768 ctx  ~ 141 tok/s  GPU 0 (NVIDIA L4)
+  hummingbird    5.1 GiB    32768 ctx  ~  95 tok/s  GPU 0 (NVIDIA L4)
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB pinned by the driver, 0 KiB locked by the load mode, 15.3 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+  kestrel      not measured
+  linnet       not measured
+  wren         not measured
+  hummingbird  not measured
