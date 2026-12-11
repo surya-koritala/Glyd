@@ -469,8 +469,8 @@ fn level_dir(a: &Args, model: &str, layout: Layout, gpu: &Gpu, gpus: &[Gpu], ui:
         ui.borrow_mut().line(&packed_as_it_loads(&name, layout));
         return Ok((dir, None, layout));
     }
-    // (a dense model's release at the hummingbird level: its directory made here once (src/store.rs `hummingbird`: the corpus pass at the first level that loads
-    // here, then the pack), then read as it is)
+    // (a release of the dense loader's row at the hummingbird level, a dense model's or one with experts': its directory made here once (src/store.rs
+    // `hummingbird`: the corpus pass at the first level that loads here, then the pack), then read as it is)
     if layout == Layout::Hummingbird && row.hummingbird_dense() && crate::plan::sizing::hb_release(model, row) {
         let source = Source::find(model).map_err(cannot)?;
         let c = model_config(model)?;
@@ -2560,7 +2560,9 @@ fn open_lossy(a: &Args, plan: &LoadPlan, dir: &Path, m: &ModelConfig, gpu: &Gpu,
         KeptIn::Cache => match (plan.experts, dense_only) {
             (Some(c), _) => {
                 let offload = crate::offload::offload_args(a).map_err(|e| Refusal::new(e.msg, "--cpu-threads takes a number of threads: --cpu-threads 8"))?;
-                Some(Kept::Cache(crate::hbg_store::HbCaching { places: c.slots, ram: None, offload, dense: 0 }))
+                // (a hummingbird directory's experts the computer's memory does not hold, read from its expert files as the router asks: src/hbg_store.rs)
+                let ram = (plan.level == "hummingbird" && c.ram < c.host_bytes()).then(|| crate::offload::HostMemory { bytes: c.ram, total: c.host_bytes() });
+                Some(Kept::Cache(crate::hbg_store::HbCaching { places: c.slots, ram, offload, dense: 0 }))
             }
             // (no experts, the last layers' matrices in the computer's memory: src/dense_ram.rs)
             (None, Some(dense)) => Some(Kept::Cache(crate::hbg_store::HbCaching { places: 0, ram: None, offload: Default::default(), dense })),

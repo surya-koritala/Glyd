@@ -30,6 +30,10 @@ use std::time::Instant;
 pub const FORMAT: &str = "glyd-hbg/1";
 /// The largest shard of the copied tensors.
 const SHARD_BYTES: u64 = 5 << 30;
+/// Why a hummingbird directory's model is refused with layers' matrices in the computer's memory (`HbCaching::dense`) by a loader that keeps a dense model's
+/// there (the dense loader's): its experts are the expert cache's, every other matrix on the GPU.
+pub const RAM_NOT_RUN: &str =
+    "a hummingbird directory of its experts keeps every other matrix on the GPU: its layers' matrices in the computer's memory are not run beside its expert cache";
 
 fn io<T>(r: std::io::Result<T>) -> Result<T> {
     r.map_err(|e| Error(e.to_string()))
@@ -928,6 +932,55 @@ pub(crate) mod tests {
             crate::stacked::same_files(&dir.join("hb-each"), &dir.join("hb-stacked"), (each.to_str().unwrap(), stacked.to_str().unwrap())).unwrap(),
             None
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Flint's small model (`logits::flint_random`: the described layers' row, a dense first layer, then 8 experts a layer beside a shared expert) counted on
+    /// the reference backend and packed at the hummingbird level: a record for each layer of experts and none for the dense one; its routed experts left out
+    /// of the copy, its shared expert, routers and dense MLP copied as released; the directory described by the release's names, as the dense loader lowers
+    /// it. The planner's experts at that level (`plan::sizing::hb_experts_of`) are the directory's bytes a layer, and the planning directory of the release,
+    /// before any directory is made, gives the same bytes.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_flint_release_packs_its_routed_experts_beside_its_shared_one() {
+        let dir = std::env::temp_dir().join(format!("glyd-hbpack-flint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        crate::logits::flint_random(&src).unwrap();
+        let (d, _) = crate::runtime::describe::describe_dir(&src).unwrap();
+        let layers = moe_layers(&d).unwrap();
+        assert!(layers.iter().all(|l| l.gated && matches!(l.gate_up, Experts::Each(_)) && matches!(l.down, Experts::Each(_))));
+        let ck = Checkpoint::open(&src).unwrap();
+        let mut m = crate::runtime::reference::model::RefModel::load(&d, &crate::runtime::reference::model::described_source(&ck, &d)).unwrap();
+        let docs: Vec<Vec<u32>> = (0..3u32).map(|k| (0..12u32).map(|i| (i * 13 + k * 7 + 1) % d.desc.vocab as u32).collect()).collect();
+        let counts = crate::hb_usage::count_on_ref(&mut m, &docs).unwrap();
+        let u = crate::hb_usage::usage_of(&d, &counts, "tiny", 36).unwrap();
+        let up = dir.join("usage.json");
+        std::fs::write(&up, u.to_json()).unwrap();
+        let out = dir.join("out");
+        run(src.to_str().unwrap(), &out, 3, &up).unwrap();
+        let hb = HbDir::open(&out).unwrap().unwrap();
+        assert_eq!(hb.layers.iter().map(|r| r.layer).collect::<Vec<_>>(), layers.iter().map(|l| l.layer).collect::<Vec<_>>());
+        assert!(hb.of_layer(0).is_none() && layers.iter().all(|l| l.layer > 0), "its first layer's MLP is dense");
+        let copied: BTreeSet<String> = Checkpoint::open(&out).unwrap().names().map(str::to_string).collect();
+        assert!(!copied.iter().any(|n| n.contains(".experts.")), "{copied:?}");
+        let kept = |n: &&String| !n.contains(".experts.");
+        assert_eq!(copied, ck.names().map(str::to_string).filter(|n| kept(&n)).collect::<BTreeSet<_>>(), "every other tensor as released");
+        assert!(copied.iter().any(|n| n.contains("shared_expert")), "{copied:?}");
+        let (dd, _) = crate::runtime::describe::describe_dir(&out).unwrap();
+        assert_eq!((&dd.desc.blocks, &dd.blocks), (&d.desc.blocks, &d.blocks));
+        crate::dynamic::dense::lowered(&out).unwrap();
+        // (the planner: the directory's bytes a layer, and the planning directory's of the release before it is made)
+        let cfg = ModelConfig::load(&src).unwrap();
+        let x = crate::plan::sizing::MoeShape::of(&d, &cfg).unwrap();
+        let made = crate::plan::sizing::hb_experts_of(out.to_str().unwrap(), &d, &x, None).unwrap();
+        assert_eq!(made.all, hb.layers.iter().map(|r| crate::hbg_store::layer_store_bytes(r).unwrap()).sum::<u64>());
+        for r in &hb.layers {
+            assert_eq!(made.layers[r.layer], crate::hbg_store::layer_store_bytes(r).unwrap(), "decoder layer {}", r.layer);
+        }
+        assert_eq!((made.layers[0], made.place), (0, made.all / (hb.layers.len() * 8) as u64));
+        let planned = crate::plan::sizing::hb_experts_of(src.to_str().unwrap(), &d, &x, None).unwrap();
+        assert_eq!((planned.all, &planned.layers), (made.all, &made.layers));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -5963,13 +5963,21 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
 /// experts are a small part of each layer's output beside its shared expert and gated residuals). Granite's is a dense model's level (src/hb_dense.rs:
 /// every attention and MLP product at 2 and 3 bits from a corpus pass's statistics, the embedding and the head at kestrel; an L4, 2026-12-10:
 /// 9.17e-5/1.21e-4; its random model's logits are mostly its head's, each block's output added at 0.22).
-pub const LEVEL_KL_HB: [(&str, f64, f64); 6] = [
+pub const LEVEL_KL_HB: [(&str, f64, f64); 13] = [
     ("deepseek-v4", 0.19, 0.26),
     ("muse", 0.042, 0.054),
     ("kimi", 0.029, 0.058),
     ("glm", 0.058, 0.096),
     ("qwen4", 0.00048, 0.0011),
     ("granite", 0.00018, 0.00024),
+    // (the described layers' families with experts, their experts' directory on the dense loader (#429), first measured on an L4: twice each)
+    ("flint", 0.0049, 0.013),
+    ("mellum", 0.027, 0.054),
+    ("cohere2-moe", 0.00043, 0.0007),
+    ("kolibri", 0.019, 0.034),
+    ("beam", 0.00094, 0.0042),
+    ("mimo", 0.011, 0.033),
+    ("minimax", 0.0051, 0.034),
 ];
 
 /// The mixture-of-experts families that run at hummingbird (src/support.rs) and whose hummingbird directory this tree does not make or
@@ -6009,7 +6017,8 @@ fn hummingbird_dir(dir: &Path, out: &Path) -> Result<()> {
 /// same tokens as its R7 fixture, and the KL of the lossy level's rows from penguin's against the level's threshold: Qwen3.5, Gemma 4, the
 /// state-space case and the families of experts stacked a layer (Granite Swash, Ergo, Inkling, Intern-S2: `LEVEL_BLOCK_CASES`) at kestrel,
 /// linnet and wren (`LEVEL_KL`, `LEVEL_KL_GEMMA4` for Gemma 4, `LEVEL_KL_PUZZLE` for the puzzle Nemotron-H); DeepSeek-V4, Muse Spark, Kimi-K3 and
-/// GLM-5.3-Flash and Qwen4 at hummingbird, and Granite's dense model at its dense hummingbird (`LEVEL_KL_HB`, the directory made here). Exit 1 where one is past its threshold, or does not load: a
+/// GLM-5.3-Flash and Qwen4 at hummingbird, the described layers' families with experts (Flint, Mellum, Command A+, Kolibri, Beam, MiMo, MiniMax) at their
+/// experts' hummingbird, and Granite's dense model at its dense hummingbird (`LEVEL_KL_HB`, the directory made here). Exit 1 where one is past its threshold, or does not load: a
 /// level that does not run is not one within its threshold. A family of `LEVEL_HB_OPEN` (none now) is printed as not held, with what
 /// stops it, and fails the day it runs without a threshold.
 pub fn level_check(a: &crate::args::Args) -> Result<()> {

@@ -628,14 +628,16 @@ pub static TABLE: [Support; 18] = [
     Support {
         family: Family::Layers,
         name: "described layers",
-        // (hummingbird: a dense model's products at 2 and 3 bits, made by its first run at that level: `hummingbird_dense`)
+        // (hummingbird: a dense model's products at 2 and 3 bits, or a model with experts' routed experts, made by its first run at that level:
+        // `hummingbird_dense`)
         levels: PENGUIN_LOSSY_HB,
         hummingbird_packed_only: false,
         default_ctx: None,
         max_ctx: None,
         split_levels: NONE,
-        // (the dense loader's expert cache, where its GPU does not hold every expert: lossless at penguin, at the level's layout below it)
-        experts_in_ram_levels: PENGUIN_LOSSY,
+        // (the dense loader's expert cache, where its GPU does not hold every expert: lossless at penguin, at the level's layout below it, a hummingbird
+        // directory's codes at hummingbird, those the computer's memory does not hold read from its expert files)
+        experts_in_ram_levels: PENGUIN_LOSSY_HB,
         drafts: false,
         // (the dense loader's, which keeps a dense model's last layers' matrices in the computer's memory: src/dynamic/dense.rs `load_cached`)
         route: Route { dense_in_ram: true, ..ONE_GPU },
@@ -851,11 +853,12 @@ impl Support {
         self.lossy.is_some() && self.allows("hummingbird") && !self.hummingbird_dynamic() && !self.hummingbird_dense()
     }
 
-    /// Whether its hummingbird level is a dense model's (src/hb_dense.rs: the dense loader's products at 2 and 3 bits a weight, the rest at kestrel), made by the
-    /// first run at that level from the release (src/store.rs `hummingbird`: the corpus pass at the first level that loads here, its last layers' matrices in the
-    /// computer's memory where the GPU does not hold it, then the pack): a row of the lossy levels on one GPU whose loader keeps a dense model's last layers in
-    /// the computer's memory (the dense loader's, `Route::dense_in_ram`) and whose hummingbird is not the dynamic route's. A model of the row with experts is
-    /// refused at that level (`plan::sizing::level_of`).
+    /// Whether its hummingbird level is the dense loader's, made by the first run at that level from the release (src/store.rs `hummingbird`: the corpus pass
+    /// at the first level that loads here, then the pack): a dense model's products at 2 and 3 bits a weight, the rest at kestrel (src/hb_dense.rs; the pass
+    /// with its last layers' matrices in the computer's memory where the GPU does not hold it), and a model with experts' routed experts at 2 and 3 bits by
+    /// their use, every other matrix lossless (src/hb_pack.rs; the pass with every expert on the GPU or in a level's expert cache; its experts on the GPU or
+    /// in the expert cache of the directory, src/hbg_store.rs). A row of the lossy levels on one GPU whose loader keeps a dense model's last layers in the
+    /// computer's memory (the dense loader's, `Route::dense_in_ram`) and whose hummingbird is not the dynamic route's.
     pub fn hummingbird_dense(&self) -> bool {
         self.lossy.is_some() && self.route.dense_in_ram && self.allows("hummingbird") && !self.hummingbird_dynamic()
     }

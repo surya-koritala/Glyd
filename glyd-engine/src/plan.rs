@@ -2133,8 +2133,8 @@ pub fn plan(sh: &Shape, m: &Machine, ask: Ask) -> Plan {
         .map(|l| l.name)
         .filter(|n| ask.level.map_or(levels::names_now().contains(n), |a| a == *n))
         .filter(|n| fam.is_none_or(|f| f.allows(n)))
-        // (a dense model's hummingbird is its row's alone (`Support::hummingbird_dense`), and that row's is a dense model's alone)
-        .filter(|n| *n != "hummingbird" || fam.map_or(sh.is_moe(), |f| f.hummingbird_dense() != sh.is_moe()))
+        // (a dense model's hummingbird is its row's alone (`Support::hummingbird_dense`), whose models with experts take the experts' too)
+        .filter(|n| *n != "hummingbird" || fam.map_or(sh.is_moe(), |f| f.hummingbird_dense() || sh.is_moe()))
         .collect();
     let mut options = Vec::new();
     for &level in &levels {
@@ -3575,10 +3575,10 @@ pub(crate) fn exact_options(
     sized.then_some((options, refusals))
 }
 
-/// The levels `fit` lists of `model` (`Support::levels_now`), but hummingbird for a model with experts (`moe`) of a row whose hummingbird is a dense model's
-/// (`Support::hummingbird_dense`): that level is not one of its, as it is not of a dense model in a row of experts'.
-fn dense_levels(fam: &crate::support::Support, model: &str, moe: bool) -> Vec<&'static str> {
-    fam.levels_now(model).into_iter().filter(|l| *l != "hummingbird" || !fam.hummingbird_dense() || !moe).collect()
+/// The levels `fit` lists of `model` (`Support::levels_now`): a row whose hummingbird is made here by the dense loader (`Support::hummingbird_dense`) lists
+/// it for a dense model (its matrices coded) and for one with experts (its routed experts coded, src/hb_pack.rs) alike.
+fn dense_levels(fam: &crate::support::Support, model: &str, _moe: bool) -> Vec<&'static str> {
+    fam.levels_now(model)
 }
 
 /// What `fit` and `run` say of the release MODEL (its config.json parsed once) before anything is asked of a machine: the row of the support table that runs
@@ -5912,15 +5912,18 @@ pub mod sizing {
         if let Some(x) = moe.as_mut() {
             x.lossless = lossy.lossless_experts;
         }
-        // (the hummingbird level of a dense model, src/hb_dense.rs: its products coded, the rest at kestrel; a model with experts is not one)
-        let hb_dense = layout == Layout::Hummingbird && row.hummingbird_dense();
-        if hb_dense && moe.is_some() {
-            return Err(Refusal::unsupported(
-                format!("{name}: the hummingbird level of this path codes a dense model's matrices, and this model's layers hold a mixture of experts"),
-                format!("Run it at wren: glyd run {model}:wren"),
-            ));
-        }
-        if let Some(Err(e)) = moe.as_ref().map(|x| x.place(layout)) {
+        // (the hummingbird level of this path (`Support::hummingbird_dense`): a dense model's products coded, the rest at kestrel (src/hb_dense.rs); a model
+        // with experts' routed experts coded (src/hb_pack.rs), every other matrix lossless as penguin holds it, its experts the directory's (`hb_experts_of`))
+        let hb_here = layout == Layout::Hummingbird && row.hummingbird_dense();
+        let hb_dense = hb_here && moe.is_none();
+        let hb_experts = match (hb_here, &moe) {
+            (true, Some(x)) => Some(
+                hb_experts_of(model, &d, x, packed)
+                    .map_err(|why| Refusal::unsupported(format!("{name}: {why}"), format!("Run it at wren: glyd run {}:wren", levels::split_tag(model).0)))?,
+            ),
+            _ => None,
+        };
+        if let Some(Err(e)) = moe.as_ref().filter(|_| hb_experts.is_none()).map(|x| x.place(layout)) {
             let fix = match layout {
                 Layout::Hummingbird => format!("Run it at the linnet or kestrel level: glyd run {model}:linnet"),
                 _ => format!("Run it at kestrel: glyd run {model}:kestrel"),
@@ -5961,16 +5964,24 @@ pub mod sizing {
         // (none there at a lossless level of a layer's matrices released in FP8, read from the release: the loader refuses them, src/dense_ram.rs
         // `refuse_released_f8`)
         let f8_layer = |p: &Pack35| p.packable() && p.parts.iter().any(|(n, _)| d.scales.contains_key(n) && crate::sizes::layer_of(n).is_some());
-        let lossless = matches!(layout, Layout::Tiered | Layout::Twelve);
+        let lossless = matches!(layout, Layout::Tiered | Layout::Twelve) || hb_experts.is_some();
         let ram_refused = if hb_dense {
             Some(crate::hb_dense::RAM_NOT_RUN)
+        } else if hb_experts.is_some() {
+            Some(crate::hb_pack::RAM_NOT_RUN)
         } else if d.looped.is_some() {
             // (nor of looped depth, whose passes run the same matrices again as other layers: src/dynamic/mod.rs `load_part`)
             Some(crate::runtime::kinds::Looped::RAM_NOT_RUN)
         } else {
             (lossless && packed.is_none() && d.fp8_block.is_some() && packs.iter().any(f8_layer)).then_some(RAM_F8_LOSSLESS)
         };
-        let at = if hb_dense { crate::hb_dense::REST } else { layout };
+        let at = if hb_dense {
+            crate::hb_dense::REST
+        } else if hb_experts.is_some() {
+            Layout::Tiered
+        } else {
+            layout
+        };
         let mut items = packed_items(packs, kept, packed, &|k| lossy.pack.map_or(at, |f| f(at, k)))?;
         // (each coded matrix at its bytes: the directory's where `packed` is one (src/hb_dense.rs `DenseDir`), else at the recipe's share)
         if hb_dense {
@@ -5991,8 +6002,16 @@ pub mod sizing {
                 x.1 = w;
             }
         }
-        let (weights, bf16) = items.iter().fold((0, 0), |(w, b), x| (w + x.1, b + x.2));
-        let (whole, dense) = layer_items(&items, low.layers.len(), &d.bank_tensors(low.layers.len()));
+        let (mut weights, bf16) = items.iter().fold((0, 0), |(w, b), x| (w + x.1, b + x.2));
+        let (mut whole, dense) = layer_items(&items, low.layers.len(), &d.bank_tensors(low.layers.len()));
+        // (the experts at their codes' bytes, a layer's in its place of the items' lossless ones)
+        if let Some(hb) = &hb_experts {
+            for (l, w) in whole.iter_mut().enumerate() {
+                let coded = hb.layers.get(l).copied().unwrap_or(0);
+                weights = (weights + coded).saturating_sub(*w - dense[l]);
+                *w = dense[l] + coded;
+            }
+        }
         let packs_alone: Vec<(String, u64, u64)> = items.iter().zip(&packable).filter(|(_, p)| **p).map(|(x, _)| x.clone()).collect();
         let ram = layer_items(&packs_alone, low.layers.len(), &Default::default()).1;
         // (a model not on this computer yet comes as its pre-packed repo, which holds its draft model: planned with it, the larger of the two plans)
@@ -6002,9 +6021,13 @@ pub mod sizing {
         // (experts every token takes beside the routed ones, Inkling's: the expert cache places none of them, `experts::held`)
         let sink = d.desc.blocks.iter().any(|b| matches!(&b.body, crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.sink > 0));
         // (a bank several layers read is one layer of the cache, its holder's: `MoeShape::moe` names the holders' layers alone, each bank's experts once)
-        let experts = moe.map(|x| match sink {
-            true => Err("the expert cache places no expert every token takes beside the routed ones (shared experts in the router)".to_string()),
-            false => x.cache_of(c, layout, weights, &dense).map_err(|e| e.msg),
+        let experts = moe.map(|x| match (sink, &hb_experts) {
+            (true, _) => Err("the expert cache places no expert every token takes beside the routed ones (shared experts in the router)".to_string()),
+            // (a hummingbird directory's: places at the mean of its experts' bytes, those the computer's memory does not hold read from its expert files)
+            (false, Some(hb)) => {
+                x.cache_of(c, Layout::Tiered, weights, &dense).map(|k| CacheOf { place: hb.place, all: hb.all, disk: true, ..k }).map_err(|e| e.msg)
+            }
+            (false, None) => x.cache_of(c, layout, weights, &dense).map_err(|e| e.msg),
         });
         // (lossless, a place is the tiered layout's bound (`MoeShape::place`) where the level's items count the experts at its mean bits: the rest is what the
         // layers leave of the weights, the embedding, the head and the final norm, not the weights less the places' bytes of every expert)
@@ -7180,6 +7203,81 @@ pub mod sizing {
         (n - held.min(n)..n).map(|l| ram[l].min(dense[l])).sum()
     }
 
+    /// The routed experts of a model at the hummingbird level of the dense loader's row (`Support::hummingbird_dense`; src/hb_pack.rs): each decoder layer's
+    /// experts' bytes as the expert store holds them (`hbg_store::layer_store_bytes`), a place's bytes their mean, and all of them.
+    pub(crate) struct HbExperts {
+        pub layers: Vec<u64>,
+        pub place: u64,
+        pub all: u64,
+    }
+
+    /// Why the hummingbird block (`dynamic::experts::held` over src/moe_hbg.rs) does not take the experts of the description `d`, in words; None where it does.
+    pub(crate) fn hb_experts_refused(d: &crate::runtime::describe::Described) -> Option<String> {
+        use crate::runtime::kinds::{Body, Ffn};
+        d.desc.blocks.iter().find_map(|b| match &b.body {
+            Body::Ffn(Ffn::Moe(m)) if m.out_norm.is_some() => {
+                Some("its experts' outputs are each normed by a weight of their own, which the hummingbird level's experts are not".to_string())
+            }
+            Body::Ffn(Ffn::Moe(m)) if m.sink > 0 => {
+                Some("experts every token takes sit beside its routed ones in the router, which the hummingbird level's experts do not".to_string())
+            }
+            Body::Ffn(Ffn::Moe(m)) if m.experts_from.is_some() => {
+                Some("its layers read banks of experts other layers hold, which a hummingbird directory's layers do not".to_string())
+            }
+            _ => None,
+        })
+    }
+
+    /// The experts of the model `model` (its description `d`, their shape `x`) at the hummingbird level of the dense loader's row: the directory's where `packed`
+    /// is one made, or `model` is its path, else the planning directory of the one its first run makes (`hb_planned`: its release's headers, here or the Hub's),
+    /// else the recipe's (hb40: a layer's 40% at 3 bits, the rest at 2) of its shape. Refused in words where the hummingbird block does not take its experts
+    /// (`hb_experts_refused`), its layers' experts differ, or their width is not in runs of the rotation's.
+    pub(crate) fn hb_experts_of(model: &str, d: &crate::runtime::describe::Described, x: &MoeShape, packed: Option<&Path>) -> Result<HbExperts, String> {
+        if let Some(why) = hb_experts_refused(d) {
+            return Err(why);
+        }
+        if x.differ() {
+            return Err(crate::runtime::kinds::Mamba2::MOE_LAYERS_DIFFER_HB_NOT_RUN.to_string());
+        }
+        let Some(rot) = crate::hb_codec::block_of(x.width) else {
+            return Err(format!(
+                "its experts read a width of {}, and the hummingbird level's rotation takes widths in runs of {}",
+                x.width,
+                crate::hb_codec::MIN_BLOCK
+            ));
+        };
+        let own = packed.map(Path::to_path_buf).or_else(|| local_dir(levels::split_tag(model).0));
+        let made = own.and_then(|p| crate::hb_pack::HbDir::open(&p).ok().flatten());
+        let planned = || hb_planned(model).ok().flatten().and_then(|(p, _)| crate::hb_pack::HbDir::open(&p).ok().flatten());
+        let recs = match made.or_else(planned) {
+            Some(h) => h.layers,
+            None => (0..x.moe.len())
+                .filter(|&l| x.moe[l])
+                .map(|l| crate::hb_pack::LayerRec {
+                    block: l,
+                    layer: l,
+                    file: String::new(),
+                    width: x.width,
+                    rot,
+                    inter: x.inter,
+                    gated: x.gated,
+                    bits: crate::hb_codec::bits_by_use(&vec![0; x.experts], crate::hb_codec::HB40_PERCENT),
+                })
+                .collect(),
+        };
+        let mut layers = vec![0u64; x.moe.len()];
+        let (mut all, mut count) = (0u64, 0usize);
+        for r in &recs {
+            let b = crate::hbg_store::layer_store_bytes(r).map_err(|e| e.msg)?;
+            if let Some(v) = layers.get_mut(r.layer) {
+                *v += b;
+            }
+            all += b;
+            count += r.bits.len();
+        }
+        Ok(HbExperts { layers, place: all / count.max(1) as u64, all })
+    }
+
     /// A hummingbird directory's experts (src/hbg_store.rs), for any family (`m`: its config, parsed once): places at the mean of the experts' bytes, those the
     /// computer's memory does not hold read from the expert files as the router asks for them (the disk). The tables its description reads on the host
     /// (`dynamic::tables::host_names`: Qwen4's n-gram table, an embedding read there) take none of the GPU's memory.
@@ -7876,9 +7974,9 @@ pub mod sizing {
     /// Whether `model` is a release whose hummingbird directory a run makes (`Support::hummingbird_made_here` of its row `row`), not such a directory itself.
     pub(crate) fn hb_release(model: &str, row: &Support) -> bool {
         let local = local_dir(levels::split_tag(model).0);
-        // (a dense model's, src/hb_dense.rs: a release, not its directory; one with experts is refused at the level before this is asked, `level_of`)
+        // (the dense loader's row's: a release, not its directory, a dense model's (src/hb_dense.rs) or one with experts' (src/hb_pack.rs))
         if row.hummingbird_dense() {
-            return local.as_deref().is_none_or(|d| crate::hb_dense::DenseDir::open(d).ok().flatten().is_none());
+            return local.as_deref().is_none_or(|d| crate::hb_dense::DenseDir::open(d).ok().flatten().is_none() && dynamic_level(Some(d)).0.is_none());
         }
         row.hummingbird_made_here() && dynamic_level(local.as_deref()).0.is_none()
     }
@@ -7898,11 +7996,18 @@ pub mod sizing {
         Ok(Some((dir, false)))
     }
 
-    /// Whether `model` at the hummingbird level is a dense model's level that only a run naming it takes (`Support::hummingbird_dense`; a dense hummingbird
-    /// directory given by its path is at that level already): its quality is not held to a published bar yet (Granite 4.2 30B: KL 0.64 from wren), so the
-    /// planner never chooses it, nor steps down to it, of its own accord; `fit` lists it.
+    /// Whether `model` at the hummingbird level is a level of the dense loader's row that only a run naming it takes (`Support::hummingbird_dense`: a dense
+    /// model's, or one with experts'; a hummingbird directory given by its path is at that level already): its quality is not held to a published bar yet
+    /// (Granite 4.2 30B: KL 0.64 from wren), so the planner never chooses it, nor steps down to it, of its own accord; `fit` lists it.
     pub(crate) fn dense_hb_by_name(model: &str, row: &Support) -> bool {
-        row.hummingbird_dense() && crate::hb_dense::DenseDir::open(Path::new(levels::split_tag(model).0)).ok().flatten().is_none()
+        let dir = Path::new(levels::split_tag(model).0);
+        row.hummingbird_dense() && crate::hb_dense::DenseDir::open(dir).ok().flatten().is_none() && dynamic_level(Some(dir)).0.is_none()
+    }
+
+    /// Whether the model of config `c` is dense (no block of the Moe kind): the dense loader's row makes its hummingbird directory of its products
+    /// (src/hb_dense.rs), and of its routed experts where it has experts (src/hb_pack.rs).
+    pub(crate) fn hb_dense_model(c: &ModelConfig) -> bool {
+        crate::runtime::describe::describe_config(c).ok().and_then(|d| crate::hb_pack::moe_layers(&d).ok()).is_none_or(|v| v.is_empty())
     }
 
     /// Whether `model` is a release whose hummingbird directory a run makes (`hb_release`) and has not made here (`store::hb_made`).
@@ -7947,7 +8052,7 @@ pub mod sizing {
             let at = |places| crate::hb_usage::At { layout, places, dense: 0 };
             let plan = |at, words: String| crate::hb_usage::Plan { at, devices: devices.clone(), cuts: cuts.clone(), tokens, words };
             // (a dense model's pass, src/hb_dense.rs `pass_watched`: one GPU, its last layers' matrices in the computer's memory where the plan keeps them there)
-            if row.hummingbird_dense() {
+            if row.hummingbird_dense() && hb_dense_model(c) {
                 if sp.is_some_and(|s| s.across || !s.cuts.is_empty() || !s.dense_only() && s.dense > 0) {
                     continue;
                 }
@@ -8005,7 +8110,7 @@ pub mod sizing {
     pub(crate) fn hb_make(model: &str, c: &ModelConfig, devs: &[Target], t: &Target, reach: &dyn Fn(&[i32]) -> bool, cores: usize) -> Done<Option<HbMake>> {
         // (a dense model's, src/hb_dense.rs: its products coded from the description, the rest copied; the bytes from the release's header and the recipe's share)
         let row = crate::support::row(crate::support::family_in(c, &short_name(model))?);
-        if row.hummingbird_dense() {
+        if row.hummingbird_dense() && hb_dense_model(c) {
             let Some(table) = crate::sizes::Table::find(levels::split_tag(model).0) else { return Ok(None) };
             let pass = corpus_plan(model, c, devs, t, reach)?;
             let d = crate::runtime::describe::describe_config(c).map_err(cannot)?;
@@ -9670,7 +9775,8 @@ mod tests {
         // machine's memory kept for the system, wren's)
         for (machine, want) in [("a100-80g", Some("wren")), ("8xh100", Some("penguin")), ("rtx4080s", None), ("rtx4090", None)] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
             let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
             assert_eq!(chosen.map(|p| p.level), want, "{machine}: {chosen:?}");
             if let Some(p) = chosen {
@@ -9713,7 +9819,8 @@ mod tests {
         let dir = model_dir("described", "MiniMax-M3.1-Flash", &text);
         for (machine, want) in [("8xh100", Some("penguin")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None)] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
             let chosen = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
             assert_eq!(chosen.map(|p| p.level), want, "{machine}: {chosen:?}");
             if let Some(p) = chosen {
@@ -9818,7 +9925,8 @@ mod tests {
         let dir = model_dir("described", name, &text);
         for (machine, want, in_ram) in [("a100-80g", "penguin", false), ("rtx4090", "kestrel", true), ("rtx4080s", "kestrel", true)] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
             assert_eq!((p.level, p.kind, p.spread.is_none(), p.experts.is_some()), (want, Kind::Qwen3, true, in_ram), "{machine}: {p:?}");
             if let Some(x) = &p.experts {
@@ -9858,7 +9966,8 @@ mod tests {
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
             assert_eq!((p.level, p.kind, p.experts.is_none()), ("penguin", Kind::Qwen3, true), "{machine}: {p:?}");
             let levels: Vec<(&str, bool)> = plan.options.iter().map(|o| (o.level, o.load.is_some())).collect();
-            assert_eq!(levels, [("penguin", true), ("kestrel", true), ("linnet", true), ("wren", true)], "{machine}: {plan:?}");
+            // (and its experts' hummingbird, #429, which the planner takes where it is named alone)
+            assert_eq!(levels, [("penguin", true), ("kestrel", true), ("linnet", true), ("wren", true), ("hummingbird", true)], "{machine}: {plan:?}");
         }
     }
 
@@ -9936,8 +10045,14 @@ mod tests {
         table4.write(&fp4.join(crate::sizes::GGUF_TENSORS));
         for (form, machine) in [(&fp8, "h100"), (&fp8, "8xh100"), (&fp4, "h100"), (&fp4, "8xh100")] {
             let plan = planned(&args(&["fit", form.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
-            assert!(plan.options.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
+            // (hummingbird refused in words: its experts' outputs normed by their own weights, which the level's experts are not, #429)
+            let (hb, blocks): (Vec<_>, Vec<_>) = plan.options.iter().partition(|o| o.level == "hummingbird");
+            assert!(blocks.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            assert!(
+                hb.iter().all(|o| o.load.is_none() && o.why.as_deref().is_some_and(|w| w.contains("normed by a weight of their own"))),
+                "{machine}: {hb:?}"
+            );
             assert!(
                 plan.options[0].why.as_deref().is_some_and(|w| w.contains("at the penguin level takes about 1393.1 GiB of GPU memory")),
                 "{machine}: {plan:?}"
@@ -9979,7 +10094,8 @@ mod tests {
             [("a100-80g", "penguin", false), ("h100", "penguin", false), ("rtx4090", "linnet", false), ("rtx4080s", "penguin", true), ("l4", "wren", false)]
         {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref()).unwrap_or_else(|| panic!("{machine}: no plan: {plan:?}"));
             assert_eq!((p.level, p.kind, p.spread.is_none(), p.experts.is_some()), (want, Kind::Qwen3, true, in_ram), "{machine}: {p:?}");
             if let Some(x) = &p.experts {
@@ -10062,14 +10178,21 @@ mod tests {
             ("rtx4060-laptop", None, false),
         ] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
             assert_eq!(p.map(|p| (p.level, p.kind, p.spread.is_none(), p.experts.is_some())), want.map(|w| (w, Kind::Qwen3, true, in_ram)), "{machine}: {p:?}");
             if let Some(x) = p.and_then(|p| p.experts.as_ref()) {
                 assert_eq!((x.layers, x.experts), (50, 384), "{machine}: {p:?}");
             }
             if want.is_none() {
-                assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+                // (its experts' hummingbird (#429) loads there, taken where it is named alone: its experts at 2 to 3 bits in the computer's memory and on the disk)
+                let (hb, others): (Vec<_>, Vec<_>) = plan.options.iter().partition(|o| o.level == "hummingbird");
+                assert!(others.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+                assert!(
+                    hb.iter().all(|o| o.load.is_some() && matches!(o.placement, Some(Placement::ExpertsInRam { disk, .. }) if disk > 0)),
+                    "{machine}: {hb:?}"
+                );
             }
         }
     }
@@ -10362,14 +10485,21 @@ mod tests {
             [("8xh100", Some("penguin")), ("a100-80g", None), ("h100", None), ("rtx4090", None), ("rtx4080s", None), ("l4", None), ("rtx4060-laptop", None)]
         {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!(plan.options.len(), 4, "{machine}: {plan:?}");
+            // (penguin, the three block levels and its experts' hummingbird, #429, which the planner takes where it is named alone)
+            assert_eq!(plan.options.len(), 5, "{machine}: {plan:?}");
             let p = plan.chosen.as_ref().and_then(|c| c.load.as_ref());
             assert_eq!(p.map(|p| (p.level, p.kind, p.spread.is_none(), p.experts.is_some())), want.map(|w| (w, Kind::Qwen3, true, true)), "{machine}: {p:?}");
             if let Some(x) = p.and_then(|p| p.experts.as_ref()) {
                 assert_eq!((x.layers, x.experts), (49, 256), "{machine}: {p:?}");
             }
             if want.is_none() {
-                assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+                // (its experts' hummingbird (#429), taken where it is named alone, loads on an A100 and an H100 of 80 GB, its experts at 2 to 3 bits in the
+                // computer's memory; on the others its weights besides the experts are past the GPU's memory)
+                let (hb, others): (Vec<_>, Vec<_>) = plan.options.iter().partition(|o| o.level == "hummingbird");
+                assert!(others.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+                let loads = ["a100-80g", "h100"].contains(&machine);
+                assert!(hb.iter().all(|o| o.load.is_some() == loads), "{machine}: {hb:?}");
+                assert!(loads || hb.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {hb:?}");
             }
         }
     }
@@ -10408,12 +10538,15 @@ mod tests {
         let dir = model_dir("described", name, &text);
         for machine in ["8xh100", "a100-80g", "h100", "rtx4090", "rtx4080s", "l4"] {
             let plan = planned(&args(&["fit", dir.to_str().unwrap(), "--machine", machine])).unwrap().plan;
-            assert_eq!((plan.options.len(), plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none()), (4, true), "{machine}: {plan:?}");
+            assert_eq!((plan.options.len(), plan.chosen.as_ref().and_then(|c| c.load.as_ref()).is_none()), (5, true), "{machine}: {plan:?}");
             assert!(
                 plan.options[0].why.as_deref().is_some_and(|w| w.contains("at the penguin level takes about 335.4 GiB of GPU memory")),
                 "{machine}: {plan:?}"
             );
-            assert!(plan.options.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            // (hummingbird refused in words: experts every token takes beside the routed ones, which the level's experts are not, #429)
+            let (hb, blocks): (Vec<_>, Vec<_>) = plan.options.iter().partition(|o| o.level == "hummingbird");
+            assert!(blocks.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("GiB of GPU memory"))), "{machine}: {plan:?}");
+            assert!(hb.iter().all(|o| o.why.as_deref().is_some_and(|w| w.contains("experts every token takes"))), "{machine}: {hb:?}");
         }
     }
 
@@ -14078,6 +14211,55 @@ mod tests {
         let n = planned(&args(&["fit", &format!("{granite}:hummingbird"), "--machine", small.to_str().unwrap()])).unwrap();
         assert_eq!(n.plan.chosen.as_ref().and_then(|c| c.load.as_ref()).map(|l| l.level), Some("hummingbird"), "{:?}", n.refusal);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Flint's release (RecursiveSI/flint, 2026-10-21; its recorded config) at the hummingbird level of the described layers' row (#429, src/hb_pack.rs): its
+    /// routed experts at the recipe's share of three bits (hb40), about 2.9 bits a weight, every other matrix lossless, sized before its directory is made.
+    /// Named on an L4 (24 GB, 14 GiB of RAM free) it loads whole on the GPU, where no block level loads; on an RTX 4080 SUPER (16 GB) its experts are in the
+    /// expert cache, places of them on the GPU and the rest in the computer's memory; with no level named the planner does not take it, and lists it. A
+    /// model with experts the hummingbird block does not take (experts every token takes beside the routed ones: Inkling's) is refused at it in words.
+    #[test]
+    fn a_release_of_experts_of_the_described_layers_at_hummingbird_is_sized_by_the_recipe() {
+        use crate::weights::Layout;
+        let (text, _) = recorded_release("flint");
+        let dir = model_dir("hb-flint", "flint", &text);
+        let model = dir.to_str().unwrap();
+        let level = |l: Layout| sizing::level_of(&args(&["run", model]), model, "flint", l, &mc(&text), None, None, Some(LOSSY_CTX));
+        let (hb, penguin, wren) = (level(Layout::Hummingbird).unwrap(), level(Layout::Tiered).unwrap(), level(Layout::Int4).unwrap());
+        let c = hb.experts.as_ref().unwrap().as_ref().unwrap();
+        // (47 layers of 256 experts of 3 x 2,048 x 512, the first two layers' MLPs dense)
+        let weights = 47.0 * 256.0 * 3.0 * 2048.0 * 512.0;
+        assert_eq!((c.experts, c.top_k, c.moe.iter().filter(|m| **m).count(), c.disk), (256, 6, 47, true));
+        let bits = c.all as f64 * 8.0 / weights;
+        assert!((2.85..3.1).contains(&bits) && c.place == c.all / (47 * 256), "{bits} bits a weight, a place of {}", c.place);
+        // (every matrix but the routed experts as penguin holds it)
+        let rest = |lv: &sizing::LevelOf| {
+            let layers = lv.layers.as_ref().unwrap();
+            lv.weights - layers.whole.iter().zip(&layers.dense).map(|(w, d)| w - d).sum::<u64>()
+        };
+        assert_eq!(rest(&hb), rest(&penguin));
+        assert!(hb.weights < wren.weights && hb.weights == rest(&hb) + c.all, "{} {}", hb.weights, wren.weights);
+        let fit = |m: &str, machine: &str| planned(&args(&["fit", m, "--machine", machine])).unwrap();
+        let named = format!("{model}:hummingbird");
+        let l4 = fit(&named, "l4");
+        let ch = l4.plan.chosen.as_ref().unwrap_or_else(|| panic!("{:?}", l4.refusal));
+        let lp = ch.load.as_ref().unwrap();
+        assert!(lp.level == "hummingbird" && matches!(ch.placement, Some(Placement::Gpu(0))) && lp.experts.is_none(), "{:?} {lp:?}", ch.placement);
+        let r = fit(&named, "rtx4080s");
+        let ch = r.plan.chosen.as_ref().unwrap_or_else(|| panic!("{:?}", r.refusal));
+        let lp = ch.load.as_ref().unwrap();
+        let k = lp.experts.as_ref().unwrap();
+        assert!(lp.level == "hummingbird" && matches!(ch.placement, Some(Placement::ExpertsInRam { .. })), "{:?}", ch.placement);
+        assert!(k.slots < 256 && k.layers == 47 && k.expert_bytes == c.place, "{k:?}");
+        // (with no level named: none of its levels on the L4 but hummingbird, which the planner lists and does not take of its own accord)
+        let none = fit(model, "l4");
+        assert!(none.plan.chosen.is_none() && none.plan.options.iter().any(|o| o.level == "hummingbird" && o.load.is_some()), "{:?}", none.plan);
+        // (experts every token takes beside the routed ones: refused at the level, in words)
+        let ink = json::parse(&fixture("inkling_tiny_manifest.json")).unwrap();
+        let ink = ink.get("config").and_then(Value::as_str).unwrap().to_string();
+        let e = sizing::level_of(&args(&["run", "i"]), "i", "inkling", Layout::Hummingbird, &mc(&ink), None, None, Some(LOSSY_CTX)).err().unwrap();
+        assert!(e.what.contains("experts every token takes"), "{e:?}");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     /// The GPU a plan names is the GPU its model loads on and is measured on, whichever it is: on two RTX A6000s, a Qwen3.5-layout model one of them holds is
