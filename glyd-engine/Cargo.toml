@@ -40,6 +40,8 @@ tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 # its own); the operating system's certificate store read as certificates
 ureq = { version = "3", features = ["socks-proxy"] }
 rustls-native-certs = "0.8"
+# TLS on the server's own listener (src/server/tls.rs): the rustls and ring that ureq brings, named here to serve with them
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 # the front end of the server (src/frontend.rs): the connections, their keep-alive and their timeouts are tasks; the handlers of the answers stay on threads of their own
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 
@@ -52,7 +54,8 @@ ureq = { version = "3", default-features = false, features = ["_tls", "gzip"] }
 tokio = { version = "1", default-features = false, features = ["rt", "io-util", "sync", "time", "macros"] }
 
 [dev-dependencies]
-# tests/corporate_network.rs: a certificate authority made in the test and a TLS server that answers with a certificate it signed
+# tests/corporate_network.rs: a certificate authority made in the test and a TLS server that answers with a certificate it signed (src/server/tls.rs's
+# tests: the server's certificates and the clients')
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "crypto"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 

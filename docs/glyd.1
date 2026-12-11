@@ -236,6 +236,14 @@ Flags:
 .br
 \-\-temperature X
 .br
+\-\-tls\-cert FILE
+.br
+\-\-tls\-client\-auth MODE
+.br
+\-\-tls\-client\-ca FILE
+.br
+\-\-tls\-key FILE
+.br
 \-\-tool\-strict LEVEL
 .br
 \-\-top\-k N
@@ -502,6 +510,14 @@ Flags:
 \-\-stream\-interval N
 .br
 \-\-temperature X
+.br
+\-\-tls\-cert FILE
+.br
+\-\-tls\-client\-auth MODE
+.br
+\-\-tls\-client\-ca FILE
+.br
+\-\-tls\-key FILE
 .br
 \-\-tool\-strict LEVEL
 .br
@@ -1150,6 +1166,18 @@ the tokens a streamed reply's delta carries where its request names no stream_in
 .TP
 .B \-\-temperature X
 the default sampling temperature of a request that names none
+.TP
+.B \-\-tls\-cert FILE
+serve HTTPS with this certificate (PEM, the server's first, then its chain): read again on SIGHUP and when the file changes, for the connections that come after
+.TP
+.B \-\-tls\-client\-auth MODE
+the clients' certificates: off, optional (checked where one is shown) or required (a client without one the authority signed is refused at the handshake)
+.TP
+.B \-\-tls\-client\-ca FILE
+the authority (PEM) the clients' certificates are checked against
+.TP
+.B \-\-tls\-key FILE
+the private key (PEM) of \-\-tls\-cert's certificate
 .TP
 .B \-\-tool\-strict LEVEL
 how strictly a grammar holds tool calls to their tools' schemas: off, forced (the calls tool_choice forces; others where a tool says strict), function (forced calls so, and every other call's markup and function, its arguments free but a strict tool's) or all (every call, but where every tool says strict false)

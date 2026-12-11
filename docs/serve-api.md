@@ -121,8 +121,32 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 
 - With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names, `/props`, `/v1/glyd/info`'s other names, and `/invocations`, `/load`, `/health_generate`, `/tokenizer_info`, `/chat_tokenize`, `/abort_request`, `/parse_function_call` and `/separate_reasoning`) needs `Authorization: Bearer KEY` (the scheme in any case), else
   `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready`, `/version`, `/stats`, `/ping` and KServe's `/v2`, `/v2/health/live` and `/v2/health/ready` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
-- On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
+- On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host, `https://` and the Host where the server serves TLS; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
 - Limits: a body of 16 MiB (413; `--max-body-bytes N` sets another), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503; `--max-in-flight N` sets another), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s. The operator's bounds of the queue and of concurrent requests are in Limits, below.
+
+## TLS on the listener
+
+```bash
+glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem                                 # HTTPS
+glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem --tls-client-ca clients-ca.pem    # and a client certificate required
+```
+
+- `--tls-cert FILE` (the server's certificate first, then its chain, PEM) and `--tls-key FILE` (its private key, PEM: PKCS#8, PKCS#1 or SEC1) serve HTTPS on the
+  server's port, TLS 1.2 and 1.3 (rustls), HTTP/1.1. Every route is on that one listener, `/health`, `/ready` and `/metrics` with the API; the key and the checks of the
+  Host and the Origin are as above. `--ollama-port` serves TLS too. A plain request to the port is not answered (its bytes are not a TLS handshake).
+- `--tls-client-ca FILE` (the authorities, PEM) checks the clients' certificates, with `--tls-client-auth`: `required` (the default with an authority) refuses a
+  client at the handshake unless it shows a certificate one of them signed; `optional` serves a client that shows none and checks one that is shown; `off` asks
+  for none. A client refused is told by TLS's alert (`certificate required`, `unknown ca`); with `--access-log` the server says it on the standard error.
+- What is checked at the start, and the server does not start where one fails, in words that name the file: both files read, a certificate and a key in them, the
+  key the certificate's, the certificate valid now (`the certificate expired at 2026-01-02 00:00:00 UTC: renew it`, `not valid until ...`), an authority in the
+  client CA file. The name in the certificate is the clients' to check.
+- A renewed certificate is loaded without a restart: on SIGHUP (Unix), and when what the files hold changes (looked at every 2 seconds; a Kubernetes secret
+  swapped by its link is seen). Connections that come after get the new one; open connections, and the replies they stream, keep the one they began with.
+  Files that do not load (a certificate written and its key not yet, an expired one) leave the certificate in use, and the server says why on the standard error;
+  they are tried again when they change. The client CA file is read again with them.
+- The flags have environment forms (`GLYD_TLS_CERT`, ...) and config-file keys in `[global]` (`tls_cert`, ...; a path that is not absolute is from the file's
+  own directory). The key file is a secret: keep it readable by the account that runs the server only.
+- `glyd service` takes the same flags ([its page](service.md)); the model servers it starts listen on loopback without TLS.
 
 ## Operations: metrics, readiness and drain
 

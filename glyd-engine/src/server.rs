@@ -46,6 +46,20 @@ pub(crate) use rerank::PATHS as RANK_PATHS;
 mod overflow;
 mod responses;
 pub(crate) mod stored;
+/// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod tls;
+/// (WebAssembly, the guide's calculator: no server listens there, so none serves TLS)
+#[cfg(target_arch = "wasm32")]
+pub mod tls {
+    pub struct Tls;
+    pub fn current() -> Option<std::sync::Arc<Tls>> {
+        None
+    }
+    pub fn configure(_flag: &dyn Fn(&str) -> Option<String>, _who: &'static str) -> Result<bool, String> {
+        Ok(false)
+    }
+}
 
 const PAGE: &str = include_str!("../data/chat.html");
 /// The sequences one request may make (its prompts times `n`).
@@ -515,11 +529,12 @@ fn py_repr(s: &str, n: usize) -> String {
 /// (status, why) for a request the server does not answer, or None. On this computer's own address (`local_only`) a Host that is not a loopback or container name (or one the user allowed) is a DNS-rebinding page's (421). On every
 /// address an Origin that is not the server's own (`http(s)://` and the Host) or one the user allowed is another page's script (403, a preflight too). Where the server is open to the network the Host is any name the computer has,
 /// unless the user listed them. A request with no Host or no Origin is not refused for the missing one (curl and the OpenAI libraries send no Origin).
-pub fn refusal(host: &str, origin: &str, local_only: bool) -> Option<(u16, String)> {
-    refusal_with(host, origin, local_only, access())
+/// `tls`: the request came over TLS, so the server's own page is `https://` and the Host.
+pub fn refusal(host: &str, origin: &str, local_only: bool, tls: bool) -> Option<(u16, String)> {
+    refusal_with(host, origin, local_only, tls, access())
 }
 
-fn refusal_with(host: &str, origin: &str, local_only: bool, allowed: &Access) -> Option<(u16, String)> {
+fn refusal_with(host: &str, origin: &str, local_only: bool, tls: bool, allowed: &Access) -> Option<(u16, String)> {
     let name = hostname(host);
     let own =
         LOOPBACK.contains(&name.as_str()) || CONTAINER_HOSTS.contains(&name.as_str()) || name.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
@@ -534,7 +549,7 @@ fn refusal_with(host: &str, origin: &str, local_only: bool, allowed: &Access) ->
         ));
     }
     let o = origin.to_lowercase();
-    if !origin.is_empty() && !allowed.origins.contains(&o) && !same_origin(&o, host, local_only) {
+    if !origin.is_empty() && !allowed.origins.contains(&o) && !same_origin(&o, host, local_only, tls) {
         return Some((
             403,
             format!(
@@ -548,29 +563,32 @@ fn refusal_with(host: &str, origin: &str, local_only: bool, allowed: &Access) ->
 }
 
 /// Whether `origin` (lower case) is the server's own page: `http://` and the Host as the browser sent it; where the server is open to the network, `https://` too (a proxy that ends TLS in front of it).
-fn same_origin(origin: &str, host: &str, local_only: bool) -> bool {
+fn same_origin(origin: &str, host: &str, local_only: bool, tls: bool) -> bool {
     let h = host.trim().to_lowercase();
-    !h.is_empty() && (origin == format!("http://{h}") || (!local_only && origin == format!("https://{h}")))
+    // (on this computer's own address the page is the scheme the connection is: https:// where the server serves TLS)
+    let own = if tls { "https" } else { "http" };
+    !h.is_empty() && (origin == format!("{own}://{h}") || (!local_only && (origin == format!("http://{h}") || origin == format!("https://{h}"))))
 }
 
-/// The origins this server's own page has (what the CORS answers of a server on this computer's own address allow).
-fn own_origins(port: u16) -> Vec<String> {
-    LOOPBACK.iter().map(|h| format!("http://{h}:{port}")).collect()
+/// The origins this server's own page has (what the CORS answers of a server on this computer's own address allow): `https://` where it serves TLS.
+fn own_origins(port: u16, tls: bool) -> Vec<String> {
+    let own = if tls { "https" } else { "http" };
+    LOOPBACK.iter().map(|h| format!("{own}://{h}:{port}")).collect()
 }
 
 /// Whether a script from `origin` is let in with CORS headers: its own page on this computer's own address, or an origin the user listed. Nothing else is, the open server included (there is no `*`).
-fn cors_allowed(local_only: bool, port: u16, origin: &str, allowed: &Access) -> bool {
+fn cors_allowed(local_only: bool, port: u16, origin: &str, tls: bool, allowed: &Access) -> bool {
     let o = origin.to_lowercase();
-    allowed.origins.contains(&o) || (local_only && own_origins(port).iter().any(|x| *x == o))
+    allowed.origins.contains(&o) || (local_only && own_origins(port, tls).iter().any(|x| *x == o))
 }
 
 /// The CORS header lines for an answer to a request from `origin`: none where it sends none, and none where the origin is not its own page's or one the user listed (CORS is off until `--allowed-origins` says otherwise).
-fn cors_headers(local_only: bool, port: u16, origin: &str) -> String {
-    cors_headers_with(local_only, port, origin, access())
+fn cors_headers(local_only: bool, port: u16, origin: &str, tls: bool) -> String {
+    cors_headers_with(local_only, port, origin, tls, access())
 }
 
-fn cors_headers_with(local_only: bool, port: u16, origin: &str, allowed: &Access) -> String {
-    if !origin.is_empty() && cors_allowed(local_only, port, origin, allowed) {
+fn cors_headers_with(local_only: bool, port: u16, origin: &str, tls: bool, allowed: &Access) -> String {
+    if !origin.is_empty() && cors_allowed(local_only, port, origin, tls, allowed) {
         format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n")
     } else {
         String::new()
@@ -578,9 +596,9 @@ fn cors_headers_with(local_only: bool, port: u16, origin: &str, allowed: &Access
 }
 
 /// A CORS preflight's answer as Starlette's CORSMiddleware gives it (vLLM's): 200 `OK` with what is allowed where the origin is, 400 `Disallowed CORS origin` where it is not (a method outside the list too).
-fn preflight(s: &mut dyn Conn, local_only: bool, port: u16, origin: &str, method: &str, headers: Option<&str>) {
+fn preflight(s: &mut dyn Conn, local_only: bool, port: u16, origin: &str, tls: bool, method: &str, headers: Option<&str>) {
     const METHODS: [&str; 7] = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"];
-    let allowed = cors_allowed(local_only, port, origin, access());
+    let allowed = cors_allowed(local_only, port, origin, tls, access());
     let mut failures = Vec::new();
     if !allowed {
         failures.push("origin");
@@ -3846,7 +3864,9 @@ pub fn listen_in(
     let key = Arc::new(key.map(|k| key_digest(&k)));
     let name = Arc::new(name.to_string());
     // (the connections are the front end's: tasks of its own runtime, up to MAX_OPEN at once; what answers a request runs on threads, as before)
-    let bound = frontend::serve(addr, move |port| Ctx { name, window, key, local_only, port, tx, loading, life, times: Times::default(), rt })
+    // (TLS where the process serves it: `tls::configure` set it before the server listens)
+    let tls = tls::current();
+    let bound = frontend::serve(addr, move |port| Ctx { name, window, key, local_only, port, tx, loading, life, times: Times::default(), rt, tls })
         .map_err(|e| Error(format!("{addr}: {e}")))?;
     Ok(bound)
 }
@@ -3872,6 +3892,8 @@ pub(crate) struct Ctx {
     pub times: Times,
     /// The model's runtime context: what /v1/glyd/info, /metrics and /stats read, and where the requests are counted.
     pub rt: Arc<crate::runtime::context::Context>,
+    /// The TLS the connections are served with, where it is on (each takes the certificate in use when it comes: `tls::Tls::accept`).
+    pub tls: Option<Arc<tls::Tls>>,
 }
 
 /// The times the front end gives a connection: for the head of a request (of the whole of it), for its body, and for the next request of a connection that has been answered.
@@ -4106,14 +4128,15 @@ fn send_job(tx: &Sender<Job>, job: Job) -> std::result::Result<(), Box<dyn Conn>
 pub(crate) fn dispatch(mut s: Box<dyn Conn>, mut req: Req, ctx: &Ctx, id: u64) {
     let (name, window, key, (local_only, port), tx, loading, life) =
         (ctx.name.as_str(), ctx.window, &*ctx.key, (ctx.local_only, ctx.port), &ctx.tx, &*ctx.loading, &ctx.life);
-    if let Some((code, why)) = refusal(&req.host, &req.origin, local_only) {
+    let tls = ctx.tls.is_some();
+    if let Some((code, why)) = refusal(&req.host, &req.origin, local_only, tls) {
         ctx.rt.figures.refused(code);
         return respond(&mut *s, code, "application/json", forbidden_body(&why, code).as_bytes());
     }
     if let Some((method, headers)) = &req.preflight {
-        return preflight(&mut *s, local_only, port, &req.origin, method, headers.as_deref());
+        return preflight(&mut *s, local_only, port, &req.origin, tls, method, headers.as_deref());
     }
-    req.cors = cors_headers(local_only, port, &req.origin);
+    req.cors = cors_headers(local_only, port, &req.origin, tls);
     let mut path = req.path.split('?').next().unwrap_or("").to_string();
     let cors = req.cors.clone();
     // the API wants the key where there is one (the page and the health check do not; nor does an OPTIONS)
@@ -6780,22 +6803,28 @@ pub(crate) mod tests {
         assert_eq!(allowed.origins, ["http://localhost:5173", "https://app.example.com"]);
         assert_eq!(allowed.hosts, ["glyd.example.com", "glyd.lan"]);
         // on this computer's own address: the listed origin passes the Origin check and is answered for itself; an unlisted one is not
-        assert_eq!(refusal_with("localhost:8000", "http://localhost:5173", true, &allowed), None);
-        assert_eq!(refusal_with("localhost:8000", "https://app.example.com", true, &allowed), None);
-        assert_eq!(refusal_with("localhost:8000", "http://evil.example", true, &allowed).unwrap().0, 403);
-        assert_eq!(cors_headers_with(true, 8000, "http://localhost:5173", &allowed), "Access-Control-Allow-Origin: http://localhost:5173\r\nVary: Origin\r\n");
-        assert_eq!(cors_headers_with(true, 8000, "http://evil.example", &allowed), "");
-        assert_eq!(cors_headers_with(false, 8000, "http://evil.example", &allowed), "");
-        assert_eq!(cors_headers_with(false, 8000, "http://localhost:5173", &allowed), "Access-Control-Allow-Origin: http://localhost:5173\r\nVary: Origin\r\n");
+        assert_eq!(refusal_with("localhost:8000", "http://localhost:5173", true, false, &allowed), None);
+        assert_eq!(refusal_with("localhost:8000", "https://app.example.com", true, false, &allowed), None);
+        assert_eq!(refusal_with("localhost:8000", "http://evil.example", true, false, &allowed).unwrap().0, 403);
+        assert_eq!(
+            cors_headers_with(true, 8000, "http://localhost:5173", false, &allowed),
+            "Access-Control-Allow-Origin: http://localhost:5173\r\nVary: Origin\r\n"
+        );
+        assert_eq!(cors_headers_with(true, 8000, "http://evil.example", false, &allowed), "");
+        assert_eq!(cors_headers_with(false, 8000, "http://evil.example", false, &allowed), "");
+        assert_eq!(
+            cors_headers_with(false, 8000, "http://localhost:5173", false, &allowed),
+            "Access-Control-Allow-Origin: http://localhost:5173\r\nVary: Origin\r\n"
+        );
         // the Host: the listed names join the program's own; a name nobody listed is still 421
-        assert_eq!(refusal_with("glyd.example.com:8000", "", true, &allowed), None);
-        assert_eq!(refusal_with("glyd.lan", "", true, &allowed), None);
-        assert_eq!(refusal_with("evil.example", "", true, &allowed).unwrap().0, 421);
+        assert_eq!(refusal_with("glyd.example.com:8000", "", true, false, &allowed), None);
+        assert_eq!(refusal_with("glyd.lan", "", true, false, &allowed), None);
+        assert_eq!(refusal_with("evil.example", "", true, false, &allowed).unwrap().0, 421);
         // the open server: any Host where none are listed; where some are, those and the computer's own
-        assert_eq!(refusal_with("192.168.1.5:8000", "", false, &Access::default()), None);
-        assert_eq!(refusal_with("glyd.example.com", "", false, &allowed), None);
-        assert_eq!(refusal_with("localhost", "", false, &allowed), None);
-        assert_eq!(refusal_with("192.168.1.5:8000", "", false, &allowed).unwrap().0, 421);
+        assert_eq!(refusal_with("192.168.1.5:8000", "", false, false, &Access::default()), None);
+        assert_eq!(refusal_with("glyd.example.com", "", false, false, &allowed), None);
+        assert_eq!(refusal_with("localhost", "", false, false, &allowed), None);
+        assert_eq!(refusal_with("192.168.1.5:8000", "", false, false, &allowed).unwrap().0, 421);
         // `*`, a path and a bare scheme are not origins
         for bad in ["*", "http://*", "http://a/b", "localhost:5173", "http://", "ftp://a", "http://a b"] {
             assert!(parse_access(Some(bad), None).is_err(), "{bad}");
@@ -6831,13 +6860,20 @@ pub(crate) mod tests {
             "host.lima.internal",
             "host.minikube.internal",
         ] {
-            assert_eq!(refusal_with(host, "", true, &Access::default()), None, "{host}");
+            assert_eq!(refusal_with(host, "", true, false, &Access::default()), None, "{host}");
         }
-        assert_eq!(refusal_with("127.0.0.2:1", "", true, &Access::default()), None);
+        assert_eq!(refusal_with("127.0.0.2:1", "", true, false, &Access::default()), None);
         // no CORS answer to any origin by default, the server's own page aside
-        assert_eq!(cors_headers_with(true, 8000, "http://evil.example", &Access::default()), "");
-        assert_eq!(cors_headers_with(false, 8000, "http://localhost:8000", &Access::default()), "");
-        assert!(cors_headers_with(true, 8000, "http://localhost:8000", &Access::default()).contains("http://localhost:8000"));
+        assert_eq!(cors_headers_with(true, 8000, "http://evil.example", false, &Access::default()), "");
+        assert_eq!(cors_headers_with(false, 8000, "http://localhost:8000", false, &Access::default()), "");
+        assert!(cors_headers_with(true, 8000, "http://localhost:8000", false, &Access::default()).contains("http://localhost:8000"));
+        // (over TLS the server's own page is its https:// origin, and its http:// one is another's)
+        assert!(cors_headers_with(true, 8000, "https://localhost:8000", true, &Access::default()).contains("https://localhost:8000"));
+        assert_eq!(cors_headers_with(true, 8000, "https://localhost:8000", false, &Access::default()), "");
+        assert_eq!(cors_headers_with(true, 8000, "http://localhost:8000", true, &Access::default()), "");
+        assert_eq!(refusal_with("localhost:8000", "https://localhost:8000", true, true, &Access::default()), None);
+        assert_eq!(refusal_with("localhost:8000", "https://localhost:8000", true, false, &Access::default()).unwrap().0, 403);
+        assert_eq!(refusal_with("localhost:8000", "http://localhost:8000", true, true, &Access::default()).unwrap().0, 403);
     }
 
     /// The process's limit of open files raised (each test connection is two: a macOS default of 256 holds no thousand connections).
@@ -6882,6 +6918,7 @@ pub(crate) mod tests {
             life: Arc::default(),
             times,
             rt: crate::runtime::context::Context::new(),
+            tls: None,
         })
         .unwrap()
     }

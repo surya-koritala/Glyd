@@ -7,13 +7,15 @@
 //! refused for the sake of a count; a connection whose client asks for `Connection: keep-alive` and that is
 //! answered with a `Content-Length` is kept for the next request (until it is idle for IDLE); a client that goes while its answer is being made ends the answer's writes (`Piped::gone`), which is what cancels its sequence; and a
 //! client that reads slowly holds its handler at the pipe's depth, not in memory.
+//!
+//! Where the server serves TLS (`Ctx::tls`, src/server/tls.rs), a connection's handshake is made first, within the time of a request's head, with the certificate in
+//! use as it comes; its requests are then read and answered through the TLS stream as they are through a socket.
 
 use super::*;
 use crate::conn::Piped;
 use std::io::Cursor;
 use std::sync::atomic::AtomicU64;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 /// Requests answered by the process so far: a reply's id names one of them (/v1/glyd/requests/ID finds it).
@@ -61,7 +63,27 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                         }
                         let ctx = ctx.clone();
                         tokio::spawn(async move {
-                            connection(sock, ctx).await;
+                            let _ = sock.set_nodelay(true);
+                            let peer = sock.peer_addr().ok().map(|a| a.ip());
+                            match ctx.tls.clone() {
+                                // (TLS: the handshake within the time of a request's head, with the certificate in use as the connection comes; a client
+                                // the handshake refuses, one with no certificate where one is required among them, is let go with TLS's alert)
+                                Some(tls) => match tls.accept(sock, ctx.times.head).await {
+                                    Ok(s) => {
+                                        let (rd, wr) = tokio::io::split(s);
+                                        connection(rd, wr, peer, ctx).await;
+                                    }
+                                    Err(e) => {
+                                        if access_log() {
+                                            eprintln!("glyd: {}: TLS handshake refused: {e}", peer.map_or("?".to_string(), |p| p.to_string()));
+                                        }
+                                    }
+                                },
+                                None => {
+                                    let (rd, wr) = sock.into_split();
+                                    connection(rd, wr, peer, ctx).await;
+                                }
+                            }
                             OPEN.fetch_sub(1, Ordering::SeqCst);
                         });
                     }
@@ -80,7 +102,7 @@ fn head_end(b: &[u8]) -> Option<usize> {
 }
 
 /// More bytes of the request into `buf`, within `until`; None where the client closed before sending any (a clean end), an error where it was too slow or went mid-request.
-async fn read_more(rd: &mut OwnedReadHalf, buf: &mut Vec<u8>, until: tokio::time::Instant) -> std::result::Result<Option<usize>, Rejected> {
+async fn read_more<R: AsyncRead + Unpin>(rd: &mut R, buf: &mut Vec<u8>, until: tokio::time::Instant) -> std::result::Result<Option<usize>, Rejected> {
     let mut chunk = [0u8; 16 << 10];
     match tokio::time::timeout_at(until, rd.read(&mut chunk)).await {
         Err(_) => Err((408, "the request was not sent in time".to_string())),
@@ -94,14 +116,14 @@ async fn read_more(rd: &mut OwnedReadHalf, buf: &mut Vec<u8>, until: tokio::time
 }
 
 /// An answer written whole (a request refused before it reached `dispatch`).
-async fn say(wr: &mut OwnedWriteHalf, code: u16, why: &str) {
+async fn say<W: AsyncWrite + Unpin>(wr: &mut W, code: u16, why: &str) {
     let out = response_bytes(code, "application/json", "", error_body(why, code).as_bytes());
     let _ = timeout(WRITE_TIMEOUT, wr.write_all(&out)).await;
 }
 
 /// After an answer that was sent before the request was read to its end: the end of what this side sends, and what the client still sends read for a few seconds, so that the answer is not lost
 /// to a reset while the client is writing.
-async fn drain(rd: &mut OwnedReadHalf, wr: &mut OwnedWriteHalf) {
+async fn drain<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(rd: &mut R, wr: &mut W) {
     let _ = wr.shutdown().await;
     let end = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut sink = [0u8; 16 << 10];
@@ -140,11 +162,8 @@ fn framing(head: &[u8], keep: bool, head_request: bool) -> Framing {
     Framing { length: length.filter(|_| kept), head }
 }
 
-/// One connection, for as many requests as it keeps.
-async fn connection(sock: tokio::net::TcpStream, ctx: Ctx) {
-    let _ = sock.set_nodelay(true);
-    let peer = sock.peer_addr().ok().map(|a| a.ip());
-    let (mut rd, mut wr) = sock.into_split();
+/// One connection, for as many requests as it keeps: its socket's halves (or its TLS stream's), and the address it came from.
+async fn connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut rd: R, mut wr: W, peer: Option<std::net::IpAddr>, ctx: Ctx) {
     let mut buf: Vec<u8> = Vec::new();
     let mut first = true;
     loop {
