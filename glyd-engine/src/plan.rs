@@ -2893,8 +2893,11 @@ pub fn ladder(
     want_ctx: usize,
     size: &dyn Fn(&'static str, usize) -> Result<Option<LoadPlan>, crate::ui::Refusal>,
 ) -> Ladder {
-    // (a dense model's hummingbird is taken where it is named alone, `sizing::dense_hb_by_name`: no step down to it, nor a lower level told of it)
-    let by_name = asked != "hummingbird" && sizing::dense_hb_by_name(model, fam);
+    // (a dense model's hummingbird is taken where it is named alone, `sizing::dense_hb_by_name`, and a release's whose directory its first run makes and has
+    // not made, `sizing::hb_unmade` (`run` with no level named does not start that pass of its own accord, and `fit` chooses it only where named): no step
+    // down to it, nor a lower level told of it. On an 8 GB card with no other level loading, the ladder said Qwen4 loaded at hummingbird after a yes, where
+    // `fit`'s plan said none fits and `run` refused)
+    let by_name = asked != "hummingbird" && (sizing::dense_hb_by_name(model, fam) || sizing::hb_unmade(model, fam));
     let levels: Vec<&'static str> = fam.levels_now(model).into_iter().filter(|l| *l != "hummingbird" || !by_name).collect();
     let from = levels.iter().position(|l| *l == asked).unwrap_or(0);
     let main = (0..m.devices.len()).min_by_key(|&i| (std::cmp::Reverse(m.devices[i].free), i)).unwrap_or(0);
@@ -3526,8 +3529,16 @@ pub fn fit_cmd(a: &crate::args::Args) -> i32 {
 pub(crate) fn sizing_inputs(machine: &Machine, probed: bool) -> Option<(usize, Target, Vec<Target>, Box<dyn Fn(&[i32]) -> bool>)> {
     let main = (0..machine.devices.len()).min_by_key(|&i| (std::cmp::Reverse(machine.devices[i].free), i))?;
     let target = Target::of(&machine.devices[main], main as i32, Some(machine.ram_free));
-    let devs: Vec<Target> =
-        machine.devices.iter().enumerate().filter(|(_, d)| d.cc.0 >= 8).map(|(i, d)| Target::of(d, i as i32, Some(machine.ram_free))).collect();
+    // (the dynamic route's GPUs: NVIDIA's of Ampere or newer, and a planned backend's (AMD's, Apple's), planned as the lossy route plans them on `target`.
+    // An Apple GPU's compute capability is none (0.0): left out, the route counted no GPU of an Apple machine, and said penguin's "0 GPUs here have
+    // 0.0 GiB free" and hummingbird's "0.0 GiB of memory is free" under a header listing the GPU and its free memory)
+    let devs: Vec<Target> = machine
+        .devices
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.cc.0 >= 8 || d.vendor != Vendor::Nvidia)
+        .map(|(i, d)| Target::of(d, i as i32, Some(machine.ram_free)))
+        .collect();
     let linked = machine.peer;
     Some((main, target, devs, Box::new(move |g: &[i32]| if probed { crate::dynamic::tp::reach(g) } else { linked })))
 }
@@ -3555,7 +3566,19 @@ pub(crate) fn exact_options(
     };
     let (mut refusals, mut options, mut sized) = (Vec::new(), Vec::new(), false);
     for l in tries {
-        match sizing::size(a, model, config, l, &devs, &target, &reach, users) {
+        // (the hummingbird level of a release whose directory its first run makes, not made yet: where that run cannot make it here (no level of the release
+        // loads for the pass that counts its experts' use: `sizing::hb_make`), the level does not load here, and is said so, not planned from the directory
+        // it would make)
+        let unmakeable = || {
+            (l == "hummingbird" && sizing::hb_unmade(model, fam))
+                .then(|| sizing::hb_make(model, config, &devs, &target, &reach, machine.cores).err())
+                .flatten()
+                .map(|r| crate::ui::Refusal { what: format!("its first run at this level makes its hummingbird directory here, and cannot: {}", r.what), ..r })
+        };
+        match sizing::size(a, model, config, l, &devs, &target, &reach, users).and_then(|p| match (p, unmakeable()) {
+            (Some(_), Some(r)) => Err(r),
+            (p, _) => Ok(p),
+        }) {
             Ok(Some(lp)) => {
                 sized = true;
                 // (a level the model is not had at sizes as the one it is: a local release asked for at hummingbird is its own penguin, listed once)
