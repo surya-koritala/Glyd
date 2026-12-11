@@ -82,7 +82,7 @@ curl --cacert ca.pem https://my-host:8000/v1/models -H 'Authorization: Bearer se
 `--tls-cert` and `--tls-key` (PEM files) serve HTTPS on the same port, every route with it. `--tls-client-ca FILE` asks each client for a certificate that
 authority signed and refuses one without (`--tls-client-auth optional` serves those too). A renewed certificate is loaded on `kill -HUP` or when the files
 change, with no restart and no reply cut. A certificate that has expired, or a key that is not its own, stops the start with the file's name.
-[The server's page](serve-api.md) has the details; `glyd service` takes the same flags.
+[The API reference](api.md) has the details (TLS on the listener); `glyd service` takes the same flags.
 
 ## What it answers
 
