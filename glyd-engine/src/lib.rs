@@ -101,6 +101,8 @@ pub mod gpu_ops;
 pub mod hb_codec;
 pub mod hb_dense;
 pub mod hb_pack;
+#[cfg(feature = "dev")]
+pub mod hb_study;
 pub mod hb_usage;
 pub mod hbd_mat;
 pub mod hbg_store;

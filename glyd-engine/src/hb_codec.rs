@@ -22,9 +22,8 @@ pub const MIN_BLOCK: usize = RUN;
 pub const MAX_BLOCK: usize = 1024;
 /// The recipe hb40's share (percent) of a layer's experts at three bits.
 pub const HB40_PERCENT: usize = 40;
-/// GPTQ's damping (a share of the Hessian's mean diagonal) and the fewest tokens an expert needs for it (the rest are rounded to nearest).
+/// GPTQ's damping: a share of the Hessian's mean diagonal added to it.
 pub const DAMP: f64 = 0.01;
-pub const GPTQ_MIN_TOKENS: u64 = 2048;
 /// Lloyd-Max's passes.
 const LLOYD_ITERS: usize = 25;
 /// The usage file's format.
@@ -232,11 +231,112 @@ pub fn round_nearest(x: &[f32], rows: usize, cols: usize, bits: u32) -> Result<C
     Ok(out)
 }
 
+/// `round_nearest`, each row's codebook fitted to its values weighted by `wt` (one weight a column: the importance of each input, E[x_j^2] in the
+/// rows' basis), so the entries sit where the weighted error is.
+pub fn round_nearest_weighted(x: &[f32], rows: usize, cols: usize, bits: u32, wt: &[f32]) -> Result<Coded> {
+    check_shape(x.len(), rows, cols, bits)?;
+    if wt.len() != cols {
+        return err(format!("{} weights for rows of {cols}", wt.len()));
+    }
+    let mut out = Coded::new(rows, cols, bits);
+    let k = 1usize << bits;
+    for n in 0..rows {
+        let row = &x[n * cols..(n + 1) * cols];
+        let book = fit_book(row, Some(wt), bits);
+        let bookf: Vec<f32> = book.iter().map(|&b| f32_of(b)).collect();
+        for (r, run) in row.chunks_exact(RUN).enumerate() {
+            let at = n * cols + r * RUN;
+            out.scales[n * cols / RUN + r] = round_run(run, &bookf, &mut out.codes[at..at + RUN], &mut out.q[at..at + RUN]);
+        }
+        out.books[n * k..(n + 1) * k].copy_from_slice(&book);
+    }
+    Ok(out)
+}
+
+/// The most bits a code of the codec takes: 2 and 3 are the codebook row layouts the engine runs; 4 is measured (`hb_study`) and not packed.
+pub const MOST_BITS: u32 = 4;
+
 fn check_shape(len: usize, rows: usize, cols: usize, bits: u32) -> Result<()> {
-    if !(2..=3).contains(&bits) || rows == 0 || cols == 0 || !cols.is_multiple_of(RUN) || len != rows * cols {
-        return err(format!("{len} values as {rows} rows of {cols} at {bits} bits: rows of runs of {RUN}, 2 or 3 bits"));
+    if !(2..=MOST_BITS).contains(&bits) || rows == 0 || cols == 0 || !cols.is_multiple_of(RUN) || len != rows * cols {
+        return err(format!("{len} values as {rows} rows of {cols} at {bits} bits: rows of runs of {RUN}, 2 to {MOST_BITS} bits"));
     }
     Ok(())
+}
+
+/// The weighted second moment of rows `x` [t, n]: sum over t of w_t x_t x_t^T (`w` None: each 1), [n, n] in float64. Summed in blocks of 256 rows in
+/// f32 (each entry a dot product of two columns of the block, in tiles of 64 columns), each block's sums added in f64.
+pub fn gram(x: &[f32], n: usize, w: Option<&[f32]>) -> Vec<f64> {
+    let t = x.len() / n.max(1);
+    let mut h = vec![0f64; n * n];
+    const B: usize = 256;
+    const C: usize = 64;
+    let mut ct = vec![0f32; n * B];
+    for t0 in (0..t).step_by(B) {
+        let m = B.min(t - t0);
+        // (the block transposed: column i's values end to end, each row times the square root of its weight; a short block's rest zero)
+        ct.iter_mut().for_each(|v| *v = 0.0);
+        for r in 0..m {
+            let s = w.map_or(1.0, |w| w[t0 + r].max(0.0).sqrt());
+            for (i, &v) in x[(t0 + r) * n..(t0 + r + 1) * n].iter().enumerate() {
+                ct[i * B + r] = v * s;
+            }
+        }
+        // (the lower triangle, in tiles of C x C columns)
+        for i0 in (0..n).step_by(C) {
+            for j0 in (0..=i0).step_by(C) {
+                for i in i0..(i0 + C).min(n) {
+                    let a = &ct[i * B..i * B + B];
+                    for j in j0..(j0 + C).min(n).min(i + 1) {
+                        let b = &ct[j * B..j * B + B];
+                        let mut acc = [0f32; 8];
+                        for (ac, bc) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+                            for q in 0..8 {
+                                acc[q] += ac[q] * bc[q];
+                            }
+                        }
+                        h[i * n + j] += acc.iter().sum::<f32>() as f64;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        for j in 0..i {
+            h[j * n + i] = h[i * n + j];
+        }
+    }
+    h
+}
+
+/// y [t, rows] = x [t, cols] w^T (w [rows, cols]), in tiles of 64 rows of each, f32.
+pub fn matmul_t(x: &[f32], w: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let t = x.len() / cols.max(1);
+    let mut y = vec![0f32; t * rows];
+    const B: usize = 64;
+    for r0 in (0..rows).step_by(B) {
+        let r1 = (r0 + B).min(rows);
+        for t0 in (0..t).step_by(B) {
+            let t1 = (t0 + B).min(t);
+            for ti in t0..t1 {
+                let xa = &x[ti * cols..(ti + 1) * cols];
+                for r in r0..r1 {
+                    let wa = &w[r * cols..(r + 1) * cols];
+                    let mut acc = [0f32; 8];
+                    for (xc, wc) in xa.chunks_exact(8).zip(wa.chunks_exact(8)) {
+                        for q in 0..8 {
+                            acc[q] += xc[q] * wc[q];
+                        }
+                    }
+                    let mut s: f32 = acc.iter().sum();
+                    for j in cols / 8 * 8..cols {
+                        s += xa[j] * wa[j];
+                    }
+                    y[ti * rows + r] = s;
+                }
+            }
+        }
+    }
+    y
 }
 
 // ---- dense linear algebra for GPTQ (float64, row-major n x n) ------------------------------------------------------------------------------------------
@@ -245,27 +345,24 @@ fn check_shape(len: usize, rows: usize, cols: usize, bits: u32) -> Result<()> {
 fn chol_lower(a: &[f64], n: usize) -> Option<Vec<f64>> {
     let mut l = vec![0.0f64; n * n];
     for j in 0..n {
-        let mut d = a[j * n + j];
-        for k in 0..j {
-            d -= l[j * n + k] * l[j * n + k];
-        }
+        let d = a[j * n + j] - dot(&l[j * n..j * n + j], &l[j * n..j * n + j]);
         if d.is_nan() || d <= 0.0 {
             return None;
         }
         let dj = d.sqrt();
         l[j * n + j] = dj;
+        let (done, rest) = l.split_at_mut((j + 1) * n);
+        let lj = &done[j * n..j * n + j];
         for i in j + 1..n {
-            let mut s = a[i * n + j];
-            for k in 0..j {
-                s -= l[i * n + k] * l[j * n + k];
-            }
-            l[i * n + j] = s / dj;
+            let li = &mut rest[(i - j - 1) * n..(i - j) * n];
+            li[j] = (a[i * n + j] - dot(&li[..j], lj)) / dj;
         }
     }
     Some(l)
 }
 
 /// a^-1 from its lower Cholesky factor.
+#[cfg(test)]
 fn inverse_from_chol(l: &[f64], n: usize) -> Vec<f64> {
     // (L^-1 by forward substitution, then a^-1 = L^-T L^-1)
     let mut li = vec![0.0f64; n * n];
@@ -293,19 +390,30 @@ fn inverse_from_chol(l: &[f64], n: usize) -> Vec<f64> {
     inv
 }
 
-/// The upper factor U of GPTQ: a damped Hessian's inverse as U^T U. None where the damped Hessian, or its inverse, is not positive definite.
+/// The upper factor U of GPTQ: a damped Hessian's inverse as U^T U. None where the damped Hessian is not positive definite. With J the order reversed,
+/// J H J = L L^T (its lower Cholesky factor) makes H = V V^T with V = J L J upper triangular, so H^-1 = V^-T V^-1 and U = V^-1 = J L^-1 J: one
+/// factor and one triangular inverse, each a dot product of two rows a step.
 fn gptq_factor(h: &mut [f64], n: usize, damp: f64) -> Option<Vec<f64>> {
     let mean = (0..n).map(|i| h[i * n + i]).sum::<f64>() / n as f64;
     for i in 0..n {
         h[i * n + i] += damp * mean;
     }
-    let inv = inverse_from_chol(&chol_lower(h, n)?, n);
-    let l = chol_lower(&inv, n)?;
-    // (U = L^T)
+    let rev: Vec<f64> = (0..n * n).map(|k| h[(n - 1 - k / n) * n + (n - 1 - k % n)]).collect();
+    let l = chol_lower(&rev, n)?;
+    // (X = L^-1, lower, held transposed: xt[c] is column c of X, its entries c.. end to end)
+    let mut xt = vec![0.0f64; n * n];
+    for c in 0..n {
+        xt[c * n + c] = 1.0 / l[c * n + c];
+        for i in c + 1..n {
+            let s = dot(&l[i * n + c..i * n + i], &xt[c * n + c..c * n + i]);
+            xt[c * n + i] = -s / l[i * n + i];
+        }
+    }
+    // (U[a][b] = X[n-1-a][n-1-b] = xt[n-1-b][n-1-a], for a <= b)
     let mut u = vec![0.0f64; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            u[i * n + j] = l[j * n + i];
+    for a in 0..n {
+        for b in a..n {
+            u[a * n + b] = xt[(n - 1 - b) * n + (n - 1 - a)];
         }
     }
     Some(u)
@@ -390,49 +498,89 @@ pub fn gptq_columns(w: &[f32], rows: usize, cols: usize, h: &[f64], bits: u32, d
     let mut hp = permute_sym(&h, cols, &perm);
     wt = perm.iter().map(|&j| wt[j]).collect();
     let Some(u) = gptq_factor(&mut hp, cols, damp) else { return Ok(None) };
-    // (the rows in act-order of their columns, dead inputs zero)
-    let mut m: Vec<f64> = (0..rows).flat_map(|r| perm.iter().map(move |&j| (r, j))).map(|(r, j)| if dead[j] { 0.0 } else { w[r * cols + j] as f64 }).collect();
+    // (the columns in act-order, each column's rows end to end (column-major), dead inputs zero)
+    let mut m: Vec<f64> = perm.iter().flat_map(|&j| (0..rows).map(move |r| (r, j))).map(|(r, j)| if dead[j] { 0.0 } else { w[r * cols + j] as f64 }).collect();
     let mean = wt.iter().sum::<f64>() / cols as f64;
     let wts: Vec<f32> = wt.iter().map(|&x| (x / mean.max(1e-30) + 1e-6) as f32).collect();
     let k = 1usize << bits;
     let mut out = Coded::new(rows, cols, bits);
     let mut books = Vec::with_capacity(rows);
     for r in 0..rows {
-        let row: Vec<f32> = m[r * cols..(r + 1) * cols].iter().map(|&v| v as f32).collect();
+        let row: Vec<f32> = (0..cols).map(|i| m[i * rows + r] as f32).collect();
         let book = fit_book(&row, Some(&wts), bits);
         out.books[r * k..(r + 1) * k].copy_from_slice(&book);
         books.push(book.iter().map(|&b| f32_of(b)).collect::<Vec<f32>>());
     }
     let mut sc = vec![1f32; rows];
-    let mut e = vec![0f64; rows];
-    for i in 0..cols {
-        let (pos, j0) = (i / RUN, perm[i]);
-        if i % RUN == 0 {
+    // (blocks of columns, a whole number of runs: within a block each column's error goes to the block's later columns at once, and the block's errors to
+    // the columns after it when it is done; the same updates as one column at a time)
+    const BLOCK: usize = 4 * RUN;
+    let mut eb = vec![0f64; BLOCK * rows];
+    for i1 in (0..cols).step_by(BLOCK) {
+        let i2 = (i1 + BLOCK).min(cols);
+        for i in i1..i2 {
+            let (pos, j0) = (i / RUN, perm[i]);
+            if i % RUN == 0 {
+                for r in 0..rows {
+                    let a = (i..i + RUN).fold(0f32, |a, c| a.max((m[c * rows + r] as f32).abs())).max(1e-30);
+                    let s = bf16(a);
+                    out.scales[r * runs + order[pos]] = s;
+                    sc[r] = f32_of(s);
+                }
+            }
+            let uii = u[i * cols + i];
+            let (head, tail) = m.split_at_mut((i + 1) * rows);
+            let col = &head[i * rows..];
+            let e = &mut eb[(i - i1) * rows..(i - i1 + 1) * rows];
             for r in 0..rows {
-                let run: Vec<f32> = m[r * cols + i..r * cols + i + RUN].iter().map(|&v| v as f32).collect();
-                let s = bf16(amax(&run));
-                out.scales[r * runs + order[pos]] = s;
-                sc[r] = f32_of(s);
+                let c = nearest(&books[r], col[r] as f32 / sc[r]);
+                let q = books[r][c as usize] * sc[r];
+                out.codes[r * cols + j0] = c;
+                out.q[r * cols + j0] = q;
+                e[r] = (col[r] - q as f64) / uii;
+            }
+            for j in i + 1..i2 {
+                let f = u[i * cols + j];
+                if f != 0.0 {
+                    axpy(&mut tail[(j - i - 1) * rows..(j - i) * rows], -f, e);
+                }
             }
         }
-        for r in 0..rows {
-            let v = m[r * cols + i] as f32;
-            let c = nearest(&books[r], v / sc[r]);
-            let q = books[r][c as usize] * sc[r];
-            out.codes[r * cols + j0] = c;
-            out.q[r * cols + j0] = q;
-            e[r] = (m[r * cols + i] - q as f64) / u[i * cols + i];
-        }
-        for j in i + 1..cols {
-            let f = u[i * cols + j];
-            if f != 0.0 {
-                for r in 0..rows {
-                    m[r * cols + j] -= e[r] * f;
+        let tail = &mut m[i2 * rows..];
+        for j in i2..cols {
+            let dst = &mut tail[(j - i2) * rows..(j - i2 + 1) * rows];
+            for b in i1..i2 {
+                let f = u[b * cols + j];
+                if f != 0.0 {
+                    axpy(dst, -f, &eb[(b - i1) * rows..(b - i1 + 1) * rows]);
                 }
             }
         }
     }
     Ok(Some(out))
+}
+
+/// y += a x.
+fn axpy(y: &mut [f64], a: f64, x: &[f64]) {
+    for (yv, xv) in y.iter_mut().zip(x) {
+        *yv += a * xv;
+    }
+}
+
+/// The dot product of two rows, in four lanes.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let mut acc = [0f64; 4];
+    let n = a.len().min(b.len());
+    for (ac, bc) in a[..n / 4 * 4].chunks_exact(4).zip(b[..n / 4 * 4].chunks_exact(4)) {
+        for q in 0..4 {
+            acc[q] += ac[q] * bc[q];
+        }
+    }
+    let mut s = acc[0] + acc[1] + acc[2] + acc[3];
+    for i in n / 4 * 4..n {
+        s += a[i] * b[i];
+    }
+    s
 }
 
 // ---- the recipe and the usage file ---------------------------------------------------------------------------------------------------------------------
@@ -529,26 +677,34 @@ pub struct LayerRows {
     pub experts: Vec<ExpertRows>,
 }
 
-/// The Hessians of one expert, where the corpus pass kept them: E[x' x'^T] of its rotated inputs [W, W] and E[h h^T] of its activations [I, I],
-/// and the tokens they are over.
-pub struct ExpertHessians<'a> {
-    pub inputs: &'a [f64],
-    pub acts: &'a [f64],
-    pub tokens: u64,
+/// How an expert's two matrices are rounded (`code_expert`): GPTQ over `gate_up`'s columns where `inputs` is given (the second moment of the expert's
+/// rotated inputs, E[x' x'^T] [W, W]), GPTQ over `down`'s neurons where `acts` is given (the second moment of its activations, E[h h^T] [I, I]), each to
+/// nearest where not given or not positive definite; `book_wt`: `gate_up`'s rows' codebooks fitted weighted by each input's importance where it is
+/// rounded to nearest ([W], in the rotated basis). The default: nearest, unweighted.
+#[derive(Clone, Copy, Debug)]
+pub struct Rounding<'a> {
+    pub inputs: Option<&'a [f64]>,
+    pub acts: Option<&'a [f64]>,
+    pub book_wt: Option<&'a [f32]>,
+    /// GPTQ's damping of each moment (`gate_up`'s, `down`'s): a share of its mean diagonal added to it.
+    pub damp: (f64, f64),
 }
 
-/// One expert coded: `gate_up` [U, W] and `down` [W, I] as the release has them (f32, exact), rotated by `signs` (blocks of `rot`) and rounded to
-/// `bits`: by GPTQ where `hess` is given and has enough tokens (and positive definite Hessians), else to nearest. Returns the rows and whether GPTQ made them.
-pub fn code_expert(
-    gate_up: &[f32],
-    down: &[f32],
-    width: usize,
-    inter: usize,
-    signs: &[i8],
-    rot: usize,
-    bits: u32,
-    hess: Option<ExpertHessians>,
-) -> Result<(ExpertRows, bool)> {
+impl Default for Rounding<'_> {
+    fn default() -> Self {
+        Rounding { inputs: None, acts: None, book_wt: None, damp: (DAMP, DAMP) }
+    }
+}
+
+/// An expert's rows (`code_expert_rows`): its two matrices coded in the rotated basis, and whether GPTQ made each.
+pub struct CodedExpert {
+    pub gate_up: Coded,
+    pub down_t: Coded,
+    pub gptq: (bool, bool),
+}
+
+/// An expert's two matrices in its layer's rotated basis: `gate_up` [U, W] rotated, `down` [W, I] as its neurons' rows [I, W] rotated.
+pub fn rotated_expert(gate_up: &[f32], down: &[f32], width: usize, inter: usize, signs: &[i8], rot: usize) -> Result<(Vec<f32>, Vec<f32>)> {
     if signs.len() != width || !width.is_multiple_of(rot) || inter == 0 || !gate_up.len().is_multiple_of(width) || down.len() != width * inter {
         return err(format!(
             "an expert of {} and {} values for a width of {width} (signs {}, blocks of {rot}) and {inter} neurons",
@@ -557,10 +713,8 @@ pub fn code_expert(
             signs.len()
         ));
     }
-    let u = gate_up.len() / width;
     let mut gu = gate_up.to_vec();
     rotate(&mut gu, signs, rot);
-    // (down [W, I] as its neurons' rows [I, W], rotated)
     let mut dt = vec![0f32; inter * width];
     for o in 0..width {
         for n in 0..inter {
@@ -568,15 +722,115 @@ pub fn code_expert(
         }
     }
     rotate(&mut dt, signs, rot);
-    let gptq = hess.as_ref().filter(|h| h.tokens >= GPTQ_MIN_TOKENS && h.inputs.len() == width * width && h.acts.len() == inter * inter);
-    let (a, b, by_gptq) = match gptq {
-        Some(h) => match (gptq_columns(&gu, u, width, h.inputs, bits, DAMP)?, gptq_neurons(&dt, inter, width, h.acts, bits, DAMP)?) {
-            (Some(a), Some(b)) => (a, b, true),
-            _ => (round_nearest(&gu, u, width, bits)?, round_nearest(&dt, inter, width, bits)?, false),
-        },
-        None => (round_nearest(&gu, u, width, bits)?, round_nearest(&dt, inter, width, bits)?, false),
+    Ok((gu, dt))
+}
+
+/// One expert coded: `gate_up` [U, W] and `down` [W, I] as the release has them (f32, exact), rotated by `signs` (blocks of `rot`) and rounded to
+/// `bits` as `how` says.
+#[allow(clippy::too_many_arguments)]
+pub fn code_expert_rows(gate_up: &[f32], down: &[f32], width: usize, inter: usize, signs: &[i8], rot: usize, bits: u32, how: &Rounding) -> Result<CodedExpert> {
+    let (gu, dt) = rotated_expert(gate_up, down, width, inter, signs, rot)?;
+    let u = gu.len() / width;
+    let a = match how.inputs.filter(|h| h.len() == width * width) {
+        Some(h) => gptq_columns(&gu, u, width, h, bits, how.damp.0)?,
+        None => None,
     };
-    Ok((ExpertRows { bits, gate_up: a.pack()?, down_t: b.pack()? }, by_gptq))
+    let b = match how.acts.filter(|h| h.len() == inter * inter) {
+        Some(h) => gptq_neurons(&dt, inter, width, h, bits, how.damp.1)?,
+        None => None,
+    };
+    let gptq = (a.is_some(), b.is_some());
+    let a = match (a, how.book_wt.filter(|w| w.len() == width)) {
+        (Some(a), _) => a,
+        (None, Some(wt)) => round_nearest_weighted(&gu, u, width, bits, wt)?,
+        (None, None) => round_nearest(&gu, u, width, bits)?,
+    };
+    let b = match b {
+        Some(b) => b,
+        None => round_nearest(&dt, inter, width, bits)?,
+    };
+    Ok(CodedExpert { gate_up: a, down_t: b, gptq })
+}
+
+/// `code_expert_rows`, packed: the rows and whether GPTQ made both matrices.
+#[allow(clippy::too_many_arguments)]
+pub fn code_expert(
+    gate_up: &[f32],
+    down: &[f32],
+    width: usize,
+    inter: usize,
+    signs: &[i8],
+    rot: usize,
+    bits: u32,
+    how: &Rounding,
+) -> Result<(ExpertRows, bool)> {
+    let c = code_expert_rows(gate_up, down, width, inter, signs, rot, bits, how)?;
+    Ok((ExpertRows { bits, gate_up: c.gate_up.pack()?, down_t: c.down_t.pack()? }, c.gptq.0 && c.gptq.1))
+}
+
+/// Each expert's tokens in a layer's kept choices (`ids` [t, k]) with their weights (`wts`): for expert e, the (token, weight) pairs that chose it.
+pub fn tokens_by_expert(ids: &[u16], wts: &[f32], k: usize, experts: usize) -> Vec<Vec<(u32, f32)>> {
+    let mut by = vec![Vec::new(); experts];
+    for (i, (&e, &w)) in ids.iter().zip(wts).enumerate() {
+        if (e as usize) < experts {
+            by[e as usize].push(((i / k.max(1)) as u32, w));
+        }
+    }
+    by
+}
+
+/// The second moments GPTQ weighs an expert's two matrices by, from the tokens that chose it (`x` [t, W] the layer's inputs in the model's basis,
+/// `taken` its (token, weight) pairs), each token weighted by its weight squared (its share of the layer's output): its rotated inputs' E[x' x'^T]
+/// [W, W] and its activations' E[h h^T] [I, I] (`act`: the first product's sums, gate then up, to the activation). `prior`: that many tokens' worth of
+/// the layer's own `layer_h` (every token's rotated inputs, E[x' x'^T]) added to the inputs' moment, so an expert few tokens chose is held by the
+/// layer's. Returns the two moments and the tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn expert_moments(
+    x: &[f32],
+    taken: &[(u32, f32)],
+    gate_up: &[f32],
+    width: usize,
+    signs: &[i8],
+    rot: usize,
+    act: &dyn Fn(&[f32]) -> Vec<f32>,
+    layer_h: Option<&[f64]>,
+    prior: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let t = taken.len();
+    let mut xs = Vec::with_capacity(t * width);
+    for &(tok, _) in taken {
+        xs.extend_from_slice(&x[tok as usize * width..(tok as usize + 1) * width]);
+    }
+    let w2: Vec<f32> = taken.iter().map(|&(_, g)| g * g).collect();
+    let sum: f64 = w2.iter().map(|&v| v as f64).sum::<f64>().max(1e-30);
+    // (the activations, from the inputs in the model's basis)
+    let u = gate_up.len() / width.max(1);
+    let first = matmul_t(&xs, gate_up, u, width);
+    let h: Vec<f32> = first.chunks_exact(u.max(1)).flat_map(|f| act(f)).collect();
+    let inter = h.len() / t.max(1);
+    let mut acts = if t == 0 { Vec::new() } else { gram(&h, inter, Some(&w2)) };
+    acts.iter_mut().for_each(|v| *v /= sum);
+    rotate(&mut xs, signs, rot);
+    let mut inputs = if t == 0 { vec![0f64; width * width] } else { gram(&xs, width, Some(&w2)) };
+    inputs.iter_mut().for_each(|v| *v /= sum);
+    if let Some(l) = layer_h.filter(|l| l.len() == width * width && prior > 0.0) {
+        // (the mean of the expert's tokens' moment and `prior` tokens of the layer's, the expert's tokens counted by their weights' share of the mean)
+        let mean_w2 = sum / t.max(1) as f64;
+        let n_e = if t == 0 { 0.0 } else { sum / mean_w2 };
+        let (a, b) = (n_e / (n_e + prior), prior / (n_e + prior));
+        inputs.iter_mut().zip(l).for_each(|(v, &lv)| *v = a * *v + b * lv);
+    }
+    (inputs, acts)
+}
+
+/// A layer's own second moment of its rotated inputs: every token's (`x` [t, W], at most `most` of them), E[x' x'^T].
+pub fn layer_moment(x: &[f32], width: usize, signs: &[i8], rot: usize, most: usize) -> Vec<f64> {
+    let t = (x.len() / width.max(1)).min(most);
+    let mut xs = x[..t * width].to_vec();
+    rotate(&mut xs, signs, rot);
+    let mut h = gram(&xs, width, None);
+    h.iter_mut().for_each(|v| *v /= t.max(1) as f64);
+    h
 }
 
 /// A matrix of codebook rows decoded to f32 (each weight scale * entry, exact).
@@ -709,7 +963,9 @@ mod tests {
         z[40] = 0.5;
         let c = round_nearest(&z, 1, 64, 2).unwrap();
         assert!(c.q[..32].iter().all(|&v| v.abs() < 1e-20) && c.pack().is_ok());
-        assert!(round_nearest(&z, 1, 48, 2).is_err() && round_nearest(&z, 1, 64, 4).is_err());
+        assert!(round_nearest(&z, 1, 48, 2).is_err() && round_nearest(&z, 1, 64, 5).is_err());
+        // (four bits are coded for the measures, and not packed: the engine runs two and three)
+        assert!(round_nearest(&z, 1, 64, 4).unwrap().pack().is_err());
     }
 
     /// GPTQ over neurons by least squares, float64, one neuron at a time (nemotron_hbr.py's brute_gptq): in act-order the next neuron's current
@@ -853,6 +1109,171 @@ mod tests {
         }
     }
 
+    /// A random positive definite matrix of order n: A A^T / k + a little of the identity, A [n, k].
+    fn spd(rng: &mut Rng, n: usize, k: usize) -> Vec<f64> {
+        let a: Vec<f64> = (0..n * k).map(|_| rng.normal() as f64 * if rng.next() % 7 == 0 { 4.0 } else { 1.0 }).collect();
+        let mut h = vec![0f64; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                h[i * n + j] = (0..k).map(|c| a[i * k + c] * a[j * k + c]).sum::<f64>() / k as f64 + if i == j { 1e-3 } else { 0.0 };
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn the_gptq_factor_is_the_upper_cholesky_factor_of_the_inverse() {
+        let mut rng = Rng(31);
+        for n in [1usize, 2, 5, 64, 130] {
+            let h = spd(&mut rng, n, n + 3);
+            let got = gptq_factor(&mut h.clone(), n, DAMP).unwrap();
+            // (as it was found before: the damped H inverted, then the lower Cholesky factor of the inverse, transposed)
+            let mut hd = h.clone();
+            let mean = (0..n).map(|i| hd[i * n + i]).sum::<f64>() / n as f64;
+            (0..n).for_each(|i| hd[i * n + i] += DAMP * mean);
+            let inv = inverse_from_chol(&chol_lower(&hd, n).unwrap(), n);
+            let l = chol_lower(&inv, n).unwrap();
+            let top = l.iter().fold(0f64, |m, v| m.max(v.abs()));
+            for i in 0..n {
+                for j in 0..n {
+                    let want = if j >= i { l[j * n + i] } else { 0.0 };
+                    assert!((got[i * n + j] - want).abs() <= 1e-9 * top, "{n}: [{i},{j}] {} {want}", got[i * n + j]);
+                }
+            }
+        }
+        let neg = vec![-1.0f64, 0.0, 0.0, -1.0];
+        assert!(gptq_factor(&mut neg.clone(), 2, DAMP).is_none());
+    }
+
+    #[test]
+    fn the_second_moment_is_summed_by_blocks_as_by_tokens() {
+        let mut rng = Rng(41);
+        for (t, n) in [(1usize, 8usize), (300, 72), (513, 130)] {
+            let x: Vec<f32> = (0..t * n).map(|_| rng.normal()).collect();
+            let w: Vec<f32> = (0..t).map(|_| rng.unit()).collect();
+            let got = gram(&x, n, Some(&w));
+            let plain = gram(&x, n, None);
+            for i in 0..n {
+                for j in 0..n {
+                    let want: f64 = (0..t).map(|r| w[r] as f64 * x[r * n + i] as f64 * x[r * n + j] as f64).sum();
+                    let want1: f64 = (0..t).map(|r| x[r * n + i] as f64 * x[r * n + j] as f64).sum();
+                    assert!((got[i * n + j] - want).abs() < 1e-4 * (1.0 + want.abs()), "{t} {n} [{i},{j}]: {} {want}", got[i * n + j]);
+                    assert!((plain[i * n + j] - want1).abs() < 1e-4 * (1.0 + want1.abs()));
+                }
+            }
+        }
+        // and the product of rows by a matrix's rows
+        let (t, rows, cols) = (70usize, 67usize, 37usize);
+        let x: Vec<f32> = (0..t * cols).map(|_| rng.normal()).collect();
+        let w: Vec<f32> = (0..rows * cols).map(|_| rng.normal()).collect();
+        let y = matmul_t(&x, &w, rows, cols);
+        for a in 0..t {
+            for r in 0..rows {
+                let want: f32 = (0..cols).map(|c| x[a * cols + c] * w[r * cols + c]).sum();
+                assert!((y[a * rows + r] - want).abs() < 1e-4 * (1.0 + want.abs()));
+            }
+        }
+    }
+
+    /// GPTQ over the columns one column at a time, as it was written before its blocks: each column's error to every later column at once.
+    fn gptq_columns_by_column(w: &[f32], rows: usize, cols: usize, h: &[f64], bits: u32) -> Vec<f32> {
+        let runs = cols / RUN;
+        let wt: Vec<f64> = (0..cols).map(|j| h[j * cols + j]).collect();
+        let mut order: Vec<usize> = (0..runs).collect();
+        let run_sum = |r: usize| (r * RUN..(r + 1) * RUN).map(|j| h[j * cols + j]).sum::<f64>();
+        order.sort_by(|&a, &b| run_sum(b).total_cmp(&run_sum(a)));
+        let perm: Vec<usize> = order.iter().flat_map(|&r| r * RUN..(r + 1) * RUN).collect();
+        let mut hp = permute_sym(h, cols, &perm);
+        let u = gptq_factor(&mut hp, cols, DAMP).unwrap();
+        let mut m: Vec<f64> = (0..rows).flat_map(|r| perm.iter().map(move |&j| w[r * cols + j] as f64)).collect();
+        let wtp: Vec<f64> = perm.iter().map(|&j| wt[j]).collect();
+        let mean = wtp.iter().sum::<f64>() / cols as f64;
+        let wts: Vec<f32> = wtp.iter().map(|&x| (x / mean + 1e-6) as f32).collect();
+        let books: Vec<Vec<f32>> = (0..rows)
+            .map(|r| {
+                let row: Vec<f32> = m[r * cols..(r + 1) * cols].iter().map(|&v| v as f32).collect();
+                fit_book(&row, Some(&wts), bits).iter().map(|&b| f32_of(b)).collect()
+            })
+            .collect();
+        let mut q = vec![0f32; rows * cols];
+        let mut sc = vec![1f32; rows];
+        for i in 0..cols {
+            if i % RUN == 0 {
+                for r in 0..rows {
+                    let run: Vec<f32> = m[r * cols + i..r * cols + i + RUN].iter().map(|&v| v as f32).collect();
+                    sc[r] = f32_of(bf16(amax(&run)));
+                }
+            }
+            let mut e = vec![0f64; rows];
+            for r in 0..rows {
+                let c = nearest(&books[r], m[r * cols + i] as f32 / sc[r]);
+                let v = books[r][c as usize] * sc[r];
+                q[r * cols + perm[i]] = v;
+                e[r] = (m[r * cols + i] - v as f64) / u[i * cols + i];
+            }
+            for j in i + 1..cols {
+                for r in 0..rows {
+                    m[r * cols + j] -= e[r] * u[i * cols + j];
+                }
+            }
+        }
+        q
+    }
+
+    #[test]
+    fn gptq_over_columns_in_blocks_is_gptq_one_column_at_a_time() {
+        let mut rng = Rng(53);
+        let (rows, cols) = (12usize, 416usize);
+        let w: Vec<f32> = (0..rows * cols).map(|_| rng.bf(0.05)).collect();
+        let h = spd(&mut rng, cols, cols / 2);
+        for bits in [2u32, 3] {
+            let got = gptq_columns(&w, rows, cols, &h, bits, DAMP).unwrap().unwrap();
+            let want = gptq_columns_by_column(&w, rows, cols, &h, bits);
+            // (the same codes but where a value sits on a midpoint within the sums' order: at most a few in a thousand)
+            let apart = got.q.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert!(apart * 200 <= rows * cols, "{bits}: {apart} of {} apart", rows * cols);
+        }
+    }
+
+    #[test]
+    fn an_experts_moments_are_its_tokens_weighed_by_their_weights_squared() {
+        let mut rng = Rng(61);
+        let (t, width, inter) = (40usize, 64usize, 32usize);
+        let rot = block_of(width).unwrap();
+        let s = signs(9, width);
+        let x: Vec<f32> = (0..t * width).map(|_| rng.normal()).collect();
+        let gate_up: Vec<f32> = (0..2 * inter * width).map(|_| rng.normal() * 0.1).collect();
+        let taken: Vec<(u32, f32)> = (0..t as u32).filter(|i| i % 3 != 0).map(|i| (i, 0.2 + rng.unit())).collect();
+        let act = |f: &[f32]| -> Vec<f32> { (0..f.len() / 2).map(|j| f[j] / (1.0 + (-f[j]).exp()) * f[f.len() / 2 + j]).collect() };
+        let (hi, ha) = expert_moments(&x, &taken, &gate_up, width, &s, rot, &act, None, 0.0);
+        let sum: f64 = taken.iter().map(|&(_, g)| (g as f64).powi(2)).sum();
+        let (mut wi, mut wa) = (vec![0f64; width * width], vec![0f64; inter * inter]);
+        for &(tok, g) in &taken {
+            let xs = &x[tok as usize * width..(tok as usize + 1) * width];
+            let mut xr = xs.to_vec();
+            rotate(&mut xr, &s, rot);
+            let first: Vec<f32> = (0..2 * inter).map(|r| (0..width).map(|c| gate_up[r * width + c] * xs[c]).sum()).collect();
+            let h = act(&first);
+            let g2 = (g as f64).powi(2) / sum;
+            for i in 0..width {
+                for j in 0..width {
+                    wi[i * width + j] += g2 * xr[i] as f64 * xr[j] as f64;
+                }
+            }
+            for i in 0..inter {
+                for j in 0..inter {
+                    wa[i * inter + j] += g2 * h[i] as f64 * h[j] as f64;
+                }
+            }
+        }
+        assert!(hi.iter().zip(&wi).all(|(a, b)| (a - b).abs() < 1e-4 * (1.0 + b.abs())));
+        assert!(ha.iter().zip(&wa).all(|(a, b)| (a - b).abs() < 1e-4 * (1.0 + b.abs())));
+        // (with the layer's moment beside it: their mean by the tokens)
+        let layer = vec![1.0f64; width * width];
+        let (hp, _) = expert_moments(&x, &taken, &gate_up, width, &s, rot, &act, Some(&layer), taken.len() as f64);
+        assert!(hp.iter().zip(&wi).all(|(a, b)| (a - (b + 1.0) / 2.0).abs() < 1e-4 * (1.0 + b.abs())));
+    }
+
     #[test]
     fn the_recipe_puts_the_most_used_at_three_bits() {
         let counts = [5u64, 0, 9, 9, 1, 7, 2, 3, 4, 8];
@@ -878,7 +1299,7 @@ mod tests {
         let s = signs(2, width);
         let gate_up: Vec<f32> = (0..2 * inter * width).map(|_| rng.bf(0.03)).collect();
         let down: Vec<f32> = (0..width * inter).map(|_| rng.bf(0.03)).collect();
-        let (e, gptq) = code_expert(&gate_up, &down, width, inter, &s, rot, 3, None).unwrap();
+        let (e, gptq) = code_expert(&gate_up, &down, width, inter, &s, rot, 3, &Rounding::default()).unwrap();
         assert!(!gptq);
         assert_eq!((e.gate_up.rows, e.gate_up.cols, e.down_t.rows, e.down_t.cols), (2 * inter, width, inter, width));
         // the rows decode to the rotated weights, and back to the release's within the rounding
@@ -899,6 +1320,6 @@ mod tests {
         let got: f64 = rows[..width].iter().zip(&xr).map(|(a, b)| *a as f64 * *b as f64).sum();
         let want: f64 = gu[..width].iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
         assert!((got - want).abs() < 1e-3, "{got} {want}");
-        assert!(code_expert(&gate_up, &down, width, inter, &s[..128], rot, 3, None).is_err());
+        assert!(code_expert(&gate_up, &down, width, inter, &s[..128], rot, 3, &Rounding::default()).is_err());
     }
 }

@@ -578,10 +578,14 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
         crate::license::keep(&source.dir, &d);
         return Ok(d);
     }
+    // (and a mixture of experts' kept inputs while it is made: `hb_usage::inputs_bytes`)
+    let kept = crate::runtime::config::ModelConfig::load(&source.dir)
+        .and_then(|c| crate::runtime::describe::describe_config(&c))
+        .map_or(0, |d| crate::hb_usage::inputs_bytes(&d, pass.tokens));
     if let Some(free) = hub::disk_free(&root) {
-        if free < expect + (1 << 30) {
+        if free < expect + kept + (1 << 30) {
             return Err(Refusal::unsupported(
-                format!("the disk holding {} has {} left, and the hummingbird directory takes about {}", root.display(), gb(free), gb(expect)),
+                format!("the disk holding {} has {} left, and the hummingbird directory takes about {}", root.display(), gb(free), gb(expect + kept)),
                 "Free some space, or put the cache on another drive: GLYD_CACHE=/path/on/that/drive",
             ));
         }
@@ -610,17 +614,23 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
         }
         crate::hb_usage::Pass::Counted { ran, tokens, secs } => ui.borrow_mut().line(&format!("  {ran} of {tokens} tokens {did} ({}).", fmt_time(secs))),
     };
+    // (a mixture of experts' pass keeps each layer's experts' inputs beside the counts, for the pack's error feedback (GPTQ); deleted once it is made)
+    let inputs = crate::hb_usage::inputs_dir(&usage);
     let counted = match dense {
         true => crate::hb_dense::pass_watched(model, &usage, pass.tokens, pass.devices.first().copied().unwrap_or(0), CORPUS_CTX, false, pass.at, &mut watch)
             .map(|st| format!("{} products' inputs", st.mats.len())),
-        false => crate::hb_usage::run_watched(model, &usage, pass.tokens, &pass.devices, &pass.cuts, CORPUS_CTX, false, pass.at, &mut watch)
+        false => crate::hb_usage::keep_start(&inputs)
+            .and_then(|_| crate::hb_usage::run_watched(model, &usage, pass.tokens, &pass.devices, &pass.cuts, CORPUS_CTX, false, pass.at, &mut watch))
+            .and_then(|u| crate::hb_usage::keep_stop().map(|_| u))
             .map(|u| format!("{} layers' experts", u.layers.len())),
     };
+    let _ = crate::hb_usage::keep_stop();
     crate::os::trim_heap();
     let counted = match counted {
         Ok(u) => u,
         Err(e) => {
             let _ = std::fs::remove_file(&usage);
+            let _ = std::fs::remove_dir_all(&inputs);
             return Err(cannot(format!("the corpus pass of {model} stopped: {}", e.msg)));
         }
     };
@@ -638,6 +648,7 @@ pub fn hummingbird(source: &Source, model: &str, pass: &crate::hb_usage::Plan, e
         }
         work.join().unwrap_or_else(|_| err("the packing thread panicked"))
     });
+    let _ = std::fs::remove_dir_all(&inputs);
     if let Err(e) = result {
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&partial);
