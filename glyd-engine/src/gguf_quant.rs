@@ -640,7 +640,9 @@ mod tests {
             let want: Vec<f32> = (0..256)
                 .map(|i| {
                     let (r, g, j) = (i / 32, i % 32 / 8, i % 8);
-                    h(d) * (1 + 2 * scale[r]) as f32 * point(&grids::IQ3S, &grids::IQ3S_LEVELS, index[8 * r + 2 * g + j / 4], j % 4) * minus(sign_bytes[4 * r + g], j)
+                    h(d) * (1 + 2 * scale[r]) as f32
+                        * point(&grids::IQ3S, &grids::IQ3S_LEVELS, index[8 * r + 2 * g + j / 4], j % 4)
+                        * minus(sign_bytes[4 * r + g], j)
                 })
                 .collect();
             same(&decoded(IQ3_S, &b), &want, &format!("IQ3_S block {round}"));
