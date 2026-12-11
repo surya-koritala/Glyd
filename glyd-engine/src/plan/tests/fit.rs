@@ -446,11 +446,11 @@ fn a_cached_models_users_come_before_its_places() {
     let eight = seq.plan(8, u64::MAX).unwrap();
     assert!(eight.0 == 8 && eight.1 > seq.least_bytes(1), "{eight:?}");
     let weights = src.dense.iter().sum::<u64>() + src.base;
-    // (the least free memory whose room holds `want`)
+    // (the least free memory whose room for eight users at the context holds `want`: the executor's work theirs, `dynamic_work_for`)
     let gpu_for = |want: u64| {
         let (_, free) = (0..48).fold((0u64, 1u64 << 40), |(lo, hi), _| {
             let mid = lo + (hi - lo) / 2;
-            if crate::plan::dynamic_room_of(mid) >= want {
+            if crate::plan::dynamic_room_for(mid, 8, ctx) >= want {
                 (lo, mid)
             } else {
                 (mid + 1, hi)
@@ -465,7 +465,7 @@ fn a_cached_models_users_come_before_its_places() {
     };
     // a GPU whose room holds the weights besides the experts, the eight users and a third of the experts
     let gpu = gpu_for(weights + eight.1 + src.all / 3);
-    let room = crate::plan::dynamic_room_of(gpu.free);
+    let room = crate::plan::dynamic_room_for(gpu.free, 8, ctx);
     let served = plan_on(&gpu, &["serve", "GLM-5.3", "--context", &at, "--users", "8"]).unwrap();
     // the eight users held, their bytes the pools' for each one's whole context
     assert_eq!((served.users, served.kv, served.context), (8, eight.1, ctx), "{}", served.text());

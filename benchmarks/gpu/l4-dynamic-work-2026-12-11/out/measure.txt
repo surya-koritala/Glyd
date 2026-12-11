@@ -1,0 +1,15 @@
+== 2026-12-11T17:20:31Z openbmb/MiniCPM-V-4.7-1B:penguin ; gpu used 0 MiB; others 0
+{"level":"penguin","context":32768,"users":4,"chunk":256,"weights_on_gpu_bytes":1486952530,"kv_bytes":2080505856,"work_bytes":4673719808,"reserve_bytes":805306368,"gpu_total_bytes":9046484562,"free_bytes":23511367680}
+ready after 8 s; rest: {"n_ctx":null,"total_slots":null,"m":{"engine_bytes":3502748963,"weights_bytes":1361070087,"kv_bytes":1611595776,"state_bytes":78151680,"scratch_bytes":451931420,"peak_bytes":3502748963}}; gpu used 3704 MiB; mark 1797009642.412464798 rest
+[{"prompt_tokens": 26889, "seconds": 3.3, "finish": "stop"}]
+after one prompt of the context: {"n_ctx":null,"total_slots":null,"m":{"engine_bytes":3502748963,"weights_bytes":1361070087,"kv_bytes":1611595776,"state_bytes":78151680,"scratch_bytes":451931420,"peak_bytes":3502748963}}; gpu used 3704 MiB; mark 1797009645.765425171 one
+[{"prompt_tokens": 26889, "seconds": 3.4, "finish": "stop"}, {"prompt_tokens": 26889, "seconds": 6.8, "finish": "length"}, {"prompt_tokens": 26889, "seconds": 3.5, "finish": "length"}, {"prompt_tokens": 26889, "seconds": 9.9, "finish": "length"}]
+after 4 prompts of the context at once: {"n_ctx":null,"total_slots":null,"m":{"engine_bytes":3502748963,"weights_bytes":1361070087,"kv_bytes":1611595776,"state_bytes":78151680,"scratch_bytes":451931420,"peak_bytes":3502748963}}; gpu used 3704 MiB; mark 1797009655.753204108 users
+{"image": "ordinary.png", "prompt_tokens": 349, "completion_tokens": 20, "seconds": 1.65, "answer": "A red circle and a blue square sit on a light green background above a green horizontal bar."}
+after ordinary.png: {"n_ctx":null,"total_slots":null,"m":{"engine_bytes":3502748963,"weights_bytes":1361070087,"kv_bytes":1611595776,"state_bytes":78151680,"scratch_bytes":451931420,"peak_bytes":3926194371}}; gpu used 3704 MiB; mark 1797009657.492597724 ordinary.png
+{"image": "bound.png", "prompt_tokens": 1305, "completion_tokens": 21, "seconds": 1.02, "answer": "The image is a solid, uniform light blue-gray color with no patterns, textures, or objects."}
+after bound.png: {"n_ctx":null,"total_slots":null,"m":{"engine_bytes":3502748963,"weights_bytes":1361070087,"kv_bytes":1611595776,"state_bytes":78151680,"scratch_bytes":451931420,"peak_bytes":4583932867}}; gpu used 3704 MiB; mark 1797009658.603127208 bound.png
+card peak while served: 1797009658.194477277 4740 MiB
+Plan: penguin level, 32768 tokens of context for each of 4 users: 1.4 GiB of weights on the GPU, 1.9 GiB of cache (keys and values in bf16), 4.4 GiB for the engine's work, 0.8 GiB kept free; 8.4 GiB of the NVIDIA L4's 21.9 GiB free; stages from layer [0] on GPUs [0].
+Ready in 6s: MiniCPM-V-4.7-1B on the NVIDIA L4, 1.4 GiB of weights, 32768 tokens of context.
+== end 2026-12-11T17:20:59Z
