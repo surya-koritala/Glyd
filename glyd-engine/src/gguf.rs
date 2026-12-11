@@ -2198,8 +2198,17 @@ mod tests {
         b.s("general.architecture", "qwen3");
         b.tensor("blk.0.attn_q.weight", &[256], 23, &[0; 136]).tensor("blk.0.attn_k.weight", &[32], 20, &[0; 18]);
         b.tensor("blk.0.attn_v.weight", &[256], 18, &[0; 98]).tensor("blk.0.attn_output.weight", &[256], 21, &[0; 110]);
+        b.tensor("blk.0.ffn_gate.weight", &[256], 16, &[0; 66]).tensor("blk.0.ffn_up.weight", &[256], 17, &[0; 74]);
+        b.tensor("blk.0.ffn_down.weight", &[256], 22, &[0; 82]).tensor("blk.1.ffn_gate.weight", &[256], 19, &[0; 50]);
+        b.tensor("blk.1.ffn_up.weight", &[256], 29, &[0; 56]);
         let g = Gguf::parse(&b.bytes()).unwrap();
-        assert_eq!(quantized(&g).as_deref(), Some("IQ4_XS (1 tensors), IQ4_NL (1 tensors), IQ3_XXS (1 tensors), IQ3_S (1 tensors)"));
+        assert_eq!(
+            quantized(&g).as_deref(),
+            Some(
+                "IQ4_XS (1 tensors), IQ4_NL (1 tensors), IQ3_XXS (1 tensors), IQ3_S (1 tensors), IQ2_XXS (1 tensors), IQ2_XS (1 tensors), IQ2_S (1 tensors), \
+                 IQ1_S (1 tensors), IQ1_M (1 tensors)"
+            )
+        );
         assert!(unsupported_types(&g).is_empty());
     }
 
