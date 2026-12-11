@@ -2775,7 +2775,7 @@ pub fn run(a: &Args) -> i32 {
     // (an `install`, `uninstall`, `status` or `stop` is a word after the command)
     match a.pos.get(1).map(String::as_str) {
         Some("install") => return install(a),
-        Some("uninstall") => return uninstall(),
+        Some("uninstall") => return uninstall(a),
         Some("status") => return ps(a),
         Some("stop") => return stop_service(a),
         Some("pin") => return pin(a, true),
@@ -3258,31 +3258,144 @@ fn unit_path() -> PathBuf {
     }
 }
 
-/// The scheduled task that is the service on Windows: a task of this user, run at every logon with the user's own rights (no administrator), which is what a user-level service is there.
+/// The scheduled task that is the service on Windows: a task of this user alone, run at this user's logon with the user's own rights. `schtasks /SC ONLOGON`
+/// makes a task for the logon of any user, which Task Scheduler takes from an administrator only (#904); a task given as XML whose logon trigger and principal
+/// are this user is the user's own to make, from a standard account or an administrator's window that is not elevated.
 const TASK: &str = "GlydService";
+
+/// Where the service is started at logon when Task Scheduler refuses this user a task (a policy can): the value `GlydService` of this user's own Run key, which
+/// no administrator is needed for either. Nothing stops or restarts it but the service itself (`glyd service stop` asks it).
+const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 /// The command a task runs: the program and the service's flags, each quoted where it has a space (`--background` lets the service let go of the console it is started with).
 pub fn task_command(exe: &str, flags: &[String]) -> String {
-    let q = |w: &str| if w.contains([' ', '\t']) { format!("\"{w}\"") } else { w.to_string() };
-    std::iter::once(q(exe)).chain(["service".to_string(), "--background".to_string()]).chain(flags.iter().map(|f| q(f))).collect::<Vec<_>>().join(" ")
+    std::iter::once(quoted(exe)).chain([task_arguments(flags)]).collect::<Vec<_>>().join(" ")
 }
 
-/// The arguments of `schtasks` that make task `name` run `exe` at logon (replacing one of that name).
-pub fn schtasks_create_args(name: &str, exe: &str, flags: &[String]) -> Vec<String> {
-    ["/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", name, "/TR"]
-        .iter()
-        .map(|s| s.to_string())
-        .chain(std::iter::once(task_command(exe, flags)))
-        .collect()
+/// A word of a Windows command line as the program's C runtime reads it back (CommandLineToArgvW's rules): as it is where it has no space, tab or quote,
+/// else between quotes, a quote in it after a backslash, and the backslashes before a quote or the end doubled (a JSON value of a flag has quotes).
+pub fn quoted(w: &str) -> String {
+    if !w.is_empty() && !w.contains([' ', '\t', '"']) {
+        return w.to_string();
+    }
+    let (mut out, mut slashes) = (String::from("\""), 0);
+    for c in w.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(2 * slashes + 1));
+                out.push('"');
+                slashes = 0;
+            }
+            c => {
+                out.push_str(&"\\".repeat(slashes));
+                out.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(2 * slashes));
+    out.push('"');
+    out
+}
+
+/// The task's arguments after the program: `service --background` and the service's flags.
+fn task_arguments(flags: &[String]) -> String {
+    ["service".to_string(), "--background".to_string()].into_iter().chain(flags.iter().map(|f| quoted(f))).collect::<Vec<_>>().join(" ")
+}
+
+/// Text in an XML element.
+fn xml_text(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// The task as Task Scheduler's XML: a logon trigger for `user` (DOMAIN\\NAME) alone, run as `user` with the token of the logon (InteractiveToken) and no
+/// elevation (LeastPrivilege). Not what `schtasks /SC ONLOGON` leaves as it is: no limit on its time (Task Scheduler ends a task after 72 hours by default), started
+/// and kept on batteries (by default a laptop on its battery neither starts it nor keeps it), and at a normal priority (7, below normal, by default).
+pub fn task_xml(user: &str, exe: &str, flags: &[String]) -> String {
+    let user = xml_text(user);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+         <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+         \x20 <RegistrationInfo>\r\n\
+         \x20   <Description>Glyd's background service: models loaded on request, unloaded when idle (glyd service install; glyd service uninstall removes it)</Description>\r\n\
+         \x20 </RegistrationInfo>\r\n\
+         \x20 <Triggers>\r\n\
+         \x20   <LogonTrigger>\r\n\
+         \x20     <Enabled>true</Enabled>\r\n\
+         \x20     <UserId>{user}</UserId>\r\n\
+         \x20   </LogonTrigger>\r\n\
+         \x20 </Triggers>\r\n\
+         \x20 <Principals>\r\n\
+         \x20   <Principal id=\"Author\">\r\n\
+         \x20     <UserId>{user}</UserId>\r\n\
+         \x20     <LogonType>InteractiveToken</LogonType>\r\n\
+         \x20     <RunLevel>LeastPrivilege</RunLevel>\r\n\
+         \x20   </Principal>\r\n\
+         \x20 </Principals>\r\n\
+         \x20 <Settings>\r\n\
+         \x20   <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+         \x20   <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+         \x20   <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+         \x20   <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+         \x20   <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+         \x20   <Enabled>true</Enabled>\r\n\
+         \x20   <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+         \x20   <Priority>5</Priority>\r\n\
+         \x20 </Settings>\r\n\
+         \x20 <Actions Context=\"Author\">\r\n\
+         \x20   <Exec>\r\n\
+         \x20     <Command>{}</Command>\r\n\
+         \x20     <Arguments>{}</Arguments>\r\n\
+         \x20   </Exec>\r\n\
+         \x20 </Actions>\r\n\
+         </Task>\r\n",
+        xml_text(exe),
+        xml_text(&task_arguments(flags))
+    )
+}
+
+/// Text as UTF-16 (little-endian, after its byte-order mark), the encoding `schtasks /XML` reads a task's file in.
+pub fn utf16_file(text: &str) -> Vec<u8> {
+    [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect()
+}
+
+/// The arguments of `schtasks` that make task `name` from the XML file `xml` (replacing one of that name).
+pub fn schtasks_create_args(name: &str, xml: &str) -> Vec<String> {
+    ["/Create", "/F", "/TN", name, "/XML", xml].iter().map(|s| s.to_string()).collect()
+}
+
+/// The arguments of `reg` that set this user's Run key's value `name` to `command`.
+pub fn run_key_args(name: &str, command: &str) -> Vec<String> {
+    ["add", RUN_KEY, "/v", name, "/t", "REG_SZ", "/d", command, "/f"].iter().map(|s| s.to_string()).collect()
+}
+
+/// This account as Task Scheduler names it: DOMAIN\\NAME (the computer's name for a local account), from the environment, else `whoami`.
+fn this_user() -> String {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    match (var("USERDOMAIN"), var("USERNAME")) {
+        (Some(d), Some(u)) => format!("{d}\\{u}"),
+        (None, Some(u)) => u,
+        _ => std::process::Command::new("whoami").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default(),
+    }
 }
 
 fn task_exists(name: &str) -> bool {
     sh("schtasks", &["/Query", "/TN", name])
 }
 
-fn task_create(name: &str, exe: &str, flags: &[String]) -> bool {
-    let args = schtasks_create_args(name, exe, flags);
-    sh("schtasks", &args.iter().map(String::as_str).collect::<Vec<_>>())
+/// The task made from its XML, written to a file of its own for `schtasks` to read and removed after; what `schtasks` said where it refused.
+fn task_create(name: &str, exe: &str, flags: &[String]) -> Result<(), String> {
+    let file = std::env::temp_dir().join(format!("glyd-task-{}-{}.xml", std::process::id(), random_hex(4)));
+    std::fs::write(&file, utf16_file(&task_xml(&this_user(), exe, flags))).map_err(|e| format!("{}: {e}", file.display()))?;
+    let args = schtasks_create_args(name, &file.to_string_lossy());
+    let out = std::process::Command::new("schtasks").args(&args).output();
+    let _ = std::fs::remove_file(&file);
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(String::from_utf8_lossy(if o.stderr.is_empty() { &o.stdout } else { &o.stderr }).trim().to_string()),
+        Err(e) => Err(format!("schtasks: {e}")),
+    }
 }
 
 /// The task ended where it runs and removed.
@@ -3291,9 +3404,43 @@ fn task_delete(name: &str) -> bool {
     sh("schtasks", &["/Delete", "/F", "/TN", name])
 }
 
+fn run_entry_exists(name: &str) -> bool {
+    sh("reg", &["query", RUN_KEY, "/v", name])
+}
+
+fn run_entry_set(name: &str, command: &str) -> bool {
+    let args = run_key_args(name, command);
+    sh("reg", &args.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn run_entry_delete(name: &str) -> bool {
+    sh("reg", &["delete", RUN_KEY, "/v", name, "/f"])
+}
+
+/// The service started now as the Run key starts it at logon: a process of its own, with no console, that outlives this command.
+#[cfg(windows)]
+fn start_detached(exe: &str, flags: &[String]) -> bool {
+    use std::os::windows::process::CommandExt;
+    // (DETACHED_PROCESS, CREATE_NEW_PROCESS_GROUP: no console, and no Ctrl-C of this one's)
+    std::process::Command::new(exe)
+        .args(["service", "--background"])
+        .args(flags)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0000_0008 | 0x0000_0200)
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(not(windows))]
+fn start_detached(_exe: &str, _flags: &[String]) -> bool {
+    false
+}
+
 fn installed() -> bool {
     if cfg!(windows) {
-        task_exists(TASK)
+        task_exists(TASK) || run_entry_exists(TASK)
     } else {
         unit_path().is_file()
     }
@@ -3398,8 +3545,31 @@ fn install(a: &Args) -> i32 {
     }
     let port = port_of(a).unwrap_or(DEFAULT_PORT);
     let ok = if cfg!(windows) {
-        // (a scheduled task of this user, at every logon, and started now)
-        task_create(TASK, &exe, &flags) && sh("schtasks", &["/Run", "/TN", TASK])
+        // (a scheduled task of this user, at this user's logon, and started now; where Task Scheduler refuses it, this user's Run key and a process started now)
+        match task_create(TASK, &exe, &flags) {
+            Ok(()) => {
+                if run_entry_exists(TASK) {
+                    run_entry_delete(TASK);
+                }
+                sh("schtasks", &["/Run", "/TN", TASK])
+            }
+            Err(why) => {
+                println!(
+                    "Task Scheduler would not make the task {TASK} for this account ({why}): the service starts at logon from this account's Run key ({RUN_KEY}, value {TASK}) instead"
+                );
+                if task_exists(TASK) {
+                    println!("Note: a task {TASK} made by an administrator is there too and starts a second copy at logon: remove it from an administrator's window: schtasks /Delete /TN {TASK} /F");
+                }
+                if !run_entry_set(TASK, &task_command(&exe, &flags)) {
+                    eprintln!(
+                        "glyd service install: reg would not set the value {TASK} of {RUN_KEY}. Run the service by hand: glyd service{}",
+                        flags.iter().map(|f| format!(" {f}")).collect::<String>()
+                    );
+                    return 1;
+                }
+                start_detached(&exe, &flags)
+            }
+        }
     } else if cfg!(target_os = "macos") {
         let domain = format!("gui/{}", uid());
         let _ = sh("launchctl", &["bootout", &domain, &path.to_string_lossy()]);
@@ -3430,24 +3600,52 @@ fn install(a: &Args) -> i32 {
     }
     match port_owner(port) {
         Some(who) if !who.contains("glyd") => eprintln!("glyd service install: the service did not come up: port {port} is in use by {who}. Stop it, or install on another port: glyd service install --port N"),
-        _ => eprintln!("glyd service install: the service did not answer on port {port} yet: {}", if cfg!(target_os = "macos") { "launchctl print gui/$(id -u)/com.getglyd.glyd" } else { "systemctl --user status glyd.service" }),
+        _ => eprintln!(
+            "glyd service install: the service did not answer on port {port} yet: {}",
+            if cfg!(windows) {
+                "schtasks /Query /TN GlydService /V /FO LIST"
+            } else if cfg!(target_os = "macos") {
+                "launchctl print gui/$(id -u)/com.getglyd.glyd"
+            } else {
+                "systemctl --user status glyd.service"
+            }
+        ),
     }
     1
 }
 
-fn uninstall() -> i32 {
+fn uninstall(a: &Args) -> i32 {
     if cfg!(windows) {
-        if !task_exists(TASK) {
+        let (task, entry) = (task_exists(TASK), run_entry_exists(TASK));
+        if !task && !entry {
             println!("The service is not installed");
             return 0;
         }
-        return if task_delete(TASK) {
-            println!("The service is stopped and removed (the scheduled task {TASK})");
-            0
-        } else {
+        if task && !task_delete(TASK) {
             eprintln!("glyd service uninstall: schtasks would not remove the task {TASK}");
-            1
-        };
+            return 1;
+        }
+        if entry {
+            if !run_entry_delete(TASK) {
+                eprintln!("glyd service uninstall: reg would not remove the value {TASK} of {RUN_KEY}");
+                return 1;
+            }
+            // (nothing ends a service the Run key started but the service itself: it is asked, where it is this account's)
+            let port = port_of(a).unwrap_or(DEFAULT_PORT);
+            if let Some(secret) = read_secret().filter(|_| !task && verified(port)) {
+                let auth = control_auth(&secret, port, "POST", "/v1/glyd/shutdown", "{}", now_secs());
+                let _ = send_as(("127.0.0.1", port), "POST", "/v1/glyd/shutdown", Some("{}"), service_key(a).as_deref(), Some(&auth), Duration::from_secs(10));
+            }
+        }
+        println!(
+            "The service is stopped and removed ({})",
+            match (task, entry) {
+                (true, true) => format!("the scheduled task {TASK} and the value {TASK} of {RUN_KEY}"),
+                (true, false) => format!("the scheduled task {TASK}"),
+                _ => format!("the value {TASK} of {RUN_KEY}"),
+            }
+        );
+        return 0;
     }
     let path = unit_path();
     if !path.is_file() {
@@ -5641,48 +5839,88 @@ pub(crate) mod tests {
         assert_eq!(parse_free_mib("No devices were found\n"), None);
     }
 
+    /// The task is this user's alone (#904): a logon trigger and a principal that name the user, the logon's own token, no elevation, made from XML by `schtasks
+    /// /XML` (not `/SC ONLOGON`, which is any user's logon and an administrator's to make); no limit on its time, kept on batteries, a normal priority; the
+    /// program and its flags as the C runtime reads them back, in XML's escapes.
     #[test]
-    fn the_windows_task_runs_the_program_at_logon_with_the_users_own_rights() {
+    fn the_windows_task_is_this_users_alone_and_needs_no_administrator() {
         let flags = vec!["--port".to_string(), "11435".to_string(), "--keep-alive".to_string(), "10m".to_string()];
         assert_eq!(task_command("C:\\Users\\a b\\glyd.exe", &flags), "\"C:\\Users\\a b\\glyd.exe\" service --background --port 11435 --keep-alive 10m");
         assert_eq!(task_command("glyd.exe", &[]), "glyd.exe service --background");
-        let args = schtasks_create_args("GlydService", "C:\\g\\glyd.exe", &flags);
-        assert_eq!(&args[..9], ["/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", "GlydService", "/TR"]);
-        assert_eq!(args[9], "C:\\g\\glyd.exe service --background --port 11435 --keep-alive 10m");
-        assert!(!args.iter().any(|a| a == "/RU" || a == "HIGHEST"), "no other account, no elevation");
+        // (a flag's value with spaces and quotes, a path that ends in a backslash: what CommandLineToArgvW reads back as the word given)
+        assert_eq!(quoted(r#"{"enable_thinking": false}"#), r#""{\"enable_thinking\": false}""#);
+        assert_eq!(quoted("C:\\a b\\"), "\"C:\\a b\\\\\"");
+        assert_eq!(quoted("a\\\"b c"), "\"a\\\\\\\"b c\"");
+        assert_eq!(quoted(""), "\"\"");
+        assert_eq!(quoted("C:\\g\\glyd.exe"), "C:\\g\\glyd.exe");
+        let xml = task_xml("PC\\R&D <a>", "C:\\Program Files\\Glyd\\glyd.exe", &["--chat-template".to_string(), "C:\\t & x\\a.jinja".to_string()]);
+        let one = |tag: &str| {
+            let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+            assert_eq!(xml.matches(&open).count(), xml.matches(&close).count(), "{tag}");
+            xml.split(&open).skip(1).map(|r| r.split(&close).next().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(one("UserId"), ["PC\\R&amp;D &lt;a&gt;", "PC\\R&amp;D &lt;a&gt;"], "the trigger's user and the principal: this user, in XML's escapes");
+        assert!(xml.contains("<LogonTrigger>") && !xml.contains("<BootTrigger>"));
+        assert_eq!(one("LogonType"), ["InteractiveToken"]);
+        assert_eq!(one("RunLevel"), ["LeastPrivilege"], "no elevation");
+        assert_eq!(one("ExecutionTimeLimit"), ["PT0S"], "no limit on its time (Task Scheduler's default ends it after 72 hours)");
+        assert_eq!((one("DisallowStartIfOnBatteries"), one("StopIfGoingOnBatteries")), (vec!["false".to_string()], vec!["false".to_string()]));
+        assert_eq!(one("Priority"), ["5"]);
+        assert_eq!(one("Command"), ["C:\\Program Files\\Glyd\\glyd.exe"]);
+        assert_eq!(one("Arguments"), ["service --background --chat-template &quot;C:\\t &amp; x\\a.jinja&quot;"]);
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>") && xml.trim_end().ends_with("</Task>"));
+        // (in the encoding the XML says: UTF-16 after its byte-order mark, a character past the first plane as two units)
+        let bytes = utf16_file("<a>é😀</a>");
+        assert_eq!(&bytes[..4], [0xFF, 0xFE, b'<', 0]);
+        let units: Vec<u16> = bytes[2..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), "<a>é😀</a>");
+        let args = schtasks_create_args("GlydService", "C:\\Temp\\glyd-task.xml");
+        assert_eq!(args, ["/Create", "/F", "/TN", "GlydService", "/XML", "C:\\Temp\\glyd-task.xml"]);
+        assert!(
+            !args.iter().any(|a| matches!(a.as_str(), "/SC" | "ONLOGON" | "/RU" | "/RL" | "HIGHEST")),
+            "no trigger of every user's logon, no other account, no elevation"
+        );
+        // (where Task Scheduler refuses it: this user's own Run key, which no administrator is needed for either)
+        assert_eq!(
+            run_key_args("GlydService", "glyd.exe service --background"),
+            [
+                "add",
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "/v",
+                "GlydService",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "glyd.exe service --background",
+                "/f"
+            ]
+        );
     }
 
-    /// Whether this process runs elevated, with an administrator's full rights: `whoami /groups` lists the token's integrity level as a SID, high
-    /// (S-1-16-12288) or system (S-1-16-16384) when elevated, medium for a standard user or an administrator's unelevated window.
-    #[cfg(windows)]
-    fn elevated() -> bool {
-        std::process::Command::new("whoami").arg("/groups").output().is_ok_and(|o| {
-            let groups = String::from_utf8_lossy(&o.stdout);
-            groups.contains("S-1-16-12288") || groups.contains("S-1-16-16384")
-        })
-    }
-
-    /// On a Windows runner: the task is made, found and removed by the same calls `glyd service install` and `uninstall` make (it is never run: the program here is the test's).
-    /// `schtasks /Create /SC ONLOGON` needs an administrator: where this process is not elevated (the project's own Windows runners) the test says so and
-    /// skips; it runs where it is (GitHub's Windows runners). Whether a person's own account hits the same limit is issue #904.
+    /// On a Windows runner, as the account the job runs as (the project's runners: a standard account, not elevated; GitHub's: elevated): the task is made,
+    /// found and removed by the calls `glyd service install` and `uninstall` make, and so is the Run key's value they fall back on, its command as given.
+    /// Neither is run: the program here is the test's.
     #[cfg(windows)]
     #[test]
     fn the_windows_task_is_made_found_and_removed() {
-        if !elevated() {
-            use std::io::Write;
-            // (to the console itself: libtest keeps what a passing test prints with println! to itself)
-            let _ = writeln!(
-                std::io::stderr(),
-                "\nservice::tests::the_windows_task_is_made_found_and_removed: SKIPPED, this process is not elevated (schtasks /Create /SC ONLOGON needs an administrator; #904)"
-            );
-            return;
-        }
         let name = format!("GlydServiceTest{}", std::process::id());
         let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let flags = ["--port".to_string(), "11999".to_string(), "--chat-template-kwargs".to_string(), r#"{"enable_thinking": false}"#.to_string()];
         assert!(!task_exists(&name));
-        assert!(task_create(&name, &exe, &["--port".to_string(), "11999".to_string()]), "schtasks /Create");
+        if let Err(why) = task_create(&name, &exe, &flags) {
+            panic!("schtasks /Create /XML, as this account ({}): {why}", this_user());
+        }
         assert!(task_exists(&name), "schtasks /Query");
         assert!(task_delete(&name), "schtasks /Delete");
         assert!(!task_exists(&name));
+        let command = task_command(&exe, &flags);
+        assert!(!run_entry_exists(&name));
+        assert!(run_entry_set(&name, &command), "reg add");
+        assert!(run_entry_exists(&name), "reg query");
+        let got = std::process::Command::new("reg").args(["query", RUN_KEY, "/v", &name]).output().unwrap();
+        let got = String::from_utf8_lossy(&got.stdout);
+        assert!(got.contains(&command), "the Run key's value is the command as given: {got}");
+        assert!(run_entry_delete(&name), "reg delete");
+        assert!(!run_entry_exists(&name));
     }
 }
