@@ -275,6 +275,9 @@ pub(crate) fn access_line(peer: Option<std::net::IpAddr>, method: &str, path: &s
 /// How long a client has to send its request line and headers, and then its body, and how long a write may wait on a client that reads nothing: a connection that sends a byte a minute is not let
 /// to hold a connection for ever (the time is of the whole, not of each read).
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a connection has to finish its TLS handshake, where the server serves TLS (of the whole handshake: a client that sends it a byte at a time is let go
+/// at its end). A handshake is a round trip or two.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(120);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -3896,9 +3899,11 @@ pub(crate) struct Ctx {
     pub tls: Option<Arc<tls::Tls>>,
 }
 
-/// The times the front end gives a connection: for the head of a request (of the whole of it), for its body, and for the next request of a connection that has been answered.
+/// The times the front end (and the service) gives a connection, each of the whole and not of each read: for its TLS handshake where it serves TLS, for the head of
+/// a request, for its body, and for the next request of a connection that has been answered.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Times {
+    pub handshake: Duration,
     pub head: Duration,
     pub body: Duration,
     pub idle: Duration,
@@ -3906,7 +3911,7 @@ pub(crate) struct Times {
 
 impl Default for Times {
     fn default() -> Times {
-        Times { head: HEAD_TIMEOUT, body: BODY_TIMEOUT, idle: IDLE }
+        Times { handshake: HANDSHAKE_TIMEOUT, head: HEAD_TIMEOUT, body: BODY_TIMEOUT, idle: IDLE }
     }
 }
 
@@ -7111,7 +7116,10 @@ pub(crate) mod tests {
     #[test]
     fn a_slow_request_is_timed_out_as_a_whole() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let addr = listen_timed(Times { head: Duration::from_millis(300), body: Duration::from_millis(300), idle: Duration::from_secs(5) }, tx);
+        let addr = listen_timed(
+            Times { handshake: HANDSHAKE_TIMEOUT, head: Duration::from_millis(300), body: Duration::from_millis(300), idle: Duration::from_secs(5) },
+            tx,
+        );
         // a head that never ends
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n").unwrap();
@@ -7176,7 +7184,7 @@ pub(crate) mod tests {
         raise_fd_limit(8192);
         let (tx, _rx) = std::sync::mpsc::channel();
         let long = Duration::from_secs(600);
-        let addr = listen_timed(Times { head: long, body: long, idle: long }, tx.clone());
+        let addr = listen_timed(Times { handshake: HANDSHAKE_TIMEOUT, head: long, body: long, idle: long }, tx.clone());
         let idle = idle_connections(addr, 1000);
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
@@ -7189,7 +7197,8 @@ pub(crate) mod tests {
         }
         drop(idle);
         // a connection that sent nothing is let go by its time, answered 408 or with no word
-        let addr = listen_timed(Times { head: Duration::from_secs(1), body: Duration::from_secs(1), idle: Duration::from_secs(1) }, tx);
+        let addr =
+            listen_timed(Times { handshake: HANDSHAKE_TIMEOUT, head: Duration::from_secs(1), body: Duration::from_secs(1), idle: Duration::from_secs(1) }, tx);
         let mut closed = 0;
         for mut i in idle_connections(addr, 100) {
             i.set_read_timeout(Some(Duration::from_secs(60))).unwrap();

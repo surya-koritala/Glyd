@@ -15,10 +15,10 @@ use rustls::RootCertStore;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Whether clients show a certificate (`--tls-client-auth`).
@@ -276,8 +276,10 @@ impl Tls {
         }
     }
 
-    /// A connection of the front end (`glyd serve`): its handshake within `within`, then the stream it is read and written through.
+    /// A connection of the front end (`glyd serve`): its handshake, the whole of it within `within` (`server::Times::handshake`), in one of the process's
+    /// `MAX_HANDSHAKES` places; then the stream it is read and written through.
     pub async fn accept(&self, sock: tokio::net::TcpStream, within: Duration) -> io::Result<Stream> {
+        let _place = handshake_place().ok_or_else(|| io::Error::other(BUSY))?;
         let conn = rustls::ServerConnection::new(self.config()).map_err(io::Error::other)?;
         let mut s = Stream { io: sock, tls: conn, closing: false };
         match tokio::time::timeout(within, s.handshake()).await {
@@ -286,10 +288,154 @@ impl Tls {
         }
     }
 
-    /// A connection of `glyd service` (a thread a connection): the stream that does its handshake as it is first read.
-    pub fn blocking(&self, sock: std::net::TcpStream) -> io::Result<rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>> {
-        let conn = rustls::ServerConnection::new(self.config()).map_err(io::Error::other)?;
-        Ok(rustls::StreamOwned::new(conn, sock))
+    /// A connection of `glyd service` (a thread a connection): its handshake made now, the whole of it within `until` (each read of the socket is given what is
+    /// left, so a client that sends its handshake a byte at a time is let go at `until`), in one of the process's `MAX_HANDSHAKES` places; then the stream it is
+    /// read and written through.
+    pub fn blocking(&self, sock: std::net::TcpStream, until: Instant) -> io::Result<Blocking> {
+        let _place = handshake_place().ok_or_else(|| io::Error::other(BUSY))?;
+        let mut b = Blocking { tls: rustls::ServerConnection::new(self.config()).map_err(io::Error::other)?, sock };
+        b.handshake(until)?;
+        Ok(b)
+    }
+}
+
+/// The most TLS handshakes in flight at once in the process (its listeners' together): a connection that comes past it is let go before its handshake, so that
+/// clients that open connections and stall their handshakes hold at most this many, each for at most its handshake's time (`server::HANDSHAKE_TIMEOUT`).
+pub const MAX_HANDSHAKES: usize = 1024;
+
+static HANDSHAKING: AtomicUsize = AtomicUsize::new(0);
+
+const BUSY: &str = "too many TLS handshakes at once";
+
+/// A place among the handshakes in flight, given back when it goes.
+pub struct Place(&'static AtomicUsize);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A place among the process's handshakes in flight, None where `MAX_HANDSHAKES` are.
+fn handshake_place() -> Option<Place> {
+    place_in(&HANDSHAKING, MAX_HANDSHAKES)
+}
+
+fn place_in(count: &'static AtomicUsize, most: usize) -> Option<Place> {
+    if count.fetch_add(1, Ordering::SeqCst) >= most {
+        count.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    Some(Place(count))
+}
+
+/// A TLS connection of `glyd service` (a thread a connection), read and written through rustls' connection over the socket, each read within a time of the whole
+/// (`read_until`): the records are read from the socket here, one read at a time, each given what is left of the time, so that no read of the stream outlasts
+/// its time however the client spaces its bytes. A write is the socket's: within its write timeout each, as a plain connection's.
+pub struct Blocking {
+    tls: rustls::ServerConnection,
+    sock: std::net::TcpStream,
+}
+
+impl Blocking {
+    /// The socket under it.
+    pub fn sock(&self) -> &std::net::TcpStream {
+        &self.sock
+    }
+
+    /// What TLS has to send, written.
+    fn send(&mut self) -> io::Result<()> {
+        while self.tls.wants_write() {
+            if self.tls.write_tls(&mut self.sock)? == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// One read of the socket, its records processed: Ok(false) at the socket's end. Within `until` where one is given (the socket's read timeout is what is
+    /// left of it: past it, TimedOut), else within the socket's own timeout. A record TLS refuses is an error, its alert sent first.
+    fn recv(&mut self, until: Option<Instant>) -> io::Result<bool> {
+        if let Some(until) = until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "the client was too slow"));
+            }
+            self.sock.set_read_timeout(Some(left))?;
+        }
+        let n = self.tls.read_tls(&mut self.sock)?;
+        if let Err(e) = self.tls.process_new_packets() {
+            let _ = self.send();
+            return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+        Ok(n > 0)
+    }
+
+    /// The handshake, to its end within `until`.
+    fn handshake(&mut self, until: Instant) -> io::Result<()> {
+        while self.tls.is_handshaking() {
+            self.send()?;
+            if !self.tls.is_handshaking() {
+                break;
+            }
+            if !self.recv(Some(until))? {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the client closed during the TLS handshake"));
+            }
+        }
+        self.send()
+    }
+
+    /// Plain text read into `buf`, the whole read within `until` where one is given; Ok(0) at the end (a close_notify, or the socket's end without one).
+    pub fn read_until(&mut self, until: Option<Instant>, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match io::Read::read(&mut self.tls.reader(), buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
+                Err(e) => return Err(e),
+            }
+            self.send()?;
+            // (at the socket's end the next look at the plain text says how it ended)
+            self.recv(until)?;
+        }
+    }
+
+    /// TLS's close (close_notify) sent, as far as the socket takes it.
+    pub fn close(&mut self) {
+        self.tls.send_close_notify();
+        let _ = self.send();
+    }
+}
+
+impl io::Read for Blocking {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_until(None, buf)
+    }
+}
+
+impl io::Write for Blocking {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = io::Write::write(&mut self.tls.writer(), buf)?;
+            self.send()?;
+            if n > 0 {
+                return Ok(n);
+            }
+            if self.tls.is_handshaking() {
+                return Err(io::Error::other("written before the TLS handshake ended"));
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.send()?;
+        io::Write::flush(&mut self.sock)
     }
 }
 
@@ -717,6 +863,120 @@ pub(crate) mod tests {
     /// `ask` on a new connection, with Host: localhost.
     pub(crate) fn https(addr: std::net::SocketAddr, cfg: &Arc<rustls::ClientConfig>, method: &str, path: &str, body: &str) -> io::Result<(u16, String)> {
         ask(&mut connect(addr, cfg)?, method, path, "Host: localhost\r\n", body)
+    }
+
+    /// The ClientHello a client of `cfg` begins its handshake with, as bytes.
+    fn client_hello(cfg: &Arc<rustls::ClientConfig>) -> Vec<u8> {
+        let mut c = rustls::ClientConnection::new(cfg.clone(), rustls::pki_types::ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut out = Vec::new();
+        while c.wants_write() {
+            c.write_tls(&mut out).unwrap();
+        }
+        out
+    }
+
+    /// `bytes` written to a socket one at a time, `every` apart: when the server let the connection go (a write failed), from the first byte; None where every
+    /// byte was written.
+    fn drip(sock: &mut std::net::TcpStream, bytes: &[u8], every: Duration) -> Option<Duration> {
+        let t = Instant::now();
+        for b in bytes {
+            if sock.write_all(&[*b]).and_then(|()| sock.flush()).is_err() {
+                return Some(t.elapsed());
+            }
+            std::thread::sleep(every);
+        }
+        None
+    }
+
+    /// The times of the slow peers' servers: a handshake of 0.5 s, a request's head and body of 1.5 s each.
+    pub(crate) fn short_times() -> crate::server::Times {
+        crate::server::Times { handshake: Duration::from_millis(500), head: Duration::from_millis(1500), body: Duration::from_millis(1500), idle: S(5) }
+    }
+
+    const S: fn(u64) -> Duration = Duration::from_secs;
+
+    /// What a server of `short_times` does with slow peers (`GET /health` its plain answer): one that connects and sends nothing, one that drips its ClientHello
+    /// a byte every 50 ms (12 s and more to send it whole), and one that, its handshake made, drips a request's TLS record a byte every 50 ms (more than 4 s),
+    /// are each let go at the time of what they were sending, give or take a margin for a loaded machine; a client that sends its request a byte at a time
+    /// in records of their own, 10 ms apart, inside the head's time, is answered.
+    pub(crate) fn slow_peers_are_let_go_at_their_time(addr: std::net::SocketAddr, ca: &Authority) {
+        let c = client(ca, None);
+        // (a peer that sends nothing: let go at the handshake's time)
+        let mut p = std::net::TcpStream::connect(addr).unwrap();
+        p.set_read_timeout(Some(S(30))).unwrap();
+        let t = Instant::now();
+        let _ = p.read_to_end(&mut Vec::new());
+        assert!((Duration::from_millis(400)..S(4)).contains(&t.elapsed()), "a peer that sent nothing was let go after {:?}", t.elapsed());
+        // (a ClientHello a byte at a time: the handshake's time is of the whole, not of each read)
+        let hello = client_hello(&c);
+        assert!(hello.len() > 80, "{}", hello.len());
+        let mut p = std::net::TcpStream::connect(addr).unwrap();
+        let cut = drip(&mut p, &hello, Duration::from_millis(50));
+        assert!(cut.is_some_and(|t| t < S(4)), "a dripped handshake was let go after {cut:?} (it takes {} ms to send)", hello.len() * 50);
+        // (the handshake made, a request's record a byte at a time: the head's time is of the whole)
+        let mut s = connect(addr, &c).unwrap();
+        io::Write::write_all(&mut s.conn.writer(), b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut record = Vec::new();
+        while s.conn.wants_write() {
+            s.conn.write_tls(&mut record).unwrap();
+        }
+        let cut = drip(&mut s.sock, &record, Duration::from_millis(50));
+        assert!(cut.is_some_and(|t| t < S(4)), "a dripped request was let go after {cut:?} (it takes {} ms to send)", record.len() * 50);
+        // (an honest slow client, a byte a record, 10 ms apart: answered)
+        let mut s = connect(addr, &c).unwrap();
+        let t = Instant::now();
+        for b in b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" {
+            s.write_all(&[*b]).unwrap();
+            s.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = t.elapsed();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("HTTP/1.1 200"), "a slow client sent its request in {sent:?} and was answered: {text}");
+    }
+
+    /// The handshakes in flight are bounded: past the bound a connection gets no place, and a place given back is another's.
+    #[test]
+    fn the_handshakes_in_flight_are_bounded() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let (a, b) = (place_in(&COUNT, 2).unwrap(), place_in(&COUNT, 2).unwrap());
+        assert!(place_in(&COUNT, 2).is_none());
+        assert_eq!(COUNT.load(Ordering::SeqCst), 2);
+        drop(a);
+        let c = place_in(&COUNT, 2);
+        assert!(c.is_some());
+        drop((b, c));
+        assert_eq!(COUNT.load(Ordering::SeqCst), 0);
+        assert_eq!(MAX_HANDSHAKES, 1024);
+    }
+
+    /// The front end's slow peers: a handshake that stalls, or drips, is let go at the handshake's time; a request dripped inside one TLS record at the head's;
+    /// a slow honest client is answered.
+    #[test]
+    fn the_front_end_lets_slow_tls_peers_go_at_their_time() {
+        let ca = Authority::new("Test CA");
+        let dir = Dir::new("slow");
+        let leaf = ca.leaf(&["localhost"], 2020, 2099, false);
+        let tls = Arc::new(Tls::new(files(&dir, &leaf, None, ClientAuth::Off)).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let addr = super::super::frontend::serve("127.0.0.1:0", move |port| super::super::Ctx {
+            name: Arc::new("m".into()),
+            window: 4096,
+            key: Arc::new(None),
+            local_only: true,
+            port,
+            tx,
+            loading: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            life: Arc::default(),
+            times: short_times(),
+            rt: crate::runtime::context::Context::new(),
+            tls: Some(tls),
+        })
+        .unwrap();
+        slow_peers_are_let_go_at_their_time(addr, &ca);
+        drop(rx);
     }
 
     /// A request over HTTPS is answered by the real front end and handler, `/health`, `/ready` and `/metrics` with it on the one listener; the checks of the

@@ -8,8 +8,9 @@
 //! answered with a `Content-Length` is kept for the next request (until it is idle for IDLE); a client that goes while its answer is being made ends the answer's writes (`Piped::gone`), which is what cancels its sequence; and a
 //! client that reads slowly holds its handler at the pipe's depth, not in memory.
 //!
-//! Where the server serves TLS (`Ctx::tls`, src/server/tls.rs), a connection's handshake is made first, within the time of a request's head, with the certificate in
-//! use as it comes; its requests are then read and answered through the TLS stream as they are through a socket.
+//! Where the server serves TLS (`Ctx::tls`, src/server/tls.rs), a connection's handshake is made first, the whole of it within its time (`Times::handshake`) and at
+//! most `tls::MAX_HANDSHAKES` at once, with the certificate in use as it comes; its requests are then read and answered through the TLS stream as they are through
+//! a socket, each read within the time of the whole (a read's future, all the socket's reads under it, is what the time bounds).
 
 use super::*;
 use crate::conn::Piped;
@@ -66,9 +67,10 @@ pub(crate) fn serve(addr: &str, make: impl FnOnce(u16) -> Ctx) -> std::io::Resul
                             let _ = sock.set_nodelay(true);
                             let peer = sock.peer_addr().ok().map(|a| a.ip());
                             match ctx.tls.clone() {
-                                // (TLS: the handshake within the time of a request's head, with the certificate in use as the connection comes; a client
-                                // the handshake refuses, one with no certificate where one is required among them, is let go with TLS's alert)
-                                Some(tls) => match tls.accept(sock, ctx.times.head).await {
+                                // (TLS: the whole handshake within its time, in one of the process's places for handshakes, with the certificate in use as
+                                // the connection comes; a client the handshake refuses, one with no certificate where one is required among them, is let go
+                                // with TLS's alert)
+                                Some(tls) => match tls.accept(sock, ctx.times.handshake).await {
                                     Ok(s) => {
                                         let (rd, wr) = tokio::io::split(s);
                                         connection(rd, wr, peer, ctx).await;

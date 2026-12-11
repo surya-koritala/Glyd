@@ -1546,7 +1546,7 @@ fn no_prompt(path: &str, body: &[u8]) -> bool {
 pub(crate) enum Stream {
     Plain(TcpStream),
     #[cfg(not(target_arch = "wasm32"))]
-    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
+    Tls(Box<crate::server::tls::Blocking>),
 }
 
 impl Stream {
@@ -1555,7 +1555,7 @@ impl Stream {
         match self {
             Stream::Plain(s) => s,
             #[cfg(not(target_arch = "wasm32"))]
-            Stream::Tls(t) => &t.sock,
+            Stream::Tls(t) => t.sock(),
         }
     }
 
@@ -1576,14 +1576,14 @@ impl Stream {
         self.tcp().set_nodelay(on)
     }
 
-    /// A read within `until` (`server::read_until_deadline` for either kind).
+    /// A read within `until`, the whole of it: one socket read given what is left (`server::read_until_deadline`), or over TLS each of the socket's reads the
+    /// read makes given what is left then (`tls::Blocking::read_until`), so that a client that spaces its bytes cannot hold the connection past `until`.
     fn read_until(&mut self, until: Instant, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the client was too slow"));
+        match self {
+            Stream::Plain(s) => crate::server::read_until_deadline(s, until, buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            Stream::Tls(t) => t.read_until(Some(until), buf),
         }
-        self.tcp().set_read_timeout(Some(left))?;
-        self.read(buf)
     }
 }
 
@@ -1592,11 +1592,7 @@ impl Read for Stream {
         match self {
             Stream::Plain(s) => s.read(buf),
             #[cfg(not(target_arch = "wasm32"))]
-            Stream::Tls(t) => match t.read(buf) {
-                // (a client that ends with no close_notify has ended all the same)
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(0),
-                r => r,
-            },
+            Stream::Tls(t) => t.read(buf),
         }
     }
 }
@@ -1624,8 +1620,7 @@ impl Drop for Stream {
         // (TLS's close goes out before the socket's: a client reads the end of an answer that has no length as an end, not as a cut)
         #[cfg(not(target_arch = "wasm32"))]
         if let Stream::Tls(t) = self {
-            t.conn.send_close_notify();
-            let _ = t.flush();
+            t.close();
         }
     }
 }
@@ -1644,10 +1639,11 @@ impl Request {
 }
 
 /// A request read from `s`: its head (capped), and its body by Content-Length (capped; a chunked body is refused).
-fn read_request(s: &mut Stream) -> Result<Request, (u16, String)> {
-    // (the head within HEAD_TIMEOUT and the body within BODY_TIMEOUT of it, whole: a client that sends a byte a minute does not hold the connection; a write waits WRITE_TIMEOUT)
+fn read_request(s: &mut Stream, times: &crate::server::Times) -> Result<Request, (u16, String)> {
+    // (the head within its time (HEAD_TIMEOUT) and the body within its time (BODY_TIMEOUT) after it, each the whole: a client that sends a byte a minute, in plain or
+    // over TLS, does not hold the connection; a write waits WRITE_TIMEOUT)
     s.set_write_timeout(Some(crate::server::WRITE_TIMEOUT)).ok();
-    let head_until = std::time::Instant::now() + crate::server::HEAD_TIMEOUT;
+    let head_until = std::time::Instant::now() + times.head;
     let mut buf = Vec::new();
     let mut byte = [0u8; 4096];
     let end = loop {
@@ -1684,7 +1680,7 @@ fn read_request(s: &mut Stream) -> Result<Request, (u16, String)> {
         return Err((413, format!("the request body is over {} MB", MAX_BODY >> 20)));
     }
     let mut body = buf[end + 4..].to_vec();
-    let body_until = std::time::Instant::now() + crate::server::BODY_TIMEOUT;
+    let body_until = std::time::Instant::now() + times.body;
     while body.len() < len {
         let n = s.read_until(body_until, &mut byte).map_err(|e| crate::server::read_failure(&e))?;
         if n == 0 {
@@ -1913,6 +1909,8 @@ struct Server {
     admin: Admin,
     /// The repos a pull or a delete works on now: another pull or delete of one is refused while it runs.
     busy: Mutex<HashSet<String>>,
+    /// The times a connection is given: its TLS handshake, its request's head and body (`server::Times`; a test's are short).
+    times: crate::server::Times,
 }
 
 /// Whether a request is one that manages the models or the service (#563): a pull, a delete, a load, an unload, a pin, a stop. It carries the account's secret, and
@@ -2516,7 +2514,7 @@ impl Server {
 
     fn handle(&self, mut s: Stream) {
         let peer = s.peer_addr().ok().map(|a| a.ip());
-        let req = match read_request(&mut s) {
+        let req = match read_request(&mut s, &self.times) {
             Ok(r) => r,
             Err((code, why)) => return error(&mut s, code, &why),
         };
@@ -2799,29 +2797,32 @@ fn forward(client: &mut Stream, req: &Request, port: u16) {
 /// plain HTTP is still taken from this computer's own address, for this computer's commands (`glyd ps`, `stop`, `pin`, `run`), except where client
 /// certificates are required: there every connection shows one. A plain request from another address is answered 400 with the address to use. None:
 /// the connection is let go.
-fn tls_or_plain(s: TcpStream, tls: Option<&crate::server::tls::Tls>) -> Option<Stream> {
+fn tls_or_plain(s: TcpStream, tls: Option<&crate::server::tls::Tls>, times: &crate::server::Times) -> Option<Stream> {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(t) = tls {
-        s.set_read_timeout(Some(crate::server::HEAD_TIMEOUT)).ok()?;
+        // (the first byte and the whole handshake within the handshake's time)
+        let until = Instant::now() + times.handshake;
+        s.set_read_timeout(Some(times.handshake)).ok()?;
+        s.set_write_timeout(Some(crate::server::WRITE_TIMEOUT)).ok()?;
         let mut first = [0u8; 1];
         if s.peek(&mut first).ok()? == 0 {
             return None;
         }
         if first[0] == 0x16 {
-            return t.blocking(s).ok().map(|t| Stream::Tls(Box::new(t)));
+            return t.blocking(s, until).ok().map(|t| Stream::Tls(Box::new(t)));
         }
         let local = s.peer_addr().is_ok_and(|p| p.ip().is_loopback());
         if !local || t.files().client_auth == crate::server::tls::ClientAuth::Required {
             let mut s = Stream::Plain(s);
             let port = s.tcp().local_addr().map_or(0, |a| a.port());
             // (the request read first: an answer to a client that is still writing may be lost to the reset of its connection)
-            let _ = read_request(&mut s);
+            let _ = read_request(&mut s, times);
             error(&mut s, 400, &format!("this port serves HTTPS: https://HOST:{port}/ (a plain request is taken from this computer's own address only, and not where client certificates are required)"));
             return None;
         }
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = tls;
+    let _ = (tls, times);
     Some(Stream::Plain(s))
 }
 
@@ -2839,7 +2840,7 @@ fn serve(
     models: Models,
     admin: Admin,
 ) -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicBool>, Arc<Server>), std::io::Error> {
-    serve_with(addr, pool, manifest, local, key, secret, local_only, models, admin, None)
+    serve_with(addr, pool, manifest, local, key, secret, local_only, models, admin, None, crate::server::Times::default())
 }
 
 /// `serve` with the TLS its connections are served with, where it is on.
@@ -2855,6 +2856,7 @@ fn serve_with(
     models: Models,
     admin: Admin,
     tls: Option<Arc<crate::server::tls::Tls>>,
+    times: crate::server::Times,
 ) -> Result<(SocketAddr, Arc<std::sync::atomic::AtomicBool>, Arc<Server>), std::io::Error> {
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
@@ -2872,6 +2874,7 @@ fn serve_with(
         life: Arc::default(),
         admin,
         busy: Mutex::default(),
+        times,
     });
     // (the models the config file says are loaded at the start, one after another on a thread of their own: llama.cpp's `load-on-startup`; each is then a model
     // like any other, unloaded when idle unless pinned)
@@ -2894,7 +2897,7 @@ fn serve_with(
             let sv = accept.clone();
             let tls = tls.clone();
             std::thread::spawn(move || {
-                let Some(s) = tls_or_plain(s, tls.as_deref()) else { return };
+                let Some(s) = tls_or_plain(s, tls.as_deref(), &sv.times) else { return };
                 sv.handle(s)
             });
         }
@@ -3062,6 +3065,7 @@ pub fn run(a: &Args) -> i32 {
         models,
         admin,
         crate::server::tls::current(),
+        crate::server::Times::default(),
     ) {
         Ok(x) => x,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -4084,7 +4088,7 @@ pub(crate) mod tests {
                     }
                     let Ok(s) = conn else { continue };
                     let mut s = Stream::Plain(s);
-                    let req = read_request(&mut s);
+                    let req = read_request(&mut s, &crate::server::Times::default());
                     match req {
                         Ok(r) if r.path == "/health" => respond(&mut s, 200, "application/json", "{\"status\":\"ok\"}"),
                         // (an abort: one request asked to end where it carries the account's secret for this port)
@@ -4686,7 +4690,7 @@ pub(crate) mod tests {
 
     /// `live_service` with what it serves its models with (`models`: the config file's sections, the variants).
     fn live_with(f: &Arc<Fakes>, keep: Option<Duration>, key: Option<&str>, local_only: bool, models: Models) -> (SocketAddr, Arc<Server>) {
-        live_tls(f, keep, key, local_only, models, None)
+        live_tls(f, keep, key, local_only, models, None, crate::server::Times::default())
     }
 
     /// `live_with` serving `tls` where it is given.
@@ -4697,6 +4701,7 @@ pub(crate) mod tests {
         local_only: bool,
         models: Models,
         tls: Option<Arc<crate::server::tls::Tls>>,
+        times: crate::server::Times,
     ) -> (SocketAddr, Arc<Server>) {
         let have = || {
             ["a/x", "a/y", "a/z"].iter().map(|r| models::Local { repo: r.to_string(), bytes: 1, level: "penguin".into(), name: None, license: None }).collect()
@@ -4719,6 +4724,7 @@ pub(crate) mod tests {
             models,
             admin,
             tls,
+            times,
         )
         .unwrap();
         (addr, sv)
@@ -4737,7 +4743,7 @@ pub(crate) mod tests {
         let dir = t::Dir::new("service");
         let f = Fakes::new();
         let tls = Arc::new(Tls::new(t::files(&dir, &leaf, None, ClientAuth::Off)).unwrap());
-        let (addr, sv) = live_tls(&f, None, None, true, Models::default(), Some(tls));
+        let (addr, sv) = live_tls(&f, None, None, true, Models::default(), Some(tls), crate::server::Times::default());
         let c = t::client(&ca, None);
         let (code, list) = t::https(addr, &c, "GET", "/v1/models", "").unwrap();
         assert!(code == 200 && list.contains("a/x"), "{list}");
@@ -4747,11 +4753,26 @@ pub(crate) mod tests {
         assert_eq!(http(addr, "GET", "/health", &[], "").0, 200, "plain from this computer's own address");
         sv.pool.shutdown();
         let tls = Arc::new(Tls::new(t::files(&dir, &leaf, Some(&clients), ClientAuth::Required)).unwrap());
-        let (addr, sv) = live_tls(&f, None, None, true, Models::default(), Some(tls));
+        let (addr, sv) = live_tls(&f, None, None, true, Models::default(), Some(tls), crate::server::Times::default());
         assert!(t::https(addr, &c, "GET", "/health", "").is_err(), "no client certificate");
         assert_eq!(t::https(addr, &t::client(&ca, Some(&mine)), "GET", "/health", "").unwrap().0, 200);
         let (code, said) = http(addr, "GET", "/health", &[], "");
         assert!(code == 400 && said.contains("serves HTTPS"), "{code} {said}");
+        sv.pool.shutdown();
+    }
+
+    /// The service's slow TLS peers (`tls::tests::slow_peers_are_let_go_at_their_time`): a handshake that stalls or drips is let go at the handshake's time, a
+    /// request dripped inside one TLS record at the head's (each read of the socket is given what is left of the time, not the whole of it again), and a slow
+    /// honest client is answered.
+    #[test]
+    fn the_service_lets_slow_tls_peers_go_at_their_time() {
+        use crate::server::tls::{tests as t, ClientAuth, Tls};
+        let ca = t::Authority::new("Test CA");
+        let leaf = ca.leaf(&["localhost"], 2020, 2099, false);
+        let dir = t::Dir::new("service-slow");
+        let tls = Arc::new(Tls::new(t::files(&dir, &leaf, None, ClientAuth::Off)).unwrap());
+        let (addr, sv) = live_tls(&Fakes::new(), None, None, true, Models::default(), Some(tls), t::short_times());
+        t::slow_peers_are_let_go_at_their_time(addr, &ca);
         sv.pool.shutdown();
     }
 
@@ -4928,7 +4949,7 @@ pub(crate) mod tests {
         std::thread::spawn(move || {
             for c in squat.incoming().flatten() {
                 let mut c = Stream::Plain(c);
-                let _ = read_request(&mut c);
+                let _ = read_request(&mut c, &crate::server::Times::default());
                 respond(&mut c, 200, "application/json", "{\"status\":\"ok\",\"service\":\"glyd\",\"proof\":\"0000\"}");
             }
         });
