@@ -509,9 +509,9 @@ mod tests {
                 .unwrap();
         assert_eq!(openai_of_with(&alone, false).unwrap_err(), TEXT_ONLY);
         let o = openai_of_with(&v, true).unwrap();
-        let mut urls = Vec::new();
+        let mut urls = tools::Media { sees: true, ..Default::default() };
         let m = tools::template_messages_with(&o, Some(&mut urls)).unwrap();
-        assert_eq!(urls, ["data:image/png;base64,AAAA", "https://x/y.jpg"]);
+        assert_eq!(urls.images, ["data:image/png;base64,AAAA", "https://x/y.jpg"]);
         assert_eq!(m[0].get("content").and_then(Value::as_str), Some(format!("{0}What is it?{0}", tools::IMAGE_PLACE).as_str()));
     }
 

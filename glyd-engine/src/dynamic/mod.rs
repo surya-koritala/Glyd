@@ -3037,6 +3037,18 @@ impl Dyn {
                     (None, None) => eprintln!("images: up to {} pixels each ({} tokens)", v.prep.max_pixels, v.prep.most_tokens()),
                 }
                 let _ = crate::vision::PREP.set(v.prep.clone());
+                // (a model that reads clips too: how they are read, for the requests' threads)
+                if let Some(a) = &v.audio {
+                    let h = &a.hearing;
+                    eprintln!(
+                        "audio: clips of up to {} s (WAV) at {} samples a second, {} a token ({} tokens at most)",
+                        crate::audio::MAX_SECONDS,
+                        h.rate,
+                        h.per_token,
+                        h.most_samples() / h.per_token.max(1)
+                    );
+                    let _ = crate::audio::PREP.set(h.clone());
+                }
                 self.vis = Some(v);
                 if self.graph.is_some() {
                     self.capture_graph()?;

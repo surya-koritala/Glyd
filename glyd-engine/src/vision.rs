@@ -44,11 +44,20 @@ pub struct Media {
     pub max_bytes: usize,
     /// The most images a prompt may carry (vLLM's `--limit-mm-per-prompt`).
     pub per_prompt: usize,
+    /// The most clips of audio a prompt may carry (`--limit-mm-per-prompt '{"audio": N}'`).
+    pub per_prompt_audio: usize,
 }
 
 impl Default for Media {
     fn default() -> Media {
-        Media { domains: Vec::new(), allow_private: false, timeout: std::time::Duration::from_secs(30), max_bytes: MAX_BYTES, per_prompt: 16 }
+        Media {
+            domains: Vec::new(),
+            allow_private: false,
+            timeout: std::time::Duration::from_secs(30),
+            max_bytes: MAX_BYTES,
+            per_prompt: 16,
+            per_prompt_audio: 16,
+        }
     }
 }
 
@@ -68,6 +77,14 @@ pub fn media() -> Media {
 pub fn within(images: usize, m: &Media) -> Result<()> {
     if images > m.per_prompt {
         return err(format!("At most {} image(s) may be provided in one prompt.", m.per_prompt));
+    }
+    Ok(())
+}
+
+/// A prompt's clips within the operator's cap (`Media::per_prompt_audio`), else refused in vLLM's words.
+pub fn within_clips(clips: usize, m: &Media) -> Result<()> {
+    if clips > m.per_prompt_audio {
+        return err(format!("At most {} audio(s) may be provided in one prompt.", m.per_prompt_audio));
     }
     Ok(())
 }
@@ -158,8 +175,11 @@ pub struct Image {
     /// An image read as a thumbnail and slices: its crops (their patches one crop after another, each in the cut `kinds::Slices` says; `gh` the
     /// patches of all of them, `gw` 1).
     pub slices: Option<SliceGrid>,
-    /// The tokens its tokens are put between in the text (`TokenCut::marks`), where it has them.
+    /// The tokens its tokens are put between in the text (`TokenCut::marks`; a clip's, `audio::Hearing::marks`), where it has them.
     pub marks: Option<[u32; 2]>,
+    /// A clip of audio in an image's stead (`audio::Hearing::clip`): its samples for the audio tower and its tokens; `gh`, `gw` and `patches` none.
+    /// A prompt's media are images and clips alike from here on (each its place in the prompt, its rows written over its tokens' embeddings).
+    pub clip: Option<crate::audio::Clip>,
 }
 
 /// The tiles of an image read as tiles (`kinds::Tiles`), beside its base tile: the grid's `rows` x `cols` tiles, the rows of the text a side a tile
@@ -310,7 +330,7 @@ pub fn slice_places(gh: usize, gw: usize) -> Vec<(usize, usize)> {
 }
 
 /// The id of the added token `name` of the tokenizer of the model in `dir` (tokenizer.json), else an error that names it.
-fn added_token(dir: &Path, name: &str) -> Result<u32> {
+pub(crate) fn added_token(dir: &Path, name: &str) -> Result<u32> {
     let path = dir.join("tokenizer.json");
     let text = std::fs::read_to_string(&path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
     let t = json::parse(&text).map_err(|e| Error(format!("{}: {e}", path.display())))?;
@@ -320,7 +340,7 @@ fn added_token(dir: &Path, name: &str) -> Result<u32> {
         .and_then(|x| x.get("id"))
         .and_then(Value::as_u64)
         .map(|x| x as u32)
-        .ok_or_else(|| Error(format!("{}: no token {name}, where the processor puts an image's tokens between it and its pair", path.display())))
+        .ok_or_else(|| Error(format!("{}: no token {name}, where the processor puts an image's or a clip's tokens between it and its pair", path.display())))
 }
 
 /// The tokenizer's image id marks (`<image_id>`, `</image_id>`) and each digit's token (tokenizer.json of the model in `dir`).
@@ -345,6 +365,9 @@ fn numbered(dir: &Path) -> Result<Numbered> {
 impl Image {
     /// Its tokens in the text: a block of patches each; an image of tiles', its tiles' kept rows and their newlines; an image of slices', its crops'.
     pub fn tokens(&self) -> usize {
+        if let Some(c) = &self.clip {
+            return c.tokens;
+        }
         if let Some(s) = &self.slices {
             return s.crops.iter().map(|&(r, c)| SliceGrid::crop_tokens(r, c)).sum();
         }
@@ -644,7 +667,7 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, cut.most, "tokens").hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: cut.marks })
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: cut.marks, clip: None })
     }
 
     /// The most tokens an image is in the text.
@@ -720,6 +743,7 @@ impl Prep {
             tiles: Some(TileGrid { rows: tr, cols: tc, per, keep }),
             slices: None,
             marks: None,
+            clip: None,
         })
     }
 
@@ -796,6 +820,7 @@ impl Prep {
             tiles: None,
             slices: Some(SliceGrid { crops: grids, grid: (gy, gx), text, numbered }),
             marks: None,
+            clip: None,
         })
     }
 
@@ -836,7 +861,7 @@ impl Prep {
         use std::hash::{Hash, Hasher};
         let mut k = std::collections::hash_map::DefaultHasher::new();
         (bytes, self.min_pixels, self.max_pixels).hash(&mut k);
-        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None })
+        Ok(Image { gh, gw, patches, merge: m, key: k.finish(), tiles: None, slices: None, marks: None, clip: None })
     }
 }
 
@@ -881,23 +906,36 @@ pub fn fetch_with(url: &str, m: &Media) -> Result<Vec<u8>> {
     fetch_routed(url, m, &crate::net::route)
 }
 
+/// The bytes a clip's URL names (an `audio_url` part's, an `input_audio` part's data URL), as `fetch_with` fetches an image's: the same hosts, private
+/// addresses and time, its bytes within the operator's bound and a clip's (`audio::MAX_BYTES`), whichever is less.
+pub fn fetch_clip(url: &str, m: &Media) -> Result<Vec<u8>> {
+    let m = Media { max_bytes: m.max_bytes.min(crate::audio::MAX_BYTES), ..m.clone() };
+    fetch_kind(url, &m, &crate::net::route, "clip")
+}
+
 /// `fetch_with`, each hop's address through the proxy `route` gives it (the environment's, `net::route`; a test's).
 fn fetch_routed(url: &str, m: &Media, route: &dyn Fn(&str) -> std::result::Result<Option<crate::net::Via>, String>) -> Result<Vec<u8>> {
+    fetch_kind(url, m, route, "image")
+}
+
+/// `fetch_routed` of an image or a clip (`what`), said so in its errors.
+fn fetch_kind(url: &str, m: &Media, route: &dyn Fn(&str) -> std::result::Result<Option<crate::net::Via>, String>, what: &str) -> Result<Vec<u8>> {
+    let (size, a_what) = if what == "image" { ("Image size", "an image") } else { ("Audio size", "a clip") };
     let url = url.trim();
     if let Some(rest) = url.strip_prefix("data:") {
         let (meta, data) = rest.split_once(',').ok_or_else(|| Error("a data URL with no data".into()))?;
         if !meta.ends_with(";base64") {
             return err("a data URL that is not base64");
         }
-        let b = base64(data)?;
+        let b = base64_within(data, MAX_BYTES, a_what)?;
         if b.len() > m.max_bytes {
-            return err(format!("Image size {} bytes exceeds maximum allowed size of {} bytes", b.len(), m.max_bytes));
+            return err(format!("{size} {} bytes exceeds maximum allowed size of {} bytes", b.len(), m.max_bytes));
         }
         return Ok(b);
     }
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         let shown: String = url.chars().take(40).collect();
-        return err(format!("an image URL that is neither data: nor http(s): {shown}"));
+        return err(format!("{a_what} URL that is neither data: nor http(s): {shown}"));
     }
     // (redirects followed here, one at a time, so that every hop's host is checked)
     // (the addresses a name resolves to are checked where the connection is made, not in an earlier lookup: a name whose DNS answers a public address to the check and a private one to the connection (DNS rebinding) is not let through)
@@ -927,23 +965,23 @@ fn fetch_routed(url: &str, m: &Media, route: &dyn Fn(&str) -> std::result::Resul
             public_host(&at, via.is_some(), !m.domains.is_empty())?;
         }
         let agent = agent_to(via.as_ref());
-        let mut r = agent.get(&at).call().map_err(|e| Error(format!("the image at {at}: {e}")))?;
+        let mut r = agent.get(&at).call().map_err(|e| Error(format!("the {what} at {at}: {e}")))?;
         if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             let to = r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
             if !(to.starts_with("http://") || to.starts_with("https://")) {
-                return err(format!("the image at {at}: a redirect to {}", to.chars().take(40).collect::<String>()));
+                return err(format!("the {what} at {at}: a redirect to {}", to.chars().take(40).collect::<String>()));
             }
             at = to.to_string();
             continue;
         }
         // (one byte past the bound read, so that an image past it is said as such)
-        let b = r.body_mut().with_config().limit(m.max_bytes as u64 + 1).read_to_vec().map_err(|e| Error(format!("the image at {at}: {e}")))?;
+        let b = r.body_mut().with_config().limit(m.max_bytes as u64 + 1).read_to_vec().map_err(|e| Error(format!("the {what} at {at}: {e}")))?;
         if b.len() > m.max_bytes {
-            return err(format!("the image at {at}: Image size exceeds maximum allowed size of {} bytes", m.max_bytes));
+            return err(format!("the {what} at {at}: {size} exceeds maximum allowed size of {} bytes", m.max_bytes));
         }
         return Ok(b);
     }
-    err(format!("the image at {url}: more than 5 redirects"))
+    err(format!("the {what} at {url}: more than 5 redirects"))
 }
 
 /// A resolver that answers with the addresses of `R` only where all of them are public (`public_ip`): the connection goes to an address that was checked, since the connection takes its address from here.
@@ -1044,9 +1082,15 @@ pub fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Standard base64 (padding and white space allowed).
+/// Standard base64 (padding and white space allowed), an image's: at most `MAX_BYTES`.
+#[cfg(test)]
 fn base64(s: &str) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    base64_within(s, MAX_BYTES, "an image")
+}
+
+/// Standard base64 (padding and white space allowed) of at most `most` bytes, `what` ("an image", "a clip") said where it is not.
+pub(crate) fn base64_within(s: &str, most: usize, what: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity((s.len() / 4 * 3).min(most + 3));
     let (mut acc, mut bits) = (0u32, 0u32);
     for c in s.bytes() {
         let v = match c {
@@ -1056,7 +1100,7 @@ fn base64(s: &str) -> Result<Vec<u8>> {
             b'+' => 62,
             b'/' => 63,
             b'=' | b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => return err("an image's base64 with a character outside it"),
+            _ => return err(format!("{what}'s base64 with a character outside it")),
         };
         acc = (acc << 6) | v as u32;
         bits += 6;
@@ -1064,8 +1108,8 @@ fn base64(s: &str) -> Result<Vec<u8>> {
             bits -= 8;
             out.push((acc >> bits) as u8);
         }
-        if out.len() > MAX_BYTES {
-            return err(format!("an image of more than {} MB", MAX_BYTES >> 20));
+        if out.len() > most {
+            return err(format!("{what} of more than {} MB", most >> 20));
         }
     }
     Ok(out)
@@ -1275,27 +1319,50 @@ pub fn expand(ids: &[u32], image: u32, imgs: &[Arc<Image>]) -> Result<Vec<u32>> 
     if places != imgs.len() {
         return err(format!("{} images and {places} places for them in the prompt (an <|image_pad|> in its text?)", imgs.len()));
     }
-    let mut out = Vec::with_capacity(ids.len() + imgs.iter().map(|i| i.tokens()).sum::<usize>());
-    let mut k = 0;
+    Ok(expand_media(ids, image, None, imgs, &[])?.0)
+}
+
+/// `ids` with each image's place (the `image` token a chat template writes for it) and each clip's (the `audio` token: `audio::Hearing::place`) made as
+/// long as its tokens, between its marks where it has them (an image of slices: its number, its crops and their marks); the images taken in the order of
+/// their places, the clips in the order of theirs. A kind with items has as many places as items. Also the media in the order of their places in the
+/// prompt, the order a sequence reads them in (src/dynamic/images.rs `Images::set`).
+pub fn expand_media(ids: &[u32], image: u32, audio: Option<u32>, imgs: &[Arc<Image>], clips: &[Arc<Image>]) -> Result<(Vec<u32>, Vec<Arc<Image>>)> {
+    let places = |t: u32| ids.iter().filter(|&&x| x == t).count();
+    if !imgs.is_empty() && places(image) != imgs.len() {
+        return err(format!("{} images and {} places for them in the prompt (an <|image_pad|> in its text?)", imgs.len(), places(image)));
+    }
+    let audio = audio.filter(|_| !clips.is_empty());
+    if let Some(a) = audio.filter(|&a| places(a) != clips.len()) {
+        return err(format!("{} clips and {} places for them in the prompt (an <|audio|> in its text?)", clips.len(), places(a)));
+    }
+    let more: usize = imgs.iter().chain(clips).map(|i| i.tokens() + 2).sum();
+    let (mut out, mut order) = (Vec::with_capacity(ids.len() + more), Vec::with_capacity(imgs.len() + clips.len()));
+    let (mut ki, mut kc) = (0, 0);
     for &t in ids {
-        if t == image {
-            // (an image of slices: its number in the prompt, its marks and its tokens)
-            match (&imgs[k].slices, imgs[k].marks) {
-                (Some(s), _) => out.extend(s.ids(k)),
-                // (its tokens between its marks, as the processor puts them)
-                (None, Some([a, b])) => {
-                    out.push(a);
-                    out.extend(std::iter::repeat_n(image, imgs[k].tokens()));
-                    out.push(b);
-                }
-                (None, None) => out.extend(std::iter::repeat_n(image, imgs[k].tokens())),
-            }
-            k += 1;
+        let (item, token, k) = if !imgs.is_empty() && t == image {
+            ki += 1;
+            (&imgs[ki - 1], image, ki - 1)
+        } else if Some(t) == audio {
+            kc += 1;
+            (&clips[kc - 1], t, kc - 1)
         } else {
             out.push(t);
+            continue;
+        };
+        match (&item.slices, item.marks) {
+            // (an image of slices: its number in the prompt, its marks and its tokens)
+            (Some(s), _) => out.extend(s.ids(k)),
+            // (its tokens between its marks, as the processor puts them)
+            (None, Some([a, b])) => {
+                out.push(a);
+                out.extend(std::iter::repeat_n(token, item.tokens()));
+                out.push(b);
+            }
+            (None, None) => out.extend(std::iter::repeat_n(token, item.tokens())),
         }
+        order.push(item.clone());
     }
-    Ok(out)
+    Ok((out, order))
 }
 
 /// The M-RoPE position (t, h, w) of each row of `ids` and the position after the last: a run of text from position p takes (p, p, p), (p + 1, ..) and so on; a run of `image` tokens (an image
@@ -2372,7 +2439,7 @@ mod tests {
         assert!(positions(&ids, 9, &[]).is_err());
         assert_eq!(positions(&[5, 6], 9, &[]).unwrap(), (vec![[0; 3], [1; 3]], 2));
         // the template's one place an image, made as long as its tokens
-        let img = |gh, gw| Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None, slices: None, marks: None });
+        let img = |gh, gw| Arc::new(Image { gh, gw, patches: Vec::new(), merge: 2, key: 0, tiles: None, slices: None, marks: None, clip: None });
         assert_eq!(expand(&[1, 9, 2, 9, 3], 9, &[img(2, 4), img(4, 2)]).unwrap(), [1, 9, 9, 2, 9, 9, 3]);
         assert!(expand(&[1, 9, 9], 9, &[img(2, 2)]).is_err());
     }

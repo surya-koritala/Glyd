@@ -219,7 +219,9 @@ pub const FLAGS: &[Flag] = &[
     Flag::new("kv-free-floor", "X", "a share of the KV cache, 0 to 1: while requests wait and less than it is free, a new request for a reply is answered 503 with Retry-After").model("none").on(&["serve", "service"]),
     Flag::new("kv-host-memory", "GIB", "the computer's memory that keeps the KV blocks of finished conversations when they leave the GPU, copied back when a conversation comes back (0: off)").model("8 GiB, within what the computer has free after the experts' memory").on(&["serve", "service", "fit"]),
     Flag::new("license", "", "each model's license as its Hugging Face model card states it").on(&["ls"]),
-    Flag::new("limit-mm-per-prompt", "JSON", "the most images a prompt may carry, as vLLM's flag gives it: {\"image\": 4}").model("{\"image\": 16}").on(&["serve", "service"]),
+    Flag::new("limit-mm-per-prompt", "JSON", "the most images and clips of audio a prompt may carry, as vLLM's flag gives them: {\"image\": 4, \"audio\": 2}")
+        .model("{\"image\": 16, \"audio\": 16}")
+        .on(&["serve", "service"]),
     Flag::new("load-mode", "MODE", "how the weights are read and held: auto, mmap (through the page cache), lock (the weights kept in the computer's memory locked there) or direct (the GPU's weights read past the page cache). llama.cpp's spellings are taken too: mlock and mmap+mlock as lock, dio as direct").model("auto: the GPU's weights read past the page cache where the plan keeps weights in the computer's memory").on(&["run", "serve", "service", "fit"]),
     Flag::new("long-prefill-token-threshold", "N", "the most tokens of one prompt in a step where another sequence is there to wait on it, none where it is alone (vLLM's flag); 0: none").model("0 (none)").on(&["serve", "service"]),
     Flag::new("long-prefill-token-threshold-adaptive", "", "with --long-prefill-token-threshold, the bound is at least an equal share of the step's prompt tokens among the sequences there, so that long prompts read together move on together (vLLM's flag)").model("off").on(&["serve", "service"]),
@@ -886,6 +888,7 @@ pub const DEV_COMMAND_FLAGS: &[DevFlag] = &[
     DevFlag::switch("rgb"),
     DevFlag::value("rows"),
     DevFlag::switch("same"),
+    DevFlag::switch("samples"),
     DevFlag::switch("score").but(&["dsv4gen"]),
     DevFlag::value("scratch"),
     DevFlag::value("seed"),

@@ -11,7 +11,7 @@
 //! A quantized file (Q4_K_M, Q8_0 ...: tensors of the types `gguf_quant` decodes, each tensor by its own type) is read the same way: every quantized tensor is decoded to the values llama.cpp
 //! computes from it and stored as bf16, rounded to the nearest (a matrix the file keeps in F16 or F32 too). The weights are then the file's quantized ones, as lossy as the file is, held at
 //! 16 bits: said when the file is read, kept in the directory's `gguf-source.json` (`quantized_of`) and repeated wherever a command would call the weights the release's. A type not decoded (the
-//! IQ2 and IQ1 types, the ternary types, MXFP4, one this does not know) is refused, naming the types the file holds.
+//! ternary types, MXFP4, NVFP4, one this does not know) is refused, naming the types the file holds.
 
 use crate::args::Args;
 use crate::ffi::{err, Error, Result};
@@ -1342,9 +1342,9 @@ fn is_quant(q: &str) -> bool {
 /// The quantizations a model's file is looked for by where none is asked for, the first there is: the 16-bit ones (the release's weights, where every
 /// value is a bf16 value), then the quantized ones from the nearest to the release to the farthest (each is held as bf16 once decoded, so a smaller
 /// file saves a download and no memory).
-const ORDER: [&str; 23] = [
+const ORDER: [&str; 29] = [
     "bf16", "f32", "f16", "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q5_1", "q5_0", "q4_k_m", "q4_k_s", "q4_1", "q4_0", "iq4_nl", "iq4_xs", "q3_k_l", "q3_k_m",
-    "iq3_m", "q3_k_s", "iq3_s", "iq3_xs", "iq3_xxs", "q2_k",
+    "iq3_m", "q3_k_s", "iq3_s", "iq3_xs", "iq3_xxs", "q2_k", "iq2_m", "iq2_s", "iq2_xs", "iq2_xxs", "iq1_m", "iq1_s",
 ];
 
 /// Which of the GGUF files `names` (a directory's or a repo's) to run: the one whose name ends with the quantization `want` (`Q4_K_M`, any case) where
@@ -2253,8 +2253,17 @@ mod tests {
         b.s("general.architecture", "qwen3");
         b.tensor("blk.0.attn_q.weight", &[256], 23, &[0; 136]).tensor("blk.0.attn_k.weight", &[32], 20, &[0; 18]);
         b.tensor("blk.0.attn_v.weight", &[256], 18, &[0; 98]).tensor("blk.0.attn_output.weight", &[256], 21, &[0; 110]);
+        b.tensor("blk.0.ffn_gate.weight", &[256], 16, &[0; 66]).tensor("blk.0.ffn_up.weight", &[256], 17, &[0; 74]);
+        b.tensor("blk.0.ffn_down.weight", &[256], 22, &[0; 82]).tensor("blk.1.ffn_gate.weight", &[256], 19, &[0; 50]);
+        b.tensor("blk.1.ffn_up.weight", &[256], 29, &[0; 56]);
         let g = Gguf::parse(&b.bytes()).unwrap();
-        assert_eq!(quantized(&g).as_deref(), Some("IQ4_XS (1 tensors), IQ4_NL (1 tensors), IQ3_XXS (1 tensors), IQ3_S (1 tensors)"));
+        assert_eq!(
+            quantized(&g).as_deref(),
+            Some(
+                "IQ4_XS (1 tensors), IQ4_NL (1 tensors), IQ3_XXS (1 tensors), IQ3_S (1 tensors), IQ2_XXS (1 tensors), IQ2_XS (1 tensors), IQ2_S (1 tensors), \
+                 IQ1_S (1 tensors), IQ1_M (1 tensors)"
+            )
+        );
         assert!(unsupported_types(&g).is_empty());
     }
 
@@ -2402,6 +2411,7 @@ mod tests {
         assert!(e.contains("none of the GGUF files here is Q6_K (m-Q4_K_M.gguf, m-Q8_0.gguf)"), "{e}");
         assert_eq!(choose(&["m-IQ4_XS.gguf", "m-NVFP4.gguf", "m-Q3_K_M.gguf"]).unwrap(), "m-IQ4_XS.gguf");
         assert_eq!(choose(&["m-UD-IQ3_XXS-00001-of-00002.gguf", "m-UD-IQ3_XXS-00002-of-00002.gguf", "m-IQ3_M.gguf"]).unwrap(), "m-IQ3_M.gguf");
+        assert_eq!(choose(&["m-UD-IQ1_S.gguf", "m-UD-IQ1_M.gguf", "m-IQ2_XXS.gguf"]).unwrap(), "m-IQ2_XXS.gguf");
         let e = choose(&["m-TQ2_0.gguf", "m-NVFP4.gguf"]).unwrap_err().to_string();
         assert!(e.contains("m-TQ2_0.gguf, m-NVFP4.gguf") && e.contains("picks by its name"), "{e}");
         assert_eq!(

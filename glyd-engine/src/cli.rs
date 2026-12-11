@@ -1302,7 +1302,7 @@ pub(crate) fn max_logprobs_of(a: &Args) -> Done<i64> {
 }
 
 /// What the operator lets an image in a request fetch and how many a prompt may carry (`vision::Media`): `--allowed-media-domains`, `--media-allow-private-urls`,
-/// `--limit-mm-per-prompt` (vLLM's JSON, `{"image": N}`; another modality is refused, the server reads images alone), `--image-fetch-timeout` and
+/// `--limit-mm-per-prompt` (vLLM's JSON, `{"image": N, "audio": M}`; another modality is refused, the server reads images and audio), `--image-fetch-timeout` and
 /// `--max-image-fetch-size`. Where none is given, the safe side (`Media::default`).
 pub(crate) fn media_of(a: &Args) -> Done<crate::vision::Media> {
     let mut m = crate::vision::Media::default();
@@ -1311,7 +1311,7 @@ pub(crate) fn media_of(a: &Args) -> Done<crate::vision::Media> {
     }
     m.allow_private = a.has("media-allow-private-urls");
     if let Some(t) = a.flag("limit-mm-per-prompt") {
-        let fix = "Give the most images a prompt may carry as vLLM's flag does: {\"image\": 4}";
+        let fix = "Give the most images and clips a prompt may carry as vLLM's flag does: {\"image\": 4, \"audio\": 2}";
         let v = glyd_gpu::json::parse(t).map_err(|e| Refusal::new(format!("--limit-mm-per-prompt {t}: not JSON ({e})"), fix))?;
         let Some(o) = v.as_object() else { return Err(Refusal::new(format!("--limit-mm-per-prompt {t}: not a JSON object"), fix)) };
         for (k, x) in o {
@@ -1319,8 +1319,11 @@ pub(crate) fn media_of(a: &Args) -> Done<crate::vision::Media> {
             let n = x.as_u64().or_else(|| x.get("count").and_then(glyd_gpu::json::Value::as_u64));
             match (k.as_str(), n) {
                 ("image", Some(n)) => m.per_prompt = n as usize,
-                ("image", None) => return Err(Refusal::new(format!("--limit-mm-per-prompt {t}: the image count is not a number"), fix)),
-                (other, _) => return Err(Refusal::new(format!("--limit-mm-per-prompt {t}: {other} is not read by this server (it reads images alone)"), fix)),
+                ("audio", Some(n)) => m.per_prompt_audio = n as usize,
+                ("image" | "audio", None) => return Err(Refusal::new(format!("--limit-mm-per-prompt {t}: the {k} count is not a number"), fix)),
+                (other, _) => {
+                    return Err(Refusal::new(format!("--limit-mm-per-prompt {t}: {other} is not read by this server (it reads images and audio)"), fix))
+                }
             }
         }
     }
@@ -3747,7 +3750,7 @@ mod tests {
             "Images.Example.org, cdn.example.org",
             "--media-allow-private-urls",
             "--limit-mm-per-prompt",
-            r#"{"image": {"count": 3}}"#,
+            r#"{"image": {"count": 3}, "audio": 2}"#,
             "--image-fetch-timeout",
             "5",
             "--max-image-fetch-size",
@@ -3756,8 +3759,8 @@ mod tests {
         .ok()
         .unwrap();
         assert_eq!(
-            (m.domains, m.allow_private, m.per_prompt, m.timeout.as_secs(), m.max_bytes),
-            (vec!["images.example.org".to_string(), "cdn.example.org".to_string()], true, 3, 5, 1000)
+            (m.domains, m.allow_private, m.per_prompt, m.per_prompt_audio, m.timeout.as_secs(), m.max_bytes),
+            (vec!["images.example.org".to_string(), "cdn.example.org".to_string()], true, 3, 2, 5, 1000)
         );
         for (words, said) in [
             (["--limit-mm-per-prompt", r#"{"video": 1}"#], "video is not read"),

@@ -12,7 +12,8 @@
 //! grid's file names the crops and the image's tokens in the text. A model whose tower is the Qwen-VL kind (`runtime::kinds::VisionDesc`, North's)
 //! is held by the vision check's case (`vision_check::tower_case`): the patch stage, each block, the merger and each deepstack merger, on the engine's
 //! own input at the same bounds. A model with an audio tower (`runtime::kinds::AudioDesc`, Muse Spark's) given WAV files: each step of the tower (each
-//! stage's patch stage and blocks, the projection) on the engine's own input against its CPU reference. A tower of windowed layers (Muse Spark's: `runtime::kinds::TowerMixer::Windowed`, its adapter `runtime::kinds::Adapter`):
+//! stage's patch stage and blocks, the projection) on the engine's own input against its CPU reference (`--samples=1 --out D`: each clip as a request's
+//! reading of it alone, on no GPU: its samples and the ids of a chat that carries it, to set beside the release's processor's). A tower of windowed layers (Muse Spark's: `runtime::kinds::TowerMixer::Windowed`, its adapter `runtime::kinds::Adapter`):
 //! the patch stage with its table and norm, each layer over its windows or its image, the adapter, likewise.
 
 use crate::args::Args;
@@ -153,6 +154,75 @@ fn audio_case(
     Ok(ok)
 }
 
+/// `towercheck DIR CLIP.wav... --samples=1 --out D`: each clip read as a request's clip is read (`audio::Hearing::clip`: decoded, resampled to the tower's
+/// rate, padded to whole tokens), on no GPU, and the ids of a chat whose user's message is the clip and a question, made as the server makes a prompt
+/// (`server::messages_for`, the model's template given `current_date` 2026-12-11 and a reply's opening, its tokenizer, `vision::expand_media`): D/NAME.samples.f32
+/// (before the cast to bf16), D/NAME.samples.bf16 and D/NAME.json (its tokens, its samples, the ids). To set beside the release's processor's.
+fn audio_samples(dir: &Path, d: &crate::runtime::describe::Described, a: &crate::runtime::kinds::AudioDesc, files: &[String], out: &Path) -> Result<()> {
+    use glyd_gpu::json::{self, Value};
+    let io = |r: std::io::Result<()>| r.map_err(|e| Error(format!("{}: {e}", out.display())));
+    io(std::fs::create_dir_all(out))?;
+    let hearing = crate::audio::Hearing::load(dir, a)?;
+    let _ = crate::audio::PREP.set(hearing.clone());
+    // (the images' place too, where the model reads images: the server's own place for one in the messages it hands the template)
+    let image_token = match (d.tower.as_ref(), d.vision.as_ref()) {
+        (Some(t), Some(_)) => {
+            let prep = Prep::load_stages(dir, t, Some(1 << 20))?;
+            let token = prep.image_token;
+            let _ = crate::vision::PREP.set(prep);
+            token
+        }
+        _ => u32::MAX,
+    };
+    let tok = crate::tok::Tok::load(dir)?;
+    let chat = crate::chat::Chat::load(dir)?.ok_or_else(|| Error(format!("{}: no chat template", dir.display())))?;
+    for path in files {
+        let bytes = std::fs::read(path).map_err(|e| Error(format!("{path}: {e}")))?;
+        let img = hearing.clip(&bytes).map_err(|e| e.context(path))?;
+        let (tokens, bf16s) = img.clip.as_ref().map(|c| (c.tokens, c.samples.clone())).expect("a clip");
+        let w = crate::audio::wav(&bytes)?;
+        let mut f = crate::audio::resample(&w.samples, w.rate, hearing.rate)?;
+        f.resize(tokens * hearing.per_token, 0.0);
+        let name = Path::new(path).file_stem().map_or("clip".into(), |s| s.to_string_lossy().to_string());
+        io(std::fs::write(out.join(format!("{name}.samples.f32")), f.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()))?;
+        io(std::fs::write(out.join(format!("{name}.samples.bf16")), bf16s.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()))?;
+        // (the request: the clip, then the question; its prompt as the server makes it)
+        let request = json::parse(
+            r#"{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"","format":"wav"}},{"type":"text","text":"What is said in this clip?"}]}]}"#,
+        )
+        .map_err(|e| Error(e.to_string()))?;
+        let mut media = crate::tools::Media { sees: image_token != u32::MAX, hears: true, ..Default::default() };
+        let messages = crate::server::messages_for(Some(&chat), &request, Some(&mut media), false, false).map_err(Error)?;
+        let mut o = crate::chat::Options::new(true);
+        o.kwargs.push(("current_date".to_string(), Value::from("2026-12-11")));
+        let text = chat.render_json(&Value::Array(messages), &o)?;
+        let ids = tok.encode_with(&text, false)?;
+        let (ids, _) = crate::vision::expand_media(&ids, image_token, Some(hearing.token), &[], &[std::sync::Arc::new(img)])?;
+        let said = format!(
+            "{{\"samples\":{},\"tokens\":{},\"rate\":{},\"file_rate\":{},\"channels\":{},\"text\":{},\"ids\":{:?}}}\n",
+            f.len(),
+            tokens,
+            hearing.rate,
+            w.rate,
+            w.channels,
+            json::to_compact(&Value::from(text.as_str())),
+            ids
+        );
+        io(std::fs::write(out.join(format!("{name}.json")), said))?;
+        println!(
+            "{path}: {} samples at {} a second, {} channels: {} samples at {}, {} tokens; a prompt of {} ids",
+            w.samples.len(),
+            w.rate,
+            w.channels,
+            f.len(),
+            hearing.rate,
+            tokens,
+            ids.len()
+        );
+    }
+    Ok(())
+}
+
 pub fn run(a: &Args) -> Result<()> {
     let dir = Path::new(a.need(1, "DIR")?);
     let images: Vec<String> = a.pos.iter().skip(2).cloned().collect();
@@ -162,7 +232,11 @@ pub fn run(a: &Args) -> Result<()> {
     let pixels = a.flag("pixels").map(|v| v.parse::<usize>().map_err(|_| Error(format!("--pixels {v}: a number")))).transpose()?;
     let out = a.flag("out").map(Path::new);
     let (d, label) = crate::runtime::describe::describe_dir(dir)?;
-    // (an audio tower's clips, WAV files: each step of the tower held to its CPU reference, `audio_case`)
+    // (an audio tower's clips, WAV files: each step of the tower held to its CPU reference, `audio_case`; with --samples=1 the reading alone)
+    if let (Some((a, _)), true, true) = (d.audio.as_ref(), images.iter().all(|p| p.to_ascii_lowercase().ends_with(".wav")), a.has("samples")) {
+        let out = out.ok_or_else(|| Error("towercheck --samples=1: --out D".into()))?;
+        return audio_samples(dir, &d, a, &images, out);
+    }
     if let (Some((a, roles)), true) = (d.audio.as_ref(), images.iter().all(|p| p.to_ascii_lowercase().ends_with(".wav"))) {
         if !audio_case(&label, dir, a, roles, &images, out)? {
             return err("towercheck: a step past its bound");
