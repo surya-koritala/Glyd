@@ -5963,7 +5963,7 @@ pub fn case_of_dir(dir: &Path) -> Result<&'static str> {
 /// experts are a small part of each layer's output beside its shared expert and gated residuals). Granite's is a dense model's level (src/hb_dense.rs:
 /// every attention and MLP product at 2 and 3 bits from a corpus pass's statistics, the embedding and the head at kestrel; an L4, 2026-12-10:
 /// 9.17e-5/1.21e-4; its random model's logits are mostly its head's, each block's output added at 0.22).
-pub const LEVEL_KL_HB: [(&str, f64, f64); 13] = [
+pub const LEVEL_KL_HB: [(&str, f64, f64); 14] = [
     ("deepseek-v4", 0.19, 0.26),
     ("muse", 0.042, 0.054),
     ("kimi", 0.029, 0.058),
@@ -5978,6 +5978,8 @@ pub const LEVEL_KL_HB: [(&str, f64, f64); 13] = [
     ("beam", 0.00094, 0.0042),
     ("mimo", 0.011, 0.033),
     ("minimax", 0.0051, 0.034),
+    // (Granite Swash's experts stacked a layer, held at the block levels too: `LEVEL_BLOCK_CASES`)
+    ("granite-moe", 0.000068, 0.00018),
 ];
 
 /// The mixture-of-experts families that run at hummingbird (src/support.rs) and whose hummingbird directory this tree does not make or
@@ -6018,12 +6020,18 @@ fn hummingbird_dir(dir: &Path, out: &Path) -> Result<()> {
 /// state-space case and the families of experts stacked a layer (Granite Swash, Ergo, Inkling, Intern-S2: `LEVEL_BLOCK_CASES`) at kestrel,
 /// linnet and wren (`LEVEL_KL`, `LEVEL_KL_GEMMA4` for Gemma 4, `LEVEL_KL_PUZZLE` for the puzzle Nemotron-H); DeepSeek-V4, Muse Spark, Kimi-K3 and
 /// GLM-5.3-Flash and Qwen4 at hummingbird, the described layers' families with experts (Flint, Mellum, Command A+, Kolibri, Beam, MiMo, MiniMax) at their
-/// experts' hummingbird, and Granite's dense model at its dense hummingbird (`LEVEL_KL_HB`, the directory made here). Exit 1 where one is past its threshold, or does not load: a
+/// experts' hummingbird (Granite Swash's too, beside its block levels), and Granite's dense model at its dense hummingbird (`LEVEL_KL_HB`, the directory made here). Exit 1 where one is past its threshold, or does not load: a
 /// level that does not run is not one within its threshold. A family of `LEVEL_HB_OPEN` (none now) is printed as not held, with what
 /// stops it, and fails the day it runs without a threshold.
 pub fn level_check(a: &crate::args::Args) -> Result<()> {
     let want: Vec<&str> = a.pos.iter().skip(1).map(String::as_str).collect();
-    let all: Vec<&str> = LEVEL_BLOCK_CASES.iter().copied().chain(LEVEL_KL_HB.iter().map(|x| x.0)).chain(LEVEL_HB_OPEN.iter().map(|x| x.0)).collect();
+    // (a case of both lists, Granite Swash's experts stacked a layer, is held at the block levels and at hummingbird, once)
+    let mut all: Vec<&str> = Vec::new();
+    for c in LEVEL_BLOCK_CASES.iter().copied().chain(LEVEL_KL_HB.iter().map(|x| x.0)).chain(LEVEL_HB_OPEN.iter().map(|x| x.0)) {
+        if !all.contains(&c) {
+            all.push(c);
+        }
+    }
     let ids: Vec<&str> = all.iter().copied().filter(|c| want.is_empty() || want.contains(c)).collect();
     if !want.is_empty() && ids.len() != want.len() {
         return err(format!("cases: {}", all.join(", ")));
@@ -6033,10 +6041,10 @@ pub fn level_check(a: &crate::args::Args) -> Result<()> {
     for id in ids {
         let open = LEVEL_HB_OPEN.iter().find(|x| x.0 == id).map(|x| x.1);
         let hb = LEVEL_KL_HB.iter().find(|x| x.0 == id).map(|x| (x.1, x.2)).or(open.map(|_| (f64::NAN, f64::NAN)));
-        let levels: Vec<(&str, f64, f64)> = match hb {
-            Some((mean, max)) => vec![("hummingbird", mean, max)],
-            None => level_kl(id).to_vec(),
-        };
+        let mut levels: Vec<(&str, f64, f64)> = if hb.is_none() || LEVEL_BLOCK_CASES.contains(&id) { level_kl(id).to_vec() } else { Vec::new() };
+        if let Some((mean, max)) = hb {
+            levels.push(("hummingbird", mean, max));
+        }
         let levels: Vec<(&str, f64, f64)> = levels.into_iter().filter(|l| only_level.is_none_or(|o| o == l.0)).collect();
         if levels.is_empty() {
             continue;
@@ -6057,7 +6065,7 @@ pub fn level_check(a: &crate::args::Args) -> Result<()> {
         let base_rows = drive(base.as_mut(), &fx.prompt, &fx.decode, &fx.long)?;
         drop(base);
         for (level, mean_bound, max_bound) in levels {
-            let lossy = if hb.is_some() {
+            let lossy = if level == "hummingbird" {
                 let out = scratch.dir.join(format!("{id}-hummingbird"));
                 hummingbird_dir(&dir, &out).and_then(|()| moe_as_held(id, &out))
             } else {

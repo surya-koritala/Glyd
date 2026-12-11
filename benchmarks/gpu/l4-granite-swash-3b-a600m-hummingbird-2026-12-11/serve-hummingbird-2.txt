@@ -1,0 +1,8 @@
+There is no pre-packed download of granite-swash-3b-a600m at the hummingbird level.
+granite-swash-3b-a600m: about 1.4 GiB on the GPU at the hummingbird level (about 3.0 bits per weight, not lossless), in place of 5.6 GiB of bf16.
+Plan: hummingbird level, 8192 tokens of context for each of 4 users: 1.4 GiB of weights on the GPU, 0.4 GiB of cache (keys and values in bf16), 1.2 GiB for the engine's work, 0.8 GiB kept free; 3.8 GiB of the NVIDIA L4's 21.9 GiB free.
+Ready in 3s: granite-swash-3b-a600m on the NVIDIA L4, 1.4 GiB of weights, 8192 tokens of context.
+Up to 4 users at once.
+ibm-granite/granite-swash-3b-a600m:hummingbird is served at http://127.0.0.1:8603: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+glyd: SIGTERM: not taking requests; 0 in flight, waited for up to 30s
+glyd: drained: every request ended
