@@ -328,10 +328,14 @@ jobs:
           # The GPU tests: a same-repository pull request labeled `gpu` (label it before a push), a push to main that changes the engine, the kernels, the GPU
           # library or what builds and runs them; where GPU_RUNNER names the GPU machine. (A path rule on pull requests would start them for most pull requests:
           # one 13 to 18 minute job each on one GPU.)
-          gpu=false
+          # A landing batch (a same-repository branch `land/...`) runs them as a push to main did before the batches, by its paths, label or not: the
+          # lander's label `gpu` is added after the pull request is opened, and the run of 2026-12-10 23:32 for #1044 was started without it.
+          gpu=false; gpu_paths='^(glyd-engine/|gpu/|glyd-gpu/|Cargo\.lock$|scripts/ci_gpu_build\.sh$|xtask/src/ci_[^/]*\.rs$|\.github/workflows/gpu-tests\.yml$|tests/clients/)'
           case "$GITHUB_EVENT_NAME" in
-            pull_request) gpu=$GPU_LABEL ;;
-            push) if has '^(glyd-engine/|gpu/|glyd-gpu/|Cargo\.lock$|scripts/ci_gpu_build\.sh$|xtask/src/ci_[^/]*\.rs$|\.github/workflows/gpu-tests\.yml$|tests/clients/)'; then gpu=true; fi ;;
+            pull_request)
+              gpu=$GPU_LABEL
+              if [ "$FORK" != true ] && [[ "$HEAD_REF" == land/* ]] && has "$gpu_paths"; then gpu=true; fi ;;
+            push) if has "$gpu_paths"; then gpu=true; fi ;;
           esac
           [ "$GPU_ON" = true ] || gpu=false
           out gpu "$gpu"
@@ -432,9 +436,10 @@ jobs:
           echo "every commit of $BASE..$HEAD is signed off"
       # The workflow files: one workflow for pull requests, pushes and timers, and no other file but the allowed ones and the pieces they call
       # (.github/scripts/check-one-ci.sh); a job that a pull request can start goes to a self-hosted runner only behind the fork guard
-      # (.github/scripts/check-runs-on.sh); the runner scaler's own test; the result jobs' decision on made-up results (.github/scripts/ci-result.sh); their syntax
+      # (.github/scripts/check-runs-on.sh); the runner scaler's own test; the result jobs' decision on made-up results (.github/scripts/ci-result.sh); the rolling
+      # issue's on a made-up GitHub (.github/scripts/main-checks.sh: a job lost with its machine opens nothing); their syntax
       # and expressions (actionlint, pinned and checked). A broken file in .github/workflows breaks the workflow that has it, and nothing else notices.
-      - name: Workflow files (one workflow, the fork guard, the scaler's test, the result check's test, actionlint)
+      - name: Workflow files (one workflow, the fork guard, the scaler's test, the result check's test, the rolling issue's test, actionlint)
         id: workflows
         if: ${{ !cancelled() && needs.changes.outputs.workflows == 'true' }}
         run: |
@@ -442,6 +447,7 @@ jobs:
           bash .github/scripts/check-runs-on.sh
           bash .github/scripts/aws/runners.sh selftest
           bash .github/scripts/ci-result.sh --selftest
+          bash .github/scripts/main-checks.sh selftest
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint

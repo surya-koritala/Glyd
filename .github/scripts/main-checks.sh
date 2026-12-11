@@ -13,6 +13,8 @@
 #                          the pass is noted, for the full run's close.
 #   main-checks.sh state   on a pull request: when main's last finished fast gate failed, a warning naming the commit main is red since and the
 #                          issue. Never fails.
+#   main-checks.sh selftest  gate and full against a made-up GitHub (no network): run 48555046481, a job lost with its spot machine, opens nothing;
+#                          the same run with a test failed of itself opens the issue (ci.yml's Checks job runs it).
 #
 # Environment: GH_TOKEN, GH_REPO (owner/name); gate, full and gpu: RUN_ID, SHA; full: FULL (the result of the run's `Full tier` job); gpu: GATE (the
 # result of the run's `Fast gate` job: skipped for task=gpu). DRY_RUN=1 prints what it would do to the issue and changes nothing.
@@ -248,5 +250,55 @@ case "${1:-}" in
     exit 0
     ;;
 
-  *) sed -n '2,20p' "$0"; exit 2 ;;
+  selftest)
+    # A made-up GitHub: gh is a script that answers from files named by the request's path ($fx/<path with / ? & = as _>), applies --jq, gives a log
+    # with terminal escape sequences only with --allow-escape-sequences (as gh 2.106 on GitHub's runners) and lists no open issue.
+    fx="$tmp/fx"; mkdir -p "$fx" "$tmp/bin"
+    cat > "$tmp/bin/gh" <<'GH'
+#!/usr/bin/env bash
+[ "$1" = issue ] && exit 0
+shift; path=""; q=""; esc=0
+while [ $# -gt 0 ]; do
+  case "$1" in --jq) q=$2; shift 2 ;; --allow-escape-sequences) esc=1; shift ;; -*) shift ;; *) path=$1; shift ;; esac
+done
+f="$FX/$(printf '%s' "$path" | tr '/?&=' '____')"
+[ -e "$f" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+if [ "$esc" = 0 ] && grep -q $'\033' "$f"; then echo "the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway" >&2; exit 1; fi
+if [ -n "$q" ]; then jq -r "$q" "$f"; else cat "$f"; fi
+GH
+    chmod +x "$tmp/bin/gh"
+    put() { printf '%s' "$1" | tr '/?&=' '____' | sed "s|^|$fx/|"; }
+    bad() { echo "main-checks selftest: $*" >&2; exit 1; }
+    head_sha=4ee98dab12da27b378ba118f58ed738c0c45324c
+    # (run 48555046481 on 2026-12-10: tests-a's machine taken back at 13:25 UTC; the gate and the result failed after it)
+    lost_run() { # run tests-a's step conclusion, its annotation, its log's last line
+      jq -n --arg r "$1" '{jobs: [
+        {id: 1, name: "The Rust engine (tests, the Rust glyd'"'"'s routing) (tests-a)", conclusion: "failure", html_url: "https://github.com/owner/repo/actions/runs/\($r)/job/1"},
+        {id: 2, name: "Fast gate", conclusion: "failure", html_url: "https://github.com/owner/repo/actions/runs/\($r)/job/2"},
+        {id: 3, name: "CI result", conclusion: "failure", html_url: "https://github.com/owner/repo/actions/runs/\($r)/job/3"},
+        {id: 4, name: "Build & Test", conclusion: "success", html_url: "https://github.com/owner/repo/actions/runs/\($r)/job/4"}]}' > "$(put "repos/owner/repo/actions/runs/$1/jobs?per_page=100")"
+      jq -n --arg st "$2" '{conclusion: "failure", steps: [{name: "Set up job", conclusion: "success"}, {name: "Run ./.github/actions/pc-job", conclusion: "success"},
+        {name: "The engine'"'"'s tests, part a (the development build)", conclusion: $st}, {name: "The engine'"'"'s tests, part b (the development build)", conclusion: "skipped"},
+        {name: "Complete job", conclusion: "success"}]}' > "$(put repos/owner/repo/actions/jobs/1)"
+      jq -n --arg m "$3" '[{path: ".github", annotation_level: "failure", message: $m}]' > "$(put repos/owner/repo/check-runs/1/annotations)"
+      printf '2026-12-10T13:25:10.7620885Z test logits::tests::mistral_noise_floor ... \033[33mignored\033[0m\n%s\n' "$4" > "$(put repos/owner/repo/actions/jobs/1/logs)"
+    }
+    jq -n --arg s "$head_sha" '{sha: $s}' > "$(put repos/owner/repo/commits/main)"
+    jq -n --arg s "$head_sha" '[{sha: $s, commit: {message: "Merge pull request #1004 from owner/land/batch-1210-1305"}}]' > "$(put "repos/owner/repo/commits?sha=$head_sha&per_page=2")"
+    jq -n '{workflow_runs: []}' > "$(put "repos/owner/repo/actions/workflows/ci.yml/runs?branch=main&per_page=30")"
+    for mode in gate full; do
+      lost_run 48555046481 cancelled "The operation was canceled." "2026-12-10T13:25:14.4147467Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped"
+      out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=48555046481 SHA=$head_sha FULL=failure DRY_RUN=1 bash "$0" "$mode" 2>&1) \
+        || bad "$mode: run 48555046481 ended $?: $out"
+      case "$out" in *"died with its runner"*"no issue"*) ;; *) bad "$mode: run 48555046481, its one failed job lost with its machine, was not let pass: $out" ;; esac
+      case "$out" in *"would open"* | *"would add"*) bad "$mode: run 48555046481 opened the issue: $out" ;; esac
+      lost_run 48555046482 failure "Process completed with exit code 101." "test result: FAILED. 79 passed; 1 failed"
+      out=$(PATH="$tmp/bin:$PATH" FX="$fx" GH_REPO=owner/repo RUN_ID=48555046482 SHA=$head_sha FULL=failure DRY_RUN=1 bash "$0" "$mode" 2>&1) \
+        || bad "$mode: the failed run ended $?: $out"
+      case "$out" in *"would open"*"tests-a) (failure)"*"<!-- main-checks: other -->"*) ;; *) bad "$mode: a test failed of itself did not open the issue: $out" ;; esac
+    done
+    echo "main-checks selftest: run 48555046481 (a job lost with its spot machine) opens nothing, at the gate and in a full run; a test failed of itself opens the issue"
+    ;;
+
+  *) sed -n '2,23p' "$0"; exit 2 ;;
 esac
