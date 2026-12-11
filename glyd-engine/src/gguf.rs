@@ -2197,8 +2197,9 @@ mod tests {
         let mut b = Build::new();
         b.s("general.architecture", "qwen3");
         b.tensor("blk.0.attn_q.weight", &[256], 23, &[0; 136]).tensor("blk.0.attn_k.weight", &[32], 20, &[0; 18]);
+        b.tensor("blk.0.attn_v.weight", &[256], 18, &[0; 98]).tensor("blk.0.attn_output.weight", &[256], 21, &[0; 110]);
         let g = Gguf::parse(&b.bytes()).unwrap();
-        assert_eq!(quantized(&g).as_deref(), Some("IQ4_XS (1 tensors), IQ4_NL (1 tensors)"));
+        assert_eq!(quantized(&g).as_deref(), Some("IQ4_XS (1 tensors), IQ4_NL (1 tensors), IQ3_XXS (1 tensors), IQ3_S (1 tensors)"));
         assert!(unsupported_types(&g).is_empty());
     }
 
