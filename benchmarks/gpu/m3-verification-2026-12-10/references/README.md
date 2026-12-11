@@ -221,6 +221,9 @@ tokens as one prompt, one token asked (`scripts/force.sh`; `force-nanb.txt` has 
 - The layer check on the release's own tensors along these 1,871 ids (`scripts/kc.sh`: `kindcheck nanbeige --dir SNAPSHOT --sequence --ctx 2048
   --chunk 1872 --steps 4`, every layer on the GPU against the CPU float32 reference) did not finish in 34 minutes on the machine while CI's jobs ran,
   and was stopped (`kindcheck-nanb-clong62.txt`). Carried to #991 with the reproduction.
+- Found on 2026-12-11 (#991, `../../nanbeige-repetition-2026-12-11`): no fault of the engine. Each of Glyd's layers, both passes, is as close to a
+  float32 run of the release's layers as a bf16 run is, at every row of this prompt; at place 62 bf16's rounding alone moves " models" from -3.7
+  to -0.01 nats, and at 53 " GPU" from -1.7 to -0.5.
 
 ## What it does not say
 

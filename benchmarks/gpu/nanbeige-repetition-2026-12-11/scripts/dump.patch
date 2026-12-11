@@ -1,0 +1,25 @@
+diff --git a/glyd-engine/src/dynamic/mod.rs b/glyd-engine/src/dynamic/mod.rs
+index a835a152..c6e4f9fd 100644
+--- a/glyd-engine/src/dynamic/mod.rs
++++ b/glyd-engine/src/dynamic/mod.rs
+@@ -4820,6 +4820,20 @@ impl Dyn {
+                     }
+                 }
+             }
++            if let Some(path) = std::env::var_os("GLYD_NB991_DUMP").filter(|_| n >= 64 && std::ptr::eq(p, &self.big)) {
++                use std::io::Write;
++                let (w, r) = (p.d.width(Slot::X), std::env::var("GLYD_NB991_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).min(n));
++                let mut x = vec![0u16; r * w];
++                let mut dd = vec![0u16; r * w];
++                copy_d2h_async(x.as_mut_ptr() as *mut _, p.slot(Slot::X) + ((n - r) * w * 2) as u64, r * w * 2, s)?;
++                copy_d2h_async(dd.as_mut_ptr() as *mut _, p.slot(Slot::D) + ((n - r) * w * 2) as u64, r * w * 2, s)?;
++                self.dev.sync()?;
++                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| Error(e.to_string()))?;
++                let mut b: Vec<u8> = [l as u32, n as u32, r as u32, w as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
++                b.extend(x.iter().flat_map(|v| v.to_le_bytes()));
++                b.extend(dd.iter().flat_map(|v| v.to_le_bytes()));
++                f.write_all(&b).map_err(|e| Error(e.to_string()))?;
++            }
+             if std::ptr::eq(p, &self.big) && self.tracing() {
+                 let r = if p.d.width(Slot::S) > 0 { Slot::S } else { Slot::X };
+                 let mut v = vec![0u16; n * p.d.width(r)];

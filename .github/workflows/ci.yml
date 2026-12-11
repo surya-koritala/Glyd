@@ -437,14 +437,16 @@ jobs:
       # The workflow files: one workflow for pull requests, pushes and timers, and no other file but the allowed ones and the pieces they call
       # (.github/scripts/check-one-ci.sh); a job that a pull request can start goes to a self-hosted runner only behind the fork guard
       # (.github/scripts/check-runs-on.sh); the runner scaler's own test; the result jobs' decision on made-up results (.github/scripts/ci-result.sh); the rolling
-      # issue's on a made-up GitHub (.github/scripts/main-checks.sh: a job lost with its machine opens nothing); their syntax
+      # issue's on a made-up GitHub (.github/scripts/main-checks.sh: a job lost with its machine opens nothing); every check of the GPU tests in a part their
+      # matrix has (.github/scripts/gpu-parts.sh: a step of a part that is not there would run in none); their syntax
       # and expressions (actionlint, pinned and checked). A broken file in .github/workflows breaks the workflow that has it, and nothing else notices.
-      - name: Workflow files (one workflow, the fork guard, the scaler's test, the result check's test, the rolling issue's test, actionlint)
+      - name: Workflow files (one workflow, the fork guard, the scaler's test, the result check's test, the rolling issue's test, the GPU tests' parts, actionlint)
         id: workflows
         if: ${{ !cancelled() && needs.changes.outputs.workflows == 'true' }}
         run: |
           bash .github/scripts/check-one-ci.sh
           bash .github/scripts/check-runs-on.sh
+          bash .github/scripts/gpu-parts.sh
           bash .github/scripts/aws/runners.sh selftest
           bash .github/scripts/ci-result.sh --selftest
           bash .github/scripts/main-checks.sh selftest
@@ -1338,9 +1340,11 @@ jobs:
           git -C "$rec" push -q origin HEAD:day0
 
   # The GPU tests (.github/workflows/gpu-tests.yml, in this run): the engine and the GPU library built for the runner's GPU (sm_89: the PC's RTX 4080 SUPER and
-  # the AWS L4s), the kernel checks that need no model, a small model end to end and every family's logits against its stored reference, on a machine of the pool
-  # GPU_TEST_RUNNER names (the project's GPU and the AWS L4 runners; GPU_RUNNER where it is unset). A same-repository pull request labeled `gpu`, a push to main
-  # that changes the engine (each push's own: a newer push does not stop it, as it stops none of the gate), and by hand (task=gpu, -f model=ORG/NAME:LEVEL).
+  # the AWS L4s), the kernel checks that need no model, a small model end to end and every family's logits against its stored reference, in two jobs side by
+  # side, each on a machine of the pool GPU_TEST_RUNNER names (the project's GPU and the AWS L4 runners; GPU_RUNNER where it is unset): `needs.gpu.result` is
+  # both parts' (a success where both succeeded), and their names begin "GPU / " as the one job's did (main-checks.sh's mark of a GPU failure). A landing
+  # batch that changes the engine, a same-repository pull request labeled `gpu`, a push to main that changes the engine where `changes` asks for it (each
+  # push's own: a newer push does not stop it, as it stops none of the gate), and by hand (task=gpu, -f model=ORG/NAME:LEVEL).
   gpu:
     name: GPU
     needs: changes

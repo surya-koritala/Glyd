@@ -119,6 +119,12 @@ selftest() {
   case_ 1 "an output changes does not give" \
     "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"true\"}}, \"check\": {\"result\": \"success\"}, \"codec\": {\"result\": \"skipped\"}}"
   case_ 1 "no NEEDS at all" ""
+  # (the GPU tests, two parts in gpu-tests.yml's matrix: ci.yml's `gpu` is their one result, a success only where both parts succeeded)
+  local batch='"changes": {"result": "success", "outputs": {"checks": "true", "tests": "true", "gpu": "true"}}'
+  case_ 0 "a landing batch: both parts of the GPU tests passed" \
+    "{$batch, \"check\": {\"result\": \"success\"}, \"engine\": {\"result\": \"success\"}, \"gpu\": {\"result\": \"success\"}}"
+  case_ 1 "a landing batch: a part of the GPU tests failed (the called workflow's result is failure)" \
+    "{$batch, \"check\": {\"result\": \"success\"}, \"engine\": {\"result\": \"success\"}, \"gpu\": {\"result\": \"failure\"}}"
   case_ 0 "a task by hand: the site alone" \
     "{\"changes\": {\"result\": \"success\", \"outputs\": {\"checks\": \"false\", \"code\": \"false\", \"tests\": \"false\", \"site\": \"true\", \"deploy\": \"true\"}}, \"check\": {\"result\": \"skipped\"}, \"codec\": {\"result\": \"skipped\"}, \"site\": {\"result\": \"success\"}, \"site-deploy\": {\"result\": \"success\"}}"
   case_ 1 "a task by hand whose deploy was skipped" \

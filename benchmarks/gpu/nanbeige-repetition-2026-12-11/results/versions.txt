@@ -1,0 +1,5 @@
+safetensors==0.8.0
+tokenizers==0.23.3
+torch==2.15.0
+transformers==5.27.0
+NVIDIA L4, 620.70.06
