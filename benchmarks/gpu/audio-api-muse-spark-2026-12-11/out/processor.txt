@@ -1,0 +1,9 @@
+PASS tone: 1 channel(s) at 24000: 32640 samples, 17 tokens (engine 17); prompt ids 170 (engine 170), the same: True; samples the same bits in f32 32640 of 32640, in bf16 32640 of 32640
+  the template's text (before the clip's place is made long) is the engine's: True
+PASS stereo: 2 channel(s) at 24000: 144000 samples, 75 tokens (engine 75); prompt ids 228 (engine 228), the same: True; samples the same bits in f32 144000 of 144000, in bf16 144000 of 144000
+  the template's text (before the clip's place is made long) is the engine's: True
+PASS low: 1 channel(s) at 16000: 24960 samples, 13 tokens (engine 13); prompt ids 166 (engine 166), the same: True; resampled beside torchaudio: largest difference 1.49e-07, mean 1.55e-08; bf16 the same bits 24949 of 24960
+  the template's text (before the clip's place is made long) is the engine's: True
+PASS cd: 2 channel(s) at 44100: 48000 samples, 25 tokens (engine 25); prompt ids 178 (engine 178), the same: True; resampled beside torchaudio: largest difference 1.40e-06, mean 1.72e-07; bf16 the same bits 47949 of 48000
+  the template's text (before the clip's place is made long) is the engine's: True
+all passed

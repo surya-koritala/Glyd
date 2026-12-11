@@ -255,6 +255,9 @@ pub(super) fn capabilities(sh: &Shared) -> Vec<&'static str> {
     if crate::vision::PREP.get().is_some() {
         c.push("vision");
     }
+    if crate::audio::PREP.get().is_some() {
+        c.push("audio");
+    }
     if super::fim_tokens(&sh.tok).is_some() {
         c.push("insert");
     }
@@ -407,7 +410,8 @@ fn set_overflow(o: &mut Vec<(&'static str, Value)>, v: &Value) {
     }
 }
 
-/// The images of a message (base64, as the Ollama libraries send them) as image parts after its text.
+/// The images of a message (base64, as the Ollama libraries send them) as image parts after its text. Ollama sends a clip of audio in the same list, told
+/// apart by its bytes (`audio::sniff`: a WAV or MP3 file, as Ollama's `DetectMediaKind` tells them): such an entry is an `input_audio` part.
 fn with_images(text: &str, images: Option<&Value>) -> Value {
     let list = images.and_then(Value::as_array).unwrap_or(&[]);
     if list.is_empty() {
@@ -415,6 +419,12 @@ fn with_images(text: &str, images: Option<&Value>) -> Value {
     }
     let mut parts = vec![obj(vec![("type", Value::from("text")), ("text", Value::from(text))])];
     for i in list.iter().filter_map(Value::as_str) {
+        // (the first bytes of bare base64 say what it is: 24 characters are 18 bytes)
+        let head = i.get(..i.len().min(24)).map_or(Vec::new(), |h| crate::vision::base64_within(h, 64, "a blob").unwrap_or_default());
+        if i.starts_with("data:audio/") || (!i.starts_with("data:") && !i.starts_with("http") && crate::audio::sniff(&head).is_some()) {
+            parts.push(obj(vec![("type", Value::from("input_audio")), ("input_audio", obj(vec![("data", Value::from(i))]))]));
+            continue;
+        }
         let url = if i.starts_with("data:") || i.starts_with("http") { i.to_string() } else { format!("data:image/png;base64,{i}") };
         parts.push(obj(vec![("type", Value::from("image_url")), ("image_url", obj(vec![("url", Value::String(url))]))]));
     }
@@ -982,7 +992,8 @@ mod tests {
         // (the call the assistant made has an id, and the tool's answer carries it)
         assert_eq!(g(&["messages", "2", "tool_calls", "0", "id"]).as_str(), g(&["messages", "3", "tool_call_id"]).as_str());
         assert_eq!(g(&["messages", "2", "tool_calls", "0", "function", "arguments", "city"]).as_str(), Some("Paris"));
-        assert!(tools::template_messages_with(&o, Some(&mut Vec::new())).is_ok() && tools::tools_of(&o).unwrap().is_some());
+        let mut seen = tools::Media { sees: true, ..Default::default() };
+        assert!(tools::template_messages_with(&o, Some(&mut seen)).is_ok() && tools::tools_of(&o).unwrap().is_some());
         // a JSON schema as `format`; a level as `think`; `num_predict` -1 is no limit
         let o = chat_of(&parse(r#"{"messages":[{"role":"user","content":"x"}],"format":{"type":"object","properties":{"a":{"type":"string"}}},"think":"high","options":{"num_predict":-1}}"#)).unwrap();
         assert_eq!(
@@ -1006,6 +1017,14 @@ mod tests {
             chat && at(&o, &["messages", "0", "role"]).as_str() == Some("system")
                 && at(&o, &["messages", "1", "content", "1", "type"]).as_str() == Some("image_url")
         );
+        // (a clip in the same list, told by its bytes as Ollama tells it: a WAV file's base64 begins "UklGR" and has WAVE at its ninth byte; an MP3's
+        // ID3 tag "SUQz"; a data: URL of audio; a picture stays an image)
+        let wav = "UklGRiQAAABXQVZFZm10IBAAAAABAAEA";
+        let (o, _) =
+            generate_of(&parse(&format!(r#"{{"prompt":"hi","images":["{wav}","SUQzBAAAAAAA","data:audio/wav;base64,{wav}","iVBORw0KGgo="]}}"#))).unwrap();
+        let kinds: Vec<&str> = (1..5).map(|k| at(&o, &["messages", "0", "content", &k.to_string(), "type"]).as_str().unwrap_or("")).collect();
+        assert_eq!(kinds, ["input_audio", "input_audio", "input_audio", "image_url"]);
+        assert_eq!(at(&o, &["messages", "0", "content", "1", "input_audio", "data"]).as_str(), Some(wav));
         let (o, chat) = generate_of(&parse(r#"{"prompt":"def f(","suffix":"return 1","options":{"temperature":0}}"#)).unwrap();
         assert!(!chat && at(&o, &["prompt"]).as_str() == Some("def f(") && at(&o, &["suffix"]).as_str() == Some("return 1"));
         let (o, chat) = generate_of(&parse(r#"{"prompt":"<|im_start|>x","raw":true}"#)).unwrap();

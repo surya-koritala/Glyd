@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Images through `glyd serve` on the small random models that read them (`glyd-engine logitsmodel lfm3-vl|granite-vision|minicpm-v|north|muse DIR --servable`), and the
-refusal of an image by a model that reads text alone. The models' words are random characters: what is checked is what a client can rely on whatever
-the weights write. Each picture is made here and sent as a data: URL, so nothing is fetched.
+refusal of an image by a model that reads text alone; clips of audio on the one whose family reads them too (Muse Spark's). The models' words are random
+characters: what is checked is what a client can rely on whatever the weights write. Each picture and clip is made here and sent as base64 or a data:
+URL, so nothing is fetched.
 
-    image_check.py make DIR         the pictures as PNG files in DIR (for `glyd-engine towercheck`), and a clip as a WAV file (tone.wav, for an audio tower)
+    image_check.py make DIR         the pictures as PNG files in DIR (for `glyd-engine towercheck`), and clips as WAV files (tone.wav at 24 kHz and low.wav at
+                                    16 kHz, for an audio tower)
     image_check.py see URL DIR      a served model that reads images, DIR its directory: an image's place in the prompt is as many tokens as its size
                                     and the model's settings make it (worked out here from config.json and processor_config.json, apart from the
                                     engine), the usage counts them, the same request twice is the same reply, two images and an image in a later
-                                    turn are answered, and the Anthropic image block and Ollama's `images` reach the same prompt
-    image_check.py text URL         a served model that reads text alone: an image is refused in words on every API
+                                    turn are answered, and the Anthropic image block and Ollama's `images` reach the same prompt; where its config has an
+                                    audio tower, the clips (`hear`): a clip's place is its tokens between its two marks, as many as its samples at 24 kHz
+                                    over a token's (a clip at 16 kHz and one at 44.1 kHz in two channels resampled first), the same clip twice the same
+                                    reply and another clip another, two clips and an image in one message, `audio_url`, a stream, Ollama's `images`
+                                    carrying a clip, and what is not read (MP3, bytes that are no WAV, a clip past 60 s, a system message's) refused in words
+    image_check.py text URL         a served model that reads text alone: an image and a clip are refused in words on every API
 
 The standard library alone. Every check prints PASS or FAIL; the exit status is the number of failures.
 """
@@ -58,6 +64,39 @@ def png(w, h, dark=False):
 
 
 PICTURES = {name: png(*size, dark=name == "other") for name, size in SIZES.items()}
+
+# (rate, channels, frames): a rising tone at the tower's 24 kHz, not a whole number of tokens; the same length of another sound; a clip at 16 kHz and one
+# at 44.1 kHz in two channels, which the server resamples; and a clip past the 60 s a clip may be (8 kHz, 8 bits: small)
+CLIPS = {"tone": (24000, 1, 31200), "hum": (24000, 1, 31200), "low": (16000, 1, 16000), "wide": (44100, 2, 22050), "long": (8000, 1, 8000 * 61)}
+
+
+def wav(name):
+    """A clip as a WAV file of 16-bit PCM (8-bit for the long one): a rising tone, a hum of two low tones with a little noise, each channel its own."""
+    import io
+    import random
+
+    rate, channels, n = CLIPS[name]
+    rnd = random.Random(7)
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(1 if name == "long" else 2)
+        w.setframerate(rate)
+        frames = bytearray()
+        for i in range(n):
+            t = i / rate
+            for c in range(channels):
+                if name == "hum":
+                    v = 0.3 * math.sin(2 * math.pi * 110 * t) + 0.2 * math.sin(2 * math.pi * 165 * t) + 0.05 * (rnd.random() - 0.5)
+                else:
+                    v = 0.4 * math.sin(2 * math.pi * (200 + 600 * i / n + 50 * c) * t)
+                frames += bytes([int(128 + 100 * v)]) if name == "long" else struct.pack("<h", int(30000 * v))
+        w.writeframes(bytes(frames))
+    return out.getvalue()
+
+
+def wav_b64(name):
+    return base64.b64encode(wav(name)).decode()
 
 
 def b64(name):
@@ -376,6 +415,138 @@ def see(url, directory):
         assert ask(one)["usage"]["prompt_tokens"] == len(prompt_of(one))
 
 
+def hear(url, directory):
+    config = json.load(open(f"{directory}/config.json"))
+    added = {t["content"]: t["id"] for t in json.load(open(f"{directory}/tokenizer.json"))["added_tokens"]}
+    audio, start, end = config["audio_token_id"], added["<|soft_audio_start|>"], added["<|soft_audio_end|>"]
+    per = math.prod(config["audio_config"]["patch_sizes"])
+    # (a clip's tokens: its samples at the tower's 24 kHz, ceil(frames x 24,000 / rate), over a token's samples, rounded up: the processor's arithmetic)
+    count = {name: math.ceil(math.ceil(frames * 24000 / rate) / per) for name, (rate, _, frames) in CLIPS.items()}
+    print(f"a clip's tokens by its length and rate: {count}")
+
+    def clip_part(name, how="input_audio"):
+        if how == "audio_url":
+            return {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64," + wav_b64(name)}}
+        return {"type": "input_audio", "input_audio": {"data": wav_b64(name), "format": "wav"}}
+
+    one = [{"role": "user", "content": [clip_part("tone"), text_part("What is said in the clip?")]}]
+
+    def prompt_of(messages, **more):
+        status, d = post(url, "/tokenize", {"messages": messages, **more})
+        assert status == 200, (status, d)
+        return d["tokens"]
+
+    def runs(tokens):
+        """Each run of the audio token: its length, and whether the marks stand either side of it."""
+        out, i = [], 0
+        while i < len(tokens):
+            if tokens[i] == audio:
+                j = i
+                while j < len(tokens) and tokens[j] == audio:
+                    j += 1
+                out.append((j - i, i > 0 and tokens[i - 1] == start and j < len(tokens) and tokens[j] == end))
+                i = j
+            else:
+                i += 1
+        return out
+
+    def ask(messages, **more):
+        status, d = post(url, "/v1/chat/completions", chat(messages, **more))
+        assert status == 200, (status, d)
+        return d
+
+    @check
+    def the_model_says_it_hears():
+        status, d = post(url, "/api/show", {"model": served(url)})
+        assert status == 200 and "audio" in d["capabilities"], (status, d)
+        with urllib.request.urlopen(url + "/v1/glyd/info", timeout=30) as r:
+            info = json.loads(r.read())
+        m = info["modalities"]
+        assert "audio" in m["input"] and m["audio"]["sample_rate"] == 24000 and m["audio"]["samples_per_token"] == per, m
+        assert m["audio"]["formats"] == ["wav"] and m["audio"]["max_seconds"] == 60, m
+
+    @check
+    def a_clip_is_its_tokens_between_its_marks():
+        tokens = prompt_of(one)
+        assert runs(tokens) == [(count["tone"], True)], (runs(tokens), count["tone"])
+        d = ask(one)
+        assert d["usage"]["prompt_tokens"] == len(tokens), (d["usage"], len(tokens))
+        plain = ask([{"role": "user", "content": [text_part("What is said in the clip?")]}])
+        assert d["usage"]["prompt_tokens"] - plain["usage"]["prompt_tokens"] == count["tone"] + 2, (d["usage"], plain["usage"])
+        assert d["usage"]["completion_tokens"] >= 1 and d["choices"][0]["finish_reason"] in ("length", "stop"), d
+
+    @check
+    def clips_at_other_rates_are_resampled():
+        for name in ("low", "wide"):
+            tokens = prompt_of([{"role": "user", "content": [clip_part(name), text_part("And this one?")]}])
+            assert runs(tokens) == [(count[name], True)], (name, runs(tokens), count[name])
+        assert ask([{"role": "user", "content": [clip_part("wide"), text_part("And this one?")]}])["usage"]["completion_tokens"] >= 1
+
+    @check
+    def the_same_clip_twice_is_the_same_reply_and_another_clip_another():
+        def said_of(name):
+            d = ask([{"role": "user", "content": [clip_part(name), text_part("What is said in the clip?")]}], logprobs=True, ignore_eos=True)
+            written = d["choices"][0]["logprobs"]["content"]
+            assert len(written) == 8, d
+            return [t["token"] for t in written], d["usage"]["prompt_tokens"], [t["logprob"] for t in written]
+
+        said = [said_of("tone"), said_of("tone")]
+        assert said[0][:2] == said[1][:2], said
+        # (a clip of the same length and another sound: the same count of tokens and another prompt to the model: its rows reach the text)
+        other = said_of("hum")
+        assert other[1] == said[0][1] and (other[0], other[2]) != (said[0][0], said[0][2]), (other, said[0])
+
+    @check
+    def two_clips_and_an_image_in_a_message():
+        s = Settings(directory)
+        messages = [{"role": "user", "content": [clip_part("tone"), text_part("then"), image_part("wide"), clip_part("low", "audio_url"), text_part("Which is louder?")]}]
+        tokens = prompt_of(messages)
+        assert runs(tokens) == [(count["tone"], True), (count["low"], True)], runs(tokens)
+        assert tokens.count(s.image_token) == s.tokens(*SIZES["wide"]), (tokens.count(s.image_token), s.tokens(*SIZES["wide"]))
+        d = ask(messages)
+        assert d["usage"]["prompt_tokens"] == len(tokens) and d["usage"]["completion_tokens"] >= 1, d["usage"]
+
+    @check
+    def an_audio_url_part_is_the_same_prompt():
+        assert prompt_of([{"role": "user", "content": [clip_part("tone", "audio_url"), text_part("What is said in the clip?")]}]) == prompt_of(one)
+
+    @check
+    def a_stream_with_a_clip():
+        req = urllib.request.Request(
+            url + "/v1/chat/completions",
+            data=json.dumps(chat(one, stream=True, stream_options={"include_usage": True})).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=120) as r:
+            lines = [line.decode().strip() for line in r]
+        events = [json.loads(line[6:]) for line in lines if line.startswith("data: ") and line != "data: [DONE]"]
+        usage = [e["usage"] for e in events if e.get("usage")]
+        assert "data: [DONE]" in lines and usage and usage[-1]["prompt_tokens"] == len(prompt_of(one)), (usage, lines[-3:])
+
+    @check
+    def ollamas_images_carry_a_clip():
+        # (Ollama sends a clip in a message's `images`, told apart by its bytes; its place follows the message's text, as an image's does)
+        same = [{"role": "user", "content": [text_part("What is said in the clip?"), clip_part("tone")]}]
+        body = {"model": "tiny", "stream": False, "options": {"num_predict": 8, "temperature": 0}}
+        status, d = post(url, "/api/chat", {**body, "messages": [{"role": "user", "content": "What is said in the clip?", "images": [wav_b64("tone")]}]})
+        assert status == 200 and d["done"] and d["eval_count"] >= 1, (status, d)
+        assert d["prompt_eval_count"] == len(prompt_of(same)), (d["prompt_eval_count"], len(prompt_of(same)))
+
+    @check
+    def what_is_not_read_is_refused_in_words():
+        def refused(part, said, role="user"):
+            status, d = post(url, "/v1/chat/completions", chat([{"role": role, "content": [part]}, {"role": "user", "content": "hi"}]))
+            assert status == 400 and said in d["error"]["message"], (status, d, said)
+
+        mp3 = base64.b64encode(b"ID3\x04\x00\x00\x00\x00\x00\x00" + bytes(64)).decode()
+        refused({"type": "input_audio", "input_audio": {"data": mp3, "format": "mp3"}}, "a clip of mp3")
+        refused({"type": "input_audio", "input_audio": {"data": base64.b64encode(b"not a clip").decode(), "format": "wav"}}, "not a WAV file")
+        refused(clip_part("long"), "a clip may be 60 seconds at most")
+        refused(clip_part("tone"), "System message cannot contain audio", role="system")
+        # (and the server goes on answering)
+        assert ask(one)["usage"]["prompt_tokens"] == len(prompt_of(one))
+
+
 def text(url):
     plain = [{"role": "user", "content": "abc abc"}]
 
@@ -412,6 +583,16 @@ def text(url):
             assert status == 400 and "this model reads text only" in str(d.get("error")), (path, status, d)
 
     @check
+    def an_input_audio_part_is_refused_in_words():
+        clip = {"type": "input_audio", "input_audio": {"data": wav_b64("low"), "format": "wav"}}
+        for path, body in [
+            ("/v1/chat/completions", chat([{"role": "user", "content": [text_part("abc abc"), clip]}])),
+            ("/tokenize", {"messages": [{"role": "user", "content": [clip]}]}),
+        ]:
+            status, d = post(url, path, body)
+            assert status == 400 and "input_audio" in d["error"]["message"] and "this model reads text only" in d["error"]["message"], (path, status, d)
+
+    @check
     def an_anthropic_image_block_is_refused_in_words():
         # (docs/serve-api.md: a model with no vision tower refuses an Anthropic image block as the other routes refuse an image, in Anthropic's error shape)
         block = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64("wide")}}
@@ -441,9 +622,14 @@ def main():
             w.setframerate(24000)
             n = 31200
             w.writeframes(b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * (200 + 600 * i / n) * i / 24000))) for i in range(n)))
+        # (and one at 16 kHz, which the reader resamples to the tower's rate)
+        open(f"{args[0]}/low.wav", "wb").write(wav("low"))
         return 0
     if mode == "see" and len(args) == 2:
         see(args[0].rstrip("/"), args[1])
+        # (a model whose family reads audio too: its clips)
+        if json.load(open(f"{args[1]}/config.json")).get("audio_config"):
+            hear(args[0].rstrip("/"), args[1])
     elif mode == "text" and len(args) == 1:
         text(args[0].rstrip("/"))
     else:

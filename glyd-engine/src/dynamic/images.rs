@@ -10,7 +10,9 @@
 //! rows take canvas positions (`kinds::ImagePositions::Canvas`, MiniCPM-V 4.7's) turns its rows by them (`vision::canvas_positions`), each image's rows
 //! written over the runs of its crops' tokens in order, the marks between them the text's. A Qwen-VL tower with deepstack mergers (`VisionDesc::deep`,
 //! North's) gives its rows in sets, as Granite Vision's window projectors do (`Deep`): the image's tokens' embeddings zero, the merger's set added before
-//! the first layer and each merger's before the layer its set says (`Op::Deep`).
+//! the first layer and each merger's before the layer its set says (`Op::Deep`). A model with an audio tower beside its vision tower (`kinds::AudioDesc`,
+//! Muse Spark's: src/audio.rs) reads clips the same way: a clip is a media item of the sequence (`vision::Image::clip`), its place a run of the audio
+//! token, its rows the audio tower's, at their places in the sequence.
 
 use super::{Dyn, ModelDesc, Op, Part, Slot};
 use crate::dev::{copy_h2d_async, Buf};
@@ -48,6 +50,16 @@ pub struct Images {
     /// The rows a tower of window projectors adds before layers of the text model (`kinds::Windows`, `Op::Deep`): None where an image's rows are
     /// written over its tokens' embeddings.
     pub(super) deep: Option<Deep>,
+    /// The audio tower of a model that reads clips too, where this engine runs it: None where the model reads images alone.
+    pub audio: Option<Audio>,
+}
+
+/// A model's audio tower (`kinds::AudioDesc`) on the stage that stages the rows (None on a stage after it), and how its clips are read.
+pub struct Audio {
+    pub tower: Option<crate::audio::AudioTower>,
+    pub hearing: crate::audio::Hearing,
+    /// GPU bytes the tower takes for a clip of the most samples (`audio::bytes`; none where the stage has no tower).
+    pub reserve: usize,
 }
 
 /// A pass's rows of the images' sets (deepstack): `rows` bf16 [sets, cap, hidden], set k's row for each row of the pass; `flags` i32 [cap], a row of
@@ -149,13 +161,66 @@ impl Images {
             return Ok(None);
         }
         let (k, label) = crate::runtime::describe::describe_dir_of(dir, m)?;
+        let Some(mut v) = Images::open_images(dir, &k, &label, d, rows, dev, tower)? else { return Ok(None) };
+        // (an audio tower beside it, Muse Spark's: its clips read too; one this engine cannot run, or whose settings it does not read, leaves the model
+        // reading images alone, the reason said)
+        if let Some((a, roles)) = k.audio.as_ref() {
+            let opened = match v.mrope || v.deep.is_some() {
+                true => err("clips are read where the images' rows are written over their tokens at their places in the sequence"),
+                false => Images::open_audio(dir, a, roles, d, dev, tower),
+            };
+            match opened.map_err(|e| e.context(&label)) {
+                Ok(au) => {
+                    // (the towers run one at a time: the room of the larger)
+                    v.reserve = v.reserve.max(au.reserve);
+                    v.audio = Some(au);
+                }
+                Err(e) => eprintln!("audio is off: {}", e.msg),
+            }
+        }
+        Ok(Some(v))
+    }
+
+    /// The audio tower `a` (its tensors `roles`) of the model in `dir`, on `dev` where `tower` (the stage that stages the rows), and how its clips are
+    /// read (`audio::Hearing`). A tower whose rows are not the text's width, or whose kernels the engine does not have, is refused in words.
+    fn open_audio(
+        dir: &std::path::Path,
+        a: &crate::runtime::kinds::AudioDesc,
+        roles: &crate::runtime::describe::VisionRoles,
+        d: &ModelDesc,
+        dev: &crate::dev::Dev,
+        tower: bool,
+    ) -> Result<Audio> {
+        if a.out != d.hidden {
+            return err(format!("an audio tower whose rows are {} wide, where the text's are {}", a.out, d.hidden));
+        }
+        crate::audio::takes(a)?;
+        let hearing = crate::audio::Hearing::load(dir, a)?;
+        let (tower, reserve) = match tower {
+            true => (Some(crate::audio::AudioTower::open(dir, a, roles, dev)?), crate::audio::bytes(a, hearing.most_samples())),
+            false => (None, 0),
+        };
+        Ok(Audio { tower, hearing, reserve })
+    }
+
+    /// The images of the model in `dir` described as `k` (`label`): `open`'s, its audio tower apart.
+    fn open_images(
+        dir: &std::path::Path,
+        k: &crate::runtime::describe::Described,
+        label: &str,
+        d: &ModelDesc,
+        rows: usize,
+        dev: &crate::dev::Dev,
+        tower: bool,
+    ) -> Result<Option<Images>> {
+        let (k, label) = (k, label.to_string());
         let most = Some(MAX_PIXELS.get().copied().unwrap_or(1 << 20));
         // (a tower of stages: its rows at their places in the sequence, no row turned otherwise than the text's; or at canvas positions of the text's
         // M-RoPE, MiniCPM-V 4.7's)
         if let (Some(t), Some(roles)) = (k.tower.as_ref(), k.vision.as_ref()) {
             let (mrope, axes) = match t.splice.positions {
                 crate::runtime::kinds::ImagePositions::Sequence => (false, 0),
-                crate::runtime::kinds::ImagePositions::Canvas => (true, mrope_axes(&k, d, &label)?),
+                crate::runtime::kinds::ImagePositions::Canvas => (true, mrope_axes(k, d, &label)?),
             };
             if t.projector.out() != d.hidden {
                 return err(format!("{label}: a vision tower whose rows are {} wide, where the text's are {}", t.projector.out(), d.hidden));
@@ -182,6 +247,7 @@ impl Images {
             let reserve = if tower.is_some() { crate::tower::Stages::bytes(t, prep.max_pixels / (t.patches.patch * t.patches.patch)) } else { 0 };
             let rows = if mrope { rows.max(1) } else { 1 };
             return Ok(Some(Images {
+                audio: None,
                 deep,
                 tower,
                 prep,
@@ -197,7 +263,7 @@ impl Images {
             }));
         }
         let (Some(v), Some(roles)) = (k.desc.vision.as_ref(), k.vision.as_ref()) else { return Ok(None) };
-        let axes = mrope_axes(&k, d, &label)?;
+        let axes = mrope_axes(k, d, &label)?;
         let blocks: Vec<usize> = d.layers.iter().flatten().filter_map(|op| if let Op::IdxMean { block, .. } = op { Some(*block) } else { None }).collect();
         if blocks.windows(2).any(|w| w[0] != w[1]) {
             return err(format!("{label}: indexers of pools of {blocks:?} tokens"));
@@ -233,6 +299,7 @@ impl Images {
             next: Vec::new(),
             plain: std::cell::Cell::new(false),
             deep,
+            audio: None,
         }))
     }
 
@@ -244,20 +311,29 @@ impl Images {
             return Ok(());
         }
         let t = self.prep.image_token;
-        let grids: Vec<(usize, usize)> = images.iter().map(|i| i.grid()).collect();
-        // (each run of the image token: an image's place, or a crop's of an image of slices; each as long as its rows)
-        let found: Vec<(usize, usize)> = (0..prompt.len())
-            .filter(|&i| prompt[i] == t && (i == 0 || prompt[i - 1] != t))
-            .map(|at| (at, prompt[at..].iter().take_while(|&&x| x == t).count()))
+        let heard = self.audio.as_ref().map(|a| a.hearing.token);
+        let clips = images.iter().filter(|i| i.clip.is_some()).count();
+        if clips > 0 && (heard.is_none() || self.mrope || self.deep.is_some()) {
+            return err("this model reads no audio (its description has no audio tower this engine runs)");
+        }
+        let grids: Vec<(usize, usize)> = images.iter().filter(|i| i.clip.is_none()).map(|i| i.grid()).collect();
+        // (each run of the image token: an image's place, or a crop's of an image of slices; of the audio token: a clip's; each as long as its rows)
+        let media = |x: u32| x == t || Some(x) == heard;
+        let found: Vec<(usize, usize, u32)> = (0..prompt.len())
+            .filter(|&i| media(prompt[i]) && (i == 0 || prompt[i - 1] != prompt[i]))
+            .map(|at| (at, prompt[at..].iter().take_while(|&&x| x == prompt[at]).count(), prompt[at]))
             .collect();
-        let wanted: Vec<usize> = images.iter().flat_map(|i| i.runs()).collect();
-        if found.iter().map(|r| r.1).collect::<Vec<_>>() != wanted {
+        let wanted: Vec<(usize, u32)> =
+            images.iter().flat_map(|i| i.runs().into_iter().map(|n| (n, if i.clip.is_some() { heard.unwrap_or(t) } else { t }))).collect();
+        if found.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>() != wanted {
             return err(format!(
-                "{} images of {wanted:?} tokens and places of {:?} tokens for them in the prompt",
+                "{} images and clips of {:?} tokens and places of {:?} tokens for them in the prompt",
                 images.len(),
+                wanted.iter().map(|w| w.0).collect::<Vec<_>>(),
                 found.iter().map(|r| r.1).collect::<Vec<_>>()
             ));
         }
+        let found: Vec<(usize, usize)> = found.into_iter().map(|r| (r.0, r.1)).collect();
         let (pos, next) = match (self.mrope, &self.prep.slices) {
             (true, Some((s, _))) => {
                 let crops: Vec<(usize, usize)> = images.iter().flat_map(|i| i.slices.as_ref().map(|g| g.crops.clone()).unwrap_or_default()).collect();
@@ -384,6 +460,17 @@ impl Dyn {
                 let Seen { runs, img, rows } = seen;
                 if !runs.iter().any(|&(at, len)| start.max(at) < (start + n).min(at + len)) {
                     continue;
+                }
+                if let (None, Some(c)) = (rows.as_ref(), img.clip.as_ref()) {
+                    // (a clip: the audio tower's rows, at their places in the sequence)
+                    let t0 = std::time::Instant::now();
+                    let tower = v.audio.as_ref().and_then(|a| a.tower.as_ref()).ok_or_else(|| Error("a clip's rows on a stage with no audio tower".into()))?;
+                    let r = tower.run_seen(dev, kern, &c.samples, None)?;
+                    if r.len() != c.tokens * hid {
+                        return err(format!("the audio tower made {} rows of {hid} for a clip of {} tokens", r.len() / hid, c.tokens));
+                    }
+                    eprintln!("a clip of {:.1} s, {} tokens: the audio tower {:.0} ms", c.seconds, c.tokens, t0.elapsed().as_secs_f64() * 1e3);
+                    *rows = Some(r);
                 }
                 if rows.is_none() {
                     let t0 = std::time::Instant::now();

@@ -1961,14 +1961,32 @@ fn prompts_of(sh: &Shared, v: &Value, chat: bool, api: &Api, r: &Request) -> Res
             Some(ids) => ids,
             None => sh.tok.encode_with(&text, api.add_special.unwrap_or(false))?,
         };
-        // (the images read here, on the request's thread: each one's place made as long as its tokens)
+        // (the images and clips read here, on the request's thread: each one's place made as long as its tokens; the media in the order of their places)
         let mut images = Vec::new();
-        if let (Some(prep), false) = (crate::vision::PREP.get(), urls.is_empty()) {
+        if !urls.images.is_empty() || !urls.clips.is_empty() {
             // (as many as the operator lets a prompt carry, `--limit-mm-per-prompt`, fetched as it lets them be)
             let media = crate::vision::media();
-            crate::vision::within(urls.len(), &media)?;
-            images = urls.iter().map(|u| prep.image(&crate::vision::fetch_with(u, &media)?).map(Arc::new)).collect::<Result<Vec<_>>>()?;
-            ids = crate::vision::expand(&ids, prep.image_token, &images)?;
+            let (prep, hearing) = (crate::vision::PREP.get(), crate::audio::PREP.get());
+            let pictures = match prep {
+                Some(prep) if !urls.images.is_empty() => {
+                    crate::vision::within(urls.images.len(), &media)?;
+                    urls.images.iter().map(|u| prep.image(&crate::vision::fetch_with(u, &media)?).map(Arc::new)).collect::<Result<Vec<_>>>()?
+                }
+                _ => Vec::new(),
+            };
+            let clips = match hearing {
+                Some(h) if !urls.clips.is_empty() => {
+                    crate::vision::within_clips(urls.clips.len(), &media)?;
+                    let bytes = |s: &tools::Sound| match s {
+                        tools::Sound::Data(b) => crate::vision::base64_within(b, crate::audio::MAX_BYTES, "a clip"),
+                        tools::Sound::Url(u) => crate::vision::fetch_clip(u, &media),
+                    };
+                    urls.clips.iter().map(|s| h.clip(&bytes(s)?).map(Arc::new)).collect::<Result<Vec<_>>>()?
+                }
+                _ => Vec::new(),
+            };
+            let image_token = prep.map_or(u32::MAX, |p| p.image_token);
+            (ids, images) = crate::vision::expand_media(&ids, image_token, hearing.map(|h| h.token), &pictures, &clips)?;
         }
         return Ok(vec![Prompt { ids, text, in_thinking, prefix, images }]);
     }
@@ -2045,36 +2063,39 @@ fn fim_tokens(tok: &Tok) -> Option<[&'static str; 3]> {
 /// model reads images and the template writes such a part as the model's own place for an image (`Chat::image_part`, `tools::image_place`):
 /// then the template's own branch for a list writes the turn, as the release's processor has it write one (Granite Vision's template writes a
 /// string after eight spaces and a list's parts with none). `keep_first` and `keep_last`: the first message where it is a system one, and the
-/// last, are left as text (the JSON rule is appended to the one, and a reply goes on from the other's text).
+/// last, are left as text (the JSON rule is appended to the one, and a reply goes on from the other's text). A clip of audio (an `input_audio` or
+/// `audio_url` part, where the model reads audio: `media`'s `hears`) is handed on as a `{"type": "audio"}` the same way, where the template writes
+/// such a part as the model's place for a clip (`Chat::audio_part`, `tools::audio_place`: Muse Spark's `<|audio|>`).
 pub(crate) fn messages_for(
     c: Option<&Chat>,
     v: &Value,
-    images: Option<&mut Vec<String>>,
+    media: Option<&mut tools::Media>,
     keep_first: bool,
     keep_last: bool,
 ) -> std::result::Result<Vec<Value>, String> {
-    messages_for_place(c, v, images, keep_first, keep_last, tools::image_place())
+    messages_for_place(c, v, media, keep_first, keep_last, tools::image_place())
 }
 
 /// `messages_for`, `place` the served model's place for an image.
 fn messages_for_place(
     c: Option<&Chat>,
     v: &Value,
-    images: Option<&mut Vec<String>>,
+    media: Option<&mut tools::Media>,
     keep_first: bool,
     keep_last: bool,
     place: &str,
 ) -> std::result::Result<Vec<Value>, String> {
-    // (an image part as typed parts: where the model reads images and the template writes one as the model's place for an image)
-    let with_images = images.is_some() && c.and_then(Chat::image_part).is_some_and(|p| p == place);
-    let mut messages = tools::template_messages_with(v, images)?;
+    // (an image part as typed parts: where the model reads images and the template writes one as the model's place for an image; a clip likewise)
+    let with_images = media.as_ref().is_some_and(|m| m.sees) && c.and_then(Chat::image_part).is_some_and(|p| p == place);
+    let with_audio = media.as_ref().is_some_and(|m| m.hears) && c.and_then(Chat::audio_part).is_some_and(|p| p == tools::audio_place());
+    let mut messages = tools::template_messages_with(v, media)?;
     let typed = c.map_or([false; 3], Chat::typed_roles);
     if typed == [false; 3] {
         return Ok(messages);
     }
     let n = messages.len();
-    let parts_of: Vec<Option<Vec<Value>>> = match with_images {
-        true => tools::text_parts(v).into_iter().zip(tools::image_parts(v)).map(|(t, i)| t.or(i)).collect(),
+    let parts_of: Vec<Option<Vec<Value>>> = match with_images || with_audio {
+        true => tools::text_parts(v).into_iter().zip(tools::media_parts(v, with_images, with_audio)).map(|(t, i)| t.or(i)).collect(),
         false => tools::text_parts(v),
     };
     for (i, (m, parts)) in messages.iter_mut().zip(parts_of).enumerate() {
@@ -2096,14 +2117,14 @@ fn messages_for_place(
     Ok(messages)
 }
 
-/// The text of a chat prompt (the template's, with the tools, and a forced call's opening at its end), whether it ends inside the thinking, and that opening; its images' URLs in order
-/// where the model reads images (`vision::PREP`); and its ids where the model's tokenizer makes them of the conversation's segments and not of the text whole (Qwen4's:
-/// `qwen4_chat::ids`), else None.
+/// The text of a chat prompt (the template's, with the tools, and a forced call's opening at its end), whether it ends inside the thinking, and that opening; its images' URLs and its
+/// clips in order where the model reads images or audio (`vision::PREP`, `audio::PREP`); and its ids where the model's tokenizer makes them of the conversation's segments and not of the
+/// text whole (Qwen4's: `qwen4_chat::ids`), else None.
 #[allow(clippy::type_complexity)]
-fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(String, bool, String, Vec<String>, Option<Vec<u32>>)> {
-    let mut urls = Vec::new();
-    let mut messages =
-        messages_for(sh.chat.as_ref(), v, crate::vision::PREP.get().map(|_| &mut urls), json_rule(v).is_some(), api.continuing).map_err(Error)?;
+fn chat_text_of(sh: &Shared, v: &Value, api: &Api, r: &Request) -> Result<(String, bool, String, tools::Media, Option<Vec<u32>>)> {
+    let mut urls = tools::Media { sees: crate::vision::PREP.get().is_some(), hears: crate::audio::PREP.get().is_some(), ..tools::Media::default() };
+    let reads = urls.sees || urls.hears;
+    let mut messages = messages_for(sh.chat.as_ref(), v, reads.then_some(&mut urls), json_rule(v).is_some(), api.continuing).map_err(Error)?;
     let standalone = STANDALONE.load(Ordering::Relaxed);
     let Some(c) = sh.chat.as_ref() else {
         // (a model with no template: lines of `role: text`)
@@ -4488,10 +4509,23 @@ fn properties_of(sh: &Shared) -> Vec<(&'static str, Value)> {
     let forced = sh.chat.as_ref().filter(|c| call_reader(c).is_some()).map(|c| if held(c) { "grammar" } else { "prompt" });
     let d = &sh.defaults;
     let image = crate::vision::PREP.get().is_some();
+    let hearing = crate::audio::PREP.get();
+    // (how a clip is read, where the model reads audio: its formats, the tower's rate and samples a token, the bounds of a clip and of a prompt's)
+    let audio = hearing.map_or(Value::Null, |h| {
+        obj(vec![
+            ("formats", names(["wav"].into_iter())),
+            ("sample_rate", Value::from(h.rate as u64)),
+            ("samples_per_token", Value::from(h.per_token as u64)),
+            ("max_seconds", Value::from(crate::audio::MAX_SECONDS as u64)),
+            ("max_bytes", Value::from(crate::audio::MAX_BYTES as u64)),
+            ("per_prompt", Value::from(crate::vision::media().per_prompt_audio as u64)),
+        ])
+    });
+    let input = ["text"].into_iter().chain(image.then_some("image")).chain(hearing.is_some().then_some("audio"));
     vec![
         ("chat_template", template),
         ("capabilities", names(caps.iter().copied())),
-        ("modalities", obj(vec![("input", names(["text"].into_iter().chain(image.then_some("image")))), ("output", names(["text"].into_iter()))])),
+        ("modalities", obj(vec![("input", names(input)), ("output", names(["text"].into_iter())), ("audio", audio)])),
         (
             "defaults",
             obj(vec![
@@ -4588,7 +4622,7 @@ fn props_json(sh: &Shared) -> String {
         ("total_slots", Value::from(sh.rt.info.get().map_or(1, |i| i.concurrency) as u64)),
         ("model_alias", Value::from(sh.name.as_str())),
         ("model_path", Value::from(sh.name.as_str())),
-        ("modalities", obj(vec![("vision", Value::Bool(caps.contains(&"vision"))), ("audio", Value::Bool(false))])),
+        ("modalities", obj(vec![("vision", Value::Bool(caps.contains(&"vision"))), ("audio", Value::Bool(caps.contains(&"audio")))])),
         ("chat_template", Value::from(chat.map_or("", Chat::source))),
         (
             "chat_template_caps",
@@ -7730,9 +7764,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         let render = |c: &Chat, place: &str, images: bool| -> (String, Vec<String>) {
-            let mut urls = Vec::new();
+            let mut urls = crate::tools::Media { sees: true, ..Default::default() };
             let m = messages_for_place(Some(c), &v, images.then_some(&mut urls), false, false, place).unwrap();
-            (c.render_json(&Value::Array(m), &crate::chat::Options::new(true)).unwrap(), urls)
+            (c.render_json(&Value::Array(m), &crate::chat::Options::new(true)).unwrap(), urls.images)
         };
         let (text, urls) = render(&granite, "<image>\n", true);
         assert_eq!(urls, ["data:a", "data:b"]);
@@ -7757,6 +7791,32 @@ pub(crate) mod tests {
         assert!(typed.contains(&format!("{place}{place}Is it here?")), "{typed:?}");
         // (a template that reads strings alone writes no image part)
         assert_eq!(Chat::from_template(&qwen3_template()).unwrap().image_part(), None);
+    }
+
+    /// A user's message with a clip reaches Muse Spark's template (the release's) as typed parts: it writes an audio part as `<|audio|>`, the model's
+    /// place for a clip, and an image part as `<|patch|>`; the turn is the release's processor's text before the places are made long. Given as a
+    /// string, the template's escaping would break the place (`< |audio|>`): the typed parts are what keep it. A model that reads no audio refuses the part.
+    #[test]
+    fn a_message_with_a_clip_is_the_templates_typed_parts() {
+        let fixture = |name: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap();
+        let muse = Chat::from_template(&fixture("chat_muse_spark.jinja")).unwrap();
+        assert_eq!((muse.audio_part().as_deref(), muse.image_part().as_deref()), (Some("<|audio|>"), Some("<|patch|>")));
+        let v = json::parse(
+            r#"{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}},{"type":"text","text":"What is said?"},
+            {"type":"image_url","image_url":{"url":"data:a"}}]}]}"#,
+        )
+        .unwrap();
+        let mut m = crate::tools::Media { sees: true, hears: true, ..Default::default() };
+        let msgs = messages_for_place(Some(&muse), &v, Some(&mut m), false, false, "<|patch|>").unwrap();
+        let text = muse.render_json(&Value::Array(msgs), &crate::chat::Options::new(true)).unwrap();
+        assert!(text.contains("<|audio|>What is said?<|patch|>"), "{text:?}");
+        assert_eq!((m.images.len(), m.clips.len()), (1, 1));
+        // (a template that writes no audio part: the flattened string)
+        assert_eq!(Chat::from_template(&qwen3_template()).unwrap().audio_part(), None);
+        // (a model that reads images alone: the part is refused in words)
+        let mut images = crate::tools::Media { sees: true, ..Default::default() };
+        let said = messages_for_place(Some(&muse), &v, Some(&mut images), false, false, "<|patch|>").unwrap_err();
+        assert!(said.contains(r#"a message part of type "input_audio": this model reads text and image_url parts"#), "{said}");
     }
 
     /// Qwen3's own chat template, from the fixture of its tests (as transformers renders it).
@@ -10727,6 +10787,8 @@ pub(crate) mod tests {
         assert_eq!((at(t, &["tools"]), at(t, &["thinking"]), at(t, &["system_role"])), (&Value::Bool(true), &Value::Bool(true), &Value::Bool(true)));
         assert_eq!(strs(at(&d, &["capabilities"])), ["completion", "tools", "thinking"]);
         assert_eq!((strs(at(&d, &["modalities", "input"])), strs(at(&d, &["modalities", "output"]))), (vec!["text"], vec!["text"]));
+        // (how a clip is read: null for a model that reads no audio)
+        assert_eq!(at(&d, &["modalities", "audio"]), &Value::Null);
         let window = 64 * crate::kv::PAGE;
         assert_eq!((f64_of(at(&d, &["limits", "context_tokens"])), f64_of(at(&d, &["limits", "max_output_tokens"]))), (window as f64, (window - 1) as f64));
         assert_eq!(strs(at(&d, &["defaults", "samplers"])), crate::sampler::Stage::names(&crate::sampler::DEFAULT_ORDER));

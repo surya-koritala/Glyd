@@ -887,7 +887,7 @@ mod tests {
         assert_eq!(at(&o, &["response_format", "json_schema", "schema", "type"]).as_str(), Some("object"));
         assert_eq!((at(&o, &["parallel_tool_calls"]).as_bool(), at(&o, &["reasoning_effort"]).as_str()), (Some(false), Some("none")));
         // (what the chat path reads from it)
-        assert!(tools::template_messages_with(&o, Some(&mut Vec::new())).is_ok());
+        assert!(tools::template_messages_with(&o, Some(&mut tools::Media { sees: true, ..Default::default() })).is_ok());
         assert!(tools::tools_of(&o).unwrap().is_some());
         assert!(constraint_spec(&o).unwrap().is_some());
 
