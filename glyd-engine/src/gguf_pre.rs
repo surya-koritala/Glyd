@@ -6,6 +6,16 @@
 
 /// (names, regular expressions in order, ignore_merges, add_bos)
 pub const PRE: &[(&[&str], &[&str], bool, bool)] = &[
+    // (A.X-K2's, of its maker's llama.cpp: the release's tokenizer.json's two splits, runs of CJK ideographs and kana first)
+    (
+        &["axk2"],
+        &[
+            r#"[一-龥぀-ゟ゠-ヿ]+"#,
+            r#"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#,
+        ],
+        false,
+        false,
+    ),
     (
         &["bailingmoe", "bailingmoe2", "llada-moe"],
         &[r#"'(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"#],

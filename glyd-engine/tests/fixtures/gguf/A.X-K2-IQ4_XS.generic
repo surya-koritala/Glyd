@@ -1,0 +1,2 @@
+outcome: refused: config keys n_shared_experts, first_k_dense_replace
+why: the config A.X-K2's GGUF row makes of the file's metadata: the latent attention with an indexer and the experts in groups, keys of the family's own (the release's header is refused too, first on its gate keys, which the file does not write)

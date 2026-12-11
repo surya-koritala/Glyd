@@ -1,0 +1,9 @@
+MiniCPM-V-4.7-1B (Qwen3.5): about 1.4 GiB on the GPU at the penguin level (lossless: the release's weights exactly); layers 0..24 on GPU 0 (NVIDIA L4).
+Plan: penguin level, 32768 tokens of context for each of 4 users: 1.4 GiB of weights on the GPU, 1.9 GiB of cache (keys and values in bf16), 4.4 GiB for the engine's work, 0.8 GiB kept free; 8.4 GiB of the NVIDIA L4's 21.9 GiB free; stages from layer [0] on GPUs [0].
+images: as a thumbnail and up to 9 slices of about 448 x 448 pixels each, up to 1280 tokens an image
+Ready in 2s: MiniCPM-V-4.7-1B on the NVIDIA L4, 1.4 GiB of weights, 32768 tokens of context.
+Up to 4 users at once.
+openbmb/MiniCPM-V-4.7-1B:penguin is served at http://127.0.0.1:8123: the chat page at /, the API at /v1 (OpenAI-compatible). Ctrl-C stops it.
+an image of 20480 x 1 patches, 1280 tokens: the vision tower 756 ms
+glyd: SIGTERM: not taking requests; 0 in flight, waited for up to 30s
+glyd: drained: every request ended

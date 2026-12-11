@@ -327,7 +327,7 @@ pub fn reads(get: &Get) -> Vec<&'static str> {
         Get::HeadDim => vec!["attention.key_length"],
         Get::Vocab => vec!["#vocab"],
         Get::Tied => vec!["#tied"],
-        Get::Scaling => vec!["#scaling"],
+        Get::Scaling | Get::ScalingMla => vec!["#scaling"],
         Get::Ngram { sizes, offsets, mults, table: _ } => vec![sizes, offsets, mults],
         Get::Lit(_) | Get::Each(_) | Get::Has(_) | Get::Lacks(_, _) | Get::KindsOf(_, _, _) | Get::Fill(_) | Get::Text(_, _, _) => Vec::new(),
     }
