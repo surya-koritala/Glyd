@@ -1142,11 +1142,24 @@ fn held(s: &Scheme, outs: &[Out]) -> String {
     format!("{} ({} matrices)", s.name(), outs.iter().filter(|o| o.from != From::Copy).count())
 }
 
-/// What a command says of a quantized checkpoint `label` that holds `types` (`held`), before it reads or plans it.
-fn said(label: &str, types: &str) -> String {
+/// What the form `s` stores for each matrix, in words: the parts its readers compute a weight from (`said`).
+fn stored(s: &Scheme) -> &'static str {
+    match s.method {
+        Method::Awq | Method::Gptq { .. } => "its codes, scales and zero points",
+        Method::Mlx => "its codes, scales and biases",
+        Method::Bnb4 { .. } => "its 4-bit codes and the block maxima that scale them",
+        Method::Bnb8 => "its 8-bit codes and each row's scale",
+        Method::Packed | Method::Ct { .. } => "its codes and scales (and zero points where it has them)",
+        Method::Nvfp4 | Method::ModelOptFp8 => "its codes and scales",
+    }
+}
+
+/// What a command says of a quantized checkpoint `label` of the form `scheme` that holds `types` (`held`), before it reads or plans it.
+fn said(label: &str, scheme: &Scheme, types: &str) -> String {
     format!(
-        "glyd: {label} holds quantized weights: {types}. Each matrix is decoded to the values its format's readers compute from its codes, scales and zero points (MLX's: biases) and held as bf16 \
-         (rounded to the nearest), so the model is as lossy as the checkpoint is, not the release's weights, and takes a 16-bit model's memory at the level it runs at"
+        "glyd: {label} holds quantized weights: {types}. Each matrix is decoded to the values its format's readers compute from {} and held as bf16 \
+         (rounded to the nearest), so the model is as lossy as the checkpoint is, not the release's weights, and takes a 16-bit model's memory at the level it runs at",
+        stored(scheme)
     )
 }
 
@@ -1512,7 +1525,7 @@ fn made_name(label: &str, dir: &Path, key: &str) -> PathBuf {
 pub fn materialize(dir: &Path, label: &str, root: &Path, log: &dyn Fn(&str)) -> Done<Option<PathBuf>> {
     let Some(r) = read_dir(dir, label)? else { return Ok(None) };
     let types = held(&r.scheme, &r.outs);
-    log(&said(label, &types));
+    log(&said(label, &r.scheme, &types));
     let stamp: Vec<String> =
         r.ck.files
             .iter()
@@ -1650,7 +1663,7 @@ pub fn plan_dir(
     let Some(scheme) = scheme_of(&config, hf.as_ref(), label)? else { return Ok(None) };
     let Some(outs) = outs_with(&scheme, tensors, label, &mlx_overrides(&config))? else { return Ok(None) };
     let types = held(&scheme, &outs);
-    log(&said(label, &types));
+    log(&said(label, &scheme, &types));
     let source = json::to_python(&J::Object(vec![("model".into(), J::String(label.to_string())), ("quantized".into(), J::String(types))]), 2);
     let made = config_made(&config);
     let table = crate::sizes::Table {
@@ -2697,6 +2710,40 @@ mod tests {
     /// planned as the 16-bit directory it decodes into, as lossy as the file: `fit` names the form and its 336 matrices and calls no level lossless, and
     /// its load decodes each matrix (`e4m3(q) * s`, the reading of compressed-tensors' FP8 of a scale a tensor). It was planned as the release's lossless
     /// penguin, and its load refused the first FP8 matrix (no `weight_block_size` for its scales).
+    /// The line that says a checkpoint is lossy names the parts its own form stores: bitsandbytes' said "zero points (MLX's: biases)", which it has neither
+    /// of (the audit of 2026-12-10).
+    #[test]
+    fn the_lossy_line_names_what_each_form_stores() {
+        let at = |method| said("org/m", &Scheme { method, bits: 4, group_size: 64 }, "the form (3 matrices)");
+        let bnb = at(Method::Bnb4 { nf4: true });
+        assert!(bnb.contains("compute from its 4-bit codes and the block maxima that scale them and held as bf16"), "{bnb}");
+        assert!(at(Method::Bnb4 { nf4: false }).contains("the block maxima that scale them"));
+        assert!(at(Method::Bnb8).contains("compute from its 8-bit codes and each row's scale and held as bf16"));
+        assert!(at(Method::Mlx).contains("compute from its codes, scales and biases and held as bf16"));
+        assert!(at(Method::Awq).contains("compute from its codes, scales and zero points and held as bf16"));
+        assert!(at(Method::Gptq { v2: true }).contains("compute from its codes, scales and zero points and held as bf16"));
+        assert!(at(Method::Nvfp4).contains("compute from its codes and scales and held as bf16"));
+        assert!(at(Method::Packed).contains("zero points where it has them"));
+        // (and no form's line names another's parts: only the MLX form has biases, and only AWQ and GPTQ always have zero points)
+        for m in [
+            Method::Bnb4 { nf4: true },
+            Method::Bnb8,
+            Method::Nvfp4,
+            Method::ModelOptFp8,
+            Method::Awq,
+            Method::Gptq { v2: false },
+            Method::Packed,
+            Method::Ct { forms: CT_FP8 },
+        ] {
+            let line = at(m);
+            assert!(!line.contains("MLX") && !line.contains("biases"), "{m:?}: {line}");
+            assert!(line.starts_with("glyd: org/m holds quantized weights: the form (3 matrices). "), "{line}");
+        }
+        for m in [Method::Bnb4 { nf4: true }, Method::Bnb8, Method::Nvfp4, Method::ModelOptFp8, Method::Mlx] {
+            assert!(!at(m).contains("zero points"), "{m:?}: {}", at(m));
+        }
+    }
+
     #[test]
     fn a_modelopt_fp8_release_is_planned_as_lossy_as_its_file() {
         let h: serde_json::Value =

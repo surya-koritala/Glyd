@@ -266,7 +266,8 @@ and waiting.
 `GET /v1/glyd/status` (every server; the key guards it as it guards `/v1`) is what the page reads: `engine.state` (`loading`, `writing` while a
 request runs, `idle`) with `engine.seconds` in it and `engine.made` (the tokens written since it began writing), `running`, `waiting`,
 `live_tok_s`, `machine` (`gpu_load` in %, `vram_used` and `vram_total` in MiB, `gpu_temp`, `power` and `power_limit`, `cpu` in %, `ram_used`
-and `ram_total` in GiB, `disk_read` in MB/s, and `gpu`, `pcie`, `cores`; a number the computer does not give is null), `history` (the last
+and `ram_total` in GiB, `disk_read` in MB/s, and `gpu`, `pcie`, `cores`; a number the computer does not give, or has not been sampled yet on the first
+read, is null, and every key is there), `history` (the last
 120 of each, a second apart), `gpu_pressure` (as `memory.pressure` of `/v1/glyd/info`), `mode` (the level, or the mode of Ibis's packs), `ctx`
 and `places` (the experts' places on the GPU, where a load made them). The numbers are sampled only while a page reads them: the first read
 starts the sampling and it stops a minute after the last, so a server no page watches runs no nvidia-smi.
@@ -892,7 +893,7 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   the least they held since serving began (`base_bytes`), read once a second (`measured_at`), with requests running or none; `since`: when that passed 256 MiB (null:
   it is under that now), `most_bytes` the most since then, `last_seen` the last reading that found it; `short_steps`, `short_at`,
   `short_error`: the steps that found no memory, the last one's time and the driver's words; `sent_back`, `ended`: the requests sent back to
-  wait for it and those it ended; `holding`: whether fewer requests run together for it now; `cache_bytes`, `cache_planned_bytes`,
+  wait for it (by a step that found no memory, or for the cache made another size) and those it ended; `holding`: whether fewer requests run together for it now; `cache_bytes`, `cache_planned_bytes`,
   `cache_given_back_bytes`, `cache_resizes`, `cache_smaller_since` (`info_version` 21): the KV cache's GPU memory now, as the plan made it (0: an engine whose cache
   is not made another size), what it gave back, how many times it was made another size, and since when it holds less than the plan's (null: all of it); `words`: all of it as a line (null where
   nothing was ever taken), what `glyd ps` prints under its table, e.g. `GPU memory taken by another process: 6144 MiB since

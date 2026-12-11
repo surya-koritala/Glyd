@@ -135,6 +135,7 @@ rounded to the nearest. What that means:
 - A file with a type that is not decoded (the ternary ones, MXFP4, NVFP4) is refused, naming the
   types it holds.
 - Where the release is on the Hub, its own weights are the better choice: the same memory, and lossless.
+- `glyd rm REPO` also takes out the planning folders `glyd fit` made for the repo (a few kilobytes each, not listed).
 
 ### Quantized safetensors checkpoints
 
@@ -153,8 +154,9 @@ directory, and so does an MLX checkpoint (mlx-lm's, as the Hub's MLX repos hold 
 | bitsandbytes 4-bit, NF4 or FP4, with or without double quantization (transformers' `load_in_4bit`, unsloth's `-bnb-4bit` repos) | `bitsandbytes` | `weight` (codes), `weight.absmax`, `weight.quant_map`, `weight.nested_absmax`, `weight.nested_quant_map`, `weight.quant_state.bitsandbytes__nf4` |
 | bitsandbytes 8-bit (`load_in_8bit`, LLM.int8) | `bitsandbytes` | `weight` (8-bit codes), `SCB` |
 
-Each matrix is decoded to the values the format's own readers compute from its codes, scales and zero points (in the order of `g_idx`
-where the checkpoint has one; an MLX weight is `scale * code + bias` of its group, a row's codes one little-endian stream of bits) and held as
+Each matrix is decoded to the values the format's own readers compute from its codes and what its form stores beside them (scales and zero points; an MLX
+weight's scales and biases; a bitsandbytes weight's block maxima), in the order of `g_idx` where the checkpoint has one (an MLX weight is `scale * code + bias`
+of its group, a row's codes one little-endian stream of bits), and held as
 bf16, rounded to the nearest; the model then loads as a 16-bit one does. An MLX checkpoint's embedding and head are stored so too and are
 decoded as the other matrices are; a module the block gives its own bits (the mixed recipes, 8 bits for the embedding and some projections)
 is read at those. A bitsandbytes 4-bit weight is its code's value in the 16 of `quant_map` times its block's maximum (itself decoded from a
