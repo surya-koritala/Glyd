@@ -1,0 +1,14 @@
+openbmb/MiniCPM-V-4.7-35B-A3B: MiniCPMV4_7ForConditionalGeneration (MoE, 34.7B parameters, 3.5B active; up to 262144 tokens of context)
+GPU 0: NVIDIA GeForce RTX 4090 · 23.0 GiB free of 24.0 GiB · 1008 GB/s
+RAM: 56.0 GiB free · 16 cores · backend: CUDA (driver CUDA 13.0)
+Plan: wren (4.9 bits) · GPU 0 (NVIDIA GeForce RTX 4090) · 13722 tokens of context · ~260 tokens/s (232-286) · prompts ~12360 tokens/s
+  wren level, 13722 tokens of context: 19.7 GiB of weights on the GPU, 0.3 GiB of cache (keys and values in bf16), 2.3 GiB for the engine's work, 0.8 GiB kept free; 23.0 GiB of the NVIDIA GeForce RTX 4090's 23.0 GiB free
+  speeds: class prior: sm89's 6 records (error of one predicted from the others: -9% to +11%); a mixture of experts: no record is of one, the range at least -11% to +8% (two releases' runs on an RTX 4080 SUPER)
+  wren          19.7 GiB    13722 ctx  ~ 260 tok/s  GPU 0 (NVIDIA GeForce RTX 4090)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate by the maker's figure, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB pinned by the driver, 0 KiB locked by the load mode, 19.7 GiB left in the page cache.
+The ladder, from wren at 32768 tokens (KV type, shorter context, experts in RAM, dense layers in RAM, lower level, refuse): it loads at the wren level, 13722 tokens, with
+  1. shorter context: 13722 tokens where 32768 were wanted (no change in speed)
+  not available: the KV cache's type: this engine's cache has one type (lossless), so there is no step to a smaller one
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  wren         not measured

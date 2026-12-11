@@ -1,0 +1,7 @@
+1024 x 768: grid (2, 2), 5040 patches, 315 tokens, taken: True
+1265 x 1112: grid (3, 3), 11520 patches, 720 tokens, taken: True
+30000 x 15: grid (1, 4), 17168 patches, 1073 tokens, taken: True
+35826 x 1: grid None, 20480 patches, 1280 tokens, taken: True
+the most patches at nine slices (3 x 3), images 100 to 2,000 pixels tall and as wide to twice as wide: (11520, 2273, 2000)
+the most patches at nine slices, any shape the engine takes: (16800, 39999, 36)
+the most patches of any image the engine takes: (20480, 71708, 2) of the bound's 20480

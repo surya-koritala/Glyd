@@ -1,0 +1,12 @@
+openbmb/MiniCPM-V-4.7-1B: MiniCPMV4_7ForConditionalGeneration (dense, 1.0B parameters; up to 262144 tokens of context)
+GPU 0: NVIDIA L4 · 21.9 GiB free of 22.1 GiB · 300 GB/s (256 measured here)
+RAM: 58.8 GiB free · 16 cores · backend: CUDA (driver CUDA 13.5)
+Plan: penguin (11.5 bits) · GPU 0 (NVIDIA L4) · 32768 tokens of context · ~185 tokens/s (167-204) · prompts ~16463 tokens/s
+  penguin level, 32768 tokens of context for each of 4 users: 1.4 GiB of weights on the GPU, 1.9 GiB of cache (keys and values in bf16), 4.4 GiB for the engine's work, 0.8 GiB kept free; 8.4 GiB of the NVIDIA L4's 21.9 GiB free; stages from layer [0] on GPUs [0]
+  speeds: measured: 1 replies of this model at this level on this GPU
+  penguin        1.4 GiB    32768 ctx  ~ 185 tok/s  GPU 0 (NVIDIA L4)  <- chosen
+(decode speeds are predictions for one user at about 1,000 positions: the GPU's memory rate as measured here, each class's floor a step and shares of that rate; prompts' a share of it too)
+Load mode auto: the GPU's weights read through the page cache; 0 KiB pinned by the driver, 0 KiB locked by the load mode, 1.4 GiB left in the page cache.
+Quality against the lossless level (src/quality.rs; docs/quality.md):
+  penguin      lossless: every weight is the release's
+note: loaded here before at 32768 tokens of context, the GPU lost 1.9 GiB (the same plan: 7.7 GiB planned now)
