@@ -5105,6 +5105,9 @@ pub mod sizing {
         /// A sequence's bytes besides its tokens' (recurrent states, sliding layers' rings), and a token's keys and values in one sequence.
         pub per_seq: u64,
         pub per_token: u64,
+        /// What every user's sequence holds where they share pools of one context (`fewer`), whatever its tokens: its recurrent states and their copy at its
+        /// mark (src/dynamic/rows.rs `SeqRoom::fixed`), of `per_seq`.
+        pub per_user: u64,
         /// What the keys and values take once whatever the users, at the context (the 12-bit pages' pools': `kv12::once_bytes`; nothing for bf16 rings).
         pub once: Once,
         pub users: usize,
@@ -5139,17 +5142,20 @@ pub mod sizing {
         let reserve = reserve_of(free);
         let fixed = n.weights + n.draft + n.chunks.last().map_or(0, |c| c.1) + reserve;
         let kv = |seqs: u64, ctx: usize| n.kv(seqs, ctx);
-        // (the tokens each of `seqs` sequences has room for beside `fixed`; where something is once and grows with the context, the most that fits, found by halves
-        // below the bound without it)
-        let most = |seqs: u64| -> usize {
-            let top = (free.saturating_sub(fixed + n.per_seq * seqs + n.once.fixed) / (per * seqs)) as usize;
+        // (the keys, values and states a plan holds at the least: every user's context, or where the users share pools of blocks, every user's states and one
+        // context, as the engine sizes its pools (src/dynamic/rows.rs `page`: the plan's bytes less every user's states, then one sequence's context in every group))
+        let least = |ctx: usize| if n.fewer { n.kv_shared(users, ctx) } else { kv(users, ctx) };
+        // (the tokens of context `need` has room for beside `fixed`, `seqs` sequences holding them; where something is once and grows with the context, the most
+        // that fits, found by halves below the bound without it)
+        let most = |seqs: u64, need: &dyn Fn(usize) -> u64| -> usize {
+            let top = (free.saturating_sub(fixed + need(0)) / (per * seqs)) as usize;
             if n.once.rings.is_empty() {
                 return top;
             }
             let (mut lo, mut hi) = (0usize, top);
             while lo < hi {
                 let mid = lo + (hi - lo).div_ceil(2);
-                if fixed + kv(seqs, mid) <= free {
+                if fixed + need(mid) <= free {
                     lo = mid;
                 } else {
                     hi = mid - 1;
@@ -5157,8 +5163,8 @@ pub mod sizing {
             }
             lo
         };
-        // (the tokens each sequence has room for where all `users` hold the context, and where one does)
-        let (all, one) = (most(users), most(1));
+        // (the tokens each sequence has room for where all `users` hold the context, and where they share one's)
+        let (all, one) = (most(users, &|c| kv(users, c)), most(1, &least));
         let room = if n.fewer { one } else { all };
         let want = n.want.min(n.cap);
         let ctx = match asked {
@@ -5173,17 +5179,18 @@ pub mod sizing {
         if asked.is_some_and(|a| a > n.cap) || ctx < at.min(n.least) || ctx > room {
             let at = if asked.is_some() { at } else { ctx.max(n.least) };
             let most = (room.min(n.cap) / n.page * n.page).min(asked.unwrap_or(usize::MAX));
-            // (a scheduler of rooms is refused where one sequence does not fit: its need is one's)
-            let seqs = if n.fewer { 1 } else { users };
-            return Err(Short { need: fixed + kv(seqs, at), at, most });
+            // (a scheduler of rooms is refused where its users' states and one context do not fit)
+            return Err(Short { need: fixed + least(at), at, most });
         }
         let left = free.saturating_sub(n.weights + n.draft + reserve + kv(users, ctx));
         let chunk = n.chunks.iter().copied().find(|c| c.1 <= left).or(n.chunks.last().copied()).unwrap_or((512, 0));
         let mut p = n.plan_at(ctx, chunk, free, gpu);
         if n.fewer {
-            // (a scheduler of rooms in pools of blocks holds what the GPU has left, at most every user's context, at least one's: src/dynamic/rows.rs `page`.
-            // On an A10 (23 GB) a dense model of 36 layers of 4,096 for 8 users at 16,384 tokens was planned at 31,867 MiB, the context of all eight; the server took 21,889)
-            p.kv = p.kv.min(free.saturating_sub(p.weights + p.draft + p.work + p.reserve)).max(kv(1, ctx));
+            // (a scheduler of rooms in pools of blocks holds what the GPU has left, at most every user's context, at least every user's states and one context:
+            // src/dynamic/rows.rs `page`. On an A10 (23 GB) a dense model of 36 layers of 4,096 for 8 users at 16,384 tokens was planned at 31,867 MiB, the
+            // context of all eight; the server took 21,889. On an L4, Qwen4 at wren for 4 users at 4,096 tokens was planned at one user's states and the rest:
+            // the pools held 178 of the 256 blocks of one context beside the four users' states, refused after an 11-minute load, #1076)
+            p.kv = p.kv.min(free.saturating_sub(p.weights + p.draft + p.work + p.reserve)).max(least(ctx));
         }
         Ok(p)
     }
@@ -5211,6 +5218,12 @@ pub mod sizing {
         /// The keys and values of `seqs` sequences at `ctx` tokens: each one's, and what the 12-bit pages take once whatever the sequences (`Once`).
         pub(crate) fn kv(&self, seqs: u64, ctx: usize) -> u64 {
             seqs * (self.per_seq + ctx as u64 * self.per_token.max(1)) + self.once.at(ctx)
+        }
+
+        /// The keys, values and states of `seqs` sequences that share pools of one sequence's `ctx` tokens (`fewer`): one sequence's, and every other one's
+        /// states (`per_user`), which the engine holds for each user whatever the pools hold (src/dynamic/rows.rs `SeqRoom::least_bytes`).
+        pub(crate) fn kv_shared(&self, seqs: u64, ctx: usize) -> u64 {
+            self.kv(1, ctx) + seqs.saturating_sub(1) * self.per_user
         }
 
         /// Whether the keys and values are in the executor's 12-bit pages (a ring of them takes the pages: what they spend once is counted).
@@ -5289,6 +5302,7 @@ pub mod sizing {
             bf16: cfg.matrix_bytes(),
             per_seq: 0,
             per_token: kv_per_token(cfg, twelve),
+            per_user: 0,
             once: Once { rings: dense_rings(cfg, twelve), chunk: first, fixed: pools_of(0, &[kv_per_token(cfg, false)], served).1 },
             users: users.max(1),
             fewer: true,
@@ -5736,6 +5750,9 @@ pub mod sizing {
         pub max_pos: usize,
         pub chunk: usize,
         pub page: usize,
+        /// The tokens a block of its coarsest pool covers (src/dynamic/rows.rs `ring_groups`: 16 a block, a compressed ring's entries `ratio` tokens each):
+        /// a server's context is cut to whole blocks of it, as the pools hold a context (`Dyn::page`).
+        pub cover: usize,
         pub draft: Option<u64>,
         pub smaller: Option<Smaller>,
         pub experts: Option<Result<CacheOf, String>>,
@@ -5784,6 +5801,7 @@ pub mod sizing {
                 bf16: self.bf16,
                 per_seq: state + self.rings[t],
                 per_token: self.per[t].max(1),
+                per_user: state,
                 once: Once { rings: if twelve { self.rings12.clone() } else { Vec::new() }, chunk: self.chunk, fixed },
                 users,
                 fewer: true,
@@ -5794,9 +5812,21 @@ pub mod sizing {
                 least: LOSSY_MIN_CTX,
                 cap: self.max_pos.max(LOSSY_MIN_CTX),
                 grain: 1,
-                page: self.page,
+                // (a server's pools hold its context in whole blocks of every group (src/dynamic/rows.rs `page`: the engine's context rounded up to 16, then
+                // its blocks a group): its context is cut to whole blocks of the coarsest, so the plan's bytes a token hold it. Cut to single tokens, Qwen4's
+                // context of 5,319 tokens left its pools a block short in both groups)
+                page: if served { lcm(self.page.max(1), self.cover.max(1)) } else { self.page },
             }
         }
+    }
+
+    /// The least common multiple of two counts of tokens.
+    fn lcm(a: usize, b: usize) -> usize {
+        let (mut x, mut y) = (a, b);
+        while y > 0 {
+            (x, y) = (y, x % y);
+        }
+        a / x.max(1) * b
     }
 
     /// The weights of packs `packs` (each at the layout `own` gives its key) and tensors `kept` as they are, as a lossy level holds them, each with its bytes
@@ -6046,6 +6076,7 @@ pub mod sizing {
             max_pos: low.max_pos,
             chunk: lossy.chunk,
             page: lossy.page,
+            cover: low.rings.iter().map(|r| crate::dynamic::pages::BLOCK * r.ratio.max(1)).max().unwrap_or(crate::dynamic::pages::BLOCK),
             draft,
             smaller,
             experts,
@@ -6316,8 +6347,8 @@ pub mod sizing {
                 (need <= free)
                     .then(|| format!("glyd run {} fits: the {} level, about {} at {LOSSY_MIN_CTX} tokens of context ({})", d.repo, d.level, gib(need), d.what))
             });
-            // (the need is one sequence's: the scheduler takes fewer users where the room holds fewer, `Needs::fewer`)
-            let mut r = too_big(&name, tag, gpu, free, 1, &s, asked, draft > 0, alt);
+            // (the need is one sequence's context and, where the users have states, every user's states: the scheduler shares one context's pools, `Needs::fewer`)
+            let mut r = too_big(&name, tag, gpu, free, if n.per_user > 0 { n.users } else { 1 }, &s, asked, draft > 0, alt);
             if !also.is_empty() {
                 r.what += &also;
                 r.fix = "Close programs that use the GPU (nvidia-smi lists them) or the computer's memory, or use a GPU or a computer with more memory".into();
@@ -6378,9 +6409,9 @@ pub mod sizing {
             let (all, slot) = moved(k);
             n.weights.saturating_sub(all) + slot
         };
-        // (a server's pools hold every user's states and one user's context at the least (src/dynamic/rows.rs `page`), where the one-GPU rule takes one
-        // user's where the room holds no more: as few layers there as leave the room for that. On the RTX 4080 SUPER, Qwen3.8-27B served to 4 at wren with
-        // the fewest layers the rule took was refused at its pools, 0 MiB of them beside the states)
+        // (a server's pools hold every user's states and one user's context at the least (src/dynamic/rows.rs `page`; the one-GPU rule's least too,
+        // `Needs::kv_shared`), here every other user's sliding rings too (`per_seq`): as few layers there as leave the room for that. On the RTX 4080 SUPER,
+        // Qwen3.8-27B served to 4 at wren with the fewest layers the rule took was refused at its pools, 0 MiB of them beside the states)
         let at = |k: usize| {
             let with = |x: &Needs| Needs { weights: on_gpu(k), draft: 0, ..x.clone() };
             one_gpu_pages(&with(n), pages.map(with).as_ref(), free.saturating_sub(keep), asked, gpu).and_then(|p| {
@@ -8710,6 +8741,7 @@ pub mod sizing {
                 bf16: 0,
                 per_seq: 100,
                 per_token: 10,
+                per_user: 0,
                 once: Once::default(),
                 users,
                 fewer,
