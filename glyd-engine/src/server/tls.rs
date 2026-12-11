@@ -1376,14 +1376,16 @@ pub(crate) mod tests {
         }
     }
 
-    /// A directory of the test's own, removed at its end.
+    /// A directory of the test's own, removed at its end: a name no other program can foresee (random), made new (a name that is there already is an
+    /// error, not a directory to share), readable by this account alone.
     pub(crate) struct Dir(pub PathBuf);
 
     impl Dir {
         pub(crate) fn new(tag: &str) -> Dir {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let d = std::env::temp_dir().join(format!("glyd-tls-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-            std::fs::create_dir_all(&d).unwrap();
+            let d = std::env::temp_dir().join(format!("glyd-tls-{tag}-{}", crate::service::random_hex(16)));
+            std::fs::create_dir(&d).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
             Dir(d)
         }
 
