@@ -258,16 +258,17 @@ fn a_staged_plan_says_it_holds_one_sequence() {
 }
 
 /// #614: a model cut into stages holds every user's sequence where they fit beside the stages (each stage each user's keys, values and states of its layers,
-/// `Dyn::add_seqs`), and one where they do not, which it says. Qwen3.5-9B at penguin on two 16 GB GeForce cards (a machine of no peer access, made up):
-/// for 4 users its two stages hold 4 sequences, four times one's bytes at the same context; for 64 they hold one, and `fit` says why.
+/// `Dyn::add_seqs`), and one where they do not, which it says. Qwen3.5-9B at penguin on two 12 GB GeForce cards (a machine of no peer access, made up;
+/// one 16 GB card holds it whole since the route's work is the executor's measured one, #1081): for 4 users its two stages hold 4 sequences, four times
+/// one's bytes at the same context; for 64 they hold one, and `fit` says why.
 #[test]
 fn stages_hold_every_users_sequence_where_they_fit() {
     let q35 = json::parse(&fixture("qwen35_configs.json")).unwrap();
     let dir = model_dir("staged-many", "Qwen3.5-9B", &json::to_compact(q35.get("Qwen/Qwen3.5-9B").unwrap()));
     header_only_checkpoint(&dir, &qwen35_tensors("Qwen3.5-9B").unwrap());
-    let gpu = serde_json::json!({"name": "NVIDIA GeForce RTX 4080 SUPER", "cc": [8, 9], "total_gib": 16});
-    let machine = dir.parent().unwrap().join("2x4080s.json");
-    std::fs::write(&machine, serde_json::json!({"name": "2x4080s", "ram_free_gib": 56, "gpus": [gpu.clone(), gpu]}).to_string()).unwrap();
+    let gpu = serde_json::json!({"name": "NVIDIA GeForce RTX 4070 SUPER", "cc": [8, 9], "total_gib": 12});
+    let machine = dir.parent().unwrap().join("2x4070s.json");
+    std::fs::write(&machine, serde_json::json!({"name": "2x4070s", "ram_free_gib": 56, "gpus": [gpu.clone(), gpu]}).to_string()).unwrap();
     let plan = |users: &str| -> LoadPlan {
         let words = ["fit", &format!("{}:penguin", dir.to_str().unwrap()), "--machine", machine.to_str().unwrap(), "--context", "8192", "--users", users];
         let f = planned(&args(&words)).unwrap();
