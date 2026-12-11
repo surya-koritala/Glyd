@@ -7639,7 +7639,15 @@ pub(crate) mod tests {
         let addr = listen_with_life("127.0.0.1:0", "m", 4096, None, true, tx, Arc::new(AtomicBool::new(false)), life.clone()).unwrap();
         let (end_delay, delay_ends) = std::sync::mpsc::channel::<()>();
         let leaving = life.clone();
-        let drain = std::thread::spawn(move || crate::ops::leave(&leaving, move || drop(delay_ends.recv()), Duration::from_secs(10)));
+        let drain = std::thread::spawn(move || {
+            crate::ops::leave(
+                &leaving,
+                move || {
+                    let _ = delay_ends.recv();
+                },
+                Duration::from_secs(10),
+            )
+        });
         let t = std::time::Instant::now();
         while !life.leaving() {
             assert!(t.elapsed() < Duration::from_secs(10));
