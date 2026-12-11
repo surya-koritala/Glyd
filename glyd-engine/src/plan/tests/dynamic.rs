@@ -526,9 +526,9 @@ fn the_qwen35_layouts_penguin_is_planned_on_the_dynamic_route() {
         planned(&args(&w)).unwrap()
     };
     let penguin = format!("{model}:penguin");
-    // (an A100's bf16 matrices in penguin's 12-bit layout, which its one-token product reads faster, as an RTX A6000's (Ampere, not Ada: the one-GPU
-    // paths' choice); two RTX 3090s' in the smallest, the 12-bit one not fitting)
-    for (machine, stages, twelve) in [(a100s, 2, true), ("2x3090", 2, false), ("a100-80g", 1, true), ("a6000", 1, true)] {
+    // (an A100's bf16 matrices in penguin's 12-bit layout, which its one-token product reads faster, as an RTX A6000's and two RTX 3090s' (Ampere, not
+    // Ada: the one-GPU paths' choice; the 3090s' since the route's work is the executor's measured one, #1081, where it did not fit)
+    for (machine, stages, twelve) in [(a100s, 2, true), ("2x3090", 2, true), ("a100-80g", 1, true), ("a6000", 1, true)] {
         let f = fit(&penguin, machine, &[]);
         let p = f.plan.chosen.as_ref().and_then(|c| c.load.clone()).unwrap_or_else(|| panic!("{machine}: {:?}", f.refusal));
         let sp = p.spread.as_ref().unwrap();
