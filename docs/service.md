@@ -104,9 +104,8 @@ is made smaller. Slower, the same replies. Once the program has let its memory g
 what each model gave back under its table, for example
 
 ```
-qwen4:35b-a3b: GPU memory taken by another process: 14336 MiB since 2026-12-11T05:02:10Z; the KV cache gave 1536 MiB of its 2048 MiB back to the GPU
-since 2026-12-11T05:02:11Z; the expert cache holds 1504 MiB of its 6016 MiB on the GPU (the other experts are copied in from the computer's memory as
-they are asked for)
+Qwen/Qwen4-35B-A3B:wren: GPU memory taken by another process: 12359 MiB since 2026-12-11T05:25:57Z; the expert cache holds 3105 MiB of its 6142 MiB
+on the GPU since 2026-12-11T05:25:57Z (the other experts are copied in from the computer's memory as they are asked for)
 ```
 
 and `glyd ps --json` has each model's figures as `gpu_pressure` (the KV cache's `cache_bytes` and `cache_planned_bytes`, the expert cache's

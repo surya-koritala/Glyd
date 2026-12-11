@@ -25,12 +25,11 @@ what Glyd does when that program wants the GPU's memory, and what you see.
 `glyd ps` prints, under its table, what each model gave back:
 
 ```
-qwen4: GPU memory taken by another process: 14336 MiB since 2026-12-11T05:02:10Z; the KV cache gave 1536 MiB of its 2048 MiB back to the GPU since
-2026-12-11T05:02:11Z; the expert cache holds 1504 MiB of its 6016 MiB on the GPU (the other experts are copied in from the computer's memory as they
-are asked for)
+Qwen/Qwen4-35B-A3B:wren: GPU memory taken by another process: 12359 MiB since 2026-12-11T05:25:57Z; the expert cache holds 3105 MiB of its 6142 MiB
+on the GPU since 2026-12-11T05:25:57Z (the other experts are copied in from the computer's memory as they are asked for)
 ```
 
-and once the memory is free again, `the expert cache was made smaller (down to 1504 MiB) and holds its 6016 MiB on the GPU again`. The same figures
+and once the memory is free again, `the expert cache was made smaller (down to 540 MiB) and holds its 6142 MiB on the GPU again since ...`. The same figures
 are in `GET /v1/glyd/info`, under `memory.pressure`: `cache_bytes` and `cache_planned_bytes` for the KV cache, `expert_cache_bytes` and
 `expert_cache_planned_bytes` for the expert cache's places, now and as loaded.
 

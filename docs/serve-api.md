@@ -1751,8 +1751,8 @@ same kernels, so every reply is the one it was to be: slower while the places ar
 KV cache made smaller, as above (and where the GPU has no memory left even for a layer's fewer places, the KV cache gives its memory first). Once the
 program has held no memory past 256 MiB for 10 seconds the places are as many as loaded again at once, the requests running on. `memory.pressure` says
 what the places hold now and as loaded (`expert_cache_bytes`, `expert_cache_planned_bytes`), and `glyd ps` says it in words (`the expert cache holds
-2048 MiB of its 8192 MiB on the GPU since ... (the other experts are copied in from the computer's memory as they are asked for)`, then `the expert cache
-was made smaller (down to 2048 MiB) and holds its 8192 MiB on the GPU again since ...`). These places are those of the Moe kind's block at a block level
+3105 MiB of its 6142 MiB on the GPU since ... (the other experts are copied in from the computer's memory as they are asked for)`, then `the expert cache
+was made smaller (down to 540 MiB) and holds its 6142 MiB on the GPU again since ...`). These places are those of the Moe kind's block at a block level
 (kestrel, linnet, wren: Qwen4 and the other families whose experts the kind's block holds) and at penguin (a tiered pack's places). Places kept as they
 are, whatever another program wants: FP8 experts as released (GLM-5.3 and GLM-5.3-Flash in FP8), hummingbird directories and Ibis's codes packs,
 Kimi-K3's and DeepSeek-V4's blocks, a layer whose calls are planned on the GPU, and every layer across GPUs. A request sent back for the KV cache runs
