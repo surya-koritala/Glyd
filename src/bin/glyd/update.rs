@@ -1653,11 +1653,34 @@ mod tests {
         assert!(super::hold(&t.0).err().unwrap_or_default().contains("another glyd update is downloading"));
     }
 
+    /// Whether the test `name` of this module runs here: yes in a process of its own (this test program started again with that test alone), no in this
+    /// one once that process passed. A lock let go of here is held on by a program another test's thread was starting, until that program's exec; a test
+    /// that lets go of the staging lock and asks at once whether it is free needs a process where no other thread starts programs. (On an arm64 machine of
+    /// CI's the lock let go of was said to be held.)
+    #[cfg(feature = "update")]
+    fn alone(name: &str) -> bool {
+        if std::env::var_os("GLYD_UPDATE_TEST_ALONE").is_some() {
+            return true;
+        }
+        let name = format!("update::tests::{name}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads", "1"])
+            .env("GLYD_UPDATE_TEST_ALONE", "1")
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains(" 1 passed"), "{name} in a process of its own:\n{said}");
+        false
+    }
+
     /// A second `glyd update` while one is downloading said "A download was cut off: cosign, 114.2 MB so far" of the download that was running, then refused:
     /// the part of a download another update is making is not cut off, and only the refusal is said. A part left by one that ended is cut off still.
     #[cfg(feature = "update")]
     #[test]
     fn the_download_another_update_is_making_is_not_said_to_be_cut_off() {
+        if !alone("the_download_another_update_is_making_is_not_said_to_be_cut_off") {
+            return;
+        }
         let t = Tmp::new("running");
         let cli = t.0.join("cli");
         let w = staging_of(&cli);
