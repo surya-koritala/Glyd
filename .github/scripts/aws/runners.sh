@@ -745,13 +745,25 @@ case "${1:-tick}" in
         *"runs?status=in_progress"*) cat "$fx/runs.json" ;;
         "api -X POST repos/owner/repo/actions/jobs/"*) echo "job ${4#repos/owner/repo/actions/jobs/}" >> "$fx/calls" ;;
         "api -X POST "*) echo "${4##*/runs/}" >> "$fx/calls" ;;
-        # (a run's failed jobs' ids, $fx/failed-RUN; a job's annotations, $fx/ann-ID; the failed runs, $fx/failed-runs.json)
+        # (a run's failed jobs' ids, $fx/failed-RUN; a job's annotations, $fx/ann-ID (JSON; none: []); the failed runs, $fx/failed-runs.json)
         *"workflows/ci.yml/runs?status=failure"*) cat "$fx/failed-runs.json" ;;
         "api repos/owner/repo/actions/runs/"*"/jobs?filter=latest"*) r=${2#repos/owner/repo/actions/runs/}; cat "$fx/failed-${r%%/*}" ;;
-        "api repos/owner/repo/check-runs/"*) r=${2#repos/owner/repo/check-runs/}; cat "$fx/ann-${r%%/*}" 2> /dev/null ;;
-        # (a run's status and attempt, $fx/run-ID.json; a job's conclusion, $fx/job-ID.json)
+        "api repos/owner/repo/check-runs/"*)
+          r=${2#repos/owner/repo/check-runs/}; r=${r%%/*}
+          if [ -e "$fx/ann-$r.fail" ]; then echo "gh: Server Error (HTTP 502)" >&2; return 1; fi
+          cat "$fx/ann-$r" 2> /dev/null || echo '[]' ;;
+        # (a run's status and attempt, $fx/run-ID.json; a job's conclusion and steps, $fx/job-ID.json)
         "api repos/owner/repo/actions/runs/"*) cat "$fx/run-${2##*/}.json" ;;
-        "api repos/owner/repo/actions/jobs/"*/logs) cat "$fx/log-$(basename "$(dirname "$2")")" 2> /dev/null ;;
+        # (a job's log, $fx/log-ID, as gh 2.106 gives it: one with terminal escape sequences only with --allow-escape-sequences; as gh 2.46, $fx/gh-old:
+        # that flag unknown)
+        "api --allow-escape-sequences repos/owner/repo/actions/jobs/"*/logs)
+          if [ -e "$fx/gh-old" ]; then echo "unknown flag: --allow-escape-sequences" >&2; return 1; fi
+          cat "$fx/log-$(basename "$(dirname "$3")")" 2> /dev/null ;;
+        "api repos/owner/repo/actions/jobs/"*/logs)
+          if [ ! -e "$fx/gh-old" ] && grep -q $'\033' "$fx/log-$(basename "$(dirname "$2")")" 2> /dev/null; then
+            echo "the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway" >&2; return 1
+          fi
+          cat "$fx/log-$(basename "$(dirname "$2")")" 2> /dev/null ;;
         "api repos/owner/repo/actions/jobs/"*) cat "$fx/job-${2##*/}.json" ;;
         *) bad "gh $*" ;;
       esac
@@ -887,7 +899,7 @@ case "${1:-tick}" in
       {id: 404, run_attempt: 1, updated_at: ($t - 7200 | todate)}]}' > "$fx/failed-runs.json"
     printf '4001\n' > "$fx/failed-400"; printf '4011\n4012\n' > "$fx/failed-401"; printf '4021\n' > "$fx/failed-402"; printf '4031\n' > "$fx/failed-403"
     for j in 4001 4011 4021; do echo "##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped" > "$fx/log-$j"; done
-    echo "tests failed" > "$fx/log-4012"; echo "The self-hosted runner: aws-ci-cpu-1 lost communication with the server." > "$fx/ann-4031"
+    echo "tests failed" > "$fx/log-4012"; jq -n '[{message: "The self-hosted runner: aws-ci-cpu-1 lost communication with the server."}]' > "$fx/ann-4031"
     : > "$fx/calls"; echo '{}' > "$work/l.json"
     lost "$work/l.json" 2> /dev/null
     [ "$(sort "$fx/calls" | tr '\n' ' ')" = "400/rerun-failed-jobs 403/rerun-failed-jobs " ] \
@@ -895,10 +907,49 @@ case "${1:-tick}" in
       || bad "the runs whose jobs died with their runners: calls '$(cat "$fx/calls")', $(jq -c .lost "$work/l.json")"
     NOW=$((NOW + 200)); lost "$work/l.json" 2> /dev/null
     [ "$(wc -l < "$fx/calls" | tr -d ' ')" = 2 ] || bad "a run whose jobs died with their runners was run again twice: $(cat "$fx/calls")"
+
+    # Run 48555046481 (2026-12-10, tests-a of 4ee98dab12, its spot machine taken back at 13:25 UTC) as GitHub gave it: the job `failure`, the step it was
+    # on `cancelled`, the rest skipped; its one annotation "The operation was canceled."; its log, colour codes and all, with the shutdown signal, which
+    # gh 2.106 gives only with --allow-escape-sequences. It opened the rolling issue. Run 405 is it; 406 the same with its log not to be had (its record
+    # says it); 407 a job past its time limit (the same steps; its annotation says so): left; 408 a job whose step failed as its machine went down
+    # (exit 143), its log alone saying the shutdown signal. With gh 2.106 and with gh 2.46 (no such flag).
+    lostjob() { # id step-conclusion annotation...
+      local id=$1 st=$2; shift 2
+      jq -n --arg st "$st" '{conclusion: "failure", steps: [{name: "Set up job", conclusion: "success"}, {name: "Run actions/checkout", conclusion: "success"},
+        {name: "The engine'"'"'s tests, part a (the development build)", conclusion: $st}, {name: "The engine'"'"'s tests, part b", conclusion: "skipped"},
+        {name: "Complete job", conclusion: "success"}]}' > "$fx/job-$id.json"
+      printf '%s\n' "$@" | jq -R . | jq -s 'map({message: .})' > "$fx/ann-$id"
+    }
+    lostjob 4051 cancelled "The operation was canceled."; lostjob 4061 cancelled "The operation was canceled."
+    lostjob 4071 cancelled "The job running on runner aws-ci-cpu-1 has exceeded the maximum execution time of 30 minutes." "The operation was canceled."
+    lostjob 4081 failure "Process completed with exit code 143."
+    for j in 4051 4071 4081; do
+      printf '2026-12-10T13:25:10.7620885Z test logits::tests::mistral_noise_floor ... \033[33mignored\033[0m\n' > "$fx/log-$j"
+      printf '2026-12-10T13:25:14.4147467Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped\n' >> "$fx/log-$j"
+      printf '2026-12-10T13:25:17.8152484Z ##[error]The operation was canceled.\n' >> "$fx/log-$j"
+    done
+    sed -i.bak '/shutdown signal/d' "$fx/log-4071"
+    for v in 2.106 2.46; do
+      [ "$v" = 2.46 ] && touch "$fx/gh-old"
+      jq -n --argjson t "$NOW" '{workflow_runs: [{id: 405, run_attempt: 1, updated_at: ($t - 60 | todate)}, {id: 406, run_attempt: 1, updated_at: ($t - 60 | todate)},
+        {id: 407, run_attempt: 1, updated_at: ($t - 60 | todate)}, {id: 408, run_attempt: 1, updated_at: ($t - 60 | todate)}]}' > "$fx/failed-runs.json"
+      for r in 405 406 407 408; do echo "${r}1" > "$fx/failed-$r"; done
+      : > "$fx/calls"; echo '{}' > "$work/l.json"
+      lost "$work/l.json" 2> /dev/null
+      [ "$(sort "$fx/calls" | tr '\n' ' ')" = "405/rerun-failed-jobs 406/rerun-failed-jobs 408/rerun-failed-jobs " ] \
+        && jq -e '[.lost[] | "\(.run) \(.fate)"] == ["405 run again", "406 run again", "407 left: a job failed of itself", "408 run again"]' "$work/l.json" > /dev/null \
+        || bad "gh $v: run 48555046481's shape and its kin: calls '$(cat "$fx/calls")', $(jq -c .lost "$work/l.json")"
+      # (the record alone, with no annotation read: not enough, as a job past its time limit has the same steps)
+      touch "$fx/ann-4061.fail"
+      if died_with_runner owner/repo 4061 2> /dev/null; then bad "gh $v: a job's record alone, its annotations not read, was taken for a lost machine"; fi
+      rm "$fx/ann-4061.fail"
+    done
+    rm -f "$fx/gh-old"
     say "selftest: a fork's pull request is not served; a launch is refused \$0.20 under CI's day cap and near Glyd's month cap; Starlings is not counted;" \
       "a ledger not read is never written, one read keeps each day's higher count; a taken job is not counted as queued; a run whose macOS job waited" \
       "10 minutes is listed in MACOS_FALLBACK, cancelled and run again, once; a job whose spot machine AWS took back is recorded, run again once its run" \
-      "has ended, on an on-demand machine, once; a run whose every failed job died with its runner has its failed jobs run again, once" ;;
+      "has ended, on an on-demand machine, once; a run whose every failed job died with its runner has its failed jobs run again, once, run" \
+      "48555046481's shape among them (by its record, and by its log with gh 2.106 and 2.46), and not a job past its time limit" ;;
   status)
     L="$work/ledger.json"
     load_ledger "$L" || echo '{}' > "$L"
