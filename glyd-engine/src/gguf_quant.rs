@@ -20,11 +20,17 @@
 //! | IQ4_XS | 136 | f16 `d`, 2 bytes of high scale bits, 4 bytes of low ones (eight 6-bit scales, one a 32 values), 128 bytes of codes | `(d * (scale - 32)) * LEVELS[c]` |
 //! | IQ3_XXS | 98 | f16 `d`, 64 bytes of point indexes (two a group of 8 values), eight 32-bit numbers (one a 32 values: a 4-bit scale and four 7-bit sign fields) | `((d * (0.5 + scale)) * 0.5) * level * sign` |
 //! | IQ3_S | 110 | f16 `d`, 64 bytes of point indexes' low 8 bits, 8 bytes of their ninth bits, 32 bytes of signs, 4 bytes of 4-bit scales | `(d * (1 + 2 * scale)) * level * sign` |
+//! | IQ2_XXS | 66 | f16 `d`, eight bytes a 32 values: four point indexes, a 32-bit number of a 4-bit scale and four 7-bit sign fields | `((d * (0.5 + scale)) * 0.25) * level * sign` |
+//! | IQ2_XS | 74 | f16 `d`, 32 16-bit numbers (a 9-bit point index and a 7-bit sign field a group of 8), 8 bytes of two 4-bit scales | the same, a scale a 16 values |
+//! | IQ2_S | 82 | f16 `d`, 32 bytes of point indexes' low 8 bits, 32 bytes of signs, 8 bytes of their high 2 bits, 8 bytes of two 4-bit scales | the same |
+//! | IQ1_S | 50 | f16 `d`, 32 bytes of point indexes' low 8 bits, eight 16-bit numbers (high 3 bits of four indexes, a 3-bit scale, the shift's sign) | `(d * (2 * scale + 1)) * (level + shift)`, the shift 1/8 or -1/8 |
+//! | IQ1_M | 56 | 32 bytes of point indexes' low 8 bits, 16 bytes of their high 3 bits and shifts' signs, 8 bytes of 3-bit scales holding `d`'s 16 bits | the same, a scale a 16 values |
 //!
 //! In the 32-value types byte `j`'s low four bits are value `j` and its high four value `j + 16`; IQ4_XS's codes are eight such runs of 16 bytes. Where a
 //! k-quant's codes lie is said at each type's function below. The two IQ4 types' four-bit codes are not a level each but an index into the format's 16
 //! levels (`LEVELS`), spaced more closely near zero. The IQ3 types' indexes name a point of a grid (`gguf_iq_grids`: four values, each one of eight
-//! levels), and every value carries its own sign; IQ3_XXS keeps only even patterns of signs (`signs`). The IQ2 and IQ1 types are not decoded here.
+//! levels), and every value carries its own sign; IQ3_XXS and the IQ2 types keep only even patterns of signs (`signs`). The IQ2 types' points are of
+//! eight values of three levels each, and the IQ1 types' of eight values of -1, 0 and 1, each value shifted an eighth up or down by its group's sign.
 
 use crate::gguf::f16_to_f32;
 use crate::gguf_iq_grids as grids;
@@ -40,13 +46,18 @@ pub const Q3_K: u32 = 11;
 pub const Q4_K: u32 = 12;
 pub const Q5_K: u32 = 13;
 pub const Q6_K: u32 = 14;
+pub const IQ2_XXS: u32 = 16;
+pub const IQ2_XS: u32 = 17;
 pub const IQ3_XXS: u32 = 18;
+pub const IQ1_S: u32 = 19;
 pub const IQ4_NL: u32 = 20;
 pub const IQ3_S: u32 = 21;
+pub const IQ2_S: u32 = 22;
 pub const IQ4_XS: u32 = 23;
+pub const IQ1_M: u32 = 29;
 
 /// The names of the types decoded, as a refusal lists them.
-pub const NAMES: &str = "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS and IQ3_S";
+pub const NAMES: &str = "Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S and IQ1_M";
 
 /// The 16 levels an IQ4_NL or IQ4_XS code stands for (the format's, the same in every file), each times the block's or the run's scale.
 const LEVELS: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
@@ -68,6 +79,11 @@ pub fn block(ty: u32) -> Option<(usize, usize)> {
         IQ4_XS => (256, 136),
         IQ3_XXS => (256, 98),
         IQ3_S => (256, 110),
+        IQ2_XXS => (256, 66),
+        IQ2_XS => (256, 74),
+        IQ2_S => (256, 82),
+        IQ1_S => (256, 50),
+        IQ1_M => (256, 56),
         _ => return None,
     })
 }
@@ -287,6 +303,101 @@ fn iq3_s(b: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Level `j` of a point of eight values, two bits a value.
+fn level2<T: Copy + Into<f32>>(point: u16, j: usize, levels: &[T; 3]) -> f32 {
+    levels[((point >> (2 * j)) & 3) as usize].into()
+}
+
+/// The 4-bit scale `s` of an IQ2 type's 16 values as a factor of `d`.
+fn quarter(d: f32, s: u8) -> f32 {
+    d * (0.5 + s as f32) * 0.25
+}
+
+/// IQ2_XXS: each 32 values are eight bytes at `2 + 8 * run`: four point indexes (a group of 8 each), then a 32-bit number whose top four bits are the
+/// run's scale and whose four 7-bit fields from its lowest bit are the groups' signs.
+fn iq2_xxs(b: &[u8], out: &mut [f32]) {
+    let d = half(b, 0);
+    for (r, run) in out.chunks_exact_mut(32).enumerate() {
+        let at = 2 + 8 * r;
+        let w = u32::from_le_bytes([b[at + 4], b[at + 5], b[at + 6], b[at + 7]]);
+        let db = quarter(d, (w >> 28) as u8);
+        for (i, o) in run.iter_mut().enumerate() {
+            let (g, j) = (i / 8, i % 8);
+            *o = db * level2(grids::IQ2XXS[b[at + g] as usize], j, &grids::IQ2_LEVELS) * sign(signs(w >> (7 * g)), j);
+        }
+    }
+}
+
+/// IQ2_XS: a 16-bit number a group of 8 values (at `2 + 2 * group`): its low 9 bits the point's index, its top 7 the signs' field; then a byte a 32
+/// values (at `66 + run`) of two 4-bit scales, the low one the run's first 16 values'.
+fn iq2_xs(b: &[u8], out: &mut [f32]) {
+    let d = half(b, 0);
+    for (r, run) in out.chunks_exact_mut(32).enumerate() {
+        let s = b[66 + r];
+        let db = [quarter(d, s & 15), quarter(d, s >> 4)];
+        for (i, o) in run.iter_mut().enumerate() {
+            let (g, j) = (i / 8, i % 8);
+            let q = u16::from_le_bytes([b[2 + 2 * (4 * r + g)], b[3 + 2 * (4 * r + g)]]);
+            *o = db[g / 2] * level2(grids::IQ2XS[(q & 511) as usize], j, &grids::IQ2_LEVELS) * sign(signs((q >> 9) as u32), j);
+        }
+    }
+}
+
+/// IQ2_S: 32 bytes of point indexes' low 8 bits (a group of 8 values each, at `2 + 4 * run + group`), 32 bytes of signs (at `34 + ...`, bit `j` value
+/// `j`'s), a byte a 32 values of the indexes' high two bits (at `66 + run`, bits `2 * group`), and the scales as IQ2_XS's (at `74 + run`).
+fn iq2_s(b: &[u8], out: &mut [f32]) {
+    let d = half(b, 0);
+    for (r, run) in out.chunks_exact_mut(32).enumerate() {
+        let s = b[74 + r];
+        let db = [quarter(d, s & 15), quarter(d, s >> 4)];
+        for (i, o) in run.iter_mut().enumerate() {
+            let (g, j) = (i / 8, i % 8);
+            let index = b[2 + 4 * r + g] as usize | (((b[66 + r] >> (2 * g)) & 3) as usize) << 8;
+            *o = db[g / 2] * level2(grids::IQ2S[index], j, &grids::IQ2_LEVELS) * sign(b[34 + 4 * r + g], j);
+        }
+    }
+}
+
+/// The shift every IQ1 value has from its point's level: plus or minus an eighth.
+const IQ1_DELTA: f32 = 0.125;
+
+/// IQ1_S: 32 bytes of point indexes' low 8 bits (a group of 8 values each, at `2 + 4 * run + group`), then a 16-bit number a 32 values (at
+/// `34 + 2 * run`): three high bits of each group's index (bits `3 * group`), the run's 3-bit scale (bits 12..15, standing for `2 s + 1`) and the
+/// shift's sign (bit 15).
+fn iq1_s(b: &[u8], out: &mut [f32]) {
+    let d = half(b, 0);
+    for (r, run) in out.chunks_exact_mut(32).enumerate() {
+        let h = u16::from_le_bytes([b[34 + 2 * r], b[35 + 2 * r]]);
+        let dl = d * (2 * ((h >> 12) & 7) as i32 + 1) as f32;
+        let delta = if h & 0x8000 != 0 { -IQ1_DELTA } else { IQ1_DELTA };
+        for (i, o) in run.iter_mut().enumerate() {
+            let (g, j) = (i / 8, i % 8);
+            let index = b[2 + 4 * r + g] as usize | (((h >> (3 * g)) & 7) as usize) << 8;
+            *o = dl * (level2(grids::IQ1S[index], j, &grids::IQ1_LEVELS) + delta);
+        }
+    }
+}
+
+/// IQ1_M: no f16 of its own: 32 bytes of point indexes' low 8 bits (at `4 * run + group`), 16 bytes holding, for each group of 8, three high bits of its
+/// index and its shift's sign (a byte two groups, at `32 + 2 * run + group / 2`: the even group's bits 0..3, the odd one's 4..7), and 8 bytes read as
+/// four 16-bit numbers: the 3-bit scales (number `run / 2`, bits `6 * (run % 2)` for the run's first 16 values, 3 more for its second) and, in the top
+/// four bits of the four numbers, the f16 `d` (the first number's its lowest four bits).
+fn iq1_m(b: &[u8], out: &mut [f32]) {
+    let sc: [u16; 4] = std::array::from_fn(|k| u16::from_le_bytes([b[48 + 2 * k], b[49 + 2 * k]]));
+    let d = f16_to_f32((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+    for (r, run) in out.chunks_exact_mut(32).enumerate() {
+        let s = sc[r / 2] >> (6 * (r % 2));
+        let dl = [d * (2 * (s & 7) as i32 + 1) as f32, d * (2 * ((s >> 3) & 7) as i32 + 1) as f32];
+        for (i, o) in run.iter_mut().enumerate() {
+            let (g, j) = (i / 8, i % 8);
+            let h = b[32 + 2 * r + g / 2] >> (4 * (g % 2));
+            let index = b[4 * r + g] as usize | ((h & 7) as usize) << 8;
+            let delta = if h & 8 != 0 { -IQ1_DELTA } else { IQ1_DELTA };
+            *o = dl[g / 2] * (level2(grids::IQ1S[index], j, &grids::IQ1_LEVELS) + delta);
+        }
+    }
+}
+
 /// The values of the whole blocks `bytes` of type `ty`, added to `out`. False (and nothing added) for a type not decoded here or bytes that are not
 /// whole blocks.
 pub fn dequantize(ty: u32, bytes: &[u8], out: &mut Vec<f32>) -> bool {
@@ -308,7 +419,12 @@ pub fn dequantize(ty: u32, bytes: &[u8], out: &mut Vec<f32>) -> bool {
         IQ4_NL => iq4_nl,
         IQ4_XS => iq4_xs,
         IQ3_XXS => iq3_xxs,
-        _ => iq3_s,
+        IQ3_S => iq3_s,
+        IQ2_XXS => iq2_xxs,
+        IQ2_XS => iq2_xs,
+        IQ2_S => iq2_s,
+        IQ1_S => iq1_s,
+        _ => iq1_m,
     };
     let start = out.len();
     out.resize(start + bytes.len() / size * values, 0.0);
@@ -576,6 +692,10 @@ mod tests {
             assert!(grid.windows(2).all(|w| w[0] < w[1]), "{name}");
             assert!(grid.iter().all(|&p| p < 1 << 12), "{name}: four values of three bits");
         }
+        for (name, grid) in [("IQ2_XXS", &grids::IQ2XXS[..]), ("IQ2_XS", &grids::IQ2XS[..]), ("IQ2_S", &grids::IQ2S[..]), ("IQ1", &grids::IQ1S[..])] {
+            assert!(grid.windows(2).all(|w| w[0] < w[1]), "{name}");
+            assert!(grid.iter().all(|&p| (0..8).all(|j| (p >> (2 * j)) & 3 < 3)), "{name}: eight values of three levels");
+        }
         assert!(grids::IQ3XXS_LEVELS.windows(2).all(|w| w[0] < w[1]) && grids::IQ3S_LEVELS.windows(2).all(|w| w[0] < w[1]));
         for field in 0..128 {
             let s = signs(field);
@@ -646,6 +766,137 @@ mod tests {
         }
     }
 
+    /// One block of each IQ2 and IQ1 type worked by hand: the values written out, not computed by the test.
+    #[test]
+    fn iq2_and_iq1_blocks_worked_by_hand() {
+        // IQ2_XXS: d = 1 (0x3c00); run 0's indexes 0 (point 0: eight levels 8) and 1 (point 1: 43, then 8), its number's scale 3 (1 * 3.5 * 0.25 =
+        // 0.875) and group 0's sign field 3 (values 0 and 1 minus: even); run 1 all 0 (0.125)
+        let mut b = vec![0x00, 0x3c, 0x00, 0x01, 0x00, 0x00];
+        b.extend(0x3000_0003u32.to_le_bytes());
+        b.resize(66, 0);
+        let v = decoded(IQ2_XXS, &b);
+        assert_eq!((v[0], v[1], v[2], v[8], v[9], v[32]), (-7.0, -7.0, 7.0, 37.625, 7.0, 1.0));
+        // IQ2_XS: d = 1; group 0's number 0x0201 (point 1, sign field 1: value 0 minus and value 7 to make it even); run 0's scales 1 (groups 0 and 1:
+        // 1.5 * 0.25 = 0.375) and 2 (groups 2 and 3: 0.625)
+        let mut b = vec![0x00, 0x3c, 0x01, 0x02];
+        b.resize(74, 0);
+        b[66] = 0x21;
+        let v = decoded(IQ2_XS, &b);
+        assert_eq!((v[0], v[1], v[7], v[8], v[16], v[32]), (-16.125, 3.0, -3.0, 3.0, 5.0, 1.0));
+        // IQ2_S: d = 1; group 0's index 1 (point 1), group 1's 0 with high bits 1 (point 256: 25, 25, 25, 25, 25, 8, 25, 8), group 0's signs 0x01;
+        // run 0's scales as IQ2_XS's
+        let mut b = vec![0x00, 0x3c, 0x01];
+        b.resize(82, 0);
+        (b[34], b[66], b[74]) = (0x01, 0x04, 0x21);
+        let v = decoded(IQ2_S, &b);
+        assert_eq!((v[0], v[1], v[8], v[13], v[14], v[16]), (-16.125, 3.0, 9.375, 3.0, 9.375, 5.0));
+        // IQ1_S: d = 1; group 1's index 1 (point 1: 1, then -1); run 0's number 0x9000: scale 1 (3), the shift minus; run 1's 0 (1, the shift plus)
+        let mut b = vec![0x00, 0x3c, 0x00, 0x01];
+        b.resize(50, 0);
+        (b[34], b[35]) = (0x00, 0x90);
+        let v = decoded(IQ1_S, &b);
+        assert_eq!((v[0], v[8], v[9], v[32]), (-3.375, 2.625, -3.375, -0.875));
+        // IQ1_M: d = 1 (0x3c00: its four 4-bit parts at the top of the four 16-bit numbers of scales, lowest first); run 0's scales 1 (3, its first 16
+        // values) and 2 (5, the next 16); group 1's index 1; group 0's shift minus (bit 3 of byte 32), the others plus; runs 1 to 7 scale 0 (1)
+        let mut b = vec![0x00, 0x01];
+        b.resize(56, 0);
+        b[32] = 0x08;
+        b[48..56].copy_from_slice(&[0x11, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x30]);
+        let v = decoded(IQ1_M, &b);
+        assert_eq!((v[0], v[8], v[9], v[16], v[32], v[64]), (-3.375, 3.375, -2.625, -4.375, -0.875, -0.875));
+    }
+
+    /// The IQ2 and IQ1 types: indexes, scales, signs and shifts packed by the format's definition, and the values the definition gives them.
+    #[test]
+    fn iq2_and_iq1_decode_to_their_definition() {
+        let mut s = Seq(7);
+        let point = |grid: &[u16], index: u32, j: usize| ((grid[index as usize] >> (2 * j)) & 3) as usize;
+        let minus = |signs: u32, j: usize| if (signs >> j) & 1 == 1 { -1.0 } else { 1.0 };
+        let even = |field: u32| field | (field.count_ones() % 2) << 7;
+        let quarter = |d: u16, s: u32| h(d) * (0.5 + s as f32) * 0.25;
+        let level2 = |grid: &[u16], index: u32, j: usize| grids::IQ2_LEVELS[point(grid, index, j)] as f32;
+        let level1 = |index: u32, j: usize| grids::IQ1_LEVELS[point(&grids::IQ1S, index, j)] as f32;
+        let shift = |neg: u32| if neg == 1 { -0.125 } else { 0.125 };
+        for round in 0..64 {
+            let d = s.half();
+            // IQ2_XXS: a run's four indexes, then its number (sign fields in bits 0..28, the scale above)
+            let (index, field, scale) = (s.codes(32, 256), s.codes(32, 128), s.codes(8, 16));
+            let mut b = d.to_le_bytes().to_vec();
+            for r in 0..8 {
+                b.extend(index[4 * r..4 * r + 4].iter().map(|&x| x as u8));
+                b.extend(((0..4).map(|g| field[4 * r + g] << (7 * g)).sum::<u32>() | scale[r] << 28).to_le_bytes());
+            }
+            assert_eq!(b.len(), 66);
+            let want: Vec<f32> = (0..256)
+                .map(|i| {
+                    let (r, g, j) = (i / 32, i % 32 / 8, i % 8);
+                    quarter(d, scale[r]) * level2(&grids::IQ2XXS, index[4 * r + g], j) * minus(even(field[4 * r + g]), j)
+                })
+                .collect();
+            same(&decoded(IQ2_XXS, &b), &want, &format!("IQ2_XXS block {round}"));
+            // IQ2_XS: a 16-bit number a group (index below, sign field above bit 9), a byte of two scales a run
+            let (index, field, scales) = (s.codes(32, 512), s.codes(32, 128), s.codes(8, 256));
+            let mut b = d.to_le_bytes().to_vec();
+            b.extend((0..32).flat_map(|k| ((index[k] | field[k] << 9) as u16).to_le_bytes()));
+            b.extend(scales.iter().map(|&x| x as u8));
+            assert_eq!(b.len(), 74);
+            let want: Vec<f32> = (0..256)
+                .map(|i| {
+                    let (r, g, j) = (i / 32, i % 32 / 8, i % 8);
+                    let k = 4 * r + g;
+                    quarter(d, (scales[r] >> (4 * (g / 2))) & 15) * level2(&grids::IQ2XS, index[k], j) * minus(even(field[k]), j)
+                })
+                .collect();
+            same(&decoded(IQ2_XS, &b), &want, &format!("IQ2_XS block {round}"));
+            // IQ2_S: indexes' low bytes, sign bytes, the indexes' high two bits four a byte, scales
+            let (index, sign_bytes, scales) = (s.codes(32, 1024), s.codes(32, 256), s.codes(8, 256));
+            let mut b = d.to_le_bytes().to_vec();
+            b.extend(index.iter().map(|&x| x as u8));
+            b.extend(sign_bytes.iter().map(|&x| x as u8));
+            b.extend((0..8).map(|r| (0..4).map(|g| ((index[4 * r + g] >> 8) as u8) << (2 * g)).sum::<u8>()));
+            b.extend(scales.iter().map(|&x| x as u8));
+            assert_eq!(b.len(), 82);
+            let want: Vec<f32> = (0..256)
+                .map(|i| {
+                    let (r, g, j) = (i / 32, i % 32 / 8, i % 8);
+                    let k = 4 * r + g;
+                    quarter(d, (scales[r] >> (4 * (g / 2))) & 15) * level2(&grids::IQ2S, index[k], j) * minus(sign_bytes[k], j)
+                })
+                .collect();
+            same(&decoded(IQ2_S, &b), &want, &format!("IQ2_S block {round}"));
+            // IQ1_S: indexes' low bytes, then a 16-bit number a run (the indexes' high three bits, the scale at bit 12, the shift's sign at 15)
+            let (index, scale, neg) = (s.codes(32, 2048), s.codes(8, 8), s.codes(8, 2));
+            let mut b = d.to_le_bytes().to_vec();
+            b.extend(index.iter().map(|&x| x as u8));
+            b.extend((0..8).flat_map(|r| (((0..4).map(|g| (index[4 * r + g] >> 8) << (3 * g)).sum::<u32>() | scale[r] << 12 | neg[r] << 15) as u16).to_le_bytes()));
+            assert_eq!(b.len(), 50);
+            let want: Vec<f32> = (0..256)
+                .map(|i| {
+                    let (r, g, j) = (i / 32, i % 32 / 8, i % 8);
+                    h(d) * (2 * scale[r] + 1) as f32 * (level1(index[4 * r + g], j) + shift(neg[r]))
+                })
+                .collect();
+            same(&decoded(IQ1_S, &b), &want, &format!("IQ1_S block {round}"));
+            // IQ1_M: indexes' low bytes; a byte two groups (each half: the index's high three bits, the shift's sign); four 16-bit numbers of two runs'
+            // four 3-bit scales each, d's four bits at the top of each
+            let (index, neg, scale) = (s.codes(32, 2048), s.codes(32, 2), s.codes(16, 8));
+            let mut b: Vec<u8> = index.iter().map(|&x| x as u8).collect();
+            b.extend((0..16).map(|k| (((index[2 * k] >> 8) | neg[2 * k] << 3) | ((index[2 * k + 1] >> 8) | neg[2 * k + 1] << 3) << 4) as u8));
+            b.extend((0..4).flat_map(|k| {
+                let runs = (0..4).map(|n| scale[4 * k + n] << (3 * n)).sum::<u32>();
+                ((runs | ((d as u32 >> (4 * k)) & 15) << 12) as u16).to_le_bytes()
+            }));
+            assert_eq!(b.len(), 56);
+            let want: Vec<f32> = (0..256)
+                .map(|i| {
+                    let (r, g, j) = (i / 32, i % 32 / 8, i % 8);
+                    h(d) * (2 * scale[2 * r + g / 2] + 1) as f32 * (level1(index[4 * r + g], j) + shift(neg[4 * r + g]))
+                })
+                .collect();
+            same(&decoded(IQ1_M, &b), &want, &format!("IQ1_M block {round}"));
+        }
+    }
+
     /// Blocks cut from the middle of tensors of released quantized files (LFM3-1.7B's Q4_K_M, Q5_K_M, Q8_0 and Q4_0 files; Granite 4.2 3B's Q2_K, Q3_K_M,
     /// Q4_1, Q5_0 and Q5_1 files; A.X-K2's IQ4_XS file, its IQ4_XS and IQ4_NL tensors), each with the values llama.cpp's own dequantization gave it (the
     /// same file rewritten in F32 by llama-quantize, benchmarks/gpu/rtx4080s-gguf-quantized-2026-12-06 and benchmarks/gpu/m3-verification-2026-12-10/gguf;
@@ -664,7 +915,7 @@ mod tests {
             same(&decoded(ty, &bytes("blocks")), &want, &format!("{} of {}, {} from value {}", text("type"), text("file"), text("tensor"), v["first"]));
             seen.push(text("type"));
         }
-        for ty in ["Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS", "IQ3_XXS", "IQ3_S"] {
+        for ty in ["Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS", "IQ3_XXS", "IQ3_S", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ1_S", "IQ1_M"] {
             assert!(seen.iter().any(|s| s == ty), "no block of {ty}");
         }
     }
@@ -673,12 +924,12 @@ mod tests {
     fn what_is_not_whole_blocks_or_not_a_type_decoded_is_left() {
         let mut v = vec![1.0];
         assert!(
-            !dequantize(Q4_K, &[0; 143], &mut v) && !dequantize(16, &[0; 66], &mut v) && !dequantize(39, &[0; 17], &mut v) && !dequantize(0, &[0; 4], &mut v)
+            !dequantize(Q4_K, &[0; 143], &mut v) && !dequantize(35, &[0; 66], &mut v) && !dequantize(39, &[0; 17], &mut v) && !dequantize(0, &[0; 4], &mut v)
         );
         assert_eq!(v, [1.0]);
         assert!(dequantize(Q8_0, &[], &mut v) && v == [1.0]);
         // every type's block is the table's (src/gguf.rs)
-        for ty in [Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S] {
+        for ty in [Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M] {
             let (values, size) = block(ty).unwrap();
             let (name, v, s) = crate::gguf::type_info(ty).unwrap();
             assert_eq!((values as u64, size as u64), (v, s), "{name}");

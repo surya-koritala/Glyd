@@ -11,7 +11,7 @@
 //! A quantized file (Q4_K_M, Q8_0 ...: tensors of the types `gguf_quant` decodes, each tensor by its own type) is read the same way: every quantized tensor is decoded to the values llama.cpp
 //! computes from it and stored as bf16, rounded to the nearest (a matrix the file keeps in F16 or F32 too). The weights are then the file's quantized ones, as lossy as the file is, held at
 //! 16 bits: said when the file is read, kept in the directory's `gguf-source.json` (`quantized_of`) and repeated wherever a command would call the weights the release's. A type not decoded (the
-//! IQ types but IQ4_NL and IQ4_XS, the ternary types, MXFP4, one this does not know) is refused, naming the types the file holds.
+//! ternary types, MXFP4, NVFP4, one this does not know) is refused, naming the types the file holds.
 
 use crate::args::Args;
 use crate::ffi::{err, Error, Result};
