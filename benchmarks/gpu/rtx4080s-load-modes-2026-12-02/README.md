@@ -29,7 +29,7 @@ minutes. One load (`scripts/loadmode.py`, on the host):
 - then two streamed replies of 128 tokens (temperature 0): **ms a token** is the time from a reply's first text to its last over 127;
 - the server stopped (SIGTERM), and the files' bytes in the page cache counted again.
 
-40 loads, none discarded (`load-modes.jsonl`, `summary.txt` by `scripts/lm_summary.py`, `runs.log`). No other container ran during a round; the machine's CPU runners
+40 loads, none discarded (`load-modes/`, `summary.txt` by `scripts/lm_summary.py load-modes/*.jsonl`, `runs.log`). No other container ran during a round; the machine's CPU runners
 were busy in rounds 3 and 4 (load average up to 29.7), which is where each mode's slowest loads are.
 
 ## The figures
@@ -106,7 +106,8 @@ whole output in `lock-random-model.txt`, one run:
 
 ## Files
 
-- `load-modes.jsonl`: one record a load (tag `rROUND-MODE-STATE-1`): the load time, `/v1/glyd/info` `load`, `/proc/PID/status`, the container's `memory.stat`, the
+- `load-modes/r1.jsonl` to `r5.jsonl`, a file a round (one file before 2026-12-11, split as it neared the tree's 64 KB for a data file; the same
+  records, in order): one record a load (tag `rROUND-MODE-STATE-1`): the load time, `/v1/glyd/info` `load`, `/proc/PID/status`, the container's `memory.stat`, the
   files' cached bytes and `/proc/meminfo` before and after, the two replies. `summary.txt`: the figures from it. `runs.log`: each round's log.
 - `lock-random-model.txt`: the random model's run. `first-run-by-mode.jsonl`, `first-run-by-mode.txt`: the run left out.
 - `scripts/`: `build.sh`, `lm_run.sh`, `loadmode.py`, `pagecache.c` (built in the image: `gcc -O2 -o pagecache pagecache.c`), `lm_summary.py`, `lock_tiny.sh`,
