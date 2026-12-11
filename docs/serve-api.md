@@ -121,8 +121,38 @@ Where a weight is kept decides how it is read (#577; llama.cpp's `--mlock` and `
 
 - With a key, every path under `/v1` (and `/tokenize`, `/detokenize` and `/apply-template`, the token endpoints under other servers' names, `/props`, `/v1/glyd/info`'s other names, and `/invocations`, `/load`, `/health_generate`, `/tokenizer_info`, `/chat_tokenize`, `/abort_request`, `/parse_function_call` and `/separate_reasoning`) needs `Authorization: Bearer KEY` (the scheme in any case), else
   `401` (`{"error": {"message": ..., "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`, with `WWW-Authenticate: Bearer`). `/`, `/health`, `/ready`, `/version`, `/stats`, `/ping` and KServe's `/v2`, `/v2/health/live` and `/v2/health/ready` are open; `/metrics` needs the key. The key is compared as SHA-256 digests in constant time.
-- On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
+- On this computer's own address (the default, and a loopback `--host`): a Host that is not localhost, 127.0.0.1, [::1], a container's name for this computer (`host.docker.internal`, `gateway.docker.internal`, `kubernetes.docker.internal`, `host.containers.internal`, `host.lima.internal`, `host.minikube.internal`) or a name in `--allowed-hosts` is 421. On every address an Origin that is not the server's own (`http://` and the Host, `https://` and the Host where the server serves TLS; `https://` too where the server is open to the network, for a proxy that ends TLS) or one in `--allowed-origins` is 403 (a CORS preflight too). A program that sends no Origin (curl, the OpenAI libraries) is answered.
 - Limits: a body of 16 MiB (413; `--max-body-bytes N` sets another), a header block of 64 KiB or 256 headers (431), 50,000 open connections and 8,192 requests in flight (503; `--max-in-flight N` sets another), the request line and headers within 30 s and the body within 120 s (408), a write to a client that reads nothing 60 s. The operator's bounds of the queue and of concurrent requests are in Limits, below.
+
+## TLS on the listener
+
+```bash
+glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem                                 # HTTPS
+glyd serve MODEL --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem --tls-client-ca clients-ca.pem    # and a client certificate required
+```
+
+- `--tls-cert FILE` (the server's certificate first, then its chain, PEM) and `--tls-key FILE` (its private key, PEM: PKCS#8, PKCS#1 or SEC1) serve HTTPS on the
+  server's port, TLS 1.2 and 1.3 (rustls), HTTP/1.1. Every route is on that one listener, `/health`, `/ready` and `/metrics` with the API; the key and the checks of the
+  Host and the Origin are as above. `--ollama-port` serves TLS too. A plain request to the port is not answered (its bytes are not a TLS handshake).
+- `--tls-client-ca FILE` (the authorities, PEM) checks the clients' certificates, with `--tls-client-auth`: `required` (the default with an authority) refuses a
+  client at the handshake unless it shows a certificate one of them signed; `optional` serves a client that shows none and checks one that is shown; `off` asks
+  for none. A client refused is told by TLS's alert (`certificate required`, `unknown ca`); with `--access-log` the server says it on the standard error.
+- What is checked at the start, and the server does not start where one fails, in words that name the file: both files read, a certificate and a key in them, the
+  key the certificate's, the certificate valid now (`the certificate expired at 2026-01-02 00:00:00 UTC: renew it`, `not valid until ...`), an authority in the
+  client CA file. The name in the certificate is the clients' to check.
+- A renewed certificate is loaded without a restart: on SIGHUP (Unix), and when what the files hold changes (looked at every 2 seconds; a Kubernetes secret
+  swapped by its link is seen). Connections that come after get the new one; open connections, and the replies they stream, keep the one they began with.
+  Files that do not load (a certificate written and its key not yet, an expired one) leave the certificate in use, and the server says why on the standard error;
+  they are tried again when they change. The client CA file is read again with them.
+- Slow and stalled handshakes: a handshake has 10 s in all (the first byte too); then a request's head has 30 s in all and its body 120 s, each the whole and
+  not each read, over TLS as in plain; a kept-alive connection waits 60 s for its next request. At most 32 handshakes are in flight from one address
+  (`--tls-handshakes-per-address N`): a connection past it is let go before its handshake, while other addresses are served. Clients behind one NAT make
+  their handshakes in a round trip each, far fewer than 32 at once; behind a proxy or load balancer that passes TLS through (every client one address),
+  give it more, or 0 for no bound of an address's. At most 1,024 handshakes are in flight in all: at that bound the oldest in flight (a stalled one: an honest
+  handshake takes a round trip or two) is let go for the newcomer, so many addresses that stall theirs cannot keep a new client out.
+- The flags have environment forms (`GLYD_TLS_CERT`, ...) and config-file keys in `[global]` (`tls_cert`, ...; a path that is not absolute is from the file's
+  own directory). The key file is a secret: keep it readable by the account that runs the server only.
+- `glyd service` takes the same flags ([its page](service.md)); the model servers it starts listen on loopback without TLS.
 
 ## Operations: metrics, readiness and drain
 
@@ -927,8 +957,9 @@ are its own server's (`a_models_info_and_properties_are_read_by_its_name`).
   expression, a choice or a grammar of its own.
 - Every model is served by the scheduler and takes `logprobs` and `min_tokens`: a model on one GPU to `--users` at once
   (`limits.concurrency`); a model with a draft model, a model split across GPUs, or one with an operation that takes one sequence, one request at a time (`concurrency: 1`). `--exact-replies` makes every reply the one the same request alone gets, with
-  requests still batched and kept prompts still gone on from, for the models it is held for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` does it another way, for every model on one GPU: prompts run one a pass, and a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
-  experts' products differ in the last bits at several rows). There is one exception: a model whose expert cache has the host compute
+  requests still batched and kept prompts still gone on from, for the models it is held for (Exact replies, below). `GLYD_ENGINE_BATCH_PREFILL=0` does it another way, for every model on one GPU: prompts run one a pass, a model with experts (Muse Spark, Kimi-K3, GLM-5.3-Flash) decodes one sequence a step (its
+  experts' products differ in the last bits at several rows), and a request sent back to wait (for room, or for the KV cache made smaller while another
+  program wants the GPU's memory) runs again as it first ran, its prompt as a prompt and each token it wrote a step. There is one exception: a model whose expert cache has the host compute
   some misses in its own order (an Ibis codes pack; Kimi-K3's and DeepSeek-V4's release-format experts beside a GPU whose tensor
   cores do not add as an A10's and an L4's do, compute capability 8.6 and 8.9, which a probe at load finds and the server says in
   a line). There, which pairs the host computes follows the copy link's timing. Such a reply holds within the kind's bound from one
@@ -1517,7 +1548,10 @@ What it is refused for, at the start and in words: a model with experts (a produ
 recurrent layers, latent or compressed attention, a sliding window, images, or a matrix held as released in FP8; a draft model
 (`--no-draft` serves without it); a model on more than one GPU or with layers in the computer's memory; keys and values in 12-bit pages
 (`GLYD_KV=lossless`). For those, `GLYD_ENGINE_BATCH_PREFILL=0` holds every reply to the reply alone another way (Requests, above), with
-prompts one a pass and nothing kept. Held today: the plain dense family (a decoder of dense attention over every key and gated MLPs)
+prompts one a pass, nothing kept, and a request sent back run again as it first ran. With neither, a request sent back to wait and run again from
+its tokens reads the tokens it wrote in one prompt pass, whose kernels can round their sums otherwise than its decode steps did (those of the Qwen3.5
+layout and of latent attention do); every token after it can then differ in its last bits, and the reply part from the reply alone where two tokens
+are near level. Held today: the plain dense family (a decoder of dense attention over every key and gated MLPs)
 at every level.
 
 `glyd-engine roundcheck CASE --exact` and `usercheck CASE --exact` hold it on every pull request (a random plain dense model at each
@@ -1756,8 +1790,9 @@ was made smaller (down to 540 MiB) and holds its 6142 MiB on the GPU again since
 (kestrel, linnet, wren: Qwen4 and the other families whose experts the kind's block holds) and at penguin (a tiered pack's places). Places kept as they
 are, whatever another program wants: FP8 experts as released (GLM-5.3 and GLM-5.3-Flash in FP8), hummingbird directories and Ibis's codes packs,
 Kimi-K3's and DeepSeek-V4's blocks, a layer whose calls are planned on the GPU, and every layer across GPUs. A request sent back for the KV cache runs
-again from its tokens; on a model with experts that pass is not the decode's arithmetic, so its reply may part from the reply alone at a near tie
-(the places are not the cause: they send no request back).
+again from its tokens: by default the tokens it wrote are then read in one prompt pass, not as its decode steps read them, so its reply may part
+from the reply alone at a near tie (Exact replies, below); with `--exact-replies` or `GLYD_ENGINE_BATCH_PREFILL=0` it reads each token it wrote a
+step, and its reply is the reply alone. The places are not the cause: they send no request back.
 
 The server's `state` stays `ready` throughout: a step without memory is not a failure of the engine (a lost GPU context still is).
 

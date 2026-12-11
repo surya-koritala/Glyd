@@ -3931,6 +3931,38 @@ impl Dyn {
         crate::hb_usage::record(l, layer.cfg.experts, &ids)
     }
 
+    /// Hummingbird's corpus pass keeping the experts' inputs (`hb_usage::keeping`, for the packer's error feedback): a plain MoE operation's input rows
+    /// (its router's and its experts' slot, bf16), read before it runs; None for any other operation or part.
+    fn kept_input(&self, p: &Part, op: &Op, n: usize) -> Result<Option<Vec<u16>>> {
+        let Op::Moe(m) = *op else { return Ok(None) };
+        let plain = m.expert_norm.is_none() && !m.weigh_act && m.out_norm.is_none() && m.bank.is_none();
+        if !crate::hb_usage::keeping() || !plain || !std::ptr::eq(p, &self.big) || p.moe[m.block].top_k().is_none() {
+            return Ok(None);
+        }
+        // (every expert on the GPU and no latent: the experts read the router's slot and the router's choices and weights are the scratch's)
+        if !p.moe[m.block].resident().is_some_and(|(_, fc)| fc.is_none()) {
+            return Ok(None);
+        }
+        self.dev.sync()?;
+        let at = m.router_input();
+        let mut v = vec![0u16; n * p.d.width(at)];
+        p.slots[at as usize].read(0, &mut v)?;
+        Ok(Some(v))
+    }
+
+    /// `kept_input`'s rows of layer `l` kept with the router's choices and their weights, read from the scratch after the operation ran.
+    fn keep_input(&self, p: &Part, l: usize, op: &Op, n: usize, x: &[u16]) -> Result<()> {
+        let Op::Moe(m) = *op else { return Ok(()) };
+        let Some(k) = p.moe[m.block].top_k() else { return Ok(()) };
+        let sc = self.moe_sc.get().ok_or_else(|| Error("no mixture-of-experts scratch".into()))?;
+        self.dev.sync()?;
+        let mut ids = vec![0i64; n * k];
+        let mut wts = vec![0f32; n * k];
+        sc.ids.read(0, &mut ids)?;
+        sc.wts.read(0, &mut wts)?;
+        crate::hb_usage::keep(l, p.d.width(m.router_input()), x, &ids, &wts)
+    }
+
     /// The gated residuals', the n-gram embedding's and the mean-pooled indexer's kernels (kernels/qwen4x.cu), where the description has those kinds.
     fn kqx(&self) -> Result<&crate::kern::qwen4x::KernQx> {
         self.kqx.as_ref().ok_or_else(|| Error("a gated residual, n-gram embedding or mean-pooled indexer in a model loaded without its kernels".into()))
@@ -4801,6 +4833,7 @@ impl Dyn {
                     continue;
                 }
                 let input = self.route_input(p, op, n)?;
+                let kept = self.kept_input(p, op, n)?;
                 self.op(p, l, i, op, n, pos, head)?;
                 self.trace_op(p, l, op, n)?;
                 self.trace_route(p, l, op, n, input)?;
@@ -4811,6 +4844,9 @@ impl Dyn {
                 }
                 if crate::hb_usage::recording() && std::ptr::eq(p, &self.big) {
                     self.record_routes(p, l, op, n)?;
+                }
+                if let Some(x) = kept {
+                    self.keep_input(p, l, op, n, &x)?;
                 }
                 if probe && !seen {
                     for (k, b) in p.slots.iter().enumerate() {

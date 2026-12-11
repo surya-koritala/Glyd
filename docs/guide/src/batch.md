@@ -23,8 +23,9 @@ One JSON object a line, each with a `custom_id` of its own:
 ## How it runs
 
 The model is loaded as `glyd serve` loads it: the same flags (`--context`, `--users`, a level, `--chat-template`, ...), the same
-`GLYD_` variables and the same config file. It listens on 127.0.0.1, on a port the system gives it, under a key made for the run (not
-your `GLYD_API_KEY`), and each line goes to that server's own handler. So a line's answer is the API's answer to the same request, and the scheduler runs as many lines at
+`GLYD_` variables and the same config file. It listens on 127.0.0.1 alone, on a port the system gives it, in plain HTTP (the TLS
+settings of `glyd serve` are not used for it), under a key made for the run (not your `GLYD_API_KEY`), and each line goes to that
+server's own handler. So a line's answer is the API's answer to the same request, and the scheduler runs as many lines at
 once as the plan holds; `--users N` asks the plan for more. `--by-prefix` sends the lines in the order of their prompts' text, so that
 lines that begin alike (a long shared document, a common system prompt) run together and reuse what the cache keeps.
 

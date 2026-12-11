@@ -14,7 +14,7 @@
 //! (config, tokenizer, templates).
 
 use crate::ffi::{err, Error, Result};
-use crate::hb_codec::{self, bits_by_use, block_of, code_expert, signs, ExpertRows, LayerRows, Usage, HB40_PERCENT};
+use crate::hb_codec::{self, bits_by_use, block_of, signs, ExpertRows, LayerRows, Usage, HB40_PERCENT};
 use crate::runtime::config::ModelConfig;
 use crate::runtime::describe::{describe_dir_of, Described, Source as Src};
 use crate::runtime::kinds::{Body, Ffn};
@@ -196,7 +196,7 @@ fn stacked_f32(ck: &Checkpoint, name: &str, e: usize) -> Result<(Vec<f32>, usize
 }
 
 /// Expert `e`'s matrix of `x`: its tensors stacked by rows.
-fn expert_f32(ck: &Checkpoint, x: &Experts, e: usize, scales: &BTreeMap<String, String>) -> Result<(Vec<f32>, usize, usize)> {
+pub(crate) fn expert_f32(ck: &Checkpoint, x: &Experts, e: usize, scales: &BTreeMap<String, String>) -> Result<(Vec<f32>, usize, usize)> {
     match x {
         Experts::Stacked(n) => stacked_f32(ck, n, e),
         Experts::Each(v) => {
@@ -215,7 +215,7 @@ fn expert_f32(ck: &Checkpoint, x: &Experts, e: usize, scales: &BTreeMap<String, 
 }
 
 /// Every release tensor the experts of `layers` are (with their scales, and MXFP4's packed names): what the copy leaves out.
-fn expert_tensors(ck: &Checkpoint, layers: &[MoeLayer], scales: &BTreeMap<String, String>) -> BTreeSet<String> {
+pub(crate) fn expert_tensors(ck: &Checkpoint, layers: &[MoeLayer], scales: &BTreeMap<String, String>) -> BTreeSet<String> {
     expert_names(ck.names(), layers, scales)
 }
 
@@ -244,8 +244,40 @@ fn expert_names<'a>(names: impl Iterator<Item = &'a str>, layers: &[MoeLayer], s
     names.filter(|n| whole.contains(*n) || modules.range(..=n.to_string()).next_back().is_some_and(|m| n.starts_with(m.as_str()))).map(str::to_string).collect()
 }
 
-/// A layer's experts coded on `threads` threads: each expert's two matrices read, rotated by the layer's signs and rounded at its bits.
-fn code_layer(ck: &Checkpoint, l: &MoeLayer, scales: &BTreeMap<String, String>, bits: &[u32], threads: usize) -> Result<LayerRows> {
+/// What the packer rounds a layer's experts by (src/hb_codec.rs `Rounding`): the corpus pass's kept inputs of the layer (`hb_usage::keep`), from which each
+/// expert's second moments are made for GPTQ, its experts' activation, and the share of tokens the layer's own moment is given beside an expert's.
+pub struct LayerCal<'a> {
+    pub inputs: crate::hb_usage::LayerInputs,
+    pub act: &'a (dyn Fn(&[f32]) -> Vec<f32> + Sync),
+    pub prior: f64,
+    /// The fewest tokens an expert's `down` is rounded by GPTQ with (its activations' moment from fewer is too poor a guide); fewer, to nearest.
+    pub least_down: usize,
+    /// GPTQ's damping of `down`'s moment, None: `down` to nearest.
+    pub down: Option<f64>,
+}
+
+/// The tokens of the layer's own moment an expert's inputs' moment is given beside its own (`hb_codec::expert_moments`): an expert of a few thousand
+/// tokens of the corpus pass is held toward the layer's inputs. On granite-swash-3b-a600m's experts at 2 bits, `gate_up`'s output error on tokens held
+/// out was 0.073 of its power with 256, 0.070 with 1,024 and with 4,096 (nearest rounding's 0.144); the level's KL from penguin 0.167 with 256, 0.163
+/// with 1,024.
+pub const PRIOR_TOKENS: f64 = 1024.0;
+/// The fewest tokens an expert's `down` is rounded by GPTQ with.
+pub const LEAST_DOWN: usize = 128;
+/// GPTQ's damping of an expert's `down`'s moment: its mean diagonal in full. Its activations' moment from an expert's few thousand tokens is a poor
+/// guide: at GPTQ's usual 1% the rows fit those tokens (granite-swash-3b-a600m's first layer at 2 bits: the output error 0.016 of its power on them, 0.153
+/// on tokens held out, where nearest rounding's is 0.079); damped in full, 0.053 held out.
+pub const DOWN_DAMP: f64 = 1.0;
+
+/// A layer's experts coded on `threads` threads: each expert's two matrices read, rotated by the layer's signs and rounded at its bits: to nearest, or
+/// by GPTQ from `cal` where it is given. Returns the rows and how many experts' matrices GPTQ made (gate_up, down).
+fn code_layer(
+    ck: &Checkpoint,
+    l: &MoeLayer,
+    scales: &BTreeMap<String, String>,
+    bits: &[u32],
+    threads: usize,
+    cal: Option<&LayerCal>,
+) -> Result<(LayerRows, (usize, usize))> {
     let (gu0, u, w) = expert_f32(ck, &l.gate_up, 0, scales)?;
     let (_, w2, inter) = expert_f32(ck, &l.down, 0, scales)?;
     drop(gu0);
@@ -260,8 +292,13 @@ fn code_layer(ck: &Checkpoint, l: &MoeLayer, scales: &BTreeMap<String, String>, 
     let rot = block_of(w)
         .ok_or_else(|| Error(format!("block {}: experts of width {w}: hummingbird's rotation takes widths in runs of {}", l.block, hb_codec::MIN_BLOCK)))?;
     let s = signs(l.block, w);
+    if let Some(c) = cal.filter(|c| c.inputs.width != w) {
+        return err(format!("block {}: inputs of {} kept for experts of width {w}", l.block, c.inputs.width));
+    }
+    let taken = cal.map(|c| hb_codec::tokens_by_expert(&c.inputs.ids, &c.inputs.wts, c.inputs.k, l.experts));
+    let layer_h = cal.map(|c| hb_codec::layer_moment(&c.inputs.x, w, &s, rot, 1 << 15));
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let done: std::sync::Mutex<Vec<Option<ExpertRows>>> = std::sync::Mutex::new(vec![None; l.experts]);
+    let done: std::sync::Mutex<Vec<Option<(ExpertRows, (bool, bool))>>> = std::sync::Mutex::new(vec![None; l.experts]);
     let failed: std::sync::Mutex<Option<Error>> = std::sync::Mutex::new(None);
     std::thread::scope(|sc| {
         for _ in 0..threads.clamp(1, l.experts) {
@@ -270,10 +307,27 @@ fn code_layer(ck: &Checkpoint, l: &MoeLayer, scales: &BTreeMap<String, String>, 
                 if e >= l.experts || failed.lock().is_ok_and(|f| f.is_some()) {
                     return;
                 }
-                let r = (|| -> Result<ExpertRows> {
+                let r = (|| -> Result<(ExpertRows, (bool, bool))> {
                     let (gu, _, _) = expert_f32(ck, &l.gate_up, e, scales)?;
                     let (dn, _, _) = expert_f32(ck, &l.down, e, scales)?;
-                    Ok(code_expert(&gu, &dn, w, inter, &s, rot, bits[e], None)?.0)
+                    let moments = match (cal, &taken) {
+                        (Some(c), Some(t)) => {
+                            let (hi, ha) = hb_codec::expert_moments(&c.inputs.x, &t[e], &gu, w, &s, rot, c.act, layer_h.as_deref(), c.prior);
+                            Some((hi, ha, c.down.filter(|_| t[e].len() >= c.least_down)))
+                        }
+                        _ => None,
+                    };
+                    let how = match &moments {
+                        Some((hi, ha, down)) => hb_codec::Rounding {
+                            inputs: Some(hi),
+                            acts: down.map(|_| &ha[..]),
+                            damp: (hb_codec::DAMP, down.unwrap_or(hb_codec::DAMP)),
+                            ..hb_codec::Rounding::default()
+                        },
+                        None => hb_codec::Rounding::default(),
+                    };
+                    let c = hb_codec::code_expert_rows(&gu, &dn, w, inter, &s, rot, bits[e], &how)?;
+                    Ok((ExpertRows { bits: bits[e], gate_up: c.gate_up.pack()?, down_t: c.down_t.pack()? }, c.gptq))
                 })();
                 match r {
                     Ok(x) => done.lock().expect("a coder panicked")[e] = Some(x),
@@ -288,8 +342,10 @@ fn code_layer(ck: &Checkpoint, l: &MoeLayer, scales: &BTreeMap<String, String>, 
     if let Some(e) = failed.into_inner().expect("a coder panicked") {
         return Err(e);
     }
-    let experts = done.into_inner().expect("a coder panicked").into_iter().map(|x| x.expect("every expert coded")).collect();
-    Ok(LayerRows { block: l.block, width: w, rot, inter, gated: l.gated, signs: s, experts })
+    let all: Vec<(ExpertRows, (bool, bool))> = done.into_inner().expect("a coder panicked").into_iter().map(|x| x.expect("every expert coded")).collect();
+    let by_gptq = (all.iter().filter(|x| x.1 .0).count(), all.iter().filter(|x| x.1 .1).count());
+    let experts = all.into_iter().map(|x| x.0).collect();
+    Ok((LayerRows { block: l.block, width: w, rot, inter, gated: l.gated, signs: s, experts }, by_gptq))
 }
 
 pub(crate) fn hex(b: &[u8]) -> String {
@@ -401,8 +457,53 @@ pub fn run(model: &str, out: &Path, threads: usize, usage: &Path) -> Result<()> 
     run_with(model, out, threads, usage, &|l| eprintln!("{l}"))
 }
 
+/// How `pack --layout hummingbird` codes a release's experts: the share (percent) of each layer's experts at three bits, by use (hb40: 40), and whether
+/// the corpus pass's kept inputs beside the usage file (`hb_usage::inputs_dir`) round them by GPTQ where they are there (else, and with `gptq` false, to
+/// nearest).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Opts {
+    pub share: usize,
+    pub gptq: bool,
+    pub prior: f64,
+    pub least_down: usize,
+    /// GPTQ's damping of each expert's `down` (a share of its moment's mean diagonal), None: `down` to nearest.
+    pub down: Option<f64>,
+}
+
+impl Default for Opts {
+    fn default() -> Opts {
+        Opts { share: HB40_PERCENT, gptq: true, prior: PRIOR_TOKENS, least_down: LEAST_DOWN, down: Some(DOWN_DAMP) }
+    }
+}
+
+/// The recipe's name for a share of experts at three bits: hb40 for 40%.
+pub fn recipe_name(share: usize) -> String {
+    format!("hb{share}")
+}
+
+/// The rounding a hummingbird directory's experts were made by, as its glyd.json says it: `nearest` (each value to its row's nearest entry: every
+/// directory made before the corpus pass kept the experts' inputs) or `gptq` (error feedback from each expert's inputs' and activations' second moments).
+pub const ROUNDING_NEAREST: &str = "nearest";
+pub const ROUNDING_GPTQ: &str = "gptq";
+/// GPTQ in the layers whose inputs the corpus pass kept, to nearest in the others (each layer's record says which).
+pub const ROUNDING_GPTQ_SOME: &str = "gptq-some";
+
+/// What `fit` says of a hummingbird directory's rounding (`HbDir::rounding`).
+pub fn rounding_words(rounding: &str) -> &'static str {
+    match rounding {
+        ROUNDING_GPTQ => "Its experts were rounded by GPTQ: each expert's error fed back from the inputs the corpus pass kept (rounding gptq)",
+        ROUNDING_GPTQ_SOME => "Its experts were rounded by GPTQ in the layers whose inputs the corpus pass kept, to nearest in the others (rounding gptq-some)",
+        _ => "Its experts were rounded to nearest, each value to its row's nearest entry (rounding nearest: a directory made before the corpus pass kept the experts' inputs)",
+    }
+}
+
 /// `run`, its lines (a layer coded, the pack's sum) said through `say`: `glyd run MODEL:hummingbird` shows a bar of the bytes written instead.
 pub fn run_with(model: &str, out: &Path, threads: usize, usage: &Path, say: &(dyn Fn(&str) + Sync)) -> Result<()> {
+    run_opts(model, out, threads, usage, &Opts::default(), say)
+}
+
+/// `run_with` as `opts` says.
+pub fn run_opts(model: &str, out: &Path, threads: usize, usage: &Path, opts: &Opts, say: &(dyn Fn(&str) + Sync)) -> Result<()> {
     let t0 = Instant::now();
     let source = io(glyd_gpu::save::Source::find(model))?;
     if out.join("glyd.json").exists() {
@@ -416,7 +517,7 @@ pub fn run_with(model: &str, out: &Path, threads: usize, usage: &Path, say: &(dy
     if layers.is_empty() {
         return crate::hb_dense::pack(model, out, threads, usage, say);
     }
-    let use_text = io(std::fs::read_to_string(usage))?;
+    let use_text = std::fs::read_to_string(usage).map_err(|e| Error(format!("{}: {e}", usage.display())))?;
     let used = Usage::parse(&use_text)?;
     for l in &layers {
         match used.layer(l.block) {
@@ -437,9 +538,33 @@ pub fn run_with(model: &str, out: &Path, threads: usize, usage: &Path, say: &(dy
     io(std::fs::create_dir_all(&tmp))?;
     let mut recs = Vec::new();
     let (mut twos, mut threes) = (0, 0);
+    // (GPTQ where the corpus pass kept the experts' inputs beside the usage file: each layer's read in turn)
+    let inputs = crate::hb_usage::inputs_dir(usage);
+    let gptq = opts.gptq && inputs.join("inputs.json").exists();
+    let (mut by_gu, mut by_dn, mut layers_by_gptq) = (0, 0, 0);
     for l in &layers {
-        let bits = bits_by_use(&used.layer(l.block).expect("checked").counts, HB40_PERCENT);
-        let rows = code_layer(&ck, l, &d.scales, &bits, threads)?;
+        let bits = bits_by_use(&used.layer(l.block).expect("checked").counts, opts.share);
+        let mlp = match &d.desc.blocks[l.block].body {
+            Body::Ffn(Ffn::Moe(m)) => m.expert,
+            _ => return err(format!("block {}: not a block of experts", l.block)),
+        };
+        let act = move |f: &[f32]| crate::runtime::reference::ffn::activated(&mlp, f);
+        // (a layer whose inputs the pass did not keep (its experts not all on the GPU, or not reading the router's input: a latent's, normed or weighed
+        // experts) is rounded to nearest)
+        let cal = match gptq {
+            true => crate::hb_usage::read_kept(&inputs, l.layer, usize::MAX)?.map(|i| LayerCal {
+                inputs: i,
+                act: &act,
+                prior: opts.prior,
+                least_down: opts.least_down,
+                down: opts.down,
+            }),
+            false => None,
+        };
+        let layer_rounding = if cal.is_some() { ROUNDING_GPTQ } else { ROUNDING_NEAREST };
+        layers_by_gptq += cal.is_some() as usize;
+        let (rows, (gu, dn)) = code_layer(&ck, l, &d.scales, &bits, threads, cal.as_ref())?;
+        (by_gu, by_dn) = (by_gu + gu, by_dn + dn);
         let (file, bytes, sha) = write_layer(&tmp, &rows)?;
         twos += bits.iter().filter(|&&b| b == 2).count();
         threes += bits.iter().filter(|&&b| b == 3).count();
@@ -452,10 +577,12 @@ pub fn run_with(model: &str, out: &Path, threads: usize, usage: &Path, say: &(dy
             ("inter".into(), Value::from(rows.inter as u64)),
             ("gated".into(), Value::Bool(rows.gated)),
             ("expert_bits".into(), Value::Array(bits.iter().map(|&b| Value::from(b as u64)).collect())),
+            ("rounding".into(), Value::from(layer_rounding)),
             ("bytes".into(), Value::from(bytes)),
             ("sha256".into(), Value::from(sha.as_str())),
         ]));
-        say(&format!("block {}: {} experts of {} x {} coded ({:.0} s)", l.block, l.experts, rows.width, rows.inter, t0.elapsed().as_secs_f64()));
+        let by = if gptq { format!(", GPTQ {gu} and {dn}") } else { String::new() };
+        say(&format!("block {}: {} experts of {} x {} coded{by} ({:.0} s)", l.block, l.experts, rows.width, rows.inter, t0.elapsed().as_secs_f64()));
     }
     let skip = expert_tensors(&ck, &layers, &d.scales);
     let (copied, copied_bytes) = copy_rest(&ck, &tmp, &skip)?;
@@ -474,8 +601,15 @@ pub fn run_with(model: &str, out: &Path, threads: usize, usage: &Path, say: &(dy
             "experts".into(),
             Value::Object(vec![
                 ("format".into(), Value::from(FORMAT)),
-                ("recipe".into(), Value::from("hb40")),
-                ("rounding".into(), Value::from("nearest")),
+                ("recipe".into(), Value::from(recipe_name(opts.share).as_str())),
+                (
+                    "rounding".into(),
+                    Value::from(match layers_by_gptq {
+                        0 => ROUNDING_NEAREST,
+                        n if n == layers.len() => ROUNDING_GPTQ,
+                        _ => ROUNDING_GPTQ_SOME,
+                    }),
+                ),
                 (
                     "usage".into(),
                     Value::Object(vec![
@@ -492,8 +626,9 @@ pub fn run_with(model: &str, out: &Path, threads: usize, usage: &Path, say: &(dy
         io(std::fs::remove_dir(out)).map_err(|e| Error(format!("{}: {} (it should be empty or absent)", out.display(), e.msg)))?;
     }
     io(std::fs::rename(&tmp, out))?;
+    let by = if gptq { format!(", GPTQ: {by_gu} gate-up and {by_dn} down matrices") } else { String::new() };
     say(&format!(
-        "{FORMAT} at the hummingbird level: {} MoE layers ({twos} experts at 2 bits, {threes} at 3), {copied} other tensors copied ({:.2} GB), {files} files ({:.1} s)",
+        "{FORMAT} at the hummingbird level: {} MoE layers ({twos} experts at 2 bits, {threes} at 3{by}), {copied} other tensors copied ({:.2} GB), {files} files ({:.1} s)",
         layers.len(),
         copied_bytes as f64 / 1e9,
         t0.elapsed().as_secs_f64()
@@ -624,6 +759,9 @@ pub fn is_planned(dir: &Path) -> bool {
 pub struct HbDir {
     pub dir: PathBuf,
     pub layers: Vec<LayerRec>,
+    /// How its experts were rounded (`experts.rounding`: `ROUNDING_NEAREST` or `ROUNDING_GPTQ`); a directory that does not say, nearest. Every rounding is
+    /// read the same way: the codes, scales and codebooks are the same layout.
+    pub rounding: String,
 }
 
 /// A MoE layer's record in glyd.json: its block and its decoder layer (a directory packed before the record held it: the block over 2, a layer's blocks
@@ -695,7 +833,8 @@ impl HbDir {
                 bits,
             });
         }
-        Ok(Some(HbDir { dir: dir.to_path_buf(), layers }))
+        let rounding = x.get("rounding").and_then(Value::as_str).unwrap_or(ROUNDING_NEAREST).to_string();
+        Ok(Some(HbDir { dir: dir.to_path_buf(), layers, rounding }))
     }
 
     /// The record of the MoE layer at block `block`.
@@ -1103,6 +1242,91 @@ pub(crate) mod tests {
     /// back: each expert's bits are the recipe's, its rows decode, unrotated, to the release's matrix within the rounding, the signs are the
     /// layer's, the other tensors are the release's byte for byte, the config is there; refused: counts of another layer's size, a model
     /// with no experts' counts; a directory already packed is kept.
+    /// A release packed where the corpus pass kept its experts' inputs (`hb_usage::keep`): each expert rounded by GPTQ from them, the directory saying
+    /// so (`experts.rounding`), and its rows nearer the release's under those inputs than nearest rounding's; nearest where asked or where no inputs
+    /// are kept; a directory that does not say its rounding (every one made before) read as nearest.
+    #[test]
+    fn a_pack_from_kept_inputs_is_rounded_by_gptq_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("glyd-hbgptq-{}", std::process::id()));
+        let src = dir.join("src");
+        let d = release(&src, "qwen38_moe_model");
+        let layers = moe_layers(&d).unwrap();
+        let up = dir.join("usage.json");
+        std::fs::write(&up, usage_for(&d, 5).to_json()).unwrap();
+        // (400 tokens a layer: inputs drawn with a few loud channels, each token's k experts apart, their weights the router's share)
+        let width = d.desc.hidden;
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut draw = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let inputs = crate::hb_usage::inputs_dir(&up);
+        crate::hb_usage::keep_start(&inputs).unwrap();
+        let mut kept = Vec::new();
+        for l in &layers {
+            let Body::Ffn(Ffn::Moe(m)) = &d.desc.blocks[l.block].body else { panic!() };
+            let (k, t) = (m.router.top_k, 400usize);
+            let xs: Vec<u16> = (0..t * width).map(|i| hb_codec::bf16(draw() * if i % width < 3 { 8.0 } else { 1.0 })).collect();
+            let ids: Vec<i64> = (0..t * k).map(|i| ((i / k + (i % k) * (l.experts / k).max(1)) % l.experts) as i64).collect();
+            let wts: Vec<f32> = (0..t * k).map(|_| 1.0 / k as f32).collect();
+            crate::hb_usage::keep(l.layer, width, &xs, &ids, &wts).unwrap();
+            kept.push((xs, ids, k));
+        }
+        crate::hb_usage::keep_stop().unwrap();
+        let (gq, near) = (dir.join("gptq"), dir.join("near"));
+        run(src.to_str().unwrap(), &gq, 2, &up).unwrap();
+        let near_opts = Opts { gptq: false, ..Opts::default() };
+        run_opts(src.to_str().unwrap(), &near, 2, &up, &near_opts, &|_| {}).unwrap();
+        let (hg, hn) = (HbDir::open(&gq).unwrap().unwrap(), HbDir::open(&near).unwrap().unwrap());
+        assert_eq!((hg.rounding.as_str(), hn.rounding.as_str()), (ROUNDING_GPTQ, ROUNDING_NEAREST));
+        // (the first layer's first expert: its gate_up's output error over the tokens that chose it)
+        let ck = Checkpoint::open(&src).unwrap();
+        let l = &layers[0];
+        let (gu, u, w) = expert_f32(&ck, &l.gate_up, 0, &d.scales).unwrap();
+        let (xs, ids, k) = &kept[0];
+        let tokens: Vec<usize> = ids.iter().enumerate().filter(|(_, &e)| e == 0).map(|(i, _)| i / k).collect();
+        assert!(tokens.len() > 20);
+        let err_of = |h: &HbDir| -> f64 {
+            let rows = h.read_layer(l.block).unwrap();
+            let mut q = hb_codec::decode(&rows.experts[0].gate_up).unwrap();
+            hb_codec::unrotate(&mut q, &rows.signs, rows.rot);
+            tokens
+                .iter()
+                .map(|&t| {
+                    (0..u)
+                        .map(|r| (0..w).map(|c| (q[r * w + c] - gu[r * w + c]) as f64 * hb_codec::f32_of(xs[t * w + c]) as f64).sum::<f64>().powi(2))
+                        .sum::<f64>()
+                })
+                .sum()
+        };
+        assert!(err_of(&hg) < err_of(&hn), "{} {}", err_of(&hg), err_of(&hn));
+        // a layer whose inputs were not kept (a latent's, normed or weighed experts) is rounded to nearest, and the directory says so
+        if layers.len() > 1 {
+            let meta = inputs.join("inputs.json");
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+            let rest: Vec<serde_json::Value> = v["layers"].as_array().unwrap().iter().filter(|r| r["layer"] != layers[0].layer).cloned().collect();
+            std::fs::write(&meta, serde_json::json!({"format": v["format"], "layers": rest}).to_string()).unwrap();
+            run(src.to_str().unwrap(), &dir.join("some"), 2, &up).unwrap();
+            let m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("some").join("glyd.json")).unwrap()).unwrap();
+            assert_eq!(m["experts"]["rounding"], ROUNDING_GPTQ_SOME);
+            assert_eq!(m["experts"]["layers"][0]["rounding"], ROUNDING_NEAREST);
+            assert_eq!(m["experts"]["layers"][1]["rounding"], ROUNDING_GPTQ);
+        }
+        // nearest where no inputs are kept beside the counts
+        std::fs::remove_dir_all(&inputs).unwrap();
+        run(src.to_str().unwrap(), &dir.join("none"), 2, &up).unwrap();
+        assert_eq!(HbDir::open(&dir.join("none")).unwrap().unwrap().rounding, ROUNDING_NEAREST);
+        // a directory made before the rounding was recorded: read, as nearest
+        let m = std::fs::read_to_string(gq.join("glyd.json")).unwrap().replace("\"rounding\":\"gptq\",", "");
+        assert!(!m.contains("rounding"));
+        std::fs::write(gq.join("glyd.json"), m).unwrap();
+        let old = HbDir::open(&gq).unwrap().unwrap();
+        assert_eq!((old.rounding.as_str(), old.layers.len()), (ROUNDING_NEAREST, layers.len()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_tiny_release_is_packed_and_read_back() {
         for fixture in ["glm53flash_model", "dsv4_model", "qwen38_moe_model"] {

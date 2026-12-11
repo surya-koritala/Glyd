@@ -528,9 +528,14 @@ pub fn errors_beside(out: &Path) -> PathBuf {
 pub fn embedded_args(a: &Args, model: &str) -> Args {
     let mut b = a.clone();
     b.pos = vec!["serve".to_string(), model.to_string()];
-    b.flags.retain(|(k, _)| !OWN.contains(&k.as_str()) && !matches!(k.as_str(), "host" | "port" | "api-key"));
+    b.flags.retain(|(k, _)| !OWN.contains(&k.as_str()) && !matches!(k.as_str(), "host" | "port" | "api-key") && !k.starts_with("tls-"));
     b.flags.push(("host".into(), Some("127.0.0.1".into())));
     b.flags.push(("port".into(), Some("0".into())));
+    // (plain HTTP on this computer's own address, whatever TLS the config file or GLYD_TLS_* set for `glyd serve`: a flag given empty is none, and goes
+    // over them; the runner asks it over http://)
+    for f in ["tls-cert", "tls-key", "tls-client-ca", "tls-client-auth"] {
+        b.flags.push((f.into(), Some(String::new())));
+    }
     b
 }
 
@@ -979,6 +984,8 @@ mod tests {
         assert_eq!(b.pos, ["serve", "org/model"]);
         assert_eq!((b.flag("host"), b.flag("port")), (Some("127.0.0.1"), Some("0")), "this computer alone, and a port the server binds itself");
         assert_eq!(b.flag("context"), Some("4096"));
+        assert!(["tls-cert", "tls-key", "tls-client-ca", "tls-client-auth"].iter().all(|f| b.flag(f) == Some("")), "plain HTTP, whatever the config file says");
+        assert_eq!(crate::server::tls::Files::of(&|k| b.flag(k).map(str::to_string)).map(|f| f.is_none()), Ok(true));
         assert!(!b.has("api-key") && OWN.iter().all(|f| !b.has(f)), "{:?}", b.flags);
         let key = run_key();
         assert!(key.len() == 32 && key.chars().all(|c| c.is_ascii_hexdigit()) && key != run_key(), "{key}");

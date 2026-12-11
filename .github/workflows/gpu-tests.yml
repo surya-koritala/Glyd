@@ -323,6 +323,13 @@ jobs:
           GLYD_ENGINE_BATCH_PREFILL=0 "$E" usercheck gemma4 --users 32 --level penguin
           # (paged keys and values run out: 8 users on 24 blocks a group, each sequence sent back gives its blocks back and runs again; every reply comes, none fails)
           GLYD_ENGINE_PAGES=24 "$E" usercheck gemma4 --users 8 --level penguin
+          # (#1075, random mixtures of experts with every expert on the GPU, the Qwen3.5 layout's and Kimi-K3's, prompts one a pass: the KV cache made a quarter at
+          # round 12 and whole at round 40, every sequence that runs sent back and run again as it first ran (the prompt as a prompt, what it wrote a step each), each
+          # reply the reply alone; then pools too small for 8 at once, the sequences sent back swapped, by cost and run again from their tokens, each the reply alone)
+          for c in qwen35moe kimi; do
+            GLYD_ENGINE_BATCH_PREFILL=0 GLYD_ENGINE_RESIZE=12,40 "$E" usercheck "$c" --users 4
+          done
+          GLYD_ENGINE_BATCH_PREFILL=0 GLYD_ENGINE_PAGES=24 "$E" usercheck qwen35moe --users 8
           # (#569, the host tier of KV pages on the executor: on 24 blocks a group, a finished conversation's named blocks are taken for two others' and copied to the host
           # as they go (a sliding layer's and a full one's, bf16 and 12-bit pages, a recurrent model's states at its prompt's end); its next turn finds its start there and
           # has it copied back: /stats kv_host stored and returned, the start a sequence that never lost a block finds, both replies the same passes' by hand. logits.rs keepcheck --kv-host)
@@ -367,6 +374,9 @@ jobs:
           "$E" usercheck dense --exact --users 20 --tokens 12
           # (the pools too small for 8 at once: sequences sent back run again as they first ran, the prompt as a prompt and what they wrote a step each)
           GLYD_ENGINE_PAGES=24 "$E" usercheck dense --exact --users 8
+          # (the KV cache made a quarter at round 12 and whole at round 40, as another program's memory makes it: every sequence that runs sent back and run again
+          # as it first ran)
+          GLYD_ENGINE_RESIZE=12,40 "$E" usercheck dense --exact --users 4
           # (the lossy levels' layouts)
           for l in kestrel linnet wren; do
             "$E" roundcheck dense --exact --users 64 --chunk 512 --ctx 2048 --level "$l"

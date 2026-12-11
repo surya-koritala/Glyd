@@ -107,6 +107,156 @@ pub fn usage_of(d: &Described, counts: &Counts, model: &str, tokens: u64) -> Res
     Ok(Usage { model: model.to_string(), tokens, layers })
 }
 
+// ---- the experts' inputs kept for the packer's error feedback (`calibrate-experts --inputs DIR`, src/hb_codec.rs `hessians_of`) ----------------------------
+
+/// A decoder layer's kept inputs in a directory: `xLLLL.bf16` (each token's input to the layer's experts, [tokens, width] bf16, in the pass's order),
+/// `idsLLLL.u16` (its router's choices, [tokens, k]) and `wtsLLLL.f32` (their weights as the experts' sum takes them, [tokens, k]), and `inputs.json`
+/// (each layer's width, k and tokens).
+pub const INPUTS_FORMAT: &str = "glyd-hb-inputs/1";
+
+/// Where a corpus pass keeps the experts' inputs beside its usage file `usage` (`usage.inputs`), and where the packer looks for them.
+pub fn inputs_dir(usage: &std::path::Path) -> std::path::PathBuf {
+    usage.with_extension("inputs")
+}
+
+/// The bytes a corpus pass of `tokens` keeps of the experts' inputs of the model described by `d` (`keep`): each MoE layer's inputs (bf16), choices and
+/// weights a token.
+pub fn inputs_bytes(d: &Described, tokens: u64) -> u64 {
+    d.desc
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.body {
+            // (a latent's experts are not kept: `Dyn::kept_input`)
+            crate::runtime::kinds::Body::Ffn(crate::runtime::kinds::Ffn::Moe(m)) if m.latent.is_none() => {
+                Some(tokens * (2 * d.desc.hidden as u64 + 6 * m.router.top_k as u64))
+            }
+            _ => None,
+        })
+        .sum()
+}
+
+struct Kept {
+    dir: std::path::PathBuf,
+    layers: BTreeMap<usize, (usize, usize, u64, [std::io::BufWriter<std::fs::File>; 3])>,
+}
+
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+static KEEPING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a pass keeps the experts' inputs (the executor reads a MoE operation's input before it runs only then).
+pub fn keeping() -> bool {
+    KEEPING.load(Ordering::Relaxed)
+}
+
+/// Starts keeping the experts' inputs into `dir` (made, emptied of earlier kept files).
+pub fn keep_start(dir: &std::path::Path) -> Result<()> {
+    io(std::fs::create_dir_all(dir))?;
+    *KEPT.lock().expect("the kept inputs") = Some(Kept { dir: dir.to_path_buf(), layers: BTreeMap::new() });
+    KEEPING.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Stops keeping: the files flushed and `inputs.json` written. Returns each layer's (width, k, tokens).
+pub fn keep_stop() -> Result<BTreeMap<usize, (usize, usize, u64)>> {
+    use std::io::Write;
+    KEEPING.store(false, Ordering::Relaxed);
+    let Some(mut k) = KEPT.lock().expect("the kept inputs").take() else { return Ok(BTreeMap::new()) };
+    let mut out = BTreeMap::new();
+    for (l, (w, kk, t, files)) in k.layers.iter_mut() {
+        for f in files.iter_mut() {
+            io(f.flush())?;
+        }
+        out.insert(*l, (*w, *kk, *t));
+    }
+    let layers: Vec<String> = out.iter().map(|(l, (w, kk, t))| format!("{{\"layer\":{l},\"width\":{w},\"k\":{kk},\"tokens\":{t}}}")).collect();
+    io(std::fs::write(k.dir.join("inputs.json"), format!("{{\"format\":\"{INPUTS_FORMAT}\",\"layers\":[{}]}}\n", layers.join(","))))?;
+    Ok(out)
+}
+
+/// The executor's call: decoder layer `layer`'s experts took `x` ([n, width] bf16) with the choices `ids` and weights `wts` ([n, k]).
+pub fn keep(layer: usize, width: usize, x: &[u16], ids: &[i64], wts: &[f32]) -> Result<()> {
+    use std::io::Write;
+    let mut g = KEPT.lock().expect("the kept inputs");
+    let Some(k) = g.as_mut() else { return Ok(()) };
+    let n = x.len() / width.max(1);
+    if n == 0 || x.len() != n * width || ids.len() != wts.len() || !ids.len().is_multiple_of(n) {
+        return err(format!("layer {layer}: kept inputs of {} values of {width} with {} choices and {} weights", x.len(), ids.len(), wts.len()));
+    }
+    let kk = ids.len() / n;
+    if !k.layers.contains_key(&layer) {
+        let open = |s: &str| -> Result<std::io::BufWriter<std::fs::File>> {
+            Ok(std::io::BufWriter::with_capacity(1 << 20, io(std::fs::File::create(k.dir.join(format!("{s}{layer:04}.{}", ext(s)))))?))
+        };
+        let files = [open("x")?, open("ids")?, open("wts")?];
+        k.layers.insert(layer, (width, kk, 0, files));
+    }
+    let e = k.layers.get_mut(&layer).expect("made");
+    if e.0 != width || e.1 != kk {
+        return err(format!("layer {layer}: inputs of {width} and {kk} choices, where its earlier calls had {} and {}", e.0, e.1));
+    }
+    let xb: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let ib: Vec<u8> = ids.iter().flat_map(|&v| (u16::try_from(v).unwrap_or(u16::MAX)).to_le_bytes()).collect();
+    let wb: Vec<u8> = wts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    io(e.3[0].write_all(&xb))?;
+    io(e.3[1].write_all(&ib))?;
+    io(e.3[2].write_all(&wb))?;
+    e.2 += n as u64;
+    Ok(())
+}
+
+fn ext(s: &str) -> &'static str {
+    match s {
+        "x" => "bf16",
+        "ids" => "u16",
+        _ => "f32",
+    }
+}
+
+/// A decoder layer's kept inputs, read back: the width, k, the tokens' inputs [tokens, width] (f32), choices and weights [tokens, k].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayerInputs {
+    pub width: usize,
+    pub k: usize,
+    pub x: Vec<f32>,
+    pub ids: Vec<u16>,
+    pub wts: Vec<f32>,
+}
+
+impl LayerInputs {
+    pub fn tokens(&self) -> usize {
+        self.x.len() / self.width.max(1)
+    }
+}
+
+/// Decoder layer `layer`'s kept inputs in `dir` (`keep`), at most `most` tokens of them (the first ones); None where the directory has none of the layer.
+pub fn read_kept(dir: &std::path::Path, layer: usize, most: usize) -> Result<Option<LayerInputs>> {
+    let meta = io(std::fs::read_to_string(dir.join("inputs.json")))?;
+    let v = glyd_gpu::json::parse(&meta).map_err(|e| Error(format!("{}: {e}", dir.join("inputs.json").display())))?;
+    if v.get("format").and_then(glyd_gpu::json::Value::as_str) != Some(INPUTS_FORMAT) {
+        return err(format!("{}: not {INPUTS_FORMAT}", dir.display()));
+    }
+    let Some(rec) = v
+        .get("layers")
+        .and_then(glyd_gpu::json::Value::as_array)
+        .and_then(|a| a.iter().find(|r| r.get("layer").and_then(glyd_gpu::json::Value::as_u64) == Some(layer as u64)))
+    else {
+        return Ok(None);
+    };
+    let field = |k: &str| rec.get(k).and_then(glyd_gpu::json::Value::as_u64).unwrap_or(0) as usize;
+    let (width, k, tokens) = (field("width"), field("k"), field("tokens").min(most));
+    let read = |s: &str, bytes: usize| -> Result<Vec<u8>> {
+        use std::io::Read;
+        let mut f = io(std::fs::File::open(dir.join(format!("{s}{layer:04}.{}", ext(s)))))?;
+        let mut b = vec![0u8; bytes];
+        io(f.read_exact(&mut b))?;
+        Ok(b)
+    };
+    let x = read("x", tokens * width * 2)?.chunks_exact(2).map(|b| crate::hb_codec::f32_of(u16::from_le_bytes([b[0], b[1]]))).collect();
+    let ids = read("ids", tokens * k * 2)?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let wts = read("wts", tokens * k * 4)?.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    Ok(Some(LayerInputs { width, k, x, ids, wts }))
+}
+
 /// The corpus pass on the reference backend (tiny models, the host tests): each document's tokens as one sequence, the MoE layers' choices
 /// counted by decoder layer (the feed-forward blocks before the layer's: `hb_pack::MoeLayer::layer`).
 pub fn count_on_ref(m: &mut crate::runtime::reference::model::RefModel, docs: &[Vec<u32>]) -> Result<Counts> {
