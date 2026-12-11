@@ -46,11 +46,11 @@ pub(crate) use rerank::PATHS as RANK_PATHS;
 mod overflow;
 mod responses;
 pub(crate) mod stored;
-/// The step watchdog: a timer on the scheduler's rounds, and the deep probe's kept answer (src/server/watchdog.rs).
-pub mod watchdog;
 /// TLS on the listener: the certificate, the clients' authority, and the renewals (src/server/tls.rs).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;
+/// The step watchdog: a timer on the scheduler's rounds, and the deep probe's kept answer (src/server/watchdog.rs).
+pub mod watchdog;
 /// (WebAssembly, the guide's calculator: no server listens there, so none serves TLS)
 #[cfg(target_arch = "wasm32")]
 pub mod tls {
