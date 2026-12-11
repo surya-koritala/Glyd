@@ -70,7 +70,19 @@ GLYD_API_KEY=secret glyd serve granite4.2:3b
 
 With a key, every path under `/v1` needs `Authorization: Bearer secret`, and so do `/tokenize`, `/detokenize`, `/apply-template` and `/props`. `/`, `/health`, `/version` and `/stats` stay open. Put the key in
 the environment: a `--api-key` flag shows in `ps`. With `--host` set to an address other than this computer's, anyone who
-can reach it can use the model, and the traffic is plain HTTP: use a key and an SSH tunnel or a VPN.
+can reach it can use the model: use a key, and serve TLS or use an SSH tunnel or a VPN.
+
+## HTTPS
+
+```bash
+GLYD_API_KEY=secret glyd serve granite4.2:3b --host 0.0.0.0 --tls-cert server.pem --tls-key server-key.pem
+curl --cacert ca.pem https://my-host:8000/v1/models -H 'Authorization: Bearer secret'
+```
+
+`--tls-cert` and `--tls-key` (PEM files) serve HTTPS on the same port, every route with it. `--tls-client-ca FILE` asks each client for a certificate that
+authority signed and refuses one without (`--tls-client-auth optional` serves those too). A renewed certificate is loaded on `kill -HUP` or when the files
+change, with no restart and no reply cut. A certificate that has expired, or a key that is not its own, stops the start with the file's name.
+[The API reference](api.md) has the details (TLS on the listener); `glyd service` takes the same flags.
 
 ## What it answers
 
