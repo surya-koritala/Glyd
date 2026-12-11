@@ -42,7 +42,8 @@ pub struct Unknown {
 }
 
 impl Unknown {
-    /// The refusal, in words, as `prog` (glyd, glyd-engine) says it of `command`.
+    /// The refusal, in words, as `prog` (glyd, glyd-engine) says it of `command`: in the words of the refusal of a flag that another command takes
+    /// (`cmdtable::refuse_flag`: `glyd run: --port is not a flag of this command ...`), which this follows where no command takes the flag.
     pub fn refusal(&self, prog: &str, command: &str) -> String {
         let near = self.nearest.map(|n| format!(" Did you mean --{n}?")).unwrap_or_default();
         let lists = if crate::cmdtable::cmd(command).is_some() {
@@ -50,7 +51,7 @@ impl Unknown {
         } else {
             format!("{prog} --help lists the commands")
         };
-        format!("{command}: --{} is not a flag of {prog}'s, and nothing was started.{near} {lists}", self.flag)
+        format!("{prog} {command}: --{} is not a flag of this command, nor of any other, and nothing was started.{near} {lists}", self.flag)
     }
 }
 

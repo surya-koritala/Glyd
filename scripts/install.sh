@@ -254,7 +254,8 @@ driver_check() {
   esac
 }
 
-# Glyd's engine (Rust) and its GPU library in $cli: `glyd run`, `serve`, `pull`, `fit` and `verify` of a model the engine runs, with no Python. From release
+# Glyd's engine (Rust) in $cli: `glyd run`, `serve`, `pull`, `fit` and `verify` of a model the engine runs, with no Python and no GPU library (the engine's kernels
+# are in the program). From release
 # 0.33 the engine is linked into glyd (one program, and glyd-engine a link to it); before that it is the program glyd-engine beside the compression program,
 # which finds it there. The release's tarball, checked against its sha256.
 install_engine() {
@@ -269,7 +270,7 @@ install_engine() {
     cp "$GLYD_ENGINE_TARBALL" "$tmp/$ename.tar.gz" || die "could not read $GLYD_ENGINE_TARBALL."
   else
     eurl=${GLYD_RELEASE_URL:-$REPO/releases/download/v$GLYD_VERSION}
-    say "Installing Glyd's engine and its GPU library, $GLYD_VERSION for $eplat (the release's tarball, checked against its sha256)"
+    say "Installing Glyd's engine, $GLYD_VERSION for $eplat (the release's tarball, checked against its sha256)"
     fetch "$eurl/$ename.tar.gz" "$tmp/$ename.tar.gz" || die "could not download $eurl/$ename.tar.gz: check the network, and that release $GLYD_VERSION has it ($REPO/releases)."
     fetch "$eurl/$ename.tar.gz.sha256" "$tmp/$ename.sha256" || die "could not download the engine's checksum ($eurl/$ename.tar.gz.sha256)."
     got=$(sha256_of "$tmp/$ename.tar.gz") || die "there is no sha256sum or shasum here to check the download with."
@@ -340,6 +341,16 @@ uninstall() {
   [ -z "$first" ] || say "Another glyd is still on your PATH: $first (Homebrew's, pip's or one of your own; this installer did not make it)."
 }
 
+# The line that ends an install of the engine for a GPU (`choose` set found: what nvidia-smi gave). Where no GPU answered (--engine=gpu asked for it all the same), doctor's
+# "Everything glyd run needs is here" is true of the CPU backend, which is what a run uses until a GPU and its driver are here: it is said, not glyd run granite4.2:3b.
+next_said() {
+  if [ -z "${found:-}" ]; then
+    echo "No NVIDIA GPU answered here (nvidia-smi), so glyd run uses the CPU backend (correct and slow) until one does. Install the NVIDIA driver (Ubuntu: sudo apt install nvidia-driver-$DRIVER_MIN, then reboot), then run: glyd doctor. Meanwhile glyd fit MODEL says whether a model fits this computer's memory, and glyd run MODEL runs a small one on the CPU."
+  else
+    echo "Next: glyd run granite4.2:3b (glyd ls --all lists the models of the last six months; glyd pull MODEL downloads without running)"
+  fi
+}
+
 main() {
   for a in "$@"; do
     case "$a" in
@@ -391,14 +402,14 @@ main() {
   elif [ "$choice" = none ]; then
     install_cli
   elif [ "$arch" = x86_64 ] || [ "$arch" = aarch64 ]; then
-    say "Installing Glyd on Linux with an NVIDIA GPU: the compression program and Glyd's engine (Rust, no Python)"
+    say "Installing Glyd on Linux${found:+ with an NVIDIA GPU}: the compression program and Glyd's engine (Rust, no Python)"
     engine_follows=1
     install_cli
     install_engine
     driver_check
     say "Checking this machine (glyd doctor)"
     if "$bin/glyd" doctor; then
-      say "Next: glyd run granite4.2:3b (glyd ls --all lists the models of the last six months; glyd pull MODEL downloads without running)"
+      say "$(next_said)"
     else
       say "Fix the lines marked NO above, then run: glyd doctor"
     fi
