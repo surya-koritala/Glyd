@@ -1283,6 +1283,39 @@ impl Dyn {
         (self.kc.bytes + self.vc.bytes + self.lossless.as_ref().map_or(0, |lx| lx.bytes)) as u64
     }
 
+    /// The expert cache's places on the GPU that are made another number (`MoeBlock::cache_places`, #247): the bytes the layers' places hold now and as
+    /// they were loaded. None where no layer has such places (every expert on the GPU, or places that are kept: FP8 experts as released, hummingbird
+    /// directories' and codes packs' layers, Kimi-K3's and DeepSeek-V4's blocks, layers planned on the GPU or across GPUs).
+    pub(crate) fn expert_cache_bytes(&self) -> Option<(u64, u64)> {
+        let places: Vec<crate::moe::Places> = self.big.moe.iter().filter_map(|b| b.cache_places()).collect();
+        (!places.is_empty()).then(|| places.iter().fold((0, 0), |(n, f), p| (n + p.now as u64 * p.bytes, f + p.loaded as u64 * p.bytes)))
+    }
+
+    /// `ModelStep::resize_experts` (#247): every layer's places in the expert cache made again at `share` of those it was loaded with, rounded up, and at
+    /// least a token's experts (the least the planner gives a layer on a smaller GPU: `Places::least`), so that memory another program wants is the GPU's
+    /// again; all of them at 1. Between steps: the engine's stream and the stores' copies are waited for; no captured graph reads the places (a step with a
+    /// layer of the cache planned on the host is not captured, and a layer planned on the GPU keeps its places), and no sequence's cache is touched. The
+    /// experts the places no longer hold are copied in from the computer's memory as the calls ask for them (`MoeLayer::resize_places`), the products the
+    /// same. A layer's new places are made before its old ones go, so a GPU without the memory for them leaves it, and the layers after it, as they were;
+    /// the layers that have their number already are left as they are, so a later call goes on where this one stopped. The bytes the places then hold.
+    pub(crate) fn resize_experts_of(&mut self, share: f64) -> Result<u64> {
+        if self.expert_cache_bytes().is_none() {
+            return err("this engine has no expert cache's places that are made another number");
+        }
+        self.dev.make_current()?;
+        self.dev.sync()?;
+        self.stores().iter().try_for_each(|s| s.drain())?;
+        let share = share.clamp(0.0, 1.0);
+        for b in self.big.moe.iter_mut() {
+            let Some(p) = b.cache_places() else { continue };
+            let want = ((p.loaded as f64 * share).ceil() as usize).clamp(p.least.min(p.loaded), p.loaded);
+            if want != p.now {
+                b.resize_places(want)?;
+            }
+        }
+        Ok(self.expert_cache_bytes().map_or(0, |b| b.0))
+    }
+
     /// `ModelStep::resize_cache` (#247): the pools of keys and values made again at `share` of what the plan gives them, as much of it as the GPU's free memory
     /// leaves and never less than one sequence's whole context in every group (`page`), so that memory another program took is given back to the GPU while it
     /// holds it, and taken again once it is free. Asked only while no sequence holds a block (the scheduler sent them back to wait, and emptied the slots):
@@ -3088,6 +3121,12 @@ impl ModelStep for Dyn {
     }
     fn resize_cache(&mut self, share: f64) -> Result<u64> {
         self.resize_cache_of(share)
+    }
+    fn expert_cache_size(&self) -> Option<(u64, u64)> {
+        self.expert_cache_bytes()
+    }
+    fn resize_experts(&mut self, share: f64) -> Result<u64> {
+        self.resize_experts_of(share)
     }
     fn gpu_free(&self) -> Option<u64> {
         self.dev.mem_info().ok().map(|(free, _)| free as u64)

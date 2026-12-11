@@ -786,6 +786,17 @@ impl ExpertStack {
         })
     }
 
+    /// The expert cache's places of the stack made again for `slots` experts, empty: a block layout's (`pooled`) or a tiered pack's (`placed`), the same layout
+    /// and shape (#247: `MoeLayer::resize_places`). A stack that is not a cache's places is refused.
+    pub fn places_remade(&self, slots: usize) -> Result<ExpertStack> {
+        let Words::Tiered { tiers, .. } = self.pack.words else { return err("a 12-bit stack is not a cache's places") };
+        match &self._bufs {
+            Keep::Placed(_) if self.tp_rows == 0 => ExpertStack::placed(tiers, self.experts, slots, self.rows, self.cols, self.placed),
+            Keep::Bufs(_) if self.tp_rows == 0 && self.slots < self.experts => ExpertStack::pooled(self.tag, tiers, self.experts, slots, self.rows, self.cols),
+            _ => err(format!("a stack of {} experts with room for {} is not a cache's places", self.experts, self.slots)),
+        }
+    }
+
     /// An expert's whole rows: `tp_rows` where the stack holds slices of them, else its own.
     pub fn whole_rows(&self) -> usize {
         if self.tp_rows > 0 {
@@ -1242,6 +1253,18 @@ pub struct ExpertCache {
     pub store: std::rc::Rc<crate::offload::ExpertStore>,
     pub layer: usize,
     pub ordinal: i32,
+    /// The places a layer it was made with (the plan's): what `MoeLayer::resize_places` makes them again at once the GPU's memory is free.
+    pub places: usize,
+}
+
+/// A layer's places in the expert cache that can be made another number (`MoeLayer::cache_places`, #247): those it has now, those it was loaded with, the
+/// least it is made with (a token's experts, as the planner gives a smaller GPU: fewer make every call waves), and the GPU bytes of one (an expert's matrices).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Places {
+    pub now: usize,
+    pub loaded: usize,
+    pub least: usize,
+    pub bytes: u64,
 }
 
 /// How a hummingbird layer in the cache sums its pairs (`MoeLayer::hb_cached`): linear in the experts' outputs with the router's weights (`experts_via`), with the weights in the activation (`forward_weighed`, `act_w`:
@@ -1501,6 +1524,55 @@ impl MoeLayer {
     /// Whether a call reads the router's choices on the host (the experts in the expert cache): no graph captures it.
     pub fn reads_host(&self) -> bool {
         self.hb_cache.is_some() || self.cache.as_ref().is_some_and(|c| !c.store.device_on(c.layer))
+    }
+
+    /// The layer's places in the expert cache where they can be made another number (`resize_places`, #247): a block layout's places (`ExpertStack::pooled`,
+    /// with its second matrices' in a row layout or a block layout) or a tiered pack's (`ExpertStack::placed`), planned on the host. None: every expert on the
+    /// GPU, or places this does not make again: FP8 experts as released, a hummingbird layer's groups, a slice of each expert across GPUs, a layer whose calls
+    /// are planned on the GPU (its table and its copies name the places, and a captured step reads them).
+    pub fn cache_places(&self) -> Option<Places> {
+        let c = self.cache.as_ref()?;
+        if self.f8.is_some() || self.hb.is_some() || self.hb_cache.is_some() || self.w.up.tp_rows > 0 || c.store.device_on(c.layer) {
+            return None;
+        }
+        let now = self.w.up.slots;
+        let bytes = ((self.w.up.bytes + self.w.down.bytes()) / now.max(1)) as u64;
+        Some(Places { now, loaded: c.places, least: self.cfg.router.top_k.clamp(1, c.places.max(1)), bytes })
+    }
+
+    /// The layer's places in the expert cache made again for `slots` experts (#247: fewer while another program wants the GPU's memory, as many as it was
+    /// loaded with once that is free), at least one and fewer than its experts: the new places made first, so that a GPU without the memory for them leaves
+    /// the layer as it was; the store's copies into the old places waited for and its cache started empty in the new (`ExpertStore::resize_places`); the old
+    /// let go. The experts the places no longer hold are copied in from the computer's memory as calls ask for them, the products over the places the same,
+    /// so that what the layer computes is what it was. Asked between steps, with nothing queued on the engine's stream that reads the places.
+    pub fn resize_places(&mut self, slots: usize) -> Result<()> {
+        let Some(p) = self.cache_places() else {
+            return err("this layer's experts are not in places of the expert cache that are made another number");
+        };
+        let slots = slots.clamp(1, self.cfg.experts.saturating_sub(1).max(1));
+        if slots == p.now {
+            return Ok(());
+        }
+        let up = self.w.up.places_remade(slots)?;
+        let down = match &self.w.down {
+            Down::Block(d) => Down::Block(d.places_remade(slots)?),
+            Down::Rows(r) => Down::Rows(crate::moe_rows::RowStack::pooled(r.tag, r.experts, slots, r.rows, r.cols)?),
+        };
+        // (the packs' places in the order the store took them: `tiering::cached_stacks`, or a tiered pack's three, `tiering::cached_tiered`)
+        let dev: Vec<[u64; 2]> = match &down {
+            Down::Block(d) if up.placed > 0 => {
+                let entries = |s: &ExpertStack| match s.pack.words {
+                    Words::Tiered { block_base, .. } => block_base,
+                    Words::Twelve { .. } => 0,
+                };
+                vec![up.buffers(), d.buffers(), [entries(&up), entries(d)]]
+            }
+            d => vec![up.buffers(), d.places().0],
+        };
+        let c = self.cache.as_ref().expect("a layer with places has a cache");
+        c.store.resize_places(c.layer, slots, &dev)?;
+        (self.w.up, self.w.down) = (up, down);
+        Ok(())
     }
 
     /// The call of the expert cache for `t` tokens whose choices the router made (`ids`, `wts` of the scratch; `z` the experts' input as the host reads it): the store reads the choices, copies the misses into places (in waves

@@ -537,6 +537,18 @@ pub trait ModelStep {
     fn resize_cache(&mut self, _share: f64) -> Result<u64> {
         Err(Error("this step's cache is not made another size".into()))
     }
+    /// The bytes of GPU memory the places of the step's expert cache hold now, and those they held as loaded (#247: `resize_experts` makes them another
+    /// number). None: it has no places that are made another number.
+    fn expert_cache_size(&self) -> Option<(u64, u64)> {
+        None
+    }
+    /// The step's expert cache's places made again at `share` of the number it was loaded with (1.0: all of them), at least the experts a token takes: asked
+    /// between steps, with no step in flight, and no sequence sent back for it (the experts the places no longer hold are copied in from the computer's
+    /// memory as they are asked for, the products over the places the same). The bytes they then hold. A GPU without the memory for a layer's new places
+    /// leaves that layer and those after it as they were (an out-of-memory error).
+    fn resize_experts(&mut self, _share: f64) -> Result<u64> {
+        Err(Error("this step's expert cache is not made another number".into()))
+    }
     /// The GPU's free memory now, in bytes; None where the step cannot say.
     fn gpu_free(&self) -> Option<u64> {
         None
@@ -905,6 +917,12 @@ impl ModelStep for &mut dyn ModelStep {
     }
     fn resize_cache(&mut self, share: f64) -> Result<u64> {
         (**self).resize_cache(share)
+    }
+    fn expert_cache_size(&self) -> Option<(u64, u64)> {
+        (**self).expert_cache_size()
+    }
+    fn resize_experts(&mut self, share: f64) -> Result<u64> {
+        (**self).resize_experts(share)
     }
     fn gpu_free(&self) -> Option<u64> {
         (**self).gpu_free()
@@ -1387,6 +1405,13 @@ struct Memory {
     /// The pools were given back and another program took their memory before they were made again (`Sched::remake`): the share they are made at once
     /// there is memory, every second; nothing is let in meanwhile.
     unmade: Option<f64>,
+    /// #247: the share of the places it was loaded with the expert cache holds (`Sched::resize_places`; 1.0: all of them), when it was last made another
+    /// number, and whether its last smaller share made it no smaller (a token's experts a layer: the KV cache is made smaller next). A development build's
+    /// GLYD_ENGINE_PLACES=A,B: the places made a quarter at round A and as many as loaded at round B, whatever the memory says (`usercheck`).
+    places: f64,
+    places_at: Option<std::time::Instant>,
+    places_floor: bool,
+    places_rounds: Option<(u64, u64)>,
 }
 const MAX_SKIPS: u32 = 4;
 const MAX_LONG_SKIPS: u32 = 2;
@@ -1650,6 +1675,13 @@ impl<B: ModelStep> Sched<B> {
                 }),
                 floor: false,
                 unmade: None,
+                places: 1.0,
+                places_at: None,
+                places_floor: false,
+                places_rounds: crate::tune!("GLYD_ENGINE_PLACES").and_then(|v| {
+                    let (a, b) = v.split_once(',')?;
+                    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+                }),
             },
             fair: Fair::default(),
             labels: Vec::new(),
@@ -2267,6 +2299,11 @@ impl<B: ModelStep> Sched<B> {
             Some((_, b)) if self.rounds == b => self.resize_cache(1.0),
             _ => {}
         }
+        match self.memory.places_rounds {
+            Some((a, _)) if self.rounds == a => _ = self.resize_places(0.25),
+            Some((_, b)) if self.rounds == b => _ = self.resize_places(1.0),
+            _ => {}
+        }
         self.reap()?;
         self.join_loaded(false)?;
         let came = self.stats.prompt;
@@ -2443,12 +2480,76 @@ impl<B: ModelStep> Sched<B> {
         (sent, ended)
     }
 
-    /// The cache made half its share of the plan's bytes (`resize_cache`), down to CACHE_LEAST of them, where the step can make it another size and the last
-    /// smaller share made it smaller.
+    /// Memory given back to the GPU: the expert cache's places first, half their share at a time down to CACHE_LEAST of them and a token's experts
+    /// (`resize_places`: no sequence is sent back for them, the experts they no longer hold are copied in as they are asked for); where they are at their
+    /// least, or there are none, or the GPU has no memory for a layer's new places, the KV cache made half its share of the plan's bytes (`resize_cache`),
+    /// down to CACHE_LEAST of them, where the step can make it another size and the last smaller share made it smaller.
     fn shrink_cache(&mut self) {
-        if self.memory.share > CACHE_LEAST && !self.memory.floor && self.memory.unmade.is_none() && self.be.cache_size().is_some() {
+        if self.memory.unmade.is_some() {
+            return;
+        }
+        if self.memory.places > CACHE_LEAST
+            && !self.memory.places_floor
+            && self.be.expert_cache_size().is_some()
+            && self.resize_places(self.memory.places / 2.0)
+        {
+            return;
+        }
+        if self.memory.share > CACHE_LEAST && !self.memory.floor && self.be.cache_size().is_some() {
             self.resize_cache((self.memory.share / 2.0).max(CACHE_LEAST));
         }
+    }
+
+    /// #247: the step's expert cache's places made again at `share` of the number they were loaded with (`ModelStep::resize_experts`; at least CACHE_LEAST
+    /// of it and a token's experts a layer): fewer, so that memory another program wants is the GPU's again while it holds it; as many as loaded once it gave
+    /// it back. Between steps, and no sequence is sent back for it: the experts the places no longer hold are copied in from the computer's memory as calls
+    /// ask for them, as on a smaller GPU, and the products over the places are the same, so every reply is the one it was to be. Not while a step launched
+    /// ahead is in flight (the next reading's). `Context::pressure` says what the places hold. Whether they were made another number: a GPU without the
+    /// memory for a layer's new places leaves the layers as they are (the KV cache then gives memory back first: `shrink_cache`); any other failure is an
+    /// engine's, and every sequence ends.
+    fn resize_places(&mut self, share: f64) -> bool {
+        let Some((before, full)) = self.be.expert_cache_size() else { return false };
+        if self.flight.is_some() {
+            return false;
+        }
+        let share = share.clamp(CACHE_LEAST, 1.0);
+        let _ = self.be.make_current();
+        self.memory.places_at = Some(std::time::Instant::now());
+        let t = crate::monitor::clock();
+        let made = match self.be.resize_experts(share) {
+            Ok(now) => {
+                self.memory.places_floor = share < 1.0 && now >= before;
+                self.memory.places = share;
+                self.rt.press(|p| p.places_resized(now, full, t));
+                let how = match now.cmp(&before) {
+                    std::cmp::Ordering::Less => "holds fewer places",
+                    std::cmp::Ordering::Greater => "holds more places",
+                    std::cmp::Ordering::Equal => "holds as many places",
+                };
+                eprintln!(
+                    "glyd: the expert cache {how}: {} MiB of its {} MiB on the GPU, the other experts copied in as they are asked for",
+                    now >> 20,
+                    full >> 20
+                );
+                true
+            }
+            Err(e) if e.out_of_memory() => {
+                // (the layers made again so far hold their new places, the others their old: what they hold now is said)
+                if let Some((now, full)) = self.be.expert_cache_size() {
+                    self.rt.press(|p| p.places_resized(now, full, t));
+                }
+                eprintln!("glyd: the expert cache's places could not be made again at {:.0}% ({e}): the GPU has no memory for them now", share * 100.0);
+                false
+            }
+            Err(e) => {
+                let e = Error(format!("the expert cache's places could not be made again at {:.0}% of them: {e}", share * 100.0));
+                self.rt.fail(&e.msg);
+                self.fail(&e);
+                false
+            }
+        };
+        self.gauges();
+        made
     }
 
     /// #247: the step's pools of keys and values made again at `share` of the plan's bytes (`ModelStep::resize_cache`): smaller, so that memory another
@@ -2608,23 +2709,39 @@ impl<B: ModelStep> Sched<B> {
             self.remake(share);
             return;
         }
-        let Some((bytes, full)) = self.be.cache_size() else { return };
+        let (kv, experts) = (self.be.cache_size(), self.be.expert_cache_size());
+        if kv.is_none() && experts.is_none() {
+            return;
+        }
         let mut p = self.rt.pressure();
-        if p.cache_full == 0 {
-            // (what the cache holds said from the first reading on, as the plan made it)
-            self.rt.press(|p| (p.cache_bytes, p.cache_full) = (bytes, full));
+        if p.cache_full == 0 && p.expert_full == 0 {
+            // (what the caches hold said from the first reading on, as the plan made them)
+            self.rt.press(|p| {
+                if let Some((bytes, full)) = kv {
+                    (p.cache_bytes, p.cache_full) = (bytes, full);
+                }
+                if let Some((bytes, full)) = experts {
+                    (p.expert_bytes, p.expert_full) = (bytes, full);
+                }
+            });
             p = self.rt.pressure();
         }
         let since = self.memory.resized_at.map(|t| now.duration_since(t));
+        let places_since = self.memory.places_at.map(|t| now.duration_since(t));
         let wanted = p.since.is_some() && self.be.gpu_free().is_some_and(|f| f < CACHE_FREE_LOW);
         if wanted {
-            if since.is_none_or(|d| d >= self.memory.every) {
+            // (CACHE_EVERY after the last time either was made smaller)
+            if since.is_none_or(|d| d >= self.memory.every) && places_since.is_none_or(|d| d >= self.memory.every) {
                 self.shrink_cache();
             }
             return;
         }
         let clock = crate::monitor::clock();
         let quiet = p.since.is_none() && self.memory.short.is_none() && p.last_seen.is_none_or(|t| clock - t >= self.memory.clear.as_secs_f64());
+        // (the places as many as loaded again at once: no sequence is sent back for them)
+        if self.memory.places < 1.0 && quiet && places_since.is_some_and(|d| d >= self.memory.clear) {
+            self.resize_places(1.0);
+        }
         let idle = self.active.is_empty() && self.loading.is_empty();
         if self.memory.share < 1.0 && quiet && since.is_some_and(|d| d >= self.memory.clear && (idle || d >= self.memory.patience)) {
             self.resize_cache(1.0);
@@ -5699,6 +5816,117 @@ pub(crate) mod tests {
         assert_eq!(outcome(&rx).1, Err(MEMORY_TAKEN.to_string()));
     }
 
+    /// #247: a model whose experts are in the expert cache, served while another program takes GPU memory: the cache's places on the GPU are given back first,
+    /// half at a time (the other experts copied in from the computer's memory as they are asked for), with no request sent back and every reply whole, down to
+    /// a token's experts; only then is the KV cache made smaller. The status says what the places hold now and as loaded. Once the program has given its
+    /// memory back the places are as many as loaded again at once, requests running, and the KV cache whole once none runs. Before, the places kept every
+    /// byte whatever another program wanted.
+    #[test]
+    fn the_expert_cache_gives_its_places_back_first_while_another_program_wants_the_memory_and_takes_them_again_after() {
+        use crate::runtime::context::Context;
+        let rt = Context::new();
+        let (others, free) = (Arc::new(std::sync::atomic::AtomicU64::new(700 << 20)), Arc::new(std::sync::atomic::AtomicU64::new(8 << 30)));
+        let mut f = SlotFake::new(4, 512, 16);
+        // (64 places of 4 MiB as loaded, a token's 8 experts the least)
+        (f.budget, f.cache_full, f.others, f.free, f.places, f.places_now) =
+            (Some(2048), Some(2048), Some(others.clone()), Some(free.clone()), Some((64, 8, 4)), 64);
+        let mut s = Sched::new(f, 4).in_context(rt.clone());
+        (s.memory.read_every, s.memory.wait, s.memory.every, s.memory.clear, s.memory.patience) = (
+            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(1),
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3600),
+        );
+        let prompts: Vec<Vec<u32>> = (0..4).map(|k| prompt(k + 80, 20)).collect();
+        let rxs: Vec<_> = prompts.iter().map(|p| add(&mut s, p.clone(), 60).0).collect();
+        for _ in 0..4 {
+            s.tick().unwrap();
+        }
+        // (as loaded, said from the first reading on)
+        let p = rt.pressure();
+        assert_eq!((p.expert_bytes, p.expert_full), (256 << 20, 256 << 20), "{p:?}");
+        assert!(p.json().contains("\"expert_cache_bytes\":268435456,\"expert_cache_planned_bytes\":268435456"), "{}", p.json());
+        // another program takes 6 GiB and leaves 100 MiB free: the places are made half as many, the requests run on
+        others.store((700 << 20) + (6 << 30), Relaxed);
+        free.store(100 << 20, Relaxed);
+        s.tick().unwrap();
+        assert_eq!((s.be.place_shares.clone(), s.be.places_now, s.be.resizes.clone()), (vec![0.5], 32, vec![]));
+        let p = rt.pressure();
+        assert_eq!((p.expert_bytes, p.expert_full, s.stats.preempted, s.active.len()), (128 << 20, 256 << 20, 0, 4), "{p:?}");
+        let w = p.words().unwrap();
+        assert!(w.contains("; the expert cache holds 128 MiB of its 256 MiB on the GPU since ") && !w.contains("KV cache"), "{w}");
+        assert!(p.json().contains("\"expert_cache_bytes\":134217728,\"expert_cache_planned_bytes\":268435456"), "{}", p.json());
+        // (still short: a quarter, an eighth; a sixteenth is 4, held at the 8 a token takes, which makes them no fewer; then the KV cache, its requests sent back)
+        for _ in 0..4 {
+            s.tick().unwrap();
+        }
+        assert_eq!((s.be.place_shares.clone(), s.be.places_now), (vec![0.5, 0.25, 0.125, 0.0625], 8));
+        assert_eq!((s.be.resizes.clone(), s.be.budget), (vec![0.5], Some(1024)));
+        assert!(s.stats.preempted > 0, "the KV cache made smaller sends its requests back");
+        // the program gives its memory back: as many places as loaded at the next reading, requests running; the KV cache once none runs
+        others.store(700 << 20, Relaxed);
+        free.store(8 << 30, Relaxed);
+        s.memory.short = None;
+        s.tick().unwrap();
+        assert_eq!((s.be.place_shares.last().copied(), s.be.places_now, s.be.budget), (Some(1.0), 64, Some(1024)));
+        let p = rt.pressure();
+        assert_eq!((p.expert_bytes, p.expert_least, p.expert_smaller_since), (256 << 20, 32 << 20, None), "{p:?}");
+        assert!(
+            p.words().unwrap().contains("the expert cache was made smaller (down to 32 MiB) and holds its 256 MiB on the GPU again since "),
+            "{:?}",
+            p.words()
+        );
+        run_squeezed(&mut s);
+        for (p, rx) in prompts.iter().zip(&rxs) {
+            assert_eq!(collect(rx), (reference(p, 60), Finish::Length), "no gap and no repeat");
+        }
+        s.tick().unwrap();
+        assert_eq!((s.be.resizes.clone(), s.be.budget), (vec![0.5, 1.0], Some(2048)));
+        // a GPU with no memory for a layer's new places: the KV cache gives memory back instead, in the same reading
+        others.store((700 << 20) + (6 << 30), Relaxed);
+        free.store(100 << 20, Relaxed);
+        s.be.place_fails = 1;
+        s.tick().unwrap();
+        assert_eq!((s.be.places_now, s.be.resizes.clone(), s.be.budget), (64, vec![0.5, 1.0, 0.5], Some(1024)));
+        assert!(rt.failed.lock().unwrap().is_none());
+    }
+
+    /// #247: an engine whose expert cache's places are made another number and whose keys and values are not: the places alone are made fewer for memory another
+    /// program wants, down to a token's experts and no fewer (a smaller share that makes them no fewer asks for none after it), and as many as loaded once the
+    /// memory is free; the status says the places alone, and a reply runs whole meanwhile.
+    #[test]
+    fn the_expert_cache_alone_is_made_fewer_places_down_to_a_tokens_experts() {
+        use crate::runtime::context::Context;
+        let rt = Context::new();
+        let (others, free) = (Arc::new(std::sync::atomic::AtomicU64::new(700 << 20)), Arc::new(std::sync::atomic::AtomicU64::new(8 << 30)));
+        let mut f = SlotFake::new(4, 512, 16);
+        (f.others, f.free, f.places, f.places_now) = (Some(others.clone()), Some(free.clone()), Some((64, 8, 4)), 64);
+        let mut s = Sched::new(f, 4).in_context(rt.clone());
+        (s.memory.read_every, s.memory.every, s.memory.clear, s.memory.patience) =
+            (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::from_secs(3600));
+        s.tick().unwrap();
+        others.store((700 << 20) + (6 << 30), Relaxed);
+        free.store(100 << 20, Relaxed);
+        let r = prompt(81, 20);
+        let rx = add(&mut s, r.clone(), 10).0;
+        for _ in 0..8 {
+            s.tick().unwrap();
+        }
+        assert_eq!((s.be.place_shares.clone(), s.be.places_now), (vec![0.5, 0.25, 0.125, 0.0625], 8));
+        let p = rt.pressure();
+        assert_eq!((p.cache_full, p.expert_bytes, p.expert_full, s.stats.preempted), (0, 32 << 20, 256 << 20, 0), "{p:?}");
+        let w = p.words().unwrap();
+        assert!(!w.contains("KV cache") && w.contains("the expert cache holds 32 MiB of its 256 MiB on the GPU since "), "{w}");
+        run_squeezed(&mut s);
+        assert_eq!(collect(&rx), (reference(&r, 10), Finish::Length));
+        others.store(700 << 20, Relaxed);
+        free.store(8 << 30, Relaxed);
+        s.tick().unwrap();
+        assert_eq!((s.be.place_shares.last().copied(), s.be.places_now), (Some(1.0), 64));
+        assert!(rt.pressure().words().unwrap().contains("the expert cache was made smaller (down to 32 MiB) and holds its 256 MiB on the GPU again since "));
+    }
+
     #[test]
     fn a_prompt_that_begins_as_an_earlier_one_finds_its_pages() {
         let mut s = Sched::new(Fake::new(32, 64), 4);
@@ -7082,6 +7310,12 @@ pub(crate) mod tests {
         /// The next makings of the rooms that find no memory (another program took what the old rooms gave back), and whether the rooms are unmade now.
         pub resize_fails: usize,
         pub unmade: bool,
+        /// #247, as the executor's expert cache: its places as loaded, the least it is made with (a token's experts) and a MiB a place (what is given back
+        /// is free too); the places now, each share they were made at (`resize_experts`), and the next makings that find no memory.
+        pub places: Option<(usize, usize, usize)>,
+        pub places_now: usize,
+        pub place_shares: Vec<f64>,
+        pub place_fails: usize,
     }
 
     impl SlotFake {
@@ -7165,6 +7399,10 @@ pub(crate) mod tests {
                 resizes: Vec::new(),
                 resize_fails: 0,
                 unmade: false,
+                places: None,
+                places_now: 0,
+                place_shares: Vec::new(),
+                place_fails: 0,
             }
         }
         /// A step that holds replies exact: the tokens of a prompt pass in `slot` are within the prompt the scheduler told the slot last (`prompt_len`).
@@ -7454,7 +7692,23 @@ pub(crate) mod tests {
         }
         fn gpu_free(&self) -> Option<u64> {
             let given = self.cache_full.map_or(0, |full| full.saturating_sub(self.budget.unwrap_or(full)) as u64) << 20;
-            self.free.as_ref().map(|f| f.load(Relaxed) + given)
+            let places = (self.places.map_or(0, |(loaded, _, mib)| (loaded - self.places_now) * mib) as u64) << 20;
+            self.free.as_ref().map(|f| f.load(Relaxed) + given + places)
+        }
+        fn expert_cache_size(&self) -> Option<(u64, u64)> {
+            self.places.map(|(loaded, _, mib)| (((self.places_now * mib) as u64) << 20, ((loaded * mib) as u64) << 20))
+        }
+        fn resize_experts(&mut self, share: f64) -> Result<u64> {
+            let (loaded, least, mib) = self.places.ok_or_else(|| Error("no expert cache".into()))?;
+            // (between steps: no slot is in a step, and the sequences keep their rooms)
+            if self.place_fails > 0 {
+                self.place_fails -= 1;
+                return Err(Error::of(Kind::OutOfMemory, "cuMemAlloc of 80 MiB (143 MiB of the GPU's 22614 MiB free): out of memory (2)"));
+            }
+            // (the places at the share, rounded up, and at least a token's experts: as the executor makes them)
+            self.places_now = ((loaded as f64 * share).ceil() as usize).clamp(least.min(loaded), loaded);
+            self.place_shares.push(share);
+            Ok(((self.places_now * mib) as u64) << 20)
         }
         fn cache_size(&self) -> Option<(u64, u64)> {
             let full = self.cache_full.filter(|_| !self.unmade)?;

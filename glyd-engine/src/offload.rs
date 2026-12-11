@@ -2878,23 +2878,33 @@ impl ExpertStore {
         Ok(())
     }
 
-    /// Layer `layer`'s places from now on `slots` at `dev` (made again in another number, the first ones' bytes moved there by the caller after `drain`): the experts in places past them leave the cache
-    /// (`LayerCache::resize`), the others stay.
-    pub fn resize_places(&self, layer: usize, slots: usize, dev: [u64; 2]) -> Result<()> {
+    /// Layer `layer`'s places from now on `slots`, each pack's at `dev` (an address pair a pack, in the order `add_layer` took them): places made again in another
+    /// number by the layer that owns them (`MoeLayer::resize_places`, #247: fewer while another program wants the GPU's memory). The copies queued into the old
+    /// places are waited for first, so that the caller may let them go once this returns; the new places are empty, and so is the cache: the experts the
+    /// calls ask for are copied in again from the computer's memory. Not for a layer planned on the GPU (its table and its copies name the places).
+    pub fn resize_places(&self, layer: usize, slots: usize, dev: &[[u64; 2]]) -> Result<()> {
         let mut guard = self.inner.borrow_mut();
         let ly = guard.layers.get_mut(layer).and_then(Option::as_mut).ok_or_else(|| Error(format!("no layer {layer} in the expert cache")))?;
         if ly.dplan.is_some() {
             return err(format!("layer {layer}'s places are planned on the GPU, whose copies name them: they are not moved"));
+        }
+        let experts = ly.cache.experts();
+        if slots == 0 || slots > experts || dev.len() != ly.packs.len() {
+            return err(format!(
+                "layer {layer}'s places made again for {slots} of its {experts} experts at {} pairs of addresses, where it has {} packs",
+                dev.len(),
+                ly.packs.len()
+            ));
         }
         ly.join_job()?;
         if ly.pending {
             ly.ready.wait_host()?;
             ly.pending = false;
         }
-        ly.cache.resize(slots);
+        ly.cache = LayerCache::new(experts, slots);
         ly.place.fill(-1);
-        for p in &mut ly.packs {
-            p.dev = dev;
+        for (p, &d) in ly.packs.iter_mut().zip(dev) {
+            p.dev = d;
         }
         Ok(())
     }

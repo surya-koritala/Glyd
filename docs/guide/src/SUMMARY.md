@@ -8,6 +8,7 @@
 - [What fits on a machine](fit-calculator.md)
 - [Choosing a level](levels.md)
 - [Serving and the APIs](serve.md)
+- [Sharing the GPU with another program](sharing-a-gpu.md)
 - [Connecting tools](tools.md)
 - [Several GPUs and Starlings](multi-gpu.md)
 - [Ibis: a big MoE on one GPU](ibis.md)
