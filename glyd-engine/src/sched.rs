@@ -1835,6 +1835,13 @@ impl<B: ModelStep> Sched<B> {
         self.swap = mode;
     }
 
+    /// A check's: the cache made a quarter of its size `a` rounds from now and whole again `b` rounds from now, whatever the memory says, as a
+    /// development build's GLYD_ENGINE_RESIZE=A,B does from the scheduler's first round (every sequence that runs then is sent back and run again).
+    #[cfg(feature = "dev")]
+    pub fn resize_in(&mut self, a: u64, b: u64) {
+        self.memory.resize_at = Some((self.rounds + a, self.rounds + b));
+    }
+
     /// The scheduler with `rt` as its runtime context: a model of a process that serves more than one, or a test's.
     pub fn in_context(mut self, rt: Arc<Context>) -> Sched<B> {
         self.rt = rt;
