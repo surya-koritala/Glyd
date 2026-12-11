@@ -95,6 +95,25 @@ like the others: unloaded when idle by its keep-alive unless it is pinned too.
 `glyd ps` shows when each model unloads, `pinned`, or `never`; `/v1/glyd/service` has for each model `keep_alive_secs` (null: no end), `unload_in_secs`,
 `expires_at` and `pinned`.
 
+## Another program on the GPU
+
+A loaded model shares the GPU with whatever else runs (a game, another engine). Where another program takes GPU memory and leaves less than 512 MiB free,
+the model's server gives memory back without dropping a request: a mixture of experts whose experts are in the expert cache first keeps fewer of them on
+the GPU (the others copied in from the computer's memory as they are asked for, as on a smaller card; no request is sent back for it), then its KV cache
+is made smaller. Slower, the same replies. Once the program has let its memory go for 10 seconds, both are as large as they were again. `glyd ps` prints
+what each model gave back under its table, for example
+
+```
+qwen4:35b-a3b: GPU memory taken by another process: 14336 MiB since 2026-12-11T05:02:10Z; the KV cache gave 1536 MiB of its 2048 MiB back to the GPU
+since 2026-12-11T05:02:11Z; the expert cache holds 1504 MiB of its 6016 MiB on the GPU (the other experts are copied in from the computer's memory as
+they are asked for)
+```
+
+and `glyd ps --json` has each model's figures as `gpu_pressure` (the KV cache's `cache_bytes` and `cache_planned_bytes`, the expert cache's
+`expert_cache_bytes` and `expert_cache_planned_bytes`: now and as loaded). The models of the service see each other's memory as another program's too; the
+service's margin (`--models-memory-margin`, 768 MiB) normally keeps them from it. [The server's page](serve-api.md) (GPU memory another program takes) says
+which experts' places are made fewer and which are kept.
+
 ## Managing the models over HTTP
 
 A program on this computer (a tray app, a GUI) or, where the operator allows it, on another one, manages the models through the service: it pulls one with its
