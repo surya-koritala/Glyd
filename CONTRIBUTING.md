@@ -78,7 +78,8 @@ succeeded, or was skipped by design (a path rule, a label, a task); a job cancel
 
 The GPU tests (`gpu-tests.yml`) build the engine for sm_89, run its kernel checks, ibm-granite/granite-4.2-3b end to end (the client checks on it at the
 kestrel level), and every family's checks on small random models of its layout made in the job (logits, several users at once, the lossy levels, the
-expert cache). That covers one GPU architecture and one released model: other releases, other GPUs and multi-GPU runs are tested by hand (the table above).
+expert cache), in two jobs side by side on the GPU pool, each building and running half of the checks by time (`.github/scripts/gpu-parts.sh` holds
+every check to a part). That covers one GPU architecture and one released model: other releases, other GPUs and multi-GPU runs are tested by hand (the table above).
 
 ## What a change must show
 
