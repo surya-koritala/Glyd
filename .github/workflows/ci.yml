@@ -128,6 +128,7 @@ jobs:
       tests: ${{ steps.diff.outputs.tests }}
       versions: ${{ steps.diff.outputs.versions }}
       workflows: ${{ steps.diff.outputs.workflows }}
+      chart: ${{ steps.diff.outputs.chart }}
       installers: ${{ steps.diff.outputs.installers }}
       plans: ${{ steps.diff.outputs.plans }}
       kernels: ${{ steps.diff.outputs.kernels }}
@@ -186,7 +187,7 @@ jobs:
               fuzz) [[ "$SECONDS_EACH" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::task=fuzz: seconds is a whole number from 1 to 9999"; exit 1; } ;;
               site) [ "$GITHUB_REF" = refs/heads/main ] || echo "::notice::task=site on $GITHUB_REF: the site is built, and deployed only from main" ;;
             esac
-            for k in checks code tests versions workflows installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpubench platforms full nightly; do
+            for k in checks code tests versions workflows chart installers plans kernels site deploy docker cpupack sign winget ibis fuzz starlings gpu gpubench platforms full nightly; do
               v=false
               case "$task/$k" in
                 site/site | gpu/gpu | gpu-bench/gpubench | cpu-pack/cpupack | fuzz/fuzz) v=true ;;
@@ -199,7 +200,7 @@ jobs:
           # (a full run checks all that a full run of main does, whatever it changes: a pull request labeled full-ci too)
           out() {
             local v=$2
-            case " code versions workflows installers plans kernels site sign ibis " in *" $1 "*) [ "${full:-false}" = true ] && v=true ;; esac
+            case " code versions workflows chart installers plans kernels site sign ibis " in *" $1 "*) [ "${full:-false}" = true ] && v=true ;; esac
             # (the builds and tests run once, on the landing batch: `batched`, set below)
             case " $batched " in *" $1 "*) v=false ;; esac
             # (the signing check needs the repository's token to sign with: never on a fork's pull request)
@@ -266,7 +267,7 @@ jobs:
           out full "$full"; out nightly "$nightly"; out checks true; out gpubench false
           if [ "$diff" = false ]; then
             # (a full run: everything but the checks of files that only a pull request changes; a timer's run with nothing new: nothing)
-            for k in code tests versions workflows installers plans kernels site sign ibis; do out "$k" "$full"; done
+            for k in code tests versions workflows chart installers plans kernels site sign ibis; do out "$k" "$full"; done
             for k in deploy docker cpupack winget starlings gpu; do out "$k" false; done
             out fuzz "$nightly"; out platforms "$full"
             exit 0
@@ -302,6 +303,8 @@ jobs:
           if [ "$code" = true ] || has '^benchmarks/gpu/autotune-2026-10-06/'; then out versions true; else out versions false; fi
           # (a workflow file, an action or a script of theirs: actionlint, the fork guard and the one-workflow rule read them all)
           if has '^\.github/'; then out workflows true; else out workflows false; fi
+          # (the Kubernetes files: the chart's lint, render and schemas, deploy/check.sh)
+          if has '^deploy/|^\.github/workflows/ci\.yml$'; then out chart true; else out chart false; fi
           # (the installers, read by their shells' own parsers: a script that does not parse fails before it runs anything)
           if has '^scripts/install\.(sh|ps1)$|^\.github/workflows/ci\.yml$'; then out installers true; else out installers false; fi
           # The recorded plans (plan::tests::the_plans_are_the_recorded_ones): where it changes the planner, its sizing or the fixtures the test reads (the
@@ -413,6 +416,20 @@ jobs:
           cargo xtask bump-version --check
           cargo test --locked -p xtask
           bash scripts/check_install_verify.sh
+      # The Kubernetes files (deploy/): the Helm chart linted and rendered with each of its test values, every object checked against Kubernetes' and the
+      # Prometheus Operator's schemas (kubeconform, strict), and the chart's refusals (deploy/check.sh); helm and kubeconform pinned and checked. Every metric
+      # the chart names is held to the server's /metrics by the engine's tests (glyd-engine/src/deploy.rs).
+      - name: Kubernetes chart (helm lint, helm template against kubeconform)
+        id: chart
+        if: ${{ !cancelled() && needs.changes.outputs.chart == 'true' }}
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://get.helm.sh/helm-v3.22.2-linux-amd64.tar.gz -o "$RUNNER_TEMP/helm.tar.gz"
+          echo "ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd  $RUNNER_TEMP/helm.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/helm.tar.gz" -C "$RUNNER_TEMP" linux-amd64/helm
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz -o "$RUNNER_TEMP/kubeconform.tar.gz"
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  $RUNNER_TEMP/kubeconform.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/kubeconform.tar.gz" -C "$RUNNER_TEMP" kubeconform
+          HELM="$RUNNER_TEMP/linux-amd64/helm" KUBECONFORM="$RUNNER_TEMP/kubeconform" bash deploy/check.sh
       # (the source tree stays source: no large data files; cargo xtask checks the gate pages and the guide's generated pages)
       - name: Tree size
         id: tree
